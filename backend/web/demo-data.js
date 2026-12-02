@@ -503,7 +503,7 @@
     const recentWins = recentGames.filter((game) => game.win).length;
     return {
       championId, championName, position, teamId, isCurrent,
-      playerRef: "", gameName: isCurrent ? summoner.gameName : `演示玩家`, tagLine: "DEMO",
+      playerRef: isCurrent ? "demo-self" : `demo-live-player-${seed}`, gameName: isCurrent ? summoner.gameName : `演示玩家${seed}`, tagLine: "DEMO",
       rank: { tier, division: "II", leaguePoints: 45 },
       soloRank: { queueType: "RANKED_SOLO_5x5", tier, division: "II", leaguePoints: 45 },
       flexRank: seed % 4 === 3 ? undefined : { queueType: "RANKED_FLEX_SR", tier: seed % 2 ? "platinum" : "gold", division: "I", leaguePoints: 12 + seed * 7 },

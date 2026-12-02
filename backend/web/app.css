@@ -227,8 +227,11 @@ button, select, input[type="file"] { cursor: pointer; }
 button:disabled, select:disabled, [aria-disabled="true"] { cursor: not-allowed; }
 a { color: var(--accent); }
 button:focus-visible, input:focus-visible, select:focus-visible, summary:focus-visible, a:focus-visible, [tabindex]:focus-visible { outline: 3px solid color-mix(in oklab, var(--focus) 44%, transparent); outline-offset: 2px; }
+:focus:not(:focus-visible) { outline: none !important; }
 
-[role="tabpanel"]:focus, [role="tabpanel"]:focus-visible { outline: 0; }
+
+/* Programmatic navigation targets are outside the keyboard tab order. */
+:is([role="tabpanel"], .panel, .gameplay-panel, .overview-layout)[tabindex="-1"]:focus { outline: 0; }
 [hidden] { display: none !important; }
 .game-icon.has-loaded-image > span, .champion-asset.has-loaded-image > span { display: none; }
 .global-tooltip { inset:auto; margin:0; position: fixed; z-index: 55; zoom: var(--ui-zoom, 1); width: max-content; max-width: min(360px,calc((100vw - 24px) / var(--ui-zoom, 1))); padding: 7px 11px 8px; color: var(--tooltip-muted); background: var(--tooltip-surface); border: 1px solid var(--tooltip-line); border-radius: var(--radius-sm); box-shadow: 0 14px 34px var(--tooltip-shadow-cast),0 2px 8px var(--tooltip-shadow-contact); font-size: 11.5px; line-height: 1.5; overflow-wrap: anywhere; pointer-events: none; text-align: left; opacity: 0; transform: scale(.97) translateY(2px); transition: opacity 120ms ease-out,transform 120ms ease-out; }

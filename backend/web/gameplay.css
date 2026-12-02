@@ -651,7 +651,7 @@ body.overview-share-document::-webkit-scrollbar { display: none; }
 .match-detail-failure small { overflow-wrap: anywhere; font-size: 10px; }
 .match-detail-failure .text-button { min-height: 30px; flex: 0 0 auto; }
 
-.match-summary { display: grid; grid-template-columns: 108px minmax(0,1fr) var(--match-roster-width,clamp(150px,18cqi,190px)) 40px; align-items: center; gap: 8px; min-height: 118px; padding: 10px 10px 10px 14px; }
+.match-summary { display: grid; grid-template-columns: 108px minmax(0,1fr) var(--match-roster-width,clamp(150px,18cqi,190px)) 40px; align-items: center; gap: 8px; min-height: 118px; min-width: 0; max-width: 100%; overflow: hidden; padding: 10px 10px 10px 14px; }
 .match-summary.is-arena { grid-template-columns: 108px minmax(220px,1fr) var(--match-roster-width,clamp(150px,18cqi,190px)) 40px; }
 .match-result-meta { display: grid; align-self: stretch; align-content: center; padding-right: 10px; border-right: 1px solid var(--line); }
 .match-result-meta strong { min-width: 0; overflow: hidden; color: var(--accent); font-size: 12.5px; text-overflow: ellipsis; white-space: nowrap; }
@@ -693,10 +693,10 @@ body.overview-share-document::-webkit-scrollbar { display: none; }
 .match-stat-secondary { color: var(--muted); font-weight: 500; }
 .match-stat-participation > b { color: var(--success); }
 .match-stat-tier { align-items: center; }
-.match-stat-tier .match-tier-value { display: flex; min-width: 0; justify-self: end; align-items: center; gap: 4px; min-height: 19px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.match-stat-tier .match-tier-value b { color: var(--muted); font-size: 11px; font-weight: 700; }
+.match-stat-tier .match-tier-value { display: flex; min-width: 0; justify-self: end; align-items: center; gap: 4px; min-height: 19px; white-space: nowrap; }
+.match-stat-tier .match-tier-value b { min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--muted); font-size: 11px; font-weight: 700; }
 .match-stat-damage > b, .match-stat-taken > b { display: inline-flex; align-items: baseline; gap: 3px; }
-.match-tier-crest { width: 19px; height: 19px; object-fit: contain; filter: drop-shadow(0 1px 2px rgb(0 0 0 / .35)); }
+.match-tier-crest { width: 19px; height: 19px; object-fit: contain; transform: scale(1.25); filter: drop-shadow(0 1px 2px rgb(0 0 0 / .35)); }
 .match-tier-unknown { color: var(--faint); font-weight: 600; }
 .match-build { display: flex; min-width: 0; grid-column: 1 / -1; flex-wrap: nowrap; align-items: center; gap: 6px 12px; }
 .match-items { display: flex; flex: 0 0 auto; align-items: center; gap: 3px; }
@@ -766,7 +766,7 @@ body.overview-share-document::-webkit-scrollbar { display: none; }
 .arena-augment-slot.is-empty { opacity: .35; }
 
 
-.match-actions { display: flex; align-self: stretch; width: 40px; flex-direction: column; gap: 4px; }
+.match-actions { display: flex; align-self: stretch; width: 40px; flex-direction: column; gap: 4px; flex-shrink: 0; min-height: 80px; justify-content: center; }
 .match-actions button { display: grid; width: 100%; place-items: center; padding: 0; color: var(--accent); background: color-mix(in oklab,var(--accent) 11%,transparent); border: 1px solid color-mix(in oklab,var(--accent) 26%,transparent); border-radius: 9px; transition: transform 150ms ease-out, background-color 150ms ease-out, color 150ms ease-out, box-shadow 150ms ease-out; }
 .match-actions svg { width: 19px; height: 19px; fill: none; stroke: currentColor; stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; }
 .match-replay svg { fill: currentColor; stroke: none; }
@@ -790,6 +790,8 @@ body.overview-share-document::-webkit-scrollbar { display: none; }
 @container matches-column (max-width: 900px) {
 	.match-summary { --match-roster-width: clamp(150px,24cqi,210px); }
 	.match-summary.is-arena .arena-team-roster { gap: 2px; }
+	.match-main, .match-main.is-arena { column-gap: 10px; grid-template-columns: minmax(0,auto) minmax(0,1fr); }
+	.match-stats { grid-column: 1 / -1; grid-row: 2; width: auto; border-left: 0; padding-left: 0; border-top: 1px solid var(--line); padding-top: 6px; }
 }
 
 @container matches-column (max-width: 720px) {
