@@ -6,3 +6,15 @@ test('R287 recalls all three real 0.12.90 stale assertions',()=>{
  for(const [file,removed,added,testfile,source,value]of examples){const hits=scanValues([{file,removed,added}],{[testfile]:source});assert.equal(hits.length,1);assert.equal(hits[0].value,value);assert.equal(hits[0].line,1);}
 });
 test('unchanged literals, short strings and single digits do not produce noise; fixtures/scripts are scanned',()=>{assert.deepEqual(scanValues([{file:'backend/a.go',removed:'const x=1; const y="ab"; const z="same"',added:'const x=0; const y="xy"; const z="same"'}],{'backend/a_test.go':'1 ab same'}),[]);const change={file:'backend/a.go',removed:'const delay=15000',added:'const delay=5000'};assert.equal(scanValues([change],{'backend/testdata/input.json':'{"wait":15000}','scripts/fixture.cjs':'const expected=15000'}).length,2);assert.equal(scanValues([change],{'backend/a_test.go':'115000'}).length,0);assert.equal(scanValues([{...change,file:'scripts/test-only.cjs'}],{'scripts/test.test.cjs':'15000'}).length,0);});
+test('R322 compares additions across the entire diff, including deleted source files', () => {
+ const changes = [
+  {file:'backend/web/gameplay.css',removed:'.match { width: 450px; content:"detail"; } const field="getSchedule";',added:''},
+  {file:'backend/web/match-detail.css',removed:'',added:'.match { width: 450px; content:"detail"; } getSchedule()'},
+ ];
+ assert.deepEqual(scanValues(changes, {'scripts/guard.test.cjs':'"detail" 450 getSchedule'}), []);
+});
+test('R322 ignores common literals and retains decimals, versions and three-digit counts', () => {
+ const change = {file:'backend/config.go', removed:'["true", "false", "null", "undefined", 9, "30", 64, 100, 0.5, "0.12.89"]', added:''};
+ const hits = scanValues([change], {'scripts/guard.test.cjs':change.removed});
+ assert.deepEqual(hits.map(row=>row.value).sort(), ['0.12.89','0.5','100']);
+});
