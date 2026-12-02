@@ -1,5 +1,4 @@
 "use strict";
-const {execFile}=require("node:child_process");
 const TYPES=["Browser","Renderer","GPU","Utility"];
 const bounded=n=>Number.isFinite(n)?Math.max(0,Math.min(1e9,n)):undefined;
 function normalizeProcessMetrics(raw={}) {
@@ -14,14 +13,7 @@ function normalizeProcessMetrics(raw={}) {
   const backend=bounded(raw.backend_working_set_mb);if(backend!==undefined)event.backend_working_set_mb=backend;
   return event;
 }
-function backendMemory(pid) {
-  if(!Number.isInteger(pid)||pid<=0)return Promise.resolve(undefined);
-  const windows=process.platform==="win32";
-  const cmd=windows?"powershell.exe":"ps";
-  const args=windows?["-NoProfile","-NonInteractive","-Command",`$p=Get-Process -Id ${pid} -ErrorAction Stop; [Console]::Write($p.WorkingSet64)`]:["-o","rss=","-p",String(pid)];
-  return new Promise(resolve=>execFile(cmd,args,{timeout:1500,windowsHide:true,maxBuffer:1024},(err,out)=>{const n=Number(String(out).trim());resolve(!err&&n>0?n/(windows?1048576:1024):undefined);}));
-}
-function startProcessMetrics({app,getBackendPid,report,readBackend=backendMemory,interval=setInterval,clear=clearInterval}) {
+function startProcessMetrics({app,getBackendPid,report,readBackend,interval=setInterval,clear=clearInterval}) {
   let disposed=false,pending=false;
   const sample=async()=>{
     if(disposed||pending)return;pending=true;
@@ -34,8 +26,10 @@ function startProcessMetrics({app,getBackendPid,report,readBackend=backendMemory
         const g=groups.get(row.type)||{type:row.type,cpu_percent:0,working_set_mb:0,count:0};
         g.cpu_percent+=cpu;g.working_set_mb+=memory/1024;g.count++;groups.set(row.type,g);
       }
-      const backend=await readBackend(getBackendPid());
-      if(!disposed)report(normalizeProcessMetrics({processes:[...groups.values()],backend_working_set_mb:backend}));
+      const pid = getBackendPid?.();
+      const backend = await readBackend?.(pid);
+      const currentBackend = getBackendPid?.() === pid ? backend : undefined;
+      if(!disposed)report(normalizeProcessMetrics({processes:[...groups.values()],backend_working_set_mb:currentBackend}));
     } catch {} finally {pending=false;}
   };
   const timer=interval(sample,60000);timer?.unref?.();

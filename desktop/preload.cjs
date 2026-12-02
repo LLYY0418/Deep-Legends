@@ -86,6 +86,10 @@ if (licenseEnabled) ipcRenderer.on("desktop-license-apply", (_event, value) => {
   pendingLicenseApply = value;
   for (const listener of licenseApplyListeners) listener(value);
 });
+contextBridge.exposeInMainWorld("desktopNetwork", {
+  refresh() { ipcRenderer.send("desktop-proxy-refresh"); },
+});
+
 contextBridge.exposeInMainWorld("desktopBackend", {
   licenseEnabled,
   getState() { return ipcRenderer.invoke("desktop-backend-state"); },

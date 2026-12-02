@@ -46,7 +46,9 @@ let normalizeScale = null;
 function loadDeferredModules() {
   if (attachDiagnosticsExport) return;
   ({ attachDiagnosticsExport } = require("./diagnostics-export.cjs"));
-  ({ resolveSystemProxy } = require("./proxy-resolution.cjs"));
+  const proxyResolution = require("./proxy-resolution.cjs");
+  resolveSystemProxy = proxyResolution.resolveSystemProxy;
+  pushSystemProxy.policy = proxyResolution.createProxyRefreshPolicy?.(require("node:os").networkInterfaces);
   ({ createShareExportController } = require("./share-export.cjs"));
   ({ windowBoundsForWorkArea } = require("./window-bounds.cjs"));
   ({ readWindowBounds, writeWindowBounds } = require("./window-bounds-store.cjs"));
@@ -536,6 +538,8 @@ function setupBackendIPC() {
     if (!trusted(event) || !mainWindow || mainWindow.isDestroyed()) return;
     if (mainWindow.isMinimized() || !mainWindow.isFocused()) mainWindow.flashFrame(true);
   });
+  ipcMain.removeAllListeners("desktop-proxy-refresh");
+  ipcMain.on("desktop-proxy-refresh", event => { if (trusted(event)) void pushSystemProxy(true); });
   ipcMain.removeHandler("desktop-backend-state");
   ipcMain.handle("desktop-backend-state", event => {
     if (!trusted(event)) return null;
@@ -604,7 +608,7 @@ function acceptReadyPayload(payload) {
   reportStartupStage("backend_ready");
   setSplashStatus("正在加载界面");
   createMainWindow();
-  void pushSystemProxy();
+  void pushSystemProxy(true);
 }
 
 function requireActiveDesktopLicense() {
@@ -676,32 +680,60 @@ async function readSystemProxyTargets(ready) {
     request.once("error",reject);request.once("timeout",()=>request.destroy(new Error("proxy targets timeout")));request.end();
   });
 }
-async function pushSystemProxy() {
- if(proxyPushPending || !backendReady)return;proxyPushPending=true;
- const ready=backendReady;
- try {
+async function pushSystemProxy(force = false) {
+  if (!backendReady) return;
+  if (proxyPushPending) {
+    if (force) pushSystemProxy.queued = true;
+    return;
+  }
   loadDeferredModules();
-  const targets = await readSystemProxyTargets(ready), routes={};
-  let previous={};try {previous=JSON.parse(lastSystemProxy || '{}').routes || {};}catch{}
-  const entries=await Promise.all(Object.entries(targets).sort(([a],[b])=>a.localeCompare(b)).map(async([host,target])=>[host,await resolveSystemProxy(session.defaultSession,target,2500,previous[host] || '')]));
-  for(const [host,proxy] of entries)routes[host]=proxy;
-  const proxy=routes['lol-api-champion.op.gg'] || '';
-  const signature=JSON.stringify({backend:ready.baseUrl,token:ready.token,routes});
-  if (backendReady!==ready || signature===lastSystemProxy) {proxyPushPending=false;return;}
-  const body = JSON.stringify({ proxy, routes });
-  const request = http.request(`${ready.baseUrl}/api/system-proxy`, {
-    method: "POST",
-    headers: {
-      "X-Local-Token": ready.token,
-      "Content-Type": "application/json",
-      "Content-Length": Buffer.byteLength(body),
-    },
-    timeout: 3000,
-  }, (response) => {if(response.statusCode===200 && backendReady===ready)lastSystemProxy=signature;proxyPushPending=false;response.resume();});
-  request.once("error", (error) => {proxyPushPending=false;appendDesktopLog(`系统代理下发失败：${error.message}`);});
-  request.once("timeout", () => request.destroy());
-  request.end(body);
- } catch (_) {proxyPushPending=false;}
+  if (pushSystemProxy.policy && !pushSystemProxy.policy.due(force)) return;
+  proxyPushPending = true;
+  const ready = backendReady;
+  const finish = (retry = false) => {
+    if (retry) pushSystemProxy.policy?.retry();
+    proxyPushPending = false;
+    if (pushSystemProxy.queued) {
+      pushSystemProxy.queued = false;
+      void pushSystemProxy(true);
+    }
+  };
+  try {
+    const targets = await readSystemProxyTargets(ready);
+    const chromium = session.defaultSession;
+    if (chromium.forceReloadProxyConfig) {
+      let reloadTimer;
+      try {
+        await Promise.race([chromium.forceReloadProxyConfig(), new Promise(resolve => { reloadTimer = setTimeout(resolve, 2500); })]);
+      } catch {} finally { clearTimeout(reloadTimer); }
+    }
+    const previous = lastSystemProxy ? JSON.parse(lastSystemProxy).routes : {};
+    const entries = await Promise.all(Object.entries(targets).sort(([a], [b]) => a.localeCompare(b)).map(
+      async ([host, target]) => [host, await resolveSystemProxy(chromium, target, 2500, previous[host] || "")]
+    ));
+    const routes = Object.fromEntries(entries);
+    const proxy = routes["lol-api-champion.op.gg"] || "";
+    const signature = JSON.stringify({ backend: ready.baseUrl, token: ready.token, routes });
+    if (backendReady !== ready || signature === lastSystemProxy) { finish(); return; }
+    const body = JSON.stringify({ proxy, routes });
+    const request = http.request(`${ready.baseUrl}/api/system-proxy`, {
+      method: "POST",
+      headers: {
+        "X-Local-Token": ready.token,
+        "Content-Type": "application/json",
+        "Content-Length": Buffer.byteLength(body),
+      },
+      timeout: 3000,
+    }, response => {
+      const delivered = response.statusCode === 200 && backendReady === ready;
+      if (delivered) lastSystemProxy = signature;
+      response.resume();
+      finish(!delivered);
+    });
+    request.once("error", error => { appendDesktopLog(`系统代理下发失败：${error.message}`); finish(true); });
+    request.once("timeout", () => request.destroy());
+    request.end(body);
+  } catch { finish(true); }
 }
 
 function isLoopback(hostname) {
@@ -1086,9 +1118,10 @@ async function shutdownBackend() {
 }
 
 app.whenReady().then(() => {
- powerMonitor.on("resume",()=>void pushSystemProxy());
- const proxyTimer=setInterval(()=>void pushSystemProxy(),60000);proxyTimer.unref();
   if (!hasInstanceLock) return;
+  powerMonitor.on("resume", () => void pushSystemProxy(true));
+  // Check interface changes cheaply. Full PAC resolution is gated by the policy.
+  const proxyTimer=setInterval(()=>void pushSystemProxy(),60000);proxyTimer.unref();
   startupMarks.appReady = Date.now();
   recordRelaunchCompletion();
   processMetrics=require("./process-metrics.cjs").startProcessMetrics({app,getBackendPid:()=>backend?.pid,report:row=>appendDesktopLog("进程指标 "+JSON.stringify(row))});

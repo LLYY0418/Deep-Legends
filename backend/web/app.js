@@ -3331,6 +3331,8 @@ window.deepLegendsFloatingLayers=createFloatingLayerLifecycle();
 
   async function loadChampionNetworkStatus(){try{renderChampionNetwork(await api("/api/champions/network",{},"champion-network-state",5000));}catch{}}
 
+  window.addEventListener("online", () => window.desktopNetwork?.refresh());
+
   async function setupChampionNetwork() {
     el.settingProxyMode.addEventListener("change", () => {
       el.settingProxyUrlWrap.hidden = el.settingProxyMode.value !== "manual";
@@ -3364,6 +3366,7 @@ window.deepLegendsFloatingLayers=createFloatingLayerLifecycle();
     try {
       const status = await api("/api/champions/network", { method: "POST", body: JSON.stringify({ mode, url }) }, "champion-network-save", 7000);
       renderChampionNetwork(status);
+      window.desktopNetwork?.refresh();
       showToast("英雄数据网络设置已保存");
     } catch (error) {
       el.settingProxyState.textContent = `保存失败：${error.message}`;

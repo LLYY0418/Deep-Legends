@@ -32,4 +32,27 @@ async function resolveSystemProxy(defaultSession, target, timeoutMs = 2500, fall
   }
 }
 
-module.exports = { proxyURLFromResolution, resolveSystemProxy };
+function createProxyRefreshPolicy(readInterfaces, now = Date.now) {
+  const fallbackMs = 5 * 60_000;
+  let previous, lastRefresh = -Infinity;
+  return {
+    due(force) {
+      let addresses;
+      try {
+        addresses = JSON.stringify(Object.entries(readInterfaces()).flatMap(([name, rows]) =>
+          (rows || []).filter(row => !row.internal).map(row => [name, row.family, row.address])
+        ).sort());
+      } catch {
+        addresses = previous;
+      }
+      const time = now();
+      if (!force && addresses === previous && time - lastRefresh < fallbackMs) return false;
+      previous = addresses;
+      lastRefresh = time;
+      return true;
+    },
+    retry() { lastRefresh = -Infinity; },
+  };
+}
+
+module.exports = { proxyURLFromResolution, resolveSystemProxy, createProxyRefreshPolicy };
