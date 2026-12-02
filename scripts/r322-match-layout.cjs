@@ -14,9 +14,10 @@ async function verify(out) {
       await page.call('Emulation.setDeviceMetricsOverride', {width, height:1000, deviceScaleFactor:1, mobile:false});
       for (const [index, mode] of modes.entries()) {
         const check = await page.evaluate(`(async () => {
-          const card = document.querySelectorAll('.match-entry:not(.match-pending) .match-summary')[${index}];
-          card.scrollIntoView({block:'center'});
+          const cards = () => document.querySelectorAll('.match-entry:not(.match-pending) .match-summary');
+          cards()[${index}].scrollIntoView({block:'center'});
           await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+          const card = cards()[${index}];
           const rect = card.getBoundingClientRect();
           const blocks = ['.match-result-meta','.match-champion > .game-icon','.match-loadout-mini','.match-kda',
             '.match-stats','.match-items','.match-players','.match-actions'].map(selector =>

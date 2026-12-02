@@ -20,7 +20,7 @@ with tempfile.TemporaryDirectory(prefix='r273-mutants-') as tmp:
  mutate('empty-skin-first-clock-cutoff','backend/web/app.js','index<end && (first || performance.now()-started<8)','index<end && performance.now()-started<8','R273_APP_SOURCE')
  mutate('grouped-first-card-guarantee-lost','backend/web/app.js','const first = index === 0 && firstCards > 0;','const first = false;','R273_APP_SOURCE')
  mutate('chroma-counts-structure-as-card','backend/web/app.js','cards += Number(tasks[index++]()) || 0;','tasks[index++](); cards++;','R273_APP_SOURCE')
- mutate('loot-first-clock-cutoff','backend/web/app.js','first ? completed<40 : completed<1 || performance.now()-started<7','completed<1 || performance.now()-started<7','R273_APP_SOURCE')
+ mutate('loot-first-clock-cutoff','backend/web/app.js','first ? rendered < 40 : rendered === 0 || performance.now() - started < 7','rendered === 0 || performance.now() - started < 7','R273_APP_SOURCE')
  mutate('facade-first-clock-cutoff','backend/web/favorites-facade.js','first ? completed < 40 : completed < 1 || performance.now() - started < 7','completed < 1 || performance.now() - started < 7','R273_FACADE_SOURCE')
  badge='    const badge = scoreBadgeChip(record);\n    if (badge) return badge;\n'
  invalid='    if(card && (!Number.isInteger(Number(record?.rank)) || Number(record?.rank)<1 || !Number.isInteger(Number(record?.total)) || Number(record?.total)<Number(record.rank)))return "";\n'

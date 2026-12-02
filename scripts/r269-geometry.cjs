@@ -1,7 +1,8 @@
 'use strict';
 const {cleanupChromeTest}=require('./chrome-test-cleanup.cjs');
 const {launchChrome}=require('./chrome-test-launcher.cjs');
-// Compare the protected 0.12.80 tracks against the candidate in one Chromium/font environment.
+// R322 intentionally changed the narrow match tracks. Keep that layout pinned for later comparisons.
+const geometryReference = "5939a013f19deaa991ffd0cee54fff75f652f906";
 const fs=require('node:fs'),path=require('node:path'),os=require('node:os'),assert=require('node:assert/strict'),{execFileSync,spawn}=require('node:child_process');
 function chromeClosed(chrome){return new Promise(resolve=>chrome.once('close',resolve));}
 async function stopChrome(chrome,closed){await cleanupChromeTest({children:[chrome]});}
@@ -15,7 +16,7 @@ async function main(){
 const root=path.resolve(__dirname,'..'),out=process.env.R269_GEOMETRY_OUT || path.join(os.tmpdir(),'r269-geometry'),temp=fs.mkdtempSync(path.join(os.tmpdir(),'r269-geometry-'));
 const children=[];fs.mkdirSync(out,{recursive:true});const baseline=path.join(out,'baseline'),current=process.env.R269_GEOMETRY_CURRENT || path.join(out,'current');
 try{
- const css=execFileSync('git',['show','c725ba27:backend/web/gameplay.css'],{cwd:root,encoding:'utf8'});fs.writeFileSync(path.join(temp,'gameplay.css'),css);
+ const css=execFileSync('git',['show',geometryReference + ":backend/web/gameplay.css"],{cwd:root,encoding:'utf8'});fs.writeFileSync(path.join(temp,'gameplay.css'),css);
  const run=(folder,extra={})=>execFileSync(process.execPath,[path.join(root,'scripts/r266-browser.cjs')],{cwd:root,env:{...process.env,R266_BACKEND:process.env.R269_BACKEND || process.env.R266_BACKEND,R266_MATRIX:'1',R266_BROWSER_OUT:folder,...extra},stdio:'inherit',timeout:180000});
  run(baseline,{R287_MUTATION_PATH:'0',R266_WEB_OVERRIDE:temp,R266_MATRIX_BASELINE:'1'});if(!fs.existsSync(path.join(current,'result.json')))run(current);
  const a=JSON.parse(fs.readFileSync(path.join(baseline,'result.json'))).results,b=JSON.parse(fs.readFileSync(path.join(current,'result.json'))).results,key=r=>JSON.stringify([r.theme,r.w,r.zoom]),old=new Map(a.map(r=>[key(r),r]));assert.equal(a.length,60);assert.equal(b.length,60);let repaired=0,maxDifference=0;const differences=[];
@@ -23,8 +24,8 @@ try{
   for(let i=0;i<row.rects.length;i++)for(let j=0;j<row.rects[i].blocks.length;j++){const x=before.rects[i].blocks[j],y=row.rects[i].blocks[j];assert.equal(x.visible,y.visible);if(!x.visible)continue;// P11 makes the KDA wrapper fill its grid track; its visible text stays protected.
   const protectedX=x.selector==='.match-kda'?x.content:x,protectedY=y.selector==='.match-kda'?y.content:y;assert(protectedX && protectedY);for(const field of ['left','top','width','height']){const difference=Math.abs(protectedX[field]-protectedY[field]);maxDifference=Math.max(maxDifference,difference);if(difference>1)differences.push({case:key(row),selector:x.selector,field,difference});}}
  }
- const report={cases:60,originalOverlapCases:repaired,maximumNormalDifference:maxDifference,differences,baseline:'c725ba27 protected CSS, same candidate DOM/fixture and Chromium environment; full original binary comparison remains a separate recorded local run'};fs.writeFileSync(path.join(out,'comparison.json'),JSON.stringify(report,null,2));assert.deepEqual(differences,[]);
- const png=folder=>fs.readFileSync(path.join(folder,'dark-p5-1440-auto.png')).toString('base64'),html=`<!doctype html><meta charset="utf-8"><title>0.12.80 / 0.12.82</title><style>body{margin:0;background:#111;color:#eee;font:24px sans-serif}header{display:flex}header span{width:1440px;padding:12px;box-sizing:border-box}main{display:flex}img{width:1440px;height:900px}</style><header><span>0.12.80 — 1440 × 自动</span><span>0.12.82 — 1440 × 自动</span></header><main><img src="data:image/png;base64,${png(baseline)}"><img src="data:image/png;base64,${png(current)}"></main>`;
+ const report={cases:60,originalOverlapCases:repaired,maximumNormalDifference:maxDifference,differences,baseline:geometryReference+' R322 CSS with the same candidate DOM, fixture and Chromium environment'};fs.writeFileSync(path.join(out,'comparison.json'),JSON.stringify(report,null,2));assert.deepEqual(differences,[]);
+ const png=folder=>fs.readFileSync(path.join(folder,'dark-p5-1440-auto.png')).toString('base64'),html=`<!doctype html><meta charset="utf-8"><title>R322 reference / candidate</title><style>body{margin:0;background:#111;color:#eee;font:24px sans-serif}header{display:flex}header span{width:1440px;padding:12px;box-sizing:border-box}main{display:flex}img{width:1440px;height:900px}</style><header><span>R322 参考 — 1440 × 自动</span><span>候选版 — 1440 × 自动</span></header><main><img src="data:image/png;base64,${png(baseline)}"><img src="data:image/png;base64,${png(current)}"></main>`;
  const file=path.join(out,'1440-auto-comparison.html');fs.writeFileSync(file,html);
  await capture(file,path.join(out,'1440-auto-comparison.png'),path.join(temp,'chrome'),children);
  console.log(JSON.stringify(report));
