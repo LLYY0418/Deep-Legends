@@ -846,6 +846,10 @@ func main() {
 	a.runtimeMetricsDone = make(chan struct{})
 	a.goSafe("backend_runtime_metrics", func() { defer close(a.runtimeMetricsDone); a.runBackendRuntimeMetrics(runtimeContext, nil, nil) })
 	a.goSafe("augment-catalog-warm", func() { a.warmAugmentCatalog(runtimeContext) })
+	if gameRunning, err := nativeLeagueGameProcessRunning(); err == nil && gameRunning {
+		a.updates.setUpdateGamePhase("InProgress")
+		a.updates.watchDetachedGame()
+	}
 	a.startApplicationBusiness(runtimeContext)
 	a.startPatchNotes(runtimeContext)
 	a.goSafe("client-autostart-startup", a.scanClientAutostart)
@@ -1899,6 +1903,9 @@ func (a *app) clearCollectionDirtyThroughLocked(refreshStartedAt time.Time) {
 }
 
 func (a *app) clearSnapshotLocked(message string) {
+	if a.lcu != nil {
+		a.updates.watchDetachedGame()
+	}
 	a.clearClientShutdownLocked()
 	a.cancelClientSessionLocked()
 	a.clientSessionEpoch++

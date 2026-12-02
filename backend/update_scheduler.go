@@ -208,6 +208,10 @@ func (s *updateScheduler) finish(f *updateFlight, err error) {
 			other.cancel()
 		}
 	}
+	if errors.Is(err, errUpdateGamePaused) {
+		c.attempts--
+		return
+	}
 	if err == nil && now.Sub(f.started) > 0 {
 		speed := float64(f.bytes) / now.Sub(f.started).Seconds()
 		if route.speed == 0 {
@@ -344,14 +348,22 @@ func (s *updateScheduler) tick(now time.Time) {
 	s.manager.mu.Unlock()
 }
 func (u *updateManager) downloadSharedChunks(parent context.Context, asset updateAsset, part string, race *updateSourceRace) error {
-	file, err := os.OpenFile(part, os.O_CREATE|os.O_TRUNC|os.O_RDWR, 0600)
+	_, release, err := u.beginUpdateGameWork(parent)
 	if err != nil {
 		return err
 	}
-	defer file.Close()
-	if err = file.Truncate(asset.Size); err != nil {
+	file, err := os.OpenFile(part, os.O_CREATE|os.O_TRUNC|os.O_RDWR, 0600)
+	if err == nil {
+		err = file.Truncate(asset.Size)
+	}
+	release()
+	if err != nil {
+		if file != nil {
+			file.Close()
+		}
 		return err
 	}
+	defer file.Close()
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	s := &updateScheduler{manager: u, race: race, asset: asset, file: file, started: time.Now()}
@@ -371,8 +383,13 @@ func (u *updateManager) downloadSharedChunks(parent context.Context, asset updat
 		goSafe("update-shared-chunk", func() {
 			defer workers.Done()
 			for ctx.Err() == nil {
-				f, attemptCtx := s.claim(ctx)
+				workCtx, release, waitErr := u.beginUpdateGameWork(ctx)
+				if waitErr != nil {
+					return
+				}
+				f, attemptCtx := s.claim(workCtx)
 				if f == nil {
+					release()
 					s.mu.Lock()
 					done := s.finished == len(s.chunks) || s.failure != nil
 					s.mu.Unlock()
@@ -392,7 +409,11 @@ func (u *updateManager) downloadSharedChunks(parent context.Context, asset updat
 				}
 				s.mu.Unlock()
 				err := u.downloadSegment(attemptCtx, file, asset, f.source.prefix, f.position, end, func(n int64) { s.add(f, n) })
+				if err != nil && errors.Is(context.Cause(workCtx), errUpdateGamePaused) {
+					err = errUpdateGamePaused
+				}
 				f.cancel()
+				release()
 				s.finish(f, err)
 			}
 		})
@@ -404,6 +425,9 @@ func (u *updateManager) downloadSharedChunks(parent context.Context, asset updat
 	for {
 		select {
 		case <-ticks.C:
+			if u.pausedForGame() {
+				continue
+			}
 			s.tick(time.Now())
 			u.publish()
 		case <-done:
@@ -420,10 +444,12 @@ func (u *updateManager) downloadSharedChunks(parent context.Context, asset updat
 			}
 			elapsed := time.Since(s.started)
 			u.recordUpdateCheck(map[string]any{"event": "update_download_segments_finished", "segments": 4, "chunks": len(s.chunks), "switches": s.switches, "total_ms": elapsed.Milliseconds(), "avg_kbps": float64(s.received) / math.Max(.001, elapsed.Seconds()) / 1024, "per_source": perSource, "demotions": s.demotions, "steals": s.steals, "aborted_slow_chunks": s.aborted, "stalled_aborts": s.stalledAborts, "max_progress_gap_ms": s.maxProgressGap.Milliseconds(), "predownload": u.predownloadActive()})
-			if err = file.Sync(); err != nil {
-				return err
-			}
-			return verifyUpdateFile(parent, part, asset)
+			return u.withUpdateGameWork(parent, func(ctx context.Context) error {
+				if err := file.Sync(); err != nil {
+					return err
+				}
+				return verifyUpdateFile(ctx, part, asset)
+			})
 		}
 	}
 }

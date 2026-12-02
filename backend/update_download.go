@@ -113,6 +113,7 @@ func (u *updateManager) download(background bool) error {
 	}
 	if !background && (u.predownloading || u.status.State == "ready") {
 		u.predownloading = false
+		u.signalUpdateGameChangeLocked()
 		u.mu.Unlock()
 		return nil
 	}
@@ -194,8 +195,19 @@ func (u *updateManager) downloadAsset(ctx context.Context, asset updateAsset, mi
 		}
 		return u.Status().Progress.ReceivedBytes
 	}
+	defer func() {
+		if ctx.Err() != nil {
+			u.recordUpdateCheck(map[string]any{"event": "update_download_cancelled", "received_bytes": received()})
+		}
+	}()
 	u.recordUpdateCheck(map[string]any{"event": "update_proxy_env", "http_proxy_set": updateProxyEnvSet("HTTP_PROXY"), "https_proxy_set": updateProxyEnvSet("HTTPS_PROXY")})
-	probes := u.probeUpdateSources(ctx, asset, mirrors)
+	var probes []updateSourceProbe
+	if err := u.withUpdateGameWork(ctx, func(probeCtx context.Context) error {
+		probes = u.probeUpdateSources(probeCtx, asset, mirrors)
+		return probeCtx.Err()
+	}); err != nil {
+		return err
+	}
 	if ctx.Err() == nil {
 		u.mu.Lock()
 		u.status.Progress.SelectingSource = false
@@ -218,11 +230,7 @@ func (u *updateManager) downloadAsset(ctx context.Context, asset updateAsset, mi
 		resumed = info.Size()
 	}
 	prefix := ""
-	defer func() {
-		if ctx.Err() != nil {
-			u.recordUpdateCheck(map[string]any{"event": "update_download_cancelled", "received_bytes": received()})
-		}
-	}()
+
 	for attempt := 0; attempt < 2; attempt++ {
 		checksumFailed := false
 		for i, source := range sources {
@@ -279,9 +287,16 @@ func (u *updateManager) downloadAsset(ctx context.Context, asset updateAsset, mi
 	return last
 }
 
+// A single-source transfer uses the existing contiguous .part resume path.
+func (u *updateManager) downloadSource(parent context.Context, asset updateAsset, target, part string, canSwitch bool, transfer *updateSourceTransfer) error {
+	return u.withUpdateGameWork(parent, func(ctx context.Context) error {
+		return u.downloadSourceAttempt(ctx, asset, target, part, canSwitch, transfer)
+	})
+}
+
 // The watchdog bounds inactivity, not the total transfer duration. A healthy
 // download may take minutes; every received chunk resets the eight-second clock.
-func (u *updateManager) downloadSource(parent context.Context, asset updateAsset, target, part string, canSwitch bool, transfer *updateSourceTransfer) error {
+func (u *updateManager) downloadSourceAttempt(parent context.Context, asset updateAsset, target, part string, canSwitch bool, transfer *updateSourceTransfer) error {
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	file, err := os.OpenFile(part, os.O_CREATE|os.O_RDWR, 0600)
@@ -443,6 +458,9 @@ func (u *updateManager) downloadSource(parent context.Context, asset updateAsset
 	u.mu.Unlock()
 	if u.notify != nil {
 		u.notify("update:progress", finalProgress)
+	}
+	if err = parent.Err(); err != nil {
+		return err
 	}
 	if err = file.Sync(); err != nil {
 		return err

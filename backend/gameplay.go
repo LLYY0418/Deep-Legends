@@ -7479,11 +7479,13 @@ func (a *app) handleGameplayPhase(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 6*time.Second)
 	defer cancel()
+	revision := a.updates.updateGamePhaseRevision()
 	identity := readGameplayPhaseIdentity(ctx, client)
 	if identity.Phase == "" {
 		http.Error(w, "暂时无法读取对局阶段", http.StatusServiceUnavailable)
 		return
 	}
+	a.observeUpdateGamePhase(client, identity.Phase, revision)
 	if identity.Phase == "ChampSelect" || gameplayIdentityPhase(identity.Phase) {
 		a.stopPostGameReveal()
 	} else {

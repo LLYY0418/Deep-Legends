@@ -154,6 +154,9 @@ func (u *updateManager) downloadSegment(parent context.Context, file *os.File, a
 		}
 		n, readErr := resp.Body.Read(buf[:min(int64(len(buf)), end-position+1)])
 		if n > 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			written, e := file.WriteAt(buf[:n], position)
 			if e != nil {
 				return e
@@ -175,8 +178,22 @@ func (u *updateManager) downloadSegment(parent context.Context, file *os.File, a
 	return nil
 }
 func (u *updateManager) downloadAssetQuick(ctx context.Context, asset updateAsset, mirrors []string) error {
-	race := u.startUpdateSourceRace(ctx, asset, mirrors)
-	defer race.cancel()
+	var race *updateSourceRace
+	for {
+		probeCtx, release, err := u.beginUpdateGameWork(ctx)
+		if err != nil {
+			return err
+		}
+		race = u.startUpdateSourceRace(probeCtx, asset, mirrors)
+		if errors.Is(context.Cause(probeCtx), errUpdateGamePaused) {
+			race.cancel()
+			release()
+			continue
+		}
+		defer release()
+		defer race.cancel()
+		break
+	}
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}

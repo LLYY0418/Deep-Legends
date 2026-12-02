@@ -4736,6 +4736,7 @@ window.deepLegendsFloatingLayers=createFloatingLayerLifecycle();
     const current = updateUI.status || {};
     const manual = current.installTargetBlocked === true;
     const busy = ["downloading", "verifying"].includes(current.state);
+    const paused = busy && current.predownloadPaused === true;
     const ready = current.state === "ready" || current.state === "applying";
     const failed = current.state === "failed";
     el.updateNotes.parentElement.hidden = failed && !manual;
@@ -4760,14 +4761,16 @@ window.deepLegendsFloatingLayers=createFloatingLayerLifecycle();
     el.updateProgressFill.style.width = `${percent}%`;
     el.updateProgress.querySelector('[role="progressbar"]').setAttribute("aria-valuenow", String(percent));
     const remaining = progress.bytesPerSecond > 0 ? updateETA(progress.etaSeconds) : "正在连接下载线路…";
-    el.updateProgressHint.textContent = progress.selectingSource ? "正在选择最快的下载线路…" : current.state === "verifying" ? "下载完成，正在校验 SHA-256…" : `${updateBytes(progress.receivedBytes)} / ${updateBytes(progress.totalBytes || current.sizeBytes)} · ${updateBytes(progress.bytesPerSecond)}/s · ${remaining}`;
+    el.updateProgressHint.textContent = paused
+      ? `${updateBytes(progress.receivedBytes)} / ${updateBytes(progress.totalBytes || current.sizeBytes)} · 对局期间已暂停`
+      : progress.selectingSource ? "正在选择最快的下载线路…" : current.state === "verifying" ? "下载完成，正在校验 SHA-256…" : `${updateBytes(progress.receivedBytes)} / ${updateBytes(progress.totalBytes || current.sizeBytes)} · ${updateBytes(progress.bytesPerSecond)}/s · ${remaining}`;
     const warning = ["InProgress", "ChampSelect"].includes(updateUI.phase) ? "你正在对局中，建议打完再升级" : "";
     el.updateAlert.textContent = [current.installTargetBlocked ? "安装位置无法确认，请下载完整安装包" : current.error, warning].filter(Boolean).join("\n");
     el.updateAlert.hidden = !el.updateAlert.textContent;
-    el.updateStart.hidden = manual || ready || busy;
+    el.updateStart.hidden = manual || ready || (busy && !paused);
     el.updateBackground.hidden = !busy;
-    el.updateStart.textContent = failed ? "重试" : "立即升级";
-    el.updateStart.disabled = busy || updateUI.pending || updateUI.checkPending;
+    el.updateStart.textContent = paused ? "现在下载" : failed ? "重试" : "立即升级";
+    el.updateStart.disabled = (busy && !paused) || updateUI.pending || updateUI.checkPending;
     el.updateCancel.hidden = !busy || manual;
     el.updateCancel.disabled = updateUI.pending || updateUI.checkPending;
     el.updateApply.hidden = !ready || manual;

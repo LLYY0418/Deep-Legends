@@ -138,6 +138,7 @@ type updateStatus struct {
 	PublishedAt          time.Time      `json:"publishedAt"`
 	State                string         `json:"state"`
 	Progress             updateProgress `json:"progress"`
+	PredownloadPaused    bool           `json:"predownloadPaused,omitempty"`
 	Error                string         `json:"error"`
 	Portable             bool           `json:"portable"`
 	InstallTargetBlocked bool           `json:"installTargetBlocked,omitempty"`
@@ -197,6 +198,12 @@ type updateManager struct {
 	autoPredownload      bool
 	predownloading       bool
 	foregroundBusy       func() bool
+	gameActive           bool
+	gameRevision         uint64
+	gameChange           chan struct{}
+	gameWorkContext      context.Context
+	gameWorkCancel       context.CancelCauseFunc
+	detachedGameCancel   context.CancelFunc
 	downloadCancel       context.CancelFunc
 	downloadDone         chan struct{}
 	checkDone            chan struct{}
@@ -300,7 +307,12 @@ func (u *updateManager) Status() updateStatus {
 	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	return u.status
+	status := u.status
+	if u.predownloading && u.gameActive {
+		status.PredownloadPaused = true
+		status.Progress.BytesPerSecond, status.Progress.ETASeconds = 0, 0
+	}
+	return status
 }
 
 func (u *updateManager) publish() {

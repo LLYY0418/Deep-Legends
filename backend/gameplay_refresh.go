@@ -34,6 +34,7 @@ func isEndOfGamePhase(phase string) bool {
 
 // One lifecycle per client/game. End phases may be duplicated or omitted by LCU.
 func (a *app) observeGameplayPhase(ctx context.Context, client *LCUClient, phase string) {
+	a.observeUpdateGamePhase(client, phase)
 	a.observeGameSettingsPhase(client, phase)
 	a.observePostGameReveal(ctx, client, phase)
 	if phase != "GameStart" && phase != "InProgress" && phase != "Reconnect" {
