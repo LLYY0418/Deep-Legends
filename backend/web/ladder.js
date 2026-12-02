@@ -50,12 +50,13 @@
     const flight = request(`/api/ladder?${params}`).then((data) => {
       if (prefetch && !data) return null;
       if (!data || !Array.isArray(data.rows)) throw new Error("ladder unavailable");
+      if (inflight.get(id) !== flight) return data;
       cache.delete(id);
       cache.set(id, data);
       if (cache.size > 24) cache.delete(cache.keys().next().value);
       if (!targetTier) globalTotal = data.totalSummoners;
       return data;
-    }).finally(() => inflight.delete(id));
+    }).finally(() => { if (inflight.get(id) === flight) inflight.delete(id); });
     inflight.set(id, flight);
     return flight;
   }
@@ -116,7 +117,7 @@
     const identity = rowKey(row);
     const name = masked ? window.deepLegendsPrivacy.name(row, { index: Math.max(0, row.rank - 1), context: "ladder" }) : row.gameName;
     const mark = isPro ? '<span class="pro-mark" role="img" aria-label="职业选手" data-tooltip="职业选手">P</span>' : "";
-    const team = isPro && row.proPlayer ? `<span class="pro-tag"><b>${escape(row.proPlayer.team)}</b>${escape(row.proPlayer.name)}</span>` : "";
+    const team = isPro && row.proPlayer ? `<span class="pro-tag"><b>${escape(row.proPlayer.team)}</b>${escape(row.proPlayer.name)}${row.proPlayer.secondary ? " · 二队" : ""}</span>` : "";
     const tag = masked ? "" : `<span class="ladder-tagline">#${escape(row.tagLine)}</span>`;
     const avatar = masked ? '<span class="ladder-avatar" aria-hidden="true"></span>' : image("profile", row.profileIconId);
     const tierLabel = tierNames[row.tier];
@@ -218,7 +219,7 @@
   async function showPage({ force = false, revalidate = false } = {}) {
     if (!visible) return;
     if (foundPage) {
-      if (force || age(foundPage.data) >= freshFor) return findRank(foundPage.riotId);
+      if (force || revalidate || foundPage.dirty || age(foundPage.data) >= freshFor) return findRank(foundPage.riotId);
       render(foundPage.data);
       return;
     }
@@ -415,6 +416,13 @@
   window.addEventListener("deep-legends:section", enter);
   window.addEventListener("deep-legends:ladder-prefetch", () => prefetch(1, ""));
   window.addEventListener("deep-legends:ladder-updated", (event) => {
+    if (event.detail?.identities) {
+      cache.clear();
+      inflight.clear();
+      if (foundPage) foundPage.dirty = true;
+      if (visible) void showPage({ revalidate: true });
+      return;
+    }
     const { page: updatedPage, tier: updatedTier } = event.detail || {};
     cache.delete(key(updatedPage, updatedTier));
     if (visible && page === updatedPage && tier === updatedTier) void showPage({ revalidate: true });

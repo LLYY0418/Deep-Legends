@@ -318,7 +318,8 @@ func waitProEnrichment(t *testing.T, a *app) {
 func TestProDirectoryPublishesBeforeSlowSupplements(t *testing.T) {
 	release := make(chan struct{})
 	defer close(release)
-	a := &app{champions: newChampionProvider()}
+	events := make(chan string, 4)
+	a := &app{champions: newChampionProvider(), eventSubscribers: map[chan string]struct{}{events: {}}}
 	// P2-2（R120）：后台补种子/阶梯用的是 a.proRefreshContext（生产里是 runtimeContext），
 	// 而且刻意不随调用方 ctx 取消（「一个调用方离开页面不能取消别人共享的加载」）。
 	// 测试必须自己给它一个可取消的 ctx 并在结束时取消，否则这些 goroutine 会带着
@@ -367,6 +368,14 @@ func TestProDirectoryPublishesBeforeSlowSupplements(t *testing.T) {
 	teams, _, err := a.loadProPlayers(ctx, false)
 	if err != nil || len(teams) != 55 {
 		t.Fatalf("directory waited for supplement: %v (teams=%d)", err, len(teams))
+	}
+	select {
+	case event := <-events:
+		if event != `{"type":"ladder-updated","identities":true}` {
+			t.Fatalf("wrong ladder update %s", event)
+		}
+	case <-ctx.Done():
+		t.Fatal("directory published without ladder update")
 	}
 	// 只要发布路径等过补充源（哪怕等到它自己超时），这里必然非 0。
 	if done := supplementDone.Load(); done != 0 {
@@ -580,7 +589,7 @@ func TestR97ProAccountOptionalRegionSurvivesKRDirectory(t *testing.T) {
 	}
 }
 
-func TestR97ManagementAndBadgesShareReviewedEightTeams(t *testing.T) {
+func TestR97ManagementKeepsReviewedEightTeamsWithDirectoryBadges(t *testing.T) {
 	var source []opggProTeam
 	for _, team := range proRoster {
 		p := team.Players[0]
@@ -619,7 +628,7 @@ func TestR97ManagementAndBadgesShareReviewedEightTeams(t *testing.T) {
 			t.Fatal("unexpected team", team)
 		}
 		// R105 fixes page membership to the 64 reviewed accounts. The badge
-		// index still validates the nine independent upstream fixture rows.
+		// index also resolves the independent directory rows below.
 		for _, p := range a.buildProPlayers(teams, proRoster).Teams[i].Players {
 			for _, account := range p.Accounts {
 				badge := a.matchProIdentity(index, "management", gameplayReference{Region: "kr", GameName: account.GameName, TagLine: account.TagLine})
@@ -629,19 +638,19 @@ func TestR97ManagementAndBadgesShareReviewedEightTeams(t *testing.T) {
 			}
 		}
 	}
-	if index.candidates != 9 {
-		t.Fatal("badge inputs exceed whitelist", index.candidates)
+	if index.candidates != 18 {
+		t.Fatal("unexpected directory account count", index.candidates)
 	}
 	for _, team := range source[len(proRoster) : len(source)-1] {
 		account := team.Members[0].Summoners[0]
 		for _, surface := range []string{"match", "live", "overview", "current-game"} {
-			if a.matchProIdentity(index, surface, gameplayReference{Region: "kr", GameName: account.GameName, TagLine: account.TagLine, PlayerRef: account.PUUID}) != nil {
-				t.Fatal("expanded team badge", team.Name, surface)
+			if badge := a.matchProIdentity(index, surface, gameplayReference{Region: "kr", GameName: account.GameName, TagLine: account.TagLine, PlayerRef: account.PUUID}); badge == nil || badge.TeamCode != team.ShortName || badge.Secondary != proSecondaryTeam(team) {
+				t.Fatal("missing directory badge", team.Name, surface)
 			}
 		}
 	}
-	if a.matchProIdentity(index, "overview", gameplayReference{Region: "kr", GameName: "OutsideRoster", TagLine: "KR1"}) != nil {
-		t.Fatal("unreviewed player accepted")
+	if badge := a.matchProIdentity(index, "overview", gameplayReference{Region: "kr", GameName: "OutsideRoster", TagLine: "KR1"}); badge == nil || badge.PlayerName != "Painter" {
+		t.Fatal("directory identity missing")
 	}
 	for _, account := range proRankedLadderAccounts(teams) {
 		if !strings.HasPrefix(account.GameName, "R97") {

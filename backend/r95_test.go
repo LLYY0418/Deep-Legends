@@ -234,7 +234,7 @@ func TestR95ProExactIdentityPrivacyAndNoFetch(t *testing.T) {
 	for _, tc := range []struct {
 		name, tag, region, puuid, want string
 		secondary                      bool
-	}{{"Faker", "구라티", "kr", "", "", false}, {"hide ON BUSH", "kr1", "KR", "", "Faker", false}, {"Faker", "different", "kr", "", "", false}, {"Faker", "구라티", "cn", "", "", false}, {"Hide on bush", "KR1", "kr", "secret-chovy", "Chovy", false}} {
+	}{{"Faker", "구라티", "kr", "", "Guti", true}, {"hide ON BUSH", "kr1", "KR", "", "Faker", false}, {"Faker", "different", "kr", "", "", false}, {"Faker", "구라티", "cn", "", "", false}, {"Hide on bush", "KR1", "kr", "secret-chovy", "Chovy", false}} {
 		badge := a.matchProIdentity(idx, "test", gameplayReference{GameName: tc.name, TagLine: tc.tag, Region: tc.region, PlayerRef: tc.puuid})
 		if tc.want == "" {
 			if badge != nil {
@@ -246,6 +246,9 @@ func TestR95ProExactIdentityPrivacyAndNoFetch(t *testing.T) {
 			t.Fatal(tc, badge)
 		}
 		wantTeam := "T1"
+		if tc.secondary {
+			wantTeam = "T1 Academy"
+		}
 		if tc.want == "Chovy" {
 			wantTeam = "GEN"
 		}
@@ -431,7 +434,11 @@ func TestR95ProDirectoryBadgeConsistencyAndConflict(t *testing.T) {
 		}
 	}
 	a.proPlayers.fetchedAt = time.Now().Add(-25 * time.Hour)
+	if len(a.proIdentitySnapshot().byKey) != len(index.byKey) {
+		t.Fatal("directory identities lost while eligible for background refresh")
+	}
+	a.proPlayers.fetchedAt = time.Now().Add(-7*24*time.Hour - time.Minute)
 	if len(a.proIdentitySnapshot().byKey) != 0 {
-		t.Fatal("stale directory used")
+		t.Fatal("directory older than seven days used")
 	}
 }

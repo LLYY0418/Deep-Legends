@@ -254,6 +254,10 @@ func (a *app) refreshProScope(rows map[string]opggProAccount, manual bool) {
 						}
 					}
 					a.proPlayers.teams = snapshot
+					if a.proPlayers.directoryFetchedAt == nil {
+						at := a.proPlayers.fetchedAt
+						a.proPlayers.directoryFetchedAt = &at
+					}
 					a.proPlayers.fetchedAt = a.proProfileNow()
 					a.persistProSnapshotLocked()
 					a.proPlayers.mu.Unlock()

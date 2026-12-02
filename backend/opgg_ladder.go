@@ -78,8 +78,9 @@ type ladderSourceRow struct {
 }
 
 type ladderProPlayer struct {
-	Team string `json:"team"`
-	Name string `json:"name"`
+	Team      string `json:"team"`
+	Name      string `json:"name"`
+	Secondary bool   `json:"secondary"`
 }
 
 type ladderDisplayRow struct {
@@ -849,7 +850,7 @@ func ladderDisplay(row ladderSourceRow, index proIdentityIndex) ladderDisplayRow
 	out := ladderDisplayRow{ladderRow: row.ladderRow, ProMark: row.OPGGPro}
 	if identity := index.byKey["name:"+proLadderAccountKey(row.GameName, row.TagLine)]; identity != nil {
 		out.ProMark = true
-		out.ProPlayer = &ladderProPlayer{Team: identity.TeamCode, Name: identity.PlayerName}
+		out.ProPlayer = &ladderProPlayer{Team: identity.TeamCode, Name: identity.PlayerName, Secondary: identity.Secondary}
 	}
 	return out
 }
@@ -987,6 +988,7 @@ func (a *app) handleLadder(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid ladder filter", http.StatusBadRequest)
 		return
 	}
+	a.refreshProIdentityIfNeeded()
 	n, _ := strconv.Atoi(page)
 	data, err := a.ladder.load(r.Context(), ladderKey{n, tier}, query.Get("refresh") == "1", query.Get("prefetch") == "1")
 	if errors.Is(err, errLadderPrefetchBusy) {

@@ -111,6 +111,31 @@ test("R320 stale events patch only changed rows and keep focus", async (t) => {
   assert.equal(f.w.document.activeElement, first.querySelector("button"));
 });
 
+test("directory refresh supplies the visible KT Academy badge and respects masking", async (t) => {
+  const f = fixture();
+  t.after(() => f.w.close());
+  const shortPage = (page, tier) => {
+    const data = snapshot(page, tier);
+    data.rows = data.rows.slice(0, 2);
+    return data;
+  };
+  f.record(shortPage);
+  f.open();
+  await flush();
+  f.record((page, tier) => {
+    const data = shortPage(page, tier);
+    data.rows[1].proPlayer = { team: "KT", name: "Junior", secondary: true };
+    return data;
+  });
+  f.dispatch("ladder-updated", { identities: true });
+  await flush();
+  const selector = "[data-ladder-row]:nth-child(2) .pro-tag";
+  assert.equal(f.get(selector).textContent, "KTJunior · 二队");
+  f.w.deepLegendsPrivacy = { masked: () => true, name: () => "召唤师" };
+  f.dispatch("privacy-changed");
+  assert.equal(f.get(selector), null);
+});
+
 test("R320 marks a failed refresh on the timestamp and clears it on recovery", async (t) => {
   const f = fixture();
   t.after(() => f.w.close());

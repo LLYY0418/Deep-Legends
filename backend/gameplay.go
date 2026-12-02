@@ -937,6 +937,9 @@ func (a *app) handleGameplayOverview(w http.ResponseWriter, r *http.Request) {
 		if reference.Region == "" {
 			reference = gameplayReference{GameName: request.GameName, TagLine: request.TagLine, Region: riotPlatform(request.Region), ExactRiotID: request.ExactRiotID}
 		}
+		if reference.Region == "kr" {
+			a.refreshProIdentityIfNeeded()
+		}
 		if request.Background {
 			r = r.WithContext(withRiotBackground(r.Context()))
 		}

@@ -28,7 +28,7 @@ func (a *app) restoreProSnapshot() bool {
 	if !existing && a.storage != nil {
 		var err error
 		entry, err = disk.readDisk(proSnapshotKey)
-		valid = err == nil && !time.Now().After(entry.ExpiresAt) && time.Since(entry.FetchedAt) <= proPlayersMaxStale && json.Unmarshal(entry.Data, &snapshot) == nil && len(snapshot.Teams) > 0
+		valid = err == nil && time.Since(entry.FetchedAt) <= proIdentityMaxStale && json.Unmarshal(entry.Data, &snapshot) == nil && len(snapshot.Teams) > 0
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -40,7 +40,20 @@ func (a *app) restoreProSnapshot() bool {
 		return false
 	}
 	teams := snapshot.restore()
-	c.teams, c.fetchedAt, c.attemptedAt = teams, entry.FetchedAt, time.Now()
+	c.teams, c.fetchedAt = teams, entry.FetchedAt
+	c.directoryFetchedAt = snapshot.DirectoryFetchedAt
+	if c.directoryFetchedAt == nil {
+		// Legacy snapshots could be timestamped by a single profile refresh.
+		// Preserve their identities, but verify the directory on first use.
+		at := entry.FetchedAt
+		if cutoff := time.Now().Add(-proPlayersMaxStale); at.After(cutoff) {
+			at = cutoff
+		}
+		c.directoryFetchedAt = &at
+	}
+	if time.Since(c.directoryTime()) <= proPlayersMaxStale {
+		c.attemptedAt = time.Now()
+	}
 	return true
 }
 
@@ -49,20 +62,24 @@ func (a *app) persistProSnapshotLocked() {
 	if c.disk == nil || len(c.teams) == 0 {
 		return
 	}
-	data, err := json.Marshal(newProDiskSnapshot(c.teams))
+	snapshot := newProDiskSnapshot(c.teams)
+	at := c.directoryTime()
+	snapshot.DirectoryFetchedAt = &at
+	data, err := json.Marshal(snapshot)
 	if err != nil {
 		return
 	}
 	hash := sha256.Sum256(data)
-	c.disk.enqueueDiskWrite(championCacheEnvelope{Schema: championCacheSchema, Key: proSnapshotKey, FetchedAt: c.fetchedAt, ExpiresAt: c.fetchedAt.Add(proPlayersMaxStale), StaleUntil: c.fetchedAt.Add(proPlayersMaxStale), Hash: hex.EncodeToString(hash[:]), Data: data})
+	c.disk.enqueueDiskWrite(championCacheEnvelope{Schema: championCacheSchema, Key: proSnapshotKey, FetchedAt: c.fetchedAt, ExpiresAt: c.fetchedAt.Add(proPlayersMaxStale), StaleUntil: c.fetchedAt.Add(proIdentityMaxStale), Hash: hex.EncodeToString(hash[:]), Data: data})
 }
 
 // Upstream structs intentionally omit enrichment fields from JSON. Keep them
 // explicitly in the private cache DTO, not in the public HTTP representation.
 type proDiskSnapshot struct {
-	Teams    []opggProTeam
-	Members  map[string]proDiskMember
-	Accounts map[string]proDiskAccount
+	DirectoryFetchedAt *time.Time `json:",omitempty"`
+	Teams              []opggProTeam
+	Members            map[string]proDiskMember
+	Accounts           map[string]proDiskAccount
 }
 type proDiskMember struct {
 	Incomplete, Supplement bool

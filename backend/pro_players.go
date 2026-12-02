@@ -22,20 +22,23 @@ const (
 	proPlayersMaxBytes     = 8 << 20
 )
 
-// Normalized public directory snapshots have a bounded, private-permission 24h cache.
+// Normalized public directory snapshots have a bounded, private-permission cache.
 // Raw directory HTML is still excluded from the generic OP.GG cache.
 type proPlayersCache struct {
-	disk              *championDataCache
-	diskChecked       bool
-	mu                sync.Mutex
-	teams             []opggProTeam
-	fetchedAt         time.Time
-	attemptedAt       time.Time
-	err               error
-	flight            chan struct{}
-	updating          bool
-	firstScreenFlight bool
-	refreshAttempted  map[string]time.Time
+	disk        *championDataCache
+	diskChecked bool
+	mu          sync.Mutex
+	teams       []opggProTeam
+	fetchedAt   time.Time
+	attemptedAt time.Time
+	err         error
+	flight      chan struct{}
+	updating    bool
+	// Scoped account updates also advance fetchedAt; retain the last whole-directory fetch separately.
+	directoryFetchedAt *time.Time
+	identityRefreshing bool
+	firstScreenFlight  bool
+	refreshAttempted   map[string]time.Time
 }
 
 type opggProTeam struct {
@@ -222,7 +225,7 @@ func (a *app) loadProPlayers(ctx context.Context, force bool) ([]opggProTeam, ti
 	if restored && force {
 		c.attemptedAt = time.Time{}
 	}
-	if restored && !force {
+	if restored && !force && time.Since(c.directoryTime()) <= proPlayersMaxStale {
 		teams, at := c.teams, c.fetchedAt
 		c.mu.Unlock()
 		return teams, at, nil
@@ -242,7 +245,7 @@ func (a *app) loadProPlayers(ctx context.Context, force bool) ([]opggProTeam, ti
 			}
 		}
 		now := time.Now()
-		fresh := len(c.teams) > 0 && now.Sub(c.fetchedAt) < proPlayersTTL
+		fresh := len(c.teams) > 0 && now.Sub(c.directoryTime()) < proPlayersTTL
 		backoff := !c.attemptedAt.IsZero() && now.Sub(c.attemptedAt) < proPlayersRetry
 		if c.updating || (!force && fresh && c.err == nil && !proSupplementsIncomplete(c.teams)) || backoff {
 			teams, at, err := c.teams, c.fetchedAt, c.err
@@ -289,6 +292,7 @@ func (a *app) loadProPlayers(ctx context.Context, force bool) ([]opggProTeam, ti
 			c.mu.Lock()
 			if err == nil {
 				c.teams, c.fetchedAt = teams, time.Now()
+				c.directoryFetchedAt = nil
 				c.updating = true
 				a.persistProSnapshotLocked()
 			}
@@ -297,6 +301,9 @@ func (a *app) loadProPlayers(ctx context.Context, force bool) ([]opggProTeam, ti
 			c.flight = nil
 			close(done)
 			c.mu.Unlock()
+			if err == nil {
+				a.broadcastEvent(`{"type":"ladder-updated","identities":true}`)
+			}
 			a.recordDiagnostic(map[string]any{"event": "pro_directory_cost", "stage": "directory", "duration_ms": time.Since(started).Milliseconds(), "success": err == nil})
 			if err != nil {
 				// The reviewed list remains queryable when the directory is down.
@@ -330,10 +337,9 @@ func (a *app) loadProPlayers(ctx context.Context, force bool) ([]opggProTeam, ti
 					}
 				}
 				c.teams, c.updating = withProSeed(retained, fallback), false
-				if c.fetchedAt.IsZero() {
-					c.fetchedAt = time.Now()
+				if !c.fetchedAt.IsZero() {
+					a.persistProSnapshotLocked()
 				}
-				a.persistProSnapshotLocked()
 				c.mu.Unlock()
 				return
 			}

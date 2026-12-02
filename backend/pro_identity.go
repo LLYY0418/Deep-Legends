@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"strconv"
 	"strings"
@@ -14,6 +15,9 @@ type proIdentityBadge struct {
 	Secondary  bool   `json:"secondary"`
 }
 
+func proPlayingMember(m opggProMember) bool {
+	return strings.EqualFold(m.Authority, "PROGAMER") && !strings.Contains(strings.ToUpper(m.Position), "COACH") && strings.TrimSpace(m.Nickname) != ""
+}
 func proDirectoryMemberValid(team opggProTeam, m opggProMember) bool {
 	for _, t := range proRoster {
 		for _, p := range t.Players {
@@ -26,7 +30,7 @@ func proDirectoryMemberValid(team opggProTeam, m opggProMember) bool {
 			}
 		}
 	}
-	return (m.TeamID == 0 || m.TeamID == team.ID) && strings.EqualFold(m.Authority, "PROGAMER") && !strings.Contains(strings.ToUpper(m.Position), "COACH") && strings.TrimSpace(m.Nickname) != ""
+	return (m.TeamID == 0 || m.TeamID == team.ID) && proPlayingMember(m)
 }
 
 type proIdentityIndex struct {
@@ -34,8 +38,7 @@ type proIdentityIndex struct {
 	candidates int
 }
 
-// Production badges use the same reviewed first-team roster as the directory
-// page, including only its explicit historical-team exceptions.
+// Reviewed identities retain their roster affiliation, including historical-team exceptions.
 func proReviewedMemberBadge(team opggProTeam, member opggProMember) (proIdentityBadge, bool) {
 	if proSecondaryTeam(team) || !proDirectoryMemberValid(team, member) {
 		return proIdentityBadge{}, false
@@ -54,17 +57,52 @@ func proReviewedMemberBadge(team opggProTeam, member opggProMember) (proIdentity
 	return proIdentityBadge{}, false
 }
 
+func (c *proPlayersCache) directoryTime() time.Time {
+	if c.directoryFetchedAt != nil {
+		return *c.directoryFetchedAt
+	}
+	return c.fetchedAt
+}
+
+const proIdentityMaxStale = 7 * 24 * time.Hour
+
+// Only the KR overview and ladder request a refresh. Match/live identity reads
+// and startup keep using the local snapshot without scheduling network work.
+func (a *app) refreshProIdentityIfNeeded() {
+	if a.champions == nil {
+		return
+	}
+	a.restoreProSnapshot()
+	c := &a.proPlayers
+	c.mu.Lock()
+	stale := len(c.teams) == 0 || time.Since(c.directoryTime()) > proPlayersMaxStale
+	if !stale || c.identityRefreshing || c.flight != nil || c.updating || time.Since(c.attemptedAt) < proPlayersRetry {
+		c.mu.Unlock()
+		return
+	}
+	c.identityRefreshing = true
+	c.mu.Unlock()
+	a.goSafe("pro_identity.refresh", func() {
+		defer func() { c.mu.Lock(); c.identityRefreshing = false; c.mu.Unlock() }()
+		_, _, _ = a.loadProPlayers(context.Background(), false)
+	})
+}
+
 func (a *app) proIdentitySnapshot() proIdentityIndex {
 	a.proPlayers.mu.Lock()
 	var teams []opggProTeam
-	if a.proPlayers.fetchedAt.IsZero() || time.Since(a.proPlayers.fetchedAt) <= proPlayersMaxStale {
-		teams = cloneProTeams(a.proPlayers.teams)
+	at := a.proPlayers.directoryTime()
+	if at.IsZero() || time.Since(at) <= proIdentityMaxStale {
+		teams = a.proPlayers.teams // published snapshots are immutable
 	}
 	a.proPlayers.mu.Unlock()
 	index := proIdentityIndex{byKey: map[string]*proIdentityBadge{}}
 	type candidate struct {
-		keys  []string
-		badge proIdentityBadge
+		keys     []string
+		badge    proIdentityBadge
+		reviewed bool
+		teamID   int
+		realName string
 	}
 	rows := []candidate{}
 	parent := map[string]string{}
@@ -84,35 +122,54 @@ func (a *app) proIdentitySnapshot() proIdentityIndex {
 		for _, m := range team.Members {
 			badge, reviewed := proReviewedMemberBadge(team, m)
 			if !reviewed {
-				continue
+				if team.ID <= 0 || m.TeamID != team.ID || !proPlayingMember(m) || m.Supplement {
+					continue
+				}
+				code := strings.TrimSpace(team.ShortName)
+				if code == "" {
+					code = strings.TrimSpace(team.Name)
+				}
+				if code == "" {
+					continue
+				}
+				badge = proIdentityBadge{strings.TrimSpace(m.Nickname), code, team.Name, proSecondaryTeam(team)}
 			}
 			for _, account := range m.Summoners {
 				if _, valid := normalizeProAccount(account); !valid {
 					continue
 				}
 				keys := proAccountKeys(account)
-				rows = append(rows, candidate{keys, badge})
+				rows = append(rows, candidate{keys, badge, reviewed, team.ID, proIdentityToken(m.RealName)})
 				for _, k := range keys[1:] {
 					parent[root(k)] = root(keys[0])
 				}
 			}
 		}
 	}
-	owners := map[string]proIdentityBadge{}
+	owners := map[string]candidate{}
 	ambiguous := map[string]bool{}
 	for _, row := range rows {
 		key := root(row.keys[0])
-		if old, ok := owners[key]; ok && old != row.badge {
-			ambiguous[key] = true
+		if old, ok := owners[key]; ok {
+			if old.reviewed && !row.reviewed {
+				continue
+			}
+			if old.reviewed == row.reviewed {
+				if old.badge != row.badge || !row.reviewed && (old.teamID != row.teamID || old.realName != row.realName) {
+					ambiguous[key] = true
+				}
+				continue
+			}
 		}
-		owners[key] = row.badge
+		owners[key] = row
+		delete(ambiguous, key)
 	}
 	for _, row := range rows {
 		key := root(row.keys[0])
 		for _, k := range row.keys {
 			index.byKey[k] = nil
 			if !ambiguous[key] {
-				badge := owners[key]
+				badge := owners[key].badge
 				index.byKey[k] = &badge
 			}
 		}

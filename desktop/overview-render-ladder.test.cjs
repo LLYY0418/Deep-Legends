@@ -41,7 +41,7 @@ test("R320 menu prefetch, KR overview, return and last tab close use the real re
       const rows = ["Warm Fixture", "Flag Fixture"].map((gameName, i) => ({
         gameName, tagLine: "KR1", rank: (page - 1) * 100 + i + 1, profileIconId: 23, tier: "master",
         lp: 246, level: 800, wins: 38, losses: 30, winRate: 56, champions: [],
-        proMark: true, ...(i === 0 ? { proPlayer: { team: "T1", name: "Roster Fixture" } } : {}),
+        proMark: true, ...(i === 0 ? { proPlayer: { team: "KT", name: "Directory Fixture", secondary: true } } : {}),
       }));
       return new Response(JSON.stringify({ page, tier, rows, totalSummoners: 300, fetchedAt: new Date().toISOString() }));
     }
@@ -51,7 +51,15 @@ test("R320 menu prefetch, KR overview, return and last tab close use the real re
         return { playerRef: "player_prewarmed" };
       } };
     }
-    if (url.pathname === "/api/gameplay/overview" && init?.body) lookups.push(JSON.parse(init.body));
+    if (url.pathname === "/api/gameplay/overview" && init?.body) {
+      const query = JSON.parse(init.body);
+      lookups.push(query);
+      if (query.playerRef === "player_prewarmed") {
+        const data = await (await baseFetch(input, init)).json();
+        data.player.proPlayer = { teamCode: "KT", playerName: "Backend Fixture", secondary: true };
+        return new Response(JSON.stringify(data));
+      }
+    }
     return baseFetch(input, init);
   };
   await waitForOverview(w);
@@ -77,6 +85,7 @@ test("R320 menu prefetch, KR overview, return and last tab close use the real re
   get("#app-scroll").scrollTop = 185;
   warm.dispatchEvent(new w.MouseEvent("pointerover", { bubbles: true }));
   await waitFor(() => prewarmRead, { label: "ladder hover did not read its warm reference" });
+  assert.match(warm.closest("tr").querySelector(".pro-tag").textContent, /KT.*Directory Fixture · 二队/);
   warm.click();
 
   await waitForRender(w, () => lookups.some((req) => req.playerRef === "player_prewarmed"));
@@ -85,7 +94,8 @@ test("R320 menu prefetch, KR overview, return and last tab close use the real re
   assert.equal(get("#ladder-return").hidden, false);
   assert.equal(get("#pro-players-return").hidden, true);
   assert.equal(get("#overview-panel .player-tab-region").textContent, "韩服");
-  assert.match(get("#overview-content .pro-tag").textContent, /T1.*Roster Fixture/);
+  await waitForRender(w, () => get("#overview-content .pro-tag")?.textContent === "KT Backend Fixture · 二队");
+  assert.equal(get("#player-group-button").dataset.playerGroup, "kr");
   assert.ok(get("#overview-content .pro-mark"));
   get("#ladder-return").click();
   assert.equal(get("#ladder-panel").hidden, false);

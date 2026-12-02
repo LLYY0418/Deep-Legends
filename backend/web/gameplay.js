@@ -1294,8 +1294,8 @@
       if (tab.region === "kr" && payload.player?.proPlayer) {
         const badge = payload.player.proPlayer;
         const oldGroup = tabGroup(tab);
-        applyPlayerTabContext(tab, { group: "pro", proTeam: badge.teamCode, proPlayer: badge.playerName, proSecondary: badge.secondary });
-        if (!tab.overlay && state.activeTabs[oldGroup] === tab.key) { state.activeTabs.pro = tab.key; state.activeGroup = "pro"; }
+        applyPlayerTabContext(tab, { group: tab.fromLadder ? "kr" : "pro", fromLadder: tab.fromLadder, proMark: true, proTeam: badge.teamCode, proPlayer: badge.playerName, proSecondary: badge.secondary });
+        if (!tab.fromLadder && !tab.overlay && state.activeTabs[oldGroup] === tab.key) { state.activeTabs.pro = tab.key; state.activeGroup = "pro"; }
       }
       tab.serverId = payload.player?.serverId || tab.serverId || "";
       tab.serverName = payload.player?.serverName || tab.serverName || "";
@@ -1914,6 +1914,7 @@
       tab.proMark = normalized.proMark;
       tab.proTeam = normalized.proTeam;
       tab.proPlayer = normalized.proPlayer;
+      tab.proSecondary = normalized.proSecondary;
     } else if (normalized.group === "pro") {
       tab.proTeam = normalized.proTeam || tab.proTeam || "";
       tab.proPlayer = normalized.proPlayer || tab.proPlayer || "";
@@ -1972,7 +1973,7 @@
     const team = badge?.teamCode || tab.proTeam;
     const name = badge?.playerName || tab.proPlayer;
     return team && name
-      ? `<span class="pro-tag pro-identity-chip"><b>${escapeHTML(team)}</b> ${escapeHTML(name)}${tab.proSecondary ? " · 二队" : ""}</span>${tab.proMismatch ? '<span class="pro-verification-warning">该账号与公开来源记录不一致</span>' : ""}`
+      ? `<span class="pro-tag pro-identity-chip"><b>${escapeHTML(team)}</b> ${escapeHTML(name)}${(badge?.secondary ?? tab.proSecondary) ? " · 二队" : ""}</span>${tab.proMismatch ? '<span class="pro-verification-warning">该账号与公开来源记录不一致</span>' : ""}`
       : "";
   }
 
@@ -9621,7 +9622,7 @@
     const fromLadder = source === "ladder" && region === "kr";
     const isPro = !fromLadder && region === "kr" && (source === "pro-players" || Boolean(badge?.playerName && badge?.teamCode));
     const tabContext = isPro ? { group: "pro", proTeam: badge?.teamCode || event.detail?.teamCode, proPlayer: badge?.playerName || event.detail?.playerName, proSecondary: badge?.secondary || event.detail?.secondary, expectedTier: event.detail?.expectedTier } : fromLadder
-      ? { group: "kr", fromLadder, proMark: event.detail?.proMark === true, proTeam: badge?.team, proPlayer: badge?.name }
+      ? { group: "kr", fromLadder, proMark: event.detail?.proMark === true, proTeam: badge?.team, proPlayer: badge?.name, proSecondary: badge?.secondary }
       : { group: "players" };
     const targetSection = "overview";
     const label = `${gameName || "好友"}${tagLine ? `#${tagLine}` : ""}`;
