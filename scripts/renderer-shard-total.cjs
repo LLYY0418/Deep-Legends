@@ -10,8 +10,10 @@ const reference = require('./renderer-calibration-reference.json');
 // =994423.3845930878 reference file-ms. Exactly+8%, without rounding up.
 const BASE_REFERENCE_FILE_SUM_MS = 994423.3845930878;
 const MAX_REFERENCE_FILE_SUM_MS = 1073977.2553605349;
+// First two-shard raw baseline: successful release push 46013696625, attempt 4.
+const BASE_RAW_FILE_SUM_MS = 492360.3452690004 + 639981.623725;
 function evaluateTotal(bundles, {inventory = sharding.discover(), source_sha = process.env.GITHUB_SHA, run_id = process.env.GITHUB_RUN_ID} = {}) {
-  const failures = [], results = [];
+  const failures = [], warnings = [], results = [];
   const check = (condition, message) => { if (!condition) failures.push(message); };
   check(bundles.length === 2, 'aggregate requires both renderer shards');
   check(Boolean(source_sha) && Boolean(run_id), 'aggregate requires an explicit source SHA and workflow run');
@@ -42,8 +44,13 @@ function evaluateTotal(bundles, {inventory = sharding.discover(), source_sha = p
   check(JSON.stringify(ids.sort()) === '[1,2]', 'aggregate requires each renderer shard exactly once');
   check(seen.length === inventory.length && new Set(seen).size === inventory.length && sharding.digest(seen) === sharding.digest(inventory),
     'aggregate renderer files must cover the full inventory exactly once');
-  if (total_reference_file_sum_ms > MAX_REFERENCE_FILE_SUM_MS) failures.push('aggregate reference file-sum exceeds baseline plus eight percent');
-  return {ok: failures.length === 0, failures, baseline_reference_file_sum_ms: BASE_REFERENCE_FILE_SUM_MS,
+  const total_raw_file_sum_ms = results.reduce((sum, shard) => sum + shard.raw_file_sum_ms, 0);
+  const limit_raw_file_sum_ms = BASE_RAW_FILE_SUM_MS * 1.08;
+  if (total_reference_file_sum_ms > MAX_REFERENCE_FILE_SUM_MS) {
+    if (total_raw_file_sum_ms > limit_raw_file_sum_ms) failures.push('aggregate reference file-sum exceeds baseline plus eight percent and raw file-sum exceeds its limit');
+    else warnings.push(`reference cost ${total_reference_file_sum_ms} exceeds ${MAX_REFERENCE_FILE_SUM_MS}; raw cost ${total_raw_file_sum_ms} within ${limit_raw_file_sum_ms}; shard factors ${results.map(row => row.factor).join(', ')}`);
+  }
+  return {ok: failures.length === 0, failures, warnings, baseline_raw_file_sum_ms: BASE_RAW_FILE_SUM_MS, limit_raw_file_sum_ms, total_raw_file_sum_ms, baseline_reference_file_sum_ms: BASE_REFERENCE_FILE_SUM_MS,
     limit_reference_file_sum_ms: MAX_REFERENCE_FILE_SUM_MS, total_reference_file_sum_ms, shards: results};
 }
 function loadBundles(directory) {
@@ -53,11 +60,12 @@ function loadBundles(directory) {
     calibrations: ['before', 'after'].map(phase => read(path.join(directory, `renderer-budget-gate-linux-${index}`, `runner-calibration-${phase}.json`)))
   }));
 }
-module.exports = {BASE_REFERENCE_FILE_SUM_MS, MAX_REFERENCE_FILE_SUM_MS, evaluateTotal, loadBundles};
+module.exports = {BASE_RAW_FILE_SUM_MS, BASE_REFERENCE_FILE_SUM_MS, MAX_REFERENCE_FILE_SUM_MS, evaluateTotal, loadBundles};
 if (require.main === module) {
   const [input, output] = process.argv.slice(2); let result;
   try { assert(input && output, 'aggregate requires input directory and output JSON'); result = evaluateTotal(loadBundles(input)); }
   catch (error) { result = {ok: false, failures: [error.stack || String(error)]}; }
   if (output) fs.writeFileSync(output, JSON.stringify(result, null, 2) + '\n');
+  for (const warning of result.warnings || []) console.log(`::warning::${warning}`);
   console.log(JSON.stringify(result, null, 2)); process.exitCode = result.ok ? 0 : 1;
 }

@@ -18,6 +18,8 @@ const mutations = [
     mutate: source => change(source, 'const MAX_REFERENCE_FILE_SUM_MS = 1073977.2553605349;', 'const MAX_REFERENCE_FILE_SUM_MS = 1200000;')},
   {name: 'bypassed-total-comparison', file: 'scripts/renderer-shard-total.cjs', message: 'aggregate total above baseline plus eight percent must fail',
     mutate: source => change(source, 'if (total_reference_file_sum_ms > MAX_REFERENCE_FILE_SUM_MS)', 'if (false)')},
+  {name: 'removed-raw-cost-condition', file: 'scripts/renderer-shard-total.cjs', message: 'low calibration with normal raw cost warns',
+    mutate: source => change(source, 'if (total_raw_file_sum_ms > limit_raw_file_sum_ms)', 'if (true)')},
   {name: 'skipped-total-job', file: workflow, message: 'approved renderer sharding must preserve every CI guard',
     mutate: source => { const ci = yaml.load(source); ci.jobs['quality-web-total'].if = 'false'; return yaml.dump(ci); }},
   {name: 'skipped-total-step', file: workflow, message: 'approved renderer sharding must preserve every CI guard',

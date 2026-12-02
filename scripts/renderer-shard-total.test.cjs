@@ -28,8 +28,8 @@ test('R309 aggregate sums each shard at its own calibrated speed and fails above
   const retried = bundles(); retried[1].timings.shard.run_attempt = '2';
   assert.equal(total.evaluateTotal(retried, context).ok, true, 'a single-shard retry must retain the successful sibling artifact from its earlier attempt');
   assert.equal(total.evaluateTotal(bundles(1073977), context).ok, true);
-  assert.equal(total.evaluateTotal(bundles(1073978), context).ok, false, 'aggregate total above baseline plus eight percent must fail');
-  assert.match(total.evaluateTotal(bundles(1073978), context).failures.join('\n'), /exceeds baseline plus eight percent/);
+  assert.equal(total.evaluateTotal(bundles(1073978, [1.2, 1.2]), context).ok, false, 'aggregate total above baseline plus eight percent must fail');
+  assert.match(total.evaluateTotal(bundles(1073978, [1.2, 1.2]), context).failures.join('\n'), /exceeds baseline plus eight percent/);
 });
 test('R309 aggregate rejects missing shards, duplicate coverage and foreign revisions', () => {
   const original = bundles();
@@ -55,4 +55,30 @@ test('R309 shard inputs preserve all three original gate limits exactly', () => 
   assert.equal(evaluate(exact, slow, reference).ok, true);
   assert.equal(evaluate({...exact, summary: {...exact.summary, duration_ms: 270001}}, slow, reference).ok, false);
   assert.equal(evaluate({...exact, files: [{file: 'fixture.test.cjs', duration_ms: 100001}]}, slow, reference).ok, false);
+});
+
+test('R322 low calibration with normal raw cost warns, ten percent more raw work fails', () => {
+  const baseline = total.BASE_RAW_FILE_SUM_MS;
+  const normal = total.evaluateTotal(bundles(baseline / 0.8, [0.8, 0.8]), context);
+  assert.equal(normal.ok, true, normal.failures.join('; '));
+  assert.match(normal.warnings.join(' '), /reference cost .*raw cost .*shard factors/);
+  assert.equal(normal.limit_raw_file_sum_ms, baseline * 1.08);
+  const regression = total.evaluateTotal(bundles(baseline * 1.10), context);
+  assert.equal(regression.ok, false);
+  assert.equal(regression.failures.length, 1);
+});
+
+test('R322 calibration repeats only outside the inclusive 25 percent band and retains both samples', async () => {
+  const {checkCalibration} = require('./renderer-calibration-history.cjs');
+  const history = [0.5, 0.9, 1, 1.1, 2].map(factor => ({factor}));
+  let count = 0;
+  const measure = async () => { count++; return calibration(1.2); };
+  for (const factor of [0.75, 1, 1.25, 0.7, 1.3]) {
+    const before = calibration(factor);
+    const after = await checkCalibration(before, calibration(factor), history, measure);
+    const gate = evaluate(bundles()[0].timings, [before, after], reference);
+    assert.equal(gate.ok, true);
+    assert.equal(gate.factor, after.repeat ? (factor + 1.2) / 2 : factor);
+  }
+  assert.equal(count, 2);
 });

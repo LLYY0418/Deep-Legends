@@ -104,6 +104,9 @@ jobs:
           if-no-files-found: error
 
   quality-web:
+    permissions:
+      contents: read
+      actions: read
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
@@ -152,7 +155,11 @@ jobs:
       - name: Calibrate runner speed after renderers
         id: cal_after
         if: ${{ !cancelled() }}
-        run: node scripts/runner-calibration.cjs "$RUNNER_TEMP/runner-calibration-after.json"
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          node scripts/runner-calibration.cjs "$RUNNER_TEMP/runner-calibration-after.json"
+          node scripts/renderer-calibration-history.cjs "$RUNNER_TEMP/runner-calibration-before.json" "$RUNNER_TEMP/runner-calibration-after.json" "${{ matrix.shard }}"
       - name: Enforce R252 renderer budget margin
         if: ${{ !cancelled() && steps.cal_before.outcome == 'success' && steps.renderers.outcome == 'success' && steps.cal_after.outcome == 'success' }}
         run: node scripts/renderer-budget-gate.cjs "$RUNNER_TEMP/renderer-timings-linux.json" "$RUNNER_TEMP/runner-calibration-before.json" "$RUNNER_TEMP/runner-calibration-after.json" "$RUNNER_TEMP/renderer-budget-gate.json"

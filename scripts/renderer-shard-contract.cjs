@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 // No current-workflow input is used to construct the expected definitions.
 function approvedWorkflow(baseline) {
   const expected = structuredClone(baseline), job = expected.jobs['quality-web'];
+  job.permissions = {contents:'read', actions:'read'};
   job.strategy = {'fail-fast': false, matrix: {shard: [1, 2]}};
   const once = '${{ !cancelled() && matrix.shard == 1 }}';
   for (const step of job.steps) {
@@ -12,6 +13,9 @@ function approvedWorkflow(baseline) {
     if (['renderer-timings-linux', 'renderer-budget-gate-linux'].includes(step.with?.name)) step.with.name += '-${{ matrix.shard }}';
     if (step.with?.name === 'r287-quality-web-audits') step.if = '${{ always() && matrix.shard == 1 }}';
   }
+  const after = job.steps.find(step => step.id === 'cal_after');
+  after.env = {GH_TOKEN: '${{ github.token }}'};
+  after.run += '\nnode scripts/renderer-calibration-history.cjs "$RUNNER_TEMP/runner-calibration-before.json" "$RUNNER_TEMP/runner-calibration-after.json" "${{ matrix.shard }}"\n';
   const index = job.steps.findIndex(step => step.id === 'cal_before');
   assert(index >= 0, 'approved baseline must retain renderer calibrations');
   job.steps.splice(index, 0,

@@ -51,6 +51,16 @@ function evaluate(timings, calibrations, reference) {
     const spread = Math.max(...medians) / Math.min(...medians);
     if (spread > 1.35) warnings.push(`runner speed changed during the job: before/after calibration differ by ${spread.toFixed(2)}x`);
     factor = (medians[0] + medians[1]) / 2 / reference.reference_ms;
+    if (calibrations[1].repeat) {
+      const repeat = calibrations[1].repeat;
+      if (!finitePositive(repeat.median_ms) || ['workload_version','iterations','checksum','concurrency'].some(key => repeat[key] !== reference[key])) {
+        failures.push("invalid repeated runner calibration");
+      } else {
+        const second = repeat.median_ms / reference.reference_ms;
+        warnings.push(`outlying runner calibration repeated: first factor ${factor}, second ${second}`);
+        factor = (factor + second) / 2;
+      }
+    }
     if (finitePositive(raw)) {
       normalized = raw / factor;
       if (normalized > 192000) failures.push(`renderer suite ${Math.round(normalized)}ms at reference runner speed exceeds the 192000ms margin (raw ${Math.round(raw)}ms, runner factor ${factor.toFixed(3)})`);
