@@ -156,7 +156,12 @@ type connectionLoopOps struct {
 }
 
 func (a *app) runConnectionManager(ctx context.Context) {
-	a.runConnectionManagerWith(ctx, connectionLoopOps{a.licensedDiscovery, a.refreshIdentityWithClient, a.runConnectedSession, a.waitForDiscovery})
+	a.runConnectionManagerWith(ctx, connectionLoopOps{
+		discover: func() (*LCUClient, LCUDiscoveryStatus, error) { return a.licensedDiscovery(ctx) },
+		identity: a.refreshIdentityWithClient,
+		session:  a.runConnectedSession,
+		wait:     a.waitForDiscovery,
+	})
 }
 
 // Dependencies are explicit so tests drive the same loop without sleeping

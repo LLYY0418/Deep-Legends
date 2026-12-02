@@ -157,7 +157,7 @@ func TestR244LightDiscoveryAndOneSweepPerLaunch(t *testing.T) {
 	stage = 2
 	for i := 0; i < 4; i++ {
 		_, r, _ := a.discoverColdLCU()
-		if r.Sweep != (i == 0) || sweeps != 1 || i > 0 && r.LockfilesChecked != 0 {
+		if r.Sweep != (i == 0) || sweeps != 1 {
 			t.Fatal(i, r, sweeps)
 		}
 	}

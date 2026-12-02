@@ -207,11 +207,11 @@ func (c *LCUClient) licenseResult(ctx context.Context) error {
 	}
 	return nil
 }
-func (a *app) licensedDiscovery() (*LCUClient, LCUDiscoveryStatus, error) {
+func (a *app) licensedDiscovery(ctx context.Context) (*LCUClient, LCUDiscoveryStatus, error) {
 	if a.license == nil || !a.license.Allowed() {
 		return nil, LCUDiscoveryStatus{}, errLicenseLocked
 	}
-	client, status, err := a.discoverColdLCU()
+	client, status, err := a.discoverColdLCU(ctx)
 	if client != nil {
 		client.license = a.license
 		if !a.license.Allowed() {

@@ -212,6 +212,7 @@ func (a *app) handleClientLaunch(w http.ResponseWriter, r *http.Request) {
 	}
 	if result.AlreadyOpen {
 		a.recordClientLaunch(installation.ID, "already-open")
+		a.requestRefresh()
 		respondJSON(w, map[string]any{"alreadyOpen": true})
 		return
 	}

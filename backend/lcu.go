@@ -577,12 +577,18 @@ func discoverLCUFromProcessesWith(query processQueryResult, commandErr error, ca
 	return nil, report, errLCUNotFound
 }
 
-func leagueProcessCommands() (processQueryResult, error) {
+func leagueProcessCommands(ctx context.Context, allowFallback func() bool) (processQueryResult, error) {
 	native, nativeErr := nativeLeagueProcessCommands()
 	if nativeErr == nil && (native.ProcessCount == 0 || len(native.CommandLines) > 0) {
 		return native, nil
 	}
-	fallback, fallbackErr := powerShellLeagueProcessCommands()
+	if ctx.Err() != nil {
+		return native, ctx.Err()
+	}
+	if !allowFallback() {
+		return native, nativeErr
+	}
+	fallback, fallbackErr := powerShellLeagueProcessCommands(ctx)
 	if fallbackErr == nil {
 		fallback.ImagePaths = native.ImagePaths
 		fallback.ProcessIDs = native.ProcessIDs
@@ -600,9 +606,12 @@ func leagueProcessCommands() (processQueryResult, error) {
 	return native, nil
 }
 
-func powerShellLeagueProcessCommands() (processQueryResult, error) {
+func powerShellLeagueProcessCommands(parent context.Context) (processQueryResult, error) {
+	ctx, cancel := context.WithTimeout(parent, 2*time.Second)
+	defer cancel()
 	script := `$names = @('LeagueClientUx.exe','LeagueClient.exe'); $items = @(Get-CimInstance Win32_Process | Where-Object { $names -contains $_.Name }); Write-Output ('COUNT:' + $items.Count); foreach ($item in $items) { if ([string]::IsNullOrWhiteSpace($item.CommandLine)) { Write-Output 'UNREADABLE' } else { Write-Output ('CMD:' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($item.CommandLine))) } }`
-	cmd := exec.Command("powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script)
+	cmd := exec.CommandContext(ctx, "powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script)
+	cmd.WaitDelay = 250 * time.Millisecond
 	hideCommandWindow(cmd)
 	output, err := cmd.CombinedOutput()
 	if err != nil {

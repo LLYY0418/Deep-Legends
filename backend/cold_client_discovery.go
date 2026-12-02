@@ -5,7 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"path/filepath"
+	"slices"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -15,14 +18,29 @@ import (
 type coldLCUDiscovery struct {
 	mu         sync.Mutex
 	swept      bool
-	sweepPaths []string
+	pids       []uint32
+	trusted    []string
+	found      []string
+	remaining  []string
+	retryAt    time.Time
+	fallbackAt time.Time
 	samples    []float64
 	snapshot   func() (processQueryResult, error)
 	commands   func() (processQueryResult, error)
 	candidates func([]string) []string
 }
 
-func (a *app) discoverColdLCU() (*LCUClient, LCUDiscoveryStatus, error) {
+func (s *coldLCUDiscovery) reset() {
+	s.swept = false
+	s.pids, s.trusted, s.found, s.remaining = nil, nil, nil, nil
+	s.retryAt, s.fallbackAt = time.Time{}, time.Time{}
+}
+
+func (a *app) discoverColdLCU(parents ...context.Context) (*LCUClient, LCUDiscoveryStatus, error) {
+	ctx := context.Background()
+	if len(parents) > 0 {
+		ctx = parents[0]
+	}
 	s := &a.coldDiscovery
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -38,43 +56,83 @@ func (a *app) discoverColdLCU() (*LCUClient, LCUDiscoveryStatus, error) {
 		s.samples = s.samples[len(s.samples)-512:]
 	}
 	if lightErr == nil && light.ProcessCount == 0 {
-		s.swept, s.sweepPaths = false, nil
+		s.reset()
 		return nil, LCUDiscoveryStatus{AttemptAt: started, Method: "native-snapshot", Result: "process-not-found", Detail: "未检测到 LeagueClient 进程", DurationMS: time.Since(started).Milliseconds()}, errLCUNotFound
 	}
-	commands := s.commands
-	if commands == nil {
-		commands = leagueProcessCommands
+	if len(light.ProcessIDs) > 0 {
+		// UX and its parent can appear at different times in the same launch.
+		if len(s.pids) > 0 && !slices.ContainsFunc(light.ProcessIDs, func(pid uint32) bool { return slices.Contains(s.pids, pid) }) {
+			s.reset()
+		}
+		s.pids = light.ProcessIDs
 	}
-	query, commandErr := commands()
+	var query processQueryResult
+	var commandErr error
+	if s.commands != nil {
+		query, commandErr = s.commands()
+	} else {
+		query, commandErr = leagueProcessCommands(ctx, func() bool {
+			if time.Now().Before(s.fallbackAt) {
+				return false
+			}
+			s.fallbackAt = time.Now().Add(5 * time.Second)
+			return true
+		})
+	}
+	s.trusted = mergeDiscoveryPaths(s.trusted, targetedLockfileCandidates(query))
 	candidates := s.candidates
 	if candidates == nil {
 		candidates = lockfileCandidates
 	}
 	sweptThisAttempt := false
+	var broad []string
 	once := func(lines []string) []string {
 		if !s.swept {
-			s.sweepPaths = candidates(lines)
-			s.swept = true
-			sweptThisAttempt = true
+			broad = candidates(lines)
+			s.swept, sweptThisAttempt = true, true
+			s.retryAt = time.Now().Add(4 * time.Second)
+		} else if len(s.trusted) == 0 && len(s.remaining) > 0 && !time.Now().Before(s.retryAt) {
+			// Retry a few saved paths at a time if the process gave us no directory.
+			// Two passes over the finite candidate list bound the extra disk work.
+			n := min(8, len(s.remaining))
+			broad, s.remaining = s.remaining[:n], s.remaining[n:]
+			s.retryAt = time.Now().Add(4 * time.Second)
 		}
-		return s.sweepPaths
+		return mergeDiscoveryPaths(s.trusted, s.found, broad)
 	}
 	client, report, err := discoverLCUFromProcessesWith(query, commandErr, once, started, a.bindColdRequestCounters)
 	report.Sweep = sweptThisAttempt
-	if sweptThisAttempt {
-		foundPaths := []string{}
-		for _, path := range s.sweepPaths {
-			if info, statErr := os.Lstat(path); statErr == nil && info.Mode().IsRegular() {
-				foundPaths = append(foundPaths, path)
-			}
+	for _, path := range broad {
+		if info, statErr := os.Lstat(path); statErr == nil && info.Mode().IsRegular() {
+			s.found = mergeDiscoveryPaths(s.found, []string{path})
+		} else if sweptThisAttempt {
+			s.remaining = append(s.remaining, path)
 		}
-		s.sweepPaths = foundPaths
+	}
+	if sweptThisAttempt {
+		s.remaining = append(s.remaining, s.remaining...)
 	}
 	if light.ProcessCount > report.ProcessCount {
 		report.ProcessCount = light.ProcessCount
 	}
 	return client, report, err
 }
+
+func mergeDiscoveryPaths(groups ...[]string) []string {
+	var result []string
+	seen := make(map[string]bool)
+	for _, paths := range groups {
+		for _, path := range paths {
+			key := strings.ToLower(filepath.Clean(path))
+			if !seen[key] {
+				seen[key] = true
+				result = append(result, path)
+			}
+		}
+	}
+	return result
+}
+
 func (a *app) discoverySnapshotPercentiles() (float64, float64) {
 	s := &a.coldDiscovery
 	s.mu.Lock()

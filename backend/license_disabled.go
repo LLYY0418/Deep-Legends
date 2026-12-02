@@ -34,9 +34,11 @@ func licenseContextValid(ctx context.Context) bool                  { return ctx
 func (c *LCUClient) licenseRequestContext(ctx context.Context) (context.Context, func(), error) {
 	return ctx, func() {}, ctx.Err()
 }
-func (c *LCUClient) licenseResult(ctx context.Context) error              { return ctx.Err() }
-func (a *app) licensedDiscovery() (*LCUClient, LCUDiscoveryStatus, error) { return a.discoverColdLCU() }
-func (a *app) licenseSideEffect(ctx context.Context) error                { return ctx.Err() }
+func (c *LCUClient) licenseResult(ctx context.Context) error { return ctx.Err() }
+func (a *app) licensedDiscovery(ctx context.Context) (*LCUClient, LCUDiscoveryStatus, error) {
+	return a.discoverColdLCU(ctx)
+}
+func (a *app) licenseSideEffect(ctx context.Context) error { return ctx.Err() }
 func (a *app) licenseBusinessContext() context.Context {
 	a.mu.RLock()
 	ctx := a.proRefreshContext
