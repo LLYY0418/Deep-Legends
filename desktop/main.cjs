@@ -56,7 +56,7 @@ function loadDeferredModules() {
 const APP_ID = "cn.hexcore.lootassistant";
 const READY_PREFIX = "LOOT_READY ";
 const READY_TIMEOUT_MS = 25_000;
-const SHUTDOWN_TIMEOUT_MS = 1_500;
+const SHUTDOWN_TIMEOUT_MS = 5_000; // Includes the backend's two-second disk flush.
 const DESKTOP_RENDERER_PERMISSIONS = new Set(["fullscreen", "clipboard-sanitized-write"]);
 // localStorage, cookies and the V8 code cache are keyed by origin, which
 // includes the port. A random port per launch silently reset every saved
@@ -76,6 +76,8 @@ let readyTimer = null;
 let stdoutBuffer = "";
 let quitting = false;
 let shutdownStarted = false;
+let userQuitPending = false;
+let backendQuitAcknowledged = null;
 const appearanceCachePath=path.join(app.getPath("userData"),"appearance-theme.json");
 let rendererTheme = "dark";
 try { const cached=JSON.parse(fs.readFileSync(appearanceCachePath,"utf8"));if(["light","dark"].includes(cached.theme))rendererTheme=cached.theme; } catch (_) {}
@@ -574,7 +576,8 @@ function onBackendStdout(chunk) {
       quitting = true;
       shutdownStarted = true;
       clearTimeout(readyTimer);
-      app.quit();
+      if (backendQuitAcknowledged) backendQuitAcknowledged();
+      else if (!userQuitPending) app.quit();
       continue;
     }
     if (!line.startsWith(READY_PREFIX)) continue;
@@ -1043,29 +1046,43 @@ function failStartup(message) {
   });
 }
 
-function requestBackendQuit() {
-  return new Promise((resolve) => {
-    if (!backendReady) { resolve(); return; }
-    const request = http.request(`${backendReady.baseUrl}/api/quit`, {
-      method: "POST",
-      headers: { "X-Local-Token": backendReady.token, "Content-Length": "0" },
-      timeout: 800,
-    }, (response) => {
-      response.resume();
-      response.once("end", resolve);
-    });
-    request.once("error", resolve);
-    request.once("timeout", () => { request.destroy(); resolve(); });
-    request.end();
-  });
+function requestBackendQuit(ready) {
+  const request = http.request(`${ready.baseUrl}/api/quit`, {
+    method: "POST",
+    headers: { "X-Local-Token": ready.token, "Content-Length": "0" },
+    timeout: 800,
+  }, response => response.resume());
+  request.on("error", () => {});
+  request.once("timeout", () => request.destroy());
+  request.end();
+  return request;
 }
 
 async function shutdownBackend() {
-  processMetrics?.dispose(); processMetrics=null;
+  processMetrics?.dispose();
+  processMetrics = null;
   if (shutdownStarted) return;
   shutdownStarted = true;
-  await Promise.race([requestBackendQuit(), new Promise((resolve) => setTimeout(resolve, SHUTDOWN_TIMEOUT_MS))]);
-  if (backend) backend.kill();
+  const child = backend;
+  if (!child) return;
+  let timeout, closed, request;
+  try {
+    const completed = new Promise(resolve => {
+      closed = () => resolve(true);
+      child.once("close", closed);
+      backendQuitAcknowledged = closed;
+      timeout = setTimeout(() => resolve(false), SHUTDOWN_TIMEOUT_MS);
+    });
+    if (backendReady) {
+      try { request = requestBackendQuit(backendReady); } catch {}
+    }
+    if (!await completed && backend === child && child.exitCode == null && child.signalCode == null) child.kill();
+  } finally {
+    clearTimeout(timeout);
+    child.removeListener("close", closed);
+    backendQuitAcknowledged = null;
+    request?.destroy();
+  }
 }
 
 app.whenReady().then(() => {
@@ -1097,13 +1114,20 @@ app.on("activate", () => {
 app.on("before-quit", (event) => {
   clearTimeout(backendStartTimer);
   applicationTray?.destroy(); applicationTray = null;
+  if (userQuitPending) { event.preventDefault(); return; }
   if (quitting) return;
   event.preventDefault();
   quitting = true;
+  userQuitPending = true;
   const flush = mainWindow && !mainWindow.isDestroyed()
     ? mainWindow.webContents.executeJavaScript("window.deepLegendsAutoConfig?.flushDraft(); window.deepLegendsPreferenceStorage?.flush()").catch(() => {})
     : Promise.resolve();
-  void Promise.race([flush, new Promise(resolve => setTimeout(resolve, 1000))]).finally(() => shutdownBackend().finally(() => app.quit()));
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.hide?.();
+  if (splashWindow && !splashWindow.isDestroyed()) splashWindow.hide?.();
+  void Promise.race([flush, new Promise(resolve => setTimeout(resolve, 1000))]).finally(() => shutdownBackend().finally(() => {
+    userQuitPending = false;
+    app.quit();
+  }));
 });
 
 app.on("window-all-closed", () => app.quit());
