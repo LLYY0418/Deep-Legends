@@ -31,6 +31,27 @@ export function allowedRoute(url) {
   return { host: HOSTS[parts[2]], path: "/" + parts.slice(3).join("/"), category: rule[1], ttl: rule[2] };
 }
 
+function validSuccessBody(route, body) {
+  let value;
+  try { value = JSON.parse(body); } catch { return false; }
+  const object = value !== null && typeof value === "object" && !Array.isArray(value);
+  const text = field => typeof field === "string" && field.trim().length > 0;
+  switch (route.category) {
+    case "match-ids": return Array.isArray(value) && value.every(text);
+    case "rank": return Array.isArray(value) && value.every(row => text(row?.queueType));
+    case "mastery":
+      if (route.path.includes("/scores/")) return Number.isInteger(value) && value >= 0;
+      return Array.isArray(value) && value.every(row => Number.isInteger(row?.championId));
+    case "account":
+    case "summoner": return object && text(value.puuid);
+    case "match": return object && text(value.metadata?.matchId) && Array.isArray(value.info?.participants);
+    case "timeline": return object && text(value.metadata?.matchId) && Array.isArray(value.info?.frames);
+    case "spectator": return object && Number.isSafeInteger(value.gameId) && value.gameId > 0 && Array.isArray(value.participants);
+    case "status": return object && text(value.id) && Array.isArray(value.maintenances) && Array.isArray(value.incidents);
+    default: return false;
+  }
+}
+
 function retrySeconds(value, now) {
   if (/^\d+$/.test(value || "")) return Math.max(1, Math.min(86400, Number(value)));
   const stamp = Date.parse(value || "");
@@ -78,9 +99,10 @@ export function createRiotWorker(options = {}) {
       if (request.method === "GET" && url.pathname === "/health") return new Response(null,{status:204,headers:{"Cache-Control":"no-store"}});
       const route = request.method === "GET" && allowedRoute(url);
       if (!route) return new Response("Not found", { status: 404 });
-      const finish = (response, hit = false, limitType = "") => {
+      const finish = (response, hit = false, limitType = "", cacheWriteFailed = false) => {
         const entry = { category: route.category, status: response.status, cache_hit: hit };
         if (limitType) entry.limit_type = limitType;
+        if (cacheWriteFailed) entry.cache_write_failed = true;
         log(entry);
         return response;
       };
@@ -103,7 +125,7 @@ export function createRiotWorker(options = {}) {
       const expectedRegion = CLUSTERS.has(routeRegion) ? (route.path.startsWith("/riot/account/") ? accountCluster : cluster) : platform;
       if (platform && routeRegion !== expectedRegion) return finish(jsonError("Invalid platform route", 400));
       const rateIdentity = route.host + "|" + (platform || routeRegion);
-      const key = new Request(url.origin + "/_cache/" + await digest(rateIdentity + route.path + url.search));
+      const key = new Request(url.origin + "/_cache/v2/" + await digest(rateIdentity + route.path + url.search));
       const cooldownKey = new Request(url.origin + "/_cooldown/" + await digest(rateIdentity + route.path));
       const applicationKey = new Request(url.origin + "/_application_cooldown/" + await digest(rateIdentity));
       // Count every request against the IP binding, while preserving the
@@ -162,10 +184,14 @@ export function createRiotWorker(options = {}) {
         const value = upstream.headers.get(name);
         if (value && !value.includes(env.RIOT_API_KEY)) headers.set(name, value);
       }
+      if (upstream.status === 200 && !validSuccessBody(route, body)) return finish(jsonError("Upstream unavailable", 502));
       if (upstream.status === 200) headers.set("Cache-Control", "public, max-age=" + route.ttl);
       else headers.set("Cache-Control", "no-store");
       const response = new Response([204, 205, 304].includes(upstream.status) ? null : body, { status: upstream.status, headers });
-      if (response.status === 200) await cache.put(key, response.clone());
+      if (response.status === 200) {
+        try { await cache.put(key, response.clone()); }
+        catch { return finish(response, false, "", true); }
+      }
       return finish(response);
     },
   };

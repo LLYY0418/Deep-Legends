@@ -4,7 +4,18 @@ import { readFileSync } from "node:fs";
 import { webcrypto } from "node:crypto";
 import { createRiotWorker } from "./worker.mjs";
 
-function fixture(upstream = async () => new Response('{"ok":true}')) {
+function riotSuccess(url) {
+  const path = new URL(url).pathname;
+  if (path.endsWith("/ids") || path.includes("/entries/") || path.includes("/champion-masteries/")) return new Response("[]");
+  if (path.includes("/scores/")) return new Response("0");
+  if (path.endsWith("/timeline")) return new Response('{"metadata":{"matchId":"KR_123"},"info":{"frames":[]}}');
+  if (path.includes("/lol/match/")) return new Response('{"metadata":{"matchId":"KR_123"},"info":{"participants":[]}}');
+  if (path.includes("/spectator/")) return new Response('{"gameId":123,"participants":[]}');
+  if (path.endsWith("/platform-data")) return new Response('{"id":"KR","maintenances":[],"incidents":[]}');
+  return new Response('{"puuid":"fixture-puuid"}');
+}
+
+function fixture(upstream = async url => riotSuccess(url)) {
   let stamp = 100000;
   const entries = new Map(), counts = new Map(), requests = [], logs = [];
   const cache = {
@@ -87,7 +98,7 @@ test("R206 Worker preserves Riot Retry-After and avoids same-path I/O during coo
 
 test("R206 Worker never exposes or logs its secret, including echoed upstream values", async () => {
   const secret = "fixture-secret-not-a-real-key";
-  const f = fixture(async () => new Response(JSON.stringify({ echo: secret }), { headers: { "X-Riot-Token": secret, "X-App-Rate-Limit": secret } }));
+  const f = fixture(async () => new Response(JSON.stringify({ id: "KR", maintenances: [], incidents: [], echo: secret }), { headers: { "X-Riot-Token": secret, "X-App-Rate-Limit": secret } }));
   const r = await f.get("/r/kr/lol/status/v4/platform-data");
   assert.ok(!(await r.text()).includes(secret)); assert.ok(!JSON.stringify([...r.headers]).includes(secret));
   assert.ok(!JSON.stringify(f.logs).includes(secret));
@@ -125,7 +136,7 @@ test("R208 application cooldown blocks every path on its host, with decreasing r
   const b = "/r/asia/riot/account/v1/accounts/by-puuid/b";
   const f = fixture(async url => limited && url.endsWith("/a")
     ? new Response("limited", { status: 429, headers: { "Retry-After": "7", "X-Rate-Limit-Type": "application" } })
-    : new Response('{"ok":true}'));
+    : riotSuccess(url));
   await f.get(b); // Even an already cached path must honor global cooldown.
   const first = await f.get(a);
   assert.equal(first.headers.get("X-Relay-Cooldown"), "application");
@@ -147,7 +158,7 @@ test("R208 method/service/missing-header cooldowns remain path scoped and defaul
     let limited = true;
     const f = fixture(async url => limited && url.endsWith("/a")
       ? new Response("limited", { status: 429, headers: type ? { "X-Rate-Limit-Type": type } : {} })
-      : new Response('{"ok":true}'));
+      : riotSuccess(url));
     const path = "/r/asia/riot/account/v1/accounts/by-puuid/";
     const first = await f.get(path + "a");
     assert.equal(first.headers.get("X-Relay-Cooldown"), type || "service");
@@ -232,4 +243,51 @@ test('R231 health is header-only and makes no upstream/quota/identity calls',asy
  const f=fixture();const response=await f.worker.fetch(new Request('https://relay.example/health'),{});
  assert.equal(response.status,204);assert.equal(await response.text(),'');assert.equal(f.requests.length,0);assert.equal(f.logs.length,0);assert.equal(f.entries.size,0);
  assert.equal((await f.get('/health','POST')).status,404);
+});
+
+test("R323 rejects a maintenance body and invalid shape before caching, then recovers", async () => {
+  let body = "temporarily unavailable";
+  const f = fixture(async () => new Response(body));
+  const path = "/r/asia/lol/match/v5/matches/KR_323";
+  for (const invalid of ["temporarily unavailable", "{}", "[]", '{"metadata":{},"info":{}}']) {
+    body = invalid;
+    const result = await f.get(path);
+    assert.equal(result.status, 502);
+    assert.equal(result.headers.get("Cache-Control"), "no-store");
+    assert.equal(f.entries.size, 0);
+  }
+  body = '{"metadata":{"matchId":"KR_323"},"info":{"participants":[]}}';
+  assert.equal((await f.get(path)).status, 200);
+  assert.equal((await f.get(path)).status, 200);
+  assert.equal(f.requests.length, 5);
+  assert.match([...f.entries.keys()][0], /\/_cache\/v2\//);
+});
+
+test("R323 serves a validated empty list when the success cache cannot write", async () => {
+  const log = [];
+  const worker = createRiotWorker({
+    crypto: webcrypto, log: row => log.push(row),
+    cache: { async match() {}, async put() { throw Error("fixture cache failure"); } },
+    fetch: async () => new Response("[]"),
+  });
+  const result = await worker.fetch(new Request("https://relay.example/r/kr/lol/league/v4/entries/by-puuid/fixture"), {
+    RIOT_API_KEY: "fixture-only", IP_LIMITER: { limit: async () => ({ success: true }) },
+  });
+  assert.equal(result.status, 200);
+  assert.deepEqual(await result.json(), []);
+  assert.equal(log[0].cache_write_failed, true);
+});
+
+test("R323 concurrent cooldown hits retain Retry-After and isolate platforms", async () => {
+  const f = fixture(async () => new Response(null, { status: 429, headers: {
+    "X-Rate-Limit-Type": "application", "Retry-After": "60",
+  } }));
+  const get = platform => f.worker.fetch(new Request("https://relay.example/r/asia/lol/match/v5/matches/by-puuid/fixture/ids", {
+    headers: { "X-Riot-Platform": platform },
+  }), f.env);
+  await get("kr");
+  f.advance(5000);
+  const results = await Promise.all([get("kr"), get("kr"), get("jp1")]);
+  assert.deepEqual(results.map(r => [r.status, r.headers.get("Retry-After")]), [[429,"55"],[429,"55"],[429,"60"]]);
+  assert.equal(f.requests.length, 2);
 });
