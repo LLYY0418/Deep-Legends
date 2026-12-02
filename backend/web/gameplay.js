@@ -9912,7 +9912,7 @@
           recordLiveObservation("stale-response", payload?.phase, payload?.gameId, "poll");
           return;
         }
-        handleGameplayPhase(String(payload?.phase || ""), "poll", false, payload?.gameId);
+        if (payload?.phase && payload.connected !== false) handleGameplayPhase(payload.phase, "poll", false, payload.gameId);
       })
       .catch((error) => {
         window.reportFlowDiagnostic?.("gameflow_phase_client", "poll-failed", {

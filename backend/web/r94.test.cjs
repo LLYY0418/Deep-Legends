@@ -256,3 +256,30 @@ test("R94 failed diagnostic batches release their slot without retries and recov
   h.pending.shift()({ status: 204 }); await flush();
   assert.equal(h.jobs.size, 0);
 });
+
+test("R323 an unconfirmed phase does not reset the current roster, recommendations or manual navigation", async () => {
+  const h = harness();
+  try {
+    h.state.section = "overview";
+    h.state.autoLiveLeft = true;
+    h.state.liveExpectedGameId = 90;
+    const roster = h.state.live;
+    const recommendations = h.state.liveRecommendations;
+    h.pollGameflowPhase();
+    h.requests[0].resolve({ connected: true });
+    await flush();
+    h.pollGameflowPhase();
+    h.requests[1].resolve({ connected: true, phase: "InProgress", gameId: 90 });
+    await flush();
+    assert.equal(h.state.live, roster);
+    assert.equal(h.state.liveRecommendations, recommendations);
+    assert.equal(h.state.liveExpectedGameId, 90);
+    assert.equal(h.state.autoLiveLeft, true);
+
+    h.pollGameflowPhase();
+    h.requests[2].resolve({ connected: true, phase: "None" });
+    await flush();
+    assert.equal(h.state.beacon.phase, "None");
+    assert.equal(h.state.autoLiveLeft, false);
+  } finally { h.close(); }
+});

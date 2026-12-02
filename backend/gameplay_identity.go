@@ -22,8 +22,9 @@ func gameplayIdentityPhase(phase string) bool {
 // This probe reads identity only, never players/recommendations. A fresh gameId
 // survives a missed phase window even after the full live roster stops polling.
 func readGameplayPhaseIdentity(ctx context.Context, client *LCUClient) gameplayPhaseIdentity {
-	result := gameplayPhaseIdentity{Phase: "None", Connected: true}
-	if client.RequestJSON(ctx, http.MethodGet, "/lol-gameflow/v1/gameflow-phase", nil, &result.Phase) != nil {
+	result := gameplayPhaseIdentity{Connected: true}
+	if client.RequestJSON(ctx, http.MethodGet, "/lol-gameflow/v1/gameflow-phase", nil, &result.Phase) != nil || strings.TrimSpace(result.Phase) == "" {
+		result.Phase = ""
 		return result
 	}
 	if !gameplayIdentityPhase(result.Phase) {
