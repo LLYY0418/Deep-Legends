@@ -2395,17 +2395,20 @@ window.deepLegendsFloatingLayers=createFloatingLayerLifecycle();
       state.accountLoaded = true;
       const summoner = payload.summoner || {};
       const account = payload.account || {};
-      // 客户端返回的空白占位记录（无键、无 ID、无名称，命名不了）不展示，
-      // 也不因它显示“暂未同步”提示；它一旦拿到身份就不再带 blank 标记，会正常出现。
       const loot = (Array.isArray(account.loot) ? account.loot : []).filter(item => !item?.blank);
       const displayLoot = [...loot];
-      for(const category of ['英雄','皮肤','表情','守卫','图标']) {
-        const items=loot.filter(item=>item.category===category && !item.dataPending);
-        if(!items.length && lootPendingAccount(account))continue;
-        window.deepLegendsCollectionNewItems?.update('loot-'+lootCategorySlug(category),items.map(item=>({id:item.lootId,owned:item.category==='皮肤'?item.skinOwnedKnown && item.skinOwned:item.ownedKnown && item.owned})));
+      const groups = new Map(["材料", "宝箱", "英雄", "皮肤", "小小英雄", "永恒星碑", "表情", "守卫", "图标"].map(category => [category, new Map()]));
+      for (const item of displayLoot) groups.get(item.category)?.set(String(item.lootId || ""), item);
+      const accountPending = (account.capabilities || []).some(item => item.name === "player-loot" && item.state === "pending");
+      for (const category of ["英雄", "皮肤", "表情", "守卫", "图标"]) {
+        const items = [...groups.get(category).values()].filter(item => !item.dataPending);
+        if (!items.length && accountPending) continue;
+        window.deepLegendsCollectionNewItems?.update("loot-" + lootCategorySlug(category), items.map(item => ({
+          id: item.lootId, owned: category === "皮肤" ? item.skinOwnedKnown && item.skinOwned : item.ownedKnown && item.owned,
+        })));
       }
-      const lootPending = loot.some(item => item.dataPending) || (account.capabilities || []).some(item => item.name === "player-loot" && item.state === "pending");
-      if (account.sanctumSparksKnown) displayLoot.push({
+      const lootPending = loot.some(item => item.dataPending) || accountPending;
+      if (account.sanctumSparksKnown) groups.get("材料").set("CURRENCY_ANCIENT_SPARK", {
         lootId: "CURRENCY_ANCIENT_SPARK",
         displayName: "圣堂花火",
         category: "材料",
@@ -2415,16 +2418,10 @@ window.deepLegendsFloatingLayers=createFloatingLayerLifecycle();
       });
       const rewards = Array.isArray(account.rewards) ? account.rewards : [];
       const capabilities = Array.isArray(account.capabilities) ? account.capabilities : [];
-      const categoryOrder = ["材料", "宝箱", "英雄", "皮肤", "小小英雄", "永恒星碑", "表情", "守卫", "图标"];
-      const skinLoot = displayLoot.filter((item) => item.category === "皮肤");
-      const skinLootQuantity = skinLoot.reduce((total, item) => total + Number(item.count || 0), 0);
+      const skinLoot = groups.get("皮肤");
+      let skinLootQuantity = 0;
+      for (const item of skinLoot.values()) skinLootQuantity += Number(item.count || 0);
       const rewardQuantity = rewards.reduce((total, grant) => total + (grant.items || []).reduce((subtotal, item) => subtotal + Number(item.quantity || 1), 0), 0);
-      const categorySections = categoryOrder.map((category) => {
-        const items = displayLoot.filter((item) => item.category === category);
-        if (!items.length) return "";
-        const slug = lootCategorySlug(category);
-        return `<section class="account-section loot-section loot-category category-${slug}"><div class="loot-category-heading"><span class="loot-category-icon" aria-hidden="true">${lootCategoryIcon(category)}</span><h3>${escapeHTML(category)}</h3></div><div class="loot-card-grid">${items.map(lootCard).join("")}</div></section>`;
-      }).join("");
       const capabilityRows = capabilities.map((item) => `<div class="capability-row"><div><strong>${escapeHTML(capabilityName(item.name))}</strong><small>${escapeHTML(item.detail || "本机客户端已返回数据")}</small></div><span class="state-chip ${escapeHTML(item.state)}">${escapeHTML(sourceStateLabel(item.state))}</span><b>${formatNumber(item.count)}</b></div>`).join("");
       const rewardCards = rewards.map((grant) => {
         const items = (grant.items || []).map((item) => `${escapeHTML(item.title || item.itemType || item.itemId || "奖励")} × ${formatNumber(item.quantity || 1)}`).join("、") || "客户端未提供明细";
@@ -2438,20 +2435,50 @@ window.deepLegendsFloatingLayers=createFloatingLayerLifecycle();
 	  const backgroundArt = window.deepLegendsOverviewArt?.render(summoner) || (summoner.backgroundSource && summoner.backgroundPath
 		? `<img class="summoner-strip-art account-hero-art" data-queued-src="/api/champion-asset?source=${encodeURIComponent(summoner.backgroundSource)}&path=${encodeURIComponent(summoner.backgroundPath)}" alt="" aria-hidden="true" decoding="async" data-game-image>`
 		: "");
-	  const markup = `<section class="account-hero">${backgroundArt}${profileIcon}<div class="account-identity"><p class="eyebrow">当前召唤师</p><h3>${escapeHTML(profileName)}</h3><p>等级 ${formatNumber(summoner.summonerLevel)} · 本机只读连接</p></div><dl class="account-facts"><div><dt>皮肤物品</dt><dd>${formatNumber(skinLoot.length)} 种 · ${formatNumber(skinLootQuantity)} 件</dd></div><div><dt>待领取</dt><dd>${formatNumber(rewards.length)} 组 · ${formatNumber(rewardQuantity)} 件</dd></div></dl></section>${lootPending ? '<div class="notice" role="status">客户端数据暂未同步，可稍后重试</div>' : ""}${categorySections || '<div class="empty-state"><strong>仓库当前没有可展示物品</strong></div>'}<section class="account-section"><div class="section-copy"><h3>待领取奖励</h3><span class="section-count">${formatNumber(rewards.length)} 组</span><button class="text-button" type="button" data-navigate-suite="sweep">去领奖</button></div>${rewardCards ? `<div class="reward-grid">${rewardCards}</div>` : '<div class="empty-state compact"><strong>没有待领取奖励</strong><p>工具会扫描奖励账本、任务与事件中心。</p></div>'}</section><details class="capability-details"><summary>数据来源状态</summary><p>只读接口单独降级，不影响皮肤库存核验。</p><div class="capability-list">${capabilityRows || '<p class="muted">尚无能力状态</p>'}</div></details>`;
-      if (markup !== el.accountContent._accountMarkup && el.accountContent._accountMarkup && el.accountContent._collectionAccount===state.status?.collectionAccount && el.accountContent.querySelector('.account-hero')) {
-        reconcileAccountLoot(displayLoot,categoryOrder,rewardCards,capabilityRows,skinLoot.length,skinLootQuantity,rewards.length,rewardQuantity,requestSeq);
-        el.accountContent._accountMarkup=markup;
-      } else if (markup !== el.accountContent._accountMarkup) {
-        el.accountContent._collectionAccount=state.status?.collectionAccount;
-        el.accountContent.innerHTML = markup;
-        el.accountContent._accountMarkup = markup;
-        const lootByID=new Map(displayLoot.map(item=>[String(item.lootId),item]));
-        for(const card of el.accountContent.querySelectorAll('[data-loot-collection-id]')){const item=lootByID.get(card.dataset.lootCollectionId);if(item)card._lootMarkup=lootCard(item);}
-        for (const image of el.accountContent.querySelectorAll(".loot-art img")) loadNextLootImage(image, true);
-	    window.deepLegendsGameIcons?.prepareImages?.(el.accountContent);
+      const content = el.accountContent;
+      const markup = collectionAccount;
+      const sectionHTML = (category, cards = "") => `<section class="account-section loot-section loot-category category-${lootCategorySlug(category)}"><div class="loot-category-heading"><span class="loot-category-icon" aria-hidden="true">${lootCategoryIcon(category)}</span><h3>${escapeHTML(category)}</h3></div><div class="loot-card-grid">${cards}</div></section>`;
+      const regions = {
+        backgroundArt, profileIcon, name: escapeHTML(profileName), level: `等级 ${formatNumber(summoner.summonerLevel)} · 本机只读连接`,
+        skins: `${formatNumber(skinLoot.size)} 种 · ${formatNumber(skinLootQuantity)} 件`,
+        rewards: `${formatNumber(rewards.length)} 组 · ${formatNumber(rewardQuantity)} 件`,
+        rewardGroups: `${formatNumber(rewards.length)} 组`,
+        rewardBody: rewardCards ? `<div class="reward-grid">${rewardCards}</div>` : '<div class="empty-state compact"><strong>没有待领取奖励</strong><p>工具会扫描奖励账本、任务与事件中心。</p></div>',
+        sources: capabilityRows || '<p class="muted">尚无能力状态</p>',
+        notice: lootPending ? '<div class="notice" data-account-pending role="status">客户端数据暂未同步，可稍后重试</div>' : "",
+        empty: [...groups.values()].some(group => group.size) ? "" : '<div class="empty-state" data-account-empty><strong>仓库当前没有可展示物品</strong></div>',
+      };
+      if (markup !== el.accountContent._accountMarkup) {
+        const cardMarkup = new Map();
+        const sections = [];
+        for (const [category, group] of groups) {
+          if (!group.size) continue;
+          const cards = [];
+          for (const [id, item] of group) {
+            const html = lootCard(item);
+            cardMarkup.set(id, html);
+            cards.push(html);
+          }
+          sections.push(sectionHTML(category, cards.join("")));
+        }
+        content.innerHTML = `<section class="account-hero">${regions.backgroundArt}${regions.profileIcon}<div class="account-identity"><p class="eyebrow">当前召唤师</p><h3>${regions.name}</h3><p>${regions.level}</p></div><dl class="account-facts"><div><dt>皮肤物品</dt><dd>${regions.skins}</dd></div><div><dt>待领取</dt><dd>${regions.rewards}</dd></div></dl></section>${regions.notice}${sections.join("")}${regions.empty}<section class="account-section"><div class="section-copy"><h3>待领取奖励</h3><span class="section-count">${regions.rewardGroups}</span><button class="text-button" type="button" data-navigate-suite="sweep">去领奖</button></div>${regions.rewardBody}</section><details class="capability-details"><summary>数据来源状态</summary><p>只读接口单独降级，不影响皮肤库存核验。</p><div class="capability-list">${regions.sources}</div></details>`;
+        for (const card of content.querySelectorAll("[data-loot-collection-id]")) {
+          const { lootCollectionKind, lootCollectionId } = card.dataset;
+          card._lootMarkup = cardMarkup.get(lootCollectionId);
+          window.deepLegendsCollectionNewItems?.decorate(card, "loot-" + lootCollectionKind, lootCollectionId);
+        }
+        for (const image of content.querySelectorAll(".loot-art img")) loadNextLootImage(image, true);
+        window.deepLegendsGameIcons?.prepareImages?.(content);
+        content._accountRegions = regions;
+        content._accountMarkup = markup;
+        content._accountRendered = payload;
+      } else if (content._accountRendered !== payload) {
+        content._accountRendered = null;
+        const isCurrent = () => !state.destroyed && state.account === payload && content._accountMarkup === markup
+          && state.status?.connected && collectionAccount === [state.status?.clientRegion, state.status?.serverId, state.status?.collectionAccount].join("|");
+        reconcileAccountRegions(regions);
+        reconcileAccountLoot(groups, sectionHTML, isCurrent, () => { content._accountRendered = payload; });
       }
-      for(const card of el.accountContent.querySelectorAll('[data-loot-collection-id]'))window.deepLegendsCollectionNewItems?.decorate(card,'loot-'+card.dataset.lootCollectionKind,card.dataset.lootCollectionId);
     } catch (error) {
       if (error.name === "RequestCancelled" || state.destroyed || requestSeq !== state.accountRequestSeq) return;
       if (!el.accountContent._accountMarkup) state.accountLoaded = false;
@@ -3546,22 +3573,100 @@ window.deepLegendsFloatingLayers=createFloatingLayerLifecycle();
     image.dataset.index = String(index + 1);
     image.setAttribute("data-queued-src", paths[index].startsWith("/loot-icons/") ? paths[index] : `/api/image?path=${encodeURIComponent(paths[index])}`);
   }
-  function reconcileAccountLoot(items,categories,rewardCards,capabilityRows,skinKinds,skinCount,rewardKinds,rewardCount,generation) {
-    const content=el.accountContent,tasks=[];
-    const facts=content.querySelectorAll('.account-facts dd');if(facts[0])facts[0].textContent=`${formatNumber(skinKinds)} 种 · ${formatNumber(skinCount)} 件`;if(facts[1])facts[1].textContent=`${formatNumber(rewardKinds)} 组 · ${formatNumber(rewardCount)} 件`;
-    for(const category of categories){
-      const group=items.filter(item=>item.category===category),slug=lootCategorySlug(category);let section=content.querySelector('.loot-category.category-'+slug);
-      if(!group.length){section?.remove();continue;}
-      if(!section){section=document.createElement('section');section.className=`account-section loot-section loot-category category-${slug}`;section.innerHTML=`<div class="loot-category-heading"><span class="loot-category-icon" aria-hidden="true">${lootCategoryIcon(category)}</span><h3>${escapeHTML(category)}</h3></div><div class="loot-card-grid"></div>`;content.querySelector('.account-section:not(.loot-category)')?.before(section);}
-      const grid=section.querySelector('.loot-card-grid'),mounted=new Map([...grid.children].map(card=>[card.dataset.lootCollectionId,card])),wanted=new Set(group.map(item=>String(item.lootId)));
-      for(const [id,card] of mounted)if(!wanted.has(id))card.remove();
-      group.forEach((item,index)=>tasks.push(()=>{let card=mounted.get(String(item.lootId)),markup=lootCard(item);if(!card || card._lootMarkup!==markup){const template=document.createElement('template');template.innerHTML=markup;const fresh=template.content.firstElementChild;fresh._lootMarkup=markup;if(card)card.replaceWith(fresh);card=fresh;mounted.set(String(item.lootId),card);for(const image of card.querySelectorAll('.loot-art img'))loadNextLootImage(image,true);}window.deepLegendsCollectionNewItems?.decorate(card,'loot-'+slug,item.lootId);if(grid.children[index]!==card)grid.insertBefore(card,grid.children[index] || null);}));
+  function reconcileAccountRegions(regions) {
+    const content = el.accountContent;
+    const previous = content._accountRegions;
+    const hero = content.querySelector(".account-hero");
+    const identity = hero.querySelector(".account-identity");
+    const reward = content.querySelector(".account-section:not(.loot-category)");
+    const insert = (old, before, html) => {
+      old?.remove();
+      if (html) before.insertAdjacentHTML("beforebegin", html);
+    };
+    const syncHTML = (node, key) => {
+      if (previous[key] !== regions[key]) node.innerHTML = regions[key];
+    };
+    if (previous.backgroundArt !== regions.backgroundArt) {
+      hero.classList.remove("has-loaded-image");
+      const avatar = identity.previousElementSibling;
+      insert(hero.querySelector(".summoner-strip-art"), avatar, regions.backgroundArt);
     }
-    let index=0;const run=()=>{if(state.accountRequestSeq!==generation || state.destroyed)return;const started=performance.now(),first=index===0;let completed=0;while(index<tasks.length && (first ? completed<40 : completed<1 || performance.now()-started<7)){tasks[index++]();completed++;}if(index<tasks.length)requestAnimationFrame(run);};run();
-    const rewardSection=content.querySelector('.account-section:not(.loot-category)');if(rewardSection){const count=rewardSection.querySelector('.section-count');if(count)count.textContent=`${formatNumber(rewardKinds)} 组`;const old=rewardSection.querySelector('.reward-grid,.empty-state');if(old){const template=document.createElement('template');template.innerHTML=rewardCards?`<div class="reward-grid">${rewardCards}</div>`:'<div class="empty-state compact"><strong>没有待领取奖励</strong><p>工具会扫描奖励账本、任务与事件中心。</p></div>';old.replaceWith(template.content.firstElementChild);}}
-    const capabilities=content.querySelector('.capability-list');if(capabilities)capabilities.innerHTML=capabilityRows || '<p class="muted">尚无能力状态</p>';
+    if (previous.profileIcon !== regions.profileIcon) insert(identity.previousElementSibling, identity, regions.profileIcon);
+    if (previous.backgroundArt !== regions.backgroundArt || previous.profileIcon !== regions.profileIcon) {
+      window.deepLegendsGameIcons?.prepareImages?.(hero);
+    }
+    syncHTML(identity.querySelector("h3"), "name");
+    syncHTML(identity.lastElementChild, "level");
+    const [skins, rewards] = hero.querySelectorAll(".account-facts dd");
+    syncHTML(skins, "skins");
+    syncHTML(rewards, "rewards");
+    syncHTML(reward.querySelector(".section-count"), "rewardGroups");
+    if (previous.rewardBody !== regions.rewardBody) {
+      reward.querySelector(".reward-grid,.empty-state").outerHTML = regions.rewardBody;
+    }
+    syncHTML(content.querySelector(".capability-list"), "sources");
+    if (previous.notice !== regions.notice) {
+      content.querySelector("[data-account-pending]")?.remove();
+      if (regions.notice) hero.insertAdjacentHTML("afterend", regions.notice);
+    }
+    if (previous.empty !== regions.empty) insert(content.querySelector("[data-account-empty]"), reward, regions.empty);
+    content._accountRegions = regions;
   }
-  function lootPendingAccount(account) { return (account.capabilities || []).some(item=>item.name==='player-loot' && item.state==='pending'); }
+
+  function reconcileAccountLoot(groups, sectionHTML, isCurrent, complete) {
+    const content = el.accountContent;
+    const reward = content.querySelector(".account-section:not(.loot-category)");
+    const tasks = [];
+    // Walk backwards so a category added later goes in front of its successor.
+    let next = content.querySelector("[data-account-empty]") || reward;
+    for (const [category, group] of [...groups].reverse()) {
+      const slug = lootCategorySlug(category);
+      let section = content.querySelector(".loot-category.category-" + slug);
+      if (!group.size) { section?.remove(); continue; }
+      if (!section) {
+        next.insertAdjacentHTML("beforebegin", sectionHTML(category));
+        section = next.previousElementSibling;
+      }
+      next = section;
+      const grid = section.querySelector(".loot-card-grid");
+      const mounted = new Map([...grid.children].map(card => [card.dataset.lootCollectionId, card]));
+      for (const [id, card] of mounted) if (!group.has(id)) card.remove();
+      let position = 0;
+      for (const [id, item] of group) {
+        const index = position++;
+        tasks.push(() => {
+          let card = mounted.get(id);
+          const markup = lootCard(item);
+          if (card?._lootMarkup !== markup) {
+            const template = document.createElement("template");
+            template.innerHTML = markup;
+            const fresh = template.content.firstElementChild;
+            fresh._lootMarkup = markup;
+            card?.replaceWith(fresh);
+            card = fresh;
+            for (const image of card.querySelectorAll(".loot-art img")) loadNextLootImage(image, true);
+          }
+          const sibling = grid.children[index];
+          if (sibling !== card) grid.insertBefore(card, sibling || null);
+          window.deepLegendsCollectionNewItems?.decorate(card, "loot-" + slug, id);
+        });
+      }
+    }
+    let index = 0;
+    const run = () => {
+      if (!isCurrent()) return;
+      const first = index === 0;
+      const started = performance.now();
+      let rendered = 0;
+      while (index < tasks.length && (first ? rendered < 40 : rendered === 0 || performance.now() - started < 7)) {
+        tasks[index++]();
+        rendered++;
+      }
+      if (index < tasks.length) requestAnimationFrame(run);
+      else complete();
+    };
+    run();
+  }
   function reconcileChromaCatalog(items,generation) {
     const sections=new Map([...el.grid.querySelectorAll('.chroma-section')].map(section=>[section.dataset.collectionGroup,section]));
     const groups=new Map();

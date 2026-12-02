@@ -28,7 +28,8 @@ for(const [view,rarity,prestige] of [['owned',false,false],['all',false,false],[
  });
 }
 test('slow clock account loot first chunk is forty, later chunks yield and unchanged node survives',()=>{
- const h=harness();try{const items=Array.from({length:80},(_,i)=>({lootId:'ward-'+i,category:'wards'})),run=rows=>h.api.reconcileAccountLoot(rows,['wards'],'','',0,0,0,0,1);
+ const wardSection=()=>'<section class="loot-category category-wards"><div class="loot-card-grid"></div></section>';
+ const h=harness();try{const items=Array.from({length:80},(_,i)=>({lootId:'ward-'+i,category:'wards'})),run=rows=>h.api.reconcileAccountLoot(new Map([['wards',new Map(rows.map(item=>[item.lootId,item]))]]),wardSection,()=>true,()=>{});
  run(items);assert.equal(h.doc.querySelectorAll('[data-loot-collection-id]').length,40);h.drain();const retained=h.doc.querySelector('[data-loot-collection-id="ward-0"]');run([items[0],...items.slice(1).map(i=>({...i,lootId:i.lootId+'-new'}))]);assert.equal(h.doc.querySelectorAll('[data-loot-collection-id]').length,40);assert.equal(h.doc.querySelector('[data-loot-collection-id="ward-0"]'),retained);h.drain();assert.equal(h.doc.querySelectorAll('[data-loot-collection-id]').length,80);
  }finally{h.dom.window.close();}
 });

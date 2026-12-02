@@ -48,15 +48,15 @@ function payload(count = 1) {
     rewards: [], capabilities: [] };
 }
 
-function accountHarness(source = appSource) {
+function accountHarness(source = appSource, nextFrame = fn => fn()) {
   const dom = new JSDOM('<div id="account"></div><span id="live"></span>', { url: "http://fixture/" });
   const { window } = dom;
-  window.deepLegendsGameIcons = { iconFigure: () => "", prepareImages: () => {} };
+  window.deepLegendsGameIcons = { iconFigure: (_type, id) => id ? `<img data-profile-icon="${id}">` : "", prepareImages: () => {} };
   const el = { accountContent: window.document.querySelector("#account"), accountLiveState: window.document.querySelector("#live") };
   const state = { status: { connected: true, eventStream: true }, destroyed: false };
   let apiImpl = async () => payload();
   const deps = {
-    state, el, window, document:window.document, requestAnimationFrame:window.requestAnimationFrame?.bind(window) || (fn=>fn()), api: (...args) => apiImpl(...args),
+    state, el, window, document:window.document, requestAnimationFrame:nextFrame, api: (...args) => apiImpl(...args),
     escapeHTML: (value) => String(value ?? ""), formatNumber: (value) => String(value ?? 0),
     playerName: () => "测试玩家", lootCategorySlug: Function(`${functionSource(appSource,"lootCategorySlug")};return lootCategorySlug;`)(), lootCategoryIcon: () => "◇",
     lootCard: (item) => `<article data-loot-collection-id="${item.lootId}"><div class="loot-art"><img src="${item.asset}" alt=""><b>${item.count}</b></div></article>`,
@@ -65,7 +65,7 @@ function accountHarness(source = appSource) {
     loadNextLootImage: () => {}, renderPanelError: () => { throw new Error("unexpected panel error"); },
   };
   const names = Object.keys(deps);
-  const loadAccount = Function(...names, `${functionSource(source,"lootPendingAccount")} ${functionSource(source,"reconcileAccountLoot")} async ${functionSource(source, "loadAccount")}; return loadAccount;`)(...names.map((name) => deps[name]));
+  const loadAccount = Function(...names, `${functionSource(source,"reconcileAccountRegions")} ${functionSource(source,"reconcileAccountLoot")} async ${functionSource(source, "loadAccount")}; return loadAccount;`)(...names.map((name) => deps[name]));
   return { window, el, state, loadAccount, setAPI: (value) => { apiImpl = value; }, close: () => window.close() };
 }
 
@@ -149,4 +149,69 @@ test("R136 pools background refresh preserves rows and picker options", async ()
     assert.notEqual(el.poolsContent.querySelector("tr td"), row);
     assert.match(el.poolsContent.textContent, /6/);
   } finally { window.close(); }
+});
+
+test("R323 same-account refresh updates identity, pending state, empty inventory and sources", async () => {
+  const h = accountHarness();
+  try {
+    const data = payload();
+    data.summoner.profileIconId = 1;
+    data.account.loot = [];
+    data.account.capabilities = [{ name: "player-loot", state: "pending" }];
+    h.setAPI(async () => structuredClone(data));
+    await h.loadAccount();
+    const root = h.el.accountContent;
+    assert.match(root.textContent, /仓库当前没有可展示物品/);
+    assert.match(root.textContent, /客户端数据暂未同步/);
+    const claim = root.querySelector("button");
+    claim.focus();
+    data.summoner = { ...data.summoner, summonerLevel: 22, profileIconId: 2 };
+    data.account.capabilities[0].state = "success";
+    data.account.loot = payload().account.loot;
+    data.account.rewards = [{ title: "奖励已更新", status: "ready" }];
+    await h.loadAccount();
+    assert.match(root.textContent, /等级 22/);
+    assert.ok(root.querySelector('[data-profile-icon="2"]'));
+    assert.doesNotMatch(root.textContent, /客户端数据暂未同步|仓库当前没有可展示物品/);
+    assert.match(root.textContent, /奖励已更新/);
+    assert.match(root.querySelector(".capability-list").textContent, /success/);
+    assert.equal(h.window.document.activeElement, claim);
+    data.account.loot = [];
+    await h.loadAccount();
+    assert.match(root.textContent, /仓库当前没有可展示物品/);
+    assert.equal(root.querySelectorAll(".loot-card-grid article").length, 0);
+  } finally { h.close(); }
+});
+
+test("R323 repeated response finishes a superseded large inventory render and ignores another account", async () => {
+  const frames = [];
+  const h = accountHarness(appSource, fn => frames.push(fn));
+  try {
+    h.state.status.collectionAccount = "first";
+    await h.loadAccount();
+    const data = payload();
+    data.account.loot.push(...Array.from({ length: 85 }, (_, i) => ({
+      lootId: `MORE_${i}`, category: "材料", count: i, asset: "/loot.png",
+    })));
+    h.setAPI(async () => structuredClone(data));
+    const existing = h.el.accountContent.querySelector(".loot-art img");
+    await h.loadAccount();
+    assert.ok(frames.length);
+    await h.loadAccount();
+    while (frames.length) frames.shift()();
+    assert.equal(h.el.accountContent.querySelectorAll(".loot-card-grid article").length, 86);
+    assert.equal(h.el.accountContent.querySelector(".loot-art img"), existing);
+
+    let resolveOld;
+    h.setAPI(() => new Promise(resolve => { resolveOld = resolve; }));
+    const pending = h.loadAccount();
+    h.state.status.collectionAccount = "second";
+    h.setAPI(async () => payload(7));
+    await h.loadAccount();
+    resolveOld(data);
+    await pending;
+    while (frames.length) frames.shift()();
+    assert.equal(h.el.accountContent.querySelectorAll(".loot-card-grid article").length, 1);
+    assert.equal(h.el.accountContent.querySelector(".loot-art b").textContent, "7");
+  } finally { h.close(); }
 });
