@@ -416,20 +416,20 @@ func TestPrivacyListsEveryClientWrite(t *testing.T) {
 	if err := json.Unmarshal(recorder.Body.Bytes(), &privacy); err != nil {
 		t.Fatal(err)
 	}
-	if len(privacy.ExplicitWrites) != 10 {
+	if len(privacy.ExplicitWrites) != 11 {
 		t.Fatalf("explicit client writes = %#v", privacy.ExplicitWrites)
 	}
-	if len(privacy.AutomaticWrites) != 11 {
+	if len(privacy.AutomaticWrites) != 12 {
 		t.Fatalf("automatic client writes = %#v", privacy.AutomaticWrites)
 	}
 	automaticWrites := strings.Join(privacy.AutomaticWrites, "\n")
-	for _, expected := range []string{"进入游戏时的镜头模式默认不修改", "General.CameraMode", "原子替换", "不修改 WASD", "默认关闭", "ReadyCheck", "EndOfGame", "Reconnect", "点赞", "任务庆祝", "阵营位置", "房主", "邀请", "匹配", "禁用", "选用"} {
+	for _, expected := range []string{"进入游戏时的镜头模式默认不修改", "General.CameraMode", "原子替换", "不修改 WASD", "默认关闭", "ReadyCheck", "EndOfGame", "Reconnect", "点赞", "任务庆祝", "阵营位置", "房主", "邀请", "匹配", "禁用", "选用", "海斗流派装备方案"} {
 		if !strings.Contains(automaticWrites, expected) {
 			t.Fatalf("automatic write statement is missing %q: %s", expected, automaticWrites)
 		}
 	}
 	writes := strings.Join(privacy.ExplicitWrites, "\n")
-	for _, expected := range []string{"头像", "旗帜", "不动表情", "符文", "装备方案", "英雄选择", "[DL] ", "页数已满", "复用或创建一页", "清理多余自建页", "不可编辑或不可删除页", "EndOfGame", "绝不删除其它符文页", "回放", "生涯背景", "个性签名", "头像框", "逐项领取", "客户端界面", "只读属性", "符号链接"} {
+	for _, expected := range []string{"头像", "旗帜", "不动表情", "符文", "装备方案", "英雄选择", "[DL] ", "页数已满", "复用或创建一页", "清理多余自建页", "不可编辑或不可删除页", "EndOfGame", "绝不删除其它符文页", "回放", "生涯背景", "个性签名", "头像框", "逐项领取", "客户端界面", "只读属性", "符号链接", "海斗流派装备方案"} {
 		if !strings.Contains(writes, expected) {
 			t.Fatalf("privacy statement is missing %q: %s", expected, writes)
 		}
