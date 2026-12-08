@@ -570,38 +570,56 @@ func TestR325MayhemItemSetsManifestOwnershipAndConflicts(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 手动双写：预检发现 topWinRate 冲突，整批拒绝返回 409 conflict + skipped(userModified)，且不写 topGames（零部分提交）。
-	rec1 := httptest.NewRecorder()
-	application.handleMayhemItemSetsApply(rec1, httptest.NewRequest(http.MethodPost, "/api/mayhem/item-sets/apply", strings.NewReader(`{"championId":145}`)))
-	if rec1.Code != http.StatusConflict {
-		t.Fatalf("unrecorded same-UID file status=%d want 409 body=%s", rec1.Code, rec1.Body.String())
+	// 1a. 手动单写冲突的 kind（全部冲突）：返回 409 conflict + skipped(userModified)，原文件不动。
+	recAllSingle := httptest.NewRecorder()
+	application.handleMayhemItemSetsApply(recAllSingle, httptest.NewRequest(http.MethodPost, "/api/mayhem/item-sets/apply", strings.NewReader(`{"championId":145,"kinds":["topWinRate"]}`)))
+	if recAllSingle.Code != http.StatusConflict {
+		t.Fatalf("all-conflict single kind status=%d want 409 body=%s", recAllSingle.Code, recAllSingle.Body.String())
 	}
-	var resp1 mayhemItemSetsApplyResponse
-	if err := json.Unmarshal(rec1.Body.Bytes(), &resp1); err != nil {
+	var respAllSingle mayhemItemSetsApplyResponse
+	if err := json.Unmarshal(recAllSingle.Body.Bytes(), &respAllSingle); err != nil {
 		t.Fatal(err)
 	}
-	if resp1.Error != "conflict" || len(resp1.Written) != 0 {
-		t.Fatalf("unexpected conflict resp: %+v", resp1)
+	if respAllSingle.Error != "conflict" || len(respAllSingle.Written) != 0 {
+		t.Fatalf("unexpected all-conflict resp: %+v", respAllSingle)
 	}
-	if len(resp1.Skipped) != 1 || resp1.Skipped[0] != (mayhemItemSetSkipped{Kind: "topWinRate", Reason: "userModified"}) {
-		t.Fatalf("skipped=%+v want topWinRate userModified", resp1.Skipped)
+	if len(respAllSingle.Skipped) != 1 || respAllSingle.Skipped[0] != (mayhemItemSetSkipped{Kind: "topWinRate", Reason: "userModified"}) {
+		t.Fatalf("skipped=%+v want topWinRate userModified", respAllSingle.Skipped)
 	}
 	if got, err := os.ReadFile(importedPath); err != nil || string(got) != importedContent {
 		t.Fatalf("imported same-UID file was modified: got=%q err=%v", string(got), err)
 	}
-	if _, err := os.Stat(filepath.Join(recDir, "deep-legends-mayhem-145-topGames.json")); !os.IsNotExist(err) {
-		t.Fatalf("precheck conflict must not partially write sibling topGames, err=%v", err)
+
+	// 1b. 手动双写（仅部分冲突：topWinRate 冲突、topGames 正常）：
+	// 返回 200，冲突项放进 skipped(userModified) 保留原文件，其余未冲突的 topGames 照常写入。
+	recPartial := httptest.NewRecorder()
+	application.handleMayhemItemSetsApply(recPartial, httptest.NewRequest(http.MethodPost, "/api/mayhem/item-sets/apply", strings.NewReader(`{"championId":145}`)))
+	if recPartial.Code != http.StatusOK {
+		t.Fatalf("partial-conflict apply status=%d want 200 body=%s", recPartial.Code, recPartial.Body.String())
+	}
+	var respPartial mayhemItemSetsApplyResponse
+	if err := json.Unmarshal(recPartial.Body.Bytes(), &respPartial); err != nil {
+		t.Fatal(err)
+	}
+	if respPartial.Error != "" || len(respPartial.Written) != 1 || respPartial.Written[0].Kind != "topGames" {
+		t.Fatalf("partial-conflict written=%+v error=%q want only topGames written", respPartial.Written, respPartial.Error)
+	}
+	if len(respPartial.Skipped) != 1 || respPartial.Skipped[0] != (mayhemItemSetSkipped{Kind: "topWinRate", Reason: "userModified"}) {
+		t.Fatalf("partial-conflict skipped=%+v want topWinRate userModified", respPartial.Skipped)
+	}
+	if got, err := os.ReadFile(importedPath); err != nil || string(got) != importedContent {
+		t.Fatalf("partial-conflict modified imported same-UID file: got=%q err=%v", string(got), err)
+	}
+	topGamesPath := filepath.Join(recDir, "deep-legends-mayhem-145-topGames.json")
+	if _, err := os.Stat(topGamesPath); err != nil {
+		t.Fatalf("partial-conflict should write non-conflicting topGames: %v", err)
 	}
 
-	// 自动写入：直接跳过未登记的 topWinRate（原文件不动），正常写入未冲突的 topGames。
+	// 1c. 自动写入遇部分冲突：直接跳过未登记的 topWinRate（原文件不动），正常更新未冲突的 topGames。
 	setR325AutoWritePreference(t, application, true, true)
 	application.runMayhemAutoItemSetPass(context.Background(), client)
 	if got, err := os.ReadFile(importedPath); err != nil || string(got) != importedContent {
 		t.Fatalf("auto-write altered unrecorded same-UID file: got=%q err=%v", string(got), err)
-	}
-	topGamesPath := filepath.Join(recDir, "deep-legends-mayhem-145-topGames.json")
-	if _, err := os.Stat(topGamesPath); err != nil {
-		t.Fatalf("auto-write should still write non-conflicting topGames: %v", err)
 	}
 
 	// 夹具 2：记录在 manifest 中但内容被用户手改（仍保留合法 UID）。
@@ -620,7 +638,31 @@ func TestR325MayhemItemSetsManifestOwnershipAndConflicts(t *testing.T) {
 	}
 	t.Cleanup(restarted.resetMayhemAutoItemSets)
 
-	// 重启后手动覆盖被改文件 -> 返回 409 conflict + skipped(userModified)，保留手改内容。
+	// 2a. 手动双写且两套全部冲突（topWinRate 未登记 + topGames 已登记但被改）：返回 409 conflict + 两项 skipped(userModified)。
+	recAllBoth := httptest.NewRecorder()
+	restarted.handleMayhemItemSetsApply(recAllBoth, httptest.NewRequest(http.MethodPost, "/api/mayhem/item-sets/apply", strings.NewReader(`{"championId":145}`)))
+	if recAllBoth.Code != http.StatusConflict {
+		t.Fatalf("all-conflict two kinds status=%d want 409 body=%s", recAllBoth.Code, recAllBoth.Body.String())
+	}
+	var respAllBoth mayhemItemSetsApplyResponse
+	if err := json.Unmarshal(recAllBoth.Body.Bytes(), &respAllBoth); err != nil {
+		t.Fatal(err)
+	}
+	wantBothSkipped := []mayhemItemSetSkipped{
+		{Kind: "topWinRate", Reason: "userModified"},
+		{Kind: "topGames", Reason: "userModified"},
+	}
+	if respAllBoth.Error != "conflict" || len(respAllBoth.Written) != 0 || !reflect.DeepEqual(respAllBoth.Skipped, wantBothSkipped) {
+		t.Fatalf("unexpected both-conflict resp: %+v", respAllBoth)
+	}
+	if got, err := os.ReadFile(importedPath); err != nil || string(got) != importedContent {
+		t.Fatalf("unrecorded file altered on 409: got=%q err=%v", string(got), err)
+	}
+	if got, err := os.ReadFile(topGamesPath); err != nil || string(got) != modifiedContent {
+		t.Fatalf("user-modified file altered on 409: got=%q err=%v", string(got), err)
+	}
+
+	// 2b. 手动单写被改文件（全部冲突）：返回 409 conflict + skipped(userModified)，保留手改内容。
 	rec2 := httptest.NewRecorder()
 	restarted.handleMayhemItemSetsApply(rec2, httptest.NewRequest(http.MethodPost, "/api/mayhem/item-sets/apply", strings.NewReader(`{"championId":145,"kinds":["topGames"]}`)))
 	if rec2.Code != http.StatusConflict {
@@ -637,14 +679,39 @@ func TestR325MayhemItemSetsManifestOwnershipAndConflicts(t *testing.T) {
 		t.Fatalf("user-modified file was overwritten: got=%q err=%v", string(got), err)
 	}
 
-	// 写入另一英雄盖伦 86 触发跨英雄清理：未登记的 importedPath 与内容被改的 topGamesPath 都绝不能被删！
+	// 2c. 移走未登记的 topWinRate 后手动双写（基于“记录里但内容被改”夹具的部分冲突）：
+	// 返回 200，topWinRate 照常写入，被改的 topGames 放进 skipped(userModified) 且原内容不动。
+	if err := os.Remove(importedPath); err != nil {
+		t.Fatal(err)
+	}
+	recPartialModified := httptest.NewRecorder()
+	restarted.handleMayhemItemSetsApply(recPartialModified, httptest.NewRequest(http.MethodPost, "/api/mayhem/item-sets/apply", strings.NewReader(`{"championId":145}`)))
+	if recPartialModified.Code != http.StatusOK {
+		t.Fatalf("partial modified conflict status=%d want 200 body=%s", recPartialModified.Code, recPartialModified.Body.String())
+	}
+	var respPartialMod mayhemItemSetsApplyResponse
+	if err := json.Unmarshal(recPartialModified.Body.Bytes(), &respPartialMod); err != nil {
+		t.Fatal(err)
+	}
+	if len(respPartialMod.Written) != 1 || respPartialMod.Written[0].Kind != "topWinRate" {
+		t.Fatalf("partial modified written=%+v want topWinRate", respPartialMod.Written)
+	}
+	if len(respPartialMod.Skipped) != 1 || respPartialMod.Skipped[0] != (mayhemItemSetSkipped{Kind: "topGames", Reason: "userModified"}) {
+		t.Fatalf("partial modified skipped=%+v want topGames userModified", respPartialMod.Skipped)
+	}
+	if got, err := os.ReadFile(topGamesPath); err != nil || string(got) != modifiedContent {
+		t.Fatalf("partial modified overwrote user file: got=%q err=%v", string(got), err)
+	}
+
+	// 2d. 写入另一英雄盖伦 86 触发跨英雄清理：
+	// 未被修改的助手文件 topWinRate 应被清理，而被用户改过的 topGames 绝不能被删！
 	recOther := httptest.NewRecorder()
 	restarted.handleMayhemItemSetsApply(recOther, httptest.NewRequest(http.MethodPost, "/api/mayhem/item-sets/apply", strings.NewReader(`{"championId":86,"kinds":["topGames"]}`)))
 	if recOther.Code != http.StatusOK {
 		t.Fatalf("apply 86 status=%d body=%s", recOther.Code, recOther.Body.String())
 	}
-	if got, err := os.ReadFile(importedPath); err != nil || string(got) != importedContent {
-		t.Fatalf("cleanup removed/altered unrecorded same-UID file: got=%q err=%v", string(got), err)
+	if _, err := os.Stat(importedPath); !os.IsNotExist(err) {
+		t.Fatalf("unmodified owned 145 topWinRate should be cleaned up, err=%v", err)
 	}
 	if got, err := os.ReadFile(topGamesPath); err != nil || string(got) != modifiedContent {
 		t.Fatalf("cleanup removed/altered user-modified file: got=%q err=%v", string(got), err)

@@ -1244,31 +1244,30 @@ func (a *app) applyMayhemItemSetsWithOptions(ctx context.Context, client *LCUCli
 		readyTargets = append(readyTargets, candidates[i])
 	}
 
+	totalConflicts := len(precheckConflicts)
 	if len(precheckConflicts) > 0 {
 		resp.Skipped = append(resp.Skipped, precheckConflicts...)
-		if source == "manual" {
-			// 手动写入在预检发现任意归属冲突时整批拒绝，保留全部磁盘文件并返回 409 conflict。
-			resp.Error = "conflict"
-			a.recordDiagnostic(map[string]any{
-				"event":          "mayhem_item_sets_conflict",
-				"source":         source,
-				"champion_id":    championID,
-				"conflict_count": len(precheckConflicts),
-			})
-			return resp, http.StatusConflict, location, &mayhemConflictError{err: errMayhemUserModified}
-		}
-		// 自动写入直接跳过冲突文件，绝不覆盖，其余未冲突套继续写入。
 		a.recordDiagnostic(map[string]any{
-			"event":          "mayhem_item_sets_auto_skip_conflict",
+			"event":          "mayhem_item_sets_conflict",
+			"source":         source,
 			"champion_id":    championID,
 			"conflict_count": len(precheckConflicts),
 		})
+		if len(readyTargets) == 0 {
+			if source == "manual" {
+				// 手动写入请求的全部可写 kind 均冲突：保留全部磁盘文件并返回 409 conflict。
+				resp.Error = "conflict"
+				return resp, http.StatusConflict, location, &mayhemConflictError{err: errMayhemUserModified}
+			}
+			// 自动写入全部冲突时直接跳过，不触碰用户文件。
+			return resp, http.StatusOK, location, nil
+		}
+		// 仅部分 kind 冲突：冲突项已记入 skipped(userModified) 保留原文件，其余未冲突项照常继续写入。
 	}
 
 	// 4. 逐套提交通过预检的目标；每成功一套立即写后回读并登记 manifest。
 	writtenUIDs := make(map[string]bool, len(readyTargets))
 	writeFailures := 0
-	commitConflicts := make([]mayhemItemSetSkipped, 0)
 
 	for _, target := range readyTargets {
 		if beforeWrite != nil {
@@ -1294,11 +1293,8 @@ func (a *app) applyMayhemItemSetsWithOptions(ctx context.Context, client *LCUCli
 		}
 		if commitErr != nil {
 			if errors.Is(commitErr, errMayhemUserModified) {
-				if len(resp.Written) > 0 {
-					resp.Failed = append(resp.Failed, mayhemItemSetFailed{Kind: target.kind, Reason: "userModified"})
-				} else {
-					commitConflicts = append(commitConflicts, mayhemItemSetSkipped{Kind: target.kind, Reason: "userModified"})
-				}
+				totalConflicts++
+				resp.Skipped = append(resp.Skipped, mayhemItemSetSkipped{Kind: target.kind, Reason: "userModified"})
 				a.recordDiagnostic(map[string]any{
 					"event":       "mayhem_item_sets_commit_conflict",
 					"source":      source,
@@ -1346,13 +1342,9 @@ func (a *app) applyMayhemItemSetsWithOptions(ctx context.Context, client *LCUCli
 		resp.Written = append(resp.Written, mayhemItemSetWritten{Kind: target.kind, Title: target.set.Title})
 	}
 
-	if len(commitConflicts) > 0 {
-		resp.Skipped = append(resp.Skipped, commitConflicts...)
-	}
-
 	// 5. 根据实际写入结果决定返回状态码。
 	if len(resp.Written) == 0 {
-		if len(commitConflicts) > 0 && writeFailures == 0 {
+		if totalConflicts > 0 && writeFailures == 0 {
 			if source == "manual" {
 				resp.Error = "conflict"
 				return resp, http.StatusConflict, location, &mayhemConflictError{err: errMayhemUserModified}
