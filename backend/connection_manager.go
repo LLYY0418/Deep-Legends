@@ -266,6 +266,7 @@ func (a *app) runConnectedSession(ctx context.Context, client *LCUClient) error 
 	})
 	a.goSafe("summoner-keys-connect", func() { a.refreshSummonerKeys(sessionCtx, client) })
 	defer a.resetAutoConfig()
+	defer a.resetMayhemAutoItemSets()
 	a.prefetchSelfMayhemRating(client)
 	a.goSafe("connection_manager.platform", func() { a.recordDiagnostic(clientPlatformDiagnostic(client)) })
 	a.scheduleConnectionWork(sessionCtx, client, "connection_manager.settings-watch", false, func() { a.beginGameSettingsWatch(sessionCtx, client) })
@@ -330,6 +331,7 @@ func (a *app) runConnectedSession(ctx context.Context, client *LCUClient) error 
 				default:
 				}
 				a.goSafe("connection_manager.runConnectedSession.4", func() { a.primeGameplayState(sessionCtx, client) })
+				a.triggerMayhemAutoItemSet(sessionCtx, client)
 				a.scheduleConnectionWork(sessionCtx, client, "connection_manager.watch", false, func() { a.primeWatchState(client) })
 				a.warmSGPTokens(sessionCtx, client)
 			}, func(event LCUEvent) {
@@ -340,6 +342,7 @@ func (a *app) runConnectedSession(ctx context.Context, client *LCUClient) error 
 					a.sgp.observeTokenEvent(client, event)
 					a.observeClientCatalogVersion(client, event)
 					a.observeAutoConfigEvent(sessionCtx, client, event)
+					a.observeMayhemAutoItemSetEvent(sessionCtx, client, event)
 					a.observeArenaSelfFameEvent(client, event)
 				}
 				if currentTokenClient {
@@ -515,6 +518,7 @@ func (a *app) runConnectedSession(ctx context.Context, client *LCUClient) error 
 			}
 		case <-champSelectPoll.ticks:
 			a.triggerAutoConfig(sessionCtx, client)
+			a.triggerMayhemAutoItemSet(sessionCtx, client)
 			if !champSelectPoll.sync(a, client) {
 				continue
 			}
