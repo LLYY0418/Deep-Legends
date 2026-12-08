@@ -107,17 +107,97 @@ func champSelectSubsetIDs(raw []byte) ([]int64, string) {
 	return ids, shape
 }
 
-func (r *watchRunner) champSelectSubsetRead(ctx context.Context, client *LCUClient, path string) ([]int64, error) {
+// readChampSelectSubsetAt 从指定 LCU 路径读取并解析可选英雄子集，返回有效 ID 列表、状态码与解析结果。
+func readChampSelectSubsetAt(ctx context.Context, client *LCUClient, path string) ([]int64, int64, string, error) {
 	var status atomic.Int64
 	raw, err := client.GetBytesContext(context.WithValue(ctx, lcuResponseStatusKey{}, &status), path)
 	ids, parsed := champSelectSubsetIDs(raw)
 	if err != nil {
 		parsed = "read-" + diagnosticErrorKind(err)
 	}
-	valid := err == nil && status.Load() == http.StatusOK && ids != nil
-	r.record(map[string]any{"event": "subset_probe", "path": path, "status_code": status.Load(), "parse_result": parsed, "id_count": len(ids), "valid": valid})
+	code := status.Load()
+	valid := err == nil && code == http.StatusOK && ids != nil
 	if !valid {
-		return nil, errors.New("subset response unavailable")
+		return nil, code, parsed, errors.New("subset response unavailable")
+	}
+	return ids, code, parsed, nil
+}
+
+// discoverChampSelectSubsetPaths 按 /help 匹配优先、固定候选路径兜底的顺序构造子集探测路径列表。
+func discoverChampSelectSubsetPaths(ctx context.Context, client *LCUClient) ([]string, []string, error) {
+	raw, helpErr := client.GetBytesContext(ctx, "/help")
+	helpPaths := champSelectSubsetHelpPaths(raw)
+	paths := append([]string{}, helpPaths...)
+	for _, candidate := range champSelectSubsetPaths {
+		if !slices.Contains(paths, candidate) {
+			paths = append(paths, candidate)
+		}
+	}
+	return paths, helpPaths, helpErr
+}
+
+// readChampSelectSubsetIDs 在 allowSubsetChampionPicks 为真时按客户端缓存探测并读取自己可选英雄子集；
+// 非子集模式或读取不可用时返回非 nil 空切片。
+func (a *app) readChampSelectSubsetIDs(ctx context.Context, client *LCUClient, session lcuChampSelectSession) []int64 {
+	if !session.AllowSubsetChampionPicks || client == nil {
+		return []int64{}
+	}
+	s := &a.champLite
+	s.mu.Lock()
+	if s.subsetClient != client {
+		s.subsetClient = client
+		s.subsetGameID = session.GameID
+		s.subsetEndpoint = ""
+		s.subsetDiscovered = false
+	} else if s.subsetDiscovered && s.subsetEndpoint == "" && session.GameID != 0 && s.subsetGameID != session.GameID {
+		s.subsetGameID = session.GameID
+		s.subsetDiscovered = false
+	}
+	path, discovered := s.subsetEndpoint, s.subsetDiscovered
+	s.mu.Unlock()
+
+	if discovered {
+		if path == "" {
+			return []int64{}
+		}
+		ids, _, _, err := readChampSelectSubsetAt(ctx, client, path)
+		if err != nil || ids == nil {
+			return []int64{}
+		}
+		return ids
+	}
+
+	paths, _, _ := discoverChampSelectSubsetPaths(ctx, client)
+	var foundPath string
+	var foundIDs []int64
+	for _, candidate := range paths {
+		ids, _, _, err := readChampSelectSubsetAt(ctx, client, candidate)
+		if err == nil {
+			foundPath = candidate
+			foundIDs = ids
+			break
+		}
+	}
+	if ctx.Err() == nil {
+		s.mu.Lock()
+		if s.subsetClient == client {
+			s.subsetEndpoint = foundPath
+			s.subsetDiscovered = true
+			s.subsetGameID = session.GameID
+		}
+		s.mu.Unlock()
+	}
+	if foundIDs == nil {
+		return []int64{}
+	}
+	return foundIDs
+}
+
+func (r *watchRunner) champSelectSubsetRead(ctx context.Context, client *LCUClient, path string) ([]int64, error) {
+	ids, code, parsed, err := readChampSelectSubsetAt(ctx, client, path)
+	r.record(map[string]any{"event": "subset_probe", "path": path, "status_code": code, "parse_result": parsed, "id_count": len(ids), "valid": err == nil})
+	if err != nil {
+		return nil, err
 	}
 	return ids, nil
 }
@@ -148,14 +228,8 @@ func (r *watchRunner) champSelectPickAvailability(ctx context.Context, client *L
 		}
 		return ids, path, nil
 	}
-	raw, helpErr := client.GetBytesContext(ctx, "/help")
-	paths := champSelectSubsetHelpPaths(raw)
-	r.record(map[string]any{"event": "subset_help_matches", "paths": append([]string{}, paths...), "result": diagnosticStageError(helpErr, "read")})
-	for _, candidate := range champSelectSubsetPaths {
-		if !slices.Contains(paths, candidate) {
-			paths = append(paths, candidate)
-		}
-	}
+	paths, helpPaths, helpErr := discoverChampSelectSubsetPaths(ctx, client)
+	r.record(map[string]any{"event": "subset_help_matches", "paths": append([]string{}, helpPaths...), "result": diagnosticStageError(helpErr, "read")})
 	var ids []int64
 	for _, candidate := range paths {
 		var err error

@@ -7,9 +7,17 @@ import (
 	"net/http"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 )
+
+// champSelectTimer 表示下发给前端的选人阶段计时器信息（无有效数据时省略）。
+type champSelectTimer struct {
+	Phase                   string `json:"phase"`
+	AdjustedTimeLeftInPhase int64  `json:"adjustedTimeLeftInPhase"`
+	InternalNowInEpochMs    int64  `json:"internalNowInEpochMs"`
+}
 
 // Deliberately independent from gameplayPlayer: no player name, ref or identity
 // may enter this fast channel, including when LCU exposes obfuscated identities.
@@ -32,19 +40,65 @@ type champSelectLite struct {
 	LocalPlayerCellID *int64                `json:"localPlayerCellId"`
 	Version           uint64                `json:"version"`
 	Cells             []champSelectLiteCell `json:"cells"`
+	BenchEnabled      bool                  `json:"benchEnabled"`
+	BenchChampionIDs  []int64               `json:"benchChampionIds"`
+	SubsetChampionIDs []int64               `json:"subsetChampionIds"`
+	Timer             *champSelectTimer     `json:"timer,omitempty"`
+	// subsetResolved 标记本次 lite 是否已完成可选子集探测，防止同步缓存校验时误清已有子集。
+	subsetResolved bool
 }
 type champSelectLiteState struct {
-	latestAt time.Time
-	mu       sync.Mutex
-	client   *LCUClient
-	latest   champSelectLite
-	samples  map[string][]int64
-	counts   map[string]int
-	maxima   map[string]int64
+	latestAt         time.Time
+	mu               sync.Mutex
+	client           *LCUClient
+	latest           champSelectLite
+	latestSig        string
+	subsetClient     *LCUClient
+	subsetGameID     int64
+	subsetEndpoint   string
+	subsetDiscovered bool
+	samples          map[string][]int64
+	counts           map[string]int
+	maxima           map[string]int64
+}
+
+func champSelectTimerFromLCU(t lcuChampSelectTimer) *champSelectTimer {
+	if strings.TrimSpace(t.Phase) == "" && t.AdjustedTimeLeftInPhase == 0 && t.InternalNowInEpochMs == 0 {
+		return nil
+	}
+	return &champSelectTimer{
+		Phase:                   t.Phase,
+		AdjustedTimeLeftInPhase: t.AdjustedTimeLeftInPhase,
+		InternalNowInEpochMs:    t.InternalNowInEpochMs,
+	}
+}
+
+func nonNilInt64Slice(ids []int64) []int64 {
+	if ids == nil {
+		return []int64{}
+	}
+	return ids
+}
+
+func sameOptionalInt64(a, b *int64) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
 }
 
 func champSelectLiteFromSession(session lcuChampSelectSession) champSelectLite {
-	value := champSelectLite{Type: "champselect-lite", GameID: session.GameID, LocalPlayerCellID: session.LocalPlayerCellID, Cells: []champSelectLiteCell{}}
+	value := champSelectLite{
+		Type:              "champselect-lite",
+		GameID:            session.GameID,
+		LocalPlayerCellID: session.LocalPlayerCellID,
+		Cells:             []champSelectLiteCell{},
+		BenchEnabled:      session.BenchEnabled,
+		BenchChampionIDs:  champSelectBenchIDs(session),
+		SubsetChampionIDs: []int64{},
+		Timer:             champSelectTimerFromLCU(session.Timer),
+		subsetResolved:    !session.AllowSubsetChampionPicks,
+	}
 	for team, players := range map[int64][]lcuChampSelectPlayer{100: session.MyTeam, 200: session.TheirTeam} {
 		for _, p := range players {
 			if p.CellID == nil {
@@ -60,9 +114,37 @@ func champSelectLiteFromSession(session lcuChampSelectSession) champSelectLite {
 	sort.Slice(value.Cells, func(i, j int) bool { return value.Cells[i].CellID < value.Cells[j].CellID })
 	return value
 }
-func (v champSelectLite) signature() string { raw, _ := json.Marshal(v.Cells); return string(raw) }
+
+type champSelectSignaturePayload struct {
+	Cells             []champSelectLiteCell `json:"cells"`
+	BenchEnabled      bool                  `json:"benchEnabled"`
+	BenchChampionIDs  []int64               `json:"benchChampionIds"`
+	SubsetChampionIDs []int64               `json:"subsetChampionIds"`
+	Timer             *champSelectTimer     `json:"timer,omitempty"`
+}
+
+func (v champSelectLite) signature() string {
+	cells := v.Cells
+	if cells == nil {
+		cells = []champSelectLiteCell{}
+	}
+	raw, _ := json.Marshal(champSelectSignaturePayload{
+		Cells:             cells,
+		BenchEnabled:      v.BenchEnabled,
+		BenchChampionIDs:  nonNilInt64Slice(v.BenchChampionIDs),
+		SubsetChampionIDs: nonNilInt64Slice(v.SubsetChampionIDs),
+		Timer:             v.Timer,
+	})
+	return string(raw)
+}
 func champSelectResponseSignature(v gameplayLiveResponse) string {
-	lite := champSelectLite{Cells: []champSelectLiteCell{}}
+	lite := champSelectLite{
+		Cells:             []champSelectLiteCell{},
+		BenchEnabled:      v.BenchEnabled,
+		BenchChampionIDs:  nonNilInt64Slice(v.BenchChampionIDs),
+		SubsetChampionIDs: nonNilInt64Slice(v.SubsetChampionIDs),
+		Timer:             v.Timer,
+	}
 	for _, p := range v.Players {
 		if p.CellID != nil {
 			lite.Cells = append(lite.Cells, champSelectLiteCell{p.ChampionName, *p.CellID, p.TeamID, p.ChampionID, p.ChampionPickIntent, p.ChampionLocked, p.Position, p.Spell1ID, p.Spell2ID})
@@ -74,6 +156,19 @@ func champSelectResponseSignature(v gameplayLiveResponse) string {
 func mergeChampSelectLite(v gameplayLiveResponse, lite champSelectLite) gameplayLiveResponse {
 	if v.Phase != "ChampSelect" || v.GameID != lite.GameID {
 		return v
+	}
+	v.BenchEnabled = lite.BenchEnabled
+	v.BenchChampionIDs = append([]int64{}, nonNilInt64Slice(lite.BenchChampionIDs)...)
+	if lite.subsetResolved {
+		v.SubsetChampionIDs = append([]int64{}, nonNilInt64Slice(lite.SubsetChampionIDs)...)
+	} else {
+		v.SubsetChampionIDs = append([]int64{}, nonNilInt64Slice(v.SubsetChampionIDs)...)
+	}
+	if lite.Timer != nil {
+		timerCopy := *lite.Timer
+		v.Timer = &timerCopy
+	} else {
+		v.Timer = nil
 	}
 	v.Players = append([]gameplayLivePlayer(nil), v.Players...)
 	for i, p := range v.Players {
@@ -161,25 +256,37 @@ func (a *app) runChampSelectLitePump(ctx context.Context, client *LCUClient, eve
 		}
 	}
 }
-func (a *app) publishChampSelectLite(ctx context.Context, client *LCUClient, arrived time.Time) {
+func (a *app) publishChampSelectLite(ctx context.Context, client *LCUClient, arrived time.Time) bool {
 	readCtx, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
 	var session lcuChampSelectSession
 	if client.RequestJSON(readCtx, http.MethodGet, champSelectAPI+"/session", nil, &session) != nil || ctx.Err() != nil {
-		return
+		return false
 	}
 	lite := champSelectLiteFromSession(session)
+	if session.AllowSubsetChampionPicks {
+		lite.SubsetChampionIDs = a.readChampSelectSubsetIDs(readCtx, client, session)
+		lite.subsetResolved = true
+	}
+	sig := lite.signature()
 	s := &a.champLite
 	s.mu.Lock()
+	// 变更检测纳入 cells/benchEnabled/benchChampionIds/subsetChampionIds/timer，
+	// 任一字段变化即推送新版本，完全无变化时跳过冗余 SSE。
+	if s.client == client && s.latest.Version > 0 && s.latest.GameID == lite.GameID && sameOptionalInt64(s.latest.LocalPlayerCellID, lite.LocalPlayerCellID) && s.latestSig == sig {
+		s.mu.Unlock()
+		return false
+	}
 	lite.Version = s.latest.Version + 1
 	lite.EventAtMS = arrived.UnixMilli()
 	lite.SentAtMS = time.Now().UnixMilli()
-	s.client, s.latest, s.latestAt = client, lite, time.Now()
+	s.client, s.latest, s.latestSig, s.latestAt = client, lite, sig, time.Now()
 	s.mu.Unlock()
 	raw, _ := json.Marshal(lite)
 	a.broadcastEvent(string(raw))
 	a.noteChampSelectLatency("event_to_sse", time.Since(arrived).Milliseconds())
 	a.prewarmArenaSession(ctx, client, session)
+	return true
 }
 func (a *app) noteChampSelectLatency(stage string, ms int64) {
 	s := &a.champLite
