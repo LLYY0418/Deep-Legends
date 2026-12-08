@@ -10,7 +10,7 @@ import (
 
 // aramkitSingleAugmentsMemoryCap 限制进程内常驻的已解析单英雄条件出装个数，
 // 磁盘仍按 dataPath 长期缓存；避免连续切换大量英雄时内存无界增长。
-const aramkitSingleAugmentsMemoryCap = 16
+const aramkitSingleAugmentsMemoryCap = 4
 
 // aramkitSingleAugmentBuild 对应 ARAMKit `{id}-single-augments.json` 中 builds 数组的单条记录，
 // 描述该英雄拿到指定海克斯后的条件出装流派（archetypes -> profiles -> routes）。
