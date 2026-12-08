@@ -202,6 +202,15 @@ func (a *app) cachedGameplayLive(ctx context.Context, client *LCUClient, current
 			valid = client.RequestJSON(ctx, http.MethodGet, champSelectAPI+"/session", nil, &session) == nil && session.GameID == response.GameID
 			if valid {
 				lite := champSelectLiteFromSession(session)
+				if session.AllowSubsetChampionPicks {
+					if ids, resolved := a.readChampSelectSubsetIDsWithStatus(ctx, client, session); resolved {
+						lite.SubsetChampionIDs = ids
+						lite.subsetResolved = true
+					} else {
+						// 子集探测或读取临时失败时沿用缓存快照中的已有子集，避免签名误判与清空先前数据。
+						lite.SubsetChampionIDs = append([]int64{}, nonNilInt64Slice(response.SubsetChampionIDs)...)
+					}
+				}
 				// A changed cell signature expires the assembled selection fields,
 				// retaining the already loaded per-player ranks and histories.
 				if champSelectResponseSignature(response) != lite.signature() {

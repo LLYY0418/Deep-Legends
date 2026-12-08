@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"math"
 	"net/http"
 	"sort"
 	"strconv"
@@ -19,10 +20,12 @@ const (
 )
 
 // MayhemChampSelectChampion 表示选人阶段单个英雄的海斗排行数据。
+// Rank 为 ARAMKit 全英雄排行名次（1 为最好，0 表示无排名数据）。
 type MayhemChampSelectChampion struct {
 	Tier    string  `json:"tier"`
 	WinRate float64 `json:"winRate"`
 	Games   int     `json:"games"`
+	Rank    int     `json:"rank"`
 }
 
 // MayhemChampSelectSwap 表示用备选席英雄替换 self 后的团队强度评估。
@@ -80,6 +83,12 @@ func parseMayhemSelfChampionID(raw string) (int, error) {
 	return id, nil
 }
 
+// hasValidMayhemWinRate 判断给定英雄在胜率映射中是否存在有效 (0, 1) 排行胜率。
+func hasValidMayhemWinRate(winRates map[int]float64, id int) bool {
+	wr, ok := winRates[id]
+	return ok && !math.IsNaN(wr) && !math.IsInf(wr, 0) && wr > 0 && wr < 1
+}
+
 // buildMayhemChampSelectInsight 纯函数组装选人洞察结果，便于离线夹具与单元测试复用。
 func buildMayhemChampSelectInsight(
 	patch string,
@@ -122,10 +131,15 @@ func buildMayhemChampSelectInsight(
 		if wr < 0 || wr > 1 || row.Play <= 0 {
 			return
 		}
+		rank := row.Rank
+		if rank < 0 {
+			rank = 0
+		}
 		champions[key] = MayhemChampSelectChampion{
 			Tier:    strings.TrimSpace(row.Grade),
 			WinRate: wr,
 			Games:   row.Play,
+			Rank:    rank,
 		}
 	}
 	for _, id := range uniqueTeam {
@@ -140,7 +154,8 @@ func buildMayhemChampSelectInsight(
 
 	currentTeam := computeMayhemTeamStrength(uniqueTeam, winRates, duos, dist)
 	swaps := []MayhemChampSelectSwap{}
-	if self > 0 && selfIdx >= 0 && len(bench) > 0 {
+	// 证据不足明确降级：self 缺失排行胜率数据时不按 50% 基准推断，swaps 直接返回空数组。
+	if self > 0 && selfIdx >= 0 && hasValidMayhemWinRate(winRates, self) && len(bench) > 0 {
 		seenBench := make(map[int]bool, len(bench))
 		candidate := make([]int, len(uniqueTeam))
 		for _, benchID := range bench {
@@ -148,7 +163,7 @@ func buildMayhemChampSelectInsight(
 				continue
 			}
 			// 证据不足明确降级：无排行胜率数据的备选英雄不按 50% 推断值参与更强替换推荐。
-			if _, ok := winRates[benchID]; !ok {
+			if !hasValidMayhemWinRate(winRates, benchID) {
 				continue
 			}
 			seenBench[benchID] = true

@@ -417,3 +417,402 @@ func TestR325CachedGameplayLiveMergesBenchAndTimerWithoutReloadingHistory(t *tes
 		t.Fatalf("cached live unexpectedly reloaded history: before=%d after=%d", beforeHistories, historyCalls.Load())
 	}
 }
+
+func TestR325ChampSelectLiteTimerMillisDoNotEmitDuplicateEvent(t *testing.T) {
+	// 1. 直接核验 signature()：仅毫秒字段变化签名不变；Timer 有无切换与 Phase 变化签名必变。
+	base := champSelectLite{
+		Cells:             []champSelectLiteCell{{CellID: 0, Team: 100, ChampionID: 145, Locked: true}},
+		BenchEnabled:      true,
+		BenchChampionIDs:  []int64{157},
+		SubsetChampionIDs: []int64{145, 51},
+		Timer: &champSelectTimer{
+			Phase:                   "PLANNING",
+			AdjustedTimeLeftInPhase: 30000,
+			InternalNowInEpochMs:    1733660000000,
+		},
+	}
+	millisChanged := base
+	millisChanged.Timer = &champSelectTimer{
+		Phase:                   "PLANNING",
+		AdjustedTimeLeftInPhase: 29850,
+		InternalNowInEpochMs:    1733660000150,
+	}
+	if base.signature() != millisChanged.signature() {
+		t.Fatalf("signature changed on timer millisecond tick: %s vs %s", base.signature(), millisChanged.signature())
+	}
+	phaseChanged := base
+	phaseChanged.Timer = &champSelectTimer{
+		Phase:                   "FINALIZATION",
+		AdjustedTimeLeftInPhase: 29850,
+		InternalNowInEpochMs:    1733660000150,
+	}
+	if base.signature() == phaseChanged.signature() {
+		t.Fatal("signature must change when timer.phase changes")
+	}
+	timerNil := base
+	timerNil.Timer = nil
+	timerEmptyPhase := base
+	timerEmptyPhase.Timer = &champSelectTimer{Phase: "", AdjustedTimeLeftInPhase: 5000}
+	if timerNil.signature() == timerEmptyPhase.signature() {
+		t.Fatal("signature must distinguish Timer==nil from Timer!=nil")
+	}
+
+	// 2. 端到端验证 publishChampSelectLite：仅 timer 毫秒变化不产生新事件，phase/有无切换仍推送完整 timer。
+	var mu sync.Mutex
+	localCell := int64(0)
+	session := lcuChampSelectSession{
+		GameID:            32505,
+		QueueID:           2400,
+		LocalPlayerCellID: &localCell,
+		BenchEnabled:      true,
+		BenchChampions:    []lcuChampSelectBenchChampion{{ChampionID: 157}},
+		Timer: lcuChampSelectTimer{
+			Phase:                   "PLANNING",
+			AdjustedTimeLeftInPhase: 30000,
+			InternalNowInEpochMs:    1733660000000,
+		},
+		MyTeam: []lcuChampSelectPlayer{{CellID: &localCell, ChampionID: 145}},
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		s := session
+		mu.Unlock()
+		if r.URL.Path == "/lol-champ-select/v1/session" {
+			_ = json.NewEncoder(w).Encode(s)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer server.Close()
+
+	client := &LCUClient{baseURL: server.URL, token: "fixture", http: server.Client()}
+	subscriber := make(chan string, 16)
+	a := &app{eventSubscribers: map[chan string]struct{}{subscriber: {}}}
+
+	if !a.publishChampSelectLite(context.Background(), client, time.Now()) {
+		t.Fatal("expected initial publishChampSelectLite broadcast")
+	}
+	<-subscriber
+
+	// 连续两次仅变化毫秒级计时字段 -> 必须跳过推送，不产生新 SSE 事件。
+	for i := 1; i <= 2; i++ {
+		mu.Lock()
+		session.Timer.AdjustedTimeLeftInPhase -= 150
+		session.Timer.InternalNowInEpochMs += 150
+		mu.Unlock()
+		if a.publishChampSelectLite(context.Background(), client, time.Now()) {
+			t.Fatalf("tick %d: timer millisecond change must not emit duplicate event", i)
+		}
+		select {
+		case msg := <-subscriber:
+			t.Fatalf("tick %d: unexpected SSE event emitted: %s", i, msg)
+		default:
+		}
+	}
+
+	// Timer.Phase 切换 -> 必须产生新事件，且响应体保留完整毫秒级字段。
+	mu.Lock()
+	session.Timer.Phase = "FINALIZATION"
+	session.Timer.AdjustedTimeLeftInPhase = 12345
+	session.Timer.InternalNowInEpochMs = 1733660017655
+	mu.Unlock()
+	if !a.publishChampSelectLite(context.Background(), client, time.Now()) {
+		t.Fatal("timer phase change must emit new event")
+	}
+	var v2 champSelectLite
+	if err := json.Unmarshal([]byte(<-subscriber), &v2); err != nil {
+		t.Fatal(err)
+	}
+	if v2.Version != 2 || v2.Timer == nil || v2.Timer.Phase != "FINALIZATION" || v2.Timer.AdjustedTimeLeftInPhase != 12345 || v2.Timer.InternalNowInEpochMs != 1733660017655 {
+		t.Fatalf("unexpected v2 timer payload: %+v", v2.Timer)
+	}
+
+	// Timer 变为 nil -> 必须产生新事件且省略 timer 字段。
+	mu.Lock()
+	session.Timer = lcuChampSelectTimer{}
+	mu.Unlock()
+	if !a.publishChampSelectLite(context.Background(), client, time.Now()) {
+		t.Fatal("timer becoming nil must emit new event")
+	}
+	rawV3 := <-subscriber
+	if strings.Contains(rawV3, `"timer"`) {
+		t.Fatalf("expected omitted timer in v3 SSE, got %s", rawV3)
+	}
+}
+
+func TestR325ChampSelectSubsetTransientBackoffNotFoundAndGameIDTransition(t *testing.T) {
+	t.Run("临时错误按退避重试不负缓存_恢复后拿到子集且后续读取失败不覆盖先前子集", func(t *testing.T) {
+		var mu sync.Mutex
+		mode := "500"
+		var probeCalls atomic.Int32
+		localCell := int64(0)
+		session := lcuChampSelectSession{
+			GameID:                   32510,
+			QueueID:                  2400,
+			LocalPlayerCellID:        &localCell,
+			AllowSubsetChampionPicks: true,
+			MyTeam:                   []lcuChampSelectPlayer{{CellID: &localCell, ChampionID: 145}},
+		}
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			curMode := mode
+			s := session
+			mu.Unlock()
+			switch r.URL.Path {
+			case "/lol-champ-select/v1/session":
+				_ = json.NewEncoder(w).Encode(s)
+			case "/help":
+				io.WriteString(w, `{}`)
+			case champSelectSubsetPaths[0]:
+				probeCalls.Add(1)
+				if curMode == "500" {
+					w.WriteHeader(http.StatusInternalServerError)
+					return
+				}
+				io.WriteString(w, `[145,222]`)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer server.Close()
+
+		client := &LCUClient{baseURL: server.URL, token: "fixture", http: server.Client()}
+		subscriber := make(chan string, 16)
+		a := &app{eventSubscribers: map[chan string]struct{}{subscriber: {}}}
+		t0 := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+
+		// 1. 首次 500 临时错误：不负缓存，返回 resolved=false。
+		ids, resolved := a.readChampSelectSubsetIDsAt(context.Background(), client, session, t0)
+		if resolved || len(ids) != 0 || probeCalls.Load() != 1 {
+			t.Fatalf("first transient failure: ids=%v resolved=%v calls=%d", ids, resolved, probeCalls.Load())
+		}
+		// 2. 退避期内(+200ms)：跳过请求，不发 HTTP 探测。
+		ids, resolved = a.readChampSelectSubsetIDsAt(context.Background(), client, session, t0.Add(200*time.Millisecond))
+		if resolved || len(ids) != 0 || probeCalls.Load() != 1 {
+			t.Fatalf("during first backoff: ids=%v resolved=%v calls=%d", ids, resolved, probeCalls.Load())
+		}
+		// 3. 首次退避到期(+1s)：重试仍 500，进入第 2 级指数退避(2s)。
+		ids, resolved = a.readChampSelectSubsetIDsAt(context.Background(), client, session, t0.Add(champSelectSubsetRetryBase))
+		if resolved || len(ids) != 0 || probeCalls.Load() != 2 {
+			t.Fatalf("second transient failure: ids=%v resolved=%v calls=%d", ids, resolved, probeCalls.Load())
+		}
+		// 4. 第 2 级退避期内(+1s + 1500ms)：跳过请求。
+		ids, resolved = a.readChampSelectSubsetIDsAt(context.Background(), client, session, t0.Add(champSelectSubsetRetryBase+1500*time.Millisecond))
+		if resolved || probeCalls.Load() != 2 {
+			t.Fatalf("during second backoff: resolved=%v calls=%d", resolved, probeCalls.Load())
+		}
+		// 5. 第 2 级退避到期(+1s + 2s)，服务端恢复 200：重试成功拿到子集并缓存端点。
+		mu.Lock()
+		mode = "ok"
+		mu.Unlock()
+		ids, resolved = a.readChampSelectSubsetIDsAt(context.Background(), client, session, t0.Add(3*champSelectSubsetRetryBase))
+		if !resolved || !reflect.DeepEqual(ids, []int64{145, 222}) || probeCalls.Load() != 3 {
+			t.Fatalf("after recovery: ids=%v resolved=%v calls=%d", ids, resolved, probeCalls.Load())
+		}
+
+		// 6. 通过 publishChampSelectLite 推送有效子集 v1；随后子集端点临时 500，
+		// 不得置 subsetResolved=true 覆盖先前子集，也不得推送空子集 SSE。
+		if !a.publishChampSelectLite(context.Background(), client, time.Now()) {
+			t.Fatal("expected initial publishChampSelectLite v1 with [145,222]")
+		}
+		var v1 champSelectLite
+		if err := json.Unmarshal([]byte(<-subscriber), &v1); err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(v1.SubsetChampionIDs, []int64{145, 222}) {
+			t.Fatalf("v1 subset=%v want [145 222]", v1.SubsetChampionIDs)
+		}
+		mu.Lock()
+		mode = "500"
+		mu.Unlock()
+		if a.publishChampSelectLite(context.Background(), client, time.Now()) {
+			t.Fatal("transient subset read failure must not emit SSE overwriting previous subset")
+		}
+		a.champLite.mu.Lock()
+		latestSubset := append([]int64{}, a.champLite.latest.SubsetChampionIDs...)
+		a.champLite.mu.Unlock()
+		if !reflect.DeepEqual(latestSubset, []int64{145, 222}) {
+			t.Fatalf("latest cached subset overwritten on transient read failure: got %v want [145 222]", latestSubset)
+		}
+	})
+
+	t.Run("所有候选端点明确返回404时负缓存同局不再重探", func(t *testing.T) {
+		var probeCalls atomic.Int32
+		session := lcuChampSelectSession{GameID: 32511, AllowSubsetChampionPicks: true}
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/help":
+				io.WriteString(w, `{}`)
+			default:
+				probeCalls.Add(1)
+				http.NotFound(w, r)
+			}
+		}))
+		defer server.Close()
+
+		client := &LCUClient{baseURL: server.URL, token: "fixture", http: server.Client()}
+		a := &app{}
+		t0 := time.Date(2026, 12, 8, 12, 5, 0, 0, time.UTC)
+
+		ids, resolved := a.readChampSelectSubsetIDsAt(context.Background(), client, session, t0)
+		if !resolved || len(ids) != 0 || probeCalls.Load() != int32(len(champSelectSubsetPaths)) {
+			t.Fatalf("first 404 probe: ids=%v resolved=%v calls=%d", ids, resolved, probeCalls.Load())
+		}
+		// 同局后续调用（即使过了很久）命中负缓存，不再发任何子集探测请求。
+		ids, resolved = a.readChampSelectSubsetIDsAt(context.Background(), client, session, t0.Add(time.Minute))
+		if !resolved || len(ids) != 0 || probeCalls.Load() != int32(len(champSelectSubsetPaths)) {
+			t.Fatalf("negative cache not applied on 404: ids=%v resolved=%v calls=%d", ids, resolved, probeCalls.Load())
+		}
+	})
+
+	t.Run("初期GameID为0负缓存或临时失败后_变为非零必须重新探测拿到子集", func(t *testing.T) {
+		for _, initialMode := range []string{"404", "500"} {
+			t.Run("initial_"+initialMode, func(t *testing.T) {
+				var mu sync.Mutex
+				mode := initialMode
+				var probeCalls atomic.Int32
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					mu.Lock()
+					curMode := mode
+					mu.Unlock()
+					switch r.URL.Path {
+					case "/help":
+						io.WriteString(w, `{}`)
+					case champSelectSubsetPaths[0]:
+						probeCalls.Add(1)
+						switch curMode {
+						case "404":
+							http.NotFound(w, r)
+						case "500":
+							w.WriteHeader(http.StatusInternalServerError)
+						default:
+							io.WriteString(w, `[145,51]`)
+						}
+					default:
+						http.NotFound(w, r)
+					}
+				}))
+				defer server.Close()
+
+				client := &LCUClient{baseURL: server.URL, token: "fixture", http: server.Client()}
+				a := &app{}
+				t0 := time.Date(2026, 12, 8, 12, 10, 0, 0, time.UTC)
+
+				// 初期 GameID=0 探测失败（404 负缓存或 500 临时失败进入退避）。
+				earlySession := lcuChampSelectSession{GameID: 0, AllowSubsetChampionPicks: true}
+				ids, resolved := a.readChampSelectSubsetIDsAt(context.Background(), client, earlySession, t0)
+				if len(ids) != 0 || probeCalls.Load() != 1 {
+					t.Fatalf("initial GameID=0 (%s): ids=%v resolved=%v calls=%d", initialMode, ids, resolved, probeCalls.Load())
+				}
+				if initialMode == "404" && !resolved {
+					t.Fatal("initial 404 should resolve as negative cache while GameID==0")
+				}
+				if initialMode == "500" && resolved {
+					t.Fatal("initial 500 must not resolve or negative-cache")
+				}
+
+				// 仅过 100ms（500 仍在退避期、404 仍在负缓存），GameID 从 0 变为非零且服务端就绪 -> 必须立刻重探并拿到子集。
+				mu.Lock()
+				mode = "ok"
+				mu.Unlock()
+				activeSession := lcuChampSelectSession{GameID: 32512, AllowSubsetChampionPicks: true}
+				ids, resolved = a.readChampSelectSubsetIDsAt(context.Background(), client, activeSession, t0.Add(100*time.Millisecond))
+				if !resolved || !reflect.DeepEqual(ids, []int64{145, 51}) || probeCalls.Load() != 2 {
+					t.Fatalf("GameID 0->32512 (%s) must reprobe immediately: ids=%v resolved=%v calls=%d", initialMode, ids, resolved, probeCalls.Load())
+				}
+			})
+		}
+	})
+}
+
+func TestR325CachedGameplayLiveRefreshesAndPreservesSubset(t *testing.T) {
+	var mu sync.Mutex
+	var historyCalls atomic.Int32
+	localCell := int64(0)
+	session := lcuChampSelectSession{
+		GameID:                   32513,
+		QueueID:                  2400,
+		LocalPlayerCellID:        &localCell,
+		AllowSubsetChampionPicks: true,
+		BenchEnabled:             true,
+		BenchChampions:           []lcuChampSelectBenchChampion{{ChampionID: 157}},
+		Timer: lcuChampSelectTimer{
+			Phase:                   "PLANNING",
+			AdjustedTimeLeftInPhase: 30000,
+			InternalNowInEpochMs:    1733660000100,
+		},
+		MyTeam: []lcuChampSelectPlayer{{CellID: &localCell, ChampionID: 145, PUUID: "r325-subset-cache-puuid"}},
+	}
+	subsetStatus := http.StatusOK
+	subsetBody := `[145,51]`
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		s := session
+		code := subsetStatus
+		body := subsetBody
+		mu.Unlock()
+		switch {
+		case r.URL.Path == "/lol-gameflow/v1/session":
+			http.NotFound(w, r)
+		case r.URL.Path == "/lol-lobby/v2/lobby":
+			io.WriteString(w, `{"gameConfig":{"queueId":2400,"mapId":12,"gameMode":"KIWI"}}`)
+		case r.URL.Path == "/lol-champ-select/v1/session":
+			_ = json.NewEncoder(w).Encode(s)
+		case r.URL.Path == "/lol-champ-select/v1/current-champion":
+			io.WriteString(w, `145`)
+		case r.URL.Path == "/help":
+			io.WriteString(w, `{}`)
+		case r.URL.Path == champSelectSubsetPaths[0]:
+			if code != http.StatusOK {
+				w.WriteHeader(code)
+				return
+			}
+			io.WriteString(w, body)
+		case strings.HasPrefix(r.URL.Path, "/lol-summoner/v2/summoners/puuid/"):
+			_ = json.NewEncoder(w).Encode(Summoner{PUUID: "r325-subset-cache-puuid", GameName: "Subset", TagLine: "CN1"})
+		case strings.HasPrefix(r.URL.Path, "/lol-ranked/"):
+			io.WriteString(w, `{"queues":[]}`)
+		case strings.HasPrefix(r.URL.Path, "/lol-match-history/"):
+			historyCalls.Add(1)
+			io.WriteString(w, `{"games":{"gameCount":0,"games":[]}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	client := &LCUClient{baseURL: server.URL, token: "fixture", http: server.Client()}
+	self := Summoner{PUUID: "r325-subset-cache-puuid", GameName: "Subset", TagLine: "CN1"}
+	a := &app{}
+
+	first := a.cachedGameplayLive(context.Background(), client, self, "ChampSelect")
+	if !reflect.DeepEqual(first.SubsetChampionIDs, []int64{145, 51}) {
+		t.Fatalf("initial subset=%v want [145 51]", first.SubsetChampionIDs)
+	}
+	beforeHistories := historyCalls.Load()
+
+	// 1. 3 秒缓存期内仅子集变化：刷新 SubsetChampionIDs，不重拉历史战绩。
+	mu.Lock()
+	subsetBody = `[145,99]`
+	mu.Unlock()
+	second := a.cachedGameplayLive(context.Background(), client, self, "ChampSelect")
+	if !reflect.DeepEqual(second.SubsetChampionIDs, []int64{145, 99}) {
+		t.Fatalf("cached live did not refresh subsetChampionIds: got %v want [145 99]", second.SubsetChampionIDs)
+	}
+	if historyCalls.Load() != beforeHistories {
+		t.Fatalf("cached live reloaded history on subset refresh: before=%d after=%d", beforeHistories, historyCalls.Load())
+	}
+
+	// 2. 3 秒缓存期内子集端点临时 500：保留缓存中的既有子集 [145, 51]，不被误清空。
+	mu.Lock()
+	subsetStatus = http.StatusInternalServerError
+	mu.Unlock()
+	third := a.cachedGameplayLive(context.Background(), client, self, "ChampSelect")
+	if !reflect.DeepEqual(third.SubsetChampionIDs, []int64{145, 51}) {
+		t.Fatalf("cached live lost subsetChampionIds on transient 500: got %v want [145 51]", third.SubsetChampionIDs)
+	}
+	if historyCalls.Load() != beforeHistories {
+		t.Fatalf("cached live reloaded history on transient subset error: before=%d after=%d", beforeHistories, historyCalls.Load())
+	}
+}

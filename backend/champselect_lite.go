@@ -57,6 +57,8 @@ type champSelectLiteState struct {
 	subsetGameID     int64
 	subsetEndpoint   string
 	subsetDiscovered bool
+	subsetFailCount  int
+	subsetRetryAfter time.Time
 	samples          map[string][]int64
 	counts           map[string]int
 	maxima           map[string]int64
@@ -115,12 +117,18 @@ func champSelectLiteFromSession(session lcuChampSelectSession) champSelectLite {
 	return value
 }
 
+// champSelectTimerSignature 仅纳入阶段名参与去重签名，忽略毫秒级倒计时与 epoch 时间戳，
+// 避免真实 LCU 每次读取都刷新毫秒值导致 SSE 去重失效。
+type champSelectTimerSignature struct {
+	Phase string `json:"phase"`
+}
+
 type champSelectSignaturePayload struct {
-	Cells             []champSelectLiteCell `json:"cells"`
-	BenchEnabled      bool                  `json:"benchEnabled"`
-	BenchChampionIDs  []int64               `json:"benchChampionIds"`
-	SubsetChampionIDs []int64               `json:"subsetChampionIds"`
-	Timer             *champSelectTimer     `json:"timer,omitempty"`
+	Cells             []champSelectLiteCell      `json:"cells"`
+	BenchEnabled      bool                       `json:"benchEnabled"`
+	BenchChampionIDs  []int64                    `json:"benchChampionIds"`
+	SubsetChampionIDs []int64                    `json:"subsetChampionIds"`
+	Timer             *champSelectTimerSignature `json:"timer,omitempty"`
 }
 
 func (v champSelectLite) signature() string {
@@ -128,12 +136,16 @@ func (v champSelectLite) signature() string {
 	if cells == nil {
 		cells = []champSelectLiteCell{}
 	}
+	var timerSig *champSelectTimerSignature
+	if v.Timer != nil {
+		timerSig = &champSelectTimerSignature{Phase: v.Timer.Phase}
+	}
 	raw, _ := json.Marshal(champSelectSignaturePayload{
 		Cells:             cells,
 		BenchEnabled:      v.BenchEnabled,
 		BenchChampionIDs:  nonNilInt64Slice(v.BenchChampionIDs),
 		SubsetChampionIDs: nonNilInt64Slice(v.SubsetChampionIDs),
-		Timer:             v.Timer,
+		Timer:             timerSig,
 	})
 	return string(raw)
 }
@@ -265,14 +277,20 @@ func (a *app) publishChampSelectLite(ctx context.Context, client *LCUClient, arr
 	}
 	lite := champSelectLiteFromSession(session)
 	if session.AllowSubsetChampionPicks {
-		lite.SubsetChampionIDs = a.readChampSelectSubsetIDs(readCtx, client, session)
-		lite.subsetResolved = true
+		if ids, resolved := a.readChampSelectSubsetIDsWithStatus(readCtx, client, session); resolved {
+			lite.SubsetChampionIDs = ids
+			lite.subsetResolved = true
+		}
 	}
-	sig := lite.signature()
 	s := &a.champLite
 	s.mu.Lock()
-	// 变更检测纳入 cells/benchEnabled/benchChampionIds/subsetChampionIds/timer，
-	// 任一字段变化即推送新版本，完全无变化时跳过冗余 SSE。
+	// 子集探测或读取临时失败时沿用同局已推送的子集列表，避免覆盖先前有效数据或误判签名变化。
+	if !lite.subsetResolved && s.client == client && s.latest.Version > 0 && s.latest.GameID == lite.GameID {
+		lite.SubsetChampionIDs = append([]int64{}, nonNilInt64Slice(s.latest.SubsetChampionIDs)...)
+	}
+	sig := lite.signature()
+	// 变更检测纳入 cells/benchEnabled/benchChampionIds/subsetChampionIds 与 timer(有无及 phase)，
+	// 忽略 timer 毫秒倒计时变化；任一有效字段变化即推送新版本，完全无变化时跳过冗余 SSE。
 	if s.client == client && s.latest.Version > 0 && s.latest.GameID == lite.GameID && sameOptionalInt64(s.latest.LocalPlayerCellID, lite.LocalPlayerCellID) && s.latestSig == sig {
 		s.mu.Unlock()
 		return false
