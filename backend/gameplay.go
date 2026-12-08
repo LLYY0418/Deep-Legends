@@ -4637,6 +4637,10 @@ type gameplayLiveResponse struct {
 	CurrentChampionID        int64                     `json:"currentChampionId,omitempty"`
 	ResolvedChampionID       int64                     `json:"resolvedChampionId,omitempty"`
 	ChampSelectNotice        string                    `json:"champSelectNotice,omitempty"`
+	BenchEnabled             bool                      `json:"benchEnabled"`
+	BenchChampionIDs         []int64                   `json:"benchChampionIds"`
+	SubsetChampionIDs        []int64                   `json:"subsetChampionIds"`
+	Timer                    *champSelectTimer         `json:"timer,omitempty"`
 	ArenaGroupingRetryable   bool                      `json:"arenaGroupingRetryable,omitempty"`
 	ArenaGroupingUnavailable bool                      `json:"arenaGroupingUnavailable,omitempty"`
 	ArenaMySquadNotice       string                    `json:"arenaMySquadNotice,omitempty"`
@@ -7434,6 +7438,7 @@ type lcuChampSelectBenchChampion struct {
 
 type lcuChampSelectTimer struct {
 	AdjustedTimeLeftInPhase int64  `json:"adjustedTimeLeftInPhase"`
+	InternalNowInEpochMs    int64  `json:"internalNowInEpochMs"`
 	Phase                   string `json:"phase"`
 	TotalTimeInPhase        int64  `json:"totalTimeInPhase"`
 }
@@ -7564,7 +7569,7 @@ func (a *app) handleGameplayLive(w http.ResponseWriter, r *http.Request) {
 	manualRefresh := r.URL.Query().Get("refresh") == "1"
 	var phase string
 	if err := client.RequestJSON(r.Context(), http.MethodGet, "/lol-gameflow/v1/gameflow-phase", nil, &phase); err != nil {
-		response := gameplayLiveResponse{Phase: "Unavailable", Capabilities: []EndpointCapability{gameplayCapabilityError("gameflow", "/lol-gameflow/v1/gameflow-phase", err)}}
+		response := gameplayLiveResponse{Phase: "Unavailable", BenchChampionIDs: []int64{}, SubsetChampionIDs: []int64{}, Capabilities: []EndpointCapability{gameplayCapabilityError("gameflow", "/lol-gameflow/v1/gameflow-phase", err)}}
 		if manualRefresh && !isCancellation(err) {
 			a.recordDiagnostic(map[string]any{
 				"event":                "live_manual_refresh_served",
@@ -7621,7 +7626,7 @@ func (a *app) loadGameplayLive(ctx context.Context, client *LCUClient, current S
 	if phase == "InProgress" {
 		a.noteArenaRecommendationInProgress()
 	}
-	response := gameplayLiveResponse{Phase: phase, Capabilities: []EndpointCapability{{Name: "gameflow", Path: "/lol-gameflow/v1/gameflow-phase", State: capabilityAvailable, Count: 1}}}
+	response := gameplayLiveResponse{Phase: phase, BenchChampionIDs: []int64{}, SubsetChampionIDs: []int64{}, Capabilities: []EndpointCapability{{Name: "gameflow", Path: "/lol-gameflow/v1/gameflow-phase", State: capabilityAvailable, Count: 1}}}
 	if phase != "ChampSelect" && phase != "InProgress" && phase != "GameStart" && phase != "Reconnect" {
 		a.stopMayhemSamplerForClient("gameflow-left", client)
 		a.clearArenaAllies()
@@ -7703,6 +7708,11 @@ func (a *app) loadGameplayLive(ctx context.Context, client *LCUClient, current S
 		}
 		if champSelectErr == nil {
 			response.champSelectObservedAt = time.Now()
+			// 同步选人阶段的备选席、可选子集与计时器，供前端对局页兜底消费。
+			response.BenchEnabled = champSelect.BenchEnabled
+			response.BenchChampionIDs = champSelectBenchIDs(champSelect)
+			response.SubsetChampionIDs = a.readChampSelectSubsetIDs(ctx, client, champSelect)
+			response.Timer = champSelectTimerFromLCU(champSelect.Timer)
 			a.recordChampSelectAutofillShape(champSelect.GameID, champSelect)
 			localPlayerCellID = champSelect.LocalPlayerCellID
 			beforeMerge := len(rawPlayers)
