@@ -765,6 +765,7 @@ func main() {
 	mux.HandleFunc("GET /api/champions/augments", a.authorized(a.handleChampionAugments))
 	mux.HandleFunc("GET /api/champions/augment-detail", a.authorized(a.handleChampionAugmentDetail))
 	mux.HandleFunc("GET /api/champions/augment-rarity", a.authorized(a.handleChampionAugmentRarity))
+	mux.HandleFunc("GET /api/mayhem/styles", a.authorized(a.handleMayhemStyles))
 	mux.HandleFunc("GET /api/champions/detail", a.authorized(a.handleChampionDetail))
 	mux.HandleFunc("GET /api/champions/mayhem-rsc-prefetch", a.authorized(a.handleMayhemRSCPrefetch))
 	mux.HandleFunc("GET /api/champions/arena-first-places", a.authorized(a.handleArenaFirstPlaces))
