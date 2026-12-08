@@ -1,0 +1,408 @@
+/* R325 T5：对局页「海克斯流派」区块按需样式。
+ * 复用现有对局页设计令牌，不依赖 champions.css，兼容暗色/浅色主题与宽窄布局。 */
+
+.mayhem-styles-section {
+  overflow: hidden;
+  margin-bottom: 12px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  container: mayhem-styles / inline-size;
+}
+
+.mayhem-styles-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 14px;
+  border-bottom: 1px solid var(--line);
+}
+
+.mayhem-styles-header h3 {
+  margin: 0;
+  color: var(--ink);
+  font-size: 13px;
+}
+
+.mayhem-styles-count {
+  color: var(--muted);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.mayhem-styles-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  padding: 12px;
+}
+
+.mayhem-styles-grid[data-style-count="1"] {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.mayhem-style-card {
+  display: grid;
+  align-content: start;
+  gap: 10px;
+  min-width: 0;
+  padding: 11px 12px;
+  background: var(--bg);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+
+.mayhem-style-card.is-top-win-rate {
+  border-color: color-mix(in srgb, var(--primary) 42%, var(--line));
+}
+
+.mayhem-style-card.is-top-games {
+  border-color: color-mix(in srgb, var(--accent) 34%, var(--line));
+}
+
+.mayhem-style-card-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+}
+
+.mayhem-style-card-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px 8px;
+  min-width: 0;
+}
+
+.mayhem-style-badge {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  height: 20px;
+  padding: 0 7px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.mayhem-style-badge.is-top-win-rate {
+  color: var(--primary-strong);
+  background: var(--primary-soft);
+  border-color: color-mix(in srgb, var(--primary) 55%, transparent);
+}
+
+.mayhem-style-badge.is-top-games {
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 40%, transparent);
+}
+
+.mayhem-style-name {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 1.35;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mayhem-style-metrics {
+  display: flex;
+  flex: none;
+  align-items: baseline;
+  gap: 12px;
+  margin: 0;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.mayhem-style-metrics > div {
+  display: grid;
+  gap: 1px;
+}
+
+.mayhem-style-metrics dt {
+  color: var(--muted);
+  font-size: 10px;
+  font-weight: 500;
+}
+
+.mayhem-style-metrics dd {
+  margin: 0;
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.mayhem-style-metrics .is-win dd {
+  color: var(--success);
+}
+
+.mayhem-style-body {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+}
+
+.mayhem-style-augments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+.mayhem-style-augment {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+  padding: 6px 8px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+
+.mayhem-style-augment.is-core {
+  border-color: color-mix(in srgb, var(--rarity-gold, var(--primary)) 55%, var(--line));
+}
+
+.mayhem-style-augment .arena-augment-icon {
+  border-radius: 6px;
+}
+
+.mayhem-style-augment .arena-augment-icon > .game-icon.is-large {
+  width: 34px;
+  height: 34px;
+  flex-basis: 34px;
+  border-radius: 5px;
+}
+
+.mayhem-style-augment-copy {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.mayhem-style-augment-copy > strong {
+  overflow: hidden;
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1.2;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mayhem-style-augment-role {
+  display: inline-flex;
+  align-items: center;
+  width: fit-content;
+  padding: 0 4px;
+  border-radius: 4px;
+  color: var(--muted);
+  background: color-mix(in srgb, var(--line) 45%, transparent);
+  font-size: 10px;
+  line-height: 1.45;
+}
+
+.mayhem-style-augment-role.is-core {
+  color: var(--primary-strong);
+  background: var(--primary-soft);
+}
+
+.mayhem-style-build {
+  display: grid;
+  gap: 8px;
+  padding-top: 9px;
+  border-top: 1px solid var(--line);
+  min-width: 0;
+}
+
+.mayhem-style-build-group {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.mayhem-style-build-label {
+  flex: none;
+  min-width: 38px;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.mayhem-style-build-group.is-boots .mayhem-style-build-label {
+  min-width: auto;
+}
+
+.mayhem-style-build .config-icons {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.mayhem-style-build .mayhem-style-route {
+  gap: 4px;
+}
+
+.mayhem-style-build .route-step {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.mayhem-style-build .route-arrow {
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1;
+}
+
+.mayhem-style-build .config-item {
+  display: inline-flex;
+}
+
+.mayhem-style-build .item-option-button {
+  display: inline-flex;
+}
+
+.mayhem-style-build .item-option-button > .game-icon.is-large {
+  width: 34px;
+  height: 34px;
+  flex-basis: 34px;
+  border-radius: 6px;
+}
+
+.mayhem-style-build-sub {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+  min-width: 0;
+}
+
+.mayhem-style-build-sub .item-option-button > .game-icon.is-large {
+  width: 30px;
+  height: 30px;
+  flex-basis: 30px;
+  border-radius: 6px;
+}
+
+.recommendation-action.mayhem-styles-action {
+  position: static;
+  margin: 0 12px 12px;
+  padding: 10px 12px;
+  background: var(--bg);
+}
+
+.mayhem-styles-action-copy {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.mayhem-styles-action-copy > strong {
+  color: var(--ink);
+  font-size: 12px;
+}
+
+.recommendation-action.mayhem-styles-action .mayhem-styles-status {
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.4;
+  word-break: break-word;
+}
+
+.recommendation-action.mayhem-styles-action .mayhem-styles-status.is-writing {
+  color: var(--primary-strong);
+}
+
+.recommendation-action.mayhem-styles-action .mayhem-styles-status.is-success {
+  color: var(--success);
+}
+
+.recommendation-action.mayhem-styles-action .mayhem-styles-status.is-error {
+  color: var(--danger);
+}
+
+.recommendation-action.mayhem-styles-action .mayhem-styles-auto-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  width: fit-content;
+  margin-top: 2px;
+  color: var(--success);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.recommendation-action.mayhem-styles-action .mayhem-styles-auto-status::before {
+  width: 6px;
+  height: 6px;
+  flex: none;
+  border-radius: 50%;
+  background: currentColor;
+  content: "";
+}
+
+.mayhem-styles-action-controls {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+}
+
+.mayhem-apply-item-sets {
+  white-space: nowrap;
+}
+
+@container mayhem-styles (max-width: 720px) {
+  .mayhem-styles-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@container mayhem-styles (max-width: 600px) {
+  .mayhem-style-card-head {
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .mayhem-style-metrics {
+    text-align: left;
+  }
+
+  .recommendation-action.mayhem-styles-action {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+
+  .mayhem-styles-action-controls,
+  .mayhem-apply-item-sets {
+    width: 100%;
+  }
+}
+
+@media (max-width: 760px) {
+  .mayhem-styles-section .mayhem-styles-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+[data-theme="light"] .mayhem-style-card,
+[data-theme="light"] .recommendation-action.mayhem-styles-action {
+  background: color-mix(in srgb, var(--surface) 80%, var(--bg));
+}

@@ -7829,7 +7829,7 @@
         }
 		const recommendationHeader = renderChampionRecommendationHeader(payload.hero, self, data);
 		const augmentContent = capabilities.hasAugments && augmentSource ? renderLiveAugmentRecommendations(data, augmentSource) : "";
-		content.build = `${recommendationHeader}${augmentContent}${renderBuildRecommendation(payload.build, self, data.championAbilities || [], data)}`;
+		content.build = `${recommendationHeader}${augmentSource==="hextech"?window.deepLegendsMayhemLive?.render(data,target)??(window.deepLegendsSections?.load("mayhem-live")?.catch(()=>{}),""):""}${augmentContent}${renderBuildRecommendation(payload.build, self, data.championAbilities || [], data)}`;
       }
     }
  const rosterNotice = data.champSelectNotice ? `<p class="live-roster-notice" role="note"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M12 11v5m0-9h.01"></path></svg><span>${escapeHTML(data.champSelectNotice)}</span></p>` : "";
