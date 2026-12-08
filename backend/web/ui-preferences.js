@@ -2,6 +2,20 @@
   "use strict";
   const values = new Map(),
     pending = new Map();
+  // 海斗助手默认开关
+  const mDef = { enabled: true, augmentCards: true, recommendBadge: true, styleFitHint: true, champSelectRoster: true, champSelectPanel: true, liveStyles: true, autoWriteItemSets: false };
+  let mCur = { ...mDef }, mSaved = false;
+  const mNorm = (v, b = mDef) => { const o = {}; for (const k in mDef) o[k] = typeof v?.[k] === "boolean" ? v[k] : b[k]; return o; };
+  const mApply = (v) => {
+    if (!v || typeof v !== "object") return { ...mCur };
+    const n = mNorm(v, mCur);
+    let d = false;
+    for (const k in mDef) if (mCur[k] !== n[k]) d = true;
+    mCur = n;
+    if (d) window.dispatchEvent?.(new CustomEvent("deep-legends:mayhem-assist-changed", { detail: { ...mCur } }));
+    return { ...mCur };
+  };
+  const mayhemAssistEnabled = (k) => Boolean(mCur.enabled && k !== "enabled" && Object.hasOwn(mDef, k) && mCur[k]);
   const valid = (key) =>
     /^(?:lol-loot-(?!demo)[a-z0-9-]{1,64}|deep-legends-announcements-(?:read|dismissed)-v1)$/.test(
       key,
@@ -86,11 +100,24 @@
     },
     flush,
   };
+  window.mayhemAssistEnabled = globalThis.mayhemAssistEnabled = mayhemAssistEnabled;
+  window.deepLegendsMayhemAssist = Object.freeze({
+    get: () => ({ ...mCur }),
+    enabled: mayhemAssistEnabled,
+    apply: mApply,
+    async save(p) {
+      const n = mNorm(p, mCur), r = await request({ mode: "update", values: {}, mayhemAssist: n });
+      mSaved = true;
+      return mApply(r?.mayhemAssist || n);
+    },
+    get persisted() { return mSaved; },
+  });
   window.deepLegendsPreferenceStorage = storage;
   document.documentElement.dataset.uiPreferences = "pending";
   storage.ready = (async () => {
     try {
       const saved = await request();
+      mSaved = true;
       const migrated = {};
       try {
         for (let i = 0; i < localStorage.length; i++) {
@@ -109,6 +136,7 @@
           local.set(key, value);
         }
       }
+      if (result?.mayhemAssist) mApply(result.mayhemAssist);
     } catch (_) {
     } finally {
       delete document.documentElement.dataset.uiPreferences;
