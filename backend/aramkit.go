@@ -35,17 +35,19 @@ type aramkitVersionCache struct {
 	ETag, Modified string
 }
 type aramkitClient struct {
-	provider      *championProvider
-	mu            sync.Mutex
-	slots         chan struct{}
-	flights       map[string]chan struct{}
-	memory        map[string][]byte
-	retry         map[string]time.Time
-	dir           string
-	readFile      func(string) ([]byte, error)
-	versions      aramkitVersionCache
-	caseDiffPaths map[string]bool
-	checked       time.Time
+	provider       *championProvider
+	mu             sync.Mutex
+	slots          chan struct{}
+	flights        map[string]chan struct{}
+	memory         map[string][]byte
+	singleAugments map[string]map[int]aramkitSingleAugmentBuild
+	teamDistCache  map[string]*mayhemTeamDistribution
+	retry          map[string]time.Time
+	dir            string
+	readFile       func(string) ([]byte, error)
+	versions       aramkitVersionCache
+	caseDiffPaths  map[string]bool
+	checked        time.Time
 }
 
 func (p *championProvider) aramkitClient() *aramkitClient {
@@ -136,7 +138,12 @@ func (c *aramkitClient) request(ctx context.Context, requestPath string, conditi
 			last = fmt.Errorf("ARAMKit HTTP %d", resp.StatusCode)
 			continue
 		}
-		b, e := readLimited(resp.Body, 8<<20)
+		// 单英雄条件出装文件（*-single-augments.json）实测 4–8MB，留足 16MB 防止热门英雄超限。
+		limit := int64(8 << 20)
+		if strings.HasSuffix(requestPath, "-single-augments.json") {
+			limit = 16 << 20
+		}
+		b, e := readLimited(resp.Body, limit)
 		resp.Body.Close()
 		if e != nil {
 			last = e
@@ -155,14 +162,22 @@ func safeARAMKitPath(p string) bool {
 	return p != "" && !strings.HasPrefix(p, "/") && !strings.ContainsAny(p, "\\?#") && path.Clean(p) == p && !strings.Contains(p, "..")
 }
 func (c *aramkitClient) immutable(ctx context.Context, p string) ([]byte, error) {
+	return c.immutableCached(ctx, p, true)
+}
+
+// immutableCached 读取按 dataPath 不可变的 ARAMKit 文件，优先命中内存与磁盘缓存；
+// keepMemory=false 用于单英雄大文件（single-augments），只落磁盘缓存而不在 c.memory 常驻原始字节。
+func (c *aramkitClient) immutableCached(ctx context.Context, p string, keepMemory bool) ([]byte, error) {
 	if !safeARAMKitPath(p) {
 		return nil, errors.New("invalid ARAMKit path")
 	}
 	for {
 		c.mu.Lock()
-		if b, ok := c.memory[p]; ok {
-			c.mu.Unlock()
-			return b, nil
+		if keepMemory {
+			if b, ok := c.memory[p]; ok {
+				c.mu.Unlock()
+				return b, nil
+			}
 		}
 		if done := c.flights[p]; done != nil {
 			c.mu.Unlock()
@@ -203,7 +218,9 @@ func (c *aramkitClient) immutable(ctx context.Context, p string) ([]byte, error)
 		}
 		c.mu.Lock()
 		if e == nil {
-			c.memory[p] = b
+			if keepMemory {
+				c.memory[p] = b
+			}
 		} else if !backoff && !isCancellation(e) && c.provider.featureGates.enabled(featureGateAramkit) {
 			c.retry[p] = time.Now().Add(2 * time.Minute)
 		}
@@ -462,6 +479,19 @@ func (p *championProvider) loadARAMKitResources(ctx context.Context, v aramkitVe
 		}
 	}
 	return r, nil
+}
+
+// loadARAMKitAugmentResources 仅加载当前版本的中文海克斯资源表，复用不可变缓存且不触发英雄目录拉取。
+func (p *championProvider) loadARAMKitAugmentResources(ctx context.Context, v aramkitVersion) (map[string]aramkitResource, error) {
+	b, e := p.aramkitClient().immutable(ctx, v.ResourcePath+"/zh-CN/resources/augments.json")
+	if e != nil {
+		return nil, e
+	}
+	var out map[string]aramkitResource
+	if e = json.Unmarshal(b, &out); e != nil {
+		return nil, e
+	}
+	return out, nil
 }
 func (r aramkitResources) asset(kind string, id int) (championAsset, bool) {
 	rows := r.Items

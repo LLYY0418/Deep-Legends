@@ -249,6 +249,26 @@ func parseARAMKitDetail(b []byte, id int, r aramkitResources) (championDetailRes
 	}
 	return out, counts, nil
 }
+
+// loadARAMKitRawDetail 读取单个英雄的原始 ARAMKit 详情（复用不可变磁盘/内存缓存），
+// 供海克斯流派组装等需要原始组合与整体胜率的场景直接调用。
+func (p *championProvider) loadARAMKitRawDetail(ctx context.Context, v aramkitVersion, id int) (aramkitRawDetail, error) {
+	if id <= 0 {
+		return aramkitRawDetail{}, errors.New("invalid champion id")
+	}
+	b, e := p.aramkitClient().immutable(ctx, fmt.Sprintf("%s/stats/all/champion-details/%d.json", v.DataPath, id))
+	if e != nil {
+		return aramkitRawDetail{}, e
+	}
+	var raw aramkitRawDetail
+	if e = json.Unmarshal(b, &raw); e != nil {
+		return aramkitRawDetail{}, e
+	}
+	if raw.Champion.ID != id || !validARAMKitRates(raw.Champion.Stats) {
+		return aramkitRawDetail{}, errors.New("ARAMKit champion detail changed")
+	}
+	return raw, nil
+}
 func (p *championProvider) loadARAMKitDetail(ctx context.Context, champion string) (championDetailResponse, error) {
 	id, _, e := p.resolveChampionID(ctx, champion)
 	if e != nil {
