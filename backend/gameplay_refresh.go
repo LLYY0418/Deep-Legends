@@ -152,8 +152,14 @@ func (c *liveSnapshotCache) invalidate() {
 	c.mu.Unlock()
 }
 
+// liveCacheHitObserverKey 仅供诊断观察本次 cachedGameplayLive 是否命中缓存，不改变缓存判定。
+type liveCacheHitObserverKey struct{}
+
 func (a *app) cachedGameplayLive(ctx context.Context, client *LCUClient, current Summoner, phase string, warming ...bool) (response gameplayLiveResponse) {
 	if snapshot, ok := a.postGameSnapshot(client, phase, 0); ok {
+		if mark, ok := ctx.Value(liveCacheHitObserverKey{}).(func(bool)); ok {
+			mark(true)
+		}
 		return snapshot
 	}
 	c := &a.liveSnapshots
@@ -223,6 +229,9 @@ func (a *app) cachedGameplayLive(ctx context.Context, client *LCUClient, current
 		}
 		c.mu.Unlock()
 		if valid {
+			if mark, ok := ctx.Value(liveCacheHitObserverKey{}).(func(bool)); ok {
+				mark(true)
+			}
 			return response
 		}
 		return a.cachedGameplayLive(ctx, client, current, phase)

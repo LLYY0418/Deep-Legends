@@ -91,7 +91,6 @@
       return mode === "tier" ? grade || score || games : games || score || grade;
     });
   }
-  // Catalog search metadata.
   function scoreChampionSearchOption(query, value, label, meta) {
     const normalize=value=>String(value || "").normalize("NFKC").toLocaleLowerCase("zh-CN").replace(/[\s\p{P}\p{S}]+/gu, "");
     query=normalize(query);if(!query)return 0;
@@ -152,7 +151,6 @@
       sampledPending.delete(body.event);
     }
   };
-  // Error budget: retain counts.
   const be = { error:0, unhandledrejection:0, csp:0 }, eq = new Map();
   let busy=false, deferred=0;const errorSeen=new Map();
   const flushErrors = async () => {
@@ -208,14 +206,14 @@
     gameflowTimer = setTimeout(() => { gameflowTimer = null; void flushGameflowDiagnostics(); }, 1000);
     gameflowTimer?.unref?.();
   };
+  const liveSources = ["direct", "event", "sse", "poll", "resync", "interval", "manual"];
+  const liveId = v => Number.isSafeInteger(v) && v > 0 ? v : 0;
   const queueGameflowDiagnostic = (reason, fields) => {
-    if (!["received", "invalidate", "stale-response", "poll-failed"].includes(reason)) return;
-    if (!["direct", "event", "sse", "poll", "resync", "interval", "manual"].includes(fields.source)) return;
-    const rawPhase = value => typeof value === "string" && (value === "" || /^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(value)) ? value : "";
-    const id = value => Number.isSafeInteger(value) && value > 0 ? value : 0;
+    if (!["received", "invalidate", "stale-response", "poll-failed"].includes(reason) || !liveSources.includes(fields.source)) return;
+    const rawPhase = v => typeof v === "string" && (v === "" || /^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(v)) ? v : "";
     const observation = {
       reason, phase: rawPhase(fields.phase), previousPhase: rawPhase(fields.previousPhase), source: fields.source,
-      gameId: id(fields.gameId), cachedGameId: id(fields.cachedGameId),
+      gameId: liveId(fields.gameId), cachedGameId: liveId(fields.cachedGameId),
       gameIdComparison: ["same", "different", "first", "unavailable"].includes(fields.gameIdComparison) ? fields.gameIdComparison : "unavailable",
       phaseChanged: fields.phaseChanged === true, invalidated: fields.invalidated === true,
       receivedAt: Number.isFinite(fields.receivedAt) ? Math.max(0, Math.min(1e13, Math.floor(fields.receivedAt))) : Date.now(),
@@ -327,7 +325,7 @@
       if(localTimer===null && typeof setTimeout==='function'){localTimer=setTimeout(flushLocalDiagnostics,60000);localTimer?.unref?.();}return;
     }
     if (event === "gameflow_phase_client") { queueGameflowDiagnostic(reason, fields); return; }
-    if (!["client_view_client", "ui_zoom_state", "lp_chip_render", "manual_refresh_client", "match_filter_view", "overview_subpage_open", "overview_scroll_reset", "overview_reference_expired", "overview_rerender_client", "history_search_client", "current_game_client", "watch_settings_client", "champ_select_filter_client", "champselect_dialog_client", "live_refresh_client", "local_request_client", "image_queue_slow", "card_image_stalled", "collection_card_image_state", "card_image_slot_reconciled", "card_image_observer_fallback", "arena_header_source", "live_render_rebuild", "live_roster_duplicate_dropped", "stale_team_two_dropped", "live_progress_apply", "status_render_failed", "lane_matchup_candidate_fetch", "lane_matchup_card", "renderer_perf", "live_layout_shift", "blocking_state_client", "automatic_read_client", "collection_render_client", "collection_failure_state_shown", "overview_dirty_rescan", "summoner_copy", "overview_card_ready", "self_tab_client", "browser_cold_requests_client", "champselect_request_client"].includes(event)) return;
+    if (!["client_view_client", "ui_zoom_state", "lp_chip_render", "manual_refresh_client", "match_filter_view", "overview_subpage_open", "overview_scroll_reset", "overview_reference_expired", "overview_rerender_client", "history_search_client", "current_game_client", "watch_settings_client", "champ_select_filter_client", "champselect_dialog_client", "live_refresh_client", "live_snapshot_dropped", "local_request_client", "image_queue_slow", "card_image_stalled", "collection_card_image_state", "card_image_slot_reconciled", "card_image_observer_fallback", "arena_header_source", "live_render_rebuild", "live_roster_duplicate_dropped", "stale_team_two_dropped", "live_progress_apply", "status_render_failed", "lane_matchup_candidate_fetch", "lane_matchup_card", "renderer_perf", "live_layout_shift", "blocking_state_client", "automatic_read_client", "collection_render_client", "collection_failure_state_shown", "overview_dirty_rescan", "summoner_copy", "overview_card_ready", "self_tab_client", "browser_cold_requests_client", "champselect_request_client"].includes(event)) return;
     if(event==='browser_cold_requests_client') {
       // Cumulative frames remain unsampled so a late body can amend the count.
       const body={event,reason,startedAt:Math.max(0,Math.min(1e13,Math.floor(fields.startedAt || 0))),count:Math.max(-1,Math.min(1000000,Math.floor(fields.count ?? -1))),resourceCount:Math.max(0,Math.min(1000000,Math.floor(fields.resourceCount || 0))),windowElapsed:fields.windowElapsed===true,timingAvailable:fields.timingAvailable===true};
@@ -410,7 +408,7 @@
     for (const key of ["masterEnabled", "customPaused", "champSelectEnabled", "autoMatchmakingEnabled", "forceRefresh", "hidden", "phaseChanged", "liveRefreshQueued"]) if (typeof fields[key] === "boolean") body[key] = fields[key];
     if (fields.source === "OP.GG") body.source = fields.source;
     if (event === "live_refresh_client") {
-      if (["direct", "event", "sse", "poll", "resync", "interval"].includes(fields.source)) body.source = fields.source;
+      if (liveSources.includes(fields.source)) body.source = fields.source;
       if (["overview", "live", "champions", "favorites", "suite", "collection", "tools"].includes(fields.section)) body.section = fields.section;
     }
     if (event === "local_request_client" || event === "image_queue_slow" || event === "champselect_request_client") {
@@ -481,7 +479,14 @@
       body.errorType = ["Error", "TypeError", "ReferenceError", "RangeError", "SyntaxError", "URIError", "EvalError", "AggregateError"].includes(fields.errorType) ? fields.errorType : "Error";
       body.functionName = ["refreshStatus", "renderStatus", "renderLaunchpad", "acceptClientView", "renderClientConnection", "updateReadingOverlay", "renderNotice", "updateWorkspaceAvailability", "renderUpdateStatus", "loadClientInstallations", "loadSkins", "loadAccount", "loadPools"].includes(fields.functionName) ? fields.functionName : "other";
     }
-    const encoded = JSON.stringify(body)+(event==="manual_refresh_client"?"|"+(++manualRefreshSerial):"");
+    if (event === "live_snapshot_dropped") {
+      const r = fields.drop_reason || reason;
+      if (!["behind_phase", "queued_phase_mismatch", "awaiting_game", "stale_response"].includes(r)) return false;
+      for (const k of Object.keys(body)) if (k !== "event") delete body[k];
+      const ph = v => typeof v === "string" && /^[A-Z][A-Za-z]{2,24}$/.test(v) ? v : "", cnt = v => Math.max(0, Math.min(1000000, Math.floor(Number(v) || 0)));
+      Object.assign(body, { reason: r, drop_reason: r, beacon_phase: ph(fields.beacon_phase), live_phase: ph(fields.live_phase), game_id: liveId(fields.game_id), expected_game_id: liveId(fields.expected_game_id), force: Boolean(fields.force), source: liveSources.includes(fields.source) ? fields.source : "", consecutive: cnt(fields.consecutive), suppressed: cnt(fields.suppressed) });
+    }
+    const encoded = JSON.stringify(body)+(event==="manual_refresh_client"||event==="live_snapshot_dropped"?"|"+(++manualRefreshSerial):"");
     if (flowPending.has(encoded) || flowSamples.has(encoded) && now - flowSamples.get(encoded) < 30000) { increment("transportSuppressed"); return; }
     if (flowPending.size >= 32) { increment("transportDropped"); return; }
     flowPending.add(encoded);

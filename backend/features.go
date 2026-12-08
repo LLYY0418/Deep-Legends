@@ -327,6 +327,13 @@ type clientDiagnosticRequest struct {
 	ErrorColumn             int                         `json:"column,omitempty"`
 	CSPDirective            string                      `json:"cspDirective,omitempty"`
 	BlockedOrigin           string                      `json:"blockedOrigin,omitempty"`
+	DropReason              string                      `json:"drop_reason,omitempty"`
+	BeaconPhase             string                      `json:"beacon_phase,omitempty"`
+	LivePhase               string                      `json:"live_phase,omitempty"`
+	DropGameID              int64                       `json:"game_id,omitempty"`
+	ExpectedGameID          int64                       `json:"expected_game_id,omitempty"`
+	Consecutive             int                         `json:"consecutive,omitempty"`
+	Suppressed              int                         `json:"suppressed,omitempty"`
 	ErrorDeferred           int                         `json:"errorDeferred,omitempty"`
 }
 
@@ -402,6 +409,7 @@ var clientDiagnosticEvents = map[string]map[string]bool{
 	"item_id_not_in_catalog":         {"missing": true},
 	"champselect_dialog_client":      {"open": true, "rerender-while-open": true, "close": true},
 	"live_refresh_client":            {"load": true, "queue": true, "phase": true},
+	"live_snapshot_dropped":          {"behind_phase": true, "queued_phase_mismatch": true, "awaiting_game": true, "stale_response": true},
 	"local_request_client":           {"complete": true, "failed": true},
 	"champselect_request_client":     {"complete": true, "failed": true},
 	"browser_cold_requests_client":   {"sample": true},
@@ -1121,11 +1129,46 @@ func (a *app) handleClientDiagnostic(w http.ResponseWriter, r *http.Request) {
 			event["section"] = request.Section
 		}
 		switch request.Source {
-		case "direct", "event", "sse", "poll", "resync", "interval":
+		case "direct", "event", "sse", "poll", "resync", "interval", "manual":
 			event["source"] = request.Source
 		}
 		event["transport_suppressed"] = min(1000000, max(0, request.TransportSuppressed))
 		a.recordDiagnostic(event)
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	// R324-P1：前端 loadLive 丢弃快照诊断，仅放行约定枚举、阶段名与计数，不保留任何敏感字段。
+	if request.Event == "live_snapshot_dropped" {
+		dropReason := request.DropReason
+		if dropReason == "" {
+			dropReason = request.Reason
+		}
+		if !clientDiagnosticEvents["live_snapshot_dropped"][dropReason] {
+			a.recordClientDiagnosticRejected("invalid-drop-reason", request.Event)
+			http.Error(w, "invalid drop reason", http.StatusBadRequest)
+			return
+		}
+		gameID := request.DropGameID
+		if gameID == 0 {
+			gameID = request.GameID
+		}
+		source := ""
+		switch request.Source {
+		case "direct", "event", "sse", "poll", "resync", "interval", "manual":
+			source = request.Source
+		}
+		a.recordDiagnostic(map[string]any{
+			"event":            "live_snapshot_dropped",
+			"drop_reason":      dropReason,
+			"beacon_phase":     sanitizeDiagnosticGameflowPhase(request.BeaconPhase),
+			"live_phase":       sanitizeDiagnosticGameflowPhase(request.LivePhase),
+			"game_id":          min(int64(9007199254740991), max(int64(0), gameID)),
+			"expected_game_id": min(int64(9007199254740991), max(int64(0), request.ExpectedGameID)),
+			"force":            request.Force,
+			"source":           source,
+			"consecutive":      min(1000000, max(0, request.Consecutive)),
+			"suppressed":       min(1000000, max(0, request.Suppressed)),
+		})
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}

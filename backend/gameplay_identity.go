@@ -19,29 +19,129 @@ func gameplayIdentityPhase(phase string) bool {
 	return phase == "InProgress" || phase == "Reconnect" || phase == "GameStart"
 }
 
+const gameflowPhaseSplitDedupWindow = 10 * time.Second
+
+// sanitizeDiagnosticGameflowPhase 仅放行已知对局阶段枚举，避免诊断日志落入任意字符串。
+func sanitizeDiagnosticGameflowPhase(phase string) string {
+	trimmed := strings.TrimSpace(phase)
+	switch trimmed {
+	case "None", "Lobby", "Matchmaking", "CheckedIntoTournament", "ReadyCheck", "ChampSelect", "GameStart", "FailedToLaunch", "InProgress", "Reconnect", "WaitingForStats", "PreEndOfGame", "EndOfGame", "TerminatedInError", "Unavailable":
+		return trimmed
+	default:
+		return ""
+	}
+}
+
+type gameplayPhaseSplitObservation struct {
+	gameflowPhase string
+	sessionPhase  string
+	errorKind     string
+	split         bool
+}
+
 // This probe reads identity only, never players/recommendations. A fresh gameId
 // survives a missed phase window even after the full live roster stops polling.
-func readGameplayPhaseIdentity(ctx context.Context, client *LCUClient) gameplayPhaseIdentity {
+func readGameplayPhaseIdentityObserved(ctx context.Context, client *LCUClient) (gameplayPhaseIdentity, gameplayPhaseSplitObservation) {
 	result := gameplayPhaseIdentity{Connected: true}
-	if client.RequestJSON(ctx, http.MethodGet, "/lol-gameflow/v1/gameflow-phase", nil, &result.Phase) != nil || strings.TrimSpace(result.Phase) == "" {
-		result.Phase = ""
-		return result
+	var gameflowPhase string
+	if err := client.RequestJSON(ctx, http.MethodGet, "/lol-gameflow/v1/gameflow-phase", nil, &gameflowPhase); err != nil {
+		var split gameplayPhaseSplitObservation
+		if !isCancellation(err) {
+			split = gameplayPhaseSplitObservation{errorKind: diagnosticErrorKind(err), split: true}
+		}
+		return result, split
 	}
+	if strings.TrimSpace(gameflowPhase) == "" {
+		return result, gameplayPhaseSplitObservation{errorKind: "empty", split: true}
+	}
+	result.Phase = gameflowPhase
 	if !gameplayIdentityPhase(result.Phase) {
-		return result // ChampSelect gameData may still identify the previous match.
+		return result, gameplayPhaseSplitObservation{} // ChampSelect gameData may still identify the previous match.
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 	defer cancel()
 	var session lcuGameflowSession
-	if client.RequestJSON(probeCtx, http.MethodGet, "/lol-gameflow/v1/session", nil, &session) == nil {
-		if session.Phase != "" {
-			result.Phase = session.Phase
+	if err := client.RequestJSON(probeCtx, http.MethodGet, "/lol-gameflow/v1/session", nil, &session); err != nil {
+		var split gameplayPhaseSplitObservation
+		if !isCancellation(err) {
+			split = gameplayPhaseSplitObservation{
+				gameflowPhase: sanitizeDiagnosticGameflowPhase(gameflowPhase),
+				errorKind:     diagnosticErrorKind(err),
+				split:         true,
+			}
 		}
-		if gameplayIdentityPhase(result.Phase) && session.GameData.GameID > 0 {
-			result.GameID = session.GameData.GameID
+		return result, split
+	}
+	if session.Phase != "" {
+		result.Phase = session.Phase
+	}
+	if gameplayIdentityPhase(result.Phase) && session.GameData.GameID > 0 {
+		result.GameID = session.GameData.GameID
+	}
+	trimmedSessionPhase := strings.TrimSpace(session.Phase)
+	trimmedGameflowPhase := strings.TrimSpace(gameflowPhase)
+	if trimmedSessionPhase != "" && trimmedSessionPhase != trimmedGameflowPhase {
+		return result, gameplayPhaseSplitObservation{
+			gameflowPhase: sanitizeDiagnosticGameflowPhase(trimmedGameflowPhase),
+			sessionPhase:  sanitizeDiagnosticGameflowPhase(trimmedSessionPhase),
+			errorKind:     "none",
+			split:         true,
 		}
 	}
-	return result
+	return result, gameplayPhaseSplitObservation{}
+}
+
+func readGameplayPhaseIdentity(ctx context.Context, client *LCUClient) gameplayPhaseIdentity {
+	identity, _ := readGameplayPhaseIdentityObserved(ctx, client)
+	return identity
+}
+
+// readGameplayPhaseIdentity 在保持既有身份探测行为不变的前提下记录阶段来源分裂诊断。
+func (a *app) readGameplayPhaseIdentity(ctx context.Context, client *LCUClient) gameplayPhaseIdentity {
+	identity, split := readGameplayPhaseIdentityObserved(ctx, client)
+	if split.split {
+		a.recordGameflowPhaseSplitAt(split.gameflowPhase, split.sessionPhase, split.errorKind, time.Now())
+	}
+	return identity
+}
+
+// recordGameflowPhaseSplitAt 对同一组 (gameflow_phase, session_phase, error_kind) 做 10 秒窗口去重后写入诊断日志。
+func (a *app) recordGameflowPhaseSplitAt(gameflowPhase, sessionPhase, errorKind string, now time.Time) {
+	if a == nil {
+		return
+	}
+	key := "gameflow_phase_split|" + gameflowPhase + "|" + sessionPhase + "|" + errorKind
+	a.shapeDiagnosticMu.Lock()
+	if a.shapeDiagnosticWindows == nil {
+		a.shapeDiagnosticWindows = map[string]time.Time{}
+	}
+	if last := a.shapeDiagnosticWindows[key]; !last.IsZero() && now.Sub(last) < gameflowPhaseSplitDedupWindow {
+		a.shapeDiagnosticMu.Unlock()
+		return
+	}
+	if len(a.shapeDiagnosticWindows) >= 256 {
+		for existingKey, recordedAt := range a.shapeDiagnosticWindows {
+			if strings.HasPrefix(existingKey, "gameflow_phase_split|") && now.Sub(recordedAt) >= gameflowPhaseSplitDedupWindow {
+				delete(a.shapeDiagnosticWindows, existingKey)
+			}
+		}
+		if len(a.shapeDiagnosticWindows) >= 256 {
+			for existingKey := range a.shapeDiagnosticWindows {
+				if strings.HasPrefix(existingKey, "gameflow_phase_split|") {
+					delete(a.shapeDiagnosticWindows, existingKey)
+					break
+				}
+			}
+		}
+	}
+	a.shapeDiagnosticWindows[key] = now
+	a.shapeDiagnosticMu.Unlock()
+	a.recordDiagnostic(map[string]any{
+		"event":          "gameflow_phase_split",
+		"gameflow_phase": gameflowPhase,
+		"session_phase":  sessionPhase,
+		"error_kind":     errorKind,
+	})
 }
 
 // Reuse session event data; do not block the LCU event reader on an extra HTTP

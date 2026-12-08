@@ -6625,6 +6625,65 @@ func lcuChampSelectProgressBucket(raw []byte) string {
 	}
 }
 
+// lcuGameflowPlayerChampionSelectionsCount 仅读取 gameData.playerChampionSelections 长度，不保留任何玩家内容。
+func lcuGameflowPlayerChampionSelectionsCount(raw []byte) int {
+	if len(raw) == 0 {
+		return 0
+	}
+	var object map[string]json.RawMessage
+	if json.Unmarshal(raw, &object) != nil {
+		return 0
+	}
+	var gameData map[string]json.RawMessage
+	if json.Unmarshal(object["gameData"], &gameData) != nil {
+		return 0
+	}
+	return len(rawArrayField(gameData["playerChampionSelections"]))
+}
+
+// recordLiveSelfHeroGap 在对局中阶段最终未能解析到本人英雄时记录诊断，同一 game_id+phase 只记录一次。
+func (a *app) recordLiveSelfHeroGap(response gameplayLiveResponse, sessionRaw []byte, sessionErr error) {
+	if a == nil || !gameplayIdentityPhase(response.Phase) || response.Unsupported || response.ResolvedChampionID != 0 {
+		return
+	}
+	if sessionErr != nil && isCancellation(sessionErr) {
+		return
+	}
+	key := fmt.Sprintf("self_hero_gap:%d:%s", response.GameID, response.Phase)
+	if !claimBoundedDiagnosticKey(&a.liveRosterDiagnosticMu, &a.liveRosterDiagnosticKeys, key, 512) {
+		return
+	}
+	selfMatched := false
+	var selfChampionID int64
+	for _, player := range response.Players {
+		if !player.IsCurrent {
+			continue
+		}
+		selfMatched = true
+		selfChampionID = player.ChampionID
+		break
+	}
+	selectionsCount := 0
+	sessionErrorKind := ""
+	if sessionErr != nil {
+		sessionErrorKind = diagnosticErrorKind(sessionErr)
+	} else {
+		selectionsCount = lcuGameflowPlayerChampionSelectionsCount(sessionRaw)
+	}
+	a.recordDiagnostic(map[string]any{
+		"event":                            "live_self_hero_gap",
+		"phase":                            sanitizeDiagnosticGameflowPhase(response.Phase),
+		"queue_id":                         response.QueueID,
+		"game_id":                          response.GameID,
+		"self_matched":                     selfMatched,
+		"self_champion_id":                 selfChampionID,
+		"snapshot_complete":                gameplayLiveSnapshotComplete(response),
+		"has_player_champion_selections":   selectionsCount > 0,
+		"player_champion_selections_count": selectionsCount,
+		"session_error_kind":               sessionErrorKind,
+	})
+}
+
 func lcuGameflowSessionShapePayload(raw []byte, phase, gameMode string, queueID int64) map[string]any {
 	var object map[string]json.RawMessage
 	_ = json.Unmarshal(raw, &object)
@@ -6632,13 +6691,15 @@ func lcuGameflowSessionShapePayload(raw []byte, phase, gameMode string, queueID 
 	_ = json.Unmarshal(object["gameData"], &gameData)
 	teamOne := rawArrayField(gameData["teamOne"])
 	teamTwo := rawArrayField(gameData["teamTwo"])
+	playerChampionSelections := rawArrayField(gameData["playerChampionSelections"])
 	return map[string]any{
-		"event":           "lcu_gameflow_session_shape",
-		"phase":           strings.TrimSpace(phase),
-		"game_mode":       strings.ToUpper(strings.TrimSpace(gameMode)),
-		"queue_id":        queueID,
-		"top_level_keys":  diagnosticKeySet(json.RawMessage(raw)),
-		"team_one_length": len(teamOne), "team_two_length": len(teamTwo),
+		"event":                               "lcu_gameflow_session_shape",
+		"phase":                               strings.TrimSpace(phase),
+		"game_mode":                           strings.ToUpper(strings.TrimSpace(gameMode)),
+		"queue_id":                            queueID,
+		"top_level_keys":                      diagnosticKeySet(json.RawMessage(raw)),
+		"team_one_length":                     len(teamOne), "team_two_length": len(teamTwo),
+		"player_champion_selections_count":    len(playerChampionSelections),
 		"team_one_player_keys":                diagnosticKeyUnion(teamOne),
 		"team_two_player_keys":                diagnosticKeyUnion(teamTwo),
 		"team_one_nonzero_counts":             diagnosticNonZeroKeyCounts(teamOne),
@@ -7480,7 +7541,7 @@ func (a *app) handleGameplayPhase(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 6*time.Second)
 	defer cancel()
 	revision := a.updates.updateGamePhaseRevision()
-	identity := readGameplayPhaseIdentity(ctx, client)
+	identity := a.readGameplayPhaseIdentity(ctx, client)
 	if identity.Phase == "" {
 		http.Error(w, "暂时无法读取对局阶段", http.StatusServiceUnavailable)
 		return
@@ -7500,19 +7561,35 @@ func (a *app) handleGameplayLive(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusConflict)
 		return
 	}
+	manualRefresh := r.URL.Query().Get("refresh") == "1"
 	var phase string
 	if err := client.RequestJSON(r.Context(), http.MethodGet, "/lol-gameflow/v1/gameflow-phase", nil, &phase); err != nil {
-		respondJSON(w, gameplayLiveResponse{Phase: "Unavailable", Capabilities: []EndpointCapability{gameplayCapabilityError("gameflow", "/lol-gameflow/v1/gameflow-phase", err)}})
+		response := gameplayLiveResponse{Phase: "Unavailable", Capabilities: []EndpointCapability{gameplayCapabilityError("gameflow", "/lol-gameflow/v1/gameflow-phase", err)}}
+		if manualRefresh && !isCancellation(err) {
+			a.recordDiagnostic(map[string]any{
+				"event":                "live_manual_refresh_served",
+				"lcu_phase":            "Unavailable",
+				"used_cache":           false,
+				"game_id":              int64(0),
+				"resolved_champion_id": int64(0),
+				"snapshot_complete":    false,
+			})
+		}
+		respondJSON(w, response)
 		return
 	}
 	if expected, _ := strconv.ParseInt(r.URL.Query().Get("gameId"), 10, 64); expected > 0 {
 		a.postGameSnapshot(client, phase, expected)
 	}
-	if r.URL.Query().Get("refresh") == "1" {
+	if manualRefresh {
 		a.liveSnapshots.invalidate()
 		a.clearLiveClientProbe()
 	}
 	ctx := r.Context()
+	usedCache := false
+	if manualRefresh {
+		ctx = context.WithValue(ctx, liveCacheHitObserverKey{}, func(hit bool) { usedCache = hit })
+	}
 	if requestID := r.URL.Query().Get("requestId"); len(requestID) > 0 && len(requestID) <= 80 {
 		ctx = context.WithValue(ctx, liveProgressListenerKey{}, func(progress gameplayLiveResponse) {
 			if r.Context().Err() != nil {
@@ -7526,6 +7603,16 @@ func (a *app) handleGameplayLive(w http.ResponseWriter, r *http.Request) {
 	}
 	response := a.cachedGameplayLive(ctx, client, current, phase)
 	a.attachArenaSelfFame(client, &response)
+	if manualRefresh && r.Context().Err() == nil {
+		a.recordDiagnostic(map[string]any{
+			"event":                "live_manual_refresh_served",
+			"lcu_phase":            sanitizeDiagnosticGameflowPhase(phase),
+			"used_cache":           usedCache,
+			"game_id":              response.GameID,
+			"resolved_champion_id": response.ResolvedChampionID,
+			"snapshot_complete":    gameplayLiveSnapshotComplete(response),
+		})
+	}
 	respondJSON(w, response)
 }
 
@@ -7567,6 +7654,7 @@ func (a *app) loadGameplayLive(ctx context.Context, client *LCUClient, current S
 		// 继续尝试 champ-select 会话，不要直接放弃整页数据。
 		response.Capabilities = append(response.Capabilities, gameplayCapabilityError("gameflow-session", "/lol-gameflow/v1/session", sessionErr))
 		if phase != "ChampSelect" {
+			a.recordLiveSelfHeroGap(response, nil, sessionErr)
 			return response
 		}
 	}
@@ -8184,6 +8272,7 @@ func (a *app) loadGameplayLive(ctx context.Context, client *LCUClient, current S
 		"event": "live_load_cost", "players": len(response.Players), "concurrency": concurrency,
 		"ranks_ms": ranksMS, "matches_ms": matchesMS, "total_ms": time.Since(liveLoadStarted).Milliseconds(),
 	})
+	a.recordLiveSelfHeroGap(response, sessionRaw, nil)
 	a.rememberTaggedLivePlayers(response)
 	return response
 }

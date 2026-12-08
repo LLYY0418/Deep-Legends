@@ -36,9 +36,7 @@
     tabs: [{ key: "current", playerRef: "", label: "当前召唤师", current: true, loading: false, data: null, error: "", ...newTabView() }],
     activeGroup: readSetting("last-client-player-group", "players") === "kr" ? "kr" : "players",
     activeTabs: { players: "current", kr: "", pro: "" },
-    // 两套总览分别保存页签切换历史，关闭页签时只回到同一类账号。
     tabHistories: { players: [], kr: [], pro: [] },
-    // 覆盖层栈：在非总览页点击玩家名称时，于当前页面之上展示该玩家的总览。
     overlay: [],
     friendPresence: new Map(),
     playerTabOrder: readPlayerTabOrder(),
@@ -58,7 +56,6 @@
     live: null,
     liveLoading: false,
     liveLoadingVisible: false,
-    // R129 P3：本轮加载来源、待消费的一次性触发覆盖、以及重建诊断聚合桶。
     liveLoadSource: "direct",
     liveRenderTrigger: "",
     liveRenderSource: "direct",
@@ -2117,7 +2114,6 @@
     if(globalThis.deepLegendsHistoryFilters && activeTab() !== tab) cancelAdvancedMatchSearch(activeTab());
     savePlayerScroll();
     const currentKey = state.activeTabs[group];
-    // 记录页签切换历史：关闭页签时返回上一个查看的页签。
     if (currentKey !== key && currentKey) {
       state.tabHistories[group] = (state.tabHistories[group] || []).filter((item) => item !== currentKey);
       state.tabHistories[group].push(currentKey);
@@ -2168,7 +2164,6 @@
     loadOverview(tab);
   }
 
-  // 按 Riot ID 打开玩家（顶部搜索）。
   function openPlayerByRiotId(gameName, tagLine, region, serverId = "", context = {}) {
     const label = `${gameName}${tagLine ? `#${tagLine}` : ""}`;
     const tabContext = normalizePlayerTabContext({ ...context, region });
@@ -2186,8 +2181,6 @@
     activateOverviewTabPanel(tabContext.group);
     loadOverview(tab);
   }
-
-  /* ---------- 覆盖层：非总览页内查看玩家总览，左上角返回上一层 ---------- */
 
   function openPlayerOverlay(init) {
     if (init.region === "kr" && init.group === "pro") {
@@ -2330,7 +2323,6 @@
     writeSetting("player-tab-order", JSON.stringify(state.playerTabOrder));
     state.tabHistories[group] = (state.tabHistories[group] || []).filter((item) => item !== key);
     if (state.activeTabs[group] === key) {
-      // 返回进入这个页签之前查看的页签；历史里已关闭的项跳过。
       let previous = "";
       while (state.tabHistories[group].length && !previous) {
         const candidate = state.tabHistories[group].pop();
@@ -2384,9 +2376,6 @@
     if (tab.restoreScrollPending) restorePlayerScroll(tab);
     if(tab.historyRecoveryPending && !tab.loading)void retryHistoryRegion(tab,"outage-recovery");
   }
-
-  // renderOverviewBody 把某个玩家页签（总览页签或覆盖层条目）的总览
-  // 渲染到指定容器；总览页与覆盖层共用同一套展示与交互。
 
   function overviewRenderCacheFields() {
     return ["_overviewSubpageStash", "_stripHTML", "_backgroundArt", "_careerSignature", "_careerChildHTML", "_careerHTML",
@@ -4034,7 +4023,6 @@
     });
   }
 
-  // 分组键：斗魂竞技场等模式按小队（subteamId）分组，其余按红蓝方。
   function participantGroupKey(item) {
     return Number(item?.subteamId) > 0 ? `s${item.subteamId}` : `t${item?.teamId}`;
   }
@@ -4179,7 +4167,6 @@
     return `<div class="match-players">${lists}</div>`;
   }
 
-  // 本场评分排名 chip：前三名有专属配色（金 / 银 / 铜）。
   function scoreRankChip(rank, total) {
     if (!rank) return "";
     const tone = rank <= 3 ? ` is-rank-${rank}` : "";
@@ -4529,7 +4516,6 @@
     const modeKind = matchModeKind(match, subject);
     const ranked = queueID === 420 || queueID === 440;
     const lpChip = renderLPChip(match);
-    // 斗魂竞技场展示小队名次代替胜负字样。
     const arenaPlacement = modeKind === "arena" && Number(subject.placement) > 0 ? Number(subject.placement) : 0;
     const resultWord = matchResultWord(resultKind, arenaPlacement);
     // 中部数据列：击杀参与率 / 分均补刀 / 平均段位，悬停展示计算说明。
@@ -4576,8 +4562,6 @@
 		${open ? renderMatchDetail(match, subject, tab) : ""}
 	</article>`;
   }
-
-  /* ---------- 平均段位懒加载 ---------- */
 
   function applyMatchTierValue(container, scope, gameID, value, retryable = false) {
     if (!container || container.dataset.matchTierScope !== scope) return;
@@ -4962,8 +4946,6 @@
     return matchDetailRenderer?.renderTeamAnalysis(match, tab) || "";
   }
 
-  /* ---------- 对局时间线（装备路线 + 技能加点） ---------- */
-
   function matchTimelineKey(match, subject, tab) {
     return `${riotTab(tab) ? "kr" : `cn:${tabServerID(tab) || "current"}`}:${match.gameId}`;
   }
@@ -5012,7 +4994,6 @@
     }
   }
 
-  // 装备路线：按分钟分组的购买/出售记录，组间用箭头衔接（同 OP.GG）。
   function renderItemRoute(timeline) {
     // R277 deferred detail renderer: renderItemRoute
     return matchDetailRenderer?.renderItemRoute(timeline) || "";
@@ -5020,14 +5001,11 @@
 
   const SKILL_SLOT_LETTERS = { 1: "Q", 2: "W", 3: "E", 4: "R" };
 
-  // 主升/副升摘要：R 之外，按“先点满”的顺序排列。
   function skillPrioritySummary(order) {
     // R277 deferred detail renderer: skillPrioritySummary
     return matchDetailRenderer?.skillPrioritySummary(order) || "";
   }
 
-  // 技能加点：一格一次加点，格内是技能字母（按技能着色）+ 第几级，
-  // 与 OP.GG 的顺序条一致，直接从左往右读。
   function renderSkillOrder(timeline) {
     // R277 deferred detail renderer: renderSkillOrder
     return matchDetailRenderer?.renderSkillOrder(timeline) || "";
@@ -5946,7 +5924,6 @@
       const id = String(button.dataset.toggleMatch || "");
       if (tab.openMatches.has(id)) {
         tab.openMatches.delete(id);
-        // 收起后清除页签记忆，重新展开时回到“概览”。
         tab.matchDetailTabs.delete(id);
           resetBuildPlayerSelection(tab, id, "reset-collapse");
       } else {
@@ -6194,13 +6171,15 @@
       let previousLive = state.live;
       let nextLive = await api(`/api/gameplay/live?requestId=${encodeURIComponent(state.liveProgressRequestId)}${force ? "&refresh=1" : ""}`, {}, "live", 45000);
       if (state.liveRequestToken !== requestToken || !connected()) return;
+      const drop=r=>{const t=Date.now(),m=state.liveDropDiagnostics||=new Map(),b=m.get(r)||{at:-Infinity,n:0},c=state.liveDropConsecutive=(state.liveDropConsecutive||0)+1;if(t-b.at<5000){b.n++;m.set(r,b);return;}m.set(r,{at:t,n:0});if(typeof window!=="undefined")window.reportFlowDiagnostic?.("live_snapshot_dropped",r,{drop_reason:r,beacon_phase:state.beacon?.phase||"",live_phase:nextLive?.phase||"",game_id:normalizeLiveGameId(nextLive?.gameId),expected_game_id:normalizeLiveGameId(state.liveExpectedGameId),force:!!force,source:source||"direct",consecutive:c,suppressed:b.n});};
       if (state.liveAwaitingGame && normalizeLiveGameId(state.liveExpectedGameId)
           && normalizeLiveGameId(nextLive.gameId) !== normalizeLiveGameId(state.liveExpectedGameId)) {
         recordLiveObservation("stale-response", nextLive.phase, nextLive.gameId, source);
-        return;
+        return drop("stale_response");
       }
-      if (liveSnapshotBehindPhase(nextLive) || state.livePhaseRefreshQueued && nextLive.phase !== state.beacon.phase) return;
-      if (state.liveAwaitingGame && liveGamePhase(state.beacon.phase) && !liveGamePhase(nextLive.phase)) return;
+      if (liveSnapshotBehindPhase(nextLive)) return drop("behind_phase");
+      if (state.livePhaseRefreshQueued && nextLive.phase !== state.beacon.phase) return drop("queued_phase_mismatch");
+      if (state.liveAwaitingGame && liveGamePhase(state.beacon.phase) && !liveGamePhase(nextLive.phase)) return drop("awaiting_game");
       if (invalidateLiveForNewGame(previousLive?.phase, nextLive.phase, nextLive.gameId, source, requestToken)) previousLive = null;
       if (nextLive.phase && !liveGamePhase(nextLive.phase) && !["WaitingForStats", "PreEndOfGame", "EndOfGame"].includes(nextLive.phase)) {
         nextLive = { phase: nextLive.phase, available: false, gameId: 0, players: [], capabilities: nextLive.capabilities };
@@ -6221,6 +6200,7 @@
       nextLive = mergeChampSelectFields(nextLive, state.liveLiteRequestVersion);
       retainArenaBravery(previousLive, nextLive);
       state.live = nextLive;
+      state.liveDropConsecutive = 0;
       state.liveProgressSnapshot = null;
       state.liveExpectedGameId = normalizeLiveGameId(nextLive.gameId);
       state.liveAwaitingGame = state.liveAwaitingGame && liveGamePhase(nextLive.phase) && !nextLive.unsupported
@@ -9637,12 +9617,10 @@
     }
     if (!gameName) return;
     if (source === "search" || fromLadder || isPro) {
-      // 同一总览内按来源切换国服、韩服、职业分组。
       window.dispatchEvent(new CustomEvent("deep-legends:navigate", { detail: { section: targetSection } }));
       openPlayerByRiotId(gameName, tagLine, region, serverId, tabContext);
       return;
     }
-    // 英雄详情页等非总览入口：留在当前页面，用覆盖层展示总览。
     openPlayerOverlay({ riotId: { gameName, tagLine }, region, serverId, label: `${gameName}${tagLine ? `#${tagLine}` : ""}` });
   });
   nodes.playerOverlayBack?.addEventListener("click", overlayBack);
@@ -9778,7 +9756,6 @@
       hidden: document.hidden, section: state.section, phaseChanged, liveRefreshQueued: Boolean(state.liveRefreshQueued) });
   }
 
-  // R129 P3: aggregate panel replacement causes into one diagnostic per minute.
   function liveRenderTriggerLabel(source) {
     const value = String(source || "").trim().toLowerCase();
     if (value === "interval") return "interval";
