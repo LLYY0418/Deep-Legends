@@ -9,6 +9,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"sync"
 )
 
 const uiPreferencesLimit = 128 << 10
@@ -125,6 +126,36 @@ func (s *localStore) readUIPreferencesLocked() (uiPreferences, error) {
 	return value, err
 }
 
+var (
+	// mayhemAssistCache 按 *localStore 缓存海斗助手开关，避免高频轮询与事件重复同步读盘。
+	mayhemAssistCacheMu sync.RWMutex
+	mayhemAssistCache   = map[*localStore]MayhemAssistSettings{}
+)
+
+func getCachedMayhemAssistSettings(s *localStore) (MayhemAssistSettings, bool) {
+	if s == nil {
+		return defaultMayhemAssistSettings(), true
+	}
+	mayhemAssistCacheMu.RLock()
+	settings, ok := mayhemAssistCache[s]
+	mayhemAssistCacheMu.RUnlock()
+	return settings, ok
+}
+
+func setCachedMayhemAssistSettings(s *localStore, settings MayhemAssistSettings) {
+	if s == nil {
+		return
+	}
+	mayhemAssistCacheMu.Lock()
+	if len(mayhemAssistCache) >= 128 {
+		if _, exists := mayhemAssistCache[s]; !exists {
+			mayhemAssistCache = map[*localStore]MayhemAssistSettings{}
+		}
+	}
+	mayhemAssistCache[s] = settings
+	mayhemAssistCacheMu.Unlock()
+}
+
 func (s *localStore) writeUIPreferencesLocked(value uiPreferences) error {
 	raw, err := json.Marshal(value)
 	if err != nil {
@@ -133,20 +164,33 @@ func (s *localStore) writeUIPreferencesLocked(value uiPreferences) error {
 	if len(raw) > uiPreferencesLimit || len(value.Values) > 256 {
 		return errors.New("preferences limit")
 	}
-	return writeLocalStoreFile(s, "ui-preferences.json", raw)
+	if err := writeLocalStoreFile(s, "ui-preferences.json", raw); err != nil {
+		return err
+	}
+	setCachedMayhemAssistSettings(s, value.MayhemAssist)
+	return nil
 }
 
-// mayhemAssistSettings 读取持久化存储中的海斗助手设置，异常或无存储时回退默认值。
+// mayhemAssistSettings 优先从内存缓存读取海斗助手设置，未命中时懒加载磁盘并缓存，异常或无存储时回退默认值。
 func (s *localStore) mayhemAssistSettings() MayhemAssistSettings {
 	if s == nil {
 		return defaultMayhemAssistSettings()
 	}
+	if cached, ok := getCachedMayhemAssistSettings(s); ok {
+		return cached
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if cached, ok := getCachedMayhemAssistSettings(s); ok {
+		return cached
+	}
 	value, err := s.readUIPreferencesLocked()
 	if err != nil {
-		return defaultMayhemAssistSettings()
+		defaults := defaultMayhemAssistSettings()
+		setCachedMayhemAssistSettings(s, defaults)
+		return defaults
 	}
+	setCachedMayhemAssistSettings(s, value.MayhemAssist)
 	return value.MayhemAssist
 }
 
@@ -210,6 +254,9 @@ func (a *app) handleUIPreferences(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			statusCode, statusMsg = 500, "本地偏好读取失败"
 			return
+		}
+		if r.Method != http.MethodPost {
+			setCachedMayhemAssistSettings(s, value.MayhemAssist)
 		}
 		if r.Method == http.MethodPost {
 			prevMayhem := value.MayhemAssist
