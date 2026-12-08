@@ -27,7 +27,8 @@
   };
   const autoEntry = {runes:{primaryStyleId:integer(1,100000),subStyleId:integer(1,100000),selectedPerkIds:{array:integer(0,100000),maxLength:9}},spells:{spell1Id:integer(1,100000),spell2Id:integer(1,100000)},items:{boots:{array:integer(1,1000000),maxLength:3},starter:{array:{id:integer(1,1000000),count:integer(1,99)},maxLength:6},core:{array:integer(1,1000000),maxLength:6},situational:{array:integer(1,1000000),maxLength:6}},updatedAt:"string"};
   const autoConfigSchema = {version:integer(1,Number.MAX_SAFE_INTEGER),enabled:"boolean",runes:"boolean",spells:"boolean",items:"boolean",champions:{map:{map:autoEntry,keyPattern:/^(?:ranked(?:-(?:top|jungle|middle|bottom|utility))?|normal|aram|hextech|urf|event)$/,maxKeys:11},keyPattern:/^[1-9][0-9]{0,3}$/,maxKeys:1000}};
-  const schema = {exportDirectory:"string",renderer:rendererSchema,native:{contentProtection:"boolean",closeBehavior:enumOf("exit","tray"),disableHardwareAcceleration:"boolean"},automatic:"boolean",autoDownload:"boolean",blockAutostart:"boolean",network:{mode:enumOf("auto","direct","manual"),url:"string"},watch:watchSchema,autoConfig:autoConfigSchema,summonerKeys:{flashSlot:{nullable:integer(0,1)}}};
+  const mayhemAssistSchema = {enabled:"boolean",augmentCards:"boolean",recommendBadge:"boolean",styleFitHint:"boolean",champSelectRoster:"boolean",champSelectPanel:"boolean",liveStyles:"boolean",autoWriteItemSets:"boolean"};
+  const schema = {exportDirectory:"string",renderer:rendererSchema,native:{contentProtection:"boolean",closeBehavior:enumOf("exit","tray"),disableHardwareAcceleration:"boolean"},automatic:"boolean",autoDownload:"boolean",blockAutostart:"boolean",network:{mode:enumOf("auto","direct","manual"),url:"string"},watch:watchSchema,autoConfig:autoConfigSchema,summonerKeys:{flashSlot:{nullable:integer(0,1)}},mayhemAssist:mayhemAssistSchema};
   function sanitize(value, shape = schema) {
     if (shape.nullable) return value === null ? null : sanitize(value,shape.nullable);
     if (shape === "boolean" || shape === "string") {
@@ -155,6 +156,63 @@
     });
     void api("/api/update/settings").then(syncUpdate).catch(()=>{get("setting-auto-update").disabled=true;get("setting-auto-download").disabled=true;});
     void api("/api/client-autostart").then(value=>{get("setting-block-autostart").checked=value.block!==false;}).catch(()=>{get("setting-block-autostart").disabled=true;});
+    const defaultMayhemAssist = {enabled:true,augmentCards:true,recommendBadge:true,styleFitHint:true,champSelectRoster:true,champSelectPanel:true,liveStyles:true,autoWriteItemSets:false};
+    const mayhemAssistSubKeys = new Set(Object.keys(defaultMayhemAssist).filter(key=>key!=="enabled"));
+    let fallbackMayhemAssist = {...defaultMayhemAssist};
+    const normalizeMayhemAssist = (value,base=defaultMayhemAssist)=>{const out={};for(const key of Object.keys(defaultMayhemAssist))out[key]=typeof value?.[key]==="boolean"?value[key]:Boolean(base[key]);return out;};
+    const readMayhemAssist = ()=>window.deepLegendsMayhemAssist ? window.deepLegendsMayhemAssist.get() : {...fallbackMayhemAssist};
+    if(typeof window.mayhemAssistEnabled!=="function"){
+      const fallbackEnabled = key=>{const current=readMayhemAssist();return current.enabled && mayhemAssistSubKeys.has(key) && current[key]===true;};
+      window.mayhemAssistEnabled = fallbackEnabled;
+      globalThis.mayhemAssistEnabled = fallbackEnabled;
+    }
+    const saveMayhemAssist = async patch=>{
+      if(window.deepLegendsMayhemAssist?.save)return window.deepLegendsMayhemAssist.save(patch);
+      const next = normalizeMayhemAssist(patch,fallbackMayhemAssist);
+      const result = await api("/api/ui-preferences",{mode:"update",values:{},mayhemAssist:next});
+      fallbackMayhemAssist = result?.mayhemAssist && typeof result.mayhemAssist==="object" ? normalizeMayhemAssist(result.mayhemAssist,next) : next;
+      window.dispatchEvent(new CustomEvent("deep-legends:mayhem-assist-changed",{detail:{...fallbackMayhemAssist}}));
+      return {...fallbackMayhemAssist};
+    };
+    const mayhemPanel=get("settings-mayhem-panel"),mayhemMasterRow=get("setting-mayhem-master-row"),mayhemMasterInput=get("setting-mayhem-enabled"),mayhemChildren=get("setting-mayhem-children");
+    if(mayhemPanel && mayhemMasterRow && mayhemMasterInput && mayhemChildren){
+      const mayhemChildRows=[...mayhemChildren.querySelectorAll("[data-mayhem-assist-row]")];
+      const mayhemInputs=[...mayhemPanel.querySelectorAll("input[data-mayhem-assist-key]")];
+      let mayhemExpanded=false,mayhemBusy=false;
+      const setMayhemExpanded=next=>{
+        mayhemExpanded=Boolean(next);
+        mayhemMasterRow.setAttribute("aria-expanded",String(mayhemExpanded));
+        mayhemMasterRow.classList.toggle("is-expanded",mayhemExpanded);
+        mayhemChildren.hidden=!mayhemExpanded;
+      };
+      const syncMayhemAssist=value=>{
+        const current=normalizeMayhemAssist(value,readMayhemAssist());
+        mayhemMasterInput.checked=current.enabled;
+        mayhemMasterInput.disabled=mayhemBusy;
+        for(const row of mayhemChildRows){
+          const key=row.dataset.mayhemAssistRow,input=row.querySelector("input[data-mayhem-assist-key]"),disabled=!current.enabled;
+          row.classList.toggle("is-disabled",disabled);
+          if(input){input.checked=Boolean(current[key]);input.disabled=mayhemBusy||disabled;}
+        }
+      };
+      setMayhemExpanded(false);
+      syncMayhemAssist(readMayhemAssist());
+      // 点击右侧开关控件时阻止冒泡，避免触发展开/收起。
+      mayhemMasterInput.closest(".toggle-control")?.addEventListener("click",event=>{event.stopPropagation();});
+      mayhemMasterRow.addEventListener("click",event=>{if(event.target.closest?.(".toggle-control"))return;setMayhemExpanded(!mayhemExpanded);});
+      mayhemMasterRow.addEventListener("keydown",event=>{if(event.target!==mayhemMasterRow)return;if(event.key==="Enter"||event.key===" "){event.preventDefault();setMayhemExpanded(!mayhemExpanded);}});
+      for(const input of mayhemInputs){
+        input.addEventListener("change",async()=>{
+          const key=input.dataset.mayhemAssistKey,previous=readMayhemAssist(),optimistic={...previous,[key]:input.checked};
+          mayhemBusy=true;syncMayhemAssist(optimistic);
+          try{const saved=await saveMayhemAssist({[key]:input.checked});mayhemBusy=false;syncMayhemAssist(saved);}
+          catch(error){mayhemBusy=false;syncMayhemAssist(previous);toast(error.message);}
+        });
+      }
+      const onMayhemChanged=event=>{if(!mayhemBusy)syncMayhemAssist(event.detail||readMayhemAssist());};
+      window.addEventListener("deep-legends:mayhem-assist-changed",onMayhemChanged);
+      window.addEventListener("deep-legends:dispose",()=>window.removeEventListener("deep-legends:mayhem-assist-changed",onMayhemChanged),{once:true});
+    }
     get("setting-release-notes").addEventListener("click",async()=>{
       try{const data=await api("/api/release-notes"),content=document.createElement("pre");content.textContent=data.notes;modal("本版更新内容",content);}catch(error){toast(error.message);}
     });
@@ -167,12 +225,13 @@
         if(value!==null)renderer[key]=key==="live-tags"?JSON.parse(value):value;
       }
       const [native,update,autostart,network,watch,autoConfig,summonerKeys]=await Promise.all([window.desktopPreferences?.get()||{},api("/api/update/settings"),api("/api/client-autostart"),api("/api/champions/network"),api("/api/watch/rules"),api("/api/auto-config/settings"),api("/api/settings/summoner-keys")]);
-      return sanitize({...(window.desktopShare?.getSaveDirectory ? {exportDirectory:(await window.desktopShare.getSaveDirectory()).directory||""}:{}),renderer,native,automatic:update.automatic!==false,autoDownload:update.autoDownload!==false,blockAutostart:autostart.block!==false,network:{mode:network.mode,url:exportProxyURL(network.url||"")},watch,autoConfig,summonerKeys:{flashSlot:summonerKeys.flashSlot}});
+      return sanitize({...(window.desktopShare?.getSaveDirectory ? {exportDirectory:(await window.desktopShare.getSaveDirectory()).directory||""}:{}),renderer,native,automatic:update.automatic!==false,autoDownload:update.autoDownload!==false,blockAutostart:autostart.block!==false,network:{mode:network.mode,url:exportProxyURL(network.url||"")},watch,autoConfig,summonerKeys:{flashSlot:summonerKeys.flashSlot},...(window.deepLegendsMayhemAssist?.persisted ? {mayhemAssist:window.deepLegendsMayhemAssist.get()} : {})});
     }
     async function applyBackupValues(data, notify=true){
       let count=0;
       if(data.autoConfig){const current=await api("/api/auto-config/settings");await putAPI("/api/auto-config/settings",{...data.autoConfig,version:current.version});count++;}
       if(data.summonerKeys){await putAPI("/api/settings/summoner-keys",data.summonerKeys);count++;}
+      if(data.mayhemAssist){await saveMayhemAssist(data.mayhemAssist);count++;}
 
       if(data.watch){
         const merge=(current,patch)=>{const result={...current};for(const [key,value] of Object.entries(patch))result[key]=value&&typeof value==="object"&&!Array.isArray(value)?merge(current?.[key]||{},value):value;return result;};

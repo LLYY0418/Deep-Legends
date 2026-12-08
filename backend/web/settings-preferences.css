@@ -220,3 +220,18 @@ main.shell:has(> #settings-panel:not([hidden])) { padding-right: calc(46px - var
 .settings-panel .diagnostic-actions .text-button:hover:not(:disabled) { color:var(--ink); border-color:color-mix(in oklab,var(--primary) 55%,var(--line)); }
 .settings-panel .setting-card .text-button:not([id$="-clear"]):disabled,
 .settings-panel .diagnostic-actions .text-button:disabled { opacity:.55; cursor:progress; }
+
+/* 海斗助手设置：总开关行点击展开/收起，子开关缩进并沿用主题金色竖线。 */
+.setting-card.mayhem-assist-master { cursor: pointer; }
+.setting-card.mayhem-assist-master:hover .mayhem-assist-chevron,
+.setting-card.mayhem-assist-master[aria-expanded="true"] .mayhem-assist-chevron { stroke: var(--primary-strong); }
+.setting-card.mayhem-assist-master:focus-visible { outline: 0; box-shadow: inset 0 0 0 1px var(--focus); border-radius: var(--radius-sm); }
+.mayhem-assist-master-title { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.mayhem-assist-chevron { flex: none; width: 14px; height: 14px; fill: none; stroke: var(--muted); stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; transition: transform 150ms ease-out, stroke 150ms ease-out; }
+.setting-card.mayhem-assist-master[aria-expanded="true"] .mayhem-assist-chevron { transform: rotate(90deg); }
+.mayhem-assist-children { display: grid; margin: 0 0 4px 22px; padding-left: 14px; border-left: 2px solid var(--hex-line); }
+.mayhem-assist-children[hidden] { display: none; }
+.mayhem-assist-children .mayhem-assist-group { margin: 0; padding: 12px 0 2px; color: var(--muted); font-size: 11.5px; font-weight: 700; letter-spacing: .8px; }
+.mayhem-assist-children .setting-card { min-height: 54px; padding: 10px 0; }
+.mayhem-assist-children .mayhem-assist-group + .setting-card { border-top: 0; }
+.mayhem-assist-children .setting-card.is-disabled .toggle-control input { cursor: not-allowed; }

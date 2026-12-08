@@ -4529,6 +4529,7 @@ window.deepLegendsFloatingLayers=createFloatingLayerLifecycle();
           if(detail?.type==='collection-new-skins'){window.deepLegendsCollectionNewItems?.newSkins(detail);window.reportFlowDiagnostic?.('collection_new_marker','skin',{latency_ms:Math.max(0,Date.now()-Number(detail.at || Date.now())),source:'event'});return;}
           if(detail?.type==='patch-notes-changed'){window.dispatchEvent(new CustomEvent('deep-legends:patch-notes-changed'));return;}
           if(detail?.type==='mayhem-data-changed'){window.dispatchEvent(new CustomEvent('deep-legends:mayhem-data-changed'));return;}
+          if(detail?.type==='mayhem-assist-changed'){window.deepLegendsMayhemAssist?.apply(detail.mayhemAssist);return;}
           if (detail?.type === "ladder-updated") { window.dispatchEvent(new CustomEvent("deep-legends:ladder-updated", { detail })); return; }
           if(detail?.type==='announcements-changed'){window.dispatchEvent(new CustomEvent('deep-legends:announcements-changed'));return;}
 		  const slices = LIVE_UPDATE_STATE_SLICES[detail?.type] || [];
