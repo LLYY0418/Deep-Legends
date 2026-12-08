@@ -613,12 +613,12 @@ test('R325 T5：非海斗不加载 mayhem-live 资源，海斗经 section-loader
   }
 });
 
-test('R325 T5：资源登记与样式边界检查（不改 index.html，不依赖 champions.css，不提前登记 T6）', () => {
+test('R325 T5：资源登记与样式边界检查（不改 index.html，不依赖 champions.css，同步 T6 登记）', () => {
   assert.doesNotMatch(indexHTML, /mayhem-live\.(?:js|css)/, 'index.html 不得静态引入 mayhem-live 资源');
   assert.match(sectionLoaderSource, /"mayhem-live":\s*\["mayhem-live"\]/, 'section-loader.js 必须注册 mayhem-live 样式映射');
   assert.doesNotMatch(sectionLoaderSource, /live:\s*\[[^\]]*mayhem-live/, 'mayhem-live 不得放进 modules.live 避免非海斗加载');
   assert.match(embeddedAssetsGo, /web\/mayhem-live\.js/, 'embedded_assets.go 必须登记 web/mayhem-live.js');
-  assert.doesNotMatch(embeddedAssetsGo, /mayhem-champ-select/, 'T5 不得提前在 embedded_assets.go 登记 T6 文件');
+  assert.match(embeddedAssetsGo, /web\/mayhem-champ-select\.js/, 'T6 已在 embedded_assets.go 登记 web/mayhem-champ-select.js');
   assert.doesNotMatch(mayhemLiveSource, /mayhem-champ-select\.(?:js|css)/, '避免字面量后缀触发 R265 嵌入守卫');
   assert.match(mayhemLiveCSS, /\.mayhem-styles-grid\s*\{/);
   assert.match(mayhemLiveCSS, /@container\s+mayhem-styles\s*\(max-width:/);

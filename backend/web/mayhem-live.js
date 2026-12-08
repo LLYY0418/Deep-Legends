@@ -84,6 +84,20 @@
       return false;
     }
 
+    function is_champ_select_roster_enabled() {
+      if (typeof root.mayhemAssistEnabled === "function") {
+        return Boolean(root.mayhemAssistEnabled("champSelectRoster"));
+      }
+      return true;
+    }
+
+    function is_champ_select_panel_enabled() {
+      if (typeof root.mayhemAssistEnabled === "function") {
+        return Boolean(root.mayhemAssistEnabled("champSelectPanel"));
+      }
+      return true;
+    }
+
     function resolve_champion_id(data, target) {
       const from_target = Number(target?.championId);
       if (Number.isInteger(from_target) && from_target > 0) return from_target;
@@ -200,9 +214,15 @@
       }
     }
 
-    function ensure_styles(champion_id) {
+    function get_styles_state(champion_id) {
+      const id = Number(champion_id) || 0;
+      if (!Number.isInteger(id) || id <= 0) return null;
+      return style_cache.get(id) || null;
+    }
+
+    function ensure_styles(champion_id, force_fetch = false) {
       if (!Number.isInteger(champion_id) || champion_id <= 0) return Promise.resolve(null);
-      if (!is_live_styles_enabled()) return Promise.resolve(null);
+      if (!force_fetch && !is_live_styles_enabled()) return Promise.resolve(null);
 
       const cached = style_cache.get(champion_id);
       if (cached?.status === "ready") return Promise.resolve(cached);
@@ -268,10 +288,13 @@
 
       style_flights.set(champion_id, task);
       void task.then((entry) => {
-        if (disposed || !is_live_styles_enabled()) return;
+        if (disposed) return;
+        const need_live = is_live_styles_enabled();
+        const need_panel = force_fetch && is_champ_select_panel_enabled() && last_context?.data?.phase === "ChampSelect";
+        if (!need_live && !need_panel) return;
         const active_champion_id = resolve_champion_id(last_context?.data, last_context?.target);
         if (active_champion_id > 0 && active_champion_id !== champion_id) return;
-        if (entry?.status === "ready" && entry.styles.length > 0) {
+        if (entry?.status === "ready" && (entry.styles.length > 0 || need_panel)) {
           notify_update("mayhem-styles");
         }
       });
@@ -325,12 +348,26 @@
       return `<div class="mayhem-style-build-group ${modifier}"><span class="mayhem-style-build-label">${escape_html(label)}</span><div class="config-icons" data-icon-count="${item_ids.length}">${icons}</div></div>`;
     }
 
-    function render_style_card(style) {
+    function render_style_card(style, options) {
       const kind_class = style.kind === "topWinRate" ? "is-top-win-rate" : "is-top-games";
       const name_html = escape_html(style.name);
       const label_html = escape_html(style.label);
       const win_rate_html = escape_html(format_win_rate(style.winRate));
       const games_html = escape_html(format_games(style.games));
+
+      // 选人右侧卡片复用紧凑版海克斯流派：保留标签、组合名、胜率、海克斯图标、核心装与场次。
+      if (options?.compact === true) {
+        const aug_row_html = style.augments.map((augment, index) => {
+          const plus = index > 0 ? '<span class="mayhem-style-compact-plus" aria-hidden="true">+</span>' : "";
+          const role_class = augment.core ? "is-core" : "is-pair";
+          return `${plus}<span class="mayhem-style-compact-aug ${role_class}" data-augment-id="${augment.id}" data-augment-role="${augment.core ? "core" : "pair"}">${render_augment_icon(augment)}</span>`;
+        }).join("");
+        const core_icons_html = style.coreItems.slice(0, 3).map((id) => `<span class="config-item">${render_item_icon(id)}</span>`).join("");
+        const arrow_html = aug_row_html && core_icons_html ? '<span class="mayhem-style-compact-arrow" aria-hidden="true">→</span>' : "";
+        const items_wrap = core_icons_html ? `<span class="mayhem-style-compact-items">${core_icons_html}</span>` : "";
+        const games_wrap = `<span class="mayhem-style-compact-games">${games_html}</span>`;
+        return `<article class="mayhem-style-card is-compact ${kind_class}" data-mayhem-style-kind="${escape_html(style.kind)}"><header class="mayhem-style-compact-head"><span class="mayhem-style-badge ${kind_class}">${label_html}</span><strong class="mayhem-style-name" data-tooltip="${name_html}" data-tooltip-overflow="self">${name_html}</strong><span class="mayhem-style-compact-win win-rate-value">${win_rate_html}</span></header><div class="mayhem-style-compact-row"><span class="mayhem-style-compact-augs">${aug_row_html}</span>${arrow_html}${items_wrap}${games_wrap}</div></article>`;
+      }
 
       const augments_html = style.augments.map((augment) => {
         const role_class = augment.core ? "is-core" : "is-pair";
@@ -509,12 +546,23 @@
       return `<footer class="recommendation-action mayhem-styles-action"><div class="mayhem-styles-action-copy"><strong>游戏装备方案</strong><span class="mayhem-styles-status${status_class}" data-mayhem-apply-status="${escape_html(status)}" role="status" aria-live="polite">${escape_html(status_text)}</span>${auto_write_html}</div><div class="mayhem-styles-action-controls"><button class="button button-primary mayhem-apply-item-sets" type="button" data-mayhem-apply-item-sets="${champion_id}"${button_attrs}>${button_label}</button></div></footer>`;
     }
 
+    function render_champ_select_part(data, target) {
+      if (data?.phase !== "ChampSelect") return "";
+      if (!is_champ_select_roster_enabled() && !is_champ_select_panel_enabled()) return "";
+      if (typeof api.mountChampSelect === "function") {
+        return String(api.mountChampSelect(data, target) || "");
+      }
+      void load_champ_select();
+      return "";
+    }
+
     function render(data, target) {
       last_context = { data, target };
-      if (!is_live_styles_enabled()) return "";
+      const champ_select_html = render_champ_select_part(data, target);
+      if (!is_live_styles_enabled()) return champ_select_html;
 
       const champion_id = resolve_champion_id(data, target);
-      if (champion_id <= 0) return "";
+      if (champion_id <= 0) return champ_select_html;
 
       const scope_key = resolve_scope_key(data, champion_id);
       sync_apply_scope(scope_key, champion_id);
@@ -522,15 +570,16 @@
       const cached = style_cache.get(champion_id);
       if (!cached || (cached.status === "error" && Date.now() - cached.fetched_at >= STYLE_RETRY_BACKOFF_MS)) {
         void ensure_styles(champion_id);
-        return "";
+        return champ_select_html;
       }
-      if (cached.status !== "ready" || !cached.styles.length) return "";
+      if (cached.status !== "ready" || !cached.styles.length) return champ_select_html;
 
-      const cards_html = cached.styles.map(render_style_card).join("");
+      const cards_html = cached.styles.map((style) => render_style_card(style)).join("");
       const count_text = `${cached.styles.length} 套流派`;
       const footer_html = render_action_footer(champion_id, cached.styles);
+      const styles_html = `<section class="live-augment-recommendations is-hextech mayhem-styles-section" data-mayhem-styles data-champion-id="${champion_id}" aria-label="海克斯流派"><header class="mayhem-styles-header"><h3>海克斯流派</h3><span class="mayhem-styles-count">${escape_html(count_text)}</span></header><div class="mayhem-styles-grid" data-style-count="${cached.styles.length}">${cards_html}</div>${footer_html}</section>`;
 
-      return `<section class="live-augment-recommendations is-hextech mayhem-styles-section" data-mayhem-styles data-champion-id="${champion_id}" aria-label="海克斯流派"><header class="mayhem-styles-header"><h3>海克斯流派</h3><span class="mayhem-styles-count">${escape_html(count_text)}</span></header><div class="mayhem-styles-grid" data-style-count="${cached.styles.length}">${cards_html}</div>${footer_html}</section>`;
+      return `${champ_select_html}${styles_html}`;
     }
 
     function mount(container, data, target) {
@@ -544,15 +593,21 @@
       notify_update("mayhem-live");
     }
 
-    // C4 预留挂点：T6 启用后从此处按需加载选人洞察模块与样式，文件不存在时安全跳过。
+    // C4 预留挂点：T6 启用后从此处按需加载选人洞察样式与脚本，先 CSS 后 JS 避免无样式闪烁。
     async function load_champ_select() {
       if (typeof api.mountChampSelect === "function") return api.mountChampSelect;
       if (champ_select_unavailable) return null;
-      const loader = root.deepLegendsSections?.load;
+      const sections = root.deepLegendsSections;
+      const loader = sections?.load;
       if (typeof loader !== "function") return null;
       if (!champ_select_flight) {
-        champ_select_flight = Promise.resolve(loader(CHAMP_SELECT_MODULE_NAME))
-          .then(() => (typeof api.mountChampSelect === "function" ? api.mountChampSelect : null))
+        champ_select_flight = (async () => {
+          if (typeof sections.loadStyle === "function") {
+            await sections.loadStyle(CHAMP_SELECT_MODULE_NAME);
+          }
+          await loader(CHAMP_SELECT_MODULE_NAME);
+          return typeof api.mountChampSelect === "function" ? api.mountChampSelect : null;
+        })()
           .catch(() => {
             champ_select_unavailable = true;
             return null;
@@ -574,9 +629,14 @@
     function on_assist_changed() {
       if (disposed) return;
       notify_update("mayhem-assist");
-      // 兜底：当宿主未使用 renderLive 托管 DOM 时，关闭开关立即移除现有流派区块。
+      // 兜底：当宿主未使用 renderLive 托管 DOM 时，关闭开关立即移除现有区块。
       if (!is_live_styles_enabled() && root.document?.querySelectorAll) {
         for (const section of root.document.querySelectorAll("[data-mayhem-styles]")) {
+          section.remove();
+        }
+      }
+      if (!is_champ_select_roster_enabled() && !is_champ_select_panel_enabled() && root.document?.querySelectorAll) {
+        for (const section of root.document.querySelectorAll("[data-mayhem-champ-select]")) {
           section.remove();
         }
       }
@@ -598,6 +658,13 @@
       mount,
       refresh,
       ensureStyles: ensure_styles,
+      getStylesState: get_styles_state,
+      renderStyleCard: render_style_card,
+      normalizeStyles: normalize_styles,
+      formatWinRate: format_win_rate,
+      formatGames: format_games,
+      escapeHtml: escape_html,
+      resolveChampionId: resolve_champion_id,
       applyItemSets: apply_item_sets,
       loadChampSelect: load_champ_select,
       // C4 约定挂点：由 T6 模块加载完成后写入挂载函数。
