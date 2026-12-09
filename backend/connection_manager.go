@@ -266,7 +266,7 @@ func (a *app) runConnectedSession(ctx context.Context, client *LCUClient) error 
 	})
 	a.goSafe("summoner-keys-connect", func() { a.refreshSummonerKeys(sessionCtx, client) })
 	defer a.resetAutoConfig()
-	defer a.resetMayhemAutoItemSets()
+	defer a.cancelMayhemAutoItemSetSession()
 	a.prefetchSelfMayhemRating(client)
 	a.goSafe("connection_manager.platform", func() { a.recordDiagnostic(clientPlatformDiagnostic(client)) })
 	a.scheduleConnectionWork(sessionCtx, client, "connection_manager.settings-watch", false, func() { a.beginGameSettingsWatch(sessionCtx, client) })
