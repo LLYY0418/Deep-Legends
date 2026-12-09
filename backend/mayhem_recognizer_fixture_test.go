@@ -281,11 +281,16 @@ func TestMayhemRecognizerFixtureStateMachineTimelineR1(t *testing.T) {
 		byName[filepath.Base(fx.item.File)] = fx
 	}
 
+	baseTime := time.Date(2026, 12, 9, 19, 42, 1, 0, time.UTC)
+
 	catalog := BuildBundledMayhemCatalog()
 	matcher := NewMayhemCatalogMatcher(catalog, nil)
 	cache := NewMayhemTitleCache(MayhemTitleCacheMaxEntries)
 	ocr := &fixtureSlotOCR{available: true}
-	eng := NewMayhemRecognizerEngine(matcher, cache, ocr, nil, nil, nil)
+	// 注入确定性单调时钟（每次查询步进 1ms）：保留帧处理耗时累加语义，消除并发与 -race 下宿主机墙钟抖动。
+	engCfg := DefaultMayhemEngineConfig()
+	engCfg.Now = newDeterministicRecognizerClock(baseTime, time.Millisecond)
+	eng := NewMayhemRecognizerEngine(matcher, cache, ocr, nil, nil, &engCfg)
 
 	eng.HandleCommand(MayhemRecognizerCommand{
 		Cmd:        MayhemCmdStart,
@@ -296,8 +301,6 @@ func TestMayhemRecognizerFixtureStateMachineTimelineR1(t *testing.T) {
 		Settings:   &MayhemRecognizerSettings{AugmentCards: true, RecommendBadge: true, StyleFitHint: true},
 	})
 	eng.HandleCommand(MayhemRecognizerCommand{Cmd: MayhemCmdGameTick, GameTimeSec: 9.0, Level: 3, GameMode: "KIWI"})
-
-	baseTime := time.Date(2026, 12, 9, 19, 42, 1, 0, time.UTC)
 
 	type simStep struct {
 		file string
@@ -508,7 +511,9 @@ func TestMayhemRecognizerFixtureStateMachineTimelineR1(t *testing.T) {
 		t.Fatalf("EncodeMayhemInitCatalogCommands with titleCache failed: err=%v lines=%d", err, len(initLines))
 	}
 	freshOCR := &fixtureSlotOCR{available: true}
-	freshEng := NewMayhemRecognizerEngine(nil, nil, freshOCR, nil, nil, nil)
+	freshCfg := DefaultMayhemEngineConfig()
+	freshCfg.Now = newDeterministicRecognizerClock(baseTime, time.Millisecond)
+	freshEng := NewMayhemRecognizerEngine(nil, nil, freshOCR, nil, nil, &freshCfg)
 	for _, ln := range initLines {
 		cmd, err := DecodeMayhemRecognizerCommand(ln)
 		if err != nil {

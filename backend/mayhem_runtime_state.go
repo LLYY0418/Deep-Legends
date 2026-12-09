@@ -32,8 +32,8 @@ type MayhemRuntimeState struct {
 }
 
 // MayhemWindowModeBorderlessResponse 对应 POST /api/mayhem/window-mode/borderless 的响应结构（W3 §3.2）。
-// FileSkipped 在本地磁盘配置文件被跳过时提供可区分原因（如 phase_unknown / in_game / game_running / process_check_unavailable / read_only）；
-// 局外正常同步完成且未跳过时省略。
+// 消费端应以 EffectiveNextGame 为主提示依据，FileSkipped 仅为可选辅助字段（例如在局内跳过磁盘同步时提供原因，或为 read_only 时提示只读跳过）；
+// 局外正常同步完成，以及局外本地配置文件缺失（not_found）或写盘失败（write_failed）且非并发切局时，均省略 FileSkipped，详细磁盘结果记录在诊断日志 file_result 中。
 type MayhemWindowModeBorderlessResponse struct {
 	WindowMode        string `json:"windowMode"`
 	WindowModeRaw     int    `json:"windowModeRaw"`
@@ -57,6 +57,9 @@ var (
 	mayhemLicenseSideEffectFn = func(a *app, ctx context.Context) error {
 		return a.licenseSideEffect(ctx)
 	}
+
+	// 单次切无边框请求超时上限（测试可覆写以确定性验证读取超时归因）。
+	mayhemBorderlessRequestTimeout = 10 * time.Second
 )
 
 // RegisterMayhemRuntimeStatusProvider 注册（传 nil 则清除）T11 运行状态提供者。
@@ -300,7 +303,7 @@ func (a *app) handleMayhemWindowModeBorderless(w http.ResponseWriter, r *http.Re
 	a.gameSettingsWriteMu.Lock()
 	defer a.gameSettingsWriteMu.Unlock()
 
-	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), mayhemBorderlessRequestTimeout)
 	defer cancel()
 
 	if mayhemLicenseSideEffectFn(a, ctx) != nil {
@@ -321,12 +324,17 @@ func (a *app) handleMayhemWindowModeBorderless(w http.ResponseWriter, r *http.Re
 		return
 	}
 
+	// sameClientConnected 仅核验当前是否仍连接同一个 LCU 客户端会话，不混入请求超时状态，
+	// 避免步骤 1 读取 LCU 耗尽超时时被误判为 409 clientUnavailable。
+	sameClientConnected := func() bool {
+		cur, _, curErr := a.gameplayClient()
+		return curErr == nil && cur == client
+	}
 	stillConnected := func() bool {
 		if ctx.Err() != nil || mayhemLicenseSideEffectFn(a, ctx) != nil {
 			return false
 		}
-		cur, _, curErr := a.gameplayClient()
-		return curErr == nil && cur == client
+		return sameClientConnected()
 	}
 
 	event := map[string]any{
@@ -353,12 +361,13 @@ func (a *app) handleMayhemWindowModeBorderless(w http.ResponseWriter, r *http.Re
 	// 步骤 1：读取 LCU 当前游戏设置，定位 General.WindowMode 并保留原值类型。
 	var payload json.RawMessage
 	if err := client.RequestJSON(ctx, http.MethodGet, "/lol-game-settings/v1/game-settings", nil, &payload); err != nil {
-		if mayhemLicenseSideEffectFn(a, ctx) != nil {
+		// 使用 WithoutCancel 剥离请求超时但保留授权上下文值，避免 10s 读取超时被误判为 403 或 409。
+		if mayhemLicenseSideEffectFn(a, context.WithoutCancel(ctx)) != nil {
 			event["result"] = "license_invalid"
 			writeMayhemJSONError(w, http.StatusForbidden, "licenseInvalid")
 			return
 		}
-		if !stillConnected() {
+		if !sameClientConnected() {
 			event["result"] = "client_unavailable"
 			writeMayhemJSONError(w, http.StatusConflict, "clientUnavailable")
 			return
@@ -396,14 +405,19 @@ func (a *app) handleMayhemWindowModeBorderless(w http.ResponseWriter, r *http.Re
 			}
 			replacement = converted
 		}
-		if mayhemLicenseSideEffectFn(a, ctx) != nil {
+		if mayhemLicenseSideEffectFn(a, context.WithoutCancel(ctx)) != nil {
 			event["result"] = "license_invalid"
 			writeMayhemJSONError(w, http.StatusForbidden, "licenseInvalid")
 			return
 		}
-		if !stillConnected() {
+		if !sameClientConnected() {
 			event["result"] = "client_unavailable"
 			writeMayhemJSONError(w, http.StatusConflict, "clientUnavailable")
+			return
+		}
+		if ctx.Err() != nil {
+			event["result"] = "lcu_patch_failed"
+			writeMayhemJSONError(w, http.StatusBadGateway, "lcuPatchFailed")
 			return
 		}
 		// 步骤 2：仅发送单字段 PATCH，严禁整包覆盖其他设置。

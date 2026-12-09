@@ -46,8 +46,9 @@ type MayhemEngineConfig struct {
 	ActivePollInterval     time.Duration // 选卡期建议采样间隔（80ms）
 	SlowFrameBudgetMs      float64       // 单帧识别耗时触发自保护降频的门槛（50ms）
 	SlowFrameConsecutive   int           // 连续超预算帧数触发降频
-	BlackFramePauseCount   int           // 连续黑屏帧数进入低频保护
-	MinGameTimeSec         float64       // 2999 辅助门控：避开开局过场动画（1.0s）
+	BlackFramePauseCount   int              // 连续黑屏帧数进入低频保护
+	MinGameTimeSec         float64          // 2999 辅助门控：避开开局过场动画（1.0s）
+	Now                    func() time.Time // 可选时钟函数（nil 时默认 time.Now），供离线时序测试注入确定性单调时钟
 }
 
 // DefaultMayhemEngineConfig 返回符合方案 §2.3/§2.4 与工单 R1 的默认状态机配置。
@@ -114,6 +115,7 @@ type MayhemRecognizerEngine struct {
 	titleCache *MayhemTitleCache
 	ocr        MayhemTitleOCR
 	metrics    *MayhemMetricsCollector
+	nowFn      func() time.Time
 
 	// 会话与设置状态（由 stdin 命令更新）。
 	gameIDHash  string
@@ -175,6 +177,10 @@ func NewMayhemRecognizerEngine(
 	if engineCfg != nil {
 		enCfg = *engineCfg
 	}
+	nowFn := enCfg.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
 	return &MayhemRecognizerEngine{
 		geomCfg:    gTbl,
 		gateCfg:    gtCfg,
@@ -183,6 +189,7 @@ func NewMayhemRecognizerEngine(
 		titleCache: titleCache,
 		ocr:        ocr,
 		metrics:    NewMayhemMetricsCollector(),
+		nowFn:      nowFn,
 		settings: MayhemRecognizerSettings{
 			AugmentCards:   true,
 			RecommendBadge: true,
@@ -318,12 +325,20 @@ func (e *MayhemRecognizerEngine) FlushMetrics(windowMs int64, cpuPct, workingSet
 	return e.metrics.Flush(windowMs, cpuPct, workingSetMB)
 }
 
+// now 返回当前时刻；若测试通过 MayhemEngineConfig.Now 注入确定性时钟则走注入函数。
+func (e *MayhemRecognizerEngine) now() time.Time {
+	if e.nowFn != nil {
+		return e.nowFn()
+	}
+	return time.Now()
+}
+
 // ProcessFrame 处理单帧截图并推进状态机，返回产生的状态变更与诊断事件。
 func (e *MayhemRecognizerEngine) ProcessFrame(in MayhemFrameInput) MayhemStepOutput {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
-	startWall := time.Now()
+	startWall := e.now()
 	var out MayhemStepOutput
 
 	if e.stopped || !e.settings.AugmentCards {
@@ -422,7 +437,11 @@ func (e *MayhemRecognizerEngine) ProcessFrame(in MayhemFrameInput) MayhemStepOut
 }
 
 func (e *MayhemRecognizerEngine) finishFrameMetrics(startWall time.Time, out *MayhemStepOutput) {
-	elapsedMs := float64(time.Since(startWall).Microseconds()) / 1000.0
+	elapsed := e.now().Sub(startWall)
+	if elapsed < 0 {
+		elapsed = 0
+	}
+	elapsedMs := float64(elapsed.Microseconds()) / 1000.0
 	out.RecognizeMs = elapsedMs
 	e.metrics.RecordRecognize(elapsedMs)
 	if elapsedMs > e.engineCfg.SlowFrameBudgetMs {
@@ -598,7 +617,10 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 				}
 				clearedAny = true
 				// 实测从上一帧旧卡有效观测到本帧清旧完成的真实耗时（帧采样间隔 + 本帧处理耗时）。
-				frameElapsed := time.Since(startWall)
+				frameElapsed := e.now().Sub(startWall)
+				if frameElapsed < 0 {
+					frameElapsed = 0
+				}
 				var clearDur time.Duration
 				if !e.lastFrameAt.IsZero() && ts.After(e.lastFrameAt) {
 					clearDur = ts.Sub(e.lastFrameAt) + frameElapsed
@@ -707,9 +729,13 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 }
 
 func (e *MayhemRecognizerEngine) recognizeAndUpdateSlot(slotIdx int, view MayhemPixelView, slotLayout MayhemCardLayout, tooltipBlk bool, _ time.Time) *MayhemTitleCacheEntry {
-	t0 := time.Now()
+	t0 := e.now()
 	rec := e.matcher.RecognizeSlot(view, slotLayout, e.activeRarity, tooltipBlk, e.titleCache, e.ocr)
-	elapsedMs := time.Since(t0).Milliseconds()
+	slotDur := e.now().Sub(t0)
+	if slotDur < 0 {
+		slotDur = 0
+	}
+	elapsedMs := slotDur.Milliseconds()
 
 	tr := &e.slots[slotIdx]
 	tr.state = MayhemRecognizerSlotState{

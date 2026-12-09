@@ -15,6 +15,7 @@ import (
 	"sync"
 	"testing"
 	"testing/fstest"
+	"time"
 )
 
 const r325WindowModeJSON = "{\r\n  \"files\": [{\"name\":\"Game.cfg\", \"sections\":[{\"name\":\"General\",\"settings\":[{\"name\":\"WindowMode\", \"value\":\"0\"},{\"name\":\"CameraMode\",\"value\":\"2\"}]}]}]\r\n}\r\n"
@@ -42,7 +43,8 @@ type r325T9LCUFixture struct {
 	saveStatus     int
 	saveCalls      int
 	getCalls       int
-	onAfterGet     func() // 可选钩子：在首次 GET game-settings 返回前触发（例如模拟 PATCH 前客户端断连）
+	onGetSettings  func(ctx context.Context) error // 可选钩子：在首次 GET game-settings 前执行（例如模拟挂起超时或读取期断连）
+	onAfterGet     func()                          // 可选钩子：在首次 GET game-settings 返回前触发（例如模拟 PATCH 前客户端断连）
 	patches        []map[string]map[string]any
 	methods        []string
 	paths          []string
@@ -100,6 +102,15 @@ func newR325T9LCUFixture(t *testing.T, initialWindowMode any) *r325T9LCUFixture 
 				switch {
 				case r.Method == http.MethodGet && r.URL.Path == "/lol-game-settings/v1/game-settings":
 					f.getCalls++
+					if f.getCalls == 1 && f.onGetSettings != nil {
+						hook := f.onGetSettings
+						f.mu.Unlock()
+						hookErr := hook(r.Context())
+						f.mu.Lock()
+						if hookErr != nil {
+							return nil, hookErr
+						}
+					}
 					if f.getCalls == 1 && f.getStatus != http.StatusOK {
 						return r325JSONResp(f.getStatus, `{"error":"get failed"}`), nil
 					}
@@ -1344,6 +1355,49 @@ func TestR325W3T9BorderlessErrorCodes(t *testing.T) {
 		}
 	})
 
+	t.Run("502步骤1读取LCU超时但客户端仍在线归入502而非409或403", func(t *testing.T) {
+		origTimeout := mayhemBorderlessRequestTimeout
+		t.Cleanup(func() { mayhemBorderlessRequestTimeout = origTimeout })
+		mayhemBorderlessRequestTimeout = 30 * time.Millisecond
+
+		f := newR325T9LCUFixture(t, json.Number("0"))
+		f.phase = "Lobby"
+		f.onGetSettings = func(ctx context.Context) error {
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		rec := httptest.NewRecorder()
+		f.app.handleMayhemWindowModeBorderless(rec, httptest.NewRequest(http.MethodPost, "/api/mayhem/window-mode/borderless", strings.NewReader(`{}`)))
+		if rec.Code != http.StatusBadGateway {
+			t.Fatalf("status=%d want 502 body=%s", rec.Code, rec.Body.String())
+		}
+		if !strings.Contains(rec.Body.String(), `"lcuReadFailed"`) {
+			t.Fatalf("body=%s want lcuReadFailed", rec.Body.String())
+		}
+		if len(f.patches) != 0 || f.saveCalls != 0 {
+			t.Fatalf("read timeout must not write LCU: patches=%d saveCalls=%d", len(f.patches), f.saveCalls)
+		}
+		events := r175Events(t, f.app, "mayhem_window_mode_borderless")
+		if len(events) == 0 || events[len(events)-1]["result"] != "lcu_read_failed" {
+			t.Fatalf("expected lcu_read_failed diagnostic event, got %+v", events)
+		}
+	})
+
+	t.Run("409步骤1读取失败且客户端已断连仍归入409", func(t *testing.T) {
+		f := newR325T9LCUFixture(t, json.Number("0"))
+		f.phase = "Lobby"
+		f.onGetSettings = func(_ context.Context) error {
+			f.app.connected = false
+			f.app.lcu = nil
+			return errors.New("connection refused")
+		}
+		rec := httptest.NewRecorder()
+		f.app.handleMayhemWindowModeBorderless(rec, httptest.NewRequest(http.MethodPost, "/api/mayhem/window-mode/borderless", strings.NewReader(`{}`)))
+		if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), `"clientUnavailable"`) {
+			t.Fatalf("status=%d body=%s want 409 clientUnavailable", rec.Code, rec.Body.String())
+		}
+	})
+
 	t.Run("502写入PATCH失败", func(t *testing.T) {
 		f := newR325T9LCUFixture(t, json.Number("0"))
 		f.patchStatus = http.StatusInternalServerError
@@ -1581,6 +1635,47 @@ func TestR325W3T9BorderlessPhaseAndDiskPaths(t *testing.T) {
 			}
 		})
 	}
+
+	// R2-T9-2：局外本地配置文件缺失（file_result=not_found 且非并发切局）时，诊断日志如实记录 file_result，
+	// 响应保持 effectiveNextGame=false 且省略 fileSkipped，供前端以 effectiveNextGame 为主提示依据。
+	t.Run("局外本地配置文件缺失_省略fileSkipped且诊断记录not_found", func(t *testing.T) {
+		f := newR325T9LCUFixture(t, json.Number("0"))
+		f.phase = "Lobby"
+		if err := os.Remove(f.persisted); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(f.gameCfg); err != nil {
+			t.Fatal(err)
+		}
+
+		rec := httptest.NewRecorder()
+		f.app.handleMayhemWindowModeBorderless(rec, httptest.NewRequest(http.MethodPost, "/api/mayhem/window-mode/borderless", strings.NewReader(`{}`)))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status=%d want 200 body=%s", rec.Code, rec.Body.String())
+		}
+		var resp MayhemWindowModeBorderlessResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("unmarshal response: %v", err)
+		}
+		if resp.EffectiveNextGame || resp.FileSkipped != "" || !resp.Saved {
+			t.Fatalf("unexpected response when local config files missing: %+v", resp)
+		}
+		var rawMap map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &rawMap); err != nil {
+			t.Fatal(err)
+		}
+		if _, exists := rawMap["fileSkipped"]; exists {
+			t.Fatalf("expected fileSkipped omitted when local config files missing, body=%s", rec.Body.String())
+		}
+		events := r175Events(t, f.app, "mayhem_window_mode_borderless")
+		if len(events) == 0 {
+			t.Fatal("expected diagnostic event")
+		}
+		lastEvent := events[len(events)-1]
+		if lastEvent["result"] != "ok" || lastEvent["file_result"] != "not_found" || lastEvent["file_skipped"] != "" || lastEvent["effective_next_game"] != false {
+			t.Fatalf("unexpected diagnostic event for missing files: %+v", lastEvent)
+		}
+	})
 }
 
 func TestR325W3T9WindowModeBytesReplacement(t *testing.T) {
