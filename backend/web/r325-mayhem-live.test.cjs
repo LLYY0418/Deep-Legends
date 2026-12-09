@@ -613,12 +613,12 @@ test('R325 T5：非海斗不加载 mayhem-live 资源，海斗经 section-loader
   }
 });
 
-test('R325 T5：资源登记与样式边界检查（不改 index.html，不依赖 champions.css，不提前登记 T6）', () => {
+test('R325 T5：资源登记与样式边界检查（不改 index.html，不依赖 champions.css，同步 T6 登记）', () => {
   assert.doesNotMatch(indexHTML, /mayhem-live\.(?:js|css)/, 'index.html 不得静态引入 mayhem-live 资源');
   assert.match(sectionLoaderSource, /"mayhem-live":\s*\["mayhem-live"\]/, 'section-loader.js 必须注册 mayhem-live 样式映射');
   assert.doesNotMatch(sectionLoaderSource, /live:\s*\[[^\]]*mayhem-live/, 'mayhem-live 不得放进 modules.live 避免非海斗加载');
   assert.match(embeddedAssetsGo, /web\/mayhem-live\.js/, 'embedded_assets.go 必须登记 web/mayhem-live.js');
-  assert.doesNotMatch(embeddedAssetsGo, /mayhem-champ-select/, 'T5 不得提前在 embedded_assets.go 登记 T6 文件');
+  assert.match(embeddedAssetsGo, /web\/mayhem-champ-select\.js/, 'T6 已在 embedded_assets.go 登记 web/mayhem-champ-select.js');
   assert.doesNotMatch(mayhemLiveSource, /mayhem-champ-select\.(?:js|css)/, '避免字面量后缀触发 R265 嵌入守卫');
   assert.match(mayhemLiveCSS, /\.mayhem-styles-grid\s*\{/);
   assert.match(mayhemLiveCSS, /@container\s+mayhem-styles\s*\(max-width:/);
@@ -644,6 +644,331 @@ test('R325 T5：拉取 /api/mayhem/styles 失败时隐藏区块并退避，不�
     await flushMicrotasks();
     assert.equal(h.fetchCalls.length, 1, '退避期内不得重复发请求');
   } finally {
+    h.close();
+  }
+});
+
+test('R325 T56r1 #1：设置页关开关触发兜底 remove 后清缓存，重开切回对局页经真实 updateLivePanels 恢复流派区', async () => {
+  const dom = new JSDOM('<!doctype html><html><head></head><body><div id="live-content"></div></body></html>', {
+    url: 'http://fixture/',
+    runScripts: 'outside-only',
+  });
+  const w = dom.window;
+  const d = w.document;
+  try {
+    const switches = { enabled: true, liveStyles: true, autoWriteItemSets: false };
+    w.mayhemAssistEnabled = (key) => Boolean(switches.enabled && switches[key]);
+    w.fetch = async () => createJsonResponse(sampleStylesPayload(2), 200);
+
+    const state = {
+      section: 'live',
+      recommendationTab: 'build',
+      recommendationTabTouched: true,
+      liveRecommendations: new Map(),
+      liveRecommendationFailures: new Map(),
+      live: { available: true, phase: 'InProgress', gameId: 77, players: [{ isCurrent: true, championId: 145 }] },
+    };
+    const nodes = { liveContent: d.getElementById('live-content') };
+    const deps = {
+      window: w,
+      document: d,
+      state,
+      nodes,
+      escapeHTML: (v) => String(v ?? ''),
+      liveRecommendationTarget: () => ({ key: '145:KIWI:12', championId: 145, gameId: 77 }),
+      liveRecommendationsFor: () => ({ hero: { id: 145 }, build: { ok: true } }),
+      liveAugmentRecommendationSource: () => 'hextech',
+      recommendationCapabilities: () => ({ hasRunes: false, hasAugments: true, hasItemDepths: false }),
+      recommendationTabSpecs: () => [['build', '海克斯与出装'], ['insight', '详情']],
+      recommendationActiveTab: () => 'build',
+      recommendationPanelBusy: () => false,
+      liveRecommendationFlightActive: () => false,
+      selectedRuneRecommendation: () => null,
+      renderLiveInsights: () => '<div class="live-teams"></div>',
+      renderLaneMatchupCard: () => '',
+      renderRecommendationDataNotices: () => '',
+      renderLiveAugmentRecommendations: () => '<section class="live-augment-recommendations is-hextech"></section>',
+      renderBuildRecommendation: () => '<section class="build-recommendation is-mayhem-build"></section>',
+      renderChampionRecommendationHeader: () => '<header class="champion-recommendation-header"></header>',
+      recommendationEmptyPanel: (t) => `<strong>${t}</strong>`,
+      ensureLiveRecommendationForRender: () => {},
+      recordLiveRecommendationRender: () => {},
+      recordLiveRenderRebuild: () => {},
+      bindLiveContent: () => {},
+      bindLivePanelScope: () => {},
+      applyRenderedMetricStyles: () => {},
+      prepareImages: () => {},
+      captureLiveScroll: () => [],
+      restoreLiveScroll: () => {},
+      patchLiveRosterPanel: () => false,
+    };
+    const fns = compile(
+      gameplaySource,
+      ['renderRecommendationArea', 'liveBodyChrome', 'stampLiveRows', 'preserveLiveImages', 'updateLivePanels'],
+      deps,
+    );
+
+    // 真实复现 gameplay.js:7101 / 7158-7165 的 section 守卫与 _recommendationMarkup + updateLivePanels 路径
+    const renderLive = () => {
+      if (state.section !== 'live') return;
+      const markup = fns.renderRecommendationArea(state.live);
+      if (nodes.liveContent._recommendationMarkup === markup && nodes.liveContent.querySelector('[data-live-body]')) {
+        return;
+      }
+      if (fns.updateLivePanels(markup)) {
+        nodes.liveContent._recommendationMarkup = markup;
+        return;
+      }
+      nodes.liveContent._recommendationMarkup = markup;
+      nodes.liveContent.innerHTML = `<div data-live-body>${markup}</div>`;
+      fns.stampLiveRows(nodes.liveContent);
+    };
+
+    w.deepLegendsGameAutoConfig = {
+      state,
+      nodes,
+      escapeHTML: deps.escapeHTML,
+      renderItemIcon: (id) => `<span class="item-option-button" data-item="${id}"></span>`,
+      renderLive,
+    };
+    w.eval(mayhemLiveSource);
+    renderLive();
+    await flushMicrotasks();
+
+    const buildPanel = d.querySelector('#recommendation-panel-build');
+    assert.ok(d.querySelector('[data-mayhem-styles]'), '对局页初始应渲染流派区');
+    assert.ok(typeof buildPanel._livePanelMarkup === 'string', 'stampLiveRows 应已缓存 _livePanelMarkup');
+    assert.ok(typeof nodes.liveContent._recommendationMarkup === 'string', 'renderLive 应已缓存 _recommendationMarkup');
+
+    // 1. 切到设置页关闭总开关：renderLive 因 section!=="live" 跳过，兜底移除 DOM 且清除两处缓存
+    state.section = 'settings';
+    switches.enabled = false;
+    w.dispatchEvent(new w.CustomEvent('deep-legends:mayhem-assist-changed'));
+    assert.equal(d.querySelector('[data-mayhem-styles]'), null, '关闭后应立即从 DOM 移除');
+    assert.equal(buildPanel._livePanelMarkup, undefined, 'remove 前必须清除 _livePanelMarkup');
+    assert.equal(nodes.liveContent._recommendationMarkup, undefined, 'remove 前必须清除 _recommendationMarkup');
+
+    // 2. 在设置页重新打开总开关，再切回对局页走真实 renderLive/updateLivePanels
+    switches.enabled = true;
+    w.dispatchEvent(new w.CustomEvent('deep-legends:mayhem-assist-changed'));
+    state.section = 'live';
+    renderLive();
+    await flushMicrotasks();
+    assert.ok(d.querySelector('[data-mayhem-styles]'), '重开开关并切回对局页后流派区必须恢复显示');
+  } finally {
+    w.dispatchEvent(new w.Event('deep-legends:dispose'));
+    dom.window.close();
+  }
+});
+
+test('R325 T56r1 #4：loadChampSelect 首次加载失败后按退避间隔重试，退避期过后恢复加载成功', async () => {
+  const h = createLiveHarness();
+  const realNow = Date.now;
+  let fakeNow = 1_700_000_000_000;
+  const diagnostics = [];
+  let loadStyleAttempts = 0;
+  let loadAttempts = 0;
+  let shouldFail = true;
+
+  Date.now = () => fakeNow;
+  h.w.Date.now = () => fakeNow;
+  h.w.reportFlowDiagnostic = (...args) => diagnostics.push(args);
+  h.w.deepLegendsSections = {
+    register: () => {},
+    loadStyle: async () => {
+      loadStyleAttempts += 1;
+      if (shouldFail) throw new Error('css transient failed');
+    },
+    load: async () => {
+      loadAttempts += 1;
+      h.w.deepLegendsMayhemLive.mountChampSelect = () => '<section data-mayhem-champ-select></section>';
+    },
+  };
+
+  try {
+    // 1. 首次 CSS 加载失败，不永久置死，记录诊断
+    const first = await h.w.deepLegendsMayhemLive.loadChampSelect();
+    assert.equal(first, null);
+    assert.equal(loadStyleAttempts, 1);
+    assert.equal(loadAttempts, 0);
+    assert.equal(diagnostics.some((entry) => entry[0] === 'mayhem_champ_select_load'), true);
+
+    // 2. 退避期内（+5s）调用直接跳过，不发重试
+    fakeNow += 5_000;
+    const second = await h.w.deepLegendsMayhemLive.loadChampSelect();
+    assert.equal(second, null);
+    assert.equal(loadStyleAttempts, 1, '退避期内不得重复加载');
+
+    // 3. 超过退避期（+16s）允许重试并成功挂载
+    shouldFail = false;
+    fakeNow += 16_000;
+    const third = await h.w.deepLegendsMayhemLive.loadChampSelect();
+    assert.equal(typeof third, 'function', '退避期过后应重试并成功返回 mountChampSelect');
+    assert.equal(loadStyleAttempts, 2);
+    assert.equal(loadAttempts, 1);
+  } finally {
+    Date.now = realNow;
+    h.close();
+  }
+});
+
+test('R325 T56r1 #8：写入在途期间 A->B->A 快速切回再点立即反馈写入中并在原请求完成时展示结果', async () => {
+  let resolveApply;
+  let applyPostCount = 0;
+  const h = createLiveHarness({
+    fetchImpl: async (url) => {
+      if (url.includes('championId=145')) return createJsonResponse(sampleStylesPayload(2), 200);
+      if (url.includes('championId=86')) {
+        return createJsonResponse({
+          championId: 86,
+          patch: '16.23',
+          styles: [{
+            kind: 'topWinRate',
+            name: '回归基本功+无尽',
+            augments: [{ id: 2001, name: '回归基本功', iconPath: '/api/image?a=1', core: true }],
+            winRate: 0.551,
+            games: 15400,
+            coreItems: [3071],
+            starterItems: [],
+            boots: [],
+          }],
+        }, 200);
+      }
+      if (url === '/api/mayhem/item-sets/apply') {
+        applyPostCount += 1;
+        return new Promise((resolve) => { resolveApply = resolve; });
+      }
+      throw new Error(`unexpected ${url}`);
+    },
+  });
+
+  try {
+    // 1. 英雄 A (145) 点击写入，请求在途
+    h.render();
+    await flushMicrotasks();
+    h.d.querySelector('[data-mayhem-apply-item-sets]').click();
+    assert.equal(applyPostCount, 1);
+    assert.equal(h.d.querySelector('[data-mayhem-apply-status]').dataset.mayhemApplyStatus, 'writing');
+
+    // 2. 快速切到英雄 B (86)
+    h.liveData.currentChampionId = 86;
+    h.liveData.players[0].championId = 86;
+    h.target.championId = 86;
+    h.render();
+    await flushMicrotasks();
+    assert.equal(h.d.querySelector('[data-mayhem-apply-status]').dataset.mayhemApplyStatus, 'idle');
+
+    // 3. 在写入仍在途时切回英雄 A (145) 并再次点击写入
+    h.liveData.currentChampionId = 145;
+    h.liveData.players[0].championId = 145;
+    h.target.championId = 145;
+    h.render();
+    const buttonA = h.d.querySelector('[data-mayhem-apply-item-sets]');
+    assert.equal(buttonA.disabled, false);
+    buttonA.click();
+
+    // 复用同一在途请求（不发第 2 次 POST），且立即给用户「正在写入…」反馈
+    assert.equal(applyPostCount, 1, '同 scope_key 在途不重复发 POST');
+    assert.equal(h.d.querySelector('[data-mayhem-apply-status]').dataset.mayhemApplyStatus, 'writing');
+    assert.equal(h.d.querySelector('[data-mayhem-apply-item-sets]').disabled, true);
+
+    // 4. 在途请求完成后立即展示最终写入结果
+    resolveApply(createJsonResponse({
+      championId: 145,
+      written: [{ kind: 'topWinRate', title: '小蜜蜂+牙仙子 58.8%' }],
+    }, 200));
+    await flushMicrotasks();
+    assert.equal(h.d.querySelector('[data-mayhem-apply-status]').dataset.mayhemApplyStatus, 'success');
+    assert.match(h.d.querySelector('[data-mayhem-apply-status]').textContent, /已写入：小蜜蜂\+牙仙子 58\.8%/);
+  } finally {
+    h.close();
+  }
+});
+
+test('R325 T56r1 #8：style_cache 支持 TTL 过期重拉并在 deep-legends:mayhem-data-changed 时失效，fetch 超时与 401 区分提示', async () => {
+  const realNow = Date.now;
+  let fakeNow = 1_700_000_000_000;
+  let patchVersion = '16.23';
+  let applyMode = '401';
+  const diagnostics = [];
+
+  const h = createLiveHarness({
+    fetchImpl: async (url, options = {}) => {
+      if (url.startsWith('/api/mayhem/styles')) {
+        return createJsonResponse({
+          ...sampleStylesPayload(1),
+          patch: patchVersion,
+          styles: [{ ...sampleStylesPayload(1).styles[0], name: `流派-${patchVersion}` }],
+        }, 200);
+      }
+      if (url === '/api/mayhem/item-sets/apply') {
+        if (applyMode === '401') {
+          return createJsonResponse({ error: 'unauthorized' }, 401);
+        }
+        if (applyMode === 'timeout') {
+          return new Promise((_, reject) => {
+            options.signal?.addEventListener('abort', () => {
+              const err = new Error('aborted');
+              err.name = 'AbortError';
+              reject(err);
+            });
+          });
+        }
+      }
+      throw new Error(`unexpected ${url}`);
+    },
+  });
+
+  Date.now = () => fakeNow;
+  h.w.Date.now = () => fakeNow;
+  h.w.reportFlowDiagnostic = (...args) => diagnostics.push(args);
+
+  try {
+    h.render();
+    await flushMicrotasks();
+    assert.equal(h.fetchCalls.filter((c) => c.url.includes('/styles')).length, 1);
+    assert.match(h.d.querySelector('.mayhem-style-name').textContent, /流派-16\.23/);
+
+    // 1. TTL 过期（+31 分钟）再次 render 触发重拉
+    patchVersion = '16.24';
+    fakeNow += 31 * 60 * 1000;
+    h.render();
+    await flushMicrotasks();
+    assert.equal(h.fetchCalls.filter((c) => c.url.includes('/styles')).length, 2, 'TTL 过期后应重拉 styles');
+    assert.match(h.d.querySelector('.mayhem-style-name').textContent, /流派-16\.24/);
+
+    // 2. 收到 deep-legends:mayhem-data-changed 立即失效并重拉
+    patchVersion = '16.25';
+    h.w.dispatchEvent(new h.w.CustomEvent('deep-legends:mayhem-data-changed'));
+    await flushMicrotasks();
+    assert.equal(h.fetchCalls.filter((c) => c.url.includes('/styles')).length, 3, '收到数据变更事件应立即失效重拉');
+    assert.match(h.d.querySelector('.mayhem-style-name').textContent, /流派-16\.25/);
+
+    // 3. 写入返回 401 区分会话过期提示与诊断
+    applyMode = '401';
+    h.d.querySelector('[data-mayhem-apply-item-sets]').click();
+    await flushMicrotasks();
+    assert.equal(h.d.querySelector('[data-mayhem-apply-status]').textContent, '写入失败：页面会话已过期，请刷新页面');
+    assert.equal(diagnostics.some((entry) => entry[0] === 'mayhem_item_sets_apply' && entry[2]?.errorKind === 'unauthorized'), true);
+
+    // 4. 写入超时：使用快速假定时器触发超时分支，确认提示与 errorKind=timeout
+    const origSetTimeout = h.w.setTimeout;
+    const origClearTimeout = h.w.clearTimeout;
+    h.w.setTimeout = (fn) => origSetTimeout(fn, 10);
+    h.w.clearTimeout = (id) => origClearTimeout(id);
+    applyMode = 'timeout';
+    try {
+      h.d.querySelector('[data-mayhem-apply-item-sets]').click();
+      await new Promise((resolve) => origSetTimeout(resolve, 40));
+      await flushMicrotasks();
+    } finally {
+      h.w.setTimeout = origSetTimeout;
+      h.w.clearTimeout = origClearTimeout;
+    }
+    assert.equal(h.d.querySelector('[data-mayhem-apply-status]').textContent, '写入失败：请求超时，请重试');
+    assert.equal(diagnostics.some((entry) => entry[0] === 'mayhem_item_sets_apply' && entry[2]?.errorKind === 'timeout'), true);
+  } finally {
+    Date.now = realNow;
     h.close();
   }
 });

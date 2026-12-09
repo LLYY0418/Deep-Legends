@@ -19,7 +19,10 @@
   "use strict";
 
   const STYLE_CACHE_LIMIT = 32;
+  const STYLE_CACHE_TTL_MS = 30 * 60 * 1000;
   const STYLE_RETRY_BACKOFF_MS = 30000;
+  const CHAMP_SELECT_RETRY_BACKOFF_MS = 15000;
+  const FETCH_TIMEOUT_MS = 15000;
   const CHAMP_SELECT_MODULE_NAME = "mayhem-champ-select";
   const STYLE_LABELS = Object.freeze({
     topWinRate: "最高胜率",
@@ -45,8 +48,9 @@
       message: "",
       request_seq: 0,
     };
+    let style_cache_epoch = 0;
     let champ_select_flight = null;
-    let champ_select_unavailable = false;
+    let champ_select_failed_at = 0;
     let disposed = false;
 
     function get_host() {
@@ -69,6 +73,63 @@
       return root.fetch || globalThis.fetch;
     }
 
+    // 统一为前端 fetch 附加超时控制，避免请求无限挂起，并区分超时与网络异常。
+    async function fetch_with_timeout(url, options, timeout_ms = FETCH_TIMEOUT_MS) {
+      const fetch_fn = get_fetch();
+      if (typeof fetch_fn !== "function") {
+        const error = new Error("fetch_unavailable");
+        error.errorKind = "network";
+        throw error;
+      }
+      const ControllerCtor = typeof root.AbortController === "function"
+        ? root.AbortController
+        : typeof AbortController === "function"
+          ? AbortController
+          : null;
+      const controller = ControllerCtor ? new ControllerCtor() : null;
+      let timed_out = false;
+      let timer = null;
+      if (controller && timeout_ms > 0) {
+        const set_timer = root.setTimeout || setTimeout;
+        timer = set_timer(() => {
+          timed_out = true;
+          try {
+            controller.abort();
+          } catch (_) {
+            // 忽略运行环境对 AbortController.abort 的兼容差异。
+          }
+        }, timeout_ms);
+      }
+      const next_options = controller ? { ...options, signal: controller.signal } : { ...options };
+      try {
+        return await Promise.resolve(fetch_fn(url, next_options));
+      } catch (error) {
+        if (timed_out) {
+          const timeout_error = new Error("request_timeout");
+          timeout_error.isTimeout = true;
+          timeout_error.errorKind = "timeout";
+          throw timeout_error;
+        }
+        throw error;
+      } finally {
+        if (timer != null) {
+          const clear_timer = root.clearTimeout || clearTimeout;
+          clear_timer(timer);
+        }
+      }
+    }
+
+    // 手动兜底移除区块前同步清除宿主面板与根容器的 HTML 缓存标记，防止重开开关切回对局页时被 updateLivePanels/renderLive 跳过恢复。
+    function remove_section_and_clear_cache(section) {
+      if (!section) return;
+      const panel = section.closest?.(".recommendation-panel");
+      if (panel) delete panel._livePanelMarkup;
+      const live_body = section.closest?.("[data-live-body]");
+      const live_root = live_body?.parentElement || get_host().nodes?.liveContent;
+      if (live_root) delete live_root._recommendationMarkup;
+      section.remove();
+    }
+
     // 读取总开关与子开关；旧环境未挂载 mayhemAssistEnabled 时保持默认显隐策略。
     function is_live_styles_enabled() {
       if (typeof root.mayhemAssistEnabled === "function") {
@@ -82,6 +143,20 @@
         return Boolean(root.mayhemAssistEnabled("autoWriteItemSets"));
       }
       return false;
+    }
+
+    function is_champ_select_roster_enabled() {
+      if (typeof root.mayhemAssistEnabled === "function") {
+        return Boolean(root.mayhemAssistEnabled("champSelectRoster"));
+      }
+      return true;
+    }
+
+    function is_champ_select_panel_enabled() {
+      if (typeof root.mayhemAssistEnabled === "function") {
+        return Boolean(root.mayhemAssistEnabled("champSelectPanel"));
+      }
+      return true;
     }
 
     function resolve_champion_id(data, target) {
@@ -200,12 +275,39 @@
       }
     }
 
-    function ensure_styles(champion_id) {
+    function is_ready_style_fresh(entry) {
+      return Boolean(entry && entry.status === "ready" && Date.now() - Number(entry.fetched_at || 0) < STYLE_CACHE_TTL_MS);
+    }
+
+    function get_styles_state(champion_id) {
+      const id = Number(champion_id) || 0;
+      if (!Number.isInteger(id) || id <= 0) return null;
+      const entry = style_cache.get(id) || null;
+      if (entry?.status === "ready" && !is_ready_style_fresh(entry)) return null;
+      return entry;
+    }
+
+    // 供选人右侧卡片同步读取当前英雄的手动写入状态（只读，不触发写入）。
+    function get_apply_state(champion_id, data) {
+      const id = Number(champion_id) || 0;
+      if (!Number.isInteger(id) || id <= 0) return null;
+      if (apply_state.champion_id !== id) return null;
+      const scope_key = data ? resolve_scope_key(data, id) : "";
+      if (scope_key && apply_state.scope_key && apply_state.scope_key !== scope_key) return null;
+      if (apply_state.status === "idle" && !apply_state.message) return null;
+      return {
+        status: apply_state.status,
+        titles: apply_state.titles.slice(),
+        message: apply_state.message,
+      };
+    }
+
+    function ensure_styles(champion_id, force_fetch = false) {
       if (!Number.isInteger(champion_id) || champion_id <= 0) return Promise.resolve(null);
-      if (!is_live_styles_enabled()) return Promise.resolve(null);
+      if (!force_fetch && !is_live_styles_enabled()) return Promise.resolve(null);
 
       const cached = style_cache.get(champion_id);
-      if (cached?.status === "ready") return Promise.resolve(cached);
+      if (is_ready_style_fresh(cached)) return Promise.resolve(cached);
       if (cached?.status === "error" && Date.now() - cached.fetched_at < STYLE_RETRY_BACKOFF_MS) {
         return Promise.resolve(cached);
       }
@@ -214,22 +316,23 @@
       const fetch_fn = get_fetch();
       if (typeof fetch_fn !== "function") return Promise.resolve(null);
 
-      let fetch_promise;
-      try {
-        fetch_promise = Promise.resolve(fetch_fn(`/api/mayhem/styles?championId=${encodeURIComponent(String(champion_id))}`, {
+      const request_epoch = style_cache_epoch;
+      const fetch_promise = fetch_with_timeout(
+        `/api/mayhem/styles?championId=${encodeURIComponent(String(champion_id))}`,
+        {
           credentials: "same-origin",
           headers: { Accept: "application/json" },
-        }));
-      } catch (sync_error) {
-        fetch_promise = Promise.reject(sync_error);
-      }
+        },
+        FETCH_TIMEOUT_MS,
+      );
 
       const task = fetch_promise
         .then(async (response) => {
           if (!response || !response.ok) {
             const status_code = Number(response?.status) || 0;
-            const error = new Error(`mayhem styles http ${status_code}`);
+            const error = new Error(status_code === 401 ? "页面会话已过期，请刷新页面" : `mayhem styles http ${status_code}`);
             error.httpStatus = status_code;
+            error.errorKind = status_code === 401 ? "unauthorized" : "http";
             throw error;
           }
           const payload = await response.json();
@@ -241,37 +344,51 @@
             fetched_at: Date.now(),
             error: "",
           };
-          set_cache_entry(champion_id, entry);
+          if (!disposed && request_epoch === style_cache_epoch) {
+            set_cache_entry(champion_id, entry);
+          }
           return entry;
         })
         .catch((error) => {
+          const status_code = Number(error?.httpStatus) || 0;
+          const error_kind = error?.errorKind || (error?.isTimeout ? "timeout" : status_code === 401 ? "unauthorized" : status_code > 0 ? "http" : "network");
           const entry = {
             status: "error",
             championId: champion_id,
             patch: "",
             styles: [],
             fetched_at: Date.now(),
-            error: String(error?.message || "request_failed"),
+            errorKind: error_kind,
+            error: status_code === 401 ? "页面会话已过期，请刷新页面" : String(error?.message || "request_failed"),
           };
-          set_cache_entry(champion_id, entry);
+          if (!disposed && request_epoch === style_cache_epoch) {
+            set_cache_entry(champion_id, entry);
+          }
           root.reportFlowDiagnostic?.("mayhem_styles_client", "failed", {
             endpoint: "mayhem-styles",
             championId: champion_id,
-            httpStatus: Number(error?.httpStatus) || 0,
-            errorKind: Number(error?.httpStatus) > 0 ? "http" : "network",
+            httpStatus: status_code,
+            errorKind: error_kind,
           });
           return entry;
         })
         .finally(() => {
-          style_flights.delete(champion_id);
+          if (style_flights.get(champion_id) === task) {
+            style_flights.delete(champion_id);
+          }
         });
 
       style_flights.set(champion_id, task);
       void task.then((entry) => {
-        if (disposed || !is_live_styles_enabled()) return;
-        const active_champion_id = resolve_champion_id(last_context?.data, last_context?.target);
+        if (disposed || request_epoch !== style_cache_epoch) return;
+        const active_data = last_context?.data || get_host().state?.live;
+        const need_live = is_live_styles_enabled();
+        // 直接按当前开关状态判定是否需要刷新选人右侧卡，避免 liveStyles 在途关闭时复用旧请求跳过刷新。
+        const need_panel = is_champ_select_panel_enabled() && active_data?.phase === "ChampSelect";
+        if (!need_live && !need_panel) return;
+        const active_champion_id = resolve_champion_id(active_data, last_context?.target);
         if (active_champion_id > 0 && active_champion_id !== champion_id) return;
-        if (entry?.status === "ready" && entry.styles.length > 0) {
+        if (entry?.status === "ready" && (entry.styles.length > 0 || need_panel)) {
           notify_update("mayhem-styles");
         }
       });
@@ -325,12 +442,26 @@
       return `<div class="mayhem-style-build-group ${modifier}"><span class="mayhem-style-build-label">${escape_html(label)}</span><div class="config-icons" data-icon-count="${item_ids.length}">${icons}</div></div>`;
     }
 
-    function render_style_card(style) {
+    function render_style_card(style, options) {
       const kind_class = style.kind === "topWinRate" ? "is-top-win-rate" : "is-top-games";
       const name_html = escape_html(style.name);
       const label_html = escape_html(style.label);
       const win_rate_html = escape_html(format_win_rate(style.winRate));
       const games_html = escape_html(format_games(style.games));
+
+      // 选人右侧卡片复用紧凑版海克斯流派：保留标签、组合名、胜率、海克斯图标、核心装与场次。
+      if (options?.compact === true) {
+        const aug_row_html = style.augments.map((augment, index) => {
+          const plus = index > 0 ? '<span class="mayhem-style-compact-plus" aria-hidden="true">+</span>' : "";
+          const role_class = augment.core ? "is-core" : "is-pair";
+          return `${plus}<span class="mayhem-style-compact-aug ${role_class}" data-augment-id="${augment.id}" data-augment-role="${augment.core ? "core" : "pair"}">${render_augment_icon(augment)}</span>`;
+        }).join("");
+        const core_icons_html = style.coreItems.slice(0, 3).map((id) => `<span class="config-item">${render_item_icon(id)}</span>`).join("");
+        const arrow_html = aug_row_html && core_icons_html ? '<span class="mayhem-style-compact-arrow" aria-hidden="true">→</span>' : "";
+        const items_wrap = core_icons_html ? `<span class="mayhem-style-compact-items">${core_icons_html}</span>` : "";
+        const games_wrap = `<span class="mayhem-style-compact-games">${games_html}</span>`;
+        return `<article class="mayhem-style-card is-compact ${kind_class}" data-mayhem-style-kind="${escape_html(style.kind)}"><header class="mayhem-style-compact-head"><span class="mayhem-style-badge ${kind_class}">${label_html}</span><strong class="mayhem-style-name" data-tooltip="${name_html}" data-tooltip-overflow="self">${name_html}</strong><span class="mayhem-style-compact-win win-rate-value">${win_rate_html}</span></header><div class="mayhem-style-compact-row"><span class="mayhem-style-compact-augs">${aug_row_html}</span>${arrow_html}${items_wrap}${games_wrap}</div></article>`;
+      }
 
       const augments_html = style.augments.map((augment) => {
         const role_class = augment.core ? "is-core" : "is-pair";
@@ -367,6 +498,7 @@
 
     function map_apply_error_message(status_code, body) {
       const code = String(body?.error || "").trim();
+      if (status_code === 401) return "写入失败：页面会话已过期，请刷新页面";
       if (status_code === 409 || code === "clientUnavailable") return "写入失败：未连接客户端";
       if (status_code === 400) return "写入失败：参数无效";
       if (status_code === 502) return "写入失败：数据读取失败";
@@ -381,7 +513,24 @@
       const scope_key = resolve_scope_key(last_context?.data, id);
       sync_apply_scope(scope_key, id);
 
-      if (active_apply_flights.has(scope_key)) return active_apply_flights.get(scope_key);
+      // 快速切换 A->B->A 后再次点击写入：复用同一 scope_key 的在途写盘请求并重新接管状态反馈，避免无响应。
+      const existing_flight = active_apply_flights.get(scope_key);
+      if (existing_flight) {
+        if (apply_state.status !== "writing" || apply_state.request_seq !== existing_flight.seq) {
+          const next_seq = apply_state.request_seq + 1;
+          existing_flight.seq = next_seq;
+          apply_state = {
+            scope_key,
+            champion_id: id,
+            status: "writing",
+            titles: [],
+            message: "正在写入商店方案…",
+            request_seq: next_seq,
+          };
+          notify_update("mayhem-apply");
+        }
+        return existing_flight.promise;
+      }
 
       const fetch_fn = get_fetch();
       if (typeof fetch_fn !== "function") {
@@ -412,9 +561,10 @@
       };
       notify_update("mayhem-apply");
 
-      let fetch_promise;
-      try {
-        fetch_promise = Promise.resolve(fetch_fn("/api/mayhem/item-sets/apply", {
+      const flight = { seq, promise: null };
+      const fetch_promise = fetch_with_timeout(
+        "/api/mayhem/item-sets/apply",
+        {
           method: "POST",
           credentials: "same-origin",
           headers: {
@@ -422,10 +572,9 @@
             "Content-Type": "application/json",
           },
           body: JSON.stringify(payload_body),
-        }));
-      } catch (sync_error) {
-        fetch_promise = Promise.reject(sync_error);
-      }
+        },
+        FETCH_TIMEOUT_MS,
+      );
 
       const task = fetch_promise
         .then(async (response) => {
@@ -435,7 +584,7 @@
           } catch (_) {
             body = null;
           }
-          if (disposed || apply_state.request_seq !== seq || apply_state.scope_key !== scope_key) {
+          if (disposed || apply_state.request_seq !== flight.seq || apply_state.scope_key !== scope_key) {
             return body;
           }
           if (!response || !response.ok) {
@@ -450,7 +599,7 @@
               endpoint: "mayhem-item-sets-apply",
               championId: id,
               httpStatus: status_code,
-              errorKind: status_code === 409 ? "client_unavailable" : "http",
+              errorKind: status_code === 401 ? "unauthorized" : status_code === 409 ? "client_unavailable" : "http",
             });
             return body;
           }
@@ -464,32 +613,36 @@
           };
           return body;
         })
-        .catch(() => {
-          if (disposed || apply_state.request_seq !== seq || apply_state.scope_key !== scope_key) {
+        .catch((error) => {
+          if (disposed || apply_state.request_seq !== flight.seq || apply_state.scope_key !== scope_key) {
             return null;
           }
+          const is_timeout = Boolean(error?.isTimeout || error?.errorKind === "timeout");
           apply_state = {
             ...apply_state,
             status: "error",
             titles: [],
-            message: "写入失败：请求异常",
+            message: is_timeout ? "写入失败：请求超时，请重试" : "写入失败：请求异常",
           };
           root.reportFlowDiagnostic?.("mayhem_item_sets_apply", "failed", {
             endpoint: "mayhem-item-sets-apply",
             championId: id,
             httpStatus: 0,
-            errorKind: "network",
+            errorKind: is_timeout ? "timeout" : "network",
           });
           return null;
         })
         .finally(() => {
-          active_apply_flights.delete(scope_key);
-          if (!disposed && apply_state.request_seq === seq && apply_state.scope_key === scope_key) {
+          if (active_apply_flights.get(scope_key) === flight) {
+            active_apply_flights.delete(scope_key);
+          }
+          if (!disposed && apply_state.request_seq === flight.seq && apply_state.scope_key === scope_key) {
             notify_update("mayhem-apply");
           }
         });
 
-      active_apply_flights.set(scope_key, task);
+      flight.promise = task;
+      active_apply_flights.set(scope_key, flight);
       return task;
     }
 
@@ -509,28 +662,42 @@
       return `<footer class="recommendation-action mayhem-styles-action"><div class="mayhem-styles-action-copy"><strong>游戏装备方案</strong><span class="mayhem-styles-status${status_class}" data-mayhem-apply-status="${escape_html(status)}" role="status" aria-live="polite">${escape_html(status_text)}</span>${auto_write_html}</div><div class="mayhem-styles-action-controls"><button class="button button-primary mayhem-apply-item-sets" type="button" data-mayhem-apply-item-sets="${champion_id}"${button_attrs}>${button_label}</button></div></footer>`;
     }
 
+    function render_champ_select_part(data, target) {
+      if (data?.phase !== "ChampSelect") return "";
+      if (!is_champ_select_roster_enabled() && !is_champ_select_panel_enabled()) return "";
+      if (typeof api.mountChampSelect === "function") {
+        return String(api.mountChampSelect(data, target) || "");
+      }
+      void load_champ_select();
+      return "";
+    }
+
     function render(data, target) {
       last_context = { data, target };
-      if (!is_live_styles_enabled()) return "";
+      const champ_select_html = render_champ_select_part(data, target);
+      if (!is_live_styles_enabled()) return champ_select_html;
 
       const champion_id = resolve_champion_id(data, target);
-      if (champion_id <= 0) return "";
+      if (champion_id <= 0) return champ_select_html;
 
       const scope_key = resolve_scope_key(data, champion_id);
       sync_apply_scope(scope_key, champion_id);
 
       const cached = style_cache.get(champion_id);
-      if (!cached || (cached.status === "error" && Date.now() - cached.fetched_at >= STYLE_RETRY_BACKOFF_MS)) {
+      if (!cached
+        || (cached.status === "ready" && !is_ready_style_fresh(cached))
+        || (cached.status === "error" && Date.now() - cached.fetched_at >= STYLE_RETRY_BACKOFF_MS)) {
         void ensure_styles(champion_id);
-        return "";
+        return champ_select_html;
       }
-      if (cached.status !== "ready" || !cached.styles.length) return "";
+      if (cached.status !== "ready" || !cached.styles.length) return champ_select_html;
 
-      const cards_html = cached.styles.map(render_style_card).join("");
+      const cards_html = cached.styles.map((style) => render_style_card(style)).join("");
       const count_text = `${cached.styles.length} 套流派`;
       const footer_html = render_action_footer(champion_id, cached.styles);
+      const styles_html = `<section class="live-augment-recommendations is-hextech mayhem-styles-section" data-mayhem-styles data-champion-id="${champion_id}" aria-label="海克斯流派"><header class="mayhem-styles-header"><h3>海克斯流派</h3><span class="mayhem-styles-count">${escape_html(count_text)}</span></header><div class="mayhem-styles-grid" data-style-count="${cached.styles.length}">${cards_html}</div>${footer_html}</section>`;
 
-      return `<section class="live-augment-recommendations is-hextech mayhem-styles-section" data-mayhem-styles data-champion-id="${champion_id}" aria-label="海克斯流派"><header class="mayhem-styles-header"><h3>海克斯流派</h3><span class="mayhem-styles-count">${escape_html(count_text)}</span></header><div class="mayhem-styles-grid" data-style-count="${cached.styles.length}">${cards_html}</div>${footer_html}</section>`;
+      return `${champ_select_html}${styles_html}`;
     }
 
     function mount(container, data, target) {
@@ -544,17 +711,35 @@
       notify_update("mayhem-live");
     }
 
-    // C4 预留挂点：T6 启用后从此处按需加载选人洞察模块与样式，文件不存在时安全跳过。
+    // C4 预留挂点：T6 启用后从此处按需加载选人洞察样式与脚本，先 CSS 后 JS；失败后按退避间隔重试。
     async function load_champ_select() {
       if (typeof api.mountChampSelect === "function") return api.mountChampSelect;
-      if (champ_select_unavailable) return null;
-      const loader = root.deepLegendsSections?.load;
+      if (champ_select_failed_at > 0 && Date.now() - champ_select_failed_at < CHAMP_SELECT_RETRY_BACKOFF_MS) {
+        return null;
+      }
+      const sections = root.deepLegendsSections;
+      const loader = sections?.load;
       if (typeof loader !== "function") return null;
       if (!champ_select_flight) {
-        champ_select_flight = Promise.resolve(loader(CHAMP_SELECT_MODULE_NAME))
-          .then(() => (typeof api.mountChampSelect === "function" ? api.mountChampSelect : null))
-          .catch(() => {
-            champ_select_unavailable = true;
+        champ_select_flight = (async () => {
+          if (typeof sections.loadStyle === "function") {
+            await sections.loadStyle(CHAMP_SELECT_MODULE_NAME);
+          }
+          await loader(CHAMP_SELECT_MODULE_NAME);
+          if (typeof api.mountChampSelect === "function") {
+            champ_select_failed_at = 0;
+            return api.mountChampSelect;
+          }
+          champ_select_failed_at = Date.now();
+          return null;
+        })()
+          .catch((error) => {
+            champ_select_failed_at = Date.now();
+            root.reportFlowDiagnostic?.("mayhem_champ_select_load", "failed", {
+              endpoint: CHAMP_SELECT_MODULE_NAME,
+              errorKind: "asset_load",
+              message: String(error?.message || "load_failed").slice(0, 120),
+            });
             return null;
           })
           .finally(() => {
@@ -574,11 +759,28 @@
     function on_assist_changed() {
       if (disposed) return;
       notify_update("mayhem-assist");
-      // 兜底：当宿主未使用 renderLive 托管 DOM 时，关闭开关立即移除现有流派区块。
+      // 兜底：当宿主处于非 live 页跳过 renderLive 或未使用 renderLive 托管 DOM 时，关闭开关立即移除区块并清空缓存标记。
       if (!is_live_styles_enabled() && root.document?.querySelectorAll) {
         for (const section of root.document.querySelectorAll("[data-mayhem-styles]")) {
-          section.remove();
+          remove_section_and_clear_cache(section);
         }
+      }
+      if (!is_champ_select_roster_enabled() && !is_champ_select_panel_enabled() && root.document?.querySelectorAll) {
+        for (const section of root.document.querySelectorAll("[data-mayhem-champ-select]")) {
+          remove_section_and_clear_cache(section);
+        }
+      }
+    }
+
+    // 后端海斗数据版本变更时失效流派缓存，并按需触发重拉刷新。
+    function on_mayhem_data_changed() {
+      if (disposed) return;
+      style_cache_epoch += 1;
+      style_cache.clear();
+      style_flights.clear();
+      const active_data = last_context?.data || get_host().state?.live;
+      if (is_live_styles_enabled() || (is_champ_select_panel_enabled() && active_data?.phase === "ChampSelect")) {
+        notify_update("mayhem-data-changed");
       }
     }
 
@@ -587,10 +789,12 @@
       disposed = true;
       root.document?.removeEventListener?.("click", on_document_click);
       root.removeEventListener?.("deep-legends:mayhem-assist-changed", on_assist_changed);
+      root.removeEventListener?.("deep-legends:mayhem-data-changed", on_mayhem_data_changed);
     }
 
     root.document?.addEventListener?.("click", on_document_click);
     root.addEventListener?.("deep-legends:mayhem-assist-changed", on_assist_changed);
+    root.addEventListener?.("deep-legends:mayhem-data-changed", on_mayhem_data_changed);
     root.addEventListener?.("deep-legends:dispose", dispose, { once: true });
 
     const api = {
@@ -598,6 +802,14 @@
       mount,
       refresh,
       ensureStyles: ensure_styles,
+      getStylesState: get_styles_state,
+      getApplyState: get_apply_state,
+      renderStyleCard: render_style_card,
+      normalizeStyles: normalize_styles,
+      formatWinRate: format_win_rate,
+      formatGames: format_games,
+      escapeHtml: escape_html,
+      resolveChampionId: resolve_champion_id,
       applyItemSets: apply_item_sets,
       loadChampSelect: load_champ_select,
       // C4 约定挂点：由 T6 模块加载完成后写入挂载函数。
