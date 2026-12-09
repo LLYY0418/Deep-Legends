@@ -2454,3 +2454,160 @@ func TestR325W3T11ExitChannelBackpressureAndChampionIDBackfill(t *testing.T) {
 		})
 	})
 }
+
+// TestR325W3T15SupervisorInitQueueFloorHandlesTinyStdinQueueSize 覆盖 W3-wave2-rereview N-2：
+// 当自定义 StdinQueueSize 极小（例如 1）且多片 init_catalog + start 超过配置容量、同时子进程在读取 stdin 前短暂尚未就绪时，
+// launchProcess 必须对初始化写队列容量取下限 max(StdinQueueSize, len(initLines)+4)，确保初始化突发命令不触发 queue-full 误杀。
+func TestR325W3T15SupervisorInitQueueFloorHandlesTinyStdinQueueSize(t *testing.T) {
+	a, store := r325T11NewTestApp(t)
+
+	// 构造 900 条词典强制生成 >=3 片 init_catalog，与 start 合计 >=4 条初始化突发命令，远超 StdinQueueSize=1。
+	bigCatalog := make([]MayhemCatalogEntry, 900)
+	dummyVec := bytes.Repeat([]byte{42}, mayhemIconVecLen)
+	for i := range bigCatalog {
+		bigCatalog[i] = MayhemCatalogEntry{
+			ID:      int64(8000 + i),
+			Name:    fmt.Sprintf("超大分片词典海克斯_%d", i),
+			Rarity:  MayhemRarityGold,
+			IconVec: dummyVec,
+		}
+	}
+	expectedInitLines, err := EncodeMayhemInitCatalogCommands(bigCatalog, nil)
+	if err != nil || len(expectedInitLines) < 3 {
+		t.Fatalf("expected >=3 init_catalog chunks, got %d err=%v", len(expectedInitLines), err)
+	}
+
+	releaseReader := make(chan struct{})
+	allInitReceived := make(chan struct{})
+	var (
+		procMu         sync.Mutex
+		proc           *r325T11FakePipeProc
+		launchCount    int
+		initChunkCount int
+		sawStart       bool
+	)
+
+	sup := NewMayhemRecognizerSupervisor(a, &MayhemRecognizerSupervisorConfig{
+		SyncPollInterval:  time.Hour,
+		GameTickInterval:  time.Hour,
+		StopGraceTimeout:  200 * time.Millisecond,
+		StdinQueueSize:    1, // 故意配置极小容量验证下限保护
+		StdinWriteTimeout: 3 * time.Second,
+		BaseBackoff:       50 * time.Millisecond,
+		MaxRestarts:       2,
+		BuildCatalog: func(_ context.Context) []MayhemCatalogEntry {
+			return bigCatalog
+		},
+		EvaluateMatch: func(_ context.Context) MayhemRecognizerMatchDecision {
+			return MayhemRecognizerMatchDecision{
+				ShouldRun:  true,
+				GameID:     9605,
+				GameIDHash: "aaaa5555bbbb6666",
+				ChampionID: 145,
+				Patch:      "16.23",
+				SessionKey: "game:9605",
+				Settings:   MayhemRecognizerSettings{AugmentCards: true},
+			}
+		},
+		StartProcess: func(_ context.Context) (MayhemRecognizerProcess, error) {
+			p := newR325T11FakePipeProc(75201)
+			procMu.Lock()
+			launchCount++
+			proc = p
+			procMu.Unlock()
+			go func(fp *r325T11FakePipeProc) {
+				// 先等待 releaseReader，模拟子进程在 COM/WinRT OCR 初始化期间尚未启动 stdin 读协程。
+				<-releaseReader
+				reader := NewMayhemRecognizerLineReader(fp.stdinR)
+				for {
+					cmd, rerr := reader.ReadCommand()
+					if rerr != nil {
+						fp.finish(nil)
+						return
+					}
+					switch cmd.Cmd {
+					case MayhemCmdInitCatalog:
+						procMu.Lock()
+						initChunkCount++
+						procMu.Unlock()
+					case MayhemCmdStart:
+						procMu.Lock()
+						sawStart = true
+						procMu.Unlock()
+						_ = WriteMayhemRecognizerLine(fp.stdoutW, MayhemRecognizerReadyEvent{
+							Type:          MayhemMsgReady,
+							PID:           fp.pid,
+							CaptureEngine: "bitblt",
+						})
+						select {
+						case <-allInitReceived:
+						default:
+							close(allInitReceived)
+						}
+					case MayhemCmdStop:
+						fp.finish(nil)
+						return
+					}
+				}
+			}(p)
+			return p, nil
+		},
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	sup.Start(ctx)
+	defer func() {
+		sup.Stop("init-queue-floor-test-done")
+		cancel()
+	}()
+
+	// 等待启动完成并核对：在子进程尚未读任何 stdin 字节前，全部初始化命令已完成入队且未触发误杀。
+	r325T11WaitCondition(t, 2*time.Second, "launch enqueued all init lines without queue-full kill", func() bool {
+		sup.mu.RLock()
+		inst := sup.activeInst
+		state := sup.state
+		sup.mu.RUnlock()
+		return inst != nil && state == MayhemRecognizerStateStarting
+	})
+
+	sup.mu.RLock()
+	instCap := cap(sup.activeInst.stdinCh)
+	sup.mu.RUnlock()
+	minWantCap := len(expectedInitLines) + 4
+	if instCap < minWantCap {
+		t.Fatalf("stdinCh cap=%d want >= %d (len(initLines)+4)", instCap, minWantCap)
+	}
+	procMu.Lock()
+	gotProc := proc
+	gotLaunches := launchCount
+	procMu.Unlock()
+	if gotProc == nil || gotProc.killed.Load() || gotLaunches != 1 {
+		t.Fatalf("unexpected kill/relaunch before stdin reader started: launches=%d killed=%v", gotLaunches, gotProc != nil && gotProc.killed.Load())
+	}
+
+	// 放行子进程 stdin 读取协程，验证所有 init_catalog 分片与 start 完整送达且进入 running。
+	close(releaseReader)
+	select {
+	case <-allInitReceived:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for subprocess to receive all init_catalog chunks and start")
+	}
+
+	r325T11WaitCondition(t, 2*time.Second, "supervisor reaches running state", func() bool {
+		return sup.RecognizerState() == MayhemRecognizerStateRunning
+	})
+
+	procMu.Lock()
+	gotChunks := initChunkCount
+	gotStart := sawStart
+	gotLaunches = launchCount
+	procMu.Unlock()
+	if gotChunks != len(expectedInitLines) || !gotStart || gotLaunches != 1 {
+		t.Fatalf("init delivery mismatch: chunks=%d (want %d) sawStart=%v launches=%d", gotChunks, len(expectedInitLines), gotStart, gotLaunches)
+	}
+	for _, d := range r325T11ReadDiagnostics(t, store) {
+		if d["event"] == "mayhem_recognizer_lifecycle" && d["action"] == "stdin_unhealthy" {
+			t.Fatalf("unexpected stdin_unhealthy lifecycle event: %+v", d)
+		}
+	}
+}

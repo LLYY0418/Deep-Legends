@@ -693,9 +693,26 @@ func TestR325RecognizerProtocolJSONLAndLimits(t *testing.T) {
 	}
 }
 
+// newDeterministicRecognizerClock 返回每次调用递增 step 的线程安全单调时钟，
+// 用于离线帧时序测试消除宿主机 CPU 抢占带来的墙钟抖动，同时真实累加模拟帧耗时。
+func newDeterministicRecognizerClock(start time.Time, step time.Duration) func() time.Time {
+	var mu sync.Mutex
+	cur := start
+	return func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		now := cur
+		cur = cur.Add(step)
+		return now
+	}
+}
+
 func TestR325RecognizerStateMachineCommandsAndSelfProtection(t *testing.T) {
 	rect := MayhemRecognizerRect{W: 1920, H: 1080}
-	eng := NewMayhemRecognizerEngine(nil, nil, nil, nil, nil, nil)
+	t0 := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	engCfg := DefaultMayhemEngineConfig()
+	engCfg.Now = newDeterministicRecognizerClock(t0, time.Millisecond)
+	eng := NewMayhemRecognizerEngine(nil, nil, nil, nil, nil, &engCfg)
 	eng.HandleCommand(MayhemRecognizerCommand{
 		Cmd:        MayhemCmdStart,
 		Seq:        1,
@@ -706,7 +723,6 @@ func TestR325RecognizerStateMachineCommandsAndSelfProtection(t *testing.T) {
 
 	panelView := buildSyntheticPanelFrame(rect, 3, MayhemRarityGold, false, false, false)
 	emptyView := buildSyntheticPanelFrame(rect, 3, MayhemRarityGold, false, true, false)
-	t0 := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
 
 	// 1. gameTimeSec < 1.0 时（开局过场动画）抑制门禁。
 	eng.HandleCommand(MayhemRecognizerCommand{Cmd: MayhemCmdGameTick, GameTimeSec: 0.4, Level: 3, GameMode: "KIWI"})
@@ -823,7 +839,11 @@ func TestR325RecognizerStateMachineCommandsAndSelfProtection(t *testing.T) {
 
 func TestR325RecognizerClearMsMeasured(t *testing.T) {
 	rect := MayhemRecognizerRect{W: 1920, H: 1080}
-	eng := NewMayhemRecognizerEngine(nil, nil, nil, nil, nil, nil)
+	t0 := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	engCfg := DefaultMayhemEngineConfig()
+	// 每次时钟读取步进 2ms，稳定验证「帧采样间隔 + 本帧处理耗时」累加且不受宿主机墙钟抖动影响。
+	engCfg.Now = newDeterministicRecognizerClock(t0, 2*time.Millisecond)
+	eng := NewMayhemRecognizerEngine(nil, nil, nil, nil, nil, &engCfg)
 	eng.HandleCommand(MayhemRecognizerCommand{
 		Cmd:      MayhemCmdStart,
 		Seq:      1,
@@ -850,20 +870,35 @@ func TestR325RecognizerClearMsMeasured(t *testing.T) {
 	smoke0 := tintSlot(baseImg, 0, color.NRGBA{R: 250, G: 205, B: 60, A: 255})
 	smoke1 := tintSlot(smoke0, 1, color.NRGBA{R: 250, G: 205, B: 60, A: 255})
 
-	t0 := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
 	eng.ProcessFrame(MayhemFrameInput{View: baseImg, GameRect: rect, DPIScale: 1.0, Timestamp: t0})
 	eng.ProcessFrame(MayhemFrameInput{View: baseImg, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(80 * time.Millisecond)})
 
-	// 1. 正常 75ms 采样间隔触发清旧 -> clearMs 实测在 [75, 100] 区间，绝非硬编码 0。
+	// 1. 正常 75ms 采样间隔 + 2ms 处理耗时 -> clearMs 确定为 77ms（严格落在 [75, 100] 且大于纯采样间隔）。
 	outFast := eng.ProcessFrame(MayhemFrameInput{View: smoke0, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(155 * time.Millisecond)})
-	if len(outFast.StateEvents) != 1 || outFast.StateEvents[0].ClearMs < 75 || outFast.StateEvents[0].ClearMs > 100 {
-		t.Fatalf("expected measured clearMs in [75,100], got events=%+v", outFast.StateEvents)
+	if len(outFast.StateEvents) != 1 || outFast.StateEvents[0].ClearMs <= 75 || outFast.StateEvents[0].ClearMs > 100 {
+		t.Fatalf("expected measured clearMs in (75,100], got events=%+v", outFast.StateEvents)
 	}
 
 	// 2. 模拟采样卡顿 150ms 后另一槽触发清旧 -> 必须如实报告 clearMs >= 150，能够抓出 R1 超标。
 	outSlow := eng.ProcessFrame(MayhemFrameInput{View: smoke1, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(305 * time.Millisecond)})
 	if len(outSlow.StateEvents) != 1 || outSlow.StateEvents[0].ClearMs < 150 {
 		t.Fatalf("expected stalled 150ms interval to report clearMs >= 150, got events=%+v", outSlow.StateEvents)
+	}
+
+	// 3. 反向校验：即使采样间隔为 80ms，若单帧处理耗时达 25ms，clearMs 仍须如实累加报告为 105ms (>100ms)。
+	slowProcCfg := DefaultMayhemEngineConfig()
+	slowProcCfg.Now = newDeterministicRecognizerClock(t0, 25*time.Millisecond)
+	slowEng := NewMayhemRecognizerEngine(nil, nil, nil, nil, nil, &slowProcCfg)
+	slowEng.HandleCommand(MayhemRecognizerCommand{
+		Cmd:      MayhemCmdStart,
+		Seq:      1,
+		Settings: &MayhemRecognizerSettings{AugmentCards: true},
+	})
+	slowEng.ProcessFrame(MayhemFrameInput{View: baseImg, GameRect: rect, DPIScale: 1.0, Timestamp: t0})
+	slowEng.ProcessFrame(MayhemFrameInput{View: baseImg, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(80 * time.Millisecond)})
+	outSlowProc := slowEng.ProcessFrame(MayhemFrameInput{View: smoke0, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(160 * time.Millisecond)})
+	if len(outSlowProc.StateEvents) != 1 || outSlowProc.StateEvents[0].ClearMs != 105 {
+		t.Fatalf("expected 80ms interval + 25ms frame processing to report clearMs=105, got events=%+v", outSlowProc.StateEvents)
 	}
 }
 

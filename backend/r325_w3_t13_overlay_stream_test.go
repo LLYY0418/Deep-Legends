@@ -1336,3 +1336,134 @@ func TestR325W3T13EmbeddedChampOverlayStaticRoute(t *testing.T) {
 		}
 	}
 }
+
+// TestR325W3T15OverlayStreamStaleWindowProbeIgnored 覆盖 W3-wave2-rereview N-1：
+// 1. 选人期内滞后的旧 evalSeq 窗口探测返回 !windowUsable 时，不得覆盖新 evalSeq 的可见状态或误广播 hide；
+// 2. 最后一个 SSE 连接断开清空缓存后，滞后返回的 !windowUsable 探测不得回写 lastChampFrame。
+func TestR325W3T15OverlayStreamStaleWindowProbeIgnored(t *testing.T) {
+	makeReadyHub := func(t *testing.T) (*mayhemOverlayHub, *mayhemOverlaySubscriber) {
+		t.Helper()
+		a := r175App(t)
+		hub := a.mayhemOverlayHub()
+		sub := newMayhemOverlaySubscriber()
+		session := newR325T13SampleChampSession(9601)
+		lite := champSelectLiteFromSession(session)
+		hub.mu.Lock()
+		hub.subscribers[sub] = struct{}{}
+		hub.inChampSelect = true
+		hub.evalSeq = 1
+		hub.cache = mayhemOverlayChampCache{
+			hasLite:       true,
+			lite:          lite,
+			flowChecked:   true,
+			flowConfirmed: true,
+			hasInsight:    true,
+			insight:       newR325T13SampleInsight(),
+			stylesChampID: 145,
+			hasStyles:     true,
+			styles:        newR325T13SampleStyles(145).Styles,
+		}
+		hub.mu.Unlock()
+		return hub, sub
+	}
+
+	t.Run("旧evalSeq滞后不可用探测不覆盖新可见帧也不误广播hide", func(t *testing.T) {
+		hub, sub := makeReadyHub(t)
+
+		oldProbeEntered := make(chan struct{})
+		releaseOldProbe := make(chan struct{})
+		var probeCalls atomic.Int32
+		hub.mu.Lock()
+		hub.probeClientWindow = func() (MayhemClientWindow, bool) {
+			if probeCalls.Add(1) == 1 {
+				close(oldProbeEntered)
+				<-releaseOldProbe
+				return MayhemClientWindow{}, false
+			}
+			return MayhemClientWindow{
+				Found:      true,
+				Visible:    true,
+				Foreground: true,
+				ClientRect: MayhemWindowRect{X: 160, Y: 90, W: 1600, H: 900},
+			}, true
+		}
+		hub.mu.Unlock()
+
+		oldDone := make(chan struct{})
+		go func() {
+			defer close(oldDone)
+			hub.publishChampSelectWithWindowProbe(1)
+		}()
+		<-oldProbeEntered
+
+		// 推进至新 evalSeq=2 并立即完成一次可用窗口探测，发布可见选人帧。
+		hub.mu.Lock()
+		hub.evalSeq = 2
+		hub.mu.Unlock()
+		hub.publishChampSelectWithWindowProbe(2)
+
+		initialFrames := sub.drain()
+		if len(initialFrames) != 1 || !strings.Contains(string(initialFrames[0]), `"type":"champ-select"`) {
+			t.Fatalf("expected 1 visible champ-select frame from seq=2, got %d frames", len(initialFrames))
+		}
+
+		// 放行滞后的 seq=1 探测（返回 !windowUsable），验证不会覆写 activeVisible/lastChampFrame 或广播 hide。
+		close(releaseOldProbe)
+		<-oldDone
+
+		hub.mu.Lock()
+		activeVisible := hub.cache.activeVisible
+		lastFrame := string(hub.cache.lastChampFrame)
+		hub.mu.Unlock()
+		if !activeVisible || !strings.Contains(lastFrame, `"type":"champ-select"`) {
+			t.Fatalf("stale !windowUsable probe clobbered active state: visible=%v lastFrame=%s", activeVisible, lastFrame)
+		}
+		if extra := sub.drain(); len(extra) != 0 {
+			t.Fatalf("stale !windowUsable probe must not broadcast hide, got %d extra frames: %s", len(extra), string(extra[0]))
+		}
+	})
+
+	t.Run("末连接断开清缓存后滞后不可用探测不回写lastChampFrame", func(t *testing.T) {
+		hub, sub := makeReadyHub(t)
+
+		oldProbeEntered := make(chan struct{})
+		releaseOldProbe := make(chan struct{})
+		hub.mu.Lock()
+		hub.probeClientWindow = func() (MayhemClientWindow, bool) {
+			close(oldProbeEntered)
+			<-releaseOldProbe
+			return MayhemClientWindow{}, false
+		}
+		hub.mu.Unlock()
+
+		oldDone := make(chan struct{})
+		go func() {
+			defer close(oldDone)
+			hub.publishChampSelectWithWindowProbe(1)
+		}()
+		<-oldProbeEntered
+
+		// 模拟末个 SSE 连接断开并完成缓存归零。
+		hub.mu.Lock()
+		delete(hub.subscribers, sub)
+		hub.evalSeq++
+		hub.inChampSelect = false
+		hub.cache = mayhemOverlayChampCache{}
+		hub.mu.Unlock()
+
+		close(releaseOldProbe)
+		<-oldDone
+
+		hub.mu.Lock()
+		leakedVisible := hub.cache.activeVisible
+		leakedLen := len(hub.cache.lastChampFrame)
+		hub.mu.Unlock()
+		if leakedVisible || leakedLen > 0 {
+			t.Fatalf("stale !windowUsable probe after last disconnect rewrote cache: visible=%v lastFrameLen=%d",
+				leakedVisible, leakedLen)
+		}
+		if extra := sub.drain(); len(extra) != 0 {
+			t.Fatalf("disconnected subscriber must receive 0 frames, got %d", len(extra))
+		}
+	})
+}

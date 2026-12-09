@@ -755,9 +755,16 @@ func (s *MayhemRecognizerSupervisor) launchProcess(ctx context.Context, decision
 		return err
 	}
 
+	// 初始化入队容量取下限，确保极端小 StdinQueueSize 或多片 init_catalog + start 突发命令必能一次性入队，
+	// 避免子进程在 COM/OCR 初始化尚未启动 stdin 读协程前触发误杀重启循环。
+	queueSize := s.cfg.StdinQueueSize
+	if minQueueSize := len(initLines) + 4; queueSize < minQueueSize {
+		queueSize = minQueueSize
+	}
+
 	s.mu.Lock()
 	s.nextInstID++
-	inst := newRunningMayhemSubprocess(s.nextInstID, proc, s.cfg.StdinQueueSize, s.cfg.Now())
+	inst := newRunningMayhemSubprocess(s.nextInstID, proc, queueSize, s.cfg.Now())
 	s.activeInst = inst
 	s.activeDecision = decision
 	s.lastSettings = decision.Settings

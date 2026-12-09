@@ -1246,6 +1246,11 @@ func (h *mayhemOverlayHub) pollWindowTick() bool {
 	settings := h.app.mayhemAssistSettings()
 	if !settings.Effective("champSelectRoster") && !settings.Effective("champSelectPanel") {
 		h.mu.Lock()
+		// 复核订阅者、选人态与 evalSeq，避免断连清缓存后或旧轮次探测覆盖当前状态。
+		if len(h.subscribers) == 0 || !h.inChampSelect || h.evalSeq != seq {
+			h.mu.Unlock()
+			return false
+		}
 		needBroadcast := h.cache.activeVisible || len(h.cache.lastChampFrame) > 0
 		h.cache.activeVisible = false
 		h.cache.lastChampFrame = nil
@@ -1277,6 +1282,10 @@ func (h *mayhemOverlayHub) publishChampSelectWithWindowProbe(seq uint64) {
 	panelOn := settings.Effective("champSelectPanel")
 	if !rosterOn && !panelOn {
 		h.mu.Lock()
+		if len(h.subscribers) == 0 || !h.inChampSelect || h.evalSeq != seq {
+			h.mu.Unlock()
+			return
+		}
 		needBroadcast := h.cache.activeVisible || len(h.cache.lastChampFrame) > 0
 		h.cache.activeVisible = false
 		h.cache.lastChampFrame = nil
@@ -1295,6 +1304,11 @@ func (h *mayhemOverlayHub) publishChampSelectWithWindowProbe(seq uint64) {
 		win.ClientRect.Valid() && MayhemClientWindowAspectValid(win.ClientRect)
 	if !windowUsable {
 		h.mu.Lock()
+		// 与 windowUsable==true 分支保持对称守卫：忽略末连接断开或旧 evalSeq 滞后返回的探测结果。
+		if len(h.subscribers) == 0 || !h.inChampSelect || h.evalSeq != seq {
+			h.mu.Unlock()
+			return
+		}
 		wasVisible := h.cache.activeVisible
 		h.cache.activeVisible = false
 		hideFrame := marshalMayhemOverlayHide(mayhemOverlayTargetChampSelect, false)
