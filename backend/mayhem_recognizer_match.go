@@ -1,0 +1,1280 @@
+package main
+
+import (
+	"bytes"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"image"
+	_ "image/png"
+	"math"
+	"math/bits"
+	"strings"
+	"sync"
+	"unicode"
+)
+
+// R325 W3 T10：海克斯卡片三层识别融合引擎（图标特征比对 -> 标题指纹缓存 -> OCR 模糊匹配）。
+// OCR 实现通过 MayhemTitleOCR 接口解耦（T11 用 WinRT Windows.Media.Ocr 注入，本任务用假实现离线测试）。
+
+const (
+	mayhemIconVecSide = 16
+	mayhemIconVecLen  = mayhemIconVecSide * mayhemIconVecSide // 256 B/条
+
+	// MayhemTitleCacheMaxEntries 为本地标题指纹缓存条数上限（对齐 T7 §6）。
+	MayhemTitleCacheMaxEntries = 512
+	// MayhemTitleCacheMaxBytes 为标题指纹缓存 JSON 序列化字节上限（128 KiB）。
+	MayhemTitleCacheMaxBytes = 128 * 1024
+)
+
+// MayhemOCRResult 为单张卡片标题条的 OCR 识别结果。
+type MayhemOCRResult struct {
+	Text       string
+	Confidence float64
+}
+
+// MayhemTitleOCR 抽象标题条文字识别引擎（跨平台，T11 在 Windows 上注入 WinRT 实现）。
+type MayhemTitleOCR interface {
+	Available() bool
+	RecognizeTitle(view MayhemPixelView, rect image.Rectangle) (MayhemOCRResult, error)
+}
+
+// NormalizeMayhemRarity 将 LCU/内置目录/协议中的稀有度字符串统一为 silver/gold/prismatic/unknown。
+func NormalizeMayhemRarity(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	switch s {
+	case "ksilver", "silver", "1", "tier1":
+		return MayhemRaritySilver
+	case "kgold", "gold", "4", "2", "tier2":
+		return MayhemRarityGold
+	case "kprismatic", "prismatic", "8", "3", "tier3":
+		return MayhemRarityPrismatic
+	default:
+		if strings.Contains(s, "silver") {
+			return MayhemRaritySilver
+		}
+		if strings.Contains(s, "gold") {
+			return MayhemRarityGold
+		}
+		if strings.Contains(s, "prism") {
+			return MayhemRarityPrismatic
+		}
+		return MayhemRarityUnknown
+	}
+}
+
+// ExtractMayhemIconVector 从像素视图的图标 ROI 中零堆分配提取 16x16 灰度特征向量。
+func ExtractMayhemIconVector(view MayhemPixelView, rect image.Rectangle) ([mayhemIconVecLen]uint8, bool) {
+	var out [mayhemIconVecLen]uint8
+	r := rect.Intersect(view.Bounds)
+	if r.Dx() < 8 || r.Dy() < 8 || view.Empty() {
+		return out, false
+	}
+	bw := float64(r.Dx()) / float64(mayhemIconVecSide)
+	bh := float64(r.Dy()) / float64(mayhemIconVecSide)
+	cellStepX := mayhemMaxInt(1, int(bw)/3)
+	cellStepY := mayhemMaxInt(1, int(bh)/3)
+	for gy := 0; gy < mayhemIconVecSide; gy++ {
+		y0 := r.Min.Y + int(math.Floor(float64(gy)*bh))
+		y1 := r.Min.Y + int(math.Ceil(float64(gy+1)*bh))
+		if y1 <= y0 {
+			y1 = y0 + 1
+		}
+		if y1 > r.Max.Y {
+			y1 = r.Max.Y
+		}
+		for gx := 0; gx < mayhemIconVecSide; gx++ {
+			x0 := r.Min.X + int(math.Floor(float64(gx)*bw))
+			x1 := r.Min.X + int(math.Ceil(float64(gx+1)*bw))
+			if x1 <= x0 {
+				x1 = x0 + 1
+			}
+			if x1 > r.Max.X {
+				x1 = r.Max.X
+			}
+			var sum float64
+			var cnt int
+			for y := y0; y < y1; y += cellStepY {
+				for x := x0; x < x1; x += cellStepX {
+					sum += view.pixelLumaInline(x, y)
+					cnt++
+				}
+			}
+			if cnt > 0 {
+				v := int(math.Round(sum / float64(cnt)))
+				if v < 0 {
+					v = 0
+				} else if v > 255 {
+					v = 255
+				}
+				out[gy*mayhemIconVecSide+gx] = uint8(v)
+			}
+		}
+	}
+	return out, true
+}
+
+// ExtractMayhemIconVectorFromImage 从 PNG/RGBA 模板图提取 16x16 特征向量（带 alpha 预乘以匹配游戏暗底渲染）。
+func ExtractMayhemIconVectorFromImage(img image.Image) [mayhemIconVecLen]uint8 {
+	var out [mayhemIconVecLen]uint8
+	if img == nil {
+		return out
+	}
+	b := img.Bounds()
+	if b.Empty() {
+		return out
+	}
+	bw := float64(b.Dx()) / float64(mayhemIconVecSide)
+	bh := float64(b.Dy()) / float64(mayhemIconVecSide)
+	for gy := 0; gy < mayhemIconVecSide; gy++ {
+		y0 := b.Min.Y + int(math.Floor(float64(gy)*bh))
+		y1 := b.Min.Y + int(math.Ceil(float64(gy+1)*bh))
+		if y1 <= y0 {
+			y1 = y0 + 1
+		}
+		if y1 > b.Max.Y {
+			y1 = b.Max.Y
+		}
+		for gx := 0; gx < mayhemIconVecSide; gx++ {
+			x0 := b.Min.X + int(math.Floor(float64(gx)*bw))
+			x1 := b.Min.X + int(math.Ceil(float64(gx+1)*bw))
+			if x1 <= x0 {
+				x1 = x0 + 1
+			}
+			if x1 > b.Max.X {
+				x1 = b.Max.X
+			}
+			var sum float64
+			var cnt int
+			for y := y0; y < y1; y++ {
+				for x := x0; x < x1; x++ {
+					r16, g16, b16, a16 := img.At(x, y).RGBA()
+					// image.Image.At().RGBA() 已经返回 alpha 预乘 16-bit 值，直接缩放到 0..255 即匹配纯黑底渲染。
+					_ = a16
+					rf := float64(r16>>8)
+					gf := float64(g16>>8)
+					bf := float64(b16>>8)
+					sum += 0.299*rf + 0.587*gf + 0.114*bf
+					cnt++
+				}
+			}
+			if cnt > 0 {
+				v := int(math.Round(sum / float64(cnt)))
+				if v < 0 {
+					v = 0
+				} else if v > 255 {
+					v = 255
+				}
+				out[gy*mayhemIconVecSide+gx] = uint8(v)
+			}
+		}
+	}
+	return out
+}
+
+var cachedBundledMayhemCatalog = sync.OnceValue(func() []MayhemCatalogEntry {
+	mayhemSnap := readCurrentMayhem()
+	bundled := readBundledAugments()
+
+	metaByID := make(map[int64]gameplayAugment, len(bundled.rows))
+	for _, row := range bundled.rows {
+		metaByID[row.ID] = row
+	}
+
+	seen := make(map[int64]bool, len(mayhemSnap.Augments))
+	entries := make([]MayhemCatalogEntry, 0, len(mayhemSnap.Augments))
+	for _, item := range mayhemSnap.Augments {
+		id := int64(item.ID)
+		if id <= 0 || strings.TrimSpace(item.Name) == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		rarity := NormalizeMayhemRarity(augmentRarity(item.Rarity))
+		if rarity == MayhemRarityUnknown {
+			if m, ok := metaByID[id]; ok {
+				rarity = NormalizeMayhemRarity(m.Rarity)
+			}
+		}
+		entry := MayhemCatalogEntry{
+			ID:     id,
+			Name:   strings.TrimSpace(item.Name),
+			Rarity: rarity,
+		}
+		if span, ok := bundled.icons[id]; ok && span.Offset >= 0 && span.Length > 0 && span.Offset+span.Length <= len(bundled.data) {
+			if img, _, err := image.Decode(bytes.NewReader(bundled.data[span.Offset : span.Offset+span.Length])); err == nil {
+				vec := ExtractMayhemIconVectorFromImage(img)
+				entry.IconVec = append([]byte(nil), vec[:]...)
+			}
+		}
+		entries = append(entries, entry)
+	}
+	return entries
+})
+
+// BuildBundledMayhemCatalog 从仓库内置海斗词典与图标包构建默认离线模板表（深拷贝返回，线程安全）。
+func BuildBundledMayhemCatalog() []MayhemCatalogEntry {
+	src := cachedBundledMayhemCatalog()
+	out := make([]MayhemCatalogEntry, len(src))
+	for i, e := range src {
+		out[i] = e
+		if len(e.IconVec) > 0 {
+			out[i].IconVec = append([]byte(nil), e.IconVec...)
+		}
+	}
+	return out
+}
+
+type mayhemPreparedTemplate struct {
+	id            int64
+	name          string
+	normName      string
+	normRunes     []rune
+	rarity        string
+	hasIcon       bool
+	intensityUnit [mayhemIconVecLen]float32
+	gradientUnit  [mayhemIconVecLen]float32
+}
+
+// MayhemMatchCandidate 表示图标或文字匹配返回的一个候选海克斯及其得分。
+type MayhemMatchCandidate struct {
+	AugmentID int64
+	Name      string
+	Rarity    string
+	Score     float64
+}
+
+// MayhemIconMatchResult 描述单槽图标特征比对的结果与碰撞候选集。
+type MayhemIconMatchResult struct {
+	Unique     bool
+	Best       MayhemMatchCandidate
+	Margin     float64
+	Candidates []MayhemMatchCandidate
+}
+
+// MayhemMatchConfig 控制图标唯一性、标题缓存与 OCR 融合门槛。
+type MayhemMatchConfig struct {
+	IconWeightIntensity  float64 // 图标强度 ZNCC 权重（默认 0.60）
+	IconWeightGradient   float64 // 图标梯度幅值 ZNCC 权重（默认 0.40）
+	IconUniqueMinScore   float64 // 图标直接唯一锁定最低分
+	IconUniqueMinMargin  float64 // 图标直接唯一锁定领先第 2 名的最小差值
+	IconCandidateMin     float64 // 进入碰撞候选集的最低图标分
+	IconCandidateBand    float64 // 与最高分差在此范围内均进入候选集
+	TitleCacheMaxHamming int     // 标题指纹缓存命中最大汉明距离（满分 256 bit）
+	TitleCacheMaxAspectD int     // 标题指纹缓存命中最大宽高比量化差
+	TitleCacheWriteMin   float64 // OCR 自动回写缓存所需的最低文本相似度
+	OCRCandidateMinSim   float64 // 图标碰撞候选集内 OCR 最低文本相似度
+	OCRGlobalMinSim      float64 // 全词典 OCR 兜底最低文本相似度
+	OCRMinMargin         float64 // OCR 锁定领先次佳候选的最小融合分差
+}
+
+// DefaultMayhemMatchConfig 返回基于 261 海斗海克斯与 28 实机帧验证的默认匹配配置。
+func DefaultMayhemMatchConfig() MayhemMatchConfig {
+	return MayhemMatchConfig{
+		IconWeightIntensity:  0.60,
+		IconWeightGradient:   0.40,
+		IconUniqueMinScore:   0.85,
+		IconUniqueMinMargin:  0.032,
+		IconCandidateMin:     0.78,
+		IconCandidateBand:    0.042,
+		TitleCacheMaxHamming: 34,
+		TitleCacheMaxAspectD: 4,
+		TitleCacheWriteMin:   0.75,
+		OCRCandidateMinSim:   0.55,
+		OCRGlobalMinSim:      0.78,
+		OCRMinMargin:         0.10,
+	}
+}
+
+// MayhemCatalogMatcher 管理海克斯词典、预计算图标单位向量与三层融合比对。
+type MayhemCatalogMatcher struct {
+	cfg       MayhemMatchConfig
+	templates []mayhemPreparedTemplate
+	byID      map[int64]int
+}
+
+// NewMayhemCatalogMatcher 基于初始词典构造匹配器。
+func NewMayhemCatalogMatcher(entries []MayhemCatalogEntry, cfg *MayhemMatchConfig) *MayhemCatalogMatcher {
+	c := DefaultMayhemMatchConfig()
+	if cfg != nil {
+		c = *cfg
+	}
+	m := &MayhemCatalogMatcher{
+		cfg:  c,
+		byID: make(map[int64]int, len(entries)),
+	}
+	m.LoadCatalog(entries, true)
+	return m
+}
+
+// LoadCatalog 加载或增量追加词典（对应 stdin init_catalog 单条或分片消息）。
+func (m *MayhemCatalogMatcher) LoadCatalog(entries []MayhemCatalogEntry, replace bool) {
+	if replace {
+		m.templates = m.templates[:0]
+		clear(m.byID)
+	}
+	for _, e := range entries {
+		if e.ID <= 0 || strings.TrimSpace(e.Name) == "" {
+			continue
+		}
+		norm := NormalizeMayhemAugmentName(e.Name)
+		tpl := mayhemPreparedTemplate{
+			id:        e.ID,
+			name:      strings.TrimSpace(e.Name),
+			normName:  norm,
+			normRunes: []rune(norm),
+			rarity:    NormalizeMayhemRarity(e.Rarity),
+		}
+		if len(e.IconVec) == mayhemIconVecLen {
+			var arr [mayhemIconVecLen]uint8
+			copy(arr[:], e.IconVec)
+			tpl.intensityUnit, tpl.gradientUnit, tpl.hasIcon = prepareMayhemIconUnitVectors(arr)
+		}
+		if idx, exists := m.byID[e.ID]; exists {
+			m.templates[idx] = tpl
+		} else {
+			m.byID[e.ID] = len(m.templates)
+			m.templates = append(m.templates, tpl)
+		}
+	}
+}
+
+// TemplateCount 返回当前已加载带图标特征的模板数量。
+func (m *MayhemCatalogMatcher) TemplateCount() int {
+	cnt := 0
+	for i := range m.templates {
+		if m.templates[i].hasIcon {
+			cnt++
+		}
+	}
+	return cnt
+}
+
+// CatalogSize 返回当前词典总条目数。
+func (m *MayhemCatalogMatcher) CatalogSize() int {
+	return len(m.templates)
+}
+
+// LookupName 按海克斯 ID 查询名称。
+func (m *MayhemCatalogMatcher) LookupName(id int64) (string, bool) {
+	idx, ok := m.byID[id]
+	if !ok {
+		return "", false
+	}
+	return m.templates[idx].name, true
+}
+
+func prepareMayhemIconUnitVectors(vec [mayhemIconVecLen]uint8) (iUnit, gUnit [mayhemIconVecLen]float32, ok bool) {
+	var raw [mayhemIconVecLen]float32
+	var mean float32
+	for i, b := range vec {
+		v := float32(b)
+		raw[i] = v
+		mean += v
+	}
+	mean /= float32(mayhemIconVecLen)
+	var sumSq float64
+	for i := 0; i < mayhemIconVecLen; i++ {
+		d := raw[i] - mean
+		iUnit[i] = d
+		sumSq += float64(d * d)
+	}
+	if sumSq < 1e-4 {
+		return iUnit, gUnit, false
+	}
+	invNorm := float32(1.0 / math.Sqrt(sumSq))
+	for i := 0; i < mayhemIconVecLen; i++ {
+		iUnit[i] *= invNorm
+	}
+
+	// 计算 16x16 梯度幅值并做零均值 L2 归一化，提升相似剪影图标间的区分度。
+	var grad [mayhemIconVecLen]float32
+	var gMean float32
+	for y := 0; y < mayhemIconVecSide; y++ {
+		for x := 0; x < mayhemIconVecSide; x++ {
+			idx := y*mayhemIconVecSide + x
+			var gx, gy float32
+			if x+1 < mayhemIconVecSide {
+				gx = raw[idx+1] - raw[idx]
+			}
+			if y+1 < mayhemIconVecSide {
+				gy = raw[idx+mayhemIconVecSide] - raw[idx]
+			}
+			mag := float32(math.Hypot(float64(gx), float64(gy)))
+			grad[idx] = mag
+			gMean += mag
+		}
+	}
+	gMean /= float32(mayhemIconVecLen)
+	var gSumSq float64
+	for i := 0; i < mayhemIconVecLen; i++ {
+		d := grad[i] - gMean
+		gUnit[i] = d
+		gSumSq += float64(d * d)
+	}
+	if gSumSq > 1e-4 {
+		invG := float32(1.0 / math.Sqrt(gSumSq))
+		for i := 0; i < mayhemIconVecLen; i++ {
+			gUnit[i] *= invG
+		}
+	}
+	return iUnit, gUnit, true
+}
+
+func dot256Float32(a, b *[mayhemIconVecLen]float32) float64 {
+	var sum float32
+	for i := 0; i < mayhemIconVecLen; i++ {
+		sum += a[i] * b[i]
+	}
+	return float64(sum)
+}
+
+// MatchIcon 按稀有度优先缩小范围，执行强度+梯度融合 ZNCC 比对，输出是否唯一锁定或碰撞候选集。
+func (m *MayhemCatalogMatcher) MatchIcon(vec [mayhemIconVecLen]uint8, rarity string) MayhemIconMatchResult {
+	iUnit, gUnit, ok := prepareMayhemIconUnitVectors(vec)
+	if !ok || len(m.templates) == 0 {
+		return MayhemIconMatchResult{}
+	}
+	rarity = NormalizeMayhemRarity(rarity)
+	res := m.matchIconPool(&iUnit, &gUnit, rarity)
+	// 若按稀有度过滤未能命中高分（例如边框稀有度误判或未知），退回全池搜索并标记非高置信唯一。
+	if rarity != MayhemRarityUnknown && res.Best.Score < m.cfg.IconCandidateMin {
+		fallback := m.matchIconPool(&iUnit, &gUnit, MayhemRarityUnknown)
+		if fallback.Best.Score > res.Best.Score+0.05 {
+			fallback.Unique = false // 跨稀有度回退不直接单凭图标锁死，需经指纹/OCR 复核
+			return fallback
+		}
+	}
+	return res
+}
+
+func (m *MayhemCatalogMatcher) matchIconPool(iUnit, gUnit *[mayhemIconVecLen]float32, rarity string) MayhemIconMatchResult {
+	const maxTop = 16
+	var top [maxTop]MayhemMatchCandidate
+	topN := 0
+
+	wI := m.cfg.IconWeightIntensity
+	wG := m.cfg.IconWeightGradient
+
+	for i := range m.templates {
+		tpl := &m.templates[i]
+		if !tpl.hasIcon {
+			continue
+		}
+		if rarity != MayhemRarityUnknown && tpl.rarity != MayhemRarityUnknown && tpl.rarity != rarity {
+			continue
+		}
+		score := wI*dot256Float32(iUnit, &tpl.intensityUnit) + wG*dot256Float32(gUnit, &tpl.gradientUnit)
+		if topN == maxTop && score <= top[topN-1].Score {
+			continue
+		}
+		cand := MayhemMatchCandidate{
+			AugmentID: tpl.id,
+			Name:      tpl.name,
+			Rarity:    tpl.rarity,
+			Score:     score,
+		}
+		pos := topN
+		if pos == maxTop {
+			pos = maxTop - 1
+		} else {
+			topN++
+		}
+		for pos > 0 && score > top[pos-1].Score {
+			top[pos] = top[pos-1]
+			pos--
+		}
+		top[pos] = cand
+	}
+
+	if topN == 0 {
+		return MayhemIconMatchResult{}
+	}
+	res := MayhemIconMatchResult{Best: top[0]}
+	if topN > 1 {
+		res.Margin = top[0].Score - top[1].Score
+	} else {
+		res.Margin = top[0].Score
+	}
+	if top[0].Score >= m.cfg.IconUniqueMinScore && (topN == 1 || res.Margin >= m.cfg.IconUniqueMinMargin) {
+		res.Unique = true
+		res.Candidates = []MayhemMatchCandidate{top[0]}
+		return res
+	}
+	minCand := math.Max(m.cfg.IconCandidateMin, top[0].Score-m.cfg.IconCandidateBand)
+	for i := 0; i < topN; i++ {
+		if top[i].Score >= minCand {
+			res.Candidates = append(res.Candidates, top[i])
+		}
+	}
+	return res
+}
+
+// MayhemTitleFingerprint 表示卡片标题文字的 256-bit 紧包围盒差分感知指纹（32x8 dHash + 宽高比）。
+type MayhemTitleFingerprint struct {
+	Bits    [4]uint64
+	AspectQ int // round(10 * tightW / tightH)
+	Valid   bool
+}
+
+// Hex 返回 64 字符十六进制指纹键（不含任何原始图像像素）。
+func (f MayhemTitleFingerprint) Hex() string {
+	if !f.Valid {
+		return ""
+	}
+	var raw [32]byte
+	for i := 0; i < 4; i++ {
+		v := f.Bits[i]
+		for b := 0; b < 8; b++ {
+			raw[i*8+b] = byte(v >> uint(56-b*8))
+		}
+	}
+	return hex.EncodeToString(raw[:])
+}
+
+// ParseMayhemTitleFingerprintHex 从十六进制字符串还原标题指纹。
+func ParseMayhemTitleFingerprintHex(hexStr string, aspectQ int) (MayhemTitleFingerprint, bool) {
+	raw, err := hex.DecodeString(strings.TrimSpace(hexStr))
+	if err != nil || len(raw) != 32 {
+		return MayhemTitleFingerprint{}, false
+	}
+	var fp MayhemTitleFingerprint
+	for i := 0; i < 4; i++ {
+		var v uint64
+		for b := 0; b < 8; b++ {
+			v = (v << 8) | uint64(raw[i*8+b])
+		}
+		fp.Bits[i] = v
+	}
+	fp.AspectQ = aspectQ
+	fp.Valid = true
+	return fp, true
+}
+
+// MayhemTitleFingerprintDistance 计算两个 256-bit 标题指纹的汉明距离。
+func MayhemTitleFingerprintDistance(a, b MayhemTitleFingerprint) int {
+	if !a.Valid || !b.Valid {
+		return 256
+	}
+	return bits.OnesCount64(a.Bits[0]^b.Bits[0]) +
+		bits.OnesCount64(a.Bits[1]^b.Bits[1]) +
+		bits.OnesCount64(a.Bits[2]^b.Bits[2]) +
+		bits.OnesCount64(a.Bits[3]^b.Bits[3])
+}
+
+// ComputeMayhemTitleFingerprint 在标题 ROI 中采用居中连通文字抠取 + 紧包围盒 32x8 dHash 提取抗光标干扰的标题指纹。
+func ComputeMayhemTitleFingerprint(view MayhemPixelView, rect image.Rectangle) MayhemTitleFingerprint {
+	r := rect.Intersect(view.Bounds)
+	w, h := r.Dx(), r.Dy()
+	if w < 16 || h < 8 || view.Empty() {
+		return MayhemTitleFingerprint{}
+	}
+	// 内缩垂直带避开顶部/底部悬停发光与边线残留。
+	yLo := r.Min.Y + mayhemRoundInt(0.14*float64(h))
+	yHi := r.Min.Y + mayhemRoundInt(0.86*float64(h))
+	if yHi <= yLo+4 {
+		yLo, yHi = r.Min.Y, r.Max.Y
+	}
+
+	// 栈上抽样计算背景基线（p15）与最大文字亮度。
+	var samples [256]float64
+	sCount := 0
+	maxL := 0.0
+	stepX := mayhemMaxInt(1, w/32)
+	stepY := mayhemMaxInt(1, (yHi-yLo)/8)
+	for y := yLo; y < yHi && sCount < len(samples); y += stepY {
+		for x := r.Min.X; x < r.Max.X && sCount < len(samples); x += stepX {
+			l := view.pixelLumaInline(x, y)
+			samples[sCount] = l
+			sCount++
+			if l > maxL {
+				maxL = l
+			}
+		}
+	}
+	if sCount < 8 {
+		return MayhemTitleFingerprint{}
+	}
+	insertionSortFloat64(samples[:sCount])
+	bg := samples[sCount/7]
+	if maxL-bg < 65.0 {
+		return MayhemTitleFingerprint{} // 无有效亮色文字（空框或烟雾/黑框遮蔽）
+	}
+	thr := bg + math.Max(48.0, 0.42*(maxL-bg))
+
+	// 列投影（栈上固定数组，支持最高 1024px 宽标题 ROI，超大宽步进降采样）。
+	var colCnt [1024]uint16
+	colStep := 1
+	if w > len(colCnt) {
+		colStep = (w + len(colCnt) - 1) / len(colCnt)
+	}
+	numCols := (w + colStep - 1) / colStep
+	for y := yLo; y < yHi; y++ {
+		for cx := 0; cx < numCols; cx++ {
+			x := r.Min.X + cx*colStep
+			if view.pixelLumaInline(x, y) >= thr {
+				colCnt[cx]++
+			}
+		}
+	}
+
+	// 标题严格水平居中：从中心点向左右扩展，遇到超过 0.75 倍字高的空白即截断（切掉偏离文字的鼠标光标）。
+	bandH := yHi - yLo
+	minColPixels := uint16(2)
+	if bandH < 14 {
+		minColPixels = 1
+	}
+	maxGapCols := mayhemMaxInt(4, mayhemRoundInt(0.75*float64(bandH)/float64(colStep)))
+	mid := numCols / 2
+	seed := -1
+	for d := 0; d <= numCols/4; d++ {
+		if mid+d < numCols && colCnt[mid+d] >= minColPixels {
+			seed = mid + d
+			break
+		}
+		if mid-d >= 0 && colCnt[mid-d] >= minColPixels {
+			seed = mid - d
+			break
+		}
+	}
+	if seed < 0 {
+		return MayhemTitleFingerprint{}
+	}
+	minC, maxC := seed, seed
+	gap := 0
+	for cx := seed - 1; cx >= 0; cx-- {
+		if colCnt[cx] >= minColPixels {
+			minC = cx
+			gap = 0
+		} else {
+			gap++
+			if gap > maxGapCols {
+				break
+			}
+		}
+	}
+	gap = 0
+	for cx := seed + 1; cx < numCols; cx++ {
+		if colCnt[cx] >= minColPixels {
+			maxC = cx
+			gap = 0
+		} else {
+			gap++
+			if gap > maxGapCols {
+				break
+			}
+		}
+	}
+
+	minX := r.Min.X + minC*colStep
+	maxX := mayhemMinInt(r.Max.X-1, r.Min.X+(maxC+1)*colStep-1)
+	minY, maxY := yHi, yLo
+	for y := yLo; y < yHi; y++ {
+		cnt := 0
+		for x := minX; x <= maxX; x++ {
+			if view.pixelLumaInline(x, y) >= thr {
+				cnt++
+			}
+		}
+		if cnt >= int(minColPixels) {
+			if y < minY {
+				minY = y
+			}
+			if y > maxY {
+				maxY = y
+			}
+		}
+	}
+	tightW := maxX - minX + 1
+	tightH := maxY - minY + 1
+	if tightW < 8 || tightH < 5 {
+		return MayhemTitleFingerprint{}
+	}
+
+	const cols, rows = 33, 8
+	var grid [rows][cols]float64
+	bw := float64(tightW) / float64(cols)
+	bh := float64(tightH) / float64(rows)
+	for gy := 0; gy < rows; gy++ {
+		sy0 := minY + int(math.Floor(float64(gy)*bh))
+		sy1 := minY + int(math.Ceil(float64(gy+1)*bh))
+		if sy1 <= sy0 {
+			sy1 = sy0 + 1
+		}
+		if sy1 > maxY+1 {
+			sy1 = maxY + 1
+		}
+		for gx := 0; gx < cols; gx++ {
+			sx0 := minX + int(math.Floor(float64(gx)*bw))
+			sx1 := minX + int(math.Ceil(float64(gx+1)*bw))
+			if sx1 <= sx0 {
+				sx1 = sx0 + 1
+			}
+			if sx1 > maxX+1 {
+				sx1 = maxX + 1
+			}
+			var sum float64
+			var cnt int
+			for y := sy0; y < sy1; y++ {
+				for x := sx0; x < sx1; x++ {
+					l := view.pixelLumaInline(x, y) - bg
+					if l > 0 {
+						sum += l
+					}
+					cnt++
+				}
+			}
+			if cnt > 0 {
+				grid[gy][gx] = sum / float64(cnt)
+			}
+		}
+	}
+
+	out := MayhemTitleFingerprint{
+		AspectQ: mayhemRoundInt(10.0 * float64(tightW) / float64(tightH)),
+		Valid:   true,
+	}
+	bitIdx := 0
+	for gy := 0; gy < rows; gy++ {
+		for gx := 0; gx < cols-1; gx++ {
+			if grid[gy][gx] > grid[gy][gx+1] {
+				out.Bits[bitIdx/64] |= 1 << uint(bitIdx%64)
+			}
+			bitIdx++
+		}
+	}
+	return out
+}
+
+type mayhemTitleCacheItem struct {
+	fp        MayhemTitleFingerprint
+	hexKey    string
+	augmentID int64
+	rarity    string
+	lastUsed  uint64
+}
+
+// MayhemTitleCache 为有界 LRU 标题指纹缓存（上限 512 条 / 128 KiB），仅内存维护与 JSON 序列化，不直接操作磁盘。
+type MayhemTitleCache struct {
+	mu      sync.Mutex
+	maxSize int
+	clock   uint64
+	items   []mayhemTitleCacheItem
+}
+
+// NewMayhemTitleCache 创建有界标题指纹缓存。
+func NewMayhemTitleCache(maxSize int) *MayhemTitleCache {
+	if maxSize <= 0 || maxSize > MayhemTitleCacheMaxEntries {
+		maxSize = MayhemTitleCacheMaxEntries
+	}
+	return &MayhemTitleCache{
+		maxSize: maxSize,
+		items:   make([]mayhemTitleCacheItem, 0, mayhemMinInt(maxSize, 64)),
+	}
+}
+
+// Len 返回当前缓存条目数。
+func (c *MayhemTitleCache) Len() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.items)
+}
+
+// Put 写入或更新一条标题指纹到海克斯 ID 的映射，超上限时按 LRU 淘汰最久未用项。
+func (c *MayhemTitleCache) Put(fp MayhemTitleFingerprint, augmentID int64, rarity string) {
+	if !fp.Valid || augmentID <= 0 {
+		return
+	}
+	hexKey := fp.Hex()
+	rarity = NormalizeMayhemRarity(rarity)
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.clock++
+	for i := range c.items {
+		if c.items[i].hexKey == hexKey {
+			c.items[i].augmentID = augmentID
+			c.items[i].rarity = rarity
+			c.items[i].fp = fp
+			c.items[i].lastUsed = c.clock
+			return
+		}
+	}
+	if len(c.items) >= c.maxSize {
+		evictIdx := 0
+		for i := 1; i < len(c.items); i++ {
+			if c.items[i].lastUsed < c.items[evictIdx].lastUsed {
+				evictIdx = i
+			}
+		}
+		c.items[evictIdx] = mayhemTitleCacheItem{
+			fp:        fp,
+			hexKey:    hexKey,
+			augmentID: augmentID,
+			rarity:    rarity,
+			lastUsed:  c.clock,
+		}
+		return
+	}
+	c.items = append(c.items, mayhemTitleCacheItem{
+		fp:        fp,
+		hexKey:    hexKey,
+		augmentID: augmentID,
+		rarity:    rarity,
+		lastUsed:  c.clock,
+	})
+}
+
+// Lookup 在缓存中检索最匹配指纹（支持精确与可控汉明近邻匹配，若给定 allowedIDs 则仅匹配候选集以防误命中）。
+func (c *MayhemTitleCache) Lookup(
+	fp MayhemTitleFingerprint,
+	rarity string,
+	allowedIDs []int64,
+	maxHamming int,
+	maxAspectDelta int,
+) (augmentID int64, confidence float64, ok bool) {
+	if !fp.Valid {
+		return 0, 0, false
+	}
+	rarity = NormalizeMayhemRarity(rarity)
+	if maxHamming <= 0 {
+		maxHamming = 34
+	}
+	if maxAspectDelta <= 0 {
+		maxAspectDelta = 4
+	}
+	allowed := func(id int64) bool {
+		if len(allowedIDs) == 0 {
+			return true
+		}
+		for _, a := range allowedIDs {
+			if a == id {
+				return true
+			}
+		}
+		return false
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	bestIdx := -1
+	bestDist := maxHamming + 1
+	secondOtherDist := 256
+	for i := range c.items {
+		it := &c.items[i]
+		if !allowed(it.augmentID) {
+			continue
+		}
+		if rarity != MayhemRarityUnknown && it.rarity != MayhemRarityUnknown && it.rarity != rarity {
+			continue
+		}
+		ad := fp.AspectQ - it.fp.AspectQ
+		if ad < 0 {
+			ad = -ad
+		}
+		if ad > maxAspectDelta {
+			continue
+		}
+		d := MayhemTitleFingerprintDistance(fp, it.fp)
+		if d < bestDist {
+			if bestIdx >= 0 && c.items[bestIdx].augmentID != it.augmentID && bestDist < secondOtherDist {
+				secondOtherDist = bestDist
+			}
+			bestDist = d
+			bestIdx = i
+		} else if bestIdx >= 0 && c.items[bestIdx].augmentID != it.augmentID && d < secondOtherDist {
+			secondOtherDist = d
+		}
+	}
+	if bestIdx < 0 || bestDist > maxHamming {
+		return 0, 0, false
+	}
+	// 若存在极近的不同海克斯指纹竞争，拒绝模糊命中以守住准确性红线。
+	if secondOtherDist <= maxHamming && secondOtherDist-bestDist < 10 {
+		return 0, 0, false
+	}
+	c.clock++
+	c.items[bestIdx].lastUsed = c.clock
+	conf := 1.0
+	if bestDist > 12 {
+		conf = 1.0 - 0.10*float64(bestDist-12)/float64(mayhemMaxInt(1, maxHamming-12))
+	}
+	return c.items[bestIdx].augmentID, conf, true
+}
+
+// ExportEntries 导出当前缓存条目，供协议下发或主后端持久化。
+func (c *MayhemTitleCache) ExportEntries() []MayhemTitleCacheEntry {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([]MayhemTitleCacheEntry, len(c.items))
+	for i, it := range c.items {
+		out[i] = MayhemTitleCacheEntry{
+			Fingerprint: it.hexKey,
+			AspectQ:     it.fp.AspectQ,
+			AugmentID:   it.augmentID,
+			Rarity:      it.rarity,
+		}
+	}
+	return out
+}
+
+// ImportEntries 批量导入标题指纹条目（忽略非法条目并受 maxSize 上限保护）。
+func (c *MayhemTitleCache) ImportEntries(entries []MayhemTitleCacheEntry, replace bool) {
+	if replace {
+		c.mu.Lock()
+		c.items = c.items[:0]
+		c.mu.Unlock()
+	}
+	for _, e := range entries {
+		fp, ok := ParseMayhemTitleFingerprintHex(e.Fingerprint, e.AspectQ)
+		if !ok || e.AugmentID <= 0 {
+			continue
+		}
+		c.Put(fp, e.AugmentID, e.Rarity)
+	}
+}
+
+// MarshalJSON 将标题指纹缓存序列化为受 128 KiB 保护的 JSON。
+func (c *MayhemTitleCache) MarshalJSON() ([]byte, error) {
+	entries := c.ExportEntries()
+	payload := struct {
+		Version int                     `json:"version"`
+		Entries []MayhemTitleCacheEntry `json:"entries"`
+	}{
+		Version: 1,
+		Entries: entries,
+	}
+	data, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > MayhemTitleCacheMaxBytes {
+		return nil, errors.New("mayhem title cache exceeds 128 KiB limit")
+	}
+	return data, nil
+}
+
+// UnmarshalJSON 反序列化标题指纹缓存（强校验 ≤128 KiB）。
+func (c *MayhemTitleCache) UnmarshalJSON(data []byte) error {
+	if len(data) > MayhemTitleCacheMaxBytes {
+		return errors.New("mayhem title cache payload exceeds 128 KiB limit")
+	}
+	var payload struct {
+		Version int                     `json:"version"`
+		Entries []MayhemTitleCacheEntry `json:"entries"`
+	}
+	if err := json.Unmarshal(data, &payload); err != nil {
+		return err
+	}
+	c.ImportEntries(payload.Entries, true)
+	return nil
+}
+
+// NormalizeMayhemAugmentName 归一化海克斯名称（去空白/标点/感叹号、全角转半角、转小写），提升 OCR 鲁棒性。
+func NormalizeMayhemAugmentName(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if r >= 0xFF01 && r <= 0xFF5E {
+			r -= 0xFEE0 // 全角 ASCII 转半角
+		}
+		if unicode.IsSpace(r) || unicode.IsPunct(r) || unicode.IsSymbol(r) {
+			continue
+		}
+		b.WriteRune(unicode.ToLower(r))
+	}
+	return b.String()
+}
+
+// mayhemOCRConfusableCost 返回两个汉字/字符的 OCR 替换代价：相同为 0，常见形近易混字为 0.35，其余为 1.0。
+func mayhemOCRConfusableCost(a, b rune) float64 {
+	if a == b {
+		return 0
+	}
+	if a > b {
+		a, b = b, a
+	}
+	switch [2]rune{a, b} {
+	case [2]rune{'进', '迸'}, [2]rune{'己', '已'}, [2]rune{'已', '巳'}, [2]rune{'己', '巳'},
+		[2]rune{'士', '土'}, [2]rune{'日', '曰'}, [2]rune{'未', '末'}, [2]rune{'大', '太'},
+		[2]rune{'人', '入'}, [2]rune{'刀', '力'}, [2]rune{'千', '干'}, [2]rune{'王', '玉'},
+		[2]rune{'拔', '拨'}, [2]rune{'冶', '治'}, [2]rune{'拆', '折'}, [2]rune{'钓', '钩'},
+		[2]rune{'竞', '竟'}, [2]rune{'辩', '辨'}, [2]rune{'即', '既'}, [2]rune{'幻', '幼'}:
+		return 0.35
+	}
+	return 1.0
+}
+
+// MayhemNameSimilarity 计算 OCR 文本与词典海克斯名称的模糊相似度（[0, 1]）。
+func MayhemNameSimilarity(ocrText, dictName string) float64 {
+	a := []rune(NormalizeMayhemAugmentName(ocrText))
+	b := []rune(NormalizeMayhemAugmentName(dictName))
+	if len(a) == 0 || len(b) == 0 {
+		return 0
+	}
+	if len(a) == len(b) {
+		same := true
+		for i := range a {
+			if a[i] != b[i] {
+				same = false
+				break
+			}
+		}
+		if same {
+			return 1.0
+		}
+	}
+	// 加权 Levenshtein 距离（行滚动，极短标题通常 <= 12 字，栈上小缓冲即可）。
+	const maxRunes = 32
+	if len(a) > maxRunes {
+		a = a[:maxRunes]
+	}
+	if len(b) > maxRunes {
+		b = b[:maxRunes]
+	}
+	var prev [maxRunes + 1]float64
+	var curr [maxRunes + 1]float64
+	for j := 0; j <= len(b); j++ {
+		prev[j] = float64(j)
+	}
+	for i := 1; i <= len(a); i++ {
+		curr[0] = float64(i)
+		for j := 1; j <= len(b); j++ {
+			cost := mayhemOCRConfusableCost(a[i-1], b[j-1])
+			del := prev[j] + 1.0
+			ins := curr[j-1] + 1.0
+			sub := prev[j-1] + cost
+			best := del
+			if ins < best {
+				best = ins
+			}
+			if sub < best {
+				best = sub
+			}
+			curr[j] = best
+		}
+		prev, curr = curr, prev
+	}
+	dist := prev[len(b)]
+	maxLen := float64(mayhemMaxInt(len(a), len(b)))
+	editSim := math.Max(0, 1.0-dist/maxLen)
+
+	// 辅助字符集合重合度（对抗 OCR 少字/多噪点字符）。
+	common := 0
+	var used [maxRunes]bool
+	for _, ra := range a {
+		for j, rb := range b {
+			if !used[j] && mayhemOCRConfusableCost(ra, rb) <= 0.35 {
+				used[j] = true
+				common++
+				break
+			}
+		}
+	}
+	overlapSim := 2.0 * float64(common) / float64(len(a)+len(b))
+	return 0.72*editSim + 0.28*overlapSim
+}
+
+// MatchOCRText 将 OCR 识别文本与词典模糊匹配（可选限定在图标碰撞候选集与稀有度范围内）。
+func (m *MayhemCatalogMatcher) MatchOCRText(
+	ocrText string,
+	rarity string,
+	iconCandidates []MayhemMatchCandidate,
+) (best MayhemMatchCandidate, margin float64, textSim float64) {
+	norm := NormalizeMayhemAugmentName(ocrText)
+	if len([]rune(norm)) < 2 {
+		return MayhemMatchCandidate{}, 0, 0
+	}
+	rarity = NormalizeMayhemRarity(rarity)
+
+	var bestScore, secondScore float64
+	var bestCand MayhemMatchCandidate
+	var bestTextSim float64
+
+	if len(iconCandidates) > 0 {
+		for _, ic := range iconCandidates {
+			idx, ok := m.byID[ic.AugmentID]
+			if !ok {
+				continue
+			}
+			sim := MayhemNameSimilarity(norm, m.templates[idx].normName)
+			fused := 0.35*clamp01(ic.Score) + 0.65*sim
+			if fused > bestScore {
+				secondScore = bestScore
+				bestScore = fused
+				bestCand = MayhemMatchCandidate{
+					AugmentID: ic.AugmentID,
+					Name:      m.templates[idx].name,
+					Rarity:    m.templates[idx].rarity,
+					Score:     fused,
+				}
+				bestTextSim = sim
+			} else if fused > secondScore {
+				secondScore = fused
+			}
+		}
+		if bestTextSim >= m.cfg.OCRCandidateMinSim {
+			return bestCand, bestScore - secondScore, bestTextSim
+		}
+	}
+
+	// 兜底：在同稀有度（或全词典）中检索，兼容 LCU 图标未收录或新版新海克斯。
+	bestScore, secondScore, bestTextSim = 0, 0, 0
+	bestCand = MayhemMatchCandidate{}
+	scanPool := func(filterRarity string) {
+		for i := range m.templates {
+			tpl := &m.templates[i]
+			if filterRarity != MayhemRarityUnknown && tpl.rarity != MayhemRarityUnknown && tpl.rarity != filterRarity {
+				continue
+			}
+			sim := MayhemNameSimilarity(norm, tpl.normName)
+			if sim > bestScore {
+				secondScore = bestScore
+				bestScore = sim
+				bestCand = MayhemMatchCandidate{
+					AugmentID: tpl.id,
+					Name:      tpl.name,
+					Rarity:    tpl.rarity,
+					Score:     sim,
+				}
+				bestTextSim = sim
+			} else if sim > secondScore {
+				secondScore = sim
+			}
+		}
+	}
+	scanPool(rarity)
+	if bestTextSim < m.cfg.OCRGlobalMinSim && rarity != MayhemRarityUnknown {
+		bestScore, secondScore, bestTextSim = 0, 0, 0
+		bestCand = MayhemMatchCandidate{}
+		scanPool(MayhemRarityUnknown)
+	}
+	return bestCand, bestScore - secondScore, bestTextSim
+}
+
+// MayhemSlotRecognitionResult 汇总单张卡片融合识别结果。
+type MayhemSlotRecognitionResult struct {
+	Status         string
+	AugmentID      int64
+	Method         string
+	Confidence     float64
+	TooltipBlocked bool
+	TitleFP        MayhemTitleFingerprint
+}
+
+// RecognizeSlot 对单张卡片执行完整三层融合识别：
+// 1) 图标比对（抗 Tooltip 遮挡，唯一时直接锁定）；
+// 2) 标题指纹缓存查表（仅在未受 Tooltip 遮挡时查询，且结合图标碰撞候选集约束）；
+// 3) 标题 OCR + 模糊匹配融合（仅对碰撞/低分槽按需触发，高置信命中后自动回写缓存）。
+func (m *MayhemCatalogMatcher) RecognizeSlot(
+	view MayhemPixelView,
+	slot MayhemCardLayout,
+	rarity string,
+	tooltipBlocked bool,
+	cache *MayhemTitleCache,
+	ocr MayhemTitleOCR,
+) MayhemSlotRecognitionResult {
+	var res MayhemSlotRecognitionResult
+	res.Status = MayhemSlotStatusUnknown
+	res.Method = MayhemMethodUnknown
+	res.TooltipBlocked = tooltipBlocked
+
+	// 第 1 层：图标比对（位于 y=0.22~0.35H，不受中央/底部 Tooltip 遮挡）。
+	var iconRes MayhemIconMatchResult
+	if vec, ok := ExtractMayhemIconVector(view, slot.IconRect); ok {
+		iconRes = m.MatchIcon(vec, rarity)
+		if iconRes.Unique {
+			res.Status = MayhemSlotStatusReady
+			res.AugmentID = iconRes.Best.AugmentID
+			res.Method = MayhemMethodIcon
+			res.Confidence = roundConfidence(clamp01(iconRes.Best.Score))
+			if !tooltipBlocked {
+				res.TitleFP = ComputeMayhemTitleFingerprint(view, slot.TitleRect)
+			}
+			return res
+		}
+	}
+
+	// 标题受中央 Tooltip 遮挡时，不查询/不写入脏指纹、不送脏图给 OCR，等待 Tooltip 移开后补识。
+	if tooltipBlocked {
+		return res
+	}
+
+	// 计算标题指纹（供缓存查表与后续刷新帧比对）。
+	fp := ComputeMayhemTitleFingerprint(view, slot.TitleRect)
+	res.TitleFP = fp
+
+	// 若图标有明确碰撞候选集，将候选 ID 列表作为后续缓存和 OCR 的强先验约束。
+	var allowedIDs []int64
+	if len(iconRes.Candidates) > 0 {
+		allowedIDs = make([]int64, len(iconRes.Candidates))
+		for i, c := range iconRes.Candidates {
+			allowedIDs[i] = c.AugmentID
+		}
+	}
+
+	// 第 2 层：标题指纹缓存查表（<1ms）。
+	if cache != nil && fp.Valid {
+		if id, conf, hit := cache.Lookup(fp, rarity, allowedIDs, m.cfg.TitleCacheMaxHamming, m.cfg.TitleCacheMaxAspectD); hit {
+			res.Status = MayhemSlotStatusReady
+			res.AugmentID = id
+			res.Method = MayhemMethodCache
+			res.Confidence = roundConfidence(conf)
+			return res
+		}
+	}
+
+	// 第 3 层：按需调用标题 OCR 并与图标候选融合匹配。
+	if ocr != nil && ocr.Available() {
+		ocrOut, err := ocr.RecognizeTitle(view, slot.TitleRect)
+		if err == nil && strings.TrimSpace(ocrOut.Text) != "" {
+			cand, margin, textSim := m.MatchOCRText(ocrOut.Text, rarity, iconRes.Candidates)
+			ocrConf := ocrOut.Confidence
+			if ocrConf <= 0 || ocrConf > 1 {
+				ocrConf = 1.0
+			}
+			inIconCand := false
+			for _, id := range allowedIDs {
+				if id == cand.AugmentID {
+					inIconCand = true
+					break
+				}
+			}
+			qualified := false
+			if inIconCand {
+				qualified = textSim >= m.cfg.OCRCandidateMinSim && (len(iconRes.Candidates) == 1 || margin >= m.cfg.OCRMinMargin || textSim >= 0.90)
+			} else {
+				qualified = textSim >= m.cfg.OCRGlobalMinSim && (margin >= m.cfg.OCRMinMargin || textSim >= 0.92)
+			}
+			if qualified && cand.AugmentID > 0 {
+				finalConf := clamp01(cand.Score * (0.75 + 0.25*ocrConf))
+				res.Status = MayhemSlotStatusReady
+				res.AugmentID = cand.AugmentID
+				res.Method = MayhemMethodOCR
+				res.Confidence = roundConfidence(finalConf)
+				// 高置信度 OCR 命中且无 Tooltip 遮挡时回写标题指纹缓存，后续同标题零 OCR。
+				if cache != nil && fp.Valid && textSim >= m.cfg.TitleCacheWriteMin {
+					cache.Put(fp, cand.AugmentID, rarity)
+				}
+				return res
+			}
+		}
+	}
+
+	// 所有层级均未达标：明确降级为 unknown，绝不猜测或沿用旧海克斯。
+	return res
+}
+
+func clamp01(v float64) float64 {
+	if v < 0 {
+		return 0
+	}
+	if v > 1 {
+		return 1
+	}
+	return v
+}
+
+func roundConfidence(v float64) float64 {
+	return math.Round(v*1000) / 1000
+}
