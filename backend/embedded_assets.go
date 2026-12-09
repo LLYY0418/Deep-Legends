@@ -18,7 +18,7 @@ import (
 //go:embed web/collection-new-items.js
 //go:embed web/auto-config.js web/auto-config-live.js
 //go:embed web/app.js web/augment-artwork.js web/cache-controls.js web/champions.js web/demo-data.js
-//go:embed web/favorites-facade.js web/friends.js web/gameplay.js web/history-filters.js web/history-recovery.js web/image-queue.js web/live-arena.js web/match-details.js web/mayhem-live.js web/mayhem-champ-select.js web/mayhem-champ-overlay.html web/mayhem-champ-overlay.js
+//go:embed web/favorites-facade.js web/friends.js web/gameplay.js web/history-filters.js web/history-recovery.js web/image-queue.js web/live-arena.js web/match-details.js web/mayhem-live.js web/mayhem-champ-select.js web/mayhem-champ-overlay.html web/mayhem-champ-overlay.js web/mayhem-augment-overlay.html web/mayhem-augment-overlay.js
 //go:embed web/ladder.js web/overview-art.js web/overview-casual.js web/pro-players.js web/runtime.js web/section-loader.js web/suite.js
 //go:embed web/player-tags.js web/ui-preferences.js web/patch-notes.js
 //go:embed web/privacy.js web/settings-preferences.js

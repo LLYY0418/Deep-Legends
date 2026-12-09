@@ -1,0 +1,350 @@
+"use strict";
+
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+const { EventEmitter } = require("node:events");
+const { JSDOM } = require("../../desktop/node_modules/jsdom");
+
+const webDir = __dirname;
+const overlayHTML = fs.readFileSync(path.join(webDir, "mayhem-augment-overlay.html"), "utf8");
+const overlayJS = fs.readFileSync(path.join(webDir, "mayhem-augment-overlay.js"), "utf8");
+const overlayCSS = fs.readFileSync(path.join(webDir, "mayhem-augment-overlay.css"), "utf8");
+const indexHTML = fs.readFileSync(path.join(webDir, "index.html"), "utf8");
+const defaultIndexHTML = fs.readFileSync(path.join(webDir, "default", "index.html"), "utf8");
+const embeddedAssetsGo = fs.readFileSync(path.join(webDir, "..", "embedded_assets.go"), "utf8");
+const preloadSource = fs.readFileSync(path.join(webDir, "..", "..", "desktop", "overlay-preload.cjs"), "utf8");
+
+function sampleInGameOverlayPayload(overrides = {}) {
+  return {
+    type: "in-game",
+    visible: true,
+    foreground: true,
+    gameRect: { x: 0, y: 0, w: 1920, h: 1080 },
+    overlayRect: { x: 431, y: 70, w: 1058, h: 111 },
+    clientRectDip: { x: 0, y: 0, w: 1920, h: 1080 },
+    championId: 145,
+    championIcon: "/api/image?path=%2Flol-game-data%2Fassets%2Fv1%2Fchampion-icons%2F145.png",
+    patch: "16.23",
+    round: 2,
+    rarity: "gold",
+    cardCount: 3,
+    settings: { recommendBadge: true, styleFitHint: true },
+    cards: [
+      {
+        slot: 0,
+        status: "ready",
+        augmentId: 1029,
+        name: "尖端发明家",
+        tier: "S",
+        winRate: 0.552,
+        deltaWinRate: 0.016,
+        pickRate: 0.124,
+        stageRank: 2,
+        stageTotal: 58,
+        games: 12000,
+        recommended: true,
+        styleFit: { name: "攻速暴击", coreItems: [6672, 3031] },
+      },
+      {
+        slot: 1,
+        status: "ready",
+        augmentId: 1068,
+        name: "火上浇油",
+        tier: "A",
+        winRate: 0.529,
+        deltaWinRate: -0.007,
+        pickRate: 0.068,
+        stageRank: 9,
+        stageTotal: 58,
+        games: 6840,
+        recommended: false,
+        styleFit: { name: "法强", coreItems: [3115, 4645] },
+      },
+      {
+        slot: 2,
+        status: "ready",
+        augmentId: 1077,
+        name: "关键暴击",
+        tier: "C",
+        winRate: 0.481,
+        deltaWinRate: -0.055,
+        pickRate: 0.021,
+        stageRank: 41,
+        stageTotal: 58,
+        games: 2105,
+        recommended: false,
+      },
+    ],
+    ...overrides,
+  };
+}
+
+function createAugmentOverlayHarness({ width = 1058, height = 111, devicePixelRatio = 1, useRealPreload = false } = {}) {
+  const dom = new JSDOM(overlayHTML, {
+    url: "http://127.0.0.1:41234/mayhem-augment-overlay.html",
+    runScripts: "outside-only",
+  });
+  const w = dom.window;
+  Object.defineProperty(w, "innerWidth", { value: width, configurable: true, writable: true });
+  Object.defineProperty(w, "innerHeight", { value: height, configurable: true, writable: true });
+  Object.defineProperty(w, "devicePixelRatio", { value: devicePixelRatio, configurable: true, writable: true });
+
+  const fetchCalls = [];
+  w.fetch = async (url) => {
+    fetchCalls.push(String(url));
+    throw new Error("augment overlay page must not initiate fetch");
+  };
+
+  let ipcEmitter = null;
+  const listeners = new Set();
+  if (useRealPreload) {
+    ipcEmitter = new EventEmitter();
+    const fakeElectron = {
+      ipcRenderer: {
+        on: (ch, fn) => ipcEmitter.on(ch, fn),
+      },
+      contextBridge: {
+        exposeInMainWorld: (name, obj) => {
+          w[name] = obj;
+        },
+      },
+    };
+    const sandbox = {
+      require: (id) => {
+        if (id === "electron") return fakeElectron;
+        throw new Error(`unexpected require ${id}`);
+      },
+      queueMicrotask,
+      Object,
+      Set,
+    };
+    vm.runInNewContext(preloadSource, sandbox);
+  } else {
+    w.mayhemOverlay = Object.freeze({
+      onUpdate(cb) {
+        listeners.add(cb);
+        return () => listeners.delete(cb);
+      },
+    });
+  }
+
+  w.eval(overlayJS);
+
+  return {
+    dom,
+    w,
+    d: w.document,
+    stage: w.document.getElementById("mayhem-augment-overlay-stage"),
+    fetchCalls,
+    push(payload) {
+      if (useRealPreload) {
+        ipcEmitter.emit("mayhem-overlay-update", {}, payload);
+      } else {
+        for (const cb of [...listeners]) cb(payload);
+      }
+    },
+    close() {
+      w.deepLegendsMayhemAugmentOverlay?.dispose?.();
+      dom.window.close();
+    },
+  };
+}
+
+test("R325 W3 T14：局内叠加页独立静态资源、零首屏侵入、CSP 无内联、零动画与全点击穿透", () => {
+  assert.doesNotMatch(indexHTML, /mayhem-augment-overlay/, "index.html 严禁引用局内叠加页资源");
+  assert.doesNotMatch(defaultIndexHTML, /mayhem-augment-overlay/, "default/index.html 严禁引用局内叠加页资源");
+  assert.match(embeddedAssetsGo, /web\/mayhem-augment-overlay\.html/, "embedded_assets.go 必须嵌入 HTML");
+  assert.match(embeddedAssetsGo, /web\/mayhem-augment-overlay\.js/, "embedded_assets.go 必须嵌入 JS");
+
+  // CSP 合规：无内联 script、无 style 属性、无 hex 字面量（遵守 R117）
+  assert.doesNotMatch(overlayHTML, /<script(?![^>]*\bsrc=)/i, "局内叠加页 HTML 禁止内联 script");
+  assert.doesNotMatch(overlayHTML, /\sstyle=/i, "局内叠加页 HTML 禁止内联 style 属性");
+  assert.doesNotMatch(overlayJS.replace(/\/\*[\s\S]*?\*\//g, ""), /\sstyle=["'`$]/i, "局内叠加页 JS 禁止内联 style 属性");
+  assert.doesNotMatch(overlayCSS, /#[0-9A-Fa-f]{3,6}\b/, "局内叠加页 CSS 零新增 hex 字面量");
+
+  // 透明、无动画、全点击穿透、不抢焦点
+  assert.match(overlayCSS, /background:\s*transparent/);
+  assert.match(overlayCSS, /pointer-events:\s*none/);
+  assert.match(overlayCSS, /user-select:\s*none/);
+  assert.doesNotMatch(overlayCSS, /@keyframes|animation\s*:|transition\s*:/i, "叠加窗严禁 CSS 动画以防压降 DWM 帧率");
+});
+
+test("R325 W3 T14：经真实 overlay-preload 渲染三选一、单卡刷新清旧、推荐切换与四选一降级", () => {
+  const h = createAugmentOverlayHarness({ width: 1058, height: 111, useRealPreload: true });
+  try {
+    assert.equal(h.stage.hidden, true, "未收到局内事件前默认隐藏");
+
+    // 状态 A：第 2 轮黄金三选一出现
+    h.push(sampleInGameOverlayPayload());
+    assert.equal(h.stage.hidden, false);
+    assert.equal(h.fetchCalls.length, 0, "局内叠加页绝不自行发起业务 fetch");
+    assert.equal(h.stage.dataset.round, "2");
+    assert.equal(h.stage.dataset.rarity, "gold");
+    assert.equal(h.stage.dataset.cardCount, "3");
+    assert.equal(h.stage.querySelectorAll("button, input, a, select, textarea, [tabindex]").length, 0);
+
+    const slotsA = [...h.stage.querySelectorAll("[data-overlay-slot]")];
+    assert.equal(slotsA.length, 3);
+    assert.equal(slotsA[0].dataset.cardStatus, "ready");
+    assert.ok(slotsA[0].querySelector("[data-overlay-recommended]"), "槽 0 应显示推荐角标");
+    assert.match(slotsA[0].textContent, /55\.2%.*第 2 轮胜率.*较均值 \+1\.6.*12\.4%.*#2\/58.*1\.2万.*契合 攻速暴击 流派/);
+    assert.equal(slotsA[0].querySelectorAll(".mayhem-ao-item img").length, 2);
+    assert.equal(slotsA[1].querySelector("[data-overlay-recommended]"), null);
+    assert.match(slotsA[1].textContent, /52\.9%.*较均值 -0\.7.*6,840/);
+    assert.ok(slotsA[2].querySelector("[data-overlay-style-fit-none]"), "未命中推荐流派应提示不在推荐流派里");
+
+    // 红线文案检查
+    assert.doesNotMatch(h.stage.textContent, /统计口径|口径|免责|预估胜率|五人贡献|ARAMKit|仅供参考|强烈建议/i);
+
+    // 状态 B：第 3 张点刷新，旧数据立即清掉显示识别中骨架屏
+    h.push(sampleInGameOverlayPayload({
+      cards: [
+        sampleInGameOverlayPayload().cards[0],
+        sampleInGameOverlayPayload().cards[1],
+        { slot: 2, status: "loading", augmentId: 0 },
+      ],
+    }));
+    const slotsB = [...h.stage.querySelectorAll("[data-overlay-slot]")];
+    assert.equal(slotsB[2].dataset.cardStatus, "loading");
+    assert.match(slotsB[2].textContent, /识别中/);
+    assert.doesNotMatch(slotsB[2].textContent, /48\.1|2,105/, "刷新中严禁残留旧卡数据");
+
+    // 状态 C：刷新完成，第 3 张胜率最高接管推荐角标
+    h.push(sampleInGameOverlayPayload({
+      cards: [
+        { ...sampleInGameOverlayPayload().cards[0], recommended: false },
+        sampleInGameOverlayPayload().cards[1],
+        {
+          slot: 2,
+          status: "ready",
+          augmentId: 1088,
+          tier: "OP",
+          winRate: 0.564,
+          deltaWinRate: 0.028,
+          pickRate: 0.093,
+          stageRank: 1,
+          stageTotal: 58,
+          games: 9215,
+          recommended: true,
+          styleFit: { name: "攻速暴击", coreItems: [6672, 3031] },
+        },
+      ],
+    }));
+    const slotsC = [...h.stage.querySelectorAll("[data-overlay-slot]")];
+    assert.equal(slotsC[0].querySelector("[data-overlay-recommended]"), null);
+    assert.ok(slotsC[2].querySelector("[data-overlay-recommended]"));
+    assert.match(slotsC[2].textContent, /56\.4%.*较均值 \+2\.8.*#1\/58/);
+
+    // 状态 D：四选一 + 样本不足 + 未识别虚线框
+    h.push(sampleInGameOverlayPayload({
+      round: 3,
+      rarity: "prismatic",
+      cardCount: 4,
+      cards: [
+        { slot: 0, status: "ready", augmentId: 2001, tier: "A", winRate: 0.53, deltaWinRate: -0.006, pickRate: 0.077, stageRank: 6, stageTotal: 41, games: 5120 },
+        { slot: 1, status: "ready", augmentId: 2002, tier: "S", winRate: 0.547, deltaWinRate: 0.011, pickRate: 0.102, stageRank: 3, stageTotal: 41, games: 8033, recommended: true },
+        { slot: 2, status: "ready", augmentId: 2003, games: 120 },
+        { slot: 3, status: "unknown", augmentId: 0 },
+      ],
+    }));
+    const slotsD = [...h.stage.querySelectorAll("[data-overlay-slot]")];
+    assert.equal(slotsD.length, 4);
+    assert.equal(h.stage.querySelector(".mayhem-ao-band").classList.contains("is-cols-4"), true);
+    assert.equal(slotsD[2].dataset.cardStatus, "low-sample");
+    assert.match(slotsD[2].textContent, /样本不足/);
+    assert.equal(slotsD[3].dataset.cardStatus, "unknown");
+    assert.match(slotsD[3].textContent, /未识别.*等待下一帧重试/);
+    assert.equal(slotsD[3].querySelector(".mayhem-ao-chip").classList.contains("is-unknown"), true);
+  } finally {
+    h.close();
+  }
+});
+
+test("R325 W3 T14：子开关控制、Visible:false / foreground:false / hide 隐藏清理与 XSS 防护", () => {
+  const h = createAugmentOverlayHarness();
+  try {
+    // 子开关关闭时隐藏推荐标与流派契合，同时对流派名做 XSS 转义
+    h.push(sampleInGameOverlayPayload({
+      settings: { recommendBadge: false, styleFitHint: false },
+    }));
+    assert.equal(h.stage.hidden, false);
+    assert.equal(h.stage.querySelector("[data-overlay-recommended]"), null);
+    assert.equal(h.stage.querySelector("[data-overlay-style-fit]"), null);
+    assert.equal(h.stage.querySelector("[data-overlay-style-fit-none]"), null);
+
+    // 开启 styleFitHint 验证 XSS 转义与装备 ID 校验
+    h.push(sampleInGameOverlayPayload({
+      settings: { recommendBadge: true, styleFitHint: true },
+      cards: [
+        {
+          slot: 0,
+          status: "ready",
+          augmentId: 1029,
+          tier: "S",
+          winRate: 0.552,
+          games: 12000,
+          recommended: true,
+          styleFit: { name: "<img onerror=1>小蜜蜂", coreItems: [6672, -1] },
+        },
+      ],
+    }));
+    assert.equal(h.stage.querySelector(".mayhem-ao-tag-name img"), null);
+    assert.equal(h.stage.querySelector(".mayhem-ao-tag-name").textContent, "<img onerror=1>小蜜蜂");
+    assert.equal(h.stage.querySelectorAll(".mayhem-ao-item img").length, 1);
+
+    // Visible:false 立即清空并隐藏
+    h.push(sampleInGameOverlayPayload({ visible: false }));
+    assert.equal(h.stage.hidden, true);
+    assert.equal(h.stage.innerHTML, "");
+
+    // foreground:false 立即清空并隐藏
+    h.push(sampleInGameOverlayPayload());
+    assert.equal(h.stage.hidden, false);
+    h.push(sampleInGameOverlayPayload({ foreground: false }));
+    assert.equal(h.stage.hidden, true);
+
+    // hide 指令（destroy:false 与 destroy:true）均清空并隐藏
+    h.push(sampleInGameOverlayPayload());
+    assert.equal(h.stage.hidden, false);
+    h.push({ type: "hide", target: "in-game", destroy: false });
+    assert.equal(h.stage.hidden, true);
+    assert.equal(h.stage.innerHTML, "");
+
+    h.push(sampleInGameOverlayPayload());
+    h.push({ type: "hide", target: "in-game", destroy: true });
+    assert.equal(h.stage.hidden, true);
+    assert.equal(h.stage.innerHTML, "");
+  } finally {
+    h.close();
+  }
+});
+
+test("R325 W3 T14：高 DPI 首帧隐藏态回退优先结合 clientRectDip 推导缩放，避免放大溢出", () => {
+  // 150% DPI 下 1920x1080 对应 clientRectDip 1280x720，overlayRect 物理像素 1058x111 折算 DIP 为 705.33x74，
+  // 缩放比应精确为 74/111 = 0.6667（而不是误用 1.0）。
+  const h = createAugmentOverlayHarness({ width: 0, height: 0, devicePixelRatio: 1 });
+  try {
+    h.push(sampleInGameOverlayPayload({
+      gameRect: { x: 0, y: 0, w: 1920, h: 1080 },
+      overlayRect: { x: 431, y: 70, w: 1058, h: 111 },
+      clientRectDip: { x: 0, y: 0, w: 1280, h: 720 },
+    }));
+    const scale = Number(h.stage.style.getPropertyValue("--ao-scale"));
+    assert.ok(Math.abs(scale - (1 / 1.5)) < 0.01, `expected scale ~0.6667 from clientRectDip, got ${scale}`);
+
+    // 缺少 clientRectDip 时回退 devicePixelRatio
+    h.w.devicePixelRatio = 1.25;
+    h.push(sampleInGameOverlayPayload({
+      gameRect: { x: 0, y: 0, w: 1920, h: 1080 },
+      overlayRect: { x: 431, y: 70, w: 1058, h: 111 },
+      clientRectDip: null,
+    }));
+    const dprScale = Number(h.stage.style.getPropertyValue("--ao-scale"));
+    assert.ok(Math.abs(dprScale - (1 / 1.25)) < 0.01, `expected scale ~0.8 from dpr, got ${dprScale}`);
+  } finally {
+    h.close();
+  }
+});

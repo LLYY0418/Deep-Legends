@@ -1342,3 +1342,190 @@ test("T12-8：transport.request 传入字符串 URL、不清除外部监听，�
   assert.equal(external_res_marker_called, 1, "安全销毁不得误删响应上的外部监听");
   controller_oversize.dispose();
 });
+
+test("T14：局内卡片叠加端到端（开关关闭零窗口零请求 → 开关打开 SSE 到真实叠加页渲染 → Visible:false 隐藏清屏 → 离局销毁）", async (t) => {
+  const { JSDOM } = require("jsdom");
+  const web_dir = path.join(__dirname, "..", "backend", "web");
+  const augment_html = fs.readFileSync(path.join(web_dir, "mayhem-augment-overlay.html"), "utf8");
+  const augment_js = fs.readFileSync(path.join(web_dir, "mayhem-augment-overlay.js"), "utf8");
+  const preload_source = fs.readFileSync(path.join(__dirname, "overlay-preload.cjs"), "utf8");
+
+  // 1. 验证无 screenToDipRect 时优先利用 overlayRect + clientRectDip 完成高 DPI 定位换算。
+  const dip_from_client_rect = computeOverlayBounds(
+    TARGET_IN_GAME,
+    {
+      gameRect: { x: 0, y: 0, w: 1920, h: 1080 },
+      overlayRect: { x: 431, y: 70, w: 1058, h: 111 },
+      clientRectDip: { x: 0, y: 0, w: 1280, h: 720 },
+      cardCount: 3,
+    },
+    {},
+  );
+  assert.deepEqual(dip_from_client_rect, { x: 287, y: 47, width: 705, height: 74 });
+
+  // 2. 启动本地真实 SSE 服务端并统计 /mayhem-augment-overlay.html 请求次数。
+  let active_sse_res = null;
+  let overlay_page_requests = 0;
+  const sse_server = await start_fake_sse_server(t, (req, res) => {
+    if (req.url === OVERLAY_STREAM_PATH) {
+      res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-store" });
+      res.write("data: ready\n\n");
+      active_sse_res = res;
+      return;
+    }
+    if (req.url === OVERLAY_PAGE_PATHS[TARGET_IN_GAME]) {
+      overlay_page_requests += 1;
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      res.end(augment_html);
+      return;
+    }
+    res.writeHead(404);
+    res.end("not found");
+  });
+
+  // 3. 在 FakeBrowserWindow.loadURL 时真实运行 overlay-preload.cjs 与 mayhem-augment-overlay.js。
+  const mounted_doms = [];
+  const { FakeBrowserWindow, instances } = create_fake_browser_window_factory({
+    async on_load_url(win, page_url) {
+      const html_body = await new Promise((resolve, reject) => {
+        http.get(page_url, (resp) => {
+          let text = "";
+          resp.setEncoding("utf8");
+          resp.on("data", (chunk) => { text += chunk; });
+          resp.on("end", () => resolve({ status: resp.statusCode, text }));
+        }).on("error", reject);
+      });
+      win.webContents.emit("did-navigate", {}, page_url, html_body.status, "OK");
+      if (html_body.status !== 200) throw new Error(`HTTP ${html_body.status}`);
+
+      const dom = new JSDOM(html_body.text, { url: page_url, runScripts: "outside-only" });
+      const w = dom.window;
+      Object.defineProperty(w, "innerWidth", { value: win.bounds.width, configurable: true, writable: true });
+      Object.defineProperty(w, "innerHeight", { value: win.bounds.height, configurable: true, writable: true });
+      Object.defineProperty(w, "devicePixelRatio", { value: 1.5, configurable: true, writable: true });
+
+      const ipc_emitter = new EventEmitter();
+      const orig_send = win.webContents.send.bind(win.webContents);
+      win.webContents.send = (channel, payload) => {
+        orig_send(channel, payload);
+        ipc_emitter.emit(channel, {}, payload);
+      };
+      const fake_electron = {
+        ipcRenderer: { on: (ch, fn) => ipc_emitter.on(ch, fn) },
+        contextBridge: { exposeInMainWorld: (name, obj) => { w[name] = obj; } },
+      };
+      vm.runInNewContext(preload_source, {
+        require: (id) => {
+          if (id === "electron") return fake_electron;
+          throw new Error(`unexpected require ${id}`);
+        },
+        queueMicrotask,
+        Object,
+        Set,
+      });
+      w.eval(augment_js);
+      win.dom = dom;
+      mounted_doms.push(dom);
+    },
+  });
+  t.after(() => {
+    for (const dom of mounted_doms) {
+      dom.window.deepLegendsMayhemAugmentOverlay?.dispose?.();
+      dom.window.close();
+    }
+  });
+
+  const controller = createMayhemOverlayController({
+    BrowserWindow: FakeBrowserWindow,
+    screen: {},
+    isPackaged: true,
+    getBackendReady: () => ({ baseUrl: sse_server.base_url, token: VALID_TOKEN }),
+    initialBackoffMs: 25,
+    maxBackoffMs: 100,
+  });
+  t.after(() => controller.dispose());
+  controller.start();
+
+  await waitFor(() => Boolean(active_sse_res), {
+    label: "等待 SSE 建立握手",
+    idleMs: 2000,
+    hardMs: 5000,
+    progress: () => ({ connected: Boolean(active_sse_res) }),
+  });
+
+  // 阶段 A（第一版默认开关关闭，后端不发 in-game 可见帧）：零局内窗口、零叠加页请求。
+  await flush_microtasks();
+  assert.equal(instances.length, 0);
+  assert.equal(overlay_page_requests, 0);
+
+  // 阶段 B（内部开关开启后后端推送模拟识别事件）：按 overlayRect + clientRectDip 定位并真实渲染卡片。
+  const appear_msg = {
+    type: TARGET_IN_GAME,
+    visible: true,
+    foreground: true,
+    gameRect: { x: 0, y: 0, w: 1920, h: 1080 },
+    overlayRect: { x: 431, y: 70, w: 1058, h: 111 },
+    clientRectDip: { x: 0, y: 0, w: 1280, h: 720 },
+    championId: 145,
+    round: 2,
+    rarity: "gold",
+    cardCount: 3,
+    settings: { recommendBadge: true, styleFitHint: true },
+    cards: [
+      {
+        slot: 0,
+        status: "ready",
+        augmentId: 1029,
+        tier: "S",
+        winRate: 0.552,
+        deltaWinRate: 0.016,
+        pickRate: 0.124,
+        stageRank: 2,
+        stageTotal: 58,
+        games: 12000,
+        recommended: true,
+        styleFit: { name: "攻速暴击", coreItems: [6672, 3031] },
+      },
+      { slot: 1, status: "loading", augmentId: 0 },
+      { slot: 2, status: "unknown", augmentId: 0 },
+    ],
+  };
+  active_sse_res.write(`data: ${JSON.stringify(appear_msg)}\n\n`);
+
+  await waitFor(() => instances.length === 1 && instances[0].visible && instances[0].dom && !instances[0].dom.window.document.getElementById("mayhem-augment-overlay-stage").hidden, {
+    label: "等待局内叠加窗创建加载并真实渲染卡片",
+    idleMs: 2000,
+    hardMs: 5000,
+    progress: () => ({ count: instances.length, visible: instances[0]?.visible }),
+  });
+
+  const ig_win = instances[0];
+  const stage = ig_win.dom.window.document.getElementById("mayhem-augment-overlay-stage");
+  assert.equal(overlay_page_requests, 1);
+  assert.deepEqual(ig_win.bounds, { x: 287, y: 47, width: 705, height: 74 });
+  assert.equal(stage.querySelectorAll("[data-overlay-slot]").length, 3);
+  assert.ok(stage.querySelector("[data-overlay-recommended]"));
+  assert.match(stage.textContent, /55\.2%.*第 2 轮胜率.*契合 攻速暴击 流派/);
+  assert.match(stage.textContent, /识别中/);
+  assert.match(stage.textContent, /未识别/);
+
+  // 阶段 C（选卡结束 Visible:false / hide destroy:false）：窗口 hide 且不销毁，渲染页同步清空隐藏。
+  active_sse_res.write(`data: ${JSON.stringify({ type: TARGET_IN_GAME, visible: false })}\n\n`);
+  await waitFor(() => !ig_win.visible && stage.hidden && stage.innerHTML === "", {
+    label: "等待 Visible:false 隐藏窗口并清空渲染页",
+    idleMs: 2000,
+    hardMs: 5000,
+    progress: () => ({ visible: ig_win.visible, stageHidden: stage.hidden }),
+  });
+  assert.equal(ig_win.destroyed, false, "Visible:false 软隐藏不得销毁窗口");
+
+  // 阶段 D（离开对局 hide destroy:true）：彻底销毁局内窗口。
+  active_sse_res.write(`data: ${JSON.stringify({ type: "hide", target: TARGET_IN_GAME, destroy: true })}\n\n`);
+  await waitFor(() => ig_win.destroyed, {
+    label: "等待离开对局彻底销毁局内窗口",
+    idleMs: 2000,
+    hardMs: 5000,
+    progress: () => ({ destroyed: ig_win.destroyed }),
+  });
+  assert.equal(controller.getState().windows[TARGET_IN_GAME], false);
+});
