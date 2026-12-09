@@ -322,13 +322,15 @@ func TestMayhemRecognizerFixtureStateMachineTimelineR1(t *testing.T) {
 		{"v1-011.2s-reroll-r-done.jpg", 10980},
 		{"v1-011.2s-reroll-r-done.jpg", 11060},
 		{"v1-011.2s-reroll-r-done.jpg", 11140},
-		// 左卡刷新（槽 0）：12400 刷新爆发 -> 停稳连 2 帧出新
+		// 左卡刷新（槽 0）：12320 采样稳态 -> 12400 刷新爆发（80ms 采样节拍内清旧）-> 停稳连 2 帧出新
+		{"v1-011.2s-reroll-r-done.jpg", 12320},
 		{"v1-012.4s-reroll-l-start.jpg", 12400},
 		{"v1-012.6s-reroll-l-mid.jpg", 12600},
 		{"v1-013.2s-reroll-l-done.jpg", 13000},
 		{"v1-013.2s-reroll-l-done.jpg", 13080},
 		{"v1-013.2s-reroll-l-done.jpg", 13160},
-		// 中卡刷新（槽 1）：14667 刷新爆发 -> 停稳连 2 帧出新
+		// 中卡刷新（槽 1）：14587 采样稳态 -> 14667 刷新爆发（80ms 采样节拍内清旧）-> 停稳连 2 帧出新
+		{"v1-013.2s-reroll-l-done.jpg", 14587},
 		{"v1-014.7s-reroll-m-start.jpg", 14667},
 		{"v1-014.9s-reroll-m-mid.jpg", 14900},
 		{"v1-015.5s-reroll-m-done.jpg", 15270},
@@ -346,6 +348,7 @@ func TestMayhemRecognizerFixtureStateMachineTimelineR1(t *testing.T) {
 
 	var allStates []MayhemRecognizerStateEvent
 	var allDiags []MayhemRecognizerDiagEvent
+	var allTitleCacheEvents []MayhemRecognizerTitleCacheEvent
 	var r1ClearChecks, r1ReadyChecks int
 	var ocrCallsAfterRound1 int
 
@@ -386,8 +389,8 @@ func TestMayhemRecognizerFixtureStateMachineTimelineR1(t *testing.T) {
 					}
 				}
 				if hasLoading {
-					if ev.ClearMs > 100 {
-						t.Errorf("R1 violation: reroll clearMs=%d > 100ms at %dms", ev.ClearMs, st.atMs)
+					if ev.ClearMs <= 0 || ev.ClearMs > 100 {
+						t.Errorf("R1 violation: reroll clearMs=%d must be in (0,100] at %dms", ev.ClearMs, st.atMs)
 					}
 					r1ClearChecks++
 				} else {
@@ -407,6 +410,17 @@ func TestMayhemRecognizerFixtureStateMachineTimelineR1(t *testing.T) {
 				t.Fatalf("DecodeMayhemRecognizerMessage(diag) failed: %v", err)
 			}
 			allDiags = append(allDiags, dg)
+		}
+		for _, tcEv := range out.TitleCacheEvents {
+			raw, err := EncodeMayhemRecognizerLine(tcEv)
+			if err != nil {
+				t.Fatalf("EncodeMayhemRecognizerLine(title_cache) failed: %v", err)
+			}
+			decoded, err := DecodeMayhemRecognizerMessage(raw)
+			if err != nil || decoded.TitleCache == nil {
+				t.Fatalf("DecodeMayhemRecognizerMessage(title_cache) failed: %v", err)
+			}
+			allTitleCacheEvents = append(allTitleCacheEvents, *decoded.TitleCache)
 		}
 		if st.atMs == 16400 {
 			ocrCallsAfterRound1 = ocr.calls
@@ -466,8 +480,186 @@ func TestMayhemRecognizerFixtureStateMachineTimelineR1(t *testing.T) {
 	if metrics.Hits.Icon == 0 || metrics.Hits.OCR == 0 || metrics.Hits.Cache == 0 {
 		t.Fatalf("expected metrics hits across icon/ocr/cache, got %+v", metrics.Hits)
 	}
-	t.Logf("timeline passed: states=%d diags=%d clearChecks=%d readyChecks=%d round1OCR=%d round2OCRDelta=0 metrics=%+v",
-		len(allStates), len(allDiags), r1ClearChecks, r1ReadyChecks, ocrCallsAfterRound1, metrics.Hits)
+
+	// 验证 T10-1 端到端闭环：子进程通过 stdout title_cache 回传新学到的 3 张碰撞卡指纹 -> 主后端持久化 JSON -> 重启经 stdin init_catalog 下发给全新引擎，零 OCR 命中缓存。
+	hostStoreCache := NewMayhemTitleCache(MayhemTitleCacheMaxEntries)
+	learnedIDs := map[int64]bool{}
+	for _, ev := range allTitleCacheEvents {
+		hostStoreCache.ImportEntries(ev.Entries, ev.Replace)
+		for _, entry := range ev.Entries {
+			learnedIDs[entry.AugmentID] = true
+		}
+	}
+	for _, wantID := range []int64{1038, 2091, 1353} {
+		if !learnedIDs[wantID] {
+			t.Fatalf("expected learned title_cache stdout event for augment %d, got %v", wantID, learnedIDs)
+		}
+	}
+	persistedJSON, err := hostStoreCache.MarshalJSON()
+	if err != nil {
+		t.Fatalf("host title cache MarshalJSON failed: %v", err)
+	}
+	reloadedHostCache := NewMayhemTitleCache(MayhemTitleCacheMaxEntries)
+	if err := reloadedHostCache.UnmarshalJSON(persistedJSON); err != nil {
+		t.Fatalf("host title cache UnmarshalJSON failed: %v", err)
+	}
+	initLines, err := EncodeMayhemInitCatalogCommands(catalog, reloadedHostCache.ExportEntries())
+	if err != nil || len(initLines) == 0 {
+		t.Fatalf("EncodeMayhemInitCatalogCommands with titleCache failed: err=%v lines=%d", err, len(initLines))
+	}
+	freshOCR := &fixtureSlotOCR{available: true}
+	freshEng := NewMayhemRecognizerEngine(nil, nil, freshOCR, nil, nil, nil)
+	for _, ln := range initLines {
+		cmd, err := DecodeMayhemRecognizerCommand(ln)
+		if err != nil {
+			t.Fatalf("DecodeMayhemRecognizerCommand failed: %v", err)
+		}
+		freshEng.HandleCommand(cmd)
+	}
+	freshEng.HandleCommand(MayhemRecognizerCommand{
+		Cmd:      MayhemCmdStart,
+		Seq:      1,
+		Settings: &MayhemRecognizerSettings{AugmentCards: true},
+	})
+	stableFx := byName["v1-009.5s-panel-stable.jpg"]
+	stableLay, _ := ComputeMayhemLayout(stableFx.item.GameRect, 3, 1.0, nil)
+	freshOCR.layout = stableLay
+	freshOCR.titles = stableFx.item.MockOCRTitles
+	freshEng.ProcessFrame(MayhemFrameInput{View: stableFx.view, GameRect: stableFx.item.GameRect, DPIScale: 1.0, Timestamp: baseTime})
+	freshOut := freshEng.ProcessFrame(MayhemFrameInput{View: stableFx.view, GameRect: stableFx.item.GameRect, DPIScale: 1.0, Timestamp: baseTime.Add(80 * time.Millisecond)})
+	if freshOCR.calls != 0 || len(freshOut.StateEvents) != 1 {
+		t.Fatalf("fresh engine bootstrapped via init_catalog titleCache should hit cache with 0 OCR calls, got ocrCalls=%d states=%+v", freshOCR.calls, freshOut.StateEvents)
+	}
+	gotSlots := freshOut.StateEvents[0].Slots
+	if gotSlots[0].AugmentID != 1116 || gotSlots[1].AugmentID != 1038 || gotSlots[2].AugmentID != 2091 ||
+		gotSlots[1].Method != MayhemMethodCache || gotSlots[2].Method != MayhemMethodCache {
+		t.Fatalf("unexpected fresh engine slots after titleCache restore: %+v", gotSlots)
+	}
+
+	t.Logf("timeline passed: states=%d diags=%d titleCacheEvents=%d clearChecks=%d readyChecks=%d round1OCR=%d round2OCRDelta=0 metrics=%+v",
+		len(allStates), len(allDiags), len(allTitleCacheEvents), r1ClearChecks, r1ReadyChecks, ocrCallsAfterRound1, metrics.Hits)
+}
+
+func TestR325RecognizerTooltipOcclusionDeferredDiagAndImmediateRecovery(t *testing.T) {
+	_, fixtures := loadR325RecognizerFixtures(t)
+	byName := make(map[string]loadedR325Fixture, len(fixtures))
+	for _, fx := range fixtures {
+		byName[filepath.Base(fx.item.File)] = fx
+	}
+	appearTT := byName["v1-008.0s-appear-2.jpg"]
+	ttOff := byName["v1-008.20s-tooltip-off.jpg"]
+	pickStart := byName["v2-001.77s-pick-start.jpg"]
+	pickAnim := byName["v2-001.8s-pick-anim.jpg"]
+
+	catalog := BuildBundledMayhemCatalog()
+	baseTime := time.Date(2026, 12, 9, 19, 45, 0, 0, time.UTC)
+
+	// 子用例 A：首帧进入 Active 时中央 Tooltip 遮挡碰撞槽 1/2 -> 不提前发含 unknown 的 diag；
+	// 下一帧 Tooltip 移开当帧立即补识（零额外 80ms 延迟），补发 trigger="update" 的真实诊断日志与 title_cache。
+	t.Run("defer-diag-until-tooltip-clears-and-recover-immediately", func(t *testing.T) {
+		matcher := NewMayhemCatalogMatcher(catalog, nil)
+		cache := NewMayhemTitleCache(MayhemTitleCacheMaxEntries)
+		lay, _ := ComputeMayhemLayout(appearTT.item.GameRect, 3, 1.0, nil)
+		ocr := &fixtureSlotOCR{available: true, layout: lay, titles: appearTT.item.MockOCRTitles}
+		eng := NewMayhemRecognizerEngine(matcher, cache, ocr, nil, nil, nil)
+		eng.HandleCommand(MayhemRecognizerCommand{
+			Cmd:        MayhemCmdStart,
+			Seq:        1,
+			GameIDHash: "tooltipcase00001",
+			ChampionID: 150,
+			Settings:   &MayhemRecognizerSettings{AugmentCards: true},
+		})
+
+		// 连续 2 帧带中央 Tooltip 进入 Active
+		eng.ProcessFrame(MayhemFrameInput{View: appearTT.view, GameRect: appearTT.item.GameRect, DPIScale: 1.0, Timestamp: baseTime})
+		enterOut := eng.ProcessFrame(MayhemFrameInput{View: appearTT.view, GameRect: appearTT.item.GameRect, DPIScale: 1.0, Timestamp: baseTime.Add(80 * time.Millisecond)})
+		if eng.Phase() != MayhemPhaseActive || len(enterOut.StateEvents) != 1 {
+			t.Fatalf("expected active enter state under tooltip, phase=%v states=%+v", eng.Phase(), enterOut.StateEvents)
+		}
+		slots := enterOut.StateEvents[0].Slots
+		if slots[0].AugmentID != 1116 || slots[1].Status != MayhemSlotStatusUnknown || !slots[1].TooltipBlocked || slots[2].Status != MayhemSlotStatusUnknown || !slots[2].TooltipBlocked {
+			t.Fatalf("unexpected enter slots under tooltip: %+v", slots)
+		}
+		if len(enterOut.DiagEvents) != 0 {
+			t.Fatalf("must not emit premature round diag while slots are unknown+tooltipBlocked, got %+v", enterOut.DiagEvents)
+		}
+		if ocr.calls != 0 {
+			t.Fatalf("must not invoke OCR while central tooltip blocks title, got %d calls", ocr.calls)
+		}
+
+		// Tooltip 移开当帧：立即补识，无需额外等待下一帧！
+		ocr.titles = ttOff.item.MockOCRTitles
+		recoverOut := eng.ProcessFrame(MayhemFrameInput{View: ttOff.view, GameRect: ttOff.item.GameRect, DPIScale: 1.0, Timestamp: baseTime.Add(160 * time.Millisecond)})
+		if len(recoverOut.StateEvents) != 1 || recoverOut.StateEvents[0].Trigger != MayhemTriggerUpdate {
+			t.Fatalf("expected immediate update state on tooltip clear frame, got %+v", recoverOut.StateEvents)
+		}
+		recSlots := recoverOut.StateEvents[0].Slots
+		if recSlots[0].AugmentID != 1116 || recSlots[1].AugmentID != 1038 || recSlots[2].AugmentID != 2091 ||
+			recSlots[1].Status != MayhemSlotStatusReady || recSlots[2].Status != MayhemSlotStatusReady {
+			t.Fatalf("expected immediate full slot recovery on tooltip clear frame, got %+v", recSlots)
+		}
+		if len(recoverOut.DiagEvents) != 1 {
+			t.Fatalf("expected mayhem_augment_round_observed diag on tooltip recovery frame, got %+v", recoverOut.DiagEvents)
+		}
+		dg := recoverOut.DiagEvents[0]
+		if dg.Payload["trigger"] != MayhemTriggerUpdate {
+			t.Fatalf("expected diag trigger=%q, got %v", MayhemTriggerUpdate, dg.Payload["trigger"])
+		}
+		diagSlots, ok := dg.Payload["slots"].([]MayhemRecognizerDiagSlot)
+		if !ok || len(diagSlots) != 3 || diagSlots[1].AugmentID != 1038 || diagSlots[2].AugmentID != 2091 {
+			t.Fatalf("diag slots missing recovered augment IDs: %+v", dg.Payload["slots"])
+		}
+		if len(recoverOut.TitleCacheEvents) != 1 || len(recoverOut.TitleCacheEvents[0].Entries) != 2 {
+			t.Fatalf("expected 2 learned title_cache entries on tooltip recovery, got %+v", recoverOut.TitleCacheEvents)
+		}
+	})
+
+	// 子用例 B：Tooltip 全程未移开直至面板消失 -> 消失确认时由兜底路径补发 trigger="disappear" 的 diag，不丢本轮日志。
+	t.Run("fallback-diag-on-disappear-if-tooltip-never-clears", func(t *testing.T) {
+		matcher := NewMayhemCatalogMatcher(catalog, nil)
+		eng := NewMayhemRecognizerEngine(matcher, nil, &fixtureSlotOCR{available: true}, nil, nil, nil)
+		eng.HandleCommand(MayhemRecognizerCommand{
+			Cmd:      MayhemCmdStart,
+			Seq:      1,
+			Settings: &MayhemRecognizerSettings{AugmentCards: true},
+		})
+		eng.ProcessFrame(MayhemFrameInput{View: appearTT.view, GameRect: appearTT.item.GameRect, DPIScale: 1.0, Timestamp: baseTime})
+		enterOut := eng.ProcessFrame(MayhemFrameInput{View: appearTT.view, GameRect: appearTT.item.GameRect, DPIScale: 1.0, Timestamp: baseTime.Add(80 * time.Millisecond)})
+		if len(enterOut.DiagEvents) != 0 {
+			t.Fatalf("expected deferred diag under tooltip, got %+v", enterOut.DiagEvents)
+		}
+		eng.ProcessFrame(MayhemFrameInput{View: pickStart.view, GameRect: pickStart.item.GameRect, DPIScale: 1.0, Timestamp: baseTime.Add(160 * time.Millisecond)})
+		disOut := eng.ProcessFrame(MayhemFrameInput{View: pickAnim.view, GameRect: pickAnim.item.GameRect, DPIScale: 1.0, Timestamp: baseTime.Add(240 * time.Millisecond)})
+		if len(disOut.DiagEvents) != 1 || disOut.DiagEvents[0].Payload["trigger"] != MayhemTriggerDisappear {
+			t.Fatalf("expected fallback disappear diag when panel closed before tooltip cleared, got %+v", disOut.DiagEvents)
+		}
+	})
+
+	// 子用例 C：本轮此前已发过 diag（roundObserved=true）后，仍有 Tooltip 遮挡槽移开并补识成 ready -> 仍须补发 trigger="update" diag。
+	t.Run("emit-update-diag-even-if-round-already-observed", func(t *testing.T) {
+		matcher := NewMayhemCatalogMatcher(catalog, nil)
+		cache := NewMayhemTitleCache(MayhemTitleCacheMaxEntries)
+		lay, _ := ComputeMayhemLayout(appearTT.item.GameRect, 3, 1.0, nil)
+		ocr := &fixtureSlotOCR{available: true, layout: lay, titles: appearTT.item.MockOCRTitles}
+		eng := NewMayhemRecognizerEngine(matcher, cache, ocr, nil, nil, nil)
+		eng.HandleCommand(MayhemRecognizerCommand{
+			Cmd:      MayhemCmdStart,
+			Seq:      1,
+			Settings: &MayhemRecognizerSettings{AugmentCards: true},
+		})
+		eng.ProcessFrame(MayhemFrameInput{View: appearTT.view, GameRect: appearTT.item.GameRect, DPIScale: 1.0, Timestamp: baseTime})
+		eng.ProcessFrame(MayhemFrameInput{View: appearTT.view, GameRect: appearTT.item.GameRect, DPIScale: 1.0, Timestamp: baseTime.Add(80 * time.Millisecond)})
+		// 模拟此前已通过其他路径置位 roundObserved（例如同轮先完成了其它槽刷新）。
+		eng.mu.Lock()
+		eng.roundObserved = true
+		eng.mu.Unlock()
+
+		ocr.titles = ttOff.item.MockOCRTitles
+		recoverOut := eng.ProcessFrame(MayhemFrameInput{View: ttOff.view, GameRect: ttOff.item.GameRect, DPIScale: 1.0, Timestamp: baseTime.Add(160 * time.Millisecond)})
+		if len(recoverOut.DiagEvents) != 1 || recoverOut.DiagEvents[0].Payload["trigger"] != MayhemTriggerUpdate {
+			t.Fatalf("expected supplemental update diag when tooltip slot transitions unknown->ready, got %+v", recoverOut.DiagEvents)
+		}
+	})
 }
 
 func TestMayhemRecognizerLatencyP95AndNoMemoryGrowth(t *testing.T) {

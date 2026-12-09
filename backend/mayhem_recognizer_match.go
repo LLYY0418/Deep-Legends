@@ -286,7 +286,9 @@ func DefaultMayhemMatchConfig() MayhemMatchConfig {
 }
 
 // MayhemCatalogMatcher 管理海克斯词典、预计算图标单位向量与三层融合比对。
+// 所有导出方法并发安全（由 mu 保护词典读写，cfg 构造后不可变），支持命令协程热重载与帧协程并发比对。
 type MayhemCatalogMatcher struct {
+	mu        sync.RWMutex
 	cfg       MayhemMatchConfig
 	templates []mayhemPreparedTemplate
 	byID      map[int64]int
@@ -308,10 +310,8 @@ func NewMayhemCatalogMatcher(entries []MayhemCatalogEntry, cfg *MayhemMatchConfi
 
 // LoadCatalog 加载或增量追加词典（对应 stdin init_catalog 单条或分片消息）。
 func (m *MayhemCatalogMatcher) LoadCatalog(entries []MayhemCatalogEntry, replace bool) {
-	if replace {
-		m.templates = m.templates[:0]
-		clear(m.byID)
-	}
+	// 锁外预先构建模板特征，减少写锁持有时间。
+	prepared := make([]mayhemPreparedTemplate, 0, len(entries))
 	for _, e := range entries {
 		if e.ID <= 0 || strings.TrimSpace(e.Name) == "" {
 			continue
@@ -329,10 +329,20 @@ func (m *MayhemCatalogMatcher) LoadCatalog(entries []MayhemCatalogEntry, replace
 			copy(arr[:], e.IconVec)
 			tpl.intensityUnit, tpl.gradientUnit, tpl.hasIcon = prepareMayhemIconUnitVectors(arr)
 		}
-		if idx, exists := m.byID[e.ID]; exists {
+		prepared = append(prepared, tpl)
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if replace {
+		m.templates = m.templates[:0]
+		clear(m.byID)
+	}
+	for _, tpl := range prepared {
+		if idx, exists := m.byID[tpl.id]; exists {
 			m.templates[idx] = tpl
 		} else {
-			m.byID[e.ID] = len(m.templates)
+			m.byID[tpl.id] = len(m.templates)
 			m.templates = append(m.templates, tpl)
 		}
 	}
@@ -340,6 +350,8 @@ func (m *MayhemCatalogMatcher) LoadCatalog(entries []MayhemCatalogEntry, replace
 
 // TemplateCount 返回当前已加载带图标特征的模板数量。
 func (m *MayhemCatalogMatcher) TemplateCount() int {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
 	cnt := 0
 	for i := range m.templates {
 		if m.templates[i].hasIcon {
@@ -351,11 +363,15 @@ func (m *MayhemCatalogMatcher) TemplateCount() int {
 
 // CatalogSize 返回当前词典总条目数。
 func (m *MayhemCatalogMatcher) CatalogSize() int {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
 	return len(m.templates)
 }
 
 // LookupName 按海克斯 ID 查询名称。
 func (m *MayhemCatalogMatcher) LookupName(id int64) (string, bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
 	idx, ok := m.byID[id]
 	if !ok {
 		return "", false
@@ -431,10 +447,16 @@ func dot256Float32(a, b *[mayhemIconVecLen]float32) float64 {
 // MatchIcon 按稀有度优先缩小范围，执行强度+梯度融合 ZNCC 比对，输出是否唯一锁定或碰撞候选集。
 func (m *MayhemCatalogMatcher) MatchIcon(vec [mayhemIconVecLen]uint8, rarity string) MayhemIconMatchResult {
 	iUnit, gUnit, ok := prepareMayhemIconUnitVectors(vec)
-	if !ok || len(m.templates) == 0 {
+	if !ok {
 		return MayhemIconMatchResult{}
 	}
 	rarity = NormalizeMayhemRarity(rarity)
+
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if len(m.templates) == 0 {
+		return MayhemIconMatchResult{}
+	}
 	res := m.matchIconPool(&iUnit, &gUnit, rarity)
 	// 若按稀有度过滤未能命中高分（例如边框稀有度误判或未知），退回全池搜索并标记非高置信唯一。
 	if rarity != MayhemRarityUnknown && res.Best.Score < m.cfg.IconCandidateMin {
@@ -789,6 +811,10 @@ func (c *MayhemTitleCache) Put(fp MayhemTitleFingerprint, augmentID int64, rarit
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.putLocked(fp, hexKey, augmentID, rarity)
+}
+
+func (c *MayhemTitleCache) putLocked(fp MayhemTitleFingerprint, hexKey string, augmentID int64, rarity string) {
 	c.clock++
 	for i := range c.items {
 		if c.items[i].hexKey == hexKey {
@@ -918,19 +944,34 @@ func (c *MayhemTitleCache) ExportEntries() []MayhemTitleCacheEntry {
 	return out
 }
 
-// ImportEntries 批量导入标题指纹条目（忽略非法条目并受 maxSize 上限保护）。
+// ImportEntries 批量导入标题指纹条目（忽略非法条目并受 maxSize 上限保护，单次持锁原子生效）。
 func (c *MayhemTitleCache) ImportEntries(entries []MayhemTitleCacheEntry, replace bool) {
-	if replace {
-		c.mu.Lock()
-		c.items = c.items[:0]
-		c.mu.Unlock()
+	type parsedEntry struct {
+		fp        MayhemTitleFingerprint
+		hexKey    string
+		augmentID int64
+		rarity    string
 	}
+	parsed := make([]parsedEntry, 0, len(entries))
 	for _, e := range entries {
 		fp, ok := ParseMayhemTitleFingerprintHex(e.Fingerprint, e.AspectQ)
 		if !ok || e.AugmentID <= 0 {
 			continue
 		}
-		c.Put(fp, e.AugmentID, e.Rarity)
+		parsed = append(parsed, parsedEntry{
+			fp:        fp,
+			hexKey:    fp.Hex(),
+			augmentID: e.AugmentID,
+			rarity:    NormalizeMayhemRarity(e.Rarity),
+		})
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if replace {
+		c.items = c.items[:0]
+	}
+	for _, p := range parsed {
+		c.putLocked(p.fp, p.hexKey, p.augmentID, p.rarity)
 	}
 }
 
@@ -1087,6 +1128,9 @@ func (m *MayhemCatalogMatcher) MatchOCRText(
 	}
 	rarity = NormalizeMayhemRarity(rarity)
 
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
 	var bestScore, secondScore float64
 	var bestCand MayhemMatchCandidate
 	var bestTextSim float64
@@ -1154,12 +1198,13 @@ func (m *MayhemCatalogMatcher) MatchOCRText(
 
 // MayhemSlotRecognitionResult 汇总单张卡片融合识别结果。
 type MayhemSlotRecognitionResult struct {
-	Status         string
-	AugmentID      int64
-	Method         string
-	Confidence     float64
-	TooltipBlocked bool
-	TitleFP        MayhemTitleFingerprint
+	Status            string
+	AugmentID         int64
+	Method            string
+	Confidence        float64
+	TooltipBlocked    bool
+	TitleFP           MayhemTitleFingerprint
+	LearnedTitleCache *MayhemTitleCacheEntry // 本次 OCR 高置信命中新学到的标题指纹条目，供回传主后端落盘
 }
 
 // RecognizeSlot 对单张卡片执行完整三层融合识别：
@@ -1252,9 +1297,19 @@ func (m *MayhemCatalogMatcher) RecognizeSlot(
 				res.AugmentID = cand.AugmentID
 				res.Method = MayhemMethodOCR
 				res.Confidence = roundConfidence(finalConf)
-				// 高置信度 OCR 命中且无 Tooltip 遮挡时回写标题指纹缓存，后续同标题零 OCR。
-				if cache != nil && fp.Valid && textSim >= m.cfg.TitleCacheWriteMin {
-					cache.Put(fp, cand.AugmentID, rarity)
+				// 高置信度 OCR 命中且无 Tooltip 遮挡时回写标题指纹缓存，并导出条目供主后端经 writeLocalStoreFile 落盘。
+				if fp.Valid && textSim >= m.cfg.TitleCacheWriteMin {
+					normRarity := NormalizeMayhemRarity(rarity)
+					if cache != nil {
+						cache.Put(fp, cand.AugmentID, normRarity)
+					}
+					entry := MayhemTitleCacheEntry{
+						Fingerprint: fp.Hex(),
+						AspectQ:     fp.AspectQ,
+						AugmentID:   cand.AugmentID,
+						Rarity:      normRarity,
+					}
+					res.LearnedTitleCache = &entry
 				}
 				return res
 			}

@@ -32,10 +32,11 @@ const (
 
 // 输出消息类型常量（stdout：识别子进程 -> 主后端）。
 const (
-	MayhemMsgReady   = "ready"
-	MayhemMsgState   = "state"
-	MayhemMsgDiag    = "diag"
-	MayhemMsgMetrics = "metrics"
+	MayhemMsgReady      = "ready"
+	MayhemMsgState      = "state"
+	MayhemMsgDiag       = "diag"
+	MayhemMsgMetrics    = "metrics"
+	MayhemMsgTitleCache = "title_cache"
 )
 
 // 槽位识别状态与方法常量。
@@ -101,23 +102,22 @@ type MayhemTitleCacheEntry struct {
 }
 
 // MayhemRecognizerCommand 为主后端发送到识别子进程 stdin 的单行命令。
+// 遵循 W3 M2 约定：词典与标题指纹缓存统一经 init_catalog 内存管道下发，严禁通过临时文件或直写路径交互。
 type MayhemRecognizerCommand struct {
-	Cmd            string                    `json:"cmd"`
-	Seq            int64                     `json:"seq,omitempty"`
-	GameIDHash     string                    `json:"gameIdHash,omitempty"`
-	ChampionID     int                       `json:"championId,omitempty"`
-	Patch          string                    `json:"patch,omitempty"`
-	OverlayEmit    bool                      `json:"overlayEmit,omitempty"`
-	CatalogPath    string                    `json:"catalogPath,omitempty"`
-	TitleCachePath string                    `json:"titleCachePath,omitempty"`
-	Settings       *MayhemRecognizerSettings `json:"settings,omitempty"`
-	GameTimeSec    float64                   `json:"gameTimeSec,omitempty"`
-	Level          int                       `json:"level,omitempty"`
-	GameMode       string                    `json:"gameMode,omitempty"`
-	Reason         string                    `json:"reason,omitempty"`
-	Replace        bool                      `json:"replace,omitempty"`
-	Catalog        []MayhemCatalogEntry      `json:"catalog,omitempty"`
-	TitleCache     []MayhemTitleCacheEntry   `json:"titleCache,omitempty"`
+	Cmd         string                    `json:"cmd"`
+	Seq         int64                     `json:"seq,omitempty"`
+	GameIDHash  string                    `json:"gameIdHash,omitempty"`
+	ChampionID  int                       `json:"championId,omitempty"`
+	Patch       string                    `json:"patch,omitempty"`
+	OverlayEmit bool                      `json:"overlayEmit,omitempty"`
+	Settings    *MayhemRecognizerSettings `json:"settings,omitempty"`
+	GameTimeSec float64                   `json:"gameTimeSec,omitempty"`
+	Level       int                       `json:"level,omitempty"`
+	GameMode    string                    `json:"gameMode,omitempty"`
+	Reason      string                    `json:"reason,omitempty"`
+	Replace     bool                      `json:"replace,omitempty"`
+	Catalog     []MayhemCatalogEntry      `json:"catalog,omitempty"`
+	TitleCache  []MayhemTitleCacheEntry   `json:"titleCache,omitempty"`
 }
 
 // MayhemRecognizerReadyEvent 子进程启动就绪通知。
@@ -195,13 +195,22 @@ type MayhemRecognizerMetricsEvent struct {
 	ThrottledCount int                  `json:"throttledCount"`
 }
 
+// MayhemRecognizerTitleCacheEvent 子进程回传新学到或全量的标题指纹缓存条目（stdout type="title_cache"）。
+// 由主后端（T11）经既有 writeLocalStoreFile 统一落盘，识别子进程严禁直接写盘。
+type MayhemRecognizerTitleCacheEvent struct {
+	Type    string                  `json:"type"`
+	Replace bool                    `json:"replace,omitempty"`
+	Entries []MayhemTitleCacheEntry `json:"entries"`
+}
+
 // MayhemRecognizerMessage 为从 stdout 解码后的统一消息包装。
 type MayhemRecognizerMessage struct {
-	Type    string
-	Ready   *MayhemRecognizerReadyEvent
-	State   *MayhemRecognizerStateEvent
-	Diag    *MayhemRecognizerDiagEvent
-	Metrics *MayhemRecognizerMetricsEvent
+	Type       string
+	Ready      *MayhemRecognizerReadyEvent
+	State      *MayhemRecognizerStateEvent
+	Diag       *MayhemRecognizerDiagEvent
+	Metrics    *MayhemRecognizerMetricsEvent
+	TitleCache *MayhemRecognizerTitleCacheEvent
 }
 
 // EncodeMayhemRecognizerLine 将协议对象编码为单行 JSONL（带结尾换行）并强制校验 ≤ 256 KiB。
@@ -242,6 +251,22 @@ func DecodeMayhemRecognizerCommand(line []byte) (MayhemRecognizerCommand, error)
 	return cmd, nil
 }
 
+func validateMayhemTitleCacheEntry(entry MayhemTitleCacheEntry) error {
+	if entry.AugmentID <= 0 {
+		return errors.New("invalid augmentId")
+	}
+	if entry.AspectQ < 0 {
+		return errors.New("negative aspectQ")
+	}
+	if len(entry.Rarity) > 32 {
+		return errors.New("rarity too long")
+	}
+	if _, ok := ParseMayhemTitleFingerprintHex(entry.Fingerprint, entry.AspectQ); !ok {
+		return errors.New("invalid 256-bit fingerprint hex")
+	}
+	return nil
+}
+
 func validateMayhemRecognizerCommand(cmd *MayhemRecognizerCommand) error {
 	switch cmd.Cmd {
 	case MayhemCmdInitCatalog:
@@ -251,6 +276,11 @@ func validateMayhemRecognizerCommand(cmd *MayhemRecognizerCommand) error {
 			}
 			if len(entry.IconVec) != 0 && len(entry.IconVec) != mayhemIconVecLen {
 				return fmt.Errorf("%w: catalog[%d] iconVec len=%d", ErrMayhemRecognizerInvalidMessage, i, len(entry.IconVec))
+			}
+		}
+		for i, entry := range cmd.TitleCache {
+			if err := validateMayhemTitleCacheEntry(entry); err != nil {
+				return fmt.Errorf("%w: titleCache[%d] %v", ErrMayhemRecognizerInvalidMessage, i, err)
 			}
 		}
 		return nil
@@ -323,22 +353,46 @@ func DecodeMayhemRecognizerMessage(line []byte) (MayhemRecognizerMessage, error)
 			return MayhemRecognizerMessage{}, fmt.Errorf("%w: %v", ErrMayhemRecognizerInvalidMessage, err)
 		}
 		msg.Metrics = &ev
+	case MayhemMsgTitleCache:
+		var ev MayhemRecognizerTitleCacheEvent
+		if err := json.Unmarshal(trimmed, &ev); err != nil {
+			return MayhemRecognizerMessage{}, fmt.Errorf("%w: %v", ErrMayhemRecognizerInvalidMessage, err)
+		}
+		if !ev.Replace && len(ev.Entries) == 0 {
+			return MayhemRecognizerMessage{}, fmt.Errorf("%w: title_cache incremental message has empty entries", ErrMayhemRecognizerInvalidMessage)
+		}
+		for i, entry := range ev.Entries {
+			if err := validateMayhemTitleCacheEntry(entry); err != nil {
+				return MayhemRecognizerMessage{}, fmt.Errorf("%w: title_cache entries[%d] %v", ErrMayhemRecognizerInvalidMessage, i, err)
+			}
+		}
+		msg.TitleCache = &ev
 	default:
 		return MayhemRecognizerMessage{}, fmt.Errorf("%w: unknown type %q", ErrMayhemRecognizerInvalidMessage, head.Type)
 	}
 	return msg, nil
 }
 
-// findForbiddenMayhemDiagKey 递归检查诊断载荷中是否误含敏感账号标识键，兜底隐私红线。
-func findForbiddenMayhemDiagKey(payload map[string]any) string {
-	for k, v := range payload {
-		norm := strings.ToLower(strings.ReplaceAll(k, "_", ""))
-		switch norm {
-		case "puuid", "accounthash", "accountid", "summonerid", "requestedparticipantid", "eventparticipantids":
-			return k
+// findForbiddenMayhemDiagKey 递归检查诊断载荷（含嵌套对象与 JSON 数组元素）中是否误含敏感账号或凭据键，兜底隐私红线。
+func findForbiddenMayhemDiagKey(v any) string {
+	switch x := v.(type) {
+	case map[string]any:
+		for k, val := range x {
+			norm := strings.ToLower(strings.ReplaceAll(strings.ReplaceAll(k, "_", ""), "-", ""))
+			switch norm {
+			case "puuid", "accounthash", "accountid", "summonerid", "summonername",
+				"riotid", "gamename", "tagline", "token", "localtoken", "xlocaltoken",
+				"accesstoken", "password", "auth", "authorization", "apikey", "secret",
+				"requestedparticipantid", "eventparticipantids":
+				return k
+			}
+			if bad := findForbiddenMayhemDiagKey(val); bad != "" {
+				return bad
+			}
 		}
-		if sub, ok := v.(map[string]any); ok {
-			if bad := findForbiddenMayhemDiagKey(sub); bad != "" {
+	case []any:
+		for _, item := range x {
+			if bad := findForbiddenMayhemDiagKey(item); bad != "" {
 				return bad
 			}
 		}
@@ -396,7 +450,7 @@ func EncodeMayhemInitCatalogCommands(entries []MayhemCatalogEntry, titleCache []
 			chunk := make([]MayhemTitleCacheEntry, 0, 128)
 			est := 128
 			for j < len(titleCache) {
-				entryEst := 128 + len(titleCache[j].Fingerprint)
+				entryEst := 128 + len(titleCache[j].Fingerprint) + len(titleCache[j].Rarity)
 				if len(chunk) > 0 && est+entryEst > mayhemInitCatalogSoftLimit {
 					break
 				}
@@ -416,6 +470,67 @@ func EncodeMayhemInitCatalogCommands(entries []MayhemCatalogEntry, titleCache []
 			lines = append(lines, line)
 			first = false
 		}
+	}
+	return lines, nil
+}
+
+// EncodeMayhemTitleCacheEvents 将标题指纹缓存条目编码为一条或多条 ≤256 KiB 的 stdout title_cache JSONL 行。
+// replace=true 时首片带 replace:true（后续分片 replace:false），支持全量回传与增量追加。
+func EncodeMayhemTitleCacheEvents(entries []MayhemTitleCacheEntry, replace bool) ([][]byte, error) {
+	for i, entry := range entries {
+		if err := validateMayhemTitleCacheEntry(entry); err != nil {
+			return nil, fmt.Errorf("%w: title_cache entries[%d] %v", ErrMayhemRecognizerInvalidMessage, i, err)
+		}
+	}
+	if len(entries) == 0 {
+		if !replace {
+			return nil, nil
+		}
+		line, err := EncodeMayhemRecognizerLine(MayhemRecognizerTitleCacheEvent{
+			Type:    MayhemMsgTitleCache,
+			Replace: true,
+			Entries: []MayhemTitleCacheEntry{},
+		})
+		if err != nil {
+			return nil, err
+		}
+		return [][]byte{line}, nil
+	}
+	fullEv := MayhemRecognizerTitleCacheEvent{
+		Type:    MayhemMsgTitleCache,
+		Replace: replace,
+		Entries: entries,
+	}
+	if line, err := EncodeMayhemRecognizerLine(fullEv); err == nil && len(line) <= MayhemRecognizerMaxLineBytes {
+		return [][]byte{line}, nil
+	}
+
+	var lines [][]byte
+	first := true
+	i := 0
+	for i < len(entries) {
+		chunk := make([]MayhemTitleCacheEntry, 0, 128)
+		est := 128
+		for i < len(entries) {
+			entryEst := 128 + len(entries[i].Fingerprint) + len(entries[i].Rarity)
+			if len(chunk) > 0 && est+entryEst > mayhemInitCatalogSoftLimit {
+				break
+			}
+			chunk = append(chunk, entries[i])
+			est += entryEst
+			i++
+		}
+		ev := MayhemRecognizerTitleCacheEvent{
+			Type:    MayhemMsgTitleCache,
+			Replace: first && replace,
+			Entries: chunk,
+		}
+		line, err := EncodeMayhemRecognizerLine(ev)
+		if err != nil {
+			return nil, err
+		}
+		lines = append(lines, line)
+		first = false
 	}
 	return lines, nil
 }

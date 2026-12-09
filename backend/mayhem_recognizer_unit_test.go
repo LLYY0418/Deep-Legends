@@ -8,7 +8,10 @@ import (
 	"image/color"
 	"io"
 	"math"
+	"reflect"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -438,6 +441,14 @@ func TestR325RecognizerMatchFusionCacheAndFuzzyOCR(t *testing.T) {
 }
 
 func TestR325RecognizerProtocolJSONLAndLimits(t *testing.T) {
+	// 0. 验证 T10-1：协议命令已彻底移除 CatalogPath/TitleCachePath，杜绝识别子进程直接读写磁盘。
+	cmdType := reflect.TypeOf(MayhemRecognizerCommand{})
+	for _, removed := range []string{"CatalogPath", "TitleCachePath"} {
+		if _, exists := cmdType.FieldByName(removed); exists {
+			t.Fatalf("MayhemRecognizerCommand must not expose %s (sub-process must never write files)", removed)
+		}
+	}
+
 	// 1. 验证全部 stdin 命令编解码与字段对齐 §3.1。
 	cmds := []MayhemRecognizerCommand{
 		{Cmd: MayhemCmdStart, Seq: 1, GameIDHash: "a1b2c3d4e5f60708", ChampionID: 145, Patch: "16.23", OverlayEmit: false, Settings: &MayhemRecognizerSettings{AugmentCards: true, RecommendBadge: true, StyleFitHint: true}},
@@ -447,8 +458,15 @@ func TestR325RecognizerProtocolJSONLAndLimits(t *testing.T) {
 	}
 	var cmdBuf bytes.Buffer
 	for _, c := range cmds {
-		if err := WriteMayhemRecognizerLine(&cmdBuf, c); err != nil {
-			t.Fatalf("WriteMayhemRecognizerLine(%s) failed: %v", c.Cmd, err)
+		line, err := EncodeMayhemRecognizerLine(c)
+		if err != nil {
+			t.Fatalf("EncodeMayhemRecognizerLine(%s) failed: %v", c.Cmd, err)
+		}
+		if bytes.Contains(line, []byte("catalogPath")) || bytes.Contains(line, []byte("titleCachePath")) {
+			t.Fatalf("encoded command unexpectedly contains file path field: %s", string(line))
+		}
+		if _, err := cmdBuf.Write(line); err != nil {
+			t.Fatalf("write cmd buffer failed: %v", err)
 		}
 	}
 	reader := NewMayhemRecognizerLineReader(&cmdBuf)
@@ -465,7 +483,8 @@ func TestR325RecognizerProtocolJSONLAndLimits(t *testing.T) {
 		t.Fatalf("expected io.EOF after reading all commands, got %v", err)
 	}
 
-	// 2. 验证全部 stdout 消息（ready / state / diag / metrics）严格匹配 §3.1 键名。
+	// 2. 验证全部 stdout 消息（ready / state / diag / metrics / title_cache）严格匹配 §3.1 与 T10-1 约定。
+	validFP := strings.Repeat("a1", 32)
 	msgs := []any{
 		MayhemRecognizerReadyEvent{Type: MayhemMsgReady, PID: 12345, CaptureEngine: "bitblt", OCRZhAvailable: true, Templates: 243},
 		MayhemRecognizerStateEvent{
@@ -486,6 +505,12 @@ func TestR325RecognizerProtocolJSONLAndLimits(t *testing.T) {
 			RecognizeP50Ms: 4.2, RecognizeP95Ms: 24.5,
 			Hits: MayhemRecognizerHits{Icon: 14, Cache: 3, OCR: 1, Unknown: 0},
 			BlackFrames: 0, CPUPct: 0.21, WorkingSetMB: 22.4, ThrottledCount: 0,
+		},
+		MayhemRecognizerTitleCacheEvent{
+			Type: MayhemMsgTitleCache, Replace: false,
+			Entries: []MayhemTitleCacheEntry{
+				{Fingerprint: validFP, AspectQ: 41, AugmentID: 1038, Rarity: MayhemRarityGold},
+			},
 		},
 	}
 	var msgBuf bytes.Buffer
@@ -514,6 +539,64 @@ func TestR325RecognizerProtocolJSONLAndLimits(t *testing.T) {
 	gotMetrics, err := msgReader.ReadMessage()
 	if err != nil || gotMetrics.Metrics == nil || gotMetrics.Metrics.WorkingSetMB != 22.4 || gotMetrics.Metrics.Hits.Icon != 14 {
 		t.Fatalf("metrics decode failed: %+v err=%v", gotMetrics, err)
+	}
+	gotTC, err := msgReader.ReadMessage()
+	if err != nil || gotTC.TitleCache == nil || gotTC.TitleCache.Replace || len(gotTC.TitleCache.Entries) != 1 || gotTC.TitleCache.Entries[0].AugmentID != 1038 {
+		t.Fatalf("title_cache decode failed: %+v err=%v", gotTC, err)
+	}
+
+	// 2b. 验证 EncodeMayhemTitleCacheEvents 空列表、全量替换与超 256 KiB 自动分片。
+	if emptyInc, err := EncodeMayhemTitleCacheEvents(nil, false); err != nil || len(emptyInc) != 0 {
+		t.Fatalf("expected nil lines for empty incremental title_cache, got len=%d err=%v", len(emptyInc), err)
+	}
+	clearLines, err := EncodeMayhemTitleCacheEvents(nil, true)
+	if err != nil || len(clearLines) != 1 {
+		t.Fatalf("expected 1 line for replace-clear title_cache, got len=%d err=%v", len(clearLines), err)
+	}
+	if clearMsg, err := DecodeMayhemRecognizerMessage(clearLines[0]); err != nil || clearMsg.TitleCache == nil || !clearMsg.TitleCache.Replace || len(clearMsg.TitleCache.Entries) != 0 {
+		t.Fatalf("decode replace-clear title_cache failed: %+v err=%v", clearMsg, err)
+	}
+	bigCacheEntries := make([]MayhemTitleCacheEntry, 2600)
+	for i := range bigCacheEntries {
+		fp := MayhemTitleFingerprint{
+			Bits:    [4]uint64{uint64(i + 1), uint64(i*7 + 3), 0xabcdef0123456789, uint64(i ^ 0x5555)},
+			AspectQ: 40 + (i % 5),
+			Valid:   true,
+		}
+		bigCacheEntries[i] = MayhemTitleCacheEntry{
+			Fingerprint: fp.Hex(),
+			AspectQ:     fp.AspectQ,
+			AugmentID:   int64(1000 + i),
+			Rarity:      MayhemRarityPrismatic,
+		}
+	}
+	tcChunks, err := EncodeMayhemTitleCacheEvents(bigCacheEntries, true)
+	if err != nil || len(tcChunks) < 2 {
+		t.Fatalf("expected multi-chunk title_cache for 2600 entries, got chunks=%d err=%v", len(tcChunks), err)
+	}
+	tcTotal := 0
+	for i, ch := range tcChunks {
+		if len(ch) > MayhemRecognizerMaxLineBytes {
+			t.Fatalf("title_cache chunk[%d] size %d > 256 KiB", i, len(ch))
+		}
+		m, err := DecodeMayhemRecognizerMessage(ch)
+		if err != nil || m.TitleCache == nil {
+			t.Fatalf("title_cache chunk[%d] decode error: %v", i, err)
+		}
+		if (i == 0 && !m.TitleCache.Replace) || (i > 0 && m.TitleCache.Replace) {
+			t.Fatalf("title_cache chunk[%d] Replace=%v unexpected", i, m.TitleCache.Replace)
+		}
+		tcTotal += len(m.TitleCache.Entries)
+	}
+	if tcTotal != len(bigCacheEntries) {
+		t.Fatalf("title_cache chunked total=%d want=%d", tcTotal, len(bigCacheEntries))
+	}
+	// 非法指纹编码与超大单条直接编码均应报错。
+	if _, err := EncodeMayhemTitleCacheEvents([]MayhemTitleCacheEntry{{Fingerprint: "not-hex", AspectQ: 40, AugmentID: 1038}}, false); !errors.Is(err, ErrMayhemRecognizerInvalidMessage) {
+		t.Fatalf("expected invalid title_cache encode error, got %v", err)
+	}
+	if _, err := EncodeMayhemRecognizerLine(MayhemRecognizerTitleCacheEvent{Type: MayhemMsgTitleCache, Entries: bigCacheEntries}); !errors.Is(err, ErrMayhemRecognizerLineTooLong) {
+		t.Fatalf("expected ErrMayhemRecognizerLineTooLong for unchunked 2600 title_cache entries, got %v", err)
 	}
 
 	// 3. 验证单行 > 256 KiB 拒绝，且流式读取器能跳过超长行继续解析后续合法行。
@@ -571,7 +654,7 @@ func TestR325RecognizerProtocolJSONLAndLimits(t *testing.T) {
 		t.Fatalf("chunked total entries=%d want=%d", totalEntries, len(bigCatalog))
 	}
 
-	// 6. 非法命令/消息错误路径覆盖。
+	// 6. 非法命令/消息错误路径覆盖（含 T10-1 title_cache 校验与 T10-7 数组递归敏感键检查）。
 	for _, badCmd := range []string{
 		"",
 		"{bad-json",
@@ -581,6 +664,8 @@ func TestR325RecognizerProtocolJSONLAndLimits(t *testing.T) {
 		`{"cmd":"game_tick","gameTimeSec":-2}`,
 		`{"cmd":"init_catalog","catalog":[{"id":0,"name":"x"}]}`,
 		`{"cmd":"init_catalog","catalog":[{"id":1,"name":"x","iconVec":"AQID"}]}`,
+		`{"cmd":"init_catalog","titleCache":[{"fp":"short","aspectQ":40,"augmentId":1038}]}`,
+		`{"cmd":"init_catalog","titleCache":[{"fp":"` + validFP + `","aspectQ":40,"augmentId":0}]}`,
 	} {
 		if _, err := DecodeMayhemRecognizerCommand([]byte(badCmd)); err == nil {
 			t.Fatalf("expected invalid command error for %q", badCmd)
@@ -592,6 +677,15 @@ func TestR325RecognizerProtocolJSONLAndLimits(t *testing.T) {
 		`{"type":"unknown"}`,
 		`{"type":"diag","event":""}`,
 		`{"type":"diag","event":"ok","payload":{"nested":{"account_id":"123"}}}`,
+		`{"type":"diag","event":"ok","payload":{"slots":[{"slot":0,"riot_id":"player#1234"}]}}`,
+		`{"type":"diag","event":"ok","payload":{"slots":[{"slot":0,"summonerName":"alice"}]}}`,
+		`{"type":"diag","event":"ok","payload":{"slots":[{"slot":0,"game_name":"alice","tagLine":"KR1"}]}}`,
+		`{"type":"diag","event":"ok","payload":{"groups":[[{"token":"x-secret"}]]}}`,
+		`{"type":"diag","event":"ok","payload":{"slots":[{"password":"pw"}]}}`,
+		`{"type":"title_cache","entries":[]}`,
+		`{"type":"title_cache","entries":[{"fp":"badhex","aspectQ":40,"augmentId":1038}]}`,
+		`{"type":"title_cache","entries":[{"fp":"` + validFP + `","aspectQ":-1,"augmentId":1038}]}`,
+		`{"type":"title_cache","entries":[{"fp":"` + validFP + `","aspectQ":40,"augmentId":0}]}`,
 	} {
 		if _, err := DecodeMayhemRecognizerMessage([]byte(badMsg)); err == nil {
 			t.Fatalf("expected invalid message error for %q", badMsg)
@@ -722,6 +816,326 @@ func TestR325RecognizerStateMachineCommandsAndSelfProtection(t *testing.T) {
 	if ev.Slots[0].Status != MayhemSlotStatusLoading || ev.Slots[2].Status == MayhemSlotStatusLoading {
 		t.Fatalf("unexpected simultaneous slot states: %+v", ev.Slots)
 	}
+	if ev.ClearMs < 80 || ev.ClearMs > 100 {
+		t.Fatalf("expected measured clearMs in [80,100], got %d", ev.ClearMs)
+	}
+}
+
+func TestR325RecognizerClearMsMeasured(t *testing.T) {
+	rect := MayhemRecognizerRect{W: 1920, H: 1080}
+	eng := NewMayhemRecognizerEngine(nil, nil, nil, nil, nil, nil)
+	eng.HandleCommand(MayhemRecognizerCommand{
+		Cmd:      MayhemCmdStart,
+		Seq:      1,
+		Settings: &MayhemRecognizerSettings{AugmentCards: true},
+	})
+
+	baseImg := buildSyntheticPanelFrame(rect, 3, MayhemRarityGold, false, false, false)
+	lay3, _ := ComputeMayhemLayout(rect, 3, 1.0, nil)
+	tintSlot := func(src MayhemPixelView, slotIdx int, c color.NRGBA) MayhemPixelView {
+		pixCopy := make([]byte, len(src.Pix))
+		copy(pixCopy, src.Pix)
+		ir := lay3.Slots[slotIdx].IconRect
+		for y := ir.Min.Y + 4; y < ir.Max.Y-4; y++ {
+			for x := ir.Min.X + 4; x < ir.Max.X-4; x++ {
+				off := (y-src.Bounds.Min.Y)*src.Stride + (x-src.Bounds.Min.X)*4
+				pixCopy[off+0] = c.R
+				pixCopy[off+1] = c.G
+				pixCopy[off+2] = c.B
+				pixCopy[off+3] = 255
+			}
+		}
+		return MayhemPixelView{Pix: pixCopy, Stride: src.Stride, Format: src.Format, Bounds: src.Bounds}
+	}
+	smoke0 := tintSlot(baseImg, 0, color.NRGBA{R: 250, G: 205, B: 60, A: 255})
+	smoke1 := tintSlot(smoke0, 1, color.NRGBA{R: 250, G: 205, B: 60, A: 255})
+
+	t0 := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	eng.ProcessFrame(MayhemFrameInput{View: baseImg, GameRect: rect, DPIScale: 1.0, Timestamp: t0})
+	eng.ProcessFrame(MayhemFrameInput{View: baseImg, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(80 * time.Millisecond)})
+
+	// 1. 正常 75ms 采样间隔触发清旧 -> clearMs 实测在 [75, 100] 区间，绝非硬编码 0。
+	outFast := eng.ProcessFrame(MayhemFrameInput{View: smoke0, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(155 * time.Millisecond)})
+	if len(outFast.StateEvents) != 1 || outFast.StateEvents[0].ClearMs < 75 || outFast.StateEvents[0].ClearMs > 100 {
+		t.Fatalf("expected measured clearMs in [75,100], got events=%+v", outFast.StateEvents)
+	}
+
+	// 2. 模拟采样卡顿 150ms 后另一槽触发清旧 -> 必须如实报告 clearMs >= 150，能够抓出 R1 超标。
+	outSlow := eng.ProcessFrame(MayhemFrameInput{View: smoke1, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(305 * time.Millisecond)})
+	if len(outSlow.StateEvents) != 1 || outSlow.StateEvents[0].ClearMs < 150 {
+		t.Fatalf("expected stalled 150ms interval to report clearMs >= 150, got events=%+v", outSlow.StateEvents)
+	}
+}
+
+func TestR325RecognizerInitCatalogChunkedReplaceClearsTitleCache(t *testing.T) {
+	cache := NewMayhemTitleCache(MayhemTitleCacheMaxEntries)
+	matcher := NewMayhemCatalogMatcher(nil, nil)
+	eng := NewMayhemRecognizerEngine(matcher, cache, nil, nil, nil, nil)
+
+	oldFP := MayhemTitleFingerprint{Bits: [4]uint64{0x1111, 0x2222, 0x3333, 0x4444}, AspectQ: 41, Valid: true}
+	newFP := MayhemTitleFingerprint{Bits: [4]uint64{0xaaaa, 0xbbbb, 0xcccc, 0xdddd}, AspectQ: 42, Valid: true}
+	cache.Put(oldFP, 1038, MayhemRarityGold)
+	if cache.Len() != 1 {
+		t.Fatalf("expected seeded cache len=1, got %d", cache.Len())
+	}
+
+	// 构造 900 条词典强制触发 init_catalog 多片发送（首片 Replace=true 且 TitleCache 为空，尾片 Replace=false 携带 newFP）。
+	bigCatalog := make([]MayhemCatalogEntry, 900)
+	dummyVec := bytes.Repeat([]byte{37}, mayhemIconVecLen)
+	for i := range bigCatalog {
+		bigCatalog[i] = MayhemCatalogEntry{ID: int64(5000 + i), Name: "分片热重载海克斯", Rarity: MayhemRarityGold, IconVec: dummyVec}
+	}
+	newEntries := []MayhemTitleCacheEntry{
+		{Fingerprint: newFP.Hex(), AspectQ: newFP.AspectQ, AugmentID: 2091, Rarity: MayhemRarityGold},
+	}
+	chunks, err := EncodeMayhemInitCatalogCommands(bigCatalog, newEntries)
+	if err != nil || len(chunks) < 3 {
+		t.Fatalf("expected >=3 init_catalog chunks, got %d err=%v", len(chunks), err)
+	}
+	firstCmd, err := DecodeMayhemRecognizerCommand(chunks[0])
+	if err != nil || !firstCmd.Replace || len(firstCmd.TitleCache) != 0 {
+		t.Fatalf("expected first chunk Replace=true with empty TitleCache, got %+v err=%v", firstCmd, err)
+	}
+	for _, ch := range chunks {
+		cmd, err := DecodeMayhemRecognizerCommand(ch)
+		if err != nil {
+			t.Fatalf("decode chunk failed: %v", err)
+		}
+		eng.HandleCommand(cmd)
+	}
+
+	if cache.Len() != 1 {
+		t.Fatalf("expected stale cache cleared and only 1 new entry kept, got len=%d", cache.Len())
+	}
+	if _, _, ok := cache.Lookup(oldFP, MayhemRarityGold, nil, 34, 4); ok {
+		t.Fatal("stale title cache entry survived chunked Replace=true reload")
+	}
+	if id, _, ok := cache.Lookup(newFP, MayhemRarityGold, nil, 34, 4); !ok || id != 2091 {
+		t.Fatalf("expected new title cache entry 2091 after chunked reload, got id=%d ok=%v", id, ok)
+	}
+
+	// 再次分片热重载且新 TitleCache 为空，应彻底清空旧缓存。
+	emptyChunks, err := EncodeMayhemInitCatalogCommands(bigCatalog, nil)
+	if err != nil || len(emptyChunks) < 2 {
+		t.Fatalf("expected >=2 chunks for empty title cache reload, got %d err=%v", len(emptyChunks), err)
+	}
+	for _, ch := range emptyChunks {
+		cmd, err := DecodeMayhemRecognizerCommand(ch)
+		if err != nil {
+			t.Fatalf("decode empty reload chunk failed: %v", err)
+		}
+		eng.HandleCommand(cmd)
+	}
+	if cache.Len() != 0 {
+		t.Fatalf("expected empty title cache after chunked Replace=true with nil cache, got len=%d", cache.Len())
+	}
+}
+
+func TestR325RecognizerActiveBlackFramesEmitDisappear(t *testing.T) {
+	rect := MayhemRecognizerRect{W: 1920, H: 1080}
+	eng := NewMayhemRecognizerEngine(nil, nil, nil, nil, nil, nil)
+	eng.HandleCommand(MayhemRecognizerCommand{
+		Cmd:      MayhemCmdStart,
+		Seq:      1,
+		Settings: &MayhemRecognizerSettings{AugmentCards: true},
+	})
+	panelView := buildSyntheticPanelFrame(rect, 3, MayhemRarityGold, false, false, false)
+	blackView := NewMayhemPixelViewFromImage(image.NewNRGBA(image.Rect(0, 0, 640, 360)), image.Point{})
+	t0 := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+
+	// 1. Appearing 阶段遇黑屏应立即重置回 Idle，不跨黑屏误拼连续帧。
+	eng.ProcessFrame(MayhemFrameInput{View: panelView, GameRect: rect, DPIScale: 1.0, Timestamp: t0})
+	if eng.Phase() != MayhemPhaseAppearing {
+		t.Fatalf("expected appearing phase, got %v", eng.Phase())
+	}
+	eng.ProcessFrame(MayhemFrameInput{View: blackView, GameRect: MayhemRecognizerRect{W: 640, H: 360}, DPIScale: 1.0, Timestamp: t0.Add(80 * time.Millisecond)})
+	if eng.Phase() != MayhemPhaseIdle {
+		t.Fatalf("expected black frame during appearing to reset to idle, got %v", eng.Phase())
+	}
+
+	// 2. Active 阶段连续黑屏：第 1 帧抗抖动不隐藏，第 2 帧（DisappearConfirmFrames）立刻发射 disappear 并退回 Idle。
+	eng.ProcessFrame(MayhemFrameInput{View: panelView, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(200 * time.Millisecond)})
+	eng.ProcessFrame(MayhemFrameInput{View: panelView, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(280 * time.Millisecond)})
+	if eng.Phase() != MayhemPhaseActive {
+		t.Fatalf("expected active phase, got %v", eng.Phase())
+	}
+	blk1 := eng.ProcessFrame(MayhemFrameInput{View: blackView, GameRect: MayhemRecognizerRect{W: 640, H: 360}, DPIScale: 1.0, Timestamp: t0.Add(360 * time.Millisecond)})
+	if eng.Phase() != MayhemPhaseActive || len(blk1.StateEvents) != 0 {
+		t.Fatalf("single black frame should not immediately disappear: phase=%v events=%+v", eng.Phase(), blk1.StateEvents)
+	}
+	blk2 := eng.ProcessFrame(MayhemFrameInput{View: blackView, GameRect: MayhemRecognizerRect{W: 640, H: 360}, DPIScale: 1.0, Timestamp: t0.Add(440 * time.Millisecond)})
+	if eng.Phase() != MayhemPhaseIdle || len(blk2.StateEvents) != 1 || blk2.StateEvents[0].Visible || blk2.StateEvents[0].Trigger != MayhemTriggerDisappear {
+		t.Fatalf("expected disappear after 2 consecutive black frames in active: phase=%v events=%+v", eng.Phase(), blk2.StateEvents)
+	}
+	if eng.CompletedRounds() != 0 {
+		t.Fatalf("black-frame forced hide must not inflate completedRounds, got %d", eng.CompletedRounds())
+	}
+
+	// 3. 继续连续黑屏至 10 帧，自我保护 1s 降频依然正常生效。
+	for i := 2; i < 10; i++ {
+		eng.ProcessFrame(MayhemFrameInput{
+			View:      blackView,
+			GameRect:  MayhemRecognizerRect{W: 640, H: 360},
+			DPIScale:  1.0,
+			Timestamp: t0.Add(time.Duration(440+(i-1)*80) * time.Millisecond),
+		})
+	}
+	if eng.SuggestedPollInterval() != time.Second {
+		t.Fatalf("expected 1s poll interval after 10 continuous black frames, got %v", eng.SuggestedPollInterval())
+	}
+	metrics := eng.FlushMetrics(60000, 0.1, 20.0)
+	if metrics.ThrottledCount != 1 {
+		t.Fatalf("expected throttledCount=1 after 10 continuous black frames, got %+v", metrics)
+	}
+}
+
+func TestR325RecognizerActiveCardCountJumpResetsTrackers(t *testing.T) {
+	rect := MayhemRecognizerRect{W: 1920, H: 1080}
+	eng := NewMayhemRecognizerEngine(nil, nil, nil, nil, nil, nil)
+	eng.HandleCommand(MayhemRecognizerCommand{
+		Cmd:      MayhemCmdStart,
+		Seq:      1,
+		Settings: &MayhemRecognizerSettings{AugmentCards: true},
+	})
+	panel3 := buildSyntheticPanelFrame(rect, 3, MayhemRarityGold, false, false, false)
+	panel4 := buildSyntheticPanelFrame(rect, 4, MayhemRarityGold, false, false, false)
+	t0 := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+
+	eng.ProcessFrame(MayhemFrameInput{View: panel3, GameRect: rect, DPIScale: 1.0, Timestamp: t0})
+	step3 := eng.ProcessFrame(MayhemFrameInput{View: panel3, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(80 * time.Millisecond)})
+	if len(step3.StateEvents) != 1 || step3.StateEvents[0].CardCount != 3 || len(step3.DiagEvents) != 1 {
+		t.Fatalf("expected 3-card active state and diag, got states=%+v diags=%+v", step3.StateEvents, step3.DiagEvents)
+	}
+
+	// 活跃期槽数从 3 跳变到 4：应先清理旧 3 槽追踪快照与 roundObserved，干净重入 4 槽并重新上报 diag。
+	step4 := eng.ProcessFrame(MayhemFrameInput{View: panel4, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(160 * time.Millisecond)})
+	if eng.Phase() != MayhemPhaseActive || len(step4.StateEvents) != 1 || step4.StateEvents[0].CardCount != 4 {
+		t.Fatalf("expected clean 4-card re-entry, phase=%v states=%+v", eng.Phase(), step4.StateEvents)
+	}
+	for _, sl := range step4.StateEvents[0].Slots {
+		if sl.Status == MayhemSlotStatusLoading {
+			t.Fatalf("stale 3-card snapshot polluted 4-card re-entry (slot %d stuck in loading): %+v", sl.Slot, step4.StateEvents[0].Slots)
+		}
+	}
+	if len(step4.DiagEvents) != 1 {
+		t.Fatalf("expected fresh diag event after cardCount jump (roundObserved reset), got %d", len(step4.DiagEvents))
+	}
+}
+
+type concurrentSafeFakeOCR struct {
+	calls atomic.Int64
+}
+
+func (o *concurrentSafeFakeOCR) Available() bool { return true }
+
+func (o *concurrentSafeFakeOCR) RecognizeTitle(_ MayhemPixelView, _ image.Rectangle) (MayhemOCRResult, error) {
+	o.calls.Add(1)
+	return MayhemOCRResult{Text: "有始有终", Confidence: 0.95}, nil
+}
+
+func TestR325RecognizerConcurrentAccessRaceSafe(t *testing.T) {
+	rect := MayhemRecognizerRect{W: 1280, H: 800}
+	catalog := BuildBundledMayhemCatalog()
+	matcher := NewMayhemCatalogMatcher(catalog, nil)
+	cache := NewMayhemTitleCache(64)
+	ocr := &concurrentSafeFakeOCR{}
+	eng := NewMayhemRecognizerEngine(matcher, cache, ocr, nil, nil, nil)
+
+	panel3 := buildSyntheticPanelFrame(rect, 3, MayhemRarityGold, false, false, false)
+	panel4 := buildSyntheticPanelFrame(rect, 4, MayhemRaritySilver, false, false, false)
+	empty := buildSyntheticPanelFrame(rect, 3, MayhemRarityGold, false, true, false)
+	black := NewMayhemPixelViewFromImage(image.NewNRGBA(image.Rect(0, 0, 640, 360)), image.Point{})
+	lay3, _ := ComputeMayhemLayout(rect, 3, 1.0, nil)
+	sampleVec, _ := ExtractMayhemIconVector(panel3, lay3.Slots[0].IconRect)
+	sampleFP := MayhemTitleFingerprint{Bits: [4]uint64{0x1234, 0x5678, 0x9abc, 0xdef0}, AspectQ: 41, Valid: true}
+
+	var wg sync.WaitGroup
+	const loops = 60
+
+	// 1. 模拟 stdin 命令协程：并发下发 start / init_catalog / game_tick / settings。
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		subset := catalog
+		if len(subset) > 20 {
+			subset = catalog[:20]
+		}
+		for i := 0; i < loops; i++ {
+			eng.HandleCommand(MayhemRecognizerCommand{
+				Cmd:        MayhemCmdInitCatalog,
+				Replace:    i%5 == 0,
+				Catalog:    subset,
+				TitleCache: []MayhemTitleCacheEntry{{Fingerprint: sampleFP.Hex(), AspectQ: sampleFP.AspectQ, AugmentID: 1038, Rarity: MayhemRarityGold}},
+			})
+			eng.HandleCommand(MayhemRecognizerCommand{
+				Cmd:         MayhemCmdGameTick,
+				GameTimeSec: float64(5 + i),
+				Level:       3,
+				GameMode:    "KIWI",
+			})
+			eng.HandleCommand(MayhemRecognizerCommand{
+				Cmd:      MayhemCmdSettings,
+				Settings: &MayhemRecognizerSettings{AugmentCards: i%7 != 0, RecommendBadge: true, StyleFitHint: true},
+			})
+		}
+	}()
+
+	// 2. 模拟截屏定时协程：高频并发调用 ProcessFrame 与状态只读方法。
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		frames := []MayhemPixelView{panel3, panel3, panel4, empty, black}
+		t0 := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+		for i := 0; i < loops; i++ {
+			view := frames[i%len(frames)]
+			r := rect
+			if view.Bounds.Dx() == 640 {
+				r = MayhemRecognizerRect{W: 640, H: 360}
+			}
+			_ = eng.ProcessFrame(MayhemFrameInput{
+				View:      view,
+				GameRect:  r,
+				DPIScale:  1.0,
+				Timestamp: t0.Add(time.Duration(i*80) * time.Millisecond),
+				CaptureMs: 1.0,
+			})
+			_ = eng.Phase()
+			_ = eng.CurrentRound()
+			_ = eng.CompletedRounds()
+			_ = eng.SuggestedPollInterval()
+		}
+	}()
+
+	// 3. 模拟指标上报协程：并发调用 FlushMetrics。
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < loops; i++ {
+			ev := eng.FlushMetrics(60000, 0.2, 21.5)
+			if ev.Type != MayhemMsgMetrics {
+				t.Errorf("unexpected metrics type %q", ev.Type)
+			}
+		}
+	}()
+
+	// 4. 并发直接访问 MayhemCatalogMatcher 与 MayhemTitleCache，证明底层组件自身亦无数据竞争。
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < loops; i++ {
+			_ = matcher.TemplateCount()
+			_ = matcher.CatalogSize()
+			_, _ = matcher.LookupName(1038)
+			_ = matcher.MatchIcon(sampleVec, MayhemRarityGold)
+			_, _, _ = matcher.MatchOCRText("有始有终", MayhemRarityGold, nil)
+			_ = matcher.RecognizeSlot(panel3, lay3.Slots[0], MayhemRarityGold, false, cache, ocr)
+			cache.Put(sampleFP, 1038, MayhemRarityGold)
+			_, _, _ = cache.Lookup(sampleFP, MayhemRarityGold, nil, 34, 4)
+			_ = cache.ExportEntries()
+		}
+	}()
+
+	wg.Wait()
 }
 
 func absInt(v int) int {

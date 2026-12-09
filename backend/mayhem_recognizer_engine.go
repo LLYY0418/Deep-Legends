@@ -3,6 +3,7 @@ package main
 import (
 	"image"
 	"math"
+	"sync"
 	"time"
 )
 
@@ -81,7 +82,6 @@ type mayhemSlotTracker struct {
 	rerollStartedAt time.Time
 	stabilizedAt    time.Time
 	stableStreak    int
-	everRecognized  bool
 }
 
 // MayhemFrameInput 封装单帧识别所需的全部输入（时间戳显式注入以支持离线确定性时序回放）。
@@ -95,14 +95,17 @@ type MayhemFrameInput struct {
 
 // MayhemStepOutput 汇总单帧处理后向外发射的协议事件与调试信息。
 type MayhemStepOutput struct {
-	Gate        MayhemGateResult
-	StateEvents []MayhemRecognizerStateEvent
-	DiagEvents  []MayhemRecognizerDiagEvent
-	RecognizeMs float64
+	Gate             MayhemGateResult
+	StateEvents      []MayhemRecognizerStateEvent
+	DiagEvents       []MayhemRecognizerDiagEvent
+	TitleCacheEvents []MayhemRecognizerTitleCacheEvent
+	RecognizeMs      float64
 }
 
 // MayhemRecognizerEngine 是 R325 局内海克斯识别纯逻辑核心，串联几何、门禁、三层匹配与轮次状态机。
+// 所有导出方法均受 mu 互斥保护，可供 stdin 命令协程、截屏定时协程与指标上报协程并发安全调用。
 type MayhemRecognizerEngine struct {
+	mu        sync.Mutex
 	geomCfg   MayhemGeometryTable
 	gateCfg   MayhemGateConfig
 	engineCfg MayhemEngineConfig
@@ -113,16 +116,16 @@ type MayhemRecognizerEngine struct {
 	metrics    *MayhemMetricsCollector
 
 	// 会话与设置状态（由 stdin 命令更新）。
-	gameIDHash     string
-	championID     int
-	patch          string
-	overlayEmit    bool
-	settings       MayhemRecognizerSettings
-	hasGameTick    bool
-	gameTimeSec    float64
-	playerLevel    int
-	gameMode       string
-	stopped        bool
+	gameIDHash  string
+	championID  int
+	patch       string
+	overlayEmit bool
+	settings    MayhemRecognizerSettings
+	hasGameTick bool
+	gameTimeSec float64
+	playerLevel int
+	gameMode    string
+	stopped     bool
 
 	// 轮次与面板状态机。
 	phase           MayhemRecognizerPhase
@@ -134,6 +137,7 @@ type MayhemRecognizerEngine struct {
 	activeGameRect  MayhemRecognizerRect
 	appearStreak    int
 	appearFirstAt   time.Time
+	lastFrameAt     time.Time
 	absentStreak    int
 	roundObserved   bool
 	slots           [4]mayhemSlotTracker
@@ -189,11 +193,15 @@ func NewMayhemRecognizerEngine(
 
 // Phase 返回状态机当前阶段。
 func (e *MayhemRecognizerEngine) Phase() MayhemRecognizerPhase {
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	return e.phase
 }
 
 // CurrentRound 返回当前或下一轮海克斯选卡轮次（从 1 开始）。
 func (e *MayhemRecognizerEngine) CurrentRound() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	if e.phase == MayhemPhaseActive {
 		return e.currentRound
 	}
@@ -202,11 +210,15 @@ func (e *MayhemRecognizerEngine) CurrentRound() int {
 
 // CompletedRounds 返回已完成并关闭的选卡轮次数。
 func (e *MayhemRecognizerEngine) CompletedRounds() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	return e.completedRounds
 }
 
 // SuggestedPollInterval 返回当前状态及自我保护机制下的推荐截屏采样间隔。
 func (e *MayhemRecognizerEngine) SuggestedPollInterval() time.Duration {
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	if e.stopped || !e.settings.AugmentCards {
 		return e.engineCfg.IdlePollInterval
 	}
@@ -225,12 +237,14 @@ func (e *MayhemRecognizerEngine) SuggestedPollInterval() time.Duration {
 
 // HandleCommand 处理来自主后端 stdin 的单条协议命令，并返回可能触发的立即状态事件（例如关开关立即隐藏）。
 func (e *MayhemRecognizerEngine) HandleCommand(cmd MayhemRecognizerCommand) []MayhemRecognizerStateEvent {
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	switch cmd.Cmd {
 	case MayhemCmdInitCatalog:
 		if len(cmd.Catalog) > 0 || cmd.Replace {
 			e.matcher.LoadCatalog(cmd.Catalog, cmd.Replace)
 		}
-		if len(cmd.TitleCache) > 0 {
+		if len(cmd.TitleCache) > 0 || cmd.Replace {
 			e.titleCache.ImportEntries(cmd.TitleCache, cmd.Replace)
 		}
 	case MayhemCmdStart:
@@ -289,6 +303,7 @@ func (e *MayhemRecognizerEngine) resetRoundOnly() {
 	e.activeRarity = ""
 	e.appearStreak = 0
 	e.appearFirstAt = time.Time{}
+	e.lastFrameAt = time.Time{}
 	e.absentStreak = 0
 	e.roundObserved = false
 	for i := range e.slots {
@@ -298,11 +313,16 @@ func (e *MayhemRecognizerEngine) resetRoundOnly() {
 
 // FlushMetrics 输出统计周期内的 §3.1 metrics 事件并重置窗口样本。
 func (e *MayhemRecognizerEngine) FlushMetrics(windowMs int64, cpuPct, workingSetMB float64) MayhemRecognizerMetricsEvent {
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	return e.metrics.Flush(windowMs, cpuPct, workingSetMB)
 }
 
 // ProcessFrame 处理单帧截图并推进状态机，返回产生的状态变更与诊断事件。
 func (e *MayhemRecognizerEngine) ProcessFrame(in MayhemFrameInput) MayhemStepOutput {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
 	startWall := time.Now()
 	var out MayhemStepOutput
 
@@ -330,6 +350,22 @@ func (e *MayhemRecognizerEngine) ProcessFrame(in MayhemFrameInput) MayhemStepOut
 		e.blackStreak++
 		if e.blackStreak == e.engineCfg.BlackFramePauseCount {
 			e.metrics.RecordThrottled()
+		}
+		switch e.phase {
+		case MayhemPhaseAppearing:
+			// 出现确认中断于黑屏，放弃未确认计数，防止跨黑屏误拼连续帧。
+			e.resetRoundOnly()
+		case MayhemPhaseActive:
+			// 活跃期连续黑屏达到消失确认门槛时立即发射 disappear，防止叠加窗在切屏/独占全屏黑帧下僵滞残留。
+			e.absentStreak++
+			disappearThreshold := mayhemMaxInt(1, e.engineCfg.DisappearConfirmFrames)
+			if e.absentStreak >= disappearThreshold {
+				if !e.roundObserved {
+					out.DiagEvents = append(out.DiagEvents, e.buildRoundDiagEvent(MayhemTriggerDisappear, 0, 0))
+				}
+				out.StateEvents = append(out.StateEvents, e.emitDisappearState())
+				e.resetRoundOnly()
+			}
 		}
 		e.finishFrameMetrics(startWall, &out)
 		return out
@@ -378,7 +414,7 @@ func (e *MayhemRecognizerEngine) ProcessFrame(in MayhemFrameInput) MayhemStepOut
 		}
 
 	case MayhemPhaseActive:
-		e.stepActive(in, gate, ts, &out)
+		e.stepActive(in, gate, ts, startWall, &out)
 	}
 
 	e.finishFrameMetrics(startWall, &out)
@@ -409,11 +445,14 @@ func (e *MayhemRecognizerEngine) enterActive(in MayhemFrameInput, gate MayhemGat
 	e.activeCardCount = gate.CardCount
 	if gate.Rarity != MayhemRarityUnknown {
 		e.activeRarity = gate.Rarity
+	} else if e.activeRarity == "" {
+		e.activeRarity = MayhemRarityUnknown
 	}
 	e.activeGameRect = in.GameRect
 	e.absentStreak = 0
 
 	anyReady := false
+	var learnedCacheEntries []MayhemTitleCacheEntry
 	for i := 0; i < gate.CardCount; i++ {
 		tr := &e.slots[i]
 		tr.state = MayhemRecognizerSlotState{
@@ -435,10 +474,12 @@ func (e *MayhemRecognizerEngine) enterActive(in MayhemFrameInput, gate MayhemGat
 		}
 
 		slotPassed := i < len(gate.SlotMetrics) && gate.SlotMetrics[i].Passed
-		stable := slotPassed && iconOK && iconMAD <= e.engineCfg.StableIconMAD && (tooltipBlk || !titleOK || titleMAD <= e.engineCfg.StableTitleMAD)
+		stable := slotPassed && iconOK && iconMAD <= e.engineCfg.StableIconMAD && (tooltipBlk || tr.prevTooltipBlk || !titleOK || titleMAD <= e.engineCfg.StableTitleMAD)
 
 		if stable {
-			e.recognizeAndUpdateSlot(i, in.View, gate.Layout.Slots[i], tooltipBlk, ts)
+			if learned := e.recognizeAndUpdateSlot(i, in.View, gate.Layout.Slots[i], tooltipBlk, ts); learned != nil {
+				learnedCacheEntries = append(learnedCacheEntries, *learned)
+			}
 			if tr.state.Status == MayhemSlotStatusReady {
 				anyReady = true
 			}
@@ -457,6 +498,9 @@ func (e *MayhemRecognizerEngine) enterActive(in MayhemFrameInput, gate MayhemGat
 		tr.prevTooltipBlk = tooltipBlk
 	}
 
+	e.lastFrameAt = ts
+	e.appendLearnedTitleCache(learnedCacheEntries, out)
+
 	readyMs := int64(0)
 	if anyReady && !e.appearFirstAt.IsZero() && ts.After(e.appearFirstAt) {
 		readyMs = ts.Sub(e.appearFirstAt).Milliseconds()
@@ -469,10 +513,11 @@ func (e *MayhemRecognizerEngine) enterActive(in MayhemFrameInput, gate MayhemGat
 	}
 }
 
-func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGateResult, ts time.Time, out *MayhemStepOutput) {
+func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGateResult, ts time.Time, startWall time.Time, out *MayhemStepOutput) {
 	if !gate.Present {
 		e.absentStreak++
-		if e.absentStreak >= e.engineCfg.DisappearConfirmFrames {
+		disappearThreshold := mayhemMaxInt(1, e.engineCfg.DisappearConfirmFrames)
+		if e.absentStreak >= disappearThreshold {
 			if !e.roundObserved {
 				out.DiagEvents = append(out.DiagEvents, e.buildRoundDiagEvent(MayhemTriggerDisappear, 0, 0))
 			}
@@ -488,8 +533,10 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 		e.activeRarity = gate.Rarity
 	}
 
-	// 若活跃期间槽数发生变化（极罕见），以当前槽数为准重置追踪。
+	// 若活跃期间槽数发生变化（极罕见），先清空旧布局槽位追踪快照与观测标记，再以当前槽数重入。
 	if gate.CardCount != e.activeCardCount {
+		e.resetRoundOnly()
+		e.appearFirstAt = ts
 		e.enterActive(in, gate, ts, out)
 		return
 	}
@@ -499,6 +546,8 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 	var rerollReadyAny bool
 	var rerollReadyMs int64
 	var updatedAny bool
+	var tooltipResolvedReady bool
+	var learnedCacheEntries []MayhemTitleCacheEntry
 
 	for i := 0; i < e.activeCardCount; i++ {
 		tr := &e.slots[i]
@@ -548,23 +597,43 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 					TooltipBlocked: tooltipBlk,
 				}
 				clearedAny = true
-				// 本帧发现变化即刻清旧，耗时计为单帧识别微秒级（或 0ms），保证 ≤100ms。
-				clearMs = 0
-			} else if tr.state.Status == MayhemSlotStatusUnknown && tr.state.TooltipBlocked && !tooltipBlk && slotPassed && iconMAD <= e.engineCfg.StableIconMAD && titleMAD <= e.engineCfg.StableTitleMAD {
-				// 中央 Tooltip 移开后自动补识此前被遮挡的碰撞槽。
-				e.recognizeAndUpdateSlot(i, in.View, slotLayout, false, ts)
+				// 实测从上一帧旧卡有效观测到本帧清旧完成的真实耗时（帧采样间隔 + 本帧处理耗时）。
+				frameElapsed := time.Since(startWall)
+				var clearDur time.Duration
+				if !e.lastFrameAt.IsZero() && ts.After(e.lastFrameAt) {
+					clearDur = ts.Sub(e.lastFrameAt) + frameElapsed
+				} else {
+					clearDur = frameElapsed
+				}
+				measuredClearMs := clearDur.Milliseconds()
+				if measuredClearMs == 0 && clearDur > 0 {
+					measuredClearMs = 1
+				}
+				if measuredClearMs > clearMs {
+					clearMs = measuredClearMs
+				}
+			} else if tr.state.Status == MayhemSlotStatusUnknown && tr.state.TooltipBlocked && !tooltipBlk && slotPassed && iconMAD <= e.engineCfg.StableIconMAD && (tr.prevTooltipBlk || titleMAD <= e.engineCfg.StableTitleMAD) {
+				// 中央 Tooltip 移开当帧即自动补识此前被遮挡的碰撞槽（移开首帧放宽 titleMAD 避免多延迟 1 帧）。
+				if learned := e.recognizeAndUpdateSlot(i, in.View, slotLayout, false, ts); learned != nil {
+					learnedCacheEntries = append(learnedCacheEntries, *learned)
+				}
+				if tr.state.Status == MayhemSlotStatusReady {
+					tooltipResolvedReady = true
+				}
 				updatedAny = true
 			}
 		} else {
 			// 2. 正在刷新/加载中的槽位：判定动画停稳，连续稳态后只重识该槽（≤0.25s 出新）。
-			isSteady := slotPassed && iconOK && iconMAD <= e.engineCfg.StableIconMAD && (tooltipBlk || !titleOK || titleMAD <= e.engineCfg.StableTitleMAD)
+			isSteady := slotPassed && iconOK && iconMAD <= e.engineCfg.StableIconMAD && (tooltipBlk || tr.prevTooltipBlk || !titleOK || titleMAD <= e.engineCfg.StableTitleMAD)
 			if isSteady {
 				if tr.stableStreak == 0 {
 					tr.stabilizedAt = ts
 				}
 				tr.stableStreak++
 				if tr.stableStreak >= e.engineCfg.RerollStableFrames {
-					e.recognizeAndUpdateSlot(i, in.View, slotLayout, tooltipBlk, ts)
+					if learned := e.recognizeAndUpdateSlot(i, in.View, slotLayout, tooltipBlk, ts); learned != nil {
+						learnedCacheEntries = append(learnedCacheEntries, *learned)
+					}
 					wasReroll := tr.rerolling
 					tr.rerolling = false
 					if wasReroll {
@@ -596,6 +665,9 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 		tr.prevTooltipBlk = tooltipBlk
 	}
 
+	e.lastFrameAt = ts
+	e.appendLearnedTitleCache(learnedCacheEntries, out)
+
 	if clearedAny && rerollReadyAny {
 		// 并发场景：同一帧中一槽刚触发刷新清旧、另一槽刚停稳出新，同时携带 clearMs 与 readyMs 且补发观察日志。
 		out.StateEvents = append(out.StateEvents, e.buildStateEvent(true, MayhemTriggerReroll, clearMs, rerollReadyMs))
@@ -603,6 +675,14 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 		e.roundObserved = true
 	} else if clearedAny {
 		out.StateEvents = append(out.StateEvents, e.buildStateEvent(true, MayhemTriggerReroll, clearMs, 0))
+		if tooltipResolvedReady && (e.allSlotsSettled() || e.roundObserved) {
+			readyMs := int64(0)
+			if !e.appearFirstAt.IsZero() && ts.After(e.appearFirstAt) {
+				readyMs = ts.Sub(e.appearFirstAt).Milliseconds()
+			}
+			out.DiagEvents = append(out.DiagEvents, e.buildRoundDiagEvent(MayhemTriggerUpdate, clearMs, readyMs))
+			e.roundObserved = true
+		}
 	} else if rerollReadyAny {
 		out.StateEvents = append(out.StateEvents, e.buildStateEvent(true, MayhemTriggerReroll, 0, rerollReadyMs))
 		out.DiagEvents = append(out.DiagEvents, e.buildRoundDiagEvent(MayhemTriggerReroll, 0, rerollReadyMs))
@@ -613,14 +693,20 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 			readyMs = ts.Sub(e.appearFirstAt).Milliseconds()
 		}
 		out.StateEvents = append(out.StateEvents, e.buildStateEvent(true, MayhemTriggerUpdate, 0, readyMs))
-		if e.allSlotsSettled() && !e.roundObserved {
+		if tooltipResolvedReady {
+			// Tooltip 遮挡槽补识成功变为 ready：所有槽落稳或本轮此前已上报过时，必须补发 trigger="update" 观察日志。
+			if e.allSlotsSettled() || e.roundObserved {
+				out.DiagEvents = append(out.DiagEvents, e.buildRoundDiagEvent(MayhemTriggerUpdate, 0, readyMs))
+				e.roundObserved = true
+			}
+		} else if e.allSlotsSettled() && !e.roundObserved {
 			out.DiagEvents = append(out.DiagEvents, e.buildRoundDiagEvent(MayhemTriggerAppear, 0, readyMs))
 			e.roundObserved = true
 		}
 	}
 }
 
-func (e *MayhemRecognizerEngine) recognizeAndUpdateSlot(slotIdx int, view MayhemPixelView, slotLayout MayhemCardLayout, tooltipBlk bool, _ time.Time) {
+func (e *MayhemRecognizerEngine) recognizeAndUpdateSlot(slotIdx int, view MayhemPixelView, slotLayout MayhemCardLayout, tooltipBlk bool, _ time.Time) *MayhemTitleCacheEntry {
 	t0 := time.Now()
 	rec := e.matcher.RecognizeSlot(view, slotLayout, e.activeRarity, tooltipBlk, e.titleCache, e.ocr)
 	elapsedMs := time.Since(t0).Milliseconds()
@@ -638,8 +724,19 @@ func (e *MayhemRecognizerEngine) recognizeAndUpdateSlot(slotIdx int, view Mayhem
 	if rec.TitleFP.Valid {
 		tr.lastTitleFP = rec.TitleFP
 	}
-	tr.everRecognized = true
 	e.metrics.RecordHit(rec.Method)
+	return rec.LearnedTitleCache
+}
+
+func (e *MayhemRecognizerEngine) appendLearnedTitleCache(entries []MayhemTitleCacheEntry, out *MayhemStepOutput) {
+	if len(entries) == 0 {
+		return
+	}
+	out.TitleCacheEvents = append(out.TitleCacheEvents, MayhemRecognizerTitleCacheEvent{
+		Type:    MayhemMsgTitleCache,
+		Replace: false,
+		Entries: entries,
+	})
 }
 
 func (e *MayhemRecognizerEngine) snapshotSlotThumbs(view MayhemPixelView, layout MayhemPanelLayout, tooltipBlocked []bool) {
@@ -663,7 +760,12 @@ func (e *MayhemRecognizerEngine) allSlotsSettled() bool {
 		return false
 	}
 	for i := 0; i < e.activeCardCount; i++ {
-		if e.slots[i].state.Status == MayhemSlotStatusLoading {
+		st := e.slots[i].state
+		if st.Status == MayhemSlotStatusLoading {
+			return false
+		}
+		// 仍被中央 Tooltip 遮挡导致 unknown 的槽位不算落稳，待移开补识或面板消失前兜底上报。
+		if st.Status == MayhemSlotStatusUnknown && st.TooltipBlocked {
 			return false
 		}
 	}
@@ -811,8 +913,9 @@ func thumbMAD128(a, b *[128]uint8) float64 {
 
 const mayhemMetricsRingSize = 512
 
-// MayhemMetricsCollector 使用定长环形数组统计窗口内的耗时分位数与命中数，保证长时运行内存零累积。
+// MayhemMetricsCollector 使用定长环形数组统计窗口内的耗时分位数与命中数，保证长时运行内存零累积且并发安全。
 type MayhemMetricsCollector struct {
+	mu             sync.Mutex
 	capRing        [mayhemMetricsRingSize]float64
 	capLen         int
 	capPos         int
@@ -833,6 +936,8 @@ func (m *MayhemMetricsCollector) RecordCapture(ms float64) {
 	if ms < 0 || math.IsNaN(ms) || math.IsInf(ms, 0) {
 		return
 	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.capRing[m.capPos] = ms
 	m.capPos = (m.capPos + 1) % mayhemMetricsRingSize
 	if m.capLen < mayhemMetricsRingSize {
@@ -844,6 +949,8 @@ func (m *MayhemMetricsCollector) RecordRecognize(ms float64) {
 	if ms < 0 || math.IsNaN(ms) || math.IsInf(ms, 0) {
 		return
 	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.recRing[m.recPos] = ms
 	m.recPos = (m.recPos + 1) % mayhemMetricsRingSize
 	if m.recLen < mayhemMetricsRingSize {
@@ -852,6 +959,8 @@ func (m *MayhemMetricsCollector) RecordRecognize(ms float64) {
 }
 
 func (m *MayhemMetricsCollector) RecordHit(method string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	switch method {
 	case MayhemMethodIcon:
 		m.hits.Icon++
@@ -865,15 +974,21 @@ func (m *MayhemMetricsCollector) RecordHit(method string) {
 }
 
 func (m *MayhemMetricsCollector) RecordBlackFrame() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.blackFrames++
 }
 
 func (m *MayhemMetricsCollector) RecordThrottled() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.throttledCount++
 }
 
 // Flush 计算当前窗口 P50/P95 指标并重置窗口累计器。
 func (m *MayhemMetricsCollector) Flush(windowMs int64, cpuPct, workingSetMB float64) MayhemRecognizerMetricsEvent {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	capP50, capP95 := ringPercentiles(&m.capRing, m.capLen)
 	recP50, recP95 := ringPercentiles(&m.recRing, m.recLen)
 	ev := MayhemRecognizerMetricsEvent{
