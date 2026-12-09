@@ -903,6 +903,8 @@ func (h *mayhemOverlayHub) startEventBridgeLocked() {
 	h.app.eventMu.Unlock()
 
 	go func() {
+		// 按 R175 规范为独立事件桥接协程补充 panic 兜底，防止异常拖垮主进程。
+		defer h.app.recoverPanic("mayhem_overlay_stream.bridge")
 		defer close(done)
 		defer func() {
 			h.app.eventMu.Lock()
@@ -1121,6 +1123,8 @@ func (h *mayhemOverlayHub) ensureWindowPoller() {
 	h.mu.Unlock()
 
 	go func() {
+		// 按 R175 规范为独立窗口轮询协程补充 panic 兜底，防止异常拖垮主进程。
+		defer h.app.recoverPanic("mayhem_overlay_stream.window_poll")
 		defer func() {
 			h.mu.Lock()
 			if h.pollDone == done {
@@ -1164,6 +1168,8 @@ func (h *mayhemOverlayHub) triggerSync(forceRefresh bool) {
 	h.mu.Unlock()
 
 	go func() {
+		// 按 R175 规范为独立选人评估协程补充 panic 兜底，防止异常拖垮主进程。
+		defer h.app.recoverPanic("mayhem_overlay_stream.eval_champ_select")
 		defer func() {
 			cancel()
 			h.mu.Lock()
