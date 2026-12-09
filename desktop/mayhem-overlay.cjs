@@ -47,6 +47,8 @@ const DEFAULT_BACKOFF_FACTOR = 2;
 const DEFAULT_CONNECT_TIMEOUT_MS = 10_000;
 const DEFAULT_PAGE_RETRY_COOLDOWN_MS = 30_000;
 const MAX_SSE_BUFFER_CHARS = 512 * 1024;
+// 非 200 或非 SSE 响应排空时允许消费的最大字节数，超出后立即销毁流以防异常大响应体占用连接。
+const MAX_REJECTED_RESPONSE_BYTES = 64 * 1024;
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "::1", "[::1]", "localhost"]);
 
 // 判断主机名是否为本机回环地址，防止叠加窗加载或连接非本机源。
@@ -393,12 +395,38 @@ function resolve_hide_targets(target) {
 // 空错误兜底函数，防止 HTTP 流销毁后底层 socket 异步发出 error 事件导致主进程未捕获异常。
 function ignore_stream_error() {}
 
-// 安全销毁 http.ClientRequest / http.IncomingMessage：先移除业务监听、挂载空 error 兜底后再 destroy。
-function safely_destroy_stream(stream) {
+// 精准解绑本模块注册的单个流事件监听，避免无参 removeAllListeners 误删 Node 内部或调用方监听。
+function detach_stream_listener(stream, event_name, listener) {
+  if (!stream || typeof listener !== "function") return;
+  if (typeof stream.off === "function") {
+    stream.off(event_name, listener);
+  } else if (typeof stream.removeListener === "function") {
+    stream.removeListener(event_name, listener);
+  }
+}
+
+// 为流挂载去重后的空 error 兜底监听，防止流排空或销毁期间底层异步 error 成为未捕获异常。
+function attach_ignore_stream_error(stream) {
   if (!stream) return;
-  stream.removeAllListeners?.();
+  detach_stream_listener(stream, "error", ignore_stream_error);
   stream.on?.("error", ignore_stream_error);
+}
+
+// 安全销毁 http.ClientRequest / http.IncomingMessage：仅移除本模块注册的业务监听、挂载空 error 兜底后再 destroy。
+function safely_destroy_stream(stream, owned_listeners = []) {
+  if (!stream) return;
+  for (const [event_name, listener] of owned_listeners) {
+    detach_stream_listener(stream, event_name, listener);
+  }
+  attach_ignore_stream_error(stream);
   stream.destroy?.();
+}
+
+// 统计流分片字节数，兼容 Buffer、字符串及测试桩对象。
+function measure_chunk_bytes(chunk) {
+  if (typeof chunk === "string") return Buffer.byteLength(chunk, "utf8");
+  if (Buffer.isBuffer(chunk)) return chunk.length;
+  return Number(chunk?.length) || 0;
 }
 
 // 创建海斗叠加窗主进程控制器。
@@ -443,7 +471,10 @@ function create_mayhem_overlay_controller({
   let reconnect_timer = null;
   let connect_timer = null;
   let active_request = null;
+  let active_request_listeners = [];
   let active_response = null;
+  let active_response_listeners = [];
+  const draining_streams = new Set();
   let stream_generation = 0;
   // 连续相同断开原因的日志去重状态，防止持续 404/403 每 30s 重复刷屏。
   let last_disconnect_reason = "";
@@ -476,6 +507,74 @@ function create_mayhem_overlay_controller({
     }
   }
 
+  // 清理所有尚未自然排空结束的非 200 / 非 SSE 响应流，避免重连或销毁时残留连接。
+  function destroy_draining_streams() {
+    for (const entry of [...draining_streams]) {
+      entry.destroy();
+    }
+    draining_streams.clear();
+  }
+
+  // 优雅排空非 200 或非 SSE 响应体，使底层连接正常触发 end 并释放；超限、重连或 dispose 时强制销毁。
+  function track_draining_response(request, response) {
+    if (!response) {
+      if (request) safely_destroy_stream(request);
+      return;
+    }
+    let settled = false;
+    let drained_bytes = 0;
+    const drain_listeners = [];
+
+    const detach_drain_listeners = () => {
+      for (const [event_name, listener] of drain_listeners) {
+        detach_stream_listener(response, event_name, listener);
+      }
+      drain_listeners.length = 0;
+    };
+
+    const finish_drain = () => {
+      if (settled) return;
+      settled = true;
+      draining_streams.delete(entry);
+      detach_drain_listeners();
+    };
+
+    const destroy_drain = () => {
+      if (settled) return;
+      settled = true;
+      draining_streams.delete(entry);
+      const listeners_snapshot = [...drain_listeners];
+      drain_listeners.length = 0;
+      safely_destroy_stream(response, listeners_snapshot);
+      if (request) safely_destroy_stream(request);
+    };
+
+    const entry = { destroy: destroy_drain };
+    draining_streams.add(entry);
+
+    attach_ignore_stream_error(response);
+    if (request) attach_ignore_stream_error(request);
+
+    const on_drain_data = (chunk) => {
+      drained_bytes += measure_chunk_bytes(chunk);
+      if (drained_bytes > MAX_REJECTED_RESPONSE_BYTES) {
+        destroy_drain();
+      }
+    };
+    const on_drain_end = () => finish_drain();
+    const on_drain_close = () => finish_drain();
+
+    drain_listeners.push(
+      ["data", on_drain_data],
+      ["end", on_drain_end],
+      ["close", on_drain_close],
+    );
+    response.on?.("data", on_drain_data);
+    response.on?.("end", on_drain_end);
+    response.on?.("close", on_drain_close);
+    response.resume?.();
+  }
+
   function abort_active_stream() {
     stream_generation += 1;
     if (connect_timer !== null) {
@@ -483,15 +582,20 @@ function create_mayhem_overlay_controller({
       connect_timer = null;
     }
     const response = active_response;
+    const response_listeners = active_response_listeners;
     const request = active_request;
+    const request_listeners = active_request_listeners;
     active_response = null;
+    active_response_listeners = [];
     active_request = null;
+    active_request_listeners = [];
     if (response) {
-      safely_destroy_stream(response);
+      safely_destroy_stream(response, response_listeners);
     }
     if (request) {
-      safely_destroy_stream(request);
+      safely_destroy_stream(request, request_listeners);
     }
+    destroy_draining_streams();
   }
 
   function hide_slot(target) {
@@ -817,11 +921,35 @@ function create_mayhem_overlay_controller({
       abort_active_stream();
       schedule_reconnect(reason);
     };
+    // 非 200 或非 SSE 响应先交由优雅排空路径消费响应体并让连接自然 end，同时立即安排退避重连。
+    const on_rejected_response = (response, reason) => {
+      if (disposed || generation !== stream_generation || settled_disconnect) return;
+      settled_disconnect = true;
+      stream_generation += 1;
+      if (connect_timer !== null) {
+        clearTimeoutFn(connect_timer);
+        connect_timer = null;
+      }
+      const owned_request = active_request;
+      const owned_request_listeners = active_request_listeners;
+      active_request = null;
+      active_request_listeners = [];
+      active_response = null;
+      active_response_listeners = [];
+      if (owned_request) {
+        for (const [event_name, listener] of owned_request_listeners) {
+          detach_stream_listener(owned_request, event_name, listener);
+        }
+      }
+      track_draining_response(owned_request, response);
+      schedule_reconnect(reason);
+    };
 
     let request;
     try {
+      // 传入字符串 URL（与仓库其余 http.request 调用习惯保持一致，兼容包装/代理层按字符串处理 URL）。
       request = transport.request(
-        parsed_url,
+        stream_url,
         {
           method: "GET",
           headers: {
@@ -832,7 +960,7 @@ function create_mayhem_overlay_controller({
         },
         (response) => {
           if (disposed || generation !== stream_generation) {
-            response.on?.("error", ignore_stream_error);
+            attach_ignore_stream_error(response);
             response.resume?.();
             safely_destroy_stream(response);
             return;
@@ -843,18 +971,12 @@ function create_mayhem_overlay_controller({
           }
           if (response.statusCode !== 200) {
             const status_code = response.statusCode;
-            response.on?.("error", ignore_stream_error);
-            response.resume?.();
-            active_response = response;
-            on_disconnect(`HTTP ${status_code}`);
+            on_rejected_response(response, `HTTP ${status_code}`);
             return;
           }
           const content_type = String(response.headers?.["content-type"] || "").toLowerCase();
           if (!content_type.includes("text/event-stream")) {
-            response.on?.("error", ignore_stream_error);
-            response.resume?.();
-            active_response = response;
-            on_disconnect(`非 SSE 响应类型 ${content_type || "unknown"}`);
+            on_rejected_response(response, `非 SSE 响应类型 ${content_type || "unknown"}`);
             return;
           }
           // 响应头已到达，进入长连接 SSE 模式；清除 socket 超时避免空闲时误断。
@@ -880,7 +1002,7 @@ function create_mayhem_overlay_controller({
             },
           });
 
-          response.on("data", (chunk) => {
+          const on_response_data = (chunk) => {
             if (disposed || generation !== stream_generation) return;
             chunk_messages.length = 0;
             parser.feed(typeof chunk === "string" ? chunk : chunk.toString("utf8"));
@@ -890,10 +1012,21 @@ function create_mayhem_overlay_controller({
             for (const message of coalesced) {
               handle_message(message);
             }
-          });
-          response.on("end", () => on_disconnect("流结束"));
-          response.on("close", () => on_disconnect("连接关闭"));
-          response.on("error", (error) => on_disconnect(error?.message || "读取异常"));
+          };
+          const on_response_end = () => on_disconnect("流结束");
+          const on_response_close = () => on_disconnect("连接关闭");
+          const on_response_error = (error) => on_disconnect(error?.message || "读取异常");
+
+          active_response_listeners = [
+            ["data", on_response_data],
+            ["end", on_response_end],
+            ["close", on_response_close],
+            ["error", on_response_error],
+          ];
+          response.on("data", on_response_data);
+          response.on("end", on_response_end);
+          response.on("close", on_response_close);
+          response.on("error", on_response_error);
         },
       );
     } catch (error) {
@@ -907,8 +1040,10 @@ function create_mayhem_overlay_controller({
       return;
     }
 
+    const on_request_error = (error) => on_disconnect(error?.message || "请求异常");
     active_request = request;
-    request.on?.("error", (error) => on_disconnect(error?.message || "请求异常"));
+    active_request_listeners = [["error", on_request_error]];
+    request.on?.("error", on_request_error);
     if (active_response) {
       // 响应已在 transport.request 内部同步到达，补清 socket 超时且不再挂连接超时定时器。
       request.setTimeout?.(0);
