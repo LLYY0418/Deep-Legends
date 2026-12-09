@@ -1,0 +1,435 @@
+/* R325 W3 T13：海斗选人客户端叠加独立脚本（零首屏增量，不进主包）。
+ * 通过 desktop/overlay-preload.cjs 暴露的只读通道 window.mayhemOverlay.onUpdate(cb) 接收选人快照，
+ * 严守 CSP（无内联 style/script）、全点击穿透不抢焦、设置开关默认关闭、D10 降级与文案红线。 */
+(function (root, factory) {
+  "use strict";
+  const api = factory(root);
+  if (typeof module === "object" && module.exports) {
+    module.exports = api;
+  } else {
+    root.deepLegendsMayhemChampOverlay = api;
+    api.mount();
+  }
+})(typeof window === "undefined" ? globalThis : window, function create_mayhem_champ_overlay(default_root) {
+  "use strict";
+
+  const BASE_WIDTH = 1600;
+  const BASE_HEIGHT = 900;
+  const BENCH_BASE_X = 439.75 + 30.75;
+  const BENCH_STEP_X = 73.25;
+  const BENCH_TOP_Y = 80;
+  const TEAM_LEFT_X = 290;
+  const TEAM_CENTER_Y = 368.5;
+  const TEAM_STEP_Y = 100;
+  const MAX_BENCH_SLOTS = 10;
+  const MAX_TEAM_SLOTS = 5;
+
+  const TIER_ICON_MAP = Object.freeze({
+    OP: "op",
+    S: "yourgg-s",
+    A: "yourgg-a",
+    B: "yourgg-b",
+    C: "yourgg-c",
+    D: "yourgg-d",
+  });
+
+  const TIER_CLASS_MAP = Object.freeze({
+    OP: "mayhem-co-tier-op",
+    S: "mayhem-co-tier-s",
+    A: "mayhem-co-tier-a",
+    B: "mayhem-co-tier-b",
+    C: "mayhem-co-tier-c",
+    D: "mayhem-co-tier-d",
+  });
+
+  const STYLE_LABELS = Object.freeze({
+    topWinRate: "最高胜率",
+    topGames: "最高场次",
+  });
+
+  function escape_html(value) {
+    return String(value ?? "").replace(/[&<>"']/g, (ch) => ({
+      "&": "&amp;",
+      "<": "&lt;",
+      ">": "&gt;",
+      '"': "&quot;",
+      "'": "&#39;",
+    })[ch]);
+  }
+
+  // 严格校验同源相对路径，阻断外链、协议相对地址及 javascript:/data: 等非法 URL。
+  function safe_same_origin_url(raw) {
+    const text = String(raw || "").trim();
+    if (!text) return "";
+    if (text.startsWith("/") && !text.startsWith("//")) return text;
+    return "";
+  }
+
+  function normalize_tier(raw) {
+    const value = String(raw || "").trim().toUpperCase();
+    return Object.prototype.hasOwnProperty.call(TIER_ICON_MAP, value) ? value : "";
+  }
+
+  function tier_class(tier) {
+    return TIER_CLASS_MAP[normalize_tier(tier)] || "";
+  }
+
+  function render_tier_icon(tier, size_class) {
+    const normalized = normalize_tier(tier);
+    if (!normalized) return "";
+    const icon = TIER_ICON_MAP[normalized];
+    return `<img class="mayhem-co-tier-icon ${size_class}" src="/tier-icons/${icon}.svg" alt="${normalized}" decoding="async">`;
+  }
+
+  function format_win_rate(raw_rate) {
+    if (raw_rate === null || raw_rate === undefined || raw_rate === "") return "—";
+    const num = Number(raw_rate);
+    if (!Number.isFinite(num) || num <= 0) return "—";
+    const pct = num <= 1 ? num * 100 : num;
+    return `${pct.toFixed(1)}%`;
+  }
+
+  function format_delta_pct(raw_delta) {
+    if (raw_delta === null || raw_delta === undefined || raw_delta === "") return "";
+    const num = Number(raw_delta);
+    if (!Number.isFinite(num)) return "";
+    const pct = Math.abs(num) <= 1 ? num * 100 : num;
+    const sign = pct >= 0 ? "+" : "";
+    return `${sign}${pct.toFixed(1)}%`;
+  }
+
+  function format_games(raw_games) {
+    const num = Number(raw_games);
+    if (!Number.isFinite(num) || num <= 0) return "";
+    if (num >= 100000) return `${(num / 10000).toFixed(0)}万局`;
+    if (num >= 10000) return `${(num / 10000).toFixed(1)}万局`;
+    return `${Math.trunc(num)}局`;
+  }
+
+  function item_icon_url(item_id) {
+    const id = Number(item_id);
+    if (!Number.isInteger(id) || id <= 0) return "";
+    return `/api/image?path=${encodeURIComponent(`/lol-game-data/assets/v1/items/${id}.png`)}`;
+  }
+
+  function render_avatar(icon_url, name, size_class) {
+    const safe_url = safe_same_origin_url(icon_url);
+    const label = String(name || "").trim();
+    const initial = escape_html(label.slice(0, 1) || "?");
+    const inner = safe_url
+      ? `<img src="${escape_html(safe_url)}" alt="${escape_html(label)}" decoding="async">`
+      : `<span>${initial}</span>`;
+    return `<span class="mayhem-co-avatar ${size_class}">${inner}</span>`;
+  }
+
+  // 解析叠加层设置开关：按 W3 约定读取 settings.roster / settings.panel，缺失或非布尔 true 一律默认关闭。
+  function resolve_settings(payload) {
+    const raw = payload && typeof payload.settings === "object" && payload.settings !== null
+      ? payload.settings
+      : null;
+    return {
+      roster: raw?.roster === true,
+      panel: raw?.panel === true,
+    };
+  }
+
+  function compute_bench_coords(index) {
+    return {
+      left: BENCH_BASE_X + index * BENCH_STEP_X,
+      top: BENCH_TOP_Y,
+    };
+  }
+
+  function compute_team_coords(index, count) {
+    return {
+      left: TEAM_LEFT_X,
+      top: TEAM_CENTER_Y + (index - (count - 1) / 2) * TEAM_STEP_Y,
+    };
+  }
+
+  function create_instance(root) {
+    let stage_el = null;
+    let unsubscribe = null;
+    let latest_payload = null;
+    let resize_bound = false;
+    let disposed = false;
+
+    function resolve_stage() {
+      if (stage_el && stage_el.isConnected) return stage_el;
+      stage_el = root.document?.getElementById?.("mayhem-champ-overlay-stage") || null;
+      return stage_el;
+    }
+
+    function update_scale(stage, payload) {
+      if (!stage?.style?.setProperty) return 1;
+      const win_w = Number(root.innerWidth) || 0;
+      const win_h = Number(root.innerHeight) || 0;
+      let width = win_w;
+      let height = win_h;
+      if (width <= 0 || height <= 0) {
+        width = Number(payload?.clientRect?.w ?? payload?.clientRect?.width) || BASE_WIDTH;
+        height = Number(payload?.clientRect?.h ?? payload?.clientRect?.height) || BASE_HEIGHT;
+      }
+      const raw_scale = Math.min(width / BASE_WIDTH, height / BASE_HEIGHT);
+      const scale = Number.isFinite(raw_scale) && raw_scale > 0 ? raw_scale : 1;
+      stage.style.setProperty("--co-scale", String(scale));
+      return scale;
+    }
+
+    // 通过 CSSOM 应用全部动态锚点坐标与进度条宽度（严格遵守 CSP style-src 'self'）。
+    function apply_dynamic_layout(stage) {
+      if (!stage?.querySelectorAll) return;
+      for (const node of stage.querySelectorAll("[data-pos-x][data-pos-y]")) {
+        const x = Number(node.dataset.posX);
+        const y = Number(node.dataset.posY);
+        if (Number.isFinite(x)) node.style.left = `${x}px`;
+        if (Number.isFinite(y)) node.style.top = `${y}px`;
+      }
+      for (const bar of stage.querySelectorAll("[data-bar-width]")) {
+        const pct = Math.max(0, Math.min(100, Number(bar.dataset.barWidth) || 0));
+        bar.style.width = `${pct}%`;
+      }
+    }
+
+    function render_roster_html(payload) {
+      const parts = [];
+      const is_bench_mode = payload.benchEnabled === true && payload.candidateSource !== "subset";
+      const bench_list = is_bench_mode && Array.isArray(payload.bench)
+        ? payload.bench.slice(0, MAX_BENCH_SLOTS)
+        : [];
+      for (let i = 0; i < bench_list.length; i += 1) {
+        const item = bench_list[i];
+        if (!item || typeof item !== "object") continue;
+        const champ_id = Number(item.championId) || 0;
+        if (champ_id <= 0) continue;
+        const pos = compute_bench_coords(i);
+        const tier_html = render_tier_icon(item.tier, "is-sm");
+        const rate_text = format_win_rate(item.winRate);
+        const tone = tier_class(item.tier);
+        const is_better = item.betterThanSelf === true;
+        const up_html = is_better ? '<span class="mayhem-co-up" aria-hidden="true">▲</span>' : "";
+        const better_cls = is_better ? " is-better" : "";
+        parts.push(
+          `<div class="mayhem-co-bchip${better_cls}" data-overlay-bench="${champ_id}" data-pos-x="${pos.left.toFixed(2)}" data-pos-y="${pos.top.toFixed(2)}">${tier_html}<span class="${tone}">${escape_html(rate_text)}</span>${up_html}</div>`,
+        );
+      }
+
+      const team_list = Array.isArray(payload.team) ? payload.team.slice(0, MAX_TEAM_SLOTS) : [];
+      for (let i = 0; i < team_list.length; i += 1) {
+        const member = team_list[i];
+        if (!member || typeof member !== "object") continue;
+        const champ_id = Number(member.championId) || 0;
+        if (champ_id <= 0) continue;
+        const pos = compute_team_coords(i, team_list.length);
+        const tier_html = render_tier_icon(member.tier, "is-md");
+        const rate_text = format_win_rate(member.winRate);
+        const tone = tier_class(member.tier);
+        const rank = Number(member.rank);
+        const rank_html = Number.isInteger(rank) && rank > 0
+          ? `<span class="mayhem-co-rank">#${rank}</span>`
+          : "";
+        const self_cls = member.isSelf === true ? " is-self" : "";
+        parts.push(
+          `<div class="mayhem-co-tchip${self_cls}" data-overlay-team="${champ_id}" data-overlay-self="${member.isSelf === true ? "true" : "false"}" data-pos-x="${pos.left.toFixed(2)}" data-pos-y="${pos.top.toFixed(2)}">${tier_html}<span class="${tone}">${escape_html(rate_text)}</span>${rank_html}</div>`,
+        );
+      }
+      return parts.join("");
+    }
+
+    function render_style_item(style) {
+      if (!style || typeof style !== "object") return "";
+      const kind = style.kind === "topWinRate" || style.kind === "topGames" ? style.kind : "";
+      if (!kind) return "";
+      const is_top = kind === "topWinRate";
+      const label = STYLE_LABELS[kind];
+      const name_html = escape_html(String(style.name || label));
+      const wr_html = escape_html(format_win_rate(style.winRate));
+      const games_text = format_games(style.games);
+      const augments = Array.isArray(style.augments) ? style.augments.slice(0, 3) : [];
+      const augs_html = augments.map((aug, index) => {
+        const plus = index > 0 ? '<span class="mayhem-co-sep-mark">+</span>' : "";
+        const safe_icon = safe_same_origin_url(aug?.iconPath);
+        const aug_name = String(aug?.name || "");
+        const initial = escape_html(aug_name.slice(0, 1) || "海");
+        const core_cls = aug?.core === true ? " is-core" : "";
+        const inner = safe_icon
+          ? `<img src="${escape_html(safe_icon)}" alt="${escape_html(aug_name)}" decoding="async">`
+          : `<span>${initial}</span>`;
+        return `${plus}<span class="mayhem-co-aug${core_cls}">${inner}</span>`;
+      }).join("");
+      const core_items = Array.isArray(style.coreItems) ? style.coreItems.slice(0, 3) : [];
+      const items_html = core_items.map((raw_id) => {
+        const url = item_icon_url(raw_id);
+        if (!url) return "";
+        return `<span class="mayhem-co-item"><img src="${escape_html(url)}" alt="${escape_html(String(raw_id))}" decoding="async"></span>`;
+      }).filter(Boolean).join("");
+      const arrow_html = augs_html && items_html ? '<span class="mayhem-co-sep-mark">→</span>' : "";
+      const items_wrap = items_html ? `<span class="mayhem-co-items">${items_html}</span>` : "";
+      const games_html = games_text ? `<span class="mayhem-co-games">${escape_html(games_text)}</span>` : "";
+      const top_cls = is_top ? " is-top" : "";
+      const tag_cls = is_top ? "is-top" : "is-games";
+      return `<article class="mayhem-co-style${top_cls}" data-overlay-style-kind="${kind}"><div class="mayhem-co-style-head"><span class="mayhem-co-tag ${tag_cls}">${label}</span><span class="mayhem-co-style-name">${name_html}</span><span class="mayhem-co-style-wr">${wr_html}</span></div><div class="mayhem-co-style-body">${augs_html}${arrow_html}${items_wrap}${games_html}</div></article>`;
+    }
+
+    function render_panel_html(payload) {
+      const blocks = [];
+      const team_list = Array.isArray(payload.team) ? payload.team : [];
+      const self_id = Number(payload.selfChampionId) || 0;
+      const self_member = team_list.find((m) => m?.isSelf === true)
+        || (self_id > 0 ? team_list.find((m) => Number(m?.championId) === self_id) : null)
+        || null;
+
+      // 1. 当前英雄
+      let current_body = '<p class="mayhem-co-empty">尚未选定英雄</p>';
+      if (self_id > 0) {
+        const self_name = String(payload.selfChampionName || self_member?.name || `英雄 ${self_id}`);
+        const self_icon = payload.selfChampionIcon || self_member?.iconUrl || "";
+        const self_tier = self_member?.tier || "";
+        const self_rate = format_win_rate(self_member?.winRate);
+        const self_rank = Number(self_member?.rank);
+        const rank_html = Number.isInteger(self_rank) && self_rank > 0
+          ? `<span class="mayhem-co-rank">排名 #${self_rank}</span>`
+          : "";
+        current_body = `<div class="mayhem-co-me-head">${render_avatar(self_icon, self_name, "is-hero")}<div class="mayhem-co-me-copy"><strong class="mayhem-co-me-name">${escape_html(self_name)}</strong>${rank_html}</div><div class="mayhem-co-me-metric">${render_tier_icon(self_tier, "is-lg")}<b class="mayhem-co-me-rate ${tier_class(self_tier)}">${escape_html(self_rate)}</b></div></div>`;
+      }
+      blocks.push(`<div class="mayhem-co-block" data-overlay-current><h4 class="mayhem-co-heading">当前英雄</h4>${current_body}</div>`);
+
+      // 2. 团队强度（D10：insight.team 为 null 或缺少有效百分位时整块不显示；不显示五人贡献与预估胜率）
+      const team_strength = payload.insight?.team || null;
+      const raw_pct = Number(team_strength?.percentile);
+      if (team_strength && Number.isFinite(raw_pct) && (normalize_tier(team_strength.tier) || team_strength.label)) {
+        const pct_clamped = Math.max(0, Math.min(100, raw_pct));
+        const pct_round = Math.round(pct_clamped);
+        const t_tier = normalize_tier(team_strength.tier);
+        const t_label = String(team_strength.label || "中等");
+        let duo_html = "";
+        const duo = team_strength.duo;
+        if (duo && Number(duo.championA) > 0 && Number(duo.championB) > 0 && Number.isFinite(Number(duo.delta))) {
+          const name_a = String(duo.nameA || `英雄 ${duo.championA}`);
+          const name_b = String(duo.nameB || `英雄 ${duo.championB}`);
+          const delta_text = format_delta_pct(duo.delta);
+          duo_html = `<div class="mayhem-co-duo" data-overlay-duo><span class="mayhem-co-duo-icons">${render_avatar(duo.iconUrlA, name_a, "is-duo")}${render_avatar(duo.iconUrlB, name_b, "is-duo")}</span><span>双人协同</span><b class="mayhem-co-duo-delta">${escape_html(delta_text)}</b></div>`;
+        }
+        const meter_html = `<div class="mayhem-co-meter"><div class="mayhem-co-meter-track"><span class="mayhem-co-meter-fill" data-bar-width="${pct_clamped.toFixed(1)}"></span></div><div class="mayhem-co-meter-scale"><span>弱</span><span>强</span></div></div>`;
+        const team_body = `<div class="mayhem-co-team-row">${render_tier_icon(t_tier, "is-lg")}<div class="mayhem-co-team-val"><strong class="mayhem-co-team-label ${tier_class(t_tier)}">${escape_html(t_label)}</strong><span class="mayhem-co-team-pct">强于 <b>${pct_round}%</b> 的阵容</span></div>${meter_html}</div>${duo_html}`;
+        blocks.push(`<div class="mayhem-co-block" data-overlay-team-strength><h4 class="mayhem-co-heading">团队强度</h4>${team_body}</div>`);
+      }
+
+      // 3. 备选席 / 可选英雄更强提示
+      const best_swap = payload.insight?.bestSwap || null;
+      if (best_swap && Number(best_swap.championId) > 0 && Number(best_swap.championId) !== self_id) {
+        const swap_name = String(best_swap.name || `英雄 ${best_swap.championId}`);
+        const swap_tier = normalize_tier(best_swap.tier);
+        const swap_rate = format_win_rate(best_swap.winRate);
+        const swap_title = payload.candidateSource === "subset" ? "可选英雄更强" : "备选席更强";
+        let lift_text = format_delta_pct(best_swap.deltaWinRate);
+        if (!lift_text && Number.isFinite(Number(best_swap.teamPercentile))) {
+          lift_text = `强于 ${Math.round(Math.max(0, Math.min(100, Number(best_swap.teamPercentile))))}%`;
+        }
+        const stat_html = swap_tier || swap_rate !== "—"
+          ? `<span class="mayhem-co-swap-stat">${render_tier_icon(swap_tier, "is-sm")}<span class="${tier_class(swap_tier)}">${escape_html(swap_rate)}</span></span>`
+          : "";
+        blocks.push(
+          `<div class="mayhem-co-block" data-overlay-swap><h4 class="mayhem-co-heading">${swap_title}</h4><div class="mayhem-co-swap">${render_avatar(best_swap.iconUrl, swap_name, "is-swap")}<div class="mayhem-co-swap-copy"><strong class="mayhem-co-swap-name">${escape_html(swap_name)}</strong>${stat_html}</div><span class="mayhem-co-swap-lift">${escape_html(lift_text)}</span></div></div>`,
+        );
+      }
+
+      // 4. 海克斯流派（仅最高胜率、最高场次两套）
+      const styles = Array.isArray(payload.styles)
+        ? payload.styles.filter((s) => s?.kind === "topWinRate" || s?.kind === "topGames").slice(0, 2)
+        : [];
+      const style_cards = styles.map(render_style_item).filter(Boolean).join("");
+      let written_html = "";
+      if (payload.itemSetWritten === true) {
+        written_html = '<div class="mayhem-co-written" data-overlay-written><span class="mayhem-co-written-mark">✓</span><span>方案已写入游戏商店</span></div>';
+      } else if (payload.autoWriteEnabled === true) {
+        written_html = '<div class="mayhem-co-written" data-overlay-auto-write><span class="mayhem-co-written-mark">✓</span><span>已开启自动写入商店方案</span></div>';
+      }
+      if (style_cards || written_html) {
+        const list_html = style_cards ? `<div class="mayhem-co-styles">${style_cards}</div>` : "";
+        blocks.push(`<div class="mayhem-co-block" data-overlay-styles><h4 class="mayhem-co-heading">海克斯流派</h4>${list_html}${written_html}</div>`);
+      }
+
+      return `<aside class="mayhem-co-panel" data-overlay-panel aria-label="海斗选人面板">${blocks.join('<div class="mayhem-co-sep"></div>')}</aside>`;
+    }
+
+    function clear_stage() {
+      const stage = resolve_stage();
+      if (!stage) return;
+      stage.innerHTML = "";
+      stage.hidden = true;
+    }
+
+    function render(payload) {
+      latest_payload = payload || null;
+      const stage = resolve_stage();
+      if (!stage || disposed) return "";
+      if (!payload || typeof payload !== "object" || payload.type !== "champ-select" || payload.visible !== true || payload.foreground === false) {
+        clear_stage();
+        return "";
+      }
+      const settings = resolve_settings(payload);
+      if (!settings.roster && !settings.panel) {
+        clear_stage();
+        return "";
+      }
+      update_scale(stage, payload);
+      const roster_html = settings.roster ? render_roster_html(payload) : "";
+      const panel_html = settings.panel ? render_panel_html(payload) : "";
+      const markup = `${roster_html}${panel_html}`;
+      stage.innerHTML = markup;
+      stage.hidden = !markup;
+      apply_dynamic_layout(stage);
+      return markup;
+    }
+
+    function on_resize() {
+      if (disposed || !latest_payload) return;
+      const stage = resolve_stage();
+      if (stage && !stage.hidden) {
+        update_scale(stage, latest_payload);
+      }
+    }
+
+    function mount() {
+      if (disposed) return;
+      if (!resize_bound && typeof root.addEventListener === "function") {
+        resize_bound = true;
+        root.addEventListener("resize", on_resize);
+      }
+      if (!unsubscribe && typeof root.mayhemOverlay?.onUpdate === "function") {
+        unsubscribe = root.mayhemOverlay.onUpdate((payload) => {
+          render(payload);
+        });
+      }
+    }
+
+    function dispose() {
+      if (disposed) return;
+      disposed = true;
+      if (typeof unsubscribe === "function") {
+        unsubscribe();
+        unsubscribe = null;
+      }
+      if (resize_bound && typeof root.removeEventListener === "function") {
+        resize_bound = false;
+        root.removeEventListener("resize", on_resize);
+      }
+      clear_stage();
+    }
+
+    return {
+      mount,
+      render,
+      clear: clear_stage,
+      dispose,
+      resolveSettings: resolve_settings,
+      computeBenchCoords: compute_bench_coords,
+      computeTeamCoords: compute_team_coords,
+    };
+  }
+
+  const instance = create_instance(default_root);
+  instance.create = create_instance;
+  return instance;
+});

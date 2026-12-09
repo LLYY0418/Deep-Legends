@@ -22,8 +22,11 @@
   const STYLE_CACHE_TTL_MS = 30 * 60 * 1000;
   const STYLE_RETRY_BACKOFF_MS = 30000;
   const CHAMP_SELECT_RETRY_BACKOFF_MS = 15000;
+  const RUNTIME_STATE_TTL_MS = 15000;
+  const RUNTIME_STATE_RETRY_BACKOFF_MS = 30000;
   const FETCH_TIMEOUT_MS = 15000;
   const CHAMP_SELECT_MODULE_NAME = "mayhem-champ-select";
+  const RUNTIME_ACTIVE_PHASES = new Set(["ChampSelect", "GameStart", "InProgress", "Reconnect"]);
   const STYLE_LABELS = Object.freeze({
     topWinRate: "最高胜率",
     topGames: "最高场次",
@@ -52,6 +55,27 @@
     let champ_select_flight = null;
     let champ_select_failed_at = 0;
     let last_assist_render_event = null;
+    let runtime_state = {
+      status: "idle",
+      phase: "",
+      game_id: 0,
+      windowMode: "unknown",
+      windowModeRaw: -1,
+      exclusiveFullscreen: false,
+      recognizerState: "off",
+      overlayMode: "log-only",
+      fetched_at: 0,
+    };
+    let runtime_state_flight = null;
+    let borderless_state = {
+      game_id: 0,
+      status: "idle",
+      message: "",
+      effectiveNextGame: false,
+      fileSkipped: "",
+      request_seq: 0,
+    };
+    let borderless_flight = null;
     let disposed = false;
 
     function get_host() {
@@ -158,6 +182,13 @@
         return Boolean(root.mayhemAssistEnabled("champSelectPanel"));
       }
       return true;
+    }
+
+    function is_augment_cards_enabled() {
+      if (typeof root.mayhemAssistEnabled === "function") {
+        return Boolean(root.mayhemAssistEnabled("augmentCards"));
+      }
+      return false;
     }
 
     function resolve_champion_id(data, target) {
@@ -678,6 +709,271 @@
       return `<footer class="recommendation-action mayhem-styles-action"><div class="mayhem-styles-action-copy"><strong>游戏装备方案</strong><span class="mayhem-styles-status${status_class}" data-mayhem-apply-status="${escape_html(status)}" role="status" aria-live="polite">${escape_html(status_text)}</span>${auto_write_html}</div><div class="mayhem-styles-action-controls"><button class="button button-primary mayhem-apply-item-sets" type="button" data-mayhem-apply-item-sets="${champion_id}"${button_attrs}>${button_label}</button></div></footer>`;
     }
 
+    function is_runtime_active_phase(data) {
+      return Boolean(data && RUNTIME_ACTIVE_PHASES.has(String(data.phase || "")));
+    }
+
+    function sync_borderless_scope(data) {
+      const next_game_id = Number(data?.gameId) || 0;
+      if (borderless_state.game_id === next_game_id) return;
+      borderless_state = {
+        game_id: next_game_id,
+        status: "idle",
+        message: "",
+        effectiveNextGame: false,
+        fileSkipped: "",
+        request_seq: borderless_state.request_seq + 1,
+      };
+    }
+
+    // 按需读取 GET /api/mayhem/runtime-state，检测当前是否处于独占全屏；仅在局内卡片开关开启且处于海斗对局阶段时拉取。
+    function ensure_runtime_state(data, force = false) {
+      if (disposed || !is_augment_cards_enabled() || !is_runtime_active_phase(data)) {
+        return Promise.resolve(null);
+      }
+      const phase = String(data.phase || "");
+      const game_id = Number(data.gameId) || 0;
+      const now = Date.now();
+      const same_scope = runtime_state.phase === phase && runtime_state.game_id === game_id;
+      if (!force && same_scope) {
+        if (runtime_state.status === "ready" && now - runtime_state.fetched_at < RUNTIME_STATE_TTL_MS) {
+          return Promise.resolve(runtime_state);
+        }
+        if (runtime_state.status === "error" && now - runtime_state.fetched_at < RUNTIME_STATE_RETRY_BACKOFF_MS) {
+          return Promise.resolve(runtime_state);
+        }
+      }
+      if (runtime_state_flight) return runtime_state_flight;
+      const fetch_fn = get_fetch();
+      if (typeof fetch_fn !== "function") return Promise.resolve(null);
+
+      const task = fetch_with_timeout(
+        "/api/mayhem/runtime-state",
+        {
+          credentials: "same-origin",
+          headers: { Accept: "application/json" },
+        },
+        FETCH_TIMEOUT_MS,
+      )
+        .then(async (response) => {
+          if (!response || !response.ok) {
+            const status_code = Number(response?.status) || 0;
+            const error = new Error(`mayhem runtime-state http ${status_code}`);
+            error.httpStatus = status_code;
+            throw error;
+          }
+          const payload = await response.json();
+          const prev_exclusive = runtime_state.exclusiveFullscreen === true;
+          const next_exclusive = payload?.exclusiveFullscreen === true;
+          const had_stale_error = !next_exclusive && borderless_state.status === "error";
+          if (had_stale_error) {
+            borderless_state = {
+              ...borderless_state,
+              status: "idle",
+              message: "",
+            };
+          }
+          runtime_state = {
+            status: "ready",
+            phase,
+            game_id,
+            windowMode: String(payload?.windowMode || "unknown"),
+            windowModeRaw: Number.isFinite(Number(payload?.windowModeRaw)) ? Number(payload.windowModeRaw) : -1,
+            exclusiveFullscreen: next_exclusive,
+            recognizerState: String(payload?.recognizerState || "off"),
+            overlayMode: String(payload?.overlayMode || "log-only"),
+            fetched_at: Date.now(),
+          };
+          if (!disposed && is_augment_cards_enabled() && (prev_exclusive !== next_exclusive || had_stale_error)) {
+            notify_update("mayhem-runtime-state");
+          }
+          return runtime_state;
+        })
+        .catch(() => {
+          runtime_state = {
+            ...runtime_state,
+            status: "error",
+            phase,
+            game_id,
+            fetched_at: Date.now(),
+          };
+          return runtime_state;
+        })
+        .finally(() => {
+          if (runtime_state_flight === task) runtime_state_flight = null;
+        });
+
+      runtime_state_flight = task;
+      return task;
+    }
+
+    function map_borderless_error_message(status_code, body) {
+      const code = String(body?.error || "").trim();
+      if (status_code === 401) return "切换失败：页面会话已过期，请刷新页面";
+      if (status_code === 403 || code === "licenseInvalid") return "切换失败：授权已失效";
+      if (status_code === 409 || code === "clientUnavailable") return "切换失败：未连接客户端";
+      if (status_code === 502) return "切换失败：客户端设置写入失败";
+      if (status_code === 400) return "切换失败：请求无效";
+      return "切换失败：请求异常";
+    }
+
+    function map_borderless_success_message(body) {
+      const next_game = body?.effectiveNextGame === true;
+      const skipped = String(body?.fileSkipped || "").trim();
+      if (next_game && skipped === "read_only") {
+        return "已切换为无边框，配置文件为只读，下局生效";
+      }
+      if (next_game) {
+        return "已切换为无边框，下局生效";
+      }
+      if (skipped === "read_only") {
+        return "已切换为无边框，配置文件为只读未同步";
+      }
+      return "已切换为无边框";
+    }
+
+    // 严格仅由用户点击「切换为无边框」按钮触发，不接入任何后台阶段监听或自动调用。
+    async function switch_to_borderless() {
+      if (disposed) return null;
+      if (borderless_flight) return borderless_flight;
+      const active_data = last_context?.data || get_host().state?.live;
+      sync_borderless_scope(active_data);
+
+      const fetch_fn = get_fetch();
+      if (typeof fetch_fn !== "function") {
+        borderless_state = {
+          ...borderless_state,
+          status: "error",
+          message: "切换失败：请求异常",
+        };
+        notify_update("mayhem-borderless");
+        return null;
+      }
+
+      const seq = borderless_state.request_seq + 1;
+      const game_id = borderless_state.game_id;
+      borderless_state = {
+        game_id,
+        status: "switching",
+        message: "正在切换为无边框…",
+        effectiveNextGame: false,
+        fileSkipped: "",
+        request_seq: seq,
+      };
+      notify_update("mayhem-borderless");
+
+      const task = fetch_with_timeout(
+        "/api/mayhem/window-mode/borderless",
+        {
+          method: "POST",
+          credentials: "same-origin",
+          headers: {
+            Accept: "application/json",
+            "Content-Type": "application/json",
+          },
+          body: "{}",
+        },
+        FETCH_TIMEOUT_MS,
+      )
+        .then(async (response) => {
+          let body = null;
+          try {
+            body = await response.json();
+          } catch (_) {
+            body = null;
+          }
+          if (disposed || borderless_state.request_seq !== seq) {
+            return body;
+          }
+          if (!response || !response.ok) {
+            const status_code = Number(response?.status) || 0;
+            borderless_state = {
+              ...borderless_state,
+              status: "error",
+              message: map_borderless_error_message(status_code, body),
+            };
+            root.reportFlowDiagnostic?.("mayhem_window_mode_borderless_client", "failed", {
+              endpoint: "mayhem-window-mode-borderless",
+              httpStatus: status_code,
+              errorKind: status_code === 401 ? "unauthorized" : status_code === 409 ? "client_unavailable" : status_code === 403 ? "license_invalid" : "http",
+            });
+            return body;
+          }
+          const effective_next_game = body?.effectiveNextGame === true;
+          const file_skipped = String(body?.fileSkipped || "").trim();
+          runtime_state = {
+            ...runtime_state,
+            status: "ready",
+            windowMode: String(body?.windowMode || "borderless"),
+            windowModeRaw: Number.isFinite(Number(body?.windowModeRaw)) ? Number(body.windowModeRaw) : 2,
+            exclusiveFullscreen: false,
+            fetched_at: Date.now(),
+          };
+          borderless_state = {
+            ...borderless_state,
+            status: "success",
+            message: map_borderless_success_message(body),
+            effectiveNextGame: effective_next_game,
+            fileSkipped: file_skipped,
+          };
+          return body;
+        })
+        .catch((error) => {
+          if (disposed || borderless_state.request_seq !== seq) {
+            return null;
+          }
+          const is_timeout = Boolean(error?.isTimeout || error?.errorKind === "timeout");
+          borderless_state = {
+            ...borderless_state,
+            status: "error",
+            message: is_timeout ? "切换失败：请求超时，请重试" : "切换失败：请求异常",
+          };
+          root.reportFlowDiagnostic?.("mayhem_window_mode_borderless_client", "failed", {
+            endpoint: "mayhem-window-mode-borderless",
+            httpStatus: 0,
+            errorKind: is_timeout ? "timeout" : "network",
+          });
+          return null;
+        })
+        .finally(() => {
+          if (borderless_flight === task) borderless_flight = null;
+          if (!disposed && borderless_state.request_seq === seq) {
+            notify_update("mayhem-borderless");
+          }
+        });
+
+      borderless_flight = task;
+      return task;
+    }
+
+    // 独占全屏提示与「切换为无边框」操作条（仅限必要操作提示与错误/结果，不加口径与免责文字）。
+    function render_fullscreen_banner(data) {
+      if (!is_augment_cards_enabled() || !is_runtime_active_phase(data)) return "";
+      sync_borderless_scope(data);
+      if (borderless_state.status !== "switching" && borderless_state.status !== "success") {
+        void ensure_runtime_state(data);
+      }
+      const is_exclusive = runtime_state.status === "ready" && runtime_state.exclusiveFullscreen === true;
+      const status = borderless_state.status;
+      if (!is_exclusive && status === "idle") return "";
+
+      const banner_tone = status === "success" ? " is-success" : status === "error" ? " is-error" : "";
+      const is_switching = status === "switching";
+      const headline = status === "success" ? borderless_state.message : "当前为独占全屏，叠加窗不可见";
+      const sub_copy = status === "error" || status === "switching"
+        ? `<span class="mayhem-fullscreen-status${status === "error" ? " is-error" : " is-switching"}" data-mayhem-borderless-status="${escape_html(status)}" role="status" aria-live="polite">${escape_html(borderless_state.message)}</span>`
+        : status === "success"
+          ? `<span class="mayhem-fullscreen-status is-success" data-mayhem-borderless-status="success" role="status" aria-live="polite">${escape_html(borderless_state.message)}</span>`
+          : "";
+      const copy_html = status === "success"
+        ? `<div class="mayhem-fullscreen-copy"><strong>无边框模式</strong>${sub_copy}</div>`
+        : `<div class="mayhem-fullscreen-copy"><strong>${escape_html(headline)}</strong>${sub_copy}</div>`;
+      const action_html = status === "success"
+        ? ""
+        : `<div class="mayhem-fullscreen-controls"><button class="button button-primary mayhem-switch-borderless" type="button" data-mayhem-switch-borderless${is_switching ? ' disabled aria-busy="true"' : ""}>${is_switching ? "切换中…" : "切换为无边框"}</button></div>`;
+      return `<section class="mayhem-fullscreen-banner${banner_tone}" data-mayhem-fullscreen-banner data-mayhem-borderless-state="${escape_html(status)}" role="region" aria-label="显示模式提示">${copy_html}${action_html}</section>`;
+    }
+
     function render_champ_select_part(data, target) {
       if (data?.phase !== "ChampSelect") return "";
       if (!is_champ_select_roster_enabled() && !is_champ_select_panel_enabled()) return "";
@@ -695,25 +991,27 @@
         const scope_key = resolve_scope_key(data, champion_id);
         sync_apply_scope(scope_key, champion_id);
       }
+      const fullscreen_html = render_fullscreen_banner(data);
       const champ_select_html = render_champ_select_part(data, target);
-      if (!is_live_styles_enabled()) return champ_select_html;
-      if (champion_id <= 0) return champ_select_html;
+      const prefix_html = `${fullscreen_html}${champ_select_html}`;
+      if (!is_live_styles_enabled()) return prefix_html;
+      if (champion_id <= 0) return prefix_html;
 
       const cached = style_cache.get(champion_id);
       if (!cached
         || (cached.status === "ready" && !is_ready_style_fresh(cached))
         || (cached.status === "error" && Date.now() - cached.fetched_at >= STYLE_RETRY_BACKOFF_MS)) {
         void ensure_styles(champion_id);
-        return champ_select_html;
+        return prefix_html;
       }
-      if (cached.status !== "ready" || !cached.styles.length) return champ_select_html;
+      if (cached.status !== "ready" || !cached.styles.length) return prefix_html;
 
       const cards_html = cached.styles.map((style) => render_style_card(style)).join("");
       const count_text = `${cached.styles.length} 套流派`;
       const footer_html = render_action_footer(champion_id, cached.styles);
       const styles_html = `<section class="live-augment-recommendations is-hextech mayhem-styles-section" data-mayhem-styles data-champion-id="${champion_id}" aria-label="海克斯流派"><header class="mayhem-styles-header"><h3>海克斯流派</h3><span class="mayhem-styles-count">${escape_html(count_text)}</span></header><div class="mayhem-styles-grid" data-style-count="${cached.styles.length}">${cards_html}</div>${footer_html}</section>`;
 
-      return `${champ_select_html}${styles_html}`;
+      return `${prefix_html}${styles_html}`;
     }
 
     function mount(container, data, target) {
@@ -766,6 +1064,11 @@
     }
 
     function on_document_click(event) {
+      const borderless_button = event?.target?.closest?.("[data-mayhem-switch-borderless]");
+      if (borderless_button && !borderless_button.disabled) {
+        void switch_to_borderless();
+        return;
+      }
       const button = event?.target?.closest?.("[data-mayhem-apply-item-sets]");
       if (!button || button.disabled) return;
       const champion_id = Number(button.getAttribute("data-mayhem-apply-item-sets")) || 0;
@@ -774,6 +1077,20 @@
 
     function on_assist_changed(event) {
       if (disposed) return;
+      if (!is_augment_cards_enabled()) {
+        runtime_state = {
+          ...runtime_state,
+          status: "idle",
+          exclusiveFullscreen: false,
+          fetched_at: 0,
+        };
+        borderless_state = {
+          ...borderless_state,
+          status: "idle",
+          message: "",
+          request_seq: borderless_state.request_seq + 1,
+        };
+      }
       const host = get_host();
       // 若选人模块已为同一开关切换事件触发过宿主重绘，仅更新独立容器并执行兜底清理，合并为单次 renderLive。
       const handled_by_cs = Boolean(event && root.deepLegendsMayhemChampSelect?.hasHandledAssistEvent?.(event));
@@ -796,6 +1113,20 @@
           remove_section_and_clear_cache(section);
         }
       }
+      if (!is_augment_cards_enabled() && root.document?.querySelectorAll) {
+        for (const banner of root.document.querySelectorAll("[data-mayhem-fullscreen-banner]")) {
+          remove_section_and_clear_cache(banner);
+        }
+      }
+    }
+
+    function on_gameflow() {
+      if (disposed) return;
+      runtime_state.fetched_at = 0;
+      const active_data = get_host().state?.live || last_context?.data;
+      if (is_augment_cards_enabled() && is_runtime_active_phase(active_data)) {
+        void ensure_runtime_state(active_data, true);
+      }
     }
 
     // 后端海斗数据版本变更时失效流派缓存，并按需触发重拉刷新。
@@ -817,11 +1148,13 @@
       root.document?.removeEventListener?.("click", on_document_click);
       root.removeEventListener?.("deep-legends:mayhem-assist-changed", on_assist_changed);
       root.removeEventListener?.("deep-legends:mayhem-data-changed", on_mayhem_data_changed);
+      root.removeEventListener?.("deep-legends:gameflow", on_gameflow);
     }
 
     root.document?.addEventListener?.("click", on_document_click);
     root.addEventListener?.("deep-legends:mayhem-assist-changed", on_assist_changed);
     root.addEventListener?.("deep-legends:mayhem-data-changed", on_mayhem_data_changed);
+    root.addEventListener?.("deep-legends:gameflow", on_gameflow);
     root.addEventListener?.("deep-legends:dispose", dispose, { once: true });
 
     const api = {
@@ -831,6 +1164,9 @@
       ensureStyles: ensure_styles,
       getStylesState: get_styles_state,
       getApplyState: get_apply_state,
+      ensureRuntimeState: ensure_runtime_state,
+      getRuntimeState: () => ({ ...runtime_state }),
+      switchToBorderless: switch_to_borderless,
       renderStyleCard: render_style_card,
       normalizeStyles: normalize_styles,
       formatWinRate: format_win_rate,
