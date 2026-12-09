@@ -222,7 +222,7 @@ func (w *nonFlushWriter) Header() http.Header {
 	}
 	return w.header
 }
-func (w *nonFlushWriter) WriteHeader(code int)      { w.code = code }
+func (w *nonFlushWriter) WriteHeader(code int)        { w.code = code }
 func (w *nonFlushWriter) Write(p []byte) (int, error) { return w.body.Write(p) }
 
 func TestR325W3T13OverlayStreamRouteAuthAndHeaders(t *testing.T) {

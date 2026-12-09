@@ -184,9 +184,9 @@ func TestR325W3T14InternalSwitchEnabledEndToEndCallbackToSSE(t *testing.T) {
 
 	// 2. 搭建可控识别子进程管道 + 真实 SSE 服务 + 英雄查表与高 DPI 游戏窗探测，验证全链路。
 	var (
-		mu        sync.Mutex
-		shouldRun = true
-		reason    = "mayhem-in-progress"
+		mu          sync.Mutex
+		shouldRun   = true
+		reason      = "mayhem-in-progress"
 		activeProcs []*r325T11FakePipeProc
 	)
 	var heroLoadCalls atomic.Int32

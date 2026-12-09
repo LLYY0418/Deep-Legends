@@ -22,14 +22,14 @@ const r325WindowModeJSON = "{\r\n  \"files\": [{\"name\":\"Game.cfg\", \"section
 const r325WindowModeINI = "; untouched\r\n[General]\r\n  WindowMode = 0  ; fullscreen\r\nCameraMode=2\r\n[HUD]\r\nWindowMode=0\r\n"
 
 type r325T9LCUFixture struct {
-	mu           sync.Mutex
-	app          *app
-	client       *LCUClient
-	installRoot  string
-	configRoot   string
-	persisted    string
-	gameCfg      string
-	lcuSettings  map[string]map[string]any
+	mu             sync.Mutex
+	app            *app
+	client         *LCUClient
+	installRoot    string
+	configRoot     string
+	persisted      string
+	gameCfg        string
+	lcuSettings    map[string]map[string]any
 	wrapGameCfg    bool
 	phase          string
 	phaseSeq       []string // 非空时按调用次序依次返回对应阶段（超出长度复用最后一项）
@@ -303,77 +303,77 @@ func TestR325W3T9WindowModeParsingAndClassification(t *testing.T) {
 		wantHeuristic bool
 	}{
 		{
-			name: "最小化返回unknown且不判独占",
+			name:   "最小化返回unknown且不判独占",
 			client: mon1080, monitor: mon1080, exStyle: mayhemWinExStyleTopmost, minimized: true, foreground: true, d3dExclusive: true, qunsKnown: true,
 			wantMode: MayhemWindowModeUnknown, wantRaw: -1, wantExcl: false, wantHeuristic: false,
 		},
 		{
-			name: "无效矩形返回unknown",
+			name:   "无效矩形返回unknown",
 			client: MayhemWindowRect{}, monitor: mon1080, foreground: true, d3dExclusive: true, qunsKnown: true,
 			wantMode: MayhemWindowModeUnknown, wantRaw: -1, wantExcl: false, wantHeuristic: false,
 		},
 		{
-			name: "规则1_SHQUNS明确D3D独占全屏且前台",
+			name:   "规则1_SHQUNS明确D3D独占全屏且前台",
 			client: mon1080, monitor: mon1080, foreground: true, d3dExclusive: true, qunsKnown: true,
 			wantMode: MayhemWindowModeFullscreen, wantRaw: 0, wantExcl: true, wantHeuristic: false,
 		},
 		{
-			name: "规则1_SHQUNS明确非全屏+TOPMOST判无边框而非独占",
+			name:   "规则1_SHQUNS明确非全屏+TOPMOST判无边框而非独占",
 			client: mon1080, monitor: mon1080, exStyle: mayhemWinExStyleTopmost, foreground: true, d3dExclusive: false, qunsKnown: true,
 			wantMode: MayhemWindowModeBorderless, wantRaw: 2, wantExcl: false, wantHeuristic: false,
 		},
 		{
-			name: "规则2_双屏后台未最小化+TOPMOST+SHQUNS不可用不判独占",
+			name:   "规则2_双屏后台未最小化+TOPMOST+SHQUNS不可用不判独占",
 			client: mon1080, monitor: mon1080, exStyle: mayhemWinExStyleTopmost, minimized: false, foreground: false, d3dExclusive: false, qunsKnown: false,
 			wantMode: MayhemWindowModeBorderless, wantRaw: 2, wantExcl: false, wantHeuristic: false,
 		},
 		{
-			name: "规则2_双屏后台未最小化+TOPMOST+SHQUNS报其他应用D3D全屏不判独占",
+			name:   "规则2_双屏后台未最小化+TOPMOST+SHQUNS报其他应用D3D全屏不判独占",
 			client: mon1080, monitor: mon1080, exStyle: mayhemWinExStyleTopmost, minimized: false, foreground: false, d3dExclusive: true, qunsKnown: true,
 			wantMode: MayhemWindowModeBorderless, wantRaw: 2, wantExcl: false, wantHeuristic: false,
 		},
 		{
-			name: "规则2_双屏后台未最小化+TOPMOST+SHQUNS明确非全屏不判独占",
+			name:   "规则2_双屏后台未最小化+TOPMOST+SHQUNS明确非全屏不判独占",
 			client: mon1080, monitor: mon1080, exStyle: mayhemWinExStyleTopmost, minimized: false, foreground: false, d3dExclusive: false, qunsKnown: true,
 			wantMode: MayhemWindowModeBorderless, wantRaw: 2, wantExcl: false, wantHeuristic: false,
 		},
 		{
-			name: "规则3_SHQUNS不可用+前台铺满带WS_EX_TOPMOST走启发式判独占",
+			name:   "规则3_SHQUNS不可用+前台铺满带WS_EX_TOPMOST走启发式判独占",
 			client: mon1080, monitor: mon1080, exStyle: mayhemWinExStyleTopmost, foreground: true, d3dExclusive: false, qunsKnown: false,
 			wantMode: MayhemWindowModeFullscreen, wantRaw: 0, wantExcl: true, wantHeuristic: true,
 		},
 		{
-			name: "规则3_SHQUNS不可用+前台铺满无TOPMOST判无边框",
+			name:   "规则3_SHQUNS不可用+前台铺满无TOPMOST判无边框",
 			client: mon1080, monitor: mon1080, foreground: true, d3dExclusive: false, qunsKnown: false,
 			wantMode: MayhemWindowModeBorderless, wantRaw: 2, wantExcl: false, wantHeuristic: false,
 		},
 		{
-			name: "带WS_CAPTION即使带TOPMOST也判窗口化",
+			name:   "带WS_CAPTION即使带TOPMOST也判窗口化",
 			client: MayhemWindowRect{X: 100, Y: 80, W: 1600, H: 900}, monitor: mon1080, style: mayhemWinStyleCaption, exStyle: mayhemWinExStyleTopmost, foreground: true, qunsKnown: false,
 			wantMode: MayhemWindowModeWindowed, wantRaw: 1, wantExcl: false, wantHeuristic: false,
 		},
 		{
-			name: "带WS_THICKFRAME即使铺满带TOPMOST也判窗口化",
+			name:   "带WS_THICKFRAME即使铺满带TOPMOST也判窗口化",
 			client: mon1080, monitor: mon1080, style: mayhemWinStyleThickFrame, exStyle: mayhemWinExStyleTopmost, foreground: true, qunsKnown: false,
 			wantMode: MayhemWindowModeWindowed, wantRaw: 1, wantExcl: false, wantHeuristic: false,
 		},
 		{
-			name: "铺满整屏含1px误差无Topmost判无边框",
+			name:   "铺满整屏含1px误差无Topmost判无边框",
 			client: MayhemWindowRect{X: 1, Y: 0, W: 1919, H: 1080}, monitor: mon1080, foreground: true, qunsKnown: false,
 			wantMode: MayhemWindowModeBorderless, wantRaw: 2, wantExcl: false, wantHeuristic: false,
 		},
 		{
-			name: "负坐标副屏铺满无边框",
+			name:   "负坐标副屏铺满无边框",
 			client: monLeft, monitor: monLeft, foreground: true, qunsKnown: true, d3dExclusive: false,
 			wantMode: MayhemWindowModeBorderless, wantRaw: 2, wantExcl: false, wantHeuristic: false,
 		},
 		{
-			name: "未铺满监视器且无标题栏带TOPMOST判窗口化",
+			name:   "未铺满监视器且无标题栏带TOPMOST判窗口化",
 			client: MayhemWindowRect{X: 160, Y: 90, W: 1600, H: 900}, monitor: mon1080, exStyle: mayhemWinExStyleTopmost, foreground: true, qunsKnown: false,
 			wantMode: MayhemWindowModeWindowed, wantRaw: 1, wantExcl: false, wantHeuristic: false,
 		},
 		{
-			name: "缺少监视器信息且SHQUNS不可用返回unknown",
+			name:   "缺少监视器信息且SHQUNS不可用返回unknown",
 			client: mon1080, monitor: MayhemWindowRect{}, foreground: true, qunsKnown: false,
 			wantMode: MayhemWindowModeUnknown, wantRaw: -1, wantExcl: false, wantHeuristic: false,
 		},
@@ -842,24 +842,24 @@ func TestR325W3T9ExclusiveFullscreenDecisionMatrix(t *testing.T) {
 	mon1080 := MayhemWindowRect{X: 0, Y: 0, W: 1920, H: 1080}
 
 	cases := []struct {
-		name              string
-		lcuConnected      bool
-		lcuRaw            int // lcuConnected=true 时生效（0/1/2）
-		probeOK           bool
-		clientRect        MayhemWindowRect
-		monitorRect       MayhemWindowRect
-		style             uint32
-		exStyle           uint32
-		minimized         bool
-		foreground        bool
-		d3dExclusive      bool
-		qunsKnown         bool
-		wantWinMode       string
-		wantWinExcl       bool
-		wantWinHeuristic  bool
-		wantStateMode     string
-		wantStateRaw      int
-		wantStateExcl     bool
+		name             string
+		lcuConnected     bool
+		lcuRaw           int // lcuConnected=true 时生效（0/1/2）
+		probeOK          bool
+		clientRect       MayhemWindowRect
+		monitorRect      MayhemWindowRect
+		style            uint32
+		exStyle          uint32
+		minimized        bool
+		foreground       bool
+		d3dExclusive     bool
+		qunsKnown        bool
+		wantWinMode      string
+		wantWinExcl      bool
+		wantWinHeuristic bool
+		wantStateMode    string
+		wantStateRaw     int
+		wantStateExcl    bool
 	}{
 		{
 			name:         "规则1_SHQUNS明确D3D全屏+前台+LCU已切无边框_以实机为准",
@@ -913,7 +913,7 @@ func TestR325W3T9ExclusiveFullscreenDecisionMatrix(t *testing.T) {
 		{
 			name:         "规则2_双屏后台未最小化+TOPMOST+LCU未连接_不判独占",
 			lcuConnected: false,
-			probeOK: true, clientRect: mon1080, monitorRect: mon1080, exStyle: mayhemWinExStyleTopmost, minimized: false, foreground: false, d3dExclusive: false, qunsKnown: false,
+			probeOK:      true, clientRect: mon1080, monitorRect: mon1080, exStyle: mayhemWinExStyleTopmost, minimized: false, foreground: false, d3dExclusive: false, qunsKnown: false,
 			wantWinMode: MayhemWindowModeBorderless, wantWinExcl: false, wantWinHeuristic: false,
 			wantStateMode: MayhemWindowModeBorderless, wantStateRaw: 2, wantStateExcl: false,
 		},
@@ -934,7 +934,7 @@ func TestR325W3T9ExclusiveFullscreenDecisionMatrix(t *testing.T) {
 		{
 			name:         "规则2与4_游戏窗最小化+LCU未连接_不判独占",
 			lcuConnected: false,
-			probeOK: true, clientRect: mon1080, monitorRect: mon1080, exStyle: mayhemWinExStyleTopmost, minimized: true, foreground: true, d3dExclusive: true, qunsKnown: true,
+			probeOK:      true, clientRect: mon1080, monitorRect: mon1080, exStyle: mayhemWinExStyleTopmost, minimized: true, foreground: true, d3dExclusive: true, qunsKnown: true,
 			wantWinMode: MayhemWindowModeUnknown, wantWinExcl: false, wantWinHeuristic: false,
 			wantStateMode: MayhemWindowModeUnknown, wantStateRaw: -1, wantStateExcl: false,
 		},
@@ -962,26 +962,26 @@ func TestR325W3T9ExclusiveFullscreenDecisionMatrix(t *testing.T) {
 		{
 			name:         "规则3_SHQUNS不可用+TOPMOST启发式+LCU未连接_保留启发式判独占",
 			lcuConnected: false,
-			probeOK: true, clientRect: mon1080, monitorRect: mon1080, exStyle: mayhemWinExStyleTopmost, foreground: true, d3dExclusive: false, qunsKnown: false,
+			probeOK:      true, clientRect: mon1080, monitorRect: mon1080, exStyle: mayhemWinExStyleTopmost, foreground: true, d3dExclusive: false, qunsKnown: false,
 			wantWinMode: MayhemWindowModeFullscreen, wantWinExcl: true, wantWinHeuristic: true,
 			wantStateMode: MayhemWindowModeFullscreen, wantStateRaw: 0, wantStateExcl: true,
 		},
 		{
 			name:         "规则4_探测整体不可用+LCU全屏_回退LCU",
 			lcuConnected: true, lcuRaw: 0,
-			probeOK: false,
+			probeOK:       false,
 			wantStateMode: MayhemWindowModeFullscreen, wantStateRaw: 0, wantStateExcl: true,
 		},
 		{
 			name:         "规则4_探测整体不可用+LCU无边框_回退LCU",
 			lcuConnected: true, lcuRaw: 2,
-			probeOK: false,
+			probeOK:       false,
 			wantStateMode: MayhemWindowModeBorderless, wantStateRaw: 2, wantStateExcl: false,
 		},
 		{
-			name:         "规则4_探测整体不可用+LCU未连接_返回unknown且false",
-			lcuConnected: false,
-			probeOK: false,
+			name:          "规则4_探测整体不可用+LCU未连接_返回unknown且false",
+			lcuConnected:  false,
+			probeOK:       false,
 			wantStateMode: MayhemWindowModeUnknown, wantStateRaw: -1, wantStateExcl: false,
 		},
 	}

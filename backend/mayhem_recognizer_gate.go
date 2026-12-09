@@ -21,24 +21,24 @@ type MayhemGateConfig struct {
 	BlackFrameMaxLuma float64 // 判定黑屏帧的最大亮度阈值
 
 	// 稀有度边框 HSV 阈值（金色已基于实机录像标定；白银/棱彩为预设阈值，待 T15 真机素材校准）。
-	GoldHueMin        float64
-	GoldHueMax        float64
-	GoldSatMin        float64
-	GoldValMin        float64
-	PrismaticSatMin   float64
-	PrismaticHueMin   float64
-	PrismaticHueMax   float64
-	PrismaticSpanDeg  float64 // 多色相渐变判定跨度（度）
-	SilverSatMax      float64
-	SilverCoolSatMax  float64
-	SilverValMin      float64
-	HighlightValSkip  float64 // 排除悬停过曝高光点：V > HighlightValSkip && S < HighlightSatSkip
-	HighlightSatSkip  float64
+	GoldHueMin       float64
+	GoldHueMax       float64
+	GoldSatMin       float64
+	GoldValMin       float64
+	PrismaticSatMin  float64
+	PrismaticHueMin  float64
+	PrismaticHueMax  float64
+	PrismaticSpanDeg float64 // 多色相渐变判定跨度（度）
+	SilverSatMax     float64
+	SilverCoolSatMax float64
+	SilverValMin     float64
+	HighlightValSkip float64 // 排除悬停过曝高光点：V > HighlightValSkip && S < HighlightSatSkip
+	HighlightSatSkip float64
 
 	// 中央 Tooltip 横跨侵入检测阈值。
-	TooltipGapStdThreshold  float64
-	TooltipGapLineContrast  float64
-	TooltipTitleMinBright   float64
+	TooltipGapStdThreshold float64
+	TooltipGapLineContrast float64
+	TooltipTitleMinBright  float64
 }
 
 // DefaultMayhemGateConfig 返回默认门禁配置。

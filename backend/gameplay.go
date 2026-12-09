@@ -6697,12 +6697,12 @@ func lcuGameflowSessionShapePayload(raw []byte, phase, gameMode string, queueID 
 	teamTwo := rawArrayField(gameData["teamTwo"])
 	playerChampionSelections := rawArrayField(gameData["playerChampionSelections"])
 	return map[string]any{
-		"event":                               "lcu_gameflow_session_shape",
-		"phase":                               strings.TrimSpace(phase),
-		"game_mode":                           strings.ToUpper(strings.TrimSpace(gameMode)),
-		"queue_id":                            queueID,
-		"top_level_keys":                      diagnosticKeySet(json.RawMessage(raw)),
-		"team_one_length":                     len(teamOne), "team_two_length": len(teamTwo),
+		"event":           "lcu_gameflow_session_shape",
+		"phase":           strings.TrimSpace(phase),
+		"game_mode":       strings.ToUpper(strings.TrimSpace(gameMode)),
+		"queue_id":        queueID,
+		"top_level_keys":  diagnosticKeySet(json.RawMessage(raw)),
+		"team_one_length": len(teamOne), "team_two_length": len(teamTwo),
 		"player_champion_selections_count":    len(playerChampionSelections),
 		"team_one_player_keys":                diagnosticKeyUnion(teamOne),
 		"team_two_player_keys":                diagnosticKeyUnion(teamTwo),

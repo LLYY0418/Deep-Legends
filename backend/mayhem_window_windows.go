@@ -13,9 +13,9 @@ import (
 const (
 	mayhemGWLStyle     = ^uintptr(15) // GWL_STYLE (-16)
 	mayhemGWLExStyle   = ^uintptr(19) // GWL_EXSTYLE (-20)
-	mayhemGWHWNDNext        = 2
-	mayhemMonitorNear       = 2 // MONITOR_DEFAULTTONEAREST
-	mayhemMDTEffective      = 0 // MDT_EFFECTIVE_DPI
+	mayhemGWHWNDNext   = 2
+	mayhemMonitorNear  = 2 // MONITOR_DEFAULTTONEAREST
+	mayhemMDTEffective = 0 // MDT_EFFECTIVE_DPI
 
 	// SHQueryUserNotificationState 返回值：当前前台存在 Direct3D 独占全屏应用。
 	mayhemQUNSRunningD3DFullScreen uint32 = 3

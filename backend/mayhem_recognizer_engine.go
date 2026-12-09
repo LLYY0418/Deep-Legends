@@ -34,18 +34,18 @@ func (p MayhemRecognizerPhase) String() string {
 
 // MayhemEngineConfig 集中配置状态机防抖、帧差阈值与自我保护参数。
 type MayhemEngineConfig struct {
-	AppearConfirmFrames    int           // 连续命中门禁确认面板出现的帧数（默认 2）
-	DisappearConfirmFrames int           // 连续未命中门禁确认面板消失的帧数（默认 2）
-	RerollStableFrames     int           // 刷新后动画停稳需连续满足稳态的帧数（默认 2）
-	RerollIconMAD          float64       // 单槽触发刷新清空的图标区帧差门槛
-	RerollTitleMAD         float64       // 单槽触发刷新清空的标题区帧差门槛（无 Tooltip 时）
-	RerollTitleHamming     int           // 单槽触发刷新清空的标题指纹汉明距离门槛
-	StableIconMAD          float64       // 判定图标已停稳的最大帧差
-	StableTitleMAD         float64       // 判定标题已停稳的最大帧差
-	IdlePollInterval       time.Duration // 等待期建议采样间隔（300ms）
-	ActivePollInterval     time.Duration // 选卡期建议采样间隔（80ms）
-	SlowFrameBudgetMs      float64       // 单帧识别耗时触发自保护降频的门槛（50ms）
-	SlowFrameConsecutive   int           // 连续超预算帧数触发降频
+	AppearConfirmFrames    int              // 连续命中门禁确认面板出现的帧数（默认 2）
+	DisappearConfirmFrames int              // 连续未命中门禁确认面板消失的帧数（默认 2）
+	RerollStableFrames     int              // 刷新后动画停稳需连续满足稳态的帧数（默认 2）
+	RerollIconMAD          float64          // 单槽触发刷新清空的图标区帧差门槛
+	RerollTitleMAD         float64          // 单槽触发刷新清空的标题区帧差门槛（无 Tooltip 时）
+	RerollTitleHamming     int              // 单槽触发刷新清空的标题指纹汉明距离门槛
+	StableIconMAD          float64          // 判定图标已停稳的最大帧差
+	StableTitleMAD         float64          // 判定标题已停稳的最大帧差
+	IdlePollInterval       time.Duration    // 等待期建议采样间隔（300ms）
+	ActivePollInterval     time.Duration    // 选卡期建议采样间隔（80ms）
+	SlowFrameBudgetMs      float64          // 单帧识别耗时触发自保护降频的门槛（50ms）
+	SlowFrameConsecutive   int              // 连续超预算帧数触发降频
 	BlackFramePauseCount   int              // 连续黑屏帧数进入低频保护
 	MinGameTimeSec         float64          // 2999 辅助门控：避开开局过场动画（1.0s）
 	Now                    func() time.Time // 可选时钟函数（nil 时默认 time.Now），供离线时序测试注入确定性单调时钟
@@ -87,11 +87,11 @@ type mayhemSlotTracker struct {
 
 // MayhemFrameInput 封装单帧识别所需的全部输入（时间戳显式注入以支持离线确定性时序回放）。
 type MayhemFrameInput struct {
-	View       MayhemPixelView
-	GameRect   MayhemRecognizerRect
-	DPIScale   float64
-	Timestamp  time.Time
-	CaptureMs  float64 // 上游截屏耗时（供 metrics 统计）
+	View      MayhemPixelView
+	GameRect  MayhemRecognizerRect
+	DPIScale  float64
+	Timestamp time.Time
+	CaptureMs float64 // 上游截屏耗时（供 metrics 统计）
 }
 
 // MayhemStepOutput 汇总单帧处理后向外发射的协议事件与调试信息。

@@ -503,7 +503,7 @@ func TestR325RecognizerProtocolJSONLAndLimits(t *testing.T) {
 		MayhemRecognizerMetricsEvent{
 			Type: MayhemMsgMetrics, WindowMs: 60000, CaptureP50Ms: 0.8, CaptureP95Ms: 1.9,
 			RecognizeP50Ms: 4.2, RecognizeP95Ms: 24.5,
-			Hits: MayhemRecognizerHits{Icon: 14, Cache: 3, OCR: 1, Unknown: 0},
+			Hits:        MayhemRecognizerHits{Icon: 14, Cache: 3, OCR: 1, Unknown: 0},
 			BlackFrames: 0, CPUPct: 0.21, WorkingSetMB: 22.4, ThrottledCount: 0,
 		},
 		MayhemRecognizerTitleCacheEvent{

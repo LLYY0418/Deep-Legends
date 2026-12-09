@@ -26,12 +26,12 @@ type r325FixtureManifest struct {
 }
 
 type r325FixtureItem struct {
-	File                string               `json:"file"`
-	Sequence            string               `json:"sequence"`
-	TimestampMs         int64                `json:"timestampMs"`
-	Phase               string               `json:"phase"`
-	GameRect            MayhemRecognizerRect `json:"gameRect"`
-	CropOrigin          struct {
+	File        string               `json:"file"`
+	Sequence    string               `json:"sequence"`
+	TimestampMs int64                `json:"timestampMs"`
+	Phase       string               `json:"phase"`
+	GameRect    MayhemRecognizerRect `json:"gameRect"`
+	CropOrigin  struct {
 		X int `json:"x"`
 		Y int `json:"y"`
 	} `json:"cropOrigin"`

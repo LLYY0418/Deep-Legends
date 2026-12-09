@@ -151,9 +151,9 @@ func ExtractMayhemIconVectorFromImage(img image.Image) [mayhemIconVecLen]uint8 {
 					r16, g16, b16, a16 := img.At(x, y).RGBA()
 					// image.Image.At().RGBA() 已经返回 alpha 预乘 16-bit 值，直接缩放到 0..255 即匹配纯黑底渲染。
 					_ = a16
-					rf := float64(r16>>8)
-					gf := float64(g16>>8)
-					bf := float64(b16>>8)
+					rf := float64(r16 >> 8)
+					gf := float64(g16 >> 8)
+					bf := float64(b16 >> 8)
 					sum += 0.299*rf + 0.587*gf + 0.114*bf
 					cnt++
 				}
