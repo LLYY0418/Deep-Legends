@@ -167,8 +167,13 @@
       let width = win_w;
       let height = win_h;
       if (width <= 0 || height <= 0) {
-        width = Number(payload?.clientRect?.w ?? payload?.clientRect?.width) || BASE_WIDTH;
-        height = Number(payload?.clientRect?.h ?? payload?.clientRect?.height) || BASE_HEIGHT;
+        // payload.clientRect 为屏幕物理像素，回退计算缩放前按 devicePixelRatio 折算为 DIP 宽高，避免高 DPI 首帧放大溢出。
+        const raw_dpr = Number(root.devicePixelRatio);
+        const dpr = Number.isFinite(raw_dpr) && raw_dpr > 0 ? raw_dpr : 1;
+        const phys_w = Number(payload?.clientRect?.w ?? payload?.clientRect?.width) || 0;
+        const phys_h = Number(payload?.clientRect?.h ?? payload?.clientRect?.height) || 0;
+        width = phys_w > 0 ? phys_w / dpr : BASE_WIDTH;
+        height = phys_h > 0 ? phys_h / dpr : BASE_HEIGHT;
       }
       const raw_scale = Math.min(width / BASE_WIDTH, height / BASE_HEIGHT);
       const scale = Number.isFinite(raw_scale) && raw_scale > 0 ? raw_scale : 1;

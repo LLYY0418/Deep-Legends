@@ -97,7 +97,7 @@ function sampleChampSelectOverlayPayload(overrides = {}) {
   };
 }
 
-function createOverlayHarness({ width = 1600, height = 900, useRealPreload = false } = {}) {
+function createOverlayHarness({ width = 1600, height = 900, devicePixelRatio = 1, useRealPreload = false } = {}) {
   const dom = new JSDOM(overlayHTML, {
     url: "http://127.0.0.1:41234/mayhem-champ-overlay.html",
     runScripts: "outside-only",
@@ -105,6 +105,7 @@ function createOverlayHarness({ width = 1600, height = 900, useRealPreload = fal
   const w = dom.window;
   Object.defineProperty(w, "innerWidth", { value: width, configurable: true, writable: true });
   Object.defineProperty(w, "innerHeight", { value: height, configurable: true, writable: true });
+  Object.defineProperty(w, "devicePixelRatio", { value: devicePixelRatio, configurable: true, writable: true });
 
   const fetchCalls = [];
   w.fetch = async (url) => {
@@ -322,6 +323,31 @@ test("R325 W3 T13：D10 team=null 降级隐藏、subset 卡片模式不乱贴顶
     assert.equal(h.stage.querySelector(".mayhem-co-swap-name b"), null);
     assert.equal(h.stage.querySelector(".mayhem-co-swap-name").textContent, "<b>小法</b>");
     assert.doesNotMatch(h.stage.innerHTML, /javascript:|https:\/\/evil\.example/i);
+  } finally {
+    h.close();
+  }
+});
+
+test("R325 W3 T13-4：innerWidth<=0 回退路径将物理像素 clientRect 按 devicePixelRatio 折算为 DIP 缩放", () => {
+  // 150% DPI 下 1600x900 客户端对应物理像素 2400x1350，回退缩放系数应为 1（不可误算成 1.5）
+  const h = createOverlayHarness({ width: 0, height: 0, devicePixelRatio: 1.5 });
+  try {
+    h.push(sampleChampSelectOverlayPayload({
+      clientRect: { x: 240, y: 135, w: 2400, h: 1350 },
+    }));
+    assert.equal(h.stage.style.getPropertyValue("--co-scale"), "1");
+
+    // 150% DPI 下 1280x720 客户端对应物理像素 1920x1080，回退缩放系数应为 0.8
+    h.push(sampleChampSelectOverlayPayload({
+      clientRect: { x: 0, y: 0, w: 1920, h: 1080 },
+    }));
+    assert.equal(h.stage.style.getPropertyValue("--co-scale"), "0.8");
+
+    // clientRect 缺失时回退基准尺寸 1600x900（缩放系数 1，不应再被 DPR 除小）
+    h.push(sampleChampSelectOverlayPayload({
+      clientRect: null,
+    }));
+    assert.equal(h.stage.style.getPropertyValue("--co-scale"), "1");
   } finally {
     h.close();
   }

@@ -27,6 +27,20 @@
   const FETCH_TIMEOUT_MS = 15000;
   const CHAMP_SELECT_MODULE_NAME = "mayhem-champ-select";
   const RUNTIME_ACTIVE_PHASES = new Set(["ChampSelect", "GameStart", "InProgress", "Reconnect"]);
+  const HEXTECH_QUEUE_IDS = new Set([2300, 2400, 3270]);
+  const NON_HEXTECH_MODES = new Set([
+    "CLASSIC",
+    "ARAM",
+    "CHERRY",
+    "ARENA",
+    "ARAM_MAYHEM_CLASSIC",
+    "URF",
+    "ULTBOOK",
+    "ONEFORALL",
+    "NEXUSBLITZ",
+    "SWIFTPLAY",
+    "PRACTICETOOL",
+  ]);
   const STYLE_LABELS = Object.freeze({
     topWinRate: "最高胜率",
     topGames: "最高场次",
@@ -69,6 +83,7 @@
     let runtime_state_flight = null;
     let borderless_state = {
       game_id: 0,
+      phase: "",
       status: "idle",
       message: "",
       effectiveNextGame: false,
@@ -709,21 +724,86 @@
       return `<footer class="recommendation-action mayhem-styles-action"><div class="mayhem-styles-action-copy"><strong>游戏装备方案</strong><span class="mayhem-styles-status${status_class}" data-mayhem-apply-status="${escape_html(status)}" role="status" aria-live="polite">${escape_html(status_text)}</span>${auto_write_html}</div><div class="mayhem-styles-action-controls"><button class="button button-primary mayhem-apply-item-sets" type="button" data-mayhem-apply-item-sets="${champion_id}"${button_attrs}>${button_label}</button></div></footer>`;
     }
 
+    function is_hextech_classic_label(label) {
+      return label.includes("经典模式版") || /(?:aram mayhem|hextech aram).*classic/i.test(label);
+    }
+
+    // 严格校验对局数据属于海克斯大乱斗（支持 augmentSource、2300/2400/3270 队列、KIWI/ARAM_MAYHEM，排除经典模式版与所有非海斗模式）。
+    function is_hextech_mayhem_live_data(data) {
+      if (!data || typeof data !== "object") return false;
+      const mode_group = String(data.modeGroup || "").trim().toLowerCase();
+      const game_mode = String(data.gameMode || "").trim().toUpperCase();
+      const queue_label = String(data.queueLabel || data.queueName || "").trim();
+      const augment_source = String(data.augmentSource || "").trim().toLowerCase();
+      if (
+        mode_group === "hextech-classic"
+        || game_mode === "ARAM_MAYHEM_CLASSIC"
+        || is_hextech_classic_label(queue_label)
+      ) {
+        return false;
+      }
+      const queue_id = Number(data.queueId) || 0;
+      const map_id = Number(data.mapId) || 0;
+      if (augment_source === "hextech") {
+        if (game_mode && NON_HEXTECH_MODES.has(game_mode)) return false;
+        if (map_id > 0 && map_id !== 12) return false;
+        return true;
+      }
+      if (HEXTECH_QUEUE_IDS.has(queue_id)) {
+        if (game_mode && NON_HEXTECH_MODES.has(game_mode)) return false;
+        if (map_id > 0 && map_id !== 12) return false;
+        return true;
+      }
+      if (mode_group === "hextech-aram" || mode_group === "hextech-qualifier") {
+        if (game_mode && NON_HEXTECH_MODES.has(game_mode)) return false;
+        if (map_id > 0 && map_id !== 12) return false;
+        return true;
+      }
+      if ((game_mode === "KIWI" || game_mode === "ARAM_MAYHEM") && (map_id === 0 || map_id === 12)) {
+        return true;
+      }
+      return false;
+    }
+
     function is_runtime_active_phase(data) {
-      return Boolean(data && RUNTIME_ACTIVE_PHASES.has(String(data.phase || "")));
+      return Boolean(data && RUNTIME_ACTIVE_PHASES.has(String(data.phase || "")) && is_hextech_mayhem_live_data(data));
     }
 
     function sync_borderless_scope(data) {
       const next_game_id = Number(data?.gameId) || 0;
-      if (borderless_state.game_id === next_game_id) return;
-      borderless_state = {
-        game_id: next_game_id,
-        status: "idle",
-        message: "",
-        effectiveNextGame: false,
-        fileSkipped: "",
-        request_seq: borderless_state.request_seq + 1,
-      };
+      const next_phase = String(data?.phase || "");
+      if (borderless_state.game_id !== next_game_id) {
+        borderless_state = {
+          game_id: next_game_id,
+          phase: next_phase,
+          status: "idle",
+          message: "",
+          effectiveNextGame: false,
+          fileSkipped: "",
+          request_seq: borderless_state.request_seq + 1,
+        };
+        return true;
+      }
+      // 选人阶段局外切无边框立即生效（effectiveNextGame=false）后，进入同 gameId 的 InProgress 且非独占全屏时自动收起绿色成功横幅。
+      if (
+        borderless_state.status === "success"
+        && !borderless_state.effectiveNextGame
+        && borderless_state.phase === "ChampSelect"
+        && next_phase === "InProgress"
+        && runtime_state.exclusiveFullscreen !== true
+      ) {
+        borderless_state = {
+          ...borderless_state,
+          phase: next_phase,
+          status: "idle",
+          message: "",
+          effectiveNextGame: false,
+          fileSkipped: "",
+          request_seq: borderless_state.request_seq + 1,
+        };
+        return true;
+      }
+      return false;
     }
 
     // 按需读取 GET /api/mayhem/runtime-state，检测当前是否处于独占全屏；仅在局内卡片开关开启且处于海斗对局阶段时拉取。
@@ -784,7 +864,11 @@
             overlayMode: String(payload?.overlayMode || "log-only"),
             fetched_at: Date.now(),
           };
-          if (!disposed && is_augment_cards_enabled() && (prev_exclusive !== next_exclusive || had_stale_error)) {
+          const current_live = get_host().state?.live;
+          const still_mayhem_active = current_live
+            ? is_runtime_active_phase(current_live)
+            : is_runtime_active_phase(data);
+          if (!disposed && is_augment_cards_enabled() && still_mayhem_active && (prev_exclusive !== next_exclusive || had_stale_error)) {
             notify_update("mayhem-runtime-state");
           }
           return runtime_state;
@@ -852,8 +936,10 @@
 
       const seq = borderless_state.request_seq + 1;
       const game_id = borderless_state.game_id;
+      const switch_phase = String(active_data?.phase || "");
       borderless_state = {
         game_id,
+        phase: switch_phase,
         status: "switching",
         message: "正在切换为无边框…",
         effectiveNextGame: false,
@@ -1120,12 +1206,34 @@
       }
     }
 
-    function on_gameflow() {
+    function on_gameflow(event) {
       if (disposed) return;
+      // 仅读取宿主当前活跃对局，不回退可能滞留上一局海斗的 last_context.data，非海斗模式直接跳过不请求、不重渲染。
+      const active_data = get_host().state?.live;
+      if (!is_hextech_mayhem_live_data(active_data)) {
+        return;
+      }
+      const event_phase = String(event?.detail?.phase || "").trim();
+      const event_game_id = Number(event?.detail?.gameId) || 0;
+      const active_game_id = Number(active_data?.gameId) || 0;
+      if (event_game_id > 0 && active_game_id > 0 && event_game_id !== active_game_id) {
+        return;
+      }
+      const effective_phase = event_phase || String(active_data?.phase || "");
+      if (!RUNTIME_ACTIVE_PHASES.has(effective_phase)) {
+        runtime_state.fetched_at = 0;
+        return;
+      }
+      const effective_data = effective_phase === active_data.phase
+        ? active_data
+        : { ...active_data, phase: effective_phase };
+      const scope_reset = sync_borderless_scope(effective_data);
       runtime_state.fetched_at = 0;
-      const active_data = get_host().state?.live || last_context?.data;
-      if (is_augment_cards_enabled() && is_runtime_active_phase(active_data)) {
-        void ensure_runtime_state(active_data, true);
+      if (scope_reset) {
+        notify_update("mayhem-borderless");
+      }
+      if (is_augment_cards_enabled()) {
+        void ensure_runtime_state(effective_data, true);
       }
     }
 
@@ -1166,6 +1274,7 @@
       getApplyState: get_apply_state,
       ensureRuntimeState: ensure_runtime_state,
       getRuntimeState: () => ({ ...runtime_state }),
+      isHextechMayhemLive: is_hextech_mayhem_live_data,
       switchToBorderless: switch_to_borderless,
       renderStyleCard: render_style_card,
       normalizeStyles: normalize_styles,

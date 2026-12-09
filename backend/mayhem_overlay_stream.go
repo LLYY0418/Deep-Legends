@@ -19,7 +19,8 @@ import (
 // - 选人态直接复用 W2 的 champSelectLite、loadMayhemChampSelectInsight、loadMayhemStyles 与 isConfirmedMayhemAutoMatch，零重复计算；
 // - 客户端窗口矩形严格透传 T9 ProbeLeagueClientWindow 返回的物理像素 ClientRect，交由 Electron screenToDipRect 换算；
 // - 每个连接采用按 target 合并的 O(1) 待发槽位（保留 destroy 边界），永不阻塞生产者、永不溢出，支持心跳、连接上限与断开无泄漏清理；
-// - 局内 in-game 消息仅预留结构体与进程内入口（SetMayhemInGameStateHandler 等），第一版默认 overlayEmit=false 不下发可见帧。
+// - 局内 in-game 消息复用 T11 mayhem_recognizer_supervisor.go 提供的 MayhemInGameStateUpdate / MayhemInGameStateHandler 回调契约，
+//   本文件仅提供适配函数与 SSE 发布入口，第一版默认 overlayEmit=false、不注册该回调且不下发可见帧。
 
 const (
 	mayhemOverlayTargetChampSelect = "champ-select"
@@ -160,6 +161,7 @@ type MayhemOverlayInGameMessage struct {
 	OverlayRect  *MayhemWindowRect           `json:"overlayRect,omitempty"`
 	ChampionID   int                         `json:"championId,omitempty"`
 	ChampionIcon string                      `json:"championIcon,omitempty"`
+	Patch        string                      `json:"patch,omitempty"`
 	Round        int                         `json:"round,omitempty"`
 	Rarity       string                      `json:"rarity,omitempty"`
 	CardCount    int                         `json:"cardCount,omitempty"`
@@ -172,37 +174,6 @@ type MayhemOverlayHideMessage struct {
 	Type    string `json:"type"`
 	Target  string `json:"target"`
 	Destroy bool   `json:"destroy"`
-}
-
-// MayhemInGameStateHandler 是 T11 识别子进程监管器回调与叠加流之间的进程内标准签名。
-type MayhemInGameStateHandler func(ev MayhemRecognizerStateEvent)
-
-var (
-	mayhemInGameStateHookMu sync.RWMutex
-	mayhemInGameStateHook   MayhemInGameStateHandler
-)
-
-// SetMayhemInGameStateHandler 注册（传 nil 清除）局内识别状态回调入口（供 T11 对接）。
-// 第一版默认 overlayEmit=false，本入口仅预留进程内回调挂载点，不主动向 SSE 推送可见局内卡片。
-func SetMayhemInGameStateHandler(handler MayhemInGameStateHandler) {
-	mayhemInGameStateHookMu.Lock()
-	mayhemInGameStateHook = handler
-	mayhemInGameStateHookMu.Unlock()
-}
-
-// currentMayhemInGameStateHandler 读取已注册的局内状态回调（供 T11 或测试调用）。
-func currentMayhemInGameStateHandler() MayhemInGameStateHandler {
-	mayhemInGameStateHookMu.RLock()
-	handler := mayhemInGameStateHook
-	mayhemInGameStateHookMu.RUnlock()
-	return handler
-}
-
-// DispatchMayhemInGameState 向已注册的局内状态回调分发识别状态事件。
-func DispatchMayhemInGameState(ev MayhemRecognizerStateEvent) {
-	if handler := currentMayhemInGameStateHandler(); handler != nil {
-		handler(ev)
-	}
 }
 
 // mayhemOverlaySubscriber 表示单个 SSE 连接的 O(1) 折叠待发队列。
@@ -493,9 +464,158 @@ func (a *app) HideMayhemInGameOverlay(destroy bool) {
 	}
 }
 
-// HandleMayhemRecognizerInGameState 适配 T11 识别子进程输出的 MayhemRecognizerStateEvent。
-// 第一版默认 overlayEmit=false 时直接返回，不推送任何局内叠加消息。
-func (a *app) HandleMayhemRecognizerInGameState(ev MayhemRecognizerStateEvent) {
+// mayhemOverlayFallbackChampionID 从主后端已有内存数据源（hub 缓存 / champLite / flowSession）补齐英雄 ID，零网络 IO。
+func (a *app) mayhemOverlayFallbackChampionID(hub *mayhemOverlayHub) int {
+	if a == nil {
+		return 0
+	}
+	var cachedFlow lcuGameflowSession
+	hasFlow := false
+	if hub != nil {
+		hub.mu.Lock()
+		if hub.cache.hasLite {
+			if id := mayhemOverlaySelfChampionID(hub.cache.lite); id > 0 {
+				hub.mu.Unlock()
+				return id
+			}
+		}
+		if hub.cache.flowChecked {
+			cachedFlow = hub.cache.flowSession
+			hasFlow = true
+		}
+		hub.mu.Unlock()
+	}
+
+	a.champLite.mu.Lock()
+	if id := mayhemOverlaySelfChampionID(a.champLite.latest); id > 0 {
+		a.champLite.mu.Unlock()
+		return id
+	}
+	a.champLite.mu.Unlock()
+
+	if hasFlow {
+		a.mu.RLock()
+		puuid := strings.TrimSpace(a.summoner.PUUID)
+		a.mu.RUnlock()
+		if puuid != "" {
+			for _, team := range [][]lcuLivePlayer{cachedFlow.GameData.TeamOne, cachedFlow.GameData.TeamTwo} {
+				for _, player := range team {
+					if !strings.EqualFold(strings.TrimSpace(player.PUUID), puuid) {
+						continue
+					}
+					if player.ChampionID > 0 {
+						return int(player.ChampionID)
+					}
+					if player.ChampionPickIntent > 0 {
+						return int(player.ChampionPickIntent)
+					}
+				}
+			}
+		}
+	}
+	return 0
+}
+
+// mayhemOverlayFallbackPatch 从主后端已有内存数据源（选人洞察缓存 / 客户端版本缓存）补齐版本号，零网络 IO。
+func (a *app) mayhemOverlayFallbackPatch(hub *mayhemOverlayHub) string {
+	if a == nil {
+		return ""
+	}
+	if hub != nil {
+		hub.mu.Lock()
+		if hub.cache.hasInsight {
+			if patch := strings.TrimSpace(hub.cache.insight.Patch); patch != "" {
+				hub.mu.Unlock()
+				return patch
+			}
+		}
+		hub.mu.Unlock()
+	}
+
+	a.mu.RLock()
+	client := a.lcu
+	assetVer := strings.TrimSpace(a.assetClientVersion)
+	a.mu.RUnlock()
+	if client != nil {
+		if patch := strings.TrimSpace(client.cachedGameVersion()); patch != "" {
+			return patch
+		}
+	}
+	return assetVer
+}
+
+// adaptMayhemInGameStateUpdate 将 T11 监管器产出的 MayhemInGameStateUpdate 转换为 SSE in-game 消息，
+// 当事件缺少 ChampionID 或 Patch 时，自动从 T13/主后端已有内存数据源补齐。
+func (a *app) adaptMayhemInGameStateUpdate(update MayhemInGameStateUpdate) (MayhemOverlayInGameMessage, bool) {
+	ev := update.State
+	if !ev.Visible {
+		return MayhemOverlayInGameMessage{
+			Type:    mayhemOverlayTargetInGame,
+			Visible: false,
+		}, false
+	}
+	hub := a.existingMayhemOverlayHub()
+	championID := update.ChampionID
+	if championID <= 0 {
+		championID = a.mayhemOverlayFallbackChampionID(hub)
+	}
+	patch := strings.TrimSpace(update.Patch)
+	if patch == "" {
+		patch = a.mayhemOverlayFallbackPatch(hub)
+	}
+
+	var gameRect *MayhemWindowRect
+	if ev.GameRect.W > 0 && ev.GameRect.H > 0 {
+		rect := MayhemWindowRect{
+			X: ev.GameRect.X,
+			Y: ev.GameRect.Y,
+			W: ev.GameRect.W,
+			H: ev.GameRect.H,
+		}
+		gameRect = &rect
+	}
+
+	cards := make([]MayhemOverlayInGameCard, 0, len(ev.Slots))
+	for _, slot := range ev.Slots {
+		cards = append(cards, MayhemOverlayInGameCard{
+			Slot:      slot.Slot,
+			Status:    slot.Status,
+			AugmentID: slot.AugmentID,
+		})
+	}
+
+	var igSettings MayhemOverlayInGameSettings
+	if update.Settings.AugmentCards || update.Settings.RecommendBadge || update.Settings.StyleFitHint {
+		igSettings = MayhemOverlayInGameSettings{
+			RecommendBadge: update.Settings.RecommendBadge,
+			StyleFitHint:   update.Settings.StyleFitHint,
+		}
+	} else {
+		settings := a.mayhemAssistSettings()
+		igSettings = MayhemOverlayInGameSettings{
+			RecommendBadge: settings.Effective("recommendBadge"),
+			StyleFitHint:   settings.Effective("styleFitHint"),
+		}
+	}
+
+	return MayhemOverlayInGameMessage{
+		Type:         mayhemOverlayTargetInGame,
+		Visible:      true,
+		GameRect:     gameRect,
+		ChampionID:   championID,
+		ChampionIcon: mayhemOverlayChampionIconURL(championID),
+		Patch:        patch,
+		Round:        ev.Round,
+		Rarity:       ev.Rarity,
+		CardCount:    ev.CardCount,
+		Settings:     igSettings,
+		Cards:        cards,
+	}, true
+}
+
+// HandleMayhemRecognizerInGameState 适配 T11 监管器回调签名 MayhemInGameStateHandler。
+// 第一版默认 overlayEmit=false 且默认不注册该回调，仅保证接入后可正确将 T11 事件转换为 SSE in-game 消息。
+func (a *app) HandleMayhemRecognizerInGameState(update MayhemInGameStateUpdate) {
 	if a == nil {
 		return
 	}
@@ -509,38 +629,12 @@ func (a *app) HandleMayhemRecognizerInGameState(ev MayhemRecognizerStateEvent) {
 	if !emitEnabled {
 		return
 	}
-	if !ev.Visible {
+	msg, visible := a.adaptMayhemInGameStateUpdate(update)
+	if !visible {
 		a.HideMayhemInGameOverlay(false)
 		return
 	}
-	gameRect := MayhemWindowRect{
-		X: ev.GameRect.X,
-		Y: ev.GameRect.Y,
-		W: ev.GameRect.W,
-		H: ev.GameRect.H,
-	}
-	cards := make([]MayhemOverlayInGameCard, 0, len(ev.Slots))
-	for _, slot := range ev.Slots {
-		cards = append(cards, MayhemOverlayInGameCard{
-			Slot:      slot.Slot,
-			Status:    slot.Status,
-			AugmentID: slot.AugmentID,
-		})
-	}
-	settings := a.mayhemAssistSettings()
-	a.PublishMayhemInGameOverlayState(MayhemOverlayInGameMessage{
-		Type:      mayhemOverlayTargetInGame,
-		Visible:   true,
-		GameRect:  &gameRect,
-		Round:     ev.Round,
-		Rarity:    ev.Rarity,
-		CardCount: ev.CardCount,
-		Settings: MayhemOverlayInGameSettings{
-			RecommendBadge: settings.Effective("recommendBadge"),
-			StyleFitHint:   settings.Effective("styleFitHint"),
-		},
-		Cards: cards,
-	})
+	a.PublishMayhemInGameOverlayState(msg)
 }
 
 // handleMayhemOverlayStream 处理 GET /api/mayhem/overlay-stream（SSE，经 a.authorized 鉴权）。
@@ -558,7 +652,7 @@ func (a *app) handleMayhemOverlayStream(w http.ResponseWriter, r *http.Request) 
 	}
 
 	hub := a.mayhemOverlayHub()
-	sub, initialFrames, heartbeatInterval, accepted := hub.subscribe()
+	sub, initialFrames, heartbeatInterval, wasEmpty, accepted := hub.subscribe()
 	if !accepted {
 		writeMayhemJSONError(w, http.StatusTooManyRequests, "tooManyConnections")
 		return
@@ -581,8 +675,9 @@ func (a *app) handleMayhemOverlayStream(w http.ResponseWriter, r *http.Request) 
 	}
 	flusher.Flush()
 
-	// 连接就绪后异步触发一次当前态对齐，确保选人中途重连能立即收到最新选人快照。
-	hub.triggerSync(false)
+	// 从 0 订阅者恢复连接时必须强制按当前对局阶段重新取数，避免复用断连前滞留缓存；
+	// 已有活跃订阅者时复核当前态即可。
+	hub.triggerSync(wasEmpty)
 
 	if heartbeatInterval <= 0 {
 		heartbeatInterval = mayhemOverlayDefaultHeartbeatInterval
@@ -618,7 +713,7 @@ func writeMayhemOverlaySSEFrame(w http.ResponseWriter, payload []byte) error {
 	return err
 }
 
-func (h *mayhemOverlayHub) subscribe() (*mayhemOverlaySubscriber, [][]byte, time.Duration, bool) {
+func (h *mayhemOverlayHub) subscribe() (*mayhemOverlaySubscriber, [][]byte, time.Duration, bool, bool) {
 	h.mu.Lock()
 	limit := h.maxSubscribers
 	if limit <= 0 {
@@ -626,24 +721,27 @@ func (h *mayhemOverlayHub) subscribe() (*mayhemOverlaySubscriber, [][]byte, time
 	}
 	if len(h.subscribers) >= limit {
 		h.mu.Unlock()
-		return nil, nil, 0, false
+		return nil, nil, 0, false, false
 	}
 	sub := newMayhemOverlaySubscriber()
 	wasEmpty := len(h.subscribers) == 0
 	h.subscribers[sub] = struct{}{}
 	heartbeat := h.heartbeatInterval
 	var initial [][]byte
-	if h.cache.activeVisible && len(h.cache.lastChampFrame) > 0 {
-		initial = append(initial, h.cache.lastChampFrame)
-	}
-	if h.inGameOverlayEmit && h.cache.inGameVisible && len(h.cache.lastInGameFrame) > 0 {
-		initial = append(initial, h.cache.lastInGameFrame)
-	}
-	if wasEmpty {
+	// 仅在事件桥接持续运行（已有活跃连接）时直推最新快照；
+	// 全部断开后重连（wasEmpty=true）一律不推旧缓存，改由后续 forceRefresh 重新按当前对局阶段取数。
+	if !wasEmpty {
+		if h.cache.activeVisible && len(h.cache.lastChampFrame) > 0 {
+			initial = append(initial, h.cache.lastChampFrame)
+		}
+		if h.inGameOverlayEmit && h.cache.inGameVisible && len(h.cache.lastInGameFrame) > 0 {
+			initial = append(initial, h.cache.lastInGameFrame)
+		}
+	} else {
 		h.startEventBridgeLocked()
 	}
 	h.mu.Unlock()
-	return sub, initial, heartbeat, true
+	return sub, initial, heartbeat, wasEmpty, true
 }
 
 func (h *mayhemOverlayHub) unsubscribe(sub *mayhemOverlaySubscriber) {
@@ -659,6 +757,10 @@ func (h *mayhemOverlayHub) unsubscribe(sub *mayhemOverlaySubscriber) {
 		h.pollCancel, h.pollDone = nil, nil
 		evalCancel, evalDone = h.evalCancel, h.evalDone
 		h.evalCancel, h.evalDone = nil, nil
+		// 最后一个 SSE 断开停桥时清空选人态标记与全量缓存，并递增 evalSeq 使在途评估立即失效，防止重连闪推过期快照。
+		h.evalSeq++
+		h.inChampSelect = false
+		h.cache = mayhemOverlayChampCache{}
 	}
 	h.mu.Unlock()
 
@@ -740,20 +842,27 @@ func (h *mayhemOverlayHub) startEventBridgeLocked() {
 			case <-ctx.Done():
 				return
 			case raw := <-events:
-				h.handleAppEvent(raw)
+				if ctx.Err() != nil {
+					return
+				}
+				h.handleAppEvent(ctx, raw)
 			}
 		}
 	}()
 }
 
-func (h *mayhemOverlayHub) handleAppEvent(raw string) {
-	if raw == "" {
+func (h *mayhemOverlayHub) handleAppEvent(ctx context.Context, raw string) {
+	if raw == "" || ctx.Err() != nil {
 		return
 	}
 	if strings.HasPrefix(raw, "gameflow:") {
 		phase := strings.TrimSpace(strings.TrimPrefix(raw, "gameflow:"))
 		if phase == "ChampSelect" {
 			h.mu.Lock()
+			if ctx.Err() != nil || len(h.subscribers) == 0 {
+				h.mu.Unlock()
+				return
+			}
 			h.inChampSelect = true
 			h.mu.Unlock()
 			h.triggerSync(false)
@@ -791,7 +900,7 @@ func (h *mayhemOverlayHub) handleAppEvent(raw string) {
 		if json.Unmarshal([]byte(raw), &lite) != nil {
 			return
 		}
-		h.onChampSelectLite(lite)
+		h.onChampSelectLite(ctx, lite)
 	case "mayhem-assist-changed":
 		h.onSettingsChanged()
 	case "mayhem-data-changed":
@@ -803,8 +912,12 @@ func (h *mayhemOverlayHub) handleAppEvent(raw string) {
 	}
 }
 
-func (h *mayhemOverlayHub) onChampSelectLite(lite champSelectLite) {
+func (h *mayhemOverlayHub) onChampSelectLite(ctx context.Context, lite champSelectLite) {
 	h.mu.Lock()
+	if ctx.Err() != nil || len(h.subscribers) == 0 {
+		h.mu.Unlock()
+		return
+	}
 	if h.cache.hasLite && h.cache.lite.GameID != lite.GameID {
 		h.resetChampDataCacheLocked()
 	}
@@ -1023,7 +1136,7 @@ func (h *mayhemOverlayHub) evaluateChampSelect(ctx context.Context, seq uint64, 
 	}
 
 	// 严格核对当前对局为海克斯大乱斗（复用 mayhem_item_sets.go 的 isConfirmedMayhemAutoMatch，排除经典版）。
-	confirmed, ok := h.confirmMayhemMatch(ctx, client, lite.GameID, sessionQueueID, forceRefresh)
+	confirmed, ok := h.confirmMayhemMatch(ctx, seq, client, lite.GameID, sessionQueueID, forceRefresh)
 	if !h.isCurrentEval(seq) {
 		return
 	}
@@ -1036,6 +1149,10 @@ func (h *mayhemOverlayHub) evaluateChampSelect(ctx context.Context, seq uint64, 
 	}
 
 	h.mu.Lock()
+	if h.evalSeq != seq || len(h.subscribers) == 0 {
+		h.mu.Unlock()
+		return
+	}
 	h.inChampSelect = true
 	h.cache.client = client
 	h.cache.gameID = lite.GameID
@@ -1072,6 +1189,10 @@ func (h *mayhemOverlayHub) evaluateChampSelect(ctx context.Context, seq uint64, 
 			}
 			if loadErr == nil {
 				h.mu.Lock()
+				if h.evalSeq != seq || len(h.subscribers) == 0 {
+					h.mu.Unlock()
+					return
+				}
 				h.cache.insightKey = qKey
 				h.cache.insight = loaded
 				h.cache.hasInsight = true
@@ -1096,6 +1217,10 @@ func (h *mayhemOverlayHub) evaluateChampSelect(ctx context.Context, seq uint64, 
 					styles = styles[:2]
 				}
 				h.mu.Lock()
+				if h.evalSeq != seq || len(h.subscribers) == 0 {
+					h.mu.Unlock()
+					return
+				}
 				h.cache.stylesChampID = selfID
 				h.cache.styles = styles
 				h.cache.hasStyles = true
@@ -1229,11 +1354,13 @@ func (h *mayhemOverlayHub) currentPhaseForClient(ctx context.Context, client *LC
 	if ok {
 		return phase
 	}
-	h.mu.Lock()
-	inCS := h.inChampSelect
-	h.mu.Unlock()
-	if inCS {
-		return "ChampSelect"
+	if !forceRefresh {
+		h.mu.Lock()
+		inCS := h.inChampSelect
+		h.mu.Unlock()
+		if inCS {
+			return "ChampSelect"
+		}
 	}
 	return ""
 }
@@ -1273,7 +1400,7 @@ func (h *mayhemOverlayHub) resolveChampSelectLite(ctx context.Context, client *L
 	return lite, true, session.QueueID
 }
 
-func (h *mayhemOverlayHub) confirmMayhemMatch(ctx context.Context, client *LCUClient, gameID, csQueueID int64, forceRefresh bool) (bool, bool) {
+func (h *mayhemOverlayHub) confirmMayhemMatch(ctx context.Context, seq uint64, client *LCUClient, gameID, csQueueID int64, forceRefresh bool) (bool, bool) {
 	h.mu.Lock()
 	if !forceRefresh && h.cache.client == client && h.cache.flowChecked && (gameID == 0 || h.cache.gameID == gameID) {
 		confirmed := h.cache.flowConfirmed
@@ -1292,11 +1419,13 @@ func (h *mayhemOverlayHub) confirmMayhemMatch(ctx context.Context, client *LCUCl
 	confirmed := mayhemChampSelectMatchesFlow(csCheck, flow) && isConfirmedMayhemAutoMatch(flow, csQueueID)
 
 	h.mu.Lock()
-	h.cache.client = client
-	h.cache.gameID = gameID
-	h.cache.flowSession = flow
-	h.cache.flowChecked = true
-	h.cache.flowConfirmed = confirmed
+	if h.evalSeq == seq && len(h.subscribers) > 0 {
+		h.cache.client = client
+		h.cache.gameID = gameID
+		h.cache.flowSession = flow
+		h.cache.flowChecked = true
+		h.cache.flowConfirmed = confirmed
+	}
 	h.mu.Unlock()
 	return confirmed, true
 }

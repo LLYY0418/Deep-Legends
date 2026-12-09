@@ -813,6 +813,315 @@ func TestR325W3T13OverlayStreamSettingsSwitchesAndD10Degrade(t *testing.T) {
 	}
 }
 
+func TestR325W3T13OverlayStreamDisconnectClearsCacheAndReconnectResyncs(t *testing.T) {
+	t.Run("断开后离局重连不推过期选人快照", func(t *testing.T) {
+		a := r175App(t)
+		a.token = "r325-t13-reconnect-leave"
+
+		var lcuMu sync.Mutex
+		curPhase := "ChampSelect"
+		curFlow := newR325T13MayhemFlow(9501)
+		curSession := newR325T13SampleChampSession(9501)
+
+		client := &LCUClient{
+			baseURL: "https://127.0.0.1:29998",
+			token:   "r325-t13-lcu-token",
+			http: &http.Client{
+				Transport: gameplayRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+					lcuMu.Lock()
+					phase, flow, session := curPhase, curFlow, curSession
+					lcuMu.Unlock()
+					switch {
+					case r.Method == http.MethodGet && r.URL.Path == "/lol-gameflow/v1/gameflow-phase":
+						raw, _ := json.Marshal(phase)
+						return r325JSONResp(http.StatusOK, string(raw)), nil
+					case r.Method == http.MethodGet && r.URL.Path == "/lol-gameflow/v1/session":
+						raw, _ := json.Marshal(flow)
+						return r325JSONResp(http.StatusOK, string(raw)), nil
+					case r.Method == http.MethodGet && r.URL.Path == champSelectAPI+"/session":
+						raw, _ := json.Marshal(session)
+						return r325JSONResp(http.StatusOK, string(raw)), nil
+					default:
+						return r325JSONResp(http.StatusNotFound, `{}`), nil
+					}
+				}),
+			},
+		}
+		a.lcu = client
+		a.connected = true
+		a.gameplayFlow.client = client
+		a.gameplayFlow.phase = "ChampSelect"
+
+		var insightCalls atomic.Int32
+		hub := a.mayhemOverlayHub()
+		hub.mu.Lock()
+		hub.heartbeatInterval = time.Hour
+		hub.pollInterval = 25 * time.Millisecond
+		hub.probeClientWindow = func() (MayhemClientWindow, bool) {
+			return MayhemClientWindow{
+				Found:      true,
+				Visible:    true,
+				Foreground: true,
+				ClientRect: MayhemWindowRect{X: 160, Y: 90, W: 1600, H: 900},
+			}, true
+		}
+		hub.loadInsightFn = func(_ context.Context, _ []int, _ int, _ []int) (MayhemChampSelectInsight, error) {
+			insightCalls.Add(1)
+			return newR325T13SampleInsight(), nil
+		}
+		hub.loadStylesFn = func(_ context.Context, champID int) (MayhemStylesResult, error) {
+			return newR325T13SampleStyles(champID), nil
+		}
+		hub.mu.Unlock()
+
+		webFS := fstest.MapFS{"index.html": {Data: []byte("<html></html>")}}
+		srv := httptest.NewServer(a.newLocalUIMux(webFS))
+		defer srv.Close()
+
+		// 1. 首次连接并收到选人快照
+		ctx1, cancel1 := context.WithCancel(context.Background())
+		req1, _ := http.NewRequestWithContext(ctx1, http.MethodGet, srv.URL+"/api/mayhem/overlay-stream", nil)
+		req1.Header.Set("X-Local-Token", a.token)
+		resp1, err := http.DefaultClient.Do(req1)
+		if err != nil {
+			t.Fatalf("first SSE failed: %v", err)
+		}
+		frames1 := startR325T13SSEReader(resp1.Body)
+		csFrame := waitR325T13SSEFrame(t, frames1, 3*time.Second, func(f r325T13SSEFrame) bool {
+			return strings.Contains(f.Data, `"type":"champ-select"`)
+		})
+		if !strings.Contains(csFrame.Data, `"selfChampionId":145`) {
+			t.Fatalf("first frame selfChampionId mismatch: %s", csFrame.Data)
+		}
+
+		// 2. 断开最后一个 SSE 连接，等待停桥完成并校验 inChampSelect 与 cache 全部清空
+		cancel1()
+		_ = resp1.Body.Close()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) && hub.subscriberCount() != 0 {
+			time.Sleep(10 * time.Millisecond)
+		}
+		if hub.subscriberCount() != 0 {
+			t.Fatalf("expected subscriberCount=0 after disconnect, got %d", hub.subscriberCount())
+		}
+		hub.mu.Lock()
+		staleState := hub.inChampSelect || hub.cache.activeVisible || len(hub.cache.lastChampFrame) > 0 ||
+			hub.cache.hasLite || hub.cache.flowChecked || hub.cache.inGameVisible || len(hub.cache.lastInGameFrame) > 0
+		hub.mu.Unlock()
+		if staleState {
+			t.Fatalf("disconnecting last SSE must clear inChampSelect and cache")
+		}
+
+		// 3. 断连期间离局回到 Lobby（无 SSE 事件桥接，且刻意让 gameplayFlow.phase 保持旧值 ChampSelect）
+		lcuMu.Lock()
+		curPhase = "Lobby"
+		curFlow.Phase = "Lobby"
+		lcuMu.Unlock()
+		callsBeforeReconnect := insightCalls.Load()
+
+		// 4. 重连 SSE：仅应收到 ready，绝不闪推旧选人快照，也不触发新洞察计算
+		ctx2, cancel2 := context.WithCancel(context.Background())
+		defer cancel2()
+		req2, _ := http.NewRequestWithContext(ctx2, http.MethodGet, srv.URL+"/api/mayhem/overlay-stream", nil)
+		req2.Header.Set("X-Local-Token", a.token)
+		resp2, err := http.DefaultClient.Do(req2)
+		if err != nil {
+			t.Fatalf("reconnect SSE failed: %v", err)
+		}
+		defer resp2.Body.Close()
+		frames2 := startR325T13SSEReader(resp2.Body)
+		waitR325T13SSEFrame(t, frames2, 2*time.Second, func(f r325T13SSEFrame) bool { return f.Data == "ready" })
+
+		select {
+		case extra := <-frames2:
+			if strings.Contains(extra.Data, `"type":"champ-select"`) {
+				t.Fatalf("离局后重连不得闪推旧选人快照：%s", extra.Data)
+			}
+		case <-time.After(180 * time.Millisecond):
+		}
+		if insightCalls.Load() != callsBeforeReconnect {
+			t.Fatalf("离局后重连不得调用选人洞察：before=%d after=%d", callsBeforeReconnect, insightCalls.Load())
+		}
+	})
+
+	t.Run("断开后换新局与切非海斗重连按新会话取数不命中旧缓存", func(t *testing.T) {
+		a := r175App(t)
+		a.token = "r325-t13-reconnect-newgame"
+
+		c0, c1, c2 := int64(0), int64(1), int64(2)
+		sessionA := lcuChampSelectSession{
+			GameID:            0, // 匹配选人常态 gameId=0
+			QueueID:           2400,
+			LocalPlayerCellID: &c0,
+			BenchEnabled:      true,
+			MyTeam: []lcuChampSelectPlayer{
+				{CellID: &c0, ChampionID: 145},
+				{CellID: &c1, ChampionID: 238},
+			},
+		}
+		sessionB := lcuChampSelectSession{
+			GameID:            0, // 新海斗局同样 gameId=0，验证不会命中旧 lite / flowConfirmed
+			QueueID:           2400,
+			LocalPlayerCellID: &c2,
+			BenchEnabled:      true,
+			MyTeam: []lcuChampSelectPlayer{
+				{CellID: &c1, ChampionID: 89},
+				{CellID: &c2, ChampionID: 45},
+			},
+		}
+
+		var lcuMu sync.Mutex
+		curPhase := "ChampSelect"
+		curFlow := newR325T13MayhemFlow(0)
+		curSession := sessionA
+
+		client := &LCUClient{
+			baseURL: "https://127.0.0.1:29998",
+			token:   "r325-t13-lcu-token",
+			http: &http.Client{
+				Transport: gameplayRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+					lcuMu.Lock()
+					phase, flow, session := curPhase, curFlow, curSession
+					lcuMu.Unlock()
+					switch {
+					case r.Method == http.MethodGet && r.URL.Path == "/lol-gameflow/v1/gameflow-phase":
+						raw, _ := json.Marshal(phase)
+						return r325JSONResp(http.StatusOK, string(raw)), nil
+					case r.Method == http.MethodGet && r.URL.Path == "/lol-gameflow/v1/session":
+						raw, _ := json.Marshal(flow)
+						return r325JSONResp(http.StatusOK, string(raw)), nil
+					case r.Method == http.MethodGet && r.URL.Path == champSelectAPI+"/session":
+						raw, _ := json.Marshal(session)
+						return r325JSONResp(http.StatusOK, string(raw)), nil
+					default:
+						return r325JSONResp(http.StatusNotFound, `{}`), nil
+					}
+				}),
+			},
+		}
+		a.lcu = client
+		a.connected = true
+		a.gameplayFlow.client = client
+		a.gameplayFlow.phase = "ChampSelect"
+
+		hub := a.mayhemOverlayHub()
+		hub.mu.Lock()
+		hub.heartbeatInterval = time.Hour
+		hub.pollInterval = 25 * time.Millisecond
+		hub.probeClientWindow = func() (MayhemClientWindow, bool) {
+			return MayhemClientWindow{
+				Found:      true,
+				Visible:    true,
+				Foreground: true,
+				ClientRect: MayhemWindowRect{X: 160, Y: 90, W: 1600, H: 900},
+			}, true
+		}
+		hub.loadInsightFn = func(_ context.Context, _ []int, _ int, _ []int) (MayhemChampSelectInsight, error) {
+			return newR325T13SampleInsight(), nil
+		}
+		hub.loadStylesFn = func(_ context.Context, champID int) (MayhemStylesResult, error) {
+			return newR325T13SampleStyles(champID), nil
+		}
+		hub.mu.Unlock()
+
+		webFS := fstest.MapFS{"index.html": {Data: []byte("<html></html>")}}
+		srv := httptest.NewServer(a.newLocalUIMux(webFS))
+		defer srv.Close()
+
+		// 1. 局 A 连接并收到 145
+		ctx1, cancel1 := context.WithCancel(context.Background())
+		req1, _ := http.NewRequestWithContext(ctx1, http.MethodGet, srv.URL+"/api/mayhem/overlay-stream", nil)
+		req1.Header.Set("X-Local-Token", a.token)
+		resp1, err := http.DefaultClient.Do(req1)
+		if err != nil {
+			t.Fatalf("SSE game A failed: %v", err)
+		}
+		frames1 := startR325T13SSEReader(resp1.Body)
+		frameA := waitR325T13SSEFrame(t, frames1, 3*time.Second, func(f r325T13SSEFrame) bool {
+			return strings.Contains(f.Data, `"type":"champ-select"`)
+		})
+		if !strings.Contains(frameA.Data, `"selfChampionId":145`) {
+			t.Fatalf("game A want selfChampionId=145, got %s", frameA.Data)
+		}
+		cancel1()
+		_ = resp1.Body.Close()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) && hub.subscriberCount() != 0 {
+			time.Sleep(10 * time.Millisecond)
+		}
+
+		// 2. 断连期间换到海斗新局 B（英雄 45），但刻意保留旧的 a.champLite.latest（英雄 145）
+		staleLite := champSelectLiteFromSession(sessionA)
+		staleLite.Version = 9
+		a.champLite.mu.Lock()
+		a.champLite.client = client
+		a.champLite.latest = staleLite
+		a.champLite.mu.Unlock()
+
+		lcuMu.Lock()
+		curSession = sessionB
+		lcuMu.Unlock()
+
+		ctx2, cancel2 := context.WithCancel(context.Background())
+		req2, _ := http.NewRequestWithContext(ctx2, http.MethodGet, srv.URL+"/api/mayhem/overlay-stream", nil)
+		req2.Header.Set("X-Local-Token", a.token)
+		resp2, err := http.DefaultClient.Do(req2)
+		if err != nil {
+			t.Fatalf("SSE game B failed: %v", err)
+		}
+		frames2 := startR325T13SSEReader(resp2.Body)
+		waitR325T13SSEFrame(t, frames2, 2*time.Second, func(f r325T13SSEFrame) bool { return f.Data == "ready" })
+		firstAfterReconnect := waitR325T13SSEFrame(t, frames2, 3*time.Second, func(f r325T13SSEFrame) bool {
+			return f.Data != "" && f.Data != "ready"
+		})
+		if strings.Contains(firstAfterReconnect.Data, `"selfChampionId":145`) {
+			t.Fatalf("换局重连首帧不得闪推旧局 145：%s", firstAfterReconnect.Data)
+		}
+		if !strings.Contains(firstAfterReconnect.Data, `"selfChampionId":45`) {
+			t.Fatalf("换局重连首帧应直接推送新局 45，got %s", firstAfterReconnect.Data)
+		}
+		cancel2()
+		_ = resp2.Body.Close()
+		deadline = time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) && hub.subscriberCount() != 0 {
+			time.Sleep(10 * time.Millisecond)
+		}
+
+		// 3. 再次断连并切换为普通大乱斗（450 ARAM，同样 gameId=0），重连绝不误显旧面板
+		lcuMu.Lock()
+		var aramFlow lcuGameflowSession
+		aramFlow.Phase = "ChampSelect"
+		aramFlow.GameData.GameID = 0
+		aramFlow.GameData.Queue.ID = 450
+		aramFlow.GameData.Queue.GameMode = "ARAM"
+		aramFlow.GameData.Queue.MapID = 12
+		aramFlow.Map.ID = 12
+		aramFlow.Map.GameMode = "ARAM"
+		curFlow = aramFlow
+		curSession.QueueID = 450
+		lcuMu.Unlock()
+
+		ctx3, cancel3 := context.WithCancel(context.Background())
+		defer cancel3()
+		req3, _ := http.NewRequestWithContext(ctx3, http.MethodGet, srv.URL+"/api/mayhem/overlay-stream", nil)
+		req3.Header.Set("X-Local-Token", a.token)
+		resp3, err := http.DefaultClient.Do(req3)
+		if err != nil {
+			t.Fatalf("SSE ARAM failed: %v", err)
+		}
+		defer resp3.Body.Close()
+		frames3 := startR325T13SSEReader(resp3.Body)
+		waitR325T13SSEFrame(t, frames3, 2*time.Second, func(f r325T13SSEFrame) bool { return f.Data == "ready" })
+		select {
+		case extra := <-frames3:
+			if strings.Contains(extra.Data, `"type":"champ-select"`) {
+				t.Fatalf("切换普通大乱斗后重连不得推送 champ-select：%s", extra.Data)
+			}
+		case <-time.After(180 * time.Millisecond):
+		}
+	})
+}
+
 func TestR325W3T13OverlayStreamInGameReservedAndOverlayEmitDefaultFalse(t *testing.T) {
 	a := r175App(t)
 	a.token = "r325-t13-ingame"
@@ -820,6 +1129,11 @@ func TestR325W3T13OverlayStreamInGameReservedAndOverlayEmitDefaultFalse(t *testi
 	hub.mu.Lock()
 	hub.heartbeatInterval = time.Hour
 	hub.mu.Unlock()
+
+	// 第一版默认不注册 T11 的全局局内状态回调
+	if currentMayhemInGameStateHandler() != nil {
+		t.Fatalf("expected default MayhemInGameStateHandler to be nil")
+	}
 
 	webFS := fstest.MapFS{"index.html": {Data: []byte("<html></html>")}}
 	srv := httptest.NewServer(a.newLocalUIMux(webFS))
@@ -837,18 +1151,15 @@ func TestR325W3T13OverlayStreamInGameReservedAndOverlayEmitDefaultFalse(t *testi
 	frames := startR325T13SSEReader(resp.Body)
 	waitR325T13SSEFrame(t, frames, 2*time.Second, func(f r325T13SSEFrame) bool { return f.Data == "ready" })
 
-	// 1. 预留 SetMayhemInGameStateHandler 回调可注册、分发与清除
-	var hookGot atomic.Int64
-	SetMayhemInGameStateHandler(func(ev MayhemRecognizerStateEvent) {
-		hookGot.Store(ev.Seq)
-	})
+	// 1. 验证 T13 适配函数签名与 T11 的 MayhemInGameStateHandler 完全对齐（可直接传给 SetMayhemInGameStateHandler）
+	var handler MayhemInGameStateHandler = a.HandleMayhemRecognizerInGameState
+	SetMayhemInGameStateHandler(handler)
 	defer SetMayhemInGameStateHandler(nil)
-	DispatchMayhemInGameState(MayhemRecognizerStateEvent{Type: MayhemMsgState, Seq: 42, Visible: true})
-	if hookGot.Load() != 42 {
-		t.Fatalf("SetMayhemInGameStateHandler seq = %d, want 42", hookGot.Load())
+	if currentMayhemInGameStateHandler() == nil {
+		t.Fatalf("SetMayhemInGameStateHandler did not register adapter")
 	}
 
-	// 2. 第一版默认 overlayEmit=false：Publish 与 HandleMayhemRecognizerInGameState 绝不推 visible=true 局内帧
+	// 2. 第一版默认 overlayEmit=false：Publish 与 T13 适配函数绝不推 visible=true 局内帧
 	published := a.PublishMayhemInGameOverlayState(MayhemOverlayInGameMessage{
 		Visible:   true,
 		GameRect:  &MayhemWindowRect{X: 0, Y: 0, W: 1920, H: 1080},
@@ -857,12 +1168,19 @@ func TestR325W3T13OverlayStreamInGameReservedAndOverlayEmitDefaultFalse(t *testi
 	if published {
 		t.Fatalf("default overlayEmit=false must reject in-game emit")
 	}
-	a.HandleMayhemRecognizerInGameState(MayhemRecognizerStateEvent{
-		Type:      MayhemMsgState,
-		Seq:       1,
-		Visible:   true,
-		CardCount: 3,
-		GameRect:  MayhemRecognizerRect{X: 0, Y: 0, W: 1920, H: 1080},
+	a.HandleMayhemRecognizerInGameState(MayhemInGameStateUpdate{
+		GameIDHash:  "hash-disabled",
+		ChampionID:  145,
+		Patch:       "16.23",
+		OverlayEmit: true,
+		Settings:    MayhemRecognizerSettings{AugmentCards: true, RecommendBadge: true, StyleFitHint: true},
+		State: MayhemRecognizerStateEvent{
+			Type:      MayhemMsgState,
+			Seq:       1,
+			Visible:   true,
+			CardCount: 3,
+			GameRect:  MayhemRecognizerRect{X: 0, Y: 0, W: 1920, H: 1080},
+		},
 	})
 	select {
 	case unexpected := <-frames:
@@ -870,18 +1188,30 @@ func TestR325W3T13OverlayStreamInGameReservedAndOverlayEmitDefaultFalse(t *testi
 	case <-time.After(100 * time.Millisecond):
 	}
 
-	// 3. 显式开启 overlayEmit=true 时，自动按 T10 几何补全物理像素 overlayRect（与 T12r1 1920x1080 3 卡 {431,70,1058,111} 对齐）
+	// 3. 显式开启 overlayEmit=true：直接调用适配函数转换 T11 事件并自动补全物理像素 overlayRect
 	a.SetMayhemInGameOverlayEmit(true)
-	if !a.PublishMayhemInGameOverlayState(MayhemOverlayInGameMessage{
-		Visible:    true,
-		GameRect:   &MayhemWindowRect{X: 0, Y: 0, W: 1920, H: 1080},
-		ChampionID: 145,
-		Round:      2,
-		Rarity:     "gold",
-		CardCount:  3,
-	}) {
-		t.Fatalf("overlayEmit=true expected publish success")
-	}
+	a.HandleMayhemRecognizerInGameState(MayhemInGameStateUpdate{
+		GameIDHash:  "hash-enabled",
+		ChampionID:  145,
+		Patch:       "16.23",
+		WindowMode:  MayhemWindowModeBorderless,
+		OverlayEmit: true,
+		Settings:    MayhemRecognizerSettings{AugmentCards: true, RecommendBadge: false, StyleFitHint: true},
+		State: MayhemRecognizerStateEvent{
+			Type:      MayhemMsgState,
+			Seq:       2,
+			Visible:   true,
+			Trigger:   MayhemTriggerAppear,
+			Round:     2,
+			Rarity:    MayhemRarityGold,
+			CardCount: 3,
+			GameRect:  MayhemRecognizerRect{X: 0, Y: 0, W: 1920, H: 1080},
+			Slots: []MayhemRecognizerSlotState{
+				{Slot: 0, Status: MayhemSlotStatusReady, AugmentID: 1029},
+				{Slot: 1, Status: MayhemSlotStatusLoading, AugmentID: 0},
+			},
+		},
+	})
 	inGameFrame := waitR325T13SSEFrame(t, frames, 2*time.Second, func(f r325T13SSEFrame) bool {
 		return strings.Contains(f.Data, `"type":"in-game"`)
 	})
@@ -892,8 +1222,92 @@ func TestR325W3T13OverlayStreamInGameReservedAndOverlayEmitDefaultFalse(t *testi
 	if ig.OverlayRect == nil || *ig.OverlayRect != (MayhemWindowRect{X: 431, Y: 70, W: 1058, H: 111}) {
 		t.Fatalf("overlayRect = %+v, want {431 70 1058 111}", ig.OverlayRect)
 	}
+	if ig.ChampionID != 145 || ig.ChampionIcon != mayhemOverlayChampionIconURL(145) || ig.Patch != "16.23" {
+		t.Fatalf("champion/patch mismatch: %+v", ig)
+	}
+	if ig.Settings.RecommendBadge || !ig.Settings.StyleFitHint {
+		t.Fatalf("settings should respect update.Settings, got %+v", ig.Settings)
+	}
+	if len(ig.Cards) != 2 || ig.Cards[0].AugmentID != 1029 || ig.Cards[1].Status != MayhemSlotStatusLoading {
+		t.Fatalf("cards mismatch: %+v", ig.Cards)
+	}
 
-	// 4. 关回 overlayEmit=false 立即推 hide(target:"in-game", destroy:true)
+	// 4. T11 事件缺少 ChampionID / Patch / Settings 时，适配函数从 T13/主后端已有数据源自动补齐（经 T11 回调入口触发）
+	c0 := int64(0)
+	a.champLite.mu.Lock()
+	a.champLite.latest = champSelectLite{
+		Version:           1,
+		LocalPlayerCellID: &c0,
+		Cells:             []champSelectLiteCell{{CellID: 0, Team: 100, ChampionID: 63}},
+	}
+	a.champLite.mu.Unlock()
+	a.mu.Lock()
+	a.assetClientVersion = "16.24"
+	a.mu.Unlock()
+
+	currentMayhemInGameStateHandler()(MayhemInGameStateUpdate{
+		OverlayEmit: true,
+		State: MayhemRecognizerStateEvent{
+			Type:      MayhemMsgState,
+			Seq:       3,
+			Visible:   true,
+			Round:     3,
+			Rarity:    MayhemRarityPrismatic,
+			CardCount: 3,
+			GameRect:  MayhemRecognizerRect{X: 0, Y: 0, W: 1920, H: 1080},
+			Slots: []MayhemRecognizerSlotState{
+				{Slot: 0, Status: MayhemSlotStatusReady, AugmentID: 2001},
+			},
+		},
+	})
+	fallbackFrame := waitR325T13SSEFrame(t, frames, 2*time.Second, func(f r325T13SSEFrame) bool {
+		return strings.Contains(f.Data, `"round":3`)
+	})
+	var igFallback MayhemOverlayInGameMessage
+	if err := json.Unmarshal([]byte(fallbackFrame.Data), &igFallback); err != nil {
+		t.Fatalf("unmarshal fallback in-game failed: %v", err)
+	}
+	if igFallback.ChampionID != 63 || igFallback.ChampionIcon != mayhemOverlayChampionIconURL(63) || igFallback.Patch != "16.24" {
+		t.Fatalf("fallback champion/patch mismatch: %+v", igFallback)
+	}
+	if !igFallback.Settings.RecommendBadge || !igFallback.Settings.StyleFitHint {
+		t.Fatalf("fallback settings should read mayhemAssistSettings defaults, got %+v", igFallback.Settings)
+	}
+
+	// 5. 识别事件转为 Visible=false 时推送 hide(target:"in-game", destroy:false)
+	a.HandleMayhemRecognizerInGameState(MayhemInGameStateUpdate{
+		OverlayEmit: true,
+		State: MayhemRecognizerStateEvent{
+			Type:    MayhemMsgState,
+			Seq:     4,
+			Visible: false,
+			Trigger: MayhemTriggerDisappear,
+		},
+	})
+	igHideSoft := waitR325T13SSEFrame(t, frames, 2*time.Second, func(f r325T13SSEFrame) bool {
+		return strings.Contains(f.Data, `"target":"in-game"`) && strings.Contains(f.Data, `"destroy":false`)
+	})
+	if !strings.Contains(igHideSoft.Data, `"type":"hide"`) {
+		t.Fatalf("unexpected in-game soft hide: %s", igHideSoft.Data)
+	}
+
+	// 6. 先重新推一帧再关回 overlayEmit=false：立即推 hide(target:"in-game", destroy:true)
+	a.HandleMayhemRecognizerInGameState(MayhemInGameStateUpdate{
+		ChampionID:  145,
+		OverlayEmit: true,
+		State: MayhemRecognizerStateEvent{
+			Type:      MayhemMsgState,
+			Seq:       5,
+			Visible:   true,
+			Round:     4,
+			CardCount: 3,
+			GameRect:  MayhemRecognizerRect{X: 0, Y: 0, W: 1920, H: 1080},
+		},
+	})
+	waitR325T13SSEFrame(t, frames, 2*time.Second, func(f r325T13SSEFrame) bool {
+		return strings.Contains(f.Data, `"round":4`)
+	})
+
 	a.SetMayhemInGameOverlayEmit(false)
 	igHide := waitR325T13SSEFrame(t, frames, 2*time.Second, func(f r325T13SSEFrame) bool {
 		return strings.Contains(f.Data, `"target":"in-game"`) && strings.Contains(f.Data, `"destroy":true`)

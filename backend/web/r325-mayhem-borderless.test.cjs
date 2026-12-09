@@ -39,6 +39,7 @@ function createBorderlessHarness({
   const switches = { enabled, augmentCards, liveStyles, autoWriteItemSets: false };
   const fetchCalls = [];
   const diagnostics = [];
+  let renderLiveCount = 0;
 
   w.mayhemAssistEnabled = (key) => Boolean(switches.enabled && switches[key]);
   w.reportFlowDiagnostic = (...args) => diagnostics.push(args);
@@ -82,7 +83,8 @@ function createBorderlessHarness({
     })[c]),
     renderItemIcon: (id) => `<span class="item-option-button" data-item="${id}"></span>`,
     renderLive: () => {
-      mountEl.innerHTML = w.deepLegendsMayhemLive.render(liveData, target);
+      renderLiveCount += 1;
+      mountEl.innerHTML = w.deepLegendsMayhemLive.render(w.deepLegendsGameAutoConfig.state.live, target);
     },
   };
 
@@ -98,6 +100,16 @@ function createBorderlessHarness({
     switches,
     fetchCalls,
     diagnostics,
+    getRenderLiveCount() {
+      return renderLiveCount;
+    },
+    resetCounters() {
+      fetchCalls.length = 0;
+      renderLiveCount = 0;
+    },
+    setLiveData(nextLive) {
+      w.deepLegendsGameAutoConfig.state.live = nextLive;
+    },
     setSwitches(patch) {
       Object.assign(switches, patch);
       w.dispatchEvent(new w.CustomEvent("deep-legends:mayhem-assist-changed", { detail: { ...switches } }));
@@ -330,6 +342,148 @@ test("R325 W3 T13：切换无边框超时提示、gameflow 重查清除过期错
     h.setSwitches({ enabled: true });
     await flushMicrotasks();
     assert.ok(h.d.querySelector("[data-mayhem-fullscreen-banner]"));
+  } finally {
+    h.close();
+  }
+});
+
+test("R325 W3 T13-3：非海克斯大乱斗模式不请求 runtime-state、不重渲染（含常驻后切排位/普通大乱斗/竞技场/经典版）", async () => {
+  const h = createBorderlessHarness({
+    phase: "InProgress",
+    gameId: 9401,
+    fetchImpl: async (url) => {
+      if (url === "/api/mayhem/runtime-state") {
+        return createJsonResponse({
+          windowMode: "fullscreen",
+          windowModeRaw: 0,
+          exclusiveFullscreen: true,
+          recognizerState: "off",
+          overlayMode: "log-only",
+        }, 200);
+      }
+      throw new Error(`unexpected ${url}`);
+    },
+  });
+
+  try {
+    const check = h.w.deepLegendsMayhemLive.isHextechMayhemLive;
+    assert.equal(typeof check, "function");
+    // 海斗正例
+    assert.equal(check({ augmentSource: "hextech", phase: "InProgress" }), true);
+    for (const queueId of [2300, 2400, 3270]) {
+      assert.equal(check({ queueId, phase: "ChampSelect" }), true);
+    }
+    assert.equal(check({ gameMode: "KIWI", mapId: 12 }), true);
+    assert.equal(check({ gameMode: "ARAM_MAYHEM", mapId: 0 }), true);
+    assert.equal(check({ modeGroup: "hextech-aram", mapId: 12 }), true);
+    assert.equal(check({ modeGroup: "hextech-qualifier", mapId: 12 }), true);
+    // 非海斗反例
+    assert.equal(check(null), false);
+    assert.equal(check({}), false);
+    assert.equal(check({ queueId: 420, gameMode: "CLASSIC", mapId: 11 }), false);
+    assert.equal(check({ queueId: 450, gameMode: "ARAM", mapId: 12 }), false);
+    assert.equal(check({ queueId: 1700, gameMode: "CHERRY", mapId: 30, augmentSource: "arena" }), false);
+    assert.equal(check({ queueId: 2400, modeGroup: "hextech-classic", mapId: 12 }), false);
+    assert.equal(check({ queueId: 2400, gameMode: "ARAM_MAYHEM_CLASSIC", mapId: 12 }), false);
+    assert.equal(check({ queueId: 2400, queueLabel: "海克斯大乱斗（经典模式版）", mapId: 12 }), false);
+    assert.equal(check({ queueId: 2400, gameMode: "ARAM", mapId: 12 }), false);
+
+    // 先在海斗对局中渲染一次，模拟 mayhem-live.js 懒加载常驻且 last_context 持有上一局海斗引用
+    h.render();
+    await flushMicrotasks();
+    assert.ok(h.d.querySelector("[data-mayhem-fullscreen-banner]"));
+
+    const nonMayhemCases = [
+      { label: "单双排位", data: { available: true, phase: "InProgress", gameId: 9402, queueId: 420, gameMode: "CLASSIC", mapId: 11 } },
+      { label: "普通大乱斗", data: { available: true, phase: "ChampSelect", gameId: 9403, queueId: 450, gameMode: "ARAM", mapId: 12 } },
+      { label: "斗魂竞技场", data: { available: true, phase: "InProgress", gameId: 9404, queueId: 1700, gameMode: "CHERRY", mapId: 30, augmentSource: "arena" } },
+      { label: "海斗经典版", data: { available: true, phase: "InProgress", gameId: 9405, queueId: 2400, gameMode: "ARAM_MAYHEM_CLASSIC", modeGroup: "hextech-classic", mapId: 12 } },
+      { label: "无对局态", data: null },
+    ];
+
+    for (const tc of nonMayhemCases) {
+      h.resetCounters();
+      h.setLiveData(tc.data);
+      // 模拟 gameflow 切换事件：不得回退上一局海斗 last_context，不得请求 runtime-state，不得触发 renderLive
+      h.w.dispatchEvent(new h.w.CustomEvent("deep-legends:gameflow", { detail: { phase: tc.data?.phase || "Lobby", gameId: tc.data?.gameId || 0 } }));
+      await h.w.deepLegendsMayhemLive.ensureRuntimeState(tc.data, true);
+      await flushMicrotasks();
+      assert.equal(h.fetchCalls.filter((c) => c.url.includes("runtime-state")).length, 0, `${tc.label} 不得请求 runtime-state`);
+      assert.equal(h.getRenderLiveCount(), 0, `${tc.label} 不得触发 renderLive 重渲染`);
+      if (tc.data) {
+        const html = h.w.deepLegendsMayhemLive.render(tc.data, { championId: 145, gameId: tc.data.gameId });
+        assert.doesNotMatch(html, /data-mayhem-fullscreen-banner/, `${tc.label} render 不得输出全屏提示条`);
+      }
+    }
+  } finally {
+    h.close();
+  }
+});
+
+test("R325 W3 T13-5：选人阶段局外切无边框立即生效进入同 gameId 局内自动收起横幅，局内下局生效则保留", async () => {
+  let runtimeExclusive = true;
+  let postNextGame = false;
+  const h = createBorderlessHarness({
+    phase: "ChampSelect",
+    gameId: 9501,
+    fetchImpl: async (url) => {
+      if (url === "/api/mayhem/runtime-state") {
+        return createJsonResponse({
+          windowMode: runtimeExclusive ? "fullscreen" : "borderless",
+          windowModeRaw: runtimeExclusive ? 0 : 2,
+          exclusiveFullscreen: runtimeExclusive,
+          recognizerState: "running",
+          overlayMode: "log-only",
+        }, 200);
+      }
+      if (url === "/api/mayhem/window-mode/borderless") {
+        runtimeExclusive = false;
+        return createJsonResponse({
+          windowMode: "borderless",
+          windowModeRaw: 2,
+          effectiveNextGame: postNextGame,
+          saved: true,
+        }, 200);
+      }
+      throw new Error(`unexpected ${url}`);
+    },
+  });
+
+  try {
+    // 1. ChampSelect 局外点击切无边框（effectiveNextGame=false）
+    h.render();
+    await flushMicrotasks();
+    assert.ok(h.d.querySelector("[data-mayhem-fullscreen-banner]"));
+    postNextGame = false;
+    h.d.querySelector("[data-mayhem-switch-borderless]").click();
+    await flushMicrotasks();
+    assert.equal(h.d.querySelector("[data-mayhem-borderless-status]").textContent, "已切换为无边框");
+
+    // 2. 同 gameId=9501 进入 GameStart 再进入 InProgress（此时游戏已是无边框）→ 自动收起绿色成功横幅
+    h.liveData.phase = "GameStart";
+    h.render();
+    assert.ok(h.d.querySelector("[data-mayhem-fullscreen-banner]"), "尚未进入 InProgress 前保持提示");
+
+    h.liveData.phase = "InProgress";
+    h.w.dispatchEvent(new h.w.CustomEvent("deep-legends:gameflow", { detail: { phase: "InProgress", gameId: 9501 } }));
+    await flushMicrotasks();
+    assert.equal(h.d.querySelector("[data-mayhem-fullscreen-banner]"), null, "同局进入 InProgress 后应自动收起局外切换成功横幅");
+
+    // 3. 新局 InProgress 局内切换（effectiveNextGame=true）→ 同局保留「下局生效」提示
+    runtimeExclusive = true;
+    postNextGame = true;
+    h.liveData.gameId = 9502;
+    h.liveData.phase = "InProgress";
+    h.render();
+    await flushMicrotasks();
+    assert.ok(h.d.querySelector("[data-mayhem-switch-borderless]"));
+    h.d.querySelector("[data-mayhem-switch-borderless]").click();
+    await flushMicrotasks();
+    assert.equal(h.d.querySelector("[data-mayhem-borderless-status]").textContent, "已切换为无边框，下局生效");
+
+    h.w.dispatchEvent(new h.w.CustomEvent("deep-legends:gameflow", { detail: { phase: "InProgress", gameId: 9502 } }));
+    await flushMicrotasks();
+    assert.equal(h.d.querySelector("[data-mayhem-borderless-status]").textContent, "已切换为无边框，下局生效");
   } finally {
     h.close();
   }
