@@ -857,6 +857,7 @@ func (a *app) newLocalUIMux(webFS fs.FS) *http.ServeMux {
 	mux.HandleFunc("GET /api/mayhem/champ-select-insight", a.authorized(a.handleMayhemChampSelectInsight))
 	mux.HandleFunc("GET /api/mayhem/runtime-state", a.authorized(a.handleMayhemRuntimeState))
 	mux.HandleFunc("POST /api/mayhem/window-mode/borderless", a.authorized(a.handleMayhemWindowModeBorderless))
+	mux.HandleFunc("GET /api/mayhem/overlay-stream", a.authorized(a.handleMayhemOverlayStream))
 	mux.HandleFunc("GET /api/champions/detail", a.authorized(a.handleChampionDetail))
 	mux.HandleFunc("GET /api/champions/mayhem-rsc-prefetch", a.authorized(a.handleMayhemRSCPrefetch))
 	mux.HandleFunc("GET /api/champions/arena-first-places", a.authorized(a.handleArenaFirstPlaces))

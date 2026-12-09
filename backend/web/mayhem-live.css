@@ -406,3 +406,82 @@
 [data-theme="light"] .recommendation-action.mayhem-styles-action {
   background: color-mix(in srgb, var(--surface) 80%, var(--bg));
 }
+
+/* R325 W3 T13：独占全屏提示条与切换无边框操作栏（复用意图令牌，零新增 hex 与间距预算）。 */
+.mayhem-fullscreen-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+  padding: 10px 12px;
+  background: var(--warning-soft);
+  border: 1px solid color-mix(in srgb, var(--warning) 45%, var(--line));
+  border-radius: var(--radius-md);
+}
+
+.mayhem-fullscreen-banner.is-success {
+  background: var(--success-soft);
+  border-color: color-mix(in srgb, var(--success) 45%, var(--line));
+}
+
+.mayhem-fullscreen-banner.is-error {
+  background: var(--danger-soft);
+  border-color: color-mix(in srgb, var(--danger) 45%, var(--line));
+}
+
+.mayhem-fullscreen-copy {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.mayhem-fullscreen-copy > strong {
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1.35;
+}
+
+.mayhem-fullscreen-status {
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.4;
+  word-break: break-word;
+}
+
+.mayhem-fullscreen-status.is-switching {
+  color: var(--primary-strong);
+}
+
+.mayhem-fullscreen-status.is-success {
+  color: var(--success);
+}
+
+.mayhem-fullscreen-status.is-error {
+  color: var(--danger);
+}
+
+.mayhem-fullscreen-controls {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+}
+
+.mayhem-switch-borderless {
+  white-space: nowrap;
+}
+
+@media (max-width: 600px) {
+  .mayhem-fullscreen-banner {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+
+  .mayhem-fullscreen-controls,
+  .mayhem-switch-borderless {
+    width: 100%;
+  }
+}
