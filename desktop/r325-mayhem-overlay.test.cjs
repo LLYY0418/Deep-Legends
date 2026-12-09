@@ -13,6 +13,7 @@ const {
   OVERLAY_STREAM_PATH,
   OVERLAY_UPDATE_CHANNEL,
   OVERLAY_PAGE_PATHS,
+  IN_GAME_BAND_GEOMETRY,
   TARGET_CHAMP_SELECT,
   TARGET_IN_GAME,
   computeInGameBandPhysicalRect,
@@ -463,16 +464,13 @@ test("定位换算正确处理选人客户区、局内多分辨率安全带、�
   );
   assert.deepEqual(champ_dip, { x: 160, y: 100, width: 1280, height: 720 });
 
-  // 2. 局内 16:9 1080p 三选一安全带（y = 0.065H~0.168H）。
+  // 2. 局内 16:9 1080p 三选一安全带（对齐 T10 默认几何参数表，y = 0.065H~0.168H）。
   const band_1080p = computeInGameBandPhysicalRect({ x: 0, y: 0, w: 1920, h: 1080 }, 3);
-  assert.deepEqual(band_1080p, { x: 430, y: 70, width: 1060, height: 111 });
+  assert.deepEqual(band_1080p, { x: 431, y: 70, width: 1058, height: 111 });
 
-  // 3. 局内 16:10 2878×1798 实机分辨率三选一（与录像实测误差 <= 6px）。
+  // 3. 局内 16:10 2878×1798 实机分辨率三选一（与 T10 OverlayScreenRect 逐像素对齐）。
   const band_16_10 = computeInGameBandPhysicalRect({ x: 0, y: 0, w: 2878, h: 1798 }, 3);
-  assert.ok(Math.abs(band_16_10.x - 556) <= 2, `16:10 x=${band_16_10.x}`);
-  assert.ok(Math.abs(band_16_10.width - 1765) <= 2, `16:10 width=${band_16_10.width}`);
-  assert.equal(band_16_10.y, 117);
-  assert.equal(band_16_10.height, 185);
+  assert.deepEqual(band_16_10, { x: 559, y: 117, width: 1760, height: 185 });
 
   // 4. 局内 21:9 带鱼屏（2560×1080）：宽度按高度标尺不变，仅水平居中偏移。
   const band_21_9 = computeInGameBandPhysicalRect({ x: 0, y: 0, w: 2560, h: 1080 }, 3);
@@ -490,7 +488,7 @@ test("定位换算正确处理选人客户区、局内多分辨率安全带、�
     { gameRect: { x: 0, y: 0, w: 1920, h: 1080 }, cardCount: 3 },
     screen_150_dpi,
   );
-  assert.deepEqual(in_game_dip, { x: 287, y: 47, width: 707, height: 74 });
+  assert.deepEqual(in_game_dip, { x: 287, y: 47, width: 705, height: 74 });
 
   // 7. 非 Windows 无 screenToDipRect 时按 getDisplayMatching().scaleFactor 降级换算。
   const fallback_dip = computeOverlayBounds(
@@ -643,8 +641,42 @@ test("SSE 解析器正确容错超限缓冲、CRLF 与多行 data", () => {
   });
   parser.feed("event: custom\r\ndata: {\"a\":\r\ndata: 1}\r\n\r\n");
   assert.deepEqual(received, [{ event: "custom", data: "{\"a\":\n1}" }]);
+
+  // 单行未切分缓冲超限触发 overflow。
   parser.feed("x".repeat(600 * 1024));
   assert.equal(overflow_count, 1);
+
+  // T12-3：连续大量短 data: 行无空行结束，累计长度超过 512 KiB 也必须受同一上限约束并清空状态。
+  const short_line = `data: ${"a".repeat(1024)}\n`;
+  for (let i = 0; i < 600 && overflow_count === 1; i += 1) {
+    parser.feed(short_line);
+  }
+  assert.equal(overflow_count, 2, "多行 data 累计长度超限应触发 on_overflow");
+  // 超限后应已清空残缺事件，后续空行不应派发脏数据，新事件可正常解析。
+  parser.feed("\n");
+  assert.equal(received.length, 1);
+  parser.feed("data: {\"ok\":true}\n\n");
+  assert.deepEqual(received.at(-1), { event: "message", data: "{\"ok\":true}" });
+
+  // 同一 chunk 内（chunk 本身 < 512 KiB）通过多行 data 叠加已累积长度触发超限时，应立即中止该 chunk。
+  for (let i = 0; i < 400; i += 1) {
+    parser.feed(short_line);
+  }
+  assert.equal(overflow_count, 2);
+  const burst_tail = `${short_line.repeat(120)}\ndata: {"after":1}\n\n`;
+  parser.feed(burst_tail);
+  assert.equal(overflow_count, 3);
+  assert.equal(received.length, 2, "同一 chunk 内多行 data 溢出后应中止解析，不得派发溢出后的残片");
+
+  // 两个各约 300 KiB 的合法事件在连续 chunk 边界平滑衔接时不得误判超限。
+  const big_payload_a = "A".repeat(300 * 1024);
+  const big_payload_b = "B".repeat(300 * 1024);
+  parser.feed(`data: ${big_payload_a}\n`);
+  parser.feed(`\ndata: ${big_payload_b}\n\n`);
+  assert.equal(overflow_count, 3);
+  assert.equal(received.length, 4);
+  assert.equal(received[2].data.length, 300 * 1024);
+  assert.equal(received[3].data.length, 300 * 1024);
 });
 
 test("退出清理销毁全部窗口（含隐藏窗）、取消重连并验证 main.cjs 挂载与 package.json 白名单", async (t) => {
@@ -783,4 +815,422 @@ test("overlay-preload 严格单向只读：无 send/invoke，支持首帧回放�
   const noop = api.onUpdate("not-a-function");
   assert.equal(typeof noop, "function");
   noop();
+
+  // T12-4：微任务回放前若同步到达更新的 IPC 帧，版本号已递进，过期快照不得覆盖新帧。
+  ipc_emitter.emit(OVERLAY_UPDATE_CHANNEL, {}, { type: TARGET_IN_GAME, round: 10 });
+  const ordered = [];
+  const unsub_ordered = api.onUpdate((payload) => ordered.push(payload.round));
+  assert.deepEqual(ordered, [], "首帧回放尚未执行");
+  // 在微任务运行前同步推送新帧 round=11。
+  ipc_emitter.emit(OVERLAY_UPDATE_CHANNEL, {}, { type: TARGET_IN_GAME, round: 11 });
+  assert.deepEqual(ordered, [11], "新帧应立即送达");
+  await Promise.resolve();
+  assert.deepEqual(ordered, [11], "过期首帧微任务快照不得在新帧之后回放覆盖");
+  unsub_ordered();
+
+  // 取消订阅后立即重订阅同一回调，不得重复回放旧微任务。
+  const dedup_received = [];
+  const dedup_cb = (payload) => dedup_received.push(payload.round);
+  const first_unsub = api.onUpdate(dedup_cb);
+  first_unsub();
+  const second_unsub = api.onUpdate(dedup_cb);
+  await Promise.resolve();
+  assert.deepEqual(dedup_received, [11], "同一回调退订后重订应仅回放一次");
+  second_unsub();
+});
+
+test("T12-1：流销毁后异步触发 error 不抛出未捕获异常（覆盖 dispose、断线重连与过期响应）", async () => {
+  const { FakeBrowserWindow } = create_fake_browser_window_factory();
+  const created_requests = [];
+  const created_responses = [];
+  const pending_async_errors = [];
+  const uncaught_errors = [];
+
+  function schedule_async_error(emitter, message) {
+    pending_async_errors.push(new Promise((resolve) => {
+      setImmediate(() => {
+        try {
+          emitter.emit("error", new Error(message));
+        } catch (err) {
+          uncaught_errors.push(err);
+        }
+        resolve();
+      });
+    }));
+  }
+
+  function make_fake_stream(label) {
+    const stream = new EventEmitter();
+    stream.destroyed = false;
+    stream.setTimeout = () => {};
+    stream.setEncoding = () => {};
+    stream.resume = () => {};
+    stream.end = () => {};
+    stream.destroy = () => {
+      if (stream.destroyed) return;
+      stream.destroyed = true;
+      // 模拟底层 socket 在 destroy() 之后异步发出 ECONNRESET/aborted。
+      schedule_async_error(stream, `${label}:ECONNRESET`);
+    };
+    return stream;
+  }
+
+  let response_callbacks = [];
+  const fake_http = {
+    request(_url, _options, on_response) {
+      const req = make_fake_stream(`req-${created_requests.length + 1}`);
+      created_requests.push(req);
+      response_callbacks.push(on_response);
+      return req;
+    },
+  };
+
+  let next_timer_fn = null;
+  const controller = createMayhemOverlayController({
+    BrowserWindow: FakeBrowserWindow,
+    screen: { screenToDipRect: (_w, rect) => ({ ...rect }) },
+    http: fake_http,
+    getBackendReady: () => ({ baseUrl: "http://127.0.0.1:47391", token: VALID_TOKEN }),
+    initialBackoffMs: 1000,
+    connectTimeoutMs: 10_000,
+    setTimeoutFn(fn, delay) {
+      if (delay < 10_000) next_timer_fn = fn;
+      return { unref() {} };
+    },
+    clearTimeoutFn() {},
+  });
+
+  // 场景 1：建立 200 SSE 连接后，中途断线触发 abort_active_stream()，销毁后的异步 error 不得抛异常。
+  controller.start();
+  const res1 = make_fake_stream("res-1");
+  res1.statusCode = 200;
+  res1.headers = { "content-type": "text/event-stream" };
+  created_responses.push(res1);
+  response_callbacks[0](res1);
+
+  res1.emit("end");
+  assert.equal(res1.destroyed, true);
+  assert.equal(created_requests[0].destroyed, true);
+  assert.ok(res1.listenerCount("error") >= 1, "response 销毁后必须保留 error 兜底监听");
+  assert.ok(created_requests[0].listenerCount("error") >= 1, "request 销毁后必须保留 error 兜底监听");
+
+  // 场景 2：重连后收到非 200 响应，响应与请求销毁后异步 error 不得抛异常。
+  assert.equal(typeof next_timer_fn, "function");
+  next_timer_fn();
+  next_timer_fn = null;
+  const res2 = make_fake_stream("res-2-404");
+  res2.statusCode = 404;
+  res2.headers = { "content-type": "text/plain" };
+  created_responses.push(res2);
+  response_callbacks[1](res2);
+  assert.equal(created_requests[1].destroyed, true);
+  assert.equal(res2.destroyed, true);
+  assert.ok(res2.listenerCount("error") >= 1);
+
+  // 场景 3：再次重连并调用 dispose()，同时触发过期响应回调，均不得抛出未捕获异常。
+  assert.equal(typeof next_timer_fn, "function");
+  next_timer_fn();
+  const stale_callback = response_callbacks[2];
+  controller.dispose();
+  assert.equal(created_requests[2].destroyed, true);
+  assert.ok(created_requests[2].listenerCount("error") >= 1);
+
+  const stale_res = make_fake_stream("res-3-stale");
+  stale_res.statusCode = 200;
+  stale_res.headers = { "content-type": "text/event-stream" };
+  stale_callback(stale_res);
+  assert.equal(stale_res.destroyed, true);
+  assert.ok(stale_res.listenerCount("error") >= 1);
+
+  await Promise.all(pending_async_errors);
+  assert.deepEqual(uncaught_errors, [], "销毁后异步触发的 error 事件不得成为未捕获异常");
+});
+
+test("T12-2：局内定位优先使用后端 overlayRect，缺失或非法时按 T10 参数表兜底（含 0.94 宽限与四选一）", () => {
+  // 1. 兜底常量与 T10 backend/mayhem_recognizer_geometry.go 默认参数表对齐。
+  assert.equal(IN_GAME_BAND_GEOMETRY.cardWidthRatio, 0.16643);
+  assert.equal(IN_GAME_BAND_GEOMETRY.cardGapRatio, 0.02565);
+  assert.equal(IN_GAME_BAND_GEOMETRY.fourCardWidthRatio, 0.16643);
+  assert.equal(IN_GAME_BAND_GEOMETRY.fourCardGapRatio, 0.02565);
+  assert.equal(IN_GAME_BAND_GEOMETRY.maxGroupWidthRatio, 0.94);
+  assert.equal(IN_GAME_BAND_GEOMETRY.topRatio, 0.065);
+  assert.equal(IN_GAME_BAND_GEOMETRY.bottomRatio, 0.168);
+
+  // 2. 局内消息含物理像素 overlayRect 时优先使用 overlayRect，并交由 screenToDipRect 按显示器换算。
+  const received_phys_rects = [];
+  const multi_monitor_screen = {
+    screenToDipRect(_win, rect) {
+      received_phys_rects.push({ ...rect });
+      // 模拟副屏 200% 缩放，原点位于主屏右侧 DIP x=1920（物理 x=1920）。
+      return {
+        x: 1920 + Math.round((rect.x - 1920) / 2),
+        y: Math.round(rect.y / 2),
+        width: Math.round(rect.width / 2),
+        height: Math.round(rect.height / 2),
+      };
+    },
+  };
+  const from_overlay_rect = computeOverlayBounds(
+    TARGET_IN_GAME,
+    {
+      overlayRect: { x: 2420, y: 140, w: 1200, h: 160 },
+      gameRect: { x: 0, y: 0, w: 1920, h: 1080 },
+      cardCount: 3,
+    },
+    multi_monitor_screen,
+  );
+  assert.deepEqual(received_phys_rects[0], { x: 2420, y: 140, width: 1200, height: 160 });
+  assert.deepEqual(from_overlay_rect, { x: 2170, y: 70, width: 600, height: 80 });
+
+  // 仅提供 overlayRect（不提供 gameRect）也必须生效。
+  const overlay_only = computeOverlayBounds(
+    TARGET_IN_GAME,
+    { overlayRect: { x: 2120, y: 100, width: 1000, height: 120 } },
+    multi_monitor_screen,
+  );
+  assert.deepEqual(overlay_only, { x: 2020, y: 50, width: 500, height: 60 });
+
+  // 3. overlayRect 缺失或为零值（如后端未填充结构体）时，回退到 gameRect 兜底推算。
+  const identity_screen = { screenToDipRect: (_w, rect) => ({ ...rect }) };
+  const fallback_from_zero_overlay = computeOverlayBounds(
+    TARGET_IN_GAME,
+    {
+      overlayRect: { x: 0, y: 0, w: 0, h: 0 },
+      gameRect: { x: 0, y: 0, w: 1920, h: 1080 },
+      cardCount: 3,
+    },
+    identity_screen,
+  );
+  assert.deepEqual(fallback_from_zero_overlay, { x: 431, y: 70, width: 1058, height: 111 });
+
+  // 4. 4:3 窄屏四选一（1280×960）严格受 maxGroupWidthRatio=0.94 约束，与 T10 计算一致。
+  const narrow_4card = computeInGameBandPhysicalRect({ x: 100, y: 50, w: 1280, h: 960 }, 4);
+  assert.deepEqual(narrow_4card, { x: 138, y: 112, width: 1204, height: 99 });
+  assert.ok(narrow_4card.width <= Math.ceil(1280 * 0.94), `4:3 四选一宽度应受 0.94 宽限约束，实际=${narrow_4card.width}`);
+
+  // 1024×768 四选一（对应 T10 narrow-4card-fallback 用例）。
+  const narrow_1024_4card = computeInGameBandPhysicalRect({ x: 0, y: 0, w: 1024, h: 768 }, 4);
+  assert.deepEqual(narrow_1024_4card, { x: 31, y: 50, width: 962, height: 79 });
+});
+
+test("T12-6：重连日志对持续 404/403 去重降频且支持恢复汇报，局内 foreground:false 隐藏", async () => {
+  const { FakeBrowserWindow, instances } = create_fake_browser_window_factory();
+  const logs = [];
+  const scheduled_reconnects = [];
+  let response_mode = 404;
+
+  const fake_http = {
+    request(_url, _options, on_response) {
+      const req = new EventEmitter();
+      req.setTimeout = () => {};
+      req.destroy = () => {};
+      req.end = () => {
+        const res = new EventEmitter();
+        res.statusCode = response_mode;
+        res.headers = {
+          "content-type": response_mode === 200 ? "text/event-stream" : "text/plain",
+        };
+        res.setEncoding = () => {};
+        res.resume = () => {};
+        res.destroy = () => {};
+        on_response(res);
+        if (response_mode === 200) {
+          res.emit("data", ": keepalive\n\n");
+        }
+      };
+      return req;
+    },
+  };
+
+  const controller = createMayhemOverlayController({
+    BrowserWindow: FakeBrowserWindow,
+    screen: { screenToDipRect: (_w, rect) => ({ ...rect }) },
+    http: fake_http,
+    getBackendReady: () => ({ baseUrl: "http://127.0.0.1:47391", token: VALID_TOKEN }),
+    initialBackoffMs: 1000,
+    maxBackoffMs: 4000,
+    backoffFactor: 2,
+    connectTimeoutMs: 10_000,
+    setTimeoutFn(fn, delay) {
+      const handle = { fn, delay, cleared: false, unref() {} };
+      if (delay <= 4000) scheduled_reconnects.push(handle);
+      return handle;
+    },
+    clearTimeoutFn(handle) {
+      if (handle) handle.cleared = true;
+    },
+    log: (msg) => logs.push(msg),
+  });
+
+  // 1. 持续 HTTP 404 重连 8 次（退避 1000 -> 2000 -> 4000 -> 4000 ...）：
+  // 仅首次和首次触达最大退避时各记 1 条日志，绝不每次重连刷屏。
+  controller.start();
+  for (let i = 0; i < 7; i += 1) {
+    const handle = scheduled_reconnects.at(-1);
+    assert.ok(handle && !handle.cleared);
+    handle.fn();
+  }
+  assert.equal(scheduled_reconnects.length, 8);
+  assert.equal(logs.length, 2, `持续 8 次 HTTP 404 应只记首次与退避满汇总共 2 条日志，实际：${JSON.stringify(logs)}`);
+  assert.match(logs[0], /HTTP 404/);
+  assert.match(logs[1], /HTTP 404/);
+
+  // 2. 错误码变为持续 HTTP 403 重连 6 次：记录首次 403 与退避满汇总后继续静音。
+  response_mode = 403;
+  for (let i = 0; i < 6; i += 1) {
+    scheduled_reconnects.at(-1).fn();
+  }
+  assert.equal(logs.length, 4, `切换为持续 6 次 HTTP 403 后总计应只新增 2 条日志，实际：${JSON.stringify(logs)}`);
+  assert.match(logs[2], /HTTP 403/);
+  assert.match(logs[3], /HTTP 403/);
+
+  // 3. 恢复返回 200 SSE 并收到保活帧后，记录 1 条恢复日志且退避归零。
+  response_mode = 200;
+  scheduled_reconnects.at(-1).fn();
+  assert.equal(logs.length, 5);
+  assert.match(logs[4], /已恢复连接/);
+  assert.equal(controller.getState().reconnectAttempt, 0);
+
+  // 4. 局内消息携带 foreground:false 时不得显示，已显示窗口应立即隐藏。
+  controller.handleMessage({
+    type: TARGET_IN_GAME,
+    visible: true,
+    foreground: false,
+    gameRect: { x: 0, y: 0, w: 1920, h: 1080 },
+  });
+  await flush_microtasks();
+  assert.equal(instances.length, 0, "局内 foreground:false 时不得创建窗口");
+
+  controller.handleMessage({
+    type: TARGET_IN_GAME,
+    visible: true,
+    foreground: true,
+    gameRect: { x: 0, y: 0, w: 1920, h: 1080 },
+  });
+  await flush_microtasks();
+  assert.equal(instances.length, 1);
+  assert.equal(instances[0].visible, true);
+
+  controller.handleMessage({
+    type: TARGET_IN_GAME,
+    visible: true,
+    foreground: false,
+    gameRect: { x: 0, y: 0, w: 1920, h: 1080 },
+  });
+  assert.equal(instances[0].visible, false, "局内切后台 foreground:false 时应隐藏叠加窗");
+
+  controller.dispose();
+});
+
+test("T12-7：connect_stream 同步触发错误或响应时不残留 connect_timer", () => {
+  const { FakeBrowserWindow } = create_fake_browser_window_factory();
+
+  // 场景 A：transport.request 内部同步回调返回 HTTP 500 触发 on_disconnect，不得再挂 connect_timer。
+  const timers_a = [];
+  const controller_a = createMayhemOverlayController({
+    BrowserWindow: FakeBrowserWindow,
+    screen: { screenToDipRect: (_w, rect) => ({ ...rect }) },
+    http: {
+      request(_url, _options, on_response) {
+        const req = new EventEmitter();
+        req.setTimeout = () => {};
+        req.destroy = () => {};
+        req.end = () => {};
+        const res = new EventEmitter();
+        res.statusCode = 500;
+        res.headers = { "content-type": "text/plain" };
+        res.resume = () => {};
+        res.destroy = () => {};
+        on_response(res);
+        return req;
+      },
+    },
+    getBackendReady: () => ({ baseUrl: "http://127.0.0.1:47391", token: VALID_TOKEN }),
+    initialBackoffMs: 500,
+    connectTimeoutMs: 10_000,
+    setTimeoutFn(fn, delay) {
+      const handle = { fn, delay, cleared: false, unref() {} };
+      timers_a.push(handle);
+      return handle;
+    },
+    clearTimeoutFn(handle) {
+      if (handle) handle.cleared = true;
+    },
+  });
+  controller_a.start();
+  const leaked_connect_timers_a = timers_a.filter((item) => item.delay === 10_000 && !item.cleared);
+  assert.equal(leaked_connect_timers_a.length, 0, "同步 HTTP 500 断开后不得残留 connect_timer");
+  controller_a.dispose();
+
+  // 场景 B：transport.request 内部同步返回 HTTP 200 SSE 响应，不得再挂 connect_timer。
+  const timers_b = [];
+  let set_timeout_zero_called = false;
+  const controller_b = createMayhemOverlayController({
+    BrowserWindow: FakeBrowserWindow,
+    screen: { screenToDipRect: (_w, rect) => ({ ...rect }) },
+    http: {
+      request(_url, _options, on_response) {
+        const req = new EventEmitter();
+        req.setTimeout = (ms) => { if (ms === 0) set_timeout_zero_called = true; };
+        req.destroy = () => {};
+        req.end = () => {};
+        const res = new EventEmitter();
+        res.statusCode = 200;
+        res.headers = { "content-type": "text/event-stream" };
+        res.setEncoding = () => {};
+        res.resume = () => {};
+        res.destroy = () => {};
+        on_response(res);
+        return req;
+      },
+    },
+    getBackendReady: () => ({ baseUrl: "http://127.0.0.1:47391", token: VALID_TOKEN }),
+    connectTimeoutMs: 10_000,
+    setTimeoutFn(fn, delay) {
+      const handle = { fn, delay, cleared: false, unref() {} };
+      timers_b.push(handle);
+      return handle;
+    },
+    clearTimeoutFn(handle) {
+      if (handle) handle.cleared = true;
+    },
+  });
+  controller_b.start();
+  const leaked_connect_timers_b = timers_b.filter((item) => item.delay === 10_000 && !item.cleared);
+  assert.equal(leaked_connect_timers_b.length, 0, "同步 200 SSE 响应后不得残留 connect_timer");
+  assert.equal(set_timeout_zero_called, true, "同步 200 SSE 响应也应清除 socket 超时");
+  controller_b.dispose();
+
+  // 场景 C：request.end() 同步触发 error 事件，已挂起的 connect_timer 必须立即清理。
+  const timers_c = [];
+  const controller_c = createMayhemOverlayController({
+    BrowserWindow: FakeBrowserWindow,
+    screen: { screenToDipRect: (_w, rect) => ({ ...rect }) },
+    http: {
+      request() {
+        const req = new EventEmitter();
+        req.setTimeout = () => {};
+        req.destroy = () => {};
+        req.end = () => {
+          req.emit("error", new Error("ECONNREFUSED"));
+        };
+        return req;
+      },
+    },
+    getBackendReady: () => ({ baseUrl: "http://127.0.0.1:47391", token: VALID_TOKEN }),
+    initialBackoffMs: 500,
+    connectTimeoutMs: 10_000,
+    setTimeoutFn(fn, delay) {
+      const handle = { fn, delay, cleared: false, unref() {} };
+      timers_c.push(handle);
+      return handle;
+    },
+    clearTimeoutFn(handle) {
+      if (handle) handle.cleared = true;
+    },
+  });
+  controller_c.start();
+  const leaked_connect_timers_c = timers_c.filter((item) => item.delay === 10_000 && !item.cleared);
+  assert.equal(leaked_connect_timers_c.length, 0, "request.end 同步 error 后不得残留 connect_timer");
+  controller_c.dispose();
 });

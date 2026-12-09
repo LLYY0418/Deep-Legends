@@ -25,10 +25,14 @@ const OVERLAY_PAGE_PATHS = Object.freeze({
   [TARGET_IN_GAME]: "/mayhem-augment-overlay.html",
 });
 
-// 局内海克斯卡片正上方安全带跨分辨率几何参数（见 video-analysis.md §3.1/§6 与 T7 §一.1）。
+// 局内海克斯卡片正上方安全带跨分辨率几何兜底参数（对齐 T10 backend/mayhem_recognizer_geometry.go 默认参数表）。
+// 当后端 SSE 消息提供物理像素 overlayRect 时优先使用，仅在缺失或非法时使用此常量表按 gameRect 兜底推算。
 const IN_GAME_BAND_GEOMETRY = Object.freeze({
-  cardWidthRatio: 0.1665,
-  cardGapRatio: 0.0264,
+  cardWidthRatio: 0.16643,
+  cardGapRatio: 0.02565,
+  fourCardWidthRatio: 0.16643,
+  fourCardGapRatio: 0.02565,
+  maxGroupWidthRatio: 0.94,
   topRatio: 0.065,
   bottomRatio: 0.168,
   aspectRatio: 16 / 9,
@@ -100,7 +104,8 @@ function resolve_card_count(payload) {
   return IN_GAME_BAND_GEOMETRY.defaultCards;
 }
 
-// 计算局内卡片正上方安全带的物理像素矩形（按高度 H 导出 16:9 虚拟参考宽并绕画面居中）。
+// 计算局内卡片正上方安全带的物理像素矩形（与 T10 ComputeMayhemLayout 对齐：按高度 H 导出 16:9 虚拟参考宽、
+// 区分四选一独立参数、受 0.94 宽限约束并绕画面水平居中）。
 function compute_in_game_band_physical_rect(game_rect, card_count = IN_GAME_BAND_GEOMETRY.defaultCards) {
   const normalized = normalize_physical_rect(game_rect);
   if (!normalized) return null;
@@ -109,24 +114,50 @@ function compute_in_game_band_physical_rect(game_rect, card_count = IN_GAME_BAND
     && card_count <= IN_GAME_BAND_GEOMETRY.maxCards
     ? card_count
     : IN_GAME_BAND_GEOMETRY.defaultCards;
-  const span = IN_GAME_BAND_GEOMETRY.cardWidthRatio * count + IN_GAME_BAND_GEOMETRY.cardGapRatio * (count - 1);
-  const w_ref = Math.min(normalized.height * IN_GAME_BAND_GEOMETRY.aspectRatio, normalized.width / span);
-  const band_width = Math.min(normalized.width, w_ref * span);
-  const band_left = normalized.x + (normalized.width - band_width) / 2;
-  const band_top = normalized.y + normalized.height * IN_GAME_BAND_GEOMETRY.topRatio;
-  const band_height = normalized.height * (IN_GAME_BAND_GEOMETRY.bottomRatio - IN_GAME_BAND_GEOMETRY.topRatio);
-  if (!Number.isFinite(band_left) || !Number.isFinite(band_top) || band_width <= 0 || band_height <= 0) {
+  const card_width_ratio = count === 4
+    ? IN_GAME_BAND_GEOMETRY.fourCardWidthRatio
+    : IN_GAME_BAND_GEOMETRY.cardWidthRatio;
+  const card_gap_ratio = count === 4
+    ? IN_GAME_BAND_GEOMETRY.fourCardGapRatio
+    : IN_GAME_BAND_GEOMETRY.cardGapRatio;
+
+  const w_ref = normalized.height * IN_GAME_BAND_GEOMETRY.aspectRatio;
+  let card_w = card_width_ratio * w_ref;
+  let gap = card_gap_ratio * w_ref;
+  let total_w = count * card_w + (count - 1) * gap;
+  const max_w = IN_GAME_BAND_GEOMETRY.maxGroupWidthRatio * normalized.width;
+  if (max_w > 0 && total_w > max_w) {
+    const scale = max_w / total_w;
+    card_w *= scale;
+    gap *= scale;
+    total_w = count * card_w + (count - 1) * gap;
+  }
+
+  const local_left = (normalized.width - total_w) / 2;
+  const local_right = local_left + total_w;
+  const max_local_x = Math.round(normalized.width);
+  const max_local_y = Math.round(normalized.height);
+  const clamped_left = Math.max(0, Math.min(max_local_x, Math.round(local_left)));
+  const clamped_right = Math.max(clamped_left, Math.min(max_local_x, Math.round(local_right)));
+  const clamped_top = Math.max(0, Math.min(max_local_y, Math.round(IN_GAME_BAND_GEOMETRY.topRatio * normalized.height)));
+  const clamped_bottom = Math.max(clamped_top, Math.min(max_local_y, Math.round(IN_GAME_BAND_GEOMETRY.bottomRatio * normalized.height)));
+
+  const band_width = clamped_right - clamped_left;
+  const band_height = clamped_bottom - clamped_top;
+  if (!Number.isFinite(band_width) || !Number.isFinite(band_height) || band_width <= 0 || band_height <= 0) {
     return null;
   }
   return {
-    x: Math.round(band_left),
-    y: Math.round(band_top),
-    width: Math.max(1, Math.round(band_width)),
-    height: Math.max(1, Math.round(band_height)),
+    x: Math.round(normalized.x) + clamped_left,
+    y: Math.round(normalized.y) + clamped_top,
+    width: band_width,
+    height: band_height,
   };
 }
 
 // 将屏幕物理像素矩形转换为 Electron BrowserWindow 所需的整数 DIP 矩形。
+// Windows 实机走 Electron screen.screenToDipRect(null, ...) 按显示器拓扑精确换算；
+// getDisplayMatching 路径仅作非 Windows 或测试替身降级，不承担多屏异 DPI 副屏定位。
 function convert_physical_rect_to_dip(phys_rect, screen_api) {
   const normalized = normalize_physical_rect(phys_rect);
   if (!normalized) return null;
@@ -143,6 +174,8 @@ function convert_physical_rect_to_dip(phys_rect, screen_api) {
       dip_rect = converted;
     }
   } else if (typeof screen_api?.getDisplayMatching === "function") {
+    // 非 Windows / 测试环境降级：Electron getDisplayMatching 语义为 DIP 入参且直接除以 scaleFactor
+    // 仅适用于单屏或同 DPI 估算，不承担多屏异 DPI 副屏定位。
     const display = screen_api.getDisplayMatching(rounded_phys);
     const scale_factor = Number(display?.scaleFactor);
     if (Number.isFinite(scale_factor) && scale_factor > 0 && scale_factor !== 1) {
@@ -165,7 +198,7 @@ function convert_physical_rect_to_dip(phys_rect, screen_api) {
   return { x, y, width, height };
 }
 
-// 按目标叠加窗类型计算最终 DIP bounds（选人覆盖全客户区，局内仅覆盖卡片上方安全带）。
+// 按目标叠加窗类型计算最终 DIP bounds（选人覆盖全客户区；局内优先采用后端 overlayRect，缺失时再按 gameRect 兜底）。
 function compute_overlay_bounds(target, payload, screen_api) {
   if (target === TARGET_CHAMP_SELECT) {
     const client_rect = normalize_physical_rect(payload?.clientRect);
@@ -173,7 +206,11 @@ function compute_overlay_bounds(target, payload, screen_api) {
     return convert_physical_rect_to_dip(client_rect, screen_api);
   }
   if (target === TARGET_IN_GAME) {
-    const band_rect = compute_in_game_band_physical_rect(payload?.gameRect, resolve_card_count(payload));
+    // 优先使用后端 SSE 下发的物理像素 overlayRect（以 T10 几何参数表为单一事实来源），
+    // 未提供或非法（含零值结构体）时才用对齐 T10 的本地常量兜底推算。
+    const backend_overlay_rect = normalize_physical_rect(payload?.overlayRect);
+    const band_rect = backend_overlay_rect
+      || compute_in_game_band_physical_rect(payload?.gameRect, resolve_card_count(payload));
     if (!band_rect) return null;
     return convert_physical_rect_to_dip(band_rect, screen_api);
   }
@@ -189,15 +226,30 @@ function is_same_bounds(left, right) {
     && left.height === right.height;
 }
 
-// 增量 SSE 帧解析器：兼容 \r\n 与 \n、跨 chunk 分片、注释行与多行 data 字段。
+// 增量 SSE 帧解析器：兼容 \r\n 与 \n、跨 chunk 分片、注释行与多行 data 字段；
+// 单行缓冲与多行 data 累计长度共同受 MAX_SSE_BUFFER_CHARS 上限约束。
 function create_sse_parser({ on_event, on_comment, on_overflow }) {
   let buffer = "";
   let event_name = "";
   let data_lines = [];
+  let data_chars = 0;
+
+  function reset_state() {
+    buffer = "";
+    event_name = "";
+    data_lines = [];
+    data_chars = 0;
+  }
+
+  function trigger_overflow() {
+    reset_state();
+    on_overflow?.();
+  }
 
   function dispatch_current_event() {
     if (data_lines.length === 0) {
       event_name = "";
+      data_chars = 0;
       return;
     }
     const event = {
@@ -206,6 +258,7 @@ function create_sse_parser({ on_event, on_comment, on_overflow }) {
     };
     event_name = "";
     data_lines = [];
+    data_chars = 0;
     on_event(event);
   }
 
@@ -213,11 +266,11 @@ function create_sse_parser({ on_event, on_comment, on_overflow }) {
     const line = raw_line.endsWith("\r") ? raw_line.slice(0, -1) : raw_line;
     if (line === "") {
       dispatch_current_event();
-      return;
+      return false;
     }
     if (line.startsWith(":")) {
       on_comment?.(line.slice(1));
-      return;
+      return false;
     }
     const colon_index = line.indexOf(":");
     const field = colon_index === -1 ? line : line.slice(0, colon_index);
@@ -226,8 +279,16 @@ function create_sse_parser({ on_event, on_comment, on_overflow }) {
     if (field === "event") {
       event_name = value;
     } else if (field === "data") {
+      // 多行 data 累计长度（含行间换行符）同样受 MAX_SSE_BUFFER_CHARS 约束，防止无空行短行流耗尽内存。
+      const next_data_chars = data_chars + value.length + (data_lines.length > 0 ? 1 : 0);
+      if (next_data_chars > MAX_SSE_BUFFER_CHARS) {
+        trigger_overflow();
+        return true;
+      }
       data_lines.push(value);
+      data_chars = next_data_chars;
     }
+    return false;
   }
 
   return {
@@ -235,27 +296,27 @@ function create_sse_parser({ on_event, on_comment, on_overflow }) {
       if (typeof chunk !== "string" || chunk.length === 0) return;
       buffer += chunk;
       if (buffer.length > MAX_SSE_BUFFER_CHARS) {
-        buffer = "";
-        event_name = "";
-        data_lines = [];
-        on_overflow?.();
+        trigger_overflow();
         return;
       }
       let start_index = 0;
       while (true) {
         const newline_index = buffer.indexOf("\n", start_index);
         if (newline_index === -1) break;
-        process_line(buffer.slice(start_index, newline_index));
+        const overflowed = process_line(buffer.slice(start_index, newline_index));
+        if (overflowed) return;
         start_index = newline_index + 1;
       }
       if (start_index > 0) {
         buffer = buffer.slice(start_index);
       }
+      // 剩余 buffer 不含换行符，必然属于当前尚未闭合的同一事件；合并校验防止半截长行与已累积 data 叠加超限。
+      if (data_chars + buffer.length > MAX_SSE_BUFFER_CHARS) {
+        trigger_overflow();
+      }
     },
     reset() {
-      buffer = "";
-      event_name = "";
-      data_lines = [];
+      reset_state();
     },
   };
 }
@@ -329,6 +390,17 @@ function resolve_hide_targets(target) {
   return [];
 }
 
+// 空错误兜底函数，防止 HTTP 流销毁后底层 socket 异步发出 error 事件导致主进程未捕获异常。
+function ignore_stream_error() {}
+
+// 安全销毁 http.ClientRequest / http.IncomingMessage：先移除业务监听、挂载空 error 兜底后再 destroy。
+function safely_destroy_stream(stream) {
+  if (!stream) return;
+  stream.removeAllListeners?.();
+  stream.on?.("error", ignore_stream_error);
+  stream.destroy?.();
+}
+
 // 创建海斗叠加窗主进程控制器。
 function create_mayhem_overlay_controller({
   BrowserWindow,
@@ -373,6 +445,11 @@ function create_mayhem_overlay_controller({
   let active_request = null;
   let active_response = null;
   let stream_generation = 0;
+  // 连续相同断开原因的日志去重状态，防止持续 404/403 每 30s 重复刷屏。
+  let last_disconnect_reason = "";
+  let consecutive_same_disconnects = 0;
+  let suppressed_disconnect_logs = 0;
+  let max_backoff_summary_logged = false;
 
   function create_empty_slot(target) {
     return {
@@ -410,12 +487,10 @@ function create_mayhem_overlay_controller({
     active_response = null;
     active_request = null;
     if (response) {
-      response.removeAllListeners?.();
-      response.destroy?.();
+      safely_destroy_stream(response);
     }
     if (request) {
-      request.removeAllListeners?.();
-      request.destroy?.();
+      safely_destroy_stream(request);
     }
   }
 
@@ -605,8 +680,8 @@ function create_mayhem_overlay_controller({
     const slot = slots[target];
     if (!slot || disposed) return;
 
-    const should_show = payload.visible === true
-      && (target !== TARGET_CHAMP_SELECT || payload.foreground !== false);
+    // 选人与局内叠加窗均兼容 foreground:false 隐藏语义（缺省 foreground 视为前台可见）。
+    const should_show = payload.visible === true && payload.foreground !== false;
     if (!should_show) {
       hide_slot(target);
       return;
@@ -667,13 +742,52 @@ function create_mayhem_overlay_controller({
     return Math.min(maxBackoffMs, Math.max(1, Math.round(delay)));
   }
 
+  function mark_stream_healthy() {
+    reconnect_attempt = 0;
+    if (last_disconnect_reason) {
+      if (suppressed_disconnect_logs > 0) {
+        log?.(`海斗叠加窗 SSE 已恢复连接（期间已抑制 ${suppressed_disconnect_logs} 次 ${last_disconnect_reason} 重复断开日志）。`);
+      } else {
+        log?.("海斗叠加窗 SSE 已恢复连接。");
+      }
+      last_disconnect_reason = "";
+      consecutive_same_disconnects = 0;
+      suppressed_disconnect_logs = 0;
+      max_backoff_summary_logged = false;
+    }
+  }
+
+  function log_disconnect_throttled(reason, delay_ms) {
+    if (reason !== last_disconnect_reason) {
+      const prev_suppressed = suppressed_disconnect_logs;
+      const prev_reason = last_disconnect_reason;
+      last_disconnect_reason = reason;
+      consecutive_same_disconnects = 1;
+      suppressed_disconnect_logs = 0;
+      max_backoff_summary_logged = false;
+      const suppressed_hint = prev_suppressed > 0
+        ? `（此前已抑制 ${prev_suppressed} 次 ${prev_reason} 重复日志）`
+        : "";
+      log?.(`海斗叠加窗 SSE 断开（${reason}），${delay_ms}ms 后重连${suppressed_hint}。`);
+      return;
+    }
+    consecutive_same_disconnects += 1;
+    // 连续相同断开原因仅在首次触达最大退避时汇总记录一次，后续保持静音直至原因变更或恢复连接。
+    if (delay_ms >= maxBackoffMs && !max_backoff_summary_logged) {
+      max_backoff_summary_logged = true;
+      log?.(`海斗叠加窗 SSE 连续 ${consecutive_same_disconnects} 次因相同原因断开（${reason}），已达最大退避 ${delay_ms}ms，后续相同错误将抑制重复日志直至恢复。`);
+      return;
+    }
+    suppressed_disconnect_logs += 1;
+  }
+
   function schedule_reconnect(reason) {
     if (disposed || !started) return;
     if (reconnect_timer !== null) return;
     // 后端断连期间立即隐藏已显示的叠加窗，避免旧画面残留在游戏或客户端上方。
     hide_all_windows();
     const delay_ms = compute_next_backoff_ms();
-    log?.(`海斗叠加窗 SSE 断开（${reason}），${delay_ms}ms 后重连。`);
+    log_disconnect_throttled(reason, delay_ms);
     reconnect_timer = setTimeoutFn(() => {
       reconnect_timer = null;
       if (!disposed && started) connect_stream();
@@ -718,8 +832,9 @@ function create_mayhem_overlay_controller({
         },
         (response) => {
           if (disposed || generation !== stream_generation) {
+            response.on?.("error", ignore_stream_error);
             response.resume?.();
-            response.destroy?.();
+            safely_destroy_stream(response);
             return;
           }
           if (connect_timer !== null) {
@@ -728,32 +843,36 @@ function create_mayhem_overlay_controller({
           }
           if (response.statusCode !== 200) {
             const status_code = response.statusCode;
+            response.on?.("error", ignore_stream_error);
             response.resume?.();
+            active_response = response;
             on_disconnect(`HTTP ${status_code}`);
             return;
           }
           const content_type = String(response.headers?.["content-type"] || "").toLowerCase();
           if (!content_type.includes("text/event-stream")) {
+            response.on?.("error", ignore_stream_error);
             response.resume?.();
+            active_response = response;
             on_disconnect(`非 SSE 响应类型 ${content_type || "unknown"}`);
             return;
           }
           // 响应头已到达，进入长连接 SSE 模式；清除 socket 超时避免空闲时误断。
-          request.setTimeout?.(0);
+          request?.setTimeout?.(0);
           active_response = response;
           response.setEncoding?.("utf8");
 
           const chunk_messages = [];
           const parser = create_sse_parser({
             on_event(sse_event) {
-              // 收到任意合法 SSE 帧（包括 ready/heartbeat/业务数据）后复位退避计数。
-              reconnect_attempt = 0;
+              // 收到任意合法 SSE 帧（包括 ready/heartbeat/业务数据）后复位退避与日志去重状态。
+              mark_stream_healthy();
               const parsed_message = parse_overlay_sse_event(sse_event, log);
               if (parsed_message) chunk_messages.push(parsed_message);
             },
             on_comment() {
-              // 收到服务端保活注释也说明 SSE 通道存活，复位退避计数。
-              reconnect_attempt = 0;
+              // 收到服务端保活注释也说明 SSE 通道存活，复位退避与日志去重状态。
+              mark_stream_healthy();
             },
             on_overflow() {
               log?.("海斗叠加窗 SSE 帧缓冲超限，触发重连。");
@@ -782,14 +901,25 @@ function create_mayhem_overlay_controller({
       return;
     }
 
-    active_request = request;
-    connect_timer = setTimeoutFn(() => {
-      connect_timer = null;
-      on_disconnect("连接超时");
-    }, connectTimeoutMs);
-    connect_timer?.unref?.();
+    // 若 transport.request 内部同步触发了断开或控制器已销毁，不得再把过期 request 挂回或重挂 connect_timer。
+    if (disposed || generation !== stream_generation) {
+      safely_destroy_stream(request);
+      return;
+    }
 
+    active_request = request;
     request.on?.("error", (error) => on_disconnect(error?.message || "请求异常"));
+    if (active_response) {
+      // 响应已在 transport.request 内部同步到达，补清 socket 超时且不再挂连接超时定时器。
+      request.setTimeout?.(0);
+    } else {
+      connect_timer = setTimeoutFn(() => {
+        connect_timer = null;
+        on_disconnect("连接超时");
+      }, connectTimeoutMs);
+      connect_timer?.unref?.();
+    }
+
     request.end?.();
   }
 
