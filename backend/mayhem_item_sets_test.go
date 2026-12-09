@@ -2929,3 +2929,939 @@ func TestR325MayhemItemSetsPrivacyManifestAndStateBounds(t *testing.T) {
 		t.Fatalf("second finishMayhemAutoGame cleanup should not be canceled by first cleanup defer, err=%v", err)
 	}
 }
+
+// TestR325MayhemAutoWriteNetworkCancelNoBackoffImmediateSwapBack 覆盖 T3r3 问题 1：
+// 换英雄或断连在网络阶段（locateGameSettings 吞 ctx 错误 / 上游拉取）取消 passCtx 时，
+// 不得记入 10s 退避也不得写失败诊断日志，换回原英雄或重连后必须立即可写。
+func TestR325MayhemAutoWriteNetworkCancelNoBackoffImmediateSwapBack(t *testing.T) {
+	origDebounce := mayhemAutoWriteDebounce
+	origBackoff := mayhemAutoRetryBaseBackoff
+	mayhemAutoWriteDebounce = 0
+	mayhemAutoRetryBaseBackoff = 10 * time.Second
+	t.Cleanup(func() {
+		mayhemAutoWriteDebounce = origDebounce
+		mayhemAutoRetryBaseBackoff = origBackoff
+	})
+
+	t.Run("选人换英雄在locate阶段取消不记退避_换回立即可写", func(t *testing.T) {
+		installRoot, recDir := newR325MayhemInstallDir(t)
+		p, _, _ := newR325ARAMKitProvider(t, nil)
+
+		var mu sync.Mutex
+		cell := int64(0)
+		cs := lcuChampSelectSession{
+			GameID:            99701,
+			QueueID:           2400,
+			LocalPlayerCellID: &cell,
+			MyTeam:            []lcuChampSelectPlayer{{CellID: &cell, ChampionID: 145}},
+		}
+		flow := lcuGameflowSession{Phase: "ChampSelect"}
+		flow.GameData.GameID = 99701
+		flow.GameData.Queue.ID = 2400
+		flow.GameData.Queue.GameMode = "KIWI"
+		flow.GameData.Queue.MapID = 12
+		flow.Map.ID = 12
+		flow.Map.GameMode = "KIWI"
+
+		locateEntered := make(chan struct{})
+		var blockFirstLocate atomic.Bool
+		client := newR325MayhemLCUClient(func(req *http.Request) (*http.Response, error) {
+			switch req.URL.Path {
+			case "/lol-gameflow/v1/gameflow-phase":
+				return r325JSONResponse(http.StatusOK, "ChampSelect"), nil
+			case "/lol-champ-select/v1/session":
+				mu.Lock()
+				snap := cs
+				mu.Unlock()
+				return r325JSONResponse(http.StatusOK, snap), nil
+			case "/lol-gameflow/v1/session":
+				return r325JSONResponse(http.StatusOK, flow), nil
+			case "/data-store/v1/install-dir":
+				if blockFirstLocate.CompareAndSwap(false, true) {
+					close(locateEntered)
+					<-req.Context().Done()
+					return nil, req.Context().Err()
+				}
+				return r325JSONResponse(http.StatusOK, installRoot), nil
+			default:
+				return r325JSONResponse(http.StatusNotFound, nil), nil
+			}
+		})
+
+		application := &app{
+			champions: p,
+			storage:   &localStore{root: t.TempDir()},
+			connected: true,
+			lcu:       client,
+			summoner:  Summoner{SummonerID: 3701, PUUID: "puuid-net-cancel-swap"},
+		}
+		t.Cleanup(application.resetMayhemAutoItemSets)
+		setR325AutoWritePreference(t, application, true, true)
+
+		// 1. 选 A(145) 触发自动写入并卡在 locateGameSettings (/data-store/v1/install-dir)。
+		rawA, _ := json.Marshal(cs)
+		application.observeMayhemAutoItemSetEvent(context.Background(), client, LCUEvent{URI: "/lol-champ-select/v1/session", Data: rawA})
+		select {
+		case <-locateEntered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("first locateGameSettings call did not start in time")
+		}
+
+		// 2. 备战席换人 A(145) -> B(86)：取消 A 的 passCtx 并排队写 B。
+		mu.Lock()
+		cs.MyTeam = []lcuChampSelectPlayer{{CellID: &cell, ChampionID: 86}}
+		rawB, _ := json.Marshal(cs)
+		mu.Unlock()
+		application.observeMayhemAutoItemSetEvent(context.Background(), client, LCUEvent{URI: "/lol-champ-select/v1/session", Data: rawB})
+		waitR325MayhemIdle(t, application)
+
+		// B 应写入成功，且 A 不得记退避、不得写失败日志。
+		if _, err := os.Stat(filepath.Join(recDir, "deep-legends-mayhem-86-topGames.json")); err != nil {
+			t.Fatalf("expected champion B(86) written after swap: %v", err)
+		}
+		state := application.mayhemAutoState()
+		state.mu.Lock()
+		rec := state.games[mayhemAutoCompositeKey("puuid:puuid-net-cancel-swap", "game:99701")]
+		failuresA := 0
+		hasRetryA := false
+		if rec != nil {
+			failuresA = rec.retryFailures[145]
+			_, hasRetryA = rec.retryAfter[145]
+		}
+		state.mu.Unlock()
+		if failuresA != 0 || hasRetryA {
+			t.Fatalf("network-canceled champion A(145) must not record backoff: failures=%d hasRetryAfter=%v", failuresA, hasRetryA)
+		}
+		if rawLog, err := application.storage.readDiagnosticLog(); err == nil && strings.Contains(string(rawLog), `"mayhem_auto_item_sets_failed"`) {
+			t.Fatalf("network-canceled pass must not log mayhem_auto_item_sets_failed, got=%s", string(rawLog))
+		}
+
+		// 3. 立即换回 A(145)（不等待 10s）：必须立刻写入成功。
+		mu.Lock()
+		cs.MyTeam = []lcuChampSelectPlayer{{CellID: &cell, ChampionID: 145}}
+		rawABack, _ := json.Marshal(cs)
+		mu.Unlock()
+		application.observeMayhemAutoItemSetEvent(context.Background(), client, LCUEvent{URI: "/lol-champ-select/v1/session", Data: rawABack})
+		waitR325MayhemIdle(t, application)
+
+		for _, f := range []string{"deep-legends-mayhem-145-topWinRate.json", "deep-legends-mayhem-145-topGames.json"} {
+			if _, err := os.Stat(filepath.Join(recDir, f)); err != nil {
+				t.Fatalf("swapping back to A(145) should write %s immediately without 10s backoff: %v", f, err)
+			}
+		}
+	})
+
+	t.Run("断连在locate阶段取消不记退避_重连立即可写", func(t *testing.T) {
+		installRoot, recDir := newR325MayhemInstallDir(t)
+		p, _, _ := newR325ARAMKitProvider(t, nil)
+
+		cell := int64(0)
+		cs := lcuChampSelectSession{
+			GameID:            99702,
+			QueueID:           2400,
+			LocalPlayerCellID: &cell,
+			MyTeam:            []lcuChampSelectPlayer{{CellID: &cell, ChampionID: 145}},
+		}
+		flow := lcuGameflowSession{Phase: "ChampSelect"}
+		flow.GameData.GameID = 99702
+		flow.GameData.Queue.ID = 2400
+		flow.GameData.Queue.GameMode = "KIWI"
+		flow.GameData.Queue.MapID = 12
+		flow.Map.ID = 12
+		flow.Map.GameMode = "KIWI"
+
+		locateEntered := make(chan struct{})
+		var blockOnce atomic.Bool
+		makeClient := func() *LCUClient {
+			return newR325MayhemLCUClient(func(req *http.Request) (*http.Response, error) {
+				switch req.URL.Path {
+				case "/lol-gameflow/v1/gameflow-phase":
+					return r325JSONResponse(http.StatusOK, "ChampSelect"), nil
+				case "/lol-champ-select/v1/session":
+					return r325JSONResponse(http.StatusOK, cs), nil
+				case "/lol-gameflow/v1/session":
+					return r325JSONResponse(http.StatusOK, flow), nil
+				case "/data-store/v1/install-dir":
+					if blockOnce.CompareAndSwap(false, true) {
+						close(locateEntered)
+						<-req.Context().Done()
+						return nil, req.Context().Err()
+					}
+					return r325JSONResponse(http.StatusOK, installRoot), nil
+				default:
+					return r325JSONResponse(http.StatusNotFound, nil), nil
+				}
+			})
+		}
+
+		client1 := makeClient()
+		application := &app{
+			champions: p,
+			storage:   &localStore{root: t.TempDir()},
+			connected: true,
+			lcu:       client1,
+			summoner:  Summoner{SummonerID: 3702, PUUID: "puuid-net-cancel-disc"},
+		}
+		t.Cleanup(application.resetMayhemAutoItemSets)
+		setR325AutoWritePreference(t, application, true, true)
+
+		rawCS, _ := json.Marshal(cs)
+		application.observeMayhemAutoItemSetEvent(context.Background(), client1, LCUEvent{URI: "/lol-champ-select/v1/session", Data: rawCS})
+		select {
+		case <-locateEntered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("locate request did not start in time")
+		}
+
+		// 断连取消 passCtx 并推进 generation（locateGameSettings 会吞掉 ctx.Err()）。
+		application.cancelMayhemAutoItemSetSession()
+		waitR325MayhemIdle(t, application)
+
+		state := application.mayhemAutoState()
+		state.mu.Lock()
+		rec := state.games[mayhemAutoCompositeKey("puuid:puuid-net-cancel-disc", "game:99702")]
+		failures := 0
+		hasRetry := false
+		if rec != nil {
+			failures = rec.retryFailures[145]
+			_, hasRetry = rec.retryAfter[145]
+		}
+		state.mu.Unlock()
+		if failures != 0 || hasRetry {
+			t.Fatalf("disconnect-canceled locate must not record backoff: failures=%d hasRetryAfter=%v", failures, hasRetry)
+		}
+		if rawLog, err := application.storage.readDiagnosticLog(); err == nil && strings.Contains(string(rawLog), `"mayhem_auto_item_sets_failed"`) {
+			t.Fatalf("disconnect-canceled pass must not log mayhem_auto_item_sets_failed, got=%s", string(rawLog))
+		}
+
+		// 立即重连新客户端（不等待 10s 退避），应立刻写入成功。
+		client2 := makeClient()
+		application.mu.Lock()
+		application.lcu = client2
+		application.mu.Unlock()
+		application.runMayhemAutoItemSetPass(context.Background(), client2)
+
+		if _, err := os.Stat(filepath.Join(recDir, "deep-legends-mayhem-145-topWinRate.json")); err != nil {
+			t.Fatalf("reconnect after canceled pass should write immediately: %v", err)
+		}
+	})
+
+	t.Run("上游阶段吞掉ctx错误以及generation变化时均不记退避不写失败日志", func(t *testing.T) {
+		installRoot, _ := newR325MayhemInstallDir(t)
+		p, _, _ := newR325ARAMKitProvider(t, nil)
+		baseTransport := p.client.Transport
+
+		upstreamEntered := make(chan struct{})
+		var blockOnce atomic.Bool
+		p.client = &http.Client{Transport: r307Transport(func(req *http.Request) (*http.Response, error) {
+			if req.Context().Err() != nil {
+				return nil, errors.New("upstream transport aborted without wrapping canceled")
+			}
+			if strings.HasSuffix(req.URL.Path, "/champion-details/145.json") && blockOnce.CompareAndSwap(false, true) {
+				close(upstreamEntered)
+				<-req.Context().Done()
+				return nil, errors.New("upstream transport aborted without wrapping canceled")
+			}
+			return baseTransport.RoundTrip(req)
+		})}
+
+		cell := int64(0)
+		cs := lcuChampSelectSession{
+			GameID:            99703,
+			QueueID:           2400,
+			LocalPlayerCellID: &cell,
+			MyTeam:            []lcuChampSelectPlayer{{CellID: &cell, ChampionID: 145}},
+		}
+		flow := lcuGameflowSession{Phase: "ChampSelect"}
+		flow.GameData.GameID = 99703
+		flow.GameData.Queue.ID = 2400
+		flow.GameData.Queue.GameMode = "KIWI"
+		flow.GameData.Queue.MapID = 12
+		flow.Map.ID = 12
+		flow.Map.GameMode = "KIWI"
+
+		var application *app
+		var failLocateWithGenBump atomic.Bool
+		client := newR325MayhemLCUClient(func(req *http.Request) (*http.Response, error) {
+			switch req.URL.Path {
+			case "/lol-gameflow/v1/gameflow-phase":
+				return r325JSONResponse(http.StatusOK, "ChampSelect"), nil
+			case "/lol-champ-select/v1/session":
+				return r325JSONResponse(http.StatusOK, cs), nil
+			case "/lol-gameflow/v1/session":
+				return r325JSONResponse(http.StatusOK, flow), nil
+			case "/data-store/v1/install-dir":
+				if failLocateWithGenBump.Load() {
+					// 模拟 passCtx 尚未取消但连接代次 generation 已推进时网络返回普通错误。
+					st := application.mayhemAutoState()
+					st.mu.Lock()
+					st.generation++
+					st.mu.Unlock()
+					return r325JSONResponse(http.StatusInternalServerError, map[string]string{"error": "transient"}), nil
+				}
+				return r325JSONResponse(http.StatusOK, installRoot), nil
+			default:
+				return r325JSONResponse(http.StatusNotFound, nil), nil
+			}
+		})
+
+		application = &app{
+			champions: p,
+			storage:   &localStore{root: t.TempDir()},
+			connected: true,
+			lcu:       client,
+			summoner:  Summoner{SummonerID: 3703, PUUID: "puuid-net-cancel-gen"},
+		}
+		t.Cleanup(application.resetMayhemAutoItemSets)
+		setR325AutoWritePreference(t, application, true, true)
+
+		// 1. 上游拉取期间 passCtx 被取消且底层返回未包装 canceled 的错误。
+		rawCS, _ := json.Marshal(cs)
+		application.observeMayhemAutoItemSetEvent(context.Background(), client, LCUEvent{URI: "/lol-champ-select/v1/session", Data: rawCS})
+		select {
+		case <-upstreamEntered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("upstream fetch did not start in time")
+		}
+		application.cancelMayhemAutoItemSetSession()
+		waitR325MayhemIdle(t, application)
+
+		// 2. passCtx 未取消但网络出错期间 generation 推进，锁内核对 generation 应拒绝记录退避与失败日志。
+		failLocateWithGenBump.Store(true)
+		application.runMayhemAutoItemSetPass(context.Background(), client)
+
+		state := application.mayhemAutoState()
+		state.mu.Lock()
+		rec := state.games[mayhemAutoCompositeKey("puuid:puuid-net-cancel-gen", "game:99703")]
+		failures := 0
+		hasRetry := false
+		if rec != nil {
+			failures = rec.retryFailures[145]
+			_, hasRetry = rec.retryAfter[145]
+		}
+		state.mu.Unlock()
+		if failures != 0 || hasRetry {
+			t.Fatalf("canceled/stale-generation network error must not record backoff: failures=%d hasRetryAfter=%v", failures, hasRetry)
+		}
+		if rawLog, err := application.storage.readDiagnosticLog(); err == nil && strings.Contains(string(rawLog), `"mayhem_auto_item_sets_failed"`) {
+			t.Fatalf("canceled/stale-generation pass must not log mayhem_auto_item_sets_failed, got=%s", string(rawLog))
+		}
+	})
+}
+
+// TestR325MayhemAutoWriteSessionToGameMigrationMidWrite 核实并覆盖 T3r3 问题 4：
+// cs 与 flow 的 GameID 初始都为 0 时，若写入中途发生 session:... -> game:... 键迁移，
+// defer 必须清理迁移后的 inFlight（不永久阻塞该英雄），且成功写入的 writtenChamps 不得丢失。
+func TestR325MayhemAutoWriteSessionToGameMigrationMidWrite(t *testing.T) {
+	origDebounce := mayhemAutoWriteDebounce
+	mayhemAutoWriteDebounce = 0
+	t.Cleanup(func() { mayhemAutoWriteDebounce = origDebounce })
+
+	t.Run("写入中途session迁移到game键_清理inFlight并保留writtenChamps", func(t *testing.T) {
+		installRoot, recDir := newR325MayhemInstallDir(t)
+		p, _, _ := newR325ARAMKitProvider(t, nil)
+		baseTransport := p.client.Transport
+
+		fetchEntered := make(chan struct{})
+		releaseFetch := make(chan struct{})
+		var blockedOnce atomic.Bool
+		p.client = &http.Client{Transport: r307Transport(func(req *http.Request) (*http.Response, error) {
+			if strings.HasSuffix(req.URL.Path, "/champion-details/145.json") && blockedOnce.CompareAndSwap(false, true) {
+				close(fetchEntered)
+				<-releaseFetch
+			}
+			return baseTransport.RoundTrip(req)
+		})}
+
+		cell := int64(0)
+		cs := lcuChampSelectSession{
+			GameID:            0, // 初始为 0，走 session:2400:0
+			QueueID:           2400,
+			LocalPlayerCellID: &cell,
+			MyTeam:            []lcuChampSelectPlayer{{CellID: &cell, ChampionID: 145}},
+		}
+		flow := lcuGameflowSession{Phase: "ChampSelect"}
+		flow.GameData.GameID = 0
+		flow.GameData.Queue.ID = 2400
+		flow.GameData.Queue.GameMode = "KIWI"
+		flow.GameData.Queue.MapID = 12
+		flow.Map.ID = 12
+		flow.Map.GameMode = "KIWI"
+
+		client := newR325MayhemLCUClient(func(req *http.Request) (*http.Response, error) {
+			switch req.URL.Path {
+			case "/lol-gameflow/v1/gameflow-phase":
+				return r325JSONResponse(http.StatusOK, "ChampSelect"), nil
+			case "/lol-champ-select/v1/session":
+				return r325JSONResponse(http.StatusOK, cs), nil
+			case "/lol-gameflow/v1/session":
+				return r325JSONResponse(http.StatusOK, flow), nil
+			case "/data-store/v1/install-dir":
+				return r325JSONResponse(http.StatusOK, installRoot), nil
+			default:
+				return r325JSONResponse(http.StatusNotFound, nil), nil
+			}
+		})
+
+		application := &app{
+			champions: p,
+			storage:   &localStore{root: t.TempDir()},
+			connected: true,
+			lcu:       client,
+			summoner:  Summoner{SummonerID: 3801, PUUID: "puuid-migrate-mid"},
+		}
+		t.Cleanup(application.resetMayhemAutoItemSets)
+		setR325AutoWritePreference(t, application, true, true)
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			application.runMayhemAutoItemSetPass(context.Background(), client)
+		}()
+
+		select {
+		case <-fetchEntered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("pass did not reach upstream fetch")
+		}
+
+		// 写入中途真实 GameID 到达，发生 session:2400:0 -> game:99801 迁移。
+		accountKey := "puuid:puuid-migrate-mid"
+		gameComposite := mayhemAutoCompositeKey(accountKey, "game:99801")
+		state := application.mayhemAutoState()
+		state.mu.Lock()
+		_, migratedComposite := state.ensureGameRecordLocked(accountKey, "game:99801")
+		state.mu.Unlock()
+		if migratedComposite != gameComposite {
+			t.Fatalf("migratedComposite=%q want %q", migratedComposite, gameComposite)
+		}
+
+		close(releaseFetch)
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("pass did not finish after release")
+		}
+
+		state.mu.Lock()
+		stillInFlight := state.inFlight[gameComposite][145]
+		rec := state.games[gameComposite]
+		written145 := rec != nil && rec.writtenChamps[145]
+		applied145 := rec != nil && rec.appliedChamps[145]
+		state.mu.Unlock()
+
+		if stillInFlight {
+			t.Fatalf("migrated inFlight for champion 145 was not cleared by defer")
+		}
+		if !written145 || !applied145 {
+			t.Fatalf("migrated game record lost write status: written=%v applied=%v", written145, applied145)
+		}
+
+		// 对局结束时必须依据保留的 writtenChamps 清理 145 的受管文件。
+		application.observeMayhemAutoItemSetEvent(context.Background(), client, LCUEvent{
+			URI:  "/lol-gameflow/v1/gameflow-phase",
+			Data: json.RawMessage(`"EndOfGame"`),
+		})
+		waitR325MayhemIdle(t, application)
+		for _, f := range []string{"deep-legends-mayhem-145-topWinRate.json", "deep-legends-mayhem-145-topGames.json"} {
+			if _, err := os.Stat(filepath.Join(recDir, f)); !os.IsNotExist(err) {
+				t.Fatalf("ended game should clean up migrated written champion file %s, err=%v", f, err)
+			}
+		}
+	})
+
+	t.Run("写入中途session迁移且本次失败取消_inFlight清除后后续可正常写该英雄", func(t *testing.T) {
+		installRoot, recDir := newR325MayhemInstallDir(t)
+		p, _, _ := newR325ARAMKitProvider(t, nil)
+
+		var mu sync.Mutex
+		cell := int64(0)
+		cs := lcuChampSelectSession{
+			GameID:            0,
+			QueueID:           2400,
+			LocalPlayerCellID: &cell,
+			MyTeam:            []lcuChampSelectPlayer{{CellID: &cell, ChampionID: 145}},
+		}
+		flow := lcuGameflowSession{Phase: "ChampSelect"}
+		flow.GameData.GameID = 0
+		flow.GameData.Queue.ID = 2400
+		flow.GameData.Queue.GameMode = "KIWI"
+		flow.GameData.Queue.MapID = 12
+		flow.Map.ID = 12
+		flow.Map.GameMode = "KIWI"
+
+		locateEntered := make(chan struct{})
+		var blockedOnce atomic.Bool
+		client := newR325MayhemLCUClient(func(req *http.Request) (*http.Response, error) {
+			switch req.URL.Path {
+			case "/lol-gameflow/v1/gameflow-phase":
+				return r325JSONResponse(http.StatusOK, "ChampSelect"), nil
+			case "/lol-champ-select/v1/session":
+				mu.Lock()
+				snap := cs
+				mu.Unlock()
+				return r325JSONResponse(http.StatusOK, snap), nil
+			case "/lol-gameflow/v1/session":
+				mu.Lock()
+				snap := flow
+				mu.Unlock()
+				return r325JSONResponse(http.StatusOK, snap), nil
+			case "/data-store/v1/install-dir":
+				if blockedOnce.CompareAndSwap(false, true) {
+					close(locateEntered)
+					<-req.Context().Done()
+					return nil, req.Context().Err()
+				}
+				return r325JSONResponse(http.StatusOK, installRoot), nil
+			default:
+				return r325JSONResponse(http.StatusNotFound, nil), nil
+			}
+		})
+
+		application := &app{
+			champions: p,
+			storage:   &localStore{root: t.TempDir()},
+			connected: true,
+			lcu:       client,
+			summoner:  Summoner{SummonerID: 3802, PUUID: "puuid-migrate-cancel"},
+		}
+		t.Cleanup(application.resetMayhemAutoItemSets)
+		setR325AutoWritePreference(t, application, true, true)
+
+		pass1Ctx, cancelPass1 := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			application.runMayhemAutoItemSetPass(pass1Ctx, client)
+		}()
+
+		select {
+		case <-locateEntered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("pass did not reach locate")
+		}
+
+		// 中途收到真实 GameID 99802，将 session:2400:0 迁至 game:99802。
+		accountKey := "puuid:puuid-migrate-cancel"
+		gameComposite := mayhemAutoCompositeKey(accountKey, "game:99802")
+		state := application.mayhemAutoState()
+		state.mu.Lock()
+		state.ensureGameRecordLocked(accountKey, "game:99802")
+		state.mu.Unlock()
+
+		// 第 1 轮通过 passCtx 取消退出。
+		cancelPass1()
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("canceled pass did not exit")
+		}
+
+		state.mu.Lock()
+		stillInFlight := state.inFlight[gameComposite][145]
+		state.mu.Unlock()
+		if stillInFlight {
+			t.Fatalf("migrated inFlight for champion 145 was not cleared after pass cancellation")
+		}
+
+		// 随后使用真实 GameID 99802 再次自动写入 145：绝不能被残留的 inFlight 永久拦死！
+		mu.Lock()
+		cs.GameID = 99802
+		flow.GameData.GameID = 99802
+		mu.Unlock()
+		application.runMayhemAutoItemSetPass(context.Background(), client)
+
+		if _, err := os.Stat(filepath.Join(recDir, "deep-legends-mayhem-145-topWinRate.json")); err != nil {
+			t.Fatalf("champion 145 should not remain blocked by stale migrated inFlight: %v", err)
+		}
+	})
+}
+
+// TestR325MayhemAutoWriteReconnectWindowPreservesProtection 核实并覆盖 T3r3 问题 5：
+// 同账号在活跃海斗局断连重连后、第一次 pass 绑定新 client 之前的空窗期内，
+// 保护集合仍应保护本局已自动写入的英雄，手动写入另一英雄不得误删该方案。
+func TestR325MayhemAutoWriteReconnectWindowPreservesProtection(t *testing.T) {
+	origDebounce := mayhemAutoWriteDebounce
+	mayhemAutoWriteDebounce = 0
+	t.Cleanup(func() { mayhemAutoWriteDebounce = origDebounce })
+
+	installRoot, recDir := newR325MayhemInstallDir(t)
+	p, _, _ := newR325ARAMKitProvider(t, nil)
+
+	cell := int64(0)
+	cs := lcuChampSelectSession{
+		GameID:            99911,
+		QueueID:           2400,
+		LocalPlayerCellID: &cell,
+		MyTeam:            []lcuChampSelectPlayer{{CellID: &cell, ChampionID: 145}},
+	}
+	flow := lcuGameflowSession{Phase: "ChampSelect"}
+	flow.GameData.GameID = 99911
+	flow.GameData.Queue.ID = 2400
+	flow.GameData.Queue.GameMode = "KIWI"
+	flow.GameData.Queue.MapID = 12
+	flow.Map.ID = 12
+	flow.Map.GameMode = "KIWI"
+
+	makeClient := func() *LCUClient {
+		return newR325MayhemLCUClient(func(req *http.Request) (*http.Response, error) {
+			switch req.URL.Path {
+			case "/lol-gameflow/v1/gameflow-phase":
+				return r325JSONResponse(http.StatusOK, "ChampSelect"), nil
+			case "/lol-champ-select/v1/session":
+				return r325JSONResponse(http.StatusOK, cs), nil
+			case "/lol-gameflow/v1/session":
+				return r325JSONResponse(http.StatusOK, flow), nil
+			case "/data-store/v1/install-dir":
+				return r325JSONResponse(http.StatusOK, installRoot), nil
+			default:
+				return r325JSONResponse(http.StatusNotFound, nil), nil
+			}
+		})
+	}
+
+	client1 := makeClient()
+	application := &app{
+		champions: p,
+		storage:   &localStore{root: t.TempDir()},
+		connected: true,
+		lcu:       client1,
+		summoner:  Summoner{SummonerID: 3911, PUUID: "puuid-reconnect-window"},
+	}
+	t.Cleanup(application.resetMayhemAutoItemSets)
+	setR325AutoWritePreference(t, application, true, true)
+
+	// 1. 本局自动写入卡莎 145。
+	application.runMayhemAutoItemSetPass(context.Background(), client1)
+	for _, f := range []string{"deep-legends-mayhem-145-topWinRate.json", "deep-legends-mayhem-145-topGames.json"} {
+		if _, err := os.Stat(filepath.Join(recDir, f)); err != nil {
+			t.Fatalf("auto-written %s missing: %v", f, err)
+		}
+	}
+
+	// 2. 断连并重连到新 client2（同账号），此时尚未跑过任何新 pass（空窗期：state.client==nil, observedPhase==""）。
+	application.cancelMayhemAutoItemSetSession()
+	client2 := makeClient()
+	application.mu.Lock()
+	application.lcu = client2
+	application.mu.Unlock()
+
+	if prot := application.mayhemProtectedChampions(); !prot[145] {
+		t.Fatalf("reconnect window for same account active game should still protect champion 145, got=%+v", prot)
+	}
+
+	// 3. 在空窗期手动写入另一英雄盖伦 86：本局已自动写入的卡莎 145 不得被跨英雄清理误删。
+	recManual := httptest.NewRecorder()
+	application.handleMayhemItemSetsApply(recManual, httptest.NewRequest(http.MethodPost, "/api/mayhem/item-sets/apply", strings.NewReader(`{"championId":86,"kinds":["topGames"]}`)))
+	if recManual.Code != http.StatusOK {
+		t.Fatalf("manual apply during reconnect window failed: status=%d body=%s", recManual.Code, recManual.Body.String())
+	}
+	for _, f := range []string{
+		"deep-legends-mayhem-86-topGames.json",
+		"deep-legends-mayhem-145-topWinRate.json",
+		"deep-legends-mayhem-145-topGames.json",
+	} {
+		if _, err := os.Stat(filepath.Join(recDir, f)); err != nil {
+			t.Fatalf("file %s should survive manual write during reconnect window: %v", f, err)
+		}
+	}
+
+	// 4. 随后对局结束，本局自动写入的 145 仍能被正常结束清理，且手动写入的 86 保留。
+	application.observeMayhemAutoItemSetEvent(context.Background(), client2, LCUEvent{
+		URI:  "/lol-gameflow/v1/gameflow-phase",
+		Data: json.RawMessage(`"EndOfGame"`),
+	})
+	waitR325MayhemIdle(t, application)
+	for _, f := range []string{"deep-legends-mayhem-145-topWinRate.json", "deep-legends-mayhem-145-topGames.json"} {
+		if _, err := os.Stat(filepath.Join(recDir, f)); !os.IsNotExist(err) {
+			t.Fatalf("ended game should still clean up auto-written %s, err=%v", f, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(recDir, "deep-legends-mayhem-86-topGames.json")); err != nil {
+		t.Fatalf("manual-written 86 should remain after ended game cleanup: %v", err)
+	}
+}
+
+// TestR325MayhemAutoWriteSameQueueGameIDMismatchRejected 覆盖 T3r3 问题 2：
+// 单独守住 mayhemChampSelectMatchesFlow 的 GameID 一致性校验：
+// 同为 2400 队列时，新局 cs{GameID:N+1, Queue:2400} 遇到滞留的旧海克斯 flow{GameID:N, Queue:2400, KIWI, Map 12}，
+// 必须拒绝写入且不得污染 observedFlowGameKey。
+func TestR325MayhemAutoWriteSameQueueGameIDMismatchRejected(t *testing.T) {
+	origDebounce := mayhemAutoWriteDebounce
+	mayhemAutoWriteDebounce = 0
+	t.Cleanup(func() { mayhemAutoWriteDebounce = origDebounce })
+
+	installRoot, recDir := newR325MayhemInstallDir(t)
+	p, _, _ := newR325ARAMKitProvider(t, nil)
+
+	var mu sync.Mutex
+	cell := int64(0)
+	cs := lcuChampSelectSession{
+		GameID:            99311, // N+1：新局（例如经典海斗，同属队列 2400）
+		QueueID:           2400,
+		LocalPlayerCellID: &cell,
+		MyTeam:            []lcuChampSelectPlayer{{CellID: &cell, ChampionID: 145}},
+	}
+	flow := lcuGameflowSession{Phase: "ChampSelect"}
+	flow.GameData.GameID = 99310 // N：滞留的上一局海克斯海斗 flow
+	flow.GameData.Queue.ID = 2400
+	flow.GameData.Queue.GameMode = "KIWI"
+	flow.GameData.Queue.MapID = 12
+	flow.Map.ID = 12
+	flow.Map.GameMode = "KIWI"
+
+	var installDirCalls atomic.Int32
+	client := newR325MayhemLCUClient(func(req *http.Request) (*http.Response, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch req.URL.Path {
+		case "/lol-gameflow/v1/gameflow-phase":
+			return r325JSONResponse(http.StatusOK, "ChampSelect"), nil
+		case "/lol-champ-select/v1/session":
+			return r325JSONResponse(http.StatusOK, cs), nil
+		case "/lol-gameflow/v1/session":
+			return r325JSONResponse(http.StatusOK, flow), nil
+		case "/data-store/v1/install-dir":
+			installDirCalls.Add(1)
+			return r325JSONResponse(http.StatusOK, installRoot), nil
+		default:
+			return r325JSONResponse(http.StatusNotFound, nil), nil
+		}
+	})
+
+	application := &app{
+		champions: p,
+		storage:   &localStore{root: t.TempDir()},
+		connected: true,
+		lcu:       client,
+		summoner:  Summoner{SummonerID: 3921, PUUID: "puuid-same-queue-gameid-mismatch"},
+	}
+	t.Cleanup(application.resetMayhemAutoItemSets)
+	setR325AutoWritePreference(t, application, true, true)
+
+	// 1. 同队列 2400、现拉 flow 本身完整合法（KIWI + Map 12），仅 GameID 不一致（N+1 vs N）：必须拒绝写入。
+	application.runMayhemAutoItemSetPass(context.Background(), client)
+	if installDirCalls.Load() != 0 {
+		t.Fatalf("same-queue GameID mismatch (cs=%d vs flow=%d) must not write, installDirCalls=%d", cs.GameID, flow.GameData.GameID, installDirCalls.Load())
+	}
+	if _, err := os.Stat(filepath.Join(installRoot, "Config")); !os.IsNotExist(err) {
+		t.Fatalf("same-queue GameID mismatch must not create Config dir, err=%v", err)
+	}
+	state := application.mayhemAutoState()
+	state.mu.Lock()
+	observedKey := state.observedFlowGameKey
+	state.mu.Unlock()
+	if observedKey == "game:99311" {
+		t.Fatalf("mismatched flow must not be recorded as observedFlowGameKey=%q", observedKey)
+	}
+
+	// 2. 当 flow 同步为同一局 GameID=99311 后，其余条件均相同，必须正常写入（证实上述拦截完全由 GameID 守卫完成）。
+	mu.Lock()
+	flow.GameData.GameID = 99311
+	mu.Unlock()
+	application.runMayhemAutoItemSetPass(context.Background(), client)
+	if installDirCalls.Load() != 1 {
+		t.Fatalf("synced GameID=99311 should write once, installDirCalls=%d", installDirCalls.Load())
+	}
+	if _, err := os.Stat(filepath.Join(recDir, "deep-legends-mayhem-145-topWinRate.json")); err != nil {
+		t.Fatalf("expected written file once GameID matches: %v", err)
+	}
+}
+
+// TestR325MayhemAutoWriteSameClientStaleSeqCannotCancelActive 覆盖 T3r3 建议 3（同 client 旧 seq / passCtx）：
+// 保持同一 client（不触发 gameplayClient()!=client 拦截），单独验证 runMayhemAutoItemSetPassWithHint 锁内对 seq 与 passCtx 的守卫。
+func TestR325MayhemAutoWriteSameClientStaleSeqCannotCancelActive(t *testing.T) {
+	p, _, _ := newR325ARAMKitProvider(t, nil)
+	var lcuCalls atomic.Int32
+	client := newR325MayhemLCUClient(func(req *http.Request) (*http.Response, error) {
+		lcuCalls.Add(1)
+		return r325JSONResponse(http.StatusNotFound, nil), nil
+	})
+	application := &app{
+		champions: p,
+		storage:   &localStore{root: t.TempDir()},
+		connected: true,
+		lcu:       client,
+		summoner:  Summoner{SummonerID: 3931, PUUID: "puuid-same-client-seq"},
+	}
+	t.Cleanup(application.resetMayhemAutoItemSets)
+	setR325AutoWritePreference(t, application, true, true)
+
+	state := application.mayhemAutoState()
+
+	t.Run("同client存在新seq任务时_旧seq不得取消activeCtx", func(t *testing.T) {
+		lcuCalls.Store(0)
+		activeCtx, activeCancel := context.WithCancel(context.Background())
+		defer activeCancel()
+
+		state.mu.Lock()
+		state.client = client
+		state.processingSeq = 2
+		state.generation = 7
+		state.cancel = activeCancel
+		state.cancelGen = 5
+		state.mu.Unlock()
+
+		application.runMayhemAutoItemSetPassWithHint(context.Background(), client, nil, 1)
+
+		state.mu.Lock()
+		gotSeq := state.processingSeq
+		gotCancelGen := state.cancelGen
+		state.mu.Unlock()
+		if activeCtx.Err() != nil {
+			t.Fatalf("stale seq=1 on same client canceled active seq=2 context: %v", activeCtx.Err())
+		}
+		if gotSeq != 2 || gotCancelGen != 5 || lcuCalls.Load() != 0 {
+			t.Fatalf("stale seq=1 mutated same-client state: seq=%d cancelGen=%d lcuCalls=%d", gotSeq, gotCancelGen, lcuCalls.Load())
+		}
+	})
+
+	t.Run("同client在finish清零processingSeq后_旧seq不得执行pass", func(t *testing.T) {
+		lcuCalls.Store(0)
+		state.mu.Lock()
+		state.client = client
+		state.processingSeq = 0
+		state.cancel = nil
+		state.cancelGen = 5
+		state.mu.Unlock()
+
+		application.runMayhemAutoItemSetPassWithHint(context.Background(), client, nil, 1)
+
+		state.mu.Lock()
+		gotCancelGen := state.cancelGen
+		state.mu.Unlock()
+		if gotCancelGen != 5 || lcuCalls.Load() != 0 {
+			t.Fatalf("stale seq=1 after finish zeroed processingSeq should be ignored: cancelGen=%d lcuCalls=%d", gotCancelGen, lcuCalls.Load())
+		}
+	})
+
+	t.Run("同client等待state锁期间parent取消_进锁后passCtx拦截不取消activeCtx", func(t *testing.T) {
+		lcuCalls.Store(0)
+		activeCtx, activeCancel := context.WithCancel(context.Background())
+		defer activeCancel()
+
+		parentCtx, cancelParent := context.WithCancel(context.Background())
+
+		state.mu.Lock()
+		state.client = client
+		state.processingSeq = 0
+		state.cancel = activeCancel
+		state.cancelGen = 9
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			application.runMayhemAutoItemSetPassWithHint(parentCtx, client, nil, 0)
+		}()
+
+		// 让子 goroutine 越过入口检查并阻塞在 state.mu.Lock()，随后在锁释放前取消 parentCtx。
+		time.Sleep(15 * time.Millisecond)
+		cancelParent()
+		state.mu.Unlock()
+
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("canceled pass goroutine did not finish in time")
+		}
+
+		state.mu.Lock()
+		gotCancelGen := state.cancelGen
+		state.mu.Unlock()
+		if activeCtx.Err() != nil {
+			t.Fatalf("canceled pass waiting on state.mu canceled activeCtx: %v", activeCtx.Err())
+		}
+		if gotCancelGen != 9 || lcuCalls.Load() != 0 {
+			t.Fatalf("canceled pass mutated state after acquiring state.mu: cancelGen=%d lcuCalls=%d", gotCancelGen, lcuCalls.Load())
+		}
+	})
+}
+
+// TestR325MayhemAutoWriteSameClientAccountSwitchClearsProtection 覆盖 T3r3 建议 3（同 client 换号）：
+// 不调用 cancelMayhemAutoItemSetSession、不替换 client 且保持 ChampSelect 活跃阶段，
+// 仅切换 summoner，单独守住 mayhemProtectedChampions 的账号比对逻辑。
+func TestR325MayhemAutoWriteSameClientAccountSwitchClearsProtection(t *testing.T) {
+	origDebounce := mayhemAutoWriteDebounce
+	mayhemAutoWriteDebounce = 0
+	t.Cleanup(func() { mayhemAutoWriteDebounce = origDebounce })
+
+	installRoot, recDir := newR325MayhemInstallDir(t)
+	p, _, _ := newR325ARAMKitProvider(t, nil)
+
+	cell := int64(0)
+	cs := lcuChampSelectSession{
+		GameID:            99321,
+		QueueID:           2400,
+		LocalPlayerCellID: &cell,
+		MyTeam:            []lcuChampSelectPlayer{{CellID: &cell, ChampionID: 145}},
+	}
+	flow := lcuGameflowSession{Phase: "ChampSelect"}
+	flow.GameData.GameID = 99321
+	flow.GameData.Queue.ID = 2400
+	flow.GameData.Queue.GameMode = "KIWI"
+	flow.GameData.Queue.MapID = 12
+	flow.Map.ID = 12
+	flow.Map.GameMode = "KIWI"
+
+	client := newR325MayhemLCUClient(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.Path {
+		case "/lol-gameflow/v1/gameflow-phase":
+			return r325JSONResponse(http.StatusOK, "ChampSelect"), nil
+		case "/lol-champ-select/v1/session":
+			return r325JSONResponse(http.StatusOK, cs), nil
+		case "/lol-gameflow/v1/session":
+			return r325JSONResponse(http.StatusOK, flow), nil
+		case "/data-store/v1/install-dir":
+			return r325JSONResponse(http.StatusOK, installRoot), nil
+		default:
+			return r325JSONResponse(http.StatusNotFound, nil), nil
+		}
+	})
+
+	application := &app{
+		champions: p,
+		storage:   &localStore{root: t.TempDir()},
+		connected: true,
+		lcu:       client,
+		summoner:  Summoner{SummonerID: 3941, PUUID: "puuid-same-client-A"},
+	}
+	t.Cleanup(application.resetMayhemAutoItemSets)
+	setR325AutoWritePreference(t, application, true, true)
+
+	// 1. 账号 A 在 client 上自动写入卡莎 145，确认同 client 同账号下 145 受保护。
+	application.runMayhemAutoItemSetPass(context.Background(), client)
+	state := application.mayhemAutoState()
+	state.mu.Lock()
+	sameClientBound := state.client == client && state.observedPhase == "ChampSelect"
+	state.mu.Unlock()
+	if !sameClientBound {
+		t.Fatalf("expected state bound to same client in ChampSelect phase")
+	}
+	if prot := application.mayhemProtectedChampions(); !prot[145] {
+		t.Fatalf("account A active champion 145 should be protected, got=%+v", prot)
+	}
+
+	// 2. 保持同一个 client 与 ChampSelect 状态不变，仅切换当前登录账号为账号 B。
+	application.mu.Lock()
+	application.summoner = Summoner{SummonerID: 3942, PUUID: "puuid-same-client-B"}
+	application.mu.Unlock()
+
+	if prot := application.mayhemProtectedChampions(); len(prot) != 0 {
+		t.Fatalf("same-client account switch must not leak account A protection: %+v", prot)
+	}
+
+	// 3. 账号 B 在同一 client 上手动写入盖伦 86，账号 A 的 145 受管文件应被正常跨英雄清理。
+	recManual := httptest.NewRecorder()
+	application.handleMayhemItemSetsApply(recManual, httptest.NewRequest(http.MethodPost, "/api/mayhem/item-sets/apply", strings.NewReader(`{"championId":86,"kinds":["topGames"]}`)))
+	if recManual.Code != http.StatusOK {
+		t.Fatalf("account B manual apply failed: status=%d body=%s", recManual.Code, recManual.Body.String())
+	}
+	if _, err := os.Stat(filepath.Join(recDir, "deep-legends-mayhem-86-topGames.json")); err != nil {
+		t.Fatalf("account B file missing: %v", err)
+	}
+	for _, stale := range []string{"deep-legends-mayhem-145-topWinRate.json", "deep-legends-mayhem-145-topGames.json"} {
+		if _, err := os.Stat(filepath.Join(recDir, stale)); !os.IsNotExist(err) {
+			t.Fatalf("stale account A file %s should be cleaned up on same-client account switch, err=%v", stale, err)
+		}
+	}
+}

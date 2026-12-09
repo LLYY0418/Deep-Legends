@@ -1819,7 +1819,7 @@ func (s *mayhemAutoItemSetState) matchedObservedFlowLocked(cs lcuChampSelectSess
 }
 
 // mayhemProtectedChampions 返回当前连接、当前账号且处于活跃海斗对局中已写入或飞行中的英雄集合，
-// 防止同局内手动或结束清理误删本局已写英雄方案，同时避免换号或断连后旧账号保护残留。
+// 防止同局内（含断连重连空窗期）手动或结束清理误删本局已写英雄方案，同时避免换号后旧账号保护残留。
 func (a *app) mayhemProtectedChampions() map[int]bool {
 	if a == nil {
 		return nil
@@ -1835,7 +1835,9 @@ func (a *app) mayhemProtectedChampions() map[int]bool {
 	}
 	state.mu.Lock()
 	defer state.mu.Unlock()
-	if state.client != currClient || !isMayhemAutoActivePhase(state.observedPhase) ||
+	// 重连后到首次 pass 绑定新 client 前 state.client 为 nil、observedPhase 为空；
+	// 明确非活跃阶段、账号不匹配或无活跃对局键时不保护，同账号重连空窗期保留本局保护。
+	if (state.observedPhase != "" && !isMayhemAutoActivePhase(state.observedPhase)) ||
 		state.activeAccountKey == "" || state.activeAccountKey != accountKey || state.activeGameKey == "" {
 		return nil
 	}
@@ -2419,8 +2421,9 @@ func (a *app) runMayhemAutoItemSetPassWithHint(parent context.Context, client *L
 		state.mu.Unlock()
 		return
 	}
-	rec, composite = state.ensureGameRecordLocked(accountKey, gameKey)
-	if state.isChampionBlockedLocked(rec, composite, championID, time.Now()) {
+	var origRec *mayhemAutoGameRecord
+	origRec, composite = state.ensureGameRecordLocked(accountKey, gameKey)
+	if state.isChampionBlockedLocked(origRec, composite, championID, time.Now()) {
 		state.mu.Unlock()
 		return
 	}
@@ -2432,10 +2435,17 @@ func (a *app) runMayhemAutoItemSetPassWithHint(parent context.Context, client *L
 
 	defer func() {
 		state.mu.Lock()
-		if m := state.inFlight[composite]; m != nil {
-			delete(m, championID)
-			if len(m) == 0 {
-				delete(state.inFlight, composite)
+		// 仅在仍属同代次同连接时清理飞行中标记（断连重连时 clearConnectionScopedLocked 已整体重置 inFlight）；
+		// 同时兼容写入中途 session:... 键迁移为 game:... 键的情况，避免残留 inFlight 永久阻塞该英雄。
+		if state.generation == generation && state.client == client {
+			_, curComposite := state.lookupGameRecordLocked(accountKey, gameKey)
+			for _, k := range []string{composite, curComposite} {
+				if m := state.inFlight[k]; m != nil {
+					delete(m, championID)
+					if len(m) == 0 {
+						delete(state.inFlight, k)
+					}
+				}
 			}
 		}
 		state.mu.Unlock()
@@ -2461,18 +2471,19 @@ func (a *app) runMayhemAutoItemSetPassWithHint(parent context.Context, client *L
 		return nil
 	}
 
-	// 在持有 a.itemSetMu 执行清理时动态读取本局最新保护集合，避免网络等待期间的并发交错造成误删。
+	// 在持有 a.itemSetMu 执行清理时动态读取本局最新保护集合，避免网络等待期间的并发交错或键迁移造成误删。
 	resolveCleanup := func() (bool, map[int]bool) {
 		state.mu.Lock()
 		defer state.mu.Unlock()
-		keep := state.gameProtectedChampionsLocked(composite)
+		curRec, curComposite := state.lookupGameRecordLocked(accountKey, gameKey)
+		keep := state.gameProtectedChampionsLocked(curComposite)
 		if keep == nil {
 			keep = map[int]bool{}
 		}
 		keep[championID] = true
-		hasWritten := state.games[composite] != nil && len(state.games[composite].writtenChamps) > 0
+		hasWritten := curRec != nil && len(curRec.writtenChamps) > 0
 		hasOtherInFlight := false
-		for cid := range state.inFlight[composite] {
+		for cid := range state.inFlight[curComposite] {
 			if cid != championID {
 				hasOtherInFlight = true
 				break
@@ -2485,14 +2496,20 @@ func (a *app) runMayhemAutoItemSetPassWithHint(parent context.Context, client *L
 		resolveCleanup: resolveCleanup,
 	}, beforeWrite)
 	if err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, errMayhemAutoAborted) {
+		// 换英雄、对局结束或断连导致 passCtx 在网络阶段被取消时（即使 locateGameSettings 或上游吞掉 ctx 错误），
+		// 一律视为主动中止，不记退避、不写失败诊断日志；仅保留 writeCtx 自身超时等瞬时失败计入退避。
+		if passCtx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, errMayhemAutoAborted) {
 			return
 		}
-		// 502 等瞬时失败绝不记为已写：设置指数退避，允许退避期后下次触发自动重试。
+		// 502 等瞬时失败绝不记为已写：锁内核对 generation 与 client 一致后设置指数退避，允许退避期后下次触发自动重试。
 		state.mu.Lock()
+		if state.generation != generation || state.client != client {
+			state.mu.Unlock()
+			return
+		}
 		var backoff time.Duration
-		if rec := state.games[composite]; rec != nil {
-			backoff = recordMayhemAutoFailureBackoffLocked(rec, championID)
+		if curRec, _ := state.lookupGameRecordLocked(accountKey, gameKey); curRec != nil {
+			backoff = recordMayhemAutoFailureBackoffLocked(curRec, championID)
 		}
 		state.mu.Unlock()
 		a.recordDiagnostic(map[string]any{"event": "mayhem_auto_item_sets_failed", "champion_id": championID, "status": status, "retry_in_ms": backoff.Milliseconds()})
@@ -2501,16 +2518,17 @@ func (a *app) runMayhemAutoItemSetPassWithHint(parent context.Context, client *L
 
 	// 6. 按实际已提交粒度记录成功；若部分 kind 写入失败则保留未完成状态并设置退避以待补写（主动中止不计退避）。
 	state.mu.Lock()
-	if rec := state.games[composite]; rec != nil {
-		if rec.appliedKinds[championID] == nil {
-			rec.appliedKinds[championID] = map[string]bool{}
+	if curRec, _ := state.lookupGameRecordLocked(accountKey, gameKey); curRec != nil &&
+		(curRec == origRec || (state.generation == generation && state.client == client)) {
+		if curRec.appliedKinds[championID] == nil {
+			curRec.appliedKinds[championID] = map[string]bool{}
 		}
 		for _, w := range resp.Written {
-			rec.appliedKinds[championID][w.Kind] = true
-			rec.writtenChamps[championID] = true
+			curRec.appliedKinds[championID][w.Kind] = true
+			curRec.writtenChamps[championID] = true
 		}
 		for _, s := range resp.Skipped {
-			rec.appliedKinds[championID][s.Kind] = true
+			curRec.appliedKinds[championID][s.Kind] = true
 		}
 		hasWriteFailure := false
 		for _, f := range resp.Failed {
@@ -2520,17 +2538,17 @@ func (a *app) runMayhemAutoItemSetPassWithHint(parent context.Context, client *L
 		}
 		allDone := !hasWriteFailure
 		for _, kind := range defaultMayhemItemSetKinds() {
-			if !rec.appliedKinds[championID][kind] {
+			if !curRec.appliedKinds[championID][kind] {
 				allDone = false
 				break
 			}
 		}
 		if allDone {
-			rec.appliedChamps[championID] = true
-			delete(rec.retryAfter, championID)
-			delete(rec.retryFailures, championID)
-		} else if hasWriteFailure {
-			_ = recordMayhemAutoFailureBackoffLocked(rec, championID)
+			curRec.appliedChamps[championID] = true
+			delete(curRec.retryAfter, championID)
+			delete(curRec.retryFailures, championID)
+		} else if hasWriteFailure && passCtx.Err() == nil && state.generation == generation && state.client == client {
+			_ = recordMayhemAutoFailureBackoffLocked(curRec, championID)
 		}
 		if len(resp.Written) > 0 && loc.allowedRoot != "" {
 			locCopy := loc
