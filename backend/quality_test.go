@@ -692,27 +692,28 @@ var privacyMkdirCallPins = map[string]int{
 var privacyStoreWriteCallPins = map[string]int{
 	// R317 retired observation files no longer own persistent account data.
 	// Their exact-file startup cleanup lives in retired_arena_cache.go.
-	"patch_release_schedule.go":  1, // Root patch-release-schedule.json: declared public release dates and local refresh status; no account data.
-	"ui_preferences.go":          1, // Root ui-preferences.json: local UI choices/read revisions; no new directory.
-	"player_tags.go":             1, // Root player-tags.json: user-authored local player tags/notes; no upload or new directory.
-	"patch_notes.go":             1, // Root patch-notes.json: public official patch text cache; no player data.
-	"github_stars.go":            1, // github-stars.json: fixed public repository star count and timestamp, six-hour cache; no user data.
-	"client_autostart.go":        1, // client-autostart.json: declared local original startup bytes for reversible changes.
-	"opgg_ladder.go":             1, // kr-solo-ladder-v1: public Riot IDs and leaderboard metrics, declared in stores.
-	"pro_scoped_refresh.go":      1, // pro-account-identities.json: declared permanent public roster Riot ID -> PUUID only; excludes the user/friends.
-	"announcements.go":           1, // Public notice cache; no account, player identity or read state.
-	"collection_retry_cache.go":  1, // R241: declared blank-entry failure digests + 1h expiry; no account/ownership/quantity.
-	"season_head_refresh.go":     1, // R241: existing declared season-stats file, latest GameID/freshness timestamp only; no new directory or source.
-	"arena_squad_store.go":       1, // R230: root arena-squad.json; stores explicitly declares identities and 2h expiry.
-	"client_history_snapshot.go": 1, // R235: self history snapshot; explicitly declared in stores.
-	"match_tags.go":              1, // match-tags/source/server/gameId: sanitized checkpoints and tags; stores explicitly declares 5000-entry LRU.
-	"riot_key_settings.go":       1, // 用户明确保存/清除及升级迁移的本机 Key；stores 明确声明。
-	"game_camera_mode.go":        1, // 根级 game-settings-sync.json：stores 的镜头模式偏好；沿用旧文件名以保留升级前的选择。
-	"rank_split_state.go":        1, // R316: root rank-split-windows.json; only server/queue and public season id/start/end/next, no account data.
-	"arena_self_fame.go":         1, // R318: root arena-self-fame.json; only self fame/level/thresholds/observedAt, no account or player identity.
-	"season_stats.go":            1, // season-stats/<source>/<hash>-<season>.json（source 子目录由 writeLocalStoreFile 隐式创建）
-	"update.go":                  3, // 根级 update-settings.json ×1、update-manifest.json ×2
-	"update_sources.go":          1, // 根级 update-settings.json 的成功线路偏好；既有 stores 自动更新设置，不含账号数据。
+	"patch_release_schedule.go":       1, // Root patch-release-schedule.json: declared public release dates and local refresh status; no account data.
+	"ui_preferences.go":               1, // Root ui-preferences.json: local UI choices/read revisions; no new directory.
+	"player_tags.go":                  1, // Root player-tags.json: user-authored local player tags/notes; no upload or new directory.
+	"patch_notes.go":                  1, // Root patch-notes.json: public official patch text cache; no player data.
+	"github_stars.go":                 1, // github-stars.json: fixed public repository star count and timestamp, six-hour cache; no user data.
+	"client_autostart.go":             1, // client-autostart.json: declared local original startup bytes for reversible changes.
+	"opgg_ladder.go":                  1, // kr-solo-ladder-v1: public Riot IDs and leaderboard metrics, declared in stores.
+	"pro_scoped_refresh.go":           1, // pro-account-identities.json: declared permanent public roster Riot ID -> PUUID only; excludes the user/friends.
+	"announcements.go":                1, // Public notice cache; no account, player identity or read state.
+	"collection_retry_cache.go":       1, // R241: declared blank-entry failure digests + 1h expiry; no account/ownership/quantity.
+	"season_head_refresh.go":          1, // R241: existing declared season-stats file, latest GameID/freshness timestamp only; no new directory or source.
+	"arena_squad_store.go":            1, // R230: root arena-squad.json; stores explicitly declares identities and 2h expiry.
+	"client_history_snapshot.go":      1, // R235: self history snapshot; explicitly declared in stores.
+	"match_tags.go":                   1, // match-tags/source/server/gameId: sanitized checkpoints and tags; stores explicitly declares 5000-entry LRU.
+	"riot_key_settings.go":            1, // 用户明确保存/清除及升级迁移的本机 Key；stores 明确声明。
+	"game_camera_mode.go":             1, // 根级 game-settings-sync.json：stores 的镜头模式偏好；沿用旧文件名以保留升级前的选择。
+	"rank_split_state.go":             1, // R316: root rank-split-windows.json; only server/queue and public season id/start/end/next, no account data.
+	"arena_self_fame.go":              1, // R318: root arena-self-fame.json; only self fame/level/thresholds/observedAt, no account or player identity.
+	"season_stats.go":                 1, // season-stats/<source>/<hash>-<season>.json（source 子目录由 writeLocalStoreFile 隐式创建）
+	"update.go":                       3, // 根级 update-settings.json ×1、update-manifest.json ×2
+	"update_sources.go":               1, // 根级 update-settings.json 的成功线路偏好；既有 stores 自动更新设置，不含账号数据。
+	"mayhem_recognizer_supervisor.go": 1, // R325 W3 T11：根级 mayhem-title-fingerprints.json（256-bit 标题指纹缓存，上限 512 条 / 128 KiB；stores 明确声明，不含像素、账号或凭据）。
 }
 
 func TestPrivacyStoreDirectoryCreationCallSitesArePinned(t *testing.T) {
