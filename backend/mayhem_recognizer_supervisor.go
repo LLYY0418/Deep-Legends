@@ -519,6 +519,16 @@ func (s *MayhemRecognizerSupervisor) OverlayMode() string {
 	return MayhemOverlayModeLogOnly
 }
 
+// setOverlayEmit 同步更新监管器的局内叠加输出开关（由 T14 内部开关接通辅助调用）。
+func (s *MayhemRecognizerSupervisor) setOverlayEmit(enabled bool) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.overlayEmit = enabled
+	s.mu.Unlock()
+}
+
 // Start 启动监管主循环（幂等）。
 func (s *MayhemRecognizerSupervisor) Start(parentCtx context.Context) {
 	if s == nil {
@@ -1195,6 +1205,10 @@ func (s *MayhemRecognizerSupervisor) stopActiveProcess(reason string) {
 	s.mu.Unlock()
 
 	s.emitOverlayHideFallback(inst, decision, overlayEmit, settings, windowMode)
+	// T14：识别子进程停机代表离开对局、换局、关闭设置或应用退出，overlayEmit=true 时同步销毁局内叠加窗并清理缓存。
+	if overlayEmit && s.app != nil {
+		s.app.HideMayhemInGameOverlay(true)
+	}
 	s.recordLifecycleDiag("stop", reason, decision.GameIDHash, decision.ChampionID, nil)
 }
 
@@ -1844,12 +1858,21 @@ func (s *MayhemRecognizerSupervisor) startNativeSubprocess(_ context.Context) (M
 }
 
 // startMayhemRecognizerSupervisor 在主后端初始化并启动海斗识别监管器，同时注册 runtime-state 实时状态提供者。
+// 第一版默认内部开关关闭：overlayEmit=false、不注册局内叠加回调；仅当内部开关显式开启时接通 T11→T13→SSE。
 func (a *app) startMayhemRecognizerSupervisor(ctx context.Context) {
 	if a == nil {
 		return
 	}
-	sup := NewMayhemRecognizerSupervisor(a, nil)
+	overlayEnabled := mayhemInGameOverlayInternalEnabled()
+	var cfg *MayhemRecognizerSupervisorConfig
+	if overlayEnabled {
+		cfg = &MayhemRecognizerSupervisorConfig{OverlayEmit: true}
+	}
+	sup := NewMayhemRecognizerSupervisor(a, cfg)
 	a.mayhemRecognizer = sup
+	if overlayEnabled {
+		a.configureMayhemInGameOverlay(true)
+	}
 	RegisterMayhemRuntimeStatusProvider(func(target *app) (string, string) {
 		if target == nil || target.mayhemRecognizer == nil {
 			return "", ""
@@ -1865,6 +1888,7 @@ func (a *app) stopMayhemRecognizerSupervisor(reason string) {
 		return
 	}
 	a.mayhemRecognizer.Stop(reason)
+	a.configureMayhemInGameOverlay(false)
 }
 
 // notifyMayhemRecognizerSync 在设置开关变更后即时唤醒监管器，无需修改 ui_preferences.go。

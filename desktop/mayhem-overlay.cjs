@@ -159,8 +159,9 @@ function compute_in_game_band_physical_rect(game_rect, card_count = IN_GAME_BAND
 
 // 将屏幕物理像素矩形转换为 Electron BrowserWindow 所需的整数 DIP 矩形。
 // Windows 实机走 Electron screen.screenToDipRect(null, ...) 按显示器拓扑精确换算；
-// getDisplayMatching 路径仅作非 Windows 或测试替身降级，不承担多屏异 DPI 副屏定位。
-function convert_physical_rect_to_dip(phys_rect, screen_api) {
+// 当 screenToDipRect 不可用且提供成对的 physicalRect/clientRectDip 时，按对应窗口 DPI 比例与原点换算；
+// getDisplayMatching 路径仅作非 Windows 或测试替身最终降级，不承担多屏异 DPI 副屏定位。
+function convert_physical_rect_to_dip(phys_rect, screen_api, dip_context = null) {
   const normalized = normalize_physical_rect(phys_rect);
   if (!normalized) return null;
   const rounded_phys = {
@@ -174,6 +175,17 @@ function convert_physical_rect_to_dip(phys_rect, screen_api) {
     const converted = screen_api.screenToDipRect(null, rounded_phys);
     if (converted && typeof converted === "object") {
       dip_rect = converted;
+    }
+  } else if (dip_context?.physicalRect && dip_context?.dipRect) {
+    const scale_x = dip_context.physicalRect.width / dip_context.dipRect.width;
+    const scale_y = dip_context.physicalRect.height / dip_context.dipRect.height;
+    if (Number.isFinite(scale_x) && scale_x > 0 && Number.isFinite(scale_y) && scale_y > 0) {
+      dip_rect = {
+        x: dip_context.dipRect.x + (rounded_phys.x - dip_context.physicalRect.x) / scale_x,
+        y: dip_context.dipRect.y + (rounded_phys.y - dip_context.physicalRect.y) / scale_y,
+        width: rounded_phys.width / scale_x,
+        height: rounded_phys.height / scale_y,
+      };
     }
   } else if (typeof screen_api?.getDisplayMatching === "function") {
     // 非 Windows / 测试环境降级：Electron getDisplayMatching 语义为 DIP 入参且直接除以 scaleFactor
@@ -205,16 +217,27 @@ function compute_overlay_bounds(target, payload, screen_api) {
   if (target === TARGET_CHAMP_SELECT) {
     const client_rect = normalize_physical_rect(payload?.clientRect);
     if (!client_rect) return null;
-    return convert_physical_rect_to_dip(client_rect, screen_api);
+    const client_dip = normalize_physical_rect(payload?.clientRectDip);
+    return convert_physical_rect_to_dip(
+      client_rect,
+      screen_api,
+      client_dip ? { physicalRect: client_rect, dipRect: client_dip } : null,
+    );
   }
   if (target === TARGET_IN_GAME) {
     // 优先使用后端 SSE 下发的物理像素 overlayRect（以 T10 几何参数表为单一事实来源），
-    // 未提供或非法（含零值结构体）时才用对齐 T10 的本地常量兜底推算。
+    // 未提供或非法（含零值结构体）时才用对齐 T10 的本地常量兜底推算；
+    // 无 screenToDipRect 时可借助 gameRect + clientRectDip 准确推导所在显示器 DPI 换算。
+    const game_rect = normalize_physical_rect(payload?.gameRect);
+    const client_dip = normalize_physical_rect(payload?.clientRectDip);
     const backend_overlay_rect = normalize_physical_rect(payload?.overlayRect);
     const band_rect = backend_overlay_rect
-      || compute_in_game_band_physical_rect(payload?.gameRect, resolve_card_count(payload));
+      || compute_in_game_band_physical_rect(game_rect, resolve_card_count(payload));
     if (!band_rect) return null;
-    return convert_physical_rect_to_dip(band_rect, screen_api);
+    const dip_context = game_rect && client_dip
+      ? { physicalRect: game_rect, dipRect: client_dip }
+      : null;
+    return convert_physical_rect_to_dip(band_rect, screen_api, dip_context);
   }
   return null;
 }
@@ -605,7 +628,13 @@ function create_mayhem_overlay_controller({
     const win = slot.window;
     if (!win || win.isDestroyed?.()) {
       if (win) slot.window = null;
+      slot.latest_payload = null;
       return;
+    }
+    // 软隐藏时同步通知已就绪渲染页清空旧卡片，避免下次 showInactive() 瞬间闪出上轮旧数据。
+    if (slot.state === "ready" && slot.latest_payload !== null) {
+      slot.latest_payload = null;
+      win.webContents?.send?.(OVERLAY_UPDATE_CHANNEL, { type: "hide", target, destroy: false });
     }
     win.hide?.();
   }
