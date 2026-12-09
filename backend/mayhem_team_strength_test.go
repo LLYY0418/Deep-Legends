@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"math"
 	"strings"
@@ -66,11 +67,14 @@ func TestR325MayhemTeamStrengthMonotonicityPercentileDuoAndRepeatability(t *test
 	weak := computeMayhemTeamStrength(weakTeam, syntheticWR, nil, dist1)
 	stronger := computeMayhemTeamStrength(strongerTeam, syntheticWR, nil, dist1)
 	strong := computeMayhemTeamStrength(strongTeam, syntheticWR, nil, dist1)
+	if weak == nil || stronger == nil || strong == nil {
+		t.Fatalf("expected non-nil team strengths for complete 5-member teams: weak=%v stronger=%v strong=%v", weak, stronger, strong)
+	}
 
 	if !(weak.Score < stronger.Score && stronger.Score < strong.Score) {
 		t.Fatalf("Score not monotonic: weak=%f stronger=%f strong=%f", weak.Score, stronger.Score, strong.Score)
 	}
-	for name, s := range map[string]MayhemTeamStrength{"weak": weak, "stronger": stronger, "strong": strong} {
+	for name, s := range map[string]*MayhemTeamStrength{"weak": weak, "stronger": stronger, "strong": strong} {
 		if s.Percentile < 0 || s.Percentile > 100 {
 			t.Fatalf("%s percentile out of [0,100]: %f", name, s.Percentile)
 		}
@@ -82,6 +86,9 @@ func TestR325MayhemTeamStrengthMonotonicityPercentileDuoAndRepeatability(t *test
 	// 3. 同一输入多次计算完全可重复。
 	repeat := computeMayhemTeamStrength(strongTeam, syntheticWR, duos, dist2)
 	repeat2 := computeMayhemTeamStrength(strongTeam, syntheticWR, duos, dist1)
+	if repeat == nil || repeat2 == nil {
+		t.Fatalf("expected non-nil repeatable team strength: %v vs %v", repeat, repeat2)
+	}
 	if repeat.Score != repeat2.Score || repeat.Percentile != repeat2.Percentile || repeat.Tier != repeat2.Tier || repeat.Label != repeat2.Label {
 		t.Fatalf("non-deterministic result: %+v vs %+v", repeat, repeat2)
 	}
@@ -91,6 +98,9 @@ func TestR325MayhemTeamStrengthMonotonicityPercentileDuoAndRepeatability(t *test
 	teamNoDuo := []int{804, 117, 221, 145, 86}
 	baseRes := computeMayhemTeamStrength(teamNoDuo, winRates, nil, dist1)
 	withDuoRes := computeMayhemTeamStrength(teamNoDuo, winRates, duos, dist1)
+	if baseRes == nil || withDuoRes == nil {
+		t.Fatalf("expected non-nil duo team strengths: base=%v withDuo=%v", baseRes, withDuoRes)
+	}
 	if withDuoRes.Score <= baseRes.Score {
 		t.Fatalf("duo synergy did not increase score: base=%f withDuo=%f", baseRes.Score, withDuoRes.Score)
 	}
@@ -153,5 +163,52 @@ func TestR325MayhemTeamTierLabelAndPatchCache(t *testing.T) {
 	d3 := p.cachedMayhemTeamDistribution("26.24", winRates)
 	if d3 == d1 || d3.Patch != "26.24" {
 		t.Fatal("new patch should build and cache a separate distribution")
+	}
+}
+
+func TestR325MayhemTeamStrengthDegradesOnMissingOrUnknownMembers(t *testing.T) {
+	winRates := r325ChampionWinRates(t)
+	dist := buildMayhemTeamDistribution("26.23", winRates, mayhemTeamDistMinSamples)
+
+	// 缺席（不足 5 人、含 0、重复去重后不足 5 人）与无排行数据成员，严禁按 50% 推断，均返回 nil。
+	degradedCases := []struct {
+		name string
+		ids  []int
+	}{
+		{"空阵容", nil},
+		{"单人缺席", []int{145}},
+		{"4人缺席1人", []int{145, 86, 22, 117}},
+		{"5槽含0缺席", []int{145, 86, 22, 117, 0}},
+		{"重复成员去重后不足5人", []int{145, 145, 86, 22, 117}},
+		{"5人中任一成员无排行数据", []int{145, 86, 22, 117, 99999}},
+	}
+	for _, tc := range degradedCases {
+		if got := computeMayhemTeamStrength(tc.ids, winRates, nil, dist); got != nil {
+			t.Fatalf("%s: expected nil degraded team strength, got %+v", tc.name, got)
+		}
+	}
+
+	// 异常胜率（NaN/<=0/>=1）同样视为无有效排行数据，降级返回 nil。
+	badWR := map[int]float64{
+		145: 0.50,
+		86:  0.51,
+		22:  0.49,
+		117: 0.52,
+		51:  math.NaN(),
+	}
+	if got := computeMayhemTeamStrength([]int{145, 86, 22, 117, 51}, badWR, nil, dist); got != nil {
+		t.Fatalf("NaN win rate member must degrade to nil, got %+v", got)
+	}
+
+	// 验证 computeMayhemTeamStrengthFromARAMKit 与纯函数降级口径一致。
+	p := newR325ChampSelectInsightProvider(t, nil)
+	if got, err := p.computeMayhemTeamStrengthFromARAMKit(context.Background(), []int{145, 86, 22, 117}); err != nil || got != nil {
+		t.Fatalf("incomplete team via ARAMKit: got=%+v err=%v want nil,nil", got, err)
+	}
+	if got, err := p.computeMayhemTeamStrengthFromARAMKit(context.Background(), []int{145, 86, 22, 117, 99999}); err != nil || got != nil {
+		t.Fatalf("unknown member via ARAMKit: got=%+v err=%v want nil,nil", got, err)
+	}
+	if got, err := p.computeMayhemTeamStrengthFromARAMKit(context.Background(), []int{145, 86, 22, 117, 51}); err != nil || got == nil {
+		t.Fatalf("complete 5-member team via ARAMKit: got=%+v err=%v want non-nil,nil", got, err)
 	}
 }

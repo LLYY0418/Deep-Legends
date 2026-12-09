@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"fmt"
-	"math"
 	"net/http"
 	"sort"
 	"strconv"
@@ -35,10 +34,11 @@ type MayhemChampSelectSwap struct {
 }
 
 // MayhemChampSelectInsight 是 GET /api/mayhem/champ-select-insight 的响应结构（不输出预估胜率）。
+// Team 在 self 无效（≤0 或不在阵容中）、我方 5 人任一缺席或任一成员无排行数据时明确为 nil（JSON 输出 null）。
 type MayhemChampSelectInsight struct {
 	Patch     string                               `json:"patch"`
 	Champions map[string]MayhemChampSelectChampion `json:"champions"`
-	Team      MayhemTeamStrength                   `json:"team"`
+	Team      *MayhemTeamStrength                  `json:"team"`
 	Swaps     []MayhemChampSelectSwap              `json:"swaps"`
 }
 
@@ -81,12 +81,6 @@ func parseMayhemSelfChampionID(raw string) (int, error) {
 		return 0, fmt.Errorf("invalid self champion id %q", trimmed)
 	}
 	return id, nil
-}
-
-// hasValidMayhemWinRate 判断给定英雄在胜率映射中是否存在有效 (0, 1) 排行胜率。
-func hasValidMayhemWinRate(winRates map[int]float64, id int) bool {
-	wr, ok := winRates[id]
-	return ok && !math.IsNaN(wr) && !math.IsInf(wr, 0) && wr > 0 && wr < 1
 }
 
 // buildMayhemChampSelectInsight 纯函数组装选人洞察结果，便于离线夹具与单元测试复用。
@@ -152,10 +146,14 @@ func buildMayhemChampSelectInsight(
 		addChampion(id)
 	}
 
-	currentTeam := computeMayhemTeamStrength(uniqueTeam, winRates, duos, dist)
+	// 证据不足明确降级：self 无效（≤0 或不在我方阵容中）、我方 5 人任一缺席或任一成员无有效排行数据时，
+	// team 明确返回 nil（JSON 输出 null），不按 50% 基准推断；同时 swaps 置空避免暴露推断百分位。
+	var currentTeam *MayhemTeamStrength
+	if self > 0 && selfIdx >= 0 {
+		currentTeam = computeMayhemTeamStrength(uniqueTeam, winRates, duos, dist)
+	}
 	swaps := []MayhemChampSelectSwap{}
-	// 证据不足明确降级：self 缺失排行胜率数据时不按 50% 基准推断，swaps 直接返回空数组。
-	if self > 0 && selfIdx >= 0 && hasValidMayhemWinRate(winRates, self) && len(bench) > 0 {
+	if currentTeam != nil && self > 0 && selfIdx >= 0 && hasValidMayhemWinRate(winRates, self) && len(bench) > 0 {
 		seenBench := make(map[int]bool, len(bench))
 		candidate := make([]int, len(uniqueTeam))
 		for _, benchID := range bench {
@@ -170,10 +168,10 @@ func buildMayhemChampSelectInsight(
 			copy(candidate, uniqueTeam)
 			candidate[selfIdx] = benchID
 			nextTeam := computeMayhemTeamStrength(candidate, winRates, duos, dist)
-			if nextTeam.Score > currentTeam.Score {
+			if nextTeam != nil && nextTeam.Score > currentTeam.Score {
 				swaps = append(swaps, MayhemChampSelectSwap{
 					ChampionID: benchID,
-					Team:       nextTeam,
+					Team:       *nextTeam,
 				})
 			}
 		}
@@ -206,9 +204,9 @@ func (p *championProvider) loadMayhemChampSelectInsight(ctx context.Context, tea
 			continue
 		}
 		rowByID[row.ChampionID] = row
-		// championRankingRow.WinRate 存储的是百分比（如 52.3），换算回 0..1 概率。
+		// championRankingRow.WinRate 存储的是百分比（如 52.3），换算回 0..1 概率；仅含有效场次(>0)的条目。
 		wr := row.WinRate / 100.0
-		if wr > 0 && wr < 1 {
+		if row.Play > 0 && wr > 0 && wr < 1 {
 			winRates[row.ChampionID] = wr
 		}
 	}

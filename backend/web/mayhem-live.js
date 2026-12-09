@@ -51,6 +51,7 @@
     let style_cache_epoch = 0;
     let champ_select_flight = null;
     let champ_select_failed_at = 0;
+    let last_assist_render_event = null;
     let disposed = false;
 
     function get_host() {
@@ -486,13 +487,28 @@
 
     function sync_apply_scope(scope_key, champion_id) {
       if (apply_state.scope_key === scope_key && apply_state.champion_id === champion_id) return;
+      const next_seq = apply_state.request_seq + 1;
+      // 切回仍有在途写盘请求的 scope 时自动恢复为「写入中」并接管其完成反馈，防止按钮回弹或结果静默丢失。
+      const existing_flight = active_apply_flights.get(scope_key);
+      if (existing_flight) {
+        existing_flight.seq = next_seq;
+        apply_state = {
+          scope_key,
+          champion_id,
+          status: "writing",
+          titles: [],
+          message: "正在写入商店方案…",
+          request_seq: next_seq,
+        };
+        return;
+      }
       apply_state = {
         scope_key,
         champion_id,
         status: "idle",
         titles: [],
         message: "",
-        request_seq: apply_state.request_seq + 1,
+        request_seq: next_seq,
       };
     }
 
@@ -674,14 +690,14 @@
 
     function render(data, target) {
       last_context = { data, target };
+      const champion_id = resolve_champion_id(data, target);
+      if (champion_id > 0) {
+        const scope_key = resolve_scope_key(data, champion_id);
+        sync_apply_scope(scope_key, champion_id);
+      }
       const champ_select_html = render_champ_select_part(data, target);
       if (!is_live_styles_enabled()) return champ_select_html;
-
-      const champion_id = resolve_champion_id(data, target);
       if (champion_id <= 0) return champ_select_html;
-
-      const scope_key = resolve_scope_key(data, champion_id);
-      sync_apply_scope(scope_key, champion_id);
 
       const cached = style_cache.get(champion_id);
       if (!cached
@@ -756,9 +772,19 @@
       void apply_item_sets(champion_id);
     }
 
-    function on_assist_changed() {
+    function on_assist_changed(event) {
       if (disposed) return;
-      notify_update("mayhem-assist");
+      const host = get_host();
+      // 若选人模块已为同一开关切换事件触发过宿主重绘，仅更新独立容器并执行兜底清理，合并为单次 renderLive。
+      const handled_by_cs = Boolean(event && root.deepLegendsMayhemChampSelect?.hasHandledAssistEvent?.(event));
+      if (!handled_by_cs) {
+        if (event && typeof host.renderLive === "function" && host.state?.live) {
+          last_assist_render_event = event;
+        }
+        notify_update("mayhem-assist");
+      } else if (mounted_container && last_context) {
+        mounted_container.innerHTML = render(last_context.data, last_context.target);
+      }
       // 兜底：当宿主处于非 live 页跳过 renderLive 或未使用 renderLive 托管 DOM 时，关闭开关立即移除区块并清空缓存标记。
       if (!is_live_styles_enabled() && root.document?.querySelectorAll) {
         for (const section of root.document.querySelectorAll("[data-mayhem-styles]")) {
@@ -787,6 +813,7 @@
     function dispose() {
       if (disposed) return;
       disposed = true;
+      last_assist_render_event = null;
       root.document?.removeEventListener?.("click", on_document_click);
       root.removeEventListener?.("deep-legends:mayhem-assist-changed", on_assist_changed);
       root.removeEventListener?.("deep-legends:mayhem-data-changed", on_mayhem_data_changed);
@@ -812,6 +839,7 @@
       resolveChampionId: resolve_champion_id,
       applyItemSets: apply_item_sets,
       loadChampSelect: load_champ_select,
+      hasHandledAssistEvent: (event) => !disposed && Boolean(event && last_assist_render_event === event),
       // C4 约定挂点：由 T6 模块加载完成后写入挂载函数。
       mountChampSelect: null,
       dispose,

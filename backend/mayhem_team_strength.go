@@ -195,14 +195,22 @@ func makeMayhemChampPair(x, y int) mayhemChampPair {
 	return mayhemChampPair{a: x, b: y}
 }
 
-// computeMayhemTeamStrength 计算给定英雄阵容的团队强度（Score、Percentile、Tier、Label 与最高双人协同 Duo）。
+// hasValidMayhemWinRate 判断给定英雄在胜率映射中是否存在有效 (0, 1) 排行胜率。
+func hasValidMayhemWinRate(winRates map[int]float64, id int) bool {
+	wr, ok := winRates[id]
+	return ok && !math.IsNaN(wr) && !math.IsInf(wr, 0) && wr > 0 && wr < 1
+}
+
+// computeMayhemTeamStrength 计算标准 5 人英雄阵容的团队强度（Score、Percentile、Tier、Label 与最高双人协同 Duo）。
+// 严守数据准确性红线：不把缺席成员或无排行数据成员按 50% 基准填补计分；
+// 若有效不重复英雄不是标准 5 人、任一成员无有效 (0,1) 排行胜率或无有效模拟分布，返回 nil 表示明确降级。
 // 仅输出相对强度指标，不输出任何预估胜率。
 func computeMayhemTeamStrength(
 	champIDs []int,
 	winRates map[int]float64,
 	duos []MayhemDuoSynergy,
 	dist *mayhemTeamDistribution,
-) MayhemTeamStrength {
+) *MayhemTeamStrength {
 	baseline := mayhemLogit(0.5)
 	score := 0.0
 	present := make(map[int]bool, len(champIDs))
@@ -211,10 +219,15 @@ func computeMayhemTeamStrength(
 		if id <= 0 || present[id] {
 			continue
 		}
-		present[id] = true
-		if wr, ok := winRates[id]; ok && !math.IsNaN(wr) && !math.IsInf(wr, 0) && wr > 0 && wr < 1 {
-			score += mayhemLogit(wr) - baseline
+		if !hasValidMayhemWinRate(winRates, id) {
+			return nil
 		}
+		present[id] = true
+		score += mayhemLogit(winRates[id]) - baseline
+	}
+	// 我方 5 人任一缺席（或超出标准 5 人规模）均不推断，直接降级返回 nil。
+	if len(present) != mayhemTeamSize {
+		return nil
 	}
 
 	// 匹配命中的双人协同对（按无序对去重，防止列表重复导致重复加分）。
@@ -248,10 +261,13 @@ func computeMayhemTeamStrength(
 	if (activeDist == nil || len(activeDist.Scores) == 0) && len(winRates) > 0 {
 		activeDist = buildMayhemTeamDistribution("", winRates, mayhemTeamDistMinSamples)
 	}
+	if activeDist == nil || len(activeDist.Scores) == 0 {
+		return nil
+	}
 	pct := activeDist.percentile(score)
 	tier, label := mayhemTeamTierAndLabel(pct)
 
-	return MayhemTeamStrength{
+	return &MayhemTeamStrength{
 		Tier:       tier,
 		Label:      label,
 		Percentile: pct,
@@ -293,11 +309,11 @@ func (p *championProvider) cachedMayhemTeamDistribution(patch string, winRates m
 }
 
 // computeMayhemTeamStrengthFromARAMKit 供选人阶段集成调用：从 ARAMKit 全英雄排行与 fun-stats 加载输入，
-// 复用按 patch 缓存的随机阵容分布并计算己方阵容团队强度。
-func (p *championProvider) computeMayhemTeamStrengthFromARAMKit(ctx context.Context, champIDs []int) (MayhemTeamStrength, error) {
+// 复用按 patch 缓存的随机阵容分布并计算己方阵容团队强度；阵容不满 5 人或存在无排行数据成员时返回 nil。
+func (p *championProvider) computeMayhemTeamStrengthFromARAMKit(ctx context.Context, champIDs []int) (*MayhemTeamStrength, error) {
 	rankings, err := p.loadARAMKitRankings(ctx)
 	if err != nil {
-		return MayhemTeamStrength{}, err
+		return nil, err
 	}
 	winRates := make(map[int]float64, len(rankings.Rows))
 	for _, row := range rankings.Rows {
@@ -306,7 +322,7 @@ func (p *championProvider) computeMayhemTeamStrengthFromARAMKit(ctx context.Cont
 		}
 		// championRankingRow.WinRate 存储的是百分比（如 52.3），换算回 0..1 概率。
 		wr := row.WinRate / 100.0
-		if wr > 0 && wr < 1 {
+		if row.Play > 0 && wr > 0 && wr < 1 {
 			winRates[row.ChampionID] = wr
 		}
 	}

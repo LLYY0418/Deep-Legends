@@ -1727,3 +1727,345 @@ test('R325 T56r1 #12：独立兜底模式对流派排序去重并补齐英雄、
     h.close();
   }
 });
+
+test('R325 T456r2 #6：loadLive 收尾窗口内（6202 state.live=nextLive 后、6225 liveLoading=false 前）同步重绘不得把新快照记成旧版本号', async () => {
+  const dom = new JSDOM('<!doctype html><html><head></head><body><main id="mount"></main></body></html>', {
+    url: 'http://fixture/',
+    runScripts: 'outside-only',
+  });
+  const w = dom.window;
+  const d = w.document;
+  try {
+    w.requestAnimationFrame = (fn) => setTimeout(fn, 0);
+    w.cancelAnimationFrame = (id) => clearTimeout(id);
+    w.eval(runtimeSource);
+    w.mayhemAssistEnabled = () => true;
+
+    const initialLive = sampleChampSelectLiveData({
+      benchChampionIds: [103, 86],
+      capabilities: { hasAugments: true },
+    });
+    const state = {
+      destroyed: false,
+      section: 'live',
+      beacon: { phase: 'ChampSelect' },
+      live: initialLive,
+      champSelectLite: null,
+      liveLiteRequestVersion: 0,
+      liveExpectedGameId: 9001,
+      liveLoading: false,
+      liveError: '',
+      liveRequestToken: 0,
+      controllers: new Map(),
+      clientRuneCache: new Map(),
+      clientRuneFailures: new Map(),
+      historyFilterCatalog: {
+        champions: [238, 89, 145, 63, 875, 103, 86, 99, 45].map((id) => ({ id, nameZh: `英雄${id}` })),
+      },
+    };
+
+    const mountEl = d.getElementById('mount');
+    w.fetch = async (url) => {
+      if (String(url).startsWith('/api/mayhem/champ-select-insight')) {
+        return createJsonResponse(sampleInsightPayload(), 200);
+      }
+      if (String(url).startsWith('/api/mayhem/styles')) {
+        return createJsonResponse(sampleStylesPayload(), 200);
+      }
+      throw new Error(`unexpected ${url}`);
+    };
+
+    const renderHistory = [];
+    const renderLive = (source) => {
+      const target = { championId: 145, gameId: 9001 };
+      mountEl.innerHTML = w.deepLegendsMayhemChampSelect.render(state.live, target);
+      const renderedBench = [...mountEl.querySelectorAll('[data-mayhem-cs-bench-item]')].map((el) => Number(el.dataset.mayhemCsBenchItem));
+      renderHistory.push({ source, renderedBench, liveLoading: state.liveLoading, reqVer: state.liveLiteRequestVersion });
+    };
+
+    let resolveLoadLive;
+    let triggerSyncRenderInEnsure = false;
+    const deps = {
+      window: w,
+      document: d,
+      state,
+      performance: w.performance,
+      connected: () => true,
+      normalizeLiveGameId: (v) => Number(v) || 0,
+      livePositionDisplay: (v) => String(v || ''),
+      championDisplayName: (id) => `英雄${id}`,
+      liveRecommendationTarget: () => ({ key: '145:KIWI:12', championId: 145, gameId: 9001 }),
+      resetRecommendationTabsOnChampionChange: () => {},
+      renderLive,
+      noteChampSelectLatency: () => {},
+      ensureFastClientRecommendation: () => Promise.resolve(),
+      // 模拟真实 gameplay.js:6698 在 loadLive:6215 收尾窗口内（liveLoading 仍为 true）同步触发 renderLive("recommendation")
+      ensureLiveRecommendations: () => {
+        if (triggerSyncRenderInEnsure) renderLive('recommendation');
+        return Promise.resolve();
+      },
+      ensureProRunes: () => Promise.resolve(),
+      ensureSpecialistRunes: () => Promise.resolve(),
+      ensureLaneMatchupCandidates: () => Promise.resolve(),
+      recordLiveRefresh: () => {},
+      invalidateLiveForNewGame: () => false,
+      liveRenderTriggerLabel: (s) => s || 'direct',
+      updateLiveLoadingVisibility: () => {},
+      api: () => new Promise((resolve) => { resolveLoadLive = resolve; }),
+      recordLiveObservation: () => {},
+      liveSnapshotBehindPhase: () => false,
+      liveGamePhase: (p) => p === 'ChampSelect' || p === 'InProgress',
+      shouldResetLiveGameScopedState: () => false,
+      resetLiveGameScopedState: () => {},
+      resetLivePositionOverrides: () => {},
+      retainArenaBravery: () => {},
+      updateBeacon: () => {},
+      renderCapabilitySettings: () => {},
+      liveRecommendationsFor: () => null,
+      ensurePerks: () => {},
+      ensureItems: () => {},
+      ensureSummonerSpells: () => {},
+      syncLiveRetryBudget: () => {},
+      scheduleLiveRefresh: () => {},
+      queueLiveEventRefresh: () => {},
+    };
+
+    const fns = compile(gameplaySource, ['mergeChampSelectFields', 'applyChampSelectLite', 'loadLive'], deps);
+    w.deepLegendsGameAutoConfig = { state, escapeHTML: w.deepLegendsRuntime.escapeHTML, renderLive };
+    w.deepLegendsSections = { register: () => {}, loadStyle: async () => {}, load: async () => {} };
+    w.eval(mayhemChampSelectSource);
+
+    // 1. 初始渲染 [103, 86]
+    renderLive('initial');
+    await flushMicrotasks();
+    assert.deepEqual(renderHistory.at(-1).renderedBench, [103, 86]);
+
+    // 2. 收到 champselect-lite v5 ([103, 99, 45])
+    const lite5 = {
+      type: 'champselect-lite',
+      version: 5,
+      gameId: 9001,
+      benchEnabled: true,
+      benchChampionIds: [103, 99, 45],
+      subsetChampionIds: [],
+      cells: [{ cellId: 2, championId: 145, championName: '卡莎', locked: true }],
+    };
+    assert.equal(fns.applyChampSelectLite(lite5), true);
+    w.dispatchEvent(new w.CustomEvent('deep-legends:champselect-lite', { detail: lite5 }));
+    await flushMicrotasks();
+    assert.deepEqual(renderHistory.at(-1).renderedBench, [103, 99, 45]);
+
+    // 3. 触发 loadLive，并在 6215 ensureLiveRecommendations 内同步调用 renderLive('recommendation')
+    renderHistory.length = 0;
+    triggerSyncRenderInEnsure = true;
+    const pendingLoad = fns.loadLive(false, 'event');
+    resolveLoadLive(JSON.parse(JSON.stringify(sampleChampSelectLiveData({ benchChampionIds: [45, 99] }))));
+    await pendingLoad;
+    await flushMicrotasks();
+
+    const syncFrame = renderHistory.find((f) => f.source === 'recommendation');
+    assert.ok(syncFrame, '应经过 loadLive:6215 同步重绘窗口');
+    assert.equal(syncFrame.liveLoading, true, '同步重绘时 liveLoading 仍为 true');
+    assert.deepEqual(syncFrame.renderedBench, [45, 99], '收尾窗口内同步重绘必须把新快照记为新版本号并展示 [45, 99]');
+    assert.deepEqual(renderHistory.at(-1).renderedBench, [45, 99], 'loadLive 完成后也不得回退到旧 lite5 [103, 99, 45]');
+  } finally {
+    w.dispatchEvent(new w.Event('deep-legends:dispose'));
+    dom.window.close();
+  }
+});
+
+test('R325 T456r2 #1：self=0、缺席（<5人）与无排行数据成员三种场景下 team=null 时整块不显示且无解释文字', async () => {
+  const assertNoTeamStrength = (doc, label) => {
+    const panel = doc.querySelector('[data-mayhem-cs-panel]');
+    assert.ok(panel, `${label}：右侧卡应正常渲染`);
+    assert.equal(panel.querySelector('[data-mayhem-cs-team-strength]'), null, `${label}：团队强度整块必须不显示`);
+    assert.doesNotMatch(
+      panel.textContent,
+      /团队强度|强于\s*\d+%|暂无团队强度|等待选定|缺少数据|样本不足|正在评估阵容强度/,
+      `${label}：不得显示推断强度或任何解释/提示文字`,
+    );
+  };
+
+  // 1. self=0（自己尚未选定英雄，即便 5 名队友或部分队友已选，后端返回 team=null）
+  {
+    const liveData = sampleChampSelectLiveData({
+      currentChampionId: 0,
+      players: [
+        { isAlly: true, teamId: 100, cellId: 0, championId: 238, championName: '影流之主', displayName: '队友一' },
+        { isAlly: true, teamId: 100, cellId: 1, championId: 89, championName: '曙光女神', displayName: '队友二' },
+        { isCurrent: true, isAlly: true, teamId: 100, cellId: 2, championId: 0, championName: '', displayName: '自己' },
+        { isAlly: true, teamId: 100, cellId: 3, championId: 63, championName: '复仇焰魂', displayName: '队友四' },
+        { isAlly: true, teamId: 100, cellId: 4, championId: 875, championName: '腕豪', displayName: '队友五' },
+      ],
+    });
+    const h = createHarness({
+      liveData,
+      fetchImpl: async (url) => {
+        if (url.startsWith('/api/mayhem/champ-select-insight')) {
+          return createJsonResponse({ ...sampleInsightPayload({ withDuo: false, withSwaps: false }), team: null }, 200);
+        }
+        return createJsonResponse(sampleStylesPayload(), 200);
+      },
+    });
+    try {
+      // 加载中也不应闪现团队强度块
+      h.render();
+      assertNoTeamStrength(h.d, 'self=0 加载中');
+      await flushMicrotasks();
+      assertNoTeamStrength(h.d, 'self=0 加载完成');
+      assert.match(h.d.querySelector('[data-mayhem-cs-current]').textContent, /尚未选定英雄/);
+      assert.equal(h.d.querySelectorAll('[data-mayhem-cs-team-item]').length, 5, '我方阵容列表应正常保留');
+    } finally {
+      h.close();
+    }
+  }
+
+  // 2. 我方 5 人任一缺席（仅 4 人选定英雄，self=145，后端返回 team=null）
+  {
+    const liveData = sampleChampSelectLiveData({
+      players: [
+        { isAlly: true, teamId: 100, cellId: 0, championId: 238, championName: '影流之主', displayName: '队友一' },
+        { isAlly: true, teamId: 100, cellId: 1, championId: 89, championName: '曙光女神', displayName: '队友二' },
+        { isCurrent: true, isAlly: true, teamId: 100, cellId: 2, championId: 145, championName: '卡莎', displayName: '自己' },
+        { isAlly: true, teamId: 100, cellId: 3, championId: 63, championName: '复仇焰魂', displayName: '队友四' },
+        { isAlly: true, teamId: 100, cellId: 4, championId: 0, championName: '', displayName: '队友五' },
+      ],
+    });
+    const h = createHarness({
+      liveData,
+      fetchImpl: async (url) => {
+        if (url.startsWith('/api/mayhem/champ-select-insight')) {
+          return createJsonResponse({ ...sampleInsightPayload({ withDuo: false, withSwaps: false }), team: null }, 200);
+        }
+        return createJsonResponse(sampleStylesPayload(), 200);
+      },
+    });
+    try {
+      h.render();
+      assertNoTeamStrength(h.d, '缺席成员加载中');
+      await flushMicrotasks();
+      assertNoTeamStrength(h.d, '缺席成员加载完成');
+      assert.match(h.d.querySelector('[data-mayhem-cs-current]').textContent, /卡莎/);
+      assert.equal(h.d.querySelectorAll('[data-mayhem-cs-styles] .mayhem-style-card').length, 2, '流派卡应正常展示');
+    } finally {
+      h.close();
+    }
+  }
+
+  // 3. 我方 5 人满编但任一成员无排行数据（如队友 99999 不在 champions 中，后端返回 team=null）
+  {
+    const liveData = sampleChampSelectLiveData({
+      players: [
+        { isAlly: true, teamId: 100, cellId: 0, championId: 238, championName: '影流之主', displayName: '队友一' },
+        { isAlly: true, teamId: 100, cellId: 1, championId: 89, championName: '曙光女神', displayName: '队友二' },
+        { isCurrent: true, isAlly: true, teamId: 100, cellId: 2, championId: 145, championName: '卡莎', displayName: '自己' },
+        { isAlly: true, teamId: 100, cellId: 3, championId: 63, championName: '复仇焰魂', displayName: '队友四' },
+        { isAlly: true, teamId: 100, cellId: 4, championId: 99999, championName: '未知新英雄', displayName: '队友五' },
+      ],
+    });
+    const h = createHarness({
+      liveData,
+      fetchImpl: async (url) => {
+        if (url.startsWith('/api/mayhem/champ-select-insight')) {
+          return createJsonResponse({ ...sampleInsightPayload({ withDuo: false, withSwaps: false }), team: null }, 200);
+        }
+        return createJsonResponse(sampleStylesPayload(), 200);
+      },
+    });
+    try {
+      h.render();
+      await flushMicrotasks();
+      assertNoTeamStrength(h.d, '无排行数据成员');
+      assert.match(h.d.querySelector('[data-mayhem-cs-team-item="99999"]').textContent, /未知新英雄.*—/);
+      assert.equal(h.d.querySelectorAll('[data-mayhem-cs-styles] .mayhem-style-card').length, 2, '流派卡应正常展示');
+    } finally {
+      h.close();
+    }
+  }
+
+  // 4. 异常残缺 team（缺 percentile）也不得用 50% 兜底推断
+  {
+    const h = createHarness({
+      fetchImpl: async (url) => {
+        if (url.startsWith('/api/mayhem/champ-select-insight')) {
+          return createJsonResponse({
+            ...sampleInsightPayload({ withDuo: false, withSwaps: false }),
+            team: { tier: 'B', label: '中等' },
+          }, 200);
+        }
+        return createJsonResponse(sampleStylesPayload(), 200);
+      },
+    });
+    try {
+      h.render();
+      await flushMicrotasks();
+      assertNoTeamStrength(h.d, '缺少 percentile 降级');
+    } finally {
+      h.close();
+    }
+  }
+});
+
+test('R325 T456r2 #4：开关切换时 mayhem-live 与 mayhem-champ-select 合并为单次 renderLive 重绘，且独立模式保持正常', async () => {
+  // 1. 双模块协同加载（常规路径）：每次切换开关 renderLive 只触发 1 次（非 2 次）
+  {
+    const h = createHarness({
+      enabled: true,
+      champSelectRoster: true,
+      champSelectPanel: true,
+      liveStyles: true,
+    });
+    try {
+      h.render();
+      await flushMicrotasks();
+
+      const expectSingleRedraw = (patch, label) => {
+        const before = h.renderLiveCount;
+        h.setSwitches(patch);
+        assert.equal(h.renderLiveCount - before, 1, `${label}：应合并为 1 次 renderLive，而非 2 次`);
+      };
+
+      expectSingleRedraw({ champSelectRoster: false }, '关闭 champSelectRoster');
+      assert.equal(h.d.querySelector('[data-mayhem-cs-roster]'), null);
+      assert.ok(h.d.querySelector('[data-mayhem-cs-panel]'));
+
+      expectSingleRedraw({ champSelectPanel: false }, '关闭 champSelectPanel');
+      assert.equal(h.d.querySelector('[data-mayhem-champ-select]'), null);
+
+      expectSingleRedraw({ enabled: false }, '关闭总开关');
+      assert.equal(h.d.querySelector('[data-mayhem-styles]'), null);
+      assert.equal(h.d.querySelector('[data-mayhem-champ-select]'), null);
+
+      expectSingleRedraw({ enabled: true, champSelectRoster: true, champSelectPanel: true, liveStyles: true }, '重新全部开启');
+      assert.ok(h.d.querySelector('[data-mayhem-cs-roster]'));
+      assert.ok(h.d.querySelector('[data-mayhem-cs-panel]'));
+      assert.ok(h.d.querySelector('[data-mayhem-styles]'));
+
+      expectSingleRedraw({ liveStyles: false }, '仅关闭 liveStyles');
+      assert.equal(h.d.querySelector('[data-mayhem-styles]'), null);
+      assert.ok(h.d.querySelector('[data-mayhem-champ-select]'));
+    } finally {
+      h.close();
+    }
+  }
+
+  // 2. 独立加载 mayhem-champ-select（无 mayhem-live）：每次切换开关仍正常触发 1 次 renderLive
+  {
+    const h = createHarness({ withMayhemLive: false });
+    try {
+      h.render();
+      await flushMicrotasks();
+      const beforeClose = h.renderLiveCount;
+      h.setSwitches({ enabled: false });
+      assert.equal(h.renderLiveCount - beforeClose, 1, '独立模式关闭开关应触发 1 次 renderLive');
+      assert.equal(h.d.querySelector('[data-mayhem-champ-select]'), null);
+
+      const beforeOpen = h.renderLiveCount;
+      h.setSwitches({ enabled: true });
+      assert.equal(h.renderLiveCount - beforeOpen, 1, '独立模式重新打开开关应触发 1 次 renderLive');
+      assert.ok(h.d.querySelector('[data-mayhem-champ-select]'));
+    } finally {
+      h.close();
+    }
+  }
+});
