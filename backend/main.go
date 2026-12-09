@@ -75,6 +75,7 @@ type app struct {
 	mayhemSamplerCancel       context.CancelCauseFunc
 	mayhemSamplerNow          func() time.Time
 	mayhemSamplerWait         func(context.Context, time.Duration) bool
+	mayhemRecognizer          *MayhemRecognizerSupervisor
 	gameplayFlow              gameplayFlowState
 	overviewTimeout           func(context.Context, time.Duration) (context.Context, context.CancelFunc)
 	// Optional observation seam: lets tests order a persisted snapshot update
@@ -481,6 +482,10 @@ func main() {
 			return
 		}
 	}
+	// R325 W3 T11：复用主二进制入口进入隔离识别子进程模式，不初始化存储/奖池/HTTP 服务。
+	if *mayhemRecognizerFlag {
+		os.Exit(runMayhemRecognizerProcess(os.Stdin, os.Stdout, nil))
+	}
 	poolBytes, err := embedded.ReadFile("data/reroll_pool_14_5.json")
 	if err != nil {
 		log.Fatal(err)
@@ -703,7 +708,13 @@ func main() {
 	runtimeContext, runtimeCancel := context.WithCancel(context.Background())
 	a.runtimeCancel = runtimeCancel
 	a.runtimeMetricsDone = make(chan struct{})
-	a.goSafe("backend_runtime_metrics", func() { defer close(a.runtimeMetricsDone); a.runBackendRuntimeMetrics(runtimeContext, nil, nil) })
+	a.startMayhemRecognizerSupervisor(runtimeContext)
+	defer a.stopMayhemRecognizerSupervisor("server-exit")
+	a.goSafe("backend_runtime_metrics", func() {
+		defer close(a.runtimeMetricsDone)
+		a.runBackendRuntimeMetrics(runtimeContext, nil, nil)
+		a.stopMayhemRecognizerSupervisor("app-shutdown")
+	})
 	a.goSafe("augment-catalog-warm", func() { a.warmAugmentCatalog(runtimeContext) })
 	if gameRunning, err := nativeLeagueGameProcessRunning(); err == nil && gameRunning {
 		a.updates.setUpdateGamePhase("InProgress")
@@ -775,7 +786,7 @@ func (a *app) newLocalUIMux(webFS fs.FS) *http.ServeMux {
 	mux.HandleFunc("GET /api/player-tags", a.authorized(a.handlePlayerTags))
 	mux.HandleFunc("POST /api/player-tags", a.authorized(a.handlePlayerTags))
 	mux.HandleFunc("GET /api/ui-preferences", a.authorized(a.handleUIPreferences))
-	mux.HandleFunc("POST /api/ui-preferences", a.authorized(a.handleUIPreferences))
+	mux.HandleFunc("POST /api/ui-preferences", a.authorized(a.handleUIPreferencesWithMayhemSync))
 	mux.HandleFunc("GET /api/gameplay/live", a.authorized(a.handleGameplayLive))
 	mux.HandleFunc("GET /api/gameplay/live/match", a.authorized(a.handleGameplayLiveMatch))
 	mux.HandleFunc("GET /api/gameplay/mayhem-rating", a.authorized(a.handleGameplayMayhemRating))
