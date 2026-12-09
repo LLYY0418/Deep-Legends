@@ -8,6 +8,13 @@ import (
 	"slices"
 	"strings"
 	"sync/atomic"
+	"time"
+)
+
+const (
+	// champSelectSubsetRetryBase 与 champSelectSubsetRetryMax 控制子集探测/读取临时失败时的指数退避范围。
+	champSelectSubsetRetryBase = time.Second
+	champSelectSubsetRetryMax  = 15 * time.Second
 )
 
 var champSelectSubsetPaths = []string{
@@ -123,9 +130,36 @@ func readChampSelectSubsetAt(ctx context.Context, client *LCUClient, path string
 	return ids, code, parsed, nil
 }
 
-// discoverChampSelectSubsetPaths 按 /help 匹配优先、固定候选路径兜底的顺序构造子集探测路径列表。
-func discoverChampSelectSubsetPaths(ctx context.Context, client *LCUClient) ([]string, []string, error) {
-	raw, helpErr := client.GetBytesContext(ctx, "/help")
+// champSelectSubsetRetryDelay 计算第 failCount 次临时失败后的指数退避时长（1s 起步，上限 15s）。
+func champSelectSubsetRetryDelay(failCount int) time.Duration {
+	if failCount <= 1 {
+		return champSelectSubsetRetryBase
+	}
+	delay := champSelectSubsetRetryBase
+	for i := 1; i < failCount && delay < champSelectSubsetRetryMax; i++ {
+		delay *= 2
+	}
+	if delay > champSelectSubsetRetryMax {
+		return champSelectSubsetRetryMax
+	}
+	return delay
+}
+
+// isChampSelectSubsetNotFound 判断某次子集接口请求失败是否明确表示端点不存在。
+// 仅 404/405/501 判定为端点不存在；网络错误(code==0)、5xx(非 501)、429、超时与响应解析异常均归为临时错误。
+func isChampSelectSubsetNotFound(code int64, err error) bool {
+	if err == nil {
+		return false
+	}
+	return code == http.StatusNotFound || code == http.StatusMethodNotAllowed || code == http.StatusNotImplemented
+}
+
+// discoverChampSelectSubsetPathsWithStatus 按 /help 匹配优先、固定候选路径兜底构造子集探测路径，
+// 并返回 /help 的 HTTP 状态码以区分端点不存在与临时错误。
+func discoverChampSelectSubsetPathsWithStatus(ctx context.Context, client *LCUClient) ([]string, []string, int64, error) {
+	var status atomic.Int64
+	raw, helpErr := client.GetBytesContext(context.WithValue(ctx, lcuResponseStatusKey{}, &status), "/help")
+	helpCode := status.Load()
 	helpPaths := champSelectSubsetHelpPaths(raw)
 	paths := append([]string{}, helpPaths...)
 	for _, candidate := range champSelectSubsetPaths {
@@ -133,14 +167,36 @@ func discoverChampSelectSubsetPaths(ctx context.Context, client *LCUClient) ([]s
 			paths = append(paths, candidate)
 		}
 	}
+	return paths, helpPaths, helpCode, helpErr
+}
+
+// discoverChampSelectSubsetPaths 按 /help 匹配优先、固定候选路径兜底的顺序构造子集探测路径列表。
+func discoverChampSelectSubsetPaths(ctx context.Context, client *LCUClient) ([]string, []string, error) {
+	paths, helpPaths, _, helpErr := discoverChampSelectSubsetPathsWithStatus(ctx, client)
 	return paths, helpPaths, helpErr
 }
 
 // readChampSelectSubsetIDs 在 allowSubsetChampionPicks 为真时按客户端缓存探测并读取自己可选英雄子集；
 // 非子集模式或读取不可用时返回非 nil 空切片。
 func (a *app) readChampSelectSubsetIDs(ctx context.Context, client *LCUClient, session lcuChampSelectSession) []int64 {
-	if !session.AllowSubsetChampionPicks || client == nil {
-		return []int64{}
+	ids, _ := a.readChampSelectSubsetIDsWithStatus(ctx, client, session)
+	return ids
+}
+
+// readChampSelectSubsetIDsWithStatus 读取可选英雄子集并显式返回是否已完成权威解析（resolved）。
+// 仅在非子集模式、成功读取或明确确认所有候选端点不存在时返回 resolved=true；
+// 临时失败或处于退避期时返回 resolved=false，防止覆盖先前子集或整局负缓存。
+func (a *app) readChampSelectSubsetIDsWithStatus(ctx context.Context, client *LCUClient, session lcuChampSelectSession) ([]int64, bool) {
+	return a.readChampSelectSubsetIDsAt(ctx, client, session, time.Now())
+}
+
+// readChampSelectSubsetIDsAt 是带时钟参数的子集探测与读取实现，便于按确定时间验证退避与重试。
+func (a *app) readChampSelectSubsetIDsAt(ctx context.Context, client *LCUClient, session lcuChampSelectSession, now time.Time) ([]int64, bool) {
+	if !session.AllowSubsetChampionPicks {
+		return []int64{}, true
+	}
+	if client == nil {
+		return []int64{}, false
 	}
 	s := &a.champLite
 	s.mu.Lock()
@@ -149,48 +205,111 @@ func (a *app) readChampSelectSubsetIDs(ctx context.Context, client *LCUClient, s
 		s.subsetGameID = session.GameID
 		s.subsetEndpoint = ""
 		s.subsetDiscovered = false
-	} else if s.subsetDiscovered && s.subsetEndpoint == "" && session.GameID != 0 && s.subsetGameID != session.GameID {
+		s.subsetFailCount = 0
+		s.subsetRetryAfter = time.Time{}
+	} else if s.subsetGameID == 0 && session.GameID != 0 {
+		// 选人初期 GameID 可能尚未就绪（0）；一旦变为非零必须清除负缓存与退避状态重新探测子集。
 		s.subsetGameID = session.GameID
+		s.subsetEndpoint = ""
 		s.subsetDiscovered = false
+		s.subsetFailCount = 0
+		s.subsetRetryAfter = time.Time{}
+	} else if session.GameID != 0 && s.subsetGameID != session.GameID {
+		// 切换至新对局：清除旧局退避状态，若先前负缓存则允许新局重新探测。
+		s.subsetGameID = session.GameID
+		s.subsetFailCount = 0
+		s.subsetRetryAfter = time.Time{}
+		if s.subsetDiscovered && s.subsetEndpoint == "" {
+			s.subsetDiscovered = false
+		}
 	}
-	path, discovered := s.subsetEndpoint, s.subsetDiscovered
+	path, discovered, retryAfter := s.subsetEndpoint, s.subsetDiscovered, s.subsetRetryAfter
 	s.mu.Unlock()
 
-	if discovered {
-		if path == "" {
-			return []int64{}
-		}
-		ids, _, _, err := readChampSelectSubsetAt(ctx, client, path)
-		if err != nil || ids == nil {
-			return []int64{}
-		}
-		return ids
+	if discovered && path == "" {
+		return []int64{}, true
+	}
+	if !retryAfter.IsZero() && now.Before(retryAfter) {
+		return []int64{}, false
 	}
 
-	paths, _, _ := discoverChampSelectSubsetPaths(ctx, client)
+	if discovered {
+		ids, _, _, err := readChampSelectSubsetAt(ctx, client, path)
+		if err != nil || ids == nil {
+			if ctx.Err() != context.Canceled {
+				s.mu.Lock()
+				if s.subsetClient == client && s.subsetGameID == session.GameID {
+					s.subsetFailCount++
+					s.subsetRetryAfter = now.Add(champSelectSubsetRetryDelay(s.subsetFailCount))
+				}
+				s.mu.Unlock()
+			}
+			return []int64{}, false
+		}
+		s.mu.Lock()
+		if s.subsetClient == client {
+			s.subsetFailCount = 0
+			s.subsetRetryAfter = time.Time{}
+		}
+		s.mu.Unlock()
+		return ids, true
+	}
+
+	paths, _, helpCode, helpErr := discoverChampSelectSubsetPathsWithStatus(ctx, client)
+	hadTransientErr := helpErr != nil && !isChampSelectSubsetNotFound(helpCode, helpErr)
 	var foundPath string
 	var foundIDs []int64
 	for _, candidate := range paths {
-		ids, _, _, err := readChampSelectSubsetAt(ctx, client, candidate)
-		if err == nil {
+		if ctx.Err() != nil {
+			hadTransientErr = true
+			break
+		}
+		ids, code, _, err := readChampSelectSubsetAt(ctx, client, candidate)
+		if err == nil && ids != nil {
 			foundPath = candidate
 			foundIDs = ids
 			break
 		}
+		if !isChampSelectSubsetNotFound(code, err) {
+			hadTransientErr = true
+		}
 	}
-	if ctx.Err() == nil {
+
+	if foundPath != "" {
 		s.mu.Lock()
-		if s.subsetClient == client {
+		if s.subsetClient == client && s.subsetGameID == session.GameID {
 			s.subsetEndpoint = foundPath
 			s.subsetDiscovered = true
-			s.subsetGameID = session.GameID
+			s.subsetFailCount = 0
+			s.subsetRetryAfter = time.Time{}
 		}
 		s.mu.Unlock()
+		return foundIDs, true
 	}
-	if foundIDs == nil {
-		return []int64{}
+
+	if hadTransientErr || ctx.Err() != nil {
+		// 临时错误不整局负缓存，按指数退避下次重试；调用方主动取消时不污染退避状态。
+		if ctx.Err() != context.Canceled {
+			s.mu.Lock()
+			if s.subsetClient == client && s.subsetGameID == session.GameID && !s.subsetDiscovered {
+				s.subsetFailCount++
+				s.subsetRetryAfter = now.Add(champSelectSubsetRetryDelay(s.subsetFailCount))
+			}
+			s.mu.Unlock()
+		}
+		return []int64{}, false
 	}
-	return foundIDs
+
+	// /help 与全部候选路径均明确反馈端点不存在（404/405/501），在当前 GameID 内负缓存。
+	s.mu.Lock()
+	if s.subsetClient == client && s.subsetGameID == session.GameID && !s.subsetDiscovered {
+		s.subsetEndpoint = ""
+		s.subsetDiscovered = true
+		s.subsetFailCount = 0
+		s.subsetRetryAfter = time.Time{}
+	}
+	s.mu.Unlock()
+	return []int64{}, true
 }
 
 func (r *watchRunner) champSelectSubsetRead(ctx context.Context, client *LCUClient, path string) ([]int64, error) {

@@ -7,6 +7,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 )
@@ -112,7 +113,7 @@ func TestR325MayhemChampSelectInsightChampionsSwapsAndNoPredictedWinRate(t *test
 		if !ok {
 			t.Fatalf("missing champion %s in champions map", id)
 		}
-		if entry.Tier == "" || entry.WinRate <= 0 || entry.WinRate >= 1 || entry.Games <= 0 {
+		if entry.Tier == "" || entry.WinRate <= 0 || entry.WinRate >= 1 || entry.Games <= 0 || entry.Rank <= 0 {
 			t.Fatalf("invalid champion entry %s: %+v", id, entry)
 		}
 	}
@@ -120,14 +121,17 @@ func TestR325MayhemChampSelectInsightChampionsSwapsAndNoPredictedWinRate(t *test
 		t.Fatal("unknown champion 99999 must not appear in champions map")
 	}
 
-	// 核对具体夹具数值（157: S, 0.589, 7527282；145: B, 0.4871, 8673596）。
+	// 核对具体夹具数值（157: S, 0.589, 7527282, rank 1；4: rank 2；145: B, 0.4871, 8673596, rank 103；22: rank 171；7: rank 173）。
 	yasuo := payload.Champions["157"]
-	if yasuo.Tier != "S" || math.Abs(yasuo.WinRate-0.589) > 1e-9 || yasuo.Games != 7527282 {
+	if yasuo.Tier != "S" || math.Abs(yasuo.WinRate-0.589) > 1e-9 || yasuo.Games != 7527282 || yasuo.Rank != 1 {
 		t.Fatalf("unexpected yasuo(157) entry: %+v", yasuo)
 	}
 	kaisa := payload.Champions["145"]
-	if kaisa.Tier != "B" || math.Abs(kaisa.WinRate-0.4871) > 1e-9 || kaisa.Games != 8673596 {
+	if kaisa.Tier != "B" || math.Abs(kaisa.WinRate-0.4871) > 1e-9 || kaisa.Games != 8673596 || kaisa.Rank != 103 {
 		t.Fatalf("unexpected kaisa(145) entry: %+v", kaisa)
+	}
+	if payload.Champions["4"].Rank != 2 || payload.Champions["22"].Rank != 171 || payload.Champions["7"].Rank != 173 {
+		t.Fatalf("unexpected ranks: 4=%d 22=%d 7=%d", payload.Champions["4"].Rank, payload.Champions["22"].Rank, payload.Champions["7"].Rank)
 	}
 
 	// 校验 swaps：只含替换 self 后 score > currentTeam.Score 的项（157, 4, 804），严格降序，且不含更弱的 7。
@@ -181,6 +185,11 @@ func TestR325MayhemChampSelectInsightChampionsSwapsAndNoPredictedWinRate(t *test
 	for i, item := range raw["swaps"].([]any) {
 		m := item.(map[string]any)
 		assertNoWinRateKey(fmt.Sprintf("swaps[%d].team", i), m["team"].(map[string]any))
+	}
+	rawChampions := raw["champions"].(map[string]any)
+	yasuoRaw := rawChampions["157"].(map[string]any)
+	if gotRank, ok := yasuoRaw["rank"].(float64); !ok || gotRank != 1 {
+		t.Fatalf("raw JSON champions[157].rank=%#v want 1", yasuoRaw["rank"])
 	}
 }
 
@@ -293,6 +302,188 @@ func TestR325MayhemChampSelectInsightUpstreamErrors(t *testing.T) {
 		}
 		if len(payload.Swaps) != 1 || payload.Swaps[0].ChampionID != 804 || payload.Swaps[0].Team.Duo != nil {
 			t.Fatalf("unexpected degraded swap result: %+v", payload.Swaps)
+		}
+	})
+}
+
+func TestR325MayhemChampSelectInsightUnknownSelfReturnsEmptySwapsAndZeroRank(t *testing.T) {
+	t.Run("self缺失排行数据时swaps返回空数组不按50%基准推断", func(t *testing.T) {
+		p := newR325ChampSelectInsightProvider(t, nil)
+		application := &app{champions: p}
+
+		rec := httptest.NewRecorder()
+		// 99999 无排行数据，bench 中的 157(58.9%) 与 4(56.8%) 均大于 50%，但严禁把 99999 当 50% 推断出 swaps。
+		application.handleMayhemChampSelectInsight(rec, httptest.NewRequest(http.MethodGet, "/api/mayhem/champ-select-insight?team=99999,86&self=99999&bench=157,4", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status=%d want 200 body=%s", rec.Code, rec.Body.String())
+		}
+		if !strings.Contains(rec.Body.String(), `"swaps":[]`) {
+			t.Fatalf("unknown self must return empty swaps array, got body=%s", rec.Body.String())
+		}
+		var payload MayhemChampSelectInsight
+		if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+			t.Fatal(err)
+		}
+		if len(payload.Swaps) != 0 {
+			t.Fatalf("expected 0 swaps when self lacks ranking data, got %+v", payload.Swaps)
+		}
+		if _, exists := payload.Champions["99999"]; exists {
+			t.Fatal("unknown self 99999 must not appear in champions")
+		}
+		if payload.Champions["157"].Rank != 1 || payload.Champions["4"].Rank != 2 || payload.Champions["86"].Rank != 164 {
+			t.Fatalf("unexpected known champions alongside unknown self: %+v", payload.Champions)
+		}
+	})
+
+	t.Run("纯函数验证winRates缺失self与无排名数据归一化为0", func(t *testing.T) {
+		rows := map[int]championRankingRow{
+			101: {ChampionID: 101, Grade: "B", WinRate: 51.0, Play: 1000, Rank: 0},
+			102: {ChampionID: 102, Grade: "C", WinRate: 48.0, Play: 1000, Rank: -3},
+			157: {ChampionID: 157, Grade: "S", WinRate: 58.9, Play: 5000, Rank: 1},
+		}
+		// 故意让 winRates 缺失 self(101) 以模拟边界输入。
+		winRates := map[int]float64{
+			102: 0.48,
+			157: 0.589,
+		}
+		insight := buildMayhemChampSelectInsight("26.23", []int{101, 102}, 101, []int{157}, rows, winRates, nil, nil)
+		if len(insight.Swaps) != 0 {
+			t.Fatalf("expected empty swaps when winRates[self] is absent, got %+v", insight.Swaps)
+		}
+		if insight.Champions["101"].Rank != 0 || insight.Champions["102"].Rank != 0 || insight.Champions["157"].Rank != 1 {
+			t.Fatalf("unexpected rank normalization: %+v", insight.Champions)
+		}
+		raw, err := json.Marshal(insight)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(raw), `"rank":0`) {
+			t.Fatalf("expected explicit rank:0 in JSON for missing rank data, got %s", raw)
+		}
+	})
+}
+
+func TestR325MayhemChampSelectInsightRouteAndAuthEndToEnd(t *testing.T) {
+	// 1. 校验 main.go 真实注册了 GET /api/mayhem/champ-select-insight 且挂载 a.authorized 鉴权中间件。
+	mainSrc, err := os.ReadFile("main.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const wantRouteLine = `mux.HandleFunc("GET /api/mayhem/champ-select-insight", a.authorized(a.handleMayhemChampSelectInsight))`
+	if !strings.Contains(string(mainSrc), wantRouteLine) {
+		t.Fatalf("main.go missing exact route registration: %s", wantRouteLine)
+	}
+
+	// 2. 启动真实回环 HTTP 服务，挂载与 main.go 一致的路由与 localUIHandler + authorized 中间件链。
+	p := newR325ChampSelectInsightProvider(t, nil)
+	application := &app{
+		champions: p,
+		token:     "r325-e2e-token",
+	}
+	listener, err := listenLocalUI("127.0.0.1:0", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/mayhem/champ-select-insight", application.authorized(application.handleMayhemChampSelectInsight))
+	srv := &http.Server{Handler: application.localUIHandler(listener, mux)}
+	go func() { _ = srv.Serve(listener) }()
+	defer srv.Close()
+
+	baseURL := "http://" + listener.Addr().String()
+	endpoint := baseURL + "/api/mayhem/champ-select-insight?team=145,86&self=145&bench=157"
+	httpClient := &http.Client{}
+
+	t.Run("未鉴权请求被拒绝返回401", func(t *testing.T) {
+		resp, err := httpClient.Get(endpoint)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("unauthenticated status=%d want 401", resp.StatusCode)
+		}
+	})
+
+	t.Run("错误token被拒绝返回401", func(t *testing.T) {
+		req, err := http.NewRequest(http.MethodGet, endpoint, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("X-Local-Token", "wrong-token")
+		resp, err := httpClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("wrong token status=%d want 401", resp.StatusCode)
+		}
+	})
+
+	t.Run("携带合法X-Local-Token返回200并含rank与swaps", func(t *testing.T) {
+		req, err := http.NewRequest(http.MethodGet, endpoint, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("X-Local-Token", application.token)
+		resp, err := httpClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			body, _ := io.ReadAll(resp.Body)
+			t.Fatalf("authorized header status=%d want 200 body=%s", resp.StatusCode, body)
+		}
+		if got := resp.Header.Get("Cache-Control"); got != "no-store" {
+			t.Fatalf("Cache-Control=%q want no-store", got)
+		}
+		if got := resp.Header.Get("X-Content-Type-Options"); got != "nosniff" {
+			t.Fatalf("X-Content-Type-Options=%q want nosniff", got)
+		}
+		var payload MayhemChampSelectInsight
+		if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+			t.Fatal(err)
+		}
+		if payload.Patch != "26.23" || payload.Champions["157"].Rank != 1 || payload.Champions["145"].Rank != 103 {
+			t.Fatalf("unexpected e2e insight payload: %+v", payload)
+		}
+		if len(payload.Swaps) != 1 || payload.Swaps[0].ChampionID != 157 {
+			t.Fatalf("unexpected e2e swaps: %+v", payload.Swaps)
+		}
+	})
+
+	t.Run("携带合法会话Cookie返回200", func(t *testing.T) {
+		req, err := http.NewRequest(http.MethodGet, endpoint, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.AddCookie(&http.Cookie{Name: "lol_loot_token", Value: application.token})
+		resp, err := httpClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			body, _ := io.ReadAll(resp.Body)
+			t.Fatalf("authorized cookie status=%d want 200 body=%s", resp.StatusCode, body)
+		}
+	})
+
+	t.Run("非GET方法被ServeMux拒绝返回405", func(t *testing.T) {
+		req, err := http.NewRequest(http.MethodPost, endpoint, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("X-Local-Token", application.token)
+		resp, err := httpClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusMethodNotAllowed {
+			t.Fatalf("POST status=%d want 405", resp.StatusCode)
 		}
 	})
 }
