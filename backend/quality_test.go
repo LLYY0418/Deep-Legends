@@ -416,7 +416,7 @@ func TestPrivacyListsEveryClientWrite(t *testing.T) {
 	if err := json.Unmarshal(recorder.Body.Bytes(), &privacy); err != nil {
 		t.Fatal(err)
 	}
-	if len(privacy.ExplicitWrites) != 11 {
+	if len(privacy.ExplicitWrites) != 12 {
 		t.Fatalf("explicit client writes = %#v", privacy.ExplicitWrites)
 	}
 	if len(privacy.AutomaticWrites) != 12 {
@@ -429,7 +429,7 @@ func TestPrivacyListsEveryClientWrite(t *testing.T) {
 		}
 	}
 	writes := strings.Join(privacy.ExplicitWrites, "\n")
-	for _, expected := range []string{"头像", "旗帜", "不动表情", "符文", "装备方案", "英雄选择", "[DL] ", "页数已满", "复用或创建一页", "清理多余自建页", "不可编辑或不可删除页", "EndOfGame", "绝不删除其它符文页", "回放", "生涯背景", "个性签名", "头像框", "逐项领取", "客户端界面", "只读属性", "符号链接", "海斗流派装备方案"} {
+	for _, expected := range []string{"头像", "旗帜", "不动表情", "符文", "装备方案", "英雄选择", "[DL] ", "页数已满", "复用或创建一页", "清理多余自建页", "不可编辑或不可删除页", "EndOfGame", "绝不删除其它符文页", "回放", "生涯背景", "个性签名", "头像框", "逐项领取", "客户端界面", "只读属性", "符号链接", "海斗流派装备方案", "切换为无边框", "General.WindowMode", "无边框"} {
 		if !strings.Contains(writes, expected) {
 			t.Fatalf("privacy statement is missing %q: %s", expected, writes)
 		}
@@ -452,20 +452,26 @@ func TestPrivacyListsEveryClientWrite(t *testing.T) {
 		t.Fatalf("ARAMKit visible disclosure = %q", privacy.Disclosure)
 	}
 	reads := strings.Join(privacy.Reads, "\n")
-	for _, expected := range []string{"League Client", "RiotClientServices", "aliases/v1/lookup", "独立端口和令牌", "PUUID"} {
+	for _, expected := range []string{"League Client", "RiotClientServices", "aliases/v1/lookup", "独立端口和令牌", "PUUID", "小区域屏幕像素", "不读游戏内存", "不注入", "窗口位置"} {
 		if !strings.Contains(reads, expected) {
 			t.Fatalf("local read statement is missing %q: %s", expected, reads)
 		}
 	}
-	if !strings.Contains(strings.Join(privacy.Stores, "\n"), "脱敏账号标识") || !strings.Contains(strings.Join(privacy.NeverStores, "\n"), "PUUID") {
+	stores := strings.Join(privacy.Stores, "\n")
+	for _, expected := range []string{"mayhem-title-fingerprints.json", "128 KiB", "不外发"} {
+		if !strings.Contains(stores, expected) {
+			t.Fatalf("mayhem title cache storage statement is missing %q: %#v", expected, privacy.Stores)
+		}
+	}
+	if !strings.Contains(stores, "脱敏账号标识") || !strings.Contains(strings.Join(privacy.NeverStores, "\n"), "PUUID") {
 		t.Fatalf("LP storage privacy boundary is incomplete: stores=%#v never=%#v", privacy.Stores, privacy.NeverStores)
 	}
-	if !strings.Contains(strings.Join(privacy.NeverStores, "\n"), "不外发") || !strings.Contains(strings.Join(privacy.Stores, "\n"), "锚点") {
+	if !strings.Contains(strings.Join(privacy.NeverStores, "\n"), "不外发") || !strings.Contains(stores, "锚点") {
 		t.Fatal("R99 privacy boundary missing")
 	}
-	for _, expected := range []string{"战利品", "待领取奖励", "任务", "活动奖励"} {
+	for _, expected := range []string{"战利品", "待领取奖励", "任务", "活动奖励", "截屏像素", "不落盘", "不上传", "不读游戏内存", "不注入"} {
 		if !strings.Contains(strings.Join(privacy.NeverStores, "\n"), expected) {
-			t.Fatalf("reward storage privacy boundary is missing %q: %#v", expected, privacy.NeverStores)
+			t.Fatalf("reward/capture storage privacy boundary is missing %q: %#v", expected, privacy.NeverStores)
 		}
 	}
 }
