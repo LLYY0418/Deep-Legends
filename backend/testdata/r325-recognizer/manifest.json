@@ -1,0 +1,820 @@
+{
+  "version": 1,
+  "description": "R325 W3 T10 脱敏卡片 ROI 离线夹具（源自 2026-12-08 16:10 实机录像 28 关键帧，缩放到标准 1280x800 并严格裁剪至 y=0.150H..0.4275H、x=0.083W..0.917W 卡片上半区，且抹除非选卡帧底部中央英雄头顶昵称，不含任何玩家昵称、聊天框、计分板与底部技能栏）",
+  "coverage": {
+    "aspectRatios": [
+      "16:10 (1280x800 virtual, resampled from 2878x1798 borderless)"
+    ],
+    "augments": [
+      1116,
+      1038,
+      2091,
+      2043,
+      1353,
+      1401
+    ],
+    "cardCounts": [
+      3
+    ],
+    "rarities": [
+      "gold"
+    ],
+    "scenarios": [
+      "intro_and_gameplay_negative",
+      "appear_smoke_and_stabilize",
+      "central_tooltip_occlusion",
+      "hover_glow_and_cursor_occlusion",
+      "single_slot_reroll_right_left_mid",
+      "icon_collision_disambiguation_1038_2091_1353",
+      "pick_instant_clear_and_disappear"
+    ]
+  },
+  "gaps": [
+    "1920x1080 (16:9) 实机样本（待用户提供，T15 校准）",
+    "21:9 带鱼屏与 125%/150% DPI 实机样本（待用户提供，T15 校准）",
+    "白银（silver）与棱彩（prismatic）卡片外框真实 RGB/HSV 样本（当前为参数化预设，T15 校准）",
+    "四选一（音乐大师等事件）实机布局样本（当前基于单卡等宽推算，T15 校准）",
+    "真实 Windows.Media.Ocr 中文识别输出样本（当前测试使用假实现与模拟噪音，T11/T16 真机验证）"
+  ],
+  "frames": [
+    {
+      "file": "frames/v1-000.0s-start.jpg",
+      "sequence": "v1",
+      "timestampMs": 0,
+      "phase": "intro",
+      "gameRect": {
+        "x": 0,
+        "y": 0,
+        "w": 1280,
+        "h": 800
+      },
+      "cropOrigin": {
+        "x": 106,
+        "y": 120
+      },
+      "expectedPresent": false,
+      "expectedCardCount": 0,
+      "expectedRarity": "",
+      "expectedAugmentIds": null,
+      "stableEval": false,
+      "note": "开局过场动画首帧"
+    },
+    {
+      "file": "frames/v1-007.5s-pre-panel.jpg",
+      "sequence": "v1",
+      "timestampMs": 7500,
+      "phase": "gameplay",
+      "gameRect": {
+        "x": 0,
+        "y": 0,
+        "w": 1280,
+        "h": 800
+      },
+      "cropOrigin": {
+        "x": 106,
+        "y": 120
+      },
+      "expectedPresent": false,
+      "expectedCardCount": 0,
+      "expectedRarity": "",
+      "expectedAugmentIds": null,
+      "stableEval": false,
+      "note": "出现前正常对局画面（已抹除中央英雄头顶昵称）"
+    },
+    {
+      "file": "frames/v1-007.67s-appear-0.jpg",
+      "sequence": "v1",
+      "timestampMs": 7667,
+      "phase": "gameplay",
+      "gameRect": {
+        "x": 0,
+        "y": 0,
+        "w": 1280,
+        "h": 800
+      },
+      "cropOrigin": {
+        "x": 106,
+        "y": 120
+      },
+      "expectedPresent": false,
+      "expectedCardCount": 0,
+      "expectedRarity": "",
+      "expectedAugmentIds": null,
+      "stableEval": false,
+      "note": "出现前1帧（已抹除中央英雄头顶昵称）"
+    },
+    {
+      "file": "frames/v1-007.7s-appear-1.jpg",
+      "sequence": "v1",
+      "timestampMs": 7700,
+      "phase": "appear_smoke",
+      "gameRect": {
+        "x": 0,
+        "y": 0,
+        "w": 1280,
+        "h": 800
+      },
+      "cropOrigin": {
+        "x": 106,
+        "y": 120
+      },
+      "expectedPresent": false,
+      "expectedCardCount": 0,
+      "expectedRarity": "",
+      "expectedAugmentIds": null,
+      "stableEval": false,
+      "note": "面板首帧浓烈金烟覆盖暗带"
+    },
+    {
+      "file": "frames/v1-007.83s-appear-mid.jpg",
+      "sequence": "v1",
+      "timestampMs": 7800,
+      "phase": "appear_smoke",
+      "gameRect": {
+        "x": 0,
+        "y": 0,
+        "w": 1280,
+        "h": 800
+      },
+      "cropOrigin": {
+        "x": 106,
+        "y": 120
+      },
+      "expectedPresent": false,
+      "expectedCardCount": 0,
+      "expectedRarity": "",
+      "expectedAugmentIds": null,
+      "stableEval": false,
+      "note": "出现动画中段金烟覆盖"
+    },
+    {
+      "file": "frames/v1-008.0s-appear-2.jpg",
+      "sequence": "v1",
+      "timestampMs": 8000,
+      "phase": "appear_tooltip",
+      "gameRect": {
+        "x": 0,
+        "y": 0,
+        "w": 1280,
+        "h": 800
+      },
+      "cropOrigin": {
+        "x": 106,
+        "y": 120
+      },
+      "expectedPresent": true,
+      "expectedCardCount": 3,
+      "expectedRarity": "gold",
+      "expectedAugmentIds": [
+        1116,
+        1038,
+        2091
+      ],
+      "stableEval": false,
+      "tooltipBlockedSlots": [
+        0,
+        1,
+        2
+      ],
+      "mockOcrTitles": {
+        "0": "闪现向前",
+        "1": "有始有终",
+        "2": "无尽大杀四方"
+      },
+      "note": "出现后段，带中央Tooltip遮盖标题与光标局部遮挡中卡图标"
+    },
+    {
+      "file": "frames/v1-008.20s-tooltip-off.jpg",
+      "sequence": "v1",
+      "timestampMs": 8200,
+      "phase": "stable",
+      "gameRect": {
+        "x": 0,
+        "y": 0,
+        "w": 1280,
+        "h": 800
+      },
+      "cropOrigin": {
+        "x": 106,
+        "y": 120
+      },
+      "expectedPresent": true,
+      "expectedCardCount": 3,
+      "expectedRarity": "gold",
+      "expectedAugmentIds": [
+        1116,
+        1038,
+        2091
+      ],
+      "stableEval": true,
+      "mockOcrTitles": {
+        "0": "闪现向前",
+        "1": "有始有终",
+        "2": "无尽大杀四方"
+      },
+      "note": "Tooltip消失，三卡流光散完稳定"
+    },
+    {
+      "file": "frames/v1-008.37s-tooltip-flash.jpg",
+      "sequence": "v1",
+      "timestampMs": 8367,
+      "phase": "tooltip_flash",
+      "gameRect": {
+        "x": 0,
+        "y": 0,
+        "w": 1280,
+        "h": 800
+      },
+      "cropOrigin": {
+        "x": 106,
+        "y": 120
+      },
+      "expectedPresent": true,
+      "expectedCardCount": 3,
+      "expectedRarity": "gold",
+      "expectedAugmentIds": [
+        1116,
+        1038,
+        2091
+      ],
+      "stableEval": false,
+      "tooltipBlockedSlots": [
+        0,
+        1,
+        2
+      ],
+      "mockOcrTitles": {
+        "0": "闪现向前",
+        "1": "有始有终",
+        "2": "无尽大杀四方"
+      },
+      "note": "鼠标掠过中卡导致中央Tooltip闪现"
+    },
+    {
+      "file": "frames/v1-009.5s-panel-stable.jpg",
+      "sequence": "v1",
+      "timestampMs": 9500,
+      "phase": "stable",
+      "gameRect": {
+        "x": 0,
+        "y": 0,
+        "w": 1280,
+        "h": 800
+      },
+      "cropOrigin": {
+        "x": 106,
+        "y": 120
+      },
+      "expectedPresent": true,
+      "expectedCardCount": 3,
+      "expectedRarity": "gold",
+      "expectedAugmentIds": [
+        1116,
+        1038,
+        2091
+      ],
+      "stableEval": true,
+      "mockOcrTitles": {
+        "0": "闪现向前",
+        "1": "有始有终",
+        "2": "无尽大杀四方"
+      },
+      "note": "初始三卡无遮挡稳定帧"
+    },
+    {
+      "file": "frames/v1-010.5s-reroll-r-start.jpg",
+      "sequence": "v1",
+      "timestampMs": 10500,
+      "phase": "stable",
+      "gameRect": {
+        "x": 0,
+        "y": 0,
+        "w": 1280,
+        "h": 800
+      },
+      "cropOrigin": {
+        "x": 106,
+        "y": 120
+      },
+      "expectedPresent": true,
+      "expectedCardCount": 3,
+      "expectedRarity": "gold",
+      "expectedAugmentIds": [
+        1116,
+        1038,
+        2091
+      ],
+      "stableEval": true,
+      "mockOcrTitles": {
+        "0": "闪现向前",
+        "1": "有始有终",
+        "2": "无尽大杀四方"
+      },
+      "note": "右卡刷新按钮抬起前一刻基准帧"
+    },
+    {
+      "file": "frames/v1-010.7s-reroll-r-mid.jpg",
+      "sequence": "v1",
+      "timestampMs": 10700,
+      "phase": "reroll_mid",
+      "gameRect": {
+        "x": 0,
+        "y": 0,
+        "w": 1280,
+        "h": 800
+      },
+      "cropOrigin": {
+        "x": 106,
+        "y": 120
+      },
+      "expectedPresent": true,
+      "expectedCardCount": 3,
+      "expectedRarity": "gold",
+      "expectedAugmentIds": [
+        1116,
+        1038,
+        0
+      ],
+      "stableEval": false,
+      "mockOcrTitles": {
+        "0": "闪现向前",
+        "1": "有始有终",
+        "2": "自然即是治愈"
+      },
+      "note": "右卡刷新中段(+167ms)浓烟覆盖槽2"
+    },
+    {
+      "file": "frames/v1-010.90s-reroll-r-clear.jpg",
+      "sequence": "v1",
+      "timestampMs": 10900,
+      "phase": "reroll_clear",
+      "gameRect": {
+        "x": 0,
+        "y": 0,
+        "w": 1280,
+        "h": 800
+      },
+      "cropOrigin": {
+        "x": 106,
+        "y": 120
+      },
+      "expectedPresent": true,
+      "expectedCardCount": 3,
+      "expectedRarity": "gold",
+      "expectedAugmentIds": [
+        1116,
+        1038,
+        2043
+      ],
+      "stableEval": true,
+      "mockOcrTitles": {
+        "0": "闪现向前",
+        "1": "有始有终",
+        "2": "自然即是治愈"
+      },
+      "note": "右卡刷新+367ms烟雾退去清晰可读"
+    },
+    {
+      "file": "frames/v1-011.2s-reroll-r-done.jpg",
+      "sequence": "v1",
+      "timestampMs": 11200,
+      "phase": "reroll_done",
+      "gameRect": {
+        "x": 0,
+        "y": 0,
+        "w": 1280,
+        "h": 800
+      },
+      "cropOrigin": {
+        "x": 106,
+        "y": 120
+      },
+      "expectedPresent": true,
+      "expectedCardCount": 3,
+      "expectedRarity": "gold",
+      "expectedAugmentIds": [
+        1116,
+        1038,
+        2043
+      ],
+      "stableEval": true,
+      "mockOcrTitles": {
+        "0": "闪现向前",
+        "1": "有始有终",
+        "2": "自然即是治愈"
+      },
+      "note": "右卡刷新完全稳定帧"
+    },
+    {
+      "file": "frames/v1-012.4s-reroll-l-start.jpg",
+      "sequence": "v1",
+      "timestampMs": 12400,
+      "phase": "reroll_start",
+      "gameRect": {
+        "x": 0,
+        "y": 0,
+        "w": 1280,
+        "h": 800
+      },
+      "cropOrigin": {
+        "x": 106,
+        "y": 120
+      },
+      "expectedPresent": true,
+      "expectedCardCount": 3,
+      "expectedRarity": "gold",
+      "expectedAugmentIds": [
+        0,
+        1038,
+        2043
+      ],
+      "stableEval": false,
+      "mockOcrTitles": {
+        "0": "坦克引擎",
+        "1": "有始有终",
+        "2": "自然即是治愈"
+      },
+      "note": "左卡刷新首帧浓烟覆盖槽0"
+    },
+    {
+      "file": "frames/v1-012.6s-reroll-l-mid.jpg",
+      "sequence": "v1",
+      "timestampMs": 12600,
+      "phase": "reroll_mid",
+      "gameRect": {
+        "x": 0,
+        "y": 0,
+        "w": 1280,
+        "h": 800
+      },
+      "cropOrigin": {
+        "x": 106,
+        "y": 120
+      },
+      "expectedPresent": true,
+      "expectedCardCount": 3,
+      "expectedRarity": "gold",
+      "expectedAugmentIds": [
+        0,
+        1038,
+        2043
+      ],
+      "stableEval": false,
+      "mockOcrTitles": {
+        "0": "坦克引擎",
+        "1": "有始有终",
+        "2": "自然即是治愈"
+      },
+      "note": "左卡刷新中段(+200ms)烟雾半退"
+    },
+    {
+      "file": "frames/v1-013.2s-reroll-l-done.jpg",
+      "sequence": "v1",
+      "timestampMs": 13200,
+      "phase": "reroll_done",
+      "gameRect": {
+        "x": 0,
+        "y": 0,
+        "w": 1280,
+        "h": 800
+      },
+      "cropOrigin": {
+        "x": 106,
+        "y": 120
+      },
+      "expectedPresent": true,
+      "expectedCardCount": 3,
+      "expectedRarity": "gold",
+      "expectedAugmentIds": [
+        1353,
+        1038,
+        2043
+      ],
+      "stableEval": true,
+      "mockOcrTitles": {
+        "0": "坦克引擎",
+        "1": "有始有终",
+        "2": "自然即是治愈"
+      },
+      "note": "左卡刷新完全稳定帧"
+    },
+    {
+      "file": "frames/v1-014.7s-reroll-m-start.jpg",
+      "sequence": "v1",
+      "timestampMs": 14667,
+      "phase": "reroll_start",
+      "gameRect": {
+        "x": 0,
+        "y": 0,
+        "w": 1280,
+        "h": 800
+      },
+      "cropOrigin": {
+        "x": 106,
+        "y": 120
+      },
+      "expectedPresent": true,
+      "expectedCardCount": 3,
+      "expectedRarity": "gold",
+      "expectedAugmentIds": [
+        1353,
+        0,
+        2043
+      ],
+      "stableEval": false,
+      "mockOcrTitles": {
+        "0": "坦克引擎",
+        "1": "生机迸发",
+        "2": "自然即是治愈"
+      },
+      "note": "中卡刷新首帧浓烟覆盖槽1"
+    },
+    {
+      "file": "frames/v1-014.9s-reroll-m-mid.jpg",
+      "sequence": "v1",
+      "timestampMs": 14900,
+      "phase": "reroll_mid",
+      "gameRect": {
+        "x": 0,
+        "y": 0,
+        "w": 1280,
+        "h": 800
+      },
+      "cropOrigin": {
+        "x": 106,
+        "y": 120
+      },
+      "expectedPresent": true,
+      "expectedCardCount": 3,
+      "expectedRarity": "gold",
+      "expectedAugmentIds": [
+        1353,
+        0,
+        2043
+      ],
+      "stableEval": false,
+      "mockOcrTitles": {
+        "0": "坦克引擎",
+        "1": "生机迸发",
+        "2": "自然即是治愈"
+      },
+      "note": "中卡刷新中段(+233ms)"
+    },
+    {
+      "file": "frames/v1-015.5s-reroll-m-done.jpg",
+      "sequence": "v1",
+      "timestampMs": 15500,
+      "phase": "hover_tooltip",
+      "gameRect": {
+        "x": 0,
+        "y": 0,
+        "w": 1280,
+        "h": 800
+      },
+      "cropOrigin": {
+        "x": 106,
+        "y": 120
+      },
+      "expectedPresent": true,
+      "expectedCardCount": 3,
+      "expectedRarity": "gold",
+      "expectedAugmentIds": [
+        1353,
+        1401,
+        2043
+      ],
+      "stableEval": true,
+      "mockOcrTitles": {
+        "0": "坦克引擎",
+        "1": "生机迸发",
+        "2": "自然即是治愈"
+      },
+      "note": "中卡刷新稳定+悬停左卡外发光(底部Tooltip不遮卡片上半部)"
+    },
+    {
+      "file": "frames/v1-019.0s-end.jpg",
+      "sequence": "v1",
+      "timestampMs": 19000,
+      "phase": "stable",
+      "gameRect": {
+        "x": 0,
+        "y": 0,
+        "w": 1280,
+        "h": 800
+      },
+      "cropOrigin": {
+        "x": 106,
+        "y": 120
+      },
+      "expectedPresent": true,
+      "expectedCardCount": 3,
+      "expectedRarity": "gold",
+      "expectedAugmentIds": [
+        1353,
+        1401,
+        2043
+      ],
+      "stableEval": true,
+      "mockOcrTitles": {
+        "0": "坦克引擎",
+        "1": "生机迸发",
+        "2": "自然即是治愈"
+      },
+      "note": "全刷新后无遮挡稳定帧"
+    },
+    {
+      "file": "frames/v2-000.0s-panel-open.jpg",
+      "sequence": "v2",
+      "timestampMs": 0,
+      "phase": "hover_tooltip",
+      "gameRect": {
+        "x": 0,
+        "y": 0,
+        "w": 1280,
+        "h": 800
+      },
+      "cropOrigin": {
+        "x": 106,
+        "y": 120
+      },
+      "expectedPresent": true,
+      "expectedCardCount": 3,
+      "expectedRarity": "gold",
+      "expectedAugmentIds": [
+        1353,
+        1401,
+        2043
+      ],
+      "stableEval": true,
+      "mockOcrTitles": {
+        "0": "坦克引擎",
+        "1": "生机迸发",
+        "2": "自然即是治愈"
+      },
+      "note": "v2开头承接v1刷新结果并悬停左卡"
+    },
+    {
+      "file": "frames/v2-001.6s-pre-pick.jpg",
+      "sequence": "v2",
+      "timestampMs": 1600,
+      "phase": "stable",
+      "gameRect": {
+        "x": 0,
+        "y": 0,
+        "w": 1280,
+        "h": 800
+      },
+      "cropOrigin": {
+        "x": 106,
+        "y": 120
+      },
+      "expectedPresent": true,
+      "expectedCardCount": 3,
+      "expectedRarity": "gold",
+      "expectedAugmentIds": [
+        1353,
+        1401,
+        2043
+      ],
+      "stableEval": true,
+      "mockOcrTitles": {
+        "0": "坦克引擎",
+        "1": "生机迸发",
+        "2": "自然即是治愈"
+      },
+      "note": "点击选中左卡前稳定帧"
+    },
+    {
+      "file": "frames/v2-001.77s-pick-start.jpg",
+      "sequence": "v2",
+      "timestampMs": 1767,
+      "phase": "pick_start",
+      "gameRect": {
+        "x": 0,
+        "y": 0,
+        "w": 1280,
+        "h": 800
+      },
+      "cropOrigin": {
+        "x": 106,
+        "y": 120
+      },
+      "expectedPresent": false,
+      "expectedCardCount": 0,
+      "expectedRarity": "",
+      "expectedAugmentIds": [],
+      "stableEval": false,
+      "note": "选中生效首帧三卡文字图标瞬时清空（中右卡变纯黑空框，内容门禁即时判退出以实现<300ms隐藏）"
+    },
+    {
+      "file": "frames/v2-001.8s-pick-anim.jpg",
+      "sequence": "v2",
+      "timestampMs": 1800,
+      "phase": "pick_fade",
+      "gameRect": {
+        "x": 0,
+        "y": 0,
+        "w": 1280,
+        "h": 800
+      },
+      "cropOrigin": {
+        "x": 106,
+        "y": 120
+      },
+      "expectedPresent": false,
+      "expectedCardCount": 0,
+      "expectedRarity": "",
+      "expectedAugmentIds": [],
+      "stableEval": false,
+      "note": "选中+33ms空框淡出开始（连续第2帧门禁未命中触发隐藏）"
+    },
+    {
+      "file": "frames/v2-002.00s-pick-fade.jpg",
+      "sequence": "v2",
+      "timestampMs": 2000,
+      "phase": "pick_fade",
+      "gameRect": {
+        "x": 0,
+        "y": 0,
+        "w": 1280,
+        "h": 800
+      },
+      "cropOrigin": {
+        "x": 106,
+        "y": 120
+      },
+      "expectedPresent": false,
+      "expectedCardCount": 0,
+      "expectedRarity": "",
+      "expectedAugmentIds": null,
+      "stableEval": false,
+      "note": "选中+233ms卡片外框淡出不可见（已抹除中央英雄头顶昵称）"
+    },
+    {
+      "file": "frames/v2-002.2s-pick-anim2.jpg",
+      "sequence": "v2",
+      "timestampMs": 2200,
+      "phase": "closed",
+      "gameRect": {
+        "x": 0,
+        "y": 0,
+        "w": 1280,
+        "h": 800
+      },
+      "cropOrigin": {
+        "x": 106,
+        "y": 120
+      },
+      "expectedPresent": false,
+      "expectedCardCount": 0,
+      "expectedRarity": "",
+      "expectedAugmentIds": null,
+      "stableEval": false,
+      "note": "选中+433ms三卡本体完全消失（已抹除中央英雄头顶昵称）"
+    },
+    {
+      "file": "frames/v2-002.60s-close-end.jpg",
+      "sequence": "v2",
+      "timestampMs": 2600,
+      "phase": "closed",
+      "gameRect": {
+        "x": 0,
+        "y": 0,
+        "w": 1280,
+        "h": 800
+      },
+      "cropOrigin": {
+        "x": 106,
+        "y": 120
+      },
+      "expectedPresent": false,
+      "expectedCardCount": 0,
+      "expectedRarity": "",
+      "expectedAugmentIds": null,
+      "stableEval": false,
+      "note": "暗遮罩接近全退（已抹除中央英雄头顶昵称）"
+    },
+    {
+      "file": "frames/v2-003.0s-closed.jpg",
+      "sequence": "v2",
+      "timestampMs": 3000,
+      "phase": "closed",
+      "gameRect": {
+        "x": 0,
+        "y": 0,
+        "w": 1280,
+        "h": 800
+      },
+      "cropOrigin": {
+        "x": 106,
+        "y": 120
+      },
+      "expectedPresent": false,
+      "expectedCardCount": 0,
+      "expectedRarity": "",
+      "expectedAugmentIds": null,
+      "stableEval": false,
+      "note": "面板与遮罩彻底关闭（已抹除中央英雄头顶昵称）"
+    }
+  ]
+}
