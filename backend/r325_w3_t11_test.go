@@ -1259,16 +1259,27 @@ func TestR325W3T11OverlayEmitFalseAndInGameStateHandlerContract(t *testing.T) {
 	defer SetMayhemInGameStateHandler(nil)
 
 	var handlerCalls atomic.Int32
-	var lastUpdateMu sync.Mutex
-	var lastUpdate MayhemInGameStateUpdate
+	var updatesMu sync.Mutex
+	var updates []MayhemInGameStateUpdate
 	SetMayhemInGameStateHandler(func(u MayhemInGameStateUpdate) {
 		handlerCalls.Add(1)
-		lastUpdateMu.Lock()
-		lastUpdate = u
-		lastUpdateMu.Unlock()
+		updatesMu.Lock()
+		updates = append(updates, u)
+		updatesMu.Unlock()
 	})
 
+	countMetrics := func() int {
+		n := 0
+		for _, d := range r325T11ReadDiagnostics(t, store) {
+			if d["event"] == "mayhem_recognizer_metrics" {
+				n++
+			}
+		}
+		return n
+	}
+
 	runCase := func(overlayEmit bool) {
+		beforeMetrics := countMetrics()
 		sup := NewMayhemRecognizerSupervisor(a, &MayhemRecognizerSupervisorConfig{
 			OverlayEmit:        overlayEmit,
 			SyncPollInterval:   40 * time.Millisecond,
@@ -1353,18 +1364,13 @@ func TestR325W3T11OverlayEmitFalseAndInGameStateHandlerContract(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		sup.Start(ctx)
 		r325T11WaitCondition(t, 2*time.Second, "metrics processed", func() bool {
-			for _, d := range r325T11ReadDiagnostics(t, store) {
-				if d["event"] == "mayhem_recognizer_metrics" {
-					return true
-				}
-			}
-			return false
+			return countMetrics() > beforeMetrics
 		})
 		sup.Stop("case-done")
 		cancel()
 	}
 
-	// 第一版默认 overlayEmit=false：即使注册回调也绝不推送。
+	// 第一版默认 overlayEmit=false：即使注册回调也绝不推送（含停机路径）。
 	runCase(false)
 	if handlerCalls.Load() != 0 {
 		t.Fatalf("overlayEmit=false must never invoke in-game state handler, got %d calls", handlerCalls.Load())
@@ -1392,15 +1398,20 @@ func TestR325W3T11OverlayEmitFalseAndInGameStateHandlerContract(t *testing.T) {
 		t.Fatal("expected dropped_diag_count >= 2 reported in metrics")
 	}
 
-	// 开启 overlayEmit=true 时，进程内回调准确收到 MayhemInGameStateUpdate。
+	// 开启 overlayEmit=true 时，进程内回调先收到可见态 MayhemInGameStateUpdate，停机时再补发一次 Visible:false 隐藏兜底。
 	runCase(true)
-	if handlerCalls.Load() != 1 {
-		t.Fatalf("overlayEmit=true expected 1 handler call, got %d", handlerCalls.Load())
+	updatesMu.Lock()
+	defer updatesMu.Unlock()
+	if len(updates) != 2 {
+		t.Fatalf("overlayEmit=true expected 2 handler calls (appear + stop hide fallback), got %d: %+v", len(updates), updates)
 	}
-	lastUpdateMu.Lock()
-	defer lastUpdateMu.Unlock()
-	if !lastUpdate.OverlayEmit || lastUpdate.ChampionID != 145 || lastUpdate.State.GameRect.W != 1920 || len(lastUpdate.State.Slots) != 1 {
-		t.Fatalf("unexpected handler payload: %+v", lastUpdate)
+	first := updates[0]
+	if !first.OverlayEmit || first.ChampionID != 145 || !first.State.Visible || first.State.GameRect.W != 1920 || len(first.State.Slots) != 1 {
+		t.Fatalf("unexpected first handler payload: %+v", first)
+	}
+	second := updates[1]
+	if !second.OverlayEmit || second.ChampionID != 145 || second.State.Visible || second.State.Trigger != MayhemTriggerDisappear {
+		t.Fatalf("unexpected stop hide fallback payload: %+v", second)
 	}
 }
 
@@ -1596,4 +1607,850 @@ func TestR325W3T11SupervisorKillsHungSubprocessOnStop(t *testing.T) {
 	if !hungProc.killed.Load() || !hungProc.waited.Load() {
 		t.Fatalf("expected hung subprocess to be killed and waited: killed=%v waited=%v", hungProc.killed.Load(), hungProc.waited.Load())
 	}
+}
+
+// TestR325W3T11SupervisorNeverReadingStdinNoDeadlockAndNoGoroutineLeak 覆盖 T11-1：
+// 1. 假子进程永不读 stdin 且 init_catalog 为超大消息时，runLoop 绝不阻塞、Stop() 在有限时间内强杀回收且无 goroutine 泄漏；
+// 2. 写超时自动判失活并走 Kill 路径；
+// 3. 写队列满立即判失活并走 Kill 路径。
+func TestR325W3T11SupervisorNeverReadingStdinNoDeadlockAndNoGoroutineLeak(t *testing.T) {
+	buildLargeCatalog := func(n int) []MayhemCatalogEntry {
+		out := make([]MayhemCatalogEntry, n)
+		vec := bytes.Repeat([]byte{0x5A}, mayhemIconVecLen)
+		for i := 0; i < n; i++ {
+			out[i] = MayhemCatalogEntry{
+				ID:      int64(10000 + i),
+				Name:    fmt.Sprintf("海克斯测试条目_%03d", i),
+				Rarity:  MayhemRarityGold,
+				IconVec: vec,
+			}
+		}
+		return out
+	}
+
+	t.Run("never-reads-stdin-large-init-catalog-stop-fast-no-leak", func(t *testing.T) {
+		a, _ := r325T11NewTestApp(t)
+		largeCatalog := buildLargeCatalog(280)
+
+		// 预热一次记录基准协程数，随后连续跑 4 轮验证零 goroutine 泄漏。
+		runtime.GC()
+		time.Sleep(30 * time.Millisecond)
+		baselineGoroutines := runtime.NumGoroutine()
+
+		for round := 0; round < 4; round++ {
+			var (
+				procMu       sync.Mutex
+				neverReadPro *r325T11FakePipeProc
+				evalCalls    atomic.Int32
+			)
+			sup := NewMayhemRecognizerSupervisor(a, &MayhemRecognizerSupervisorConfig{
+				SyncPollInterval:  25 * time.Millisecond,
+				GameTickInterval:  time.Hour,
+				StopGraceTimeout:  80 * time.Millisecond,
+				StdinWriteTimeout: 5 * time.Second, // 故意长于 StopGraceTimeout，验证 Stop 独立在宽限内强杀返回
+				BuildCatalog: func(_ context.Context) []MayhemCatalogEntry {
+					return largeCatalog
+				},
+				EvaluateMatch: func(_ context.Context) MayhemRecognizerMatchDecision {
+					evalCalls.Add(1)
+					return MayhemRecognizerMatchDecision{
+						ShouldRun:  true,
+						GameID:     9100 + int64(round),
+						GameIDHash: "12340000abcd5678",
+						ChampionID: 145,
+						SessionKey: fmt.Sprintf("game:%d", 9100+round),
+						Settings:   MayhemRecognizerSettings{AugmentCards: true},
+					}
+				},
+				StartProcess: func(_ context.Context) (MayhemRecognizerProcess, error) {
+					p := newR325T11FakePipeProc(70000 + round)
+					procMu.Lock()
+					neverReadPro = p
+					procMu.Unlock()
+					// 模拟子进程发完 ready 后彻底卡死，永不读取 stdin（连 init_catalog 首字节也不读）。
+					go func(fp *r325T11FakePipeProc) {
+						_ = WriteMayhemRecognizerLine(fp.stdoutW, MayhemRecognizerReadyEvent{
+							Type:          MayhemMsgReady,
+							PID:           fp.pid,
+							CaptureEngine: "bitblt",
+						})
+					}(p)
+					return p, nil
+				},
+			})
+
+			ctx, cancel := context.WithCancel(context.Background())
+			sup.Start(ctx)
+
+			// 即使 init_catalog 写操作永久阻塞在 stdin 上，runLoop 仍必须保持活跃响应 ready 与后续 sync。
+			r325T11WaitCondition(t, 2*time.Second, "runLoop alive while stdin blocked", func() bool {
+				return sup.RecognizerState() == MayhemRecognizerStateRunning && evalCalls.Load() >= 3
+			})
+
+			sup.mu.RLock()
+			inst := sup.activeInst
+			sup.mu.RUnlock()
+			if inst == nil {
+				t.Fatal("expected activeInst before Stop")
+			}
+
+			startStop := time.Now()
+			sup.Stop("never-read-stop")
+			cancel()
+			if elapsed := time.Since(startStop); elapsed > 1*time.Second {
+				t.Fatalf("round %d: Stop() blocked too long when subprocess never reads stdin: %v", round, elapsed)
+			}
+
+			procMu.Lock()
+			p := neverReadPro
+			procMu.Unlock()
+			if p == nil || !p.killed.Load() || !p.waited.Load() {
+				t.Fatalf("round %d: expected never-reading subprocess killed and waited", round)
+			}
+			// 验证该实例的读协程与写协程均已退出。
+			select {
+			case <-inst.doneCh:
+			default:
+				t.Fatalf("round %d: stdout/wait goroutine still alive after Stop()", round)
+			}
+			select {
+			case <-inst.writerDoneCh:
+			default:
+				t.Fatalf("round %d: stdin writer goroutine still alive after Stop()", round)
+			}
+		}
+
+		// 验证 4 轮后无 goroutine 泄漏（若有泄漏会累计 >= 8 个协程）。
+		r325T11WaitCondition(t, 1500*time.Millisecond, "no goroutine leak after never-reading stops", func() bool {
+			runtime.GC()
+			return runtime.NumGoroutine() <= baselineGoroutines+2
+		})
+	})
+
+	t.Run("stdin-write-timeout-marks-unhealthy-and-kills", func(t *testing.T) {
+		a, store := r325T11NewTestApp(t)
+		var (
+			procMu sync.Mutex
+			procs  []*r325T11FakePipeProc
+		)
+		sup := NewMayhemRecognizerSupervisor(a, &MayhemRecognizerSupervisorConfig{
+			SyncPollInterval:  30 * time.Millisecond,
+			GameTickInterval:  time.Hour,
+			StopGraceTimeout:  80 * time.Millisecond,
+			StdinWriteTimeout: 100 * time.Millisecond,
+			BaseBackoff:       40 * time.Millisecond,
+			MaxBackoff:        80 * time.Millisecond,
+			MaxRestarts:       1,
+			BuildCatalog: func(_ context.Context) []MayhemCatalogEntry {
+				return []MayhemCatalogEntry{{ID: 1001, Name: "小蜜蜂", Rarity: MayhemRarityGold}}
+			},
+			EvaluateMatch: func(_ context.Context) MayhemRecognizerMatchDecision {
+				return MayhemRecognizerMatchDecision{
+					ShouldRun:  true,
+					GameID:     9201,
+					GameIDHash: "aaaa1111bbbb2222",
+					ChampionID: 145,
+					SessionKey: "game:9201",
+					Settings:   MayhemRecognizerSettings{AugmentCards: true},
+				}
+			},
+			StartProcess: func(_ context.Context) (MayhemRecognizerProcess, error) {
+				p := newR325T11FakePipeProc(71000)
+				procMu.Lock()
+				procs = append(procs, p)
+				procMu.Unlock()
+				// 永不读 stdin，也不退出。
+				return p, nil
+			},
+		})
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		sup.Start(ctx)
+		defer sup.Stop("timeout-test-done")
+
+		// 初始 1 次 + 重试 1 次均因写超时被强杀后转入 failed。
+		r325T11WaitCondition(t, 3*time.Second, "stdin write timeout triggers kill and backoff to failed", func() bool {
+			return sup.RecognizerState() == MayhemRecognizerStateFailed
+		})
+
+		procMu.Lock()
+		gotProcs := append([]*r325T11FakePipeProc(nil), procs...)
+		procMu.Unlock()
+		if len(gotProcs) != 2 {
+			t.Fatalf("expected 2 launches before failed, got %d", len(gotProcs))
+		}
+		for i, p := range gotProcs {
+			if !p.killed.Load() || !p.waited.Load() {
+				t.Fatalf("proc[%d] not killed/waited on stdin write timeout: killed=%v waited=%v", i, p.killed.Load(), p.waited.Load())
+			}
+		}
+
+		var sawUnhealthyTimeout bool
+		for _, d := range r325T11ReadDiagnostics(t, store) {
+			if d["event"] == "mayhem_recognizer_lifecycle" && d["action"] == "stdin_unhealthy" && d["reason"] == "stdin-write-timeout" {
+				sawUnhealthyTimeout = true
+			}
+		}
+		if !sawUnhealthyTimeout {
+			t.Fatal("expected lifecycle diagnostic action=stdin_unhealthy reason=stdin-write-timeout")
+		}
+	})
+
+	t.Run("stdin-queue-full-marks-unhealthy-and-kills", func(t *testing.T) {
+		a, store := r325T11NewTestApp(t)
+		var (
+			mu       sync.Mutex
+			toggle   bool
+			firstPro *r325T11FakePipeProc
+			launches int
+		)
+		sup := NewMayhemRecognizerSupervisor(a, &MayhemRecognizerSupervisorConfig{
+			SyncPollInterval:  15 * time.Millisecond,
+			GameTickInterval:  time.Hour,
+			StopGraceTimeout:  80 * time.Millisecond,
+			StdinQueueSize:    2,
+			StdinWriteTimeout: 5 * time.Second, // 远大于测试等待时间，确保由队列满触发 Kill
+			BaseBackoff:       50 * time.Millisecond,
+			MaxRestarts:       5,
+			BuildCatalog: func(_ context.Context) []MayhemCatalogEntry {
+				return []MayhemCatalogEntry{{ID: 1001, Name: "小蜜蜂", Rarity: MayhemRarityGold}}
+			},
+			EvaluateMatch: func(_ context.Context) MayhemRecognizerMatchDecision {
+				mu.Lock()
+				toggle = !toggle
+				recBadge := toggle
+				mu.Unlock()
+				return MayhemRecognizerMatchDecision{
+					ShouldRun:  true,
+					GameID:     9301,
+					GameIDHash: "cccc3333dddd4444",
+					ChampionID: 145,
+					SessionKey: "game:9301",
+					Settings:   MayhemRecognizerSettings{AugmentCards: true, RecommendBadge: recBadge},
+				}
+			},
+			StartProcess: func(_ context.Context) (MayhemRecognizerProcess, error) {
+				p := newR325T11FakePipeProc(72000)
+				mu.Lock()
+				launches++
+				if firstPro == nil {
+					firstPro = p
+				}
+				mu.Unlock()
+				// 永不读 stdin，让后续 settings 快速填满容量为 2 的队列。
+				return p, nil
+			},
+		})
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		sup.Start(ctx)
+		defer sup.Stop("queue-full-test-done")
+
+		r325T11WaitCondition(t, 2*time.Second, "stdin queue full triggers immediate kill", func() bool {
+			mu.Lock()
+			p := firstPro
+			mu.Unlock()
+			return p != nil && p.killed.Load() && p.waited.Load()
+		})
+
+		var sawQueueFull bool
+		for _, d := range r325T11ReadDiagnostics(t, store) {
+			if d["event"] == "mayhem_recognizer_lifecycle" && d["action"] == "stdin_unhealthy" && d["reason"] == "stdin-queue-full" {
+				sawQueueFull = true
+			}
+		}
+		if !sawQueueFull {
+			t.Fatal("expected lifecycle diagnostic action=stdin_unhealthy reason=stdin-queue-full")
+		}
+	})
+}
+
+// TestR325W3T11StopGraceConsumesFinalMetricsDiagAndOverlayHideFallback 覆盖 T11-2：
+// 1. stopActiveProcess 先发 stop，在有限宽限期内继续接收并处理临终 metrics/diag/title_cache，拦截 Visible:true，再置空 activeInst；
+// 2. overlayEmit=true 时，停机、子进程主动 disappear、异常崩溃、自然退出均保证回调一次 Visible:false 隐藏兜底（且不重复）；
+// 3. overlayEmit=false 时，停机与崩溃均绝不回调。
+func TestR325W3T11StopGraceConsumesFinalMetricsDiagAndOverlayHideFallback(t *testing.T) {
+	t.Run("graceful-stop-consumes-final-metrics-diag-titlecache-and-hides-overlay", func(t *testing.T) {
+		a, store := r325T11NewTestApp(t)
+		defer SetMayhemInGameStateHandler(nil)
+
+		var (
+			updatesMu sync.Mutex
+			updates   []MayhemInGameStateUpdate
+		)
+		SetMayhemInGameStateHandler(func(u MayhemInGameStateUpdate) {
+			updatesMu.Lock()
+			updates = append(updates, u)
+			updatesMu.Unlock()
+		})
+
+		validFP := strings.Repeat("b2", 32)
+		sup := NewMayhemRecognizerSupervisor(a, &MayhemRecognizerSupervisorConfig{
+			OverlayEmit:      true,
+			SyncPollInterval: 30 * time.Millisecond,
+			GameTickInterval: time.Hour,
+			StopGraceTimeout: 500 * time.Millisecond,
+			BuildCatalog: func(_ context.Context) []MayhemCatalogEntry {
+				return []MayhemCatalogEntry{{ID: 3001, Name: "小蜜蜂", Rarity: MayhemRarityGold}}
+			},
+			EvaluateMatch: func(_ context.Context) MayhemRecognizerMatchDecision {
+				return MayhemRecognizerMatchDecision{
+					ShouldRun:  true,
+					GameID:     9401,
+					GameIDHash: "1111222233334444",
+					ChampionID: 236,
+					Patch:      "16.23",
+					WindowMode: MayhemWindowModeBorderless,
+					SessionKey: "game:9401",
+					Settings:   MayhemRecognizerSettings{AugmentCards: true, RecommendBadge: true},
+				}
+			},
+			StartProcess: func(_ context.Context) (MayhemRecognizerProcess, error) {
+				p := newR325T11FakePipeProc(73001)
+				go func(fp *r325T11FakePipeProc) {
+					_ = WriteMayhemRecognizerLine(fp.stdoutW, MayhemRecognizerReadyEvent{Type: MayhemMsgReady, PID: fp.pid, CaptureEngine: "bitblt"})
+					_ = WriteMayhemRecognizerLine(fp.stdoutW, MayhemRecognizerStateEvent{
+						Type:      MayhemMsgState,
+						Seq:       1,
+						Visible:   true,
+						Trigger:   MayhemTriggerAppear,
+						Round:     1,
+						Rarity:    MayhemRarityGold,
+						CardCount: 3,
+						GameRect:  MayhemRecognizerRect{X: 0, Y: 0, W: 1920, H: 1080},
+					})
+					reader := NewMayhemRecognizerLineReader(fp.stdinR)
+					for {
+						cmd, err := reader.ReadCommand()
+						if err != nil {
+							fp.finish(nil)
+							return
+						}
+						if cmd.Cmd == MayhemCmdStop {
+							// 收到 stop 后在宽限期内刷出临终消息：1 条应被拦截的 Visible:true + 临终 diag/metrics/title_cache。
+							_ = WriteMayhemRecognizerLine(fp.stdoutW, MayhemRecognizerStateEvent{
+								Type:    MayhemMsgState,
+								Seq:     2,
+								Visible: true,
+								Trigger: MayhemTriggerUpdate,
+								Round:   1,
+							})
+							_ = WriteMayhemRecognizerLine(fp.stdoutW, MayhemRecognizerDiagEvent{
+								Type:  MayhemMsgDiag,
+								Event: "mayhem_augment_round_observed",
+								Payload: map[string]any{
+									"round":       1,
+									"trigger":     MayhemTriggerDisappear,
+									"duration_ms": 987,
+									"window_mode": MayhemWindowModeBorderless,
+								},
+							})
+							_ = WriteMayhemRecognizerLine(fp.stdoutW, MayhemRecognizerMetricsEvent{
+								Type:           MayhemMsgMetrics,
+								WindowMs:       12345,
+								CaptureP50Ms:   1.5,
+								CaptureP95Ms:   2.8,
+								RecognizeP50Ms: 4.1,
+								RecognizeP95Ms: 8.6,
+								Hits:           MayhemRecognizerHits{Icon: 7, Cache: 2},
+								BlackFrames:    1,
+							})
+							_ = WriteMayhemRecognizerLine(fp.stdoutW, MayhemRecognizerTitleCacheEvent{
+								Type: MayhemMsgTitleCache,
+								Entries: []MayhemTitleCacheEntry{{
+									Fingerprint: validFP,
+									AspectQ:     35,
+									AugmentID:   3001,
+									Rarity:      MayhemRarityGold,
+								}},
+							})
+							fp.finish(nil)
+							return
+						}
+					}
+				}(p)
+				return p, nil
+			},
+		})
+		ctx, cancel := context.WithCancel(context.Background())
+		sup.Start(ctx)
+
+		r325T11WaitCondition(t, 2*time.Second, "initial visible state emitted", func() bool {
+			updatesMu.Lock()
+			defer updatesMu.Unlock()
+			return len(updates) >= 1 && updates[0].State.Visible
+		})
+
+		sup.Stop("graceful-stop")
+		cancel()
+
+		// 1. 验证临终 metrics、diag、title_cache 全部被消费落盘。
+		diags := r325T11ReadDiagnostics(t, store)
+		var sawFinalMetrics, sawFinalDisappearDiag bool
+		for _, d := range diags {
+			if d["event"] == "mayhem_recognizer_metrics" && int64FromAny(d["window_ms"]) == 12345 && int64FromAny(d["hits_icon"]) == 7 {
+				sawFinalMetrics = true
+			}
+			if d["event"] == "mayhem_augment_round_observed" && d["trigger"] == MayhemTriggerDisappear && int64FromAny(d["duration_ms"]) == 987 {
+				sawFinalDisappearDiag = true
+			}
+		}
+		if !sawFinalMetrics {
+			t.Fatalf("final metrics flushed on stop was dropped; diagnostics=%+v", diags)
+		}
+		if !sawFinalDisappearDiag {
+			t.Fatalf("final disappear diag flushed on stop was dropped; diagnostics=%+v", diags)
+		}
+		rawCache, err := readLocalStoreFile(store, mayhemTitleCacheFileName)
+		if err != nil || !bytes.Contains(rawCache, []byte(validFP)) {
+			t.Fatalf("final title_cache flushed on stop was not persisted: err=%v raw=%q", err, string(rawCache))
+		}
+
+		// 2. 验证停机宽限期拦截了 Visible:true，并补发恰好一次 Visible:false 隐藏兜底。
+		updatesMu.Lock()
+		defer updatesMu.Unlock()
+		if len(updates) != 2 {
+			t.Fatalf("expected exactly 2 overlay updates (appear + final hide), got %d: %+v", len(updates), updates)
+		}
+		if !updates[0].State.Visible || updates[1].State.Visible || updates[1].State.Trigger != MayhemTriggerDisappear {
+			t.Fatalf("unexpected overlay update sequence: %+v", updates)
+		}
+	})
+
+	t.Run("graceful-stop-dedups-subprocess-final-disappear", func(t *testing.T) {
+		a, _ := r325T11NewTestApp(t)
+		defer SetMayhemInGameStateHandler(nil)
+
+		var (
+			updatesMu sync.Mutex
+			updates   []MayhemInGameStateUpdate
+		)
+		SetMayhemInGameStateHandler(func(u MayhemInGameStateUpdate) {
+			updatesMu.Lock()
+			updates = append(updates, u)
+			updatesMu.Unlock()
+		})
+
+		sup := NewMayhemRecognizerSupervisor(a, &MayhemRecognizerSupervisorConfig{
+			OverlayEmit:      true,
+			SyncPollInterval: 30 * time.Millisecond,
+			GameTickInterval: time.Hour,
+			StopGraceTimeout: 500 * time.Millisecond,
+			BuildCatalog: func(_ context.Context) []MayhemCatalogEntry {
+				return []MayhemCatalogEntry{{ID: 3001, Name: "小蜜蜂", Rarity: MayhemRarityGold}}
+			},
+			EvaluateMatch: func(_ context.Context) MayhemRecognizerMatchDecision {
+				return MayhemRecognizerMatchDecision{
+					ShouldRun:  true,
+					GameID:     9402,
+					GameIDHash: "5555666677778888",
+					ChampionID: 236,
+					SessionKey: "game:9402",
+					Settings:   MayhemRecognizerSettings{AugmentCards: true},
+				}
+			},
+			StartProcess: func(_ context.Context) (MayhemRecognizerProcess, error) {
+				p := newR325T11FakePipeProc(73002)
+				go func(fp *r325T11FakePipeProc) {
+					_ = WriteMayhemRecognizerLine(fp.stdoutW, MayhemRecognizerReadyEvent{Type: MayhemMsgReady, PID: fp.pid, CaptureEngine: "bitblt"})
+					_ = WriteMayhemRecognizerLine(fp.stdoutW, MayhemRecognizerStateEvent{Type: MayhemMsgState, Seq: 1, Visible: true, Trigger: MayhemTriggerAppear, Round: 1})
+					reader := NewMayhemRecognizerLineReader(fp.stdinR)
+					for {
+						cmd, err := reader.ReadCommand()
+						if err != nil {
+							fp.finish(nil)
+							return
+						}
+						if cmd.Cmd == MayhemCmdStop {
+							_ = WriteMayhemRecognizerLine(fp.stdoutW, MayhemRecognizerStateEvent{Type: MayhemMsgState, Seq: 2, Visible: false, Trigger: MayhemTriggerDisappear, Round: 1})
+							fp.finish(nil)
+							return
+						}
+					}
+				}(p)
+				return p, nil
+			},
+		})
+		ctx, cancel := context.WithCancel(context.Background())
+		sup.Start(ctx)
+		r325T11WaitCondition(t, 2*time.Second, "appear delivered", func() bool {
+			updatesMu.Lock()
+			defer updatesMu.Unlock()
+			return len(updates) == 1
+		})
+		sup.Stop("stop-with-subprocess-disappear")
+		cancel()
+
+		updatesMu.Lock()
+		defer updatesMu.Unlock()
+		if len(updates) != 2 || !updates[0].State.Visible || updates[1].State.Visible || updates[1].State.Seq != 2 {
+			t.Fatalf("expected 1 appear + 1 deduplicated subprocess disappear, got %+v", updates)
+		}
+	})
+
+	t.Run("crash-and-natural-exit-emit-overlay-hide-fallback", func(t *testing.T) {
+		a, _ := r325T11NewTestApp(t)
+		defer SetMayhemInGameStateHandler(nil)
+
+		var (
+			updatesMu sync.Mutex
+			updates   []MayhemInGameStateUpdate
+		)
+		SetMayhemInGameStateHandler(func(u MayhemInGameStateUpdate) {
+			updatesMu.Lock()
+			updates = append(updates, u)
+			updatesMu.Unlock()
+		})
+
+		crashCh := make(chan error, 2)
+		var launchIdx atomic.Int32
+		sup := NewMayhemRecognizerSupervisor(a, &MayhemRecognizerSupervisorConfig{
+			OverlayEmit:      true,
+			SyncPollInterval: 30 * time.Millisecond,
+			GameTickInterval: time.Hour,
+			BaseBackoff:      25 * time.Millisecond,
+			MaxBackoff:       50 * time.Millisecond,
+			MaxRestarts:      2,
+			BuildCatalog: func(_ context.Context) []MayhemCatalogEntry {
+				return []MayhemCatalogEntry{{ID: 3001, Name: "小蜜蜂", Rarity: MayhemRarityGold}}
+			},
+			EvaluateMatch: func(_ context.Context) MayhemRecognizerMatchDecision {
+				return MayhemRecognizerMatchDecision{
+					ShouldRun:  true,
+					GameID:     9403,
+					GameIDHash: "9999000011112222",
+					ChampionID: 236,
+					SessionKey: "game:9403",
+					Settings:   MayhemRecognizerSettings{AugmentCards: true},
+				}
+			},
+			StartProcess: func(_ context.Context) (MayhemRecognizerProcess, error) {
+				idx := int(launchIdx.Add(1))
+				p := newR325T11FakePipeProc(73100 + idx)
+				go func(fp *r325T11FakePipeProc, run int) {
+					_ = WriteMayhemRecognizerLine(fp.stdoutW, MayhemRecognizerReadyEvent{Type: MayhemMsgReady, PID: fp.pid, CaptureEngine: "bitblt"})
+					_ = WriteMayhemRecognizerLine(fp.stdoutW, MayhemRecognizerStateEvent{
+						Type:    MayhemMsgState,
+						Seq:     int64(run),
+						Visible: true,
+						Trigger: MayhemTriggerAppear,
+						Round:   run,
+					})
+					if run <= 2 {
+						errToExit := <-crashCh
+						fp.finish(errToExit)
+						return
+					}
+					reader := NewMayhemRecognizerLineReader(fp.stdinR)
+					for {
+						cmd, err := reader.ReadCommand()
+						if err != nil || cmd.Cmd == MayhemCmdStop {
+							fp.finish(nil)
+							return
+						}
+					}
+				}(p, idx)
+				return p, nil
+			},
+		})
+		ctx, cancel := context.WithCancel(context.Background())
+		sup.Start(ctx)
+		defer func() {
+			sup.Stop("crash-exit-test-done")
+			cancel()
+		}()
+
+		// 第 1 次：异常崩溃退出 -> 必须补发一次 Visible:false。
+		r325T11WaitCondition(t, 2*time.Second, "first appear before crash", func() bool {
+			updatesMu.Lock()
+			defer updatesMu.Unlock()
+			return len(updates) >= 1
+		})
+		crashCh <- errors.New("exit status 2")
+		r325T11WaitCondition(t, 2*time.Second, "crash triggers hide fallback", func() bool {
+			updatesMu.Lock()
+			defer updatesMu.Unlock()
+			return len(updates) >= 2 && !updates[1].State.Visible && updates[1].State.Trigger == MayhemTriggerDisappear
+		})
+
+		// 第 2 次：退避重启后子进程自然退出（err=nil） -> 同样必须补发一次 Visible:false。
+		r325T11WaitCondition(t, 2*time.Second, "second appear before natural exit", func() bool {
+			updatesMu.Lock()
+			defer updatesMu.Unlock()
+			return len(updates) >= 3 && updates[2].State.Visible
+		})
+		crashCh <- nil
+		r325T11WaitCondition(t, 2*time.Second, "natural exit triggers hide fallback", func() bool {
+			updatesMu.Lock()
+			defer updatesMu.Unlock()
+			return len(updates) >= 4 && !updates[3].State.Visible && updates[3].State.Trigger == MayhemTriggerDisappear
+		})
+	})
+
+	t.Run("overlay-emit-false-never-calls-handler-on-crash-or-stop", func(t *testing.T) {
+		a, _ := r325T11NewTestApp(t)
+		defer SetMayhemInGameStateHandler(nil)
+
+		var calls atomic.Int32
+		SetMayhemInGameStateHandler(func(_ MayhemInGameStateUpdate) {
+			calls.Add(1)
+		})
+
+		sup := NewMayhemRecognizerSupervisor(a, &MayhemRecognizerSupervisorConfig{
+			OverlayEmit:      false,
+			SyncPollInterval: 25 * time.Millisecond,
+			GameTickInterval: time.Hour,
+			BaseBackoff:      25 * time.Millisecond,
+			MaxRestarts:      1,
+			BuildCatalog: func(_ context.Context) []MayhemCatalogEntry {
+				return []MayhemCatalogEntry{{ID: 3001, Name: "小蜜蜂", Rarity: MayhemRarityGold}}
+			},
+			EvaluateMatch: func(_ context.Context) MayhemRecognizerMatchDecision {
+				return MayhemRecognizerMatchDecision{
+					ShouldRun:  true,
+					GameID:     9404,
+					GameIDHash: "abcd1234ef005678",
+					ChampionID: 236,
+					SessionKey: "game:9404",
+					Settings:   MayhemRecognizerSettings{AugmentCards: true},
+				}
+			},
+			StartProcess: func(_ context.Context) (MayhemRecognizerProcess, error) {
+				p := newR325T11FakePipeProc(73201)
+				go func(fp *r325T11FakePipeProc) {
+					_ = WriteMayhemRecognizerLine(fp.stdoutW, MayhemRecognizerReadyEvent{Type: MayhemMsgReady, PID: fp.pid, CaptureEngine: "bitblt"})
+					fp.finish(errors.New("crash"))
+				}(p)
+				return p, nil
+			},
+		})
+		ctx, cancel := context.WithCancel(context.Background())
+		sup.Start(ctx)
+		r325T11WaitCondition(t, 2*time.Second, "overlayEmit=false reaches failed after crash", func() bool {
+			return sup.RecognizerState() == MayhemRecognizerStateFailed
+		})
+		sup.Stop("done")
+		cancel()
+		if calls.Load() != 0 {
+			t.Fatalf("overlayEmit=false must invoke handler 0 times even on crash/stop, got %d", calls.Load())
+		}
+	})
+}
+
+// TestR325W3T11ExitChannelBackpressureAndChampionIDBackfill 覆盖 T11-3 与 T11-5：
+// 1. exitCh 缓冲满时 consumeStdoutAndWait 不静默丢弃退出事件，等 runLoop 消费空位后可靠送达；
+// 2. 进局初期 ChampionID 为 0、后续会话更新就绪后，handleSubprocessDiag 自动回填 champion_id。
+func TestR325W3T11ExitChannelBackpressureAndChampionIDBackfill(t *testing.T) {
+	t.Run("exit-channel-full-delivers-without-dropping", func(t *testing.T) {
+		a, _ := r325T11NewTestApp(t)
+		var launches atomic.Int32
+		exitFirst := make(chan struct{})
+
+		sup := NewMayhemRecognizerSupervisor(a, &MayhemRecognizerSupervisorConfig{
+			SyncPollInterval: 30 * time.Millisecond,
+			GameTickInterval: time.Hour,
+			BaseBackoff:      25 * time.Millisecond,
+			MaxRestarts:      3,
+			BuildCatalog: func(_ context.Context) []MayhemCatalogEntry {
+				return []MayhemCatalogEntry{{ID: 1001, Name: "小蜜蜂", Rarity: MayhemRarityGold}}
+			},
+			EvaluateMatch: func(_ context.Context) MayhemRecognizerMatchDecision {
+				return MayhemRecognizerMatchDecision{
+					ShouldRun:  true,
+					GameID:     9501,
+					GameIDHash: "f0f0e1e1d2d2c3c3",
+					ChampionID: 145,
+					SessionKey: "game:9501",
+					Settings:   MayhemRecognizerSettings{AugmentCards: true},
+				}
+			},
+			StartProcess: func(_ context.Context) (MayhemRecognizerProcess, error) {
+				n := launches.Add(1)
+				p := newR325T11FakePipeProc(74000 + int(n))
+				go func(fp *r325T11FakePipeProc, run int32) {
+					_ = WriteMayhemRecognizerLine(fp.stdoutW, MayhemRecognizerReadyEvent{Type: MayhemMsgReady, PID: fp.pid, CaptureEngine: "bitblt"})
+					if run == 1 {
+						<-exitFirst
+						fp.finish(errors.New("crash-under-backpressure"))
+						return
+					}
+					reader := NewMayhemRecognizerLineReader(fp.stdinR)
+					for {
+						cmd, err := reader.ReadCommand()
+						if err != nil || cmd.Cmd == MayhemCmdStop {
+							fp.finish(nil)
+							return
+						}
+					}
+				}(p, n)
+				return p, nil
+			},
+		})
+		ctx, cancel := context.WithCancel(context.Background())
+		sup.Start(ctx)
+		defer func() {
+			sup.Stop("backpressure-test-done")
+			cancel()
+		}()
+
+		r325T11WaitCondition(t, 2*time.Second, "first instance running", func() bool {
+			return sup.RecognizerState() == MayhemRecognizerStateRunning
+		})
+
+		// 塞满 exitCh（放入无关旧实例占位事件）模拟瞬时积压，再触发第 1 个子进程退出。
+		for i := 0; i < cap(sup.exitCh); i++ {
+			select {
+			case sup.exitCh <- mayhemProcExitEvent{inst: &runningMayhemSubprocess{id: 999999}}:
+			default:
+			}
+		}
+		close(exitFirst)
+
+		// 若退出事件未被丢弃，监管器应处理崩溃并在退避后重启第 2 个实例恢复 running。
+		r325T11WaitCondition(t, 2*time.Second, "supervisor received exit under full exitCh and restarted", func() bool {
+			return launches.Load() >= 2 && sup.RecognizerState() == MayhemRecognizerStateRunning
+		})
+	})
+
+	t.Run("exit-channel-full-blocks-then-delivers-and-cancels-cleanly", func(t *testing.T) {
+		a, _ := r325T11NewTestApp(t)
+		sup := NewMayhemRecognizerSupervisor(a, nil)
+
+		// 1. 满缓冲时不丢弃：先填满 exitCh，子进程退出后应等待空位再投递事件。
+		for i := 0; i < cap(sup.exitCh); i++ {
+			sup.exitCh <- mayhemProcExitEvent{inst: &runningMayhemSubprocess{id: uint64(100 + i)}}
+		}
+		p1 := newR325T11FakePipeProc(74201)
+		inst1 := newRunningMayhemSubprocess(1, p1, 4, time.Now())
+		ctx1, cancel1 := context.WithCancel(context.Background())
+		defer cancel1()
+		go sup.consumeStdoutAndWait(ctx1, inst1)
+		p1.finish(errors.New("crash-1"))
+
+		// 确认在 exitCh 满时不会走 default 直接丢弃退出。
+		time.Sleep(40 * time.Millisecond)
+		select {
+		case <-inst1.doneCh:
+			t.Fatal("consumeStdoutAndWait dropped exit event while exitCh was full")
+		default:
+		}
+		// 排空原有占位事件后，应可靠收到 inst1 的退出事件且 doneCh 关闭。
+		var gotInst1 bool
+		for i := 0; i < cap(sup.exitCh)+1; i++ {
+			select {
+			case ev := <-sup.exitCh:
+				if ev.inst == inst1 {
+					gotInst1 = true
+				}
+			case <-time.After(1 * time.Second):
+				t.Fatal("timed out draining exitCh for inst1")
+			}
+		}
+		if !gotInst1 {
+			t.Fatal("expected inst1 exit event to be delivered without drop")
+		}
+		select {
+		case <-inst1.doneCh:
+		case <-time.After(1 * time.Second):
+			t.Fatal("inst1 doneCh did not close after exit event delivery")
+		}
+
+		// 2. 满缓冲且 loopCtx 取消时立即退出，绝不泄漏协程。
+		for i := 0; i < cap(sup.exitCh); i++ {
+			sup.exitCh <- mayhemProcExitEvent{inst: &runningMayhemSubprocess{id: uint64(200 + i)}}
+		}
+		p2 := newR325T11FakePipeProc(74202)
+		inst2 := newRunningMayhemSubprocess(2, p2, 4, time.Now())
+		ctx2, cancel2 := context.WithCancel(context.Background())
+		go sup.consumeStdoutAndWait(ctx2, inst2)
+		p2.finish(errors.New("crash-2"))
+		time.Sleep(30 * time.Millisecond)
+		cancel2()
+		select {
+		case <-inst2.doneCh:
+		case <-time.After(1 * time.Second):
+			t.Fatal("consumeStdoutAndWait leaked goroutine on ctx cancel with full exitCh")
+		}
+	})
+
+	t.Run("late-champion-id-backfilled-into-round-diag", func(t *testing.T) {
+		a, store := r325T11NewTestApp(t)
+		var champID atomic.Int32
+		emitDiagCh := make(chan struct{})
+
+		sup := NewMayhemRecognizerSupervisor(a, &MayhemRecognizerSupervisorConfig{
+			SyncPollInterval: 30 * time.Millisecond,
+			GameTickInterval: time.Hour,
+			BuildCatalog: func(_ context.Context) []MayhemCatalogEntry {
+				return []MayhemCatalogEntry{{ID: 1001, Name: "小蜜蜂", Rarity: MayhemRarityGold}}
+			},
+			EvaluateMatch: func(_ context.Context) MayhemRecognizerMatchDecision {
+				return MayhemRecognizerMatchDecision{
+					ShouldRun:  true,
+					GameID:     9502,
+					GameIDHash: "13572468ace0bdf1",
+					ChampionID: int(champID.Load()),
+					SessionKey: "game:9502",
+					Settings:   MayhemRecognizerSettings{AugmentCards: true},
+				}
+			},
+			StartProcess: func(_ context.Context) (MayhemRecognizerProcess, error) {
+				p := newR325T11FakePipeProc(74101)
+				go func(fp *r325T11FakePipeProc) {
+					_ = WriteMayhemRecognizerLine(fp.stdoutW, MayhemRecognizerReadyEvent{Type: MayhemMsgReady, PID: fp.pid, CaptureEngine: "bitblt"})
+					<-emitDiagCh
+					// 子进程启动时拿到的 champion_id 为 0，此处模拟上发 champion_id=0 的轮次日志。
+					_ = WriteMayhemRecognizerLine(fp.stdoutW, MayhemRecognizerDiagEvent{
+						Type:  MayhemMsgDiag,
+						Event: "mayhem_augment_round_observed",
+						Payload: map[string]any{
+							"round":         1,
+							"champion_id":   0,
+							"trigger":       MayhemTriggerAppear,
+							"unknown_count": 0,
+							"window_mode":   MayhemWindowModeBorderless,
+						},
+					})
+					reader := NewMayhemRecognizerLineReader(fp.stdinR)
+					for {
+						cmd, err := reader.ReadCommand()
+						if err != nil || cmd.Cmd == MayhemCmdStop {
+							fp.finish(nil)
+							return
+						}
+					}
+				}(p)
+				return p, nil
+			},
+		})
+		ctx, cancel := context.WithCancel(context.Background())
+		sup.Start(ctx)
+		defer func() {
+			sup.Stop("champion-backfill-done")
+			cancel()
+		}()
+
+		r325T11WaitCondition(t, 2*time.Second, "running with initial champion_id=0", func() bool {
+			return sup.RecognizerState() == MayhemRecognizerStateRunning
+		})
+
+		// 模拟 5s 后 LCU 会话刷新拿到本人 ChampionID=222。
+		champID.Store(222)
+		sup.TriggerSync()
+		r325T11WaitCondition(t, 2*time.Second, "activeDecision updated to champion 222", func() bool {
+			sup.mu.RLock()
+			defer sup.mu.RUnlock()
+			return sup.activeDecision.ChampionID == 222
+		})
+
+		close(emitDiagCh)
+		r325T11WaitCondition(t, 2*time.Second, "round diag persisted with backfilled champion_id=222", func() bool {
+			for _, d := range r325T11ReadDiagnostics(t, store) {
+				if d["event"] == "mayhem_augment_round_observed" && int64FromAny(d["champion_id"]) == 222 {
+					return true
+				}
+			}
+			return false
+		})
+	})
 }

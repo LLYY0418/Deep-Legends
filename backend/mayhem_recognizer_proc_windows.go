@@ -28,6 +28,7 @@ const (
 	mayhemAsyncStatusStarted   = 0
 	mayhemAsyncStatusCompleted = 1
 	mayhemWinRTOCRTimeout      = 220 * time.Millisecond
+	mayhemWinRTOCRCancelWait   = 20 * time.Millisecond
 	mayhemWinRTOCRPollInterval = 2 * time.Millisecond
 	mayhemWinRTOCRPaddingPx    = 8
 	mayhemWinRTOCRMinHeightPx  = 44
@@ -61,10 +62,17 @@ type mayhemWinRTObject struct {
 }
 
 func (o *mayhemWinRTObject) call(slot int, args ...uintptr) uintptr {
-	all := make([]uintptr, 1+len(args))
+	var stack [8]uintptr
+	var all []uintptr
+	if 1+len(args) <= len(stack) {
+		all = stack[:1+len(args)]
+	} else {
+		all = make([]uintptr, 1+len(args))
+	}
 	all[0] = uintptr(unsafe.Pointer(o))
 	copy(all[1:], args)
 	r, _, _ := syscall.SyscallN(o.vtable[slot], all...)
+	runtime.KeepAlive(o)
 	return r
 }
 
@@ -80,6 +88,8 @@ func (o *mayhemWinRTObject) queryInterface(iid *windows.GUID) (*mayhemWinRTObjec
 	}
 	var out *mayhemWinRTObject
 	hr := o.call(0, uintptr(unsafe.Pointer(iid)), uintptr(unsafe.Pointer(&out)))
+	runtime.KeepAlive(iid)
+	runtime.KeepAlive(&out)
 	if winrtFailed(hr) || out == nil {
 		return nil, false
 	}
@@ -119,8 +129,10 @@ func winrtNewHString(s string) (uintptr, error) {
 	if len(utf16) > 0 {
 		hr, _, _ = mayhemHStrCreate.Call(uintptr(unsafe.Pointer(&utf16[0])), uintptr(n), uintptr(unsafe.Pointer(&hstr)))
 		runtime.KeepAlive(utf16)
+		runtime.KeepAlive(&hstr)
 	} else {
 		hr, _, _ = mayhemHStrCreate.Call(0, 0, uintptr(unsafe.Pointer(&hstr)))
+		runtime.KeepAlive(&hstr)
 	}
 	if winrtFailed(hr) {
 		return 0, errors.New("WindowsCreateString failed")
@@ -140,6 +152,7 @@ func winrtHStringToGo(hstr uintptr) string {
 	}
 	var length uint32
 	bufPtr, _, _ := mayhemHStrRawBuf.Call(hstr, uintptr(unsafe.Pointer(&length)))
+	runtime.KeepAlive(&length)
 	if bufPtr == 0 || length == 0 || length > 4096 {
 		return ""
 	}
@@ -157,6 +170,8 @@ func winrtActivationFactory(className string, iid *windows.GUID) (*mayhemWinRTOb
 	defer winrtDeleteHString(hstr)
 	var factory *mayhemWinRTObject
 	hr, _, _ := mayhemRoGetFactory.Call(hstr, uintptr(unsafe.Pointer(iid)), uintptr(unsafe.Pointer(&factory)))
+	runtime.KeepAlive(iid)
+	runtime.KeepAlive(&factory)
 	if winrtFailed(hr) || factory == nil {
 		return nil, errors.New("RoGetActivationFactory failed")
 	}
@@ -262,15 +277,18 @@ func createWinRTChineseOcrEngine() (engine *mayhemWinRTObject, sbFactory *mayhem
 		}
 		var langObj *mayhemWinRTObject
 		hr := langFactory.call(6, hTag, uintptr(unsafe.Pointer(&langObj))) // ILanguageFactory::CreateLanguage
+		runtime.KeepAlive(&langObj)
 		winrtDeleteHString(hTag)
 		if winrtFailed(hr) || langObj == nil {
 			continue
 		}
 		var supported uint8
 		hrSup := ocrStatics.call(8, uintptr(unsafe.Pointer(langObj)), uintptr(unsafe.Pointer(&supported))) // IOcrEngineStatics::IsLanguageSupported
+		runtime.KeepAlive(&supported)
 		if !winrtFailed(hrSup) && supported != 0 {
 			var eng *mayhemWinRTObject
 			hrEng := ocrStatics.call(9, uintptr(unsafe.Pointer(langObj)), uintptr(unsafe.Pointer(&eng))) // IOcrEngineStatics::TryCreateFromLanguage
+			runtime.KeepAlive(&eng)
 			langObj.release()
 			if !winrtFailed(hrEng) && eng != nil {
 				return eng, sbFactory, true
@@ -396,11 +414,15 @@ func recognizeBGRAWithWinRT(engine, sbFactory *mayhemWinRTObject, bgra []byte, w
 	var sb *mayhemWinRTObject
 	// ISoftwareBitmapFactory::CreateWithAlpha (slot 7)
 	hr := sbFactory.call(7, mayhemBitmapFormatBgra8, uintptr(w), uintptr(h), mayhemBitmapAlphaIgnore, uintptr(unsafe.Pointer(&sb)))
+	runtime.KeepAlive(&sb)
 	if winrtFailed(hr) || sb == nil {
 		return "", errors.New("SoftwareBitmap.CreateWithAlpha failed")
 	}
+	canCloseBitmap := true
 	defer func() {
-		sb.closeClosable()
+		if canCloseBitmap {
+			sb.closeClosable()
+		}
 		sb.release()
 	}()
 
@@ -412,6 +434,7 @@ func recognizeBGRAWithWinRT(engine, sbFactory *mayhemWinRTObject, bgra []byte, w
 	var asyncOp *mayhemWinRTObject
 	// IOcrEngine::RecognizeAsync (slot 6)
 	hr = engine.call(6, uintptr(unsafe.Pointer(sb)), uintptr(unsafe.Pointer(&asyncOp)))
+	runtime.KeepAlive(&asyncOp)
 	if winrtFailed(hr) || asyncOp == nil {
 		return "", errors.New("OcrEngine.RecognizeAsync failed")
 	}
@@ -419,10 +442,14 @@ func recognizeBGRAWithWinRT(engine, sbFactory *mayhemWinRTObject, bgra []byte, w
 
 	asyncInfo, ok := asyncOp.queryInterface(&iidIAsyncInfo)
 	if !ok {
+		canCloseBitmap = false
 		return "", errors.New("query IAsyncInfo failed")
 	}
+	canCloseAsync := true
 	defer func() {
-		asyncInfo.call(10) // IAsyncInfo::Close
+		if canCloseAsync {
+			asyncInfo.call(10) // IAsyncInfo::Close
+		}
 		asyncInfo.release()
 	}()
 
@@ -430,7 +457,10 @@ func recognizeBGRAWithWinRT(engine, sbFactory *mayhemWinRTObject, bgra []byte, w
 	for {
 		var status uint32
 		hrStatus := asyncInfo.call(7, uintptr(unsafe.Pointer(&status))) // IAsyncInfo::get_Status
+		runtime.KeepAlive(&status)
 		if winrtFailed(hrStatus) {
+			canCloseAsync = false
+			canCloseBitmap = false
 			return "", errors.New("IAsyncInfo.get_Status failed")
 		}
 		if status == mayhemAsyncStatusCompleted {
@@ -441,6 +471,11 @@ func recognizeBGRAWithWinRT(engine, sbFactory *mayhemWinRTObject, bgra []byte, w
 		}
 		if time.Now().After(deadline) {
 			asyncInfo.call(9) // IAsyncInfo::Cancel
+			// T11-4：Cancel 为异步请求，短暂等待脱离 Started 态；若仍为 Started，跳过 Close 仅 Release 避免与后台线程读竞争。
+			if !waitWinRTAsyncNotStarted(asyncInfo, mayhemWinRTOCRCancelWait) {
+				canCloseAsync = false
+				canCloseBitmap = false
+			}
 			return "", errors.New("OcrEngine async timeout")
 		}
 		time.Sleep(mayhemWinRTOCRPollInterval)
@@ -449,6 +484,7 @@ func recognizeBGRAWithWinRT(engine, sbFactory *mayhemWinRTObject, bgra []byte, w
 	var ocrResult *mayhemWinRTObject
 	// IAsyncOperation<OcrResult>::GetResults (slot 8)
 	hr = asyncOp.call(8, uintptr(unsafe.Pointer(&ocrResult)))
+	runtime.KeepAlive(&ocrResult)
 	if winrtFailed(hr) || ocrResult == nil {
 		return "", errors.New("OcrEngine GetResults failed")
 	}
@@ -457,6 +493,7 @@ func recognizeBGRAWithWinRT(engine, sbFactory *mayhemWinRTObject, bgra []byte, w
 	var textHStr uintptr
 	// IOcrResult::get_Text (slot 8)
 	hr = ocrResult.call(8, uintptr(unsafe.Pointer(&textHStr)))
+	runtime.KeepAlive(&textHStr)
 	if winrtFailed(hr) {
 		return "", errors.New("IOcrResult.get_Text failed")
 	}
@@ -464,10 +501,34 @@ func recognizeBGRAWithWinRT(engine, sbFactory *mayhemWinRTObject, bgra []byte, w
 	return winrtHStringToGo(textHStr), nil
 }
 
+// waitWinRTAsyncNotStarted 在 IAsyncInfo::Cancel 后短暂轮询确认异步任务已脱离 Started 态。
+func waitWinRTAsyncNotStarted(asyncInfo *mayhemWinRTObject, wait time.Duration) bool {
+	if asyncInfo == nil {
+		return true
+	}
+	cancelDeadline := time.Now().Add(wait)
+	for {
+		var status uint32
+		hr := asyncInfo.call(7, uintptr(unsafe.Pointer(&status))) // IAsyncInfo::get_Status
+		runtime.KeepAlive(&status)
+		if winrtFailed(hr) {
+			return false
+		}
+		if status != mayhemAsyncStatusStarted {
+			return true
+		}
+		if !time.Now().Before(cancelDeadline) {
+			return false
+		}
+		time.Sleep(mayhemWinRTOCRPollInterval)
+	}
+}
+
 func writeBGRAToSoftwareBitmap(sb *mayhemWinRTObject, bgra []byte, w, h int) error {
 	var bitmapBuf *mayhemWinRTObject
 	// ISoftwareBitmap::LockBuffer (slot 15)
 	hr := sb.call(15, mayhemBitmapAccessWrite, uintptr(unsafe.Pointer(&bitmapBuf)))
+	runtime.KeepAlive(&bitmapBuf)
 	if winrtFailed(hr) || bitmapBuf == nil {
 		return errors.New("SoftwareBitmap.LockBuffer failed")
 	}
@@ -480,7 +541,9 @@ func writeBGRAToSoftwareBitmap(sb *mayhemWinRTObject, bgra []byte, w, h int) err
 	dstStride := w * 4
 	if ibb, ok := bitmapBuf.queryInterface(&iidIBitmapBuffer); ok {
 		var desc mayhemBitmapPlaneDesc
-		if !winrtFailed(ibb.call(7, 0, uintptr(unsafe.Pointer(&desc)))) && desc.Stride >= int32(w*4) && desc.StartIndex >= 0 {
+		hrDesc := ibb.call(7, 0, uintptr(unsafe.Pointer(&desc)))
+		runtime.KeepAlive(&desc)
+		if !winrtFailed(hrDesc) && desc.Stride >= int32(w*4) && desc.StartIndex >= 0 {
 			startIndex = int(desc.StartIndex)
 			dstStride = int(desc.Stride)
 		}
@@ -496,6 +559,7 @@ func writeBGRAToSoftwareBitmap(sb *mayhemWinRTObject, bgra []byte, w, h int) err
 	var memRef *mayhemWinRTObject
 	// IMemoryBuffer::CreateReference (slot 6)
 	hr = memBuf.call(6, uintptr(unsafe.Pointer(&memRef)))
+	runtime.KeepAlive(&memRef)
 	if winrtFailed(hr) || memRef == nil {
 		return errors.New("IMemoryBuffer.CreateReference failed")
 	}
@@ -514,6 +578,8 @@ func writeBGRAToSoftwareBitmap(sb *mayhemWinRTObject, bgra []byte, w, h int) err
 	var capacity uint32
 	// IMemoryBufferByteAccess::GetBuffer (slot 3, 直接继承 IUnknown)
 	hr = byteAccess.call(3, uintptr(unsafe.Pointer(&dataPtr)), uintptr(unsafe.Pointer(&capacity)))
+	runtime.KeepAlive(&dataPtr)
+	runtime.KeepAlive(&capacity)
 	if winrtFailed(hr) || dataPtr == nil {
 		return errors.New("IMemoryBufferByteAccess.GetBuffer failed")
 	}

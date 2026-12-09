@@ -42,6 +42,8 @@ const (
 	defaultMayhemSupervisorMaxRestarts         = 5
 	defaultMayhemSupervisorHealthResetWindow   = 60 * time.Second
 	defaultMayhemSupervisorStopGraceTimeout    = 800 * time.Millisecond
+	defaultMayhemSupervisorStdinQueueSize      = 32
+	defaultMayhemSupervisorStdinWriteTimeout   = 1500 * time.Millisecond
 	defaultMayhemSupervisorSyncPollInterval    = 1 * time.Second
 	defaultMayhemSupervisorGameTickInterval    = 2 * time.Second
 	defaultMayhemSupervisorRoundDiagMaxPerMin  = 60
@@ -116,6 +118,8 @@ type MayhemRecognizerSupervisorConfig struct {
 	MaxRestarts         int
 	HealthResetWindow   time.Duration
 	StopGraceTimeout    time.Duration
+	StdinQueueSize      int
+	StdinWriteTimeout   time.Duration
 	SyncPollInterval    time.Duration
 	GameTickInterval    time.Duration
 	RoundDiagMaxPerMin  int
@@ -126,46 +130,186 @@ type MayhemRecognizerSupervisorConfig struct {
 	Now                 func() time.Time
 }
 
+var (
+	errMayhemStdinQueueFull    = errors.New("mayhem recognizer stdin queue full")
+	errMayhemStdinWriteTimeout = errors.New("mayhem recognizer stdin write timeout")
+)
+
 type runningMayhemSubprocess struct {
-	id            uint64
-	proc          MayhemRecognizerProcess
-	stdinMu       sync.Mutex
-	stdinClosed   bool
-	doneCh        chan struct{}
-	waitErr       error
-	stopRequested atomic.Bool
-	readyReceived atomic.Bool
-	startedAt     time.Time
+	id   uint64
+	proc MayhemRecognizerProcess
+
+	stdinQueueMu     sync.Mutex
+	stdinCh          chan []byte
+	stdinQueueClosed bool
+	pendingStopLine  []byte
+
+	closeStdinOnce sync.Once
+	killOnce       sync.Once
+	stopNotifyOnce sync.Once
+	stopNotifyCh   chan struct{}
+
+	unhealthyOnce   sync.Once
+	unhealthy       atomic.Bool
+	unhealthyReason atomic.Value
+
+	doneCh           chan struct{}
+	writerDoneCh     chan struct{}
+	waitErr          error
+	exited           atomic.Bool
+	stopRequested    atomic.Bool
+	readyReceived    atomic.Bool
+	finalHideEmitted atomic.Bool
+	startedAt        time.Time
 }
 
-func (r *runningMayhemSubprocess) writeRawLine(line []byte) error {
-	r.stdinMu.Lock()
-	defer r.stdinMu.Unlock()
-	if r.stdinClosed || r.proc == nil || r.proc.Stdin() == nil {
+func newRunningMayhemSubprocess(id uint64, proc MayhemRecognizerProcess, queueSize int, startedAt time.Time) *runningMayhemSubprocess {
+	if queueSize <= 0 {
+		queueSize = defaultMayhemSupervisorStdinQueueSize
+	}
+	return &runningMayhemSubprocess{
+		id:           id,
+		proc:         proc,
+		stdinCh:      make(chan []byte, queueSize),
+		stopNotifyCh: make(chan struct{}),
+		doneCh:       make(chan struct{}),
+		writerDoneCh: make(chan struct{}),
+		startedAt:    startedAt,
+	}
+}
+
+// enqueueLine 将单行协议字节非阻塞放入子进程有界写队列；队列满返回 errMayhemStdinQueueFull，绝不阻塞监管主循环。
+func (r *runningMayhemSubprocess) enqueueLine(line []byte) error {
+	if len(line) == 0 {
+		return nil
+	}
+	r.stdinQueueMu.Lock()
+	defer r.stdinQueueMu.Unlock()
+	if r.stdinQueueClosed || r.unhealthy.Load() {
 		return io.ErrClosedPipe
 	}
-	_, err := r.proc.Stdin().Write(line)
-	return err
+	select {
+	case r.stdinCh <- line:
+		return nil
+	default:
+		return errMayhemStdinQueueFull
+	}
 }
 
-func (r *runningMayhemSubprocess) writeCommand(cmd MayhemRecognizerCommand) error {
+func (r *runningMayhemSubprocess) enqueueCommand(cmd MayhemRecognizerCommand) error {
 	line, err := EncodeMayhemRecognizerLine(cmd)
 	if err != nil {
 		return err
 	}
-	return r.writeRawLine(line)
+	return r.enqueueLine(line)
+}
+
+// requestStopWrite 标记停机并关闭普通写队列，令专用写协程发送 stop 命令后关闭 stdin。
+func (r *runningMayhemSubprocess) requestStopWrite(stopLine []byte) {
+	r.stdinQueueMu.Lock()
+	if r.stdinQueueClosed {
+		r.stdinQueueMu.Unlock()
+		return
+	}
+	r.stdinQueueClosed = true
+	r.pendingStopLine = stopLine
+	close(r.stdinCh)
+	r.stdinQueueMu.Unlock()
+}
+
+// abortWriteQueue 立即中止写队列并丢弃未发出的 stop 缓存，供子进程崩溃或强杀路径使用。
+func (r *runningMayhemSubprocess) abortWriteQueue() {
+	r.stdinQueueMu.Lock()
+	if !r.stdinQueueClosed {
+		r.stdinQueueClosed = true
+		r.pendingStopLine = nil
+		close(r.stdinCh)
+	} else {
+		r.pendingStopLine = nil
+	}
+	r.stdinQueueMu.Unlock()
+}
+
+// notifyStopping 标记主动停机并解除退出事件投递阻塞。
+func (r *runningMayhemSubprocess) notifyStopping() {
+	r.stopRequested.Store(true)
+	r.stopNotifyOnce.Do(func() {
+		close(r.stopNotifyCh)
+	})
 }
 
 func (r *runningMayhemSubprocess) closeStdin() {
-	r.stdinMu.Lock()
-	defer r.stdinMu.Unlock()
-	if r.stdinClosed {
-		return
+	r.closeStdinOnce.Do(func() {
+		if r.proc != nil && r.proc.Stdin() != nil {
+			_ = r.proc.Stdin().Close()
+		}
+	})
+}
+
+func (r *runningMayhemSubprocess) killProcess() {
+	r.killOnce.Do(func() {
+		if r.exited.Load() || r.proc == nil {
+			return
+		}
+		_ = r.proc.Kill()
+	})
+}
+
+// markUnhealthyAndKill 将失活子进程标记为不可用并立即关闭 stdin 管道且强杀进程，打断阻塞中的写入。
+func (r *runningMayhemSubprocess) markUnhealthyAndKill(reason string) bool {
+	triggered := false
+	r.unhealthyOnce.Do(func() {
+		triggered = true
+		r.unhealthy.Store(true)
+		r.unhealthyReason.Store(reason)
+		r.abortWriteQueue()
+		r.closeStdin()
+		r.killProcess()
+	})
+	return triggered
+}
+
+// writeLineWithTimeout 在专用写协程内执行带超时看门狗的单次 stdin 写入；超时回调会关管道并强杀以解除阻塞。
+func (r *runningMayhemSubprocess) writeLineWithTimeout(line []byte, timeout time.Duration, onTimeout func()) error {
+	if r.proc == nil || r.proc.Stdin() == nil {
+		return io.ErrClosedPipe
 	}
-	r.stdinClosed = true
-	if r.proc != nil && r.proc.Stdin() != nil {
-		_ = r.proc.Stdin().Close()
+	var (
+		mu           sync.Mutex
+		finished     bool
+		timedOut     bool
+		callbackDone chan struct{}
+		timer        *time.Timer
+	)
+	if timeout > 0 {
+		callbackDone = make(chan struct{})
+		timer = time.AfterFunc(timeout, func() {
+			defer close(callbackDone)
+			defer recoverPanic("mayhem_recognizer_supervisor.stdin_timeout")
+			mu.Lock()
+			if finished {
+				mu.Unlock()
+				return
+			}
+			timedOut = true
+			mu.Unlock()
+			if onTimeout != nil {
+				onTimeout()
+			}
+		})
 	}
+	_, err := r.proc.Stdin().Write(line)
+	mu.Lock()
+	finished = true
+	wasTimedOut := timedOut
+	mu.Unlock()
+	if timer != nil && !timer.Stop() {
+		<-callbackDone
+	}
+	if wasTimedOut {
+		return errMayhemStdinWriteTimeout
+	}
+	return err
 }
 
 type mayhemProcExitEvent struct {
@@ -304,6 +448,12 @@ func NewMayhemRecognizerSupervisor(a *app, cfg *MayhemRecognizerSupervisorConfig
 	}
 	if c.StopGraceTimeout <= 0 {
 		c.StopGraceTimeout = defaultMayhemSupervisorStopGraceTimeout
+	}
+	if c.StdinQueueSize <= 0 {
+		c.StdinQueueSize = defaultMayhemSupervisorStdinQueueSize
+	}
+	if c.StdinWriteTimeout <= 0 {
+		c.StdinWriteTimeout = defaultMayhemSupervisorStdinWriteTimeout
 	}
 	if c.SyncPollInterval <= 0 {
 		c.SyncPollInterval = defaultMayhemSupervisorSyncPollInterval
@@ -537,10 +687,12 @@ func (s *MayhemRecognizerSupervisor) runLoop(ctx context.Context) {
 			s.mu.Unlock()
 			if changedSettings {
 				settingsCopy := decision.Settings
-				_ = inst.writeCommand(MayhemRecognizerCommand{
+				if err := inst.enqueueCommand(MayhemRecognizerCommand{
 					Cmd:      MayhemCmdSettings,
 					Settings: &settingsCopy,
-				})
+				}); errors.Is(err, errMayhemStdinQueueFull) {
+					s.markSubprocessStdinUnhealthy(inst, "stdin-queue-full")
+				}
 			}
 			return
 		}
@@ -605,12 +757,7 @@ func (s *MayhemRecognizerSupervisor) launchProcess(ctx context.Context, decision
 
 	s.mu.Lock()
 	s.nextInstID++
-	inst := &runningMayhemSubprocess{
-		id:        s.nextInstID,
-		proc:      proc,
-		doneCh:    make(chan struct{}),
-		startedAt: s.cfg.Now(),
-	}
+	inst := newRunningMayhemSubprocess(s.nextInstID, proc, s.cfg.StdinQueueSize, s.cfg.Now())
 	s.activeInst = inst
 	s.activeDecision = decision
 	s.lastSettings = decision.Settings
@@ -620,25 +767,30 @@ func (s *MayhemRecognizerSupervisor) launchProcess(ctx context.Context, decision
 	overlayEmit := s.overlayEmit
 	s.mu.Unlock()
 
-	// 先起 stdout 读取与 Wait 回收协程，避免子进程启动后写 ready 填满管道导致阻塞。
+	// 先起 stdout 读取与 Wait 回收协程，以及专用异步 stdin 写协程，确保 runLoop 永不阻塞于子进程管道 I/O。
 	go func() {
 		defer recoverPanic("mayhem_recognizer_supervisor.stdout_wait")
-		s.consumeStdoutAndWait(inst)
+		s.consumeStdoutAndWait(ctx, inst)
+	}()
+	go func() {
+		defer recoverPanic("mayhem_recognizer_supervisor.stdin_writer")
+		s.runStdinWriter(inst)
 	}()
 
-	// 按 M2 经 stdin 下发 init_catalog 分片与 start 命令（零临时文件）。
+	// 按 M2 将 init_catalog 分片与 start 命令投递进有界异步写队列（零临时文件，绝不阻塞主循环）。
 	abortLaunch := func(reason string, writeErr error) error {
+		inst.markUnhealthyAndKill(reason)
+		s.stopSpecificProcess(inst, reason)
 		s.mu.Lock()
 		if s.activeInst == inst {
 			s.activeInst = nil
 		}
 		s.mu.Unlock()
-		s.stopSpecificProcess(inst, reason)
 		return writeErr
 	}
 	for _, rawLine := range initLines {
-		if err := inst.writeRawLine(rawLine); err != nil {
-			return abortLaunch("init-catalog-write-failed", err)
+		if err := inst.enqueueLine(rawLine); err != nil {
+			return abortLaunch("init-catalog-queue-full", err)
 		}
 	}
 	settingsCopy := decision.Settings
@@ -651,8 +803,8 @@ func (s *MayhemRecognizerSupervisor) launchProcess(ctx context.Context, decision
 		OverlayEmit: overlayEmit,
 		Settings:    &settingsCopy,
 	}
-	if err := inst.writeCommand(startCmd); err != nil {
-		return abortLaunch("start-write-failed", err)
+	if err := inst.enqueueCommand(startCmd); err != nil {
+		return abortLaunch("start-queue-full", err)
 	}
 
 	s.recordLifecycleDiag("start", "ok", decision.GameIDHash, decision.ChampionID, map[string]any{
@@ -663,8 +815,74 @@ func (s *MayhemRecognizerSupervisor) launchProcess(ctx context.Context, decision
 	return nil
 }
 
-func (s *MayhemRecognizerSupervisor) consumeStdoutAndWait(inst *runningMayhemSubprocess) {
+// runStdinWriter 是单个子进程唯一的 stdin 写入协程，顺序消费有界队列并在写超时/失败时判失活走 Kill 路径。
+func (s *MayhemRecognizerSupervisor) runStdinWriter(inst *runningMayhemSubprocess) {
+	defer close(inst.writerDoneCh)
+	defer inst.closeStdin()
+
+	writeTimeout := s.cfg.StdinWriteTimeout
+	for line := range inst.stdinCh {
+		if inst.stopRequested.Load() || inst.unhealthy.Load() || inst.exited.Load() {
+			continue
+		}
+		err := inst.writeLineWithTimeout(line, writeTimeout, func() {
+			if inst.stopRequested.Load() {
+				inst.closeStdin()
+				inst.killProcess()
+				return
+			}
+			s.markSubprocessStdinUnhealthy(inst, "stdin-write-timeout")
+		})
+		if err != nil {
+			if !inst.stopRequested.Load() && !inst.exited.Load() {
+				if errors.Is(err, errMayhemStdinWriteTimeout) {
+					s.markSubprocessStdinUnhealthy(inst, "stdin-write-timeout")
+				} else {
+					s.markSubprocessStdinUnhealthy(inst, "stdin-write-failed")
+				}
+			}
+			return
+		}
+	}
+
+	inst.stdinQueueMu.Lock()
+	stopLine := inst.pendingStopLine
+	inst.pendingStopLine = nil
+	inst.stdinQueueMu.Unlock()
+
+	if len(stopLine) == 0 || inst.unhealthy.Load() || inst.exited.Load() {
+		return
+	}
+	stopWriteTimeout := s.cfg.StopGraceTimeout
+	if stopWriteTimeout <= 0 || (writeTimeout > 0 && writeTimeout < stopWriteTimeout) {
+		stopWriteTimeout = writeTimeout
+	}
+	_ = inst.writeLineWithTimeout(stopLine, stopWriteTimeout, func() {
+		inst.closeStdin()
+		inst.killProcess()
+	})
+}
+
+func (s *MayhemRecognizerSupervisor) markSubprocessStdinUnhealthy(inst *runningMayhemSubprocess, reason string) {
+	if inst == nil {
+		return
+	}
+	if !inst.markUnhealthyAndKill(reason) {
+		return
+	}
+	s.mu.RLock()
+	decision := s.activeDecision
+	s.mu.RUnlock()
+	s.recordLifecycleDiag("stdin_unhealthy", reason, decision.GameIDHash, decision.ChampionID, nil)
+}
+
+func (s *MayhemRecognizerSupervisor) consumeStdoutAndWait(loopCtx context.Context, inst *runningMayhemSubprocess) {
 	defer close(inst.doneCh)
+	defer func() {
+		inst.exited.Store(true)
+		inst.abortWriteQueue()
+		inst.closeStdin()
+	}()
 	if inst.proc != nil && inst.proc.Stdout() != nil {
 		reader := NewMayhemRecognizerLineReader(inst.proc.Stdout())
 		for {
@@ -696,10 +914,17 @@ func (s *MayhemRecognizerSupervisor) consumeStdoutAndWait(inst *runningMayhemSub
 	if inst.proc != nil {
 		inst.waitErr = inst.proc.Wait()
 	}
+	inst.exited.Store(true)
+	inst.abortWriteQueue()
+	inst.closeStdin()
 
-	select {
-	case s.exitCh <- mayhemProcExitEvent{inst: inst, err: inst.waitErr}:
-	default:
+	// 非主动停机退出时可靠投递退出事件至 runLoop（响应 stopNotifyCh 与 loopCtx.Done()，运行期不丢事件、关停期不泄漏协程）。
+	if !inst.stopRequested.Load() {
+		select {
+		case s.exitCh <- mayhemProcExitEvent{inst: inst, err: inst.waitErr}:
+		case <-inst.stopNotifyCh:
+		case <-loopCtx.Done():
+		}
 	}
 }
 
@@ -722,11 +947,13 @@ func (s *MayhemRecognizerSupervisor) handleSubprocessMessage(inst *runningMayhem
 			return
 		}
 		inst.readyReceived.Store(true)
-		s.mu.Lock()
-		if s.activeInst == inst {
-			s.state = MayhemRecognizerStateRunning
+		if !inst.stopRequested.Load() {
+			s.mu.Lock()
+			if s.activeInst == inst {
+				s.state = MayhemRecognizerStateRunning
+			}
+			s.mu.Unlock()
 		}
-		s.mu.Unlock()
 		s.recordLifecycleDiag("ready", "ok", decision.GameIDHash, decision.ChampionID, map[string]any{
 			"capture_engine":   truncateMayhemDiagString(msg.Ready.CaptureEngine),
 			"ocr_zh_available": msg.Ready.OCRZhAvailable,
@@ -740,6 +967,15 @@ func (s *MayhemRecognizerSupervisor) handleSubprocessMessage(inst *runningMayhem
 		// 第一版 M3：overlayEmit=false 时严格不向叠加窗或进程内 SSE 回调推送局内识别结果，只写诊断日志。
 		if !overlayEmit {
 			return
+		}
+		// 停机宽限期内拦截可见态推送，仅放行子进程临终主动发出的 Visible:false 并标记隐藏已发。
+		if inst.stopRequested.Load() {
+			if msg.State.Visible {
+				return
+			}
+			if !inst.finalHideEmitted.CompareAndSwap(false, true) {
+				return
+			}
 		}
 		if handler := currentMayhemInGameStateHandler(); handler != nil {
 			handler(MayhemInGameStateUpdate{
@@ -787,8 +1023,14 @@ func (s *MayhemRecognizerSupervisor) handleSubprocessDiag(ev MayhemRecognizerDia
 		return
 	}
 	sanitized["event"] = eventName
-	if _, exists := sanitized["game_id_hash"]; !exists && decision.GameIDHash != "" {
-		sanitized["game_id_hash"] = decision.GameIDHash
+	if rawHash, exists := sanitized["game_id_hash"]; !exists || strings.TrimSpace(fmt.Sprint(rawHash)) == "" {
+		if decision.GameIDHash != "" {
+			sanitized["game_id_hash"] = decision.GameIDHash
+		}
+	}
+	// T11-5：进局或重连初期子进程启动时若本人 ChampionID 尚未就绪（0），由主后端最新会话判定回填。
+	if int64FromAny(sanitized["champion_id"]) <= 0 && decision.ChampionID > 0 {
+		sanitized["champion_id"] = decision.ChampionID
 	}
 	if wm, ok := sanitized["window_mode"].(string); ok && wm != "" {
 		s.mu.Lock()
@@ -896,16 +1138,63 @@ func marshalBoundedMayhemTitleCache(cache *MayhemTitleCache) ([]byte, error) {
 	return cache.MarshalJSON()
 }
 
+// emitOverlayHideFallback 在 overlayEmit=true 时于停机/崩溃/退出路径补发恰好一次 Visible:false 隐藏兜底事件。
+func (s *MayhemRecognizerSupervisor) emitOverlayHideFallback(
+	inst *runningMayhemSubprocess,
+	decision MayhemRecognizerMatchDecision,
+	overlayEmit bool,
+	settings MayhemRecognizerSettings,
+	windowMode string,
+) {
+	if !overlayEmit || inst == nil {
+		return
+	}
+	if !inst.finalHideEmitted.CompareAndSwap(false, true) {
+		return
+	}
+	handler := currentMayhemInGameStateHandler()
+	if handler == nil {
+		return
+	}
+	if windowMode == "" {
+		windowMode = MayhemWindowModeUnknown
+	}
+	handler(MayhemInGameStateUpdate{
+		GameIDHash:  decision.GameIDHash,
+		ChampionID:  decision.ChampionID,
+		Patch:       decision.Patch,
+		WindowMode:  windowMode,
+		OverlayEmit: true,
+		Settings:    settings,
+		State: MayhemRecognizerStateEvent{
+			Type:    MayhemMsgState,
+			Visible: false,
+			Trigger: MayhemTriggerDisappear,
+		},
+	})
+}
+
 func (s *MayhemRecognizerSupervisor) stopActiveProcess(reason string) {
 	s.mu.Lock()
 	inst := s.activeInst
-	s.activeInst = nil
-	decision := s.activeDecision
 	s.mu.Unlock()
 	if inst == nil {
 		return
 	}
+	// T11-2：先发 stop 并在有限宽限期内保留 activeInst，确保子进程临终刷出的 metrics/diag/title_cache 被完整消费。
 	s.stopSpecificProcess(inst, reason)
+
+	s.mu.Lock()
+	if s.activeInst == inst {
+		s.activeInst = nil
+	}
+	decision := s.activeDecision
+	overlayEmit := s.overlayEmit
+	settings := s.lastSettings
+	windowMode := s.lastWindowMode
+	s.mu.Unlock()
+
+	s.emitOverlayHideFallback(inst, decision, overlayEmit, settings, windowMode)
 	s.recordLifecycleDiag("stop", reason, decision.GameIDHash, decision.ChampionID, nil)
 }
 
@@ -913,36 +1202,67 @@ func (s *MayhemRecognizerSupervisor) stopSpecificProcess(inst *runningMayhemSubp
 	if inst == nil {
 		return
 	}
-	inst.stopRequested.Store(true)
+	inst.notifyStopping()
 
-	// 在独立协程发送 stop 并关闭 stdin，防止子进程彻底卡死不读 stdin 时阻塞监管器进入 Kill 强杀回收路径。
-	go func() {
-		defer recoverPanic("mayhem_recognizer_supervisor.stop_write")
-		_ = inst.writeCommand(MayhemRecognizerCommand{
+	if !inst.unhealthy.Load() {
+		stopLine, err := EncodeMayhemRecognizerLine(MayhemRecognizerCommand{
 			Cmd:    MayhemCmdStop,
 			Reason: reason,
 		})
+		if err == nil {
+			inst.requestStopWrite(stopLine)
+		} else {
+			inst.abortWriteQueue()
+			inst.closeStdin()
+		}
+	} else {
+		inst.abortWriteQueue()
 		inst.closeStdin()
-	}()
-
-	// 先等待子进程优雅退出，超时强杀并继续等待 Wait 回收，彻底避免僵尸进程。
-	grace := time.NewTimer(s.cfg.StopGraceTimeout)
-	select {
-	case <-inst.doneCh:
-		grace.Stop()
-		return
-	case <-grace.C:
+		inst.killProcess()
 	}
 
-	if inst.proc != nil {
-		_ = inst.proc.Kill()
+	// 先在有限宽限期内等待子进程消费 stop、刷出临终指标并优雅退出；超时立即关闭管道、强杀并等待 Wait 回收。
+	graceTimeout := s.cfg.StopGraceTimeout
+	if inst.unhealthy.Load() {
+		graceTimeout = 0
 	}
-	killWait := time.NewTimer(2 * time.Second)
-	defer killWait.Stop()
+	exited := false
+	if graceTimeout > 0 {
+		grace := time.NewTimer(graceTimeout)
+		select {
+		case <-inst.doneCh:
+			grace.Stop()
+			exited = true
+		case <-grace.C:
+		}
+	} else {
+		select {
+		case <-inst.doneCh:
+			exited = true
+		default:
+		}
+	}
+
+	if !exited {
+		inst.abortWriteQueue()
+		inst.closeStdin()
+		inst.killProcess()
+
+		killWait := time.NewTimer(2 * time.Second)
+		select {
+		case <-inst.doneCh:
+		case <-killWait.C:
+		}
+		killWait.Stop()
+	}
+
+	// 确保专用 stdin 写协程也已彻底退出，避免任何 goroutine 泄漏。
+	writerWait := time.NewTimer(500 * time.Millisecond)
 	select {
-	case <-inst.doneCh:
-	case <-killWait.C:
+	case <-inst.writerDoneCh:
+	case <-writerWait.C:
 	}
+	writerWait.Stop()
 }
 
 func (s *MayhemRecognizerSupervisor) handleProcessExit(
@@ -960,7 +1280,20 @@ func (s *MayhemRecognizerSupervisor) handleProcessExit(
 	}
 	s.activeInst = nil
 	decision := s.activeDecision
+	overlayEmit := s.overlayEmit
+	settings := s.lastSettings
+	windowMode := s.lastWindowMode
 	s.mu.Unlock()
+
+	writerWait := time.NewTimer(200 * time.Millisecond)
+	select {
+	case <-ev.inst.writerDoneCh:
+	case <-writerWait.C:
+	}
+	writerWait.Stop()
+
+	// T11-2：overlayEmit=true 时，子进程崩溃或意外退出同样回调一次 Visible:false 隐藏兜底。
+	s.emitOverlayHideFallback(ev.inst, decision, overlayEmit, settings, windowMode)
 
 	if ev.inst.stopRequested.Load() {
 		clearBackoff()
@@ -968,14 +1301,24 @@ func (s *MayhemRecognizerSupervisor) handleProcessExit(
 		return
 	}
 
-	// 若子进程曾稳定存活超过健康窗口，清零之前的连续崩溃计数。
-	if ev.inst.readyReceived.Load() && s.cfg.Now().Sub(ev.inst.startedAt) >= s.cfg.HealthResetWindow {
+	// 若子进程曾稳定存活超过健康窗口且非 stdin 失活，清零之前的连续崩溃计数。
+	if ev.inst.readyReceived.Load() && !ev.inst.unhealthy.Load() && s.cfg.Now().Sub(ev.inst.startedAt) >= s.cfg.HealthResetWindow {
 		s.mu.Lock()
 		s.restartCount = 0
 		s.mu.Unlock()
 	}
 
-	s.handleStartOrCrashFailure(decision, "crash", ev.err, scheduleBackoff)
+	exitErr := ev.err
+	if ev.inst.unhealthy.Load() {
+		if reason, _ := ev.inst.unhealthyReason.Load().(string); reason != "" {
+			if exitErr != nil {
+				exitErr = fmt.Errorf("%s: %w", reason, exitErr)
+			} else {
+				exitErr = errors.New(reason)
+			}
+		}
+	}
+	s.handleStartOrCrashFailure(decision, "crash", exitErr, scheduleBackoff)
 }
 
 func (s *MayhemRecognizerSupervisor) handleStartOrCrashFailure(
@@ -1076,12 +1419,14 @@ func (s *MayhemRecognizerSupervisor) pollLiveClientGameTick(ctx context.Context)
 	if level < 0 {
 		level = 0
 	}
-	_ = inst.writeCommand(MayhemRecognizerCommand{
+	if err := inst.enqueueCommand(MayhemRecognizerCommand{
 		Cmd:         MayhemCmdGameTick,
 		GameTimeSec: gameTime,
 		Level:       level,
 		GameMode:    strings.TrimSpace(payload.GameData.GameMode),
-	})
+	}); errors.Is(err, errMayhemStdinQueueFull) {
+		s.markSubprocessStdinUnhealthy(inst, "stdin-queue-full")
+	}
 }
 
 func (s *MayhemRecognizerSupervisor) evaluateMatchDefault(ctx context.Context) MayhemRecognizerMatchDecision {
