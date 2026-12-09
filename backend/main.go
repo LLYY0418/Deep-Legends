@@ -655,7 +655,6 @@ func main() {
 			}
 		}
 	}()
-	mux := http.NewServeMux()
 	// Go 内置的 MIME 表里没有 .woff2，缺省会回落到按内容嗅探出的
 	// application/octet-stream。我们对所有响应都加了 X-Content-Type-Options: nosniff，
 	// 类型不对时浏览器有权拒绝加载字体，字标就会静默掉回退字体——而且这种问题
@@ -664,6 +663,83 @@ func main() {
 		closeDiagnosticStore(store)
 		log.Fatal(err)
 	}
+	mux := a.newLocalUIMux(webFS)
+	a.updates = newUpdateManager(version, a.storage, a.broadcastUpdateEvent)
+	a.updates.client = a.externalHTTPClient(a.updates.client)
+	a.updates.foregroundBusy = func() bool {
+		if a.riot == nil || a.riot.foreground == nil {
+			return false
+		}
+		s := a.riot.foreground
+		s.Lock()
+		defer s.Unlock()
+		return s.active > 0
+	}
+	a.updates.diagnostic = a.recordDiagnostic
+
+	listener, err := listenLocalUI(*listenAddress, *listenFallback)
+	if err != nil {
+		closeDiagnosticStore(store)
+		log.Fatal(err)
+	}
+	if tcpAddress, ok := listener.Addr().(*net.TCPAddr); !ok || !tcpAddress.IP.IsLoopback() {
+		_ = listener.Close()
+		closeDiagnosticStore(store)
+		log.Fatal("本地界面只能监听回环地址")
+	}
+	_, requestedPort, _ := net.SplitHostPort(*listenAddress)
+	actualPort := strconv.Itoa(listener.Addr().(*net.TCPAddr).Port)
+	a.recordDiagnostic(map[string]any{"event": "ui_listen_fallback", "fallback": *listenFallback && requestedPort != "0" && requestedPort != actualPort})
+	baseAddress := "http://" + listener.Addr().String()
+	address := baseAddress + "/?bootstrap=" + url.QueryEscape(token)
+	if *desktopMode {
+		if readyErr := writeDesktopReady(os.Stdout, baseAddress, address, token); readyErr != nil {
+			_ = listener.Close()
+			closeDiagnosticStore(store)
+			log.Fatal(readyErr)
+		}
+	}
+
+	runtimeContext, runtimeCancel := context.WithCancel(context.Background())
+	a.runtimeCancel = runtimeCancel
+	a.runtimeMetricsDone = make(chan struct{})
+	a.goSafe("backend_runtime_metrics", func() { defer close(a.runtimeMetricsDone); a.runBackendRuntimeMetrics(runtimeContext, nil, nil) })
+	a.goSafe("augment-catalog-warm", func() { a.warmAugmentCatalog(runtimeContext) })
+	if gameRunning, err := nativeLeagueGameProcessRunning(); err == nil && gameRunning {
+		a.updates.setUpdateGamePhase("InProgress")
+		a.updates.watchDetachedGame()
+	}
+	a.startApplicationBusiness(runtimeContext)
+	a.startPatchNotes(runtimeContext)
+	a.goSafe("client-autostart-startup", a.scanClientAutostart)
+	a.updates.Start()
+	if !*noBrowser && !*desktopMode {
+		go func() {
+			defer recoverPanic("main.main.3")
+
+			time.Sleep(250 * time.Millisecond)
+			if err := openBrowser(address); err != nil {
+				log.Printf("浏览器未能自动打开，请访问本地助手首页：%s (%v)", baseAddress, err)
+			}
+		}()
+	}
+
+	server := &http.Server{
+		Handler:           a.localUIHandler(listener, mux),
+		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       45 * time.Second,
+		WriteTimeout:      30 * time.Second,
+	}
+	log.Printf("Deep Legends %s 正在运行：%s", version, baseAddress)
+	if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		closeDiagnosticStore(store)
+		log.Fatal(err)
+	}
+}
+
+// newLocalUIMux 构建并注册本地界面的全部 HTTP 路由，供 main 启动与路由鉴权端到端测试共用。
+func (a *app) newLocalUIMux(webFS fs.FS) *http.ServeMux {
+	mux := http.NewServeMux()
 	// Content-based validators survive process restarts and change with the
 	// embedded asset, including development builds with fingerprint "dev".
 	staticFiles := newStaticAssetHandler(webFS)
@@ -808,77 +884,7 @@ func main() {
 	mux.HandleFunc("POST /api/client-launch", a.authorized(a.handleClientLaunch))
 	mux.HandleFunc("POST /api/quit", a.authorized(a.handleQuit))
 	a.registerUpdateRoutes(mux)
-	a.updates = newUpdateManager(version, a.storage, a.broadcastUpdateEvent)
-	a.updates.client = a.externalHTTPClient(a.updates.client)
-	a.updates.foregroundBusy = func() bool {
-		if a.riot == nil || a.riot.foreground == nil {
-			return false
-		}
-		s := a.riot.foreground
-		s.Lock()
-		defer s.Unlock()
-		return s.active > 0
-	}
-	a.updates.diagnostic = a.recordDiagnostic
-
-	listener, err := listenLocalUI(*listenAddress, *listenFallback)
-	if err != nil {
-		closeDiagnosticStore(store)
-		log.Fatal(err)
-	}
-	if tcpAddress, ok := listener.Addr().(*net.TCPAddr); !ok || !tcpAddress.IP.IsLoopback() {
-		_ = listener.Close()
-		closeDiagnosticStore(store)
-		log.Fatal("本地界面只能监听回环地址")
-	}
-	_, requestedPort, _ := net.SplitHostPort(*listenAddress)
-	actualPort := strconv.Itoa(listener.Addr().(*net.TCPAddr).Port)
-	a.recordDiagnostic(map[string]any{"event": "ui_listen_fallback", "fallback": *listenFallback && requestedPort != "0" && requestedPort != actualPort})
-	baseAddress := "http://" + listener.Addr().String()
-	address := baseAddress + "/?bootstrap=" + url.QueryEscape(token)
-	if *desktopMode {
-		if readyErr := writeDesktopReady(os.Stdout, baseAddress, address, token); readyErr != nil {
-			_ = listener.Close()
-			closeDiagnosticStore(store)
-			log.Fatal(readyErr)
-		}
-	}
-
-	runtimeContext, runtimeCancel := context.WithCancel(context.Background())
-	a.runtimeCancel = runtimeCancel
-	a.runtimeMetricsDone = make(chan struct{})
-	a.goSafe("backend_runtime_metrics", func() { defer close(a.runtimeMetricsDone); a.runBackendRuntimeMetrics(runtimeContext, nil, nil) })
-	a.goSafe("augment-catalog-warm", func() { a.warmAugmentCatalog(runtimeContext) })
-	if gameRunning, err := nativeLeagueGameProcessRunning(); err == nil && gameRunning {
-		a.updates.setUpdateGamePhase("InProgress")
-		a.updates.watchDetachedGame()
-	}
-	a.startApplicationBusiness(runtimeContext)
-	a.startPatchNotes(runtimeContext)
-	a.goSafe("client-autostart-startup", a.scanClientAutostart)
-	a.updates.Start()
-	if !*noBrowser && !*desktopMode {
-		go func() {
-			defer recoverPanic("main.main.3")
-
-			time.Sleep(250 * time.Millisecond)
-			if err := openBrowser(address); err != nil {
-				log.Printf("浏览器未能自动打开，请访问本地助手首页：%s (%v)", baseAddress, err)
-			}
-		}()
-	}
-
-	server := &http.Server{
-		Handler:           a.localUIHandler(listener, mux),
-		ReadHeaderTimeout: 5 * time.Second,
-		IdleTimeout:       45 * time.Second,
-		WriteTimeout:      30 * time.Second,
-	}
-	log.Printf("Deep Legends %s 正在运行：%s", version, baseAddress)
-	if err := server.Serve(listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		closeDiagnosticStore(store)
-		log.Fatal(err)
-	}
+	return mux
 }
 
 func (a *app) localUIHandler(listener net.Listener, mux http.Handler) http.Handler {

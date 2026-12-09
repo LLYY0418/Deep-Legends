@@ -858,16 +858,17 @@ test('R325 T56r1 #8：写入在途期间 A->B->A 快速切回再点立即反馈�
     await flushMicrotasks();
     assert.equal(h.d.querySelector('[data-mayhem-apply-status]').dataset.mayhemApplyStatus, 'idle');
 
-    // 3. 在写入仍在途时切回英雄 A (145) 并再次点击写入
+    // 3. 在写入仍在途时切回英雄 A (145)：自动恢复写入中（按钮禁用），重复触发 applyItemSets 仍复用同一在途请求
     h.liveData.currentChampionId = 145;
     h.liveData.players[0].championId = 145;
     h.target.championId = 145;
     h.render();
     const buttonA = h.d.querySelector('[data-mayhem-apply-item-sets]');
-    assert.equal(buttonA.disabled, false);
-    buttonA.click();
+    assert.equal(buttonA.disabled, true, '切回仍在途的 scope 时应自动恢复禁用写入按钮');
+    assert.equal(h.d.querySelector('[data-mayhem-apply-status]').dataset.mayhemApplyStatus, 'writing');
+    void h.w.deepLegendsMayhemLive.applyItemSets(145);
 
-    // 复用同一在途请求（不发第 2 次 POST），且立即给用户「正在写入…」反馈
+    // 复用同一在途请求（不发第 2 次 POST），且保持「正在写入…」反馈
     assert.equal(applyPostCount, 1, '同 scope_key 在途不重复发 POST');
     assert.equal(h.d.querySelector('[data-mayhem-apply-status]').dataset.mayhemApplyStatus, 'writing');
     assert.equal(h.d.querySelector('[data-mayhem-apply-item-sets]').disabled, true);
@@ -969,6 +970,96 @@ test('R325 T56r1 #8：style_cache 支持 TTL 过期重拉并在 deep-legends:may
     assert.equal(diagnostics.some((entry) => entry[0] === 'mayhem_item_sets_apply' && entry[2]?.errorKind === 'timeout'), true);
   } finally {
     Date.now = realNow;
+    h.close();
+  }
+});
+
+test('R325 T456r2 #2：写入在途期间 A->B->A 切回不点击即自动恢复写入中，请求完成后自动显示成功/失败结果', async () => {
+  let resolveApply;
+  let applyPostCount = 0;
+  const h = createLiveHarness({
+    fetchImpl: async (url) => {
+      if (url.includes('championId=145')) return createJsonResponse(sampleStylesPayload(2), 200);
+      if (url.includes('championId=86')) {
+        return createJsonResponse({
+          championId: 86,
+          patch: '16.23',
+          styles: [{
+            kind: 'topWinRate',
+            name: '回归基本功+无尽',
+            augments: [{ id: 2001, name: '回归基本功', iconPath: '/api/image?a=1', core: true }],
+            winRate: 0.551,
+            games: 15400,
+            coreItems: [3071],
+            starterItems: [],
+            boots: [],
+          }],
+        }, 200);
+      }
+      if (url === '/api/mayhem/item-sets/apply') {
+        applyPostCount += 1;
+        return new Promise((resolve) => { resolveApply = resolve; });
+      }
+      throw new Error(`unexpected ${url}`);
+    },
+  });
+
+  const switchChampion = (id) => {
+    h.liveData.currentChampionId = id;
+    h.liveData.players[0].championId = id;
+    h.target.championId = id;
+    h.render();
+  };
+
+  try {
+    // 1. 英雄 A (145) 点击写入，请求在途
+    h.render();
+    await flushMicrotasks();
+    h.d.querySelector('[data-mayhem-apply-item-sets]').click();
+    assert.equal(applyPostCount, 1);
+    assert.equal(h.d.querySelector('[data-mayhem-apply-status]').dataset.mayhemApplyStatus, 'writing');
+
+    // 2. 切到英雄 B (86)：B 为 idle 且按钮可点
+    switchChampion(86);
+    await flushMicrotasks();
+    assert.equal(h.d.querySelector('[data-mayhem-apply-status]').dataset.mayhemApplyStatus, 'idle');
+    assert.equal(h.d.querySelector('[data-mayhem-apply-item-sets]').disabled, false);
+
+    // 3. 在途期间切回英雄 A (145)，用户不点击：必须自动恢复为「写入中」且按钮禁用
+    switchChampion(145);
+    const buttonA = h.d.querySelector('[data-mayhem-apply-item-sets]');
+    assert.equal(buttonA.disabled, true, 'A->B->A 切回不点击也应恢复按钮禁用态');
+    assert.equal(buttonA.getAttribute('aria-busy'), 'true');
+    assert.equal(buttonA.textContent, '正在写入…');
+    assert.equal(h.d.querySelector('[data-mayhem-apply-status]').dataset.mayhemApplyStatus, 'writing');
+    assert.equal(h.d.querySelector('[data-mayhem-apply-status]').textContent, '正在写入商店方案…');
+    assert.equal(h.w.deepLegendsMayhemLive.getApplyState(145, h.liveData)?.status, 'writing');
+    assert.equal(applyPostCount, 1);
+
+    // 4. 原请求成功返回（全程未再点击）：结果必须展示而非被静默丢弃
+    resolveApply(createJsonResponse({
+      championId: 145,
+      written: [{ kind: 'topWinRate', title: '小蜜蜂+牙仙子 58.8%' }],
+    }, 200));
+    await flushMicrotasks();
+    assert.equal(h.d.querySelector('[data-mayhem-apply-status]').dataset.mayhemApplyStatus, 'success');
+    assert.match(h.d.querySelector('[data-mayhem-apply-status]').textContent, /已写入：小蜜蜂\+牙仙子 58\.8%/);
+    assert.equal(h.d.querySelector('[data-mayhem-apply-item-sets]').disabled, false);
+
+    // 5. 再次 A->B->A 不点击，验证失败结果（409）同样能恢复并反馈，不静默丢弃
+    h.d.querySelector('[data-mayhem-apply-item-sets]').click();
+    assert.equal(applyPostCount, 2);
+    switchChampion(86);
+    assert.equal(h.d.querySelector('[data-mayhem-apply-status]').dataset.mayhemApplyStatus, 'idle');
+    switchChampion(145);
+    assert.equal(h.d.querySelector('[data-mayhem-apply-status]').dataset.mayhemApplyStatus, 'writing');
+    assert.equal(h.d.querySelector('[data-mayhem-apply-item-sets]').disabled, true);
+    resolveApply(createJsonResponse({ error: 'clientUnavailable' }, 409));
+    await flushMicrotasks();
+    assert.equal(h.d.querySelector('[data-mayhem-apply-status]').dataset.mayhemApplyStatus, 'error');
+    assert.equal(h.d.querySelector('[data-mayhem-apply-status]').textContent, '写入失败：未连接客户端');
+    assert.equal(h.d.querySelector('[data-mayhem-apply-item-sets]').disabled, false);
+  } finally {
     h.close();
   }
 });

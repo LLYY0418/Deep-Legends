@@ -103,6 +103,7 @@
     let last_committed_lite_version = 0;
     let last_context = null;
     let mounted_container = null;
+    let last_assist_render_event = null;
     let disposed = false;
 
     function get_host() {
@@ -344,7 +345,8 @@
       let synced_version;
       if (is_shallow_merge_of(data, last_seen_data)) {
         synced_version = data_synced_lite_versions.get(last_seen_data) ?? last_committed_lite_version;
-      } else if (host_state?.liveLoading === true && host_state?.liveProgressSnapshot?.live !== data) {
+      } else if (host_state?.liveLoading === true && host_state?.liveProgressSnapshot?.live !== data
+        && !(last_seen_data && data === host_state?.live && !host_state?.liveProgressSnapshot)) {
         synced_version = last_committed_lite_version;
       } else {
         synced_version = Number(host_state?.liveLiteRequestVersion || 0);
@@ -634,7 +636,8 @@
       const raw_pct = Number(raw_team.percentile);
       const percentile = Number.isFinite(raw_pct) ? Math.max(0, Math.min(100, raw_pct)) : NaN;
       const score = Number(raw_team.score);
-      if (!tier && !label && !Number.isFinite(percentile)) return null;
+      // 严守数据准确性红线：percentile 缺失时绝不回退 50% 推断值，直接降级返回 null。
+      if (!Number.isFinite(percentile) || (!tier && !label)) return null;
 
       let duo = null;
       if (raw_team.duo && typeof raw_team.duo === "object") {
@@ -648,7 +651,7 @@
       return {
         tier,
         label: label || "中等",
-        percentile: Number.isFinite(percentile) ? percentile : 50,
+        percentile,
         score: Number.isFinite(score) ? score : 0,
         duo,
       };
@@ -1205,12 +1208,15 @@
       const current_block = `<div class="mayhem-cs-block" data-mayhem-cs-current><h4>当前英雄</h4>${current_body}</div>`;
 
       // 团队强度区块：梯度 + 档位 + 「强于 xx% 的阵容」+ 进度条 + 双人协同（不含五人贡献，不含预估胜率）。
-      let team_body = "";
+      // 当后端返回 team 为 null（self 无效、我方 5 人任一缺席或任一成员无排行数据）时整块不显示，不加任何解释或提示文字。
+      let team_block = "";
       if (insight_entry?.status === "error") {
         const error_copy = escape_html(insight_entry.message || "选人数据读取失败");
-        team_body = `<p class="mayhem-cs-error" data-mayhem-cs-error role="status">${error_copy}</p>`;
+        team_block = `<div class="mayhem-cs-block" data-mayhem-cs-team-strength><h4>团队强度</h4><p class="mayhem-cs-error" data-mayhem-cs-error role="status">${error_copy}</p></div>`;
       } else if (!insight_entry) {
-        team_body = '<p class="mayhem-cs-loading" role="status">正在评估阵容强度…</p>';
+        if (context.queryKey && self_id > 0 && context.teamIds.length >= MAX_TEAM_SIZE) {
+          team_block = '<div class="mayhem-cs-block" data-mayhem-cs-team-strength><h4>团队强度</h4><p class="mayhem-cs-loading" role="status">正在评估阵容强度…</p></div>';
+        }
       } else if (insight_entry.data?.team) {
         const team = insight_entry.data.team;
         const pct_clamped = Math.max(0, Math.min(100, Number(team.percentile) || 0));
@@ -1225,11 +1231,9 @@
           const delta_text = format_delta_percent(duo.delta);
           duo_html = `<div class="mayhem-cs-duo" data-mayhem-cs-duo><span class="mayhem-cs-duo-icons">${render_champion_icon(duo.championA, name_a, "small")}${render_champion_icon(duo.championB, name_b, "small")}</span><span class="mayhem-cs-duo-text">双人协同 · ${escape_html(name_a)} + ${escape_html(name_b)}</span><b class="mayhem-cs-duo-delta">${escape_html(delta_text)}</b></div>`;
         }
-        team_body = `<div class="mayhem-cs-team-strength"><div class="mayhem-cs-team-strength-main">${tier_html}<div class="mayhem-cs-team-strength-copy"><strong class="mayhem-cs-team-label ${tone}">${escape_html(team.label)}</strong><span class="mayhem-cs-team-pct">强于 <b>${pct_round}%</b> 的阵容</span></div></div><div class="mayhem-cs-meter"><div class="mayhem-cs-meter-track"><span class="mayhem-cs-meter-fill ${tone}" data-bar-width="${pct_clamped.toFixed(1)}" role="progressbar" aria-label="团队强度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct_round}"></span></div><div class="mayhem-cs-meter-scale"><span>弱</span><span>强</span></div></div></div>${duo_html}`;
-      } else {
-        team_body = '<p class="mayhem-cs-empty">暂无团队强度数据</p>';
+        const team_body = `<div class="mayhem-cs-team-strength"><div class="mayhem-cs-team-strength-main">${tier_html}<div class="mayhem-cs-team-strength-copy"><strong class="mayhem-cs-team-label ${tone}">${escape_html(team.label)}</strong><span class="mayhem-cs-team-pct">强于 <b>${pct_round}%</b> 的阵容</span></div></div><div class="mayhem-cs-meter"><div class="mayhem-cs-meter-track"><span class="mayhem-cs-meter-fill ${tone}" data-bar-width="${pct_clamped.toFixed(1)}" role="progressbar" aria-label="团队强度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct_round}"></span></div><div class="mayhem-cs-meter-scale"><span>弱</span><span>强</span></div></div></div>${duo_html}`;
+        team_block = `<div class="mayhem-cs-block" data-mayhem-cs-team-strength><h4>团队强度</h4>${team_body}</div>`;
       }
-      const team_block = `<div class="mayhem-cs-block" data-mayhem-cs-team-strength><h4>团队强度</h4>${team_body}</div>`;
 
       // 备选席 / 可选英雄卡更强提示：仅当 swaps 非空时展示第一项，swaps 为空时不渲染。
       const first_swap = insight_entry?.status === "ready" && Array.isArray(insight_entry.data?.swaps)
@@ -1337,7 +1341,7 @@
       notify_update("mayhem-champ-select");
     }
 
-    function on_assist_changed() {
+    function on_assist_changed(event) {
       if (disposed) return;
       const show_roster = is_roster_enabled();
       const show_panel = is_panel_enabled();
@@ -1349,6 +1353,22 @@
             remove_section_and_clear_cache(node);
           }
         }
+      }
+      // 若 mayhem-live 已挂接本模块并为同一开关切换事件触发过宿主重绘，跳过重复 host.renderLive，仅同步独立挂载容器。
+      const live_mod = get_live_module();
+      const handled_by_live = Boolean(
+        event && live_mod?.mountChampSelect === mount_champ_select && live_mod?.hasHandledAssistEvent?.(event),
+      );
+      if (handled_by_live) {
+        if (mounted_container && last_context) {
+          mounted_container.innerHTML = render(last_context.data, last_context.target);
+          apply_metric_bars(mounted_container);
+        }
+        return;
+      }
+      const host = get_host();
+      if (event && typeof host.renderLive === "function" && host.state?.live) {
+        last_assist_render_event = event;
       }
       notify_update("mayhem-assist");
     }
@@ -1413,6 +1433,7 @@
     function dispose() {
       if (disposed) return;
       disposed = true;
+      last_assist_render_event = null;
       abort_in_flight();
       root.removeEventListener?.("deep-legends:mayhem-assist-changed", on_assist_changed);
       root.removeEventListener?.("deep-legends:mayhem-data-changed", on_mayhem_data_changed);
@@ -1434,6 +1455,7 @@
       ensureInsight: ensure_insight,
       extractContext: extract_champ_select_context,
       applyMetricBars: apply_metric_bars,
+      hasHandledAssistEvent: (event) => !disposed && Boolean(event && last_assist_render_event === event),
       dispose,
     };
   }

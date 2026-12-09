@@ -7,9 +7,9 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"testing"
+	"testing/fstest"
 )
 
 // newR325ChampSelectInsightProvider 复用离线 r325 与 r307 夹具构造可完整执行 loadARAMKitRankings 与 fun-stats 的 provider。
@@ -134,6 +134,10 @@ func TestR325MayhemChampSelectInsightChampionsSwapsAndNoPredictedWinRate(t *test
 		t.Fatalf("unexpected ranks: 4=%d 22=%d 7=%d", payload.Champions["4"].Rank, payload.Champions["22"].Rank, payload.Champions["7"].Rank)
 	}
 
+	if payload.Team == nil {
+		t.Fatal("expected non-nil team strength for complete 5-member team with valid self")
+	}
+
 	// 校验 swaps：只含替换 self 后 score > currentTeam.Score 的项（157, 4, 804），严格降序，且不含更弱的 7。
 	// 804(49.53%) + duo(117, 804, +3.79%) 对分数加成后，score 高于当前队伍（self=22），应进入 swaps 且附带 Duo。
 	if len(payload.Swaps) != 3 {
@@ -197,10 +201,10 @@ func TestR325MayhemChampSelectInsightSelfZeroAndEdgeCases(t *testing.T) {
 	p := newR325ChampSelectInsightProvider(t, nil)
 	application := &app{champions: p}
 
-	t.Run("self为0或省略时swaps为空数组且champions覆盖team与bench", func(t *testing.T) {
+	t.Run("self为0或省略时team为null且swaps为空数组且champions覆盖team与bench", func(t *testing.T) {
 		for _, query := range []string{
-			"?team=22,86&self=0&bench=157,4",
-			"?team=22,86&bench=157,4",
+			"?team=145,86,22,117,51&self=0&bench=157,4",
+			"?team=145,86,22,117,51&bench=157,4",
 		} {
 			rec := httptest.NewRecorder()
 			application.handleMayhemChampSelectInsight(rec, httptest.NewRequest(http.MethodGet, "/api/mayhem/champ-select-insight"+query, nil))
@@ -208,6 +212,9 @@ func TestR325MayhemChampSelectInsightSelfZeroAndEdgeCases(t *testing.T) {
 				t.Fatalf("query=%q status=%d body=%s", query, rec.Code, rec.Body.String())
 			}
 			body := rec.Body.String()
+			if !strings.Contains(body, `"team":null`) {
+				t.Fatalf("query=%q expected team:null in JSON, got %s", query, body)
+			}
 			if !strings.Contains(body, `"swaps":[]`) {
 				t.Fatalf("query=%q expected empty swaps array in JSON, got %s", query, body)
 			}
@@ -215,7 +222,10 @@ func TestR325MayhemChampSelectInsightSelfZeroAndEdgeCases(t *testing.T) {
 			if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
 				t.Fatal(err)
 			}
-			for _, id := range []string{"22", "86", "157", "4"} {
+			if payload.Team != nil {
+				t.Fatalf("query=%q expected nil Team, got %+v", query, payload.Team)
+			}
+			for _, id := range []string{"145", "86", "22", "117", "51", "157", "4"} {
 				if _, ok := payload.Champions[id]; !ok {
 					t.Fatalf("query=%q missing champion %s", query, id)
 				}
@@ -244,13 +254,16 @@ func TestR325MayhemChampSelectInsightSelfZeroAndEdgeCases(t *testing.T) {
 
 	t.Run("bench重复强英雄只生成一条swap", func(t *testing.T) {
 		rec := httptest.NewRecorder()
-		application.handleMayhemChampSelectInsight(rec, httptest.NewRequest(http.MethodGet, "/api/mayhem/champ-select-insight?team=22,86&self=22&bench=157,157,4", nil))
+		application.handleMayhemChampSelectInsight(rec, httptest.NewRequest(http.MethodGet, "/api/mayhem/champ-select-insight?team=145,86,22,117,51&self=22&bench=157,157,4", nil))
 		if rec.Code != http.StatusOK {
 			t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
 		}
 		var payload MayhemChampSelectInsight
 		if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
 			t.Fatal(err)
+		}
+		if payload.Team == nil {
+			t.Fatal("expected non-nil team for complete 5-member team")
 		}
 		if len(payload.Swaps) != 2 || payload.Swaps[0].ChampionID != 157 || payload.Swaps[1].ChampionID != 4 {
 			t.Fatalf("expected deduplicated swaps [157, 4], got %+v", payload.Swaps)
@@ -292,13 +305,16 @@ func TestR325MayhemChampSelectInsightUpstreamErrors(t *testing.T) {
 		application := &app{champions: p}
 
 		rec := httptest.NewRecorder()
-		application.handleMayhemChampSelectInsight(rec, httptest.NewRequest(http.MethodGet, "/api/mayhem/champ-select-insight?team=22,117&self=22&bench=804", nil))
+		application.handleMayhemChampSelectInsight(rec, httptest.NewRequest(http.MethodGet, "/api/mayhem/champ-select-insight?team=145,86,22,117,51&self=22&bench=804", nil))
 		if rec.Code != http.StatusOK {
 			t.Fatalf("expected graceful degradation 200 without fun-stats, got %d body=%s", rec.Code, rec.Body.String())
 		}
 		var payload MayhemChampSelectInsight
 		if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
 			t.Fatal(err)
+		}
+		if payload.Team == nil || payload.Team.Duo != nil {
+			t.Fatalf("unexpected degraded team result: %+v", payload.Team)
 		}
 		if len(payload.Swaps) != 1 || payload.Swaps[0].ChampionID != 804 || payload.Swaps[0].Team.Duo != nil {
 			t.Fatalf("unexpected degraded swap result: %+v", payload.Swaps)
@@ -363,18 +379,92 @@ func TestR325MayhemChampSelectInsightUnknownSelfReturnsEmptySwapsAndZeroRank(t *
 	})
 }
 
-func TestR325MayhemChampSelectInsightRouteAndAuthEndToEnd(t *testing.T) {
-	// 1. 校验 main.go 真实注册了 GET /api/mayhem/champ-select-insight 且挂载 a.authorized 鉴权中间件。
-	mainSrc, err := os.ReadFile("main.go")
-	if err != nil {
-		t.Fatal(err)
-	}
-	const wantRouteLine = `mux.HandleFunc("GET /api/mayhem/champ-select-insight", a.authorized(a.handleMayhemChampSelectInsight))`
-	if !strings.Contains(string(mainSrc), wantRouteLine) {
-		t.Fatalf("main.go missing exact route registration: %s", wantRouteLine)
+func TestR325MayhemChampSelectInsightTeamDegradesToNull(t *testing.T) {
+	p := newR325ChampSelectInsightProvider(t, nil)
+	application := &app{champions: p}
+
+	cases := []struct {
+		name          string
+		query         string
+		wantChampions []string
+	}{
+		{
+			name:          "self为0即使我方5人满编也返回team=null",
+			query:         "?team=145,86,22,117,51&self=0&bench=157,4",
+			wantChampions: []string{"145", "86", "22", "117", "51", "157", "4"},
+		},
+		{
+			name:          "我方4人缺席1人返回team=null",
+			query:         "?team=145,86,22,117&self=145&bench=157",
+			wantChampions: []string{"145", "86", "22", "117", "157"},
+		},
+		{
+			name:          "我方仅1人缺席4人返回team=null",
+			query:         "?team=145&self=145&bench=157",
+			wantChampions: []string{"145", "157"},
+		},
+		{
+			name:          "含重复成员去重后不足5人返回team=null",
+			query:         "?team=145,145,86,22,117&self=145&bench=157",
+			wantChampions: []string{"145", "86", "22", "117", "157"},
+		},
+		{
+			name:          "我方5人含无排行数据队友返回team=null",
+			query:         "?team=145,86,22,117,99999&self=145&bench=157",
+			wantChampions: []string{"145", "86", "22", "117", "157"},
+		},
+		{
+			name:          "我方5人含无排行数据self返回team=null",
+			query:         "?team=145,86,22,117,99999&self=99999&bench=157",
+			wantChampions: []string{"145", "86", "22", "117", "157"},
+		},
+		{
+			name:          "self不在我方阵容中返回team=null",
+			query:         "?team=145,86,22,117,51&self=157&bench=4",
+			wantChampions: []string{"145", "86", "22", "117", "51", "157", "4"},
+		},
 	}
 
-	// 2. 启动真实回环 HTTP 服务，挂载与 main.go 一致的路由与 localUIHandler + authorized 中间件链。
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			application.handleMayhemChampSelectInsight(rec, httptest.NewRequest(http.MethodGet, "/api/mayhem/champ-select-insight"+tc.query, nil))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status=%d want 200 body=%s", rec.Code, rec.Body.String())
+			}
+			body := rec.Body.String()
+			var raw map[string]any
+			if err := json.Unmarshal(rec.Body.Bytes(), &raw); err != nil {
+				t.Fatal(err)
+			}
+			teamVal, hasTeamKey := raw["team"]
+			if !hasTeamKey || teamVal != nil {
+				t.Fatalf("expected explicit JSON \"team\":null, got hasKey=%v val=%#v body=%s", hasTeamKey, teamVal, body)
+			}
+			var payload MayhemChampSelectInsight
+			if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+				t.Fatal(err)
+			}
+			if payload.Team != nil {
+				t.Fatalf("expected payload.Team == nil, got %+v", payload.Team)
+			}
+			if len(payload.Swaps) != 0 || !strings.Contains(body, `"swaps":[]`) {
+				t.Fatalf("degraded team must return empty swaps array, got %s", body)
+			}
+			for _, id := range tc.wantChampions {
+				if _, ok := payload.Champions[id]; !ok {
+					t.Fatalf("expected known champion %s to remain populated, got %+v", id, payload.Champions)
+				}
+			}
+			if _, exists := payload.Champions["99999"]; exists {
+				t.Fatal("unknown champion 99999 must not appear in champions")
+			}
+		})
+	}
+}
+
+func TestR325MayhemChampSelectInsightRouteAndAuthEndToEnd(t *testing.T) {
+	// 通过 main.go 真实路由构建函数 newLocalUIMux 与 localUIHandler 中间件链启动回环 HTTP 服务做端到端测试。
 	p := newR325ChampSelectInsightProvider(t, nil)
 	application := &app{
 		champions: p,
@@ -384,14 +474,15 @@ func TestR325MayhemChampSelectInsightRouteAndAuthEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /api/mayhem/champ-select-insight", application.authorized(application.handleMayhemChampSelectInsight))
+	mux := application.newLocalUIMux(fstest.MapFS{
+		"index.html": {Data: []byte("<!doctype html>")},
+	})
 	srv := &http.Server{Handler: application.localUIHandler(listener, mux)}
 	go func() { _ = srv.Serve(listener) }()
 	defer srv.Close()
 
 	baseURL := "http://" + listener.Addr().String()
-	endpoint := baseURL + "/api/mayhem/champ-select-insight?team=145,86&self=145&bench=157"
+	endpoint := baseURL + "/api/mayhem/champ-select-insight?team=145,86,22,117,51&self=145&bench=157"
 	httpClient := &http.Client{}
 
 	t.Run("未鉴权请求被拒绝返回401", func(t *testing.T) {
@@ -421,7 +512,7 @@ func TestR325MayhemChampSelectInsightRouteAndAuthEndToEnd(t *testing.T) {
 		}
 	})
 
-	t.Run("携带合法X-Local-Token返回200并含rank与swaps", func(t *testing.T) {
+	t.Run("携带合法X-Local-Token返回200并含team与rank与swaps", func(t *testing.T) {
 		req, err := http.NewRequest(http.MethodGet, endpoint, nil)
 		if err != nil {
 			t.Fatal(err)
@@ -448,6 +539,9 @@ func TestR325MayhemChampSelectInsightRouteAndAuthEndToEnd(t *testing.T) {
 		}
 		if payload.Patch != "26.23" || payload.Champions["157"].Rank != 1 || payload.Champions["145"].Rank != 103 {
 			t.Fatalf("unexpected e2e insight payload: %+v", payload)
+		}
+		if payload.Team == nil || payload.Team.Tier == "" {
+			t.Fatalf("expected non-nil team strength for 5-member team, got %+v", payload.Team)
 		}
 		if len(payload.Swaps) != 1 || payload.Swaps[0].ChampionID != 157 {
 			t.Fatalf("unexpected e2e swaps: %+v", payload.Swaps)

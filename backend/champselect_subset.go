@@ -214,6 +214,13 @@ func (a *app) readChampSelectSubsetIDsAt(ctx context.Context, client *LCUClient,
 		s.subsetDiscovered = false
 		s.subsetFailCount = 0
 		s.subsetRetryAfter = time.Time{}
+	} else if s.subsetGameID != 0 && session.GameID == 0 {
+		// 上一局非零 GameID 切入新选人会话初期（GameID=0）：视为新一局，重置负缓存、端点与退避状态。
+		s.subsetGameID = 0
+		s.subsetEndpoint = ""
+		s.subsetDiscovered = false
+		s.subsetFailCount = 0
+		s.subsetRetryAfter = time.Time{}
 	} else if session.GameID != 0 && s.subsetGameID != session.GameID {
 		// 切换至新对局：清除旧局退避状态，若先前负缓存则允许新局重新探测。
 		s.subsetGameID = session.GameID

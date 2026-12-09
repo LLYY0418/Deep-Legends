@@ -723,6 +723,120 @@ func TestR325ChampSelectSubsetTransientBackoffNotFoundAndGameIDTransition(t *tes
 			})
 		}
 	})
+
+	t.Run("上一局非零GameID切入新会话初期GameID为0_重置状态不沿用负缓存且临时失败正确退避", func(t *testing.T) {
+		t.Run("上一局404负缓存后新会话GameID为0必须重探拿到子集", func(t *testing.T) {
+			var mu sync.Mutex
+			mode := "404"
+			var probeCalls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				curMode := mode
+				mu.Unlock()
+				switch r.URL.Path {
+				case "/help":
+					io.WriteString(w, `{}`)
+				case champSelectSubsetPaths[0]:
+					probeCalls.Add(1)
+					if curMode == "404" {
+						http.NotFound(w, r)
+						return
+					}
+					io.WriteString(w, `[145,99]`)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+
+			client := &LCUClient{baseURL: server.URL, token: "fixture", http: server.Client()}
+			a := &app{}
+			t0 := time.Date(2026, 12, 8, 12, 15, 0, 0, time.UTC)
+
+			// 上一局（非零 GameID）明确 404 写入负缓存。
+			prevSession := lcuChampSelectSession{GameID: 32520, AllowSubsetChampionPicks: true}
+			ids, resolved := a.readChampSelectSubsetIDsAt(context.Background(), client, prevSession, t0)
+			if !resolved || len(ids) != 0 || probeCalls.Load() != 1 {
+				t.Fatalf("prev game 404: ids=%v resolved=%v calls=%d", ids, resolved, probeCalls.Load())
+			}
+
+			// 切入新会话初期 GameID=0 且服务端可用：必须视为新一局重置状态，不得沿用上一局负缓存。
+			mu.Lock()
+			mode = "ok"
+			mu.Unlock()
+			newEarlySession := lcuChampSelectSession{GameID: 0, AllowSubsetChampionPicks: true}
+			ids, resolved = a.readChampSelectSubsetIDsAt(context.Background(), client, newEarlySession, t0.Add(500*time.Millisecond))
+			if !resolved || !reflect.DeepEqual(ids, []int64{145, 99}) || probeCalls.Load() != 2 {
+				t.Fatalf("GameID 32520->0 must reset negative cache and reprobe: ids=%v resolved=%v calls=%d", ids, resolved, probeCalls.Load())
+			}
+		})
+
+		t.Run("上一局非零GameID后新会话GameID为0临时500必须退避并在到期或转非零时恢复", func(t *testing.T) {
+			var mu sync.Mutex
+			mode := "ok_prev"
+			var helpCalls atomic.Int32
+			var probeCalls atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				curMode := mode
+				mu.Unlock()
+				switch r.URL.Path {
+				case "/help":
+					helpCalls.Add(1)
+					io.WriteString(w, `{}`)
+				case champSelectSubsetPaths[0]:
+					probeCalls.Add(1)
+					switch curMode {
+					case "ok_prev":
+						io.WriteString(w, `[145,22]`)
+					case "500":
+						w.WriteHeader(http.StatusInternalServerError)
+					default:
+						io.WriteString(w, `[145,157]`)
+					}
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+
+			client := &LCUClient{baseURL: server.URL, token: "fixture", http: server.Client()}
+			a := &app{}
+			t0 := time.Date(2026, 12, 8, 12, 20, 0, 0, time.UTC)
+
+			// 1. 上一局非零 GameID 成功发现并读取子集。
+			prevSession := lcuChampSelectSession{GameID: 32521, AllowSubsetChampionPicks: true}
+			ids, resolved := a.readChampSelectSubsetIDsAt(context.Background(), client, prevSession, t0)
+			if !resolved || !reflect.DeepEqual(ids, []int64{145, 22}) || probeCalls.Load() != 1 {
+				t.Fatalf("prev game ok: ids=%v resolved=%v calls=%d", ids, resolved, probeCalls.Load())
+			}
+
+			// 2. 切入新会话初期 GameID=0 且遭遇临时 500：重置 subsetGameID=0 并记录首次退避(1s)。
+			mu.Lock()
+			mode = "500"
+			mu.Unlock()
+			newEarlySession := lcuChampSelectSession{GameID: 0, AllowSubsetChampionPicks: true}
+			ids, resolved = a.readChampSelectSubsetIDsAt(context.Background(), client, newEarlySession, t0.Add(time.Second))
+			if resolved || len(ids) != 0 || probeCalls.Load() != 2 || helpCalls.Load() != 2 {
+				t.Fatalf("GameID 32521->0 first 500: ids=%v resolved=%v probe=%d help=%d", ids, resolved, probeCalls.Load(), helpCalls.Load())
+			}
+
+			// 3. 退避期内(+200ms)再次调用 GameID=0：必须跳过，不得每次重探 /help 与候选路径。
+			ids, resolved = a.readChampSelectSubsetIDsAt(context.Background(), client, newEarlySession, t0.Add(time.Second+200*time.Millisecond))
+			if resolved || len(ids) != 0 || probeCalls.Load() != 2 || helpCalls.Load() != 2 {
+				t.Fatalf("GameID=0 during backoff must skip reprobe: ids=%v resolved=%v probe=%d help=%d", ids, resolved, probeCalls.Load(), helpCalls.Load())
+			}
+
+			// 4. 退避到期(+1s)且服务端恢复 200：重试成功拿到新子集。
+			mu.Lock()
+			mode = "ok_new"
+			mu.Unlock()
+			ids, resolved = a.readChampSelectSubsetIDsAt(context.Background(), client, newEarlySession, t0.Add(2*time.Second))
+			if !resolved || !reflect.DeepEqual(ids, []int64{145, 157}) || probeCalls.Load() != 3 {
+				t.Fatalf("GameID=0 after backoff recovery: ids=%v resolved=%v probe=%d", ids, resolved, probeCalls.Load())
+			}
+		})
+	})
 }
 
 func TestR325CachedGameplayLiveRefreshesAndPreservesSubset(t *testing.T) {
