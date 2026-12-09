@@ -269,13 +269,18 @@ func mayhemQueryMonitorInfo(hwnd uintptr) (MayhemWindowRect, uint32, bool) {
 	return monRect, monDPI, hasMon
 }
 
-func mayhemQueryD3DFullscreen() bool {
+// mayhemQueryD3DFullscreen 只读查询 Windows Shell 用户通知状态，返回 (是否 D3D 独占全屏, SHQUNS 结果是否明确可用)。
+// 仅当 SHQueryUserNotificationState 存在且返回 S_OK (hr == 0) 时 qunsKnown 为 true。
+func mayhemQueryD3DFullscreen() (d3dExclusive bool, qunsKnown bool) {
 	if mayhemQUNS.Find() != nil {
-		return false
+		return false, false
 	}
 	var state uint32
 	hr, _, _ := mayhemQUNS.Call(uintptr(unsafe.Pointer(&state)))
-	return hr == 0 && state == mayhemQUNSRunningD3DFullScreen
+	if hr != 0 {
+		return false, false
+	}
+	return state == mayhemQUNSRunningD3DFullScreen, true
 }
 
 func nativeProbeLeagueClientWindow() (MayhemClientWindow, bool) {
@@ -347,8 +352,8 @@ func nativeProbeLeagueGameWindow() (MayhemGameWindow, bool) {
 				dip, scale = ScaleMayhemRectToDIPOnMonitor(phys, monRect, dpi)
 			}
 		}
-		d3dExclusive := mayhemQueryD3DFullscreen()
-		mode, modeRaw, exclusive := ClassifyMayhemGameWindowMode(
+		d3dExclusive, qunsKnown := mayhemQueryD3DFullscreen()
+		mode, modeRaw, exclusive, heuristic := ClassifyMayhemGameWindowMode(
 			phys,
 			monRect,
 			uint32(styleRaw),
@@ -356,6 +361,7 @@ func nativeProbeLeagueGameWindow() (MayhemGameWindow, bool) {
 			iconic != 0,
 			fg == hwnd,
 			d3dExclusive,
+			qunsKnown,
 		)
 
 		result = MayhemGameWindow{
@@ -371,6 +377,8 @@ func nativeProbeLeagueGameWindow() (MayhemGameWindow, bool) {
 			WindowMode:          mode,
 			WindowModeRaw:       modeRaw,
 			ExclusiveFullscreen: exclusive,
+			QUNSKnown:           qunsKnown,
+			ExclusiveHeuristic:  heuristic,
 		}
 		found = true
 	})

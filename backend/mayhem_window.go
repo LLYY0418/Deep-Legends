@@ -66,9 +66,10 @@ func (r MayhemWindowRect) AspectRatio() float64 {
 }
 
 // MayhemClientWindow 描述 LeagueClientUx（RCLIENT）窗口的只读探测结果，供 T13 选人叠加复用。
-// ClientRect 始终保持约定的物理像素坐标（与 W3 §3.2 SSE clientRect / Electron screenToDipRect 一致）；
-// ClientRectDip 为按窗口所在显示器物理原点与有效 DPI 换算的 DIP 坐标；
-// 多屏异 DPI 下叠加窗定位统一以 ClientRect（物理像素）+ Electron screenToDipRect 为准。
+// ClientRect 始终保持屏幕物理像素坐标；T13 组装 SSE clientRect 时必须严格只透传 ClientRect（物理像素），
+// 交由 Electron screen.screenToDipRect(null, ...) 按系统真实多屏拓扑换算。
+// ClientRectDip 仅以所在单显示器物理原点 MonitorRect.(X,Y) 与有效 DPI 估算 DIP（在左/上异 DPI 副屏或主屏非 100% 拓扑下，
+// 原点并非系统虚拟桌面真实 DIP 原点，仅供单屏/同原点参考，不得直接作为跨屏叠加窗定位坐标）。
 type MayhemClientWindow struct {
 	Found         bool             `json:"found"`
 	Visible       bool             `json:"visible"`
@@ -82,8 +83,9 @@ type MayhemClientWindow struct {
 }
 
 // MayhemGameWindow 描述英雄联盟对局窗口（League of Legends.exe）的只读探测结果，供 T11 识别器与 runtime-state 复用。
-// ClientRect 始终保持约定的物理像素坐标（供 T11 BitBlt 截屏与 W3 §3.2 SSE gameRect）；
-// ClientRectDip 为按窗口所在显示器物理原点与有效 DPI 换算的 DIP 坐标。
+// ClientRect 始终保持屏幕物理像素坐标（供 T11 BitBlt 截屏与 T13 SSE gameRect，交由 Electron screenToDipRect 换算）；
+// ClientRectDip 仅以所在单显示器物理原点 MonitorRect.(X,Y) 与有效 DPI 估算，左/上异 DPI 副屏或主屏非 100% 下原点并非真实虚拟桌面 DIP 原点。
+// QUNSKnown 表示 SHQueryUserNotificationState 是否返回了明确结果；ExclusiveHeuristic 表示 ExclusiveFullscreen 仅在 SHQUNS 不可用时由 WS_EX_TOPMOST 启发式得出。
 // 探测严格限制为只读 Win32 窗口 API 与 Toolhelp32 进程名枚举，严禁对游戏进程执行 OpenProcess、读内存或注入。
 type MayhemGameWindow struct {
 	Found               bool             `json:"found"`
@@ -98,6 +100,8 @@ type MayhemGameWindow struct {
 	WindowMode          string           `json:"windowMode"`
 	WindowModeRaw       int              `json:"windowModeRaw"`
 	ExclusiveFullscreen bool             `json:"exclusiveFullscreen"`
+	QUNSKnown           bool             `json:"qunsKnown,omitempty"`
+	ExclusiveHeuristic  bool             `json:"exclusiveHeuristic,omitempty"`
 }
 
 // 平台窗口探测入口变量，默认指向各平台原生实现（*_windows.go / *_other.go），便于跨平台单元测试注入。
@@ -181,11 +185,13 @@ func normalizeMayhemDPI(dpi uint32) (uint32, float64) {
 	return dpi, float64(dpi) / float64(MayhemStandardDPI)
 }
 
-// ScaleMayhemRectToDIPOnMonitor 以窗口所在显示器的有效 DPI 和该显示器物理原点为基准，
-// 将物理像素矩形换算为 DIP 矩形，同时返回该显示器的缩放倍率。
-// 相对显示器原点的偏移与宽高按所在显示器 DPI 缩放并叠加回该显示器原点，避免异 DPI 副屏
-// （例如主屏 100% 1920x1080 + 右副屏 200% 4K，副屏物理起点 X=1920）直接用 phys.X/scale 导致原点错移。
-// 当 monitorRect 无效时退化为以 (0, 0) 为原点换算；多屏复杂拓扑下 Electron 定位仍应以物理像素 ClientRect + screenToDipRect 为准。
+// ScaleMayhemRectToDIPOnMonitor 以窗口所在单显示器的物理像素原点 monitorRect.(X,Y) 与该显示器有效 DPI 为基准，
+// 仅对窗口相对所在显示器的偏移与宽高做缩放估算，同时返回该显示器的缩放倍率。
+// 局限说明（R1-T9-3）：该局部估算仅在「主屏 100% 位于 (0,0) 且副屏紧邻正右/正下方」时与系统全局虚拟桌面 DIP 原点重合；
+// 在左/上异 DPI 副屏（例如左副屏 150% 物理起点 -2880、系统真实 DIP 起点 -1920）或主屏非 100% 拓扑下，
+// 返回的 X/Y 仍锚定物理原点而非真实虚拟桌面 DIP 原点。
+// 当 monitorRect 无效时退化为以 (0, 0) 为原点换算；T13 集成向 SSE 透传 clientRect/gameRect 时，
+// 必须严格只传物理像素 ClientRect，交由 Electron screen.screenToDipRect(null, ...) 按系统拓扑换算。
 func ScaleMayhemRectToDIPOnMonitor(phys, monitorRect MayhemWindowRect, monitorDPI uint32) (MayhemWindowRect, float64) {
 	_, scale := normalizeMayhemDPI(monitorDPI)
 	if !phys.Valid() {
@@ -222,35 +228,42 @@ func MayhemClientWindowAspectValid(rect MayhemWindowRect) bool {
 }
 
 // ClassifyMayhemGameWindowMode 根据只读 Win32 窗口几何、样式与 Shell D3D 独占全屏信号推算游戏窗口模式。
-func ClassifyMayhemGameWindowMode(clientRect, monitorRect MayhemWindowRect, style, exStyle uint32, minimized, foreground, d3dExclusive bool) (mode string, raw int, exclusive bool) {
+// 独占全屏判定顺序（R1-T9-2）：
+//  1. 窗口最小化、客户区无效或不在前台时绝不判独占（最小化/无效返回 unknown，后台未最小化按几何/样式判 borderless 或 windowed）；
+//  2. SHQueryUserNotificationState 明确给出结果（qunsKnown=true）时以它为准：
+//     foreground && d3dExclusive 判独占全屏（heuristic=false）；d3dExclusive=false 明确非独占，即使带 WS_EX_TOPMOST 也不判独占；
+//  3. 仅当 SHQUNS 不可用（qunsKnown=false）且游戏窗在前台未最小化、无标题栏/可调边框且铺满显示器时，
+//     才启用 coversMonitor && WS_EX_TOPMOST 启发式判独占并置 heuristic=true，供上层与 LCU 配置冲突时以 LCU 为准。
+func ClassifyMayhemGameWindowMode(clientRect, monitorRect MayhemWindowRect, style, exStyle uint32, minimized, foreground, d3dExclusive, qunsKnown bool) (mode string, raw int, exclusive bool, heuristic bool) {
 	if minimized || !clientRect.Valid() {
-		return MayhemWindowModeUnknown, MayhemWindowModeRawUnknown, false
+		return MayhemWindowModeUnknown, MayhemWindowModeRawUnknown, false, false
 	}
-	// Windows Shell 报告当前前台应用运行在 D3D 独占全屏，且游戏窗口正是前台窗口。
-	if d3dExclusive && foreground {
-		return MayhemWindowModeFullscreen, MayhemWindowModeRawFullscreen, true
+	// 规则 ① & ②：游戏窗在前台未最小化，且 Windows Shell 明确报告当前前台为 D3D 独占全屏。
+	if foreground && qunsKnown && d3dExclusive {
+		return MayhemWindowModeFullscreen, MayhemWindowModeRawFullscreen, true, false
 	}
 	// 含标题栏或可调边框视为窗口化模式。
 	if (style&mayhemWinStyleCaption) == mayhemWinStyleCaption || (style&mayhemWinStyleThickFrame) != 0 {
-		return MayhemWindowModeWindowed, MayhemWindowModeRawWindowed, false
+		return MayhemWindowModeWindowed, MayhemWindowModeRawWindowed, false, false
 	}
 	if !monitorRect.Valid() {
-		return MayhemWindowModeUnknown, MayhemWindowModeRawUnknown, false
+		return MayhemWindowModeUnknown, MayhemWindowModeRawUnknown, false, false
 	}
 	coversMonitor := mayhemAbsInt(clientRect.X-monitorRect.X) <= 2 &&
 		mayhemAbsInt(clientRect.Y-monitorRect.Y) <= 2 &&
 		mayhemAbsInt(clientRect.W-monitorRect.W) <= 2 &&
 		mayhemAbsInt(clientRect.H-monitorRect.H) <= 2
 	if coversMonitor {
-		// 无边框且铺满整屏时，若具备 WS_EX_TOPMOST 则按启发式判为独占全屏，否则判为无边框全屏。
-		// 注（T9-7）：Windows 上部分无边框游戏窗口也可能带 WS_EX_TOPMOST，存在轻微误报风险，
-		// 保留此启发式并在 T16/P7 Windows 真机实测核对无边框窗口实际 exStyle 与 SHQueryUserNotificationState 返回值。
-		if (exStyle & mayhemWinExStyleTopmost) != 0 {
-			return MayhemWindowModeFullscreen, MayhemWindowModeRawFullscreen, true
+		// 规则 ① & ② & ③：
+		// - 游戏窗不在前台（例如双屏操作副屏助手且游戏窗未最小化）时绝不判独占；
+		// - SHQUNS 已明确返回非 D3D 全屏（qunsKnown && !d3dExclusive）时，即使带 WS_EX_TOPMOST 也判为无边框；
+		// - 仅当 SHQUNS 不可用（!qunsKnown）且游戏窗在前台时，才启用 coversMonitor && WS_EX_TOPMOST 启发式。
+		if foreground && !qunsKnown && (exStyle&mayhemWinExStyleTopmost) != 0 {
+			return MayhemWindowModeFullscreen, MayhemWindowModeRawFullscreen, true, true
 		}
-		return MayhemWindowModeBorderless, MayhemWindowModeRawBorderless, false
+		return MayhemWindowModeBorderless, MayhemWindowModeRawBorderless, false, false
 	}
-	return MayhemWindowModeWindowed, MayhemWindowModeRawWindowed, false
+	return MayhemWindowModeWindowed, MayhemWindowModeRawWindowed, false, false
 }
 
 func mayhemAbsInt(v int) int {

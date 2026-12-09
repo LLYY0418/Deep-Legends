@@ -31,19 +31,22 @@ type r325T9LCUFixture struct {
 	lcuSettings  map[string]map[string]any
 	wrapGameCfg    bool
 	phase          string
+	phaseSeq       []string // 非空时按调用次序依次返回对应阶段（超出长度复用最后一项）
 	phaseStatus    int
 	phaseCalls     int
 	phaseFailAfter int // >0 时第 N 次之后的 gameflow-phase 查询返回 500
 	getStatus      int
-	patchStatus  int
-	verifyStatus int
-	verifyForce  any // 非 nil 时回读强制返回该值以模拟校验失败
-	saveStatus   int
-	getCalls     int
-	patches      []map[string]map[string]any
-	methods      []string
-	paths        []string
-	installCalls int
+	patchStatus    int
+	verifyStatus   int
+	verifyForce    any // 非 nil 时回读强制返回该值以模拟校验失败
+	saveStatus     int
+	saveCalls      int
+	getCalls       int
+	onAfterGet     func() // 可选钩子：在首次 GET game-settings 返回前触发（例如模拟 PATCH 前客户端断连）
+	patches        []map[string]map[string]any
+	methods        []string
+	paths          []string
+	installCalls   int
 }
 
 func newR325T9LCUFixture(t *testing.T, initialWindowMode any) *r325T9LCUFixture {
@@ -123,6 +126,9 @@ func newR325T9LCUFixture(t *testing.T, initialWindowMode any) *r325T9LCUFixture 
 					} else {
 						body, _ = json.Marshal(snapshot)
 					}
+					if f.getCalls == 1 && f.onAfterGet != nil {
+						f.onAfterGet()
+					}
 					return r325JSONResp(http.StatusOK, string(body)), nil
 
 				case r.Method == http.MethodPatch && r.URL.Path == "/lol-game-settings/v1/game-settings":
@@ -151,6 +157,7 @@ func newR325T9LCUFixture(t *testing.T, initialWindowMode any) *r325T9LCUFixture 
 					return r325JSONResp(http.StatusOK, `{"functions":{}}`), nil
 
 				case r.Method == http.MethodPost && r.URL.Path == "/lol-game-settings/v1/save":
+					f.saveCalls++
 					return r325JSONResp(f.saveStatus, `{}`), nil
 
 				case r.Method == http.MethodGet && r.URL.Path == "/lol-gameflow/v1/gameflow-phase":
@@ -158,7 +165,15 @@ func newR325T9LCUFixture(t *testing.T, initialWindowMode any) *r325T9LCUFixture 
 					if f.phaseStatus != http.StatusOK || (f.phaseFailAfter > 0 && f.phaseCalls > f.phaseFailAfter) {
 						return r325JSONResp(http.StatusInternalServerError, `{"error":"phase failed"}`), nil
 					}
-					body, _ := json.Marshal(f.phase)
+					curPhase := f.phase
+					if len(f.phaseSeq) > 0 {
+						idx := f.phaseCalls - 1
+						if idx >= len(f.phaseSeq) {
+							idx = len(f.phaseSeq) - 1
+						}
+						curPhase = f.phaseSeq[idx]
+					}
+					body, _ := json.Marshal(curPhase)
 					return r325JSONResp(http.StatusOK, string(body)), nil
 
 				case r.Method == http.MethodGet && r.URL.Path == "/data-store/v1/install-dir":
@@ -262,80 +277,103 @@ func TestR325W3T9WindowModeParsingAndClassification(t *testing.T) {
 	monLeft := MayhemWindowRect{X: -2560, Y: 0, W: 2560, H: 1440}
 
 	cases := []struct {
-		name         string
-		client       MayhemWindowRect
-		monitor      MayhemWindowRect
-		style        uint32
-		exStyle      uint32
-		minimized    bool
-		foreground   bool
-		d3dExclusive bool
-		wantMode     string
-		wantRaw      int
-		wantExcl     bool
+		name          string
+		client        MayhemWindowRect
+		monitor       MayhemWindowRect
+		style         uint32
+		exStyle       uint32
+		minimized     bool
+		foreground    bool
+		d3dExclusive  bool
+		qunsKnown     bool
+		wantMode      string
+		wantRaw       int
+		wantExcl      bool
+		wantHeuristic bool
 	}{
 		{
-			name: "最小化返回unknown",
-			client: mon1080, monitor: mon1080, minimized: true,
-			wantMode: MayhemWindowModeUnknown, wantRaw: -1, wantExcl: false,
+			name: "最小化返回unknown且不判独占",
+			client: mon1080, monitor: mon1080, exStyle: mayhemWinExStyleTopmost, minimized: true, foreground: true, d3dExclusive: true, qunsKnown: true,
+			wantMode: MayhemWindowModeUnknown, wantRaw: -1, wantExcl: false, wantHeuristic: false,
 		},
 		{
 			name: "无效矩形返回unknown",
-			client: MayhemWindowRect{}, monitor: mon1080,
-			wantMode: MayhemWindowModeUnknown, wantRaw: -1, wantExcl: false,
+			client: MayhemWindowRect{}, monitor: mon1080, foreground: true, d3dExclusive: true, qunsKnown: true,
+			wantMode: MayhemWindowModeUnknown, wantRaw: -1, wantExcl: false, wantHeuristic: false,
 		},
 		{
-			name: "D3D独占全屏且前台",
-			client: mon1080, monitor: mon1080, foreground: true, d3dExclusive: true,
-			wantMode: MayhemWindowModeFullscreen, wantRaw: 0, wantExcl: true,
+			name: "规则1_SHQUNS明确D3D独占全屏且前台",
+			client: mon1080, monitor: mon1080, foreground: true, d3dExclusive: true, qunsKnown: true,
+			wantMode: MayhemWindowModeFullscreen, wantRaw: 0, wantExcl: true, wantHeuristic: false,
 		},
 		{
-			name: "D3D信号但游戏不在前台且无边框铺满判无边框",
-			client: mon1080, monitor: mon1080, foreground: false, d3dExclusive: true,
-			wantMode: MayhemWindowModeBorderless, wantRaw: 2, wantExcl: false,
+			name: "规则1_SHQUNS明确非全屏+TOPMOST判无边框而非独占",
+			client: mon1080, monitor: mon1080, exStyle: mayhemWinExStyleTopmost, foreground: true, d3dExclusive: false, qunsKnown: true,
+			wantMode: MayhemWindowModeBorderless, wantRaw: 2, wantExcl: false, wantHeuristic: false,
 		},
 		{
-			name: "带WS_CAPTION判窗口化",
-			client: MayhemWindowRect{X: 100, Y: 80, W: 1600, H: 900}, monitor: mon1080, style: mayhemWinStyleCaption,
-			wantMode: MayhemWindowModeWindowed, wantRaw: 1, wantExcl: false,
+			name: "规则2_双屏后台未最小化+TOPMOST+SHQUNS不可用不判独占",
+			client: mon1080, monitor: mon1080, exStyle: mayhemWinExStyleTopmost, minimized: false, foreground: false, d3dExclusive: false, qunsKnown: false,
+			wantMode: MayhemWindowModeBorderless, wantRaw: 2, wantExcl: false, wantHeuristic: false,
 		},
 		{
-			name: "带WS_THICKFRAME判窗口化",
-			client: MayhemWindowRect{X: 0, Y: 0, W: 1920, H: 1080}, monitor: mon1080, style: mayhemWinStyleThickFrame,
-			wantMode: MayhemWindowModeWindowed, wantRaw: 1, wantExcl: false,
+			name: "规则2_双屏后台未最小化+TOPMOST+SHQUNS报其他应用D3D全屏不判独占",
+			client: mon1080, monitor: mon1080, exStyle: mayhemWinExStyleTopmost, minimized: false, foreground: false, d3dExclusive: true, qunsKnown: true,
+			wantMode: MayhemWindowModeBorderless, wantRaw: 2, wantExcl: false, wantHeuristic: false,
 		},
 		{
-			name: "铺满整屏带WS_EX_TOPMOST判独占全屏",
-			client: MayhemWindowRect{X: 0, Y: 0, W: 1920, H: 1080}, monitor: mon1080, exStyle: mayhemWinExStyleTopmost,
-			wantMode: MayhemWindowModeFullscreen, wantRaw: 0, wantExcl: true,
+			name: "规则2_双屏后台未最小化+TOPMOST+SHQUNS明确非全屏不判独占",
+			client: mon1080, monitor: mon1080, exStyle: mayhemWinExStyleTopmost, minimized: false, foreground: false, d3dExclusive: false, qunsKnown: true,
+			wantMode: MayhemWindowModeBorderless, wantRaw: 2, wantExcl: false, wantHeuristic: false,
+		},
+		{
+			name: "规则3_SHQUNS不可用+前台铺满带WS_EX_TOPMOST走启发式判独占",
+			client: mon1080, monitor: mon1080, exStyle: mayhemWinExStyleTopmost, foreground: true, d3dExclusive: false, qunsKnown: false,
+			wantMode: MayhemWindowModeFullscreen, wantRaw: 0, wantExcl: true, wantHeuristic: true,
+		},
+		{
+			name: "规则3_SHQUNS不可用+前台铺满无TOPMOST判无边框",
+			client: mon1080, monitor: mon1080, foreground: true, d3dExclusive: false, qunsKnown: false,
+			wantMode: MayhemWindowModeBorderless, wantRaw: 2, wantExcl: false, wantHeuristic: false,
+		},
+		{
+			name: "带WS_CAPTION即使带TOPMOST也判窗口化",
+			client: MayhemWindowRect{X: 100, Y: 80, W: 1600, H: 900}, monitor: mon1080, style: mayhemWinStyleCaption, exStyle: mayhemWinExStyleTopmost, foreground: true, qunsKnown: false,
+			wantMode: MayhemWindowModeWindowed, wantRaw: 1, wantExcl: false, wantHeuristic: false,
+		},
+		{
+			name: "带WS_THICKFRAME即使铺满带TOPMOST也判窗口化",
+			client: mon1080, monitor: mon1080, style: mayhemWinStyleThickFrame, exStyle: mayhemWinExStyleTopmost, foreground: true, qunsKnown: false,
+			wantMode: MayhemWindowModeWindowed, wantRaw: 1, wantExcl: false, wantHeuristic: false,
 		},
 		{
 			name: "铺满整屏含1px误差无Topmost判无边框",
-			client: MayhemWindowRect{X: 1, Y: 0, W: 1919, H: 1080}, monitor: mon1080,
-			wantMode: MayhemWindowModeBorderless, wantRaw: 2, wantExcl: false,
+			client: MayhemWindowRect{X: 1, Y: 0, W: 1919, H: 1080}, monitor: mon1080, foreground: true, qunsKnown: false,
+			wantMode: MayhemWindowModeBorderless, wantRaw: 2, wantExcl: false, wantHeuristic: false,
 		},
 		{
 			name: "负坐标副屏铺满无边框",
-			client: monLeft, monitor: monLeft,
-			wantMode: MayhemWindowModeBorderless, wantRaw: 2, wantExcl: false,
+			client: monLeft, monitor: monLeft, foreground: true, qunsKnown: true, d3dExclusive: false,
+			wantMode: MayhemWindowModeBorderless, wantRaw: 2, wantExcl: false, wantHeuristic: false,
 		},
 		{
-			name: "未铺满监视器且无标题栏判窗口化",
-			client: MayhemWindowRect{X: 160, Y: 90, W: 1600, H: 900}, monitor: mon1080,
-			wantMode: MayhemWindowModeWindowed, wantRaw: 1, wantExcl: false,
+			name: "未铺满监视器且无标题栏带TOPMOST判窗口化",
+			client: MayhemWindowRect{X: 160, Y: 90, W: 1600, H: 900}, monitor: mon1080, exStyle: mayhemWinExStyleTopmost, foreground: true, qunsKnown: false,
+			wantMode: MayhemWindowModeWindowed, wantRaw: 1, wantExcl: false, wantHeuristic: false,
 		},
 		{
-			name: "缺少监视器信息返回unknown",
-			client: mon1080, monitor: MayhemWindowRect{},
-			wantMode: MayhemWindowModeUnknown, wantRaw: -1, wantExcl: false,
+			name: "缺少监视器信息且SHQUNS不可用返回unknown",
+			client: mon1080, monitor: MayhemWindowRect{}, foreground: true, qunsKnown: false,
+			wantMode: MayhemWindowModeUnknown, wantRaw: -1, wantExcl: false, wantHeuristic: false,
 		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			mode, raw, excl := ClassifyMayhemGameWindowMode(tc.client, tc.monitor, tc.style, tc.exStyle, tc.minimized, tc.foreground, tc.d3dExclusive)
-			if mode != tc.wantMode || raw != tc.wantRaw || excl != tc.wantExcl {
-				t.Fatalf("got (%q, %d, %v), want (%q, %d, %v)", mode, raw, excl, tc.wantMode, tc.wantRaw, tc.wantExcl)
+			mode, raw, excl, heuristic := ClassifyMayhemGameWindowMode(tc.client, tc.monitor, tc.style, tc.exStyle, tc.minimized, tc.foreground, tc.d3dExclusive, tc.qunsKnown)
+			if mode != tc.wantMode || raw != tc.wantRaw || excl != tc.wantExcl || heuristic != tc.wantHeuristic {
+				t.Fatalf("got (%q, %d, excl=%v, heur=%v), want (%q, %d, excl=%v, heur=%v)",
+					mode, raw, excl, heuristic, tc.wantMode, tc.wantRaw, tc.wantExcl, tc.wantHeuristic)
 			}
 		})
 	}
@@ -457,7 +495,8 @@ func TestR325W3T9WindowRectPhysicalContractAndMultiMonitorDIP(t *testing.T) {
 		t.Fatalf("game clientRectDip json = %s, want dip %+v", gameJSON["clientRectDip"], dip)
 	}
 
-	// 覆盖异 DPI 多屏换算场景：以窗口所在显示器物理原点与该显示器 DPI 为基准。
+	// 覆盖按单显示器物理原点估算 DIP 的场景（R1-T9-3 说明：仅主屏 100% 且副屏在正右/正下时原点与系统虚拟桌面 DIP 重合；
+	// 左/上异 DPI 副屏或主屏非 100% 时仅作单屏物理原点局部估算，T13 跨屏叠加定位须传物理像素 ClientRect 由 Electron screenToDipRect 换算）。
 	cases := []struct {
 		name      string
 		phys      MayhemWindowRect
@@ -483,7 +522,8 @@ func TestR325W3T9WindowRectPhysicalContractAndMultiMonitorDIP(t *testing.T) {
 			wantScale: 2.0,
 		},
 		{
-			name:      "主屏100%_左副屏150%_负坐标原点基准",
+			// R1-T9-3：此处断言的是「以单显示器物理原点 -2880 为基准缩放局部偏移」的局部估算值（非全局虚拟桌面真实 DIP 原点 -1920）。
+			name:      "左副屏150%_按单显示器物理原点局部缩放估算(跨屏DIP原点以Electron为准)",
 			phys:      MayhemWindowRect{X: -2580, Y: 150, W: 2400, H: 1350},
 			monitor:   MayhemWindowRect{X: -2880, Y: 0, W: 2880, H: 1620},
 			dpi:       144,
@@ -499,7 +539,8 @@ func TestR325W3T9WindowRectPhysicalContractAndMultiMonitorDIP(t *testing.T) {
 			wantScale: 1.25,
 		},
 		{
-			name:      "主屏150%_右副屏100%_副屏按自身100%DPI不误缩",
+			// R1-T9-3：scale=1.0 时原样返回物理坐标；主屏非 100% 时右副屏真实全局 DIP 原点（如 1920）须由 Electron screenToDipRect 换算。
+			name:      "右副屏100%_scale为1保留物理坐标(主屏非100%跨屏DIP原点以Electron为准)",
 			phys:      MayhemWindowRect{X: 3040, Y: 90, W: 1600, H: 900},
 			monitor:   MayhemWindowRect{X: 2880, Y: 0, W: 1920, H: 1080},
 			dpi:       96,
@@ -607,6 +648,25 @@ func TestR325W3T9WindowsSourceNeverOpensGameProcess(t *testing.T) {
 	}
 	if !strings.Contains(winSrc, "ClientRect:          phys") || !strings.Contains(winSrc, "result.ClientRect = phys") {
 		t.Fatal("mayhem_window_windows.go must assign physical pixels to ClientRect")
+	}
+	// R1-T9-2 守卫：mayhemQueryD3DFullscreen 必须返回 qunsKnown 并透传至 ClassifyMayhemGameWindowMode 及 MayhemGameWindow。
+	for _, want := range []string{
+		"func mayhemQueryD3DFullscreen() (d3dExclusive bool, qunsKnown bool)",
+		"d3dExclusive, qunsKnown := mayhemQueryD3DFullscreen()",
+		"QUNSKnown:           qunsKnown",
+		"ExclusiveHeuristic:  heuristic",
+	} {
+		if !strings.Contains(winSrc, want) {
+			t.Fatalf("mayhem_window_windows.go missing R1-T9-2 wiring %q", want)
+		}
+	}
+	// R1-T9-1 守卫：409 仅表示客户端未连接，不得再返回未约定的 gameflowPhaseUnknown。
+	rtRaw, err := os.ReadFile("mayhem_runtime_state.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(rtRaw), "gameflowPhaseUnknown") {
+		t.Fatal("mayhem_runtime_state.go must not return non-contract 409 gameflowPhaseUnknown")
 	}
 }
 
@@ -719,9 +779,12 @@ func TestR325W3T9RuntimeStateFromLCUAndFallback(t *testing.T) {
 		probeLeagueGameWindowFn = func() (MayhemGameWindow, bool) {
 			return MayhemGameWindow{
 				Found:               true,
+				Visible:             true,
+				Foreground:          true,
 				WindowMode:          MayhemWindowModeFullscreen,
 				WindowModeRaw:       0,
 				ExclusiveFullscreen: true,
+				QUNSKnown:           true,
 			}, true
 		}
 		offline := &app{}
@@ -756,6 +819,210 @@ func TestR325W3T9RuntimeStateFromLCUAndFallback(t *testing.T) {
 	})
 }
 
+// TestR325W3T9ExclusiveFullscreenDecisionMatrix 表驱动验证 R1-T9-2 四级独占全屏判定顺序：
+// ① SHQueryUserNotificationState 明确给出结果时以它为准（明确非 D3D 全屏 → false，即使带 TOPMOST）；
+// ② 游戏窗最小化或不在前台时不判独占（含双屏后台未最小化；最小化时窗口层不判独占且返回 unknown，聚合层回退 LCU）；
+// ③ 只有 ① 不可用时才用 coversMonitor && WS_EX_TOPMOST 启发式，且启发式与 LCU 配置冲突时以 LCU 为准；
+// ④ 探测整体不可用时回退 LCU。
+func TestR325W3T9ExclusiveFullscreenDecisionMatrix(t *testing.T) {
+	origGameProbe := probeLeagueGameWindowFn
+	t.Cleanup(func() { probeLeagueGameWindowFn = origGameProbe })
+
+	mon1080 := MayhemWindowRect{X: 0, Y: 0, W: 1920, H: 1080}
+
+	cases := []struct {
+		name              string
+		lcuConnected      bool
+		lcuRaw            int // lcuConnected=true 时生效（0/1/2）
+		probeOK           bool
+		clientRect        MayhemWindowRect
+		monitorRect       MayhemWindowRect
+		style             uint32
+		exStyle           uint32
+		minimized         bool
+		foreground        bool
+		d3dExclusive      bool
+		qunsKnown         bool
+		wantWinMode       string
+		wantWinExcl       bool
+		wantWinHeuristic  bool
+		wantStateMode     string
+		wantStateRaw      int
+		wantStateExcl     bool
+	}{
+		{
+			name:         "规则1_SHQUNS明确D3D全屏+前台+LCU已切无边框_以实机为准",
+			lcuConnected: true, lcuRaw: 2,
+			probeOK: true, clientRect: mon1080, monitorRect: mon1080, foreground: true, d3dExclusive: true, qunsKnown: true,
+			wantWinMode: MayhemWindowModeFullscreen, wantWinExcl: true, wantWinHeuristic: false,
+			wantStateMode: MayhemWindowModeBorderless, wantStateRaw: 2, wantStateExcl: true,
+		},
+		{
+			name:         "规则1_SHQUNS明确D3D全屏+前台+LCU全屏",
+			lcuConnected: true, lcuRaw: 0,
+			probeOK: true, clientRect: mon1080, monitorRect: mon1080, foreground: true, d3dExclusive: true, qunsKnown: true,
+			wantWinMode: MayhemWindowModeFullscreen, wantWinExcl: true, wantWinHeuristic: false,
+			wantStateMode: MayhemWindowModeFullscreen, wantStateRaw: 0, wantStateExcl: true,
+		},
+		{
+			name:         "规则1_SHQUNS明确非全屏+TOPMOST+前台+LCU无边框_不误判独占",
+			lcuConnected: true, lcuRaw: 2,
+			probeOK: true, clientRect: mon1080, monitorRect: mon1080, exStyle: mayhemWinExStyleTopmost, foreground: true, d3dExclusive: false, qunsKnown: true,
+			wantWinMode: MayhemWindowModeBorderless, wantWinExcl: false, wantWinHeuristic: false,
+			wantStateMode: MayhemWindowModeBorderless, wantStateRaw: 2, wantStateExcl: false,
+		},
+		{
+			name:         "规则1_SHQUNS明确非全屏+TOPMOST+前台+LCU全屏_以SHQUNS明确非全屏为准",
+			lcuConnected: true, lcuRaw: 0,
+			probeOK: true, clientRect: mon1080, monitorRect: mon1080, exStyle: mayhemWinExStyleTopmost, foreground: true, d3dExclusive: false, qunsKnown: true,
+			wantWinMode: MayhemWindowModeBorderless, wantWinExcl: false, wantWinHeuristic: false,
+			wantStateMode: MayhemWindowModeFullscreen, wantStateRaw: 0, wantStateExcl: false,
+		},
+		{
+			name:         "规则2_双屏后台未最小化+TOPMOST+SHQUNS不可用+LCU无边框_不判独占",
+			lcuConnected: true, lcuRaw: 2,
+			probeOK: true, clientRect: mon1080, monitorRect: mon1080, exStyle: mayhemWinExStyleTopmost, minimized: false, foreground: false, d3dExclusive: false, qunsKnown: false,
+			wantWinMode: MayhemWindowModeBorderless, wantWinExcl: false, wantWinHeuristic: false,
+			wantStateMode: MayhemWindowModeBorderless, wantStateRaw: 2, wantStateExcl: false,
+		},
+		{
+			name:         "规则2_双屏后台未最小化+TOPMOST+SHQUNS不可用+LCU全屏_不判独占",
+			lcuConnected: true, lcuRaw: 0,
+			probeOK: true, clientRect: mon1080, monitorRect: mon1080, exStyle: mayhemWinExStyleTopmost, minimized: false, foreground: false, d3dExclusive: false, qunsKnown: false,
+			wantWinMode: MayhemWindowModeBorderless, wantWinExcl: false, wantWinHeuristic: false,
+			wantStateMode: MayhemWindowModeFullscreen, wantStateRaw: 0, wantStateExcl: false,
+		},
+		{
+			name:         "规则2_双屏后台未最小化+TOPMOST+SHQUNS报他窗D3D全屏+LCU全屏_不判独占",
+			lcuConnected: true, lcuRaw: 0,
+			probeOK: true, clientRect: mon1080, monitorRect: mon1080, exStyle: mayhemWinExStyleTopmost, minimized: false, foreground: false, d3dExclusive: true, qunsKnown: true,
+			wantWinMode: MayhemWindowModeBorderless, wantWinExcl: false, wantWinHeuristic: false,
+			wantStateMode: MayhemWindowModeFullscreen, wantStateRaw: 0, wantStateExcl: false,
+		},
+		{
+			name:         "规则2_双屏后台未最小化+TOPMOST+LCU未连接_不判独占",
+			lcuConnected: false,
+			probeOK: true, clientRect: mon1080, monitorRect: mon1080, exStyle: mayhemWinExStyleTopmost, minimized: false, foreground: false, d3dExclusive: false, qunsKnown: false,
+			wantWinMode: MayhemWindowModeBorderless, wantWinExcl: false, wantWinHeuristic: false,
+			wantStateMode: MayhemWindowModeBorderless, wantStateRaw: 2, wantStateExcl: false,
+		},
+		{
+			name:         "规则2与4_游戏窗最小化+LCU全屏_窗口层不判独占且聚合层回退LCU",
+			lcuConnected: true, lcuRaw: 0,
+			probeOK: true, clientRect: mon1080, monitorRect: mon1080, exStyle: mayhemWinExStyleTopmost, minimized: true, foreground: false, d3dExclusive: true, qunsKnown: true,
+			wantWinMode: MayhemWindowModeUnknown, wantWinExcl: false, wantWinHeuristic: false,
+			wantStateMode: MayhemWindowModeFullscreen, wantStateRaw: 0, wantStateExcl: true,
+		},
+		{
+			name:         "规则2与4_游戏窗最小化+LCU无边框_不判独占",
+			lcuConnected: true, lcuRaw: 2,
+			probeOK: true, clientRect: mon1080, monitorRect: mon1080, exStyle: mayhemWinExStyleTopmost, minimized: true, foreground: false, d3dExclusive: false, qunsKnown: false,
+			wantWinMode: MayhemWindowModeUnknown, wantWinExcl: false, wantWinHeuristic: false,
+			wantStateMode: MayhemWindowModeBorderless, wantStateRaw: 2, wantStateExcl: false,
+		},
+		{
+			name:         "规则2与4_游戏窗最小化+LCU未连接_不判独占",
+			lcuConnected: false,
+			probeOK: true, clientRect: mon1080, monitorRect: mon1080, exStyle: mayhemWinExStyleTopmost, minimized: true, foreground: true, d3dExclusive: true, qunsKnown: true,
+			wantWinMode: MayhemWindowModeUnknown, wantWinExcl: false, wantWinHeuristic: false,
+			wantStateMode: MayhemWindowModeUnknown, wantStateRaw: -1, wantStateExcl: false,
+		},
+		{
+			name:         "规则3_SHQUNS不可用+TOPMOST启发式与LCU无边框冲突_以LCU为准",
+			lcuConnected: true, lcuRaw: 2,
+			probeOK: true, clientRect: mon1080, monitorRect: mon1080, exStyle: mayhemWinExStyleTopmost, foreground: true, d3dExclusive: false, qunsKnown: false,
+			wantWinMode: MayhemWindowModeFullscreen, wantWinExcl: true, wantWinHeuristic: true,
+			wantStateMode: MayhemWindowModeBorderless, wantStateRaw: 2, wantStateExcl: false,
+		},
+		{
+			name:         "规则3_SHQUNS不可用+TOPMOST启发式与LCU窗口化冲突_以LCU为准",
+			lcuConnected: true, lcuRaw: 1,
+			probeOK: true, clientRect: mon1080, monitorRect: mon1080, exStyle: mayhemWinExStyleTopmost, foreground: true, d3dExclusive: false, qunsKnown: false,
+			wantWinMode: MayhemWindowModeFullscreen, wantWinExcl: true, wantWinHeuristic: true,
+			wantStateMode: MayhemWindowModeWindowed, wantStateRaw: 1, wantStateExcl: false,
+		},
+		{
+			name:         "规则3_SHQUNS不可用+TOPMOST启发式与LCU全屏一致_判独占",
+			lcuConnected: true, lcuRaw: 0,
+			probeOK: true, clientRect: mon1080, monitorRect: mon1080, exStyle: mayhemWinExStyleTopmost, foreground: true, d3dExclusive: false, qunsKnown: false,
+			wantWinMode: MayhemWindowModeFullscreen, wantWinExcl: true, wantWinHeuristic: true,
+			wantStateMode: MayhemWindowModeFullscreen, wantStateRaw: 0, wantStateExcl: true,
+		},
+		{
+			name:         "规则3_SHQUNS不可用+TOPMOST启发式+LCU未连接_保留启发式判独占",
+			lcuConnected: false,
+			probeOK: true, clientRect: mon1080, monitorRect: mon1080, exStyle: mayhemWinExStyleTopmost, foreground: true, d3dExclusive: false, qunsKnown: false,
+			wantWinMode: MayhemWindowModeFullscreen, wantWinExcl: true, wantWinHeuristic: true,
+			wantStateMode: MayhemWindowModeFullscreen, wantStateRaw: 0, wantStateExcl: true,
+		},
+		{
+			name:         "规则4_探测整体不可用+LCU全屏_回退LCU",
+			lcuConnected: true, lcuRaw: 0,
+			probeOK: false,
+			wantStateMode: MayhemWindowModeFullscreen, wantStateRaw: 0, wantStateExcl: true,
+		},
+		{
+			name:         "规则4_探测整体不可用+LCU无边框_回退LCU",
+			lcuConnected: true, lcuRaw: 2,
+			probeOK: false,
+			wantStateMode: MayhemWindowModeBorderless, wantStateRaw: 2, wantStateExcl: false,
+		},
+		{
+			name:         "规则4_探测整体不可用+LCU未连接_返回unknown且false",
+			lcuConnected: false,
+			probeOK: false,
+			wantStateMode: MayhemWindowModeUnknown, wantStateRaw: -1, wantStateExcl: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.probeOK {
+				mode, raw, excl, heur := ClassifyMayhemGameWindowMode(
+					tc.clientRect, tc.monitorRect, tc.style, tc.exStyle,
+					tc.minimized, tc.foreground, tc.d3dExclusive, tc.qunsKnown,
+				)
+				if mode != tc.wantWinMode || excl != tc.wantWinExcl || heur != tc.wantWinHeuristic {
+					t.Fatalf("ClassifyMayhemGameWindowMode = (%q, %d, excl=%v, heur=%v), want (%q, excl=%v, heur=%v)",
+						mode, raw, excl, heur, tc.wantWinMode, tc.wantWinExcl, tc.wantWinHeuristic)
+				}
+				probeLeagueGameWindowFn = func() (MayhemGameWindow, bool) {
+					return MayhemGameWindow{
+						Found:               true,
+						Visible:             true,
+						Minimized:           tc.minimized,
+						Foreground:          tc.foreground,
+						ClientRect:          tc.clientRect,
+						MonitorRect:         tc.monitorRect,
+						WindowMode:          mode,
+						WindowModeRaw:       raw,
+						ExclusiveFullscreen: excl,
+						QUNSKnown:           tc.qunsKnown,
+						ExclusiveHeuristic:  heur,
+					}, true
+				}
+			} else {
+				probeLeagueGameWindowFn = func() (MayhemGameWindow, bool) {
+					return MayhemGameWindow{}, false
+				}
+			}
+
+			var targetApp *app
+			if tc.lcuConnected {
+				f := newR325T9LCUFixture(t, json.Number(string(rune('0'+tc.lcuRaw))))
+				targetApp = f.app
+			} else {
+				targetApp = &app{}
+			}
+			state := targetApp.CurrentMayhemRuntimeState(context.Background())
+			if state.WindowMode != tc.wantStateMode || state.WindowModeRaw != tc.wantStateRaw || state.ExclusiveFullscreen != tc.wantStateExcl {
+				t.Fatalf("CurrentMayhemRuntimeState = %+v, want (mode=%q, raw=%d, exclusive=%v)",
+					state, tc.wantStateMode, tc.wantStateRaw, tc.wantStateExcl)
+			}
+		})
+	}
+}
+
 func TestR325W3T9BorderlessSuccessInGameSkipsDisk(t *testing.T) {
 	origProc := mayhemGameProcessRunningFn
 	t.Cleanup(func() { mayhemGameProcessRunningFn = origProc })
@@ -774,7 +1041,7 @@ func TestR325W3T9BorderlessSuccessInGameSkipsDisk(t *testing.T) {
 		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
 			t.Fatal(err)
 		}
-		if resp.WindowMode != "borderless" || resp.WindowModeRaw != 2 || !resp.EffectiveNextGame || !resp.Saved {
+		if resp.WindowMode != "borderless" || resp.WindowModeRaw != 2 || !resp.EffectiveNextGame || !resp.Saved || resp.FileSkipped != "in_game" {
 			t.Fatalf("unexpected response: %+v", resp)
 		}
 		if len(f.patches) != 1 {
@@ -821,8 +1088,8 @@ func TestR325W3T9BorderlessSuccessInGameSkipsDisk(t *testing.T) {
 		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
 			t.Fatal(err)
 		}
-		if !resp.EffectiveNextGame || !resp.Saved {
-			t.Fatalf("expected effectiveNextGame=true when game process running: %+v", resp)
+		if !resp.EffectiveNextGame || !resp.Saved || resp.FileSkipped != "game_running" {
+			t.Fatalf("expected effectiveNextGame=true & fileSkipped=game_running when game process running: %+v", resp)
 		}
 		patchRaw, _ := json.Marshal(f.patches[0])
 		if string(patchRaw) != `{"General":{"WindowMode":"2"}}` {
@@ -847,8 +1114,8 @@ func TestR325W3T9BorderlessSuccessInGameSkipsDisk(t *testing.T) {
 		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
 			t.Fatal(err)
 		}
-		if !resp.EffectiveNextGame || !resp.Saved {
-			t.Fatalf("expected conservative effectiveNextGame=true when process check unavailable: %+v", resp)
+		if !resp.EffectiveNextGame || !resp.Saved || resp.FileSkipped != "process_check_unavailable" {
+			t.Fatalf("expected conservative effectiveNextGame=true & fileSkipped=process_check_unavailable when process check unavailable: %+v", resp)
 		}
 		if got := r325ReadFile(t, f.persisted); got != r325WindowModeJSON {
 			t.Fatalf("disk should be skipped when process check is unavailable")
@@ -878,7 +1145,7 @@ func TestR325W3T9BorderlessOutOfGameSyncsDiskRespectsReadOnlyAndSymlink(t *testi
 		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
 			t.Fatal(err)
 		}
-		if resp.EffectiveNextGame || !resp.Saved {
+		if resp.EffectiveNextGame || !resp.Saved || resp.FileSkipped != "" {
 			t.Fatalf("out-of-game response = %+v", resp)
 		}
 		wantJSON := strings.Replace(r325WindowModeJSON, `"value":"0"`, `"value":"2"`, 1)
@@ -903,6 +1170,13 @@ func TestR325W3T9BorderlessOutOfGameSyncsDiskRespectsReadOnlyAndSymlink(t *testi
 		f.app.handleMayhemWindowModeBorderless(rec, httptest.NewRequest(http.MethodPost, "/api/mayhem/window-mode/borderless", strings.NewReader(`{}`)))
 		if rec.Code != http.StatusOK {
 			t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		var resp MayhemWindowModeBorderlessResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatal(err)
+		}
+		if resp.FileSkipped != "read_only" {
+			t.Fatalf("read-only response fileSkipped=%q want read_only: %+v", resp.FileSkipped, resp)
 		}
 		if got := r325ReadFile(t, f.persisted); got != r325WindowModeJSON {
 			t.Fatalf("read-only PersistedSettings.json must not be modified")
@@ -1028,76 +1302,35 @@ func TestR325W3T9BorderlessErrorCodes(t *testing.T) {
 		if rec.Code != http.StatusConflict {
 			t.Fatalf("status=%d want 409 body=%s", rec.Code, rec.Body.String())
 		}
-	})
-
-	t.Run("409无法确认对局阶段_HTTP失败时不写LCU也不写盘", func(t *testing.T) {
-		origProc := mayhemGameProcessRunningFn
-		t.Cleanup(func() { mayhemGameProcessRunningFn = origProc })
-		mayhemGameProcessRunningFn = func() (bool, error) { return false, nil }
-
-		f := newR325T9LCUFixture(t, json.Number("0"))
-		f.phaseStatus = http.StatusInternalServerError
-		rec := httptest.NewRecorder()
-		f.app.handleMayhemWindowModeBorderless(rec, httptest.NewRequest(http.MethodPost, "/api/mayhem/window-mode/borderless", strings.NewReader(`{}`)))
-		if rec.Code != http.StatusConflict {
-			t.Fatalf("status=%d want 409 body=%s", rec.Code, rec.Body.String())
-		}
-		if !strings.Contains(rec.Body.String(), `"gameflowPhaseUnknown"`) {
-			t.Fatalf("body=%s want gameflowPhaseUnknown", rec.Body.String())
-		}
-		if len(f.patches) != 0 || f.installCalls != 0 {
-			t.Fatalf("unknown phase must not patch LCU or touch disk: patches=%d installCalls=%d", len(f.patches), f.installCalls)
-		}
-		if got := r325ReadFile(t, f.persisted); got != r325WindowModeJSON {
-			t.Fatalf("PersistedSettings.json modified when phase unknown")
-		}
-		if got := r325ReadFile(t, f.gameCfg); got != r325WindowModeINI {
-			t.Fatalf("game.cfg modified when phase unknown")
-		}
-		events := r175Events(t, f.app, "mayhem_window_mode_borderless")
-		if len(events) == 0 || events[len(events)-1]["result"] != "phase_unknown" || events[len(events)-1]["file_skipped"] != "phase_unknown" {
-			t.Fatalf("unexpected diagnostic event for unknown phase: %+v", events)
+		if !strings.Contains(rec.Body.String(), `"clientUnavailable"`) {
+			t.Fatalf("body=%s want clientUnavailable", rec.Body.String())
 		}
 	})
 
-	t.Run("409无法确认对局阶段_空白phase时不写LCU也不写盘", func(t *testing.T) {
-		origProc := mayhemGameProcessRunningFn
-		t.Cleanup(func() { mayhemGameProcessRunningFn = origProc })
-		mayhemGameProcessRunningFn = func() (bool, error) { return false, nil }
-
-		f := newR325T9LCUFixture(t, json.Number("0"))
-		f.phase = "   "
-		rec := httptest.NewRecorder()
-		f.app.handleMayhemWindowModeBorderless(rec, httptest.NewRequest(http.MethodPost, "/api/mayhem/window-mode/borderless", strings.NewReader(`{}`)))
-		if rec.Code != http.StatusConflict {
-			t.Fatalf("status=%d want 409 body=%s", rec.Code, rec.Body.String())
-		}
-		if len(f.patches) != 0 || f.installCalls != 0 {
-			t.Fatalf("blank phase must not patch LCU or touch disk: patches=%d installCalls=%d", len(f.patches), f.installCalls)
-		}
-		if got := r325ReadFile(t, f.persisted); got != r325WindowModeJSON {
-			t.Fatalf("PersistedSettings.json modified when phase blank")
-		}
-	})
-
-	t.Run("409写盘前复核对局阶段失败时不写盘且返409", func(t *testing.T) {
+	t.Run("409写入PATCH前客户端断连返409且零写入", func(t *testing.T) {
 		origProc := mayhemGameProcessRunningFn
 		t.Cleanup(func() { mayhemGameProcessRunningFn = origProc })
 		mayhemGameProcessRunningFn = func() (bool, error) { return false, nil }
 
 		f := newR325T9LCUFixture(t, json.Number("0"))
 		f.phase = "Lobby"
-		f.phaseFailAfter = 1
+		f.onAfterGet = func() {
+			f.app.connected = false
+			f.app.lcu = nil
+		}
 		rec := httptest.NewRecorder()
 		f.app.handleMayhemWindowModeBorderless(rec, httptest.NewRequest(http.MethodPost, "/api/mayhem/window-mode/borderless", strings.NewReader(`{}`)))
 		if rec.Code != http.StatusConflict {
 			t.Fatalf("status=%d want 409 body=%s", rec.Code, rec.Body.String())
 		}
-		if f.installCalls != 0 {
-			t.Fatalf("recheck phase failure must not touch disk: installCalls=%d", f.installCalls)
+		if !strings.Contains(rec.Body.String(), `"clientUnavailable"`) {
+			t.Fatalf("body=%s want clientUnavailable", rec.Body.String())
+		}
+		if len(f.patches) != 0 || f.saveCalls != 0 || f.installCalls != 0 {
+			t.Fatalf("disconnected before PATCH must not write LCU or disk: patches=%d saveCalls=%d installCalls=%d", len(f.patches), f.saveCalls, f.installCalls)
 		}
 		if got := r325ReadFile(t, f.persisted); got != r325WindowModeJSON {
-			t.Fatalf("PersistedSettings.json modified after phase recheck failed")
+			t.Fatalf("PersistedSettings.json modified after disconnect")
 		}
 	})
 
@@ -1140,6 +1373,214 @@ func TestR325W3T9BorderlessErrorCodes(t *testing.T) {
 			t.Fatalf("status=%d want 502 body=%s", rec.Code, rec.Body.String())
 		}
 	})
+}
+
+// TestR325W3T9BorderlessPhaseAndDiskPaths 表驱动覆盖 R1-T9-1 要求的核心路径：
+// 阶段未知（HTTP 失败/空白）、阶段二次查询失败、局内、局外，验证响应、跳过原因、LCU 写入次数与磁盘写入次数，
+// 确认客户端在线时绝不返回 409 且绝不出现「LCU 已写成功但响应报错」的半写入撕裂。
+func TestR325W3T9BorderlessPhaseAndDiskPaths(t *testing.T) {
+	origProc := mayhemGameProcessRunningFn
+	t.Cleanup(func() { mayhemGameProcessRunningFn = origProc })
+	mayhemGameProcessRunningFn = func() (bool, error) { return false, nil }
+
+	cases := []struct {
+		name              string
+		initialMode       any
+		phase             string
+		phaseSeq          []string
+		phaseStatus       int
+		phaseFailAfter    int
+		wantEffectiveNext bool
+		wantFileSkipped   string
+		wantPatches       int
+		wantSaveCalls     int
+		wantDiskModified  bool
+		wantInstallCalls  int
+		wantMinPhaseCalls int
+	}{
+		{
+			name:              "阶段未知_HTTP失败_照常写LCU且跳过磁盘返200",
+			initialMode:       json.Number("0"),
+			phaseStatus:       http.StatusInternalServerError,
+			wantEffectiveNext: true,
+			wantFileSkipped:   "phase_unknown",
+			wantPatches:       1,
+			wantSaveCalls:     1,
+			wantDiskModified:  false,
+			wantInstallCalls:  0,
+			wantMinPhaseCalls: 1,
+		},
+		{
+			name:              "阶段未知_空白phase_照常写LCU且跳过磁盘返200",
+			initialMode:       json.Number("0"),
+			phase:             "   ",
+			phaseStatus:       http.StatusOK,
+			wantEffectiveNext: true,
+			wantFileSkipped:   "phase_unknown",
+			wantPatches:       1,
+			wantSaveCalls:     1,
+			wantDiskModified:  false,
+			wantInstallCalls:  0,
+			wantMinPhaseCalls: 1,
+		},
+		{
+			name:              "阶段二次查询失败_写盘前复核失败_不撕裂且跳过磁盘返200",
+			initialMode:       json.Number("0"),
+			phase:             "Lobby",
+			phaseStatus:       http.StatusOK,
+			phaseFailAfter:    1,
+			wantEffectiveNext: true,
+			wantFileSkipped:   "phase_unknown",
+			wantPatches:       1,
+			wantSaveCalls:     1,
+			wantDiskModified:  false,
+			wantInstallCalls:  0,
+			wantMinPhaseCalls: 2,
+		},
+		{
+			name:              "阶段二次查询切入局内_跳过磁盘返200",
+			initialMode:       json.Number("0"),
+			phaseSeq:          []string{"Lobby", "InProgress"},
+			phaseStatus:       http.StatusOK,
+			wantEffectiveNext: true,
+			wantFileSkipped:   "in_game",
+			wantPatches:       1,
+			wantSaveCalls:     1,
+			wantDiskModified:  false,
+			wantInstallCalls:  0,
+			wantMinPhaseCalls: 2,
+		},
+		{
+			name:              "局内InProgress_照常写LCU且跳过磁盘返200",
+			initialMode:       json.Number("0"),
+			phase:             "InProgress",
+			phaseStatus:       http.StatusOK,
+			wantEffectiveNext: true,
+			wantFileSkipped:   "in_game",
+			wantPatches:       1,
+			wantSaveCalls:     1,
+			wantDiskModified:  false,
+			wantInstallCalls:  0,
+			wantMinPhaseCalls: 1,
+		},
+		{
+			name:              "局内GameStart_照常写LCU且跳过磁盘返200",
+			initialMode:       json.Number("0"),
+			phase:             "GameStart",
+			phaseStatus:       http.StatusOK,
+			wantEffectiveNext: true,
+			wantFileSkipped:   "in_game",
+			wantPatches:       1,
+			wantSaveCalls:     1,
+			wantDiskModified:  false,
+			wantInstallCalls:  0,
+			wantMinPhaseCalls: 1,
+		},
+		{
+			name:              "局外Lobby_写LCU并同步磁盘配置文件返200",
+			initialMode:       json.Number("0"),
+			phase:             "Lobby",
+			phaseStatus:       http.StatusOK,
+			wantEffectiveNext: false,
+			wantFileSkipped:   "",
+			wantPatches:       1,
+			wantSaveCalls:     1,
+			wantDiskModified:  true,
+			wantInstallCalls:  1,
+			wantMinPhaseCalls: 2,
+		},
+		{
+			name:              "阶段未知且LCU已为无边框_零PATCH零写盘返200",
+			initialMode:       json.Number("2"),
+			phaseStatus:       http.StatusInternalServerError,
+			wantEffectiveNext: true,
+			wantFileSkipped:   "phase_unknown",
+			wantPatches:       0,
+			wantSaveCalls:     0,
+			wantDiskModified:  false,
+			wantInstallCalls:  0,
+			wantMinPhaseCalls: 1,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newR325T9LCUFixture(t, tc.initialMode)
+			f.phase = tc.phase
+			f.phaseSeq = tc.phaseSeq
+			f.phaseStatus = tc.phaseStatus
+			f.phaseFailAfter = tc.phaseFailAfter
+
+			rec := httptest.NewRecorder()
+			f.app.handleMayhemWindowModeBorderless(rec, httptest.NewRequest(http.MethodPost, "/api/mayhem/window-mode/borderless", strings.NewReader(`{}`)))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status=%d want 200 body=%s", rec.Code, rec.Body.String())
+			}
+
+			var resp MayhemWindowModeBorderlessResponse
+			if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+				t.Fatalf("unmarshal response: %v body=%s", err, rec.Body.String())
+			}
+			if resp.WindowMode != MayhemWindowModeBorderless || resp.WindowModeRaw != MayhemWindowModeRawBorderless || !resp.Saved {
+				t.Fatalf("unexpected base fields: %+v", resp)
+			}
+			if resp.EffectiveNextGame != tc.wantEffectiveNext || resp.FileSkipped != tc.wantFileSkipped {
+				t.Fatalf("resp = %+v, want effectiveNextGame=%v fileSkipped=%q", resp, tc.wantEffectiveNext, tc.wantFileSkipped)
+			}
+			var rawMap map[string]any
+			if err := json.Unmarshal(rec.Body.Bytes(), &rawMap); err != nil {
+				t.Fatal(err)
+			}
+			_, hasFileSkippedKey := rawMap["fileSkipped"]
+			if tc.wantFileSkipped == "" && hasFileSkippedKey {
+				t.Fatalf("expected fileSkipped omitted when disk synced cleanly, body=%s", rec.Body.String())
+			}
+			if tc.wantFileSkipped != "" && !hasFileSkippedKey {
+				t.Fatalf("expected fileSkipped=%q present in JSON body=%s", tc.wantFileSkipped, rec.Body.String())
+			}
+
+			if len(f.patches) != tc.wantPatches {
+				t.Fatalf("LCU patches=%d want %d", len(f.patches), tc.wantPatches)
+			}
+			if tc.wantPatches == 1 {
+				patchRaw, _ := json.Marshal(f.patches[0])
+				if string(patchRaw) != `{"General":{"WindowMode":2}}` {
+					t.Fatalf("patch=%s want single-field numeric 2", patchRaw)
+				}
+			}
+			if f.saveCalls != tc.wantSaveCalls {
+				t.Fatalf("LCU saveCalls=%d want %d", f.saveCalls, tc.wantSaveCalls)
+			}
+			if f.installCalls != tc.wantInstallCalls {
+				t.Fatalf("installCalls=%d want %d", f.installCalls, tc.wantInstallCalls)
+			}
+			if f.phaseCalls < tc.wantMinPhaseCalls {
+				t.Fatalf("phaseCalls=%d want >= %d", f.phaseCalls, tc.wantMinPhaseCalls)
+			}
+
+			wantJSON := r325WindowModeJSON
+			wantINI := r325WindowModeINI
+			if tc.wantDiskModified {
+				wantJSON = strings.Replace(r325WindowModeJSON, `"value":"0"`, `"value":"2"`, 1)
+				wantINI = strings.Replace(r325WindowModeINI, "WindowMode = 0", "WindowMode = 2", 1)
+			}
+			if got := r325ReadFile(t, f.persisted); got != wantJSON {
+				t.Fatalf("PersistedSettings.json diskModified=%v mismatch:\ngot:  %q\nwant: %q", tc.wantDiskModified, got, wantJSON)
+			}
+			if got := r325ReadFile(t, f.gameCfg); got != wantINI {
+				t.Fatalf("game.cfg diskModified=%v mismatch:\ngot:  %q\nwant: %q", tc.wantDiskModified, got, wantINI)
+			}
+
+			events := r175Events(t, f.app, "mayhem_window_mode_borderless")
+			if len(events) == 0 {
+				t.Fatal("expected diagnostic event")
+			}
+			lastEvent := events[len(events)-1]
+			if lastEvent["result"] != "ok" || lastEvent["file_skipped"] != tc.wantFileSkipped || lastEvent["effective_next_game"] != tc.wantEffectiveNext {
+				t.Fatalf("unexpected diagnostic event: %+v", lastEvent)
+			}
+		})
+	}
 }
 
 func TestR325W3T9WindowModeBytesReplacement(t *testing.T) {
