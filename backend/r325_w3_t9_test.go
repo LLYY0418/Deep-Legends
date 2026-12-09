@@ -94,6 +94,28 @@ func newR325T9LCUFixture(t *testing.T, initialWindowMode any) *r325T9LCUFixture 
 		token:   "r325-mock-lcu-token",
 		http: &http.Client{
 			Transport: gameplayRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+				// 首次 GET game-settings 如配置了 onGetSettings 钩子，需在释放 f.mu 后执行钩子，
+				// 因此提前独立处理该路径，保证主 switch 路径全程持锁且无条件解锁。
+				if r.Method == http.MethodGet && r.URL.Path == "/lol-game-settings/v1/game-settings" {
+					f.mu.Lock()
+					var preGetHook func(context.Context) error
+					if f.getCalls == 0 && f.onGetSettings != nil {
+						f.methods = append(f.methods, r.Method)
+						f.paths = append(f.paths, r.URL.Path)
+						f.getCalls++
+						preGetHook = f.onGetSettings
+					}
+					f.mu.Unlock()
+					if preGetHook != nil {
+						if hookErr := preGetHook(r.Context()); hookErr != nil {
+							return nil, hookErr
+						}
+						f.mu.Lock()
+						defer f.mu.Unlock()
+						return f.buildGameSettingsResponseLocked(), nil
+					}
+				}
+
 				f.mu.Lock()
 				defer f.mu.Unlock()
 				f.methods = append(f.methods, r.Method)
@@ -102,45 +124,7 @@ func newR325T9LCUFixture(t *testing.T, initialWindowMode any) *r325T9LCUFixture 
 				switch {
 				case r.Method == http.MethodGet && r.URL.Path == "/lol-game-settings/v1/game-settings":
 					f.getCalls++
-					if f.getCalls == 1 && f.onGetSettings != nil {
-						hook := f.onGetSettings
-						f.mu.Unlock()
-						hookErr := hook(r.Context())
-						f.mu.Lock()
-						if hookErr != nil {
-							return nil, hookErr
-						}
-					}
-					if f.getCalls == 1 && f.getStatus != http.StatusOK {
-						return r325JSONResp(f.getStatus, `{"error":"get failed"}`), nil
-					}
-					if f.getCalls > 1 && f.verifyStatus != 0 && f.verifyStatus != http.StatusOK {
-						return r325JSONResp(f.verifyStatus, `{"error":"verify get failed"}`), nil
-					}
-					snapshot := map[string]map[string]any{}
-					for sec, fields := range f.lcuSettings {
-						cp := map[string]any{}
-						for k, v := range fields {
-							cp[k] = v
-						}
-						snapshot[sec] = cp
-					}
-					if f.getCalls > 1 && f.verifyForce != nil {
-						if snapshot["General"] == nil {
-							snapshot["General"] = map[string]any{}
-						}
-						snapshot["General"]["WindowMode"] = f.verifyForce
-					}
-					var body []byte
-					if f.wrapGameCfg {
-						body, _ = json.Marshal(map[string]any{"Game.cfg": snapshot})
-					} else {
-						body, _ = json.Marshal(snapshot)
-					}
-					if f.getCalls == 1 && f.onAfterGet != nil {
-						f.onAfterGet()
-					}
-					return r325JSONResp(http.StatusOK, string(body)), nil
+					return f.buildGameSettingsResponseLocked(), nil
 
 				case r.Method == http.MethodPatch && r.URL.Path == "/lol-game-settings/v1/game-settings":
 					if f.patchStatus != http.StatusOK {
@@ -209,6 +193,40 @@ func newR325T9LCUFixture(t *testing.T, initialWindowMode any) *r325T9LCUFixture 
 	f.client = client
 	f.app = a
 	return f
+}
+
+// buildGameSettingsResponseLocked 在已持有 f.mu 时构造 GET /lol-game-settings/v1/game-settings 响应。
+func (f *r325T9LCUFixture) buildGameSettingsResponseLocked() *http.Response {
+	if f.getCalls == 1 && f.getStatus != http.StatusOK {
+		return r325JSONResp(f.getStatus, `{"error":"get failed"}`)
+	}
+	if f.getCalls > 1 && f.verifyStatus != 0 && f.verifyStatus != http.StatusOK {
+		return r325JSONResp(f.verifyStatus, `{"error":"verify get failed"}`)
+	}
+	snapshot := map[string]map[string]any{}
+	for sec, fields := range f.lcuSettings {
+		cp := map[string]any{}
+		for k, v := range fields {
+			cp[k] = v
+		}
+		snapshot[sec] = cp
+	}
+	if f.getCalls > 1 && f.verifyForce != nil {
+		if snapshot["General"] == nil {
+			snapshot["General"] = map[string]any{}
+		}
+		snapshot["General"]["WindowMode"] = f.verifyForce
+	}
+	var body []byte
+	if f.wrapGameCfg {
+		body, _ = json.Marshal(map[string]any{"Game.cfg": snapshot})
+	} else {
+		body, _ = json.Marshal(snapshot)
+	}
+	if f.getCalls == 1 && f.onAfterGet != nil {
+		f.onAfterGet()
+	}
+	return r325JSONResp(http.StatusOK, string(body))
 }
 
 func r325JSONResp(status int, body string) *http.Response {
@@ -1326,8 +1344,12 @@ func TestR325W3T9BorderlessErrorCodes(t *testing.T) {
 		f := newR325T9LCUFixture(t, json.Number("0"))
 		f.phase = "Lobby"
 		f.onAfterGet = func() {
+			// 通过显式类型互斥锁保护客户端断连状态写入。
+			var appMu *sync.RWMutex = &f.app.mu
+			appMu.Lock()
 			f.app.connected = false
 			f.app.lcu = nil
+			appMu.Unlock()
 		}
 		rec := httptest.NewRecorder()
 		f.app.handleMayhemWindowModeBorderless(rec, httptest.NewRequest(http.MethodPost, "/api/mayhem/window-mode/borderless", strings.NewReader(`{}`)))
@@ -1387,8 +1409,12 @@ func TestR325W3T9BorderlessErrorCodes(t *testing.T) {
 		f := newR325T9LCUFixture(t, json.Number("0"))
 		f.phase = "Lobby"
 		f.onGetSettings = func(_ context.Context) error {
+			// 通过显式类型互斥锁保护客户端断连状态写入。
+			var appMu *sync.RWMutex = &f.app.mu
+			appMu.Lock()
 			f.app.connected = false
 			f.app.lcu = nil
+			appMu.Unlock()
 			return errors.New("connection refused")
 		}
 		rec := httptest.NewRecorder()

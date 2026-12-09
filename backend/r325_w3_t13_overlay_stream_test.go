@@ -22,46 +22,49 @@ type r325T13SSEFrame struct {
 	Comment string
 }
 
+// readR325T13SSEFrames 在独立协程内顺序解析 SSE 帧，局部 flush 仅在同协程同步调用。
+func readR325T13SSEFrames(body io.Reader, ch chan<- r325T13SSEFrame) {
+	defer close(ch)
+	scanner := bufio.NewScanner(body)
+	scanner.Buffer(make([]byte, 0, 64*1024), 512*1024)
+	eventName := ""
+	var dataLines []string
+	flush := func() {
+		if len(dataLines) == 0 {
+			eventName = ""
+			return
+		}
+		ch <- r325T13SSEFrame{
+			Event: eventName,
+			Data:  strings.Join(dataLines, "\n"),
+		}
+		eventName = ""
+		dataLines = nil
+	}
+	for scanner.Scan() {
+		line := strings.TrimSuffix(scanner.Text(), "\r")
+		if line == "" {
+			flush()
+			continue
+		}
+		if strings.HasPrefix(line, ":") {
+			ch <- r325T13SSEFrame{Comment: strings.TrimPrefix(line, ":")}
+			continue
+		}
+		if strings.HasPrefix(line, "event:") {
+			eventName = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
+		} else if strings.HasPrefix(line, "data:") {
+			val := strings.TrimPrefix(line, "data:")
+			val = strings.TrimPrefix(val, " ")
+			dataLines = append(dataLines, val)
+		}
+	}
+	flush()
+}
+
 func startR325T13SSEReader(body io.Reader) <-chan r325T13SSEFrame {
 	ch := make(chan r325T13SSEFrame, 64)
-	go func() {
-		defer close(ch)
-		scanner := bufio.NewScanner(body)
-		scanner.Buffer(make([]byte, 0, 64*1024), 512*1024)
-		eventName := ""
-		var dataLines []string
-		flush := func() {
-			if len(dataLines) == 0 {
-				eventName = ""
-				return
-			}
-			ch <- r325T13SSEFrame{
-				Event: eventName,
-				Data:  strings.Join(dataLines, "\n"),
-			}
-			eventName = ""
-			dataLines = nil
-		}
-		for scanner.Scan() {
-			line := strings.TrimSuffix(scanner.Text(), "\r")
-			if line == "" {
-				flush()
-				continue
-			}
-			if strings.HasPrefix(line, ":") {
-				ch <- r325T13SSEFrame{Comment: strings.TrimPrefix(line, ":")}
-				continue
-			}
-			if strings.HasPrefix(line, "event:") {
-				eventName = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
-			} else if strings.HasPrefix(line, "data:") {
-				val := strings.TrimPrefix(line, "data:")
-				val = strings.TrimPrefix(val, " ")
-				dataLines = append(dataLines, val)
-			}
-		}
-		flush()
-	}()
+	go readR325T13SSEFrames(body, ch)
 	return ch
 }
 

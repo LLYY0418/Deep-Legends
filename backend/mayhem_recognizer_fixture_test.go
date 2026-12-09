@@ -57,40 +57,43 @@ var (
 	cachedR325FixtureErr   error
 )
 
-func loadR325RecognizerFixtures(t testing.TB) (r325FixtureManifest, []loadedR325Fixture) {
-	t.Helper()
-	cachedR325FixturesOnce.Do(func() {
-		baseDir := filepath.Join("testdata", "r325-recognizer")
-		raw, err := os.ReadFile(filepath.Join(baseDir, "manifest.json"))
+// initR325RecognizerFixturesOnce 由 sync.Once 单次调用，加载离线脱敏夹具并写入缓存。
+func initR325RecognizerFixturesOnce() {
+	baseDir := filepath.Join("testdata", "r325-recognizer")
+	raw, err := os.ReadFile(filepath.Join(baseDir, "manifest.json"))
+	if err != nil {
+		cachedR325FixtureErr = err
+		return
+	}
+	var manifest r325FixtureManifest
+	if err := json.Unmarshal(raw, &manifest); err != nil {
+		cachedR325FixtureErr = err
+		return
+	}
+	loaded := make([]loadedR325Fixture, 0, len(manifest.Frames))
+	for _, item := range manifest.Frames {
+		p := filepath.Join(baseDir, filepath.FromSlash(item.File))
+		f, err := os.Open(p)
 		if err != nil {
 			cachedR325FixtureErr = err
 			return
 		}
-		var manifest r325FixtureManifest
-		if err := json.Unmarshal(raw, &manifest); err != nil {
+		img, _, err := image.Decode(f)
+		_ = f.Close()
+		if err != nil {
 			cachedR325FixtureErr = err
 			return
 		}
-		loaded := make([]loadedR325Fixture, 0, len(manifest.Frames))
-		for _, item := range manifest.Frames {
-			p := filepath.Join(baseDir, filepath.FromSlash(item.File))
-			f, err := os.Open(p)
-			if err != nil {
-				cachedR325FixtureErr = err
-				return
-			}
-			img, _, err := image.Decode(f)
-			_ = f.Close()
-			if err != nil {
-				cachedR325FixtureErr = err
-				return
-			}
-			view := NewMayhemPixelViewFromImage(img, image.Pt(item.CropOrigin.X, item.CropOrigin.Y))
-			loaded = append(loaded, loadedR325Fixture{item: item, view: view})
-		}
-		cachedR325Manifest = manifest
-		cachedR325Fixtures = loaded
-	})
+		view := NewMayhemPixelViewFromImage(img, image.Pt(item.CropOrigin.X, item.CropOrigin.Y))
+		loaded = append(loaded, loadedR325Fixture{item: item, view: view})
+	}
+	cachedR325Manifest = manifest
+	cachedR325Fixtures = loaded
+}
+
+func loadR325RecognizerFixtures(t testing.TB) (r325FixtureManifest, []loadedR325Fixture) {
+	t.Helper()
+	cachedR325FixturesOnce.Do(initR325RecognizerFixturesOnce)
 	if cachedR325FixtureErr != nil {
 		t.Fatalf("load fixture set: %v", cachedR325FixtureErr)
 	}

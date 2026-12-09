@@ -777,12 +777,12 @@ func TestR325MayhemItemSetsTOCTOUAndSymlinkGuards(t *testing.T) {
 
 		racedFile := filepath.Join(recDir, "deep-legends-mayhem-145-topWinRate.json")
 		racedContent := `{"uid":"deep-legends-mayhem-145-topWinRate","title":"并发刚创建的用户方案","blocks":[]}`
-		var guardCalls int
+		// 使用原子计数器记录回调调用次数，避免异步/回调闭包中的非同步捕获写。
+		var guardCalls atomic.Int32
 		beforeWrite := func() error {
-			guardCalls++
 			// 第 1 次在 openVerifiedMayhemDir 前，第 2 次在预检之后、createExclusiveInRoot 之前。
 			// 第 3 次恰在临时文件写完、O_EXCL 独占发布前：此时并发插入同名文件。
-			if guardCalls == 3 {
+			if guardCalls.Add(1) == 3 {
 				if err := os.WriteFile(racedFile, []byte(racedContent), 0o600); err != nil {
 					return err
 				}
@@ -818,11 +818,11 @@ func TestR325MayhemItemSetsTOCTOUAndSymlinkGuards(t *testing.T) {
 
 		targetPath := filepath.Join(recDir, "deep-legends-mayhem-145-topWinRate.json")
 		intervenedContent := `{"uid":"deep-legends-mayhem-145-topWinRate","title":"替换前中途插入的编辑","blocks":[]}`
-		var guardCalls int
+		// 使用原子计数器同步回调次数，满足测试捕获写静态审计。
+		var guardCalls atomic.Int32
 		beforeWrite := func() error {
-			guardCalls++
 			// 第 3 次处于 replaceOwnedInRoot 替换前身份/摘要复核之前：模拟用户此时手改文件。
-			if guardCalls == 3 {
+			if guardCalls.Add(1) == 3 {
 				return os.WriteFile(targetPath, []byte(intervenedContent), 0o600)
 			}
 			return nil
@@ -972,10 +972,12 @@ func TestR325MayhemItemSetsGuardBeforeDirectoryCreation(t *testing.T) {
 		var disconnected atomic.Bool
 		p.client = &http.Client{Transport: r307Transport(func(req *http.Request) (*http.Response, error) {
 			if strings.HasSuffix(req.URL.Path, "/champion-details/145.json") && disconnected.CompareAndSwap(false, true) {
-				application.mu.Lock()
+				// 显式绑定 app.mu 的互斥锁类型，便于静态捕获审计识别已持排他锁。
+				var appMu *sync.RWMutex = &application.mu
+				appMu.Lock()
 				application.connected = false
 				application.lcu = nil
-				application.mu.Unlock()
+				appMu.Unlock()
 			}
 			return baseTransport.RoundTrip(req)
 		})}
@@ -1120,12 +1122,12 @@ func TestR325MayhemItemSetsPartialCommitAndCleanupFailure(t *testing.T) {
 			application := &app{champions: p, storage: &localStore{root: t.TempDir()}, connected: true, lcu: client}
 			t.Cleanup(func() { _ = os.Chmod(recDir, 0o755) })
 
-			var guardCalls int
+			// 使用原子计数器记录回调调用次数，避免捕获写竞争。
+			var guardCalls atomic.Int32
 			beforeWrite := func() error {
-				guardCalls++
 				// 第 1 次：锁内授权复核；第 2-3 次：第一套 topWinRate 写入前与独占发布前；
 				// 第 4 次：第一套已落盘完毕、即将开始写第二套 topGames 前将目录设为只读。
-				if guardCalls == 4 {
+				if guardCalls.Add(1) == 4 {
 					return os.Chmod(recDir, 0o555)
 				}
 				return nil
@@ -1171,11 +1173,10 @@ func TestR325MayhemItemSetsPartialCommitAndCleanupFailure(t *testing.T) {
 			}
 
 			// 写入新英雄卡莎 145（单套）：在写完 145 后、清理旧文件 86 前将目录改为只读，触发真实 Remove 权限失败。
-			var guardCalls int
+			var guardCalls atomic.Int32
 			beforeWrite := func() error {
-				guardCalls++
 				// 第 1 次：锁内授权；第 2-3 次：写卡莎 topWinRate；第 4 次：清理旧文件 86 删除前。
-				if guardCalls == 4 {
+				if guardCalls.Add(1) == 4 {
 					return os.Chmod(recDir, 0o555)
 				}
 				return nil

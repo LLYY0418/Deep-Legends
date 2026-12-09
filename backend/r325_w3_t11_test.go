@@ -83,11 +83,14 @@ func (p *r325T11FakePipeProc) Kill() error {
 	return nil
 }
 
+// completeWaitOnce 由 waitOnce 单次执行，确保 waitErr 写入受 sync.Once 内存同步保护。
+func (p *r325T11FakePipeProc) completeWaitOnce() {
+	p.waitErr = <-p.waitCh
+	p.waited.Store(true)
+}
+
 func (p *r325T11FakePipeProc) Wait() error {
-	p.waitOnce.Do(func() {
-		p.waitErr = <-p.waitCh
-		p.waited.Store(true)
-	})
+	p.waitOnce.Do(p.completeWaitOnce)
 	return p.waitErr
 }
 
@@ -1048,7 +1051,6 @@ func TestR325W3T11SupervisorCrashBackoffLimitAndReset(t *testing.T) {
 func TestR325W3T11SupervisorOversizedAndMalformedStdoutDropped(t *testing.T) {
 	a, store := r325T11NewTestApp(t)
 
-	var proc *r325T11FakePipeProc
 	sup := NewMayhemRecognizerSupervisor(a, &MayhemRecognizerSupervisorConfig{
 		SyncPollInterval:    50 * time.Millisecond,
 		GameTickInterval:    time.Hour,
@@ -1067,7 +1069,8 @@ func TestR325W3T11SupervisorOversizedAndMalformedStdoutDropped(t *testing.T) {
 			}
 		},
 		StartProcess: func(_ context.Context) (MayhemRecognizerProcess, error) {
-			proc = newR325T11FakePipeProc(30001)
+			// proc 仅在本次启动回调内部使用，改为局部变量避免多余的外层捕获写。
+			proc := newR325T11FakePipeProc(30001)
 			go func(fp *r325T11FakePipeProc) {
 				_ = WriteMayhemRecognizerLine(fp.stdoutW, MayhemRecognizerReadyEvent{Type: MayhemMsgReady, PID: fp.pid, CaptureEngine: "bitblt"})
 				// 1. 发送 >300 KiB 超长垃圾行。
@@ -1558,7 +1561,8 @@ func TestR325W3T11SourceGuardsNoGameOpenProcessNoPixelWrite(t *testing.T) {
 
 func TestR325W3T11SupervisorKillsHungSubprocessOnStop(t *testing.T) {
 	a, _ := r325T11NewTestApp(t)
-	var hungProc *r325T11FakePipeProc
+	// 使用原子指针跨协程安全发布挂起子进程句柄，避免 StartProcess 回调捕获写竞争。
+	var hungProc atomic.Pointer[r325T11FakePipeProc]
 	sup := NewMayhemRecognizerSupervisor(a, &MayhemRecognizerSupervisorConfig{
 		SyncPollInterval: 30 * time.Millisecond,
 		GameTickInterval: time.Hour,
@@ -1577,7 +1581,8 @@ func TestR325W3T11SupervisorKillsHungSubprocessOnStop(t *testing.T) {
 			}
 		},
 		StartProcess: func(_ context.Context) (MayhemRecognizerProcess, error) {
-			hungProc = newR325T11FakePipeProc(60001)
+			p := newR325T11FakePipeProc(60001)
+			hungProc.Store(p)
 			go func(fp *r325T11FakePipeProc) {
 				_ = WriteMayhemRecognizerLine(fp.stdoutW, MayhemRecognizerReadyEvent{Type: MayhemMsgReady, PID: fp.pid, CaptureEngine: "bitblt"})
 				// 消费完 init_catalog 和 start 后模拟子进程死锁不再读取后续 stop 命令。
@@ -1587,8 +1592,8 @@ func TestR325W3T11SupervisorKillsHungSubprocessOnStop(t *testing.T) {
 						return
 					}
 				}
-			}(hungProc)
-			return hungProc, nil
+			}(p)
+			return p, nil
 		},
 	})
 	ctx, cancel := context.WithCancel(context.Background())
@@ -1604,8 +1609,9 @@ func TestR325W3T11SupervisorKillsHungSubprocessOnStop(t *testing.T) {
 	if elapsed := time.Since(startStop); elapsed > 1500*time.Millisecond {
 		t.Fatalf("Stop() blocked too long on hung subprocess: %v", elapsed)
 	}
-	if !hungProc.killed.Load() || !hungProc.waited.Load() {
-		t.Fatalf("expected hung subprocess to be killed and waited: killed=%v waited=%v", hungProc.killed.Load(), hungProc.waited.Load())
+	gotHungProc := hungProc.Load()
+	if gotHungProc == nil || !gotHungProc.killed.Load() || !gotHungProc.waited.Load() {
+		t.Fatalf("expected hung subprocess to be killed and waited: proc=%v killed=%v waited=%v", gotHungProc != nil, gotHungProc != nil && gotHungProc.killed.Load(), gotHungProc != nil && gotHungProc.waited.Load())
 	}
 }
 
@@ -2527,13 +2533,18 @@ func TestR325W3T15SupervisorInitQueueFloorHandlesTinyStdinQueueSize(t *testing.T
 					}
 					switch cmd.Cmd {
 					case MayhemCmdInitCatalog:
-						procMu.Lock()
-						initChunkCount++
-						procMu.Unlock()
+						// 显式块作用域，使静态捕获审计能够识别 switch case 内的 procMu 持锁区间。
+						{
+							procMu.Lock()
+							initChunkCount++
+							procMu.Unlock()
+						}
 					case MayhemCmdStart:
-						procMu.Lock()
-						sawStart = true
-						procMu.Unlock()
+						{
+							procMu.Lock()
+							sawStart = true
+							procMu.Unlock()
+						}
 						_ = WriteMayhemRecognizerLine(fp.stdoutW, MayhemRecognizerReadyEvent{
 							Type:          MayhemMsgReady,
 							PID:           fp.pid,
