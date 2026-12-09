@@ -862,9 +862,12 @@ test("T12-1：流销毁后异步触发 error 不抛出未捕获异常（覆盖 d
   function make_fake_stream(label) {
     const stream = new EventEmitter();
     stream.destroyed = false;
+    stream.resumed = false;
     stream.setTimeout = () => {};
     stream.setEncoding = () => {};
-    stream.resume = () => {};
+    stream.resume = () => {
+      stream.resumed = true;
+    };
     stream.end = () => {};
     stream.destroy = () => {
       if (stream.destroyed) return;
@@ -914,7 +917,8 @@ test("T12-1：流销毁后异步触发 error 不抛出未捕获异常（覆盖 d
   assert.ok(res1.listenerCount("error") >= 1, "response 销毁后必须保留 error 兜底监听");
   assert.ok(created_requests[0].listenerCount("error") >= 1, "request 销毁后必须保留 error 兜底监听");
 
-  // 场景 2：重连后收到非 200 响应，响应与请求销毁后异步 error 不得抛异常。
+  // 场景 2：重连后收到非 200 响应，先通过 resume() 优雅排空响应体并保留 error 兜底监听；
+  // 若在下一次重连前仍未自然结束，则由下次重连清理并安全销毁，销毁后异步 error 不得抛异常。
   assert.equal(typeof next_timer_fn, "function");
   next_timer_fn();
   next_timer_fn = null;
@@ -923,13 +927,17 @@ test("T12-1：流销毁后异步触发 error 不抛出未捕获异常（覆盖 d
   res2.headers = { "content-type": "text/plain" };
   created_responses.push(res2);
   response_callbacks[1](res2);
+  assert.equal(res2.resumed, true, "非 200 响应应先通过 resume() 优雅排空");
+  assert.equal(res2.destroyed, false, "非 200 响应在排空未超限时不应同步强拆");
+  assert.ok(res2.listenerCount("error") >= 1);
+  assert.ok(created_requests[1].listenerCount("error") >= 1);
+
+  // 场景 3：再次重连（自动销毁上一轮未结束的排空流）并调用 dispose()，同时触发过期响应回调，均不得抛出未捕获异常。
+  assert.equal(typeof next_timer_fn, "function");
+  next_timer_fn();
   assert.equal(created_requests[1].destroyed, true);
   assert.equal(res2.destroyed, true);
   assert.ok(res2.listenerCount("error") >= 1);
-
-  // 场景 3：再次重连并调用 dispose()，同时触发过期响应回调，均不得抛出未捕获异常。
-  assert.equal(typeof next_timer_fn, "function");
-  next_timer_fn();
   const stale_callback = response_callbacks[2];
   controller.dispose();
   assert.equal(created_requests[2].destroyed, true);
@@ -1233,4 +1241,104 @@ test("T12-7：connect_stream 同步触发错误或响应时不残留 connect_tim
   const leaked_connect_timers_c = timers_c.filter((item) => item.delay === 10_000 && !item.cleared);
   assert.equal(leaked_connect_timers_c.length, 0, "request.end 同步 error 后不得残留 connect_timer");
   controller_c.dispose();
+});
+
+test("T12-8：transport.request 传入字符串 URL、不清除外部监听，且非 200 响应优雅排空与超限强拆", async (t) => {
+  const { FakeBrowserWindow } = create_fake_browser_window_factory();
+
+  // 场景 1：真实 node:http + 类似 startup-stages.cjs 的包装层，收到 404 时：
+  // - 首个参数必须为字符串（支持 url.includes）；
+  // - 包装层在 response 上注册的 once("end") 必须正常触发，不被 removeAllListeners 或同步 destroy 阻断。
+  const server = http.createServer((_req, res) => {
+    res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+    res.end("404 page not found\n");
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+
+  const port = server.address().port;
+  const observed_urls = [];
+  let response_ended_resolve;
+  const response_ended = new Promise((resolve) => {
+    response_ended_resolve = resolve;
+  });
+
+  const wrapped_http = {
+    request(url, options, callback) {
+      observed_urls.push(url);
+      assert.equal(typeof url, "string", "transport.request 首参必须为字符串 URL");
+      assert.equal(url.includes(OVERLAY_STREAM_PATH), true);
+      const req = http.request(url, options, (res) => {
+        res.once("end", () => response_ended_resolve(res.statusCode));
+        callback(res);
+      });
+      return req;
+    },
+  };
+
+  const controller = createMayhemOverlayController({
+    BrowserWindow: FakeBrowserWindow,
+    screen: { screenToDipRect: (_w, rect) => ({ ...rect }) },
+    http: wrapped_http,
+    getBackendReady: () => ({ baseUrl: `http://127.0.0.1:${port}`, token: VALID_TOKEN }),
+    initialBackoffMs: 60_000,
+    connectTimeoutMs: 10_000,
+  });
+
+  controller.start();
+  const status_code = await response_ended;
+  assert.equal(status_code, 404, "404 响应应经 resume() 排空并正常触发外部 end 监听");
+  assert.equal(observed_urls.length, 1);
+  controller.dispose();
+
+  // 场景 2：流销毁时仅解绑本模块自身监听，不得通过 removeAllListeners 删除调用方或外部监听；
+  // 且非 200 响应体超过 64KB 排空上限时立即安全销毁。
+  let external_req_marker_called = 0;
+  let external_res_marker_called = 0;
+  let captured_req = null;
+  let captured_res_callback = null;
+  const fake_http = {
+    request(url, _options, on_response) {
+      assert.equal(typeof url, "string");
+      const req = new EventEmitter();
+      req.destroyed = false;
+      req.setTimeout = () => {};
+      req.end = () => {};
+      req.destroy = () => { req.destroyed = true; };
+      req.on("external-marker", () => { external_req_marker_called += 1; });
+      captured_req = req;
+      captured_res_callback = on_response;
+      return req;
+    },
+  };
+
+  const controller_oversize = createMayhemOverlayController({
+    BrowserWindow: FakeBrowserWindow,
+    screen: { screenToDipRect: (_w, rect) => ({ ...rect }) },
+    http: fake_http,
+    getBackendReady: () => ({ baseUrl: "http://127.0.0.1:47391", token: VALID_TOKEN }),
+    initialBackoffMs: 60_000,
+    connectTimeoutMs: 10_000,
+  });
+
+  controller_oversize.start();
+  const oversized_res = new EventEmitter();
+  oversized_res.statusCode = 500;
+  oversized_res.headers = { "content-type": "text/plain" };
+  oversized_res.destroyed = false;
+  oversized_res.resume = () => {};
+  oversized_res.destroy = () => { oversized_res.destroyed = true; };
+  oversized_res.on("external-marker", () => { external_res_marker_called += 1; });
+
+  captured_res_callback(oversized_res);
+  assert.equal(oversized_res.destroyed, false, "未超限前保持优雅排空");
+  oversized_res.emit("data", Buffer.alloc(65 * 1024));
+  assert.equal(oversized_res.destroyed, true, "非 200 响应体超过 64KB 必须立即销毁");
+  assert.equal(captured_req.destroyed, true, "超限销毁响应时应一并销毁请求");
+
+  captured_req.emit("external-marker");
+  oversized_res.emit("external-marker");
+  assert.equal(external_req_marker_called, 1, "安全销毁不得误删请求上的外部监听");
+  assert.equal(external_res_marker_called, 1, "安全销毁不得误删响应上的外部监听");
+  controller_oversize.dispose();
 });
