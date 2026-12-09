@@ -53,6 +53,8 @@
       "license-gate.cjs",
       "license-window.cjs",
       "preload.cjs",
+      "overlay-preload.cjs",
+      "mayhem-overlay.cjs",
       "share-export.cjs",
       "diagnostics-export.cjs",
       "diagnostics-directory.cjs",

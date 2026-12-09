@@ -37,6 +37,7 @@ installDesktopCrashDiagnostics();
 let attachDiagnosticsExport = null;
 let resolveSystemProxy = null;
 let createShareExportController = null;
+let createMayhemOverlayController = null;
 let windowBoundsForWorkArea = null;
 let readWindowBounds = null;
 let writeWindowBounds = null;
@@ -50,6 +51,7 @@ function loadDeferredModules() {
   resolveSystemProxy = proxyResolution.resolveSystemProxy;
   pushSystemProxy.policy = proxyResolution.createProxyRefreshPolicy?.(require("node:os").networkInterfaces);
   ({ createShareExportController } = require("./share-export.cjs"));
+  ({ createMayhemOverlayController } = require("./mayhem-overlay.cjs"));
   ({ windowBoundsForWorkArea } = require("./window-bounds.cjs"));
   ({ readWindowBounds, writeWindowBounds } = require("./window-bounds-store.cjs"));
   ({ autoScaleFor, normalizeScale } = require("./ui-scale.cjs"));
@@ -87,6 +89,7 @@ try { const cached=JSON.parse(fs.readFileSync(appearanceCachePath,"utf8"));if(["
 if (process.platform === "win32") nativeTheme.themeSource = rendererTheme;
 let modalOpen = false;
 let shareExportController = null;
+let mayhemOverlay = null;
 let backendStarted = false;
 let backendStartTimer = null;
 let processMetrics = null;
@@ -469,6 +472,7 @@ function recordRelaunchCompletion() {
 }
 
 function onBackendClosed(code, signal) {
+  disposeMayhemOverlay();
   const { backendExitEvidence } = require("./backend-evidence.cjs");
   appendDesktopLog("后端证据 " + JSON.stringify(backendExitEvidence(code, signal, Math.max(0, Date.now() - startupMarks.backendSpawn), backendStderrTail)));
   backendStderrTail = Buffer.alloc(0);
@@ -569,6 +573,7 @@ function onBackendStdout(chunk) {
     if (backendReady && line === "LOOT_UPDATE_STARTED") {
       // Hide immediately; backend performs its normal flush before LOOT_QUIT.
       quitting = true;
+      disposeMayhemOverlay();
       processMetrics?.dispose(); processMetrics = null;
       for (const window of BrowserWindow.getAllWindows()) {
         if (!window.isDestroyed()) window.hide();
@@ -608,7 +613,32 @@ function acceptReadyPayload(payload) {
   reportStartupStage("backend_ready");
   setSplashStatus("正在加载界面");
   createMainWindow();
+  startMayhemOverlay();
   void pushSystemProxy(true);
+}
+
+// 按需启动与销毁海斗叠加窗控制器，确保退出或主窗关闭时不残留隐藏窗口阻塞退出。
+function disposeMayhemOverlay() {
+  mayhemOverlay?.dispose();
+  mayhemOverlay = null;
+}
+
+function startMayhemOverlay() {
+  if (quitting || shutdownStarted || !backendReady) return;
+  loadDeferredModules();
+  if (typeof createMayhemOverlayController !== "function") return;
+  disposeMayhemOverlay();
+  const { screen } = require("electron");
+  mayhemOverlay = createMayhemOverlayController({
+    BrowserWindow,
+    screen,
+    http,
+    isPackaged: app.isPackaged,
+    hardwareAccelerationDisabled: hardwareAccelerationDisabledAtStartup,
+    getBackendReady: () => backendReady,
+    log: appendDesktopLog,
+  });
+  mayhemOverlay.start();
 }
 
 function requireActiveDesktopLicense() {
@@ -1037,6 +1067,7 @@ function createMainWindow() {
     windowShareExportController.clear();
     if (shareExportController === windowShareExportController) shareExportController = null;
     for (const waiter of licenseRenderWaiters.values()) waiter.finish({ stale: true });
+    disposeMayhemOverlay();
     mainWindow = null;
     licenseWindow = null;
     ++licenseWindowSequence;
@@ -1091,6 +1122,7 @@ function requestBackendQuit(ready) {
 }
 
 async function shutdownBackend() {
+  disposeMayhemOverlay();
   processMetrics?.dispose();
   processMetrics = null;
   if (shutdownStarted) return;
@@ -1146,6 +1178,7 @@ app.on("activate", () => {
 
 app.on("before-quit", (event) => {
   clearTimeout(backendStartTimer);
+  disposeMayhemOverlay();
   applicationTray?.destroy(); applicationTray = null;
   if (userQuitPending) { event.preventDefault(); return; }
   if (quitting) return;
