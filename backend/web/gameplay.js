@@ -7815,11 +7815,10 @@
       content.build = recommendationEmptyPanel("等待进入对局", "进入英雄选择或游戏后，这里会展示召唤师技能、技能加点与装备分布。");
     } else {
       content.insight = renderLiveInsights(data, payload);
-      if (noChampion) {
-        const pendingTitle = randomPending ? "随机待定" : "请先选定英雄";
-        const pendingCopy = randomPending ? "英雄尚未确定，锁定后自动加载。" : "点击预选或锁定英雄后自动读取推荐数据。";
-        content.runes = recommendationEmptyPanel(pendingTitle, pendingCopy);
-        content.build = recommendationEmptyPanel(pendingTitle, pendingCopy);
+      const m=()=>window.deepLegendsMayhemLive?.render(data,target)??(window.deepLegendsSections?.load("mayhem-live")?.catch(()=>{}),"");
+      if(noChampion){
+        content.runes=content.build=recommendationEmptyPanel(randomPending?"随机待定":"请先选定英雄",randomPending?"英雄尚未确定，锁定后自动加载。":"点击预选或锁定英雄后自动读取推荐数据。");
+        if(augmentSource==="hextech"&&data.phase==="ChampSelect")content.build=m()+content.build;
       } else {
         if (capabilities.hasRunes) {
           const runePanel = renderRuneRecommendations(data, true);
@@ -7829,7 +7828,7 @@
         }
 		const recommendationHeader = renderChampionRecommendationHeader(payload.hero, self, data);
 		const augmentContent = capabilities.hasAugments && augmentSource ? renderLiveAugmentRecommendations(data, augmentSource) : "";
-		content.build = `${recommendationHeader}${augmentSource==="hextech"?window.deepLegendsMayhemLive?.render(data,target)??(window.deepLegendsSections?.load("mayhem-live")?.catch(()=>{}),""):""}${augmentContent}${renderBuildRecommendation(payload.build, self, data.championAbilities || [], data)}`;
+		content.build=`${recommendationHeader}${augmentSource==="hextech"?m():""}${augmentContent}${renderBuildRecommendation(payload.build,self,data.championAbilities||[],data)}`;
       }
     }
  const rosterNotice = data.champSelectNotice ? `<p class="live-roster-notice" role="note"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M12 11v5m0-9h.01"></path></svg><span>${escapeHTML(data.champSelectNotice)}</span></p>` : "";

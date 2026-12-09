@@ -23,9 +23,22 @@
   "use strict";
 
   const INSIGHT_CACHE_LIMIT = 16;
+  const INSIGHT_CACHE_TTL_MS = 10 * 60 * 1000;
+  const STYLE_CACHE_TTL_MS = 30 * 60 * 1000;
   const INSIGHT_RETRY_BACKOFF_MS = 15000;
+  const CATALOG_RETRY_BACKOFF_MS = 30000;
+  const FETCH_TIMEOUT_MS = 15000;
   const MAX_TEAM_SIZE = 5;
   const MAX_BENCH_SIZE = 10;
+  const HEXTECH_QUEUE_IDS = new Set([2300, 2400, 3270]);
+  const STYLE_LABELS = Object.freeze({
+    topWinRate: "最高胜率",
+    topGames: "最高场次",
+  });
+  const STYLE_KIND_ORDER = Object.freeze({
+    topWinRate: 0,
+    topGames: 1,
+  });
   const VALID_TIERS = Object.freeze({
     OP: true,
     S: true,
@@ -70,15 +83,24 @@
   ]);
 
   function create_instance(root) {
+    const number_format = new Intl.NumberFormat("zh-CN");
     const insight_cache = new Map();
     const fallback_style_cache = new Map();
     const fallback_style_flights = new Map();
+    const data_synced_lite_versions = new WeakMap();
+    let local_champion_catalog = null;
+    let catalog_flight = null;
+    let catalog_failed_at = 0;
+    let fallback_style_epoch = 0;
     let active_query_key = "";
     let latest_request_seq = 0;
     let in_flight_key = "";
     let in_flight_promise = null;
     let in_flight_controller = null;
     let last_lite_detail = null;
+    let tracked_game_id = 0;
+    let last_seen_data = null;
+    let last_committed_lite_version = 0;
     let last_context = null;
     let mounted_container = null;
     let disposed = false;
@@ -93,6 +115,76 @@
 
     function get_fetch() {
       return root.fetch || globalThis.fetch;
+    }
+
+    function create_abort_controller() {
+      if (typeof root.AbortController === "function") return new root.AbortController();
+      if (typeof AbortController === "function") return new AbortController();
+      return null;
+    }
+
+    // 统一为 fetch 附加超时控制；支持外部传入 AbortController 以便区分主动取消与超时。
+    async function fetch_with_timeout(url, options, timeout_ms = FETCH_TIMEOUT_MS, external_controller = null) {
+      const fetch_fn = get_fetch();
+      if (typeof fetch_fn !== "function") {
+        const error = new Error("fetch_unavailable");
+        error.errorKind = "network";
+        throw error;
+      }
+      const controller = external_controller || create_abort_controller();
+      let timed_out = false;
+      let timer = null;
+      if (controller && timeout_ms > 0) {
+        const set_timer = root.setTimeout || setTimeout;
+        timer = set_timer(() => {
+          timed_out = true;
+          try {
+            controller.abort();
+          } catch (_) {
+            // 忽略 AbortController 兼容差异。
+          }
+        }, timeout_ms);
+      }
+      const next_options = controller ? { ...options, signal: controller.signal } : { ...options };
+      try {
+        return await Promise.resolve(fetch_fn(url, next_options));
+      } catch (error) {
+        if (timed_out) {
+          const timeout_error = new Error("request_timeout");
+          timeout_error.isTimeout = true;
+          timeout_error.errorKind = "timeout";
+          throw timeout_error;
+        }
+        throw error;
+      } finally {
+        if (timer != null) {
+          const clear_timer = root.clearTimeout || clearTimeout;
+          clear_timer(timer);
+        }
+      }
+    }
+
+    function safe_asset_url(raw_url) {
+      const text = String(raw_url || "").trim();
+      if (!text) return "";
+      if (text.startsWith("/") && !text.startsWith("//")) return text;
+      if (/^https?:\/\//i.test(text)) return text;
+      return "";
+    }
+
+    // 手动兜底移除选人区块前同步清除宿主面板与根容器的缓存标记，避免重开开关后被跳过恢复。
+    function remove_section_and_clear_cache(section) {
+      if (!section) return;
+      const panel = section.closest?.(".recommendation-panel");
+      if (panel) delete panel._livePanelMarkup;
+      const live_body = section.closest?.("[data-live-body]");
+      const live_root = live_body?.parentElement || get_host().nodes?.liveContent;
+      if (live_root) delete live_root._recommendationMarkup;
+      section.remove();
+    }
+
+    function is_cache_entry_fresh(entry, ttl_ms) {
+      return Boolean(entry && entry.status === "ready" && Date.now() - Number(entry.fetched_at || 0) < ttl_ms);
     }
 
     function escape_html(value) {
@@ -128,21 +220,36 @@
       return false;
     }
 
-    // 仅海克斯大乱斗选人阶段生效，排除经典模式版与非海斗队列。
+    function is_hextech_classic_label(label) {
+      return label.includes("经典模式版") || /(?:aram mayhem|hextech aram).*classic/i.test(label);
+    }
+
+    // 仅海克斯大乱斗选人阶段生效，与后端 resolveGameplayRecommendationMode 口径一致：
+    // 排除经典模式版（含 queueLabel），认白名单 [2300,2400,3270] 与 KIWI/ARAM_MAYHEM，无海斗信号默认 false。
     function is_hextech_champ_select(data) {
       if (!data || data.phase !== "ChampSelect") return false;
       const mode_group = String(data.modeGroup || "").trim().toLowerCase();
-      if (mode_group === "hextech-classic") return false;
       const game_mode = String(data.gameMode || "").trim().toUpperCase();
-      if (game_mode === "ARAM_MAYHEM_CLASSIC") return false;
-      const queue_id = Number(data.queueId) || 0;
-      const map_id = Number(data.mapId) || 0;
-      if (game_mode && NON_HEXTECH_MODES.has(game_mode) && queue_id !== 2400) return false;
-      if (map_id > 0 && map_id !== 12 && queue_id !== 2400) return false;
-      if (queue_id > 0 && queue_id !== 2400 && game_mode !== "KIWI" && game_mode !== "ARAM_MAYHEM" && mode_group !== "hextech-aram" && mode_group !== "hextech-qualifier") {
+      const queue_label = String(data.queueLabel || "").trim();
+      if (mode_group === "hextech-classic" || game_mode === "ARAM_MAYHEM_CLASSIC" || is_hextech_classic_label(queue_label)) {
         return false;
       }
-      return true;
+      const queue_id = Number(data.queueId) || 0;
+      const map_id = Number(data.mapId) || 0;
+      if (HEXTECH_QUEUE_IDS.has(queue_id)) {
+        if (game_mode && NON_HEXTECH_MODES.has(game_mode)) return false;
+        if (map_id > 0 && map_id !== 12) return false;
+        return true;
+      }
+      if (mode_group === "hextech-aram" || mode_group === "hextech-qualifier") {
+        if (game_mode && NON_HEXTECH_MODES.has(game_mode)) return false;
+        if (map_id > 0 && map_id !== 12) return false;
+        return true;
+      }
+      if ((game_mode === "KIWI" || game_mode === "ARAM_MAYHEM") && (map_id === 0 || map_id === 12)) {
+        return true;
+      }
+      return false;
     }
 
     function normalize_positive_id_list(list, limit, deduplicate = false) {
@@ -160,10 +267,48 @@
       return out;
     }
 
-    function resolve_latest_lite(data) {
-      const host_lite = get_host().state?.champSelectLite || null;
-      const candidates = [host_lite, last_lite_detail].filter((item) => item && typeof item === "object");
+    function reset_lite_session_state() {
+      last_lite_detail = null;
+      tracked_game_id = 0;
+      last_seen_data = null;
+      last_committed_lite_version = 0;
+      active_query_key = "";
+      abort_in_flight();
+    }
+
+    // 根据游戏局号变更同步重置跨局残留的 champselect-lite 状态。
+    function sync_session_game_scope(data) {
       const data_game_id = Number(data?.gameId) || 0;
+      if (tracked_game_id > 0 && data_game_id !== tracked_game_id) {
+        last_lite_detail = null;
+        last_seen_data = null;
+        last_committed_lite_version = 0;
+        active_query_key = "";
+        abort_in_flight();
+      }
+      if (data_game_id > 0) {
+        tracked_game_id = data_game_id;
+      } else if (tracked_game_id > 0) {
+        tracked_game_id = 0;
+      }
+    }
+
+    function resolve_latest_lite(data) {
+      const host_state = get_host().state;
+      // 宿主显式清空 state.champSelectLite 时同步置空本地缓存，防止旧局数据在新局 gameId===0 时串入。
+      if (host_state && Object.prototype.hasOwnProperty.call(host_state, "champSelectLite") && host_state.champSelectLite == null) {
+        last_lite_detail = null;
+        return null;
+      }
+      const host_lite = host_state?.champSelectLite || null;
+      const data_game_id = Number(data?.gameId) || 0;
+      if (last_lite_detail) {
+        const saved_game_id = Number(last_lite_detail.gameId) || 0;
+        if (data_game_id > 0 && saved_game_id > 0 && saved_game_id !== data_game_id) {
+          last_lite_detail = null;
+        }
+      }
+      const candidates = [host_lite, last_lite_detail].filter((item) => item && typeof item === "object");
       let best = null;
       for (const candidate of candidates) {
         const lite_game_id = Number(candidate.gameId) || 0;
@@ -173,6 +318,145 @@
         }
       }
       return best;
+    }
+
+    // 识别 gameplay.js mergeChampSelectFields 对旧快照做的浅拷贝：仅拷贝 players，C3 数组/对象引用与旧快照一致。
+    function is_shallow_merge_of(next_data, prev_data) {
+      if (!next_data || !prev_data || next_data === prev_data) return false;
+      if (Number(next_data.gameId || 0) !== Number(prev_data.gameId || 0)) return false;
+      if (Array.isArray(next_data.benchChampionIds) && next_data.benchChampionIds === prev_data.benchChampionIds) return true;
+      if (Array.isArray(next_data.subsetChampionIds) && next_data.subsetChampionIds === prev_data.subsetChampionIds) return true;
+      if (next_data.timer && next_data.timer === prev_data.timer) return true;
+      if (next_data.capabilities && next_data.capabilities === prev_data.capabilities) return true;
+      return false;
+    }
+
+    // 按实际收到的 data 对象引用记录其已同步的 champSelectLite 版本，避免 loadLive() 请求前抬高
+    // state.liveLiteRequestVersion 或请求失败/中止时错误回退到旧快照的备选席。
+    function resolve_data_synced_version(data) {
+      if (!data || typeof data !== "object") return 0;
+      if (data_synced_lite_versions.has(data)) {
+        const known = data_synced_lite_versions.get(data);
+        last_seen_data = data;
+        return known;
+      }
+      const host_state = get_host().state;
+      let synced_version;
+      if (is_shallow_merge_of(data, last_seen_data)) {
+        synced_version = data_synced_lite_versions.get(last_seen_data) ?? last_committed_lite_version;
+      } else if (host_state?.liveLoading === true && host_state?.liveProgressSnapshot?.live !== data) {
+        synced_version = last_committed_lite_version;
+      } else {
+        synced_version = Number(host_state?.liveLiteRequestVersion || 0);
+        last_committed_lite_version = synced_version;
+      }
+      data_synced_lite_versions.set(data, synced_version);
+      last_seen_data = data;
+      return synced_version;
+    }
+
+    function lookup_catalog_entry(champion_id) {
+      const id = Number(champion_id) || 0;
+      if (id <= 0) return null;
+      const host_state = get_host().state;
+      const catalogs = [
+        root.deepLegendsChampionSearch?.getCatalog?.(),
+        host_state?.historyFilterCatalog,
+        host_state?.championCatalog,
+      ];
+      for (const catalog of catalogs) {
+        const list = Array.isArray(catalog?.champions) ? catalog.champions : Array.isArray(catalog) ? catalog : [];
+        const hit = list.find((item) => Number(item?.id || item?.championId) === id);
+        if (hit) {
+          const name = String(hit.nameZh || hit.name || hit.title || "").trim();
+          return {
+            name,
+            imageSource: String(hit.imageSource || "").trim(),
+            imagePath: String(hit.imagePath || "").trim(),
+          };
+        }
+      }
+      if (local_champion_catalog instanceof Map && local_champion_catalog.has(id)) {
+        return local_champion_catalog.get(id);
+      }
+      return null;
+    }
+
+    // 冷启动英雄目录未加载时，单飞拉取现有 /api/champions/catalog，完成后重绘展示真实英雄名与图标。
+    function ensure_champion_catalog() {
+      if (disposed || local_champion_catalog instanceof Map) {
+        return Promise.resolve(local_champion_catalog);
+      }
+      if (catalog_flight) return catalog_flight;
+      if (catalog_failed_at > 0 && Date.now() - catalog_failed_at < CATALOG_RETRY_BACKOFF_MS) {
+        return Promise.resolve(null);
+      }
+      const fetch_fn = get_fetch();
+      if (typeof fetch_fn !== "function") return Promise.resolve(null);
+
+      const task = fetch_with_timeout(
+        "/api/champions/catalog",
+        {
+          credentials: "same-origin",
+          headers: { Accept: "application/json" },
+        },
+        FETCH_TIMEOUT_MS,
+      )
+        .then(async (response) => {
+          if (!response || !response.ok) {
+            const status_code = Number(response?.status) || 0;
+            const error = new Error(`champion catalog http ${status_code}`);
+            error.httpStatus = status_code;
+            throw error;
+          }
+          const payload = await response.json();
+          const rows = Array.isArray(payload?.champions) ? payload.champions : [];
+          if (!rows.length) {
+            catalog_failed_at = Date.now();
+            return null;
+          }
+          const next_map = new Map();
+          for (const row of rows) {
+            const id = Number(row?.id || row?.championId) || 0;
+            if (!Number.isInteger(id) || id <= 0) continue;
+            const name = String(row.nameZh || row.name || row.title || "").trim();
+            if (!name) continue;
+            next_map.set(id, {
+              name,
+              imageSource: String(row.imageSource || "").trim(),
+              imagePath: String(row.imagePath || "").trim(),
+            });
+          }
+          if (!next_map.size) {
+            catalog_failed_at = Date.now();
+            return null;
+          }
+          local_champion_catalog = next_map;
+          catalog_failed_at = 0;
+          if (!disposed) {
+            const current_data = get_host().state?.live || last_context?.data;
+            if (is_hextech_champ_select(current_data) && (is_roster_enabled() || is_panel_enabled())) {
+              notify_update("mayhem-champ-select-catalog");
+            }
+          }
+          return local_champion_catalog;
+        })
+        .catch((error) => {
+          catalog_failed_at = Date.now();
+          const status_code = Number(error?.httpStatus) || 0;
+          root.reportFlowDiagnostic?.("mayhem_champ_select_catalog", "failed", {
+            endpoint: "champions-catalog",
+            httpStatus: status_code,
+            errorKind: error?.isTimeout ? "timeout" : status_code === 401 ? "unauthorized" : status_code > 0 ? "http" : "network",
+          });
+          return null;
+        })
+        .finally(() => {
+          if (catalog_flight === task) catalog_flight = null;
+        });
+
+      catalog_flight = task;
+      return task;
     }
 
     function resolve_champion_name(champion_id, data) {
@@ -185,20 +469,9 @@
           return String(player.championName).trim();
         }
       }
+      const catalog_entry = lookup_catalog_entry(id);
+      if (catalog_entry?.name) return catalog_entry.name;
       const host_state = get_host().state;
-      const catalogs = [
-        root.deepLegendsChampionSearch?.getCatalog?.(),
-        host_state?.historyFilterCatalog,
-        host_state?.championCatalog,
-      ];
-      for (const catalog of catalogs) {
-        const list = Array.isArray(catalog?.champions) ? catalog.champions : Array.isArray(catalog) ? catalog : [];
-        const hit = list.find((item) => Number(item?.id || item?.championId) === id);
-        if (hit) {
-          const found = String(hit.nameZh || hit.name || hit.title || "").trim();
-          if (found) return found;
-        }
-      }
       const map_names = host_state?.championNames;
       if (map_names instanceof Map && map_names.get(id)) {
         return String(map_names.get(id)).trim();
@@ -210,6 +483,7 @@
       if (Number(hero?.id || hero?.championId) === id && String(hero?.name || "").trim()) {
         return String(hero.name).trim();
       }
+      void ensure_champion_catalog();
       return `英雄 ${id}`;
     }
 
@@ -223,9 +497,10 @@
 
     // 融合 /api/gameplay/live 与 SSE champselect-lite 的 C3 字段（含备选席、子集、计时器）。
     function extract_champ_select_context(data, target) {
+      sync_session_game_scope(data);
       const lite = resolve_latest_lite(data);
-      const live_lite_version = Number(get_host().state?.liveLiteRequestVersion || 0);
-      const lite_is_newer = Boolean(lite && Number(lite.version || 0) > live_lite_version);
+      const data_synced_version = resolve_data_synced_version(data);
+      const lite_is_newer = Boolean(lite && Number(lite.version || 0) > data_synced_version);
       const lite_cells = new Map(
         (Array.isArray(lite?.cells) ? lite.cells : []).map((cell) => [Number(cell?.cellId), cell]),
       );
@@ -315,9 +590,22 @@
           ? data.subsetChampionIds
           : (Array.isArray(lite?.subsetChampionIds) ? lite.subsetChampionIds : []));
       const subset_ids = normalize_positive_id_list(raw_subset, MAX_BENCH_SIZE, true);
+      // 卡片选人模式：benchIds 为空且 subsetChampionIds 非空时，排除 selfId 并截断 ≤10 作为候选池展示并传给 C2 bench。
+      const subset_candidates = [];
+      const subset_seen = new Set();
+      for (const raw of raw_subset) {
+        const id = Number(raw);
+        if (!Number.isInteger(id) || id <= 0 || id === self_id || subset_seen.has(id)) continue;
+        subset_seen.add(id);
+        subset_candidates.push(id);
+        if (subset_candidates.length >= MAX_BENCH_SIZE) break;
+      }
+      const use_subset_candidates = bench_ids.length === 0 && subset_candidates.length > 0;
+      const candidate_ids = use_subset_candidates ? subset_candidates : bench_ids;
+      const candidate_source = use_subset_candidates ? "subset" : "bench";
       const timer = (lite_is_newer && lite?.timer) || data?.timer || lite?.timer || null;
 
-      const query_key = team_ids.length ? `${team_ids.join(",")}|${self_id}|${bench_ids.join(",")}` : "";
+      const query_key = team_ids.length ? `${team_ids.join(",")}|${self_id}|${candidate_ids.join(",")}` : "";
       return {
         data,
         target,
@@ -327,6 +615,8 @@
         benchEnabled: bench_enabled,
         benchIds: bench_ids,
         subsetIds: subset_ids,
+        candidateIds: candidate_ids,
+        candidateSource: candidate_source,
         timer,
         queryKey: query_key,
       };
@@ -375,11 +665,14 @@
           const tier = normalize_tier(row.tier);
           const win_rate = Number(row.winRate);
           const games = Math.max(0, Math.trunc(Number(row.games) || 0));
+          const raw_rank = Number(row.rank);
+          const rank = Number.isInteger(raw_rank) && raw_rank > 0 ? raw_rank : 0;
           if (!tier && (!Number.isFinite(win_rate) || win_rate < 0)) continue;
           champions[String(id)] = {
             tier,
             winRate: Number.isFinite(win_rate) && win_rate >= 0 ? win_rate : NaN,
             games,
+            rank,
           };
         }
       }
@@ -451,13 +744,14 @@
       const params = new URLSearchParams();
       params.set("team", context.teamIds.join(","));
       params.set("self", String(context.selfId || 0));
-      if (context.benchIds.length) {
-        params.set("bench", context.benchIds.join(","));
+      const bench_list = Array.isArray(context.candidateIds) ? context.candidateIds : context.benchIds;
+      if (bench_list.length) {
+        params.set("bench", bench_list.join(","));
       }
       return `/api/mayhem/champ-select-insight?${params.toString()}`;
     }
 
-    // 请求节流与过期响应丢弃：team/self/bench 未变化不重复请求，变更后旧响应一律丢弃。
+    // 请求节流与过期响应丢弃：team/self/bench 未变化不重复请求，变更后旧响应一律丢弃；附超时与 401 区分。
     function ensure_insight(context) {
       const query_key = context?.queryKey || "";
       if (!query_key || (!is_roster_enabled() && !is_panel_enabled())) {
@@ -465,7 +759,7 @@
       }
 
       const cached = insight_cache.get(query_key);
-      if (cached?.status === "ready") {
+      if (is_cache_entry_fresh(cached, INSIGHT_CACHE_TTL_MS)) {
         active_query_key = query_key;
         return Promise.resolve(cached);
       }
@@ -485,25 +779,18 @@
       active_query_key = query_key;
       in_flight_key = query_key;
 
-      const controller = typeof root.AbortController === "function"
-        ? new root.AbortController()
-        : typeof AbortController === "function"
-          ? new AbortController()
-          : null;
+      const controller = create_abort_controller();
       in_flight_controller = controller;
 
-      const fetch_options = {
-        credentials: "same-origin",
-        headers: { Accept: "application/json" },
-      };
-      if (controller) fetch_options.signal = controller.signal;
-
-      let fetch_promise;
-      try {
-        fetch_promise = Promise.resolve(fetch_fn(build_insight_url(context), fetch_options));
-      } catch (sync_error) {
-        fetch_promise = Promise.reject(sync_error);
-      }
+      const fetch_promise = fetch_with_timeout(
+        build_insight_url(context),
+        {
+          credentials: "same-origin",
+          headers: { Accept: "application/json" },
+        },
+        FETCH_TIMEOUT_MS,
+        controller,
+      );
 
       const task = fetch_promise
         .then(async (response) => {
@@ -512,8 +799,9 @@
           }
           if (!response || !response.ok) {
             const status_code = Number(response?.status) || 0;
-            const error = new Error(`mayhem champ-select insight http ${status_code}`);
+            const error = new Error(status_code === 401 ? "页面会话已过期，请刷新页面" : `mayhem champ-select insight http ${status_code}`);
             error.httpStatus = status_code;
+            error.errorKind = status_code === 401 ? "unauthorized" : "http";
             throw error;
           }
           const payload = await response.json();
@@ -526,27 +814,38 @@
             data: normalize_insight_payload(payload),
             fetched_at: Date.now(),
             error: "",
+            message: "",
           };
           set_insight_cache(query_key, entry);
           notify_update("mayhem-champ-select");
           return entry;
         })
         .catch((error) => {
-          if (disposed || seq !== latest_request_seq || query_key !== active_query_key || error?.name === "AbortError") {
+          const is_timeout = Boolean(error?.isTimeout || error?.errorKind === "timeout");
+          if (disposed || seq !== latest_request_seq || query_key !== active_query_key || (!is_timeout && error?.name === "AbortError")) {
             return null;
           }
+          const status_code = Number(error?.httpStatus) || 0;
+          const error_kind = error?.errorKind || (is_timeout ? "timeout" : status_code === 401 ? "unauthorized" : status_code > 0 ? "http" : "network");
+          const message = status_code === 401
+            ? "页面会话已过期，请刷新页面"
+            : is_timeout
+              ? "选人数据读取超时"
+              : "选人数据读取失败";
           const entry = {
             status: "error",
             queryKey: query_key,
             data: null,
             fetched_at: Date.now(),
+            errorKind: error_kind,
+            message,
             error: String(error?.message || "request_failed"),
           };
           set_insight_cache(query_key, entry);
           root.reportFlowDiagnostic?.("mayhem_champ_select_client", "failed", {
             endpoint: "mayhem-champ-select-insight",
-            httpStatus: Number(error?.httpStatus) || 0,
-            errorKind: Number(error?.httpStatus) > 0 ? "http" : "network",
+            httpStatus: status_code,
+            errorKind: error_kind,
           });
           notify_update("mayhem-champ-select");
           return entry;
@@ -563,6 +862,50 @@
       return task;
     }
 
+    // 独立兜底路径归一化流派：按 kind 去重并固定 topWinRate 在前、topGames 在后，规范海克斯与出装字段。
+    function normalize_fallback_styles(payload) {
+      const live_normalize = get_live_module()?.normalizeStyles;
+      if (typeof live_normalize === "function") return live_normalize(payload);
+      const raw_list = Array.isArray(payload?.styles) ? payload.styles : [];
+      const seen_kinds = new Set();
+      const styles = [];
+      for (const item of raw_list) {
+        if (!item || typeof item !== "object") continue;
+        const kind = item.kind === "topWinRate" || item.kind === "topGames" ? item.kind : "";
+        if (!kind || seen_kinds.has(kind)) continue;
+        const raw_augs = Array.isArray(item.augments) ? item.augments : [];
+        const augments = [];
+        for (const aug of raw_augs) {
+          if (!aug || typeof aug !== "object") continue;
+          const id = Number(aug.id) || 0;
+          const name = String(aug.name || "").trim();
+          if (!name && id <= 0) continue;
+          augments.push({
+            id,
+            name: name || `海克斯 ${id}`,
+            iconPath: safe_asset_url(aug.iconPath),
+            core: aug.core === true,
+          });
+        }
+        augments.sort((a, b) => Number(b.core) - Number(a.core));
+        const normalized_augs = augments.slice(0, 3);
+        const name = String(item.name || "").trim() || normalized_augs.map((aug) => aug.name).join("+");
+        if (!name && !normalized_augs.length) continue;
+        seen_kinds.add(kind);
+        styles.push({
+          kind,
+          label: STYLE_LABELS[kind],
+          name,
+          augments: normalized_augs,
+          winRate: Number(item.winRate),
+          games: Math.max(0, Math.trunc(Number(item.games) || 0)),
+          coreItems: normalize_positive_id_list(item.coreItems, 6, false),
+        });
+      }
+      styles.sort((a, b) => STYLE_KIND_ORDER[a.kind] - STYLE_KIND_ORDER[b.kind]);
+      return styles.slice(0, 2);
+    }
+
     // 优先复用 T5（mayhem-live.js）的流派缓存与拉取去重，避免重复请求 /api/mayhem/styles。
     function get_styles_entry(champion_id) {
       const id = Number(champion_id) || 0;
@@ -571,7 +914,9 @@
       if (typeof live_mod?.getStylesState === "function") {
         return live_mod.getStylesState(id);
       }
-      return fallback_style_cache.get(id) || null;
+      const entry = fallback_style_cache.get(id) || null;
+      if (entry?.status === "ready" && !is_cache_entry_fresh(entry, STYLE_CACHE_TTL_MS)) return null;
+      return entry;
     }
 
     function ensure_styles_for_panel(champion_id) {
@@ -582,7 +927,7 @@
         const existing = live_mod.getStylesState?.(id);
         if (existing?.status === "ready") return Promise.resolve(existing);
         return Promise.resolve(live_mod.ensureStyles(id, true)).then((entry) => {
-          if (!disposed && mounted_container && last_context) {
+          if (!disposed && is_panel_enabled() && mounted_container && last_context) {
             const current_self = extract_champ_select_context(last_context.data, last_context.target).selfId;
             if (current_self === id && entry?.status === "ready") {
               mounted_container.innerHTML = render(last_context.data, last_context.target);
@@ -594,7 +939,7 @@
       }
 
       const cached = fallback_style_cache.get(id);
-      if (cached?.status === "ready") return Promise.resolve(cached);
+      if (is_cache_entry_fresh(cached, STYLE_CACHE_TTL_MS)) return Promise.resolve(cached);
       if (cached?.status === "error" && Date.now() - cached.fetched_at < INSIGHT_RETRY_BACKOFF_MS) {
         return Promise.resolve(cached);
       }
@@ -602,41 +947,56 @@
       const fetch_fn = get_fetch();
       if (typeof fetch_fn !== "function") return Promise.resolve(null);
 
-      let fetch_promise;
-      try {
-        fetch_promise = Promise.resolve(fetch_fn(`/api/mayhem/styles?championId=${encodeURIComponent(String(id))}`, {
+      const request_epoch = fallback_style_epoch;
+      const fetch_promise = fetch_with_timeout(
+        `/api/mayhem/styles?championId=${encodeURIComponent(String(id))}`,
+        {
           credentials: "same-origin",
           headers: { Accept: "application/json" },
-        }));
-      } catch (sync_error) {
-        fetch_promise = Promise.reject(sync_error);
-      }
+        },
+        FETCH_TIMEOUT_MS,
+      );
 
       const task = fetch_promise
         .then(async (response) => {
-          if (!response || !response.ok) throw new Error("styles_failed");
+          if (!response || !response.ok) {
+            const status_code = Number(response?.status) || 0;
+            const error = new Error(status_code === 401 ? "页面会话已过期，请刷新页面" : `styles http ${status_code}`);
+            error.httpStatus = status_code;
+            error.errorKind = status_code === 401 ? "unauthorized" : "http";
+            throw error;
+          }
           const payload = await response.json();
-          const styles = Array.isArray(payload?.styles)
-            ? payload.styles
-              .filter((row) => row && (row.kind === "topWinRate" || row.kind === "topGames"))
-              .slice(0, 2)
-            : [];
+          const styles = normalize_fallback_styles(payload);
           const entry = { status: "ready", championId: id, styles, fetched_at: Date.now() };
-          fallback_style_cache.set(id, entry);
+          if (!disposed && request_epoch === fallback_style_epoch) {
+            fallback_style_cache.set(id, entry);
+          }
           return entry;
         })
-        .catch(() => {
-          const entry = { status: "error", championId: id, styles: [], fetched_at: Date.now() };
-          fallback_style_cache.set(id, entry);
+        .catch((error) => {
+          const status_code = Number(error?.httpStatus) || 0;
+          const entry = {
+            status: "error",
+            championId: id,
+            styles: [],
+            fetched_at: Date.now(),
+            errorKind: error?.errorKind || (error?.isTimeout ? "timeout" : status_code === 401 ? "unauthorized" : status_code > 0 ? "http" : "network"),
+          };
+          if (!disposed && request_epoch === fallback_style_epoch) {
+            fallback_style_cache.set(id, entry);
+          }
           return entry;
         })
         .finally(() => {
-          fallback_style_flights.delete(id);
+          if (fallback_style_flights.get(id) === task) {
+            fallback_style_flights.delete(id);
+          }
         });
 
       fallback_style_flights.set(id, task);
       void task.then((entry) => {
-        if (disposed || !is_panel_enabled() || !last_context) return;
+        if (disposed || request_epoch !== fallback_style_epoch || !is_panel_enabled() || !last_context) return;
         const current_self = extract_champ_select_context(last_context.data, last_context.target).selfId;
         if (current_self === id && entry?.status === "ready") {
           notify_update("mayhem-champ-select-styles");
@@ -676,6 +1036,29 @@
       return `${sign}${pct.toFixed(1)}%`;
     }
 
+    function format_games(raw_games) {
+      const live_format = get_live_module()?.formatGames;
+      if (typeof live_format === "function") return live_format(raw_games);
+      const num = Number(raw_games);
+      if (!Number.isFinite(num) || num <= 0) return "—";
+      if (num >= 100000) return `${(num / 10000).toFixed(0)}万`;
+      if (num >= 10000) return `${(num / 10000).toFixed(1)}万`;
+      return number_format.format(Math.trunc(num));
+    }
+
+    function format_rank(raw_rank) {
+      const rank = Number(raw_rank);
+      return Number.isInteger(rank) && rank > 0 ? `#${rank}` : "";
+    }
+
+    function resolve_fallback_champion_icon_url(champion_id) {
+      const entry = lookup_catalog_entry(champion_id);
+      if (entry?.imageSource && entry?.imagePath) {
+        return `/api/champion-asset?source=${encodeURIComponent(entry.imageSource)}&path=${encodeURIComponent(entry.imagePath)}`;
+      }
+      return `/api/image?path=${encodeURIComponent(`/lol-game-data/assets/v1/champion-icons/${champion_id}.png`)}`;
+    }
+
     function render_champion_icon(champion_id, name, size = "small") {
       const id = Number(champion_id) || 0;
       const label = String(name || (id > 0 ? `英雄 ${id}` : "未选定"));
@@ -687,7 +1070,31 @@
         return icon_figure("champion", id, label, size, false);
       }
       const initial = escape_html(label.slice(0, 1) || "?");
-      return `<span class="game-icon is-${escape_html(size)} is-champion-art" data-champion-icon="${id}"><span aria-hidden="true">${initial}</span></span>`;
+      const icon_url = safe_asset_url(resolve_fallback_champion_icon_url(id));
+      const img_html = icon_url
+        ? `<img data-queued-src="${escape_html(icon_url)}" alt="${escape_html(label)}" loading="lazy" decoding="async" data-game-image>`
+        : "";
+      return `<span class="game-icon is-${escape_html(size)} is-champion-art" data-champion-icon="${id}"><span aria-hidden="true">${initial}</span>${img_html}</span>`;
+    }
+
+    function render_fallback_item_icon(item_id) {
+      const host_render_item = get_host().renderItemIcon;
+      if (typeof host_render_item === "function") return host_render_item(item_id);
+      const label = `装备 ${item_id}`;
+      const label_html = escape_html(label);
+      const icon_url = `/api/image?path=${encodeURIComponent(`/lol-game-data/assets/v1/items/${item_id}.png`)}`;
+      return `<span class="item-option-button" role="img" tabindex="-1" data-item-id="${item_id}" aria-label="${label_html}" data-tooltip="${label_html}"><span class="game-icon is-large"><span aria-hidden="true">${escape_html(String(item_id).slice(-2))}</span><img data-queued-src="${escape_html(icon_url)}" alt="${label_html}" loading="lazy" decoding="async" data-game-image></span></span>`;
+    }
+
+    function render_fallback_augment_icon(augment) {
+      const name_html = escape_html(augment.name);
+      const initial_html = escape_html(augment.name.slice(0, 1) || "海");
+      const rarity_class = augment.core ? "is-gold" : "is-unknown";
+      const icon_url = safe_asset_url(augment.iconPath);
+      const inner = icon_url
+        ? `<span class="game-icon is-large"><span aria-hidden="true">${initial_html}</span><img data-queued-src="${escape_html(icon_url)}" alt="${name_html}" loading="lazy" decoding="async" data-game-image></span>`
+        : `<span class="game-icon is-large has-image-error"><span aria-hidden="true">${initial_html}</span></span>`;
+      return `<span class="arena-augment-icon ${rarity_class}" tabindex="0" data-tooltip="${name_html}" aria-label="${name_html}">${inner}</span>`;
     }
 
     function render_roster_section(context, insight_entry) {
@@ -696,10 +1103,12 @@
       const self_win_rate = Number(self_info?.winRate);
       const is_loading = !insight_entry;
       const is_error = insight_entry?.status === "error";
+      const candidates = Array.isArray(context.candidateIds) ? context.candidateIds : context.benchIds;
+      const is_subset = context.candidateSource === "subset";
 
       let bench_html = "";
-      if (context.benchIds.length > 0 || context.benchEnabled) {
-        const bench_items = context.benchIds.map((champ_id) => {
+      if (candidates.length > 0 || context.benchEnabled) {
+        const bench_items = candidates.map((champ_id) => {
           const champ_name = resolve_champion_name(champ_id, context.data);
           const info = champions[String(champ_id)] || null;
           const tone = info ? tier_tone_class(info.tier) : "";
@@ -719,8 +1128,9 @@
         const bench_body = bench_items
           ? `<div class="mayhem-cs-bench-grid">${bench_items}</div>`
           : '<p class="mayhem-cs-empty">备选席暂无英雄</p>';
-        const count_badge = context.benchIds.length ? `<span class="mayhem-cs-subcount">${context.benchIds.length}</span>` : "";
-        bench_html = `<div class="mayhem-cs-group" data-mayhem-cs-bench><div class="mayhem-cs-group-head"><h4>备选席</h4>${count_badge}</div>${bench_body}</div>`;
+        const count_badge = candidates.length ? `<span class="mayhem-cs-subcount">${candidates.length}</span>` : "";
+        const group_title = is_subset ? "可选英雄卡" : "备选席";
+        bench_html = `<div class="mayhem-cs-group" data-mayhem-cs-bench data-mayhem-cs-candidate-source="${is_subset ? "subset" : "bench"}"><div class="mayhem-cs-group-head"><h4>${group_title}</h4>${count_badge}</div>${bench_body}</div>`;
       }
 
       let ally_seq = 0;
@@ -732,6 +1142,8 @@
         const tone = info ? tier_tone_class(info.tier) : "";
         const tier_html = info ? render_tier_badge(info.tier, "mayhem-cs-tier-md") : "";
         const rate_text = champ_id <= 0 ? "—" : (info ? format_win_rate(info.winRate) : (is_loading ? "…" : "—"));
+        const rank_text = info ? format_rank(info.rank) : "";
+        const rank_html = rank_text ? `<span class="mayhem-cs-rank" data-mayhem-cs-rank="${info.rank}">${escape_html(rank_text)}</span>` : "";
         const role_text = resolve_player_label(member, ally_seq);
         const self_class = member.isCurrent ? " is-self" : "";
         const self_attr = member.isCurrent ? ' data-mayhem-cs-self="true"' : "";
@@ -740,11 +1152,12 @@
           : `<span class="mayhem-cs-role-chip">${escape_html(role_text)}</span>`;
         const name_html = escape_html(champ_name);
 
-        return `<div class="mayhem-cs-team-row${self_class}" data-mayhem-cs-team-item="${champ_id}"${self_attr}><div class="mayhem-cs-team-who">${render_champion_icon(champ_id, champ_name, "small")}<div class="mayhem-cs-team-copy"><strong class="mayhem-cs-champ-name">${name_html}</strong>${role_chip}</div></div><span class="mayhem-cs-badge">${tier_html}<b class="mayhem-cs-win-rate ${tone}">${escape_html(rate_text)}</b></span></div>`;
+        return `<div class="mayhem-cs-team-row${self_class}" data-mayhem-cs-team-item="${champ_id}"${self_attr}><div class="mayhem-cs-team-who">${render_champion_icon(champ_id, champ_name, "small")}<div class="mayhem-cs-team-copy"><strong class="mayhem-cs-champ-name">${name_html}</strong>${role_chip}</div></div><span class="mayhem-cs-badge">${tier_html}<b class="mayhem-cs-win-rate ${tone}">${escape_html(rate_text)}</b>${rank_html}</span></div>`;
       }).join("");
 
+      const error_copy = escape_html(insight_entry?.message || "选人数据读取失败");
       const roster_error = is_error && !is_panel_enabled()
-        ? '<p class="mayhem-cs-error" data-mayhem-cs-error role="status">选人数据读取失败</p>'
+        ? `<p class="mayhem-cs-error" data-mayhem-cs-error role="status">${error_copy}</p>`
         : "";
       const team_html = `<div class="mayhem-cs-group" data-mayhem-cs-team><div class="mayhem-cs-group-head"><h4>我方阵容</h4><span class="mayhem-cs-subcount">${context.teamMembers.length}</span></div><div class="mayhem-cs-team-list">${team_rows || '<p class="mayhem-cs-empty">等待队友选定英雄</p>'}</div></div>`;
 
@@ -756,7 +1169,21 @@
       const label = style.kind === "topWinRate" ? "最高胜率" : "最高场次";
       const name_html = escape_html(style.name || label);
       const win_html = escape_html(format_win_rate(style.winRate));
-      return `<article class="mayhem-style-card is-compact ${kind_class}" data-mayhem-style-kind="${escape_html(style.kind)}"><header class="mayhem-style-compact-head"><span class="mayhem-style-badge ${kind_class}">${label}</span><strong class="mayhem-style-name">${name_html}</strong><span class="mayhem-style-compact-win win-rate-value">${win_html}</span></header></article>`;
+      const augments = Array.isArray(style.augments) ? style.augments.slice(0, 3) : [];
+      const aug_row_html = augments.map((augment, index) => {
+        const plus = index > 0 ? '<span class="mayhem-style-compact-plus" aria-hidden="true">+</span>' : "";
+        const role_class = augment.core ? "is-core" : "is-pair";
+        return `${plus}<span class="mayhem-style-compact-aug ${role_class}" data-augment-id="${augment.id}" data-augment-role="${augment.core ? "core" : "pair"}">${render_fallback_augment_icon(augment)}</span>`;
+      }).join("");
+      const core_items = Array.isArray(style.coreItems) ? style.coreItems.slice(0, 3) : [];
+      const core_icons_html = core_items.map((id) => `<span class="config-item">${render_fallback_item_icon(id)}</span>`).join("");
+      const arrow_html = aug_row_html && core_icons_html ? '<span class="mayhem-style-compact-arrow" aria-hidden="true">→</span>' : "";
+      const items_wrap = core_icons_html ? `<span class="mayhem-style-compact-items">${core_icons_html}</span>` : "";
+      const games_html = escape_html(format_games(style.games));
+      const compact_row = aug_row_html || items_wrap
+        ? `<div class="mayhem-style-compact-row"><span class="mayhem-style-compact-augs">${aug_row_html}</span>${arrow_html}${items_wrap}<span class="mayhem-style-compact-games">${games_html}</span></div>`
+        : "";
+      return `<article class="mayhem-style-card is-compact ${kind_class}" data-mayhem-style-kind="${escape_html(style.kind)}"><header class="mayhem-style-compact-head"><span class="mayhem-style-badge ${kind_class}">${label}</span><strong class="mayhem-style-name" data-tooltip="${name_html}" data-tooltip-overflow="self">${name_html}</strong><span class="mayhem-style-compact-win win-rate-value">${win_html}</span></header>${compact_row}</article>`;
     }
 
     function render_panel_section(context, insight_entry) {
@@ -767,16 +1194,21 @@
       const self_tone = self_info ? tier_tone_class(self_info.tier) : "";
       const self_tier_html = self_info ? render_tier_badge(self_info.tier, "mayhem-cs-tier-lg") : "";
       const self_rate_text = self_id > 0 ? (self_info ? format_win_rate(self_info.winRate) : (!insight_entry ? "…" : "—")) : "—";
+      const self_rank_text = self_info ? format_rank(self_info.rank) : "";
+      const self_rank_html = self_rank_text
+        ? `<span class="mayhem-cs-rank" data-mayhem-cs-rank="${self_info.rank}">排名 ${escape_html(self_rank_text)}</span>`
+        : "";
 
       const current_body = self_id > 0
-        ? `<div class="mayhem-cs-current-row">${render_champion_icon(self_id, self_name, "live")}<div class="mayhem-cs-current-copy"><strong class="mayhem-cs-current-name">${escape_html(self_name)}</strong></div><div class="mayhem-cs-current-metric">${self_tier_html}<b class="mayhem-cs-current-rate ${self_tone}">${escape_html(self_rate_text)}</b></div></div>`
+        ? `<div class="mayhem-cs-current-row">${render_champion_icon(self_id, self_name, "live")}<div class="mayhem-cs-current-copy"><strong class="mayhem-cs-current-name">${escape_html(self_name)}</strong>${self_rank_html}</div><div class="mayhem-cs-current-metric">${self_tier_html}<b class="mayhem-cs-current-rate ${self_tone}">${escape_html(self_rate_text)}</b></div></div>`
         : '<p class="mayhem-cs-empty">尚未选定英雄</p>';
       const current_block = `<div class="mayhem-cs-block" data-mayhem-cs-current><h4>当前英雄</h4>${current_body}</div>`;
 
       // 团队强度区块：梯度 + 档位 + 「强于 xx% 的阵容」+ 进度条 + 双人协同（不含五人贡献，不含预估胜率）。
       let team_body = "";
       if (insight_entry?.status === "error") {
-        team_body = '<p class="mayhem-cs-error" data-mayhem-cs-error role="status">选人数据读取失败</p>';
+        const error_copy = escape_html(insight_entry.message || "选人数据读取失败");
+        team_body = `<p class="mayhem-cs-error" data-mayhem-cs-error role="status">${error_copy}</p>`;
       } else if (!insight_entry) {
         team_body = '<p class="mayhem-cs-loading" role="status">正在评估阵容强度…</p>';
       } else if (insight_entry.data?.team) {
@@ -799,7 +1231,7 @@
       }
       const team_block = `<div class="mayhem-cs-block" data-mayhem-cs-team-strength><h4>团队强度</h4>${team_body}</div>`;
 
-      // 备选席更强提示：仅当 swaps 非空时展示第一项，swaps 为空时不渲染。
+      // 备选席 / 可选英雄卡更强提示：仅当 swaps 非空时展示第一项，swaps 为空时不渲染。
       const first_swap = insight_entry?.status === "ready" && Array.isArray(insight_entry.data?.swaps)
         ? insight_entry.data.swaps.find((item) => item && item.championId > 0 && item.championId !== self_id) || null
         : null;
@@ -816,16 +1248,28 @@
         const next_pct = Math.round(Math.max(0, Math.min(100, Number(first_swap.team?.percentile) || 0)));
         const next_tier = normalize_tier(first_swap.team?.tier);
         const next_copy = next_tier ? `${next_tier} · 强于 ${next_pct}%` : `强于 ${next_pct}%`;
-        swap_block = `<div class="mayhem-cs-block" data-mayhem-cs-swap><h4>备选席更强</h4><div class="mayhem-cs-swap-card">${render_champion_icon(swap_id, swap_name, "small")}<div class="mayhem-cs-swap-copy"><strong>换 ${escape_html(swap_name)} 阵容更强</strong>${swap_rate_html}</div><span class="mayhem-cs-swap-lift">${escape_html(next_copy)}</span></div></div>`;
+        const swap_title = context.candidateSource === "subset" ? "可选英雄更强" : "备选席更强";
+        swap_block = `<div class="mayhem-cs-block" data-mayhem-cs-swap><h4>${swap_title}</h4><div class="mayhem-cs-swap-card">${render_champion_icon(swap_id, swap_name, "small")}<div class="mayhem-cs-swap-copy"><strong>换 ${escape_html(swap_name)} 阵容更强</strong>${swap_rate_html}</div><span class="mayhem-cs-swap-lift">${escape_html(next_copy)}</span></div></div>`;
       }
 
-      // 海克斯流派：最多 2 个（最高胜率 / 最高场次），复用 T5 渲染。
+      // 海克斯流派：最多 2 个（最高胜率 / 最高场次），复用 T5 渲染，并同步显示手动与自动写入状态。
       let styles_block = "";
       if (self_id > 0) {
         const styles_entry = get_styles_entry(self_id);
         const styles = styles_entry?.status === "ready" && Array.isArray(styles_entry.styles)
           ? styles_entry.styles.slice(0, 2)
           : [];
+        const manual_apply = get_live_module()?.getApplyState?.(self_id, context.data) || null;
+        const apply_status_class = manual_apply?.status === "success"
+          ? " is-success"
+          : manual_apply?.status === "error"
+            ? " is-error"
+            : manual_apply?.status === "writing"
+              ? " is-writing"
+              : "";
+        const manual_apply_html = manual_apply && manual_apply.status !== "idle" && manual_apply.message
+          ? `<div class="mayhem-cs-apply-status${apply_status_class}" data-mayhem-cs-apply-status="${escape_html(manual_apply.status)}" role="status" aria-live="polite">${escape_html(manual_apply.message)}</div>`
+          : "";
         if (styles.length > 0) {
           const live_render = get_live_module()?.renderStyleCard;
           const cards_html = styles.map((style) => (
@@ -836,7 +1280,9 @@
           const auto_note = is_auto_write_enabled()
             ? '<div class="mayhem-cs-auto-write" data-mayhem-cs-auto-write>已开启自动写入商店方案</div>'
             : "";
-          styles_block = `<div class="mayhem-cs-block" data-mayhem-cs-styles><h4>海克斯流派</h4><div class="mayhem-cs-styles-list" data-style-count="${styles.length}">${cards_html}</div>${auto_note}</div>`;
+          styles_block = `<div class="mayhem-cs-block" data-mayhem-cs-styles><h4>海克斯流派</h4><div class="mayhem-cs-styles-list" data-style-count="${styles.length}">${cards_html}</div>${manual_apply_html}${auto_note}</div>`;
+        } else if (manual_apply_html) {
+          styles_block = `<div class="mayhem-cs-block" data-mayhem-cs-styles><h4>海克斯流派</h4>${manual_apply_html}</div>`;
         }
       }
 
@@ -845,7 +1291,11 @@
 
     function render(data, target) {
       last_context = { data, target };
-      if (!is_hextech_champ_select(data)) return "";
+      if (!is_hextech_champ_select(data)) {
+        // 离开选人阶段或切到非海斗模式时立即清零上一局 champselect-lite 状态，防新局串入。
+        reset_lite_session_state();
+        return "";
+      }
 
       const show_roster = is_roster_enabled();
       const show_panel = is_panel_enabled();
@@ -859,7 +1309,10 @@
         void ensure_styles_for_panel(context.selfId);
       }
 
-      const insight_entry = context.queryKey ? insight_cache.get(context.queryKey) || null : null;
+      const cached_insight = context.queryKey ? insight_cache.get(context.queryKey) || null : null;
+      const insight_entry = cached_insight && (cached_insight.status === "error" || is_cache_entry_fresh(cached_insight, INSIGHT_CACHE_TTL_MS))
+        ? cached_insight
+        : null;
       const layout_mode = show_roster && show_panel ? "both" : show_roster ? "roster" : "panel";
       const layout_class = LAYOUT_CLASSES[layout_mode];
       const roster_html = show_roster ? render_roster_section(context, insight_entry) : "";
@@ -893,22 +1346,56 @@
         if (mounted_container) mounted_container.innerHTML = "";
         if (root.document?.querySelectorAll) {
           for (const node of root.document.querySelectorAll("[data-mayhem-champ-select]")) {
-            node.remove();
+            remove_section_and_clear_cache(node);
           }
         }
       }
       notify_update("mayhem-assist");
     }
 
+    // 后端海斗数据版本变更时失效选人洞察与兜底流派缓存，并按需触发重拉刷新。
+    function on_mayhem_data_changed() {
+      if (disposed) return;
+      fallback_style_epoch += 1;
+      insight_cache.clear();
+      fallback_style_cache.clear();
+      fallback_style_flights.clear();
+      active_query_key = "";
+      abort_in_flight();
+      const current_data = get_host().state?.live || last_context?.data;
+      if (is_hextech_champ_select(current_data) && (is_roster_enabled() || is_panel_enabled())) {
+        notify_update("mayhem-data-changed");
+      }
+    }
+
+    // 对局阶段离开选人或切到新对局时清零 champselect-lite 状态，避免上一局数据残留。
+    function on_gameflow(event) {
+      if (disposed) return;
+      const detail = event?.detail;
+      if (!detail || typeof detail !== "object") return;
+      const phase = String(detail.phase || "");
+      const next_game_id = Number(detail.gameId) || 0;
+      if ((phase && phase !== "ChampSelect") || (tracked_game_id > 0 && next_game_id > 0 && next_game_id !== tracked_game_id)) {
+        reset_lite_session_state();
+      }
+    }
+
     function on_champ_select_lite(event) {
       if (disposed) return;
       const detail = event?.detail;
       if (!detail || !Array.isArray(detail.cells)) return;
-      if (last_lite_detail && Number(detail.version || 0) <= Number(last_lite_detail.version || 0)
-        && Number(detail.gameId || 0) === Number(last_lite_detail.gameId || 0)) {
+      const detail_game_id = Number(detail.gameId) || 0;
+      const last_game_id = Number(last_lite_detail?.gameId) || 0;
+      if (last_lite_detail && detail_game_id === last_game_id
+        && Number(detail.version || 0) <= Number(last_lite_detail.version || 0)) {
         return;
       }
+      if (last_lite_detail && detail_game_id !== last_game_id) {
+        last_committed_lite_version = 0;
+        last_seen_data = null;
+      }
       last_lite_detail = detail;
+      if (detail_game_id > 0) tracked_game_id = detail_game_id;
       const live_data = get_host().state?.live || last_context?.data;
       if (!is_hextech_champ_select(live_data)) return;
       if (!is_roster_enabled() && !is_panel_enabled()) return;
@@ -928,10 +1415,14 @@
       disposed = true;
       abort_in_flight();
       root.removeEventListener?.("deep-legends:mayhem-assist-changed", on_assist_changed);
+      root.removeEventListener?.("deep-legends:mayhem-data-changed", on_mayhem_data_changed);
+      root.removeEventListener?.("deep-legends:gameflow", on_gameflow);
       root.removeEventListener?.("deep-legends:champselect-lite", on_champ_select_lite);
     }
 
     root.addEventListener?.("deep-legends:mayhem-assist-changed", on_assist_changed);
+    root.addEventListener?.("deep-legends:mayhem-data-changed", on_mayhem_data_changed);
+    root.addEventListener?.("deep-legends:gameflow", on_gameflow);
     root.addEventListener?.("deep-legends:champselect-lite", on_champ_select_lite);
     root.addEventListener?.("deep-legends:dispose", dispose, { once: true });
 

@@ -233,6 +233,14 @@
   font-variant-numeric: tabular-nums;
 }
 
+.mayhem-cs-rank {
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
 .mayhem-cs-win-rate.is-tier-op,
 .mayhem-cs-current-rate.is-tier-op,
 .mayhem-cs-team-label.is-tier-op {
@@ -312,6 +320,7 @@
 
 .mayhem-cs-current-copy {
   display: grid;
+  gap: 2px;
   min-width: 0;
 }
 
@@ -607,6 +616,25 @@
   font-size: 10px;
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
+}
+
+.mayhem-cs-apply-status {
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.4;
+  word-break: break-word;
+}
+
+.mayhem-cs-apply-status.is-writing {
+  color: var(--primary-strong);
+}
+
+.mayhem-cs-apply-status.is-success {
+  color: var(--success);
+}
+
+.mayhem-cs-apply-status.is-error {
+  color: var(--danger);
 }
 
 .mayhem-cs-auto-write {
