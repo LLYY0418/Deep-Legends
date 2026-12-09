@@ -31,6 +31,9 @@ const (
 	// MayhemClientTargetAspect 与 MayhemClientAspectTolerance 定义客户端选人叠加所需的 16:9 ± 0.03 宽高比容差。
 	MayhemClientTargetAspect    = 16.0 / 9.0
 	MayhemClientAspectTolerance = 0.03
+
+	// mayhemLocateWindowMaxSteps 限制 Z 序顶层窗口遍历上限，避免真实 Windows 桌面 300–800+ 顶层窗口被提前截断，同时防死循环。
+	mayhemLocateWindowMaxSteps = 4096
 )
 
 // Win32 窗口样式掩码常量（跨平台定义以便在所有平台对分类逻辑做单元测试）。
@@ -63,18 +66,24 @@ func (r MayhemWindowRect) AspectRatio() float64 {
 }
 
 // MayhemClientWindow 描述 LeagueClientUx（RCLIENT）窗口的只读探测结果，供 T13 选人叠加复用。
+// ClientRect 始终保持约定的物理像素坐标（与 W3 §3.2 SSE clientRect / Electron screenToDipRect 一致）；
+// ClientRectDip 为按窗口所在显示器物理原点与有效 DPI 换算的 DIP 坐标；
+// 多屏异 DPI 下叠加窗定位统一以 ClientRect（物理像素）+ Electron screenToDipRect 为准。
 type MayhemClientWindow struct {
-	Found        bool             `json:"found"`
-	Visible      bool             `json:"visible"`
-	Minimized    bool             `json:"minimized"`
-	Foreground   bool             `json:"foreground"`
-	DPI          uint32           `json:"dpi"`
-	ScaleFactor  float64          `json:"scaleFactor"`
-	ClientRect   MayhemWindowRect `json:"clientRect"`
-	PhysicalRect MayhemWindowRect `json:"physicalRect"`
+	Found         bool             `json:"found"`
+	Visible       bool             `json:"visible"`
+	Minimized     bool             `json:"minimized"`
+	Foreground    bool             `json:"foreground"`
+	DPI           uint32           `json:"dpi"`
+	ScaleFactor   float64          `json:"scaleFactor"`
+	ClientRect    MayhemWindowRect `json:"clientRect"`
+	ClientRectDip MayhemWindowRect `json:"clientRectDip"`
+	MonitorRect   MayhemWindowRect `json:"monitorRect"`
 }
 
 // MayhemGameWindow 描述英雄联盟对局窗口（League of Legends.exe）的只读探测结果，供 T11 识别器与 runtime-state 复用。
+// ClientRect 始终保持约定的物理像素坐标（供 T11 BitBlt 截屏与 W3 §3.2 SSE gameRect）；
+// ClientRectDip 为按窗口所在显示器物理原点与有效 DPI 换算的 DIP 坐标。
 // 探测严格限制为只读 Win32 窗口 API 与 Toolhelp32 进程名枚举，严禁对游戏进程执行 OpenProcess、读内存或注入。
 type MayhemGameWindow struct {
 	Found               bool             `json:"found"`
@@ -84,7 +93,8 @@ type MayhemGameWindow struct {
 	DPI                 uint32           `json:"dpi"`
 	ScaleFactor         float64          `json:"scaleFactor"`
 	ClientRect          MayhemWindowRect `json:"clientRect"`
-	PhysicalRect        MayhemWindowRect `json:"physicalRect"`
+	ClientRectDip       MayhemWindowRect `json:"clientRectDip"`
+	MonitorRect         MayhemWindowRect `json:"monitorRect"`
 	WindowMode          string           `json:"windowMode"`
 	WindowModeRaw       int              `json:"windowModeRaw"`
 	ExclusiveFullscreen bool             `json:"exclusiveFullscreen"`
@@ -171,22 +181,36 @@ func normalizeMayhemDPI(dpi uint32) (uint32, float64) {
 	return dpi, float64(dpi) / float64(MayhemStandardDPI)
 }
 
-// ScaleMayhemRectToDIP 按窗口有效 DPI 将物理像素矩形换算为 DIP 矩形，同时返回缩放倍率。
-// 保留多屏负坐标符号，使用四舍五入减少非整数缩放（如 125%/150%/175%）下的像素漂移。
-func ScaleMayhemRectToDIP(phys MayhemWindowRect, dpi uint32) (MayhemWindowRect, float64) {
-	_, scale := normalizeMayhemDPI(dpi)
+// ScaleMayhemRectToDIPOnMonitor 以窗口所在显示器的有效 DPI 和该显示器物理原点为基准，
+// 将物理像素矩形换算为 DIP 矩形，同时返回该显示器的缩放倍率。
+// 相对显示器原点的偏移与宽高按所在显示器 DPI 缩放并叠加回该显示器原点，避免异 DPI 副屏
+// （例如主屏 100% 1920x1080 + 右副屏 200% 4K，副屏物理起点 X=1920）直接用 phys.X/scale 导致原点错移。
+// 当 monitorRect 无效时退化为以 (0, 0) 为原点换算；多屏复杂拓扑下 Electron 定位仍应以物理像素 ClientRect + screenToDipRect 为准。
+func ScaleMayhemRectToDIPOnMonitor(phys, monitorRect MayhemWindowRect, monitorDPI uint32) (MayhemWindowRect, float64) {
+	_, scale := normalizeMayhemDPI(monitorDPI)
 	if !phys.Valid() {
 		return MayhemWindowRect{}, scale
 	}
 	if scale == 1.0 {
 		return phys, 1.0
 	}
+	originX, originY := 0, 0
+	if monitorRect.Valid() {
+		originX, originY = monitorRect.X, monitorRect.Y
+	}
 	return MayhemWindowRect{
-		X: int(math.Round(float64(phys.X) / scale)),
-		Y: int(math.Round(float64(phys.Y) / scale)),
+		X: originX + int(math.Round(float64(phys.X-originX)/scale)),
+		Y: originY + int(math.Round(float64(phys.Y-originY)/scale)),
 		W: int(math.Round(float64(phys.W) / scale)),
 		H: int(math.Round(float64(phys.H) / scale)),
 	}, scale
+}
+
+// ScaleMayhemRectToDIP 按窗口有效 DPI 以 (0, 0) 为原点将物理像素矩形换算为 DIP 矩形（单屏/主屏快捷入口）。
+// 保留多屏负坐标符号，使用四舍五入减少非整数缩放（如 125%/150%/175%）下的像素漂移；
+// 异 DPI 副屏场景请使用 ScaleMayhemRectToDIPOnMonitor 传入窗口所在显示器矩形与 DPI。
+func ScaleMayhemRectToDIP(phys MayhemWindowRect, dpi uint32) (MayhemWindowRect, float64) {
+	return ScaleMayhemRectToDIPOnMonitor(phys, MayhemWindowRect{}, dpi)
 }
 
 // MayhemClientWindowAspectValid 判断客户端窗口宽高比是否落在 16:9 ± 0.03 区间内。
@@ -218,7 +242,9 @@ func ClassifyMayhemGameWindowMode(clientRect, monitorRect MayhemWindowRect, styl
 		mayhemAbsInt(clientRect.W-monitorRect.W) <= 2 &&
 		mayhemAbsInt(clientRect.H-monitorRect.H) <= 2
 	if coversMonitor {
-		// 无边框且铺满整屏时，若具备 WS_EX_TOPMOST 则判为独占全屏，否则判为无边框全屏。
+		// 无边框且铺满整屏时，若具备 WS_EX_TOPMOST 则按启发式判为独占全屏，否则判为无边框全屏。
+		// 注（T9-7）：Windows 上部分无边框游戏窗口也可能带 WS_EX_TOPMOST，存在轻微误报风险，
+		// 保留此启发式并在 T16/P7 Windows 真机实测核对无边框窗口实际 exStyle 与 SHQueryUserNotificationState 返回值。
 		if (exStyle & mayhemWinExStyleTopmost) != 0 {
 			return MayhemWindowModeFullscreen, MayhemWindowModeRawFullscreen, true
 		}

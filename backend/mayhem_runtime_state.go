@@ -131,7 +131,8 @@ func DetectMayhemWindowModeFromLCU(ctx context.Context, client *LCUClient) (stri
 }
 
 // CurrentMayhemRuntimeState 聚合当前海斗助手窗口模式与运行态：
-// 优先以 LCU General.WindowMode 为权威配置值，未连接或缺失时回退至只读 Win32 游戏窗口探测。
+//   - WindowMode / WindowModeRaw：LCU General.WindowMode 代表「下局生效」的配置值，优先读取 LCU，未连接或缺失时回退实机窗口探测；
+//   - ExclusiveFullscreen：代表当前对局是否处于独占全屏，始终以只读实机游戏窗口探测为准，仅在探测不可用（如局外、最小化或非 Windows）时回退 LCU。
 func (a *app) CurrentMayhemRuntimeState(ctx context.Context) MayhemRuntimeState {
 	recognizerState, overlayMode := currentMayhemRecognizerAndOverlay(a)
 	state := MayhemRuntimeState{
@@ -142,22 +143,30 @@ func (a *app) CurrentMayhemRuntimeState(ctx context.Context) MayhemRuntimeState 
 		OverlayMode:         overlayMode,
 	}
 
+	lcuMode := MayhemWindowModeUnknown
+	lcuRaw := MayhemWindowModeRawUnknown
+	lcuOK := false
 	if client, _, err := a.gameplayClient(); err == nil && client != nil {
 		readCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		mode, raw, ok := DetectMayhemWindowModeFromLCU(readCtx, client)
+		lcuMode, lcuRaw, lcuOK = DetectMayhemWindowModeFromLCU(readCtx, client)
 		cancel()
-		if ok {
-			state.WindowMode = mode
-			state.WindowModeRaw = raw
-			state.ExclusiveFullscreen = raw == MayhemWindowModeRawFullscreen
-			return state
-		}
 	}
 
-	if gameWin, ok := ProbeLeagueGameWindow(); ok && gameWin.WindowMode != MayhemWindowModeUnknown {
+	gameWin, probeOK := ProbeLeagueGameWindow()
+	probeKnown := probeOK && gameWin.WindowMode != MayhemWindowModeUnknown
+
+	if lcuOK {
+		state.WindowMode = lcuMode
+		state.WindowModeRaw = lcuRaw
+	} else if probeKnown {
 		state.WindowMode = gameWin.WindowMode
 		state.WindowModeRaw = gameWin.WindowModeRaw
+	}
+
+	if probeKnown {
 		state.ExclusiveFullscreen = gameWin.ExclusiveFullscreen
+	} else if lcuOK {
+		state.ExclusiveFullscreen = lcuRaw == MayhemWindowModeRawFullscreen
 	}
 	return state
 }
@@ -180,6 +189,22 @@ func isMayhemInGamePhase(phase string) bool {
 	default:
 		return false
 	}
+}
+
+// queryMayhemGameflowPhase 只读查询 LCU 当前对局阶段；请求失败或返回空白时视为无法确认阶段。
+func queryMayhemGameflowPhase(ctx context.Context, client *LCUClient) (string, bool) {
+	if client == nil {
+		return "", false
+	}
+	var phase string
+	if err := client.RequestJSON(ctx, http.MethodGet, "/lol-gameflow/v1/gameflow-phase", nil, &phase); err != nil {
+		return "", false
+	}
+	phase = strings.TrimSpace(phase)
+	if phase == "" {
+		return "", false
+	}
+	return phase, true
 }
 
 func decodeMayhemEmptyJSONObject(w http.ResponseWriter, r *http.Request) error {
@@ -211,6 +236,8 @@ func decodeMayhemEmptyJSONObject(w http.ResponseWriter, r *http.Request) error {
 
 // handleMayhemWindowModeBorderless 处理 POST /api/mayhem/window-mode/borderless。
 // 严格仅由用户在对局页显式点击触发，绝不接入任何阶段监听或后台自动触发器。
+// 路由说明（T9-6）：newLocalUIMux 沿用全仓 POST 路由风格（"POST /api/..."）并挂有 "GET /" 静态兜底，
+// 经 mux 发 GET 会由静态兜底返回 404 且零写入，PUT/DELETE 与直调 handler 返回 405。
 func (a *app) handleMayhemWindowModeBorderless(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	if r.Method != http.MethodPost {
@@ -287,6 +314,17 @@ func (a *app) handleMayhemWindowModeBorderless(w http.ResponseWriter, r *http.Re
 		"file_skipped":         "",
 	}
 	defer func() { a.recordDiagnostic(event) }()
+
+	// 步骤 0：写前先确认当前对局阶段；无法确认对局阶段时不写 LCU 也不写盘，保守返回 409。
+	phase, phaseKnown := queryMayhemGameflowPhase(ctx, client)
+	if !phaseKnown {
+		event["result"] = "phase_unknown"
+		event["file_skipped"] = "phase_unknown"
+		writeMayhemJSONError(w, http.StatusConflict, "gameflowPhaseUnknown")
+		return
+	}
+	inGamePhase := isMayhemInGamePhase(phase)
+	event["in_game_phase"] = inGamePhase
 
 	// 步骤 1：读取 LCU 当前游戏设置，定位 General.WindowMode 并保留原值类型。
 	var payload json.RawMessage
@@ -368,13 +406,21 @@ func (a *app) handleMayhemWindowModeBorderless(w http.ResponseWriter, r *http.Re
 		saved = saveResult != "unsupported"
 	}
 
-	// 步骤 5：判定当前是否处于对局中或游戏进程运行中；局内严禁改写本地磁盘配置文件。
-	var phase string
-	phaseKnown := client.RequestJSON(ctx, http.MethodGet, "/lol-gameflow/v1/gameflow-phase", nil, &phase) == nil
-	inGamePhase := phaseKnown && isMayhemInGamePhase(phase)
+	// 步骤 5：写盘前复核当前对局阶段与游戏进程状态；局内、游戏进程运行中或进程快照不可用时严禁改写本地磁盘配置文件。
+	if !inGamePhase {
+		latestPhase, latestPhaseKnown := queryMayhemGameflowPhase(ctx, client)
+		if !latestPhaseKnown {
+			event["result"] = "phase_unknown"
+			event["file_skipped"] = "phase_unknown"
+			writeMayhemJSONError(w, http.StatusConflict, "gameflowPhaseUnknown")
+			return
+		}
+		inGamePhase = isMayhemInGamePhase(latestPhase)
+	}
 	procRunning, procErr := mayhemGameProcessRunningFn()
 	gameRunning := procErr == nil && procRunning
-	effectiveNextGame := inGamePhase || gameRunning
+	// 保守策略：局内、游戏进程运行中或进程检测不可用（无法排除游戏运行）均跳过写盘并报告下局生效。
+	effectiveNextGame := inGamePhase || gameRunning || procErr != nil
 
 	event["in_game_phase"] = inGamePhase
 	event["game_process_running"] = gameRunning
@@ -387,12 +433,14 @@ func (a *app) handleMayhemWindowModeBorderless(w http.ResponseWriter, r *http.Re
 		event["file_skipped"] = "game_running"
 	case procErr != nil:
 		event["file_skipped"] = "process_check_unavailable"
-	case !phaseKnown:
-		event["file_skipped"] = "phase_unknown"
 	default:
 		// 仅在明确确认不在局内且游戏进程未运行时，尝试同步未锁定的本地配置文件。
 		fileResult := syncMayhemBorderlessDiskFiles(ctx, client, func() bool {
 			if !stillConnected() {
+				return false
+			}
+			curPhase, curPhaseOK := queryMayhemGameflowPhase(ctx, client)
+			if !curPhaseOK || isMayhemInGamePhase(curPhase) {
 				return false
 			}
 			active, err := mayhemGameProcessRunningFn()

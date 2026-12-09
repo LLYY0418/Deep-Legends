@@ -29,10 +29,12 @@ type r325T9LCUFixture struct {
 	persisted    string
 	gameCfg      string
 	lcuSettings  map[string]map[string]any
-	wrapGameCfg  bool
-	phase        string
-	phaseStatus  int
-	getStatus    int
+	wrapGameCfg    bool
+	phase          string
+	phaseStatus    int
+	phaseCalls     int
+	phaseFailAfter int // >0 时第 N 次之后的 gameflow-phase 查询返回 500
+	getStatus      int
 	patchStatus  int
 	verifyStatus int
 	verifyForce  any // 非 nil 时回读强制返回该值以模拟校验失败
@@ -152,8 +154,9 @@ func newR325T9LCUFixture(t *testing.T, initialWindowMode any) *r325T9LCUFixture 
 					return r325JSONResp(f.saveStatus, `{}`), nil
 
 				case r.Method == http.MethodGet && r.URL.Path == "/lol-gameflow/v1/gameflow-phase":
-					if f.phaseStatus != http.StatusOK {
-						return r325JSONResp(f.phaseStatus, `{"error":"phase failed"}`), nil
+					f.phaseCalls++
+					if f.phaseStatus != http.StatusOK || (f.phaseFailAfter > 0 && f.phaseCalls > f.phaseFailAfter) {
+						return r325JSONResp(http.StatusInternalServerError, `{"error":"phase failed"}`), nil
 					}
 					body, _ := json.Marshal(f.phase)
 					return r325JSONResp(http.StatusOK, string(body)), nil
@@ -385,6 +388,169 @@ func TestR325W3T9WindowDPIScalingAndAspectRatio(t *testing.T) {
 	}
 }
 
+func TestR325W3T9WindowRectPhysicalContractAndMultiMonitorDIP(t *testing.T) {
+	// 验证结构体 JSON 契约：clientRect 保持约定的物理像素，DIP 另起 clientRectDip，不再导出 physicalRect。
+	rightMon := MayhemWindowRect{X: 1920, Y: 0, W: 3840, H: 2160}
+	phys := MayhemWindowRect{X: 2240, Y: 180, W: 3200, H: 1800}
+	dip, scale := ScaleMayhemRectToDIPOnMonitor(phys, rightMon, 192)
+	if scale != 2.0 || dip != (MayhemWindowRect{X: 2080, Y: 90, W: 1600, H: 900}) {
+		t.Fatalf("right 200%% monitor DIP = (%+v, %v), want ({2080 90 1600 900}, 2)", dip, scale)
+	}
+
+	clientWin := MayhemClientWindow{
+		Found:         true,
+		Visible:       true,
+		Foreground:    true,
+		DPI:           192,
+		ScaleFactor:   scale,
+		ClientRect:    phys,
+		ClientRectDip: dip,
+		MonitorRect:   rightMon,
+	}
+	rawClient, err := json.Marshal(clientWin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var clientJSON map[string]json.RawMessage
+	if err := json.Unmarshal(rawClient, &clientJSON); err != nil {
+		t.Fatal(err)
+	}
+	if _, hasOld := clientJSON["physicalRect"]; hasOld {
+		t.Fatalf("MayhemClientWindow should not export physicalRect; clientRect must hold physical pixels: %s", rawClient)
+	}
+	var gotClientPhys, gotClientDip MayhemWindowRect
+	if err := json.Unmarshal(clientJSON["clientRect"], &gotClientPhys); err != nil || gotClientPhys != phys {
+		t.Fatalf("clientRect json = %s, want physical %+v", clientJSON["clientRect"], phys)
+	}
+	if err := json.Unmarshal(clientJSON["clientRectDip"], &gotClientDip); err != nil || gotClientDip != dip {
+		t.Fatalf("clientRectDip json = %s, want dip %+v", clientJSON["clientRectDip"], dip)
+	}
+
+	gameWin := MayhemGameWindow{
+		Found:               true,
+		Visible:             true,
+		DPI:                 192,
+		ScaleFactor:         scale,
+		ClientRect:          phys,
+		ClientRectDip:       dip,
+		MonitorRect:         rightMon,
+		WindowMode:          MayhemWindowModeBorderless,
+		WindowModeRaw:       MayhemWindowModeRawBorderless,
+		ExclusiveFullscreen: false,
+	}
+	rawGame, err := json.Marshal(gameWin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gameJSON map[string]json.RawMessage
+	if err := json.Unmarshal(rawGame, &gameJSON); err != nil {
+		t.Fatal(err)
+	}
+	if _, hasOld := gameJSON["physicalRect"]; hasOld {
+		t.Fatalf("MayhemGameWindow should not export physicalRect; clientRect must hold physical pixels: %s", rawGame)
+	}
+	var gotGamePhys, gotGameDip MayhemWindowRect
+	if err := json.Unmarshal(gameJSON["clientRect"], &gotGamePhys); err != nil || gotGamePhys != phys {
+		t.Fatalf("game clientRect json = %s, want physical %+v", gameJSON["clientRect"], phys)
+	}
+	if err := json.Unmarshal(gameJSON["clientRectDip"], &gotGameDip); err != nil || gotGameDip != dip {
+		t.Fatalf("game clientRectDip json = %s, want dip %+v", gameJSON["clientRectDip"], dip)
+	}
+
+	// 覆盖异 DPI 多屏换算场景：以窗口所在显示器物理原点与该显示器 DPI 为基准。
+	cases := []struct {
+		name      string
+		phys      MayhemWindowRect
+		monitor   MayhemWindowRect
+		dpi       uint32
+		wantDIP   MayhemWindowRect
+		wantScale float64
+	}{
+		{
+			name:      "主屏100%_右副屏200%4K_铺满副屏原点不漂移",
+			phys:      MayhemWindowRect{X: 1920, Y: 0, W: 3840, H: 2160},
+			monitor:   MayhemWindowRect{X: 1920, Y: 0, W: 3840, H: 2160},
+			dpi:       192,
+			wantDIP:   MayhemWindowRect{X: 1920, Y: 0, W: 1920, H: 1080},
+			wantScale: 2.0,
+		},
+		{
+			name:      "主屏100%_右副屏200%4K_副屏内偏移按副屏DPI缩放",
+			phys:      MayhemWindowRect{X: 2240, Y: 180, W: 3200, H: 1800},
+			monitor:   MayhemWindowRect{X: 1920, Y: 0, W: 3840, H: 2160},
+			dpi:       192,
+			wantDIP:   MayhemWindowRect{X: 2080, Y: 90, W: 1600, H: 900},
+			wantScale: 2.0,
+		},
+		{
+			name:      "主屏100%_左副屏150%_负坐标原点基准",
+			phys:      MayhemWindowRect{X: -2580, Y: 150, W: 2400, H: 1350},
+			monitor:   MayhemWindowRect{X: -2880, Y: 0, W: 2880, H: 1620},
+			dpi:       144,
+			wantDIP:   MayhemWindowRect{X: -2680, Y: 100, W: 1600, H: 900},
+			wantScale: 1.5,
+		},
+		{
+			name:      "主屏100%_下副屏125%_Y原点基准",
+			phys:      MayhemWindowRect{X: 200, Y: 1180, W: 2000, H: 1125},
+			monitor:   MayhemWindowRect{X: 0, Y: 1080, W: 2560, H: 1440},
+			dpi:       120,
+			wantDIP:   MayhemWindowRect{X: 160, Y: 1160, W: 1600, H: 900},
+			wantScale: 1.25,
+		},
+		{
+			name:      "主屏150%_右副屏100%_副屏按自身100%DPI不误缩",
+			phys:      MayhemWindowRect{X: 3040, Y: 90, W: 1600, H: 900},
+			monitor:   MayhemWindowRect{X: 2880, Y: 0, W: 1920, H: 1080},
+			dpi:       96,
+			wantDIP:   MayhemWindowRect{X: 3040, Y: 90, W: 1600, H: 900},
+			wantScale: 1.0,
+		},
+		{
+			name:      "主屏150%_原点(0,0)正常缩放",
+			phys:      MayhemWindowRect{X: 240, Y: 135, W: 2400, H: 1350},
+			monitor:   MayhemWindowRect{X: 0, Y: 0, W: 2880, H: 1620},
+			dpi:       144,
+			wantDIP:   MayhemWindowRect{X: 160, Y: 90, W: 1600, H: 900},
+			wantScale: 1.5,
+		},
+		{
+			name:      "无显示器信息时回退(0,0)原点",
+			phys:      MayhemWindowRect{X: 240, Y: 135, W: 2400, H: 1350},
+			monitor:   MayhemWindowRect{},
+			dpi:       144,
+			wantDIP:   MayhemWindowRect{X: 160, Y: 90, W: 1600, H: 900},
+			wantScale: 1.5,
+		},
+		{
+			name:      "非法DPI回退96且保持物理坐标",
+			phys:      MayhemWindowRect{X: 1920, Y: 100, W: 1600, H: 900},
+			monitor:   MayhemWindowRect{X: 1920, Y: 0, W: 1920, H: 1080},
+			dpi:       0,
+			wantDIP:   MayhemWindowRect{X: 1920, Y: 100, W: 1600, H: 900},
+			wantScale: 1.0,
+		},
+		{
+			name:      "无效窗口矩形返回零值",
+			phys:      MayhemWindowRect{X: 1920, Y: 0, W: 0, H: 900},
+			monitor:   MayhemWindowRect{X: 1920, Y: 0, W: 3840, H: 2160},
+			dpi:       192,
+			wantDIP:   MayhemWindowRect{},
+			wantScale: 2.0,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, gotScale := ScaleMayhemRectToDIPOnMonitor(tc.phys, tc.monitor, tc.dpi)
+			if got != tc.wantDIP || gotScale != tc.wantScale {
+				t.Fatalf("ScaleMayhemRectToDIPOnMonitor(%+v, %+v, %d) = (%+v, %v), want (%+v, %v)",
+					tc.phys, tc.monitor, tc.dpi, got, gotScale, tc.wantDIP, tc.wantScale)
+			}
+		})
+	}
+}
+
 func TestR325W3T9WindowsSourceNeverOpensGameProcess(t *testing.T) {
 	files := []string{
 		"mayhem_window.go",
@@ -424,8 +590,23 @@ func TestR325W3T9WindowsSourceNeverOpensGameProcess(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(winRaw), "nativeProcessSnapshot(false,") {
+	winSrc := string(winRaw)
+	if !strings.Contains(winSrc, "nativeProcessSnapshot(false,") {
 		t.Fatal("mayhem_window_windows.go must verify process PIDs via read-only nativeProcessSnapshot(false, ...)")
+	}
+	// T9-2 守卫：Z 序遍历上限至少 4096 且不得回退至 256。
+	if mayhemLocateWindowMaxSteps < 4096 {
+		t.Fatalf("mayhemLocateWindowMaxSteps = %d, want >= 4096", mayhemLocateWindowMaxSteps)
+	}
+	if !strings.Contains(winSrc, "step < mayhemLocateWindowMaxSteps") || strings.Contains(winSrc, "step < 256") {
+		t.Fatal("mayhem_window_windows.go must use mayhemLocateWindowMaxSteps (>= 4096) instead of 256")
+	}
+	// T9-3 守卫：Windows 探测必须按窗口所在显示器原点与 DPI 换算 ClientRectDip，且 ClientRect 保持物理像素。
+	if !strings.Contains(winSrc, "ScaleMayhemRectToDIPOnMonitor(phys, monRect, dpi)") {
+		t.Fatal("mayhem_window_windows.go must compute ClientRectDip via ScaleMayhemRectToDIPOnMonitor")
+	}
+	if !strings.Contains(winSrc, "ClientRect:          phys") || !strings.Contains(winSrc, "result.ClientRect = phys") {
+		t.Fatal("mayhem_window_windows.go must assign physical pixels to ClientRect")
 	}
 }
 
@@ -467,6 +648,7 @@ func TestR325W3T9RuntimeStateFromLCUAndFallback(t *testing.T) {
 	})
 
 	t.Run("LCU嵌套Game.cfg与字符串值2解析无边框", func(t *testing.T) {
+		probeLeagueGameWindowFn = func() (MayhemGameWindow, bool) { return MayhemGameWindow{}, false }
 		f := newR325T9LCUFixture(t, "2")
 		f.wrapGameCfg = true
 		rec := httptest.NewRecorder()
@@ -477,6 +659,59 @@ func TestR325W3T9RuntimeStateFromLCUAndFallback(t *testing.T) {
 		}
 		if state.WindowMode != "borderless" || state.WindowModeRaw != 2 || state.ExclusiveFullscreen {
 			t.Fatalf("unexpected nested borderless state: %+v", state)
+		}
+	})
+
+	t.Run("T9-1局内切无边框后LCU为2但实机仍独占全屏_以实机为准", func(t *testing.T) {
+		probeLeagueGameWindowFn = func() (MayhemGameWindow, bool) {
+			return MayhemGameWindow{
+				Found:               true,
+				Visible:             true,
+				Foreground:          true,
+				WindowMode:          MayhemWindowModeFullscreen,
+				WindowModeRaw:       MayhemWindowModeRawFullscreen,
+				ExclusiveFullscreen: true,
+			}, true
+		}
+		f := newR325T9LCUFixture(t, json.Number("2"))
+		state := f.app.CurrentMayhemRuntimeState(context.Background())
+		if state.WindowMode != "borderless" || state.WindowModeRaw != 2 || !state.ExclusiveFullscreen {
+			t.Fatalf("in-game LCU=borderless + live=fullscreen => %+v, want windowMode=borderless & exclusiveFullscreen=true", state)
+		}
+	})
+
+	t.Run("T9-1局内LCU配置为0但实机仍无边框_以实机为准", func(t *testing.T) {
+		probeLeagueGameWindowFn = func() (MayhemGameWindow, bool) {
+			return MayhemGameWindow{
+				Found:               true,
+				Visible:             true,
+				Foreground:          true,
+				WindowMode:          MayhemWindowModeBorderless,
+				WindowModeRaw:       MayhemWindowModeRawBorderless,
+				ExclusiveFullscreen: false,
+			}, true
+		}
+		f := newR325T9LCUFixture(t, json.Number("0"))
+		state := f.app.CurrentMayhemRuntimeState(context.Background())
+		if state.WindowMode != "fullscreen" || state.WindowModeRaw != 0 || state.ExclusiveFullscreen {
+			t.Fatalf("in-game LCU=fullscreen + live=borderless => %+v, want windowMode=fullscreen & exclusiveFullscreen=false", state)
+		}
+	})
+
+	t.Run("T9-1实机游戏窗最小化返回unknown时回退LCU", func(t *testing.T) {
+		probeLeagueGameWindowFn = func() (MayhemGameWindow, bool) {
+			return MayhemGameWindow{
+				Found:               true,
+				Minimized:           true,
+				WindowMode:          MayhemWindowModeUnknown,
+				WindowModeRaw:       MayhemWindowModeRawUnknown,
+				ExclusiveFullscreen: false,
+			}, true
+		}
+		f := newR325T9LCUFixture(t, json.Number("0"))
+		state := f.app.CurrentMayhemRuntimeState(context.Background())
+		if state.WindowMode != "fullscreen" || state.WindowModeRaw != 0 || !state.ExclusiveFullscreen {
+			t.Fatalf("minimized game window should fallback exclusiveFullscreen to LCU: %+v", state)
 		}
 	})
 
@@ -598,7 +833,7 @@ func TestR325W3T9BorderlessSuccessInGameSkipsDisk(t *testing.T) {
 		}
 	})
 
-	t.Run("非Windows进程快照不可用时保守跳过磁盘", func(t *testing.T) {
+	t.Run("非Windows进程快照不可用时保守跳过磁盘且effectiveNextGame为true", func(t *testing.T) {
 		mayhemGameProcessRunningFn = func() (bool, error) { return false, errors.New("unsupported") }
 		f := newR325T9LCUFixture(t, json.Number("0"))
 		f.phase = "Lobby"
@@ -612,11 +847,15 @@ func TestR325W3T9BorderlessSuccessInGameSkipsDisk(t *testing.T) {
 		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
 			t.Fatal(err)
 		}
-		if resp.EffectiveNextGame || !resp.Saved {
-			t.Fatalf("unexpected response: %+v", resp)
+		if !resp.EffectiveNextGame || !resp.Saved {
+			t.Fatalf("expected conservative effectiveNextGame=true when process check unavailable: %+v", resp)
 		}
 		if got := r325ReadFile(t, f.persisted); got != r325WindowModeJSON {
 			t.Fatalf("disk should be skipped when process check is unavailable")
+		}
+		events := r175Events(t, f.app, "mayhem_window_mode_borderless")
+		if len(events) == 0 || events[len(events)-1]["file_skipped"] != "process_check_unavailable" {
+			t.Fatalf("expected file_skipped=process_check_unavailable diagnostic event: %+v", events)
 		}
 	})
 }
@@ -791,6 +1030,77 @@ func TestR325W3T9BorderlessErrorCodes(t *testing.T) {
 		}
 	})
 
+	t.Run("409无法确认对局阶段_HTTP失败时不写LCU也不写盘", func(t *testing.T) {
+		origProc := mayhemGameProcessRunningFn
+		t.Cleanup(func() { mayhemGameProcessRunningFn = origProc })
+		mayhemGameProcessRunningFn = func() (bool, error) { return false, nil }
+
+		f := newR325T9LCUFixture(t, json.Number("0"))
+		f.phaseStatus = http.StatusInternalServerError
+		rec := httptest.NewRecorder()
+		f.app.handleMayhemWindowModeBorderless(rec, httptest.NewRequest(http.MethodPost, "/api/mayhem/window-mode/borderless", strings.NewReader(`{}`)))
+		if rec.Code != http.StatusConflict {
+			t.Fatalf("status=%d want 409 body=%s", rec.Code, rec.Body.String())
+		}
+		if !strings.Contains(rec.Body.String(), `"gameflowPhaseUnknown"`) {
+			t.Fatalf("body=%s want gameflowPhaseUnknown", rec.Body.String())
+		}
+		if len(f.patches) != 0 || f.installCalls != 0 {
+			t.Fatalf("unknown phase must not patch LCU or touch disk: patches=%d installCalls=%d", len(f.patches), f.installCalls)
+		}
+		if got := r325ReadFile(t, f.persisted); got != r325WindowModeJSON {
+			t.Fatalf("PersistedSettings.json modified when phase unknown")
+		}
+		if got := r325ReadFile(t, f.gameCfg); got != r325WindowModeINI {
+			t.Fatalf("game.cfg modified when phase unknown")
+		}
+		events := r175Events(t, f.app, "mayhem_window_mode_borderless")
+		if len(events) == 0 || events[len(events)-1]["result"] != "phase_unknown" || events[len(events)-1]["file_skipped"] != "phase_unknown" {
+			t.Fatalf("unexpected diagnostic event for unknown phase: %+v", events)
+		}
+	})
+
+	t.Run("409无法确认对局阶段_空白phase时不写LCU也不写盘", func(t *testing.T) {
+		origProc := mayhemGameProcessRunningFn
+		t.Cleanup(func() { mayhemGameProcessRunningFn = origProc })
+		mayhemGameProcessRunningFn = func() (bool, error) { return false, nil }
+
+		f := newR325T9LCUFixture(t, json.Number("0"))
+		f.phase = "   "
+		rec := httptest.NewRecorder()
+		f.app.handleMayhemWindowModeBorderless(rec, httptest.NewRequest(http.MethodPost, "/api/mayhem/window-mode/borderless", strings.NewReader(`{}`)))
+		if rec.Code != http.StatusConflict {
+			t.Fatalf("status=%d want 409 body=%s", rec.Code, rec.Body.String())
+		}
+		if len(f.patches) != 0 || f.installCalls != 0 {
+			t.Fatalf("blank phase must not patch LCU or touch disk: patches=%d installCalls=%d", len(f.patches), f.installCalls)
+		}
+		if got := r325ReadFile(t, f.persisted); got != r325WindowModeJSON {
+			t.Fatalf("PersistedSettings.json modified when phase blank")
+		}
+	})
+
+	t.Run("409写盘前复核对局阶段失败时不写盘且返409", func(t *testing.T) {
+		origProc := mayhemGameProcessRunningFn
+		t.Cleanup(func() { mayhemGameProcessRunningFn = origProc })
+		mayhemGameProcessRunningFn = func() (bool, error) { return false, nil }
+
+		f := newR325T9LCUFixture(t, json.Number("0"))
+		f.phase = "Lobby"
+		f.phaseFailAfter = 1
+		rec := httptest.NewRecorder()
+		f.app.handleMayhemWindowModeBorderless(rec, httptest.NewRequest(http.MethodPost, "/api/mayhem/window-mode/borderless", strings.NewReader(`{}`)))
+		if rec.Code != http.StatusConflict {
+			t.Fatalf("status=%d want 409 body=%s", rec.Code, rec.Body.String())
+		}
+		if f.installCalls != 0 {
+			t.Fatalf("recheck phase failure must not touch disk: installCalls=%d", f.installCalls)
+		}
+		if got := r325ReadFile(t, f.persisted); got != r325WindowModeJSON {
+			t.Fatalf("PersistedSettings.json modified after phase recheck failed")
+		}
+	})
+
 	t.Run("502读取失败", func(t *testing.T) {
 		f := newR325T9LCUFixture(t, json.Number("0"))
 		f.getStatus = http.StatusInternalServerError
@@ -864,8 +1174,13 @@ func TestR325W3T9WindowModeBytesReplacement(t *testing.T) {
 
 func TestR325W3T9RoutesAuthMethodAndPostOnlyEndToEnd(t *testing.T) {
 	origProc := mayhemGameProcessRunningFn
-	t.Cleanup(func() { mayhemGameProcessRunningFn = origProc })
+	origGameProbe := probeLeagueGameWindowFn
+	t.Cleanup(func() {
+		mayhemGameProcessRunningFn = origProc
+		probeLeagueGameWindowFn = origGameProbe
+	})
 	mayhemGameProcessRunningFn = func() (bool, error) { return true, nil }
+	probeLeagueGameWindowFn = func() (MayhemGameWindow, bool) { return MayhemGameWindow{}, false }
 
 	f := newR325T9LCUFixture(t, json.Number("0"))
 	listener, err := listenLocalUI("127.0.0.1:0", false)
@@ -1013,7 +1328,7 @@ func TestR325W3T9RoutesAuthMethodAndPostOnlyEndToEnd(t *testing.T) {
 			t.Fatalf("unexpected e2e borderless response: %+v", switched)
 		}
 
-		// 切换后再次读取 runtime-state 应立即反映为 borderless。
+		// 探测不可用时切换后再次读取 runtime-state 回退 LCU，反映为 borderless 且 exclusiveFullscreen=false。
 		reqAfter, _ := http.NewRequest(http.MethodGet, baseURL+"/api/mayhem/runtime-state", nil)
 		reqAfter.Header.Set("X-Local-Token", f.app.token)
 		respAfter, err := httpClient.Do(reqAfter)
@@ -1027,6 +1342,32 @@ func TestR325W3T9RoutesAuthMethodAndPostOnlyEndToEnd(t *testing.T) {
 		}
 		if afterState.WindowMode != "borderless" || afterState.WindowModeRaw != 2 || afterState.ExclusiveFullscreen {
 			t.Fatalf("unexpected e2e state after borderless switch: %+v", afterState)
+		}
+
+		// 若当前对局实机窗口仍在独占全屏（切无边框仅下局生效），runtime-state 应保持 windowMode=borderless 但 exclusiveFullscreen=true。
+		probeLeagueGameWindowFn = func() (MayhemGameWindow, bool) {
+			return MayhemGameWindow{
+				Found:               true,
+				Visible:             true,
+				Foreground:          true,
+				WindowMode:          MayhemWindowModeFullscreen,
+				WindowModeRaw:       MayhemWindowModeRawFullscreen,
+				ExclusiveFullscreen: true,
+			}, true
+		}
+		reqLive, _ := http.NewRequest(http.MethodGet, baseURL+"/api/mayhem/runtime-state", nil)
+		reqLive.Header.Set("X-Local-Token", f.app.token)
+		respLive, err := httpClient.Do(reqLive)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer respLive.Body.Close()
+		var liveState MayhemRuntimeState
+		if err := json.NewDecoder(respLive.Body).Decode(&liveState); err != nil {
+			t.Fatal(err)
+		}
+		if liveState.WindowMode != "borderless" || liveState.WindowModeRaw != 2 || !liveState.ExclusiveFullscreen {
+			t.Fatalf("in-game live fullscreen should keep exclusiveFullscreen=true after LCU switched: %+v", liveState)
 		}
 	})
 }
@@ -1065,10 +1406,13 @@ func TestR325W3T9PrivacyGuardAndNoAutoBorderlessWrite(t *testing.T) {
 		t.Fatalf("window mode borderless must never be an automatic write: %s", autoWrites)
 	}
 	stores := strings.Join(privacy.Stores, "\n")
-	for _, want := range []string{"mayhem-title-fingerprints.json", "512 条", "128 KiB", "不含截屏像素", "不外发"} {
+	for _, want := range []string{"mayhem-title-fingerprints.json", "256-bit", "由主后端落盘", "识别子进程不直接写文件", "512 条", "128 KiB", "不含截屏像素", "不外发"} {
 		if !strings.Contains(stores, want) {
 			t.Fatalf("privacy stores missing title cache placeholder %q: %s", want, stores)
 		}
+	}
+	if strings.Contains(stores, "128-bit") {
+		t.Fatalf("privacy stores must not claim 128-bit: %s", stores)
 	}
 	neverStores := strings.Join(privacy.NeverStores, "\n")
 	for _, want := range []string{"截屏像素", "像素不落盘", "不上传", "不读游戏内存", "不注入"} {

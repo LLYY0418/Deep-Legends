@@ -458,10 +458,13 @@ func TestPrivacyListsEveryClientWrite(t *testing.T) {
 		}
 	}
 	stores := strings.Join(privacy.Stores, "\n")
-	for _, expected := range []string{"mayhem-title-fingerprints.json", "128 KiB", "不外发"} {
+	for _, expected := range []string{"mayhem-title-fingerprints.json", "256-bit", "由主后端落盘", "128 KiB", "不外发"} {
 		if !strings.Contains(stores, expected) {
 			t.Fatalf("mayhem title cache storage statement is missing %q: %#v", expected, privacy.Stores)
 		}
+	}
+	if strings.Contains(stores, "128-bit") {
+		t.Fatalf("mayhem title cache storage statement still claims 128-bit: %#v", privacy.Stores)
 	}
 	if !strings.Contains(stores, "脱敏账号标识") || !strings.Contains(strings.Join(privacy.NeverStores, "\n"), "PUUID") {
 		t.Fatalf("LP storage privacy boundary is incomplete: stores=%#v never=%#v", privacy.Stores, privacy.NeverStores)

@@ -131,7 +131,7 @@ func mayhemFindWindowByClass(className string) uintptr {
 }
 
 // mayhemLocateWindow 按 Z 序只读定位属于目标 PID 集合且优先匹配指定类名的顶层窗口。
-// 使用 GetTopWindow + GetWindow(GW_HWNDNEXT) 遍历并设 256 步上限，零 syscall.NewCallback 分配；
+// 使用 GetTopWindow + GetWindow(GW_HWNDNEXT) 遍历并设 4096 步上限（mayhemLocateWindowMaxSteps），零 syscall.NewCallback 分配；
 // 优先返回可见且客户区非空的顶层主窗，避免误命中 0x0 隐藏辅助窗口。
 func mayhemLocateWindow(preferredClass string, pids map[uint32]bool, requireClass bool) uintptr {
 	if len(pids) == 0 {
@@ -166,8 +166,8 @@ func mayhemLocateWindow(preferredClass string, pids map[uint32]bool, requireClas
 	var fallbackIconicAny uintptr
 
 	hwnd, _, _ := mayhemTopWin.Call(0)
-	visited := make(map[uintptr]bool, 64)
-	for step := 0; hwnd != 0 && step < 256; step++ {
+	visited := make(map[uintptr]bool, 128)
+	for step := 0; hwnd != 0 && step < mayhemLocateWindowMaxSteps; step++ {
 		if visited[hwnd] {
 			break
 		}
@@ -229,41 +229,44 @@ func mayhemQueryClientRect(hwnd uintptr) (MayhemWindowRect, bool) {
 	return MayhemWindowRect{X: int(pt.X), Y: int(pt.Y), W: w, H: h}, true
 }
 
-func mayhemQueryMonitorRect(hwnd uintptr) (MayhemWindowRect, bool) {
-	mon, _, _ := mayhemMonFrom.Call(hwnd, mayhemMonitorNear)
-	if mon == 0 {
-		return MayhemWindowRect{}, false
-	}
-	info := mayhemWinMonitorInfo{CbSize: uint32(unsafe.Sizeof(mayhemWinMonitorInfo{}))}
-	ok, _, _ := mayhemMonInfo.Call(mon, uintptr(unsafe.Pointer(&info)))
-	if ok == 0 {
-		return MayhemWindowRect{}, false
-	}
-	rect := MayhemWindowRect{
-		X: int(info.RcMonitor.Left),
-		Y: int(info.RcMonitor.Top),
-		W: int(info.RcMonitor.Right - info.RcMonitor.Left),
-		H: int(info.RcMonitor.Bottom - info.RcMonitor.Top),
-	}
-	return rect, rect.Valid()
-}
-
-func mayhemQueryWindowDPI(hwnd uintptr) uint32 {
-	if mayhemWinDPI.Find() == nil {
-		if raw, _, _ := mayhemWinDPI.Call(hwnd); raw >= 48 && raw <= 960 {
-			return uint32(raw)
+// mayhemQueryMonitorInfo 只读查询窗口所在显示器的物理像素矩形与有效 DPI。
+// 优先通过 GetDpiForMonitor(MDT_EFFECTIVE_DPI) 读取窗口所在显示器 DPI，
+// 若 shcore 不可用或返回非法值，再回退至 GetDpiForWindow 与标准 96 DPI。
+func mayhemQueryMonitorInfo(hwnd uintptr) (MayhemWindowRect, uint32, bool) {
+	var monRect MayhemWindowRect
+	var monDPI uint32
+	hasMon := false
+	if mon, _, _ := mayhemMonFrom.Call(hwnd, mayhemMonitorNear); mon != 0 {
+		info := mayhemWinMonitorInfo{CbSize: uint32(unsafe.Sizeof(mayhemWinMonitorInfo{}))}
+		if ok, _, _ := mayhemMonInfo.Call(mon, uintptr(unsafe.Pointer(&info))); ok != 0 {
+			rect := MayhemWindowRect{
+				X: int(info.RcMonitor.Left),
+				Y: int(info.RcMonitor.Top),
+				W: int(info.RcMonitor.Right - info.RcMonitor.Left),
+				H: int(info.RcMonitor.Bottom - info.RcMonitor.Top),
+			}
+			if rect.Valid() {
+				monRect = rect
+				hasMon = true
+			}
 		}
-	}
-	if mayhemMonDPI.Find() == nil {
-		if mon, _, _ := mayhemMonFrom.Call(hwnd, mayhemMonitorNear); mon != 0 {
+		if mayhemMonDPI.Find() == nil {
 			var dpiX, dpiY uint32
 			hr, _, _ := mayhemMonDPI.Call(mon, mayhemMDTEffective, uintptr(unsafe.Pointer(&dpiX)), uintptr(unsafe.Pointer(&dpiY)))
 			if hr == 0 && dpiX >= 48 && dpiX <= 960 {
-				return dpiX
+				monDPI = dpiX
 			}
 		}
 	}
-	return MayhemStandardDPI
+	if monDPI == 0 && mayhemWinDPI.Find() == nil {
+		if raw, _, _ := mayhemWinDPI.Call(hwnd); raw >= 48 && raw <= 960 {
+			monDPI = uint32(raw)
+		}
+	}
+	if monDPI == 0 {
+		monDPI = MayhemStandardDPI
+	}
+	return monRect, monDPI, hasMon
 }
 
 func mayhemQueryD3DFullscreen() bool {
@@ -290,7 +293,8 @@ func nativeProbeLeagueClientWindow() (MayhemClientWindow, bool) {
 		visible, _, _ := mayhemVisible.Call(hwnd)
 		iconic, _, _ := mayhemIconic.Call(hwnd)
 		fg, _, _ := mayhemGetFG.Call()
-		dpi, scale := normalizeMayhemDPI(mayhemQueryWindowDPI(hwnd))
+		monRect, rawDPI, _ := mayhemQueryMonitorInfo(hwnd)
+		dpi, scale := normalizeMayhemDPI(rawDPI)
 
 		result = MayhemClientWindow{
 			Found:       true,
@@ -299,12 +303,13 @@ func nativeProbeLeagueClientWindow() (MayhemClientWindow, bool) {
 			Foreground:  fg == hwnd,
 			DPI:         dpi,
 			ScaleFactor: scale,
+			MonitorRect: monRect,
 		}
 		if iconic == 0 {
 			if phys, rectOK := mayhemQueryClientRect(hwnd); rectOK {
-				dip, dipScale := ScaleMayhemRectToDIP(phys, dpi)
-				result.PhysicalRect = phys
-				result.ClientRect = dip
+				dip, dipScale := ScaleMayhemRectToDIPOnMonitor(phys, monRect, dpi)
+				result.ClientRect = phys
+				result.ClientRectDip = dip
 				result.ScaleFactor = dipScale
 			}
 		}
@@ -329,7 +334,8 @@ func nativeProbeLeagueGameWindow() (MayhemGameWindow, bool) {
 		visible, _, _ := mayhemVisible.Call(hwnd)
 		iconic, _, _ := mayhemIconic.Call(hwnd)
 		fg, _, _ := mayhemGetFG.Call()
-		dpi, scale := normalizeMayhemDPI(mayhemQueryWindowDPI(hwnd))
+		monRect, rawDPI, _ := mayhemQueryMonitorInfo(hwnd)
+		dpi, scale := normalizeMayhemDPI(rawDPI)
 		styleRaw, _, _ := mayhemWinLong.Call(hwnd, mayhemGWLStyle)
 		exStyleRaw, _, _ := mayhemWinLong.Call(hwnd, mayhemGWLExStyle)
 
@@ -338,10 +344,9 @@ func nativeProbeLeagueGameWindow() (MayhemGameWindow, bool) {
 		if iconic == 0 {
 			if rect, rectOK := mayhemQueryClientRect(hwnd); rectOK {
 				phys = rect
-				dip, scale = ScaleMayhemRectToDIP(phys, dpi)
+				dip, scale = ScaleMayhemRectToDIPOnMonitor(phys, monRect, dpi)
 			}
 		}
-		monRect, _ := mayhemQueryMonitorRect(hwnd)
 		d3dExclusive := mayhemQueryD3DFullscreen()
 		mode, modeRaw, exclusive := ClassifyMayhemGameWindowMode(
 			phys,
@@ -360,8 +365,9 @@ func nativeProbeLeagueGameWindow() (MayhemGameWindow, bool) {
 			Foreground:          fg == hwnd,
 			DPI:                 dpi,
 			ScaleFactor:         scale,
-			ClientRect:          dip,
-			PhysicalRect:        phys,
+			ClientRect:          phys,
+			ClientRectDip:       dip,
+			MonitorRect:         monRect,
 			WindowMode:          mode,
 			WindowModeRaw:       modeRaw,
 			ExclusiveFullscreen: exclusive,
