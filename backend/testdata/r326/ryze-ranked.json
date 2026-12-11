@@ -1,0 +1,14 @@
+{
+  "data": {
+    "summary": {
+      "id": 13,
+      "average_stats": { "play": 100, "win_rate": 0.52 },
+      "positions": [
+        { "name": "TOP", "stats": { "play": 87, "win_rate": 0.54, "role_rate": 0.87 } },
+        { "name": "MIDDLE", "stats": { "play": 13, "win_rate": 0.5, "role_rate": 0.13 } }
+      ]
+    },
+    "core_items": [{ "ids": [3153], "play": 100, "win": 55 }]
+  },
+  "meta": { "version": "16.17" }
+}

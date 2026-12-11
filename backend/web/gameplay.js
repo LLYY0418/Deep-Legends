@@ -6636,7 +6636,8 @@
     const target = liveRecommendationTarget(data);
     if (!target) return null;
     const position = specialistPosition(data, target);
-    return { ...target, position, key: `${target.championId}:${position}` };
+    const unknown = !position || /^(other|none)$/i.test(position);
+    return { ...target, position, key: unknown ? `${target.championId}:auto:${target.tier}` : `${target.championId}:${position}` };
   }
 
   function liveAugmentRecommendationSource(data) {
@@ -6711,7 +6712,9 @@
 	if (roster?.allyIds?.length) query.set("allyChampionIds", roster.allyIds.join(","));
 	if (roster?.enemyIds?.length) query.set("enemyChampionIds", roster.enemyIds.join(","));
     try {
-      const response = await api(`/api/gameplay/recommendations?${query}`, target.self?.championLocked ? {} : { priority: "low" }, `live-recommendations:${targetKey}`, 20000);
+      const request = api(`/api/gameplay/recommendations?${query}`, target.self?.championLocked ? {} : { priority: "low" }, `live-recommendations:${targetKey}`, 20000);
+      void ensureSpecialistRunes(data);
+      const response = await request;
       if (gameGeneration !== Number(state.liveGameGeneration || 0)) return;
       if (!hasUsableLiveRecommendations(response?.recommendations)) throw new Error("推荐数据不完整");
       const recommendations = response.recommendations;
@@ -6850,53 +6853,99 @@
     const target = specialistRequestTarget(data);
 	if (!target) { recordSpecialistRuneClientSkip("no-target", null, data); return; }
 	if (!recommendationQueueHasTopPlayers(data)) { recordSpecialistRuneClientSkip("no-top-players", target, data); return; }
-    const embedded = liveRecommendationsFor(data)?.runes?.specialists;
-	if (Array.isArray(embedded) && embedded.length) { noteChampSelectReady("specialists_ready", specialistRequestTarget(state.live)?.key === target.key); recordSpecialistRuneClientSkip("embedded", target, data); return; }
-	if (state.specialistRunes.has(target.key)) {
+    const recommendation = liveRecommendationsFor(data);
+    const embedded = recommendation?.runes?.specialists;
+    if (Array.isArray(embedded) && embedded.length) { noteChampSelectReady("specialists_ready", specialistRequestTarget(state.live)?.key === target.key); recordSpecialistRuneClientSkip("embedded", target, data); return; }
+    if (state.specialistRunes.has(target.key)) {
       if (!state.specialistRuneFailures.has(target.key)) noteChampSelectReady("specialists_ready", specialistRequestTarget(state.live)?.key === target.key);
-	  recordSpecialistRuneClientSkip(state.specialistRunes.get(target.key)?.length ? "cached" : "cached-empty", target, data);
-	  return;
-	}
-	const now = Date.now();
-	if (specialistRuneFlightActive(target.key, now)) { recordSpecialistRuneClientSkip("in-flight", target, data); return; }
-	const specialistFailure = specialistRuneFailure(state.specialistRuneFailures.get(target.key));
-	if (specialistFailure && now - specialistFailure.at < 60_000) {
-	  recordSpecialistRuneClientSkip(specialistFailure.reason === "riot-key-missing" ? "riot-key-missing-cooldown" : "recent-failure-cooldown", target, data);
-	  return;
-	}
-	state.specialistRuneFailures.delete(target.key);
-	const gameGeneration = Number(state.liveGameGeneration || 0);
-	const keyGeneration = Number(state.riotKeyGeneration || 0);
-	state.specialistRuneFlights.set(target.key, now);
-	    if (specialistRequestTarget(state.live)?.key === target.key) renderLive("rune");
-    const query = new URLSearchParams({ championId: String(target.championId), position: target.position });
+      recordSpecialistRuneClientSkip(state.specialistRunes.get(target.key)?.length ? "cached" : "cached-empty", target, data);
+      return;
+    }
+    const now = Date.now();
+    const clientPosition = target.clientPosition;
+    const autoKey = !clientPosition || /^(other|none)$/i.test(clientPosition)
+      ? `${target.championId}:auto:${target.tier}` : `${target.championId}:${clientPosition}`;
+    if (specialistRuneFlightActive(target.key, now) ||
+        (recommendation?.resolvedPosition && !target.positionOverride && autoKey !== target.key && specialistRuneFlightActive(autoKey, now))) {
+      recordSpecialistRuneClientSkip("in-flight", target, data);
+      return;
+    }
+    const specialistFailure = specialistRuneFailure(state.specialistRuneFailures.get(target.key));
+    if (specialistFailure && now - specialistFailure.at < 60_000) {
+      recordSpecialistRuneClientSkip(specialistFailure.reason === "riot-key-missing" ? "riot-key-missing-cooldown" : "recent-failure-cooldown", target, data);
+      return;
+    }
+    state.specialistRuneFailures.delete(target.key);
+    const gameGeneration = Number(state.liveGameGeneration || 0);
+    const keyGeneration = Number(state.riotKeyGeneration || 0);
+    const currentGeneration = () => gameGeneration === Number(state.liveGameGeneration || 0) && keyGeneration === Number(state.riotKeyGeneration || 0);
+    let resolvedKey = target.key;
+    const activeTarget = () => {
+      const key = specialistRequestTarget(state.live)?.key;
+      return key === target.key || key === resolvedKey;
+    };
+    state.specialistRuneFlights.set(target.key, now);
+    if (activeTarget()) renderLive("rune");
+    const query = new URLSearchParams({ championId: String(target.championId), position: target.position, progressive: "1" });
+    if (!target.positionOverride && !recommendation?.resolvedPosition && target.tier !== undefined) {
+      query.set("resolvePosition", "1");
+      query.set("tier", target.tier);
+      query.set("gameMode", target.gameMode || "");
+      if (String(target.spellKey || "").split("-").includes("11")) query.set("smite", "1");
+    }
+    let partial = false;
     try {
-	  const response = await api(`/api/gameplay/specialist-runes?${query}`, {}, `live-specialist-runes:${target.key}`, 30000);
-	  if (gameGeneration !== Number(state.liveGameGeneration || 0) || keyGeneration !== Number(state.riotKeyGeneration || 0)) return;
-	  const runes = Array.isArray(response) ? response : Array.isArray(response?.runes) ? response.runes : null;
+      let response = await api(`/api/gameplay/specialist-runes?${query}`, {}, `live-specialist-runes:${target.key}`, 30000);
+      if (!currentGeneration()) return;
+      if (response?.position) resolvedKey = `${target.championId}:${response.position}`;
+      const update = (runes) => {
+        const previous = state.specialistRunes.get(resolvedKey);
+        retainRuneStarterItems(runes, previous);
+        if (partial && activeTarget()) {
+          const selected = previous?.find(row => row.key === state.selectedRecommendation);
+          const updated = selected && runes.find(row => row.title === selected.title && row.playedAt === selected.playedAt);
+          if (updated) state.selectedRecommendation = updated.key;
+        }
+        state.specialistRunes.set(resolvedKey, runes);
+        if (target.key.includes(":auto:")) state.specialistRunes.set(target.key, runes);
+        state.specialistRuneFailures.delete(resolvedKey);
+        state.specialistRuneFailures.delete(target.key);
+        if (runes.length) ensurePerks();
+        noteChampSelectReady("specialists_ready", activeTarget());
+        if (activeTarget()) renderLive("rune");
+      };
+      const runes = Array.isArray(response) ? response : Array.isArray(response?.runes) ? response.runes : null;
       if (!runes) throw new Error("绝活哥符文数据不完整");
-	  if (response?.reason === "riot-key-missing" || response?.reason === "riot-key-invalid" || response?.reason === "riot-relay-unavailable") {
-		state.specialistRuneFailures.set(target.key, { reason: response.reason, at: Date.now() });
-		state.specialistRunes.delete(target.key);
-	  } else if (response?.reason === "no-position-sample" && !runes.length) {
-		state.specialistRuneFailures.set(target.key, { reason: "no-position-sample", at: Date.now() });
-		state.specialistRunes.set(target.key, []);
-	  } else if (String(response?.reason || "").startsWith("upstream-")) {
-		state.specialistRuneFailures.set(target.key, { reason: String(response.reason), at: Date.now() });
-		state.specialistRunes.delete(target.key);
-	  } else {
-		retainRuneStarterItems(runes, state.specialistRunes.get(target.key));
-		state.specialistRunes.set(target.key, runes);
-        noteChampSelectReady("specialists_ready", specialistRequestTarget(state.live)?.key === target.key);
-		state.specialistRuneFailures.delete(target.key);
-	  }
-      if (runes.length) ensurePerks();
-	      if (specialistRequestTarget(state.live)?.key === target.key) renderLive("rune");
+      const reason = String(response?.reason || "");
+      if (["riot-key-missing", "riot-key-invalid", "riot-relay-unavailable"].includes(reason) || reason.startsWith("upstream-")) {
+        state.specialistRuneFailures.set(resolvedKey, { reason, at: Date.now() });
+        state.specialistRunes.delete(resolvedKey);
+      } else if (reason === "no-position-sample" && !runes.length) {
+        state.specialistRuneFailures.set(resolvedKey, { reason, at: Date.now() });
+        for (const key of new Set([resolvedKey, target.key])) {
+          if (key !== resolvedKey && !target.key.includes(":auto:")) continue;
+          state.specialistRuneFailures.set(key, { reason, at: Date.now() });
+          state.specialistRunes.set(key, []);
+        }
+      } else {
+        update(runes);
+      }
+      if (response?.pending === true && runes.length) {
+        partial = true;
+        const complete = new URLSearchParams({ championId: String(target.championId), position: response.position || target.position, progressive: "1", complete: "1" });
+        response = await api(`/api/gameplay/specialist-runes?${complete}`, {}, `live-specialist-runes:${target.key}`, 30000);
+        if (!currentGeneration()) return;
+        if (!Array.isArray(response?.runes) || !response.runes.length) throw new Error("绝活哥符文补全失败");
+        update(response.runes);
+      }
     } catch (error) {
-	  if (gameGeneration === Number(state.liveGameGeneration || 0) && keyGeneration === Number(state.riotKeyGeneration || 0) && error.name !== "RequestCancelled") state.specialistRuneFailures.set(target.key, { reason: "request-failed", at: Date.now() });
+      if (currentGeneration() && error.name !== "RequestCancelled") {
+        if (partial) recordSpecialistRuneClientSkip("enrichment-failed", target, data);
+        else state.specialistRuneFailures.set(target.key, { reason: "request-failed", at: Date.now() });
+      }
     } finally {
-      if (gameGeneration === Number(state.liveGameGeneration || 0) && keyGeneration === Number(state.riotKeyGeneration || 0) && state.specialistRuneFlights.get(target.key) === now) state.specialistRuneFlights.delete(target.key);
-	      if (specialistRequestTarget(state.live)?.key === target.key) renderLive("rune");
+      if (currentGeneration() && state.specialistRuneFlights.get(target.key) === now) state.specialistRuneFlights.delete(target.key);
+      if (activeTarget()) renderLive("rune");
     }
   }
 
@@ -6934,7 +6983,7 @@
     const runes = source === "pro" ? proRunesFor(data) : specialistRunesFor(data);
     if (!Array.isArray(runes)) return;
     const visible = new Set([...nodes.liveContent.querySelectorAll(".specialist-game-row[data-rune-choice]")].map(row => row.dataset.runeChoice));
-    const rows = runes.filter(row => visible.has(String(row.key)) && row.starterItemIds === undefined)
+    const rows = runes.filter(row => visible.has(String(row.key)) && !String(row.key).startsWith("specialist-preview-") && row.starterItemIds === undefined)
       .slice(0, source === "pro" ? 5 : 3).map(row => ({ key: String(row.key), playedAt: Number(row.playedAt) }));
     if (!rows.length) return;
     state.runeStarterRequests ||= new Map();
@@ -7470,7 +7519,7 @@
     if (typeof payload?.hasTopPlayers === "boolean") return payload.hasTopPlayers;
     const mode = String(data?.gameMode || "").trim().toUpperCase();
     const mapId = Number(data?.mapId || 0);
-	return mode === "CLASSIC" && (mapId === 0 || mapId === 11);
+    return (mode === "CLASSIC" && (mapId === 0 || mapId === 11)) || (mode === "PRACTICETOOL" && mapId === 11);
   }
 
   function recommendationCapabilities(data, payload) {

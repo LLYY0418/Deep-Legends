@@ -952,8 +952,10 @@ func (p *riotProvider) accountByRiotID(ctx context.Context, gameName, tagLine st
 		ctx = context.WithValue(ctx, riotRouteKey{}, "relay")
 		account, err = p.accountByRiotIDPinned(ctx, gameName, tagLine)
 	}
+	// Relay forwards this same regional Account-V1 endpoint. A direct
+	// not-found result is authoritative and is already negative-cached.
 	_, source := riotRequestCredential(ctx)
-	if err != nil && source == "embedded" && ctx.Err() == nil {
+	if err != nil && !errors.Is(err, errRiotNotFound) && source == "embedded" && ctx.Err() == nil {
 		var status *riotStatusError
 		fallback := !errors.As(err, &status)
 		if status != nil {

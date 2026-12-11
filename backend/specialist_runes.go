@@ -52,6 +52,8 @@ type specialistRuneCacheEntry struct {
 
 type specialistRuneFlight struct {
 	done     chan struct{}
+	first    chan struct{}
+	partial  []gameplayRecommendationRune
 	position string
 	runes    []gameplayRecommendationRune
 	outcome  specialistOutcome
@@ -130,15 +132,20 @@ func (a *app) handleGameplaySpecialistRunes(w http.ResponseWriter, r *http.Reque
 		http.Error(w, "推荐英雄无效", http.StatusBadRequest)
 		return
 	}
-	position, err := normalizeOPGGPosition(r.URL.Query().Get("position"))
+	query := r.URL.Query()
+	position, err := normalizeOPGGPosition(query.Get("position"))
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 	provider := a.championDataProvider()
+	started := time.Now()
+	progressive := query.Get("progressive") == "1"
+	autoPosition := progressive && query.Get("resolvePosition") == "1"
 	recordHandler := func(outcome, reason string) {
 		if provider.diag != nil {
-			provider.diag(map[string]any{"event": "specialist_runes_handler", "champion_id": championID, "position": canonicalSpecialistPosition(position), "outcome": outcome, "reason": reason})
+			provider.diag(map[string]any{"event": "specialist_runes_handler", "champion_id": championID, "position": canonicalSpecialistPosition(position), "outcome": outcome, "reason": reason,
+				"duration_ms": time.Since(started).Milliseconds(), "progressive": progressive, "resolve_position": autoPosition})
 		}
 	}
 	if !riotKeyConfigured() || a.riot == nil {
@@ -167,7 +174,52 @@ func (a *app) handleGameplaySpecialistRunes(w http.ResponseWriter, r *http.Reque
 		http.Error(w, "暂时无法识别当前英雄", http.StatusNotFound)
 		return
 	}
-	runes, outcome := a.riot.specialistRunes(ctx, championID, metadata.Slug, metadata.NameZH, position)
+	if autoPosition {
+		tier, tierErr := gameplayRecommendationTier(opggModeSpecs["ranked"], query.Get("tier"))
+		if tierErr != nil {
+			http.Error(w, "推荐段位无效", http.StatusBadRequest)
+			return
+		}
+		if position == "" && !strings.EqualFold(strings.TrimSpace(query.Get("gameMode")), "PRACTICETOOL") && query.Get("smite") == "1" {
+			position = "jungle"
+		}
+		// Warm one candidate's leaderboard while OP.GG confirms the lane.
+		// QQ101 can identify a candidate early when the client has no lane.
+		// Only the confirmed lane permits Riot lookups.
+		warmLeaderboard := func(candidate string) {
+			if candidate == "" || provider.cache == nil {
+				return
+			}
+			go func() {
+				defer recoverPanic("specialist_runes.positionLeaderboard")
+				provider.loadTopPlayersForPosition(ctx, metadata.Slug, candidate)
+			}()
+		}
+		var onOfficialPositions func([]championPositionOption)
+		if position != "" {
+			warmLeaderboard(position)
+		} else {
+			onOfficialPositions = func(rows []championPositionOption) {
+				candidate, _, err := resolveGameplayRecommendationPosition("", rows)
+				if err == nil {
+					warmLeaderboard(candidate)
+				}
+			}
+		}
+		positions, positionErr := provider.loadRecommendationPositions(ctx, int(championID), position, tier, onOfficialPositions)
+		if positionErr != nil {
+			recordHandler("failed", "position-source-unavailable")
+			respondJSON(w, map[string]any{"reason": string(specialistOutcomeError), "runes": []gameplayRecommendationRune{}})
+			return
+		}
+		position, _, err = resolveGameplayRecommendationPosition(position, positions)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+	}
+	runes, outcome, pending := a.riot.requestSpecialistRunes(ctx, championID, metadata.Slug, metadata.NameZH, position, progressive && query.Get("complete") != "1")
+
 	if len(runes) == 0 {
 		reason := string(outcome)
 		if riotActiveKeyInvalid() {
@@ -180,22 +232,32 @@ func (a *app) handleGameplaySpecialistRunes(w http.ResponseWriter, r *http.Reque
 			reason = string(specialistOutcomeNoPositionSample)
 		}
 		recordHandler("empty", reason)
-		respondJSON(w, map[string]any{"reason": reason, "runes": runes})
+		respondJSON(w, map[string]any{"reason": reason, "runes": runes, "position": position})
 		return
 	}
 	a.riot.attachReadySpecialistStarters(runes)
+	if progressive {
+		recordHandler("ready", "")
+		respondJSON(w, map[string]any{"runes": runes, "position": position, "pending": pending})
+		return
+	}
 	respondJSON(w, runes)
 }
 
 func (p *riotProvider) specialistRunes(ctx context.Context, championID int64, championSlug, championName string, positions ...string) ([]gameplayRecommendationRune, specialistOutcome) {
-	if p == nil || p.champions == nil || !riotKeyConfigured() || championID <= 0 || strings.TrimSpace(championSlug) == "" {
-		return []gameplayRecommendationRune{}, specialistOutcomeError
-	}
-	now := time.Now()
 	position := ""
 	if len(positions) > 0 {
-		position = strings.TrimSpace(positions[0])
+		position = positions[0]
 	}
+	runes, outcome, _ := p.requestSpecialistRunes(ctx, championID, championSlug, championName, position, false)
+	return runes, outcome
+}
+
+func (p *riotProvider) requestSpecialistRunes(ctx context.Context, championID int64, championSlug, championName, position string, progressive bool) ([]gameplayRecommendationRune, specialistOutcome, bool) {
+	if p == nil || p.champions == nil || !riotKeyConfigured() || championID <= 0 || strings.TrimSpace(championSlug) == "" {
+		return []gameplayRecommendationRune{}, specialistOutcomeError, false
+	}
+	now := time.Now()
 	position = canonicalSpecialistPosition(position)
 	key := specialistRuneKey(championID, position)
 	p.specialistMu.Lock()
@@ -203,39 +265,84 @@ func (p *riotProvider) specialistRunes(ctx context.Context, championID int64, ch
 	if cached, ok := p.specialistCache[key]; ok && cached.position == position && now.Before(cached.expiresAt) {
 		result := cloneSpecialistRunes(cached.runes)
 		p.specialistMu.Unlock()
-		return result, cached.outcome
+		return result, cached.outcome, false
 	}
 	if flight := p.specialistFlights[key]; flight != nil {
 		flight.waiters++
-		done := flight.done
 		p.specialistMu.Unlock()
-		select {
-		case <-done:
-			return cloneSpecialistRunes(flight.runes), flight.outcome
-		case <-ctx.Done():
-			return []gameplayRecommendationRune{}, specialistOutcomeTimeout
-		}
+		return waitSpecialistRuneFlight(ctx, flight, progressive)
 	}
-	flight := &specialistRuneFlight{done: make(chan struct{}), position: position}
+	flight := &specialistRuneFlight{done: make(chan struct{}), first: make(chan struct{}), position: position}
 	p.specialistFlights[key] = flight
 	p.specialistMu.Unlock()
 	if ctx.Err() != nil {
 		p.finishSpecialistRuneFlight(key, flight, nil, specialistOutcomeTimeout, time.Now())
-		return []gameplayRecommendationRune{}, specialistOutcomeTimeout
+		return []gameplayRecommendationRune{}, specialistOutcomeTimeout, false
 	}
+	if progressive {
+		// The initial response can close its request while the shared scan and
+		// rank enrichment continue under their own bounded lifetime.
+		go func() {
+			defer recoverPanic("specialist_runes.requestSpecialistRunes")
+			loadCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), specialistRuneRequestTimeout)
+			defer cancel()
+			p.runSpecialistRuneFlight(loadCtx, key, flight, championID, championSlug, championName)
+		}()
+		return waitSpecialistRuneFlight(ctx, flight, true)
+	}
+	p.runSpecialistRuneFlight(ctx, key, flight, championID, championSlug, championName)
+	return cloneSpecialistRunes(flight.runes), flight.outcome, false
+}
+
+func waitSpecialistRuneFlight(ctx context.Context, flight *specialistRuneFlight, progressive bool) ([]gameplayRecommendationRune, specialistOutcome, bool) {
+	var first <-chan struct{}
+	if progressive {
+		first = flight.first
+	}
+	select {
+	case <-flight.done:
+		return cloneSpecialistRunes(flight.runes), flight.outcome, false
+	case <-first:
+		select {
+		case <-flight.done:
+			return cloneSpecialistRunes(flight.runes), flight.outcome, false
+		default:
+			return cloneSpecialistRunes(flight.partial), specialistOutcomeSuccess, true
+		}
+	case <-ctx.Done():
+		select {
+		case <-flight.done:
+			return cloneSpecialistRunes(flight.runes), flight.outcome, false
+		default:
+			return []gameplayRecommendationRune{}, specialistOutcomeTimeout, false
+		}
+	}
+}
+
+func (p *riotProvider) runSpecialistRuneFlight(ctx context.Context, key string, flight *specialistRuneFlight, championID int64, championSlug, championName string) {
+	var runes []gameplayRecommendationRune
+	outcome := specialistOutcomeError
+	defer func() { p.finishSpecialistRuneFlight(key, flight, runes, outcome, time.Now()) }()
 	if err := acquireSpecialistSlot(ctx, p.specialistSlots, specialistSlotQueueTimeout); err != nil {
+		outcome = specialistOutcomeTimeout
 		if errors.Is(err, errThrottled) {
 			p.recordSpecialistDiagnostic(map[string]any{"event": "specialist_runes_step_failed", "step": "flight_slot", "errorKind": "rate-limit", "budget_remaining": specialistRuneRequestBudget})
-			p.finishSpecialistRuneFlight(key, flight, nil, specialistOutcomeThrottled, time.Now())
-			return []gameplayRecommendationRune{}, specialistOutcomeThrottled
+			outcome = specialistOutcomeThrottled
 		}
-		p.finishSpecialistRuneFlight(key, flight, nil, specialistOutcomeTimeout, time.Now())
-		return []gameplayRecommendationRune{}, specialistOutcomeTimeout
+		return
 	}
-	runes, outcome := p.loadSpecialistRunes(ctx, championID, championSlug, championName, position)
-	<-p.specialistSlots
-	p.finishSpecialistRuneFlight(key, flight, runes, outcome, time.Now())
-	return cloneSpecialistRunes(runes), outcome
+	defer func() { <-p.specialistSlots }()
+	started := time.Now()
+	var first sync.Once
+	publish := func(rune gameplayRecommendationRune) {
+		first.Do(func() {
+			flight.partial = cloneSpecialistRunes([]gameplayRecommendationRune{rune})
+			p.recordSpecialistDiagnostic(map[string]any{"event": "specialist_runes_first", "champion_id": championID, "position": flight.position,
+				"runes_returned": len(flight.partial), "parallel": true, "duration_ms": time.Since(started).Milliseconds()})
+			close(flight.first)
+		})
+	}
+	runes, outcome = p.scanSpecialistRunes(ctx, championID, championSlug, championName, flight.position, publish)
 }
 
 func (p *riotProvider) finishSpecialistRuneFlight(key string, flight *specialistRuneFlight, runes []gameplayRecommendationRune, outcome specialistOutcome, fetchedAt time.Time) {
@@ -263,23 +370,36 @@ func (p *riotProvider) finishSpecialistRuneFlight(key string, flight *specialist
 	p.specialistMu.Unlock()
 }
 
-func (p *riotProvider) loadSpecialistRunes(ctx context.Context, championID int64, championSlug, championName, position string) (result []gameplayRecommendationRune, outcome specialistOutcome) {
+func (p *riotProvider) loadSpecialistRunes(ctx context.Context, championID int64, championSlug, championName, position string) ([]gameplayRecommendationRune, specialistOutcome) {
+	return p.scanSpecialistRunes(ctx, championID, championSlug, championName, position, nil)
+}
+
+func (p *riotProvider) scanSpecialistRunes(ctx context.Context, championID int64, championSlug, championName, position string, publish func(gameplayRecommendationRune)) (result []gameplayRecommendationRune, outcome specialistOutcome) {
 	started := time.Now()
 	prefetchStarted := 0
 	players := p.champions.loadTopPlayersForPosition(ctx, championSlug, position)
 	if len(players) > specialistRunePlayerLimit {
 		players = players[:specialistRunePlayerLimit]
 	}
+	leaderboardMS := time.Since(started).Milliseconds()
 	result = make([]gameplayRecommendationRune, 0, len(players)*specialistRunePerPlayerMax)
+	type playerTiming struct {
+		AccountMS      int64 `json:"account_ms"`
+		MatchIDsMS     int64 `json:"match_ids_ms"`
+		MatchDetailsMS int64 `json:"match_details_ms"`
+	}
+	timings := make([]playerTiming, len(players))
+	var ranksMS int64
 	budget := specialistRequestBudget{remaining: specialistRuneRequestBudget}
 	var budgetMu sync.Mutex
 	failures := &specialistFailureTracker{}
-	p.recordSpecialistDiagnostic(map[string]any{"event": "specialist_runes_start", "champion_id": championID, "position": canonicalSpecialistPosition(position), "players_parsed": len(players)})
+	p.recordSpecialistDiagnostic(map[string]any{"event": "specialist_runes_start", "champion_id": championID, "position": canonicalSpecialistPosition(position), "players_parsed": len(players), "leaderboard_ms": leaderboardMS, "parallel": true})
 	defer func() {
 		budgetMu.Lock()
 		remaining := budget.remaining
 		budgetMu.Unlock()
-		p.recordSpecialistDiagnostic(map[string]any{"event": "specialist_runes_done", "champion_id": championID, "position": canonicalSpecialistPosition(position), "runes_returned": len(result), "outcome": outcome, "budget_used": specialistRuneRequestBudget - remaining, "prefetch_started": prefetchStarted, "duration_ms": time.Since(started).Milliseconds()})
+		p.recordSpecialistDiagnostic(map[string]any{"event": "specialist_runes_done", "champion_id": championID, "position": canonicalSpecialistPosition(position), "runes_returned": len(result), "outcome": outcome, "budget_used": specialistRuneRequestBudget - remaining, "prefetch_started": prefetchStarted, "duration_ms": time.Since(started).Milliseconds(), "parallel": true,
+			"leaderboard_ms": leaderboardMS, "players_ms": timings, "opponent_ranks_ms": ranksMS})
 	}()
 	playerResults := make([][]gameplayRecommendationRune, len(players))
 	var workers sync.WaitGroup
@@ -304,9 +424,11 @@ func (p *riotProvider) loadSpecialistRunes(ctx context.Context, championID int64
 				recordFailure("account_budget", errThrottled)
 				return
 			}
+			stageStarted := time.Now()
 			accountCtx, accountCancel := specialistStepContext(ctx, specialistAccountTimeout)
 			account, err := p.accountByRiotID(accountCtx, player.Name, player.Tagline)
 			accountCancel()
+			timings[playerIndex].AccountMS = time.Since(stageStarted).Milliseconds()
 			if err != nil {
 				recordFailure("account", err)
 				return
@@ -318,9 +440,11 @@ func (p *riotProvider) loadSpecialistRunes(ctx context.Context, championID int64
 					recordFailure("match_ids_budget", errThrottled)
 					return
 				}
+				stageStarted = time.Now()
 				idsCtx, idsCancel := specialistStepContext(ctx, specialistMatchIDsTimeout)
 				matchIDs, err = p.matchIDsFiltered(idsCtx, account.PUUID, 0, specialistRuneMatchIDCount, 420, "ranked")
 				idsCancel()
+				timings[playerIndex].MatchIDsMS = time.Since(stageStarted).Milliseconds()
 				if err != nil {
 					recordFailure("match_ids", err)
 					return
@@ -331,51 +455,57 @@ func (p *riotProvider) loadSpecialistRunes(ctx context.Context, championID int64
 			}
 			matches := make([]gameplayRecommendationRune, 0, specialistRunePerPlayerMax)
 			consecutiveDetailFailures := 0
-			details := make([]specialistMatchDetailResult, 0, len(matchIDs))
+			stageStarted = time.Now()
+			defer func() { timings[playerIndex].MatchDetailsMS = time.Since(stageStarted).Milliseconds() }()
 			scanComplete := true
-			for batchStart := 0; batchStart < len(matchIDs); batchStart += specialistMatchConcurrency {
-				batchEnd := batchStart + specialistMatchConcurrency
-				if batchEnd > len(matchIDs) {
-					batchEnd = len(matchIDs)
-				}
-				batch := make([]specialistMatchDetailResult, batchEnd-batchStart)
-				var detailWorkers sync.WaitGroup
-				for offset, matchID := range matchIDs[batchStart:batchEnd] {
+			detailCtx, cancelDetails := context.WithCancel(ctx)
+			var detailWorkers sync.WaitGroup
+			defer detailWorkers.Wait()
+			defer cancelDetails()
+			details := make([]chan specialistMatchDetailResult, len(matchIDs))
+			next := 0
+			startDetails := func(end int) {
+				for ; next < min(end, len(matchIDs)); next++ {
+					matchID := matchIDs[next]
+					ready := make(chan specialistMatchDetailResult, 1)
+					details[next] = ready
 					if !take() {
-						batch[offset] = specialistMatchDetailResult{matchID: matchID, err: errThrottled}
+						ready <- specialistMatchDetailResult{matchID: matchID, err: errThrottled}
 						continue
 					}
 					detailWorkers.Add(1)
-					go func(offset int, matchID string) {
-						defer recoverPanic("specialist_runes.loadSpecialistRunes.2")
-
+					go func() {
+						defer recoverPanic("specialist_runes.scanSpecialistRunes.detail")
 						defer detailWorkers.Done()
-						detailCtx, detailCancel := specialistStepContext(ctx, specialistMatchDetailTimeout)
-						match, detailErr := p.matchByID(detailCtx, matchID)
-						detailCancel()
-						batch[offset] = specialistMatchDetailResult{matchID: matchID, match: match, err: detailErr}
-					}(offset, matchID)
-				}
-				detailWorkers.Wait()
-				for _, detail := range batch {
-					details = append(details, detail)
-					if detail.err != nil {
-						recordFailure("match_detail", detail.err)
-						consecutiveDetailFailures++
-						scanComplete = false
-						continue
-					}
-					consecutiveDetailFailures = 0
-				}
-				if consecutiveDetailFailures >= specialistMatchFailureLimit || ctx.Err() != nil {
-					scanComplete = false
-					break
+						defer close(ready)
+						stepCtx, cancel := specialistStepContext(detailCtx, specialistMatchDetailTimeout)
+						defer cancel()
+						match, detailErr := p.matchByID(stepCtx, matchID)
+						ready <- specialistMatchDetailResult{matchID: matchID, match: match, err: detailErr}
+					}()
 				}
 			}
-			freshSummaries := make([]specialistMatchSummary, 0, len(details))
-			for _, detail := range details {
-				if detail.err != nil || detail.match == nil {
+			startDetails(specialistMatchConcurrency)
+			freshSummaries := make([]specialistMatchSummary, 0, len(matchIDs))
+			for index := 0; index < next; index++ {
+				detail, ok := <-details[index]
+				if !ok || (detail.err == nil && detail.match == nil) {
+					detail.err = errors.New("Riot match detail is missing")
+				}
+				if detail.err != nil {
+					recordFailure("match_detail", detail.err)
+					consecutiveDetailFailures++
+					scanComplete = false
+					if consecutiveDetailFailures >= specialistMatchFailureLimit || ctx.Err() != nil {
+						break
+					}
 					continue
+				}
+				consecutiveDetailFailures = 0
+				// Refill the ordered window after a success. On consecutive
+				// failures, finish the existing window before sending more.
+				if ctx.Err() == nil {
+					startDetails(index + 1 + specialistMatchConcurrency)
 				}
 				match := detail.match
 				participant, found := specialistParticipant(match, account.PUUID)
@@ -402,6 +532,11 @@ func (p *riotProvider) loadSpecialistRunes(ctx context.Context, championID int64
 					rune.opponentPUUID = strings.TrimSpace(opponent.PUUID)
 				}
 				matches = append(matches, rune)
+				if publish != nil {
+					preview := rune
+					preview.Key = "specialist-preview-" + strconv.Itoa(playerIndex) + "-" + strconv.Itoa(len(matches)-1)
+					publish(preview)
+				}
 			}
 			if !summaryHit && scanComplete && len(freshSummaries) == len(matchIDs) {
 				p.cacheSpecialistRecentSummaries(account.PUUID, freshSummaries, time.Now())
@@ -412,6 +547,7 @@ func (p *riotProvider) loadSpecialistRunes(ctx context.Context, championID int64
 	workers.Wait()
 	// Start rank enrichment after the scan finishes. The lookup has its own
 	// deadline and must not inherit the nearly-expired scan context.
+	ranksStarted := time.Now()
 	rankCtx, rankCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	opponentRanks := newSpecialistOpponentRankBatch(rankCtx, p.opponentRankScore)
 	for _, matches := range playerResults {
@@ -423,6 +559,7 @@ func (p *riotProvider) loadSpecialistRunes(ctx context.Context, championID int64
 	}
 	opponentRanks.apply(result)
 	rankCancel()
+	ranksMS = time.Since(ranksStarted).Milliseconds()
 	if len(playerResults) > 0 {
 		prefetchStarted = p.prefetchSpecialistStarters(ctx, playerResults[0])
 	}

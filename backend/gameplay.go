@@ -5203,22 +5203,20 @@ func (a *app) handleGameplayRecommendations(w http.ResponseWriter, r *http.Reque
 	diagnosticStage = "detail-load"
 	var detail championDetailResponse
 	if spec.PositionMode == opggPositionRequired {
-		probePosition := requestedPosition
-		if probePosition == "" {
-			probePosition = "mid"
+		provider.warmRecommendationAssets(ctx, metadata.Slug)
+		positions, positionErr := provider.loadRecommendationPositions(ctx, int(championID), requestedPosition, tier, nil)
+		if positionErr != nil {
+			http.Error(w, "推荐数据暂不可用", http.StatusBadGateway)
+			return
 		}
-		detail, err = provider.loadDetail(ctx, resolution.InternalMode, metadata.Slug, probePosition, tier)
-		if err == nil {
-			diagnosticStage = "position-resolution"
-			position, positionSource, err = resolveGameplayRecommendationPosition(requestedPosition, detail.Positions)
-			if err != nil {
-				http.Error(w, "推荐位置无法推断", http.StatusBadGateway)
-				return
-			}
-			if position != probePosition {
-				detail, err = provider.loadDetail(ctx, resolution.InternalMode, metadata.Slug, position, tier)
-			}
+		diagnosticStage = "position-resolution"
+		position, positionSource, err = resolveGameplayRecommendationPosition(requestedPosition, positions)
+		if err != nil {
+			http.Error(w, "推荐位置无法推断", http.StatusBadGateway)
+			return
 		}
+		diagnosticStage = "detail-load"
+		detail, err = provider.loadDetail(context.WithValue(ctx, liveRecommendationLoadKey{}, true), resolution.InternalMode, metadata.Slug, position, tier)
 	} else {
 		positionSource = "requested"
 		if resolution.InternalMode == "arena" {
