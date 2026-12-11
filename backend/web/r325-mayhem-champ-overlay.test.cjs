@@ -445,17 +445,47 @@ test("R326 T22：图标三种错误路径——首选失败回退下一候选、
   }
 });
 
-test("R326 T22：后端未提供装备条目时仅普通 ID 回退默认拼法，六位 ID 直接占位", () => {
+test("R326 T22：所有缺少目录条目的装备直接占位", () => {
   const h = createOverlayHarness();
   try {
     h.push(sampleChampSelectOverlayPayload({ styles: [r326StylePayload(undefined, { starterItems: [], boots: [] })] }));
-    assert.equal(
-      r326ItemNode(h, 3031).querySelector("img").getAttribute("src"),
-      "/api/image?path=%2Flol-game-data%2Fassets%2Fv1%2Fitems%2F3031.png",
-    );
-    const hubris = r326ItemNode(h, 126697);
-    assert.equal(hubris.classList.contains("is-missing"), true);
-    assert.equal(hubris.querySelector("img"), null);
+    for (const id of [3031, 6676, 126697]) {
+      const item = r326ItemNode(h, id);
+      assert.equal(item.classList.contains("is-missing"), true);
+      assert.equal(item.querySelector("img"), null);
+    }
+  } finally {
+    h.close();
+  }
+});
+
+test("R326 T22：3270 卡片选人仅有一名队员时仍在面板显示候选胜率差", () => {
+  const h = createOverlayHarness();
+  try {
+    const base = sampleChampSelectOverlayPayload({
+      benchEnabled: false,
+      candidateSource: "subset",
+      team: [{ championId: 904, isSelf: true, winRate: 0.508, rank: 38 }],
+      selfChampionId: 904,
+      bench: [
+        { championId: 32, name: "殇之木乃伊", deltaWinRate: -0.021 },
+        { championId: 45, name: "邪恶小法师", deltaWinRate: 0.030 },
+        { championId: 81, name: "探险家" },
+      ],
+      insight: { team: null, rankTotal: 173 },
+    });
+    h.push(base);
+    assert.equal(h.stage.querySelector("[data-overlay-bench]"), null);
+    assert.equal(h.stage.querySelector("[data-overlay-swap]"), null);
+    assert.match(h.stage.querySelector("[data-overlay-candidate-delta='32']").textContent, /殇之木乃伊-2\.1%/);
+    assert.match(h.stage.querySelector("[data-overlay-candidate-delta='45']").textContent, /邪恶小法师\+3\.0%/);
+    assert.equal(h.stage.querySelector("[data-overlay-candidate-delta='81']"), null);
+
+    h.push({ ...base, settings: { roster: false, panel: true }, benchEnabled: true, candidateSource: "bench" });
+    assert.equal(h.stage.querySelectorAll("[data-overlay-candidate-delta]").length, 2);
+
+    h.push({ ...base, selfChampionId: 0, team: [] });
+    assert.equal(h.stage.querySelector("[data-overlay-candidate-delta]"), null);
   } finally {
     h.close();
   }
@@ -474,14 +504,14 @@ test("R326 T22：候选胜率差、排名分母与骨架首帧", () => {
       ],
       insight: { ...base.insight, rankTotal: 173 },
     });
-    const deltas = [...h.stage.querySelectorAll("[data-overlay-bench-delta]")];
+    const deltas = [...h.stage.querySelectorAll("[data-overlay-candidate-delta] .mayhem-co-delta")];
     assert.deepEqual(deltas.map((n) => n.textContent), ["+6.7%", "-1.5%"], "只有给出差值的候选才显示，且保留符号");
     assert.equal(deltas[0].classList.contains("is-up"), true);
     assert.equal(deltas[1].classList.contains("is-down"), true);
 
     const teamChips = [...h.stage.querySelectorAll("[data-overlay-team]")];
     assert.match(teamChips[2].textContent, /#103\/173/, "队友芯片显示名次/总数");
-    assert.match(h.stage.querySelector("[data-overlay-current]").textContent, /第 103 \/ 173/, "当前英雄显示「第 N / 总数」");
+    assert.match(h.stage.querySelector("[data-overlay-current]").textContent, /第 103 \/ 共 173/, "当前英雄显示「第 N / 共 M」");
 
     // 没有排名分母时保持原样，不显示错误数值。
     h.push(base);

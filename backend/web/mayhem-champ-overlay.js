@@ -61,7 +61,7 @@
   function safe_same_origin_url(raw) {
     const text = String(raw || "").trim();
     if (!text) return "";
-    if (text.startsWith("/") && !text.startsWith("//")) return text;
+    if (text.startsWith("/") && !text.startsWith("//") && !/[\\\u0000-\u001f]/.test(text)) return text;
     return "";
   }
 
@@ -106,34 +106,19 @@
     return `${Math.trunc(num)}局`;
   }
 
-  // 小于该值的装备 ID 才允许使用默认拼法（/items/<ID>.png）；六位模式专用 ID 的真实文件名与 ID 不一致，不猜图。
-  const LEGACY_ITEM_ID_LIMIT = 100000;
   const MAX_ITEM_SOURCES = 4;
   const ITEM_ICON_FALLBACK_ATTR = "data-icon-fallbacks";
 
   // 已确认加载失败的同源图标地址：同一叠加页生命周期内不再重复请求，避免每次重绘都重新打到本机代理。
   const failed_icon_urls = new Set();
 
-  function legacy_item_icon_url(item_id) {
-    const id = Number(item_id);
-    if (!Number.isInteger(id) || id <= 0 || id >= LEGACY_ITEM_ID_LIMIT) return "";
-    return `/api/image?path=${encodeURIComponent(`/lol-game-data/assets/v1/items/${id}.png`)}`;
-  }
-
-  // 解析单个装备的图标候选：优先使用后端按 LCU 装备目录 / ARAMKit / Data Dragon 给出的精确候选，
-  // 仅当后端完全没有提供该装备条目时才回退默认拼法；候选全部失败时返回空数组，由调用方渲染占位。
   function resolve_item_icon(style, raw_id) {
     const id = Number(raw_id);
     if (!Number.isInteger(id) || id <= 0) return null;
     const entry = Array.isArray(style?.itemIcons)
       ? style.itemIcons.find((item) => Number(item?.id) === id) || null
       : null;
-    const candidates = [];
-    if (entry && Array.isArray(entry.sources)) {
-      for (const raw of entry.sources) candidates.push(raw);
-    } else {
-      candidates.push(legacy_item_icon_url(id));
-    }
+    const candidates = Array.isArray(entry?.sources) ? entry.sources : [];
     const sources = [];
     for (const raw of candidates) {
       const safe = safe_same_origin_url(raw);
@@ -167,7 +152,7 @@
     let rest = [];
     try {
       const parsed = JSON.parse(img.getAttribute(ITEM_ICON_FALLBACK_ATTR) || "[]");
-      if (Array.isArray(parsed)) rest = parsed.filter((url) => typeof url === "string" && url && !failed_icon_urls.has(url));
+      if (Array.isArray(parsed)) rest = parsed.map(safe_same_origin_url).filter((url) => url && !failed_icon_urls.has(url));
     } catch (_) {
       rest = [];
     }
@@ -292,6 +277,29 @@
       return `<div class="mayhem-co-block is-skeleton" data-overlay-skeleton="${kind}"><h4 class="mayhem-co-heading">${title}</h4><div class="mayhem-co-skel-line"></div><div class="mayhem-co-skel-line is-short"></div></div>`;
     }
 
+    function render_candidate_delta(delta) {
+      const text = format_delta_pct(delta);
+      if (!text) return "";
+      const tone = Number(delta) < 0 ? "is-down" : "is-up";
+      return `<span class="mayhem-co-delta ${tone}">${escape_html(text)}</span>`;
+    }
+
+    function render_candidate_comparison(payload) {
+      const self_id = Number(payload.selfChampionId) || 0;
+      if (self_id <= 0 || !Array.isArray(payload.bench)) return "";
+      const rows = [];
+      for (const item of payload.bench.slice(0, MAX_BENCH_SLOTS)) {
+        const id = Number(item?.championId);
+        const delta = render_candidate_delta(item?.deltaWinRate);
+        if (!Number.isInteger(id) || id <= 0 || id === self_id || !delta) continue;
+        const name = escape_html(item.name || `英雄 ${id}`);
+        rows.push(`<span class="mayhem-co-candidate" data-overlay-candidate-delta="${id}"><span class="mayhem-co-swap-name">${name}</span>${delta}</span>`);
+      }
+      return rows.length
+        ? `<div class="mayhem-co-block"><h4 class="mayhem-co-heading">候选胜率差</h4><div class="mayhem-co-candidates">${rows.join("")}</div></div>`
+        : "";
+    }
+
     function render_roster_html(payload) {
       const is_loading = payload.loading === true;
       const parts = [];
@@ -311,14 +319,8 @@
         const is_better = item.betterThanSelf === true;
         const up_html = is_better ? '<span class="mayhem-co-up" aria-hidden="true">▲</span>' : "";
         const better_cls = is_better ? " is-better" : "";
-        // 相对当前英雄的胜率差：仅当前英雄已选定且后端给出差值时显示（涨绿跌红）。
-        const delta_num = item.deltaWinRate === null || item.deltaWinRate === undefined || item.deltaWinRate === "" ? NaN : Number(item.deltaWinRate);
-        const delta_text = Number.isFinite(delta_num) ? format_delta_pct(delta_num) : "";
-        const delta_html = delta_text
-          ? `<span class="mayhem-co-delta ${delta_num >= 0 ? "is-up" : "is-down"}" data-overlay-bench-delta>${escape_html(delta_text)}</span>`
-          : "";
         parts.push(
-          `<div class="mayhem-co-bchip${better_cls}" data-overlay-bench="${champ_id}" data-pos-x="${pos.left.toFixed(2)}" data-pos-y="${pos.top.toFixed(2)}">${tier_html}${render_rate_cell(rate_text, tone, is_loading)}${delta_html}${up_html}</div>`,
+          `<div class="mayhem-co-bchip${better_cls}" data-overlay-bench="${champ_id}" data-pos-x="${pos.left.toFixed(2)}" data-pos-y="${pos.top.toFixed(2)}">${tier_html}${render_rate_cell(rate_text, tone, is_loading)}${up_html}</div>`,
         );
       }
 
@@ -404,7 +406,7 @@
         const self_rank = Number(self_member?.rank);
         const self_rank_text = format_rank_total(self_rank, payload.insight?.rankTotal);
         const rank_html = self_rank_text
-          ? `<span class="mayhem-co-rank">${self_rank_text.includes("/") ? `第 ${escape_html(self_rank_text.replace("/", " / "))}` : `排名 #${escape_html(self_rank_text)}`}</span>`
+          ? `<span class="mayhem-co-rank">${self_rank_text.includes("/") ? `第 ${escape_html(self_rank_text.replace("/", " / 共 "))}` : `排名 #${escape_html(self_rank_text)}`}</span>`
           : "";
         current_body = `<div class="mayhem-co-me-head">${render_avatar(self_icon, self_name, "is-hero")}<div class="mayhem-co-me-copy"><strong class="mayhem-co-me-name">${escape_html(self_name)}</strong>${rank_html}</div><div class="mayhem-co-me-metric">${render_tier_icon(self_tier, "is-lg")}<b class="mayhem-co-me-rate ${tier_class(self_tier)}">${escape_html(self_rate)}</b></div></div>`;
       }
@@ -436,6 +438,9 @@
         && team_list.filter((m) => Number(m?.championId) > 0).length >= MAX_TEAM_SLOTS) {
         blocks.push(render_skeleton_block("team", "团队强度"));
       }
+
+      const comparison = render_candidate_comparison(payload);
+      if (comparison) blocks.push(comparison);
 
       // 3. 备选席 / 可选英雄更强提示
       const best_swap = payload.insight?.bestSwap || null;

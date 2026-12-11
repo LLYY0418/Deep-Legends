@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -107,17 +108,16 @@ func TestR326T22ItemIconsResolveExactPathsAndFallbacks(t *testing.T) {
 		}
 	})
 
-	t.Run("全部来源失败_六位专用 ID 不猜图_普通 ID 仅用默认拼法", func(t *testing.T) {
+	t.Run("全部来源失败时所有装备直接占位", func(t *testing.T) {
 		icons := resolveMayhemItemIcons([]int{126697, 3031}, mayhemItemIconSources{})
-		if icons[0].Sources == nil || len(icons[0].Sources) != 0 {
-			t.Fatalf("126697 全部失败时 Sources 必须是空数组（前端据此渲染占位）, got %#v", icons[0].Sources)
-		}
-		if len(icons[1].Sources) != 1 || icons[1].Sources[0] != "/api/image?path=%2Flol-game-data%2Fassets%2Fv1%2Fitems%2F3031.png" {
-			t.Fatalf("3031 应只保留默认拼法兜底, got %v", icons[1].Sources)
-		}
-		raw, _ := json.Marshal(icons[0])
-		if !strings.Contains(string(raw), `"sources":[]`) {
-			t.Fatalf("空候选必须序列化为 [] 而非 null: %s", raw)
+		for _, icon := range icons {
+			if icon.Sources == nil || len(icon.Sources) != 0 {
+				t.Fatalf("id=%d 无目录记录时必须给空候选，实际为 %#v", icon.ID, icon.Sources)
+			}
+			raw, _ := json.Marshal(icon)
+			if !strings.Contains(string(raw), `"sources":[]`) {
+				t.Fatalf("空候选必须序列化为 []: %s", raw)
+			}
 		}
 	})
 
@@ -251,7 +251,7 @@ func TestR326T22InsightAllowsCandidateOnlyRequests(t *testing.T) {
 		}
 	}
 
-	for _, query := range []string{"", "?team=", "?self=145", "?team=&self=145", "?team=&bench=0", "?team=&bench=157,,4", "?team=x&bench=157"} {
+	for _, query := range []string{"", "?team=", "?self=145", "?team=&self=145", "?team=&self=145&bench=157", "?team=&bench=0", "?team=&bench=157,,4", "?team=x&bench=157"} {
 		if rec := do(query); rec.Code != http.StatusBadRequest {
 			t.Fatalf("query=%q 应返回 400, got %d", query, rec.Code)
 		}
@@ -523,12 +523,11 @@ func TestR326T22FirstFrameDoesNotWaitForInsightAndStyles(t *testing.T) {
 	if !skeleton.Loading || skeleton.ClientRect == nil || skeleton.Insight != nil || len(skeleton.Styles) != 0 {
 		t.Fatalf("首帧应是带 loading 的骨架（有几何、无洞察与流派）: %s", first)
 	}
-	if insightCalls.Load() != 1 || styleCalls.Load() != 0 && styleCalls.Load() != 1 {
-		t.Fatalf("加载应已启动: insight=%d styles=%d", insightCalls.Load(), styleCalls.Load())
-	}
-
 	close(releaseData)
 	<-done
+	if insightCalls.Load() != 1 || styleCalls.Load() != 1 {
+		t.Fatalf("洞察和流派各加载一次: insight=%d styles=%d", insightCalls.Load(), styleCalls.Load())
+	}
 	final := r326WaitFrame(sub, 3*time.Second, func(s string) bool { return strings.Contains(s, `"insight"`) && strings.Contains(s, `"styles":[{`) })
 	if final == nil {
 		t.Fatal("数据到位后应推送补全帧")
@@ -558,9 +557,9 @@ func TestR326T22CandidateOnlyOverlayRequestsInsightWithEmptyTeam(t *testing.T) {
 	a.gameplayFlow.client = client
 	a.gameplayFlow.phase = "ChampSelect"
 
+	var receivedMu sync.Mutex
 	var gotTeam, gotBench []int
-	var gotSelf int
-	var called atomic.Int32
+	var gotSelf, calls int
 	hub := a.mayhemOverlayHub()
 	sub := newMayhemOverlaySubscriber()
 	hub.mu.Lock()
@@ -569,8 +568,10 @@ func TestR326T22CandidateOnlyOverlayRequestsInsightWithEmptyTeam(t *testing.T) {
 	hub.pollInterval = time.Hour
 	hub.probeClientWindow = func() (MayhemClientWindow, bool) { return r326VisibleWindow(160), true }
 	hub.loadInsightFn = func(_ context.Context, team []int, self int, bench []int) (MayhemChampSelectInsight, error) {
+		receivedMu.Lock()
 		gotTeam, gotSelf, gotBench = append([]int(nil), team...), self, append([]int(nil), bench...)
-		called.Add(1)
+		calls++
+		receivedMu.Unlock()
 		return MayhemChampSelectInsight{Patch: "16.23", RankTotal: 58, Champions: map[string]MayhemChampSelectChampion{
 			"103": {Tier: "A", WinRate: 0.516, Games: 21000, Rank: 3},
 			"45":  {Tier: "OP", WinRate: 0.554, Games: 28000, Rank: 1},
@@ -580,9 +581,11 @@ func TestR326T22CandidateOnlyOverlayRequestsInsightWithEmptyTeam(t *testing.T) {
 	t.Cleanup(func() { hub.hideAndStopChampSelect(true, false) })
 
 	hub.evaluateChampSelect(context.Background(), 1, true)
-	if called.Load() != 1 || len(gotTeam) != 0 || gotSelf != 0 || len(gotBench) != 2 {
-		t.Fatalf("全队未选人时应发起仅候选洞察请求: calls=%d team=%v self=%d bench=%v", called.Load(), gotTeam, gotSelf, gotBench)
+	receivedMu.Lock()
+	if calls != 1 || len(gotTeam) != 0 || gotSelf != 0 || len(gotBench) != 2 {
+		t.Errorf("全队未选人时应发起仅候选洞察请求: calls=%d team=%v self=%d bench=%v", calls, gotTeam, gotSelf, gotBench)
 	}
+	receivedMu.Unlock()
 	frame := r326WaitFrame(sub, 3*time.Second, func(s string) bool { return strings.Contains(s, `"rankTotal":58`) })
 	if frame == nil {
 		t.Fatal("候选胜率与排名分母应进入叠加帧")

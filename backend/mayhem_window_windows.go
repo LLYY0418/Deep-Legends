@@ -285,31 +285,26 @@ func mayhemQueryD3DFullscreen() (d3dExclusive bool, qunsKnown bool) {
 	return state == mayhemQUNSRunningD3DFullScreen, true
 }
 
-// mayhemClientHWNDCache 缓存已定位的客户端主窗口句柄（R326 T22）。
-// 选人叠加期间窗口几何每 150ms 复核一次，复用句柄可避免每轮重建 Toolhelp32 进程快照与遍历 Z 序。
+// 选人期间每 150ms 复核一次窗口；缓存经进程快照验证的 HWND 与 PID，避免每次重建快照。
 var mayhemClientHWNDCache struct {
 	mu   sync.Mutex
 	hwnd uintptr
+	pid  uint32
 }
 
-func mayhemStoreClientHWND(hwnd uintptr) {
-	mayhemClientHWNDCache.mu.Lock()
-	mayhemClientHWNDCache.hwnd = hwnd
-	mayhemClientHWNDCache.mu.Unlock()
-}
-
-// mayhemCachedClientHWND 返回仍然有效的缓存句柄：窗口仍存在且类名仍为 RCLIENT；否则清空缓存返回 0。
 func mayhemCachedClientHWND() uintptr {
-	mayhemClientHWNDCache.mu.Lock()
-	hwnd := mayhemClientHWNDCache.hwnd
-	mayhemClientHWNDCache.mu.Unlock()
-	if hwnd == 0 {
+	cache := &mayhemClientHWNDCache
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+
+	if cache.hwnd == 0 {
 		return 0
 	}
-	if alive, _, _ := mayhemIsWindow.Call(hwnd); alive != 0 && strings.EqualFold(mayhemWindowClassName(hwnd), "RCLIENT") {
-		return hwnd
+	if alive, _, _ := mayhemIsWindow.Call(cache.hwnd); alive != 0 &&
+		mayhemWindowPID(cache.hwnd) == cache.pid && strings.EqualFold(mayhemWindowClassName(cache.hwnd), "RCLIENT") {
+		return cache.hwnd
 	}
-	mayhemStoreClientHWND(0)
+	cache.hwnd, cache.pid = 0, 0
 	return 0
 }
 
@@ -332,7 +327,14 @@ func nativeProbeLeagueClientWindow() (MayhemClientWindow, bool) {
 			if hwnd == 0 {
 				return
 			}
-			mayhemStoreClientHWND(hwnd)
+			pid := mayhemWindowPID(hwnd)
+			if !pids[pid] {
+				return
+			}
+			cache := &mayhemClientHWNDCache
+			cache.mu.Lock()
+			cache.hwnd, cache.pid = hwnd, pid
+			cache.mu.Unlock()
 		}
 		visible, _, _ := mayhemVisible.Call(hwnd)
 		iconic, _, _ := mayhemIconic.Call(hwnd)

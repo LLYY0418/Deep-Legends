@@ -37,7 +37,7 @@ type MayhemChampSelectSwap struct {
 // Team 在 self 无效（≤0 或不在阵容中）、我方 5 人任一缺席或任一成员无排行数据时明确为 nil（JSON 输出 null）。
 //
 // RankTotal 为参与排名的英雄总数（排名分母，如「第 3 / 58」），无排名数据时为 0。
-// 仅候选请求（team 为空）合法：champions 照常返回，team 为 null、swaps 为空。
+// 仅候选请求（team 为空、self 未选定）合法：champions 照常返回，team 为 null、swaps 为空。
 type MayhemChampSelectInsight struct {
 	Patch     string                               `json:"patch"`
 	Champions map[string]MayhemChampSelectChampion `json:"champions"`
@@ -237,7 +237,7 @@ func (p *championProvider) loadMayhemChampSelectInsight(ctx context.Context, tea
 // 参数非法返回 400；上游失败通过 writeChampionResponse 返回 502；成功返回 Cache-Control: no-store。
 func (a *app) handleMayhemChampSelectInsight(w http.ResponseWriter, r *http.Request) {
 	query := r.URL.Query()
-	// R326 T22：全队尚未选人时允许仅候选请求（team 为空），此时必须带至少一个合法候选英雄（bench），否则仍返回 400。
+	// R326 T22：全队尚未选人时允许仅候选请求（team 为空），此时 self 必须未选定，且至少有一个合法候选。
 	team, err := parseMayhemChampIDList(query.Get("team"), 0, mayhemChampSelectMaxTeamSize)
 	if err != nil {
 		http.Error(w, "invalid team", http.StatusBadRequest)
@@ -253,7 +253,7 @@ func (a *app) handleMayhemChampSelectInsight(w http.ResponseWriter, r *http.Requ
 		http.Error(w, "invalid bench", http.StatusBadRequest)
 		return
 	}
-	if len(team) == 0 && len(bench) == 0 {
+	if len(team) == 0 && (self != 0 || len(bench) == 0) {
 		http.Error(w, "invalid team", http.StatusBadRequest)
 		return
 	}

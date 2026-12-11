@@ -23,8 +23,6 @@ const (
 	mayhemItemIconLCUTimeout = 3 * time.Second
 	// mayhemItemIconMaxCandidates 单个装备最多保留的图标候选数。
 	mayhemItemIconMaxCandidates = 4
-	// mayhemItemIconLegacyIDLimit 小于该值的装备 ID 才允许使用默认拼法作为最后候选；六位模式专用 ID 不猜图。
-	mayhemItemIconLegacyIDLimit = 100000
 )
 
 // MayhemItemIcon 描述单个流派装备的图标候选链，Sources 按优先级排列，均为同源相对路径。
@@ -60,13 +58,20 @@ func mayhemStyleItemIDs(st MayhemStyle) []int {
 	return ids
 }
 
-// mayhemLCUItemIconURL 把 LCU 目录里的真实 iconPath 转为同源图片代理地址；路径非法返回空串。
-func mayhemLCUItemIconURL(iconPath string) string {
-	clean := sanitizeAssetPath(iconPath)
-	if clean == "" || strings.HasPrefix(clean, "ddragon:") || !strings.HasPrefix(strings.ToLower(clean), "/lol-game-data/assets/") {
+func mayhemLCUItemIconPath(raw string) string {
+	clean := sanitizeAssetPath(raw)
+	if !strings.HasPrefix(strings.ToLower(clean), "/lol-game-data/assets/") {
 		return ""
 	}
-	return "/api/image?path=" + url.QueryEscape(clean)
+	return clean
+}
+
+// mayhemLCUItemIconURL 把 LCU 目录里的真实 iconPath 转为同源图片代理地址；路径非法返回空串。
+func mayhemLCUItemIconURL(iconPath string) string {
+	if clean := mayhemLCUItemIconPath(iconPath); clean != "" {
+		return "/api/image?path=" + url.QueryEscape(clean)
+	}
+	return ""
 }
 
 // resolveMayhemItemIcons 为一组装备 ID 生成图标候选链，不引入目录之外的猜测路径。
@@ -99,10 +104,6 @@ func resolveMayhemItemIcons(ids []int, src mayhemItemIconSources) []MayhemItemIc
 		}
 		if path, ok := src.ddragon[id]; ok && strings.HasPrefix(path, "/cdn/") {
 			add(augmentIconURL("ddragon", path))
-		}
-		// 目录整体不可用（LCU 未连接且网络目录加载失败）时，普通 ID 仍沿用原默认拼法作最后候选；六位专用 ID 不猜。
-		if len(entry.Sources) == 0 && id < mayhemItemIconLegacyIDLimit {
-			add("/api/image?path=" + url.QueryEscape("/lol-game-data/assets/v1/items/"+strconv.Itoa(id)+".png"))
 		}
 		out = append(out, entry)
 	}
@@ -211,9 +212,9 @@ func parseMayhemLCUItemIconPaths(raw []byte) map[int]string {
 		if item.ID <= 0 {
 			continue
 		}
-		iconPath := sanitizeAssetPath(item.IconPath)
+		iconPath := mayhemLCUItemIconPath(item.IconPath)
 		if iconPath == "" {
-			iconPath = sanitizeAssetPath(item.ImagePath)
+			iconPath = mayhemLCUItemIconPath(item.ImagePath)
 		}
 		if iconPath != "" {
 			paths[int(item.ID)] = iconPath

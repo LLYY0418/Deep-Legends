@@ -660,6 +660,9 @@ func (p *championProvider) loadMayhemStyles(ctx context.Context, championID int)
 		fallbackIndex,
 		singleBuilds,
 	)
+	if len(result.Styles) == 0 && len(result.Candidates) == 0 {
+		return result, nil
+	}
 	// R326 T22：装备图标按同版 ARAMKit 资源与已缓存的 Data Dragon 目录精确解析；目录加载失败只记诊断，不影响流派本身。
 	itemRes, itemErr := p.loadARAMKitItemResources(ctx, v)
 	if itemErr != nil {

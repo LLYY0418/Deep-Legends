@@ -1465,10 +1465,12 @@ func (h *mayhemOverlayHub) publishChampSelectWithWindowProbe(seq uint64) {
 		if wasVisible || !same {
 			h.cache.lastChampFrame = hideFrame
 		}
-		h.mu.Unlock()
 		if wasVisible {
-			h.broadcastHide(mayhemOverlayTargetChampSelect, false)
+			for sub := range h.subscribers {
+				sub.enqueue(mayhemOverlayTargetChampSelect, false, hideFrame)
+			}
 		}
+		h.mu.Unlock()
 		return
 	}
 
@@ -1500,9 +1502,11 @@ func (h *mayhemOverlayHub) publishChampSelectWithWindowProbe(seq uint64) {
 	}
 	h.cache.activeVisible = true
 	h.cache.lastChampFrame = raw
+	// 缓存与订阅队列按同一顺序更新，避免较慢的可见帧覆盖更新的隐藏帧。
+	for sub := range h.subscribers {
+		sub.enqueue(mayhemOverlayTargetChampSelect, false, raw)
+	}
 	h.mu.Unlock()
-
-	h.broadcastFrame(mayhemOverlayTargetChampSelect, false, raw)
 }
 
 func (h *mayhemOverlayHub) currentPhaseForClient(ctx context.Context, client *LCUClient, forceRefresh bool) string {
