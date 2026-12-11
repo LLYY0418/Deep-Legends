@@ -29,6 +29,7 @@ function createBorderlessHarness({
   liveStyles = false,
   phase = "InProgress",
   gameId = 9101,
+  overlayMode = "log-only",
   fetchImpl,
 } = {}) {
   const dom = new JSDOM('<!doctype html><html><head></head><body><div id="live-content"><div data-live-body><div class="recommendation-panel"><main id="mount"></main></div></div></div></body></html>', {
@@ -52,7 +53,7 @@ function createBorderlessHarness({
         windowModeRaw: 0,
         exclusiveFullscreen: true,
         recognizerState: "running",
-        overlayMode: "log-only",
+        overlayMode,
       }, 200);
     }
     return createJsonResponse({ championId: 145, patch: "16.23", styles: [] }, 200);
@@ -124,6 +125,20 @@ function createBorderlessHarness({
     },
   };
 }
+
+test("T21：局内叠加开启时，独占全屏仍提示切换无边框", async () => {
+  const h = createBorderlessHarness({ overlayMode: "overlay" });
+  try {
+    h.render();
+    await flushMicrotasks();
+    const banner = h.d.querySelector("[data-mayhem-fullscreen-banner]");
+    assert.match(banner?.textContent ?? "", /当前为独占全屏，叠加窗不可见/);
+    assert.equal(banner.querySelector("[data-mayhem-switch-borderless]").textContent, "切换为无边框");
+    assert.ok(h.fetchCalls.every(({ options }) => options.method !== "POST"));
+  } finally {
+    h.close();
+  }
+});
 
 test("R325 W3 T13：非独占全屏或关闭 augmentCards 不显示全屏提示，且绝不自动调用切无边框接口", async () => {
   // 1. augmentCards 关闭：不查 runtime-state，不显示提示

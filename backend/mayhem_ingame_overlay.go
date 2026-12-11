@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"strconv"
@@ -48,7 +49,7 @@ type mayhemInGameHeroData struct {
 	Stages          map[int]map[int64]mayhemInGameAugmentStat
 	All             map[int64]mayhemInGameAugmentStat
 	AugmentNames    map[int64]string
-	Styles          []MayhemStyle
+	Styles          []MayhemStyle // nil 表示尚未加载，非 nil 空切片表示已确认没有流派。
 }
 
 // mayhemInGameOverlayConfig 返回实际开关和脱敏配置来源。
@@ -130,7 +131,7 @@ func buildMayhemInGameHeroData(
 		ChampionWinRate: rawDetail.Champion.Stats.WinRate,
 		Stages:          make(map[int]map[int64]mayhemInGameAugmentStat, len(rawDetail.Augments.Stages)),
 		All:             buildMayhemInGameStageMap(rawDetail.Augments.All),
-		AugmentNames:    make(map[int64]string, len(augments)),
+		AugmentNames:    buildMayhemInGameAugmentNames(augments),
 	}
 	for stageKey, rows := range rawDetail.Augments.Stages {
 		stageNum, err := strconv.Atoi(strings.TrimSpace(stageKey))
@@ -141,61 +142,67 @@ func buildMayhemInGameHeroData(
 			hero.Stages[stageNum] = mapped
 		}
 	}
+	if styles != nil {
+		hero.Styles = cloneMayhemInGameStyles(styles)
+	}
+	return hero
+}
+
+func buildMayhemInGameAugmentNames(augments map[string]aramkitResource) map[int64]string {
+	names := make(map[int64]string, len(augments))
 	for idStr, res := range augments {
 		id, err := strconv.ParseInt(strings.TrimSpace(idStr), 10, 64)
 		if err != nil || id <= 0 {
 			continue
 		}
 		if name := trimAugmentTrailingPunct(res.Name); name != "" {
-			hero.AugmentNames[id] = name
+			names[id] = name
 		}
 	}
-	if len(styles) > 0 {
-		limit := min(len(styles), 2)
-		hero.Styles = make([]MayhemStyle, 0, limit)
-		for i := 0; i < limit; i++ {
-			hero.Styles = append(hero.Styles, cloneMayhemStyle(styles[i], styles[i].Kind))
-		}
+	return names
+}
+
+func cloneMayhemInGameStyles(styles []MayhemStyle) []MayhemStyle {
+	limit := min(len(styles), 2)
+	out := make([]MayhemStyle, 0, limit)
+	for _, style := range styles[:limit] {
+		out = append(out, cloneMayhemStyle(style, style.Kind))
 	}
-	return hero
+	return out
 }
 
 // tryLoadMayhemInGameHeroFromMemory 仅从 aramkitClient 已有内存缓存零阻塞组装局内查表，绝不发起网络或磁盘 IO。
-// 返回的 stylesComplete 表示流派信息是否已完整（若已有流派、单海克斯内存已就绪或该英雄无合格组合则为 true）。
-func tryLoadMayhemInGameHeroFromMemory(p *championProvider, championID int, fallbackStyles []MayhemStyle) (*mayhemInGameHeroData, bool, bool) {
+func tryLoadMayhemInGameHeroFromMemory(p *championProvider, championID int, fallbackStyles []MayhemStyle) *mayhemInGameHeroData {
 	if p == nil || championID <= 0 {
-		return nil, false, false
+		return nil
 	}
 	p.mu.Lock()
 	c := p.aramkit
 	p.mu.Unlock()
 	if c == nil {
-		return nil, false, false
+		return nil
 	}
 
 	c.mu.Lock()
 	v, verErr := selectARAMKitVersion(c.versions.Payload)
 	if verErr != nil {
 		c.mu.Unlock()
-		return nil, false, false
+		return nil
 	}
 	detailPath := fmt.Sprintf("%s/stats/all/champion-details/%d.json", v.DataPath, championID)
 	augPath := v.ResourcePath + "/zh-CN/resources/augments.json"
-	singleKey := fmt.Sprintf("%s/%d", v.DataPath, championID)
+	singleKey := fmt.Sprintf("%s/stats/all/champion-details/%d-single-augments.json", v.DataPath, championID)
 	detailBytes := c.memory[detailPath]
 	augBytes := c.memory[augPath]
-	var singleBuilds map[int]aramkitSingleAugmentBuild
-	if c.singleAugments != nil {
-		singleBuilds = c.singleAugments[singleKey]
-	}
+	singleBuilds, singleLoaded := c.singleAugments[singleKey]
 	c.mu.Unlock()
 
 	if len(detailBytes) == 0 {
-		return nil, false, false
+		return nil
 	}
 	var rawDetail aramkitRawDetail
 	if json.Unmarshal(detailBytes, &rawDetail) != nil || rawDetail.Champion.ID != championID || !validARAMKitRates(rawDetail.Champion.Stats) {
-		return nil, false, false
+		return nil
 	}
 	var augments map[string]aramkitResource
 	if len(augBytes) > 0 {
@@ -207,8 +214,10 @@ func tryLoadMayhemInGameHeroFromMemory(p *championProvider, championID int, fall
 	}
 
 	styles := fallbackStyles
-	stylesComplete := len(styles) > 0 || !hasEligibleMayhemCombo(rawDetail.AugmentCombinations)
-	if len(styles) == 0 && len(singleBuilds) > 0 {
+	if styles == nil && !hasEligibleMayhemCombo(rawDetail.AugmentCombinations) {
+		styles = []MayhemStyle{}
+	}
+	if styles == nil && singleLoaded {
 		fallbackIndex := gameplayAugmentIndexAll(p.unifiedAugmentCatalog(nil))
 		assembled := assembleMayhemStyles(
 			championID,
@@ -219,14 +228,13 @@ func tryLoadMayhemInGameHeroFromMemory(p *championProvider, championID int, fall
 			fallbackIndex,
 			singleBuilds,
 		)
-		styles = assembled.Styles
-		stylesComplete = true
+		styles = append([]MayhemStyle{}, assembled.Styles...)
 	}
-	return buildMayhemInGameHeroData(championID, patch, rawDetail, augments, styles), true, stylesComplete
+	return buildMayhemInGameHeroData(championID, patch, rawDetail, augments, styles)
 }
 
-// loadMayhemInGameHeroDataFromProvider 复用已有 ARAMKit 缓存通道加载单英雄分轮次海克斯与流派数据。
-func loadMayhemInGameHeroDataFromProvider(ctx context.Context, p *championProvider, championID int) (*mayhemInGameHeroData, error) {
+// loadMayhemInGameHeroDataFromProvider 先交付统计快照，再加载流派；后一步失败时保留统计并返回错误。
+func loadMayhemInGameHeroDataFromProvider(ctx context.Context, p *championProvider, championID int, onStats func(*mayhemInGameHeroData)) (*mayhemInGameHeroData, error) {
 	if p == nil || championID <= 0 {
 		return nil, fmt.Errorf("invalid hero provider or championId=%d", championID)
 	}
@@ -239,16 +247,38 @@ func loadMayhemInGameHeroDataFromProvider(ctx context.Context, p *championProvid
 	if err != nil {
 		return nil, err
 	}
-	augments, _ := p.loadARAMKitAugmentResources(ctx, v)
-	var styles []MayhemStyle
-	if styleRes, styleErr := p.loadMayhemStyles(ctx, championID); styleErr == nil {
-		styles = styleRes.Styles
-	}
 	patch := aramkitPatch(v.Version)
 	if patch == "" {
 		patch = v.Version
 	}
-	return buildMayhemInGameHeroData(championID, patch, rawDetail, augments, styles), nil
+	hero := buildMayhemInGameHeroData(championID, patch, rawDetail, nil, nil)
+	if !hasEligibleMayhemCombo(rawDetail.AugmentCombinations) {
+		hero.Styles = []MayhemStyle{}
+		return hero, nil
+	}
+	if onStats != nil {
+		onStats(hero)
+	}
+	augments, _ := p.loadARAMKitAugmentResources(ctx, v)
+	withNames := *hero
+	withNames.AugmentNames = buildMayhemInGameAugmentNames(augments)
+	return loadMayhemInGameHeroStyles(ctx, p, &withNames)
+}
+
+func loadMayhemInGameHeroStyles(ctx context.Context, p *championProvider, hero *mayhemInGameHeroData) (*mayhemInGameHeroData, error) {
+	if err := ctx.Err(); err != nil {
+		return hero, err
+	}
+	result, err := p.loadMayhemStyles(ctx, hero.ChampionID)
+	if err != nil {
+		return hero, err
+	}
+	if result.Patch != hero.Patch {
+		return nil, fmt.Errorf("ARAMKit patch changed during in-game hero warmup")
+	}
+	full := *hero
+	full.Styles = cloneMayhemInGameStyles(result.Styles)
+	return &full, nil
 }
 
 // lookupMayhemStyleFit 为单个海克斯匹配当前英雄的推荐流派（优先命中核心海克斯与最高胜率流派）。
@@ -312,7 +342,7 @@ func enrichMayhemInGameCards(
 	copy(out, cards)
 
 	styles := fallbackStyles
-	if hero != nil && len(hero.Styles) > 0 {
+	if hero != nil && hero.Styles != nil {
 		styles = hero.Styles
 	}
 	bundledNames := bundledMayhemAugmentNames()
@@ -420,14 +450,13 @@ func enrichMayhemInGameCards(
 	return out
 }
 
-// resolveInGameHeroData 在 overlayEmit=true 下按英雄读取内存查表；未命中时优先零 IO 读取内存缓存，
-// 若外部注入了同步加载器则同步调用，否则仅在真实 provider 存在且有活跃订阅者时异步单飞预热并补推。
-func (h *mayhemOverlayHub) resolveInGameHeroData(championID int) (*mayhemInGameHeroData, []MayhemStyle) {
-	if h == nil || championID <= 0 {
+// resolveInGameHeroData 优先使用当前对局的完整快照或预热已交付的统计。
+func (h *mayhemOverlayHub) resolveInGameHeroData(championID int, frame mayhemInGameFrame) (*mayhemInGameHeroData, []MayhemStyle) {
+	if championID <= 0 {
 		return nil, nil
 	}
 	h.mu.Lock()
-	if !h.inGameOverlayEmit {
+	if !h.isCurrentInGameFrameLocked(frame) {
 		h.mu.Unlock()
 		return nil, nil
 	}
@@ -435,133 +464,161 @@ func (h *mayhemOverlayHub) resolveInGameHeroData(championID int) (*mayhemInGameH
 	if h.cache.hasStyles && h.cache.stylesChampID == championID && len(h.cache.styles) > 0 {
 		fallbackStyles = append([]MayhemStyle(nil), h.cache.styles...)
 	}
-	if h.inGameHeroCache != nil {
-		if cached := h.inGameHeroCache[championID]; cached != nil {
-			h.mu.Unlock()
-			return cached, fallbackStyles
-		}
-	}
+	hero := h.inGameHeroCache[championID]
+	partial := h.inGameHeroStats
 	loader := h.loadInGameHeroFn
-	hasSubs := len(h.subscribers) > 0
-	appRef := h.app
+	provider := h.app.champions
 	h.mu.Unlock()
+
+	if hero != nil {
+		return hero, fallbackStyles
+	}
+	if partial != nil && partial.ChampionID == championID {
+		return partial, fallbackStyles
+	}
 
 	if loader != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		loaded, err := loader(ctx, championID)
+		expired := ctx.Err() != nil
 		cancel()
-		if err == nil && loaded != nil {
-			h.storeInGameHeroCache(championID, loaded)
-			return loaded, fallbackStyles
+		if err == nil && !expired {
+			hero = loaded
 		}
-		return nil, fallbackStyles
+	} else {
+		hero = tryLoadMayhemInGameHeroFromMemory(provider, championID, fallbackStyles)
 	}
 
-	if appRef == nil || appRef.champions == nil {
-		return nil, fallbackStyles
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !h.isCurrentInGameFrameLocked(frame) {
+		return nil, nil
 	}
-	if memHero, ok, stylesComplete := tryLoadMayhemInGameHeroFromMemory(appRef.champions, championID, fallbackStyles); ok {
-		if stylesComplete {
-			h.storeInGameHeroCache(championID, memHero)
-		} else if hasSubs {
-			h.triggerInGameHeroWarm(championID)
-		}
-		return memHero, fallbackStyles
+	if hero != nil && hero.Styles != nil {
+		h.storeInGameHeroCacheLocked(hero)
+	} else if loader == nil {
+		h.triggerInGameHeroWarmLocked(championID, frame.dataVersion)
 	}
-	if hasSubs {
-		h.triggerInGameHeroWarm(championID)
-	}
-	return nil, fallbackStyles
+	return hero, fallbackStyles
 }
 
-func (h *mayhemOverlayHub) storeInGameHeroCache(championID int, hero *mayhemInGameHeroData) {
-	if h == nil || championID <= 0 || hero == nil {
-		return
-	}
-	h.mu.Lock()
-	if !h.inGameOverlayEmit {
-		h.mu.Unlock()
-		return
-	}
+func (h *mayhemOverlayHub) storeInGameHeroCacheLocked(hero *mayhemInGameHeroData) {
 	if h.inGameHeroCache == nil {
 		h.inGameHeroCache = make(map[int]*mayhemInGameHeroData, 2)
 	}
 	if len(h.inGameHeroCache) >= mayhemInGameHeroCacheLimit {
-		if _, exists := h.inGameHeroCache[championID]; !exists {
+		if _, exists := h.inGameHeroCache[hero.ChampionID]; !exists {
 			h.inGameHeroCache = make(map[int]*mayhemInGameHeroData, 2)
 		}
 	}
-	h.inGameHeroCache[championID] = hero
-	h.mu.Unlock()
+	h.inGameHeroCache[hero.ChampionID] = hero
 }
 
-// triggerInGameHeroWarm 单飞异步预热单个英雄的 ARAMKit 分轮次与流派数据，完成后若当前仍处可见态则自动补推最新一帧。
-func (h *mayhemOverlayHub) triggerInGameHeroWarm(championID int) {
-	if h == nil || championID <= 0 {
-		return
-	}
-	h.mu.Lock()
-	if !h.inGameOverlayEmit || len(h.subscribers) == 0 || h.app == nil || h.app.champions == nil {
-		h.mu.Unlock()
-		return
-	}
-	if h.inGameHeroCache != nil && h.inGameHeroCache[championID] != nil {
-		h.mu.Unlock()
-		return
-	}
-	if h.inGameWarmCancel != nil && h.inGameWarmChamp == championID {
-		h.mu.Unlock()
+// triggerInGameHeroWarmLocked 单飞预热，独立限制每次请求的耗时并逐步延长重试间隔。
+func (h *mayhemOverlayHub) triggerInGameHeroWarmLocked(championID int, dataVersion uint64) {
+	if len(h.subscribers) == 0 || h.app.champions == nil {
 		return
 	}
 	if h.inGameWarmCancel != nil {
+		if h.inGameWarmChamp == championID {
+			return
+		}
 		h.inGameWarmCancel()
+		h.inGameHeroStats = nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	h.inGameWarmCancel = cancel
 	h.inGameWarmDone = done
 	h.inGameWarmChamp = championID
 	provider := h.app.champions
-	h.mu.Unlock()
 
+	isCurrentLocked := func() bool {
+		return ctx.Err() == nil && h.inGameWarmDone == done && h.inGameDataVersion == dataVersion
+	}
 	go func() {
 		defer recoverPanic("mayhem_ingame_overlay.warm_hero")
 		defer func() {
 			cancel()
 			h.mu.Lock()
 			if h.inGameWarmDone == done {
-				h.inGameWarmCancel = nil
-				h.inGameWarmDone = nil
-				h.inGameWarmChamp = 0
+				h.cancelInGameWarmLocked()
+				h.inGameHeroStats = nil
 			}
 			h.mu.Unlock()
 			close(done)
 		}()
 
-		loaded, err := loadMayhemInGameHeroDataFromProvider(ctx, provider, championID)
-		if err != nil || loaded == nil || ctx.Err() != nil {
-			return
-		}
-		h.mu.Lock()
-		if !h.inGameOverlayEmit || len(h.subscribers) == 0 || ctx.Err() != nil {
+		var stats *mayhemInGameHeroData
+		publishStats := func(hero *mayhemInGameHeroData) {
+			stats = hero
+			h.mu.Lock()
+			if !isCurrentLocked() || h.inGameHeroCache[championID] != nil {
+				h.mu.Unlock()
+				return
+			}
+			h.inGameHeroStats = hero
+			frame := h.nextInGameFrameLocked()
 			h.mu.Unlock()
-			return
+			h.renderInGameFrame(frame)
 		}
-		if h.inGameHeroCache == nil {
-			h.inGameHeroCache = make(map[int]*mayhemInGameHeroData, 2)
-		}
-		h.inGameHeroCache[championID] = loaded
-		var pendingUpdate *MayhemInGameStateUpdate
-		if h.cache.inGameVisible && h.lastInGameUpdate != nil {
-			cp := *h.lastInGameUpdate
-			cp.State.Slots = append([]MayhemRecognizerSlotState(nil), h.lastInGameUpdate.State.Slots...)
-			pendingUpdate = &cp
-		}
-		appRef := h.app
-		h.mu.Unlock()
 
-		if pendingUpdate != nil && appRef != nil {
-			appRef.HandleMayhemRecognizerInGameState(*pendingUpdate)
+		for delay := time.Second; ctx.Err() == nil; delay = min(delay*2, 30*time.Second) {
+			attemptCtx, endAttempt := context.WithTimeout(ctx, 5*time.Second)
+			var loaded *mayhemInGameHeroData
+			var err error
+			if stats == nil {
+				loaded, err = loadMayhemInGameHeroDataFromProvider(attemptCtx, provider, championID, publishStats)
+			} else {
+				loaded, err = loadMayhemInGameHeroStyles(attemptCtx, provider, stats)
+			}
+			if err == nil {
+				err = attemptCtx.Err()
+			}
+			endAttempt()
+
+			h.mu.Lock()
+			if !isCurrentLocked() {
+				h.mu.Unlock()
+				return
+			}
+			if err == nil && loaded != nil && loaded.Styles != nil {
+				h.storeInGameHeroCacheLocked(loaded)
+				frame := h.nextInGameFrameLocked()
+				h.mu.Unlock()
+				h.renderInGameFrame(frame)
+				return
+			}
+			h.mu.Unlock()
+
+			// 仅保留同版本统计。版本推进后，下一次重新读取统计。
+			stage := "stats"
+			if loaded != nil {
+				stage = "styles"
+				if loaded.Styles == nil {
+					stats = loaded
+				}
+			} else {
+				stats = nil
+			}
+			reason := "load-failed"
+			if errors.Is(err, context.DeadlineExceeded) {
+				reason = "timeout"
+			}
+			h.app.recordDiagnostic(map[string]any{
+				"event":       "mayhem_ingame_hero_warm_retry",
+				"champion_id": championID,
+				"stage":       stage,
+				"reason":      reason,
+				"delay_ms":    delay.Milliseconds(),
+			})
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
 		}
 	}()
 }
@@ -576,13 +633,20 @@ func (h *mayhemOverlayHub) cancelInGameWarmLocked() (context.CancelFunc, chan st
 	return cancel, done
 }
 
+func (h *mayhemOverlayHub) invalidateInGameDataLocked() (context.CancelFunc, chan struct{}) {
+	h.inGameDataVersion++
+	h.inGameHeroCache = nil
+	h.inGameHeroStats = nil
+	return h.cancelInGameWarmLocked()
+}
+
 // clearInGameRuntimeStateLocked 清空局内可见态、英雄查表缓存与最新识别事件快照，并摘除在途预热协程。
 func (h *mayhemOverlayHub) clearInGameRuntimeStateLocked() (context.CancelFunc, chan struct{}) {
 	h.cache.inGameVisible = false
 	h.cache.lastInGameFrame = nil
 	h.lastInGameUpdate = nil
-	h.inGameHeroCache = nil
-	return h.cancelInGameWarmLocked()
+	h.inGameFrameVersion++
+	return h.invalidateInGameDataLocked()
 }
 
 // configureMayhemInGameOverlay 统一按内部开关接通或断开 T11 监管器、T13 回调注册与 SSE in-game 输出。

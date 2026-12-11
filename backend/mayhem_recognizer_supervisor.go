@@ -112,7 +112,7 @@ type MayhemRecognizerMatchDecision struct {
 
 // MayhemRecognizerSupervisorConfig 集中配置监管器的退避、限频与可测试依赖。
 type MayhemRecognizerSupervisorConfig struct {
-	OverlayEmit         bool // 第一版严格默认 false（W3-contracts.md M3）
+	OverlayEmit         bool // 生产启动从 mayhemInGameOverlayConfig 读取。
 	BaseBackoff         time.Duration
 	MaxBackoff          time.Duration
 	MaxRestarts         int

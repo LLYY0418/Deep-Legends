@@ -619,7 +619,7 @@ func TestR325W3T14LocalAramkitFixtureEnrichmentAndWarmup(t *testing.T) {
 		"/" + v.DataPath + "/stats/all/champion-details/145.json": rawDetail145,
 	})
 
-	hero, err := loadMayhemInGameHeroDataFromProvider(context.Background(), provider, 145)
+	hero, err := loadMayhemInGameHeroDataFromProvider(context.Background(), provider, 145, nil)
 	if err != nil {
 		t.Fatalf("loadMayhemInGameHeroDataFromProvider(145) failed: %v", err)
 	}
