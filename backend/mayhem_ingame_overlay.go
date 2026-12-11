@@ -11,15 +11,13 @@ import (
 	"time"
 )
 
-// R325 W3 T14：局内海克斯卡片叠加内部开关、ARAMKit 分轮次查表富化与推荐/流派契合计算。
+// 局内海克斯卡片叠加开关、ARAMKit 分轮次查表与推荐/流派契合计算。
 // 约束：
-// - 第一版默认关闭（DEEP_LEGENDS_MAYHEM_INGAME_OVERLAY 未开启时 overlayEmit=false、不注册回调、零请求、零窗口）；
 // - 局内优先纯内存查表（<1ms），不阻塞识别子进程 stdout 读取；
 // - 零文件写入、零新增依赖、日志不含凭据或玩家昵称。
 
 const (
-	// mayhemInGameOverlayInternalEnv 为默认关闭的内部总接通开关（沿用仓库 DEEP_LEGENDS_* 环境变量做法，不新增 UI 文案）。
-	// 仅显式设为 1 / true / yes / on 时启用局内卡片叠加窗输出；未设置或其他值一律保持第一版隐藏（overlayEmit=false）。
+	// mayhemInGameOverlayInternalEnv 可显式关闭生产环境默认接通的叠加输出。
 	mayhemInGameOverlayInternalEnv = "DEEP_LEGENDS_MAYHEM_INGAME_OVERLAY"
 
 	// mayhemInGameCardMinSample 与方案 §3/§7 一致：单轮样本少于 500 局视为样本不足，不展示胜率也不参与推荐角标竞选。
@@ -53,15 +51,18 @@ type mayhemInGameHeroData struct {
 	Styles          []MayhemStyle
 }
 
-// mayhemInGameOverlayInternalEnabled 返回局内卡片叠加窗内部开关是否开启。
-// 第一版严格默认关闭（返回 false），仅在环境变量显式开启时接通 T11→T13→SSE→T12 局内叠加链路。
-func mayhemInGameOverlayInternalEnabled() bool {
+// mayhemInGameOverlayConfig 返回实际开关和脱敏配置来源。
+func mayhemInGameOverlayConfig() (enabled bool, source string) {
 	raw := strings.ToLower(strings.TrimSpace(os.Getenv(mayhemInGameOverlayInternalEnv)))
 	switch raw {
+	case "":
+		return true, "default"
 	case "1", "true", "yes", "on":
-		return true
+		return true, "env"
+	case "0", "false", "no", "off":
+		return false, "env"
 	default:
-		return false
+		return false, "env-invalid"
 	}
 }
 
@@ -585,7 +586,7 @@ func (h *mayhemOverlayHub) clearInGameRuntimeStateLocked() (context.CancelFunc, 
 }
 
 // configureMayhemInGameOverlay 统一按内部开关接通或断开 T11 监管器、T13 回调注册与 SSE in-game 输出。
-// 内部开关关闭（默认）时严格保持 overlayEmit=false、不注册全局回调、零请求、零窗口。
+// 显式关闭时保持 overlayEmit=false、零请求和零窗口。
 func (a *app) configureMayhemInGameOverlay(enabled bool) {
 	if a == nil {
 		return
