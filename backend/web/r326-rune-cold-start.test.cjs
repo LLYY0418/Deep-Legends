@@ -7,6 +7,7 @@ const test = require("node:test");
 const { compile } = require("./r188-harness.cjs");
 
 const source = fs.readFileSync(path.join(__dirname, "gameplay.js"), "utf8");
+const specialistSource = fs.readFileSync(path.join(__dirname, "live-specialist-runes.js"), "utf8");
 
 test("R326 练习模式并行请求推荐和绝活哥，先显示首批符文再补全", async () => {
   const data = { gameMode: "PRACTICETOOL", mapId: 11 };
@@ -23,16 +24,34 @@ test("R326 练习模式并行请求推荐和绝活哥，先显示首批符文再
   const renders = [];
   const noop = () => {};
   let now = 10_000;
+  const clock = { now: () => now };
+  let finishLoading;
+  const loads = [];
+  const browser = {
+    deepLegendsSections: {
+      load: name => {
+        loads.push(name);
+        return new Promise(resolve => {
+          finishLoading = () => {
+            Function("window", "Date", specialistSource)(browser, clock);
+            resolve();
+          };
+        });
+      },
+      register: () => {},
+    },
+  };
   const functions = compile(source, [
     "ensureLiveRecommendations", "recommendationQueueHasTopPlayers", "specialistPosition",
     "specialistRequestTarget", "ensureSpecialistRunes", "retainRuneStarterItems", "specialistRuneFlightActive",
+    "specialistRuneFailure",
   ], {
-    state, URLSearchParams, Date: { now: () => now }, liveRecommendationTarget: () => target,
+    state, URLSearchParams, Date: clock, window: browser, requestSpecialistRunes: undefined, liveRecommendationTarget: () => target,
     liveRecommendationsFor: () => state.liveRecommendations.get(target.key),
     liveRecommendationRoster: () => null, liveRecommendationFlightActive: () => false,
     hasUsableLiveRecommendations: value => Boolean(value?.build), newLiveRecommendationTraceId: () => "trace",
     recordItemSetClientDiagnostic: noop, recordLiveRecommendationSkip: noop, noteChampSelectReady: noop,
-    recordSpecialistRuneClientSkip: noop, specialistRuneFailure: () => null,
+    recordSpecialistRuneClientSkip: noop,
     ensurePerks: noop, ensureItems: noop, ensureSummonerSpells: noop,
     renderLive: reason => renders.push(reason),
     api: url => new Promise(resolve => requests.push({ url: new URL(url, "http://fixture.invalid"), resolve })),
@@ -40,6 +59,10 @@ test("R326 练习模式并行请求推荐和绝活哥，先显示首批符文再
   assert.equal(functions.recommendationQueueHasTopPlayers(data), true);
   assert.equal(functions.recommendationQueueHasTopPlayers({ ...data, mapId: 12 }), false);
   const recommendation = functions.ensureLiveRecommendations(data);
+  assert.deepEqual(loads, ["live-specialist-runes"]);
+  assert.deepEqual(requests.map(row => row.url.pathname), ["/api/gameplay/recommendations"]);
+  finishLoading();
+  await new Promise(setImmediate);
   assert.deepEqual(requests.map(row => row.url.pathname), [
     "/api/gameplay/recommendations", "/api/gameplay/specialist-runes",
   ]);

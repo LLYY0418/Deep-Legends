@@ -205,6 +205,10 @@ func TestR326RecommendationAndSpecialistColdStart(t *testing.T) {
 			t.Errorf("position probe unexpectedly fetched %s", path)
 		}
 	}
+	if !startedAt["/zh-cn/lol/leaderboards/champions/ryze"].Before(startedAt["/api/KR/champions/ranked/13/TOP"].Add(620*time.Millisecond)) ||
+		!startedAt["/zh-cn/lol/champions/ryze/counters/top"].Before(startedAt["/zh-cn/lol/champions/ryze/build/top"].Add(2210*time.Millisecond)) {
+		t.Errorf("top-player and counter loads did not overlap structured detail: %v", startedAt)
+	}
 	if !startedAt["/zh-cn/lol/leaderboards/champions/ryze?top"].Before(startedAt["/api/KR/champions/ranked/13/TOP"]) ||
 		!startedAt["/riot/account/v1/accounts/by-riot-id/Fixture/KR1"].Before(startedAt["/zh-cn/lol/champions/ryze/counters/top"].Add(championCounterPageWait)) ||
 		!startedAt["/lol/match/v5/matches/KR_4"].Before(startedAt["/lol/match/v5/matches/KR_2"].Add(time.Second)) {
