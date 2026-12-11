@@ -565,7 +565,11 @@ func (p *championProvider) opggItemDepthCircuit(tier, patch string, trip bool) b
 	if trip {
 		cache.storeMemoryLocked(key, championCacheEnvelope{ExpiresAt: now.Add(opggItemDepthBreakerTTL)})
 	}
-	return now.Before(cache.entries[key].ExpiresAt)
+	if now.Before(cache.entries[key].ExpiresAt) {
+		cache.touchLocked(key)
+		return true
+	}
+	return false
 }
 
 func (p *championProvider) loadOPGGDepthRows(ctx context.Context, champion, position, tier, patch string, detailFetchedAt time.Time) (map[int][]championMetricRow, time.Time, error) {
@@ -791,7 +795,6 @@ func (p *championProvider) awaitOPGGItemDepths(ctx context.Context, ready <-chan
 }
 
 func (p *championProvider) applyRankedItemDepths(champion, position, tier string, depthResult opggItemDepthResult, qq101Depths map[int][]championMetricRow, qq101Patch string, qq101Err error, qq101Received, qq101Deferred bool, response *championDetailResponse) {
-
 	if response == nil {
 		return
 	}

@@ -22,11 +22,12 @@ test("R326 练习模式并行请求推荐和绝活哥，先显示首批符文再
   const requests = [];
   const renders = [];
   const noop = () => {};
+  let now = 10_000;
   const functions = compile(source, [
     "ensureLiveRecommendations", "recommendationQueueHasTopPlayers", "specialistPosition",
     "specialistRequestTarget", "ensureSpecialistRunes", "retainRuneStarterItems", "specialistRuneFlightActive",
   ], {
-    state, URLSearchParams, liveRecommendationTarget: () => target,
+    state, URLSearchParams, Date: { now: () => now }, liveRecommendationTarget: () => target,
     liveRecommendationsFor: () => state.liveRecommendations.get(target.key),
     liveRecommendationRoster: () => null, liveRecommendationFlightActive: () => false,
     hasUsableLiveRecommendations: value => Boolean(value?.build), newLiveRecommendationTraceId: () => "trace",
@@ -49,7 +50,7 @@ test("R326 练习模式并行请求推荐和绝活哥，先显示首批符文再
   requests[0].resolve({ recommendations: { resolvedPosition: "top", hasTopPlayers: true, build: {} } });
   await recommendation;
   assert.equal(requests.length, 2);
-  const first = { key: "specialist-preview-0-0", title: "fixture", playedAt: 123, selectedPerkIDs: [8005] };
+  const first = { key: "specialist-preview-0-0", title: "fixture", playedAt: 123, position: "top", selectedPerkIDs: [8005] };
   requests[1].resolve({ position: "top", pending: true, runes: [first] });
   await new Promise(setImmediate);
   assert.equal(state.specialistRunes.get("13:top")[0], first);
@@ -57,9 +58,18 @@ test("R326 练习模式并行请求推荐和绝活哥，先显示首批符文再
   assert.equal(requests[2].url.searchParams.get("position"), "top");
   state.selectedRecommendation = first.key;
 
-  const full = { ...first, key: "specialist-0", opponentTier: "DIAMOND" };
-  requests[2].resolve({ position: "top", pending: false, runes: [full] });
+  requests[2].resolve({ position: "top", reason: "upstream-timeout", runes: [] });
   await new Promise(setImmediate);
+  assert.equal(state.specialistRunes.get("13:top")[0], first);
+  await functions.ensureSpecialistRunes(data);
+  assert.equal(requests.length, 3);
+  now += 60_001;
+  const completion = functions.ensureSpecialistRunes(data);
+  assert.equal(requests[3].url.searchParams.get("complete"), "1");
+
+  const full = { ...first, key: "specialist-0", opponentTier: "DIAMOND" };
+  requests[3].resolve({ position: "top", pending: false, runes: [full] });
+  await completion;
   assert.equal(state.specialistRunes.get("13:top")[0], full);
   assert.equal(state.selectedRecommendation, full.key);
   assert.equal(state.specialistRuneFlights.size, 0);

@@ -6856,9 +6856,11 @@
     const recommendation = liveRecommendationsFor(data);
     const embedded = recommendation?.runes?.specialists;
     if (Array.isArray(embedded) && embedded.length) { noteChampSelectReady("specialists_ready", specialistRequestTarget(state.live)?.key === target.key); recordSpecialistRuneClientSkip("embedded", target, data); return; }
-    if (state.specialistRunes.has(target.key)) {
+    const cached = state.specialistRunes.get(target.key);
+    const previewPosition = cached?.[0]?.key?.startsWith("specialist-preview-") ? cached[0].position : "";
+    if (cached && !previewPosition) {
       if (!state.specialistRuneFailures.has(target.key)) noteChampSelectReady("specialists_ready", specialistRequestTarget(state.live)?.key === target.key);
-      recordSpecialistRuneClientSkip(state.specialistRunes.get(target.key)?.length ? "cached" : "cached-empty", target, data);
+      recordSpecialistRuneClientSkip(cached.length ? "cached" : "cached-empty", target, data);
       return;
     }
     const now = Date.now();
@@ -6886,14 +6888,16 @@
     };
     state.specialistRuneFlights.set(target.key, now);
     if (activeTarget()) renderLive("rune");
-    const query = new URLSearchParams({ championId: String(target.championId), position: target.position, progressive: "1" });
-    if (!target.positionOverride && !recommendation?.resolvedPosition && target.tier !== undefined) {
+    const query = new URLSearchParams({ championId: String(target.championId), position: previewPosition || target.position, progressive: "1" });
+    if (previewPosition) {
+      query.set("complete", "1");
+    } else if (!target.positionOverride && !recommendation?.resolvedPosition && target.tier !== undefined) {
       query.set("resolvePosition", "1");
       query.set("tier", target.tier);
       query.set("gameMode", target.gameMode || "");
       if (String(target.spellKey || "").split("-").includes("11")) query.set("smite", "1");
     }
-    let partial = false;
+    let partial = Boolean(previewPosition);
     try {
       let response = await api(`/api/gameplay/specialist-runes?${query}`, {}, `live-specialist-runes:${target.key}`, 30000);
       if (!currentGeneration()) return;
@@ -6917,15 +6921,19 @@
       const runes = Array.isArray(response) ? response : Array.isArray(response?.runes) ? response.runes : null;
       if (!runes) throw new Error("绝活哥符文数据不完整");
       const reason = String(response?.reason || "");
+      if (partial && !runes.length) throw new Error("绝活哥符文补全失败");
       if (["riot-key-missing", "riot-key-invalid", "riot-relay-unavailable"].includes(reason) || reason.startsWith("upstream-")) {
-        state.specialistRuneFailures.set(resolvedKey, { reason, at: Date.now() });
+        const failure = { reason, at: Date.now() };
+        state.specialistRuneFailures.set(target.key, failure);
+        state.specialistRuneFailures.set(resolvedKey, failure);
         state.specialistRunes.delete(resolvedKey);
       } else if (reason === "no-position-sample" && !runes.length) {
-        state.specialistRuneFailures.set(resolvedKey, { reason, at: Date.now() });
-        for (const key of new Set([resolvedKey, target.key])) {
-          if (key !== resolvedKey && !target.key.includes(":auto:")) continue;
-          state.specialistRuneFailures.set(key, { reason, at: Date.now() });
-          state.specialistRunes.set(key, []);
+        const failure = { reason, at: Date.now() };
+        state.specialistRuneFailures.set(resolvedKey, failure);
+        state.specialistRunes.set(resolvedKey, []);
+        if (target.key.includes(":auto:")) {
+          state.specialistRuneFailures.set(target.key, failure);
+          state.specialistRunes.set(target.key, []);
         }
       } else {
         update(runes);
@@ -6940,8 +6948,12 @@
       }
     } catch (error) {
       if (currentGeneration() && error.name !== "RequestCancelled") {
-        if (partial) recordSpecialistRuneClientSkip("enrichment-failed", target, data);
-        else state.specialistRuneFailures.set(target.key, { reason: "request-failed", at: Date.now() });
+        const failure = { reason: "request-failed", at: Date.now() };
+        state.specialistRuneFailures.set(target.key, failure);
+        if (partial) {
+          state.specialistRuneFailures.set(resolvedKey, failure);
+          recordSpecialistRuneClientSkip("enrichment-failed", target, data);
+        }
       }
     } finally {
       if (currentGeneration() && state.specialistRuneFlights.get(target.key) === now) state.specialistRuneFlights.delete(target.key);

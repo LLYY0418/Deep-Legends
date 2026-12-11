@@ -101,6 +101,7 @@ func TestR326RecommendationAndSpecialistColdStart(t *testing.T) {
 		case strings.HasPrefix(path, "/lol/match/v5/matches/"):
 			id := strings.TrimPrefix(path, "/lol/match/v5/matches/")
 			body = specialistMatchBodyAtPosition(id, "fixture-puuid", 13, "complete", "TOP", true, false)
+			body = strings.Replace(body, `"gameCreation":1720000000000`, `"gameCreation":172000000000`+strings.TrimPrefix(id, "KR_"), 1)
 			delay = 550 * time.Millisecond
 			if id == "KR_2" {
 				delay = time.Second
@@ -175,7 +176,8 @@ func TestR326RecommendationAndSpecialistColdStart(t *testing.T) {
 		Pending bool
 	}
 	if err := json.Unmarshal(complete.body, &final); err != nil || complete.code != http.StatusOK ||
-		final.Pending || len(final.Runes) != 3 || final.Runes[0].OpponentTier != "DIAMOND" {
+		final.Pending || len(final.Runes) != 3 || final.Runes[0].OpponentTier != "DIAMOND" ||
+		final.Runes[0].PlayedAt != 1720000000001 || final.Runes[1].PlayedAt != 1720000000002 || final.Runes[2].PlayedAt != 1720000000003 {
 		t.Fatalf("final status %d: %s, %v", complete.code, complete.body, err)
 	}
 	existing := run(legacy+"top", app.handleGameplaySpecialistRunes)

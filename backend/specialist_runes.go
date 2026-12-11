@@ -219,7 +219,6 @@ func (a *app) handleGameplaySpecialistRunes(w http.ResponseWriter, r *http.Reque
 		}
 	}
 	runes, outcome, pending := a.riot.requestSpecialistRunes(ctx, championID, metadata.Slug, metadata.NameZH, position, progressive && query.Get("complete") != "1")
-
 	if len(runes) == 0 {
 		reason := string(outcome)
 		if riotActiveKeyInvalid() {
@@ -488,6 +487,11 @@ func (p *riotProvider) scanSpecialistRunes(ctx context.Context, championID int64
 			startDetails(specialistMatchConcurrency)
 			freshSummaries := make([]specialistMatchSummary, 0, len(matchIDs))
 			for index := 0; index < next; index++ {
+				if index > 0 && index%specialistMatchConcurrency == 0 &&
+					(consecutiveDetailFailures >= specialistMatchFailureLimit || ctx.Err() != nil) {
+					scanComplete = false
+					break
+				}
 				detail, ok := <-details[index]
 				if !ok || (detail.err == nil && detail.match == nil) {
 					detail.err = errors.New("Riot match detail is missing")
@@ -496,8 +500,9 @@ func (p *riotProvider) scanSpecialistRunes(ctx context.Context, championID int64
 					recordFailure("match_detail", detail.err)
 					consecutiveDetailFailures++
 					scanComplete = false
-					if consecutiveDetailFailures >= specialistMatchFailureLimit || ctx.Err() != nil {
-						break
+					// Keep the existing failure cutoff at each old batch boundary.
+					if (index+1)%specialistMatchConcurrency == 0 && consecutiveDetailFailures < specialistMatchFailureLimit && ctx.Err() == nil {
+						startDetails(index + 1 + specialistMatchConcurrency)
 					}
 					continue
 				}
