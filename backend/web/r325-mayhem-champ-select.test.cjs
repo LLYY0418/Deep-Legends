@@ -2069,3 +2069,178 @@ test('R325 T456r2 #4：开关切换时 mayhem-live 与 mayhem-champ-select 合�
     }
   }
 });
+
+// ---------- R326 T22：全队未选人时候选卡不再永久「…」 ----------
+
+function sampleCandidateOnlyLiveData(overrides = {}) {
+  return sampleChampSelectLiveData({
+    queueId: 3270,
+    currentChampionId: 0,
+    benchEnabled: false,
+    benchChampionIds: [],
+    subsetChampionIds: [32, 904],
+    players: [
+      { isCurrent: true, isAlly: true, teamId: 100, cellId: 2, championId: 0, championName: '' },
+    ],
+    ...overrides,
+  });
+}
+
+function sampleCandidateInsight() {
+  return {
+    patch: '16.23',
+    champions: {
+      32: { tier: 'A', winRate: 0.531, games: 20000, rank: 12 },
+      904: { tier: 'S', winRate: 0.552, games: 15000, rank: 4 },
+    },
+    team: null,
+    swaps: [],
+  };
+}
+
+function benchRateTexts(h) {
+  return [...h.d.querySelectorAll('[data-mayhem-cs-bench-item] .mayhem-cs-win-rate')].map((node) => node.textContent.trim());
+}
+
+test('R326 T22：全队未选人（候选 32/904）发起仅候选请求，候选卡显示自身层级/胜率而不是永久「…」', async () => {
+  const insightUrls = [];
+  const h = createHarness({
+    liveData: sampleCandidateOnlyLiveData(),
+    fetchImpl: async (url) => {
+      if (url.startsWith('/api/mayhem/champ-select-insight')) {
+        insightUrls.push(url);
+        return createJsonResponse(sampleCandidateInsight(), 200);
+      }
+      return createJsonResponse(sampleStylesPayload(), 200);
+    },
+  });
+  try {
+    h.render();
+    // 请求在途时允许短暂显示加载占位。
+    assert.equal(insightUrls.length, 1, '候选存在时必须发出请求，不能因 team 为空而零请求');
+    const parsed = new URL(insightUrls[0], 'http://fixture');
+    assert.equal(parsed.searchParams.has('team'), false, '仅候选请求不带 team 参数');
+    assert.equal(parsed.searchParams.get('self'), '0');
+    assert.equal(parsed.searchParams.get('bench'), '32,904');
+
+    await flushMicrotasks();
+    h.render();
+    const rates = benchRateTexts(h);
+    assert.deepEqual(rates, ['53.1%', '55.2%'], '候选英雄应显示自身胜率');
+    assert.equal(h.d.querySelectorAll('[data-mayhem-cs-bench-item] .mayhem-cs-tier-sm, [data-mayhem-cs-bench-item] [class*="tier"]').length > 0, true, '候选英雄应显示层级');
+    assert.doesNotMatch(h.mountEl.textContent, /…/, '数据返回后不得残留加载占位');
+    assert.match(h.d.querySelector('[data-mayhem-cs-current]').textContent, /尚未选定英雄/);
+  } finally {
+    h.close();
+  }
+});
+
+test('R326 T22：未选人 → 选中 → 换局，每次上下文变化都会重新请求并刷新候选卡', async () => {
+  const urls = [];
+  const h = createHarness({
+    liveData: sampleCandidateOnlyLiveData(),
+    fetchImpl: async (url) => {
+      if (url.startsWith('/api/mayhem/champ-select-insight')) {
+        urls.push(url);
+        const parsed = new URL(url, 'http://fixture');
+        const self = parsed.searchParams.get('self');
+        return createJsonResponse({
+          patch: '16.23',
+          champions: {
+            32: { tier: 'A', winRate: self === '904' ? 0.5 : 0.531, games: 20000, rank: 12 },
+            904: { tier: 'S', winRate: 0.552, games: 15000, rank: 4 },
+            77: { tier: 'B', winRate: 0.49, games: 9000, rank: 90 },
+          },
+          team: null,
+          swaps: [],
+        }, 200);
+      }
+      return createJsonResponse(sampleStylesPayload(904), 200);
+    },
+  });
+  try {
+    h.render();
+    await flushMicrotasks();
+    h.render();
+    assert.equal(urls.length, 1);
+    assert.deepEqual(benchRateTexts(h), ['53.1%', '55.2%']);
+
+    // 选中 904：自己进入 team，候选排除自己，需要重新请求并刷新。
+    h.hostState.live = sampleCandidateOnlyLiveData({
+      currentChampionId: 904,
+      players: [{ isCurrent: true, isAlly: true, teamId: 100, cellId: 2, championId: 904, championName: '佐伊' }],
+    });
+    h.render();
+    await flushMicrotasks();
+    h.render();
+    assert.equal(urls.length, 2, '选中后必须重新请求');
+    const second = new URL(urls[1], 'http://fixture');
+    assert.equal(second.searchParams.get('team'), '904');
+    assert.equal(second.searchParams.get('self'), '904');
+    assert.equal(second.searchParams.get('bench'), '32');
+    assert.deepEqual(benchRateTexts(h), ['50.0%'], '选中后候选卡刷新为新数据且排除自己');
+
+    // 换局：新 gameId 与新候选，旧缓存不得串入。
+    h.hostState.live = sampleCandidateOnlyLiveData({ gameId: 9002, subsetChampionIds: [77] });
+    h.render();
+    await flushMicrotasks();
+    h.render();
+    assert.equal(urls.length, 3, '新局必须重新请求');
+    assert.equal(new URL(urls[2], 'http://fixture').searchParams.get('bench'), '77');
+    assert.deepEqual(benchRateTexts(h), ['49.0%']);
+  } finally {
+    h.close();
+  }
+});
+
+test('R326 T22：候选请求失败显示简短错误且不再停留在「…」，并上报洞察失败诊断', async () => {
+  const h = createHarness({
+    liveData: sampleCandidateOnlyLiveData(),
+    fetchImpl: async () => createJsonResponse({ error: 'upstream' }, 502),
+  });
+  try {
+    h.render();
+    await flushMicrotasks();
+    h.render();
+    assert.ok(h.d.querySelector('[data-mayhem-cs-error]'), '失败应显示简短错误');
+    assert.match(h.d.querySelector('[data-mayhem-cs-error]').textContent, /选人数据读取失败/);
+    assert.deepEqual(benchRateTexts(h), ['—', '—']);
+    assert.doesNotMatch(h.mountEl.textContent, /…/);
+    const failed = h.diagnostics.find((entry) => entry[0] === 'mayhem_champ_select_client' && entry[1] === 'failed');
+    assert.ok(failed, '失败必须上报洞察诊断');
+    assert.equal(failed[2].httpStatus, 502);
+    assert.equal(failed[2].errorKind, 'http');
+  } finally {
+    h.close();
+  }
+});
+
+test('R326 T22：洞察成功同样上报耗时与返回英雄数；无候选且无阵容时不发请求也不显示「…」', async () => {
+  const h = createHarness({
+    liveData: sampleCandidateOnlyLiveData(),
+    fetchImpl: async () => createJsonResponse(sampleCandidateInsight(), 200),
+  });
+  try {
+    h.render();
+    await flushMicrotasks();
+    const ok = h.diagnostics.find((entry) => entry[0] === 'mayhem_champ_select_client' && entry[1] === 'complete');
+    assert.ok(ok, '成功应上报 complete');
+    assert.equal(ok[2].itemCount, 2);
+    assert.equal(ok[2].httpStatus, 200);
+  } finally {
+    h.close();
+  }
+
+  const empty = createHarness({
+    liveData: sampleCandidateOnlyLiveData({ subsetChampionIds: [] }),
+    fetchImpl: async () => { throw new Error('不应发起请求'); },
+  });
+  try {
+    empty.render();
+    await flushMicrotasks();
+    assert.equal(empty.fetchCalls.filter((c) => c.url.includes('champ-select-insight')).length, 0);
+    assert.doesNotMatch(empty.mountEl.textContent, /…/);
+  } finally {
+    empty.close();
+  }
+});

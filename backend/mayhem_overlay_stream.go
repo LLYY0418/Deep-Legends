@@ -28,7 +28,7 @@ const (
 
 	mayhemOverlayDefaultMaxSubscribers    = 4
 	mayhemOverlayDefaultHeartbeatInterval = 20 * time.Second
-	mayhemOverlayDefaultPollInterval      = 400 * time.Millisecond
+	mayhemOverlayDefaultPollInterval      = 150 * time.Millisecond // R326 T22：由 400ms 缩短到 150ms，Win32 窗口事件钩子成本较高，保留轮询并在 Windows 侧复用 HWND
 	mayhemOverlayMaxTrackedApps           = 64
 	mayhemOverlayMaxBenchItems            = 10
 	mayhemOverlayMaxTeamItems             = 5
@@ -61,6 +61,8 @@ type MayhemOverlayBenchChampion struct {
 	WinRate        *float64 `json:"winRate,omitempty"`
 	Rank           int      `json:"rank,omitempty"`
 	BetterThanSelf bool     `json:"betterThanSelf"`
+	// DeltaWinRate 为该候选相对当前英雄的胜率差（0..1 的差值），当前英雄未选定或无数据时省略。
+	DeltaWinRate *float64 `json:"deltaWinRate,omitempty"`
 }
 
 // MayhemOverlayDuoSynergy 描述选人右侧面板中的最佳双人协同（含展示所需名称与同源图标路径）。
@@ -100,6 +102,8 @@ type MayhemOverlayChampSelectInsight struct {
 	Patch    string                     `json:"patch"`
 	Team     *MayhemOverlayTeamStrength `json:"team"`
 	BestSwap *MayhemOverlayBestSwap     `json:"bestSwap,omitempty"`
+	// RankTotal 为参与排名的英雄总数，用于展示「第 N / 总数」，无数据时省略。
+	RankTotal int `json:"rankTotal,omitempty"`
 }
 
 // MayhemOverlayChampSelectMessage 对应 W3 §3.2 选人态 SSE 快照（type="champ-select"）。
@@ -120,6 +124,8 @@ type MayhemOverlayChampSelectMessage struct {
 	Styles           []MayhemStyle                    `json:"styles"`
 	ItemSetWritten   bool                             `json:"itemSetWritten"`
 	AutoWriteEnabled bool                             `json:"autoWriteEnabled,omitempty"`
+	// Loading 为 true 表示洞察/流派数据仍在加载，叠加窗先渲染骨架占位（R326 T22）。
+	Loading bool `json:"loading,omitempty"`
 }
 
 // MayhemOverlayInGameSettings 对应局内叠加消息中的设置子开关（预留给 T11/T14）。
@@ -268,6 +274,7 @@ type mayhemOverlayChampCache struct {
 	styles          []MayhemStyle
 	hasStyles       bool
 	activeVisible   bool
+	dataLoading     bool // 洞察/流派数据加载中，叠加窗据此渲染骨架占位（R326 T22）
 	lastChampFrame  []byte
 	lastInGameFrame []byte
 	inGameVisible   bool
@@ -308,6 +315,7 @@ type mayhemOverlayHub struct {
 	lastInGameUpdate   *MayhemInGameStateUpdate
 	cache              mayhemOverlayChampCache
 	lastAccess         time.Time
+	windowProbeSeq     uint64 // 窗口探测序号：探测启动时递增，提交前若已被后续探测超越则整帧丢弃（R326 T22）
 }
 
 var (
@@ -1276,8 +1284,32 @@ func (h *mayhemOverlayHub) evaluateChampSelect(ctx context.Context, seq uint64, 
 		teamIDs = append(teamIDs, selfID)
 	}
 
+	// R326 T22：选人阶段与海斗模式确认后立即启动窗口探测并推送骨架首帧（几何先到，洞察与流派随后补全），
+	// 不再等待 ARAMKit 洞察与流派数据加载完成。仅当确有数据要加载时才标记 loading，数据到位（或失败）后清除并再推一帧覆盖。
+	insightKey := mayhemOverlayInsightKey(teamIDs, selfID, candidateIDs)
+	wantInsight := len(teamIDs) > 0 || len(candidateIDs) > 0
+	wantStyles := panelOn && selfID > 0
+	h.mu.Lock()
+	needInsight := wantInsight && (forceRefresh || !h.cache.hasInsight || h.cache.insightKey != insightKey)
+	needStyles := wantStyles && (forceRefresh || !h.cache.hasStyles || h.cache.stylesChampID != selfID)
+	if h.evalSeq == seq && len(h.subscribers) > 0 {
+		h.cache.dataLoading = needInsight || needStyles
+	}
+	h.mu.Unlock()
+	defer func() {
+		// 兜底：无论从哪个分支退出，本轮评估拥有的 loading 标记都必须清除，避免骨架永久停留。
+		h.mu.Lock()
+		if h.evalSeq == seq {
+			h.cache.dataLoading = false
+		}
+		h.mu.Unlock()
+	}()
+	h.ensureWindowPoller()
+	h.publishChampSelectWithWindowProbe(seq)
+
 	// 1. 复用 W2 loadMayhemChampSelectInsight（按 queryKey 缓存，不重复计算）。
-	if len(teamIDs) > 0 {
+	// 全队未选人但已有候选英雄时同样请求（仅候选），让候选胜率与层级照常显示。
+	if wantInsight {
 		qKey := mayhemOverlayInsightKey(teamIDs, selfID, candidateIDs)
 		h.mu.Lock()
 		cachedInsight := !forceRefresh && h.cache.hasInsight && h.cache.insightKey == qKey
@@ -1329,7 +1361,12 @@ func (h *mayhemOverlayHub) evaluateChampSelect(ctx context.Context, seq uint64, 
 		}
 	}
 
-	// 确认海斗选人态有效后开启客户端窗口几何轮询，并立即探测一次窗口位置推首帧。
+	// 数据已就绪（或失败）：先清除 loading 再推最终帧，保证最终帧不再带骨架标记。
+	h.mu.Lock()
+	if h.evalSeq == seq {
+		h.cache.dataLoading = false
+	}
+	h.mu.Unlock()
 	h.ensureWindowPoller()
 	h.publishChampSelectWithWindowProbe(seq)
 }
@@ -1374,7 +1411,19 @@ func (h *mayhemOverlayHub) publishChampSelectWithWindowProbe(seq uint64) {
 	insight := h.cache.insight
 	hasInsight := h.cache.hasInsight
 	styles := append([]MayhemStyle(nil), h.cache.styles...)
+	// 缓存与当前阵容/英雄不匹配（切英雄、换阵容后数据尚未重新加载）时不下发旧数据，改由骨架占位等待新数据。
+	_, curSelfID, _, curCandidateIDs, _ := extractMayhemOverlayChampContext(lite)
+	if hasInsight && h.cache.insightKey != "" && h.cache.insightKey != mayhemOverlayInsightKey(mayhemOverlayTeamIDsFromLite(lite), curSelfID, curCandidateIDs) {
+		hasInsight = false
+		insight = MayhemChampSelectInsight{}
+	}
+	if !h.cache.hasStyles || h.cache.stylesChampID != curSelfID {
+		styles = nil
+	}
 	probeFn := h.probeClientWindow
+	loading := h.cache.dataLoading
+	h.windowProbeSeq++
+	probeSeq := h.windowProbeSeq
 	h.mu.Unlock()
 
 	settings := h.app.mayhemAssistSettings()
@@ -1404,8 +1453,8 @@ func (h *mayhemOverlayHub) publishChampSelectWithWindowProbe(seq uint64) {
 		win.ClientRect.Valid() && MayhemClientWindowAspectValid(win.ClientRect)
 	if !windowUsable {
 		h.mu.Lock()
-		// 与 windowUsable==true 分支保持对称守卫：忽略末连接断开或旧 evalSeq 滞后返回的探测结果。
-		if len(h.subscribers) == 0 || !h.inChampSelect || h.evalSeq != seq {
+		// 与 windowUsable==true 分支保持对称守卫：忽略末连接断开、旧 evalSeq 或已被更新探测超越的滞后结果。
+		if len(h.subscribers) == 0 || !h.inChampSelect || h.evalSeq != seq || h.windowProbeSeq != probeSeq {
 			h.mu.Unlock()
 			return
 		}
@@ -1433,13 +1482,15 @@ func (h *mayhemOverlayHub) publishChampSelectWithWindowProbe(seq uint64) {
 		h.app.isMayhemItemSetWrittenInMemory(lite.GameID, mayhemOverlaySelfChampionID(lite)),
 		settings.Effective("autoWriteItemSets"),
 	)
+	msg.Loading = loading
 	raw, err := json.Marshal(msg)
 	if err != nil {
 		return
 	}
 
 	h.mu.Lock()
-	if len(h.subscribers) == 0 || !h.inChampSelect || h.evalSeq != seq {
+	// 丢弃过期帧：探测与组装期间若已有更新的探测启动，则本帧结果作废，由更新的探测负责推送。
+	if len(h.subscribers) == 0 || !h.inChampSelect || h.evalSeq != seq || h.windowProbeSeq != probeSeq {
 		h.mu.Unlock()
 		return
 	}
@@ -1561,7 +1612,16 @@ func (h *mayhemOverlayHub) loadStyles(ctx context.Context, championID int) (Mayh
 	if fn != nil {
 		return fn(ctx, championID)
 	}
-	return h.app.championDataProvider().loadMayhemStyles(ctx, championID)
+	result, err := h.app.championDataProvider().loadMayhemStyles(ctx, championID)
+	if err != nil {
+		return result, err
+	}
+	// R326 T22：叠加窗与客户端同机，装备图标优先使用 LCU 装备目录里的真实 iconPath，其后才是 ARAMKit / Data Dragon 候选。
+	if lcuPaths := h.app.mayhemLCUItemIconPaths(ctx); len(lcuPaths) > 0 {
+		result.Styles = enrichMayhemStylesWithLCUIcons(result.Styles, lcuPaths)
+		result.Candidates = enrichMayhemStylesWithLCUIcons(result.Candidates, lcuPaths)
+	}
+	return result, nil
 }
 
 // isMayhemItemSetWrittenInMemory 只读查询内存中的自动写入记录，零磁盘 IO。
@@ -1677,6 +1737,24 @@ func extractMayhemOverlayChampContext(lite champSelectLite) (teamCells []champSe
 	return teamCells, selfID, benchIDs, benchIDs, "bench"
 }
 
+// mayhemOverlayTeamIDsFromLite 复现 evaluateChampSelect 中我方英雄 ID 的去重与顺序规则，供缓存键比对使用。
+func mayhemOverlayTeamIDsFromLite(lite champSelectLite) []int {
+	teamCells, selfID, _, _, _ := extractMayhemOverlayChampContext(lite)
+	teamIDs := make([]int, 0, mayhemOverlayMaxTeamItems)
+	seen := map[int]bool{}
+	for _, cell := range teamCells {
+		cid := mayhemOverlayCellChampionID(cell)
+		if cid > 0 && !seen[cid] && len(teamIDs) < mayhemOverlayMaxTeamItems {
+			seen[cid] = true
+			teamIDs = append(teamIDs, cid)
+		}
+	}
+	if selfID > 0 && !seen[selfID] && len(teamIDs) < mayhemOverlayMaxTeamItems {
+		teamIDs = append(teamIDs, selfID)
+	}
+	return teamIDs
+}
+
 func mayhemOverlayInsightKey(team []int, self int, candidates []int) string {
 	formatIDs := func(ids []int) string {
 		parts := make([]string, len(ids))
@@ -1777,6 +1855,9 @@ func buildMayhemOverlayChampSelectMessage(
 			entry.Tier = info.Tier
 			if info.WinRate > 0 && info.WinRate <= 1 {
 				entry.WinRate = mayhemOverlayFloatPtr(info.WinRate)
+				if hasSelfWinRate && cid != selfID {
+					entry.DeltaWinRate = mayhemOverlayFloatPtr(info.WinRate - selfWinRate)
+				}
 				if hasSelfWinRate && info.WinRate > selfWinRate+1e-6 {
 					entry.BetterThanSelf = true
 				}
@@ -1791,8 +1872,9 @@ func buildMayhemOverlayChampSelectMessage(
 	var overlayInsight *MayhemOverlayChampSelectInsight
 	if hasInsight {
 		out := &MayhemOverlayChampSelectInsight{
-			Patch: insight.Patch,
-			Team:  nil, // D10：证据不足或未满 5 人时严格保持 nil（JSON null）
+			Patch:     insight.Patch,
+			Team:      nil, // D10：证据不足或未满 5 人时严格保持 nil（JSON null）
+			RankTotal: insight.RankTotal,
 		}
 		if insight.Team != nil {
 			teamOut := &MayhemOverlayTeamStrength{

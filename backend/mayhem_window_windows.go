@@ -5,6 +5,7 @@ package main
 import (
 	"runtime"
 	"strings"
+	"sync"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -36,6 +37,7 @@ var (
 	mayhemGetPID   = mayhemUser32.NewProc("GetWindowThreadProcessId")
 	mayhemGetFG    = mayhemUser32.NewProc("GetForegroundWindow")
 	mayhemVisible  = mayhemUser32.NewProc("IsWindowVisible")
+	mayhemIsWindow = mayhemUser32.NewProc("IsWindow")
 	mayhemIconic   = mayhemUser32.NewProc("IsIconic")
 	mayhemClientRC = mayhemUser32.NewProc("GetClientRect")
 	mayhemToScreen = mayhemUser32.NewProc("ClientToScreen")
@@ -283,17 +285,54 @@ func mayhemQueryD3DFullscreen() (d3dExclusive bool, qunsKnown bool) {
 	return state == mayhemQUNSRunningD3DFullScreen, true
 }
 
+// mayhemClientHWNDCache 缓存已定位的客户端主窗口句柄（R326 T22）。
+// 选人叠加期间窗口几何每 150ms 复核一次，复用句柄可避免每轮重建 Toolhelp32 进程快照与遍历 Z 序。
+var mayhemClientHWNDCache struct {
+	mu   sync.Mutex
+	hwnd uintptr
+}
+
+func mayhemStoreClientHWND(hwnd uintptr) {
+	mayhemClientHWNDCache.mu.Lock()
+	mayhemClientHWNDCache.hwnd = hwnd
+	mayhemClientHWNDCache.mu.Unlock()
+}
+
+// mayhemCachedClientHWND 返回仍然有效的缓存句柄：窗口仍存在且类名仍为 RCLIENT；否则清空缓存返回 0。
+func mayhemCachedClientHWND() uintptr {
+	mayhemClientHWNDCache.mu.Lock()
+	hwnd := mayhemClientHWNDCache.hwnd
+	mayhemClientHWNDCache.mu.Unlock()
+	if hwnd == 0 {
+		return 0
+	}
+	if alive, _, _ := mayhemIsWindow.Call(hwnd); alive != 0 && strings.EqualFold(mayhemWindowClassName(hwnd), "RCLIENT") {
+		return hwnd
+	}
+	mayhemStoreClientHWND(0)
+	return 0
+}
+
 func nativeProbeLeagueClientWindow() (MayhemClientWindow, bool) {
-	pids, ok := mayhemProcessIDSet("LeagueClientUx.exe", "LeagueClient.exe")
-	if !ok {
-		return MayhemClientWindow{}, false
+	cached := mayhemCachedClientHWND()
+	var pids map[uint32]bool
+	if cached == 0 {
+		var ok bool
+		pids, ok = mayhemProcessIDSet("LeagueClientUx.exe", "LeagueClient.exe")
+		if !ok {
+			return MayhemClientWindow{}, false
+		}
 	}
 	var result MayhemClientWindow
 	found := false
 	withPerMonitorDPIContext(func() {
-		hwnd := mayhemLocateWindow("RCLIENT", pids, true)
+		hwnd := cached
 		if hwnd == 0 {
-			return
+			hwnd = mayhemLocateWindow("RCLIENT", pids, true)
+			if hwnd == 0 {
+				return
+			}
+			mayhemStoreClientHWND(hwnd)
 		}
 		visible, _, _ := mayhemVisible.Call(hwnd)
 		iconic, _, _ := mayhemIconic.Call(hwnd)

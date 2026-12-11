@@ -352,3 +352,151 @@ test("R325 W3 T13-4：innerWidth<=0 回退路径将物理像素 clientRect 按 d
     h.close();
   }
 });
+
+// ---------- R326 T22：装备图标解析/兜底、出门装与鞋子、候选胜率差、排名分母、骨架首帧 ----------
+
+function r326StylePayload(itemIcons, overrides = {}) {
+  return {
+    kind: "topWinRate",
+    name: "狂妄流",
+    winRate: 0.588,
+    games: 423000,
+    augments: [{ id: 1001, name: "小蜜蜂", iconPath: "/api/champion-asset?source=aramkit&path=%2Fassets%2Fbees.png", core: true }],
+    coreItems: [126697, 6676, 3031],
+    starterItems: [1055],
+    boots: [3006],
+    itemIcons,
+    ...overrides,
+  };
+}
+
+const R326_HUBRIS_LCU = "/api/image?path=%2Flol-game-data%2Fassets%2FASSETS%2FItems%2FIcons2D%2F6697_Hubris.png";
+const R326_HUBRIS_ARAMKIT = "/api/champion-asset?source=aramkit&path=%2Fassets%2Fitem%2F126697-03089e4db5e1.webp";
+
+function r326ItemNode(h, id) {
+  return h.stage.querySelector(`[data-overlay-style-kind] [data-item-id="${id}"]`);
+}
+
+test("R326 T22：装备图标按后端精确候选加载，六位模式专用 ID 不再硬拼默认路径", () => {
+  const h = createOverlayHarness();
+  try {
+    h.push(sampleChampSelectOverlayPayload({
+      styles: [r326StylePayload([
+        { id: 126697, name: "狂妄", sources: [R326_HUBRIS_LCU, R326_HUBRIS_ARAMKIT] },
+        { id: 6676, name: "收集者", sources: ["/api/image?path=%2Flol-game-data%2Fassets%2FASSETS%2FItems%2FIcons2D%2F6676_Marksman_T3_TheCollector.png"] },
+        { id: 3031, name: "无尽之刃", sources: ["/api/champion-asset?source=aramkit&path=%2Fassets%2Fitem%2F3031-1dd45a28b705.webp"] },
+        { id: 1055, name: "多兰之刃", sources: ["/api/champion-asset?source=aramkit&path=%2Fassets%2Fitem%2F1055-x.webp"] },
+        { id: 3006, name: "狂战士胫甲", sources: ["/api/champion-asset?source=aramkit&path=%2Fassets%2Fitem%2F3006-d954ceac7771.webp"] },
+      ])],
+    }));
+    const hubris = r326ItemNode(h, 126697).querySelector("img");
+    assert.equal(hubris.getAttribute("src"), R326_HUBRIS_LCU, "首选候选应是 LCU 目录里的真实路径");
+    assert.doesNotMatch(h.stage.innerHTML, /v1%2Fitems%2F126697\.png/, "六位 ID 不得出现默认拼法");
+    assert.equal(hubris.getAttribute("alt"), "", "破图不得露出 alt 文字");
+    assert.equal(r326ItemNode(h, 126697).getAttribute("title"), "狂妄");
+    assert.ok(h.stage.querySelector("[data-overlay-starter] [data-item-id=\"1055\"] img"), "应显示出门装");
+    assert.ok(h.stage.querySelector("[data-overlay-boots] [data-item-id=\"3006\"] img"), "应显示鞋子");
+  } finally {
+    h.close();
+  }
+});
+
+test("R326 T22：图标三种错误路径——首选失败回退下一候选、全部失败隐藏图片、后端无候选直接占位", () => {
+  const h = createOverlayHarness();
+  try {
+    const payload = sampleChampSelectOverlayPayload({
+      styles: [r326StylePayload([
+        { id: 126697, name: "狂妄", sources: [R326_HUBRIS_LCU, R326_HUBRIS_ARAMKIT] },
+        { id: 6676, name: "收集者", sources: ["/api/champion-asset?source=aramkit&path=%2Fassets%2Fitem%2F6676-a.webp"] },
+        { id: 3031, name: "无尽之刃", sources: [] },
+      ], { starterItems: [], boots: [] })],
+    });
+    h.push(payload);
+
+    // 路径一：LCU 返回 400 → 回退同版 ARAMKit 资源。
+    const hubrisImg = r326ItemNode(h, 126697).querySelector("img");
+    hubrisImg.dispatchEvent(new h.w.Event("error"));
+    assert.equal(hubrisImg.getAttribute("src"), R326_HUBRIS_ARAMKIT);
+    assert.equal(r326ItemNode(h, 126697).classList.contains("is-missing"), false);
+
+    // 路径二：全部候选失败 → 隐藏图片并保留等宽占位，不出现破图。
+    hubrisImg.dispatchEvent(new h.w.Event("error"));
+    assert.equal(hubrisImg.hidden, true);
+    assert.equal(hubrisImg.hasAttribute("src"), false);
+    assert.equal(r326ItemNode(h, 126697).classList.contains("is-missing"), true);
+
+    const collectorImg = r326ItemNode(h, 6676).querySelector("img");
+    collectorImg.dispatchEvent(new h.w.Event("error"));
+    assert.equal(collectorImg.hidden, true, "单候选失败后同样隐藏");
+
+    // 路径三：后端明确无候选 → 直接渲染占位，不请求任何图片。
+    const edge = r326ItemNode(h, 3031);
+    assert.equal(edge.classList.contains("is-missing"), true);
+    assert.equal(edge.querySelector("img"), null);
+
+    // 已失败的地址在下一次重绘时被跳过，不再重复请求。
+    h.push({ ...payload, selfChampionName: "虚空之女" });
+    const rerendered = r326ItemNode(h, 126697);
+    assert.equal(rerendered.classList.contains("is-missing"), true, "两个候选都已确认失败，重绘后直接占位");
+    assert.equal(rerendered.querySelector("img"), null);
+    assert.equal(h.fetchCalls.length, 0);
+  } finally {
+    h.close();
+  }
+});
+
+test("R326 T22：后端未提供装备条目时仅普通 ID 回退默认拼法，六位 ID 直接占位", () => {
+  const h = createOverlayHarness();
+  try {
+    h.push(sampleChampSelectOverlayPayload({ styles: [r326StylePayload(undefined, { starterItems: [], boots: [] })] }));
+    assert.equal(
+      r326ItemNode(h, 3031).querySelector("img").getAttribute("src"),
+      "/api/image?path=%2Flol-game-data%2Fassets%2Fv1%2Fitems%2F3031.png",
+    );
+    const hubris = r326ItemNode(h, 126697);
+    assert.equal(hubris.classList.contains("is-missing"), true);
+    assert.equal(hubris.querySelector("img"), null);
+  } finally {
+    h.close();
+  }
+});
+
+test("R326 T22：候选胜率差、排名分母与骨架首帧", () => {
+  const h = createOverlayHarness();
+  try {
+    const base = sampleChampSelectOverlayPayload();
+    h.push({
+      ...base,
+      bench: [
+        { championId: 45, name: "邪恶小法师", tier: "OP", winRate: 0.554, rank: 1, betterThanSelf: true, deltaWinRate: 0.067 },
+        { championId: 81, name: "探险家", tier: "C", winRate: 0.472, rank: 140, betterThanSelf: false, deltaWinRate: -0.015 },
+        { championId: 103, name: "九尾妖狐", tier: "A", winRate: 0.516, betterThanSelf: false },
+      ],
+      insight: { ...base.insight, rankTotal: 173 },
+    });
+    const deltas = [...h.stage.querySelectorAll("[data-overlay-bench-delta]")];
+    assert.deepEqual(deltas.map((n) => n.textContent), ["+6.7%", "-1.5%"], "只有给出差值的候选才显示，且保留符号");
+    assert.equal(deltas[0].classList.contains("is-up"), true);
+    assert.equal(deltas[1].classList.contains("is-down"), true);
+
+    const teamChips = [...h.stage.querySelectorAll("[data-overlay-team]")];
+    assert.match(teamChips[2].textContent, /#103\/173/, "队友芯片显示名次/总数");
+    assert.match(h.stage.querySelector("[data-overlay-current]").textContent, /第 103 \/ 173/, "当前英雄显示「第 N / 总数」");
+
+    // 没有排名分母时保持原样，不显示错误数值。
+    h.push(base);
+    assert.match(h.stage.querySelector("[data-overlay-current]").textContent, /排名 #103/);
+    assert.doesNotMatch(h.stage.textContent, /\/173/);
+
+    // 骨架首帧：几何已到、数据未到 → 占位块；数据到位后占位消失。
+    h.push({ ...base, loading: true, insight: undefined, styles: [], itemSetWritten: false, autoWriteEnabled: false, bench: base.bench.map(({ tier, winRate, rank, betterThanSelf, ...rest }) => rest), team: base.team.map(({ tier, winRate, rank, ...rest }) => rest) });
+    assert.ok(h.stage.querySelector("[data-overlay-skeleton=\"team\"]"), "五人齐备且洞察未到时占位团队强度");
+    assert.ok(h.stage.querySelector("[data-overlay-skeleton=\"styles\"]"), "已选英雄且流派未到时占位流派");
+    assert.ok(h.stage.querySelector("[data-overlay-skeleton=\"rate\"]"), "胜率未到时用占位点而不是「—」");
+    assert.doesNotMatch(h.stage.textContent, /…|加载|正在/, "骨架不加说明文字");
+    h.push(base);
+    assert.equal(h.stage.querySelector("[data-overlay-skeleton]"), null);
+  } finally {
+    h.close();
+  }
+});

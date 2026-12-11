@@ -412,6 +412,7 @@ var clientDiagnosticEvents = map[string]map[string]bool{
 	"live_snapshot_dropped":          {"behind_phase": true, "queued_phase_mismatch": true, "awaiting_game": true, "stale_response": true},
 	"local_request_client":           {"complete": true, "failed": true},
 	"champselect_request_client":     {"complete": true, "failed": true},
+	"mayhem_champ_select_client":     {"complete": true, "failed": true},
 	"browser_cold_requests_client":   {"sample": true},
 	"image_queue_slow":               {"loaded": true},
 	"card_image_stalled":             {"watchdog": true},
@@ -1169,6 +1170,20 @@ func (a *app) handleClientDiagnostic(w http.ResponseWriter, r *http.Request) {
 			"consecutive":      min(1000000, max(0, request.Consecutive)),
 			"suppressed":       min(1000000, max(0, request.Suppressed)),
 		})
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	// R326 T22：海斗选人洞察（C2）请求结果。只记录耗时、HTTP 状态、错误类别与返回英雄数，不记录任何阵容或账号信息。
+	if request.Event == "mayhem_champ_select_client" {
+		event["diagnostic_schema"] = 1
+		event["duration_ms"] = min(120000, max(0, request.DurationMS))
+		event["http_status"] = min(599, max(0, request.HTTPStatus))
+		event["item_count"] = min(1000, max(0, request.ItemCount))
+		switch request.ErrorKind {
+		case "none", "http", "timeout", "network", "decode":
+			event["error_kind"] = request.ErrorKind
+		}
+		a.recordDiagnostic(event)
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}

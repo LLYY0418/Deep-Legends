@@ -1,0 +1,7 @@
+[
+  {"id": 126697, "name": "狂妄", "iconPath": "/lol-game-data/assets/ASSETS/Items/Icons2D/6697_Hubris.png"},
+  {"id": 6676, "name": "收集者", "iconPath": "/lol-game-data/assets/ASSETS/Items/Icons2D/6676_Marksman_T3_TheCollector.png"},
+  {"id": 3031, "name": "无尽之刃", "iconPath": "/lol-game-data/assets/ASSETS/Items/Icons2D/3031_Marksman_T3_InfinityEdge.png"},
+  {"id": 2003, "name": "无图标条目", "iconPath": ""},
+  {"id": 0, "name": "非法 ID", "iconPath": "/lol-game-data/assets/ASSETS/Items/Icons2D/0_bad.png"}
+]

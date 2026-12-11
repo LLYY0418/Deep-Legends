@@ -106,10 +106,88 @@
     return `${Math.trunc(num)}局`;
   }
 
-  function item_icon_url(item_id) {
+  // 小于该值的装备 ID 才允许使用默认拼法（/items/<ID>.png）；六位模式专用 ID 的真实文件名与 ID 不一致，不猜图。
+  const LEGACY_ITEM_ID_LIMIT = 100000;
+  const MAX_ITEM_SOURCES = 4;
+  const ITEM_ICON_FALLBACK_ATTR = "data-icon-fallbacks";
+
+  // 已确认加载失败的同源图标地址：同一叠加页生命周期内不再重复请求，避免每次重绘都重新打到本机代理。
+  const failed_icon_urls = new Set();
+
+  function legacy_item_icon_url(item_id) {
     const id = Number(item_id);
-    if (!Number.isInteger(id) || id <= 0) return "";
+    if (!Number.isInteger(id) || id <= 0 || id >= LEGACY_ITEM_ID_LIMIT) return "";
     return `/api/image?path=${encodeURIComponent(`/lol-game-data/assets/v1/items/${id}.png`)}`;
+  }
+
+  // 解析单个装备的图标候选：优先使用后端按 LCU 装备目录 / ARAMKit / Data Dragon 给出的精确候选，
+  // 仅当后端完全没有提供该装备条目时才回退默认拼法；候选全部失败时返回空数组，由调用方渲染占位。
+  function resolve_item_icon(style, raw_id) {
+    const id = Number(raw_id);
+    if (!Number.isInteger(id) || id <= 0) return null;
+    const entry = Array.isArray(style?.itemIcons)
+      ? style.itemIcons.find((item) => Number(item?.id) === id) || null
+      : null;
+    const candidates = [];
+    if (entry && Array.isArray(entry.sources)) {
+      for (const raw of entry.sources) candidates.push(raw);
+    } else {
+      candidates.push(legacy_item_icon_url(id));
+    }
+    const sources = [];
+    for (const raw of candidates) {
+      const safe = safe_same_origin_url(raw);
+      if (!safe || failed_icon_urls.has(safe) || sources.includes(safe)) continue;
+      sources.push(safe);
+      if (sources.length >= MAX_ITEM_SOURCES) break;
+    }
+    return { id, name: String(entry?.name || "").trim(), sources };
+  }
+
+  // 装备图标：有候选时渲染 <img>（失败逐个回退，全部失败后隐藏），无候选时直接渲染等宽占位，不出现破图。
+  function render_item_icon(style, raw_id, extra_class) {
+    const resolved = resolve_item_icon(style, raw_id);
+    if (!resolved) return "";
+    const cls = `mayhem-co-item${extra_class ? ` ${extra_class}` : ""}`;
+    const label = escape_html(resolved.name || String(resolved.id));
+    if (!resolved.sources.length) {
+      return `<span class="${cls} is-missing" data-item-id="${resolved.id}" title="${label}"></span>`;
+    }
+    const [first, ...rest] = resolved.sources;
+    const fallback_attr = rest.length ? ` ${ITEM_ICON_FALLBACK_ATTR}="${escape_html(JSON.stringify(rest))}"` : ` ${ITEM_ICON_FALLBACK_ATTR}="[]"`;
+    return `<span class="${cls}" data-item-id="${resolved.id}" title="${label}"><img src="${escape_html(first)}" alt=""${fallback_attr} decoding="async"></span>`;
+  }
+
+  // 图标加载失败：记录失败地址并切换到下一个候选；候选耗尽后隐藏 <img>、给容器加 is-missing 占位。
+  function handle_item_icon_error(event) {
+    const img = event?.target;
+    if (!img || typeof img.getAttribute !== "function") return;
+    const failed = img.getAttribute("src");
+    if (failed) failed_icon_urls.add(failed);
+    let rest = [];
+    try {
+      const parsed = JSON.parse(img.getAttribute(ITEM_ICON_FALLBACK_ATTR) || "[]");
+      if (Array.isArray(parsed)) rest = parsed.filter((url) => typeof url === "string" && url && !failed_icon_urls.has(url));
+    } catch (_) {
+      rest = [];
+    }
+    const next = rest.shift();
+    if (next) {
+      img.setAttribute(ITEM_ICON_FALLBACK_ATTR, JSON.stringify(rest));
+      img.setAttribute("src", next);
+      return;
+    }
+    img.hidden = true;
+    img.removeAttribute("src");
+    img.parentElement?.classList?.add("is-missing");
+  }
+
+  function format_rank_total(rank, total) {
+    const r = Number(rank);
+    const t = Number(total);
+    if (!Number.isInteger(r) || r <= 0) return "";
+    if (Number.isInteger(t) && t >= r) return `${r}/${t}`;
+    return String(r);
   }
 
   function render_avatar(icon_url, name, size_class) {
@@ -194,9 +272,28 @@
         const pct = Math.max(0, Math.min(100, Number(bar.dataset.barWidth) || 0));
         bar.style.width = `${pct}%`;
       }
+      // 装备图标失败回退：error 事件不冒泡，逐个 <img> 绑定（严守 CSP，不用内联 onerror）。
+      for (const img of stage.querySelectorAll(`img[${ITEM_ICON_FALLBACK_ATTR}]`)) {
+        img.addEventListener("error", handle_item_icon_error);
+        // 绑定前已经失败的图片（缓存的失败结果）不会再触发 error，这里主动补一次。
+        if (img.complete === true && img.naturalWidth === 0 && img.getAttribute("src")) {
+          handle_item_icon_error({ target: img });
+        }
+      }
+    }
+
+    // 洞察/流派尚未到位的骨架态：仅用占位块表示「数据稍后到」，不加任何说明文字。
+    function render_rate_cell(rate_text, tone, is_loading) {
+      if (is_loading && rate_text === "—") return '<span class="mayhem-co-skel-dot" data-overlay-skeleton="rate"></span>';
+      return `<span class="${tone}">${escape_html(rate_text)}</span>`;
+    }
+
+    function render_skeleton_block(kind, title) {
+      return `<div class="mayhem-co-block is-skeleton" data-overlay-skeleton="${kind}"><h4 class="mayhem-co-heading">${title}</h4><div class="mayhem-co-skel-line"></div><div class="mayhem-co-skel-line is-short"></div></div>`;
     }
 
     function render_roster_html(payload) {
+      const is_loading = payload.loading === true;
       const parts = [];
       const is_bench_mode = payload.benchEnabled === true && payload.candidateSource !== "subset";
       const bench_list = is_bench_mode && Array.isArray(payload.bench)
@@ -214,8 +311,14 @@
         const is_better = item.betterThanSelf === true;
         const up_html = is_better ? '<span class="mayhem-co-up" aria-hidden="true">▲</span>' : "";
         const better_cls = is_better ? " is-better" : "";
+        // 相对当前英雄的胜率差：仅当前英雄已选定且后端给出差值时显示（涨绿跌红）。
+        const delta_num = item.deltaWinRate === null || item.deltaWinRate === undefined || item.deltaWinRate === "" ? NaN : Number(item.deltaWinRate);
+        const delta_text = Number.isFinite(delta_num) ? format_delta_pct(delta_num) : "";
+        const delta_html = delta_text
+          ? `<span class="mayhem-co-delta ${delta_num >= 0 ? "is-up" : "is-down"}" data-overlay-bench-delta>${escape_html(delta_text)}</span>`
+          : "";
         parts.push(
-          `<div class="mayhem-co-bchip${better_cls}" data-overlay-bench="${champ_id}" data-pos-x="${pos.left.toFixed(2)}" data-pos-y="${pos.top.toFixed(2)}">${tier_html}<span class="${tone}">${escape_html(rate_text)}</span>${up_html}</div>`,
+          `<div class="mayhem-co-bchip${better_cls}" data-overlay-bench="${champ_id}" data-pos-x="${pos.left.toFixed(2)}" data-pos-y="${pos.top.toFixed(2)}">${tier_html}${render_rate_cell(rate_text, tone, is_loading)}${delta_html}${up_html}</div>`,
         );
       }
 
@@ -230,12 +333,13 @@
         const rate_text = format_win_rate(member.winRate);
         const tone = tier_class(member.tier);
         const rank = Number(member.rank);
+        const rank_total = Number(payload.insight?.rankTotal);
         const rank_html = Number.isInteger(rank) && rank > 0
-          ? `<span class="mayhem-co-rank">#${rank}</span>`
+          ? `<span class="mayhem-co-rank">#${escape_html(format_rank_total(rank, rank_total))}</span>`
           : "";
         const self_cls = member.isSelf === true ? " is-self" : "";
         parts.push(
-          `<div class="mayhem-co-tchip${self_cls}" data-overlay-team="${champ_id}" data-overlay-self="${member.isSelf === true ? "true" : "false"}" data-pos-x="${pos.left.toFixed(2)}" data-pos-y="${pos.top.toFixed(2)}">${tier_html}<span class="${tone}">${escape_html(rate_text)}</span>${rank_html}</div>`,
+          `<div class="mayhem-co-tchip${self_cls}" data-overlay-team="${champ_id}" data-overlay-self="${member.isSelf === true ? "true" : "false"}" data-pos-x="${pos.left.toFixed(2)}" data-pos-y="${pos.top.toFixed(2)}">${tier_html}${render_rate_cell(rate_text, tone, is_loading)}${rank_html}</div>`,
         );
       }
       return parts.join("");
@@ -263,20 +367,26 @@
         return `${plus}<span class="mayhem-co-aug${core_cls}">${inner}</span>`;
       }).join("");
       const core_items = Array.isArray(style.coreItems) ? style.coreItems.slice(0, 3) : [];
-      const items_html = core_items.map((raw_id) => {
-        const url = item_icon_url(raw_id);
-        if (!url) return "";
-        return `<span class="mayhem-co-item"><img src="${escape_html(url)}" alt="${escape_html(String(raw_id))}" decoding="async"></span>`;
-      }).filter(Boolean).join("");
+      const items_html = core_items.map((raw_id) => render_item_icon(style, raw_id)).filter(Boolean).join("");
+      // 出门装与鞋子：同一流派的第二行，仅图标，与核心装共用同一套候选解析。
+      const starter_ids = Array.isArray(style.starterItems) ? style.starterItems.slice(0, 3) : [];
+      const boot_ids = Array.isArray(style.boots) ? style.boots.slice(0, 2) : [];
+      const starter_html = starter_ids.map((raw_id) => render_item_icon(style, raw_id)).filter(Boolean).join("");
+      const boots_html = boot_ids.map((raw_id) => render_item_icon(style, raw_id, "is-boots")).filter(Boolean).join("");
+      const extra_groups = [];
+      if (starter_html) extra_groups.push(`<span class="mayhem-co-extra-group" data-overlay-starter><span class="mayhem-co-extra-label">出门</span><span class="mayhem-co-items">${starter_html}</span></span>`);
+      if (boots_html) extra_groups.push(`<span class="mayhem-co-extra-group" data-overlay-boots><span class="mayhem-co-extra-label">鞋子</span><span class="mayhem-co-items">${boots_html}</span></span>`);
+      const extra_html = extra_groups.length ? `<div class="mayhem-co-style-extra">${extra_groups.join("")}</div>` : "";
       const arrow_html = augs_html && items_html ? '<span class="mayhem-co-sep-mark">→</span>' : "";
       const items_wrap = items_html ? `<span class="mayhem-co-items">${items_html}</span>` : "";
       const games_html = games_text ? `<span class="mayhem-co-games">${escape_html(games_text)}</span>` : "";
       const top_cls = is_top ? " is-top" : "";
       const tag_cls = is_top ? "is-top" : "is-games";
-      return `<article class="mayhem-co-style${top_cls}" data-overlay-style-kind="${kind}"><div class="mayhem-co-style-head"><span class="mayhem-co-tag ${tag_cls}">${label}</span><span class="mayhem-co-style-name">${name_html}</span><span class="mayhem-co-style-wr">${wr_html}</span></div><div class="mayhem-co-style-body">${augs_html}${arrow_html}${items_wrap}${games_html}</div></article>`;
+      return `<article class="mayhem-co-style${top_cls}" data-overlay-style-kind="${kind}"><div class="mayhem-co-style-head"><span class="mayhem-co-tag ${tag_cls}">${label}</span><span class="mayhem-co-style-name">${name_html}</span><span class="mayhem-co-style-wr">${wr_html}</span></div><div class="mayhem-co-style-body">${augs_html}${arrow_html}${items_wrap}${games_html}</div>${extra_html}</article>`;
     }
 
     function render_panel_html(payload) {
+      const is_loading = payload.loading === true;
       const blocks = [];
       const team_list = Array.isArray(payload.team) ? payload.team : [];
       const self_id = Number(payload.selfChampionId) || 0;
@@ -292,8 +402,9 @@
         const self_tier = self_member?.tier || "";
         const self_rate = format_win_rate(self_member?.winRate);
         const self_rank = Number(self_member?.rank);
-        const rank_html = Number.isInteger(self_rank) && self_rank > 0
-          ? `<span class="mayhem-co-rank">排名 #${self_rank}</span>`
+        const self_rank_text = format_rank_total(self_rank, payload.insight?.rankTotal);
+        const rank_html = self_rank_text
+          ? `<span class="mayhem-co-rank">${self_rank_text.includes("/") ? `第 ${escape_html(self_rank_text.replace("/", " / "))}` : `排名 #${escape_html(self_rank_text)}`}</span>`
           : "";
         current_body = `<div class="mayhem-co-me-head">${render_avatar(self_icon, self_name, "is-hero")}<div class="mayhem-co-me-copy"><strong class="mayhem-co-me-name">${escape_html(self_name)}</strong>${rank_html}</div><div class="mayhem-co-me-metric">${render_tier_icon(self_tier, "is-lg")}<b class="mayhem-co-me-rate ${tier_class(self_tier)}">${escape_html(self_rate)}</b></div></div>`;
       }
@@ -318,6 +429,12 @@
         const meter_html = `<div class="mayhem-co-meter"><div class="mayhem-co-meter-track"><span class="mayhem-co-meter-fill" data-bar-width="${pct_clamped.toFixed(1)}"></span></div><div class="mayhem-co-meter-scale"><span>弱</span><span>强</span></div></div>`;
         const team_body = `<div class="mayhem-co-team-row">${render_tier_icon(t_tier, "is-lg")}<div class="mayhem-co-team-val"><strong class="mayhem-co-team-label ${tier_class(t_tier)}">${escape_html(t_label)}</strong><span class="mayhem-co-team-pct">强于 <b>${pct_round}%</b> 的阵容</span></div>${meter_html}</div>${duo_html}`;
         blocks.push(`<div class="mayhem-co-block" data-overlay-team-strength><h4 class="mayhem-co-heading">团队强度</h4>${team_body}</div>`);
+      }
+
+      // 洞察尚未返回时先给团队强度占位（仅五人齐备才会有团队强度，未满五人保持空态不占位）。
+      if (is_loading && !blocks.some((html) => html.includes("data-overlay-team-strength"))
+        && team_list.filter((m) => Number(m?.championId) > 0).length >= MAX_TEAM_SLOTS) {
+        blocks.push(render_skeleton_block("team", "团队强度"));
       }
 
       // 3. 备选席 / 可选英雄更强提示
@@ -353,6 +470,11 @@
       if (style_cards || written_html) {
         const list_html = style_cards ? `<div class="mayhem-co-styles">${style_cards}</div>` : "";
         blocks.push(`<div class="mayhem-co-block" data-overlay-styles><h4 class="mayhem-co-heading">海克斯流派</h4>${list_html}${written_html}</div>`);
+      }
+
+      // 流派数据尚未返回时先占位，数据到位后由下一帧替换。
+      if (is_loading && self_id > 0 && !style_cards && !written_html) {
+        blocks.push(render_skeleton_block("styles", "海克斯流派"));
       }
 
       return `<aside class="mayhem-co-panel" data-overlay-panel aria-label="海斗选人面板">${blocks.join('<div class="mayhem-co-sep"></div>')}</aside>`;
