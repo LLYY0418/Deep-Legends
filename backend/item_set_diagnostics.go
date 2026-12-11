@@ -216,7 +216,7 @@ func (a *app) recordItemSetExportSnapshot(parent context.Context) {
 // Do not export filenames, titles, account IDs or contents, and do not delete
 // user/third-party sets just because their title happens to contain "DL".
 func readRecommendationInventory(ctx context.Context, location settingsLocation) map[string]any {
-	out := map[string]any{"scope": "disk-not-game-loaded", "files": 0, "managed_v2": 0, "legacy_uid": 0, "dl_marker_only": 0, "other": 0, "unreadable": 0, "truncated": false}
+	out := map[string]any{"scope": "disk-not-game-loaded", "files": 0, "managed_v2": 0, "legacy_uid": 0, "mayhem_managed": 0, "dl_marker_only": 0, "other": 0, "unreadable": 0, "truncated": false}
 	readDir := func(dir string, limit int) []os.DirEntry {
 		if ctx.Err() != nil {
 			out["truncated"] = true
@@ -277,6 +277,9 @@ func readRecommendationInventory(ctx context.Context, location settingsLocation)
 				key = "managed_v2"
 			} else if strings.HasPrefix(meta.UID, "deep-legends-v1-") {
 				key = "legacy_uid"
+			} else if _, _, managedMayhem := parseManagedMayhemItemSetUID(meta.UID); managedMayhem {
+				// 海斗商店方案（deep-legends-mayhem-<英雄>-<kind>）单独计数，避免混入 other；每局结束应被清空，残留即异常信号。
+				key = "mayhem_managed"
 			} else if strings.EqualFold(strings.TrimSpace(meta.StartedFrom), "DL") {
 				key = "dl_marker_only"
 			}

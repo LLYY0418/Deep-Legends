@@ -561,6 +561,8 @@
     function map_apply_error_message(status_code, body) {
       const code = String(body?.error || "").trim();
       if (status_code === 401) return "写入失败：页面会话已过期，请刷新页面";
+      // 后端校验当前不是海斗对局时返回 409 notMayhem，只给简短错误，不加口径说明。
+      if (code === "notMayhem") return "写入失败：当前不是海克斯大乱斗";
       if (status_code === 409 || code === "clientUnavailable") return "写入失败：未连接客户端";
       if (status_code === 400) return "写入失败：参数无效";
       if (status_code === 502) return "写入失败：数据读取失败";
@@ -661,7 +663,13 @@
               endpoint: "mayhem-item-sets-apply",
               championId: id,
               httpStatus: status_code,
-              errorKind: status_code === 401 ? "unauthorized" : status_code === 409 ? "client_unavailable" : "http",
+              errorKind: status_code === 401
+                ? "unauthorized"
+                : String(body?.error || "") === "notMayhem"
+                  ? "not_mayhem"
+                  : status_code === 409
+                    ? "client_unavailable"
+                    : "http",
             });
             return body;
           }

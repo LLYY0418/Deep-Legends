@@ -298,6 +298,9 @@ test('R325 T5：写入商店方案调用 C1，覆盖写入中 / 已写入（含 
         if (applyMode === '409') {
           return createJsonResponse({ error: 'clientUnavailable' }, 409);
         }
+        if (applyMode === 'notMayhem') {
+          return createJsonResponse({ error: 'notMayhem' }, 409);
+        }
         if (applyMode === '502') {
           return createJsonResponse({ error: 'upstream' }, 502);
         }
@@ -369,6 +372,14 @@ test('R325 T5：写入商店方案调用 C1，覆盖写入中 / 已写入（含 
     const err409 = h.d.querySelector('[data-mayhem-apply-status]');
     assert.equal(err409.dataset.mayhemApplyStatus, 'error');
     assert.equal(err409.textContent, '写入失败：未连接客户端');
+
+    // 2b. 409 notMayhem（后端确认当前不是海斗对局）：只显示简短错误，不带口径或免责说明
+    applyMode = 'notMayhem';
+    h.d.querySelector('[data-mayhem-apply-item-sets]').click();
+    await flushMicrotasks();
+    const errNotMayhem = h.d.querySelector('[data-mayhem-apply-status]');
+    assert.equal(errNotMayhem.dataset.mayhemApplyStatus, 'error');
+    assert.equal(errNotMayhem.textContent, '写入失败：当前不是海克斯大乱斗');
 
     // 3. 502 / 500 / 网络异常失败态
     for (const [mode, expected] of [
