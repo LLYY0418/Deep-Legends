@@ -332,6 +332,7 @@ func (a *app) runConnectedSession(ctx context.Context, client *LCUClient) error 
 				}
 				a.goSafe("connection_manager.runConnectedSession.4", func() { a.primeGameplayState(sessionCtx, client) })
 				a.triggerMayhemAutoItemSet(sessionCtx, client)
+				a.triggerMayhemStartupSweep(sessionCtx, client)
 				a.scheduleConnectionWork(sessionCtx, client, "connection_manager.watch", false, func() { a.primeWatchState(client) })
 				a.warmSGPTokens(sessionCtx, client)
 			}, func(event LCUEvent) {

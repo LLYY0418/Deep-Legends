@@ -159,6 +159,9 @@ func TestR325MayhemItemSetsApplyClientUnavailable409(t *testing.T) {
 			if req.URL.Path == "/data-store/v1/install-dir" {
 				return r325JSONResponse(http.StatusNotFound, map[string]string{"message": "missing"}), nil
 			}
+			if req.URL.Path == "/lol-gameflow/v1/session" {
+				return r325JSONResponse(http.StatusOK, r326MayhemFlow("InProgress", 880001)), nil
+			}
 			return r325JSONResponse(http.StatusNotFound, nil), nil
 		})
 		application := &app{champions: p, connected: true, lcu: client}
@@ -179,6 +182,9 @@ func TestR325MayhemItemSetsApplyClientUnavailable409(t *testing.T) {
 		client := newR325MayhemLCUClient(func(req *http.Request) (*http.Response, error) {
 			if req.URL.Path == "/data-store/v1/install-dir" {
 				return r325JSONResponse(http.StatusOK, emptyRoot), nil
+			}
+			if req.URL.Path == "/lol-gameflow/v1/session" {
+				return r325JSONResponse(http.StatusOK, r326MayhemFlow("InProgress", 880001)), nil
 			}
 			return r325JSONResponse(http.StatusNotFound, nil), nil
 		})
@@ -203,6 +209,9 @@ func TestR325MayhemItemSetsApplyTwoStylesAndTitles(t *testing.T) {
 	client := newR325MayhemLCUClient(func(req *http.Request) (*http.Response, error) {
 		if req.URL.Path == "/data-store/v1/install-dir" {
 			return r325JSONResponse(http.StatusOK, installRoot), nil
+		}
+		if req.URL.Path == "/lol-gameflow/v1/session" {
+			return r325JSONResponse(http.StatusOK, r326MayhemFlow("InProgress", 880001)), nil
 		}
 		return r325JSONResponse(http.StatusNotFound, nil), nil
 	})
@@ -329,6 +338,9 @@ func TestR325MayhemItemSetsApplySkippedNoStyle(t *testing.T) {
 		if req.URL.Path == "/data-store/v1/install-dir" {
 			return r325JSONResponse(http.StatusOK, installRoot), nil
 		}
+		if req.URL.Path == "/lol-gameflow/v1/session" {
+			return r325JSONResponse(http.StatusOK, r326MayhemFlow("InProgress", 880001)), nil
+		}
 		return r325JSONResponse(http.StatusNotFound, nil), nil
 	})
 	application := &app{champions: p, storage: &localStore{root: t.TempDir()}, connected: true, lcu: client}
@@ -388,15 +400,16 @@ func TestR325MayhemItemSetsOwnershipCleanupAndR298Coexistence(t *testing.T) {
 		if req.URL.Path == "/data-store/v1/install-dir" {
 			return r325JSONResponse(http.StatusOK, installRoot), nil
 		}
+		if req.URL.Path == "/lol-gameflow/v1/session" {
+			return r325JSONResponse(http.StatusOK, r326MayhemFlow("InProgress", 880001)), nil
+		}
 		return r325JSONResponse(http.StatusNotFound, nil), nil
 	})
 	application := &app{champions: p, storage: &localStore{root: storeDir}, connected: true, lcu: client}
 
-	// 1. 先由助手实际写入旧英雄盖伦 86（合法登记到 manifest）-> 后续写入卡莎 145 时应被清理。
-	recOld := httptest.NewRecorder()
-	application.handleMayhemItemSetsApply(recOld, httptest.NewRequest(http.MethodPost, "/api/mayhem/item-sets/apply", strings.NewReader(`{"championId":86,"kinds":["topGames"]}`)))
-	if recOld.Code != http.StatusOK {
-		t.Fatalf("seed owned champion 86 failed: status=%d body=%s", recOld.Code, recOld.Body.String())
+	// 1. 先由助手实际写入旧英雄盖伦 86（合法登记到 manifest，但不属于本局记录，模拟上一局遗留）-> 后续写入卡莎 145 时应被跨英雄清理。
+	if _, status, err := application.applyMayhemItemSets(context.Background(), client, 86, []string{"topGames"}, "manual", nil); err != nil || status != http.StatusOK {
+		t.Fatalf("seed owned champion 86 failed: status=%d err=%v", status, err)
 	}
 	oldOwnFile := filepath.Join(recDir, "deep-legends-mayhem-86-topGames.json")
 	if _, err := os.Stat(oldOwnFile); err != nil {
@@ -705,8 +718,11 @@ func TestR325MayhemItemSetsManifestOwnershipAndConflicts(t *testing.T) {
 		t.Fatalf("partial modified overwrote user file: got=%q err=%v", string(got), err)
 	}
 
-	// 2d. 写入另一英雄盖伦 86 触发跨英雄清理：
+	// 2d. 本局结束（局末统一清扫，不依赖自动写入开关）后再写入另一英雄盖伦 86：
 	// 未被修改的助手文件 topWinRate 应被清理，而被用户改过的 topGames 绝不能被删！
+	// （同局手动写入已登记进本局记录并受保护，所以跨英雄清理要等到局末才会清掉它。）
+	restarted.observeMayhemAutoItemSetEvent(context.Background(), client, LCUEvent{URI: "/lol-gameflow/v1/gameflow-phase", Data: json.RawMessage(`"None"`)})
+	waitR325MayhemIdle(t, restarted)
 	recOther := httptest.NewRecorder()
 	restarted.handleMayhemItemSetsApply(recOther, httptest.NewRequest(http.MethodPost, "/api/mayhem/item-sets/apply", strings.NewReader(`{"championId":86,"kinds":["topGames"]}`)))
 	if recOther.Code != http.StatusOK {
@@ -747,6 +763,9 @@ func TestR325MayhemItemSetsTOCTOUAndSymlinkGuards(t *testing.T) {
 			if req.URL.Path == "/data-store/v1/install-dir" {
 				return r325JSONResponse(http.StatusOK, installRoot), nil
 			}
+			if req.URL.Path == "/lol-gameflow/v1/session" {
+				return r325JSONResponse(http.StatusOK, r326MayhemFlow("InProgress", 880001)), nil
+			}
 			return r325JSONResponse(http.StatusNotFound, nil), nil
 		})
 		application := &app{champions: p, storage: &localStore{root: t.TempDir()}, connected: true, lcu: client}
@@ -770,6 +789,9 @@ func TestR325MayhemItemSetsTOCTOUAndSymlinkGuards(t *testing.T) {
 		client := newR325MayhemLCUClient(func(req *http.Request) (*http.Response, error) {
 			if req.URL.Path == "/data-store/v1/install-dir" {
 				return r325JSONResponse(http.StatusOK, installRoot), nil
+			}
+			if req.URL.Path == "/lol-gameflow/v1/session" {
+				return r325JSONResponse(http.StatusOK, r326MayhemFlow("InProgress", 880001)), nil
 			}
 			return r325JSONResponse(http.StatusNotFound, nil), nil
 		})
@@ -806,6 +828,9 @@ func TestR325MayhemItemSetsTOCTOUAndSymlinkGuards(t *testing.T) {
 		client := newR325MayhemLCUClient(func(req *http.Request) (*http.Response, error) {
 			if req.URL.Path == "/data-store/v1/install-dir" {
 				return r325JSONResponse(http.StatusOK, installRoot), nil
+			}
+			if req.URL.Path == "/lol-gameflow/v1/session" {
+				return r325JSONResponse(http.StatusOK, r326MayhemFlow("InProgress", 880001)), nil
 			}
 			return r325JSONResponse(http.StatusNotFound, nil), nil
 		})
@@ -844,6 +869,9 @@ func TestR325MayhemItemSetsUpstream502AndSingleKindPreservesSibling(t *testing.T
 	client := newR325MayhemLCUClient(func(req *http.Request) (*http.Response, error) {
 		if req.URL.Path == "/data-store/v1/install-dir" {
 			return r325JSONResponse(http.StatusOK, installRoot), nil
+		}
+		if req.URL.Path == "/lol-gameflow/v1/session" {
+			return r325JSONResponse(http.StatusOK, r326MayhemFlow("InProgress", 880001)), nil
 		}
 		return r325JSONResponse(http.StatusNotFound, nil), nil
 	})
@@ -985,6 +1013,9 @@ func TestR325MayhemItemSetsGuardBeforeDirectoryCreation(t *testing.T) {
 			if req.URL.Path == "/data-store/v1/install-dir" {
 				return r325JSONResponse(http.StatusOK, installRoot), nil
 			}
+			if req.URL.Path == "/lol-gameflow/v1/session" {
+				return r325JSONResponse(http.StatusOK, r326MayhemFlow("InProgress", 880001)), nil
+			}
 			return r325JSONResponse(http.StatusNotFound, nil), nil
 		})
 		application = &app{champions: p, storage: &localStore{root: t.TempDir()}, connected: true, lcu: client}
@@ -1023,6 +1054,9 @@ func TestR325MayhemItemSetsPartialCommitAndCleanupFailure(t *testing.T) {
 			if req.URL.Path == "/data-store/v1/install-dir" {
 				return r325JSONResponse(http.StatusOK, installRoot), nil
 			}
+			if req.URL.Path == "/lol-gameflow/v1/session" {
+				return r325JSONResponse(http.StatusOK, r326MayhemFlow("InProgress", 880001)), nil
+			}
 			return r325JSONResponse(http.StatusNotFound, nil), nil
 		})
 		application := &app{champions: p, storage: &localStore{root: t.TempDir()}, connected: true, lcu: client}
@@ -1058,6 +1092,9 @@ func TestR325MayhemItemSetsPartialCommitAndCleanupFailure(t *testing.T) {
 		client := newR325MayhemLCUClient(func(req *http.Request) (*http.Response, error) {
 			if req.URL.Path == "/data-store/v1/install-dir" {
 				return r325JSONResponse(http.StatusOK, installRoot), nil
+			}
+			if req.URL.Path == "/lol-gameflow/v1/session" {
+				return r325JSONResponse(http.StatusOK, r326MayhemFlow("InProgress", 880001)), nil
 			}
 			return r325JSONResponse(http.StatusNotFound, nil), nil
 		})
@@ -1117,6 +1154,9 @@ func TestR325MayhemItemSetsPartialCommitAndCleanupFailure(t *testing.T) {
 				if req.URL.Path == "/data-store/v1/install-dir" {
 					return r325JSONResponse(http.StatusOK, installRoot), nil
 				}
+				if req.URL.Path == "/lol-gameflow/v1/session" {
+					return r325JSONResponse(http.StatusOK, r326MayhemFlow("InProgress", 880001)), nil
+				}
 				return r325JSONResponse(http.StatusNotFound, nil), nil
 			})
 			application := &app{champions: p, storage: &localStore{root: t.TempDir()}, connected: true, lcu: client}
@@ -1161,6 +1201,9 @@ func TestR325MayhemItemSetsPartialCommitAndCleanupFailure(t *testing.T) {
 			client := newR325MayhemLCUClient(func(req *http.Request) (*http.Response, error) {
 				if req.URL.Path == "/data-store/v1/install-dir" {
 					return r325JSONResponse(http.StatusOK, installRoot), nil
+				}
+				if req.URL.Path == "/lol-gameflow/v1/session" {
+					return r325JSONResponse(http.StatusOK, r326MayhemFlow("InProgress", 880001)), nil
 				}
 				return r325JSONResponse(http.StatusNotFound, nil), nil
 			})
@@ -2603,6 +2646,9 @@ func TestR325MayhemItemSetsFallbackExclusiveSyncFailureNoResidue(t *testing.T) {
 		if req.URL.Path == "/data-store/v1/install-dir" {
 			return r325JSONResponse(http.StatusOK, installRoot), nil
 		}
+		if req.URL.Path == "/lol-gameflow/v1/session" {
+			return r325JSONResponse(http.StatusOK, r326MayhemFlow("InProgress", 880001)), nil
+		}
 		return r325JSONResponse(http.StatusNotFound, nil), nil
 	})
 	application := &app{champions: p, storage: &localStore{root: t.TempDir()}, connected: true, lcu: client}
@@ -2888,6 +2934,9 @@ func TestR325MayhemItemSetsPrivacyManifestAndStateBounds(t *testing.T) {
 	client := newR325MayhemLCUClient(func(req *http.Request) (*http.Response, error) {
 		if req.URL.Path == "/data-store/v1/install-dir" {
 			return r325JSONResponse(http.StatusOK, installRoot), nil
+		}
+		if req.URL.Path == "/lol-gameflow/v1/session" {
+			return r325JSONResponse(http.StatusOK, r326MayhemFlow("InProgress", 880001)), nil
 		}
 		return r325JSONResponse(http.StatusNotFound, nil), nil
 	})
@@ -3567,7 +3616,7 @@ func TestR325MayhemAutoWriteReconnectWindowPreservesProtection(t *testing.T) {
 		}
 	}
 
-	// 4. 随后对局结束，本局自动写入的 145 仍能被正常结束清理，且手动写入的 86 保留。
+	// 4. 随后对局结束：本局自动写入的 145 与手动写入的 86 都由局末统一清扫删除（手动写入同样登记进本局记录）。
 	application.observeMayhemAutoItemSetEvent(context.Background(), client2, LCUEvent{
 		URI:  "/lol-gameflow/v1/gameflow-phase",
 		Data: json.RawMessage(`"EndOfGame"`),
@@ -3578,8 +3627,8 @@ func TestR325MayhemAutoWriteReconnectWindowPreservesProtection(t *testing.T) {
 			t.Fatalf("ended game should still clean up auto-written %s, err=%v", f, err)
 		}
 	}
-	if _, err := os.Stat(filepath.Join(recDir, "deep-legends-mayhem-86-topGames.json")); err != nil {
-		t.Fatalf("manual-written 86 should remain after ended game cleanup: %v", err)
+	if _, err := os.Stat(filepath.Join(recDir, "deep-legends-mayhem-86-topGames.json")); !os.IsNotExist(err) {
+		t.Fatalf("manual-written 86 should be swept after ended game, err=%v", err)
 	}
 }
 
