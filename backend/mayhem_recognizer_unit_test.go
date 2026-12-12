@@ -745,17 +745,54 @@ func TestR325RecognizerStateMachineCommandsAndSelfProtection(t *testing.T) {
 		t.Fatalf("expected round 1 appear state, phase=%v events=%+v", eng.Phase(), stepAppear.StateEvents)
 	}
 
-	// 3. 连续 2 帧关闭 -> 完成第 1 轮；再次出现 -> 轮次自动递进到第 2 轮。
+	// 3. 连续 2 帧消失 -> 挂起当前第 1 轮（不自增）；同一组卡再次展开 -> 保持第 1 轮；换不同卡组后才进入第 2 轮。
 	eng.ProcessFrame(MayhemFrameInput{View: emptyView, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(460 * time.Millisecond)})
 	stepDisappear := eng.ProcessFrame(MayhemFrameInput{View: emptyView, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(540 * time.Millisecond)})
-	if eng.Phase() != MayhemPhaseIdle || eng.CompletedRounds() != 1 || len(stepDisappear.StateEvents) != 1 || stepDisappear.StateEvents[0].Visible {
-		t.Fatalf("expected disappear and completedRounds=1, phase=%v rounds=%d events=%+v", eng.Phase(), eng.CompletedRounds(), stepDisappear.StateEvents)
+	if eng.Phase() != MayhemPhaseIdle || eng.CompletedRounds() != 0 || eng.CurrentRound() != 1 || len(stepDisappear.StateEvents) != 1 || stepDisappear.StateEvents[0].Visible {
+		t.Fatalf("expected suspended disappear with completedRounds=0 round=1, phase=%v completed=%d current=%d events=%+v",
+			eng.Phase(), eng.CompletedRounds(), eng.CurrentRound(), stepDisappear.StateEvents)
 	}
 
-	eng.ProcessFrame(MayhemFrameInput{View: panelView, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(2000 * time.Millisecond)})
-	stepR2 := eng.ProcessFrame(MayhemFrameInput{View: panelView, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(2080 * time.Millisecond)})
-	if eng.Phase() != MayhemPhaseActive || len(stepR2.StateEvents) != 1 || stepR2.StateEvents[0].Round != 2 {
-		t.Fatalf("expected round 2 appear, phase=%v events=%+v", eng.Phase(), stepR2.StateEvents)
+	// 同组卡再次出现（收起再展开）：轮次保持 1，绝不递增。
+	eng.ProcessFrame(MayhemFrameInput{View: panelView, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(1200 * time.Millisecond)})
+	stepResume := eng.ProcessFrame(MayhemFrameInput{View: panelView, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(1280 * time.Millisecond)})
+	if eng.Phase() != MayhemPhaseActive || eng.CompletedRounds() != 0 || len(stepResume.StateEvents) != 1 || stepResume.StateEvents[0].Round != 1 {
+		t.Fatalf("expected same-card resume to stay on round 1, phase=%v completed=%d events=%+v",
+			eng.Phase(), eng.CompletedRounds(), stepResume.StateEvents)
+	}
+
+	// 选完关闭后出现不同三张卡（变更三槽图标与稀有度）：推进到第 2 轮。
+	eng.ProcessFrame(MayhemFrameInput{View: emptyView, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(1500 * time.Millisecond)})
+	eng.ProcessFrame(MayhemFrameInput{View: emptyView, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(1580 * time.Millisecond)})
+	panelView2 := buildSyntheticPanelFrame(rect, 3, MayhemRaritySilver, false, false, false)
+	layRound2, _ := ComputeMayhemLayout(rect, 3, 1.0, nil)
+	pix2 := make([]byte, len(panelView2.Pix))
+	copy(pix2, panelView2.Pix)
+	for sIdx := 0; sIdx < 3; sIdx++ {
+		ir := layRound2.Slots[sIdx].IconRect
+		for y := ir.Min.Y + 4; y < ir.Max.Y-4; y++ {
+			for x := ir.Min.X + 4; x < ir.Max.X-4; x++ {
+				off := (y-panelView2.Bounds.Min.Y)*panelView2.Stride + (x-panelView2.Bounds.Min.X)*4
+				if ((x + y + sIdx*7) % 5) < 2 {
+					pix2[off+0] = 40
+					pix2[off+1] = 210
+					pix2[off+2] = 240
+				} else {
+					pix2[off+0] = 20
+					pix2[off+1] = 30
+					pix2[off+2] = 45
+				}
+				pix2[off+3] = 255
+			}
+		}
+	}
+	panelView2 = MayhemPixelView{Pix: pix2, Stride: panelView2.Stride, Format: panelView2.Format, Bounds: panelView2.Bounds}
+
+	eng.ProcessFrame(MayhemFrameInput{View: panelView2, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(2000 * time.Millisecond)})
+	stepR2 := eng.ProcessFrame(MayhemFrameInput{View: panelView2, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(2080 * time.Millisecond)})
+	if eng.Phase() != MayhemPhaseActive || eng.CompletedRounds() != 1 || len(stepR2.StateEvents) != 1 || stepR2.StateEvents[0].Round != 2 {
+		t.Fatalf("expected round 2 appear after distinct cards, phase=%v completed=%d events=%+v",
+			eng.Phase(), eng.CompletedRounds(), stepR2.StateEvents)
 	}
 
 	// 4. 关闭设置开关 augmentCards=false -> 立即发出 disappear 隐藏叠加窗。

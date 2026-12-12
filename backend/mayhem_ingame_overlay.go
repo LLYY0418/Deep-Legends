@@ -54,7 +54,38 @@ const (
 	mayhemInGameWarmStageStats  = "stats"
 	mayhemInGameWarmStageNames  = "names"
 	mayhemInGameWarmStageStyles = "styles"
+
+	// mayhemInGameWindowProbeCacheTTL 为局内有效游戏窗口探测结果的短缓存时长，去掉同一轮内重复探窗。
+	mayhemInGameWindowProbeCacheTTL = 2 * time.Second
 )
+
+type mayhemInGameLockedSlot struct {
+	status    string
+	augmentID int64
+}
+
+// mayhemInGameRoundLock 锁定单局当前轮次已富化的卡片推荐结果，收起软隐藏时保留、展开同组卡直接复用；
+// 仅允许单向升级（loading/unknown -> ready；statsReady/stylesReady false -> true；空名补齐）以及重随/设置/数据更新时刷新。
+type mayhemInGameRoundLock struct {
+	valid       bool
+	gameIDHash  string
+	championID  int
+	round       int
+	settings    MayhemOverlayInGameSettings
+	dataVersion uint64
+	statsReady  bool
+	stylesReady bool
+	patch       string
+	slots       []mayhemInGameLockedSlot
+	cards       []MayhemOverlayInGameCard
+}
+
+type mayhemInGameWindowProbeCache struct {
+	valid    bool
+	gameRect MayhemRecognizerRect
+	probedAt time.Time
+	window   MayhemGameWindow
+}
 
 // mayhemInGameWarmTimeouts 允许测试覆盖各阶段预热超时，零值自动使用生产默认超时。
 type mayhemInGameWarmTimeouts struct {
@@ -650,6 +681,186 @@ func enrichMayhemInGameCards(
 	return out
 }
 
+func cloneMayhemInGameCards(src []MayhemOverlayInGameCard) []MayhemOverlayInGameCard {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make([]MayhemOverlayInGameCard, len(src))
+	for i, c := range src {
+		cp := c
+		if c.WinRate != nil {
+			cp.WinRate = mayhemOverlayFloatPtr(*c.WinRate)
+		}
+		if c.DeltaWinRate != nil {
+			cp.DeltaWinRate = mayhemOverlayFloatPtr(*c.DeltaWinRate)
+		}
+		if c.PickRate != nil {
+			cp.PickRate = mayhemOverlayFloatPtr(*c.PickRate)
+		}
+		if c.StyleFit != nil {
+			sf := *c.StyleFit
+			if len(c.StyleFit.CoreItems) > 0 {
+				sf.CoreItems = append([]int(nil), c.StyleFit.CoreItems...)
+			}
+			cp.StyleFit = &sf
+		}
+		out[i] = cp
+	}
+	return out
+}
+
+func (h *mayhemOverlayHub) cloneInGameRoundLockLocked() mayhemInGameRoundLock {
+	lock := h.inGameRoundLock
+	if !lock.valid {
+		return mayhemInGameRoundLock{}
+	}
+	if len(lock.slots) > 0 {
+		lock.slots = append([]mayhemInGameLockedSlot(nil), lock.slots...)
+	}
+	lock.cards = cloneMayhemInGameCards(lock.cards)
+	return lock
+}
+
+func (h *mayhemOverlayHub) storeInGameRoundLockLocked(
+	gameIDHash string,
+	championID int,
+	round int,
+	settings MayhemOverlayInGameSettings,
+	dataVersion uint64,
+	statsReady bool,
+	stylesReady bool,
+	patch string,
+	cards []MayhemOverlayInGameCard,
+) {
+	slots := make([]mayhemInGameLockedSlot, len(cards))
+	for i, c := range cards {
+		slots[i] = mayhemInGameLockedSlot{
+			status:    c.Status,
+			augmentID: c.AugmentID,
+		}
+	}
+	h.inGameRoundLock = mayhemInGameRoundLock{
+		valid:       true,
+		gameIDHash:  gameIDHash,
+		championID:  championID,
+		round:       round,
+		settings:    settings,
+		dataVersion: dataVersion,
+		statsReady:  statsReady,
+		stylesReady: stylesReady,
+		patch:       patch,
+		slots:       slots,
+		cards:       cloneMayhemInGameCards(cards),
+	}
+}
+
+func sameMayhemInGameLockScope(
+	lock *mayhemInGameRoundLock,
+	gameIDHash string,
+	championID int,
+	round int,
+	settings MayhemOverlayInGameSettings,
+	dataVersion uint64,
+	cardCount int,
+) bool {
+	if lock == nil || !lock.valid {
+		return false
+	}
+	return lock.gameIDHash == gameIDHash &&
+		lock.championID == championID &&
+		lock.round == round &&
+		lock.settings == settings &&
+		lock.dataVersion == dataVersion &&
+		len(lock.slots) == cardCount &&
+		len(lock.cards) == cardCount
+}
+
+// reconcileMayhemInGameLockedSlots 在同轮锁定作用域下校验各槽单向状态转移：
+// - 非 reroll 帧严禁把已 ready 槽退回 loading/unknown 或改写为其他 augmentId，也不允许 unknown 退回 loading；
+// - reroll 帧与单向升级（loading/unknown -> ready）放行并标记 slotsChanged 以触发合法重算。
+func reconcileMayhemInGameLockedSlots(
+	lock *mayhemInGameRoundLock,
+	incoming []MayhemOverlayInGameCard,
+	trigger string,
+) ([]MayhemOverlayInGameCard, bool) {
+	out := make([]MayhemOverlayInGameCard, len(incoming))
+	copy(out, incoming)
+	slotsChanged := false
+	isReroll := trigger == MayhemTriggerReroll
+	for i := range out {
+		prev := lock.slots[i]
+		cur := &out[i]
+		if !isReroll {
+			if prev.status == MayhemSlotStatusReady && prev.augmentID > 0 {
+				if cur.Status != MayhemSlotStatusReady || cur.AugmentID != prev.augmentID {
+					cur.Status = prev.status
+					cur.AugmentID = prev.augmentID
+				}
+			} else if prev.status == MayhemSlotStatusUnknown && cur.Status == MayhemSlotStatusLoading {
+				cur.Status = prev.status
+				cur.AugmentID = prev.augmentID
+			}
+		}
+		if cur.Status != prev.status || cur.AugmentID != prev.augmentID {
+			slotsChanged = true
+		}
+	}
+	return out, slotsChanged
+}
+
+func hasMissingReadyCardName(cards []MayhemOverlayInGameCard) bool {
+	for _, c := range cards {
+		if c.Status == MayhemSlotStatusReady && c.AugmentID > 0 && strings.TrimSpace(c.Name) == "" {
+			return true
+		}
+	}
+	return false
+}
+
+// backfillMayhemInGameLockedCards 在统计已锁定前提下仅执行单向补齐：
+// - 补齐此前为空的海克斯中文名；
+// - 当 stylesReady 从 false -> true 时仅回填底行 StyleFit，严禁改动已锁定的 WinRate/Tier/StageRank/Games/Recommended。
+func backfillMayhemInGameLockedCards(
+	locked []MayhemOverlayInGameCard,
+	settings MayhemOverlayInGameSettings,
+	hero *mayhemInGameHeroData,
+	fallbackStyles []MayhemStyle,
+	allowStyleFit bool,
+) []MayhemOverlayInGameCard {
+	out := cloneMayhemInGameCards(locked)
+	styles := fallbackStyles
+	if hero != nil && hero.Styles != nil {
+		styles = hero.Styles
+	}
+	bundledNames := bundledMayhemAugmentNames()
+	for i := range out {
+		card := &out[i]
+		if card.Status != MayhemSlotStatusReady || card.AugmentID <= 0 {
+			continue
+		}
+		if strings.TrimSpace(card.Name) == "" {
+			if hero != nil {
+				if name := hero.AugmentNames[card.AugmentID]; name != "" {
+					card.Name = name
+				}
+			}
+			if card.Name == "" {
+				if name := bundledNames[card.AugmentID]; name != "" {
+					card.Name = name
+				}
+			}
+		}
+		if allowStyleFit {
+			if settings.StyleFitHint {
+				card.StyleFit = lookupMayhemStyleFit(card.AugmentID, styles)
+			} else {
+				card.StyleFit = nil
+			}
+		}
+	}
+	return out
+}
+
 // resolveInGameHeroData 优先使用当前对局的完整快照或预热已交付的统计。
 func (h *mayhemOverlayHub) resolveInGameHeroData(championID int, frame mayhemInGameFrame) (*mayhemInGameHeroData, []MayhemStyle) {
 	if championID <= 0 {
@@ -1007,16 +1218,18 @@ func (h *mayhemOverlayHub) invalidateInGameDataLocked() (context.CancelFunc, cha
 	h.inGameHeroCache = nil
 	h.inGameHeroStats = nil
 	h.inGameWarmAttempts = nil
+	h.inGameRoundLock = mayhemInGameRoundLock{}
 	return h.cancelInGameWarmLocked()
 }
 
-// clearInGameRuntimeStateLocked 清空局内可见态、英雄查表缓存与最新识别事件快照，并摘除在途预热协程。
+// clearInGameRuntimeStateLocked 清空局内可见态、英雄查表缓存、轮次结果锁与最新识别事件快照，并摘除在途预热协程。
 func (h *mayhemOverlayHub) clearInGameRuntimeStateLocked() (context.CancelFunc, chan struct{}) {
 	h.cache.inGameVisible = false
 	h.cache.lastInGameFrame = nil
 	h.lastInGameUpdate = nil
 	h.inGameGameIDHash = ""
 	h.inGameFrameVersion++
+	h.inGameWindowProbeCache = mayhemInGameWindowProbeCache{}
 	return h.invalidateInGameDataLocked()
 }
 
