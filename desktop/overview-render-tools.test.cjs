@@ -235,12 +235,41 @@ test("R56 工具页状态、确认、下拉与领奖契约完整", async () => {
 	await new Promise((resolve) => setTimeout(resolve, 20));
 	assert.equal(requests.filter((request) => request === "/api/facade/apply").length, 0, "取消卸下头衔后不应发出生涯写请求");
 
+  const clearEmotesButton = w.document.querySelector('[data-facade-clear="clear-emotes"]');
+  const clearItemSetsButton = w.document.querySelector('[data-facade-clear="clear-item-sets"]');
+  assert.ok(clearItemSetsButton, "展示清理缺少清空出装方案动作");
+  assert.equal(clearEmotesButton.closest(".facade-action").nextElementSibling, clearItemSetsButton.closest(".facade-action"), "清空出装方案必须紧跟在清空表情轮盘正下方");
+  assert.equal(clearItemSetsButton.closest(".facade-action").querySelector("p"), null, "清空出装方案界面不得添加说明性文字");
+  assert.equal(clearItemSetsButton.classList.contains("button-danger"), true, "清空出装方案按钮样式应与清空表情轮盘一致");
+  clearItemSetsButton.click();
+  await new Promise((resolve) => w.requestAnimationFrame(resolve));
+  const itemSetsConfirmation = w.document.querySelector(".suite-confirm-card");
+  assert.ok(itemSetsConfirmation, "清空出装方案未打开应用内确认卡");
+  assert.equal(itemSetsConfirmation.querySelector("#suite-confirm-title")?.textContent, "清空出装方案");
+  itemSetsConfirmation.querySelector("[data-suite-confirm-cancel]").click();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(requests.filter((request) => request === "/api/facade/apply").length, 0, "取消清空出装方案后不应发出生涯写请求");
+
   const clearObjectives = w.document.querySelector('[data-facade-clear="clear-objectives"]');
   assert.equal(clearObjectives.closest(".facade-action").querySelector("p").textContent, "把当前未读任务与活动系列标记为已读，不领取奖励、不更改任务进度。");
   assert.equal(w.document.querySelector("[data-objective-diagnostics]"), null);
   const facadeWrites = [];
+  let clearItemSetsMode = "ok";
   w.fetch = (...args) => {
-    if (String(args[0]) === "/api/facade/apply") facadeWrites.push(JSON.parse(args[1].body));
+    if (String(args[0]) === "/api/facade/apply") {
+      const payload = JSON.parse(args[1].body);
+      facadeWrites.push(payload);
+      if (payload.action === "clear-item-sets") {
+        if (clearItemSetsMode === "fail") {
+          return Promise.resolve(new w.Response("未连接英雄联盟客户端", { status: 409, headers: { "Content-Type": "text/plain; charset=utf-8" } }));
+        }
+        return originalFetch(...args).then(async (res) => {
+          const data = await res.json();
+          data.clearedItemSets = { removed: 3 };
+          return new w.Response(JSON.stringify(data), { status: 200, headers: { "Content-Type": "application/json" } });
+        });
+      }
+    }
     requests.push(String(args[0]));
     return originalFetch(...args);
   };
@@ -249,6 +278,22 @@ test("R56 工具页状态、确认、下拉与领奖契约完整", async () => {
   assert.equal(w.document.querySelector(".suite-confirm-card"), null, "清空任务数量提示不应二次确认");
   assert.equal(nativeConfirmCalls, 0);
   assert.deepEqual(facadeWrites, [{ action: "clear-objectives" }], "点击清空任务数量提示应直接提交一次");
+
+  w.document.querySelector('[data-facade-clear="clear-item-sets"]').click();
+  await new Promise((resolve) => w.requestAnimationFrame(resolve));
+  const acceptItemSetsConfirm = w.document.querySelector(".suite-confirm-card [data-suite-confirm-accept]");
+  assert.ok(acceptItemSetsConfirm, "清空出装方案二次确认缺少确认按钮");
+  acceptItemSetsConfirm.click();
+  await settled();
+  assert.deepEqual(facadeWrites.at(-1), { action: "clear-item-sets" }, "确认清空出装方案后应提交 clear-item-sets 写请求");
+  assert.match(w.document.getElementById("toast")?.textContent || "", /已删除 3 个出装方案/, "清空成功后应提示删除了多少个出装方案");
+
+  clearItemSetsMode = "fail";
+  w.document.querySelector('[data-facade-clear="clear-item-sets"]').click();
+  await new Promise((resolve) => w.requestAnimationFrame(resolve));
+  w.document.querySelector(".suite-confirm-card [data-suite-confirm-accept]").click();
+  await settled();
+  assert.match(w.document.getElementById("toast")?.textContent || "", /未连接英雄联盟客户端/, "客户端不可用时应给出失败提示");
 
   w.dispatchEvent(new w.CustomEvent("deep-legends:live-disconnected"));
   assert.match(w.document.getElementById("suite-rig-root").textContent, /事件流已断开/);

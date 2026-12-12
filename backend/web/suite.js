@@ -1474,7 +1474,8 @@
 		["clear-challenges", "卸下全部勋章", "清空挑战勋章并保留旗帜和当前头衔；如果客户端无法保留头衔，本次操作会中止并提示", false, "卸下"],
         ["clear-objectives", "清空右下角任务数量提示", "把当前未读任务与活动系列标记为已读，不领取奖励、不更改任务进度。", false, "清空"],
         ["clear-emotes", "清空表情轮盘", "一次性清掉所有表情位，需要重新自行配置", false, "清空"],
-      ].map(([action, title, copy, disabled, label]) => `<div class="facade-action"><div><strong>${title}</strong><p>${copy}</p></div>${disabled ? `<span class="suite-chip">${action === "clear-objectives" ? "暂不支持" : "等级不足"}</span>` : `<button class="button ${action === "clear-emotes" ? "button-danger" : "button-secondary"}" type="button" data-facade-clear="${action}">${label}</button>`}</div>`).join("")}</div></section></div></div>`;
+        ["clear-item-sets", "清空出装方案", "", false, "清空"],
+      ].map(([action, title, copy, disabled, label]) => `<div class="facade-action"><div><strong>${title}</strong>${copy ? `<p>${copy}</p>` : ""}</div>${disabled ? `<span class="suite-chip">${action === "clear-objectives" ? "暂不支持" : "等级不足"}</span>` : `<button class="button ${action === "clear-emotes" || action === "clear-item-sets" ? "button-danger" : "button-secondary"}" type="button" data-facade-clear="${action}">${label}</button>`}</div>`).join("")}</div></section></div></div>`;
     if (roots.facade._facadeMarkup === markup && roots.facade.querySelector(".facade-controls")) return;
     const images = new Map();
     for (const image of roots.facade.querySelectorAll("img[data-queued-src]")) {
@@ -1629,9 +1630,11 @@
     roots.facade.querySelector("[data-facade-apply-chat]")?.addEventListener("click", applyFacadeIdentity);
     roots.facade.querySelector("[data-facade-save-reset]")?.addEventListener("click", saveFacadeReset);
     for (const button of roots.facade.querySelectorAll("[data-facade-clear]")) button.addEventListener("click", async () => {
+      const action = button.dataset.facadeClear;
       const label = button.closest(".facade-action")?.querySelector("strong")?.textContent || "展示清理";
-      const consequence = button.closest(".facade-action")?.querySelector("p")?.textContent || "此动作不可撤销。";
-      if (button.dataset.facadeClear === "clear-objectives" || await requestConfirmation(button, label, consequence)) await applyFacade({ action: button.dataset.facadeClear }, button.dataset.facadeClear === "clear-objectives" ? "已复核任务与活动系列的已读状态" : "生涯设置已应用");
+      const consequence = button.closest(".facade-action")?.querySelector("p")?.textContent
+        || (action === "clear-item-sets" ? "仅清除本应用写入的出装方案，保留你自建和其他软件的方案。" : "此动作不可撤销。");
+      if (action === "clear-objectives" || await requestConfirmation(button, label, consequence)) await applyFacade({ action }, action === "clear-objectives" ? "已复核任务与活动系列的已读状态" : "生涯设置已应用");
     });
   }
 
@@ -1672,6 +1675,11 @@
 	  state.facadeLoadedAt = state.facade.skinsUnavailable ? 0 : Date.now();
       hydrateFacadeDraft(true);
       renderFacade();
+      if (body.action === "clear-item-sets") {
+        const removed = Number(state.facade?.clearedItemSets?.removed ?? 0);
+        toast(`已删除 ${Number.isFinite(removed) && removed >= 0 ? removed : 0} 个出装方案`);
+        return true;
+      }
       const backgroundConfirmed = body.action !== "background" || (!state.facade.profileUnavailable && Number(state.facade.profile?.backgroundSkinId) === Number(body.skinId));
       toast(backgroundConfirmed ? success : "背景请求已提交，但客户端尚未确认所选背景，请重新读取核对");
       return backgroundConfirmed;

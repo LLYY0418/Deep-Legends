@@ -74,6 +74,7 @@ type facadeState struct {
 	Skins                    []facadeSkin             `json:"skins"`
 	LoginReset               facadeLoginResetSettings `json:"loginReset"`
 	Reason                   string                   `json:"reason,omitempty"`
+	ClearedItemSets          *clearItemSetsResult     `json:"clearedItemSets,omitempty"`
 	OmitSkins                bool                     `json:"-"`
 }
 
@@ -94,6 +95,7 @@ type facadeApplyResult struct {
 	TitleAttemptStatus  []int
 	TitleHasTitle       bool
 	TitleCandidateCount int
+	ClearedItemSets     *clearItemSetsResult
 }
 
 type facadeTitleRestoreCandidate struct {
@@ -757,9 +759,13 @@ func (a *app) handleFacadeApply(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		status := http.StatusBadGateway
 		result := "failed"
+		var clientUnavailable *mayhemClientUnavailableError
 		if errors.Is(err, errFacadeInvalid) {
 			status = http.StatusBadRequest
 			result = "invalid"
+		} else if errors.As(err, &clientUnavailable) {
+			status = http.StatusConflict
+			result = "not-connected"
 		}
 		diagnostic := facadeApplyDiagnostic(request.Action, result, applyResult)
 		var httpErr *LCUHTTPError
@@ -778,6 +784,14 @@ func (a *app) handleFacadeApply(w http.ResponseWriter, r *http.Request) {
 		diagnostic["profile_available"] = !next.ProfileUnavailable
 		diagnostic["background_confirmed"] = !next.ProfileUnavailable && next.Profile.BackgroundSkinID == request.SkinID
 	}
+	if request.Action == "clear-item-sets" && applyResult.ClearedItemSets != nil {
+		cleared := *applyResult.ClearedItemSets
+		next.ClearedItemSets = &cleared
+		diagnostic["item_sets_removed"] = cleared.Removed
+		diagnostic["item_sets_disk_removed"] = cleared.DiskRemoved
+		diagnostic["item_sets_lcu_removed"] = cleared.LCURemoved
+		diagnostic["item_sets_manifest_cleared"] = cleared.ManifestCleared
+	}
 	a.recordDiagnostic(diagnostic)
 	respondJSON(w, next)
 }
@@ -786,7 +800,7 @@ var errFacadeInvalid = errors.New("生涯操作参数无效")
 
 func facadeDiagnosticAction(action string) string {
 	switch action {
-	case "background", "chat", "rank", "login-reset", "clear-border", "clear-challenges", "clear-title", "clear-emotes", "clear-objectives":
+	case "background", "chat", "rank", "login-reset", "clear-border", "clear-challenges", "clear-title", "clear-emotes", "clear-item-sets", "clear-objectives":
 		return action
 	default:
 		return "unknown"
@@ -877,6 +891,9 @@ func (a *app) applyFacadeActionResultDetails(ctx context.Context, client *LCUCli
 		return a.writeChallengePreferences(ctx, client, map[string]any{"title": ""})
 	case "clear-emotes":
 		return facadeApplyResult{}, clearFacadeEmotes(ctx, client)
+	case "clear-item-sets":
+		cleared, err := a.clearDeepLegendsItemSets(ctx, client, current)
+		return facadeApplyResult{ClearedItemSets: &cleared}, err
 	default:
 		return facadeApplyResult{}, errFacadeInvalid
 	}

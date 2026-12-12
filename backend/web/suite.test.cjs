@@ -793,3 +793,96 @@ test("R117 facade write reentry is reported instead of silently dropped", async 
 	assert.equal(state.facadeRequestToken, 0, "身份写入重入不得推进请求 token");
 	assert.equal(state.facadeApplying, true, "重入不得动在途写入持有的锁");
 });
+
+
+test("R327 clear-item-sets sits directly below clear-emotes without extra copy and reports removed count", async () => {
+	const { JSDOM } = require("../../desktop/node_modules/jsdom");
+	const asyncAwareSource = (name) => {
+		const body = functionSource(source, name);
+		const at = source.indexOf(body);
+		return source.slice(at - 6, at) === "async " ? `async ${body}` : body;
+	};
+	const compileAsync = (name, dependencies) => {
+		const keys = Object.keys(dependencies);
+		return Function(...keys, `"use strict";\n${asyncAwareSource(name)}\nreturn ${name};`)(...keys.map((key) => dependencies[key]));
+	};
+
+	const dom = new JSDOM('<div id="facade"></div>');
+	try {
+		const root = dom.window.document.getElementById("facade");
+		const renderState = {
+			facade: {
+				connected: true,
+				summoner: { displayName: "测试玩家", summonerLevel: 600 },
+				profile: {},
+				chat: { availability: "chat", statusMessage: "", lol: {} },
+				challengeSummary: { title: null },
+				challenges: [],
+				skins: [],
+				loginReset: {},
+			},
+			facadeDraft: { hero: "", skinId: 0, ownedOnly: false, availability: "chat", statusMessage: "", queue: "RANKED_SOLO_5X5", tier: "UNRANKED", division: "I", resetStatus: false, resetRank: false },
+		};
+		const { renderFacade } = compile([
+			"rankOptions", "rankLabel",
+			"facadeTitleText", "facadeTitleFilled", "facadeChallengeSlots", "facadeVisibleSkins", "facadeFilmHTML",
+			"facadeIdentityDirty", "facadeResetDirty", "renderFacade",
+		], {
+			state: renderState,
+			roots: { facade: root },
+			escapeHTML,
+			selected: (actual, value) => (String(actual) === String(value) ? " selected" : ""),
+			checked: (value) => (value ? " checked" : ""),
+			hydrateFacadeDraft() {},
+			bindFacadeControls() {},
+			imageURL: (value) => value,
+		});
+		renderFacade();
+		const actions = [...root.querySelectorAll(".facade-actions > .facade-action")];
+		const emotesIndex = actions.findIndex((row) => row.querySelector('[data-facade-clear="clear-emotes"]'));
+		const itemSetsIndex = actions.findIndex((row) => row.querySelector('[data-facade-clear="clear-item-sets"]'));
+		assert.ok(emotesIndex >= 0, "缺少清空表情轮盘行");
+		assert.equal(itemSetsIndex, emotesIndex + 1, "清空出装方案必须位于清空表情轮盘正下方");
+		const row = actions[itemSetsIndex];
+		assert.equal(row.querySelector("strong")?.textContent, "清空出装方案");
+		assert.equal(row.querySelector("p"), null, "清空出装方案界面不得添加说明性文字");
+		const button = row.querySelector('[data-facade-clear="clear-item-sets"]');
+		assert.equal(button?.textContent, "清空");
+		assert.equal(button?.classList.contains("button-danger"), true, "按钮样式应与清空表情轮盘一致");
+	} finally {
+		dom.window.close();
+	}
+
+	const messages = [];
+	const applyState = { facadeApplying: false, facadeApplyError: "", facadeRequestToken: 0, facadeController: null, facade: null, facadeLoadedAt: 0 };
+	let nextResponse = { clearedItemSets: { removed: 4 } };
+	let shouldFail = false;
+	const requests = [];
+	const applyFacade = compileAsync("applyFacade", {
+		state: applyState,
+		toast: (message) => messages.push(message),
+		hydrateFacadeDraft() {},
+		renderFacade() {},
+		api: async (url, options) => {
+			requests.push([url, JSON.parse(options.body)]);
+			if (shouldFail) throw new Error("未连接英雄联盟客户端");
+			return nextResponse;
+		},
+	});
+
+	assert.equal(await applyFacade({ action: "clear-item-sets" }), true);
+	assert.deepEqual(requests, [["/api/facade/apply", { action: "clear-item-sets" }]]);
+	assert.deepEqual(messages, ["已删除 4 个出装方案"]);
+
+	messages.length = 0;
+	nextResponse = { clearedItemSets: { removed: 0 } };
+	assert.equal(await applyFacade({ action: "clear-item-sets" }), true);
+	assert.deepEqual(messages, ["已删除 0 个出装方案"]);
+
+	messages.length = 0;
+	shouldFail = true;
+	assert.equal(await applyFacade({ action: "clear-item-sets" }), false);
+	assert.equal(applyState.facadeApplyError, "未连接英雄联盟客户端");
+	assert.deepEqual(messages, ["未连接英雄联盟客户端"]);
+	assert.equal(applyState.facadeApplying, false, "失败后必须释放写入锁");
+});
