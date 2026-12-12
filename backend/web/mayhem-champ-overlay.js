@@ -109,64 +109,6 @@
   const MAX_ITEM_SOURCES = 4;
   const ITEM_ICON_FALLBACK_ATTR = "data-icon-fallbacks";
 
-  // 已确认加载失败的同源图标地址：同一叠加页生命周期内不再重复请求，避免每次重绘都重新打到本机代理。
-  const failed_icon_urls = new Set();
-
-  function resolve_item_icon(style, raw_id) {
-    const id = Number(raw_id);
-    if (!Number.isInteger(id) || id <= 0) return null;
-    const entry = Array.isArray(style?.itemIcons)
-      ? style.itemIcons.find((item) => Number(item?.id) === id) || null
-      : null;
-    const candidates = Array.isArray(entry?.sources) ? entry.sources : [];
-    const sources = [];
-    for (const raw of candidates) {
-      const safe = safe_same_origin_url(raw);
-      if (!safe || failed_icon_urls.has(safe) || sources.includes(safe)) continue;
-      sources.push(safe);
-      if (sources.length >= MAX_ITEM_SOURCES) break;
-    }
-    return { id, name: String(entry?.name || "").trim(), sources };
-  }
-
-  // 装备图标：有候选时渲染 <img>（失败逐个回退，全部失败后隐藏），无候选时直接渲染等宽占位，不出现破图。
-  function render_item_icon(style, raw_id, extra_class) {
-    const resolved = resolve_item_icon(style, raw_id);
-    if (!resolved) return "";
-    const cls = `mayhem-co-item${extra_class ? ` ${extra_class}` : ""}`;
-    const label = escape_html(resolved.name || String(resolved.id));
-    if (!resolved.sources.length) {
-      return `<span class="${cls} is-missing" data-item-id="${resolved.id}" title="${label}"></span>`;
-    }
-    const [first, ...rest] = resolved.sources;
-    const fallback_attr = rest.length ? ` ${ITEM_ICON_FALLBACK_ATTR}="${escape_html(JSON.stringify(rest))}"` : ` ${ITEM_ICON_FALLBACK_ATTR}="[]"`;
-    return `<span class="${cls}" data-item-id="${resolved.id}" title="${label}"><img src="${escape_html(first)}" alt=""${fallback_attr} decoding="async"></span>`;
-  }
-
-  // 图标加载失败：记录失败地址并切换到下一个候选；候选耗尽后隐藏 <img>、给容器加 is-missing 占位。
-  function handle_item_icon_error(event) {
-    const img = event?.target;
-    if (!img || typeof img.getAttribute !== "function") return;
-    const failed = img.getAttribute("src");
-    if (failed) failed_icon_urls.add(failed);
-    let rest = [];
-    try {
-      const parsed = JSON.parse(img.getAttribute(ITEM_ICON_FALLBACK_ATTR) || "[]");
-      if (Array.isArray(parsed)) rest = parsed.map(safe_same_origin_url).filter((url) => url && !failed_icon_urls.has(url));
-    } catch (_) {
-      rest = [];
-    }
-    const next = rest.shift();
-    if (next) {
-      img.setAttribute(ITEM_ICON_FALLBACK_ATTR, JSON.stringify(rest));
-      img.setAttribute("src", next);
-      return;
-    }
-    img.hidden = true;
-    img.removeAttribute("src");
-    img.parentElement?.classList?.add("is-missing");
-  }
-
   function format_rank_total(rank, total) {
     const r = Number(rank);
     const t = Number(total);
@@ -216,6 +158,64 @@
     let latest_payload = null;
     let resize_bound = false;
     let disposed = false;
+    // 实例私有的失败图标地址集合：同一次叠加窗生命周期内避免重复打到本机代理，dispose() 时清空释放。
+    const failed_icon_urls = new Set();
+
+    function resolve_item_icon(style, raw_id) {
+      const id = Number(raw_id);
+      if (!Number.isInteger(id) || id <= 0) return null;
+      const entry = Array.isArray(style?.itemIcons)
+        ? style.itemIcons.find((item) => Number(item?.id) === id) || null
+        : null;
+      const candidates = Array.isArray(entry?.sources) ? entry.sources : [];
+      const sources = [];
+      for (const raw of candidates) {
+        const safe = safe_same_origin_url(raw);
+        if (!safe || failed_icon_urls.has(safe) || sources.includes(safe)) continue;
+        sources.push(safe);
+        if (sources.length >= MAX_ITEM_SOURCES) break;
+      }
+      return { id, name: String(entry?.name || "").trim(), sources };
+    }
+
+    // 装备图标：有候选时渲染 <img>（失败逐个回退，全部失败后隐藏），无候选时直接渲染等宽占位，不出现破图。
+    function render_item_icon(style, raw_id, extra_class) {
+      const resolved = resolve_item_icon(style, raw_id);
+      if (!resolved) return "";
+      const cls = `mayhem-co-item${extra_class ? ` ${extra_class}` : ""}`;
+      const label = escape_html(resolved.name || String(resolved.id));
+      if (!resolved.sources.length) {
+        return `<span class="${cls} is-missing" data-item-id="${resolved.id}" title="${label}"></span>`;
+      }
+      const [first, ...rest] = resolved.sources;
+      const fallback_attr = rest.length ? ` ${ITEM_ICON_FALLBACK_ATTR}="${escape_html(JSON.stringify(rest))}"` : ` ${ITEM_ICON_FALLBACK_ATTR}="[]"`;
+      return `<span class="${cls}" data-item-id="${resolved.id}" title="${label}"><img src="${escape_html(first)}" alt=""${fallback_attr} decoding="async"></span>`;
+    }
+
+    // 图标加载失败：记录失败地址并切换到下一个候选；候选耗尽后隐藏 <img>、给容器加 is-missing 占位。
+    function handle_item_icon_error(event) {
+      if (disposed) return;
+      const img = event?.target;
+      if (!img || typeof img.getAttribute !== "function") return;
+      const failed = img.getAttribute("src");
+      if (failed) failed_icon_urls.add(failed);
+      let rest = [];
+      try {
+        const parsed = JSON.parse(img.getAttribute(ITEM_ICON_FALLBACK_ATTR) || "[]");
+        if (Array.isArray(parsed)) rest = parsed.map(safe_same_origin_url).filter((url) => url && !failed_icon_urls.has(url));
+      } catch (_) {
+        rest = [];
+      }
+      const next = rest.shift();
+      if (next) {
+        img.setAttribute(ITEM_ICON_FALLBACK_ATTR, JSON.stringify(rest));
+        img.setAttribute("src", next);
+        return;
+      }
+      img.hidden = true;
+      img.removeAttribute("src");
+      img.parentElement?.classList?.add("is-missing");
+    }
 
     function resolve_stage() {
       if (stage_el && stage_el.isConnected) return stage_el;
@@ -547,6 +547,8 @@
         resize_bound = false;
         root.removeEventListener("resize", on_resize);
       }
+      latest_payload = null;
+      failed_icon_urls.clear();
       clear_stage();
     }
 

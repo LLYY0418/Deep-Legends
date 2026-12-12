@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/url"
+	"path"
 	"strconv"
 	"strings"
 	"sync"
@@ -58,12 +59,22 @@ func mayhemStyleItemIDs(st MayhemStyle) []int {
 	return ids
 }
 
+// mayhemLCUItemIconPath 校验并清洗 LCU 装备图标路径，与 handleImage 保持一致的 path.Clean 和 sanitizeClientImagePath 规则：
+// 仅接受以 /lol-game-data/assets/ 开头的规范路径，拒绝含 ".."、反斜杠、冗余斜杠、控制字符、查询串、绝对 URL 或本地绝对路径的输入。
 func mayhemLCUItemIconPath(raw string) string {
-	clean := sanitizeAssetPath(raw)
-	if !strings.HasPrefix(strings.ToLower(clean), "/lol-game-data/assets/") {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.ContainsAny(trimmed, "\\?#\r\n\t\x00") || strings.Contains(trimmed, "..") {
 		return ""
 	}
-	return clean
+	cleaned := path.Clean(trimmed)
+	if cleaned != trimmed {
+		return ""
+	}
+	safe := sanitizeClientImagePath(cleaned)
+	if safe == "" || !strings.HasPrefix(strings.ToLower(safe), "/lol-game-data/assets/") {
+		return ""
+	}
+	return safe
 }
 
 // mayhemLCUItemIconURL 把 LCU 目录里的真实 iconPath 转为同源图片代理地址；路径非法返回空串。

@@ -530,3 +530,46 @@ test("R326 T22：候选胜率差、排名分母与骨架首帧", () => {
     h.close();
   }
 });
+
+test("R326 T22：failed_icon_urls 归属实例内部，实例间隔离且 dispose() 清空并阻止滞后写入", () => {
+  const h = createOverlayHarness();
+  try {
+    const api = h.w.deepLegendsMayhemChampOverlay;
+    const instA = api.create(h.w);
+    const instB = api.create(h.w);
+    const payload = sampleChampSelectOverlayPayload({
+      styles: [r326StylePayload([
+        { id: 126697, name: "狂妄", sources: [R326_HUBRIS_LCU, R326_HUBRIS_ARAMKIT] },
+      ], { coreItems: [126697], starterItems: [], boots: [] })],
+    });
+
+    // 实例 A 触发首选图标失败，重绘后实例 A 跳过已失败 URL。
+    instA.render(payload);
+    const imgA = r326ItemNode(h, 126697).querySelector("img");
+    assert.equal(imgA.getAttribute("src"), R326_HUBRIS_LCU);
+    imgA.dispatchEvent(new h.w.Event("error"));
+    assert.equal(imgA.getAttribute("src"), R326_HUBRIS_ARAMKIT);
+
+    instA.render(payload);
+    assert.equal(r326ItemNode(h, 126697).querySelector("img").getAttribute("src"), R326_HUBRIS_ARAMKIT, "实例 A 重绘应跳过本实例已失败 URL");
+
+    // 实例 B 不受实例 A 失败集合污染，仍优先尝试 R326_HUBRIS_LCU。
+    instB.render(payload);
+    assert.equal(r326ItemNode(h, 126697).querySelector("img").getAttribute("src"), R326_HUBRIS_LCU, "实例 B 必须拥有独立 failed_icon_urls");
+
+    // dispose() 清空实例内 failed_icon_urls 并清空舞台，滞后 error 事件不再生效。
+    instA.dispose();
+    assert.equal(h.stage.hidden, true);
+    assert.equal(h.stage.innerHTML, "");
+    assert.doesNotThrow(() => imgA.dispatchEvent(new h.w.Event("error")));
+    instB.dispose();
+
+    // 结构护栏：failed_icon_urls 位于 create_instance 内部，且 dispose() 显式调用 clear()。
+    const factoryIdx = overlayJS.indexOf("function create_instance(root)");
+    const setIdx = overlayJS.indexOf("const failed_icon_urls = new Set()");
+    assert.ok(factoryIdx > 0 && setIdx > factoryIdx, "failed_icon_urls 必须定义在 create_instance 内部而非模块全局");
+    assert.match(overlayJS, /function dispose\(\)\s*\{[\s\S]*?failed_icon_urls\.clear\(\);/, "dispose() 必须清空 failed_icon_urls");
+  } finally {
+    h.close();
+  }
+});

@@ -28,10 +28,13 @@ const (
 
 	mayhemOverlayDefaultMaxSubscribers    = 4
 	mayhemOverlayDefaultHeartbeatInterval = 20 * time.Second
-	mayhemOverlayDefaultPollInterval      = 150 * time.Millisecond // R326 T22：由 400ms 缩短到 150ms，Win32 窗口事件钩子成本较高，保留轮询并在 Windows 侧复用 HWND
-	mayhemOverlayMaxTrackedApps           = 64
-	mayhemOverlayMaxBenchItems            = 10
-	mayhemOverlayMaxTeamItems             = 5
+	// R326 T22（D9）：保留 150ms 定时轮询 + Windows 侧经严格校验的 HWND 缓存，不改用 Win32 SetWinEventHook 事件钩子。
+	// 原因：缺少 Windows 真机环境验证事件钩子的消息泵生命周期、最小化/还原边界与反作弊风险，改动风险过高。
+	// 延迟预期：窗口移动、缩放、最小化或还原的探测延迟在 0–150ms（平均约 75ms）；缓存命中时走单句柄 O(1) 只读查询。
+	mayhemOverlayDefaultPollInterval = 150 * time.Millisecond
+	mayhemOverlayMaxTrackedApps      = 64
+	mayhemOverlayMaxBenchItems       = 10
+	mayhemOverlayMaxTeamItems        = 5
 )
 
 // MayhemOverlayChampSelectSettings 对应选人叠加消息中的设置开关快照。
@@ -260,24 +263,25 @@ func marshalMayhemOverlayHide(target string, destroy bool) []byte {
 
 // mayhemOverlayChampCache 缓存单局海斗选人态已聚合的数据，避免窗口轮询和相同阵容重复计算。
 type mayhemOverlayChampCache struct {
-	client          *LCUClient
-	gameID          int64
-	flowConfirmed   bool
-	flowChecked     bool
-	flowSession     lcuGameflowSession
-	lite            champSelectLite
-	hasLite         bool
-	insightKey      string
-	insight         MayhemChampSelectInsight
-	hasInsight      bool
-	stylesChampID   int
-	styles          []MayhemStyle
-	hasStyles       bool
-	activeVisible   bool
-	dataLoading     bool // 洞察/流派数据加载中，叠加窗据此渲染骨架占位（R326 T22）
-	lastChampFrame  []byte
-	lastInGameFrame []byte
-	inGameVisible   bool
+	client           *LCUClient
+	gameID           int64
+	flowConfirmed    bool
+	flowChecked      bool
+	flowSession      lcuGameflowSession
+	lite             champSelectLite
+	hasLite          bool
+	insightKey       string
+	insight          MayhemChampSelectInsight
+	hasInsight       bool
+	stylesChampID    int
+	styles           []MayhemStyle
+	hasStyles        bool
+	activeVisible    bool
+	dataLoadingSeq   uint64 // 正在加载洞察/流派数据的评估序号；非 0 且等于当前 evalSeq 时渲染骨架占位（R326 T22）
+	lastChampLoading bool   // 最近推送的选人可见帧是否带 loading 骨架标记，用于提前返回时及时解除骨架滞留
+	lastChampFrame   []byte
+	lastInGameFrame  []byte
+	inGameVisible    bool
 }
 
 // mayhemOverlayHub 按 *app 维护叠加窗 SSE 订阅者、选人态聚合缓存、客户端窗口轮询与事件桥接。
@@ -1070,6 +1074,8 @@ func (h *mayhemOverlayHub) resetChampDataCacheLocked() {
 	h.cache.stylesChampID = 0
 	h.cache.styles = nil
 	h.cache.hasStyles = false
+	h.cache.dataLoadingSeq = 0
+	h.cache.lastChampLoading = false
 }
 
 func (h *mayhemOverlayHub) leaveChampSelect() {
@@ -1089,6 +1095,7 @@ func (h *mayhemOverlayHub) hideAndStopChampSelect(destroy bool, forceBroadcast b
 	h.pollCancel, h.pollDone = nil, nil
 	if destroy {
 		h.evalSeq++
+		h.cache.dataLoadingSeq = 0
 		if h.evalCancel != nil {
 			h.evalCancel()
 			h.evalCancel = nil
@@ -1096,6 +1103,7 @@ func (h *mayhemOverlayHub) hideAndStopChampSelect(destroy bool, forceBroadcast b
 	}
 	hadOverlay := forceBroadcast || h.cache.activeVisible || len(h.cache.lastChampFrame) > 0
 	h.cache.activeVisible = false
+	h.cache.lastChampLoading = false
 	if destroy {
 		h.cache.lastChampFrame = nil
 	} else if hadOverlay {
@@ -1166,6 +1174,8 @@ func (h *mayhemOverlayHub) triggerSync(forceRefresh bool) {
 	}
 	h.evalSeq++
 	seq := h.evalSeq
+	// 新一轮评估启动即作废旧序号的骨架加载态，避免旧轮次被抢占后滞留 loading。
+	h.cache.dataLoadingSeq = 0
 	if h.evalCancel != nil {
 		h.evalCancel()
 	}
@@ -1201,7 +1211,30 @@ func (h *mayhemOverlayHub) isCurrentEval(seq uint64) bool {
 
 // evaluateChampSelect 校验阶段、开关、海斗模式并复用 W2 选人数据组装最新叠加快照。
 func (h *mayhemOverlayHub) evaluateChampSelect(ctx context.Context, seq uint64, forceRefresh bool) {
-	if !h.isCurrentEval(seq) || ctx.Err() != nil {
+	completed := false
+	defer func() {
+		// 无论从入口、任意提前返回（如 phase 为空、!hasLite、confirmMayhemMatch 瞬时失败）还是中途取消退出，
+		// 只要当前序号仍有效或仍持有 dataLoadingSeq，都必须清零；若屏幕仍停留在上一轮推送的骨架帧，立即补推非 loading 帧撤除骨架。
+		h.mu.Lock()
+		if h.cache.dataLoadingSeq == seq || h.evalSeq == seq {
+			h.cache.dataLoadingSeq = 0
+		}
+		needFlushSkeleton := !completed && h.evalSeq == seq && h.cache.activeVisible && h.cache.lastChampLoading &&
+			len(h.subscribers) > 0 && h.inChampSelect && h.cache.hasLite && h.cache.flowConfirmed
+		h.mu.Unlock()
+		if needFlushSkeleton {
+			h.publishChampSelectWithWindowProbe(seq)
+		}
+	}()
+
+	// 入口处复核当前序号并复位可能残留的 dataLoadingSeq，避免被抢占轮次遗留骨架状态。
+	h.mu.Lock()
+	entryCurrent := h.evalSeq == seq && len(h.subscribers) > 0
+	if entryCurrent {
+		h.cache.dataLoadingSeq = 0
+	}
+	h.mu.Unlock()
+	if !entryCurrent || ctx.Err() != nil {
 		return
 	}
 	settings := h.app.mayhemAssistSettings()
@@ -1211,6 +1244,8 @@ func (h *mayhemOverlayHub) evaluateChampSelect(ctx context.Context, seq uint64, 
 		h.mu.Lock()
 		needBroadcast := h.cache.activeVisible || len(h.cache.lastChampFrame) > 0
 		h.cache.activeVisible = false
+		h.cache.dataLoadingSeq = 0
+		h.cache.lastChampLoading = false
 		h.cache.lastChampFrame = nil
 		h.mu.Unlock()
 		if needBroadcast {
@@ -1234,12 +1269,14 @@ func (h *mayhemOverlayHub) evaluateChampSelect(ctx context.Context, seq uint64, 
 		if phase != "" {
 			h.leaveChampSelect()
 		}
+		// phase 为空提前返回时由顶部 defer 清零 dataLoadingSeq，并在必要时刷新撤除滞留骨架帧。
 		return
 	}
 
 	// 获取当前选人态 lite：优先使用事件缓存，其次读 a.champLite，最后只读 GET /lol-champ-select/v1/session。
 	lite, hasLite, sessionQueueID := h.resolveChampSelectLite(ctx, client, forceRefresh)
 	if !h.isCurrentEval(seq) || !hasLite {
+		// !hasLite 提前返回时由顶部 defer 清零 dataLoadingSeq，并在必要时刷新撤除滞留骨架帧。
 		return
 	}
 
@@ -1249,6 +1286,7 @@ func (h *mayhemOverlayHub) evaluateChampSelect(ctx context.Context, seq uint64, 
 		return
 	}
 	if !ok {
+		// 瞬时校验失败提前返回时由顶部 defer 清零 dataLoadingSeq，并在必要时刷新撤除滞留骨架帧。
 		return
 	}
 	if !confirmed {
@@ -1285,7 +1323,7 @@ func (h *mayhemOverlayHub) evaluateChampSelect(ctx context.Context, seq uint64, 
 	}
 
 	// R326 T22：选人阶段与海斗模式确认后立即启动窗口探测并推送骨架首帧（几何先到，洞察与流派随后补全），
-	// 不再等待 ARAMKit 洞察与流派数据加载完成。仅当确有数据要加载时才标记 loading，数据到位（或失败）后清除并再推一帧覆盖。
+	// 不再等待 ARAMKit 洞察与流派数据加载完成。仅当确有数据要加载时才用当前序号标记 dataLoadingSeq，数据到位（或失败）后清零并再推一帧覆盖。
 	insightKey := mayhemOverlayInsightKey(teamIDs, selfID, candidateIDs)
 	wantInsight := len(teamIDs) > 0 || len(candidateIDs) > 0
 	wantStyles := panelOn && selfID > 0
@@ -1293,17 +1331,13 @@ func (h *mayhemOverlayHub) evaluateChampSelect(ctx context.Context, seq uint64, 
 	needInsight := wantInsight && (forceRefresh || !h.cache.hasInsight || h.cache.insightKey != insightKey)
 	needStyles := wantStyles && (forceRefresh || !h.cache.hasStyles || h.cache.stylesChampID != selfID)
 	if h.evalSeq == seq && len(h.subscribers) > 0 {
-		h.cache.dataLoading = needInsight || needStyles
+		if needInsight || needStyles {
+			h.cache.dataLoadingSeq = seq
+		} else {
+			h.cache.dataLoadingSeq = 0
+		}
 	}
 	h.mu.Unlock()
-	defer func() {
-		// 兜底：无论从哪个分支退出，本轮评估拥有的 loading 标记都必须清除，避免骨架永久停留。
-		h.mu.Lock()
-		if h.evalSeq == seq {
-			h.cache.dataLoading = false
-		}
-		h.mu.Unlock()
-	}()
 	h.ensureWindowPoller()
 	h.publishChampSelectWithWindowProbe(seq)
 
@@ -1361,14 +1395,15 @@ func (h *mayhemOverlayHub) evaluateChampSelect(ctx context.Context, seq uint64, 
 		}
 	}
 
-	// 数据已就绪（或失败）：先清除 loading 再推最终帧，保证最终帧不再带骨架标记。
+	// 数据已就绪（或失败）：先清零 dataLoadingSeq 再推最终帧，保证最终帧不再带骨架标记。
 	h.mu.Lock()
-	if h.evalSeq == seq {
-		h.cache.dataLoading = false
+	if h.cache.dataLoadingSeq == seq || h.evalSeq == seq {
+		h.cache.dataLoadingSeq = 0
 	}
 	h.mu.Unlock()
 	h.ensureWindowPoller()
 	h.publishChampSelectWithWindowProbe(seq)
+	completed = true
 }
 
 // pollWindowTick 在轮询协程内执行，严禁内部等待 pollDone；返回 false 表示轮询协程应立即退出。
@@ -1390,6 +1425,8 @@ func (h *mayhemOverlayHub) pollWindowTick() bool {
 		}
 		needBroadcast := h.cache.activeVisible || len(h.cache.lastChampFrame) > 0
 		h.cache.activeVisible = false
+		h.cache.dataLoadingSeq = 0
+		h.cache.lastChampLoading = false
 		h.cache.lastChampFrame = nil
 		h.mu.Unlock()
 		if needBroadcast {
@@ -1421,7 +1458,8 @@ func (h *mayhemOverlayHub) publishChampSelectWithWindowProbe(seq uint64) {
 		styles = nil
 	}
 	probeFn := h.probeClientWindow
-	loading := h.cache.dataLoading
+	// 仅当 dataLoadingSeq 非 0 且精确匹配当前评估序号时才下发 loading，杜绝旧轮次滞留骨架。
+	loading := h.cache.dataLoadingSeq != 0 && h.cache.dataLoadingSeq == seq
 	h.windowProbeSeq++
 	probeSeq := h.windowProbeSeq
 	h.mu.Unlock()
@@ -1437,6 +1475,8 @@ func (h *mayhemOverlayHub) publishChampSelectWithWindowProbe(seq uint64) {
 		}
 		needBroadcast := h.cache.activeVisible || len(h.cache.lastChampFrame) > 0
 		h.cache.activeVisible = false
+		h.cache.dataLoadingSeq = 0
+		h.cache.lastChampLoading = false
 		h.cache.lastChampFrame = nil
 		h.mu.Unlock()
 		if needBroadcast {
@@ -1460,6 +1500,7 @@ func (h *mayhemOverlayHub) publishChampSelectWithWindowProbe(seq uint64) {
 		}
 		wasVisible := h.cache.activeVisible
 		h.cache.activeVisible = false
+		h.cache.lastChampLoading = false
 		hideFrame := marshalMayhemOverlayHide(mayhemOverlayTargetChampSelect, false)
 		same := string(h.cache.lastChampFrame) == string(hideFrame)
 		if wasVisible || !same {
@@ -1501,6 +1542,7 @@ func (h *mayhemOverlayHub) publishChampSelectWithWindowProbe(seq uint64) {
 		return
 	}
 	h.cache.activeVisible = true
+	h.cache.lastChampLoading = loading
 	h.cache.lastChampFrame = raw
 	// 缓存与订阅队列按同一顺序更新，避免较慢的可见帧覆盖更新的隐藏帧。
 	for sub := range h.subscribers {

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -652,5 +653,395 @@ func TestR326T22MayhemChampSelectClientDiagnosticWhitelist(t *testing.T) {
 	}
 	if strings.Contains(string(raw), "PRIVATE-") {
 		t.Fatal("诊断不得落入未登记字段")
+	}
+}
+
+func TestR326T22MayhemWindowClientHWNDCacheRules(t *testing.T) {
+	t.Run("平台无关纯函数准确区分可缓存主窗与需失效窗口", func(t *testing.T) {
+		cases := []struct {
+			name      string
+			state     mayhemClientWindowCacheState
+			cacheable bool
+		}{
+			{
+				name:      "可见非空 RCLIENT 主窗允许缓存",
+				state:     mayhemClientWindowCacheState{Alive: true, PIDMatch: true, ClassName: "RCLIENT", Visible: true, Minimized: false, HasClientArea: true},
+				cacheable: true,
+			},
+			{
+				name:      "小写类名 rclient 的可见非空主窗允许缓存",
+				state:     mayhemClientWindowCacheState{Alive: true, PIDMatch: true, ClassName: "rclient", Visible: true, Minimized: false, HasClientArea: true},
+				cacheable: true,
+			},
+			{
+				name:      "IsIconic 最小化主窗即使客户区为 0 也允许缓存",
+				state:     mayhemClientWindowCacheState{Alive: true, PIDMatch: true, ClassName: "RCLIENT", Visible: true, Minimized: true, HasClientArea: false},
+				cacheable: true,
+			},
+			{
+				name:      "IsIconic 且不可见的主窗仍属于最小化主窗允许缓存",
+				state:     mayhemClientWindowCacheState{Alive: true, PIDMatch: true, ClassName: "RCLIENT", Visible: false, Minimized: true, HasClientArea: false},
+				cacheable: true,
+			},
+			{
+				name:      "0x0 隐藏 RCLIENT 辅助窗禁止缓存",
+				state:     mayhemClientWindowCacheState{Alive: true, PIDMatch: true, ClassName: "RCLIENT", Visible: false, Minimized: false, HasClientArea: false},
+				cacheable: false,
+			},
+			{
+				name:      "不可见且未最小化即使客户区非空也禁止缓存并触发失效",
+				state:     mayhemClientWindowCacheState{Alive: true, PIDMatch: true, ClassName: "RCLIENT", Visible: false, Minimized: false, HasClientArea: true},
+				cacheable: false,
+			},
+			{
+				name:      "可见未最小化但客户区为 0 禁止缓存并触发失效",
+				state:     mayhemClientWindowCacheState{Alive: true, PIDMatch: true, ClassName: "RCLIENT", Visible: true, Minimized: false, HasClientArea: false},
+				cacheable: false,
+			},
+			{
+				name:      "IsWindow 为假已销毁窗口必须失效",
+				state:     mayhemClientWindowCacheState{Alive: false, PIDMatch: true, ClassName: "RCLIENT", Visible: true, Minimized: false, HasClientArea: true},
+				cacheable: false,
+			},
+			{
+				name:      "PID 不匹配必须失效",
+				state:     mayhemClientWindowCacheState{Alive: true, PIDMatch: false, ClassName: "RCLIENT", Visible: true, Minimized: false, HasClientArea: true},
+				cacheable: false,
+			},
+			{
+				name:      "类名不是 RCLIENT 必须失效",
+				state:     mayhemClientWindowCacheState{Alive: true, PIDMatch: true, ClassName: "Chrome_WidgetWin_1", Visible: true, Minimized: false, HasClientArea: true},
+				cacheable: false,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				if got := isMayhemClientWindowCacheable(tc.state); got != tc.cacheable {
+					t.Fatalf("isMayhemClientWindowCacheable(%+v) = %v, want %v", tc.state, got, tc.cacheable)
+				}
+				if got := shouldInvalidateMayhemClientHWNDCache(tc.state); got != !tc.cacheable {
+					t.Fatalf("shouldInvalidateMayhemClientHWNDCache(%+v) = %v, want %v", tc.state, got, !tc.cacheable)
+				}
+			})
+		}
+	})
+
+	t.Run("命中隐藏 0x0 窗不写缓存_还原与各类失效均能重新查找主窗", func(t *testing.T) {
+		var cache mayhemClientWindowCache
+		visibleMain := mayhemClientWindowCacheState{Alive: true, PIDMatch: true, ClassName: "RCLIENT", Visible: true, HasClientArea: true}
+		minimizedMain := mayhemClientWindowCacheState{Alive: true, PIDMatch: true, ClassName: "RCLIENT", Visible: true, Minimized: true, HasClientArea: false}
+		hiddenZero := mayhemClientWindowCacheState{Alive: true, PIDMatch: true, ClassName: "RCLIENT", Visible: false, Minimized: false, HasClientArea: false}
+
+		// 1. 首次定位命中 0x0 隐藏窗口：绝不写入缓存。
+		var locateCalls atomic.Int32
+		hwnd, _, fromCache, ok := cache.resolve(
+			func(uintptr, uint32) (mayhemClientWindowCacheState, bool) {
+				t.Fatal("缓存为空时不应调用 inspectCached")
+				return mayhemClientWindowCacheState{}, false
+			},
+			func() (uintptr, uint32, mayhemClientWindowCacheState, bool) {
+				locateCalls.Add(1)
+				return 0x1001, 4200, hiddenZero, true
+			},
+		)
+		if !ok || fromCache || hwnd != 0x1001 || locateCalls.Load() != 1 {
+			t.Fatalf("隐藏窗定位结果异常: hwnd=%#x fromCache=%v ok=%v locateCalls=%d", hwnd, fromCache, ok, locateCalls.Load())
+		}
+		if gotHWND, gotPID := cache.load(); gotHWND != 0 || gotPID != 0 {
+			t.Fatalf("0x0 隐藏窗口绝不得进入缓存: hwnd=%#x pid=%d", gotHWND, gotPID)
+		}
+
+		// 2. 客户端还原后再次探测：重新定位到可见主窗并写入缓存。
+		hwnd, _, fromCache, ok = cache.resolve(
+			func(uintptr, uint32) (mayhemClientWindowCacheState, bool) {
+				t.Fatal("隐藏窗未入缓存，不应走缓存分支")
+				return mayhemClientWindowCacheState{}, false
+			},
+			func() (uintptr, uint32, mayhemClientWindowCacheState, bool) {
+				locateCalls.Add(1)
+				return 0x2002, 4200, visibleMain, true
+			},
+		)
+		if !ok || fromCache || hwnd != 0x2002 || locateCalls.Load() != 2 {
+			t.Fatalf("还原后应定位到新主窗: hwnd=%#x fromCache=%v ok=%v locateCalls=%d", hwnd, fromCache, ok, locateCalls.Load())
+		}
+		if gotHWND, gotPID := cache.load(); gotHWND != 0x2002 || gotPID != 4200 {
+			t.Fatalf("可见非空主窗应写入缓存: hwnd=%#x pid=%d", gotHWND, gotPID)
+		}
+
+		// 3. 最小化到任务栏（IsIconic=true，客户区为 0）：命中缓存且不重查。
+		hwnd, _, fromCache, ok = cache.resolve(
+			func(h uintptr, p uint32) (mayhemClientWindowCacheState, bool) {
+				if h != 0x2002 || p != 4200 {
+					t.Fatalf("unexpected cached pair: %#x %d", h, p)
+				}
+				return minimizedMain, true
+			},
+			func() (uintptr, uint32, mayhemClientWindowCacheState, bool) {
+				t.Fatal("IsIconic 主窗命中缓存时不应重查")
+				return 0, 0, mayhemClientWindowCacheState{}, false
+			},
+		)
+		if !ok || !fromCache || hwnd != 0x2002 {
+			t.Fatalf("IsIconic 最小化主窗应保留缓存: hwnd=%#x fromCache=%v ok=%v", hwnd, fromCache, ok)
+		}
+
+		// 4. 依次模拟三种失效场景：不可见未最小化、非最小化客户区为 0、IsWindow 为假 -> 全部立即失效并重新定位新主窗。
+		invalidateCases := []struct {
+			name     string
+			badState mayhemClientWindowCacheState
+			nextHWND uintptr
+		}{
+			{
+				name:     "不可见且未最小化",
+				badState: mayhemClientWindowCacheState{Alive: true, PIDMatch: true, ClassName: "RCLIENT", Visible: false, Minimized: false, HasClientArea: true},
+				nextHWND: 0x3003,
+			},
+			{
+				name:     "非最小化但客户区为 0",
+				badState: mayhemClientWindowCacheState{Alive: true, PIDMatch: true, ClassName: "RCLIENT", Visible: true, Minimized: false, HasClientArea: false},
+				nextHWND: 0x4004,
+			},
+			{
+				name:     "窗口已销毁 IsWindow=false",
+				badState: mayhemClientWindowCacheState{Alive: false, PIDMatch: true, ClassName: "RCLIENT", Visible: true, Minimized: false, HasClientArea: true},
+				nextHWND: 0x5005,
+			},
+		}
+		for _, ic := range invalidateCases {
+			var relocated atomic.Bool
+			hwnd, _, fromCache, ok = cache.resolve(
+				func(uintptr, uint32) (mayhemClientWindowCacheState, bool) {
+					return ic.badState, true
+				},
+				func() (uintptr, uint32, mayhemClientWindowCacheState, bool) {
+					relocated.Store(true)
+					return ic.nextHWND, 4200, visibleMain, true
+				},
+			)
+			if !ok || fromCache || !relocated.Load() || hwnd != ic.nextHWND {
+				t.Fatalf("%s 应使缓存失效并重新定位: hwnd=%#x fromCache=%v relocated=%v ok=%v", ic.name, hwnd, fromCache, relocated.Load(), ok)
+			}
+			if gotHWND, _ := cache.load(); gotHWND != ic.nextHWND {
+				t.Fatalf("%s 重查后的新主窗应更新进缓存, got %#x want %#x", ic.name, gotHWND, ic.nextHWND)
+			}
+		}
+	})
+}
+
+func TestR326T22DataLoadingSeqNoStaleOnPreemptAndReset(t *testing.T) {
+	t.Run("被新一轮抢占且新一轮在提前返回点退出时_骨架 loading 必须复位不滞留", func(t *testing.T) {
+		scenarios := []struct {
+			name       string
+			failTarget string // phase | session | flow
+		}{
+			{name: "phase 为空提前返回", failTarget: "phase"},
+			{name: "hasLite 为假提前返回", failTarget: "session"},
+			{name: "confirmMayhemMatch 瞬时失败提前返回", failTarget: "flow"},
+		}
+
+		for _, sc := range scenarios {
+			t.Run(sc.name, func(t *testing.T) {
+				a := r175App(t)
+				a.token = "r326-t22-loading-" + sc.failTarget
+				a.summoner = Summoner{PUUID: "test-puuid-r326-seq"}
+				flow := newR325T13MayhemFlow(9710)
+				session := newR325T13SampleChampSession(9710)
+
+				var failPhase, failSession, failFlow atomic.Bool
+				client := &LCUClient{
+					baseURL: "https://127.0.0.1:29998",
+					token:   "r326-t22-lcu-token",
+					http: &http.Client{
+						Transport: gameplayRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+							switch {
+							case r.Method == http.MethodGet && r.URL.Path == "/lol-gameflow/v1/gameflow-phase":
+								if failPhase.Load() {
+									return r325JSONResp(http.StatusInternalServerError, `{}`), nil
+								}
+								return r325JSONResp(http.StatusOK, `"ChampSelect"`), nil
+							case r.Method == http.MethodGet && r.URL.Path == "/lol-gameflow/v1/session":
+								if failFlow.Load() {
+									return r325JSONResp(http.StatusInternalServerError, `{}`), nil
+								}
+								raw, _ := json.Marshal(flow)
+								return r325JSONResp(http.StatusOK, string(raw)), nil
+							case r.Method == http.MethodGet && r.URL.Path == champSelectAPI+"/session":
+								if failSession.Load() {
+									return r325JSONResp(http.StatusInternalServerError, `{}`), nil
+								}
+								raw, _ := json.Marshal(session)
+								return r325JSONResp(http.StatusOK, string(raw)), nil
+							default:
+								return r325JSONResp(http.StatusNotFound, `{}`), nil
+							}
+						}),
+					},
+				}
+				a.lcu = client
+				a.connected = true
+				a.gameplayFlow.client = client
+				a.gameplayFlow.phase = "ChampSelect"
+
+				enteredInsight := make(chan struct{})
+				hub := a.mayhemOverlayHub()
+				sub := newMayhemOverlaySubscriber()
+				hub.mu.Lock()
+				hub.subscribers[sub] = struct{}{}
+				hub.pollInterval = time.Hour // 关闭定时轮询，直接验证提前返回自身就能解除骨架滞留
+				hub.probeClientWindow = func() (MayhemClientWindow, bool) { return r326VisibleWindow(160), true }
+				hub.loadInsightFn = func(ctx context.Context, _ []int, _ int, _ []int) (MayhemChampSelectInsight, error) {
+					select {
+					case <-enteredInsight:
+					default:
+						close(enteredInsight)
+					}
+					<-ctx.Done()
+					return MayhemChampSelectInsight{}, ctx.Err()
+				}
+				hub.mu.Unlock()
+				t.Cleanup(func() { hub.hideAndStopChampSelect(true, false) })
+
+				// 第 1 轮评估启动，推送带 loading:true 的骨架首帧并阻塞在 loadInsightFn。
+				hub.triggerSync(true)
+				select {
+				case <-enteredInsight:
+				case <-time.After(3 * time.Second):
+					t.Fatal("第 1 轮应进入 loadInsightFn")
+				}
+				skeletonFrame := r326WaitFrame(sub, 3*time.Second, func(s string) bool { return strings.Contains(s, `"loading":true`) })
+				if skeletonFrame == nil {
+					t.Fatal("第 1 轮应先推送 loading=true 骨架帧")
+				}
+
+				// 注入对应端点的瞬时错误，发起第 2 轮抢占第 1 轮，让第 2 轮在目标提前返回点退出。
+				switch sc.failTarget {
+				case "phase":
+					failPhase.Store(true)
+				case "session":
+					failSession.Store(true)
+				case "flow":
+					failFlow.Store(true)
+				}
+				hub.triggerSync(true)
+				hub.mu.Lock()
+				eval2Done := hub.evalDone
+				hub.mu.Unlock()
+				if eval2Done != nil {
+					select {
+					case <-eval2Done:
+					case <-time.After(3 * time.Second):
+						t.Fatal("第 2 轮提前返回超时")
+					}
+				}
+
+				// 验证：dataLoadingSeq 必须清零，且订阅者立刻收到解除骨架的 loading=false 帧。
+				clearedFrame := r326WaitFrame(sub, 2*time.Second, func(s string) bool {
+					return strings.Contains(s, `"type":"champ-select"`) && !strings.Contains(s, `"loading":true`)
+				})
+				if clearedFrame == nil {
+					t.Fatalf("第 2 轮在 %s 提前返回后必须立刻解除骨架帧", sc.failTarget)
+				}
+				hub.mu.Lock()
+				seqVal := hub.cache.dataLoadingSeq
+				lastLoading := hub.cache.lastChampLoading
+				hub.mu.Unlock()
+				if seqVal != 0 || lastLoading {
+					t.Fatalf("提前返回后 dataLoadingSeq 与 lastChampLoading 必须清零: seq=%d lastLoading=%v", seqVal, lastLoading)
+				}
+				// 后续窗口轮询也不得再恢复 loading=true。
+				if !hub.pollWindowTick() {
+					t.Fatal("选人态下 pollWindowTick 应保持活跃")
+				}
+				for _, frame := range sub.drain() {
+					if strings.Contains(string(frame), `"loading":true`) {
+						t.Fatalf("后续轮询不得再输出 loading=true: %s", frame)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("resetChampDataCacheLocked 清缓存时同步复位 dataLoadingSeq", func(t *testing.T) {
+		hub, sub := r326NewReadyHub(t)
+		hub.mu.Lock()
+		hub.evalSeq = 7
+		hub.cache.dataLoadingSeq = 7
+		hub.cache.lastChampLoading = true
+		hub.resetChampDataCacheLocked()
+		gotSeq := hub.cache.dataLoadingSeq
+		gotLoading := hub.cache.lastChampLoading
+		hub.mu.Unlock()
+		if gotSeq != 0 || gotLoading {
+			t.Fatalf("resetChampDataCacheLocked 必须清零 dataLoadingSeq 与 lastChampLoading: seq=%d loading=%v", gotSeq, gotLoading)
+		}
+		hub.mu.Lock()
+		hub.cache.flowConfirmed = true
+		hub.probeClientWindow = func() (MayhemClientWindow, bool) { return r326VisibleWindow(160), true }
+		hub.mu.Unlock()
+		hub.publishChampSelectWithWindowProbe(7)
+		frames := sub.drain()
+		if len(frames) != 1 || strings.Contains(string(frames[0]), `"loading":true`) {
+			t.Fatalf("清缓存后发布的帧不得带 loading: %v", frames)
+		}
+	})
+}
+
+func TestR326T22MayhemItemIconPathValidation(t *testing.T) {
+	validCases := []struct {
+		in   string
+		want string
+	}{
+		{
+			in:   "/lol-game-data/assets/ASSETS/Items/Icons2D/6697_Hubris.png",
+			want: "/lol-game-data/assets/ASSETS/Items/Icons2D/6697_Hubris.png",
+		},
+		{
+			in:   "  /LOL-Game-Data/assets/v1/items/3031.png  ",
+			want: "/LOL-Game-Data/assets/v1/items/3031.png",
+		},
+	}
+	for _, tc := range validCases {
+		got := mayhemLCUItemIconPath(tc.in)
+		if got != tc.want {
+			t.Fatalf("mayhemLCUItemIconPath(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+		// 放行的路径必须满足 handleImage 的全部校验前提。
+		if path.Clean(got) != got || sanitizeClientImagePath(got) == "" {
+			t.Fatalf("放行路径 %q 与 handleImage 校验不一致", got)
+		}
+		if mayhemLCUItemIconURL(tc.in) == "" {
+			t.Fatalf("合法路径 %q 应生成代理 URL", tc.in)
+		}
+	}
+
+	invalidCases := []struct {
+		name string
+		in   string
+	}{
+		{name: "包含父目录遍历 .. 逃逸前缀", in: "/lol-game-data/assets/../../etc/passwd"},
+		{name: "包含内部 .. 段落", in: "/lol-game-data/assets/ASSETS/Items/../Icons2D/6697_Hubris.png"},
+		{name: "文件名含双点 ..", in: "/lol-game-data/assets/6697..png"},
+		{name: "Unix 绝对路径", in: "/etc/passwd"},
+		{name: "Windows 盘符反斜杠绝对路径", in: `C:\lol-game-data\assets\6697_Hubris.png`},
+		{name: "Windows 盘符正斜杠绝对路径", in: "C:/lol-game-data/assets/6697_Hubris.png"},
+		{name: "绝对 HTTP URL 夹带合法后缀", in: "https://evil.example/lol-game-data/assets/6697_Hubris.png"},
+		{name: "协议相对绝对 URL", in: "//evil.example/lol-game-data/assets/6697_Hubris.png"},
+		{name: "冗余双斜杠未 Clean", in: "/lol-game-data/assets//ASSETS/Items/Icons2D/6697_Hubris.png"},
+		{name: "末尾斜杠目录路径", in: "/lol-game-data/assets/"},
+		{name: "含当前目录点段落", in: "/lol-game-data/assets/./6697.png"},
+		{name: "非装备资源前缀", in: "/fe/lol-loot/assets/loot_item_icons/6697.png"},
+		{name: "含查询字符串", in: "/lol-game-data/assets/6697.png?raw=1"},
+		{name: "ddragon 前缀", in: "ddragon:/cdn/16.23.1/img/item/3031.png"},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := mayhemLCUItemIconPath(tc.in); got != "" {
+				t.Fatalf("mayhemLCUItemIconPath(%q) = %q, want empty", tc.in, got)
+			}
+			if gotURL := mayhemLCUItemIconURL(tc.in); gotURL != "" {
+				t.Fatalf("mayhemLCUItemIconURL(%q) = %q, want empty", tc.in, gotURL)
+			}
+		})
 	}
 }
