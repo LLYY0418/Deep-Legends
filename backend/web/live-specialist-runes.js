@@ -61,9 +61,38 @@
       const currentGeneration = () => gameGeneration === Number(state.liveGameGeneration || 0) && keyGeneration === Number(state.riotKeyGeneration || 0);
       const isActiveFlight = () => currentGeneration() && state.specialistRuneFlights.get(target.key) === now && state.specialistRuneFlightTokens?.get(target.key) === flightToken;
       let resolvedKey = target.key;
+      let resolvedPosition = previewPosition || target.position;
+      const autoKeyOf = (candidate) => {
+        if (!candidate || candidate.championId == null) return "";
+        const clientPosition = candidate.clientPosition;
+        if (!clientPosition || /^(other|none)$/i.test(clientPosition)) {
+          return candidate.tier === undefined ? "" : `${candidate.championId}:auto:${candidate.tier}`;
+        }
+        return `${candidate.championId}:${clientPosition}`;
+      };
+      // 当前目标未手动覆盖分路且其 autoKey 正是本次请求 key 时，说明正借用本次 auto 请求的 loading 状态。
+      const inheritedActiveTarget = () => {
+        if (target.positionOverride) return null;
+        const current = specialistRequestTarget(state.live);
+        if (!current || current.positionOverride) return null;
+        return autoKeyOf(current) === target.key ? current : null;
+      };
       const activeTarget = () => {
-        const key = specialistRequestTarget(state.live)?.key;
-        return key === target.key || key === resolvedKey;
+        const current = specialistRequestTarget(state.live);
+        const key = current?.key;
+        if (!key) return false;
+        if (key === target.key || key === resolvedKey) return true;
+        return !target.positionOverride && !current.positionOverride && autoKeyOf(current) === target.key;
+      };
+      // 响应未携带分路时，把失败状态同步写入借用本次 auto 请求的当前分路 key，确保退出 loading 且可重试。
+      const recordFailure = (failure, syncInherited) => {
+        if (!hasCompleteRunes(target.key)) state.specialistRuneFailures.set(target.key, failure);
+        if (resolvedKey !== target.key && !hasCompleteRunes(resolvedKey)) state.specialistRuneFailures.set(resolvedKey, failure);
+        if (!syncInherited) return;
+        const inherited = inheritedActiveTarget();
+        if (inherited && inherited.key !== target.key && inherited.key !== resolvedKey && !hasCompleteRunes(inherited.key)) {
+          state.specialistRuneFailures.set(inherited.key, failure);
+        }
       };
       (state.specialistRuneFlightTokens ||= new Map()).set(target.key, flightToken);
       state.specialistRuneFlights.set(target.key, now);
@@ -81,7 +110,21 @@
       try {
         let response = await api(`/api/gameplay/specialist-runes?${query}`, {}, `live-specialist-runes:${target.key}`, 30000);
         if (!isActiveFlight()) return;
-        if (response?.position) resolvedKey = `${target.championId}:${response.position}`;
+        // 若 auto 请求因分路源不可用失败，而推荐结果已先解析出明确分路，则按已知分路补拉一次。
+        if (!partial && !response?.position && String(response?.reason || "") === "position-source-unavailable") {
+          const inherited = inheritedActiveTarget();
+          if (inherited && inherited.key !== target.key && inherited.position && !/^(other|none)$/i.test(inherited.position) && !hasCompleteRunes(inherited.key)) {
+            resolvedKey = inherited.key;
+            resolvedPosition = inherited.position;
+            const retryQuery = new URLSearchParams({ championId: String(target.championId), position: inherited.position, progressive: "1" });
+            response = await api(`/api/gameplay/specialist-runes?${retryQuery}`, {}, `live-specialist-runes:${target.key}`, 30000);
+            if (!isActiveFlight()) return;
+          }
+        }
+        if (response?.position) {
+          resolvedPosition = response.position;
+          resolvedKey = `${target.championId}:${response.position}`;
+        }
         const update = (runes, incomingPreview = isPreviewRunes(runes)) => {
           // preview 或空结果绝不能覆盖已有的完整缓存。
           const canWriteResolved = !hasCompleteRunes(resolvedKey) || (!incomingPreview && runes.length > 0);
@@ -110,27 +153,29 @@
         if (!runes) throw new Error("绝活哥符文数据不完整");
         const reason = String(response?.reason || "");
         if (partial && !runes.length) throw new Error("绝活哥符文补全失败");
-        if (["riot-key-missing", "riot-key-invalid", "riot-relay-unavailable"].includes(reason) || reason.startsWith("upstream-")) {
+        if (["riot-key-missing", "riot-key-invalid", "riot-relay-unavailable", "position-source-unavailable"].includes(reason) || reason.startsWith("upstream-")) {
           // 失败结果不能删除或覆盖已有缓存（尤其是完整缓存与预览缓存）。
-          const failure = { reason, at: Date.now() };
-          if (!hasCompleteRunes(target.key)) state.specialistRuneFailures.set(target.key, failure);
-          if (!hasCompleteRunes(resolvedKey)) state.specialistRuneFailures.set(resolvedKey, failure);
+          const failureReason = reason === "position-source-unavailable" ? "upstream-error" : reason;
+          recordFailure({ reason: failureReason, at: Date.now() }, !response?.position);
         } else if (reason === "no-position-sample" && !runes.length) {
           const failure = { reason, at: Date.now() };
-          if (!hasCompleteRunes(resolvedKey)) {
-            state.specialistRuneFailures.set(resolvedKey, failure);
-            state.specialistRunes.set(resolvedKey, []);
-          }
-          if (target.key.includes(":auto:") && !hasCompleteRunes(target.key)) {
-            state.specialistRuneFailures.set(target.key, failure);
-            state.specialistRunes.set(target.key, []);
+          const writeEmpty = (key) => {
+            if (!key || hasCompleteRunes(key)) return;
+            state.specialistRuneFailures.set(key, failure);
+            state.specialistRunes.set(key, []);
+          };
+          writeEmpty(resolvedKey);
+          if (target.key.includes(":auto:")) writeEmpty(target.key);
+          if (!response?.position) {
+            const inherited = inheritedActiveTarget();
+            if (inherited && inherited.key !== resolvedKey) writeEmpty(inherited.key);
           }
         } else {
           update(runes, response?.pending === true || isPreviewRunes(runes));
         }
         if (response?.pending === true && runes.length && !hasCompleteRunes(resolvedKey)) {
           partial = true;
-          const complete = new URLSearchParams({ championId: String(target.championId), position: response.position || target.position, progressive: "1", complete: "1" });
+          const complete = new URLSearchParams({ championId: String(target.championId), position: response.position || resolvedPosition || target.position, progressive: "1", complete: "1" });
           response = await api(`/api/gameplay/specialist-runes?${complete}`, {}, `live-specialist-runes:${target.key}`, 30000);
           if (!isActiveFlight()) return;
           if (!Array.isArray(response?.runes) || !response.runes.length) throw new Error("绝活哥符文补全失败");
@@ -139,9 +184,8 @@
       } catch (error) {
         if (isActiveFlight() && error.name !== "RequestCancelled") {
           const failure = { reason: "request-failed", at: Date.now() };
-          if (!hasCompleteRunes(target.key)) state.specialistRuneFailures.set(target.key, failure);
+          recordFailure(failure, !partial || resolvedKey === target.key);
           if (partial) {
-            if (!hasCompleteRunes(resolvedKey)) state.specialistRuneFailures.set(resolvedKey, failure);
             recordSpecialistRuneClientSkip("enrichment-failed", target, data);
           }
         }
