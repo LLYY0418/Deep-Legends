@@ -296,3 +296,11 @@ func TestT31ChampSelectUpdatesGridTeamStateWhenSkippingPoll(t *testing.T) {
 		t.Fatalf("PickStates[104] = %q, want intent", snap.PickStates["104"])
 	}
 }
+
+func TestR327RefreshGridClearsStalePickIntent(t *testing.T) {
+	grid := map[int64]champSelectGridChampion{5: {SelectionStatus: champSelectGridSelectionStatus{PickIntented: true, PickIntentedByMe: true}}}
+	refreshChampSelectGridTeamState(grid, lcuChampSelectSession{})
+	if st := grid[5].SelectionStatus; st.PickIntented || st.PickIntentedByMe {
+		t.Fatalf("stale pick intent kept: %+v", st)
+	}
+}

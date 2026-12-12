@@ -556,6 +556,8 @@ func refreshChampSelectGridTeamState(grid map[int64]champSelectGridChampion, ses
 		champion.TeammatePicked = false
 		champion.TeammateIntent = false
 		champion.LocalIntent = false
+		champion.SelectionStatus.PickIntented = false
+		champion.SelectionStatus.PickIntentedByMe = false
 		grid[id] = champion
 	}
 	mergeChampSelectTeamState(grid, session)
