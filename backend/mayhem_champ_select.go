@@ -35,11 +35,15 @@ type MayhemChampSelectSwap struct {
 
 // MayhemChampSelectInsight 是 GET /api/mayhem/champ-select-insight 的响应结构（不输出预估胜率）。
 // Team 在 self 无效（≤0 或不在阵容中）、我方 5 人任一缺席或任一成员无排行数据时明确为 nil（JSON 输出 null）。
+//
+// RankTotal 为参与排名的英雄总数（排名分母，如「第 3 / 58」），无排名数据时为 0。
+// 仅候选请求（team 为空、self 未选定）合法：champions 照常返回，team 为 null、swaps 为空。
 type MayhemChampSelectInsight struct {
 	Patch     string                               `json:"patch"`
 	Champions map[string]MayhemChampSelectChampion `json:"champions"`
 	Team      *MayhemTeamStrength                  `json:"team"`
 	Swaps     []MayhemChampSelectSwap              `json:"swaps"`
+	RankTotal int                                  `json:"rankTotal"`
 }
 
 // parseMayhemChampIDList 解析逗号分隔的正整数英雄 ID 列表并校验数量范围 [minCount, maxCount]。
@@ -183,11 +187,20 @@ func buildMayhemChampSelectInsight(
 		})
 	}
 
+	// 排名分母：参与排名（有正整数名次且有有效场次）的英雄数量。
+	rankTotal := 0
+	for _, row := range rowByID {
+		if row.Rank > 0 && row.Play > 0 {
+			rankTotal++
+		}
+	}
+
 	return MayhemChampSelectInsight{
 		Patch:     patch,
 		Champions: champions,
 		Team:      currentTeam,
 		Swaps:     swaps,
+		RankTotal: rankTotal,
 	}
 }
 
@@ -210,17 +223,22 @@ func (p *championProvider) loadMayhemChampSelectInsight(ctx context.Context, tea
 			winRates[row.ChampionID] = wr
 		}
 	}
+	// 仅候选请求（team 为空）不会计算团队强度，跳过协同表与分布请求，避免白等。
+	if len(team) == 0 {
+		return buildMayhemChampSelectInsight(rankings.Patch, team, self, bench, rowByID, winRates, nil, nil), nil
+	}
 	// 双人协同表为增强项；拉取失败时降级为空切片，不影响主体团队强度与英雄排行输出。
 	duos, _, _ := p.loadARAMKitDuoSynergies(ctx)
 	dist := p.cachedMayhemTeamDistribution(rankings.Patch, winRates)
 	return buildMayhemChampSelectInsight(rankings.Patch, team, self, bench, rowByID, winRates, duos, dist), nil
 }
 
-// handleMayhemChampSelectInsight 处理 GET /api/mayhem/champ-select-insight?team=<id,...>&self=<id>&bench=<id,...>。
+// handleMayhemChampSelectInsight 处理 GET /api/mayhem/champ-select-insight?team=<id,...>&self=<id>&bench=<id,...>（team 可为空，仅候选请求）。
 // 参数非法返回 400；上游失败通过 writeChampionResponse 返回 502；成功返回 Cache-Control: no-store。
 func (a *app) handleMayhemChampSelectInsight(w http.ResponseWriter, r *http.Request) {
 	query := r.URL.Query()
-	team, err := parseMayhemChampIDList(query.Get("team"), 1, mayhemChampSelectMaxTeamSize)
+	// R326 T22：全队尚未选人时允许仅候选请求（team 为空），此时 self 必须未选定，且至少有一个合法候选。
+	team, err := parseMayhemChampIDList(query.Get("team"), 0, mayhemChampSelectMaxTeamSize)
 	if err != nil {
 		http.Error(w, "invalid team", http.StatusBadRequest)
 		return
@@ -233,6 +251,10 @@ func (a *app) handleMayhemChampSelectInsight(w http.ResponseWriter, r *http.Requ
 	bench, err := parseMayhemChampIDList(query.Get("bench"), 0, mayhemChampSelectMaxBenchSize)
 	if err != nil {
 		http.Error(w, "invalid bench", http.StatusBadRequest)
+		return
+	}
+	if len(team) == 0 && (self != 0 || len(bench) == 0) {
+		http.Error(w, "invalid team", http.StatusBadRequest)
 		return
 	}
 	result, err := a.championDataProvider().loadMayhemChampSelectInsight(r.Context(), team, self, bench)

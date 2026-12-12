@@ -36,6 +36,7 @@ var (
 	mayhemGetPID   = mayhemUser32.NewProc("GetWindowThreadProcessId")
 	mayhemGetFG    = mayhemUser32.NewProc("GetForegroundWindow")
 	mayhemVisible  = mayhemUser32.NewProc("IsWindowVisible")
+	mayhemIsWindow = mayhemUser32.NewProc("IsWindow")
 	mayhemIconic   = mayhemUser32.NewProc("IsIconic")
 	mayhemClientRC = mayhemUser32.NewProc("GetClientRect")
 	mayhemToScreen = mayhemUser32.NewProc("ClientToScreen")
@@ -283,44 +284,125 @@ func mayhemQueryD3DFullscreen() (d3dExclusive bool, qunsKnown bool) {
 	return state == mayhemQUNSRunningD3DFullScreen, true
 }
 
-func nativeProbeLeagueClientWindow() (MayhemClientWindow, bool) {
-	pids, ok := mayhemProcessIDSet("LeagueClientUx.exe", "LeagueClient.exe")
-	if !ok {
-		return MayhemClientWindow{}, false
+// R326 T22（D9）：保留 150ms 定时轮询 + RCLIENT 句柄缓存，不引入 Win32 SetWinEventHook 事件钩子。
+// 原因：当前缺少 Windows 真机环境验证跨进程事件钩子的消息泵、焦点/最小化边界与反作弊兼容性，改动风险过高。
+// 延迟预期：窗口移动、缩放、最小化或还原的探测延迟在 0–150ms 之间（平均约 75ms）；
+// 缓存命中时走单句柄 O(1) 只读查询，跳过 Toolhelp32 进程快照与顶层窗口遍历，且严格按 isMayhemClientWindowCacheable 准入与失效。
+var mayhemClientHWNDCache mayhemClientWindowCache
+
+// mayhemInspectClientHWND 在调用方已切换的 DPI 上下文内，只读读取单个客户端窗口句柄的状态快照与客户区物理矩形。
+// 若句柄已销毁、PID 不匹配或类名非 RCLIENT，立即短路返回，减少无意义 Win32 调用。
+func mayhemInspectClientHWND(hwnd uintptr, expectedPID uint32, expectedPIDs map[uint32]bool) (uint32, mayhemClientWindowCacheState, MayhemWindowRect) {
+	if hwnd == 0 {
+		return 0, mayhemClientWindowCacheState{}, MayhemWindowRect{}
 	}
+	alive, _, _ := mayhemIsWindow.Call(hwnd)
+	if alive == 0 {
+		return 0, mayhemClientWindowCacheState{Alive: false}, MayhemWindowRect{}
+	}
+	pid := mayhemWindowPID(hwnd)
+	pidMatch := false
+	if expectedPID != 0 {
+		pidMatch = pid == expectedPID
+	} else {
+		pidMatch = pid != 0 && expectedPIDs[pid]
+	}
+	if !pidMatch {
+		return pid, mayhemClientWindowCacheState{Alive: true, PIDMatch: false}, MayhemWindowRect{}
+	}
+	className := mayhemWindowClassName(hwnd)
+	if !strings.EqualFold(className, "RCLIENT") {
+		return pid, mayhemClientWindowCacheState{Alive: true, PIDMatch: true, ClassName: className}, MayhemWindowRect{}
+	}
+	visible, _, _ := mayhemVisible.Call(hwnd)
+	iconic, _, _ := mayhemIconic.Call(hwnd)
+	var phys MayhemWindowRect
+	rectOK := false
+	if iconic == 0 {
+		phys, rectOK = mayhemQueryClientRect(hwnd)
+	}
+	return pid, mayhemClientWindowCacheState{
+		Alive:         true,
+		PIDMatch:      true,
+		ClassName:     className,
+		Visible:       visible != 0,
+		Minimized:     iconic != 0,
+		HasClientArea: rectOK,
+	}, phys
+}
+
+// mayhemBuildClientWindow 复用已查得的状态快照与物理客户区矩形构造 MayhemClientWindow，避免重复查询 GetClientRect。
+func mayhemBuildClientWindow(hwnd uintptr, state mayhemClientWindowCacheState, phys MayhemWindowRect) MayhemClientWindow {
+	fg, _, _ := mayhemGetFG.Call()
+	monRect, rawDPI, _ := mayhemQueryMonitorInfo(hwnd)
+	dpi, scale := normalizeMayhemDPI(rawDPI)
+
+	result := MayhemClientWindow{
+		Found:       true,
+		Visible:     state.Visible,
+		Minimized:   state.Minimized,
+		Foreground:  fg == hwnd,
+		DPI:         dpi,
+		ScaleFactor: scale,
+		MonitorRect: monRect,
+	}
+	if !state.Minimized && state.HasClientArea {
+		dip, dipScale := ScaleMayhemRectToDIPOnMonitor(phys, monRect, dpi)
+		result.ClientRect = phys
+		result.ClientRectDip = dip
+		result.ScaleFactor = dipScale
+	}
+	return result
+}
+
+func nativeProbeLeagueClientWindow() (MayhemClientWindow, bool) {
 	var result MayhemClientWindow
 	found := false
-	withPerMonitorDPIContext(func() {
-		hwnd := mayhemLocateWindow("RCLIENT", pids, true)
-		if hwnd == 0 {
-			return
-		}
-		visible, _, _ := mayhemVisible.Call(hwnd)
-		iconic, _, _ := mayhemIconic.Call(hwnd)
-		fg, _, _ := mayhemGetFG.Call()
-		monRect, rawDPI, _ := mayhemQueryMonitorInfo(hwnd)
-		dpi, scale := normalizeMayhemDPI(rawDPI)
 
-		result = MayhemClientWindow{
-			Found:       true,
-			Visible:     visible != 0,
-			Minimized:   iconic != 0,
-			Foreground:  fg == hwnd,
-			DPI:         dpi,
-			ScaleFactor: scale,
-			MonitorRect: monRect,
-		}
-		if iconic == 0 {
-			if phys, rectOK := mayhemQueryClientRect(hwnd); rectOK {
-				dip, dipScale := ScaleMayhemRectToDIPOnMonitor(phys, monRect, dpi)
-				result.ClientRect = phys
-				result.ClientRectDip = dip
-				result.ScaleFactor = dipScale
+	_, _, _, ok := mayhemClientHWNDCache.resolve(
+		func(cachedHWND uintptr, cachedPID uint32) (mayhemClientWindowCacheState, bool) {
+			var state mayhemClientWindowCacheState
+			withPerMonitorDPIContext(func() {
+				var phys MayhemWindowRect
+				_, state, phys = mayhemInspectClientHWND(cachedHWND, cachedPID, nil)
+				if !shouldInvalidateMayhemClientHWNDCache(state) {
+					result = mayhemBuildClientWindow(cachedHWND, state, phys)
+					found = true
+				}
+			})
+			return state, true
+		},
+		func() (uintptr, uint32, mayhemClientWindowCacheState, bool) {
+			pids, pidOK := mayhemProcessIDSet("LeagueClientUx.exe", "LeagueClient.exe")
+			if !pidOK {
+				return 0, 0, mayhemClientWindowCacheState{}, false
 			}
-		}
-		found = true
-	})
-	return result, found
+			var locatedHWND uintptr
+			var locatedPID uint32
+			var state mayhemClientWindowCacheState
+			located := false
+			withPerMonitorDPIContext(func() {
+				hwnd := mayhemLocateWindow("RCLIENT", pids, true)
+				if hwnd == 0 {
+					return
+				}
+				var phys MayhemWindowRect
+				locatedPID, state, phys = mayhemInspectClientHWND(hwnd, 0, pids)
+				if !state.Alive || !state.PIDMatch {
+					return
+				}
+				locatedHWND = hwnd
+				result = mayhemBuildClientWindow(hwnd, state, phys)
+				found = true
+				located = true
+			})
+			return locatedHWND, locatedPID, state, located
+		},
+	)
+	if !ok || !found {
+		return MayhemClientWindow{}, false
+	}
+	return result, true
 }
 
 func nativeProbeLeagueGameWindow() (MayhemGameWindow, bool) {

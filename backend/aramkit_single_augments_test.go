@@ -46,6 +46,12 @@ func newR325ARAMKitProvider(t *testing.T, extraFiles map[string][]byte) (*champi
 		"/" + v.DataPath + "/stats/all/fun-stats.json":                            r325Fixture(t, "fun-stats", nil),
 		"/" + v.DataPath + "/stats/all/champion-rankings.json":                    r325Fixture(t, "champion-rankings", nil),
 	}
+	// R326 T22：流派装备图标按同版 items 资源解析，helper 默认提供完整装备资源夹具（含 126697 等六位模式专用 ID），extraFiles 可覆盖。
+	itemResources, itemErr := os.ReadFile(filepath.Join("testdata", "r307", "item-resources.json"))
+	if itemErr != nil {
+		t.Fatal(itemErr)
+	}
+	files["/"+v.ResourcePath+"/zh-CN/resources/items.json"] = itemResources
 	for k, val := range extraFiles {
 		files[k] = val
 	}

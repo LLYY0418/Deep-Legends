@@ -607,7 +607,10 @@
       const candidate_source = use_subset_candidates ? "subset" : "bench";
       const timer = (lite_is_newer && lite?.timer) || data?.timer || lite?.timer || null;
 
-      const query_key = team_ids.length ? `${team_ids.join(",")}|${self_id}|${candidate_ids.join(",")}` : "";
+      // 全队未选人但已有候选英雄（卡片选人）时同样生成查询键，仅候选请求照常返回候选英雄自身的层级/胜率。
+      const query_key = team_ids.length || candidate_ids.length
+        ? `${team_ids.join(",")}|${self_id}|${candidate_ids.join(",")}`
+        : "";
       return {
         data,
         target,
@@ -743,9 +746,16 @@
       }
     }
 
+    // 当前查询是否有在途请求：以此区分「等待响应」与「根本没有请求」。
+    function is_insight_pending(context) {
+      return Boolean(context?.queryKey) && in_flight_key === context.queryKey && Boolean(in_flight_promise);
+    }
+
     function build_insight_url(context) {
       const params = new URLSearchParams();
-      params.set("team", context.teamIds.join(","));
+      if (context.teamIds.length) {
+        params.set("team", context.teamIds.join(","));
+      }
       params.set("self", String(context.selfId || 0));
       const bench_list = Array.isArray(context.candidateIds) ? context.candidateIds : context.benchIds;
       if (bench_list.length) {
@@ -784,6 +794,7 @@
 
       const controller = create_abort_controller();
       in_flight_controller = controller;
+      const request_started_at = Date.now();
 
       const fetch_promise = fetch_with_timeout(
         build_insight_url(context),
@@ -820,6 +831,12 @@
             message: "",
           };
           set_insight_cache(query_key, entry);
+          root.reportFlowDiagnostic?.("mayhem_champ_select_client", "complete", {
+            httpStatus: Number(response.status) || 200,
+            errorKind: "none",
+            durationMs: Date.now() - request_started_at,
+            itemCount: Object.keys(entry.data.champions).length,
+          });
           notify_update("mayhem-champ-select");
           return entry;
         })
@@ -846,9 +863,9 @@
           };
           set_insight_cache(query_key, entry);
           root.reportFlowDiagnostic?.("mayhem_champ_select_client", "failed", {
-            endpoint: "mayhem-champ-select-insight",
             httpStatus: status_code,
             errorKind: error_kind,
+            durationMs: Date.now() - request_started_at,
           });
           notify_update("mayhem-champ-select");
           return entry;
@@ -1104,7 +1121,8 @@
       const champions = insight_entry?.data?.champions || {};
       const self_info = context.selfId > 0 ? champions[String(context.selfId)] : null;
       const self_win_rate = Number(self_info?.winRate);
-      const is_loading = !insight_entry;
+      // 仅在请求确实在途时显示加载占位；没有请求（无查询键、无法发请求）时显示「—」，不再永久停在「…」。
+      const is_loading = !insight_entry && is_insight_pending(context);
       const is_error = insight_entry?.status === "error";
       const candidates = Array.isArray(context.candidateIds) ? context.candidateIds : context.benchIds;
       const is_subset = context.candidateSource === "subset";
@@ -1196,7 +1214,7 @@
       const self_info = self_id > 0 ? champions[String(self_id)] || null : null;
       const self_tone = self_info ? tier_tone_class(self_info.tier) : "";
       const self_tier_html = self_info ? render_tier_badge(self_info.tier, "mayhem-cs-tier-lg") : "";
-      const self_rate_text = self_id > 0 ? (self_info ? format_win_rate(self_info.winRate) : (!insight_entry ? "…" : "—")) : "—";
+      const self_rate_text = self_id > 0 ? (self_info ? format_win_rate(self_info.winRate) : (!insight_entry && is_insight_pending(context) ? "…" : "—")) : "—";
       const self_rank_text = self_info ? format_rank(self_info.rank) : "";
       const self_rank_html = self_rank_text
         ? `<span class="mayhem-cs-rank" data-mayhem-cs-rank="${self_info.rank}">排名 ${escape_html(self_rank_text)}</span>`

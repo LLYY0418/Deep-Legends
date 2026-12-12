@@ -1529,3 +1529,56 @@ test("T14：局内卡片叠加端到端（开关关闭零窗口零请求 → 开
   });
   assert.equal(controller.getState().windows[TARGET_IN_GAME], false);
 });
+
+test("R326 T22：冷加载期间快速最小化/还原只呈现最后一帧，已就绪窗口快速显隐不残留旧帧", async () => {
+  let resolve_load;
+  const factory = create_fake_browser_window_factory({
+    on_load_url(win, url) {
+      return new Promise((resolve) => {
+        resolve_load = () => {
+          win.webContents.emit("did-navigate", {}, url, 200, "OK");
+          resolve();
+        };
+      });
+    },
+  });
+  const controller = createMayhemOverlayController({
+    BrowserWindow: factory.FakeBrowserWindow,
+    screen: { screenToDipRect: (_w, rect) => ({ ...rect }) },
+    getBackendReady: () => ({ baseUrl: "http://127.0.0.1:47391", token: VALID_TOKEN }),
+  });
+  const visible = (seq, x) => ({ type: TARGET_CHAMP_SELECT, visible: true, clientRect: { x, y: 20, w: 1600, h: 900 }, seq });
+
+  // 冷加载：可见 → 最小化(foreground:false) → 还原到新位置，加载完成后只应用最后一帧。
+  controller.handleMessage(visible(1, 10));
+  controller.handleMessage({ type: TARGET_CHAMP_SELECT, visible: true, foreground: false, clientRect: { x: 10, y: 20, w: 1600, h: 900 }, seq: 2 });
+  controller.handleMessage(visible(3, 70));
+  await flush_microtasks();
+  const win = factory.instances[0];
+  assert.equal(win.visible, false, "冷加载未完成前不得显示");
+  resolve_load();
+  await flush_microtasks();
+  assert.equal(win.visible, true);
+  assert.equal(win.sent.length, 1, "冷加载首帧只推送最后一帧，旧帧被丢弃");
+  assert.equal(win.sent[0].payload.seq, 3);
+  assert.deepEqual(win.bounds, { x: 70, y: 20, width: 1600, height: 900 });
+  assert.equal(win.actions.filter(([name]) => name === "showInactive").length, 1);
+
+  // 已就绪：隐藏后窗口清屏并隐藏；再次可见只带新帧，不会重放隐藏前的旧 payload。
+  controller.handleMessage({ type: "hide", target: TARGET_CHAMP_SELECT, destroy: false });
+  assert.equal(win.visible, false);
+  assert.equal(win.sent.at(-1).payload.type, "hide", "隐藏时应通知页面清空旧内容");
+  controller.handleMessage(visible(5, 120));
+  assert.equal(win.visible, true);
+  assert.equal(win.sent.at(-1).payload.seq, 5);
+  assert.equal(win.sent.filter((entry) => entry.payload.seq === 3).length, 1, "旧帧 seq=3 不得在还原时被重放");
+  assert.deepEqual(win.bounds, { x: 120, y: 20, width: 1600, height: 900 });
+
+  // 连续快速显隐：最后一条是隐藏则最终必须隐藏。
+  controller.handleMessage(visible(6, 130));
+  controller.handleMessage({ type: "hide", target: TARGET_CHAMP_SELECT, destroy: false });
+  controller.handleMessage(visible(7, 140));
+  controller.handleMessage({ type: "hide", target: TARGET_CHAMP_SELECT, destroy: false });
+  assert.equal(win.visible, false, "最后一条消息是隐藏时窗口必须处于隐藏");
+  controller.dispose();
+});

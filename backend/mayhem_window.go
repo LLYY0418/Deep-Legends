@@ -4,6 +4,7 @@ import (
 	"math"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 const (
@@ -271,4 +272,91 @@ func mayhemAbsInt(v int) int {
 		return -v
 	}
 	return v
+}
+
+// mayhemClientWindowCacheState 描述 RCLIENT 客户端窗口的只读状态快照，
+// 供平台无关纯函数统一判定句柄缓存准入与失效条件。
+type mayhemClientWindowCacheState struct {
+	Alive         bool   // 窗口句柄是否存活（Win32 IsWindow）
+	PIDMatch      bool   // 窗口所属 PID 是否匹配客户端进程/缓存 PID
+	ClassName     string // 窗口类名（需匹配 RCLIENT，不区分大小写）
+	Visible       bool   // 窗口是否可见（Win32 IsWindowVisible）
+	Minimized     bool   // 窗口是否处于最小化态（Win32 IsIconic）
+	HasClientArea bool   // 客户区宽高是否均大于 0（Win32 GetClientRect）
+}
+
+// isMayhemClientWindowCacheable 判定客户端窗口是否允许写入句柄缓存或继续复用。
+// 仅缓存两类主窗：
+//  1. 可见、未最小化且客户区非空的 RCLIENT 主窗；
+//  2. 处于 IsIconic 最小化状态的 RCLIENT 主窗（最小化时系统客户区常为 0x0，属正常现象）。
+//
+// 其余情况（窗口已销毁、PID/类名不匹配、不可见且未最小化、或非最小化但客户区为 0）一律拒绝缓存，
+// 防止 0x0 隐藏 RCLIENT 辅助窗锁死缓存导致客户端还原后叠加窗不显示。
+func isMayhemClientWindowCacheable(state mayhemClientWindowCacheState) bool {
+	if !state.Alive || !state.PIDMatch || !strings.EqualFold(strings.TrimSpace(state.ClassName), "RCLIENT") {
+		return false
+	}
+	if state.Minimized {
+		return true
+	}
+	return state.Visible && state.HasClientArea
+}
+
+// shouldInvalidateMayhemClientHWNDCache 判定已缓存的 RCLIENT 句柄是否失效并需要重新查找。
+// 与 isMayhemClientWindowCacheable 严格互补：窗口已销毁、PID/类名不匹配、不可见且未最小化、
+// 或非最小化时客户区为 0，均触发失效重查。
+func shouldInvalidateMayhemClientHWNDCache(state mayhemClientWindowCacheState) bool {
+	return !isMayhemClientWindowCacheable(state)
+}
+
+// mayhemClientWindowCache 维护经状态校验的 RCLIENT 句柄缓存（跨平台实现，便于无 Windows 真机环境单测）。
+type mayhemClientWindowCache struct {
+	mu   sync.Mutex
+	hwnd uintptr
+	pid  uint32
+}
+
+func (c *mayhemClientWindowCache) load() (uintptr, uint32) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.hwnd, c.pid
+}
+
+func (c *mayhemClientWindowCache) storeIfCacheable(hwnd uintptr, pid uint32, state mayhemClientWindowCacheState) bool {
+	if hwnd == 0 || pid == 0 || !isMayhemClientWindowCacheable(state) {
+		return false
+	}
+	c.mu.Lock()
+	c.hwnd, c.pid = hwnd, pid
+	c.mu.Unlock()
+	return true
+}
+
+func (c *mayhemClientWindowCache) invalidateIfMatch(hwnd uintptr, pid uint32) {
+	c.mu.Lock()
+	if c.hwnd == hwnd && c.pid == pid {
+		c.hwnd, c.pid = 0, 0
+	}
+	c.mu.Unlock()
+}
+
+// resolve 优先复核已缓存句柄；若无缓存或缓存句柄失效，则清空缓存并调用 locate 重新定位。
+// 重新定位到的句柄仅在满足 isMayhemClientWindowCacheable 时才写回缓存。
+func (c *mayhemClientWindowCache) resolve(
+	inspectCached func(hwnd uintptr, cachedPID uint32) (mayhemClientWindowCacheState, bool),
+	locate func() (hwnd uintptr, pid uint32, state mayhemClientWindowCacheState, ok bool),
+) (hwnd uintptr, state mayhemClientWindowCacheState, fromCache bool, ok bool) {
+	if cachedHWND, cachedPID := c.load(); cachedHWND != 0 {
+		cachedState, inspected := inspectCached(cachedHWND, cachedPID)
+		if inspected && !shouldInvalidateMayhemClientHWNDCache(cachedState) {
+			return cachedHWND, cachedState, true, true
+		}
+		c.invalidateIfMatch(cachedHWND, cachedPID)
+	}
+	locatedHWND, locatedPID, locatedState, located := locate()
+	if !located || locatedHWND == 0 {
+		return 0, mayhemClientWindowCacheState{}, false, false
+	}
+	c.storeIfCacheable(locatedHWND, locatedPID, locatedState)
+	return locatedHWND, locatedState, false, true
 }

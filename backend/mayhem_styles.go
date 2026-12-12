@@ -50,6 +50,8 @@ type MayhemStyle struct {
 	CoreItems    []int              `json:"coreItems"`
 	StarterItems []int              `json:"starterItems"`
 	Boots        []int              `json:"boots"`
+	// ItemIcons 为核心装、出门装、鞋子的图标候选链（R326 T22），按装备 ID 精确解析，缺省时前端隐藏图片。
+	ItemIcons []MayhemItemIcon `json:"itemIcons,omitempty"`
 }
 
 // MayhemStylesResult 是 GET /api/mayhem/styles 的返回结构。
@@ -352,6 +354,13 @@ func cloneMayhemStyle(st MayhemStyle, kind string) MayhemStyle {
 	out.CoreItems = append([]int{}, st.CoreItems...)
 	out.StarterItems = append([]int{}, st.StarterItems...)
 	out.Boots = append([]int{}, st.Boots...)
+	if st.ItemIcons != nil {
+		out.ItemIcons = make([]MayhemItemIcon, len(st.ItemIcons))
+		for i, icon := range st.ItemIcons {
+			icon.Sources = append([]string{}, icon.Sources...)
+			out.ItemIcons[i] = icon
+		}
+	}
 	return out
 }
 
@@ -642,7 +651,7 @@ func (p *championProvider) loadMayhemStyles(ctx context.Context, championID int)
 	}
 
 	fallbackIndex := gameplayAugmentIndexAll(p.unifiedAugmentCatalog(nil))
-	return assembleMayhemStyles(
+	result := assembleMayhemStyles(
 		championID,
 		patch,
 		rawDetail.Champion.Stats.WinRate,
@@ -650,7 +659,25 @@ func (p *championProvider) loadMayhemStyles(ctx context.Context, championID int)
 		augments,
 		fallbackIndex,
 		singleBuilds,
-	), nil
+	)
+	if len(result.Styles) == 0 && len(result.Candidates) == 0 {
+		return result, nil
+	}
+	// R326 T22：装备图标按同版 ARAMKit 资源与已缓存的 Data Dragon 目录精确解析；目录加载失败只记诊断，不影响流派本身。
+	itemRes, itemErr := p.loadARAMKitItemResources(ctx, v)
+	if itemErr != nil {
+		p.aramkitClient().diagnostic("mayhem_item_icons_unavailable", map[string]any{"reason": "aramkit-items-failed"})
+	}
+	var itemIDs []int
+	for _, group := range [][]MayhemStyle{result.Styles, result.Candidates} {
+		for _, st := range group {
+			itemIDs = append(itemIDs, mayhemStyleItemIDs(st)...)
+		}
+	}
+	src := mayhemItemIconSources{aramkit: itemRes, ddragon: p.cachedDDragonItemPaths(itemIDs)}
+	result.Styles = attachMayhemItemIcons(result.Styles, src)
+	result.Candidates = attachMayhemItemIcons(result.Candidates, src)
+	return result, nil
 }
 
 // handleMayhemStyles 处理 GET /api/mayhem/styles?championId=145。

@@ -515,8 +515,9 @@ func TestR325W3T13OverlayStreamChampSelectLifecycleAndW2Reuse(t *testing.T) {
 	frames := startR325T13SSEReader(resp.Body)
 
 	// 1. 收到选人快照：核对物理像素 clientRect、W2 数据复用、无玩家敏感标识、已写状态
+	// R326 T22：首帧先推几何骨架（loading），数据到位后再推完整帧；这里等待携带洞察的完整帧。
 	csFrame := waitR325T13SSEFrame(t, frames, 3*time.Second, func(f r325T13SSEFrame) bool {
-		return strings.Contains(f.Data, `"type":"champ-select"`)
+		return strings.Contains(f.Data, `"type":"champ-select"`) && strings.Contains(f.Data, `"insight"`)
 	})
 	if strings.Contains(csFrame.Data, "test-puuid-1") || strings.Contains(csFrame.Data, "predictedWinRate") {
 		t.Fatalf("SSE payload contains forbidden field: %s", csFrame.Data)
@@ -783,7 +784,7 @@ func TestR325W3T13OverlayStreamSettingsSwitchesAndD10Degrade(t *testing.T) {
 	a.broadcastEvent(string(rawLite))
 
 	frame := waitR325T13SSEFrame(t, frames, 2*time.Second, func(f r325T13SSEFrame) bool {
-		return strings.Contains(f.Data, `"candidateSource":"subset"`)
+		return strings.Contains(f.Data, `"candidateSource":"subset"`) && strings.Contains(f.Data, `"insight"`)
 	})
 	if !strings.Contains(frame.Data, `"team":null`) {
 		t.Fatalf("D10 degrade expected insight.team=null, got %s", frame.Data)
