@@ -985,19 +985,21 @@ func readBoundedRootEntries(h *mayhemDirHandle, limit int) ([]os.DirEntry, error
 }
 
 // cleanupStaleMayhemItemSetsLocked 在持有写锁与已验证目录句柄下清理受管旧海斗方案：
-// 1. 只删除归属清单已登记且当前文件 SHA-256 与清单完全一致的常规文件；
-// 2. 同名未知文件、用户手改文件、符号链接、R298 推荐文件及受保护英雄一律保留；
-// 3. 列目录或删除失败时记录诊断日志并返回 failed 条目，绝不静默忽略。
-func (a *app) cleanupStaleMayhemItemSetsLocked(h *mayhemDirHandle, manifest *mayhemItemSetManifest, opts mayhemCleanupOptions, beforeWrite func() error) []mayhemItemSetFailed {
+//  1. 只删除归属清单已登记且当前文件 SHA-256 与清单完全一致的常规文件；
+//  2. 同名未知文件、用户手改文件、符号链接、R298 推荐文件及受保护英雄一律保留；
+//     确认已被用户手改并保留的受管条目会解除归属登记，避免后续清扫反复触发；
+//  3. 列目录或删除失败时记录诊断日志并返回 failed 条目，绝不静默忽略。
+func (a *app) cleanupStaleMayhemItemSetsLocked(h *mayhemDirHandle, manifest *mayhemItemSetManifest, opts mayhemCleanupOptions, beforeWrite func() error) (int, []mayhemItemSetFailed) {
 	if h == nil || h.root == nil {
-		return nil
+		return 0, nil
 	}
 	entries, err := readBoundedRootEntries(h, 256)
 	if err != nil {
 		a.recordDiagnostic(map[string]any{"event": "mayhem_item_sets_cleanup_failed", "stage": "readdir", "reason": safeDiagnosticReason(err)})
-		return []mayhemItemSetFailed{{Kind: "cleanup", Reason: "cleanupFailed"}}
+		return 0, []mayhemItemSetFailed{{Kind: "cleanup", Reason: "cleanupFailed"}}
 	}
 
+	removed := 0
 	var failed []mayhemItemSetFailed
 	manifestDirty := false
 	recordCleanupErr := func(stage string, champID int, kind, reason string, err error) {
@@ -1055,8 +1057,11 @@ func (a *app) cleanupStaleMayhemItemSetsLocked(h *mayhemDirHandle, manifest *may
 			}
 			continue
 		}
-		// 未知文件或内容已被用户修改：严格保留不动。
+		// 未知文件或内容已被用户修改：严格保留磁盘文件不动，并解除已手改条目的受管登记避免后续清扫反复触发。
 		if insp.conflict || !insp.owned {
+			if manifest.remove(h.dir, name) {
+				manifestDirty = true
+			}
 			continue
 		}
 
@@ -1083,6 +1088,9 @@ func (a *app) cleanupStaleMayhemItemSetsLocked(h *mayhemDirHandle, manifest *may
 			continue
 		}
 		if latest.conflict || !latest.owned || !os.SameFile(insp.info, latest.info) || latest.sha256 != insp.sha256 {
+			if (latest.conflict || !latest.owned) && manifest.remove(h.dir, name) {
+				manifestDirty = true
+			}
 			continue
 		}
 
@@ -1090,6 +1098,7 @@ func (a *app) cleanupStaleMayhemItemSetsLocked(h *mayhemDirHandle, manifest *may
 			recordCleanupErr("remove", fileChampID, fileKind, "deleteFailed", err)
 			continue
 		}
+		removed++
 		if manifest.remove(h.dir, name) {
 			manifestDirty = true
 		}
@@ -1100,7 +1109,7 @@ func (a *app) cleanupStaleMayhemItemSetsLocked(h *mayhemDirHandle, manifest *may
 			a.recordDiagnostic(map[string]any{"event": "mayhem_item_sets_manifest_save_failed", "stage": "cleanup", "reason": safeDiagnosticReason(err)})
 		}
 	}
-	return failed
+	return removed, failed
 }
 
 type mayhemApplyOptions struct {
@@ -1372,7 +1381,7 @@ func (a *app) applyMayhemItemSetsWithOptions(ctx context.Context, client *LCUCli
 			keepChampions[cid] = true
 		}
 	}
-	if cleanupFailed := a.cleanupStaleMayhemItemSetsLocked(handle, manifest, mayhemCleanupOptions{
+	if _, cleanupFailed := a.cleanupStaleMayhemItemSetsLocked(handle, manifest, mayhemCleanupOptions{
 		currentChampionID: championID, noStyleKinds: noStyleKinds, writtenUIDs: writtenUIDs,
 		keepChampions: keepChampions, cleanupCrossChampions: cleanupCross, keepGameDigest: gameDigest,
 	}, beforeWrite); len(cleanupFailed) > 0 {
@@ -1432,7 +1441,7 @@ func (a *app) handleMayhemItemSetsApply(w http.ResponseWriter, r *http.Request) 
 	generation := state.generation
 	state.mu.Unlock()
 
-	accountKey, gameKey, err := a.confirmMayhemManualGame(ctx, client)
+	accountKey, gameKey, phase, err := a.confirmMayhemManualGame(ctx, client)
 	if err != nil {
 		a.recordDiagnostic(map[string]any{"event": "mayhem_item_sets_skip", "source": "manual", "champion_id": req.ChampionID, "reason": mayhemManualGateReason(err)})
 		if errors.Is(err, errMayhemNotMayhem) {
@@ -1442,6 +1451,13 @@ func (a *app) handleMayhemItemSetsApply(w http.ResponseWriter, r *http.Request) 
 		writeMayhemJSONError(w, http.StatusConflict, "clientUnavailable")
 		return
 	}
+	// 手动确认处于活跃海斗对局后立即同步阶段与活跃局键，防止自动写入关闭且新局事件迟到时被迟到的清扫误删。
+	state.mu.Lock()
+	if state.client == client && state.generation == generation {
+		state.syncConfirmedGameLocked(accountKey, gameKey, phase)
+	}
+	state.mu.Unlock()
+
 	cachedWritten, cachedPatch, pendingKinds := a.lookupMayhemWritten(accountKey, gameKey, req.ChampionID, kinds)
 	if len(pendingKinds) == 0 {
 		a.recordDiagnostic(map[string]any{"event": "mayhem_item_sets_skip", "source": "manual", "champion_id": req.ChampionID, "reason": "alreadyWritten"})
@@ -1454,9 +1470,9 @@ func (a *app) handleMayhemItemSetsApply(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	game := mayhemItemSetGame{account: accountKey, key: gameKey, state: state, client: client, generation: generation}
+	game := mayhemItemSetGame{account: accountKey, key: gameKey, phase: phase, state: state, client: client, generation: generation}
 	validateGame := func(targetGame *mayhemItemSetGame) error {
-		latestAccount, latestGame, err := a.confirmMayhemManualGame(ctx, client)
+		latestAccount, latestGame, latestPhase, err := a.confirmMayhemManualGame(ctx, client)
 		if err != nil {
 			return err
 		}
@@ -1464,10 +1480,20 @@ func (a *app) handleMayhemItemSetsApply(w http.ResponseWriter, r *http.Request) 
 			!(strings.HasPrefix(gameKey, "session:") && strings.HasPrefix(latestGame, "game:"))) {
 			return errMayhemNotMayhem
 		}
-		// 选人初期若已从 session 键升级为稳定 gameId 键，同步更新本次写入归属键，确保 manifest 记入对局摘要。
-		if targetGame != nil && latestGame != "" {
-			targetGame.key = latestGame
+		// 选人初期若已从 session 键升级为稳定 gameId 键，同步更新本次写入归属键与阶段，确保 manifest 记入对局摘要。
+		if targetGame != nil {
+			if latestGame != "" {
+				targetGame.key = latestGame
+			}
+			if latestPhase != "" {
+				targetGame.phase = latestPhase
+			}
 		}
+		state.mu.Lock()
+		if state.client == client && state.generation == generation {
+			state.syncConfirmedGameLocked(latestAccount, latestGame, latestPhase)
+		}
+		state.mu.Unlock()
 		return nil
 	}
 	guardWrite := func() error {
@@ -1583,6 +1609,8 @@ type mayhemAutoItemSetState struct {
 	cleanupCancel         context.CancelFunc
 	cleanupGen            uint64
 	cleanupWG             sync.WaitGroup
+	activeSeq             uint64 // 每次感知到活跃对局阶段、对局键或写入登记时递增，用于区分旧局状态与并发新局
+	lastNonMayhemSweepKey string // 当前连接最近一次触发 non_mayhem 清扫的非海斗对局键，用于同连接同局去重
 	memManifest           *mayhemItemSetManifest
 	lastAccess            time.Time // 由 mayhemAutoStatesMu 保护，用于淘汰超出上限的空闲实例状态
 }
@@ -1958,13 +1986,92 @@ func (s *mayhemAutoItemSetState) clearConnectionScopedLocked(newClient *LCUClien
 	s.pendingChamp, s.pendingGameKey, s.changedAt = 0, "", time.Time{}
 	s.inFlight = map[string]map[int]bool{}
 	s.processingSeq, s.queued, s.queuedHint = 0, false, nil
+	s.lastNonMayhemSweepKey = ""
 	s.generation++
 }
 
+// bindClientLocked 绑定当前 LCU 客户端；仅在确实切换了非空客户端实例时才重置连接态，
+// 避免首次绑定（s.client == nil）误清已排队的首次自动写入 processingSeq。
 func (s *mayhemAutoItemSetState) bindClientLocked(client *LCUClient) {
-	if s.client != client {
+	if s.client != nil && s.client != client {
 		s.clearConnectionScopedLocked(client)
+		return
 	}
+	s.client = client
+}
+
+// setObservedActivePhaseLocked 记录当前活跃对局阶段并递增 activeSeq。
+func (s *mayhemAutoItemSetState) setObservedActivePhaseLocked(phase string) {
+	if !isMayhemAutoActivePhase(phase) {
+		return
+	}
+	s.observedPhase = phase
+	s.activeSeq++
+}
+
+// syncConfirmedGameLocked 同步已确认的活跃海斗对局阶段与对局键；避免滞后的 session 键回退已升级的稳定 game 键。
+func (s *mayhemAutoItemSetState) syncConfirmedGameLocked(accountKey, gameKey, phase string) (*mayhemAutoGameRecord, string) {
+	s.setObservedActivePhaseLocked(phase)
+	if gameKey == "" {
+		return nil, ""
+	}
+	rec, composite := s.lookupGameRecordLocked(accountKey, gameKey)
+	targetComposite := mayhemAutoCompositeKey(accountKey, gameKey)
+	if rec == nil || composite == targetComposite || strings.HasPrefix(gameKey, "game:") {
+		return s.ensureGameRecordLocked(accountKey, gameKey)
+	}
+	return rec, composite
+}
+
+// hasInFlightLocked 判断是否存在正在飞行中的自动写入。
+func (s *mayhemAutoItemSetState) hasInFlightLocked() bool {
+	for _, flight := range s.inFlight {
+		if len(flight) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// clearInactiveAccountGamesLocked 在确认当前进入非活跃阶段后清理活跃局保护键与该账号的旧局去重记录。
+func (s *mayhemAutoItemSetState) clearInactiveAccountGamesLocked(accountKey string) {
+	s.observedPhase = ""
+	if s.activeGameKey != "" {
+		if accountKey == "" || s.activeAccountKey == accountKey {
+			delete(s.games, mayhemAutoCompositeKey(s.activeAccountKey, s.activeGameKey))
+		}
+		// 无论本账号结算还是换号后进入非活跃阶段，都必须重置活跃局保护键，避免旧账号保护残留。
+		s.activeGameKey = ""
+		s.activeAccountKey = ""
+	}
+	if accountKey != "" {
+		prefix := accountKey + "|"
+		for composite := range s.games {
+			if strings.HasPrefix(composite, prefix) {
+				delete(s.games, composite)
+			}
+		}
+	}
+}
+
+// hasActiveGameForSweepLocked 判断当前内存态是否存在活跃海斗对局或本局/新局写入记录，
+// 供 game_end / startup 清扫（!inspectActive）在写锁内保守中止，防止迟到的清扫误删新一局方案。
+func (s *mayhemAutoItemSetState) hasActiveGameForSweepLocked(accountKey string, writtenBefore time.Time) bool {
+	if isMayhemAutoActivePhase(s.observedPhase) || s.activeGameKey != "" || s.hasInFlightLocked() {
+		return true
+	}
+	for composite, rec := range s.games {
+		if rec == nil || (len(rec.writtenChamps) == 0 && len(rec.writtenTitles) == 0) {
+			continue
+		}
+		if !writtenBefore.IsZero() && rec.updatedAt.After(writtenBefore) {
+			return true
+		}
+		if accountKey != "" && strings.HasPrefix(composite, accountKey+"|") {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *mayhemAutoItemSetState) matchedObservedFlowLocked(cs lcuChampSelectSession, csGameKey string) *lcuGameflowSession {
@@ -2032,14 +2139,7 @@ func (a *app) finishMayhemAutoGame(client *LCUClient, accountKey string) {
 	state.mu.Lock()
 	defer state.mu.Unlock()
 	state.clearConnectionScopedLocked(state.client)
-	if state.activeGameKey != "" {
-		if accountKey == "" || state.activeAccountKey == accountKey {
-			delete(state.games, mayhemAutoCompositeKey(state.activeAccountKey, state.activeGameKey))
-		}
-		// 无论本账号结算还是换号后进入非活跃阶段，都必须重置活跃局保护键，避免旧账号保护残留。
-		state.activeGameKey = ""
-		state.activeAccountKey = ""
-	}
+	state.clearInactiveAccountGamesLocked(accountKey)
 }
 
 // resetMayhemAutoItemSets 完全重置自动写入内存状态与去重记录、移出全局状态表并等待清理协程收尾（供测试清理使用）。
@@ -2091,7 +2191,7 @@ func (a *app) observeMayhemAutoItemSetEvent(ctx context.Context, client *LCUClie
 		state := a.mayhemAutoState()
 		state.mu.Lock()
 		state.bindClientLocked(client)
-		state.observedPhase = phase
+		state.setObservedActivePhaseLocked(phase)
 		if phase == "ChampSelect" && state.observedCS != nil {
 			champID := int(champSelectCurrentChampion(*state.observedCS))
 			if champID <= 0 || state.shouldShortCircuitLocked(accountKey, state.observedCSGameKey, champID, time.Now()) {
@@ -2120,13 +2220,13 @@ func (a *app) observeMayhemAutoItemSetEvent(ctx context.Context, client *LCUClie
 			return
 		}
 		if isMayhemSweepNonMayhemFlow(flow) {
-			a.scheduleMayhemManagedSweep(client, mayhemSweepReasonNonMayhem)
+			a.scheduleMayhemNonMayhemSweep(client, flow)
 		} else if phase != "" {
 			// 自动写入默认关闭时也同步活跃阶段到已有运行态，避免迟到的局末清扫误删新一局方案。
 			if state := a.existingMayhemAutoState(); state != nil {
 				state.mu.Lock()
 				if state.client == nil || state.client == client {
-					state.observedPhase = phase
+					state.setObservedActivePhaseLocked(phase)
 				}
 				state.mu.Unlock()
 			}
@@ -2140,7 +2240,7 @@ func (a *app) observeMayhemAutoItemSetEvent(ctx context.Context, client *LCUClie
 		state.mu.Lock()
 		state.bindClientLocked(client)
 		if phase != "" {
-			state.observedPhase = phase
+			state.setObservedActivePhaseLocked(phase)
 		}
 		flowGameKey := mayhemAutoGameKey(0, flow.GameData.GameID, flow.GameData.Queue.ID, nil)
 		if flow.GameData.GameID > 0 && isConfirmedMayhemAutoMatch(flow, 0) {
@@ -2176,7 +2276,8 @@ func (a *app) observeMayhemAutoItemSetEvent(ctx context.Context, client *LCUClie
 		state := a.mayhemAutoState()
 		state.mu.Lock()
 		state.bindClientLocked(client)
-		state.observedPhase, state.observedCS, state.observedCSGameKey = "ChampSelect", csCopy, csGameKey
+		state.setObservedActivePhaseLocked("ChampSelect")
+		state.observedCS, state.observedCSGameKey = csCopy, csGameKey
 		if champID != state.pendingChamp || csGameKey != state.pendingGameKey {
 			state.pendingChamp, state.pendingGameKey, state.changedAt = champID, csGameKey, now
 			if state.cancel != nil {
@@ -2369,7 +2470,7 @@ func (a *app) runMayhemAutoItemSetPassWithHint(parent context.Context, client *L
 		csGameKey := mayhemAutoGameKey(cs.GameID, 0, cs.QueueID, cs.LocalPlayerCellID)
 		state.mu.Lock()
 		if state.client == client && state.generation == generation {
-			state.observedPhase = "ChampSelect"
+			state.setObservedActivePhaseLocked("ChampSelect")
 			state.observedCS = cloneChampSelectSession(cs)
 			state.observedCSGameKey = csGameKey
 			if cs.GameID > 0 && state.shouldShortCircuitLocked(accountKey, csGameKey, championID, time.Now()) {
@@ -2435,7 +2536,7 @@ func (a *app) runMayhemAutoItemSetPassWithHint(parent context.Context, client *L
 		gameKey = mayhemAutoGameKey(0, flow.GameData.GameID, flow.GameData.Queue.ID, nil)
 		state.mu.Lock()
 		if state.client == client && state.generation == generation {
-			state.observedPhase = phase
+			state.setObservedActivePhaseLocked(phase)
 			if flow.GameData.GameID > 0 && strings.HasPrefix(gameKey, "game:") {
 				state.recordObservedFlowLocked(flow, gameKey)
 			}
@@ -2450,7 +2551,7 @@ func (a *app) runMayhemAutoItemSetPassWithHint(parent context.Context, client *L
 		state.mu.Unlock()
 		return
 	}
-	state.observedPhase = phase
+	state.setObservedActivePhaseLocked(phase)
 	rec, composite := state.ensureGameRecordLocked(accountKey, gameKey)
 	if state.isChampionBlockedLocked(rec, composite, championID, now) {
 		state.mu.Unlock()
@@ -2525,6 +2626,7 @@ func (a *app) runMayhemAutoItemSetPassWithHint(parent context.Context, client *L
 		state.inFlight[composite] = map[int]bool{}
 	}
 	state.inFlight[composite][championID] = true
+	state.activeSeq++
 	state.mu.Unlock()
 
 	defer func() {
@@ -2588,7 +2690,7 @@ func (a *app) runMayhemAutoItemSetPassWithHint(parent context.Context, client *L
 
 	resp, status, _, err := a.applyMayhemItemSetsWithOptions(writeCtx, client, championID, pendingKinds, "auto", mayhemApplyOptions{
 		resolveCleanup: resolveCleanup,
-		game:           mayhemItemSetGame{account: accountKey, key: gameKey, state: state, client: client, generation: generation},
+		game:           mayhemItemSetGame{account: accountKey, key: gameKey, phase: phase, state: state, client: client, generation: generation},
 	}, beforeWrite)
 	if err != nil {
 		// 换英雄、对局结束或断连导致 passCtx 在网络阶段被取消时（即使 locateGameSettings 或上游吞掉 ctx 错误），
