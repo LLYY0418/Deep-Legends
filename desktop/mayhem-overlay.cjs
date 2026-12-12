@@ -41,6 +41,12 @@ const IN_GAME_BAND_GEOMETRY = Object.freeze({
   defaultCards: 3,
 });
 
+// 局内/选人预建隐藏窗在尚未获得真实几何时的占位 DIP 尺寸（show:false 不可见，首条真实可见帧会按精确 bounds 重定位）。
+const DEFAULT_PREWARM_BOUNDS = Object.freeze({
+  [TARGET_IN_GAME]: Object.freeze({ x: 0, y: 0, width: 1058, height: 111 }),
+  [TARGET_CHAMP_SELECT]: Object.freeze({ x: 0, y: 0, width: 1280, height: 720 }),
+});
+
 const DEFAULT_INITIAL_BACKOFF_MS = 1000;
 const DEFAULT_MAX_BACKOFF_MS = 30_000;
 const DEFAULT_BACKOFF_FACTOR = 2;
@@ -157,9 +163,29 @@ function compute_in_game_band_physical_rect(game_rect, card_count = IN_GAME_BAND
   };
 }
 
+// 校验并规范化 DPI 缩放比例（有效正数且在合理范围内，非法返回 0）。
+function normalize_dpi_scale(raw_scale) {
+  const scale = Number(raw_scale);
+  if (!Number.isFinite(scale) || scale <= 0 || scale > 10) return 0;
+  return scale;
+}
+
+// 从消息载荷中提取直传的 DPI 缩放倍率（优先使用显式 dpiScale，其次由 gameRect/clientRectDip 推导）。
+function resolve_payload_dpi_scale(payload) {
+  if (!payload || typeof payload !== "object") return 0;
+  const direct = normalize_dpi_scale(payload.dpiScale);
+  if (direct > 0) return direct;
+  const phys = normalize_physical_rect(payload.gameRect) || normalize_physical_rect(payload.clientRect);
+  const dip = normalize_physical_rect(payload.clientRectDip);
+  if (phys && dip) {
+    return normalize_dpi_scale(phys.width / dip.width);
+  }
+  return 0;
+}
+
 // 将屏幕物理像素矩形转换为 Electron BrowserWindow 所需的整数 DIP 矩形。
 // Windows 实机走 Electron screen.screenToDipRect(null, ...) 按显示器拓扑精确换算；
-// 当 screenToDipRect 不可用且提供成对的 physicalRect/clientRectDip 时，按对应窗口 DPI 比例与原点换算；
+// 当 screenToDipRect 不可用且提供成对的 physicalRect/clientRectDip 或直传 dpiScale 时，直接按 DPI 换算跳过 screen 探测；
 // getDisplayMatching 路径仅作非 Windows 或测试替身最终降级，不承担多屏异 DPI 副屏定位。
 function convert_physical_rect_to_dip(phys_rect, screen_api, dip_context = null) {
   const normalized = normalize_physical_rect(phys_rect);
@@ -170,6 +196,7 @@ function convert_physical_rect_to_dip(phys_rect, screen_api, dip_context = null)
     width: Math.max(1, Math.round(normalized.width)),
     height: Math.max(1, Math.round(normalized.height)),
   };
+  const explicit_scale = normalize_dpi_scale(dip_context?.dpiScale);
   let dip_rect = rounded_phys;
   if (typeof screen_api?.screenToDipRect === "function") {
     const converted = screen_api.screenToDipRect(null, rounded_phys);
@@ -187,6 +214,13 @@ function convert_physical_rect_to_dip(phys_rect, screen_api, dip_context = null)
         height: rounded_phys.height / scale_y,
       };
     }
+  } else if (explicit_scale > 0) {
+    dip_rect = {
+      x: rounded_phys.x / explicit_scale,
+      y: rounded_phys.y / explicit_scale,
+      width: rounded_phys.width / explicit_scale,
+      height: rounded_phys.height / explicit_scale,
+    };
   } else if (typeof screen_api?.getDisplayMatching === "function") {
     // 非 Windows / 测试环境降级：Electron getDisplayMatching 语义为 DIP 入参且直接除以 scaleFactor
     // 仅适用于单屏或同 DPI 估算，不承担多屏异 DPI 副屏定位。
@@ -212,31 +246,50 @@ function convert_physical_rect_to_dip(phys_rect, screen_api, dip_context = null)
   return { x, y, width, height };
 }
 
-// 按目标叠加窗类型计算最终 DIP bounds（选人覆盖全客户区；局内优先采用后端 overlayRect，缺失时再按 gameRect 兜底）。
-function compute_overlay_bounds(target, payload, screen_api) {
+// 按目标叠加窗类型计算最终 DIP bounds（选人覆盖全客户区；局内有物理矩形且 screenToDipRect 可用时优先按多屏拓扑换算，
+// 缺失 screenToDipRect 或无物理矩形时才以 payload.overlayRectDip 兜底，遵守 mayhem_window.go R1-T9-3 约定）。
+function compute_overlay_bounds(target, payload, screen_api, fallback_dpi_scale = 0) {
+  const payload_dpi_scale = resolve_payload_dpi_scale(payload) || normalize_dpi_scale(fallback_dpi_scale);
   if (target === TARGET_CHAMP_SELECT) {
     const client_rect = normalize_physical_rect(payload?.clientRect);
     if (!client_rect) return null;
     const client_dip = normalize_physical_rect(payload?.clientRectDip);
-    return convert_physical_rect_to_dip(
-      client_rect,
-      screen_api,
-      client_dip ? { physicalRect: client_rect, dipRect: client_dip } : null,
-    );
+    const dip_context = client_dip
+      ? { physicalRect: client_rect, dipRect: client_dip, dpiScale: payload_dpi_scale }
+      : (payload_dpi_scale > 0 ? { dpiScale: payload_dpi_scale } : null);
+    return convert_physical_rect_to_dip(client_rect, screen_api, dip_context);
   }
   if (target === TARGET_IN_GAME) {
     // 优先使用后端 SSE 下发的物理像素 overlayRect（以 T10 几何参数表为单一事实来源），
-    // 未提供或非法（含零值结构体）时才用对齐 T10 的本地常量兜底推算；
-    // 无 screenToDipRect 时可借助 gameRect + clientRectDip 准确推导所在显示器 DPI 换算。
+    // 未提供或非法（含零值结构体）时才用对齐 T10 的本地常量兜底推算。
     const game_rect = normalize_physical_rect(payload?.gameRect);
     const client_dip = normalize_physical_rect(payload?.clientRectDip);
     const backend_overlay_rect = normalize_physical_rect(payload?.overlayRect);
     const band_rect = backend_overlay_rect
       || compute_in_game_band_physical_rect(game_rect, resolve_card_count(payload));
-    if (!band_rect) return null;
     const dip_context = game_rect && client_dip
-      ? { physicalRect: game_rect, dipRect: client_dip }
-      : null;
+      ? { physicalRect: game_rect, dipRect: client_dip, dpiScale: payload_dpi_scale }
+      : (payload_dpi_scale > 0 ? { dpiScale: payload_dpi_scale } : null);
+
+    // Windows 多屏异 DPI 实机约定（R1-T9-3）：有物理矩形且 screen.screenToDipRect 可用时保持第一优先，防止异 DPI 副屏错位。
+    if (band_rect && typeof screen_api?.screenToDipRect === "function") {
+      const converted = convert_physical_rect_to_dip(band_rect, screen_api, dip_context);
+      if (converted) return converted;
+    }
+
+    // 仅在缺少 screenToDipRect 或无物理矩形时，才将 payload.overlayRectDip 作为兜底直接整数化使用。
+    const direct_overlay_dip = normalize_physical_rect(payload?.overlayRectDip);
+    if (direct_overlay_dip) {
+      const x = Math.round(direct_overlay_dip.x);
+      const y = Math.round(direct_overlay_dip.y);
+      const width = Math.round(direct_overlay_dip.width);
+      const height = Math.round(direct_overlay_dip.height);
+      if (Number.isFinite(x) && Number.isFinite(y) && width >= 1 && height >= 1) {
+        return { x, y, width, height };
+      }
+    }
+
+    if (!band_rect) return null;
     return convert_physical_rect_to_dip(band_rect, screen_api, dip_context);
   }
   return null;
@@ -368,21 +421,77 @@ function parse_overlay_sse_event(sse_event, log) {
   return { ...payload, type: message_type };
 }
 
-// 对同一次 TCP chunk 内到达的多条消息按槽位执行最新态折叠，同时保留 destroy 语义边界。
+// 解析 prewarm 指令的目标槽位（缺省默认局内叠加窗 in-game）。
+function resolve_prewarm_target(target) {
+  if (target === undefined || target === null || target === "") return TARGET_IN_GAME;
+  if (target === TARGET_IN_GAME || target === TARGET_CHAMP_SELECT) return target;
+  return "";
+}
+
+// 判断消息是否为进局预热指令（兼容独立 type:"prewarm" 与 { type, visible:false, prewarm:true } 两种形态）。
+function is_prewarm_message(message) {
+  if (!message || typeof message !== "object") return false;
+  if (message.type === "prewarm") return true;
+  return (message.type === TARGET_CHAMP_SELECT || message.type === TARGET_IN_GAME)
+    && message.visible !== true
+    && message.prewarm === true;
+}
+
+// 判断消息是否为待显示的活跃可见帧（与 handle_state_message 的 should_show 规则保持一致）。
+function is_visible_state_message(message) {
+  if (!message || typeof message !== "object") return false;
+  return (message.type === TARGET_CHAMP_SELECT || message.type === TARGET_IN_GAME)
+    && message.visible === true
+    && message.foreground !== false;
+}
+
+// 对同一次 TCP chunk 内到达的多条消息按槽位执行最新态折叠，同时保留 destroy 语义边界与活跃可见帧优先权。
 function coalesce_batch_messages(messages) {
   const result = [];
   const latest_index_by_target = new Map();
 
+  // 判断队列中的待发消息是否作用于指定槽位（兼容 prewarm 缺省槽与 hide(all) 广播）。
+  function matches_target(item, target) {
+    if (!item) return false;
+    if (item.type === "prewarm") return resolve_prewarm_target(item.target) === target;
+    if (item.type === "hide") return resolve_hide_targets(item.target).includes(target);
+    return item.type === target;
+  }
+
+  // 清除指定槽位自上次 destroy:true 以来全部待发的非销毁消息，防止 [hide(destroy:false), prewarm, visible:true] 残留软隐藏引发闪烁。
   function clear_pending_for(target) {
-    const previous_index = latest_index_by_target.get(target);
-    if (previous_index !== undefined) {
-      result[previous_index] = null;
-      latest_index_by_target.delete(target);
+    for (let i = result.length - 1; i >= 0; i -= 1) {
+      const item = result[i];
+      if (!item || !matches_target(item, target)) continue;
+      if (item.type === "hide" && item.destroy === true) {
+        break;
+      }
+      result[i] = null;
     }
+    latest_index_by_target.delete(target);
   }
 
   for (const message of messages) {
     if (!message) continue;
+    if (is_prewarm_message(message)) {
+      const target = message.type === "prewarm"
+        ? resolve_prewarm_target(message.target)
+        : message.type;
+      if (!target) continue;
+      const previous_index = latest_index_by_target.get(target);
+      const previous = previous_index !== undefined ? result[previous_index] : null;
+      // 同批迟到的 prewarm 绝不能覆盖前面待显示的 visible:true 可见帧，与 handle_prewarm_message 防卫保持一致。
+      if (is_visible_state_message(previous)) {
+        continue;
+      }
+      // 仅折叠同槽紧邻的重复 prewarm，绝不抹除前面待执行的软隐藏（hide/visible:false）。
+      if (is_prewarm_message(previous)) {
+        result[previous_index] = null;
+      }
+      latest_index_by_target.set(target, result.length);
+      result.push(message.type === "prewarm" ? { ...message, type: "prewarm", target } : message);
+      continue;
+    }
     if (message.type === TARGET_CHAMP_SELECT || message.type === TARGET_IN_GAME) {
       clear_pending_for(message.type);
       latest_index_by_target.set(message.type, result.length);
@@ -392,7 +501,19 @@ function coalesce_batch_messages(messages) {
     if (message.type === "hide") {
       const targets = resolve_hide_targets(message.target);
       if (message.destroy === true) {
-        for (const target of targets) clear_pending_for(target);
+        for (const target of targets) {
+          for (let i = 0; i < result.length; i += 1) {
+            const item = result[i];
+            if (!item) continue;
+            const item_target = item.type === "prewarm"
+              ? resolve_prewarm_target(item.target)
+              : (item.type === "hide" ? item.target : item.type);
+            if (item_target === target) {
+              result[i] = null;
+            }
+          }
+          latest_index_by_target.delete(target);
+        }
         result.push(message);
       } else {
         for (const target of targets) {
@@ -514,6 +635,7 @@ function create_mayhem_overlay_controller({
       latest_payload: null,
       latest_bounds: null,
       last_applied_bounds: null,
+      dpi_scale: 0,
       load_token: 0,
       failed_at: 0,
     };
@@ -653,6 +775,7 @@ function create_mayhem_overlay_controller({
     slot.latest_payload = null;
     slot.latest_bounds = null;
     slot.last_applied_bounds = null;
+    slot.dpi_scale = 0;
     const win = slot.window;
     slot.window = null;
     if (preserve_failure) {
@@ -682,6 +805,40 @@ function create_mayhem_overlay_controller({
     }
   }
 
+  // 为局内叠加页补齐主进程已掌握的 DPI 与实际窗口 DIP 安全带尺寸，避免隐藏预建窗、多屏异 DPI 或高 DPI 首帧错算缩放。
+  function build_renderer_payload(slot) {
+    const payload = slot.latest_payload;
+    if (!payload || slot.target !== TARGET_IN_GAME) {
+      return payload;
+    }
+    const need_dpi = !(normalize_dpi_scale(payload.dpiScale) > 0) && slot.dpi_scale > 0;
+    const existing_dip = normalize_physical_rect(payload.overlayRectDip);
+    const target_dip = slot.latest_bounds;
+    const need_dip = Boolean(target_dip) && (
+      !existing_dip
+      || existing_dip.x !== target_dip.x
+      || existing_dip.y !== target_dip.y
+      || existing_dip.width !== target_dip.width
+      || existing_dip.height !== target_dip.height
+    );
+    if (!need_dpi && !need_dip) {
+      return payload;
+    }
+    const enriched = { ...payload };
+    if (need_dpi) {
+      enriched.dpiScale = slot.dpi_scale;
+    }
+    if (need_dip) {
+      enriched.overlayRectDip = {
+        x: target_dip.x,
+        y: target_dip.y,
+        w: target_dip.width,
+        h: target_dip.height,
+      };
+    }
+    return enriched;
+  }
+
   function present_ready_slot(slot) {
     const win = slot.window;
     if (disposed || !win || win.isDestroyed?.() || slot.state !== "ready") return;
@@ -689,10 +846,10 @@ function create_mayhem_overlay_controller({
       if (win.isVisible?.()) win.hide?.();
       return;
     }
-    if (slot.latest_payload !== null) {
-      win.webContents?.send?.(OVERLAY_UPDATE_CHANNEL, slot.latest_payload);
-    }
     apply_window_bounds(slot, slot.latest_bounds);
+    if (slot.latest_payload !== null) {
+      win.webContents?.send?.(OVERLAY_UPDATE_CHANNEL, build_renderer_payload(slot));
+    }
     const already_visible = Boolean(win.isVisible?.());
     if (!already_visible) {
       win.setAlwaysOnTop?.(true, "screen-saver");
@@ -701,14 +858,14 @@ function create_mayhem_overlay_controller({
     }
   }
 
-  function create_and_load_slot_window(slot, page_url, allowed_origin) {
+  function create_and_load_slot_window(slot, page_url, allowed_origin, initial_bounds, { is_placeholder = false } = {}) {
     if (disposed || typeof BrowserWindow !== "function") return;
-    const bounds = slot.latest_bounds;
+    const bounds = initial_bounds || slot.latest_bounds;
     if (!bounds) return;
 
     const load_token = ++slot.load_token;
     slot.state = "loading";
-    slot.last_applied_bounds = { ...bounds };
+    slot.last_applied_bounds = is_placeholder ? null : { ...bounds };
 
     const win = new BrowserWindow({
       x: bounds.x,
@@ -809,9 +966,86 @@ function create_mayhem_overlay_controller({
     );
   }
 
+  // 根据物理矩形与换算后 DIP 矩形记录有效 DPI 比例，供后续帧或渲染页直接复用，免首帧再探测。
+  // 当已有精确传入的 dpi_scale 且推算值仅因整数取整产生微小误差（<=0.05）时，保留原精确值避免舍入漂移。
+  function remember_slot_dpi_scale(slot, payload, dip_bounds) {
+    const direct_dpi = resolve_payload_dpi_scale(payload);
+    if (direct_dpi > 0) {
+      slot.dpi_scale = direct_dpi;
+      return;
+    }
+    if (!dip_bounds || dip_bounds.width <= 0) return;
+    let phys = null;
+    if (slot.target === TARGET_IN_GAME) {
+      phys = normalize_physical_rect(payload?.overlayRect)
+        || compute_in_game_band_physical_rect(normalize_physical_rect(payload?.gameRect), resolve_card_count(payload));
+    } else if (slot.target === TARGET_CHAMP_SELECT) {
+      phys = normalize_physical_rect(payload?.clientRect);
+    }
+    if (phys && phys.width > 0) {
+      const derived = normalize_dpi_scale(phys.width / dip_bounds.width);
+      if (derived > 0 && (slot.dpi_scale <= 0 || Math.abs(derived - slot.dpi_scale) > 0.05)) {
+        slot.dpi_scale = derived;
+      }
+    }
+  }
+
+  // 进入海斗对局时预建 show:false 隐藏叠加窗并预加载页面资源；首轮到达时直接复用并 showInactive，零冷建窗延迟。
+  function handle_prewarm_message(target, payload = {}) {
+    const resolved_target = resolve_prewarm_target(target);
+    const slot = slots[resolved_target];
+    if (!slot || disposed) return;
+    // 若窗口已存在且处于可见态（或等待显示态），忽略迟到的 prewarm，避免覆盖当前活跃帧几何与 DPI。
+    if (slot.visible_desired && slot.window && !slot.window.isDestroyed?.()) {
+      return;
+    }
+
+    const direct_dpi = resolve_payload_dpi_scale(payload);
+    if (direct_dpi > 0) {
+      slot.dpi_scale = direct_dpi;
+    }
+
+    const computed_bounds = compute_overlay_bounds(resolved_target, payload, screen, slot.dpi_scale);
+    if (computed_bounds) {
+      remember_slot_dpi_scale(slot, payload, computed_bounds);
+      slot.latest_bounds = computed_bounds;
+    }
+
+    if (slot.window && !slot.window.isDestroyed?.()) {
+      // 窗口已存在时仅提前对齐隐藏窗几何，不重复创建、不抢焦点、不提前显示。
+      if (computed_bounds && !slot.visible_desired) {
+        apply_window_bounds(slot, computed_bounds);
+      }
+      return;
+    }
+
+    if (slot.state === "failed" && now() - slot.failed_at < pageRetryCooldownMs) {
+      return;
+    }
+
+    const ready = getBackendReady?.();
+    const page_path = effective_page_paths[resolved_target];
+    const page_url = build_backend_url(ready?.baseUrl, page_path);
+    if (!page_url) {
+      log?.(`海斗叠加窗页面路径未就绪（${resolved_target}），跳过预建。`);
+      return;
+    }
+    const allowed_origin = new URL(page_url).origin;
+    slot.visible_desired = false;
+    const is_placeholder = !computed_bounds;
+    const initial_bounds = computed_bounds || DEFAULT_PREWARM_BOUNDS[resolved_target];
+    create_and_load_slot_window(slot, page_url, allowed_origin, initial_bounds, { is_placeholder });
+  }
+
   function handle_state_message(target, payload) {
     const slot = slots[target];
     if (!slot || disposed) return;
+
+    // 兼容 { type: "in-game", visible: false, prewarm: true, ... } 形式的进局预热指令。
+    if (payload.visible !== true && payload.prewarm === true) {
+      handle_prewarm_message(target, payload);
+      return;
+    }
 
     // 选人与局内叠加窗均兼容 foreground:false 隐藏语义（缺省 foreground 视为前台可见）。
     const should_show = payload.visible === true && payload.foreground !== false;
@@ -820,11 +1054,12 @@ function create_mayhem_overlay_controller({
       return;
     }
 
-    const bounds = compute_overlay_bounds(target, payload, screen);
+    const bounds = compute_overlay_bounds(target, payload, screen, slot.dpi_scale);
     if (!bounds) {
       hide_slot(target);
       return;
     }
+    remember_slot_dpi_scale(slot, payload, bounds);
 
     slot.visible_desired = true;
     slot.latest_payload = payload;
@@ -850,13 +1085,17 @@ function create_mayhem_overlay_controller({
       return;
     }
     const allowed_origin = new URL(page_url).origin;
-    create_and_load_slot_window(slot, page_url, allowed_origin);
+    create_and_load_slot_window(slot, page_url, allowed_origin, bounds);
   }
 
   function handle_message(message) {
     if (disposed || !message || typeof message !== "object") return;
     if (message.type === TARGET_CHAMP_SELECT || message.type === TARGET_IN_GAME) {
       handle_state_message(message.type, message);
+      return;
+    }
+    if (message.type === "prewarm") {
+      handle_prewarm_message(message.target, message);
       return;
     }
     if (message.type === "hide") {
@@ -1114,12 +1353,21 @@ function create_mayhem_overlay_controller({
         [TARGET_CHAMP_SELECT]: Boolean(slots[TARGET_CHAMP_SELECT].window && !slots[TARGET_CHAMP_SELECT].window.isDestroyed?.()),
         [TARGET_IN_GAME]: Boolean(slots[TARGET_IN_GAME].window && !slots[TARGET_IN_GAME].window.isDestroyed?.()),
       },
+      slotStates: {
+        [TARGET_CHAMP_SELECT]: slots[TARGET_CHAMP_SELECT].state,
+        [TARGET_IN_GAME]: slots[TARGET_IN_GAME].state,
+      },
     };
+  }
+
+  function prewarm(target = TARGET_IN_GAME, payload = {}) {
+    handle_prewarm_message(target, payload);
   }
 
   return {
     start,
     dispose,
+    prewarm,
     handleMessage: handle_message,
     getState: get_state,
   };
@@ -1136,6 +1384,7 @@ module.exports = {
   computeInGameBandPhysicalRect: compute_in_game_band_physical_rect,
   convertPhysicalRectToDip: convert_physical_rect_to_dip,
   computeOverlayBounds: compute_overlay_bounds,
+  coalesceBatchMessages: coalesce_batch_messages,
   createSseParser: create_sse_parser,
   createMayhemOverlayController: create_mayhem_overlay_controller,
 };
