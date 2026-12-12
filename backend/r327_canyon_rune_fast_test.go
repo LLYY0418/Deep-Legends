@@ -497,11 +497,13 @@ func TestR327StartupWarmupAndARAMParallelDDragon(t *testing.T) {
 	t.Run("预热成功被后续峡谷与ARAM复用", func(t *testing.T) {
 		var mu sync.Mutex
 		counts := map[string]int{}
+		var order []string
 		catalogBody := r327MinimalCatalogJSON()
 		app := r327TestApp(t, gameplayRoundTripFunc(func(req *http.Request) (*http.Response, error) {
 			key := req.URL.Host + req.URL.Path
 			mu.Lock()
 			counts[key]++
+			order = append(order, key)
 			mu.Unlock()
 			switch {
 			case req.URL.Host == opggChampionHost && strings.HasSuffix(req.URL.Path, "/versions"):
@@ -532,9 +534,27 @@ func TestR327StartupWarmupAndARAMParallelDDragon(t *testing.T) {
 		rankedVerBefore := counts[opggChampionHost+"/api/KR/champions/ranked/versions"]
 		aramVerBefore := counts[opggChampionHost+"/api/KR/champions/aram/versions"]
 		ddItemBefore := counts[dataDragonHost+"/cdn/16.17.1/data/zh_CN/item.json"]
+		orderCopy := append([]string(nil), order...)
 		mu.Unlock()
 		if rankedVerBefore != 1 || aramVerBefore != 1 || ddItemBefore != 1 {
 			t.Fatalf("startup warmup missing targets: rankedVer=%d aramVer=%d ddItem=%d", rankedVerBefore, aramVerBefore, ddItemBefore)
+		}
+		// 返工 2（建议 3）：aram/versions 必须排在峡谷 ranked/versions、catalog 与 static 之后。
+		idxOf := func(target string) int {
+			for i, item := range orderCopy {
+				if item == target {
+					return i
+				}
+			}
+			return -1
+		}
+		rankedIdx := idxOf(opggChampionHost + "/api/KR/champions/ranked/versions")
+		catalogIdx := idxOf(dataDragonHost + "/cdn/16.17.1/data/zh_CN/champion.json")
+		itemIdx := idxOf(dataDragonHost + "/cdn/16.17.1/data/zh_CN/item.json")
+		aramIdx := idxOf(opggChampionHost + "/api/KR/champions/aram/versions")
+		if rankedIdx < 0 || catalogIdx < 0 || itemIdx < 0 || aramIdx < 0 ||
+			!(rankedIdx < catalogIdx && catalogIdx < aramIdx && itemIdx < aramIdx) {
+			t.Fatalf("expected aram/versions last after ranked/catalog/static, order=%v", orderCopy)
 		}
 
 		// 再次读取版本和静态描述应直接命中内存缓存，不重复请求网络。
@@ -738,8 +758,8 @@ func TestR327SlowDependenciesAllFailDegradesGracefully(t *testing.T) {
 	}
 }
 
-// 返工 1（问题 2 + 问题 4）：慢依赖失败经当次 supplement 收敛后，不负缓存 5 分钟；
-// 上游恢复后，无论新的普通请求还是下一次 supplement 都能重试并拿到完整数据。
+// 返工 1/2（问题 1 + 问题 4）：慢依赖失败在 15s 只读收敛窗口内，所有 supplement 读取同一收敛结果；
+// 普通请求可随时重试恢复，supplement 在 15s 窗口到期后清除失败态并重试恢复。
 func TestR327SlowDependenciesFailThenRecoverOnNextRequestAndSupplement(t *testing.T) {
 	runCase := func(t *testing.T, recoverWithSupplement bool) {
 		t.Helper()
@@ -748,6 +768,8 @@ func TestR327SlowDependenciesFailThenRecoverOnNextRequestAndSupplement(t *testin
 		release := func() { releaseOnce.Do(func() { close(slowRelease) }) }
 		defer release()
 
+		epoch := time.Unix(1_800_000_000, 0)
+		var clockShift atomic.Int64
 		var failSlow atomic.Bool
 		failSlow.Store(true)
 		var countersCalls, depthsCalls atomic.Int64
@@ -796,6 +818,7 @@ func TestR327SlowDependenciesFailThenRecoverOnNextRequestAndSupplement(t *testin
 				return specialistTestResponse(req, http.StatusNotFound, `{}`)
 			}
 		}))
+		app.champions.nowFunc = func() time.Time { return epoch.Add(time.Duration(clockShift.Load())) }
 
 		// 1. 首次推荐：慢依赖超时挂后台，符文立即可用。
 		rec1 := httptest.NewRecorder()
@@ -826,8 +849,29 @@ func TestR327SlowDependenciesFailThenRecoverOnNextRequestAndSupplement(t *testin
 			t.Fatalf("expected settled degraded response, got pending=%v status=%q", settled.Recommendations.DetailsPending, settled.Recommendations.Build.ItemChainStatus)
 		}
 
-		// 3. 上游恢复正常，发起恢复请求（普通请求或下一次 supplement）：不能被负缓存锁死。
+		// 3. 上游恢复正常：
+		// - 若是 supplement：窗口内必须读到同一收敛态不重发，窗口到期（>15s）后清除并重试恢复；
+		// - 若是普通请求：窗口内即可立即重试恢复，不被负缓存锁死。
 		failSlow.Store(false)
+		if recoverWithSupplement {
+			countersBefore := countersCalls.Load()
+			depthsBefore := depthsCalls.Load()
+			recWindow := httptest.NewRecorder()
+			app.handleGameplayRecommendations(recWindow, httptest.NewRequest(http.MethodGet, "/api/gameplay/recommendations?championId=13&position=top&queueId=420&gameMode=CLASSIC&mapId=11&supplement=1", nil))
+			var inWindow gameplayRecommendationsResponse
+			if err := json.Unmarshal(recWindow.Body.Bytes(), &inWindow); err != nil {
+				t.Fatal(err)
+			}
+			if inWindow.Recommendations.DetailsPending || inWindow.Recommendations.Build.ItemChainStatus != "unavailable" {
+				t.Fatalf("in-window supplement should read settled failure without pending, got pending=%v status=%q", inWindow.Recommendations.DetailsPending, inWindow.Recommendations.Build.ItemChainStatus)
+			}
+			if countersCalls.Load() != countersBefore || depthsCalls.Load() != depthsBefore {
+				t.Fatalf("in-window supplement re-fired failed upstream calls: counters %d->%d depths %d->%d", countersBefore, countersCalls.Load(), depthsBefore, depthsCalls.Load())
+			}
+			// 推进时钟越过 15s 失败收敛窗口，验证窗口到期后清除并重试恢复。
+			clockShift.Add(int64(liveEnrichmentFailTTL + time.Second))
+		}
+
 		recoverURL := "/api/gameplay/recommendations?championId=13&position=top&queueId=420&gameMode=CLASSIC&mapId=11"
 		if recoverWithSupplement {
 			recoverURL += "&supplement=1"
@@ -868,8 +912,8 @@ func TestR327SlowDependenciesFailThenRecoverOnNextRequestAndSupplement(t *testin
 		}
 	}
 
-	t.Run("普通请求重试恢复", func(t *testing.T) { runCase(t, false) })
-	t.Run("下一次supplement重试恢复", func(t *testing.T) { runCase(t, true) })
+	t.Run("普通请求窗口内立即重试恢复", func(t *testing.T) { runCase(t, false) })
+	t.Run("supplement窗口内收敛且到期后清除重试恢复", func(t *testing.T) { runCase(t, true) })
 
 	t.Run("仅返回StrongAgainst的对位回退不被丢弃", func(t *testing.T) {
 		// 高分段 challenger HTML 失败后回退到 emerald_plus 结构化 JSON，若仅返回 StrongAgainst（无 WeakAgainst）不得被丢弃。
@@ -976,13 +1020,15 @@ func TestR327NonLiveChampionDetailKeepsHTMLCountersEvenWhenJSONSufficient(t *tes
 	}
 }
 
-// 返工 1（问题 5）：OP.GG 深度已成功时不因慢 QQ101 误设 DetailsPending；
-// trackDepths 重入立即调用 cancel；超过 200ms 到达的 qq101Positions 后台补齐不丢弃。
+// 返工 1/2（问题 5 + 建议 5）：OP.GG 深度已成功时不因慢 QQ101 误设 DetailsPending；
+// 拆独立子 context 后无用的 qq101Build 及时取消，而超过 200ms 到达的 qq101Positions 独立保活不丢弃；
+// trackDepths 重入立即调用 cancel。
 func TestR327OPGGDepthReadyNoPendingForSlowQQ101AndLatePositionsRetained(t *testing.T) {
 	qqRelease := make(chan struct{})
 	var releaseOnce sync.Once
 	releaseQQ := func() { releaseOnce.Do(func() { close(qqRelease) }) }
 	defer releaseQQ()
+	qqBuildCanceled := make(chan struct{}, 1)
 
 	qqPositionsBody := qq101FieldFixture(t, "18122", `{"lane_details":"TOP：2.1_54.0_0.31_T1_2_87#SUPPORT：0.5_49.5_0.1_T5_30_13"}`)
 	qqBuildBody := qq101FieldFixture(t, "18087", `{"forth_details":"3157_1_25.89_61.58","fifth_details":"3089_1_26.7_65.45"}`)
@@ -1005,16 +1051,22 @@ func TestR327OPGGDepthReadyNoPendingForSlowQQ101AndLatePositionsRetained(t *test
 		case strings.Contains(path, "/build/"):
 			return specialistTestResponse(req, http.StatusOK, string(opggItemDepthFixture()))
 		case req.URL.Host == qq101Host:
+			if path == qq101VersionPath {
+				return specialistTestResponse(req, http.StatusOK, `{"code":0,"data":[{"id":"226","name":"16.17"}]}`)
+			}
 			select {
 			case <-qqRelease:
-				if path == qq101VersionPath {
-					return specialistTestResponse(req, http.StatusOK, `{"code":0,"data":[{"id":"226","name":"16.17"}]}`)
-				}
 				if strings.HasSuffix(path, "_build") {
 					return specialistTestResponse(req, http.StatusOK, string(qqBuildBody))
 				}
 				return specialistTestResponse(req, http.StatusOK, string(qqPositionsBody))
 			case <-req.Context().Done():
+				if strings.HasSuffix(path, "_build") {
+					select {
+					case qqBuildCanceled <- struct{}{}:
+					default:
+					}
+				}
 				return nil, req.Context().Err()
 			}
 		default:
@@ -1039,7 +1091,14 @@ func TestR327OPGGDepthReadyNoPendingForSlowQQ101AndLatePositionsRetained(t *test
 		t.Fatalf("unexpected build: %+v", first.Recommendations.Build)
 	}
 
-	// 2. 释放慢 QQ101：qq101Positions 后台落库不丢失，后续请求可合并出偏门分路 support。
+	// 1.5 返工 2（建议 5）：OP.GG 已就绪时，无用的 qq101Build 必须在释放 qqRelease 前及时取消，不占满 8s。
+	select {
+	case <-qqBuildCanceled:
+	case <-time.After(1500 * time.Millisecond):
+		t.Fatalf("expected unused qq101Build context to cancel promptly once OP.GG depth is ready")
+	}
+
+	// 2. 释放慢 QQ101：独立的 qq101Positions 子 context 保持存活并后台落库，后续请求可合并出偏门分路 support。
 	releaseQQ()
 	enrichKey := liveRecommendationEnrichmentKey("ranked", "ryze", "top", "emerald_plus")
 	deadline := time.Now().Add(2 * time.Second)
@@ -1249,6 +1308,417 @@ func TestR327IdleStartupPrefetchWarmupAndRetryAfterFailure(t *testing.T) {
 	if v, err := provider.loadOPGGLatestVersion(context.Background(), opggModeSpecs["ranked"]); err != nil || v != "16.17" {
 		t.Fatalf("retried warmup did not populate version cache: v=%q err=%v", v, err)
 	}
+}
+
+// 返工 2（问题 1）：15s 只读失败收敛窗口在并发 supplement 与两轮 supplement（快失败 + 超 4s 慢失败）下
+// 保持收敛一致，不重发失败请求、不误返回 pending；部分成功+部分失败时窗口到期清除失败项并恢复。
+func TestR327FailedEnrichmentReadOnlyWindowConcurrentAndTwoRoundSupplement(t *testing.T) {
+	t.Run("并发supplement共享收敛态不重发失败请求", func(t *testing.T) {
+		slowRelease := make(chan struct{})
+		var releaseOnce sync.Once
+		release := func() { releaseOnce.Do(func() { close(slowRelease) }) }
+		defer release()
+
+		var countersCalls, depthsCalls, qqBuildCalls atomic.Int64
+		app := r327TestApp(t, gameplayRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			path := req.URL.Path
+			switch {
+			case req.URL.Host == opggChampionHost && strings.HasSuffix(path, "/versions"):
+				return specialistTestResponse(req, http.StatusOK, `{"data":["16.17"]}`)
+			case req.URL.Host == opggChampionHost && path == "/api/KR/champions/ranked/13/TOP":
+				return specialistTestResponse(req, http.StatusOK, r327OPGGStructuredWithRunesNoCounters)
+			case req.URL.Host == dataDragonHost && strings.HasSuffix(path, "/runesReforged.json"):
+				return specialistTestResponse(req, http.StatusOK, r327RunesReforgedFixture)
+			case strings.Contains(path, "/counters/"):
+				countersCalls.Add(1)
+				select {
+				case <-slowRelease:
+					return specialistTestResponse(req, http.StatusBadGateway, `{}`)
+				case <-req.Context().Done():
+					return nil, req.Context().Err()
+				}
+			case strings.Contains(path, "/build/"):
+				depthsCalls.Add(1)
+				select {
+				case <-slowRelease:
+					return specialistTestResponse(req, http.StatusBadGateway, `{}`)
+				case <-req.Context().Done():
+					return nil, req.Context().Err()
+				}
+			case req.URL.Host == qq101Host:
+				if path == qq101VersionPath {
+					return specialistTestResponse(req, http.StatusOK, `{"code":0,"data":[{"id":"226","name":"16.17"}]}`)
+				}
+				if strings.HasSuffix(path, "_build") {
+					qqBuildCalls.Add(1)
+				}
+				select {
+				case <-slowRelease:
+					return specialistTestResponse(req, http.StatusBadGateway, `{}`)
+				case <-req.Context().Done():
+					return nil, req.Context().Err()
+				}
+			default:
+				return specialistTestResponse(req, http.StatusNotFound, `{}`)
+			}
+		}))
+
+		// 首次请求挂起三个慢依赖。
+		rec1 := httptest.NewRecorder()
+		app.handleGameplayRecommendations(rec1, httptest.NewRequest(http.MethodGet, "/api/gameplay/recommendations?championId=13&position=top&queueId=420&gameMode=CLASSIC&mapId=11", nil))
+		if rec1.Code != http.StatusOK {
+			t.Fatalf("first status=%d", rec1.Code)
+		}
+
+		// 同时发起 4 路并发 supplement=1，在途期间放行失败，所有并发请求必须读取同一收敛态且不重发上游。
+		const workers = 4
+		var wg sync.WaitGroup
+		results := make([]gameplayRecommendationsResponse, workers)
+		codes := make([]int, workers)
+		var resMu sync.Mutex
+		started := make(chan struct{}, workers)
+		for i := 0; i < workers; i++ {
+			idx := i
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				started <- struct{}{}
+				rec := httptest.NewRecorder()
+				app.handleGameplayRecommendations(rec, httptest.NewRequest(http.MethodGet, "/api/gameplay/recommendations?championId=13&position=top&queueId=420&gameMode=CLASSIC&mapId=11&supplement=1", nil))
+				var parsed gameplayRecommendationsResponse
+				_ = json.Unmarshal(rec.Body.Bytes(), &parsed)
+				resMu.Lock()
+				codes[idx] = rec.Code
+				results[idx] = parsed
+				resMu.Unlock()
+			}()
+		}
+		for i := 0; i < workers; i++ {
+			<-started
+		}
+		time.Sleep(25 * time.Millisecond)
+		release()
+		wg.Wait()
+
+		for i := 0; i < workers; i++ {
+			if codes[i] != http.StatusOK {
+				t.Fatalf("worker %d status=%d", i, codes[i])
+			}
+			if results[i].Recommendations.DetailsPending || results[i].Recommendations.Build.ItemChainStatus != "unavailable" {
+				t.Fatalf("worker %d did not converge cleanly: pending=%v status=%q", i, results[i].Recommendations.DetailsPending, results[i].Recommendations.Build.ItemChainStatus)
+			}
+		}
+		if countersCalls.Load() != 1 || depthsCalls.Load() != 1 || qqBuildCalls.Load() > 2 {
+			t.Fatalf("concurrent supplements re-fired failed upstreams: counters=%d depths=%d qqBuild=%d", countersCalls.Load(), depthsCalls.Load(), qqBuildCalls.Load())
+		}
+	})
+
+	t.Run("两轮supplement快失败加慢失败不丢收敛态且不误返pending", func(t *testing.T) {
+		countersRelease := make(chan struct{})
+		depthsRelease := make(chan struct{})
+		var countersOnce, depthsOnce sync.Once
+		releaseCounters := func() { countersOnce.Do(func() { close(countersRelease) }) }
+		releaseDepths := func() { depthsOnce.Do(func() { close(depthsRelease) }) }
+		defer releaseCounters()
+		defer releaseDepths()
+
+		var countersCalls, depthsCalls atomic.Int64
+		app := r327TestApp(t, gameplayRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			path := req.URL.Path
+			switch {
+			case req.URL.Host == opggChampionHost && strings.HasSuffix(path, "/versions"):
+				return specialistTestResponse(req, http.StatusOK, `{"data":["16.17"]}`)
+			case req.URL.Host == opggChampionHost && path == "/api/KR/champions/ranked/13/TOP":
+				return specialistTestResponse(req, http.StatusOK, r327OPGGStructuredWithRunesNoCounters)
+			case req.URL.Host == dataDragonHost && strings.HasSuffix(path, "/runesReforged.json"):
+				return specialistTestResponse(req, http.StatusOK, r327RunesReforgedFixture)
+			case strings.Contains(path, "/counters/"):
+				countersCalls.Add(1)
+				select {
+				case <-countersRelease:
+					return specialistTestResponse(req, http.StatusBadGateway, `{}`)
+				case <-req.Context().Done():
+					return nil, req.Context().Err()
+				}
+			case strings.Contains(path, "/build/"):
+				depthsCalls.Add(1)
+				select {
+				case <-depthsRelease:
+					return specialistTestResponse(req, http.StatusBadGateway, `{}`)
+				case <-req.Context().Done():
+					return nil, req.Context().Err()
+				}
+			case req.URL.Host == qq101Host:
+				return specialistTestResponse(req, http.StatusNotFound, `{}`)
+			default:
+				return specialistTestResponse(req, http.StatusNotFound, `{}`)
+			}
+		}))
+		// 缩短 supplement 等待预算以复现「counters 很快失败，item_depths 超过 4s 才失败」的两轮补齐。
+		app.champions.liveSupplementWait = 70 * time.Millisecond
+
+		rec1 := httptest.NewRecorder()
+		app.handleGameplayRecommendations(rec1, httptest.NewRequest(http.MethodGet, "/api/gameplay/recommendations?championId=13&position=top&queueId=420&gameMode=CLASSIC&mapId=11", nil))
+		if rec1.Code != http.StatusOK {
+			t.Fatalf("first status=%d", rec1.Code)
+		}
+
+		// counters 很快失败，item_depths 仍在途 -> 第 1 轮 supplement=1 超时返回 DetailsPending=true，不得清零 counters 失败标记。
+		releaseCounters()
+		time.Sleep(25 * time.Millisecond)
+		recRound1 := httptest.NewRecorder()
+		app.handleGameplayRecommendations(recRound1, httptest.NewRequest(http.MethodGet, "/api/gameplay/recommendations?championId=13&position=top&queueId=420&gameMode=CLASSIC&mapId=11&supplement=1", nil))
+		var round1 gameplayRecommendationsResponse
+		if err := json.Unmarshal(recRound1.Body.Bytes(), &round1); err != nil {
+			t.Fatal(err)
+		}
+		if !round1.Recommendations.DetailsPending {
+			t.Fatalf("round 1 supplement expected DetailsPending=true while depths still in flight")
+		}
+		if countersCalls.Load() != 1 {
+			t.Fatalf("round 1 supplement should not re-fire failed counters: calls=%d", countersCalls.Load())
+		}
+
+		// item_depths 超过首轮等待后最终失败 -> 第 2 轮 supplement=1 必须读到 counters 与 depths 双收敛，不得重发 counters 或误返 pending。
+		releaseDepths()
+		recRound2 := httptest.NewRecorder()
+		app.handleGameplayRecommendations(recRound2, httptest.NewRequest(http.MethodGet, "/api/gameplay/recommendations?championId=13&position=top&queueId=420&gameMode=CLASSIC&mapId=11&supplement=1", nil))
+		var round2 gameplayRecommendationsResponse
+		if err := json.Unmarshal(recRound2.Body.Bytes(), &round2); err != nil {
+			t.Fatal(err)
+		}
+		if round2.Recommendations.DetailsPending || round2.Recommendations.Build.ItemChainStatus != "unavailable" {
+			t.Fatalf("round 2 supplement should settle without pending: pending=%v status=%q", round2.Recommendations.DetailsPending, round2.Recommendations.Build.ItemChainStatus)
+		}
+		if countersCalls.Load() != 1 || depthsCalls.Load() != 1 {
+			t.Fatalf("two-round supplement re-fired failed upstreams: counters=%d depths=%d", countersCalls.Load(), depthsCalls.Load())
+		}
+	})
+
+	t.Run("部分成功部分失败窗口到期后仅清除失败项并重试恢复", func(t *testing.T) {
+		slowRelease := make(chan struct{})
+		var releaseOnce sync.Once
+		release := func() { releaseOnce.Do(func() { close(slowRelease) }) }
+		defer release()
+
+		epoch := time.Unix(1_800_000_000, 0)
+		var clockShift atomic.Int64
+		var failDepths atomic.Bool
+		failDepths.Store(true)
+		var countersCalls, depthsCalls atomic.Int64
+		app := r327TestApp(t, gameplayRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			path := req.URL.Path
+			switch {
+			case req.URL.Host == opggChampionHost && strings.HasSuffix(path, "/versions"):
+				return specialistTestResponse(req, http.StatusOK, `{"data":["16.17"]}`)
+			case req.URL.Host == opggChampionHost && path == "/api/KR/champions/ranked/13/TOP":
+				return specialistTestResponse(req, http.StatusOK, r327OPGGStructuredWithRunesNoCounters)
+			case req.URL.Host == dataDragonHost && strings.HasSuffix(path, "/runesReforged.json"):
+				return specialistTestResponse(req, http.StatusOK, r327RunesReforgedFixture)
+			case strings.Contains(path, "/counters/"):
+				countersCalls.Add(1)
+				select {
+				case <-slowRelease:
+					return specialistTestResponse(req, http.StatusOK, r327CountersHTMLFixture)
+				case <-req.Context().Done():
+					return nil, req.Context().Err()
+				}
+			case strings.Contains(path, "/build/"):
+				depthsCalls.Add(1)
+				if failDepths.Load() {
+					select {
+					case <-slowRelease:
+						return specialistTestResponse(req, http.StatusBadGateway, `{}`)
+					case <-req.Context().Done():
+						return nil, req.Context().Err()
+					}
+				}
+				return specialistTestResponse(req, http.StatusOK, string(opggItemDepthFixture()))
+			case req.URL.Host == qq101Host:
+				return specialistTestResponse(req, http.StatusNotFound, `{}`)
+			default:
+				return specialistTestResponse(req, http.StatusNotFound, `{}`)
+			}
+		}))
+		app.champions.nowFunc = func() time.Time { return epoch.Add(time.Duration(clockShift.Load())) }
+
+		rec1 := httptest.NewRecorder()
+		app.handleGameplayRecommendations(rec1, httptest.NewRequest(http.MethodGet, "/api/gameplay/recommendations?championId=13&position=top&queueId=420&gameMode=CLASSIC&mapId=11", nil))
+		release()
+
+		// counters 成功、depths 失败 -> entry 保持 5 分钟成功缓存，depthsFailed 保持 15s 只读窗口。
+		rec2 := httptest.NewRecorder()
+		app.handleGameplayRecommendations(rec2, httptest.NewRequest(http.MethodGet, "/api/gameplay/recommendations?championId=13&position=top&queueId=420&gameMode=CLASSIC&mapId=11&supplement=1", nil))
+		var settled gameplayRecommendationsResponse
+		if err := json.Unmarshal(rec2.Body.Bytes(), &settled); err != nil {
+			t.Fatal(err)
+		}
+		if settled.Recommendations.DetailsPending || len(settled.Recommendations.Hero.WeakAgainst) != 2 || settled.Recommendations.Build.ItemChainStatus != "unavailable" {
+			t.Fatalf("unexpected partial settle: pending=%v weak=%d status=%q", settled.Recommendations.DetailsPending, len(settled.Recommendations.Hero.WeakAgainst), settled.Recommendations.Build.ItemChainStatus)
+		}
+
+		// 窗口到期后，仅 depthsFailed 被清除并重试恢复，成功的 counters 继续复用不重发。
+		failDepths.Store(false)
+		clockShift.Add(int64(liveEnrichmentFailTTL + time.Second))
+		rec3 := httptest.NewRecorder()
+		app.handleGameplayRecommendations(rec3, httptest.NewRequest(http.MethodGet, "/api/gameplay/recommendations?championId=13&position=top&queueId=420&gameMode=CLASSIC&mapId=11&supplement=1", nil))
+		var recovered gameplayRecommendationsResponse
+		if err := json.Unmarshal(rec3.Body.Bytes(), &recovered); err != nil {
+			t.Fatal(err)
+		}
+		if recovered.Recommendations.Build.ItemChainStatus != "ready" || len(recovered.Recommendations.Hero.WeakAgainst) != 2 {
+			t.Fatalf("partial recovery failed: status=%q weak=%d", recovered.Recommendations.Build.ItemChainStatus, len(recovered.Recommendations.Hero.WeakAgainst))
+		}
+		if countersCalls.Load() != 1 || depthsCalls.Load() != 2 {
+			t.Fatalf("expected counters reused once and depths retried once: counters=%d depths=%d", countersCalls.Load(), depthsCalls.Load())
+		}
+	})
+}
+
+// 返工 2（问题 2）：客户端停在大厅无任何 phaseChanges 时，空闲预热异步失败后必须通过回调唤醒
+// syncPhaseTimers 重排冷却定时器，冷却到期后自动重试并预热成功。
+func TestR327ConnectedSessionIdleWarmupFailureReschedulesRetryInLobby(t *testing.T) {
+	t.Run("大厅静止异步失败后自动重排定时器并重试成功", func(t *testing.T) {
+		var failAll atomic.Bool
+		failAll.Store(true)
+		var rankedCalls atomic.Int64
+		firstAttemptFailed := make(chan struct{}, 1)
+
+		lcuServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"summonerId":1}`))
+		}))
+		defer lcuServer.Close()
+
+		provider := newChampionProvider()
+		provider.cache = newChampionDataCache(nil)
+		provider.startupWarmCooldown = 80 * time.Millisecond
+		catalogBody := r327MinimalCatalogJSON()
+		provider.client = &http.Client{Transport: gameplayRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.Method == http.MethodHead {
+				return specialistTestResponse(req, http.StatusOK, "")
+			}
+			if req.URL.Host == opggChampionHost && strings.HasSuffix(req.URL.Path, "/ranked/versions") {
+				rankedCalls.Add(1)
+			}
+			if failAll.Load() {
+				if req.URL.Host == opggChampionHost && strings.HasSuffix(req.URL.Path, "/aram/versions") {
+					select {
+					case firstAttemptFailed <- struct{}{}:
+					default:
+					}
+				}
+				return specialistTestResponse(req, http.StatusServiceUnavailable, `{}`)
+			}
+			switch {
+			case req.URL.Host == opggChampionHost && strings.HasSuffix(req.URL.Path, "/versions"):
+				return specialistTestResponse(req, http.StatusOK, `{"data":["16.17"]}`)
+			case req.URL.Host == dataDragonHost && req.URL.Path == "/api/versions.json":
+				return specialistTestResponse(req, http.StatusOK, `["16.17.1"]`)
+			case req.URL.Host == dataDragonHost && strings.HasSuffix(req.URL.Path, "/champion.json"):
+				return specialistTestResponse(req, http.StatusOK, catalogBody)
+			case req.URL.Host == dataDragonHost && strings.HasSuffix(req.URL.Path, "/item.json"):
+				return specialistTestResponse(req, http.StatusOK, `{"data":{"3040":{"name":"炽天使之拥","gold":{"total":2900,"purchasable":true},"image":{"full":"3040.png"}}}}`)
+			case req.URL.Host == dataDragonHost && strings.HasSuffix(req.URL.Path, "/summoner.json"):
+				return specialistTestResponse(req, http.StatusOK, `{"data":{"SummonerFlash":{"key":"4","name":"闪现","image":{"full":"SummonerFlash.png"}}}}`)
+			case req.URL.Host == dataDragonHost && strings.HasSuffix(req.URL.Path, "/runesReforged.json"):
+				return specialistTestResponse(req, http.StatusOK, r327RunesReforgedFixture)
+			default:
+				return specialistTestResponse(req, http.StatusNotFound, `{}`)
+			}
+		})}
+
+		a := r175App(t)
+		a.champions = provider
+		client := &LCUClient{baseURL: lcuServer.URL, token: "fixture", http: lcuServer.Client(), region: "TENCENT", rsoPlatform: "HN1", platformProbe: true}
+		a.lcu = client
+		a.connected = true
+		a.identityReady = true
+		a.startupPrefetchDone = true
+		a.startupConnectionsWarmed = true
+		// 距满 10s 空闲仅剩 25ms，让首个 startupIdleTick 迅速触发。
+		a.startupIdleAt = time.Now().Add(-10*time.Second + 25*time.Millisecond)
+		a.gameplayFlow.client, a.gameplayFlow.phase = client, "Lobby"
+
+		ctx, cancel := context.WithCancel(t.Context())
+		sessionDone := make(chan struct{})
+		go func() {
+			defer close(sessionDone)
+			_ = a.runConnectedSession(ctx, client)
+		}()
+		defer func() {
+			cancel()
+			select {
+			case <-sessionDone:
+			case <-time.After(2 * time.Second):
+			}
+		}()
+
+		// 1. 等待首次异步预热失败落盘。
+		select {
+		case <-firstAttemptFailed:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("first idle warmup never ran")
+		}
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			provider.startupWarmMu.Lock()
+			settledFail := !provider.startupWarmInFlight && !provider.startupWarmFailedAt.IsZero()
+			provider.startupWarmMu.Unlock()
+			if settledFail {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if provider.recommendationStartupWarmed() {
+			t.Fatalf("failed warmup must not mark warmed")
+		}
+
+		// 2. 模拟网络恢复，且期间不触发任何 phaseChanges；等待失败回调重排的定时器自动触发重试。
+		failAll.Store(false)
+		retryDeadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(retryDeadline) && !provider.recommendationStartupWarmed() {
+			time.Sleep(15 * time.Millisecond)
+		}
+		if !provider.recommendationStartupWarmed() {
+			t.Fatalf("lobby idle warmup did not automatically retry after failure without phaseChanges, rankedCalls=%d", rankedCalls.Load())
+		}
+		if rankedCalls.Load() < 2 {
+			t.Fatalf("expected at least 2 ranked version warmup attempts, got %d", rankedCalls.Load())
+		}
+		if v, err := provider.loadOPGGLatestVersion(context.Background(), opggModeSpecs["ranked"]); err != nil || v != "16.17" {
+			t.Fatalf("auto-retried warmup did not populate cache: v=%q err=%v", v, err)
+		}
+	})
+
+	t.Run("异步预热panic时仍复位在途标记并触发失败回调", func(t *testing.T) {
+		provider := newChampionProvider()
+		provider.cache = newChampionDataCache(nil)
+		provider.client = &http.Client{Transport: gameplayRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			panic("simulated warmup transport panic")
+		})}
+		failedCalled := make(chan struct{}, 1)
+		if !provider.warmRecommendationStartupAsync(time.Now(), func() {
+			select {
+			case failedCalled <- struct{}{}:
+			default:
+			}
+		}) {
+			t.Fatalf("expected warmRecommendationStartupAsync to start")
+		}
+		select {
+		case <-failedCalled:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("onFailed callback not invoked after panic")
+		}
+		provider.startupWarmMu.Lock()
+		inFlight := provider.startupWarmInFlight
+		failedAt := provider.startupWarmFailedAt
+		provider.startupWarmMu.Unlock()
+		if inFlight || failedAt.IsZero() {
+			t.Fatalf("panic left startupWarm state wedged: inFlight=%v failedAt=%v", inFlight, failedAt)
+		}
+	})
 }
 
 func r327MinimalCatalogJSON() string {

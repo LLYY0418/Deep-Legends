@@ -117,6 +117,7 @@ type championProvider struct {
 	liveEnrichMu          sync.Mutex
 	liveEnrich            map[string]*liveRecommendationEnrichment
 	liveSoftWait          time.Duration
+	liveSupplementWait    time.Duration // 测试可覆写 supplement 等待预算，零值沿用默认 liveSupplementWait。
 	startupWarmMu         sync.Mutex
 	startupWarmDone       bool
 	startupWarmInFlight   bool

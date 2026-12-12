@@ -670,3 +670,147 @@ test("T30 返工1：ensureProRunes 守卫、分阶段样本兜底与冷门分路
   );
   assert.equal(suppQueries[1].searchParams.get("position"), "top");
 });
+
+test("T30 返工2：disposeGameplay 清理 supplement 定时器、回调守卫 destroyed、refresh=true 清理旧 flight", async () => {
+  const timers = [];
+  const clearedTimers = [];
+  const sandbox = {
+    URLSearchParams, Date, Number, String, Array, Map, Set, Object, Error, Promise,
+    setTimeout: (fn, delay) => { const id = timers.length + 1; timers.push({ id, fn, delay }); return id; },
+    clearTimeout: (id) => { if (id) clearedTimers.push(id); },
+    deepLegendsSections: { register: () => {} },
+  };
+  sandbox.window = sandbox;
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(specialistSource, sandbox, { filename: "live-specialist-runes.js" });
+  const mod = sandbox.deepLegendsSpecialistRunes;
+
+  const target = {
+    key: "13:top:CLASSIC:420:emerald_plus", championId: 13, position: "top",
+    gameMode: "CLASSIC", mapId: 11, queueId: 420, tier: "emerald_plus",
+  };
+  const requests = [];
+  const aborted = [];
+  let renderCalls = 0;
+  const state = {
+    destroyed: false,
+    tabs: [],
+    overlay: [],
+    live: { phase: "ChampSelect", gameMode: "CLASSIC", mapId: 11, queueId: 420 },
+    liveGameGeneration: 7,
+    controllers: new Map(),
+    seasonProgressRefreshes: new Map(),
+    liveRecommendations: new Map([[target.key, {
+      resolvedPosition: "top", detailsPending: true,
+      runes: { opgg: [{ key: "opgg", selectedPerkIds: [8230] }] },
+      build: { position: "top", itemChainStatus: "pending", coreOptions: [{ ids: [3040] }] },
+    }]]),
+    liveRecommendationFlights: new Map(),
+    liveRecommendationSupplementFlights: new Map(),
+    liveRecommendationTraces: new Map(),
+    liveRecommendationFailures: new Map(),
+    liveRecommendationRosters: new Map(),
+    liveRecommendationScopes: new Map(),
+  };
+  const api = (url, options, key) => {
+    state.controllers.set(key, { abort: () => aborted.push(key) });
+    return new Promise((resolve, reject) => {
+      requests.push({ url: new URL(url, "http://fixture.invalid"), options, key, resolve, reject });
+    });
+  };
+  const noop = () => {};
+  const funcs = compile(source, [
+    "ensureLiveRecommendations", "hasUsableLiveRecommendations", "liveRecommendationFlightActive", "disposeGameplay",
+  ], {
+    state, URLSearchParams, Date,
+    setTimeout: sandbox.setTimeout, clearTimeout: sandbox.clearTimeout, clearInterval: noop,
+    globalThis: { deepLegendsSpecialistRunes: mod, deepLegendsHistoryRecovery: { cancelAll: noop } },
+    document: { removeEventListener: noop },
+    playerDurationTimer: 0, beaconPollTimer: 0, playerGroupOpenTimer: 0, playerGroupCloseTimer: 0,
+    closePlayerGroupOnOutsidePointer: noop, flushLiveRenderRebuild: noop, flushLiveProgressApply: noop,
+    liveRecommendationTarget: () => target,
+    liveRecommendationRoster: () => null,
+    newLiveRecommendationTraceId: () => "trace-r2",
+    recordItemSetClientDiagnostic: noop, recordLiveRecommendationSkip: noop,
+    noteChampSelectReady: noop, ensurePerks: noop, ensureItems: noop, ensureSummonerSpells: noop,
+    ensureSpecialistRunes: noop,
+    renderLive: () => { renderCalls++; },
+    api,
+  });
+
+  // 1. 先进入挂起的 600ms supplement 重试，再触发同局强制刷新（refresh=true）。
+  const deps = { state, api, target: () => target, render: () => { renderCalls++; } };
+  const pOld = mod.supplementRecommendation(target, new URLSearchParams({ championId: "13", position: "top" }), 7, deps, 0);
+  requests[0].resolve({
+    recommendations: {
+      resolvedPosition: "top", detailsPending: true,
+      runes: { opgg: [] },
+      build: { position: "top", itemChainStatus: "pending", coreOptions: [{ ids: [3040] }] },
+    },
+  });
+  await pOld;
+  assert.equal(timers.length, 1);
+  assert.equal(state.liveRecommendationSupplementFlights.size, 1);
+
+  // 强制刷新：必须清掉旧 flight、clearTimeout 旧重试定时器，且中止同 targetKey 旧 supplement 控制器。
+  const pRefresh = funcs.ensureLiveRecommendations(state.live, true);
+  assert.ok(clearedTimers.includes(timers[0].id), "refresh=true 必须 clearTimeout 旧 supplement 定时器");
+  assert.ok(aborted.includes(`live-recommendations-supplement:${target.key}`), "refresh=true 必须中止旧 supplement 控制器");
+  assert.equal(state.liveRecommendationSupplementFlights.size, 0, "refresh=true 必须清掉旧 supplement flight");
+
+  // 即使旧 600ms 回调被手动唤醒，因为 flightEntry.cancelled=true 也不得发请求或改动缓存。
+  timers[0].fn();
+  assert.equal(requests.length, 2, "已取消的旧 600ms 回调不得发起请求");
+  assert.equal(requests[1].key, `live-recommendations:${target.key}`);
+
+  // 新主请求返回 detailsPending:true，应顺利重新拉起新的 supplement=1（不被旧 flight 拦截）。
+  requests[1].resolve({
+    recommendations: {
+      resolvedPosition: "top", detailsPending: true,
+      runes: { opgg: [{ key: "opgg", selectedPerkIds: [8230] }] },
+      build: { position: "top", itemChainStatus: "pending", coreOptions: [{ ids: [3040] }] },
+    },
+  });
+  await pRefresh;
+  assert.equal(requests.length, 3, "新主请求完成后必须能发起新的 supplement=1");
+  assert.equal(requests[2].url.searchParams.get("supplement"), "1");
+
+  // 1.5 在途旧 supplement 被 refresh=true 主动取消后 reject RequestCancelled，不得误把新主请求的 detailsPending 清掉。
+  const pRefresh2 = funcs.ensureLiveRecommendations(state.live, true);
+  assert.equal(requests.length, 4);
+  requests[3].resolve({
+    recommendations: {
+      resolvedPosition: "top", detailsPending: true,
+      runes: { opgg: [{ key: "opgg", selectedPerkIds: [8230] }] },
+      build: { position: "top", itemChainStatus: "pending", coreOptions: [{ ids: [3040] }] },
+    },
+  });
+  await pRefresh2;
+  requests[2].reject(Object.assign(new Error("cancelled"), { name: "RequestCancelled" }));
+  await new Promise(setImmediate);
+  assert.equal(state.liveRecommendations.get(target.key).detailsPending, true, "被 refresh 取消的旧 supplement catch 不得清空新主请求的 detailsPending");
+  assert.equal(requests.length, 5);
+  assert.equal(requests[4].url.searchParams.get("supplement"), "1");
+
+  // 让新 supplement 进入 600ms 重试等待态，然后调用 disposeGameplay。
+  requests[4].resolve({
+    recommendations: {
+      resolvedPosition: "top", detailsPending: true,
+      runes: { opgg: [] },
+      build: { position: "top", itemChainStatus: "pending", coreOptions: [{ ids: [3040] }] },
+    },
+  });
+  await new Promise(setImmediate);
+  assert.equal(timers.length, 2);
+  const rendersBeforeDispose = renderCalls;
+
+  funcs.disposeGameplay();
+  assert.equal(state.destroyed, true);
+  assert.ok(clearedTimers.includes(timers[1].id), "disposeGameplay 必须清掉 supplement 定时器");
+  assert.equal(state.liveRecommendationSupplementFlights.size, 0, "disposeGameplay 必须清空 supplement flights");
+
+  // 即使 600ms 回调在 destroyed 后被触发，必须直接退出，不发新请求也不渲染。
+  timers[1].fn();
+  assert.equal(requests.length, 5, "destroyed 后回调不得发起新请求");
+  assert.equal(renderCalls, rendersBeforeDispose, "destroyed 后回调不得触发渲染");
+});

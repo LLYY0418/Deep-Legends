@@ -332,7 +332,8 @@ func (p *championProvider) loadOPGGLatestVersion(ctx context.Context, spec opggM
 }
 
 // warmRecommendationStartupData 低并发顺序预热 OP.GG /versions 与 Data Dragon 必要数据，
-// 避开启动峰值；任意子项失败均静默降级且不写负缓存，返回是否至少有一项成功以便全失败时允许重试。
+// 避开启动峰值；按峡谷首屏优先级先预热 ranked/versions、catalog 与静态描述，最后再预热 aram/versions，
+// 任意子项失败均静默降级且不写负缓存，返回是否至少有一项成功以便全失败时允许重试。
 func (p *championProvider) warmRecommendationStartupData(ctx context.Context) bool {
 	if p == nil {
 		return false
@@ -346,17 +347,17 @@ func (p *championProvider) warmRecommendationStartupData(ctx context.Context) bo
 		}
 	}
 	if warmCtx.Err() == nil {
-		if _, err := p.loadOPGGLatestVersion(warmCtx, opggModeSpecs["aram"]); err == nil {
-			succeeded++
-		}
-	}
-	if warmCtx.Err() == nil {
 		if _, err := p.loadCatalog(warmCtx); err == nil {
 			succeeded++
 		}
 	}
 	if warmCtx.Err() == nil {
 		if _, err := p.loadStaticDescriptions(warmCtx); err == nil {
+			succeeded++
+		}
+	}
+	if warmCtx.Err() == nil {
+		if _, err := p.loadOPGGLatestVersion(warmCtx, opggModeSpecs["aram"]); err == nil {
 			succeeded++
 		}
 	}
@@ -396,9 +397,9 @@ func (p *championProvider) recommendationStartupRetryAfter(now time.Time) time.D
 	return remaining
 }
 
-// warmRecommendationStartupAsync 在空闲窗口触发低并发后台预热；若全部失败则记录冷却时间，
-// 冷却结束后允许重试，不会被 sync.Once 永久耗尽。
-func (p *championProvider) warmRecommendationStartupAsync(now time.Time) bool {
+// warmRecommendationStartupAsync 在空闲窗口触发低并发后台预热；若全部失败则记录冷却时间并在锁外触发 onFailed
+// 唤醒会话定时器重排重试，不会被 sync.Once 永久耗尽，异常 panic 时也通过外层 defer 复位在途标记。
+func (p *championProvider) warmRecommendationStartupAsync(now time.Time, onFailed func()) bool {
 	if p == nil {
 		return false
 	}
@@ -415,18 +416,24 @@ func (p *championProvider) warmRecommendationStartupAsync(now time.Time) bool {
 	p.startupWarmInFlight = true
 	p.startupWarmMu.Unlock()
 	go func() {
+		ok := false
+		defer func() {
+			finishedAt := p.now()
+			p.startupWarmMu.Lock()
+			p.startupWarmInFlight = false
+			if ok {
+				p.startupWarmDone = true
+				p.startupWarmFailedAt = time.Time{}
+			} else {
+				p.startupWarmFailedAt = finishedAt
+			}
+			p.startupWarmMu.Unlock()
+			if !ok && onFailed != nil {
+				onFailed()
+			}
+		}()
 		defer recoverPanic("champions_structured.warmStartupAsync")
-		ok := p.warmRecommendationStartupData(context.Background())
-		finishedAt := p.now()
-		p.startupWarmMu.Lock()
-		p.startupWarmInFlight = false
-		if ok {
-			p.startupWarmDone = true
-			p.startupWarmFailedAt = time.Time{}
-		} else {
-			p.startupWarmFailedAt = finishedAt
-		}
-		p.startupWarmMu.Unlock()
+		ok = p.warmRecommendationStartupData(context.Background())
 	}()
 	return true
 }
@@ -499,7 +506,7 @@ func (p *championProvider) loadDetail(ctx context.Context, mode, champion, posit
 		}
 		enrichKey := liveRecommendationEnrichmentKey(mode, slug, position, tier)
 		if enrichment := p.getLiveEnrichment(enrichKey); enrichment != nil {
-			enrichment.waitDone(ctx, liveSupplementWait)
+			enrichment.waitDone(ctx, p.liveSupplementWaitBudget())
 		}
 	}
 	response, err := p.loadDetailOnce(ctx, mode, champion, position, tier)
@@ -801,8 +808,8 @@ type depthsWaitState struct {
 }
 
 // liveRecommendationEnrichment 协调对局推荐慢依赖（counters HTML、item_depths、慢 QQ101）的后台补齐状态，
-// 让首次符文推荐零阻塞返回；只缓存成功结果（liveEnrichmentTTL），失败仅用于当次 supplement 收敛后即清除，
-// 下次普通请求或 supplement 均可立即重试恢复。
+// 让首次符文推荐零阻塞返回；成功结果缓存 liveEnrichmentTTL，失败状态仅在 liveEnrichmentFailTTL（15s）
+// 只读窗口内供并发或多轮 supplement 收敛使用，普通请求可随时重试，窗口到期后自动清除恢复。
 type liveRecommendationEnrichment struct {
 	mu                    sync.Mutex
 	done                  chan struct{}
@@ -853,6 +860,13 @@ func (p *championProvider) liveSoftWaitBudget() time.Duration {
 		return p.liveSoftWait
 	}
 	return liveRecommendationItemDepthWait
+}
+
+func (p *championProvider) liveSupplementWaitBudget() time.Duration {
+	if p != nil && p.liveSupplementWait > 0 {
+		return p.liveSupplementWait
+	}
+	return liveSupplementWait
 }
 
 func (p *championProvider) getLiveEnrichment(key string) *liveRecommendationEnrichment {
@@ -922,7 +936,7 @@ func (e *liveRecommendationEnrichment) hasValidSuccessLocked() bool {
 	return e.countersOK || e.depthsOK || e.qq101OK || e.qq101PositionsOK
 }
 
-func (e *liveRecommendationEnrichment) hasUnconsumedFailureLocked(now time.Time) bool {
+func (e *liveRecommendationEnrichment) hasRecentFailureLocked(now time.Time) bool {
 	return (e.countersFailed && now.Sub(e.countersFailedAt) < liveEnrichmentFailTTL) ||
 		(e.depthsFailed && now.Sub(e.depthsFailedAt) < liveEnrichmentFailTTL) ||
 		(e.qq101Failed && now.Sub(e.qq101FailedAt) < liveEnrichmentFailTTL)
@@ -948,8 +962,8 @@ func (e *liveRecommendationEnrichment) finishTaskLocked(now time.Time) {
 		switch {
 		case e.hasValidSuccessLocked():
 			e.expiresAt = now.Add(liveEnrichmentTTL)
-		case e.hasUnconsumedFailureLocked(now):
-			// 全部失败时仅保留极短窗口供紧随的当次 supplement 收敛，不负缓存 5 分钟。
+		case e.hasRecentFailureLocked(now):
+			// 全部失败时仅保留短只读窗口供并发及多轮 supplement 收敛，不负缓存 5 分钟。
 			e.expiresAt = now.Add(liveEnrichmentFailTTL)
 		default:
 			e.expiresAt = now
@@ -1029,7 +1043,9 @@ func (e *liveRecommendationEnrichment) completedCounters() (championCounterSecti
 	return e.counters, e.countersTier, true
 }
 
-func (e *liveRecommendationEnrichment) consumeFailedCounters(now time.Time) bool {
+// hasRecentFailedCounters 在失败收敛窗口（liveEnrichmentFailTTL）内只读返回，
+// 保证并发及两轮 supplement 看到一致的收敛态；窗口到期后清除标记允许后续重试。
+func (e *liveRecommendationEnrichment) hasRecentFailedCounters(now time.Time) bool {
 	if e == nil {
 		return false
 	}
@@ -1038,10 +1054,12 @@ func (e *liveRecommendationEnrichment) consumeFailedCounters(now time.Time) bool
 	if !e.countersFailed {
 		return false
 	}
-	recent := now.Sub(e.countersFailedAt) < liveEnrichmentFailTTL
+	if now.Sub(e.countersFailedAt) < liveEnrichmentFailTTL {
+		return true
+	}
 	e.countersFailed = false
 	e.countersFailedAt = time.Time{}
-	return recent
+	return false
 }
 
 func (e *liveRecommendationEnrichment) completedDepths() (opggItemDepthResult, bool) {
@@ -1056,7 +1074,8 @@ func (e *liveRecommendationEnrichment) completedDepths() (opggItemDepthResult, b
 	return e.depths, true
 }
 
-func (e *liveRecommendationEnrichment) consumeFailedDepths(now time.Time) (error, bool) {
+// hasRecentFailedDepths 在失败收敛窗口内只读返回最近失败错误，窗口到期后清除。
+func (e *liveRecommendationEnrichment) hasRecentFailedDepths(now time.Time) (error, bool) {
 	if e == nil {
 		return nil, false
 	}
@@ -1065,18 +1084,17 @@ func (e *liveRecommendationEnrichment) consumeFailedDepths(now time.Time) (error
 	if !e.depthsFailed {
 		return nil, false
 	}
-	recent := now.Sub(e.depthsFailedAt) < liveEnrichmentFailTTL
-	err := e.depthsFailedErr
+	if now.Sub(e.depthsFailedAt) < liveEnrichmentFailTTL {
+		err := e.depthsFailedErr
+		if err == nil {
+			err = errors.New("OP.GG item-depth load failed")
+		}
+		return err, true
+	}
 	e.depthsFailed = false
 	e.depthsFailedErr = nil
 	e.depthsFailedAt = time.Time{}
-	if !recent {
-		return nil, false
-	}
-	if err == nil {
-		err = errors.New("OP.GG item-depth load failed")
-	}
-	return err, true
+	return nil, false
 }
 
 func (e *liveRecommendationEnrichment) inFlightDepthsChannel() (<-chan opggItemDepthResult, bool) {
@@ -1115,7 +1133,8 @@ func (e *liveRecommendationEnrichment) completedQQ101Build() (map[int][]champion
 	return e.qq101Depths, e.qq101Patch, true
 }
 
-func (e *liveRecommendationEnrichment) consumeFailedQQ101Build(now time.Time) (error, bool) {
+// hasRecentFailedQQ101Build 在失败收敛窗口内只读返回最近失败错误，窗口到期后清除。
+func (e *liveRecommendationEnrichment) hasRecentFailedQQ101Build(now time.Time) (error, bool) {
 	if e == nil {
 		return nil, false
 	}
@@ -1124,18 +1143,17 @@ func (e *liveRecommendationEnrichment) consumeFailedQQ101Build(now time.Time) (e
 	if !e.qq101Failed {
 		return nil, false
 	}
-	recent := now.Sub(e.qq101FailedAt) < liveEnrichmentFailTTL
-	err := e.qq101FailedErr
+	if now.Sub(e.qq101FailedAt) < liveEnrichmentFailTTL {
+		err := e.qq101FailedErr
+		if err == nil {
+			err = errors.New("QQ101 build load failed")
+		}
+		return err, true
+	}
 	e.qq101Failed = false
 	e.qq101FailedErr = nil
 	e.qq101FailedAt = time.Time{}
-	if !recent {
-		return nil, false
-	}
-	if err == nil {
-		err = errors.New("QQ101 build load failed")
-	}
-	return err, true
+	return nil, false
 }
 
 func (e *liveRecommendationEnrichment) storeQQ101Build(depths map[int][]championMetricRow, patch string, err error, now time.Time) {
@@ -2504,8 +2522,11 @@ func (p *championProvider) loadStructuredDetailWithCounters(ctx context.Context,
 	var qq101BuildC chan qq101BuildResult
 	var qq101BuildRawCh chan qq101BuildResult
 	var cancelQQ101 context.CancelFunc
+	var cancelQQ101Positions context.CancelFunc
+	var cancelQQ101Build context.CancelFunc
 	var qq101BGManaged bool
-	var qq101KeepAlive bool
+	var qq101PositionsKeepAlive bool
+	var qq101BuildKeepAlive bool
 	var qq101Deadline time.Time
 	var cachedQQ101Positions *qq101PositionsResult
 	var cachedQQ101Build *qq101BuildResult
@@ -2527,7 +2548,7 @@ func (p *championProvider) loadStructuredDetailWithCounters(ctx context.Context,
 			} else if existingEnrich.isQQ101BuildPending() {
 				qq101BuildInFlight = true
 			} else if isSupplement {
-				if failedErr, ok := existingEnrich.consumeFailedQQ101Build(p.now()); ok {
+				if failedErr, ok := existingEnrich.hasRecentFailedQQ101Build(p.now()); ok {
 					cachedQQ101Build = &qq101BuildResult{err: failedErr}
 				}
 			}
@@ -2535,26 +2556,39 @@ func (p *championProvider) loadStructuredDetailWithCounters(ctx context.Context,
 		needPositions := cachedQQ101Positions == nil && !qq101PositionsInFlight
 		needBuild := cachedQQ101Build == nil && !qq101BuildInFlight
 		if needPositions || needBuild {
-			var qq101Ctx context.Context
+			var qq101PositionsCtx, qq101BuildCtx context.Context
 			if isLive {
 				bgBudget := waitBudget
 				if liveEnrichmentBGTimeout > bgBudget {
 					bgBudget = liveEnrichmentBGTimeout
 				}
-				var cancel context.CancelFunc
-				qq101Ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), bgBudget)
+				rootCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), bgBudget)
 				cancelQQ101 = cancel
 				qq101BGManaged = true
+				// 为 qq101Positions 与 qq101Build 拆分独立子 context：
+				// 当 OP.GG 深度已就绪而仅需后台保活 qq101Positions 时，可及时取消无用的 qq101Build。
+				if needPositions {
+					qq101PositionsCtx, cancelQQ101Positions = context.WithCancel(rootCtx)
+				}
+				if needBuild {
+					qq101BuildCtx, cancelQQ101Build = context.WithCancel(rootCtx)
+				}
 				defer func() {
-					// 若提前报错返回或不需要任何 QQ101 后台补齐，立刻取消避免 8s 上下文泄漏。
-					if !qq101KeepAlive && cancelQQ101 != nil {
+					if !qq101PositionsKeepAlive && cancelQQ101Positions != nil {
+						cancelQQ101Positions()
+					}
+					if !qq101BuildKeepAlive && cancelQQ101Build != nil {
+						cancelQQ101Build()
+					}
+					if !qq101PositionsKeepAlive && !qq101BuildKeepAlive && cancelQQ101 != nil {
 						cancelQQ101()
 					}
 				}()
 			} else {
-				var cancel context.CancelFunc
-				qq101Ctx, cancel = context.WithDeadline(ctx, qq101Deadline)
+				qq101Ctx, cancel := context.WithDeadline(ctx, qq101Deadline)
 				cancelQQ101 = cancel
+				qq101PositionsCtx = qq101Ctx
+				qq101BuildCtx = qq101Ctx
 				defer cancel()
 			}
 			// P2-1（R120）：闭包必须捕获局部通道变量。原来两个 goroutine 直接引用外层的
@@ -2568,13 +2602,18 @@ func (p *championProvider) loadStructuredDetailWithCounters(ctx context.Context,
 				positionsCh := make(chan qq101PositionsResult, 1)
 				qq101PositionsC = positionsCh
 				qq101PositionsRawCh = positionsCh
+				posCtx := qq101PositionsCtx
+				cancelPos := cancelQQ101Positions
 				bgWG.Add(1)
 				go func() {
 					defer recoverPanic("champions_structured.loadStructuredDetail.2")
 					defer bgWG.Done()
+					if cancelPos != nil {
+						defer cancelPos()
+					}
 					defer close(positionsCh)
 
-					positions, patch, loadErr := p.loadQQ101Positions(qq101Ctx, id, tier)
+					positions, patch, loadErr := p.loadQQ101Positions(posCtx, id, tier)
 					positionsCh <- qq101PositionsResult{positions: positions, patch: patch, err: loadErr}
 				}()
 			}
@@ -2582,13 +2621,18 @@ func (p *championProvider) loadStructuredDetailWithCounters(ctx context.Context,
 				buildCh := make(chan qq101BuildResult, 1)
 				qq101BuildC = buildCh
 				qq101BuildRawCh = buildCh
+				buildCtx := qq101BuildCtx
+				cancelBuild := cancelQQ101Build
 				bgWG.Add(1)
 				go func() {
 					defer recoverPanic("champions_structured.loadStructuredDetail.3")
 					defer bgWG.Done()
+					if cancelBuild != nil {
+						defer cancelBuild()
+					}
 					defer close(buildCh)
 
-					depths, patch, loadErr := p.loadQQ101BuildRows(qq101Ctx, id, tier, position)
+					depths, patch, loadErr := p.loadQQ101BuildRows(buildCtx, id, tier, position)
 					buildCh <- qq101BuildResult{depths: depths, patch: patch, err: loadErr}
 				}()
 			}
@@ -2637,8 +2681,8 @@ func (p *championProvider) loadStructuredDetailWithCounters(ctx context.Context,
 						response.CountersTier = resolvedTier
 					}
 				}
-			} else if isSupplement && existingEnrich.consumeFailedCounters(p.now()) {
-				// 后台 counters 刚刚失败：仅用于本次 supplement 收敛，不负缓存。
+			} else if isSupplement && existingEnrich.hasRecentFailedCounters(p.now()) {
+				// 后台 counters 处于失败收敛窗口内：只读返回收敛态，避免并发/多轮 supplement 重发失败请求。
 			} else if cachedCounters, ok := p.lookupCachedOPGGPageCounters(ctx, champion, position, tier, payload.Meta.Version); ok {
 				if len(cachedCounters.WeakAgainst) > 0 || len(cachedCounters.StrongAgainst) > 0 {
 					response.Counters = cachedCounters
@@ -2683,7 +2727,7 @@ func (p *championProvider) loadStructuredDetailWithCounters(ctx context.Context,
 				inFlightCh = ch
 				itemDepthReusedInFlight = true
 			} else if isSupplement {
-				if failedErr, ok := existingEnrich.consumeFailedDepths(p.now()); ok {
+				if failedErr, ok := existingEnrich.hasRecentFailedDepths(p.now()); ok {
 					cachedDepths = &opggItemDepthResult{err: failedErr}
 				}
 			}
@@ -2790,7 +2834,7 @@ func (p *championProvider) loadStructuredDetailWithCounters(ctx context.Context,
 		enrichment := p.ensureLiveEnrichment(enrichKey)
 		existingEnrich = enrichment
 		if enrichment.trackQQ101Positions(qq101PositionsRawCh, p.now) {
-			qq101KeepAlive = true
+			qq101PositionsKeepAlive = true
 		}
 	}
 	if qq101Positions != nil {
@@ -2853,6 +2897,9 @@ func (p *championProvider) loadStructuredDetailWithCounters(ctx context.Context,
 				if isLive && depthResult.err == nil && existingEnrich != nil && !itemDepthReusedInFlight {
 					existingEnrich.storeDepths(depthResult, p.now())
 				}
+				if isLive && existingEnrich != nil && qq101Build != nil && qq101Err == nil && itemDepthRowsAvailable(qq101Depths) {
+					existingEnrich.storeQQ101Build(qq101Depths, qq101Patch, qq101Err, p.now())
+				}
 				if cancelItemDepths != nil {
 					cancelItemDepths()
 					cancelItemDepths = nil
@@ -2864,7 +2911,7 @@ func (p *championProvider) loadStructuredDetailWithCounters(ctx context.Context,
 					enrichment := p.ensureLiveEnrichment(enrichKey)
 					existingEnrich = enrichment
 					if enrichment.trackQQ101Build(qq101BuildRawCh, p.now) {
-						qq101KeepAlive = true
+						qq101BuildKeepAlive = true
 					}
 					response.DetailsPending = true
 					itemDepthsPending = true

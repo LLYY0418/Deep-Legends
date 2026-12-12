@@ -305,14 +305,43 @@
     };
   }
 
+  function defaultUsableRecommendations(recommendations) {
+    if (!recommendations || typeof recommendations !== "object") return false;
+    return ["runes", "build", "hero", "augments"].some((key) => {
+      const branch = recommendations[key];
+      if (Array.isArray(branch)) return branch.length > 0;
+      if (!branch || typeof branch !== "object") return false;
+      return Object.keys(branch).some((childKey) => {
+        const value = branch[childKey];
+        return Array.isArray(value) ? value.length > 0 : value != null && (typeof value !== "object" || Object.keys(value).length > 0);
+      });
+    });
+  }
+
+  // 清理挂起的 supplement 重试定时器与 flight 记账；传入 targetKey 时仅清该目标并中止其在途请求。
+  function cancelAll(state, targetKey) {
+    const flights = state?.liveRecommendationSupplementFlights;
+    if (flights?.entries) {
+      for (const [key, entry] of [...flights.entries()]) {
+        if (targetKey && entry?.key !== targetKey && !key.endsWith(`:${targetKey}`)) continue;
+        if (entry && typeof entry === "object") entry.cancelled = true;
+        clearTimeout(entry?.timer);
+        flights.delete(key);
+      }
+    }
+    if (targetKey) {
+      state?.controllers?.get?.(`live-recommendations-supplement:${targetKey}`)?.abort?.();
+    }
+  }
+
   // T30：首帧符文显示后，静默发起 supplement=1 增量补齐请求，不触发 loading 遮罩；
   // 达到重试上限、因切英雄跳过、或同局被取消时一律收敛为 detailsPending:false / itemChainStatus:"unavailable"。
   async function supplementRecommendation(target, baseQuery, gameGeneration, deps = {}, attempt = 0) {
     const state = deps.state;
     const targetKey = target?.key;
-    if (!state || !targetKey || gameGeneration !== Number(state.liveGameGeneration || 0)) return;
+    if (!state || state.destroyed || !targetKey || gameGeneration !== Number(state.liveGameGeneration || 0)) return;
     const settlePending = () => {
-      if (gameGeneration !== Number(state.liveGameGeneration || 0)) return;
+      if (state.destroyed || gameGeneration !== Number(state.liveGameGeneration || 0)) return;
       const previous = state.liveRecommendations?.get?.(targetKey);
       if (!previous?.detailsPending) return;
       const settled = { ...previous, detailsPending: false };
@@ -331,7 +360,7 @@
     const flights = (state.liveRecommendationSupplementFlights ||= new Map());
     const flightKey = `${gameGeneration}:${targetKey}`;
     if (flights.has(flightKey)) return;
-    const flightEntry = { key: targetKey, timer: 0 };
+    const flightEntry = { key: targetKey, timer: 0, cancelled: false };
     flights.set(flightKey, flightEntry);
     const query = baseQuery
       ? new URLSearchParams(baseQuery)
@@ -354,9 +383,10 @@
     let scheduleRetry = false;
     try {
       const response = await deps.api(`/api/gameplay/recommendations?${query}`, { priority: "low" }, `live-recommendations-supplement:${targetKey}`, 12000);
-      if (gameGeneration !== Number(state.liveGameGeneration || 0)) return;
+      if (flightEntry.cancelled || state.destroyed || gameGeneration !== Number(state.liveGameGeneration || 0)) return;
       const incoming = response?.recommendations;
-      if (!incoming || (typeof deps.usable === "function" && !deps.usable(incoming))) {
+      const isUsable = typeof deps.usable === "function" ? deps.usable : defaultUsableRecommendations;
+      if (!incoming || !isUsable(incoming)) {
         settlePending();
         return;
       }
@@ -378,15 +408,16 @@
         deps.render?.("recommendation");
       }
     } catch (_) {
-      // 同局内无论网络失败还是被取消（含 RequestCancelled）均须收敛 pending；跨局已由 generation 隔离。
-      if (gameGeneration === Number(state.liveGameGeneration || 0)) {
+      // 同局内无论网络失败还是被取消（含 RequestCancelled）均须收敛 pending；
+      // 跨局、页面卸载或被 refresh 主动取代的旧 flight 直接退出。
+      if (!flightEntry.cancelled && !state.destroyed && gameGeneration === Number(state.liveGameGeneration || 0)) {
         settlePending();
       }
     } finally {
-      if (scheduleRetry && gameGeneration === Number(state.liveGameGeneration || 0)) {
+      if (!flightEntry.cancelled && scheduleRetry && !state.destroyed && gameGeneration === Number(state.liveGameGeneration || 0)) {
         flightEntry.timer = setTimeout(() => {
           if (flights.get(flightKey) === flightEntry) flights.delete(flightKey);
-          if (gameGeneration !== Number(state.liveGameGeneration || 0)) return;
+          if (flightEntry.cancelled || state.destroyed || gameGeneration !== Number(state.liveGameGeneration || 0)) return;
           if (deps.target && deps.target(state.live)?.key !== targetKey) {
             // 补齐重试期间玩家已切英雄：跳过请求并立即收敛旧英雄缓存，防止切回后永久卡住。
             settlePending();
@@ -400,6 +431,6 @@
     }
   }
 
-  window.deepLegendsSpecialistRunes = Object.freeze({ create, createPro, mergeRecommendationSupplement, supplementRecommendation });
+  window.deepLegendsSpecialistRunes = Object.freeze({ create, createPro, mergeRecommendationSupplement, supplementRecommendation, cancelAll });
   window.deepLegendsSections.register("live-specialist-runes", () => {});
 })();

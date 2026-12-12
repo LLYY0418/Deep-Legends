@@ -6682,11 +6682,13 @@
     const curGen = () => Number(state.liveGameGeneration || 0);
     const isCurrent = () => liveRecommendationTarget(state.live)?.key === targetKey;
     if (data?.recommendations) { if (hasUsableLiveRecommendations(data.recommendations)) noteChampSelectReady("build_ready", isCurrent()); recordLiveRecommendationSkip("has-payload", target, data); return; }
-    const kickSupp=(q,g)=>{const r=()=>globalThis.deepLegendsSpecialistRunes?.supplementRecommendation?.(target,q,g,{state,api,usable:hasUsableLiveRecommendations,target:liveRecommendationTarget,render:renderLive});void(globalThis.deepLegendsSpecialistRunes?.supplementRecommendation?r():globalThis.deepLegendsSections?.load?.("live-specialist-runes")?.then(r)?.catch(()=>{if(g!==curGen())return;const p=state.liveRecommendations.get(targetKey);if(!p?.detailsPending)return;state.liveRecommendations.set(targetKey,{...p,detailsPending:false,build:p.build?.itemChainStatus==="pending"?{...p.build,itemChainStatus:"unavailable"}:p.build});if(isCurrent())renderLive("recommendation");}));};
-    if (!refresh && state.liveRecommendations.has(targetKey) && (!rosterSignature || state.liveRecommendationRosters?.get?.(targetKey) === rosterSignature)) { if (state.liveRecommendations.get(targetKey)?.detailsPending) kickSupp(null, curGen()); noteChampSelectReady("build_ready", isCurrent()); recordLiveRecommendationSkip("cached", target, data); return; }
+    const kickSupp=(q,g)=>{const r=()=>globalThis.deepLegendsSpecialistRunes?.supplementRecommendation?.(target,q,g,{state,api,target:liveRecommendationTarget,render:renderLive});void(globalThis.deepLegendsSpecialistRunes?.supplementRecommendation?r():globalThis.deepLegendsSections?.load?.("live-specialist-runes")?.then(r)?.catch(()=>{const p=!state.destroyed&&g===curGen()&&state.liveRecommendations.get(targetKey);if(p?.detailsPending){p.detailsPending=false;if(p.build?.itemChainStatus==="pending")p.build.itemChainStatus="unavailable";if(isCurrent())renderLive("recommendation");}}));};
+    const cached=state.liveRecommendations.get(targetKey);
+    if (!refresh && cached && (!rosterSignature || state.liveRecommendationRosters?.get?.(targetKey) === rosterSignature)) { if (cached.detailsPending) kickSupp(null, curGen()); noteChampSelectReady("build_ready", isCurrent()); recordLiveRecommendationSkip("cached", target, data); return; }
     if (liveRecommendationFlightActive(targetKey)) { recordLiveRecommendationSkip("in-flight", target, data); return; }
     const failedAt = Number(state.liveRecommendationFailures.get(targetKey) || 0);
     if (failedAt > 0 && Date.now() - failedAt < 60_000) { recordLiveRecommendationSkip("backoff", target, data); return; }
+    if (refresh) globalThis.deepLegendsSpecialistRunes?.cancelAll?.(state, targetKey);
     const gameGeneration = curGen();
     const traceId = newLiveRecommendationTraceId();
     state.liveRecommendationTraces.set(targetKey, traceId);
@@ -10031,6 +10033,7 @@
   });
   function disposeGameplay() {
     globalThis.deepLegendsHistoryRecovery?.cancelAll();
+    globalThis.deepLegendsSpecialistRunes?.cancelAll?.(state);
     state.destroyed = true;
     for (const tab of [...state.tabs, ...state.overlay]) {
       if(globalThis.deepLegendsHistoryFilters)cancelAdvancedMatchSearch(tab);
