@@ -644,6 +644,8 @@ func (s *MayhemRecognizerSupervisor) runLoop(ctx context.Context) {
 		s.setState(MayhemRecognizerStateOff)
 	}()
 
+	var retryPending bool
+
 	reconcile := func() {
 		if ctx.Err() != nil {
 			return
@@ -660,7 +662,7 @@ func (s *MayhemRecognizerSupervisor) runLoop(ctx context.Context) {
 			clearBackoffTimer()
 			// 关闭设置或离开对局/换局时重置崩溃上限标记，使下次开启或新对局可重新启动。
 			s.mu.Lock()
-			wasRetrying := inst == nil && (s.state == MayhemRecognizerStateBackoff || s.state == MayhemRecognizerStateFailed)
+			wasRetrying := inst == nil && (s.state == MayhemRecognizerStateBackoff || s.state == MayhemRecognizerStateFailed || retryPending)
 			overlayEmit := s.overlayEmit
 			if decision.Reason == "settings-disabled" || (decision.SessionKey != "" && decision.SessionKey != exhaustedKey) || decision.SessionKey == "" {
 				s.restartCount = 0
@@ -747,7 +749,10 @@ func (s *MayhemRecognizerSupervisor) runLoop(ctx context.Context) {
 		case <-backoffCh:
 			clearBackoffTimer()
 			s.setState(MayhemRecognizerStateOff)
+			// 退避到期先置 Off 再复核：保留单次退避标志，防止此时已离局或关开关导致漏清叠加窗与缓存。
+			retryPending = true
 			reconcile()
+			retryPending = false
 
 		case <-gameTickTicker.C:
 			s.pollLiveClientGameTick(ctx)
