@@ -221,6 +221,13 @@
       return false;
     }
 
+    function is_live_styles_enabled() {
+      if (typeof root.mayhemAssistEnabled === "function") {
+        return Boolean(root.mayhemAssistEnabled("liveStyles"));
+      }
+      return true;
+    }
+
     function is_hextech_classic_label(label) {
       return label.includes("经典模式版") || /(?:aram mayhem|hextech aram).*classic/i.test(label);
     }
@@ -941,13 +948,13 @@
 
     function ensure_styles_for_panel(champion_id) {
       const id = Number(champion_id) || 0;
-      if (id <= 0 || !is_panel_enabled()) return Promise.resolve(null);
+      if (id <= 0 || !is_panel_enabled() || !is_live_styles_enabled()) return Promise.resolve(null);
       const live_mod = get_live_module();
       if (typeof live_mod?.ensureStyles === "function") {
         const existing = live_mod.getStylesState?.(id);
         if (existing?.status === "ready") return Promise.resolve(existing);
-        return Promise.resolve(live_mod.ensureStyles(id, true)).then((entry) => {
-          if (!disposed && is_panel_enabled() && mounted_container && last_context) {
+        return Promise.resolve(live_mod.ensureStyles(id, false)).then((entry) => {
+          if (!disposed && is_panel_enabled() && is_live_styles_enabled() && mounted_container && last_context) {
             const current_self = extract_champ_select_context(last_context.data, last_context.target).selfId;
             if (current_self === id && entry?.status === "ready") {
               mounted_container.innerHTML = render(last_context.data, last_context.target);
@@ -1016,7 +1023,7 @@
 
       fallback_style_flights.set(id, task);
       void task.then((entry) => {
-        if (disposed || request_epoch !== fallback_style_epoch || !is_panel_enabled() || !last_context) return;
+        if (disposed || request_epoch !== fallback_style_epoch || !is_panel_enabled() || !is_live_styles_enabled() || !last_context) return;
         const current_self = extract_champ_select_context(last_context.data, last_context.target).selfId;
         if (current_self === id && entry?.status === "ready") {
           notify_update("mayhem-champ-select-styles");
@@ -1274,9 +1281,9 @@
         swap_block = `<div class="mayhem-cs-block" data-mayhem-cs-swap><h4>${swap_title}</h4><div class="mayhem-cs-swap-card">${render_champion_icon(swap_id, swap_name, "small")}<div class="mayhem-cs-swap-copy"><strong>换 ${escape_html(swap_name)} 阵容更强</strong>${swap_rate_html}</div><span class="mayhem-cs-swap-lift">${escape_html(next_copy)}</span></div></div>`;
       }
 
-      // 海克斯流派：最多 2 个（最高胜率 / 最高场次），复用 T5 渲染，并同步显示手动与自动写入状态。
+      // 海克斯流派：受「海克斯流派」开关（liveStyles）控制；开启时展示最多 2 个流派并同步显示写入状态，关闭时不渲染标题与占位。
       let styles_block = "";
-      if (self_id > 0) {
+      if (self_id > 0 && is_live_styles_enabled()) {
         const styles_entry = get_styles_entry(self_id);
         const styles = styles_entry?.status === "ready" && Array.isArray(styles_entry.styles)
           ? styles_entry.styles.slice(0, 2)
@@ -1327,7 +1334,7 @@
       if (context.queryKey) {
         void ensure_insight(context);
       }
-      if (show_panel && context.selfId > 0) {
+      if (show_panel && is_live_styles_enabled() && context.selfId > 0) {
         void ensure_styles_for_panel(context.selfId);
       }
 
@@ -1370,6 +1377,11 @@
           for (const node of root.document.querySelectorAll("[data-mayhem-champ-select]")) {
             remove_section_and_clear_cache(node);
           }
+        }
+      } else if (!is_live_styles_enabled() && root.document?.querySelectorAll) {
+        // 兜底：在非对局页关闭海克斯流派开关时，立即移除选人洞察内的流派区并清宿主缓存，防止切回后残留。
+        for (const node of root.document.querySelectorAll("[data-mayhem-cs-styles]")) {
+          remove_section_and_clear_cache(node);
         }
       }
       // 若 mayhem-live 已挂接本模块并为同一开关切换事件触发过宿主重绘，跳过重复 host.renderLive，仅同步独立挂载容器。
