@@ -246,7 +246,8 @@ function convert_physical_rect_to_dip(phys_rect, screen_api, dip_context = null)
   return { x, y, width, height };
 }
 
-// 按目标叠加窗类型计算最终 DIP bounds（选人覆盖全客户区；局内优先采用直传 overlayRectDip，其次后端 overlayRect，缺失时按 gameRect 兜底）。
+// 按目标叠加窗类型计算最终 DIP bounds（选人覆盖全客户区；局内有物理矩形且 screenToDipRect 可用时优先按多屏拓扑换算，
+// 缺失 screenToDipRect 或无物理矩形时才以 payload.overlayRectDip 兜底，遵守 mayhem_window.go R1-T9-3 约定）。
 function compute_overlay_bounds(target, payload, screen_api, fallback_dpi_scale = 0) {
   const payload_dpi_scale = resolve_payload_dpi_scale(payload) || normalize_dpi_scale(fallback_dpi_scale);
   if (target === TARGET_CHAMP_SELECT) {
@@ -259,7 +260,24 @@ function compute_overlay_bounds(target, payload, screen_api, fallback_dpi_scale 
     return convert_physical_rect_to_dip(client_rect, screen_api, dip_context);
   }
   if (target === TARGET_IN_GAME) {
-    // 若消息已直传计算好的 DIP 矩形 overlayRectDip，直接整数化返回，免去首帧二次换算/探测。
+    // 优先使用后端 SSE 下发的物理像素 overlayRect（以 T10 几何参数表为单一事实来源），
+    // 未提供或非法（含零值结构体）时才用对齐 T10 的本地常量兜底推算。
+    const game_rect = normalize_physical_rect(payload?.gameRect);
+    const client_dip = normalize_physical_rect(payload?.clientRectDip);
+    const backend_overlay_rect = normalize_physical_rect(payload?.overlayRect);
+    const band_rect = backend_overlay_rect
+      || compute_in_game_band_physical_rect(game_rect, resolve_card_count(payload));
+    const dip_context = game_rect && client_dip
+      ? { physicalRect: game_rect, dipRect: client_dip, dpiScale: payload_dpi_scale }
+      : (payload_dpi_scale > 0 ? { dpiScale: payload_dpi_scale } : null);
+
+    // Windows 多屏异 DPI 实机约定（R1-T9-3）：有物理矩形且 screen.screenToDipRect 可用时保持第一优先，防止异 DPI 副屏错位。
+    if (band_rect && typeof screen_api?.screenToDipRect === "function") {
+      const converted = convert_physical_rect_to_dip(band_rect, screen_api, dip_context);
+      if (converted) return converted;
+    }
+
+    // 仅在缺少 screenToDipRect 或无物理矩形时，才将 payload.overlayRectDip 作为兜底直接整数化使用。
     const direct_overlay_dip = normalize_physical_rect(payload?.overlayRectDip);
     if (direct_overlay_dip) {
       const x = Math.round(direct_overlay_dip.x);
@@ -270,18 +288,8 @@ function compute_overlay_bounds(target, payload, screen_api, fallback_dpi_scale 
         return { x, y, width, height };
       }
     }
-    // 优先使用后端 SSE 下发的物理像素 overlayRect（以 T10 几何参数表为单一事实来源），
-    // 未提供或非法（含零值结构体）时才用对齐 T10 的本地常量兜底推算；
-    // 无 screenToDipRect 时可借助 gameRect + clientRectDip 或直传 dpiScale 完成换算，避免首帧探测。
-    const game_rect = normalize_physical_rect(payload?.gameRect);
-    const client_dip = normalize_physical_rect(payload?.clientRectDip);
-    const backend_overlay_rect = normalize_physical_rect(payload?.overlayRect);
-    const band_rect = backend_overlay_rect
-      || compute_in_game_band_physical_rect(game_rect, resolve_card_count(payload));
+
     if (!band_rect) return null;
-    const dip_context = game_rect && client_dip
-      ? { physicalRect: game_rect, dipRect: client_dip, dpiScale: payload_dpi_scale }
-      : (payload_dpi_scale > 0 ? { dpiScale: payload_dpi_scale } : null);
     return convert_physical_rect_to_dip(band_rect, screen_api, dip_context);
   }
   return null;
@@ -420,7 +428,24 @@ function resolve_prewarm_target(target) {
   return "";
 }
 
-// 对同一次 TCP chunk 内到达的多条消息按槽位执行最新态折叠，同时保留 destroy 语义边界。
+// 判断消息是否为进局预热指令（兼容独立 type:"prewarm" 与 { type, visible:false, prewarm:true } 两种形态）。
+function is_prewarm_message(message) {
+  if (!message || typeof message !== "object") return false;
+  if (message.type === "prewarm") return true;
+  return (message.type === TARGET_CHAMP_SELECT || message.type === TARGET_IN_GAME)
+    && message.visible !== true
+    && message.prewarm === true;
+}
+
+// 判断消息是否为待显示的活跃可见帧（与 handle_state_message 的 should_show 规则保持一致）。
+function is_visible_state_message(message) {
+  if (!message || typeof message !== "object") return false;
+  return (message.type === TARGET_CHAMP_SELECT || message.type === TARGET_IN_GAME)
+    && message.visible === true
+    && message.foreground !== false;
+}
+
+// 对同一次 TCP chunk 内到达的多条消息按槽位执行最新态折叠，同时保留 destroy 语义边界与活跃可见帧优先权。
 function coalesce_batch_messages(messages) {
   const result = [];
   const latest_index_by_target = new Map();
@@ -435,24 +460,47 @@ function coalesce_batch_messages(messages) {
 
   for (const message of messages) {
     if (!message) continue;
+    if (is_prewarm_message(message)) {
+      const target = message.type === "prewarm"
+        ? resolve_prewarm_target(message.target)
+        : message.type;
+      if (!target) continue;
+      const previous_index = latest_index_by_target.get(target);
+      const previous = previous_index !== undefined ? result[previous_index] : null;
+      // 同批迟到的 prewarm 绝不能覆盖前面待显示的 visible:true 可见帧，与 handle_prewarm_message 防卫保持一致。
+      if (is_visible_state_message(previous)) {
+        continue;
+      }
+      // 仅折叠同槽连续 prewarm，不抹除前面待执行的软隐藏（hide/visible:false）。
+      if (is_prewarm_message(previous)) {
+        clear_pending_for(target);
+      }
+      latest_index_by_target.set(target, result.length);
+      result.push(message.type === "prewarm" ? { ...message, type: "prewarm", target } : message);
+      continue;
+    }
     if (message.type === TARGET_CHAMP_SELECT || message.type === TARGET_IN_GAME) {
       clear_pending_for(message.type);
       latest_index_by_target.set(message.type, result.length);
       result.push(message);
       continue;
     }
-    if (message.type === "prewarm") {
-      const target = resolve_prewarm_target(message.target);
-      if (!target) continue;
-      clear_pending_for(target);
-      latest_index_by_target.set(target, result.length);
-      result.push({ ...message, type: "prewarm", target });
-      continue;
-    }
     if (message.type === "hide") {
       const targets = resolve_hide_targets(message.target);
       if (message.destroy === true) {
-        for (const target of targets) clear_pending_for(target);
+        for (const target of targets) {
+          for (let i = 0; i < result.length; i += 1) {
+            const item = result[i];
+            if (!item) continue;
+            const item_target = item.type === "prewarm"
+              ? resolve_prewarm_target(item.target)
+              : (item.type === "hide" ? item.target : item.type);
+            if (item_target === target) {
+              result[i] = null;
+            }
+          }
+          latest_index_by_target.delete(target);
+        }
         result.push(message);
       } else {
         for (const target of targets) {
@@ -744,14 +792,22 @@ function create_mayhem_overlay_controller({
     }
   }
 
-  // 为局内叠加页补齐主进程已掌握的 DPI 与 DIP 安全带尺寸，避免隐藏预建窗或高 DPI 首帧再次探测。
+  // 为局内叠加页补齐主进程已掌握的 DPI 与实际窗口 DIP 安全带尺寸，避免隐藏预建窗、多屏异 DPI 或高 DPI 首帧错算缩放。
   function build_renderer_payload(slot) {
     const payload = slot.latest_payload;
     if (!payload || slot.target !== TARGET_IN_GAME) {
       return payload;
     }
     const need_dpi = !(normalize_dpi_scale(payload.dpiScale) > 0) && slot.dpi_scale > 0;
-    const need_dip = !normalize_physical_rect(payload.overlayRectDip) && Boolean(slot.latest_bounds);
+    const existing_dip = normalize_physical_rect(payload.overlayRectDip);
+    const target_dip = slot.latest_bounds;
+    const need_dip = Boolean(target_dip) && (
+      !existing_dip
+      || existing_dip.x !== target_dip.x
+      || existing_dip.y !== target_dip.y
+      || existing_dip.width !== target_dip.width
+      || existing_dip.height !== target_dip.height
+    );
     if (!need_dpi && !need_dip) {
       return payload;
     }
@@ -761,10 +817,10 @@ function create_mayhem_overlay_controller({
     }
     if (need_dip) {
       enriched.overlayRectDip = {
-        x: slot.latest_bounds.x,
-        y: slot.latest_bounds.y,
-        w: slot.latest_bounds.width,
-        h: slot.latest_bounds.height,
+        x: target_dip.x,
+        y: target_dip.y,
+        w: target_dip.width,
+        h: target_dip.height,
       };
     }
     return enriched;
@@ -1315,6 +1371,7 @@ module.exports = {
   computeInGameBandPhysicalRect: compute_in_game_band_physical_rect,
   convertPhysicalRectToDip: convert_physical_rect_to_dip,
   computeOverlayBounds: compute_overlay_bounds,
+  coalesceBatchMessages: coalesce_batch_messages,
   createSseParser: create_sse_parser,
   createMayhemOverlayController: create_mayhem_overlay_controller,
 };

@@ -18,6 +18,7 @@ const {
   TARGET_IN_GAME,
   computeInGameBandPhysicalRect,
   computeOverlayBounds,
+  coalesceBatchMessages,
   createSseParser,
   createMayhemOverlayController,
 } = require("./mayhem-overlay.cjs");
@@ -1743,10 +1744,82 @@ test("R327 T32：进入海斗对局预建隐藏局内叠加窗，首轮零冷创
   assert.equal(sse_factory.instances.length, 1);
   assert.deepEqual(sse_factory.instances[0].bounds, { x: 431, y: 70, width: 1058, height: 111 });
 
+  // 场景 5：同批 TCP chunk 收到 [visible:true, prewarm]（两种 prewarm 形态），迟到 prewarm 绝不能抹除前一条可见帧。
+  sse_res.write(`data: ${JSON.stringify({ type: "hide", target: TARGET_IN_GAME, destroy: false })}\n\n`);
+  await waitFor(() => sse_factory.instances[0].visible === false, {
+    label: "等待先隐藏窗口准备验证同批 [visible:true, prewarm]",
+    idleMs: 2000,
+    hardMs: 5000,
+    progress: () => ({ visible: sse_factory.instances[0].visible }),
+  });
+
+  sse_res.write(
+    `data: ${JSON.stringify({ type: TARGET_IN_GAME, visible: true, foreground: true, overlayRect: { x: 440, y: 72, w: 1058, h: 111 }, round: 2 })}\n\n`
+    + `data: ${JSON.stringify({ type: "prewarm", target: TARGET_IN_GAME, gameRect: { x: 0, y: 0, w: 1280, h: 720 } })}\n\n`,
+  );
+  await waitFor(() => sse_factory.instances[0].visible === true && sse_factory.instances[0].bounds.x === 440, {
+    label: "等待同批 [visible:true, type:prewarm] 保留可见帧弹出",
+    idleMs: 2000,
+    hardMs: 5000,
+    progress: () => ({ visible: sse_factory.instances[0].visible, bounds: sse_factory.instances[0].bounds }),
+  });
+
+  sse_res.write(`data: ${JSON.stringify({ type: "hide", target: TARGET_IN_GAME, destroy: false })}\n\n`);
+  await waitFor(() => sse_factory.instances[0].visible === false, {
+    label: "等待隐藏窗口准备验证同批 [visible:true, visible:false+prewarm:true]",
+    idleMs: 2000,
+    hardMs: 5000,
+    progress: () => ({ visible: sse_factory.instances[0].visible }),
+  });
+
+  sse_res.write(
+    `data: ${JSON.stringify({ type: TARGET_IN_GAME, visible: true, foreground: true, overlayRect: { x: 452, y: 74, w: 1058, h: 111 }, round: 3 })}\n\n`
+    + `data: ${JSON.stringify({ type: TARGET_IN_GAME, visible: false, prewarm: true, gameRect: { x: 0, y: 0, w: 1280, h: 720 } })}\n\n`,
+  );
+  await waitFor(() => sse_factory.instances[0].visible === true && sse_factory.instances[0].bounds.x === 452, {
+    label: "等待同批 [visible:true, visible:false+prewarm:true] 保留可见帧弹出",
+    idleMs: 2000,
+    hardMs: 5000,
+    progress: () => ({ visible: sse_factory.instances[0].visible, bounds: sse_factory.instances[0].bounds }),
+  });
+
+  // 纯函数级核验 coalesceBatchMessages 各种组合边界。
+  const visible_frame = { type: TARGET_IN_GAME, visible: true, foreground: true, round: 1 };
+  assert.deepEqual(
+    coalesceBatchMessages([visible_frame, { type: "prewarm", target: TARGET_IN_GAME }]),
+    [visible_frame],
+    "同批 [visible:true, type:prewarm] 必须忽略迟到 prewarm",
+  );
+  assert.deepEqual(
+    coalesceBatchMessages([visible_frame, { type: TARGET_IN_GAME, visible: false, prewarm: true }]),
+    [visible_frame],
+    "同批 [visible:true, visible:false+prewarm:true] 必须忽略迟到 prewarm",
+  );
+  assert.deepEqual(
+    coalesceBatchMessages([
+      { type: "hide", target: TARGET_IN_GAME, destroy: false },
+      { type: "prewarm", target: TARGET_IN_GAME },
+    ]),
+    [
+      { type: "hide", target: TARGET_IN_GAME, destroy: false },
+      { type: "prewarm", target: TARGET_IN_GAME },
+    ],
+    "同批 [hide(destroy:false), prewarm] 不得抹除前置软隐藏指令",
+  );
+  assert.deepEqual(
+    coalesceBatchMessages([
+      { type: "hide", target: TARGET_IN_GAME, destroy: false },
+      { type: "prewarm", target: TARGET_IN_GAME },
+      { type: "hide", target: TARGET_IN_GAME, destroy: true },
+    ]),
+    [{ type: "hide", target: TARGET_IN_GAME, destroy: true }],
+    "同批末尾 destroy:true 必须清理前面全部同槽隐藏与预热消息",
+  );
+
   controller.dispose();
 });
 
-test("R327 T32：DPI 信息直传（dpiScale / overlayRectDip）跳过首帧探测并透传给渲染页", async () => {
+test("R327 T32：多屏 screenToDipRect 第一优先，overlayRectDip 与 dpiScale 仅作无拓扑兜底并透传渲染页", async () => {
   let display_matching_calls = 0;
   let screen_to_dip_calls = 0;
 
@@ -1768,11 +1841,54 @@ test("R327 T32：DPI 信息直传（dpiScale / overlayRectDip）跳过首帧探�
   assert.deepEqual(dip_from_scale, { x: 287, y: 47, width: 705, height: 74 });
   assert.equal(display_matching_calls, 0, "直传 dpiScale 时不得触发 getDisplayMatching 探测");
 
-  // 2. 直传 overlayRectDip 时直接采用，连 screenToDipRect 也不必调用。
-  const dip_direct = computeOverlayBounds(
+  // 2a. 多屏异 DPI 优先级（遵守 mayhem_window.go R1-T9-3）：
+  // 存在物理 overlayRect（例如左副屏 150% DPI 负物理坐标）且 screen.screenToDipRect 可用时，
+  // 必须优先使用 screenToDipRect 按系统虚拟桌面拓扑换算，绝不被单屏估算的 overlayRectDip 抢占导致副屏错位。
+  const dip_multi_monitor = computeOverlayBounds(
+    TARGET_IN_GAME,
+    {
+      gameRect: { x: -2880, y: 0, w: 2880, h: 1800 },
+      overlayRect: { x: -2449, y: 70, w: 1058, h: 111 },
+      overlayRectDip: { x: -2593, y: 47, w: 705, h: 74 }, // 单屏物理原点估算值（相对虚拟桌面 DIP 已错位）
+      dpiScale: 1.5,
+    },
+    {
+      screenToDipRect(_win, rect) {
+        screen_to_dip_calls += 1;
+        assert.deepEqual(rect, { x: -2449, y: 70, width: 1058, height: 111 });
+        // 左副屏真实虚拟桌面 DIP 原点为 -1920：(-2449 - (-2880))/1.5 - 1920 = -1633。
+        return { x: -1633, y: 47, width: 705, height: 74 };
+      },
+      getDisplayMatching() {
+        display_matching_calls += 1;
+        return { scaleFactor: 1 };
+      },
+    },
+  );
+  assert.deepEqual(dip_multi_monitor, { x: -1633, y: 47, width: 705, height: 74 });
+  assert.equal(screen_to_dip_calls, 1, "有物理矩形且 screenToDipRect 可用时必须第一优先调用 screenToDipRect");
+  assert.equal(display_matching_calls, 0);
+
+  // 2b. 仅当缺少 screenToDipRect（或缺少物理矩形）时，overlayRectDip 作为兜底直接生效且不触发 getDisplayMatching。
+  const dip_fallback_no_api = computeOverlayBounds(
     TARGET_IN_GAME,
     {
       overlayRect: { x: 431, y: 70, w: 1058, h: 111 },
+      overlayRectDip: { x: 287, y: 47, w: 705, h: 74 },
+    },
+    {
+      getDisplayMatching() {
+        display_matching_calls += 1;
+        return { scaleFactor: 1 };
+      },
+    },
+  );
+  assert.deepEqual(dip_fallback_no_api, { x: 287, y: 47, width: 705, height: 74 });
+  assert.equal(display_matching_calls, 0, "无 screenToDipRect 时 overlayRectDip 兜底不得触发 getDisplayMatching");
+
+  const dip_fallback_no_phys = computeOverlayBounds(
+    TARGET_IN_GAME,
+    {
       overlayRectDip: { x: 287, y: 47, w: 705, h: 74 },
     },
     {
@@ -1782,8 +1898,39 @@ test("R327 T32：DPI 信息直传（dpiScale / overlayRectDip）跳过首帧探�
       },
     },
   );
-  assert.deepEqual(dip_direct, { x: 287, y: 47, width: 705, height: 74 });
-  assert.equal(screen_to_dip_calls, 0, "直传 overlayRectDip 时不得重复调用 screenToDipRect");
+  assert.deepEqual(dip_fallback_no_phys, { x: 287, y: 47, width: 705, height: 74 });
+  assert.equal(screen_to_dip_calls, 1, "无物理矩形时才直接使用 overlayRectDip，不调用 screenToDipRect");
+
+  // 2c. 控制器端到端验证：多屏异 DPI 下窗口 bounds 与发往渲染页的 overlayRectDip 均以 screenToDipRect 拓扑结果为准。
+  const multi_factory = create_fake_browser_window_factory();
+  const multi_controller = createMayhemOverlayController({
+    BrowserWindow: multi_factory.FakeBrowserWindow,
+    screen: {
+      screenToDipRect: () => ({ x: -1633, y: 47, width: 705, height: 74 }),
+    },
+    getBackendReady: () => ({ baseUrl: "http://127.0.0.1:47391", token: VALID_TOKEN }),
+  });
+  multi_controller.handleMessage({
+    type: TARGET_IN_GAME,
+    visible: true,
+    foreground: true,
+    gameRect: { x: -2880, y: 0, w: 2880, h: 1800 },
+    overlayRect: { x: -2449, y: 70, w: 1058, h: 111 },
+    overlayRectDip: { x: -2593, y: 47, w: 705, h: 74 },
+    dpiScale: 1.5,
+    round: 1,
+    cardCount: 3,
+    cards: [{ slot: 0, status: "ready", augmentId: 1029 }],
+  });
+  await flush_microtasks();
+  assert.equal(multi_factory.instances.length, 1);
+  assert.deepEqual(multi_factory.instances[0].bounds, { x: -1633, y: 47, width: 705, height: 74 });
+  assert.deepEqual(
+    multi_factory.instances[0].sent[0].payload.overlayRectDip,
+    { x: -1633, y: 47, w: 705, h: 74 },
+    "发往渲染页的 overlayRectDip 必须同步对齐 screenToDipRect 实际窗口 DIP 坐标",
+  );
+  multi_controller.dispose();
 
   // 3. prewarm 直传 dpiScale 后，首帧 visible:true 即使未重复带 dpiScale/clientRectDip 也能免探测并透传给渲染页。
   const { FakeBrowserWindow, instances } = create_fake_browser_window_factory();

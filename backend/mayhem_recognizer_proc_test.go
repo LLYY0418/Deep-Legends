@@ -73,8 +73,8 @@ type hintedTimedMayhemCapturer struct {
 	frames       []MayhemCapturedFrame
 	idx          int
 	perFrameWork time.Duration
+	advanceClock func(time.Duration)
 	hints        []mayhemCaptureHint
-	captureTimes []time.Time
 	doneCh       chan struct{}
 	closed       bool
 }
@@ -89,7 +89,6 @@ func (c *hintedTimedMayhemCapturer) SetCaptureHint(hint mayhemCaptureHint) {
 
 func (c *hintedTimedMayhemCapturer) Capture(_ *MayhemGeometryTable) (MayhemCapturedFrame, bool, error) {
 	c.mu.Lock()
-	now := time.Now()
 	if c.idx >= len(c.frames) {
 		if !c.closed && c.doneCh != nil {
 			c.closed = true
@@ -101,23 +100,27 @@ func (c *hintedTimedMayhemCapturer) Capture(_ *MayhemGeometryTable) (MayhemCaptu
 	f := c.frames[c.idx]
 	c.idx++
 	work := c.perFrameWork
-	c.captureTimes = append(c.captureTimes, now)
+	adv := c.advanceClock
 	c.mu.Unlock()
 
-	if work > 0 {
-		time.Sleep(work)
+	if work > 0 && adv != nil {
+		adv(work)
 	}
 	return f, !f.View.Empty() || f.WindowFound, nil
 }
 
 func (c *hintedTimedMayhemCapturer) Close() {}
 
-func (c *hintedTimedMayhemCapturer) snapshot() ([]mayhemCaptureHint, []time.Time) {
+func (c *hintedTimedMayhemCapturer) snapshotHints() []mayhemCaptureHint {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	hints := append([]mayhemCaptureHint(nil), c.hints...)
-	times := append([]time.Time(nil), c.captureTimes...)
-	return hints, times
+	return append([]mayhemCaptureHint(nil), c.hints...)
+}
+
+type recordedPollDelay struct {
+	phase   MayhemRecognizerPhase
+	elapsed time.Duration
+	delay   time.Duration
 }
 
 func TestR327T32SubprocessLoopDeductsElapsedPassesHintsAndRecordsCaptureMs(t *testing.T) {
@@ -129,6 +132,20 @@ func TestR327T32SubprocessLoopDeductsElapsedPassesHintsAndRecordsCaptureMs(t *te
 		t.Fatal("extract icon vector failed")
 	}
 
+	makeProbeSkippedFrame := func(capMs float64) MayhemCapturedFrame {
+		return MayhemCapturedFrame{
+			// 刻意留空 View：若未跳过 EvaluateMayhemGate，引擎会判为 BlackFrame 并累计 BlackFrames > 0。
+			View:          MayhemPixelView{},
+			GameRect:      rect,
+			DPIScale:      1.5,
+			WindowMode:    MayhemWindowModeBorderless,
+			CaptureMs:     capMs,
+			CaptureEngine: "bitblt",
+			WindowFound:   true,
+			Foreground:    true,
+			ProbeSkipped:  true,
+		}
+	}
 	makeCardFrame := func(capMs float64) MayhemCapturedFrame {
 		return MayhemCapturedFrame{
 			View:          frameCards,
@@ -160,23 +177,41 @@ func TestR327T32SubprocessLoopDeductsElapsedPassesHintsAndRecordsCaptureMs(t *te
 		}
 	}
 
+	// 使用确定性虚拟单调时钟替代真实 time.Sleep，彻底避免 Windows 15.6ms 时钟粒度导致的偶发抖动失败。
+	var clockNs atomic.Int64
+	clockNs.Store(time.Date(2026, 12, 13, 0, 0, 0, 0, time.UTC).UnixNano())
+	virtualNow := func() time.Time {
+		return time.Unix(0, clockNs.Load()).UTC()
+	}
+	advanceClock := func(d time.Duration) {
+		clockNs.Add(int64(d))
+	}
+
 	capStub := &hintedTimedMayhemCapturer{
 		perFrameWork: 22 * time.Millisecond,
+		advanceClock: advanceClock,
 		doneCh:       make(chan struct{}),
 		frames: []MayhemCapturedFrame{
-			makeCardFrame(21.5), // 1: Idle -> Appearing
-			makeCardFrame(22.0), // 2: Appearing -> Active (3 slots)
-			makeCardFrame(21.8), // 3: Active (3 slots) -> hint 应携带 Active + 3
-			makeCardFrame(22.2), // 4: Active (3 slots)
-			makeBlankFrame(8.5), // 5: Active absentStreak=1
-			makeBlankFrame(8.2), // 6: Active -> Disappear -> Idle
-			makeBlankFrame(7.9), // 7: Idle -> hint 应切回 Idle
+			makeProbeSkippedFrame(3.2), // 0: Idle 顶带快检未命中（跳过 EvaluateMayhemGate，不判黑屏但记 capture_ms）
+			makeCardFrame(21.5),        // 1: Idle -> Appearing
+			makeCardFrame(22.0),        // 2: Appearing -> Active (3 slots)
+			makeCardFrame(21.8),        // 3: Active (3 slots) -> hint 应携带 Active + 3
+			makeCardFrame(22.2),        // 4: Active (3 slots)
+			makeBlankFrame(8.5),        // 5: Active absentStreak=1
+			makeBlankFrame(8.2),        // 6: Active -> Disappear -> Idle
+			makeProbeSkippedFrame(3.5), // 7: Idle -> hint 应切回 Idle 且再次跳过门禁重扫
 		},
 	}
 
 	engCfg := defaultMayhemProcEngineConfig()
 	engCfg.IdlePollInterval = 60 * time.Millisecond
 	engCfg.ActivePollInterval = 55 * time.Millisecond
+	engCfg.Now = virtualNow
+
+	var (
+		delaysMu       sync.Mutex
+		recordedDelays []recordedPollDelay
+	)
 
 	inR, inW := io.Pipe()
 	outR, outW := io.Pipe()
@@ -190,7 +225,17 @@ func TestR327T32SubprocessLoopDeductsElapsedPassesHintsAndRecordsCaptureMs(t *te
 			OCR:             &fakeMayhemOCR{available: false},
 			EngineCfg:       &engCfg,
 			MetricsInterval: time.Hour,
+			Now:             virtualNow,
 			PID:             5232,
+			onPollDelay: func(phase MayhemRecognizerPhase, elapsed, delay time.Duration) {
+				delaysMu.Lock()
+				recordedDelays = append(recordedDelays, recordedPollDelay{
+					phase:   phase,
+					elapsed: elapsed,
+					delay:   delay,
+				})
+				delaysMu.Unlock()
+			},
 		})
 		exitCode.Store(int32(code))
 		_ = outW.Close()
@@ -265,9 +310,9 @@ func TestR327T32SubprocessLoopDeductsElapsedPassesHintsAndRecordsCaptureMs(t *te
 	}
 
 	// 验证 CaptureHint 正确在 Idle -> Active(3) -> Idle 之间切换。
-	hints, capTimes := capStub.snapshot()
-	if len(hints) < 7 {
-		t.Fatalf("应收到至少 7 次 CaptureHint，实际=%d", len(hints))
+	hints := capStub.snapshotHints()
+	if len(hints) < 8 {
+		t.Fatalf("应收到至少 8 次 CaptureHint，实际=%d", len(hints))
 	}
 	if hints[0].Phase != MayhemPhaseIdle || hints[0].ActiveCardCount != 0 {
 		t.Fatalf("首帧应为 Idle 提示，got %+v", hints[0])
@@ -282,21 +327,36 @@ func TestR327T32SubprocessLoopDeductsElapsedPassesHintsAndRecordsCaptureMs(t *te
 	if !sawActive3 {
 		t.Fatalf("进入 3 槽 Active 后应传递 ActiveCardCount=3 裁剪提示，实际 hints=%+v", hints)
 	}
-	lastHint := hints[6]
+	lastHint := hints[7]
 	if lastHint.Phase != MayhemPhaseIdle || lastHint.ActiveCardCount != 0 {
 		t.Fatalf("面板消失后应切回 Idle 提示，got %+v", lastHint)
 	}
 
-	// 验证 Active 期扣时生效：目标 55ms、每帧工作 22ms，实际相邻帧间隔应远小于未扣时的 77ms（留宽松 CI 抖动边界）。
-	if len(capTimes) >= 4 {
-		activeGap := capTimes[3].Sub(capTimes[2])
-		// 若未扣时则为 22 + 55 = 77ms+；扣时后理想为 ~55ms。这里验证它落在合理区间 [40ms, 74ms]。
-		if activeGap < 40*time.Millisecond || activeGap >= 75*time.Millisecond {
-			t.Fatalf("Active 期扣时后有效间隔=%v，预期贴近 55ms 且低于未扣时的 77ms", activeGap)
+	// 验证基于可控虚拟时钟的精确扣时：Active 目标 55ms、单帧工作 22ms，实际排程等待时长必须严格等于 33ms（零墙钟抖动）。
+	delaysMu.Lock()
+	delays := append([]recordedPollDelay(nil), recordedDelays...)
+	delaysMu.Unlock()
+	sawActiveDeducted := false
+	sawIdleDeducted := false
+	for _, d := range delays {
+		if d.phase == MayhemPhaseActive && d.elapsed == 22*time.Millisecond {
+			if d.delay != 33*time.Millisecond {
+				t.Fatalf("Active 期扣时后等待时长=%v，期望精确 33ms (55ms-22ms)", d.delay)
+			}
+			sawActiveDeducted = true
+		}
+		if d.phase == MayhemPhaseIdle && d.elapsed == 22*time.Millisecond && d.delay == 38*time.Millisecond {
+			sawIdleDeducted = true
 		}
 	}
+	if !sawActiveDeducted {
+		t.Fatalf("未观测到 Active 期 22ms 扣时样本: %+v", delays)
+	}
+	if !sawIdleDeducted {
+		t.Fatalf("未观测到 Idle 期 22ms 扣时样本(60ms-22ms=38ms): %+v", delays)
+	}
 
-	// 验证 CaptureMs 同时进入 round_observed 诊断事件与最终 metrics 事件。
+	// 验证 CaptureMs 同时进入 round_observed 诊断事件与最终 metrics 事件，且 ProbeSkipped 帧绝不触发黑屏误判。
 	msgsMu.Lock()
 	diags := append([]MayhemRecognizerDiagEvent(nil), diagEvents...)
 	metrics := append([]MayhemRecognizerMetricsEvent(nil), metricsEvts...)
@@ -315,5 +375,8 @@ func TestR327T32SubprocessLoopDeductsElapsedPassesHintsAndRecordsCaptureMs(t *te
 	}
 	if len(metrics) == 0 || metrics[0].CaptureP50Ms <= 0 {
 		t.Fatalf("metrics 应汇总正数 captureP50Ms: %+v", metrics)
+	}
+	if metrics[0].BlackFrames != 0 {
+		t.Fatalf("ProbeSkipped 帧已跳过 EvaluateMayhemGate，绝不应累加 BlackFrames: %+v", metrics[0])
 	}
 }

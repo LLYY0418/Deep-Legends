@@ -119,6 +119,9 @@ type MayhemRecognizerProcConfig struct {
 	MetricsInterval time.Duration
 	Now             func() time.Time
 	PID             int
+
+	// 仅包内单测注入：观测每帧扣时后传给定时器的真实等待时长，避免依赖脆弱的 time.Sleep 墙钟区间断言。
+	onPollDelay func(phase MayhemRecognizerPhase, elapsed, delay time.Duration)
 }
 
 type mayhemJSONLWriter struct {
@@ -776,15 +779,22 @@ func runMayhemRecognizerProcess(stdin io.Reader, stdout io.Writer, cfg *MayhemRe
 				}
 				if capErr == nil && captured {
 					hasMetricsSample = true
-					out := engine.ProcessFrame(MayhemFrameInput{
-						View:      frame.View,
-						GameRect:  frame.GameRect,
-						DPIScale:  frame.DPIScale,
-						Timestamp: frameStart,
-						CaptureMs: frame.CaptureMs,
-					})
-					if !emitStepOutput(out, frameStart) {
-						return 1
+					if frame.ProbeSkipped {
+						// Idle 顶带快检已确认非黑无卡，跳过 EvaluateMayhemGate 重扫，仅登记截屏耗时指标。
+						if engine.metrics != nil && frame.CaptureMs >= 0 {
+							engine.metrics.RecordCapture(frame.CaptureMs)
+						}
+					} else {
+						out := engine.ProcessFrame(MayhemFrameInput{
+							View:      frame.View,
+							GameRect:  frame.GameRect,
+							DPIScale:  frame.DPIScale,
+							Timestamp: frameStart,
+							CaptureMs: frame.CaptureMs,
+						})
+						if !emitStepOutput(out, frameStart) {
+							return 1
+						}
 					}
 				} else if engine.Phase() != MayhemPhaseIdle {
 					// 选卡期间游戏窗最小化或不可见时推进一次空帧，及时发射 disappear 避免残留。
@@ -800,14 +810,19 @@ func runMayhemRecognizerProcess(stdin io.Reader, stdout io.Writer, cfg *MayhemRe
 				}
 			}
 			frameElapsed := c.Now().Sub(frameStart)
-			resetPollTimer(pacer.nextDelay(
+			phaseAfter := engine.Phase()
+			nextDelay := pacer.nextDelay(
 				engine.SuggestedPollInterval(),
 				frameElapsed,
-				engine.Phase(),
+				phaseAfter,
 				frame.CaptureMs,
 				capErr == nil && captured,
 				frame.WindowFound,
-			))
+			)
+			if c.onPollDelay != nil {
+				c.onPollDelay(phaseAfter, frameElapsed, nextDelay)
+			}
+			resetPollTimer(nextDelay)
 
 		case <-metricsTicker.C:
 			if !started {

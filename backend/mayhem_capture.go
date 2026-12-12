@@ -20,6 +20,14 @@ const (
 
 	// 低频窗口元数据缓存有效期：避免每帧重复调用 SHQueryUserNotificationState 与显示器 DPI 查询。
 	defaultMayhemCaptureMetaTTL = 2 * time.Second
+
+	// 游戏主窗口期望类名与最小有效客户区尺寸，拦截非主窗或启动瞬间占位辅助窗进入 HWND 缓存。
+	mayhemGameWindowMainClass  = "RiotWindowClass"
+	mayhemGameWindowMinClientW = 320
+	mayhemGameWindowMinClientH = 240
+
+	// 连续黑屏达到阈值后低频试探 PrintWindow，避免每帧分配客户区临时缓冲。
+	mayhemPrintWindowProbeEvery = 5
 )
 
 // MayhemCapturedFrame 描述单帧仅存于内存的游戏窗口客户区小区域截屏结果。
@@ -33,6 +41,7 @@ type MayhemCapturedFrame struct {
 	WindowFound   bool
 	Minimized     bool
 	Foreground    bool
+	ProbeSkipped  bool // Idle 顶带快检确认非黑无卡时置 true，通知调用方跳过完整门禁重扫
 }
 
 // MayhemFrameCapturer 抽象按需截取游戏窗口客户区卡片小区域的帧捕获器。
@@ -161,6 +170,218 @@ func selectMayhemCaptureBand(gameRect MayhemRecognizerRect, hint mayhemCaptureHi
 	return full, false, fullOK
 }
 
+// selectMayhemCaptureBandForMode 在 selectMayhemCaptureBand 基础上支持按当前引擎/恢复态跳过 Idle 顶带快检：
+// 当处于 preferPrintWindow 或黑屏恢复探测态时，Idle 直接截取完整并集带，避免 PrintWindow 同帧二次整窗渲染或漏清黑屏状态。
+func selectMayhemCaptureBandForMode(gameRect MayhemRecognizerRect, hint mayhemCaptureHint, table *MayhemGeometryTable, skipProbe bool) (band image.Rectangle, isProbe bool, ok bool) {
+	if skipProbe && hint.Phase == MayhemPhaseIdle {
+		full, fullOK := ComputeMayhemCaptureUnionBand(gameRect, table)
+		return full, false, fullOK
+	}
+	return selectMayhemCaptureBand(gameRect, hint, table)
+}
+
+// resizeMayhemPixelBuffer 按 w*h*4 字节数显式对齐可复用像素切片长度（容量足够时零分配重切，不足时扩容），
+// 防止 PrintWindow 截取窄带缩短切片长度后切回 BitBlt 复用完整带时返回偏短的 MayhemPixelView.Pix。
+func resizeMayhemPixelBuffer(buf []byte, w, h int) ([]byte, int, bool) {
+	if w <= 0 || h <= 0 {
+		return buf[:0], 0, false
+	}
+	needBytes := w * h * 4
+	if needBytes <= 0 || needBytes/4/w != h {
+		return buf[:0], 0, false
+	}
+	if cap(buf) < needBytes {
+		buf = make([]byte, needBytes)
+	} else {
+		buf = buf[:needBytes]
+	}
+	return buf, needBytes, true
+}
+
+// makeMayhemBGRAView 构造并校验 32bpp BGRA 像素视图，确保 len(Pix) == Stride*Bounds.Dy()，
+// 防止偏短切片流入 pixelLumaInline 触发越界 panic。
+func makeMayhemBGRAView(buf []byte, band image.Rectangle) (MayhemPixelView, bool) {
+	w, h := band.Dx(), band.Dy()
+	if w <= 0 || h <= 0 {
+		return MayhemPixelView{}, false
+	}
+	stride := w * 4
+	needBytes := stride * h
+	if needBytes <= 0 || needBytes/stride != h || len(buf) < needBytes {
+		return MayhemPixelView{}, false
+	}
+	return MayhemPixelView{
+		Pix:    buf[:needBytes],
+		Stride: stride,
+		Format: MayhemPixelBGRA,
+		Bounds: band,
+	}, true
+}
+
+// mayhemDIBPixelStore 维护单个可复用 DIB 的尺寸元数据与像素拷贝缓冲，供 Windows 实现与跨平台复用单测共享。
+type mayhemDIBPixelStore struct {
+	dibW        int
+	dibH        int
+	pixelBuffer []byte
+}
+
+// ensurePixelBufferLen 对齐 pixelBuffer 长度至 w*h*4（复用快速路径也必须恢复完整切片长度）。
+func (s *mayhemDIBPixelStore) ensurePixelBufferLen(w, h int) (int, bool) {
+	buf, needBytes, ok := resizeMayhemPixelBuffer(s.pixelBuffer, w, h)
+	if !ok {
+		return 0, false
+	}
+	s.pixelBuffer = buf
+	return needBytes, true
+}
+
+// copyBitBltBytes 将 BitBlt DIB 字节拷贝进复用缓冲，显式写回 pixelBuffer[:needBytes] 并返回校验后的像素视图。
+func (s *mayhemDIBPixelStore) copyBitBltBytes(src []byte, band image.Rectangle) (MayhemPixelView, bool) {
+	w, h := band.Dx(), band.Dy()
+	needBytes, ok := s.ensurePixelBufferLen(w, h)
+	if !ok || len(src) < needBytes {
+		return MayhemPixelView{}, false
+	}
+	copy(s.pixelBuffer, src[:needBytes])
+	return makeMayhemBGRAView(s.pixelBuffer, band)
+}
+
+// copyPrintWindowROI 从整窗客户区 BGRA 缓冲裁出 band ROI 写入复用缓冲；不改动 dibW/dibH 以保持既有 BitBlt DIB 复用元数据。
+func (s *mayhemDIBPixelStore) copyPrintWindowROI(fullSrc []byte, fullW, fullH int, band image.Rectangle) (MayhemPixelView, bool) {
+	if fullW <= 0 || fullH <= 0 || band.Empty() {
+		return MayhemPixelView{}, false
+	}
+	clientBounds := image.Rect(0, 0, fullW, fullH)
+	if !band.In(clientBounds) {
+		return MayhemPixelView{}, false
+	}
+	fullStride := fullW * 4
+	if fullStride <= 0 || fullStride/4 != fullW || len(fullSrc) < fullH*fullStride {
+		return MayhemPixelView{}, false
+	}
+	roiW, roiH := band.Dx(), band.Dy()
+	if _, ok := s.ensurePixelBufferLen(roiW, roiH); !ok {
+		return MayhemPixelView{}, false
+	}
+	roiStride := roiW * 4
+	for row := 0; row < roiH; row++ {
+		srcOff := (band.Min.Y+row)*fullStride + band.Min.X*4
+		dstOff := row * roiStride
+		copy(s.pixelBuffer[dstOff:dstOff+roiStride], fullSrc[srcOff:srcOff+roiStride])
+	}
+	return makeMayhemBGRAView(s.pixelBuffer, band)
+}
+
+func (s *mayhemDIBPixelStore) resetDims() {
+	s.dibW = 0
+	s.dibH = 0
+}
+
+func (s *mayhemDIBPixelStore) release() {
+	s.dibW = 0
+	s.dibH = 0
+	s.pixelBuffer = nil
+}
+
+// mayhemCaptureBackendState 维护 BitBlt/PrintWindow 切换、Idle 顶带快检升级与完整带黑屏复核的状态机，
+// 纯逻辑跨平台抽离以便在 macOS 上完整验证各种边界路径。
+type mayhemCaptureBackendState struct {
+	engineName        string
+	blackStreak       int
+	preferPrintWindow bool
+	printWindowProbed int
+}
+
+func (s *mayhemCaptureBackendState) captureWithOps(
+	gameRect MayhemRecognizerRect,
+	exclusiveFullscreen bool,
+	hint mayhemCaptureHint,
+	geom *MayhemGeometryTable,
+	captureBitBlt func(band image.Rectangle, useProbeDIB bool) (MayhemPixelView, bool),
+	capturePrintWindow func(band image.Rectangle, useProbeDIB bool) (MayhemPixelView, bool),
+) (view MayhemPixelView, usedEngine string, probeSkipped bool, captured bool) {
+	if s.engineName == "" {
+		s.engineName = "bitblt"
+	}
+	// preferPrintWindow 下整窗渲染无裁剪收益，且黑屏连击期间需直接用完整带复核与清除引擎黑屏状态，均跳过顶带快检。
+	skipProbe := s.preferPrintWindow || s.blackStreak > 0
+	band, isProbe, bandOK := selectMayhemCaptureBandForMode(gameRect, hint, geom, skipProbe)
+	if !bandOK {
+		return MayhemPixelView{}, s.engineName, false, false
+	}
+
+	captureBand := func(targetBand image.Rectangle, useProbeDIB bool) (MayhemPixelView, string, bool) {
+		if s.preferPrintWindow {
+			if v, ok := capturePrintWindow(targetBand, useProbeDIB); ok {
+				return v, "printwindow", true
+			}
+			s.preferPrintWindow = false
+		}
+		if v, ok := captureBitBlt(targetBand, useProbeDIB); ok {
+			return v, "bitblt", true
+		}
+		return MayhemPixelView{}, "bitblt", false
+	}
+
+	view, usedEngine, ok := captureBand(band, isProbe)
+	if !ok {
+		return MayhemPixelView{}, s.engineName, false, false
+	}
+
+	if isProbe {
+		probeBlack := mayhemViewIsMostlyBlack(view)
+		probeHit := !probeBlack && mayhemProbeBandMayHaveCards(view, gameRect, geom, hint.GateCfg)
+		if !probeBlack && !probeHit {
+			// Idle 顶带确认非黑且无疑似卡框：直接跳过完整门禁，避免把残缺 probeBand 喂给 EvaluateMayhemGate 重扫。
+			s.blackStreak = 0
+			s.engineName = usedEngine
+			return MayhemPixelView{}, usedEngine, true, true
+		}
+		// 无论顶带命中卡框还是顶带局部发黑，均先升级完整带复核/识别，绝不拿顶部约 4% 窄带判黑屏或延迟升级。
+		fullBand, fullOK := ComputeMayhemCaptureUnionBand(gameRect, geom)
+		if !fullOK {
+			return MayhemPixelView{}, usedEngine, false, false
+		}
+		fullView, fullEngine, fullCapOK := captureBand(fullBand, false)
+		if !fullCapOK {
+			return MayhemPixelView{}, fullEngine, false, false
+		}
+		band = fullBand
+		view = fullView
+		usedEngine = fullEngine
+		isProbe = false
+	}
+
+	// 仅在完整带（或 Active 槽带）上推进黑屏计数；BitBlt 连续黑屏时试探 PrintWindow 并直接截取当前完整带。
+	if usedEngine == "bitblt" {
+		if mayhemViewIsMostlyBlack(view) {
+			s.blackStreak++
+			if s.blackStreak%mayhemPrintWindowProbeEvery == 0 && !exclusiveFullscreen {
+				s.printWindowProbed++
+				if altView, altOK := capturePrintWindow(band, false); altOK && !mayhemViewIsMostlyBlack(altView) {
+					s.preferPrintWindow = true
+					s.blackStreak = 0
+					usedEngine = "printwindow"
+					view = altView
+				}
+			}
+		} else {
+			s.blackStreak = 0
+		}
+	} else if mayhemViewIsMostlyBlack(view) {
+		s.blackStreak++
+		if s.blackStreak >= mayhemPrintWindowProbeEvery {
+			s.preferPrintWindow = false
+			s.blackStreak = 0
+		}
+	} else {
+		s.blackStreak = 0
+	}
+
+	s.engineName = usedEngine
+	return view, usedEngine, false, true
+}
+
 // mayhemProbeBandMayHaveCards 对 Idle 顶带截屏执行宽松预检：
 // 若 3 槽或 4 槽布局下至少 2 张卡同时出现明显高亮顶框与较暗上方背景，返回 true 触发同帧升级完整带截屏。
 func mayhemProbeBandMayHaveCards(view MayhemPixelView, gameRect MayhemRecognizerRect, table *MayhemGeometryTable, gateCfg *MayhemGateConfig) bool {
@@ -243,16 +464,22 @@ type mayhemGameWindowCacheState struct {
 	HasClientArea bool // 客户区宽高是否均大于 0（Win32 GetClientRect）
 }
 
+// isMayhemGameMainWindowClass 判定窗口类名是否为英雄联盟游戏主窗口类（RiotWindowClass）。
+func isMayhemGameMainWindowClass(className string) bool {
+	return strings.EqualFold(strings.TrimSpace(className), mayhemGameWindowMainClass)
+}
+
 // isMayhemGameWindowCacheable 判定游戏窗口是否允许写入句柄缓存或继续复用。
-// 仅缓存有效主窗（可见且客户区非空，或处于最小化态），拒绝 0x0 隐藏辅助窗进入缓存防止锁死。
+// 仅缓存 RiotWindowClass 有效主窗（必须可见；未最小化时还需客户区达到有效尺寸，最小化态仍校验可见性），
+// 拒绝隐藏辅助窗、非主窗或 0x0 占位窗进入缓存防止锁死。
 func isMayhemGameWindowCacheable(state mayhemGameWindowCacheState) bool {
-	if !state.Alive || !state.PIDMatch || !state.ClassMatch {
+	if !state.Alive || !state.PIDMatch || !state.ClassMatch || !state.Visible {
 		return false
 	}
 	if state.Minimized {
 		return true
 	}
-	return state.Visible && state.HasClientArea
+	return state.HasClientArea
 }
 
 // shouldInvalidateMayhemGameHWNDCache 判定已缓存的游戏窗口句柄是否失效并需要清空重查。
@@ -285,7 +512,7 @@ func (c *mayhemGameWindowCache) load() (uintptr, uint32, string) {
 }
 
 func (c *mayhemGameWindowCache) storeIfCacheable(hwnd uintptr, pid uint32, className string, state mayhemGameWindowCacheState) bool {
-	if hwnd == 0 || pid == 0 || !isMayhemGameWindowCacheable(state) {
+	if hwnd == 0 || pid == 0 || !isMayhemGameMainWindowClass(className) || !isMayhemGameWindowCacheable(state) {
 		return false
 	}
 	c.mu.Lock()

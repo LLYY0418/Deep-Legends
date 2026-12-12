@@ -447,15 +447,24 @@ test("R327 T32：「样本不足」醒目样式、! 图标与「仅 X 场」文�
     assert.equal(slots[2].querySelector(".mayhem-ao-low-sample-games"), null, "无场次时不得渲染场次数字");
     assert.equal(slots[2].textContent, "!样本不足", "无场次时只显示 ! 与样本不足，不得加解释性文字");
 
-    // 槽缺失 games 字段（undefined）同样不显示数字
+    // 槽缺失 games 字段（undefined）同样不显示数字；异常脏数据（games >= 500 但缺 winRate）绝不误显「仅 800 场」
     h.push(sampleInGameOverlayPayload({
       statsReady: true,
-      cards: [{ slot: 0, status: "ready", augmentId: 1347 }],
+      cards: [
+        { slot: 0, status: "ready", augmentId: 1347 },
+        { slot: 1, status: "ready", augmentId: 1348, games: 499 },
+        { slot: 2, status: "ready", augmentId: 1349, games: 800 },
+      ],
     }));
-    const missingGamesSlot = h.stage.querySelector('[data-overlay-slot="0"]');
-    assert.equal(missingGamesSlot.dataset.cardStatus, "low-sample");
-    assert.equal(missingGamesSlot.querySelector(".mayhem-ao-low-sample-games"), null);
-    assert.equal(missingGamesSlot.textContent, "!样本不足");
+    const edgeSlots = [...h.stage.querySelectorAll("[data-overlay-slot]")];
+    assert.equal(edgeSlots[0].dataset.cardStatus, "low-sample");
+    assert.equal(edgeSlots[0].querySelector(".mayhem-ao-low-sample-games"), null);
+    assert.equal(edgeSlots[0].textContent, "!样本不足");
+    assert.equal(edgeSlots[1].dataset.cardStatus, "low-sample");
+    assert.equal(edgeSlots[1].querySelector(".mayhem-ao-low-sample-games").textContent, "仅 499 场");
+    assert.equal(edgeSlots[2].dataset.cardStatus, "low-sample");
+    assert.equal(edgeSlots[2].querySelector(".mayhem-ao-low-sample-games"), null, "games >= MIN_SAMPLE_GAMES 时不得显示「仅 X 场」");
+    assert.equal(edgeSlots[2].textContent, "!样本不足");
 
     // 3. 数据未就绪 / 识别中（加载中状态）绝不能误显成「样本不足」
     h.push(sampleInGameOverlayPayload({

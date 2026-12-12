@@ -256,8 +256,8 @@
     const games_num = Number(card.games) || 0;
     const has_enough_sample = Boolean(wr_num) && (games_num === 0 || games_num >= MIN_SAMPLE_GAMES);
     if (!has_enough_sample) {
-      // R327 T32：醒目展示「!」+「样本不足」，有场次数据时仅附加「仅 X 场」，严禁解释性文案。
-      const games_html = Number.isFinite(games_num) && games_num > 0
+      // R327 T32：醒目展示「!」+「样本不足」，仅当场次严格低于最低样本阈值时附加「仅 X 场」，严禁解释性文案。
+      const games_html = Number.isFinite(games_num) && games_num > 0 && games_num < MIN_SAMPLE_GAMES
         ? `<span class="mayhem-ao-low-sample-games">仅 ${escape_html(format_games(games_num))} 场</span>`
         : "";
       return `<div class="mayhem-ao-slot" data-overlay-slot="${slot_index}" data-card-status="low-sample" data-augment-id="${Number(card.augmentId) || 0}"><div class="${base_cls} is-low-sample"><div class="mayhem-ao-main"><span class="mayhem-ao-tb mayhem-ao-tb-placeholder" aria-hidden="true">!</span><div class="mayhem-ao-wr"><b class="mayhem-ao-low-sample-title">样本不足</b>${games_html}</div></div></div></div>`;
