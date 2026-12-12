@@ -1747,6 +1747,7 @@ func (h *mayhemOverlayHub) clearInGameRuntimeStateLocked() (context.CancelFunc, 
 	h.inGamePrewarmKey = ""
 	h.inGamePrewarmSent = false
 	h.inGamePrewarmFrame = nil
+	h.inGameSessionEpoch++
 	h.lastInGameUpdate = nil
 	h.inGameGameIDHash = ""
 	h.inGameFrameVersion++

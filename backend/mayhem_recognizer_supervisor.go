@@ -656,6 +656,11 @@ func (s *MayhemRecognizerSupervisor) runLoop(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
+		// 判定前先采样局内会话代际号，若耗时判定/建词典/拉起子进程期间发生离局或关开关，立即拦截过时 prewarm。
+		startEpoch := uint64(0)
+		if s.app != nil {
+			startEpoch = s.app.mayhemInGameSessionEpoch()
+		}
 		decision := s.cfg.EvaluateMatch(ctx)
 
 		s.mu.Lock()
@@ -681,6 +686,12 @@ func (s *MayhemRecognizerSupervisor) runLoop(ctx context.Context) {
 				// 子进程崩溃退避/失败期间或仅发过进局 prewarm 后离局/关开关时，同样触发一次局内叠加窗销毁与缓存清理。
 				s.app.HideMayhemInGameOverlay(true)
 			}
+			// 离局清理完成后清空旧对局 SessionKey，避免下一局进局命中换局分支多发一条冗余 destroy:true。
+			s.mu.Lock()
+			if s.activeInst == nil {
+				s.activeDecision.SessionKey = ""
+			}
+			s.mu.Unlock()
 			s.setState(MayhemRecognizerStateOff)
 			return
 		}
@@ -701,6 +712,10 @@ func (s *MayhemRecognizerSupervisor) runLoop(ctx context.Context) {
 			s.restartCount = 0
 			s.exhaustedKey = ""
 			s.mu.Unlock()
+			// 换局清理本身会递增局内会话代际号，需为新局重新采样基准代际号。
+			if s.app != nil {
+				startEpoch = s.app.mayhemInGameSessionEpoch()
+			}
 		}
 
 		// 已运行中的子进程：如果局部子开关变化（recommendBadge / styleFitHint），热下发 settings 不重启。
@@ -725,7 +740,7 @@ func (s *MayhemRecognizerSupervisor) runLoop(ctx context.Context) {
 				}
 			}
 			// 幂等补发进局预热：本局已成功发过时 O(1) 返回；仅在进局时尚无订阅者或断线重连清缓存后补发恰好一次。
-			s.prewarmInGameOverlay(decision)
+			s.prewarmInGameOverlay(ctx, decision, startEpoch)
 			return
 		}
 
@@ -743,7 +758,10 @@ func (s *MayhemRecognizerSupervisor) runLoop(ctx context.Context) {
 		}
 
 		// 启动新的识别子进程。
-		if err := s.launchProcess(ctx, decision); err != nil {
+		if err := s.launchProcess(ctx, decision, startEpoch); err != nil {
+			if ctx.Err() != nil {
+				return
+			}
 			s.handleStartOrCrashFailure(decision, "start-failed", err, scheduleBackoff)
 		}
 	}
@@ -776,9 +794,12 @@ func (s *MayhemRecognizerSupervisor) runLoop(ctx context.Context) {
 	}
 }
 
-func (s *MayhemRecognizerSupervisor) launchProcess(ctx context.Context, decision MayhemRecognizerMatchDecision) error {
+func (s *MayhemRecognizerSupervisor) launchProcess(ctx context.Context, decision MayhemRecognizerMatchDecision, startEpoch uint64) error {
 	s.ensureTitleCacheLoaded()
 	catalog := s.cfg.BuildCatalog(ctx)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	cacheEntries := s.titleCache.ExportEntries()
 	initLines, err := EncodeMayhemInitCatalogCommands(catalog, cacheEntries)
 	if err != nil {
@@ -849,9 +870,9 @@ func (s *MayhemRecognizerSupervisor) launchProcess(ctx context.Context, decision
 		return abortLaunch("start-queue-full", err)
 	}
 
-	// 进入海斗对局且局内叠加开关开启时，立即通过 SSE 发出一次 prewarm 指令预建隐藏叠加窗（按 SessionKey 去重）。
-	if overlayEmit {
-		s.prewarmInGameOverlay(decision)
+	// 进入海斗对局且局内叠加开关开启时，复核 ctx、开关、阶段及会话代际号均有效才发 prewarm，防止快速离局拉起幽灵窗。
+	if overlayEmit && ctx.Err() == nil && len(s.syncCh) == 0 {
+		s.prewarmInGameOverlay(ctx, decision, startEpoch)
 	}
 
 	s.recordLifecycleDiag("start", "ok", decision.GameIDHash, decision.ChampionID, map[string]any{
@@ -863,15 +884,29 @@ func (s *MayhemRecognizerSupervisor) launchProcess(ctx context.Context, decision
 	return nil
 }
 
-// prewarmInGameOverlay 将本局预热请求转发给叠加窗 Hub（按 SessionKey 去重，非海斗/关闭开关零发帧）。
-func (s *MayhemRecognizerSupervisor) prewarmInGameOverlay(decision MayhemRecognizerMatchDecision) {
+// prewarmInGameOverlay 将本局预热请求转发给叠加窗 Hub（按 SessionKey 去重，严格校验 ctx/开关/阶段/离局代际号）。
+func (s *MayhemRecognizerSupervisor) prewarmInGameOverlay(ctx context.Context, decision MayhemRecognizerMatchDecision, expectedEpoch uint64) {
 	if s == nil || s.app == nil {
+		return
+	}
+	if ctx != nil && ctx.Err() != nil {
 		return
 	}
 	s.mu.RLock()
 	overlayEmit := s.overlayEmit
 	s.mu.RUnlock()
-	if !overlayEmit {
+	if !overlayEmit || !s.app.mayhemAssistEnabled("augmentCards") {
+		return
+	}
+	// 当真实 LCU 连接已存在且阶段已切离局内（非 InProgress/Reconnect）时，拒绝发出过时 prewarm。
+	s.app.gameplayFlow.mu.Lock()
+	flowClient := s.app.gameplayFlow.client
+	flowPhase := strings.TrimSpace(s.app.gameplayFlow.phase)
+	s.app.gameplayFlow.mu.Unlock()
+	if flowClient != nil && flowPhase != "InProgress" && flowPhase != "Reconnect" {
+		return
+	}
+	if s.app.mayhemInGameSessionEpoch() != expectedEpoch {
 		return
 	}
 	sessionKey := strings.TrimSpace(decision.SessionKey)
@@ -879,10 +914,12 @@ func (s *MayhemRecognizerSupervisor) prewarmInGameOverlay(decision MayhemRecogni
 		sessionKey = strings.TrimSpace(decision.GameIDHash)
 	}
 	s.app.PrewarmMayhemInGameOverlay(MayhemInGamePrewarmRequest{
-		SessionKey:    sessionKey,
-		GameRect:      decision.GameRect,
-		ClientRectDip: decision.ClientRectDip,
-		DPIScale:      decision.DPIScale,
+		SessionKey:           sessionKey,
+		GameRect:             decision.GameRect,
+		ClientRectDip:        decision.ClientRectDip,
+		DPIScale:             sanitizeMayhemDPIScale(decision.DPIScale),
+		CheckSessionEpoch:    true,
+		ExpectedSessionEpoch: expectedEpoch,
 	})
 }
 
@@ -1049,10 +1086,12 @@ func (s *MayhemRecognizerSupervisor) handleSubprocessMessage(inst *runningMayhem
 			}
 		}
 		if handler := currentMayhemInGameStateHandler(); handler != nil {
-			// 透传识别子进程已采集的 dpiScale 与 foreground，缺省时回退监管器最近一次窗口探测结果。
-			dpiScale := msg.State.DPIScale
-			if !validMayhemDPIScale(dpiScale) && validMayhemDPIScale(decision.DPIScale) {
-				dpiScale = decision.DPIScale
+			// 透传识别子进程已采集的 dpiScale 与 foreground，缺省或非法（超出 [0.5, 4]）一律回退监管器结果或归零（0）。
+			stateCopy := *msg.State
+			stateCopy.DPIScale = sanitizeMayhemDPIScale(stateCopy.DPIScale)
+			dpiScale := stateCopy.DPIScale
+			if dpiScale == 0 {
+				dpiScale = sanitizeMayhemDPIScale(decision.DPIScale)
 			}
 			foreground := cloneMayhemBoolPtr(msg.State.Foreground)
 			if foreground == nil {
@@ -1067,7 +1106,7 @@ func (s *MayhemRecognizerSupervisor) handleSubprocessMessage(inst *runningMayhem
 				Foreground:  foreground,
 				OverlayEmit: true,
 				Settings:    settings,
-				State:       *msg.State,
+				State:       stateCopy,
 			})
 		}
 

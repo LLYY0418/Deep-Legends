@@ -194,17 +194,27 @@ type MayhemOverlayPrewarmMessage struct {
 	DPIScale      float64           `json:"dpiScale,omitempty"`
 }
 
-// MayhemInGamePrewarmRequest 封装进局预热局内叠加窗所需的对局去重键与可选窗口几何信息。
+// MayhemInGamePrewarmRequest 封装进局预热局内叠加窗所需的对局去重键、可选窗口几何信息与离局代际校验参数。
 type MayhemInGamePrewarmRequest struct {
-	SessionKey    string
-	GameRect      *MayhemWindowRect
-	ClientRectDip *MayhemWindowRect
-	DPIScale      float64
+	SessionKey           string
+	GameRect             *MayhemWindowRect
+	ClientRectDip        *MayhemWindowRect
+	DPIScale             float64
+	CheckSessionEpoch    bool
+	ExpectedSessionEpoch uint64
 }
 
-// validMayhemDPIScale 校验 DPI 缩放倍率是否为有限正数且在合理区间 (0, 10] 内（与 desktop/mayhem-overlay.cjs 一致）。
+// validMayhemDPIScale 校验 DPI 缩放倍率是否为有限值且在合理区间 [0.5, 4] 内；超范围或非有限值一律视为未知（0）。
 func validMayhemDPIScale(scale float64) bool {
-	return !math.IsNaN(scale) && !math.IsInf(scale, 0) && scale > 0 && scale <= 10
+	return !math.IsNaN(scale) && !math.IsInf(scale, 0) && scale >= 0.5 && scale <= 4
+}
+
+// sanitizeMayhemDPIScale 将非法或超出 [0.5, 4] 范围的 DPI 缩放倍率归一化为 0（未知）。
+func sanitizeMayhemDPIScale(scale float64) float64 {
+	if !validMayhemDPIScale(scale) {
+		return 0
+	}
+	return scale
 }
 
 func cloneMayhemWindowRectPtr(r *MayhemWindowRect) *MayhemWindowRect {
@@ -239,12 +249,15 @@ type mayhemInGameFrame struct {
 
 // mayhemOverlaySubscriber 表示单个 SSE 连接的 O(1) 折叠待发队列。
 // 任一 target 仅保留最新状态与待执行的 destroy 边界，保证慢消费者永不阻塞生产者、永不溢出。
+// inGamePrewarm 为低优先级独立预热槽：绝不覆写尚未 drain 的业务帧或软隐藏帧（inGameFrame），
+// 收到新的业务帧、软隐藏或销毁指令时立即清空。
 type mayhemOverlaySubscriber struct {
 	mu            sync.Mutex
 	champDestroy  bool
 	champFrame    []byte
 	inGameDestroy bool
 	inGameFrame   []byte
+	inGamePrewarm []byte
 	notify        chan struct{}
 }
 
@@ -268,8 +281,10 @@ func (s *mayhemOverlaySubscriber) enqueue(target string, destroy bool, frame []b
 		if destroy {
 			s.inGameDestroy = true
 			s.inGameFrame = nil
+			s.inGamePrewarm = nil
 		} else {
 			s.inGameFrame = frame
+			s.inGamePrewarm = nil
 		}
 	}
 	s.mu.Unlock()
@@ -277,6 +292,26 @@ func (s *mayhemOverlaySubscriber) enqueue(target string, destroy bool, frame []b
 	case s.notify <- struct{}{}:
 	default:
 	}
+}
+
+// enqueueInGamePrewarm 仅在 inGameFrame 槽为空时写入低优先级预热帧，防止吞掉未 drain 的软隐藏或真实业务帧；
+// 若 inGameDestroy 为 true（例如换局先 destroy:true 再发新局 prewarm），允许写入并由 drain 按先 destroy 后 prewarm 顺序发出。
+func (s *mayhemOverlaySubscriber) enqueueInGamePrewarm(frame []byte) bool {
+	if len(frame) == 0 {
+		return false
+	}
+	s.mu.Lock()
+	if len(s.inGameFrame) > 0 {
+		s.mu.Unlock()
+		return false
+	}
+	s.inGamePrewarm = frame
+	s.mu.Unlock()
+	select {
+	case s.notify <- struct{}{}:
+	default:
+	}
+	return true
 }
 
 func (s *mayhemOverlaySubscriber) drain() [][]byte {
@@ -297,6 +332,10 @@ func (s *mayhemOverlaySubscriber) drain() [][]byte {
 	if len(s.inGameFrame) > 0 {
 		frames = append(frames, s.inGameFrame)
 		s.inGameFrame = nil
+		s.inGamePrewarm = nil
+	} else if len(s.inGamePrewarm) > 0 {
+		frames = append(frames, s.inGamePrewarm)
+		s.inGamePrewarm = nil
 	}
 	s.mu.Unlock()
 	return frames
@@ -384,8 +423,9 @@ type mayhemOverlayHub struct {
 	inGameFrameVersion     uint64
 	inGameGameIDHash       string
 	inGamePrewarmKey       string // 已登记/发送进局预热的对局键（按局去重，换局清空后重发）
-	inGamePrewarmSent      bool   // 当前对局是否已向活跃订阅者发过 prewarm
+	inGamePrewarmSent      bool   // 当前对局是否已向活跃订阅者发过 prewarm 或真实可见帧
 	inGamePrewarmFrame     []byte // 当前对局构造好的 prewarm 帧，供后连上的订阅者首次补发
+	inGameSessionEpoch     uint64 // 离局/销毁/关开关时递增的局内会话代际号，用于拦截过时异步 prewarm
 	lastInGameUpdate       *MayhemInGameStateUpdate
 	cache                  mayhemOverlayChampCache
 	lastAccess             time.Time
@@ -506,6 +546,10 @@ func (a *app) PrewarmMayhemInGameOverlay(req MayhemInGamePrewarmRequest) bool {
 		hub.mu.Unlock()
 		return false
 	}
+	if req.CheckSessionEpoch && hub.inGameSessionEpoch != req.ExpectedSessionEpoch {
+		hub.mu.Unlock()
+		return false
+	}
 	if warmCancel, disabled := hub.clearDisabledAugmentCardsLocked(); disabled {
 		hub.mu.Unlock()
 		if warmCancel != nil {
@@ -520,23 +564,29 @@ func (a *app) PrewarmMayhemInGameOverlay(req MayhemInGamePrewarmRequest) bool {
 		hub.mu.Unlock()
 		return false
 	}
-	if hub.inGamePrewarmKey == sessionKey {
-		if hub.inGamePrewarmSent {
-			hub.mu.Unlock()
-			return false
+	if hub.inGamePrewarmSent && (hub.inGamePrewarmKey == "" || hub.inGamePrewarmKey == sessionKey) {
+		if hub.inGamePrewarmKey == "" {
+			hub.inGamePrewarmKey = sessionKey
 		}
+		hub.mu.Unlock()
+		return false
+	}
+	if hub.inGamePrewarmKey == sessionKey {
 		if len(hub.subscribers) == 0 {
 			hub.mu.Unlock()
 			return false
 		}
 		if len(hub.inGamePrewarmFrame) > 0 {
-			hub.inGamePrewarmSent = true
-			hub.enqueueInGameFrameLocked(false, hub.inGamePrewarmFrame)
+			enqueued := hub.enqueueInGamePrewarmLocked(hub.inGamePrewarmFrame)
+			if enqueued {
+				hub.inGamePrewarmSent = true
+			}
 			hub.mu.Unlock()
-			return true
+			return enqueued
 		}
 	}
 	startFrameVersion := hub.inGameFrameVersion
+	startSessionEpoch := hub.inGameSessionEpoch
 	probeGameFn := hub.probeGameWindow
 	hub.mu.Unlock()
 
@@ -594,6 +644,10 @@ func (a *app) PrewarmMayhemInGameOverlay(req MayhemInGamePrewarmRequest) bool {
 		hub.mu.Unlock()
 		return false
 	}
+	if req.CheckSessionEpoch && hub.inGameSessionEpoch != req.ExpectedSessionEpoch {
+		hub.mu.Unlock()
+		return false
+	}
 	if warmCancel, disabled := hub.clearDisabledAugmentCardsLocked(); disabled {
 		hub.mu.Unlock()
 		if warmCancel != nil {
@@ -602,11 +656,14 @@ func (a *app) PrewarmMayhemInGameOverlay(req MayhemInGamePrewarmRequest) bool {
 		return false
 	}
 	// 锁外探窗期间若已离局、关闭开关、进入可见态或已由并发调用完成本局预热，直接放弃本次过时结果。
-	if hub.inGameFrameVersion != startFrameVersion || hub.cache.inGameVisible {
+	if hub.inGameFrameVersion != startFrameVersion || hub.inGameSessionEpoch != startSessionEpoch || hub.cache.inGameVisible {
 		hub.mu.Unlock()
 		return false
 	}
-	if hub.inGamePrewarmKey == sessionKey && hub.inGamePrewarmSent {
+	if hub.inGamePrewarmSent && (hub.inGamePrewarmKey == "" || hub.inGamePrewarmKey == sessionKey) {
+		if hub.inGamePrewarmKey == "" {
+			hub.inGamePrewarmKey = sessionKey
+		}
 		hub.mu.Unlock()
 		return false
 	}
@@ -617,10 +674,27 @@ func (a *app) PrewarmMayhemInGameOverlay(req MayhemInGamePrewarmRequest) bool {
 		hub.mu.Unlock()
 		return false
 	}
-	hub.inGamePrewarmSent = true
-	hub.enqueueInGameFrameLocked(false, raw)
+	enqueued := hub.enqueueInGamePrewarmLocked(raw)
+	if enqueued {
+		hub.inGamePrewarmSent = true
+	}
 	hub.mu.Unlock()
-	return true
+	return enqueued
+}
+
+// mayhemInGameSessionEpoch 返回当前局内会话代际号，供监管器在耗时启动前采样并在发 prewarm 前防过时校验。
+func (a *app) mayhemInGameSessionEpoch() uint64 {
+	if a == nil {
+		return 0
+	}
+	hub := a.existingMayhemOverlayHub()
+	if hub == nil {
+		return 0
+	}
+	hub.mu.Lock()
+	epoch := hub.inGameSessionEpoch
+	hub.mu.Unlock()
+	return epoch
 }
 
 // hasMayhemInGamePrewarm 返回当前 hub 是否存在已登记或已发出的局内预热状态。
@@ -725,6 +799,11 @@ func (hub *mayhemOverlayHub) publishInGameFrame(msg MayhemOverlayInGameMessage, 
 	}
 	hub.cache.inGameVisible = true
 	hub.cache.lastInGameFrame = raw
+	if len(hub.subscribers) > 0 {
+		// 已向活跃订阅者推送真实可见帧（叠加窗已实际创建），标记本局已预热，避免软隐藏后 reconcile 重复补发 prewarm。
+		hub.inGamePrewarmSent = true
+		hub.inGamePrewarmFrame = nil
+	}
 	hub.enqueueInGameFrameLocked(false, raw)
 	hub.mu.Unlock()
 	return true
@@ -772,6 +851,16 @@ func (h *mayhemOverlayHub) enqueueInGameFrameLocked(destroy bool, raw []byte) {
 	for sub := range h.subscribers {
 		sub.enqueue(mayhemOverlayTargetInGame, destroy, raw)
 	}
+}
+
+func (h *mayhemOverlayHub) enqueueInGamePrewarmLocked(raw []byte) bool {
+	enqueued := false
+	for sub := range h.subscribers {
+		if sub.enqueueInGamePrewarm(raw) {
+			enqueued = true
+		}
+	}
+	return enqueued
 }
 
 // mayhemOverlayFallbackChampionID 从主后端已有内存数据源（hub 缓存 / champLite / flowSession）补齐英雄 ID，零网络 IO。
@@ -1262,9 +1351,12 @@ func writeMayhemOverlaySSEFrame(w http.ResponseWriter, payload []byte) error {
 }
 
 func (h *mayhemOverlayHub) subscribe() (*mayhemOverlaySubscriber, [][]byte, time.Duration, bool, bool) {
-	// 锁外预热偏好缓存，避免持 h.mu 期间触发磁盘冷读取。
-	augmentCardsOn := h.app != nil && h.app.mayhemAssistEnabled("augmentCards")
+	// 锁外预热偏好缓存，避免持 h.mu 期间触发磁盘冷读取；拿锁后再次复核消除与并发关开关的极窄竞态窗口。
+	if h.app != nil {
+		_ = h.app.mayhemAssistEnabled("augmentCards")
+	}
 	h.mu.Lock()
+	augmentCardsOn := h.app != nil && h.app.mayhemAssistEnabled("augmentCards")
 	limit := h.maxSubscribers
 	if limit <= 0 {
 		limit = mayhemOverlayDefaultMaxSubscribers
@@ -1419,12 +1511,39 @@ func (h *mayhemOverlayHub) startEventBridgeLocked() {
 	}()
 }
 
+// parseMayhemOverlayGameflowPhase 解析广播事件 "gameflow:<phase>" 或 "gameflow:{json}" 中的阶段名。
+// 参照 gameplay_identity.go 与 web/app.js 约定：非法 JSON 或缺失 phase 字段时忽略，绝不误判为离局销毁叠加窗。
+func parseMayhemOverlayGameflowPhase(raw string) (string, bool) {
+	if !strings.HasPrefix(raw, "gameflow:") {
+		return "", false
+	}
+	payload := strings.TrimSpace(strings.TrimPrefix(raw, "gameflow:"))
+	if payload == "" {
+		return "", false
+	}
+	if strings.HasPrefix(payload, "{") {
+		var identity gameplayPhaseIdentity
+		if err := json.Unmarshal([]byte(payload), &identity); err != nil {
+			return "", false
+		}
+		phase := strings.TrimSpace(identity.Phase)
+		if phase == "" {
+			return "", false
+		}
+		return phase, true
+	}
+	return payload, true
+}
+
 func (h *mayhemOverlayHub) handleAppEvent(ctx context.Context, raw string) {
 	if raw == "" || ctx.Err() != nil {
 		return
 	}
 	if strings.HasPrefix(raw, "gameflow:") {
-		phase := strings.TrimSpace(strings.TrimPrefix(raw, "gameflow:"))
+		phase, ok := parseMayhemOverlayGameflowPhase(raw)
+		if !ok {
+			return
+		}
 		if phase == "ChampSelect" {
 			h.mu.Lock()
 			if ctx.Err() != nil || len(h.subscribers) == 0 {
@@ -1436,11 +1555,9 @@ func (h *mayhemOverlayHub) handleAppEvent(ctx context.Context, raw string) {
 			h.triggerSync(false)
 			return
 		}
-		if phase != "" {
-			h.leaveChampSelect()
-			if phase != "GameStart" && phase != "InProgress" && phase != "Reconnect" {
-				h.app.HideMayhemInGameOverlay(true)
-			}
+		h.leaveChampSelect()
+		if !gameplayIdentityPhase(phase) {
+			h.app.HideMayhemInGameOverlay(true)
 		}
 		return
 	}

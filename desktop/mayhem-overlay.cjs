@@ -163,10 +163,10 @@ function compute_in_game_band_physical_rect(game_rect, card_count = IN_GAME_BAND
   };
 }
 
-// 校验并规范化 DPI 缩放比例（有效正数且在合理范围内，非法返回 0）。
+// 校验并规范化 DPI 缩放比例（仅接受有限值且在 [0.5, 4] 合理范围内，其他一律返回 0）。
 function normalize_dpi_scale(raw_scale) {
   const scale = Number(raw_scale);
-  if (!Number.isFinite(scale) || scale <= 0 || scale > 10) return 0;
+  if (!Number.isFinite(scale) || scale < 0.5 || scale > 4) return 0;
   return scale;
 }
 
