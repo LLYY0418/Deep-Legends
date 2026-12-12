@@ -99,6 +99,8 @@ type championProvider struct {
 	patch                 string
 	arenaVersion          string
 	arenaVersionAt        time.Time
+	opggVersions          map[string]opggVersionCacheEntry
+	nowFunc               func() time.Time
 	patchFlight           chan struct{}
 	static                map[string]championAssetDescription
 	itemPurchasable       map[int64]bool
@@ -109,6 +111,18 @@ type championProvider struct {
 	catalogNamesFlight    chan struct{}
 	abilities             map[string]map[string]championAssetDescription
 	diagLast              map[string]time.Time
+	topPlayersMu          sync.Mutex
+	topPlayersCache       map[string]topPlayersCacheEntry
+	topPlayersFlights     map[string]*topPlayersFlight
+	liveEnrichMu          sync.Mutex
+	liveEnrich            map[string]*liveRecommendationEnrichment
+	liveSoftWait          time.Duration
+	liveSupplementWait    time.Duration // 测试可覆写 supplement 等待预算，零值沿用默认 liveSupplementWait。
+	startupWarmMu         sync.Mutex
+	startupWarmDone       bool
+	startupWarmInFlight   bool
+	startupWarmFailedAt   time.Time
+	startupWarmCooldown   time.Duration
 	yourGGMu              sync.Mutex
 	yourGGLast            time.Time
 	arenaItemsAt          time.Time
@@ -465,6 +479,7 @@ type championDetailResponse struct {
 	ArenaCacheHit       bool                     `json:"-"`
 	ArenaHedged         bool                     `json:"-"`
 	ArenaPending        bool                     `json:"arenaPending,omitempty"`
+	DetailsPending      bool                     `json:"detailsPending,omitempty"`
 	ARAMKit             *aramkitChampionView     `json:"aramkit,omitempty"`
 	AugmentCombinations []championMetricRow      `json:"augmentCombinations,omitempty"`
 	DataNotice          string                   `json:"dataNotice,omitempty"`
@@ -1545,6 +1560,16 @@ func (p *championProvider) ensureChampionMetadata(ctx context.Context) error {
 	return err
 }
 
+func (p *championProvider) now() time.Time {
+	if p != nil && p.nowFunc != nil {
+		return p.nowFunc()
+	}
+	if p != nil && p.cache != nil {
+		return p.cache.cacheNow()
+	}
+	return time.Now()
+}
+
 func (p *championProvider) loadCatalog(ctx context.Context) (championCatalogResponse, error) {
 	versionData, err := p.fetch(ctx, dataDragonHost, "/api/versions.json", nil, 1<<20, "application/json")
 	if err != nil {
@@ -1558,13 +1583,27 @@ func (p *championProvider) loadCatalog(ctx context.Context) (championCatalogResp
 	p.mu.Lock()
 	p.patch = patch
 	p.mu.Unlock()
-	zhBytes, err := p.fetch(ctx, dataDragonHost, "/cdn/"+patch+"/data/zh_CN/champion.json", nil, championJSONMax, "application/json")
-	if err != nil {
-		return championCatalogResponse{}, err
+	// 并行拉取中英文英雄目录，减少冷启动串行 RTT。
+	var zhBytes, enBytes []byte
+	var zhErr, enErr error
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer recoverPanic("champions.loadCatalog.zh")
+		defer wg.Done()
+		zhBytes, zhErr = p.fetch(ctx, dataDragonHost, "/cdn/"+patch+"/data/zh_CN/champion.json", nil, championJSONMax, "application/json")
+	}()
+	go func() {
+		defer recoverPanic("champions.loadCatalog.en")
+		defer wg.Done()
+		enBytes, enErr = p.fetch(ctx, dataDragonHost, "/cdn/"+patch+"/data/en_US/champion.json", nil, championJSONMax, "application/json")
+	}()
+	wg.Wait()
+	if zhErr != nil {
+		return championCatalogResponse{}, zhErr
 	}
-	enBytes, err := p.fetch(ctx, dataDragonHost, "/cdn/"+patch+"/data/en_US/champion.json", nil, championJSONMax, "application/json")
-	if err != nil {
-		return championCatalogResponse{}, err
+	if enErr != nil {
+		return championCatalogResponse{}, enErr
 	}
 	var zh, en ddragonChampionList
 	if json.Unmarshal(zhBytes, &zh) != nil || json.Unmarshal(enBytes, &en) != nil || len(zh.Data) < 100 || len(en.Data) < 100 {
@@ -1639,10 +1678,34 @@ func (p *championProvider) decorateDetailAssets(ctx context.Context, champion st
 			}
 		}
 	}
+	if ctx.Value(liveRecommendationLoadKey{}) != nil {
+		// 对局推荐主响应不消费技能文本详情，优先复用已缓存的技能描述；
+		// 未命中时不阻塞符文返回，避免 Data Dragon 技能详情拖慢首屏显示。
+		if abilities, ok := p.lookupCachedChampionAbilities(champion); ok {
+			decorateChampionSkills(response.Build.Skills, abilities)
+		}
+		return
+	}
 	abilities, abilityErr := p.loadChampionAbilityDescriptions(ctx, champion)
 	if abilityErr == nil {
 		decorateChampionSkills(response.Build.Skills, abilities)
 	}
+}
+
+func (p *championProvider) lookupCachedChampionAbilities(champion string) (map[string]championAssetDescription, bool) {
+	lookup := strings.ToLower(strings.TrimSpace(champion))
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	key := p.championKeys[lookup]
+	patch := p.patch
+	if key == "" || patch == "" {
+		return nil, false
+	}
+	cached := p.abilities[patch+"/"+strings.ToLower(key)]
+	if len(cached) == 0 {
+		return nil, false
+	}
+	return cloneAssetDescriptions(cached), true
 }
 
 func (p *championProvider) loadStaticDescriptions(ctx context.Context) (map[string]championAssetDescription, error) {
@@ -1667,11 +1730,33 @@ func (p *championProvider) loadStaticDescriptions(ctx context.Context) (map[stri
 	}
 	descriptions := make(map[string]championAssetDescription)
 	itemPurchasable := make(map[int64]bool)
-	for _, endpoint := range []struct {
+	// 并行拉取 item.json、summoner.json 与 runesReforged.json，消除 ARAM/冷启动串行等待。
+	endpoints := []struct {
 		path string
 		kind string
-	}{{"/cdn/" + patch + "/data/zh_CN/item.json", "item"}, {"/cdn/" + patch + "/data/zh_CN/summoner.json", "spell"}} {
-		data, err := p.fetch(ctx, dataDragonHost, endpoint.path, nil, championJSONMax, "application/json")
+	}{{"/cdn/" + patch + "/data/zh_CN/item.json", "item"}, {"/cdn/" + patch + "/data/zh_CN/summoner.json", "spell"}}
+	endpointPayloads := make([][]byte, len(endpoints))
+	endpointErrs := make([]error, len(endpoints))
+	var runeData []byte
+	var runeErr error
+	var wg sync.WaitGroup
+	wg.Add(len(endpoints) + 1)
+	for index, endpoint := range endpoints {
+		index, endpoint := index, endpoint
+		go func() {
+			defer recoverPanic("champions.loadStaticDescriptions.asset")
+			defer wg.Done()
+			endpointPayloads[index], endpointErrs[index] = p.fetch(ctx, dataDragonHost, endpoint.path, nil, championJSONMax, "application/json")
+		}()
+	}
+	go func() {
+		defer recoverPanic("champions.loadStaticDescriptions.runes")
+		defer wg.Done()
+		runeData, runeErr = p.fetch(ctx, dataDragonHost, "/cdn/"+patch+"/data/zh_CN/runesReforged.json", nil, championJSONMax, "application/json")
+	}()
+	wg.Wait()
+	for index, endpoint := range endpoints {
+		data, err := endpointPayloads[index], endpointErrs[index]
 		if err != nil {
 			continue
 		}
@@ -1727,8 +1812,7 @@ func (p *championProvider) loadStaticDescriptions(ctx context.Context) (map[stri
 			}
 		}
 	}
-	runeData, err := p.fetch(ctx, dataDragonHost, "/cdn/"+patch+"/data/zh_CN/runesReforged.json", nil, championJSONMax, "application/json")
-	if err == nil {
+	if runeErr == nil {
 		var styles []ddragonRuneStyle
 		if json.Unmarshal(runeData, &styles) == nil {
 			for _, style := range styles {

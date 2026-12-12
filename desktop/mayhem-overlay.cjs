@@ -747,15 +747,16 @@ function create_mayhem_overlay_controller({
     const slot = slots[target];
     if (!slot) return;
     slot.visible_desired = false;
+    // 无论窗口是否已就绪，软隐藏都先清空待发帧缓存，防止未就绪期残留旧帧。
+    const had_payload = slot.latest_payload !== null;
+    slot.latest_payload = null;
     const win = slot.window;
     if (!win || win.isDestroyed?.()) {
       if (win) slot.window = null;
-      slot.latest_payload = null;
       return;
     }
     // 软隐藏时同步通知已就绪渲染页清空旧卡片，避免下次 showInactive() 瞬间闪出上轮旧数据。
-    if (slot.state === "ready" && slot.latest_payload !== null) {
-      slot.latest_payload = null;
+    if (slot.state === "ready" && had_payload) {
       win.webContents?.send?.(OVERLAY_UPDATE_CHANNEL, { type: "hide", target, destroy: false });
     }
     win.hide?.();

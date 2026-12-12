@@ -10,6 +10,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -29,8 +30,14 @@ func TestDDragonItemCatalogParsesGoldTotal(t *testing.T) {
 func TestLoadStaticDescriptionsReportsDDragonPurchasabilityFields(t *testing.T) {
 	provider := newChampionProvider()
 	provider.patch = "16.16.1"
+	var eventsMu sync.Mutex
 	events := make([]map[string]any, 0, 1)
-	provider.diag = func(event map[string]any) { events = append(events, event) }
+	// loadStaticDescriptions 并行拉取 item/summoner/runes，diag 回调必须加锁避免 -race 竞态。
+	provider.diag = func(event map[string]any) {
+		eventsMu.Lock()
+		events = append(events, event)
+		eventsMu.Unlock()
+	}
 	provider.client = &http.Client{Transport: championRoundTripFunc(func(request *http.Request) (*http.Response, error) {
 		body := `{"data":{}}`
 		switch request.URL.Path {
@@ -735,8 +742,13 @@ func TestParseOPGGItemDepthsExpandsDelayedFifthItemGames(t *testing.T) {
 func TestOPGGItemDepthDiagnosticsSeparateNetworkFailureFromParsedZero(t *testing.T) {
 	provider := newChampionProvider()
 	provider.cache = newChampionDataCache(nil)
+	var eventsMu sync.Mutex
 	events := make([]map[string]any, 0, 2)
-	provider.diag = func(event map[string]any) { events = append(events, event) }
+	provider.diag = func(event map[string]any) {
+		eventsMu.Lock()
+		events = append(events, event)
+		eventsMu.Unlock()
+	}
 	provider.client = &http.Client{Transport: championRoundTripFunc(func(request *http.Request) (*http.Response, error) {
 		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`1:["$","div",null,{"children":"no depth rows"}]`)), Request: request}, nil
 	})}

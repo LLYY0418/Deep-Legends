@@ -38,6 +38,7 @@ test(`R75/R76 actual page: pro rows, degradation ${coverage ? coverage.failedGam
         // that production's section loader loads before enabling the live section.
         const sections=w.deepLegendsSections;w.deepLegendsSections={register(){}};
         w.eval(fs.readFileSync(path.join(WEB,"auto-config-live.js"),"utf8"));
+        w.eval(fs.readFileSync(path.join(WEB,"live-specialist-runes.js"),"utf8"));
         if(sections)w.deepLegendsSections=sections;else delete w.deepLegendsSections;
       }
       if (file !== "demo-data.js") continue;

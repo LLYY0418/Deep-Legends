@@ -296,13 +296,23 @@ func (a *app) runConnectedSession(ctx context.Context, client *LCUClient) error 
 		if a.clientShutdownPending(client) {
 			return
 		}
-		a.maybeStartupPrefetch(client, time.Now())
+		now := time.Now()
+		a.maybeStartupPrefetch(client, now)
 		a.mu.RLock()
 		at := a.startupIdleAt
-		done := a.startupPrefetchDone && (a.startupConnectionsWarmed || a.champions == nil)
+		champions := a.champions
+		done := a.startupPrefetchDone && (a.startupConnectionsWarmed || champions == nil)
 		a.mu.RUnlock()
+		if done && champions != nil && !champions.recommendationStartupWarmed() {
+			done = false
+		}
 		if !at.IsZero() && !done {
-			delay := time.Until(at.Add(10 * time.Second))
+			delay := at.Add(10 * time.Second).Sub(now)
+			if champions != nil {
+				if retryAfter := champions.recommendationStartupRetryAfter(now); retryAfter > delay {
+					delay = retryAfter
+				}
+			}
 			if delay > 0 {
 				startupIdleTimer = time.NewTimer(delay)
 				startupIdleTick = startupIdleTimer.C
@@ -516,7 +526,7 @@ func (a *app) runConnectedSession(ctx context.Context, client *LCUClient) error 
 		case <-startupIdleTick:
 			startupIdleTick = nil
 			if !a.clientShutdownPending(client) {
-				a.maybeStartupPrefetch(client, time.Now())
+				syncPhaseTimers()
 			}
 		case <-champSelectPoll.ticks:
 			a.triggerAutoConfig(sessionCtx, client)
@@ -958,19 +968,29 @@ func (a *app) maybeStartupPrefetch(client *LCUClient, now time.Time) bool {
 	if a.startupIdleAt.IsZero() {
 		a.startupIdleAt = now
 	}
-	warm := !a.startupConnectionsWarmed && a.champions != nil && now.Sub(a.startupIdleAt) >= 10*time.Second
+	idleLongEnough := now.Sub(a.startupIdleAt) >= 10*time.Second
+	champions := a.champions
+	warm := !a.startupConnectionsWarmed && champions != nil && idleLongEnough
 	if warm {
 		a.startupConnectionsWarmed = true
 	}
-	ready := !a.startupPrefetchDone && !a.collectionRequested && !a.snapshotReady && now.Sub(a.startupIdleAt) >= 10*time.Second
+	warmRecommendations := champions != nil && idleLongEnough
+	ready := !a.startupPrefetchDone && !a.collectionRequested && !a.snapshotReady && idleLongEnough
 	// Existing collection work owns its retry lifecycle. The idle prefetch must
 	// not wait for it or schedule a second collection request after it finishes.
-	if now.Sub(a.startupIdleAt) >= 10*time.Second && (ready || a.collectionRequested || a.snapshotReady) {
+	if idleLongEnough && (ready || a.collectionRequested || a.snapshotReady) {
 		a.startupPrefetchDone = true
 	}
 	a.mu.Unlock()
 	if warm {
-		a.champions.prewarmArenaConnections()
+		champions.prewarmArenaConnections()
+	}
+	if warmRecommendations {
+		// 放到客户端连接后空闲 10s 窗口再低并发预热推荐静态数据，避开启动首屏峰值；
+		// 全部失败时通过回调唤醒 syncPhaseTimers 重排 60s 冷却重试定时器，客户端停在大厅也可自动重试。
+		champions.warmRecommendationStartupAsync(now, func() {
+			a.signalGameplayPhase(client)
+		})
 	}
 	if ready {
 		a.requestCollectionRefresh("startup_prefetch")
