@@ -31,6 +31,8 @@ function sampleInGameOverlayPayload(overrides = {}) {
     round: 2,
     rarity: "gold",
     cardCount: 3,
+    statsReady: true,
+    stylesReady: true,
     settings: { recommendBadge: true, styleFitHint: true },
     cards: [
       {
@@ -258,6 +260,29 @@ test("R325 W3 T14：经真实 overlay-preload 渲染三选一、单卡刷新清�
     assert.equal(slotsD[3].dataset.cardStatus, "unknown");
     assert.match(slotsD[3].textContent, /未识别.*等待下一帧重试/);
     assert.equal(slotsD[3].querySelector(".mayhem-ao-chip").classList.contains("is-unknown"), true);
+  } finally {
+    h.close();
+  }
+});
+
+test("T21：统计先展示，流派未就绪时省略契合结论", () => {
+  const h = createAugmentOverlayHarness();
+  try {
+    const { cards } = sampleInGameOverlayPayload();
+    const readyCards = cards.map(({ styleFit, ...card }) => card);
+    h.push(sampleInGameOverlayPayload({ statsReady: false, stylesReady: false, cards: [
+      { slot: 0, status: "ready", augmentId: 1029 },
+    ] }));
+    assert.doesNotMatch(h.stage.textContent, /样本不足/);
+
+    h.push(sampleInGameOverlayPayload({ stylesReady: false, cards: readyCards }));
+    assert.ok(h.stage.querySelector("[data-overlay-recommended]"));
+    assert.match(h.stage.textContent, /55\.2/);
+    assert.equal(h.stage.querySelector("[data-overlay-style-fit-none]"), null);
+    assert.equal(h.stage.querySelector("[data-overlay-style-fit]"), null);
+
+    h.push(sampleInGameOverlayPayload({ cards: readyCards }));
+    assert.equal(h.stage.querySelectorAll("[data-overlay-style-fit-none]").length, 3);
   } finally {
     h.close();
   }

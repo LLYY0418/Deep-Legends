@@ -231,13 +231,16 @@
     return slots;
   }
 
-  function render_card_html(card, slot_index, rarity_cls, round_num, settings) {
+  function render_card_html(card, slot_index, rarity_cls, round_num, settings, { statsReady, stylesReady }) {
     const base_cls = `mayhem-ao-chip${rarity_cls ? ` ${rarity_cls}` : ""}`;
     if (!card || card.status === "loading") {
       return `<div class="mayhem-ao-slot" data-overlay-slot="${slot_index}" data-card-status="loading"><div class="${base_cls} is-loading"><div class="mayhem-ao-main"><span class="mayhem-ao-tb mayhem-ao-tb-placeholder"></span><div class="mayhem-ao-wr"><span class="mayhem-ao-sk mayhem-ao-sk-lg"></span><span class="mayhem-ao-sk mayhem-ao-sk-sm"></span></div><span class="mayhem-ao-loading-lbl">识别中</span></div><div class="mayhem-ao-stats"><div class="mayhem-ao-stat"><span class="mayhem-ao-sk mayhem-ao-sk-stat"></span></div><div class="mayhem-ao-stat"><span class="mayhem-ao-sk mayhem-ao-sk-stat"></span></div><div class="mayhem-ao-stat"><span class="mayhem-ao-sk mayhem-ao-sk-stat"></span></div></div></div></div>`;
     }
     if (card.status === "unknown") {
       return `<div class="mayhem-ao-slot" data-overlay-slot="${slot_index}" data-card-status="unknown"><div class="${base_cls} is-unknown"><div class="mayhem-ao-main"><span class="mayhem-ao-tb mayhem-ao-tb-placeholder">?</span><div class="mayhem-ao-wr"><b class="mayhem-ao-state-title">未识别</b><span class="mayhem-ao-wr-label">等待下一帧重试</span></div></div></div></div>`;
+    }
+    if (statsReady === false) {
+      return `<div class="mayhem-ao-slot" data-overlay-slot="${slot_index}" data-card-status="pending-stats" data-augment-id="${Number(card.augmentId) || 0}"><div class="${base_cls} is-loading"><div class="mayhem-ao-main"><span class="mayhem-ao-tb mayhem-ao-tb-placeholder"></span><div class="mayhem-ao-wr"><span class="mayhem-ao-sk mayhem-ao-sk-lg"></span><span class="mayhem-ao-sk mayhem-ao-sk-sm"></span></div></div></div></div>`;
     }
 
     const wr_num = format_win_rate_number(card.winRate);
@@ -269,7 +272,7 @@
     const games_text = format_games(card.games);
 
     let tag_html = "";
-    if (settings.styleFitHint) {
+    if (settings.styleFitHint && stylesReady !== false) {
       const style_fit = card.styleFit && typeof card.styleFit === "object" ? card.styleFit : null;
       const style_name = String(style_fit?.name || "").trim();
       if (style_name) {
@@ -281,7 +284,7 @@
         }).filter(Boolean).join("");
         const items_wrap = items_html ? `<span class="mayhem-ao-items">${items_html}</span>` : "";
         tag_html = `<div class="mayhem-ao-tag" data-overlay-style-fit><span class="mayhem-ao-tag-dot"></span><span class="mayhem-ao-tag-text">契合 <b class="mayhem-ao-tag-name">${escape_html(style_name)}</b> 流派</span>${items_wrap}</div>`;
-      } else {
+      } else if (stylesReady === true) {
         tag_html = '<div class="mayhem-ao-tag is-none" data-overlay-style-fit-none><span class="mayhem-ao-tag-dot"></span><span class="mayhem-ao-tag-text">不在推荐流派里</span></div>';
       }
     }
@@ -354,7 +357,7 @@
 
       update_scale(stage, payload, card_count);
       const slots_html = aligned
-        .map((card, index) => render_card_html(card, index, rarity_cls, round_num, settings))
+        .map((card, index) => render_card_html(card, index, rarity_cls, round_num, settings, payload))
         .join("");
       const markup = `<div class="mayhem-ao-band ${cols_cls}" data-overlay-band>${slots_html}</div>`;
       stage.innerHTML = markup;

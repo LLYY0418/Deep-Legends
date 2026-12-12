@@ -20,7 +20,7 @@ import (
 // - 客户端窗口矩形严格透传 T9 ProbeLeagueClientWindow 返回的物理像素 ClientRect，交由 Electron screenToDipRect 换算；
 // - 每个连接采用按 target 合并的 O(1) 待发槽位（保留 destroy 边界），永不阻塞生产者、永不溢出，支持心跳、连接上限与断开无泄漏清理；
 // - 局内 in-game 消息复用 T11 mayhem_recognizer_supervisor.go 提供的 MayhemInGameStateUpdate / MayhemInGameStateHandler 回调契约，
-//   本文件仅提供适配函数与 SSE 发布入口，第一版默认 overlayEmit=false、不注册该回调且不下发可见帧。
+//   生产启动按局内叠加开关注册回调，hub 仅在接通后发布可见帧。
 
 const (
 	mayhemOverlayTargetChampSelect = "champ-select"
@@ -176,6 +176,8 @@ type MayhemOverlayInGameMessage struct {
 	Round         int                         `json:"round,omitempty"`
 	Rarity        string                      `json:"rarity,omitempty"`
 	CardCount     int                         `json:"cardCount,omitempty"`
+	StatsReady    bool                        `json:"statsReady"`
+	StylesReady   bool                        `json:"stylesReady"`
 	Settings      MayhemOverlayInGameSettings `json:"settings"`
 	Cards         []MayhemOverlayInGameCard   `json:"cards,omitempty"`
 }
@@ -185,6 +187,13 @@ type MayhemOverlayHideMessage struct {
 	Type    string `json:"type"`
 	Target  string `json:"target"`
 	Destroy bool   `json:"destroy"`
+}
+
+// mayhemInGameFrame 绑定一次富化到生成该帧时的识别状态与数据版本。
+type mayhemInGameFrame struct {
+	update      *MayhemInGameStateUpdate
+	version     uint64
+	dataVersion uint64
 }
 
 // mayhemOverlaySubscriber 表示单个 SSE 连接的 O(1) 折叠待发队列。
@@ -302,20 +311,30 @@ type mayhemOverlayHub struct {
 	loadInGameHeroFn  func(ctx context.Context, championID int) (*mayhemInGameHeroData, error)
 
 	// 运行时后台协程控制：仅在存在活跃订阅者时运行，最后一个连接断开后全部停止退出，零泄漏。
-	bridgeCancel     context.CancelFunc
-	bridgeDone       chan struct{}
-	pollCancel       context.CancelFunc
-	pollDone         chan struct{}
-	evalSeq          uint64
-	evalCancel       context.CancelFunc
-	evalDone         chan struct{}
-	inGameWarmCancel context.CancelFunc
-	inGameWarmDone   chan struct{}
-	inGameWarmChamp  int
+	bridgeCancel            context.CancelFunc
+	bridgeDone              chan struct{}
+	pollCancel              context.CancelFunc
+	pollDone                chan struct{}
+	evalSeq                 uint64
+	evalCancel              context.CancelFunc
+	evalDone                chan struct{}
+	inGameWarmCancel        context.CancelFunc
+	inGameWarmDone          chan struct{}
+	inGameWarmChamp         int
+	inGameWarmRetryDelay    time.Duration
+	inGameWarmMaxRetryDelay time.Duration
+	inGameWarmTimeouts      mayhemInGameWarmTimeouts
+	inGameWarmNow           func() time.Time
+	inGameWarmWait          func(context.Context, time.Duration) error
+	inGameWarmAttempts      map[int]int
 
 	inChampSelect      bool
 	inGameOverlayWired bool
 	inGameHeroCache    map[int]*mayhemInGameHeroData
+	inGameHeroStats    *mayhemInGameHeroData
+	inGameDataVersion  uint64
+	inGameFrameVersion uint64
+	inGameGameIDHash   string
 	lastInGameUpdate   *MayhemInGameStateUpdate
 	cache              mayhemOverlayChampCache
 	lastAccess         time.Time
@@ -371,7 +390,6 @@ func (a *app) mayhemOverlayHub() *mayhemOverlayHub {
 			maxSubscribers:    mayhemOverlayDefaultMaxSubscribers,
 			heartbeatInterval: mayhemOverlayDefaultHeartbeatInterval,
 			pollInterval:      mayhemOverlayDefaultPollInterval,
-			inGameOverlayEmit: false, // M3：第一版严格默认关闭局内卡片叠加输出
 			probeClientWindow: ProbeLeagueClientWindow,
 			probeGameWindow:   ProbeLeagueGameWindow,
 		}
@@ -382,7 +400,7 @@ func (a *app) mayhemOverlayHub() *mayhemOverlayHub {
 }
 
 // SetMayhemInGameOverlayEmit 设置是否允许通过 SSE 推送局内 in-game 可见帧。
-// 第一版默认 false；关闭时清理局内缓存与预热协程，如已有局内叠加帧，立即广播 hide(in-game, destroy:true)。
+// 关闭时清理局内缓存与预热协程，如已有局内叠加帧，立即广播 hide(in-game, destroy:true)。
 func (a *app) SetMayhemInGameOverlayEmit(enabled bool) {
 	if a == nil {
 		return
@@ -395,37 +413,58 @@ func (a *app) SetMayhemInGameOverlayEmit(enabled bool) {
 	var warmCancel context.CancelFunc
 	if !enabled {
 		warmCancel, _ = hub.clearInGameRuntimeStateLocked()
+		if prev && wasVisible {
+			hub.enqueueInGameFrameLocked(true, nil)
+		}
 	}
 	hub.mu.Unlock()
 	if warmCancel != nil {
 		warmCancel()
 	}
-	if prev && !enabled && wasVisible {
-		hub.broadcastHide(mayhemOverlayTargetInGame, true)
-	}
 }
 
-// PublishMayhemInGameOverlayState 为 T11/T14 预留的局内叠加消息进程内发布入口。
-// 第一版默认 overlayEmit=false：不向 SSE 推送任何 visible=true 的 in-game 消息，满足 M3 约束。
+// PublishMayhemInGameOverlayState 发布已经构造好的局内叠加消息。
 func (a *app) PublishMayhemInGameOverlayState(msg MayhemOverlayInGameMessage) bool {
 	if a == nil {
 		return false
 	}
-	hub := a.mayhemOverlayHub()
+	return a.mayhemOverlayHub().publishInGameFrame(msg, nil)
+}
+
+// clearDisabledAugmentCardsLocked 在锁内复核局内海克斯卡片开关；
+// 已关闭时同步清理残留的 lastInGameUpdate、缓存与在途预热，并向订阅者入队 destroy 边界。
+func (hub *mayhemOverlayHub) clearDisabledAugmentCardsLocked() (context.CancelFunc, bool) {
+	if !hub.inGameOverlayEmit || hub.app.mayhemAssistEnabled("augmentCards") {
+		return nil, false
+	}
+	wasVisible := hub.cache.inGameVisible || len(hub.cache.lastInGameFrame) > 0
+	warmCancel, _ := hub.clearInGameRuntimeStateLocked()
+	if wasVisible || hub.inGameOverlayEmit {
+		hub.enqueueInGameFrameLocked(true, nil)
+	}
+	return warmCancel, true
+}
+
+func (hub *mayhemOverlayHub) publishInGameFrame(msg MayhemOverlayInGameMessage, frame *mayhemInGameFrame) bool {
+	// 先在锁外触发偏好冷读取，随后在锁内复核开关并在拦截时同步清理残留状态。
+	_ = hub.app.mayhemAssistEnabled("augmentCards")
 	hub.mu.Lock()
-	emitEnabled := hub.inGameOverlayEmit
+	if !hub.inGameOverlayEmit {
+		hub.mu.Unlock()
+		return false
+	}
+	if warmCancel, disabled := hub.clearDisabledAugmentCardsLocked(); disabled {
+		hub.mu.Unlock()
+		if warmCancel != nil {
+			warmCancel()
+		}
+		return false
+	}
 	hub.mu.Unlock()
 
-	if !emitEnabled {
-		return false
-	}
-	if !a.mayhemAssistEnabled("augmentCards") {
-		a.HideMayhemInGameOverlay(true)
-		return false
-	}
 	msg.Type = mayhemOverlayTargetInGame
 	if !msg.Visible {
-		a.HideMayhemInGameOverlay(false)
+		hub.app.HideMayhemInGameOverlay(false)
 		return true
 	}
 	// 当上层未显式填充 OverlayRect 且 GameRect 有效时，统一按 T10 默认几何表推算物理像素安全带，
@@ -462,10 +501,25 @@ func (a *app) PublishMayhemInGameOverlayState(msg MayhemOverlayInGameMessage) bo
 		return false
 	}
 	hub.mu.Lock()
+	if !hub.inGameOverlayEmit {
+		hub.mu.Unlock()
+		return false
+	}
+	if warmCancel, disabled := hub.clearDisabledAugmentCardsLocked(); disabled {
+		hub.mu.Unlock()
+		if warmCancel != nil {
+			warmCancel()
+		}
+		return false
+	}
+	if frame != nil && !hub.isCurrentInGameFrameLocked(*frame) {
+		hub.mu.Unlock()
+		return false
+	}
 	hub.cache.inGameVisible = true
 	hub.cache.lastInGameFrame = raw
+	hub.enqueueInGameFrameLocked(false, raw)
 	hub.mu.Unlock()
-	hub.broadcastFrame(mayhemOverlayTargetInGame, false, raw)
 	return true
 }
 
@@ -488,14 +542,23 @@ func (a *app) HideMayhemInGameOverlay(destroy bool) {
 	} else {
 		hub.cache.inGameVisible = false
 		hub.lastInGameUpdate = nil
+		hub.inGameFrameVersion++
+	}
+	// 在同一把锁内提交快照和排队，避免并发的旧帧在隐藏指令之后入队。
+	if destroy && (wasVisible || emitEnabled) {
+		hub.enqueueInGameFrameLocked(true, nil)
+	} else if wasVisible {
+		hub.enqueueInGameFrameLocked(false, marshalMayhemOverlayHide(mayhemOverlayTargetInGame, false))
 	}
 	hub.mu.Unlock()
 	if warmCancel != nil {
 		warmCancel()
 	}
-	// 当内部开关关闭且从未推送过局内帧时，保持零 SSE 副作用。
-	if wasVisible || (destroy && emitEnabled) {
-		hub.broadcastHide(mayhemOverlayTargetInGame, destroy)
+}
+
+func (h *mayhemOverlayHub) enqueueInGameFrameLocked(destroy bool, raw []byte) {
+	for sub := range h.subscribers {
+		sub.enqueue(mayhemOverlayTargetInGame, destroy, raw)
 	}
 }
 
@@ -581,14 +644,9 @@ func (a *app) mayhemOverlayFallbackPatch(hub *mayhemOverlayHub) string {
 
 // adaptMayhemInGameStateUpdate 将 T11 监管器产出的 MayhemInGameStateUpdate 转换为 SSE in-game 消息，
 // 当事件缺少 ChampionID 或 Patch 时，自动从 T13/主后端已有内存数据源补齐。
-func (a *app) adaptMayhemInGameStateUpdate(update MayhemInGameStateUpdate) (MayhemOverlayInGameMessage, bool) {
+func (a *app) adaptMayhemInGameStateUpdate(frame mayhemInGameFrame) MayhemOverlayInGameMessage {
+	update := frame.update
 	ev := update.State
-	if !ev.Visible {
-		return MayhemOverlayInGameMessage{
-			Type:    mayhemOverlayTargetInGame,
-			Visible: false,
-		}, false
-	}
 	hub := a.existingMayhemOverlayHub()
 	championID := update.ChampionID
 	if championID <= 0 {
@@ -636,13 +694,16 @@ func (a *app) adaptMayhemInGameStateUpdate(update MayhemInGameStateUpdate) (Mayh
 	// 仅在内部开关已开启（overlayEmit=true）时查询英雄分轮次海克斯与流派缓存并富化卡片，开关关闭保持零请求。
 	var clientRectDip *MayhemWindowRect
 	var foreground *bool
+	var statsReady, stylesReady bool
 	if hub != nil {
 		hub.mu.Lock()
-		emitEnabled := hub.inGameOverlayEmit
+		emitEnabled := hub.isCurrentInGameFrameLocked(frame)
 		probeGameFn := hub.probeGameWindow
 		hub.mu.Unlock()
 		if emitEnabled {
-			hero, fallbackStyles := hub.resolveInGameHeroData(championID)
+			hero, fallbackStyles := hub.resolveInGameHeroData(championID, frame)
+			statsReady = hero != nil
+			stylesReady = len(fallbackStyles) > 0 || (hero != nil && hero.Styles != nil)
 			if patch == "" && hero != nil && hero.Patch != "" {
 				patch = hero.Patch
 			}
@@ -680,13 +741,14 @@ func (a *app) adaptMayhemInGameStateUpdate(update MayhemInGameStateUpdate) (Mayh
 		Round:         ev.Round,
 		Rarity:        ev.Rarity,
 		CardCount:     ev.CardCount,
+		StatsReady:    statsReady,
+		StylesReady:   stylesReady,
 		Settings:      igSettings,
 		Cards:         cards,
-	}, true
+	}
 }
 
 // HandleMayhemRecognizerInGameState 适配 T11 监管器回调签名 MayhemInGameStateHandler。
-// 第一版默认 overlayEmit=false 且默认不注册该回调；仅在内部开关开启后将 T11 事件富化并推送至 SSE in-game 通道。
 func (a *app) HandleMayhemRecognizerInGameState(update MayhemInGameStateUpdate) {
 	if a == nil {
 		return
@@ -695,23 +757,59 @@ func (a *app) HandleMayhemRecognizerInGameState(update MayhemInGameStateUpdate) 
 	if hub == nil {
 		return
 	}
-	hub.mu.Lock()
-	emitEnabled := hub.inGameOverlayEmit
-	if emitEnabled && update.State.Visible {
-		cp := update
-		cp.State.Slots = append([]MayhemRecognizerSlotState(nil), update.State.Slots...)
-		hub.lastInGameUpdate = &cp
-	}
-	hub.mu.Unlock()
-	if !emitEnabled {
-		return
-	}
-	msg, visible := a.adaptMayhemInGameStateUpdate(update)
-	if !visible {
+	if !update.State.Visible {
 		a.HideMayhemInGameOverlay(false)
 		return
 	}
-	a.PublishMayhemInGameOverlayState(msg)
+	// 先在锁外触发偏好冷读取，随后在锁内复核开关，避免与并发关闭开关竞争导致残留脏状态或无效预热。
+	_ = a.mayhemAssistEnabled("augmentCards")
+	hub.mu.Lock()
+	if !hub.inGameOverlayEmit {
+		hub.mu.Unlock()
+		return
+	}
+	if warmCancel, disabled := hub.clearDisabledAugmentCardsLocked(); disabled {
+		hub.mu.Unlock()
+		if warmCancel != nil {
+			warmCancel()
+		}
+		return
+	}
+	var prevWarmCancel context.CancelFunc
+	if gameIDHash := strings.TrimSpace(update.GameIDHash); gameIDHash != "" {
+		if hub.inGameGameIDHash != "" && hub.inGameGameIDHash != gameIDHash {
+			// 新一局开始时重置上一局的预热重试计数、临时统计与在途预热。
+			prevWarmCancel, _ = hub.invalidateInGameDataLocked()
+		}
+		hub.inGameGameIDHash = gameIDHash
+	}
+	update.State.Slots = append([]MayhemRecognizerSlotState(nil), update.State.Slots...)
+	hub.lastInGameUpdate = &update
+	frame := hub.nextInGameFrameLocked()
+	hub.mu.Unlock()
+	if prevWarmCancel != nil {
+		prevWarmCancel()
+	}
+	hub.renderInGameFrame(frame)
+}
+
+func (h *mayhemOverlayHub) nextInGameFrameLocked() mayhemInGameFrame {
+	if !h.inGameOverlayEmit || h.lastInGameUpdate == nil {
+		return mayhemInGameFrame{}
+	}
+	h.inGameFrameVersion++
+	return mayhemInGameFrame{h.lastInGameUpdate, h.inGameFrameVersion, h.inGameDataVersion}
+}
+
+func (h *mayhemOverlayHub) isCurrentInGameFrameLocked(frame mayhemInGameFrame) bool {
+	return h.inGameOverlayEmit && frame.version == h.inGameFrameVersion && frame.dataVersion == h.inGameDataVersion
+}
+
+func (h *mayhemOverlayHub) renderInGameFrame(frame mayhemInGameFrame) {
+	if frame.update != nil {
+		msg := h.app.adaptMayhemInGameStateUpdate(frame)
+		h.publishInGameFrame(msg, &frame)
+	}
 }
 
 // handleMayhemOverlayStream 处理 GET /api/mayhem/overlay-stream（SSE，经 a.authorized 鉴权）。
@@ -1032,21 +1130,18 @@ func (h *mayhemOverlayHub) onSettingsChanged() {
 	}
 	// 若局内卡片正处于可见态且子开关（推荐标记/流派契合）发生变化，立即重算并补推最新一帧。
 	h.mu.Lock()
-	var pendingUpdate *MayhemInGameStateUpdate
-	if h.inGameOverlayEmit && h.cache.inGameVisible && h.lastInGameUpdate != nil {
+	if h.inGameOverlayEmit && h.lastInGameUpdate != nil {
 		cp := *h.lastInGameUpdate
-		cp.State.Slots = append([]MayhemRecognizerSlotState(nil), h.lastInGameUpdate.State.Slots...)
 		cp.Settings = MayhemRecognizerSettings{
 			AugmentCards:   true,
 			RecommendBadge: settings.Effective("recommendBadge"),
 			StyleFitHint:   settings.Effective("styleFitHint"),
 		}
-		pendingUpdate = &cp
+		h.lastInGameUpdate = &cp
 	}
+	frame := h.nextInGameFrameLocked()
 	h.mu.Unlock()
-	if pendingUpdate != nil {
-		h.app.HandleMayhemRecognizerInGameState(*pendingUpdate)
-	}
+	h.renderInGameFrame(frame)
 }
 
 func (h *mayhemOverlayHub) onDataChanged() {
@@ -1056,9 +1151,14 @@ func (h *mayhemOverlayHub) onDataChanged() {
 	h.cache.stylesChampID = 0
 	h.cache.styles = nil
 	h.cache.hasStyles = false
-	h.inGameHeroCache = nil
+	warmCancel, _ := h.invalidateInGameDataLocked()
+	frame := h.nextInGameFrameLocked()
 	active := h.inChampSelect
 	h.mu.Unlock()
+	if warmCancel != nil {
+		warmCancel()
+	}
+	h.renderInGameFrame(frame)
 	if active {
 		h.triggerSync(true)
 	}

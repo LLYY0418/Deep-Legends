@@ -24,7 +24,7 @@ import (
 // 3. 崩溃按指数退避重启并设次数上限，stdout 超长行/非法行丢弃不崩溃；
 // 4. 经 stdin init_catalog 下发内存词典/图标模板与已有标题指纹缓存（零临时文件），
 //    消费 stdout title_cache 经 writeLocalStoreFile 落盘到 mayhem-title-fingerprints.json；
-// 5. 第一版 overlayEmit=false 仅记录 D12 脱敏限频日志，并提供 SetMayhemInGameStateHandler 供 T13 SSE 后续接入；
+// 5. overlayEmit=false 时仅记录 D12 脱敏限频日志，生产启动默认经 SetMayhemInGameStateHandler 接通 SSE；
 // 6. 经 RegisterMayhemRuntimeStatusProvider 将实时识别器状态接入 GET /api/mayhem/runtime-state。
 
 const (
@@ -54,7 +54,7 @@ const (
 )
 
 // MayhemInGameStateUpdate 封装局内选卡识别状态及会话上下文，供 T13 overlay-stream SSE 后续接入。
-// 第一版 overlayEmit=false 时监管器不会向已注册回调推送局内结果，仅写脱敏诊断日志。
+// overlayEmit=false 时监管器仅写脱敏诊断日志。
 type MayhemInGameStateUpdate struct {
 	GameIDHash  string                     `json:"gameIdHash"`
 	ChampionID  int                        `json:"championId"`
@@ -74,7 +74,7 @@ var (
 )
 
 // SetMayhemInGameStateHandler 注册（传 nil 清除）局内识别状态进程内回调；默认不注册。
-// 第一版默认 overlayEmit=false，不会向回调推送局内选卡结果；仅在开启 overlayEmit=true 后生效。
+// 回调仅在监管器开启 overlayEmit 时生效。
 func SetMayhemInGameStateHandler(fn MayhemInGameStateHandler) {
 	mayhemInGameStateHandlerMu.Lock()
 	mayhemInGameStateHandler = fn
@@ -112,7 +112,7 @@ type MayhemRecognizerMatchDecision struct {
 
 // MayhemRecognizerSupervisorConfig 集中配置监管器的退避、限频与可测试依赖。
 type MayhemRecognizerSupervisorConfig struct {
-	OverlayEmit         bool // 第一版严格默认 false（W3-contracts.md M3）
+	OverlayEmit         bool // 生产启动从 mayhemInGameOverlayConfig 读取。
 	BaseBackoff         time.Duration
 	MaxBackoff          time.Duration
 	MaxRestarts         int
@@ -384,8 +384,9 @@ type mayhemFlowCacheEntry struct {
 
 // MayhemRecognizerSupervisor 监管海克斯大乱斗识别子进程的完整生命周期与落盘/诊断闭环。
 type MayhemRecognizerSupervisor struct {
-	app *app
-	cfg MayhemRecognizerSupervisorConfig
+	app               *app
+	cfg               MayhemRecognizerSupervisorConfig
+	overlayEmitSource string
 
 	mu              sync.RWMutex
 	state           string
@@ -472,14 +473,15 @@ func NewMayhemRecognizerSupervisor(a *app, cfg *MayhemRecognizerSupervisorConfig
 	}
 
 	s := &MayhemRecognizerSupervisor{
-		app:         a,
-		cfg:         c,
-		state:       MayhemRecognizerStateOff,
-		overlayEmit: c.OverlayEmit,
-		titleCache:  NewMayhemTitleCache(MayhemTitleCacheMaxEntries),
-		limiter:     newMayhemDiagLimiter(c.RoundDiagMaxPerMin, c.ProtocolErrInterval),
-		syncCh:      make(chan struct{}, 1),
-		exitCh:      make(chan mayhemProcExitEvent, 8),
+		app:               a,
+		cfg:               c,
+		overlayEmitSource: "config",
+		state:             MayhemRecognizerStateOff,
+		overlayEmit:       c.OverlayEmit,
+		titleCache:        NewMayhemTitleCache(MayhemTitleCacheMaxEntries),
+		limiter:           newMayhemDiagLimiter(c.RoundDiagMaxPerMin, c.ProtocolErrInterval),
+		syncCh:            make(chan struct{}, 1),
+		exitCh:            make(chan mayhemProcExitEvent, 8),
 	}
 	if s.cfg.StartProcess == nil {
 		s.cfg.StartProcess = s.startNativeSubprocess
@@ -506,7 +508,7 @@ func (s *MayhemRecognizerSupervisor) RecognizerState() string {
 	return s.state
 }
 
-// OverlayMode 返回当前叠加模式（第一版固定 log-only，开启 overlayEmit 后返回 overlay）。
+// OverlayMode 返回当前叠加模式。
 func (s *MayhemRecognizerSupervisor) OverlayMode() string {
 	if s == nil {
 		return MayhemOverlayModeLogOnly
@@ -825,9 +827,10 @@ func (s *MayhemRecognizerSupervisor) launchProcess(ctx context.Context, decision
 	}
 
 	s.recordLifecycleDiag("start", "ok", decision.GameIDHash, decision.ChampionID, map[string]any{
-		"templates":       len(catalog),
-		"title_cache_len": len(cacheEntries),
-		"overlay_emit":    overlayEmit,
+		"templates":           len(catalog),
+		"title_cache_len":     len(cacheEntries),
+		"overlay_emit":        overlayEmit,
+		"overlay_emit_source": s.overlayEmitSource,
 	})
 	return nil
 }
@@ -981,7 +984,7 @@ func (s *MayhemRecognizerSupervisor) handleSubprocessMessage(inst *runningMayhem
 		if msg.State == nil {
 			return
 		}
-		// 第一版 M3：overlayEmit=false 时严格不向叠加窗或进程内 SSE 回调推送局内识别结果，只写诊断日志。
+		// overlayEmit=false 时只写诊断日志。
 		if !overlayEmit {
 			return
 		}
@@ -1865,21 +1868,19 @@ func (s *MayhemRecognizerSupervisor) startNativeSubprocess(_ context.Context) (M
 }
 
 // startMayhemRecognizerSupervisor 在主后端初始化并启动海斗识别监管器，同时注册 runtime-state 实时状态提供者。
-// 第一版默认内部开关关闭：overlayEmit=false、不注册局内叠加回调；仅当内部开关显式开启时接通 T11→T13→SSE。
 func (a *app) startMayhemRecognizerSupervisor(ctx context.Context) {
 	if a == nil {
 		return
 	}
-	overlayEnabled := mayhemInGameOverlayInternalEnabled()
-	var cfg *MayhemRecognizerSupervisorConfig
-	if overlayEnabled {
-		cfg = &MayhemRecognizerSupervisorConfig{OverlayEmit: true}
-	}
-	sup := NewMayhemRecognizerSupervisor(a, cfg)
+	overlayEnabled, source := mayhemInGameOverlayConfig()
+	sup := NewMayhemRecognizerSupervisor(a, &MayhemRecognizerSupervisorConfig{OverlayEmit: overlayEnabled})
+	sup.overlayEmitSource = source
 	a.mayhemRecognizer = sup
-	if overlayEnabled {
-		a.configureMayhemInGameOverlay(true)
-	}
+	a.configureMayhemInGameOverlay(overlayEnabled)
+	sup.recordLifecycleDiag("configure_overlay", "ok", "", 0, map[string]any{
+		"overlay_emit":        overlayEnabled,
+		"overlay_emit_source": source,
+	})
 	RegisterMayhemRuntimeStatusProvider(func(target *app) (string, string) {
 		if target == nil || target.mayhemRecognizer == nil {
 			return "", ""

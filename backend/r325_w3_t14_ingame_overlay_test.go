@@ -7,6 +7,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -17,32 +18,30 @@ import (
 
 // R325 W3 T14：局内卡片叠加页后端接通与端到端测试。
 // 覆盖：
-// 1. 默认内部开关关闭时零副作用（overlayEmit=false、不注册回调、零请求、零子进程、零窗口/零 SSE 帧）；
-// 2. 内部开关打开后经 T11 监管器管道 → 回调 → T13/T14 适配富化 → SSE in-game 完整推送（overlayRect + clientRectDip + 推荐角标 + 流派契合 + 样本不足 + 单卡刷新清旧 + 动态子开关）；
+// 1. 显式关闭内部开关时零副作用（overlayEmit=false、不注册回调、零请求、零子进程、零窗口/零 SSE 帧）；
+// 2. 生产默认接通后经 T11 监管器管道 → 回调 → T13/T14 适配富化 → SSE in-game 完整推送（overlayRect + clientRectDip + 推荐角标 + 流派契合 + 样本不足 + 单卡刷新清旧 + 动态子开关）；
 // 3. Visible:false 软隐藏（保留英雄查表缓存）与离开对局（gameflow 离开 / 监管器停机）彻底销毁并清理缓存；
 // 4. 离线 ARAMKit 夹具富化、异步预热零阻塞补推以及嵌入静态叠加页路由与 CSP。
 
-func TestR325W3T14InternalSwitchDefaultOffZeroSideEffects(t *testing.T) {
-	// 1. 内部开关默认关闭，仅显式真值开启。
+func TestR325W3T14InternalSwitchExplicitOffZeroSideEffects(t *testing.T) {
 	t.Setenv(mayhemInGameOverlayInternalEnv, "")
-	if mayhemInGameOverlayInternalEnabled() {
-		t.Fatalf("default %s must be false", mayhemInGameOverlayInternalEnv)
+	if enabled, source := mayhemInGameOverlayConfig(); !enabled || source != "default" {
+		t.Fatalf("blank %s resolved to %v (%s), want true (default)", mayhemInGameOverlayInternalEnv, enabled, source)
 	}
-	for _, falsy := range []string{"0", "false", "FALSE", "off", "no", "random"} {
+	for _, falsy := range []string{"0", "false", "FALSE", "off", "OFF"} {
 		t.Setenv(mayhemInGameOverlayInternalEnv, falsy)
-		if mayhemInGameOverlayInternalEnabled() {
-			t.Fatalf("%s=%q should be false", mayhemInGameOverlayInternalEnv, falsy)
+		if enabled, source := mayhemInGameOverlayConfig(); enabled || source != "env" {
+			t.Fatalf("%s=%q resolved to %v (%s), want false (env)", mayhemInGameOverlayInternalEnv, falsy, enabled, source)
 		}
 	}
-	for _, truthy := range []string{"1", "true", "TRUE", "yes", "on"} {
+	for _, truthy := range []string{"1", "true", "TRUE", "yes", "on", "no", "random", " off "} {
 		t.Setenv(mayhemInGameOverlayInternalEnv, truthy)
-		if !mayhemInGameOverlayInternalEnabled() {
-			t.Fatalf("%s=%q should be true", mayhemInGameOverlayInternalEnv, truthy)
+		if enabled, source := mayhemInGameOverlayConfig(); !enabled || source != "env" {
+			t.Fatalf("%s=%q resolved to %v (%s), want true (env)", mayhemInGameOverlayInternalEnv, truthy, enabled, source)
 		}
 	}
-
-	// 2. 默认关闭下启动监管器：overlayEmit=false、不注册全局回调、不提前建 hub。
-	t.Setenv(mayhemInGameOverlayInternalEnv, "")
+	// 显式关闭后启动监管器：overlayEmit=false、不注册全局回调、不提前建 hub。
+	t.Setenv(mayhemInGameOverlayInternalEnv, "off")
 	SetMayhemInGameStateHandler(nil)
 	defer SetMayhemInGameStateHandler(nil)
 	defer RegisterMayhemRuntimeStatusProvider(nil)
@@ -67,11 +66,14 @@ func TestR325W3T14InternalSwitchDefaultOffZeroSideEffects(t *testing.T) {
 	if got := a.mayhemRecognizer.OverlayMode(); got != MayhemOverlayModeLogOnly {
 		t.Fatalf("OverlayMode = %q, want %q", got, MayhemOverlayModeLogOnly)
 	}
+	if a.mayhemRecognizer.overlayEmitSource != "env" {
+		t.Fatalf("explicit off must record env source")
+	}
 	if currentMayhemInGameStateHandler() != nil {
-		t.Fatalf("default off must not register MayhemInGameStateHandler")
+		t.Fatalf("explicit off must not register MayhemInGameStateHandler")
 	}
 	if a.existingMayhemOverlayHub() != nil {
-		t.Fatalf("default off must not eagerly create mayhemOverlayHub")
+		t.Fatalf("explicit off must not eagerly create mayhemOverlayHub")
 	}
 
 	// 3. 即使已连接 SSE，模拟局内识别状态与发布调用也必须零数据请求、零 SSE 帧。
@@ -158,8 +160,11 @@ func TestR325W3T14InternalSwitchDefaultOffZeroSideEffects(t *testing.T) {
 	}
 }
 
-func TestR325W3T14InternalSwitchEnabledEndToEndCallbackToSSE(t *testing.T) {
-	t.Setenv(mayhemInGameOverlayInternalEnv, "1")
+func TestR325W3T14InternalSwitchDefaultEndToEndCallbackToSSE(t *testing.T) {
+	t.Setenv(mayhemInGameOverlayInternalEnv, "")
+	if err := os.Unsetenv(mayhemInGameOverlayInternalEnv); err != nil {
+		t.Fatal(err)
+	}
 	SetMayhemInGameStateHandler(nil)
 	defer SetMayhemInGameStateHandler(nil)
 	defer RegisterMayhemRuntimeStatusProvider(nil)
@@ -172,6 +177,9 @@ func TestR325W3T14InternalSwitchEnabledEndToEndCallbackToSSE(t *testing.T) {
 	a.startMayhemRecognizerSupervisor(bootCtx)
 	if a.mayhemRecognizer.OverlayMode() != MayhemOverlayModeOverlay {
 		t.Fatalf("enabled switch OverlayMode = %q, want overlay", a.mayhemRecognizer.OverlayMode())
+	}
+	if a.mayhemRecognizer.overlayEmitSource != "default" {
+		t.Fatalf("production startup must record default source")
 	}
 	if currentMayhemInGameStateHandler() == nil {
 		t.Fatalf("enabled switch must register MayhemInGameStateHandler")
@@ -606,7 +614,7 @@ func TestR325W3T14LocalAramkitFixtureEnrichmentAndWarmup(t *testing.T) {
 		"/" + v.DataPath + "/stats/all/champion-details/145.json": rawDetail145,
 	})
 
-	hero, err := loadMayhemInGameHeroDataFromProvider(context.Background(), provider, 145)
+	hero, err := loadMayhemInGameHeroDataFromProvider(context.Background(), provider, 145, nil)
 	if err != nil {
 		t.Fatalf("loadMayhemInGameHeroDataFromProvider(145) failed: %v", err)
 	}
