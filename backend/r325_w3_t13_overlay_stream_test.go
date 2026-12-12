@@ -327,8 +327,15 @@ func TestR325W3T13OverlayStreamConnectionLimitAndCleanup(t *testing.T) {
 		return resp, cancel, ch
 	}
 
+	closeStream := func(resp *http.Response, cancel context.CancelFunc) {
+		cancel()
+		_ = resp.Body.Close()
+	}
+
 	r1, c1, _ := openStream()
+	defer closeStream(r1, c1)
 	r2, c2, _ := openStream()
+	defer closeStream(r2, c2)
 
 	// 第 3 个连接超出上限，必须返回 429 tooManyConnections
 	req3, _ := http.NewRequest(http.MethodGet, srv.URL+"/api/mayhem/overlay-stream", nil)
@@ -344,9 +351,8 @@ func TestR325W3T13OverlayStreamConnectionLimitAndCleanup(t *testing.T) {
 	}
 
 	// 关闭第 1 个连接后，新连接可顺利接入
-	c1()
-	_ = r1.Body.Close()
-	deadline := time.Now().Add(2 * time.Second)
+	closeStream(r1, c1)
+	deadline := time.Now().Add(4 * time.Second)
 	for hub.subscriberCount() != 1 && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
 	}
@@ -355,19 +361,29 @@ func TestR325W3T13OverlayStreamConnectionLimitAndCleanup(t *testing.T) {
 	}
 
 	r4, c4, _ := openStream()
+	defer closeStream(r4, c4)
 	if hub.subscriberCount() != 2 {
 		t.Fatalf("subscriberCount after reconnect = %d, want 2", hub.subscriberCount())
 	}
 
-	// 断开全部连接：订阅数、eventSubscribers 与后台协程必须彻底清理无泄漏
-	c2()
-	_ = r2.Body.Close()
-	c4()
-	_ = r4.Body.Close()
+	// 记录当前事件桥接协程的退出信号：unsubscribe 在锁内将 subscribers/bridgeCancel 归零后，
+	// 会在锁外取消并等待 bridgeDone 关闭（bridge 退出 defer 先删除 app.eventSubscribers 再 close(done)）。
+	// 确定性等待 bridgeDone 关闭后再断言，避免高负载下在异步清理窗口内误判泄漏。
+	hub.mu.Lock()
+	bridgeDone := hub.bridgeDone
+	hub.mu.Unlock()
+	if bridgeDone == nil {
+		t.Fatal("event bridge was not started for active overlay streams")
+	}
 
-	deadline = time.Now().Add(2 * time.Second)
-	for hub.subscriberCount() != 0 && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
+	// 断开全部连接：订阅数、eventSubscribers 与后台协程必须彻底清理无泄漏
+	closeStream(r2, c2)
+	closeStream(r4, c4)
+
+	select {
+	case <-bridgeDone:
+	case <-time.After(4 * time.Second):
+		t.Fatalf("timed out waiting for event bridge cleanup (subscribers=%d)", hub.subscriberCount())
 	}
 	if hub.subscriberCount() != 0 {
 		t.Fatalf("subscriberCount after all closed = %d, want 0", hub.subscriberCount())

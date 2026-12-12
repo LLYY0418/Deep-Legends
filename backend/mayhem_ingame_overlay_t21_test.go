@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -204,11 +205,17 @@ func TestT21InGameStyleWarmRetriesAfterDeadline(t *testing.T) {
 	diskStyle := r325Fixture(t, "champion-145-single-augments", nil)
 	retrying := make(chan struct{})
 	releaseRetry := make(chan struct{})
+	retryWaitEntered := make(chan struct{})
+	allowRetry := make(chan struct{})
 	var diskReady atomic.Bool
+	var retryOnce sync.Once
+	var retryWaitOnce sync.Once
+	var retryDelay atomic.Int64
 	c := p.aramkitClient()
 	c.readFile = func(name string) ([]byte, error) {
-		if diskReady.Load() && strings.HasSuffix(name, "/145-single-augments.json") {
-			close(retrying)
+		// Windows 上 filepath.Join 会生成反斜杠路径，必须统一转为正斜杠后再匹配文件名后缀。
+		if diskReady.Load() && strings.HasSuffix(filepath.ToSlash(name), "/145-single-augments.json") {
+			retryOnce.Do(func() { close(retrying) })
 			<-releaseRetry
 			return diskStyle, nil
 		}
@@ -221,11 +228,25 @@ func TestT21InGameStyleWarmRetriesAfterDeadline(t *testing.T) {
 	h := a.mayhemOverlayHub()
 	h.mu.Lock()
 	h.inGameWarmTimeouts.styles = 200 * time.Millisecond
+	// 注入确定性重试等待钩子：保留真实 styles 超时触发，并在设置 diskReady 后才放行重试，
+	// 避免墙钟退避与测试主协程竞态导致重试提前撞上 ARAMKit 冷却。
+	h.inGameWarmWait = func(ctx context.Context, d time.Duration) error {
+		retryDelay.Store(int64(d))
+		retryWaitOnce.Do(func() { close(retryWaitEntered) })
+		select {
+		case <-allowRetry:
+			return ctx.Err()
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 	h.mu.Unlock()
 	sub, _, _, _, _ := h.subscribe()
 	defer h.unsubscribe(sub)
 	release := sync.OnceFunc(func() { close(releaseRetry) })
 	defer release()
+	allow := sync.OnceFunc(func() { close(allowRetry) })
+	defer allow()
 
 	a.HandleMayhemRecognizerInGameState(t21InGameUpdate(3086))
 	t21WaitOverlayFrame(t, sub, func(msg MayhemOverlayInGameMessage) bool {
@@ -236,7 +257,12 @@ func TestT21InGameStyleWarmRetriesAfterDeadline(t *testing.T) {
 	case <-time.After(7 * time.Second):
 		t.Fatal("styles request was not bounded by the warmup deadline")
 	}
+	t21WaitChannel(t, retryWaitEntered, "styles retry wait after the request deadline")
+	if time.Duration(retryDelay.Load()) <= 0 {
+		t.Fatalf("expected positive retry delay after deadline, got %v", time.Duration(retryDelay.Load()))
+	}
 	diskReady.Store(true)
+	allow()
 	t21WaitChannel(t, retrying, "styles retry after the request deadline")
 	h.mu.Lock()
 	cached := h.inGameHeroCache[145]
