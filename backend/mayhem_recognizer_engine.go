@@ -76,10 +76,12 @@ func DefaultMayhemEngineConfig() MayhemEngineConfig {
 }
 
 const (
-	// mayhemPendingRoundCheckMaxFrames 与 mayhemPendingRoundCheckMaxWindow 限制入场判据不确定时的最大复核窗口；
-	// 超时仍处于模糊灰区时按「不确定宁可不自增」原则落定在当前轮。
-	mayhemPendingRoundCheckMaxFrames = 6
-	mayhemPendingRoundCheckMaxWindow = 500 * time.Millisecond
+	// mayhemPendingRoundCheckMaxFrames 与 mayhemPendingRoundCheckMaxWindow 限制入场判据不确定时的最大复核窗口：
+	// 放宽至不少于 12 帧且约 1000ms，loading 动画帧不计入帧数上限，避免 55-60ms 轮询下棱彩淡入提前超时锁死旧轮次；
+	// mayhemPendingRoundCheckHardMaxWindow 作为异常持续动画的兜底硬超时，防止永久滞留未发帧。
+	mayhemPendingRoundCheckMaxFrames     = 12
+	mayhemPendingRoundCheckMaxWindow     = 1000 * time.Millisecond
+	mayhemPendingRoundCheckHardMaxWindow = 2000 * time.Millisecond
 	// mayhemMultiSlotSurgeConfirmFrames 要求多槽（>=2）同时剧变连续达到确认帧数才触发重随，
 	// 屏蔽游戏原生收起/关闭前 1~2 帧淡出位移过渡帧对 prevIconThumb、lastTitleFP 与稳态快照的污染。
 	mayhemMultiSlotSurgeConfirmFrames = 3
@@ -111,6 +113,7 @@ type mayhemSlotTracker struct {
 	lastRetryAt           time.Time
 	binarizedTried        bool
 	binarizedTriedFP      MayhemTitleFingerprint
+	lastOCRBinarized      bool
 }
 
 func (tr *mayhemSlotTracker) captureSettledSnapshot(
@@ -231,6 +234,7 @@ type MayhemRecognizerEngine struct {
 	pendingRoundCheck     bool
 	pendingRoundFrames    int
 	pendingRoundStartedAt time.Time
+	appearEmitted         bool
 	multiSlotSurgeStreak  int
 	slots                 [4]mayhemSlotTracker
 
@@ -414,6 +418,7 @@ func (e *MayhemRecognizerEngine) resetRoundOnly() {
 	e.lastFrameAt = time.Time{}
 	e.absentStreak = 0
 	e.roundObserved = false
+	e.appearEmitted = false
 	e.clearPendingRoundCheck()
 	e.multiSlotSurgeStreak = 0
 	for i := range e.slots {
@@ -425,6 +430,10 @@ func (e *MayhemRecognizerEngine) resetRoundOnly() {
 // 优先采用最近稳态基准快照以隔离收起淡出/位移过渡帧污染，若同一轮闪展开未落稳即再次收起则保留原已识别槽位。
 func (e *MayhemRecognizerEngine) suspendActiveRound() {
 	if e.activeCardCount <= 0 || e.currentRound <= 0 {
+		return
+	}
+	if e.pendingRoundCheck && e.suspended.valid {
+		// 入场复核尚未落定即再次收起：保留原挂起稳态快照不被灰区/淡入过渡帧污染。
 		return
 	}
 	sameSuspended := e.suspended.valid && e.suspended.round == e.currentRound && e.suspended.cardCount == e.activeCardCount
@@ -616,11 +625,15 @@ func (e *MayhemRecognizerEngine) ProcessFrame(in MayhemFrameInput) MayhemStepOut
 			e.absentStreak++
 			disappearThreshold := mayhemMaxInt(1, e.engineCfg.DisappearConfirmFrames)
 			if e.absentStreak >= disappearThreshold {
-				if !e.roundObserved {
-					out.DiagEvents = append(out.DiagEvents, e.buildRoundDiagEvent(MayhemTriggerDisappear, 0, 0))
+				if e.appearEmitted {
+					if !e.roundObserved {
+						out.DiagEvents = append(out.DiagEvents, e.buildRoundDiagEvent(MayhemTriggerDisappear, 0, 0))
+					}
+					e.suspendActiveRound()
+					out.StateEvents = append(out.StateEvents, e.emitDisappearState())
+				} else {
+					e.suspendActiveRound()
 				}
-				e.suspendActiveRound()
-				out.StateEvents = append(out.StateEvents, e.emitDisappearState())
 				e.resetRoundOnly()
 			}
 		}
@@ -790,6 +803,7 @@ func (e *MayhemRecognizerEngine) enterActive(in MayhemFrameInput, gate MayhemGat
 		tr.lastRetryAt = time.Time{}
 		tr.binarizedTried = false
 		tr.binarizedTriedFP = MayhemTitleFingerprint{}
+		tr.lastOCRBinarized = false
 		tr.hasSettledSnap = false
 		tr.settledHasIcon = false
 		tr.settledHasTitle = false
@@ -823,13 +837,17 @@ func (e *MayhemRecognizerEngine) enterActive(in MayhemFrameInput, gate MayhemGat
 			}
 			tr.captureSettledSnapshot(snapIcon, snapIconOK, snapTitle, snapTitleOK)
 			anyReady = true
+		} else if e.pendingRoundCheck && e.suspended.valid && i < len(e.suspended.slots) && e.suspended.slots[i].state.Status == MayhemSlotStatusReady {
+			// uncertain 首帧把原挂起 ready 槽保留成 loading，防止灰区瞬时误识覆写旧结果并等待 pendingRoundCheck 落定。
+			tr.state.TooltipBlocked = tooltipBlk
+			tr.stableStreak = 0
 		} else if curStable[i] {
 			ocrStrategy := mayhemOCRStrategyRawOnly
 			if frameBinarizedCalls < mayhemMaxBinarizedOCRPerFrame {
 				ocrStrategy = mayhemOCRStrategyRawThenBinarized
 			}
-			learned, binTried := e.recognizeAndUpdateSlotWithStrategy(i, in.View, gate.Layout.Slots[i], tooltipBlk, ts, ocrStrategy)
-			if binTried {
+			learned, binCalled := e.recognizeAndUpdateSlotWithStrategy(i, in.View, gate.Layout.Slots[i], tooltipBlk, ts, ocrStrategy)
+			if binCalled {
 				frameBinarizedCalls++
 			}
 			if learned != nil {
@@ -857,11 +875,18 @@ func (e *MayhemRecognizerEngine) enterActive(in MayhemFrameInput, gate MayhemGat
 	e.lastFrameAt = ts
 	e.appendLearnedTitleCache(learnedCacheEntries, out)
 
+	if e.pendingRoundCheck {
+		// uncertain 复核期间不向 Hub 推送旧轮 loading，避免新一轮淡入期间闪现上一轮旧卡。
+		e.appearEmitted = false
+		return
+	}
+
 	readyMs := int64(0)
 	if anyReady && !e.appearFirstAt.IsZero() && ts.After(e.appearFirstAt) {
 		readyMs = ts.Sub(e.appearFirstAt).Milliseconds()
 	}
 	ev := e.buildStateEvent(true, MayhemTriggerAppear, 0, readyMs)
+	e.appearEmitted = true
 	out.StateEvents = append(out.StateEvents, ev)
 	if e.allSlotsSettled() {
 		out.DiagEvents = append(out.DiagEvents, e.buildRoundDiagEvent(MayhemTriggerAppear, 0, readyMs))
@@ -874,12 +899,16 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 		e.absentStreak++
 		disappearThreshold := mayhemMaxInt(1, e.engineCfg.DisappearConfirmFrames)
 		if e.absentStreak >= disappearThreshold {
-			if !e.roundObserved {
-				out.DiagEvents = append(out.DiagEvents, e.buildRoundDiagEvent(MayhemTriggerDisappear, 0, 0))
+			if e.appearEmitted {
+				if !e.roundObserved {
+					out.DiagEvents = append(out.DiagEvents, e.buildRoundDiagEvent(MayhemTriggerDisappear, 0, 0))
+				}
+				// 卡片消失但尚未确认已选择时仅挂起当前轮，严禁在此递增 completedRounds。
+				e.suspendActiveRound()
+				out.StateEvents = append(out.StateEvents, e.emitDisappearState())
+			} else {
+				e.suspendActiveRound()
 			}
-			// 卡片消失但尚未确认已选择时仅挂起当前轮，严禁在此递增 completedRounds。
-			e.suspendActiveRound()
-			out.StateEvents = append(out.StateEvents, e.emitDisappearState())
 			e.resetRoundOnly()
 		}
 		return
@@ -970,9 +999,10 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 	}
 
 	// 单帧内 >= 2 个已稳定槽同时爆发高帧差多为原生收起/淡出过渡帧（真实重随一次只改 1 张卡）；
-	// 连续未达到确认帧数前不触发 reroll、不清 lastTitleFP、不污染 prevIconThumb 与稳态快照。
+	// 仅在活跃轮已落定（!e.pendingRoundCheck）时启用多槽突变拦截，防止收起淡出帧误发 reroll 或污染快照；
+	// pendingRoundCheck 期间原挂起快照保存在 e.suspended 中，多槽同时切入清晰图多为过渡结束进入新一轮，不得吞掉或拖延。
 	multiSlotSurge := false
-	if changedStableSlots >= 2 {
+	if !e.pendingRoundCheck && changedStableSlots >= 2 {
 		e.multiSlotSurgeStreak++
 		if e.multiSlotSurgeStreak < mayhemMultiSlotSurgeConfirmFrames {
 			multiSlotSurge = true
@@ -981,16 +1011,30 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 		e.multiSlotSurgeStreak = 0
 	}
 
+	// 单槽真重随判定：精确要求仅 1 槽触发重随且其余所有槽均已落稳非 loading/非 rerolling，
+	// 避免把过渡期 1 槽停稳或全槽切入清晰新一轮误当单槽重随而取消 pendingRoundCheck 吞掉第 2 轮。
+	isSingleSlotTrueReroll := false
+	if !multiSlotSurge && changedStableSlots == 1 {
+		otherSlotsSteady := true
+		for i := 0; i < e.activeCardCount; i++ {
+			if slotWillReroll[i] {
+				continue
+			}
+			if e.slots[i].rerolling || e.slots[i].state.Status == MayhemSlotStatusLoading || !curStable[i] {
+				otherSlotsSteady = false
+				break
+			}
+		}
+		isSingleSlotTrueReroll = otherSlotsSteady
+	}
+
 	// 若入场首帧未稳定或落入灰区导致轮次待复核：
-	// - 活跃期发生单槽重随时立即取消复核并落定当前轮；
-	// - 命中 resume 时直接恢复原已 ready 且匹配的槽位，跳过重新识别与额外 OCR；
-	// - 超过最大复核帧数/时间窗口仍不确定时落定当前轮（宁可不自增）。
+	// - 先执行 classifySuspendedResume：明确命中 resume/advance 立即落定；
+	// - 延迟 resume 时恢复所有匹配的原 ready 槽（含 loading 与灰区落成的 unknown/误识非 loading 槽）；
+	// - 仍 uncertain 时仅在「单槽真重随」才取消复核，或放宽至 >=12 帧且 >=1000ms（loading 动画帧不计入）后超时落定当前轮。
 	var restoredInPending [4]bool
 	if e.pendingRoundCheck {
 		if !e.suspended.valid {
-			e.clearPendingRoundCheck()
-		} else if !multiSlotSurge && changedStableSlots > 0 {
-			e.suspended = mayhemSuspendedRound{}
 			e.clearPendingRoundCheck()
 		} else {
 			decision, slotMatched := e.classifySuspendedResume(gate, &curIcons, &curIconOK, &curFPs, &curStable)
@@ -999,7 +1043,7 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 				for i := 0; i < e.activeCardCount && i < len(e.suspended.slots); i++ {
 					tr := &e.slots[i]
 					prev := &e.suspended.slots[i]
-					if slotMatched[i] && prev.state.Status == MayhemSlotStatusReady && tr.state.Status == MayhemSlotStatusLoading {
+					if slotMatched[i] && prev.state.Status == MayhemSlotStatusReady {
 						restored := prev.state
 						restored.Slot = i
 						restored.ElapsedMs = 0
@@ -1012,6 +1056,7 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 						tr.lastRetryAt = time.Time{}
 						tr.binarizedTried = false
 						tr.binarizedTriedFP = MayhemTitleFingerprint{}
+						tr.lastOCRBinarized = false
 						if curFPs[i].Valid {
 							tr.lastTitleFP = curFPs[i]
 						} else if prev.lastTitleFP.Valid {
@@ -1028,23 +1073,92 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 						tr.captureSettledSnapshot(snapIcon, snapIconOK, snapTitle, snapTitleOK)
 						restoredInPending[i] = true
 						updatedAny = true
+					} else if !slotMatched[i] && tr.state.Status != MayhemSlotStatusLoading {
+						// 2/3 匹配中未匹配的槽若曾在灰区落成非 loading，重设为 loading 以重新识别清晰卡面。
+						tr.state = MayhemRecognizerSlotState{
+							Slot:           i,
+							Status:         MayhemSlotStatusLoading,
+							Method:         MayhemMethodNone,
+							TooltipBlocked: tooltipBlk[i],
+						}
+						tr.rerolling = false
+						tr.stableStreak = 0
+						tr.unknownRetries = 0
+						tr.unknownMicroBurstUsed = false
+						tr.lastRetryAt = time.Time{}
+						tr.binarizedTried = false
+						tr.binarizedTriedFP = MayhemTitleFingerprint{}
+						tr.lastOCRBinarized = false
+						tr.hasSettledSnap = false
+						if curStable[i] {
+							tr.stableStreak = mayhemMaxInt(0, e.engineCfg.RerollStableFrames-1)
+							tr.stabilizedAt = ts
+						}
 					}
 				}
 				e.suspended = mayhemSuspendedRound{}
 				e.clearPendingRoundCheck()
+				updatedAny = true
 			case mayhemSuspendAdvance:
 				e.completedRounds++
 				e.currentRound = e.completedRounds + 1
 				e.suspended = mayhemSuspendedRound{}
 				e.clearPendingRoundCheck()
 				updatedAny = true
+				for i := 0; i < e.activeCardCount; i++ {
+					tr := &e.slots[i]
+					tr.state = MayhemRecognizerSlotState{
+						Slot:           i,
+						Status:         MayhemSlotStatusLoading,
+						Method:         MayhemMethodNone,
+						TooltipBlocked: tooltipBlk[i],
+					}
+					tr.rerolling = false
+					tr.unknownRetries = 0
+					tr.unknownMicroBurstUsed = false
+					tr.lastRetryAt = time.Time{}
+					tr.binarizedTried = false
+					tr.binarizedTriedFP = MayhemTitleFingerprint{}
+					tr.lastOCRBinarized = false
+					tr.hasSettledSnap = false
+					tr.settledHasIcon = false
+					tr.settledHasTitle = false
+					tr.settledTitleFP = MayhemTitleFingerprint{}
+					if curStable[i] {
+						tr.stableStreak = mayhemMaxInt(0, e.engineCfg.RerollStableFrames-1)
+						tr.stabilizedAt = ts
+					} else {
+						tr.stableStreak = 0
+						tr.stabilizedAt = time.Time{}
+					}
+				}
 			default:
-				e.pendingRoundFrames++
-				timedOut := e.pendingRoundFrames >= mayhemPendingRoundCheckMaxFrames ||
-					(!e.pendingRoundStartedAt.IsZero() && ts.Sub(e.pendingRoundStartedAt) >= mayhemPendingRoundCheckMaxWindow)
-				if timedOut {
+				if isSingleSlotTrueReroll {
 					e.suspended = mayhemSuspendedRound{}
 					e.clearPendingRoundCheck()
+				} else {
+					// 仍有槽处于 loading 且尚未停稳（淡入动画帧）时不计入复核帧数上限。
+					isLoadingAnimFrame := false
+					for i := 0; i < e.activeCardCount; i++ {
+						if e.slots[i].state.Status == MayhemSlotStatusLoading && !curStable[i] {
+							isLoadingAnimFrame = true
+							break
+						}
+					}
+					if !isLoadingAnimFrame {
+						e.pendingRoundFrames++
+					}
+					elapsed := time.Duration(0)
+					if !e.pendingRoundStartedAt.IsZero() && ts.After(e.pendingRoundStartedAt) {
+						elapsed = ts.Sub(e.pendingRoundStartedAt)
+					}
+					timedOut := (e.pendingRoundFrames >= mayhemPendingRoundCheckMaxFrames && elapsed >= mayhemPendingRoundCheckMaxWindow) ||
+						elapsed >= mayhemPendingRoundCheckHardMaxWindow
+					if timedOut {
+						e.suspended = mayhemSuspendedRound{}
+						e.clearPendingRoundCheck()
+						updatedAny = true
+					}
 				}
 			}
 		}
@@ -1076,7 +1190,9 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 			continue
 		}
 
-		updatePrevThumbs := false
+		// 除 multiSlotSurge 拦截帧外，其余帧均正常更新 prevIconThumb/prevTitleThumb，
+		// 彻底分离相邻帧运动检测与挂起快照防污染（挂起快照防污染只靠 settled*），避免 (5.5, 18.0) 持久变化导致 curStable 死锁。
+		updatePrevThumbs := !multiSlotSurge
 
 		// 1. 已稳定槽位：检测单槽刷新（浓烟爆发或标题突变），同一帧立刻清旧（≤0.1s 硬指标）。
 		if !tr.rerolling && tr.state.Status != MayhemSlotStatusLoading {
@@ -1090,6 +1206,7 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 				tr.lastRetryAt = time.Time{}
 				tr.binarizedTried = false
 				tr.binarizedTriedFP = MayhemTitleFingerprint{}
+				tr.lastOCRBinarized = false
 				tr.lastTitleFP = MayhemTitleFingerprint{}
 				tr.state = MayhemRecognizerSlotState{
 					Slot:           i,
@@ -1101,7 +1218,6 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 					TooltipBlocked: tBlk,
 				}
 				clearedAny = true
-				updatePrevThumbs = true
 				// 实测从上一帧旧卡有效观测到本帧清旧完成的真实耗时（帧采样间隔 + 本帧处理耗时）。
 				frameElapsed := e.now().Sub(startWall)
 				if frameElapsed < 0 {
@@ -1127,12 +1243,13 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 				tr.lastRetryAt = time.Time{}
 				tr.binarizedTried = false
 				tr.binarizedTriedFP = MayhemTitleFingerprint{}
+				tr.lastOCRBinarized = false
 				ocrStrategy := mayhemOCRStrategyRawOnly
 				if frameBinarizedCalls < mayhemMaxBinarizedOCRPerFrame {
 					ocrStrategy = mayhemOCRStrategyRawThenBinarized
 				}
-				learned, binTried := e.recognizeAndUpdateSlotWithStrategy(i, in.View, slotLayout, false, ts, ocrStrategy)
-				if binTried {
+				learned, binCalled := e.recognizeAndUpdateSlotWithStrategy(i, in.View, slotLayout, false, ts, ocrStrategy)
+				if binCalled {
 					frameBinarizedCalls++
 				}
 				if learned != nil {
@@ -1143,10 +1260,9 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 				}
 				tr.captureSettledSnapshot(iconThumb, iconOK, titleThumb, titleOK)
 				updatedAny = true
-				updatePrevThumbs = true
 			} else if !multiSlotSurge && tr.state.Status == MayhemSlotStatusUnknown && !tr.state.TooltipBlocked && !tBlk && curStable[i] {
 				// 非 Tooltip 遮挡的 unknown 槽：按 250ms 间隔自动重试，单槽总重试次数硬性封顶 UnknownMaxRetries（默认 5 次）；
-				// 画面微变最多提前跳过 1 次 250ms 冷却但共用同一上限，且重试帧单槽严格仅跑 1 次 OCR 控制单帧耗时。
+				// 画面微变最多提前跳过 1 次 250ms 冷却但共用同一上限，静止重试按奇偶交替 BinarizedOnly / RawOnly（单槽严格仅 1 次 OCR）。
 				maxRetries := e.engineCfg.UnknownMaxRetries
 				retryInterval := e.engineCfg.UnknownRetryInterval
 				if retryInterval <= 0 {
@@ -1167,13 +1283,17 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 					}
 					fpChanged := !tr.binarizedTried || !tr.binarizedTriedFP.Valid ||
 						(curRetryFP.Valid && MayhemTitleFingerprintDistance(curRetryFP, tr.binarizedTriedFP) > 8)
-					if fpChanged {
-						if _, hasBin := e.ocr.(MayhemBinarizedTitleOCR); hasBin {
+					if _, hasBin := e.ocr.(MayhemBinarizedTitleOCR); hasBin {
+						// 尚未无报错完成二值化或标题指纹明显变化时优先补试 BinarizedOnly；
+						// 静止帧已无报错跑过二值化时按奇偶交替使用 RawOnly / BinarizedOnly，避免永久放弃二值化。
+						if fpChanged || !tr.lastOCRBinarized {
 							retryStrategy = mayhemOCRStrategyBinarizedOnly
+						} else {
+							retryStrategy = mayhemOCRStrategyRawOnly
 						}
 					}
-					learned, binTried := e.recognizeAndUpdateSlotWithStrategy(i, in.View, slotLayout, false, ts, retryStrategy)
-					if binTried {
+					learned, binCalled := e.recognizeAndUpdateSlotWithStrategy(i, in.View, slotLayout, false, ts, retryStrategy)
+					if binCalled {
 						frameBinarizedCalls++
 					}
 					if learned != nil {
@@ -1185,11 +1305,9 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 					}
 				}
 				tr.captureSettledSnapshot(iconThumb, iconOK, titleThumb, titleOK)
-				updatePrevThumbs = true
 			} else if !multiSlotSurge && curStable[i] {
-				// 仅在稳态帧更新 prevIconThumb/prevTitleThumb 与稳态基准快照；非稳态淡出过渡帧严禁覆写，防止污染挂起快照。
+				// 仅在稳态帧更新 settled* 基准快照；非稳态帧仅更新 prev* 供下一帧收敛稳态，绝不污染挂起稳态快照。
 				tr.captureSettledSnapshot(iconThumb, iconOK, titleThumb, titleOK)
-				updatePrevThumbs = true
 			}
 		} else {
 			// 2. 正在刷新/加载中的槽位：判定动画停稳，连续稳态后只重识该槽（≤0.25s 出新）。
@@ -1204,8 +1322,8 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 					if frameBinarizedCalls < mayhemMaxBinarizedOCRPerFrame {
 						ocrStrategy = mayhemOCRStrategyRawThenBinarized
 					}
-					learned, binTried := e.recognizeAndUpdateSlotWithStrategy(i, in.View, slotLayout, tBlk, ts, ocrStrategy)
-					if binTried {
+					learned, binCalled := e.recognizeAndUpdateSlotWithStrategy(i, in.View, slotLayout, tBlk, ts, ocrStrategy)
+					if binCalled {
 						frameBinarizedCalls++
 					}
 					if learned != nil {
@@ -1230,7 +1348,6 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 				tr.stableStreak = 0
 				tr.stabilizedAt = time.Time{}
 			}
-			updatePrevThumbs = true
 		}
 
 		if updatePrevThumbs {
@@ -1248,6 +1365,34 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 
 	e.lastFrameAt = ts
 	e.appendLearnedTitleCache(learnedCacheEntries, out)
+
+	if e.pendingRoundCheck {
+		// uncertain 复核尚未落定前不向 Hub 推旧轮的 loading 或灰区中间态，避免闪现上一轮旧卡。
+		return
+	}
+
+	if !e.appearEmitted {
+		// pendingRoundCheck 在本帧刚落定：单槽真重随走 reroll，其余（resume/advance/timeout）补发真正的 appear 首帧。
+		e.appearEmitted = true
+		if clearedAny {
+			out.StateEvents = append(out.StateEvents, e.buildStateEvent(true, MayhemTriggerReroll, clearMs, rerollReadyMs))
+			if rerollReadyAny {
+				out.DiagEvents = append(out.DiagEvents, e.buildRoundDiagEvent(MayhemTriggerReroll, clearMs, rerollReadyMs))
+				e.roundObserved = true
+			}
+			return
+		}
+		readyMs := int64(0)
+		if e.anySlotReady() && !e.appearFirstAt.IsZero() && ts.After(e.appearFirstAt) {
+			readyMs = ts.Sub(e.appearFirstAt).Milliseconds()
+		}
+		out.StateEvents = append(out.StateEvents, e.buildStateEvent(true, MayhemTriggerAppear, 0, readyMs))
+		if e.allSlotsSettled() && !e.roundObserved {
+			out.DiagEvents = append(out.DiagEvents, e.buildRoundDiagEvent(MayhemTriggerAppear, 0, readyMs))
+			e.roundObserved = true
+		}
+		return
+	}
 
 	if clearedAny && rerollReadyAny {
 		// 并发场景：同一帧中一槽刚触发刷新清旧、另一槽刚停稳出新，同时携带 clearMs 与 readyMs 且补发观察日志。
@@ -1319,18 +1464,23 @@ func (e *MayhemRecognizerEngine) recognizeAndUpdateSlotWithStrategy(
 		tr.lastRetryAt = time.Time{}
 		tr.binarizedTried = false
 		tr.binarizedTriedFP = MayhemTitleFingerprint{}
+		tr.lastOCRBinarized = false
 	} else if rec.Status == MayhemSlotStatusUnknown && !rec.TooltipBlocked {
 		tr.lastRetryAt = ts
 		if rec.BinarizedTried {
+			// 仅在二值化 OCR 无报错完成时才置 binarizedTried=true；超时或报错时不置位以保留优先二值化重试机会。
 			tr.binarizedTried = true
 			tr.binarizedTriedFP = rec.TitleFP
+			tr.lastOCRBinarized = true
+		} else {
+			tr.lastOCRBinarized = false
 		}
 	}
 	if rec.TitleFP.Valid {
 		tr.lastTitleFP = rec.TitleFP
 	}
 	e.metrics.RecordHit(rec.Method)
-	return rec.LearnedTitleCache, rec.BinarizedTried
+	return rec.LearnedTitleCache, rec.BinarizedCalled
 }
 
 func (e *MayhemRecognizerEngine) appendLearnedTitleCache(entries []MayhemTitleCacheEntry, out *MayhemStepOutput) {
@@ -1358,6 +1508,15 @@ func (e *MayhemRecognizerEngine) snapshotSlotThumbs(view MayhemPixelView, layout
 			e.slots[i].prevTooltipBlk = tooltipBlocked[i]
 		}
 	}
+}
+
+func (e *MayhemRecognizerEngine) anySlotReady() bool {
+	for i := 0; i < e.activeCardCount; i++ {
+		if e.slots[i].state.Status == MayhemSlotStatusReady {
+			return true
+		}
+	}
+	return false
 }
 
 func (e *MayhemRecognizerEngine) allSlotsSettled() bool {

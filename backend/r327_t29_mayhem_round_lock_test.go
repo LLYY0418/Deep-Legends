@@ -374,15 +374,19 @@ func r327CloneModifySlotROIs(
 }
 
 type r327ScriptedSlotOCR struct {
-	mu           sync.Mutex
-	available    bool
-	layout       MayhemPanelLayout
-	slotTexts    map[int]string
-	failCounts   map[int]int
-	binTexts     map[int]string
-	totalCalls   int
-	binCalls     int
-	callsPerSlot [4]int
+	mu            sync.Mutex
+	available     bool
+	layout        MayhemPanelLayout
+	slotTexts     map[int]string
+	failCounts    map[int]int
+	binTexts      map[int]string
+	binFailCounts map[int]int
+	binErrCounts  map[int]int
+	binErr        error
+	totalCalls    int
+	binCalls      int
+	callsPerSlot  [4]int
+	callKinds     []string // 记录按时间顺序触发的 "raw" / "bin" 调用序列
 }
 
 func (o *r327ScriptedSlotOCR) Available() bool {
@@ -405,6 +409,7 @@ func (o *r327ScriptedSlotOCR) RecognizeTitle(_ MayhemPixelView, rect image.Recta
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	o.totalCalls++
+	o.callKinds = append(o.callKinds, "raw")
 	idx := o.slotForRectLocked(rect)
 	if idx >= 0 && idx < len(o.callsPerSlot) {
 		o.callsPerSlot[idx]++
@@ -423,13 +428,32 @@ func (o *r327ScriptedSlotOCR) RecognizeTitleBinarized(_ MayhemPixelView, rect im
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	o.binCalls++
+	o.callKinds = append(o.callKinds, "bin")
 	idx := o.slotForRectLocked(rect)
 	if idx >= 0 {
+		if rem := o.binErrCounts[idx]; rem > 0 {
+			o.binErrCounts[idx] = rem - 1
+			err := o.binErr
+			if err == nil {
+				err = context.DeadlineExceeded
+			}
+			return MayhemOCRResult{}, err
+		}
+		if rem := o.binFailCounts[idx]; rem > 0 {
+			o.binFailCounts[idx] = rem - 1
+			return MayhemOCRResult{}, nil
+		}
 		if txt, ok := o.binTexts[idx]; ok && txt != "" {
 			return MayhemOCRResult{Text: txt, Confidence: 0.93}, nil
 		}
 	}
 	return MayhemOCRResult{}, nil
+}
+
+func (o *r327ScriptedSlotOCR) snapshotCallKinds() []string {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return append([]string(nil), o.callKinds...)
 }
 
 func (o *r327ScriptedSlotOCR) setLayoutAndTexts(layout MayhemPanelLayout, texts map[int]string) {
@@ -871,18 +895,18 @@ func TestR327T29EngineRoundSuspendAdvanceAndUncertainGuard(t *testing.T) {
 		eng.ProcessFrame(MayhemFrameInput{View: emptyView, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(160 * time.Millisecond)})
 		eng.ProcessFrame(MayhemFrameInput{View: emptyView, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(240 * time.Millisecond)})
 
-		// 展开两帧互不相同（iconMAD > StableIconMAD），enterActive 时判据不确定 -> 宁可不自增！
+		// 展开两帧互不相同（iconMAD > StableIconMAD），enterActive 时判据不确定 -> 宁可不自增且不向 Hub 推送旧轮 loading！
 		eng.ProcessFrame(MayhemFrameInput{View: animFrameA, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(400 * time.Millisecond)})
 		outUncertain := eng.ProcessFrame(MayhemFrameInput{View: r2Stable, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(480 * time.Millisecond)})
-		if eng.CompletedRounds() != 0 || eng.CurrentRound() != 1 || len(outUncertain.StateEvents) != 1 || outUncertain.StateEvents[0].Round != 1 {
-			t.Fatalf("uncertain animation frame must not prematurely increment round: completed=%d current=%d events=%+v",
+		if eng.CompletedRounds() != 0 || eng.CurrentRound() != 1 || len(outUncertain.StateEvents) != 0 {
+			t.Fatalf("uncertain animation frame must not increment round or emit stale round loading: completed=%d current=%d events=%+v",
 				eng.CompletedRounds(), eng.CurrentRound(), outUncertain.StateEvents)
 		}
 
-		// 下一帧 r2Stable 停稳 -> 确认是不同卡组，安全推进到第 2 轮并下发更新事件。
+		// 下一帧 r2Stable 停稳 -> 确认是不同卡组，安全推进到第 2 轮并补发第 2 轮 appear 首帧。
 		outConfirmed := eng.ProcessFrame(MayhemFrameInput{View: r2Stable, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(560 * time.Millisecond)})
-		if eng.CompletedRounds() != 1 || eng.CurrentRound() != 2 || len(outConfirmed.StateEvents) != 1 || outConfirmed.StateEvents[0].Round != 2 {
-			t.Fatalf("stable new deck should advance to round 2: completed=%d current=%d events=%+v",
+		if eng.CompletedRounds() != 1 || eng.CurrentRound() != 2 || len(outConfirmed.StateEvents) != 1 || outConfirmed.StateEvents[0].Round != 2 || outConfirmed.StateEvents[0].Trigger != MayhemTriggerAppear {
+			t.Fatalf("stable new deck should advance to round 2 with appear: completed=%d current=%d events=%+v",
 				eng.CompletedRounds(), eng.CurrentRound(), outConfirmed.StateEvents)
 		}
 	})
@@ -1184,9 +1208,13 @@ func TestR327T29UnknownRetryIntervalCapAndMicroChangeRecovery(t *testing.T) {
 	panelView := r327BuildCardsPanelFrame(rect, MayhemRaritySilver, []int64{2018, 2064, 1087}, iconOverride, nil)
 
 	t.Run("RecoversOnSecondRetryWith250msInterval", func(t *testing.T) {
-		ocr := &r327ScriptedSlotOCR{available: true}
+		ocr := &r327ScriptedSlotOCR{
+			available:     true,
+			binTexts:      map[int]string{1: "快步"},
+			binFailCounts: map[int]int{1: 1}, // 初识二值化空返回，第 2 次重试（交替至二值化）成功
+		}
 		ocr.setLayoutAndTexts(lay3, map[int]string{1: "快步"})
-		// 首次 + 第 1 次重试失败，第 2 次重试成功。
+		// 初识与第 1 次重试（RawOnly）均失败，第 2 次重试（BinarizedOnly）成功。
 		ocr.setFailCount(1, 2)
 
 		engCfg := DefaultMayhemEngineConfig()
@@ -1194,14 +1222,14 @@ func TestR327T29UnknownRetryIntervalCapAndMicroChangeRecovery(t *testing.T) {
 		eng := NewMayhemRecognizerEngine(NewMayhemCatalogMatcher(catalog, nil), NewMayhemTitleCache(32), ocr, nil, nil, &engCfg)
 		eng.HandleCommand(MayhemRecognizerCommand{Cmd: MayhemCmdStart, Seq: 1, Settings: &MayhemRecognizerSettings{AugmentCards: true}})
 
-		// 出现 2 帧：slot 1 首帧 OCR 失败 -> unknown（calls=1）。
+		// 出现 2 帧：slot 1 首帧 Raw+Bin 均失败 -> unknown（raw=1, bin=1）。
 		eng.ProcessFrame(MayhemFrameInput{View: panelView, GameRect: rect, DPIScale: 1.0, Timestamp: t0})
 		outAppear := eng.ProcessFrame(MayhemFrameInput{View: panelView, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(80 * time.Millisecond)})
 		if len(outAppear.StateEvents) != 1 || outAppear.StateEvents[0].Slots[1].Status != MayhemSlotStatusUnknown {
 			t.Fatalf("expected slot 1 initial unknown, got %+v", outAppear.StateEvents)
 		}
 		if ocr.snapshotTotalCalls() != 1 {
-			t.Fatalf("expected 1 OCR call on appear, got %d", ocr.snapshotTotalCalls())
+			t.Fatalf("expected 1 raw OCR call on appear, got %d", ocr.snapshotTotalCalls())
 		}
 
 		// 未满 250ms（+160ms, +240ms）：不触发重试。
@@ -1211,16 +1239,19 @@ func TestR327T29UnknownRetryIntervalCapAndMicroChangeRecovery(t *testing.T) {
 			t.Fatalf("should not retry before 250ms elapsed, calls=%d", ocr.snapshotTotalCalls())
 		}
 
-		// 满 250ms（t0+330ms）：第 1 次重试（仍失败 -> calls=2，不发射多余状态事件）。
+		// 满 250ms（t0+330ms）：第 1 次重试走 RawOnly（仍失败 -> raw=2, bin=1，不发射多余状态事件）。
 		outRetry1 := eng.ProcessFrame(MayhemFrameInput{View: panelView, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(330 * time.Millisecond)})
 		if ocr.snapshotTotalCalls() != 2 || len(outRetry1.StateEvents) != 0 {
 			t.Fatalf("retry #1 should run once and stay quiet on failure: calls=%d events=%+v", ocr.snapshotTotalCalls(), outRetry1.StateEvents)
 		}
 
-		// 再满 250ms（t0+580ms）：第 2 次重试成功 -> slot 1 转 ready(2064) 并立刻发出 MayhemTriggerUpdate 状态与诊断事件！
+		// 再满 250ms（t0+580ms）：第 2 次重试交替走 BinarizedOnly 成功 -> slot 1 转 ready(2064) 并立刻发出 MayhemTriggerUpdate！
 		outRetry2 := eng.ProcessFrame(MayhemFrameInput{View: panelView, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(580 * time.Millisecond)})
-		if ocr.snapshotTotalCalls() != 3 {
-			t.Fatalf("expected 3 total OCR calls after 2nd retry, got %d", ocr.snapshotTotalCalls())
+		ocr.mu.Lock()
+		gotRaw, gotBin := ocr.totalCalls, ocr.binCalls
+		ocr.mu.Unlock()
+		if gotRaw != 2 || gotBin != 2 {
+			t.Fatalf("expected raw=2 bin=2 after alternating 2nd retry, got raw=%d bin=%d", gotRaw, gotBin)
 		}
 		if len(outRetry2.StateEvents) != 1 || outRetry2.StateEvents[0].Trigger != MayhemTriggerUpdate ||
 			outRetry2.StateEvents[0].Slots[1].Status != MayhemSlotStatusReady || outRetry2.StateEvents[0].Slots[1].AugmentID != 2064 {
@@ -1247,8 +1278,8 @@ func TestR327T29UnknownRetryIntervalCapAndMicroChangeRecovery(t *testing.T) {
 		eng.ProcessFrame(MayhemFrameInput{View: panelView, GameRect: rect, DPIScale: 1.0, Timestamp: t0})
 		eng.ProcessFrame(MayhemFrameInput{View: panelView, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(80 * time.Millisecond)})
 
-		// 持续推进 20 次 300ms 静止帧（共 6 秒），严格最多只重试 5 次（含首次共 6 次 OCR），
-		// 且静止帧重试不再每次重复跑二值化（仅初识跑 1 次二值化，静止重试单槽严格 1 次 OCR）。
+		// 持续推进 20 次 300ms 静止帧（共 6 秒），严格最多只重试 5 次（初识 2 次 + 5 次重试每次严格 1 次 = 总 7 次），
+		// 且静止重试按奇偶交替使用 RawOnly / BinarizedOnly（raw=1+3=4, bin=1+2=3）。
 		for k := 1; k <= 20; k++ {
 			eng.ProcessFrame(MayhemFrameInput{
 				View:      panelView,
@@ -1257,14 +1288,11 @@ func TestR327T29UnknownRetryIntervalCapAndMicroChangeRecovery(t *testing.T) {
 				Timestamp: t0.Add(80*time.Millisecond + time.Duration(k)*300*time.Millisecond),
 			})
 		}
-		if got := ocr.snapshotTotalCalls(); got != 6 {
-			t.Fatalf("expected exactly 1 initial + 5 retries = 6 OCR calls, got %d", got)
-		}
 		ocr.mu.Lock()
-		gotBin := ocr.binCalls
+		gotRaw, gotBin := ocr.totalCalls, ocr.binCalls
 		ocr.mu.Unlock()
-		if gotBin != 1 {
-			t.Fatalf("static retries must NOT repeat binarized OCR every attempt: got binCalls=%d, want 1", gotBin)
+		if gotRaw != 4 || gotBin != 3 || gotRaw+gotBin != 7 {
+			t.Fatalf("expected initial(raw+bin) + 5 alternating retries (raw=4, bin=3, total=7), got raw=%d bin=%d", gotRaw, gotBin)
 		}
 	})
 
@@ -1299,11 +1327,8 @@ func TestR327T29UnknownRetryIntervalCapAndMicroChangeRecovery(t *testing.T) {
 		rawCalls := ocr.totalCalls
 		binCalls := ocr.binCalls
 		ocr.mu.Unlock()
-		if rawCalls != 6 {
-			t.Fatalf("micro-change must NOT double retry cap: got rawCalls=%d (want 1 initial + 5 retries = 6)", rawCalls)
-		}
-		if binCalls > 1 {
-			t.Fatalf("same-title jitter retry must not repeat binarized OCR: got binCalls=%d", binCalls)
+		if rawCalls != 4 || binCalls != 3 || rawCalls+binCalls != 7 {
+			t.Fatalf("micro-change must NOT exceed 5 alternating retries: got rawCalls=%d binCalls=%d (want 4/3)", rawCalls, binCalls)
 		}
 	})
 
@@ -1821,11 +1846,12 @@ func TestR327T29FadeOutFramesGrayZoneAndRarityPriority(t *testing.T) {
 		eng.ProcessFrame(MayhemFrameInput{View: emptyView, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(160 * time.Millisecond)})
 		eng.ProcessFrame(MayhemFrameInput{View: emptyView, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(240 * time.Millisecond)})
 
-		// 展开连续 2 帧均为灰区稳定帧（iconMAD≈13，落在 (10,18) 灰区，且无明确标题不同）：绝不得计为不匹配进而误增轮次！
+		// 展开连续 2 帧均为灰区稳定帧（iconMAD≈13，落在 (10,18) 灰区，且无明确标题不同）：
+		// 绝不得计为不匹配进而误增轮次，且 uncertain 期间不向 Hub 推旧轮 loading。
 		eng.ProcessFrame(MayhemFrameInput{View: grayZoneView, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(400 * time.Millisecond)})
 		out := eng.ProcessFrame(MayhemFrameInput{View: grayZoneView, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(480 * time.Millisecond)})
-		if eng.CompletedRounds() != 0 || eng.CurrentRound() != 1 || len(out.StateEvents) != 1 || out.StateEvents[0].Round != 1 {
-			t.Fatalf("gray-zone frame (iconMAD~13) must NOT increment round: completed=%d current=%d events=%+v",
+		if eng.CompletedRounds() != 0 || eng.CurrentRound() != 1 || len(out.StateEvents) != 0 {
+			t.Fatalf("gray-zone frame (iconMAD~13) must NOT increment round or emit old loading: completed=%d current=%d events=%+v",
 				eng.CompletedRounds(), eng.CurrentRound(), out.StateEvents)
 		}
 	})
@@ -1970,9 +1996,12 @@ func TestR327T29PendingRoundCheckRerollCancelTimeoutAndResumeRestore(t *testing.
 		eng.ProcessFrame(MayhemFrameInput{View: emptyView, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(160 * time.Millisecond)})
 		eng.ProcessFrame(MayhemFrameInput{View: emptyView, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(240 * time.Millisecond)})
 
-		// 展开进入灰区：enterActive 返回 uncertain，置 pendingRoundCheck=true，各槽处于稳态 unknown。
+		// 展开进入灰区：enterActive 返回 uncertain，置 pendingRoundCheck=true，首帧把原 ready 槽保留成 loading；
+		// 连续 2 帧灰区停稳后落成非 loading，随后在活跃期单点重随槽 0 必须取消 pendingRoundCheck。
 		eng.ProcessFrame(MayhemFrameInput{View: grayZoneView, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(400 * time.Millisecond)})
 		eng.ProcessFrame(MayhemFrameInput{View: grayZoneView, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(480 * time.Millisecond)})
+		eng.ProcessFrame(MayhemFrameInput{View: grayZoneView, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(560 * time.Millisecond)})
+		eng.ProcessFrame(MayhemFrameInput{View: grayZoneView, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(640 * time.Millisecond)})
 		eng.mu.Lock()
 		pendingBeforeReroll := eng.pendingRoundCheck
 		eng.mu.Unlock()
@@ -1981,10 +2010,10 @@ func TestR327T29PendingRoundCheckRerollCancelTimeoutAndResumeRestore(t *testing.
 		}
 
 		// 在活跃期先后重随槽 0 与槽 1（换出 2 张与收起前完全不同的新卡）：
-		// 第 1 次单槽重随必须立刻取消 pendingRoundCheck，后续即使有 2 张卡不同也绝不得在活跃期中途自增轮次！
+		// 第 1 次单槽真重随必须立刻取消 pendingRoundCheck，后续即使有 2 张卡不同也绝不得在活跃期中途自增轮次！
 		reroll0View := r327BuildCardsPanelFrame(rect, MayhemRaritySilver, []int64{2101, 1102, 1103}, map[int64][]byte{1102: sharedIcon, 1103: sharedIcon}, nil)
 		reroll0View = r327CloneModifySlotROIs(reroll0View, lay3, []int{1, 2}, -13, 0, true)
-		outReroll0 := eng.ProcessFrame(MayhemFrameInput{View: reroll0View, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(560 * time.Millisecond)})
+		outReroll0 := eng.ProcessFrame(MayhemFrameInput{View: reroll0View, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(720 * time.Millisecond)})
 		if len(outReroll0.StateEvents) != 1 || outReroll0.StateEvents[0].Trigger != MayhemTriggerReroll || outReroll0.StateEvents[0].Round != 1 {
 			t.Fatalf("expected round 1 reroll on slot 0, got %+v", outReroll0.StateEvents)
 		}
@@ -1997,12 +2026,12 @@ func TestR327T29PendingRoundCheckRerollCancelTimeoutAndResumeRestore(t *testing.
 		}
 
 		// 槽 0 停稳后再重随槽 1 为 2102，轮次全程稳定为 1。
-		eng.ProcessFrame(MayhemFrameInput{View: reroll0View, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(640 * time.Millisecond)})
-		eng.ProcessFrame(MayhemFrameInput{View: reroll0View, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(720 * time.Millisecond)})
+		eng.ProcessFrame(MayhemFrameInput{View: reroll0View, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(800 * time.Millisecond)})
+		eng.ProcessFrame(MayhemFrameInput{View: reroll0View, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(880 * time.Millisecond)})
 		reroll01View := r327BuildCardsPanelFrame(rect, MayhemRaritySilver, []int64{2101, 2102, 1103}, map[int64][]byte{1103: sharedIcon}, nil)
-		eng.ProcessFrame(MayhemFrameInput{View: reroll01View, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(800 * time.Millisecond)})
-		eng.ProcessFrame(MayhemFrameInput{View: reroll01View, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(880 * time.Millisecond)})
 		eng.ProcessFrame(MayhemFrameInput{View: reroll01View, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(960 * time.Millisecond)})
+		eng.ProcessFrame(MayhemFrameInput{View: reroll01View, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(1040 * time.Millisecond)})
+		eng.ProcessFrame(MayhemFrameInput{View: reroll01View, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(1120 * time.Millisecond)})
 		if eng.CompletedRounds() != 0 || eng.CurrentRound() != 1 {
 			t.Fatalf("active-phase rerolls after pendingRoundCheck must stay on round 1: completed=%d current=%d",
 				eng.CompletedRounds(), eng.CurrentRound())
@@ -2020,11 +2049,12 @@ func TestR327T29PendingRoundCheckRerollCancelTimeoutAndResumeRestore(t *testing.
 		eng.ProcessFrame(MayhemFrameInput{View: emptyView, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(160 * time.Millisecond)})
 		eng.ProcessFrame(MayhemFrameInput{View: emptyView, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(240 * time.Millisecond)})
 
-		// 展开进入灰区 -> 连续推进超过最大复核帧数（6 帧）。
+		// 展开进入灰区 -> 连续推进达到 >=12 帧且 >=1000ms（80ms*13=1040ms）后超时落定在当前轮并补发 appear。
 		eng.ProcessFrame(MayhemFrameInput{View: grayZoneView, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(400 * time.Millisecond)})
 		eng.ProcessFrame(MayhemFrameInput{View: grayZoneView, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(480 * time.Millisecond)})
-		for k := 1; k <= mayhemPendingRoundCheckMaxFrames; k++ {
-			eng.ProcessFrame(MayhemFrameInput{
+		var lastOut MayhemStepOutput
+		for k := 1; k <= mayhemPendingRoundCheckMaxFrames+1; k++ {
+			lastOut = eng.ProcessFrame(MayhemFrameInput{
 				View:      grayZoneView,
 				GameRect:  rect,
 				DPIScale:  1.0,
@@ -2038,6 +2068,9 @@ func TestR327T29PendingRoundCheckRerollCancelTimeoutAndResumeRestore(t *testing.
 		if stillPending || stillSuspended || eng.CompletedRounds() != 0 || eng.CurrentRound() != 1 {
 			t.Fatalf("pendingRoundCheck must time out and settle in round 1: pending=%v suspended=%v completed=%d current=%d",
 				stillPending, stillSuspended, eng.CompletedRounds(), eng.CurrentRound())
+		}
+		if len(lastOut.StateEvents) != 1 || lastOut.StateEvents[0].Trigger != MayhemTriggerAppear || lastOut.StateEvents[0].Round != 1 {
+			t.Fatalf("timeout settlement must emit deferred round 1 appear event, got %+v", lastOut.StateEvents)
 		}
 	})
 
@@ -2060,19 +2093,20 @@ func TestR327T29PendingRoundCheckRerollCancelTimeoutAndResumeRestore(t *testing.
 		eng.ProcessFrame(MayhemFrameInput{View: emptyView, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(160 * time.Millisecond)})
 		eng.ProcessFrame(MayhemFrameInput{View: emptyView, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(240 * time.Millisecond)})
 
-		// 展开时先来两帧不同亮度淡入过渡帧（互相不稳且落在灰区）：enterActive 判 uncertain，3 槽均为 loading，pendingRoundCheck=true。
+		// 展开时先来两帧不同亮度淡入过渡帧（互相不稳且落在灰区）：enterActive 判 uncertain，
+		// 3 槽保留为 loading 且 uncertain 期间不向 Hub 推送旧轮 loading。
 		fadeIn1 := r327CloneModifySlotROIs(r1View, lay3, []int{0, 1, 2}, -20, 0, true)
 		fadeIn2 := r327CloneModifySlotROIs(r1View, lay3, []int{0, 1, 2}, -12, 0, true)
 		eng.ProcessFrame(MayhemFrameInput{View: fadeIn1, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(400 * time.Millisecond)})
 		outEnter := eng.ProcessFrame(MayhemFrameInput{View: fadeIn2, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(480 * time.Millisecond)})
-		if len(outEnter.StateEvents) != 1 || outEnter.StateEvents[0].Round != 1 || outEnter.StateEvents[0].Slots[0].Status != MayhemSlotStatusLoading {
-			t.Fatalf("expected loading slots during fade-in uncertain enterActive, got %+v", outEnter.StateEvents)
+		if len(outEnter.StateEvents) != 0 {
+			t.Fatalf("uncertain fade-in enterActive must suppress stale round loading event, got %+v", outEnter.StateEvents)
 		}
 
-		// 第 3 帧淡入结束恢复清晰原卡组 -> pendingRoundCheck 命中 resume，直接恢复 3 个原 ready 槽且零额外 OCR！
+		// 第 3 帧淡入结束恢复清晰原卡组 -> pendingRoundCheck 命中 resume，直接恢复 3 个原 ready 槽、补发 appear 且零额外 OCR！
 		outResume := eng.ProcessFrame(MayhemFrameInput{View: r1View, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(560 * time.Millisecond)})
-		if len(outResume.StateEvents) != 1 || outResume.StateEvents[0].Trigger != MayhemTriggerUpdate || outResume.StateEvents[0].Round != 1 {
-			t.Fatalf("expected update event restoring ready slots on pending resume, got %+v", outResume.StateEvents)
+		if len(outResume.StateEvents) != 1 || outResume.StateEvents[0].Trigger != MayhemTriggerAppear || outResume.StateEvents[0].Round != 1 {
+			t.Fatalf("expected deferred appear event restoring ready slots on pending resume, got %+v", outResume.StateEvents)
 		}
 		wantIDs := []int64{1101, 1102, 1103}
 		for i, wantID := range wantIDs {
@@ -2422,5 +2456,696 @@ func TestR327T29LegacyDirtyTitleCacheCleanupAndMinIDFilter(t *testing.T) {
 	res := matcher.RecognizeSlot(viewDirty, lay3.Slots[0], MayhemRaritySilver, false, cache, &r327ScriptedSlotOCR{available: false})
 	if res.Status != MayhemSlotStatusUnknown || res.AugmentID != 0 {
 		t.Fatalf("RecognizeSlot strict cache fallback must never return Arena ID<1000, got %+v", res)
+	}
+}
+
+// TestR327T29HubDeckAnchorRoundAndResultFallback 验收 D6 兜底（A）：Hub 按局内已展示卡组锚定轮次与锁定结果。
+// 覆盖：收起展开引擎轮次 +1 卡组相同保持原轮次和结果；重随改一张保持同轮且仅更新那张卡；
+// 三张全换当作新一轮；4 张卡按 N-1 (>=3) 处理；unknown 和 ID<1000 不参与匹配；对局结束/换局清空记录。
+func TestR327T29HubDeckAnchorRoundAndResultFallback(t *testing.T) {
+	a := r175App(t)
+	a.SetMayhemInGameOverlayEmit(true)
+
+	hero := &mayhemInGameHeroData{
+		ChampionID:      61,
+		Patch:           "16.24",
+		ChampionWinRate: 0.500,
+		AugmentNames: map[int64]string{
+			1101: "卡一", 1102: "卡二", 1103: "卡三", 1104: "卡四",
+			1203: "改三", 1204: "改四",
+			2101: "新甲", 2102: "新乙", 2103: "新丙", 2104: "新丁",
+		},
+		Stages: map[int]map[int64]mayhemInGameAugmentStat{
+			1: {
+				1101: {Tier: "B", WinRate: 0.490, PickRate: 0.05, StageRank: 40, StageTotal: 100, Games: 1200},
+				1102: {Tier: "A", WinRate: 0.520, PickRate: 0.06, StageRank: 15, StageTotal: 100, Games: 1500},
+				1103: {Tier: "B", WinRate: 0.480, PickRate: 0.04, StageRank: 55, StageTotal: 100, Games: 1100},
+				1104: {Tier: "C", WinRate: 0.460, PickRate: 0.03, StageRank: 80, StageTotal: 100, Games: 1000},
+				1203: {Tier: "OP", WinRate: 0.568, PickRate: 0.09, StageRank: 1, StageTotal: 100, Games: 2200},
+				1204: {Tier: "S", WinRate: 0.548, PickRate: 0.07, StageRank: 4, StageTotal: 100, Games: 1800},
+			},
+			2: {
+				1101: {Tier: "OP", WinRate: 0.590, PickRate: 0.11, StageRank: 1, StageTotal: 100, Games: 3000},
+				1102: {Tier: "C", WinRate: 0.450, PickRate: 0.03, StageRank: 85, StageTotal: 100, Games: 2000},
+				1103: {Tier: "A", WinRate: 0.530, PickRate: 0.07, StageRank: 12, StageTotal: 100, Games: 2100},
+				1104: {Tier: "B", WinRate: 0.495, PickRate: 0.05, StageRank: 42, StageTotal: 100, Games: 1600},
+				1203: {Tier: "B", WinRate: 0.470, PickRate: 0.04, StageRank: 66, StageTotal: 100, Games: 1400},
+				1204: {Tier: "B", WinRate: 0.475, PickRate: 0.04, StageRank: 60, StageTotal: 100, Games: 1300},
+				2101: {Tier: "S", WinRate: 0.555, PickRate: 0.08, StageRank: 3, StageTotal: 100, Games: 2500},
+				2102: {Tier: "B", WinRate: 0.495, PickRate: 0.05, StageRank: 45, StageTotal: 100, Games: 1900},
+				2103: {Tier: "A", WinRate: 0.518, PickRate: 0.06, StageRank: 18, StageTotal: 100, Games: 1700},
+				2104: {Tier: "C", WinRate: 0.462, PickRate: 0.03, StageRank: 78, StageTotal: 100, Games: 1200},
+			},
+		},
+		Styles: []MayhemStyle{},
+	}
+
+	hub := a.mayhemOverlayHub()
+	hub.mu.Lock()
+	hub.loadInGameHeroFn = func(context.Context, int) (*mayhemInGameHeroData, error) { return hero, nil }
+	hub.probeGameWindow = func() (MayhemGameWindow, bool) {
+		return MayhemGameWindow{
+			Found:         true,
+			Visible:       true,
+			Foreground:    true,
+			ScaleFactor:   1.0,
+			ClientRect:    MayhemWindowRect{X: 0, Y: 0, W: 1920, H: 1080},
+			ClientRectDip: MayhemWindowRect{X: 0, Y: 0, W: 1920, H: 1080},
+		}, true
+	}
+	hub.mu.Unlock()
+
+	sub, _, _, _, _ := hub.subscribe()
+	defer hub.unsubscribe(sub)
+
+	settings := MayhemRecognizerSettings{AugmentCards: true, RecommendBadge: true, StyleFitHint: true}
+	var seq int64
+	push := func(gameHash string, round int, cardCount int, trigger string, slots []MayhemRecognizerSlotState) MayhemOverlayInGameMessage {
+		t.Helper()
+		seq++
+		a.HandleMayhemRecognizerInGameState(MayhemInGameStateUpdate{
+			GameIDHash:  gameHash,
+			ChampionID:  61,
+			Patch:       "16.24",
+			OverlayEmit: true,
+			Settings:    settings,
+			State: MayhemRecognizerStateEvent{
+				Type:      MayhemMsgState,
+				Seq:       seq,
+				Visible:   true,
+				Trigger:   trigger,
+				Round:     round,
+				Rarity:    MayhemRarityGold,
+				CardCount: cardCount,
+				GameRect:  MayhemRecognizerRect{W: 1920, H: 1080},
+				Slots:     slots,
+			},
+		})
+		msg, ok := r327DrainLastInGameMsg(t, sub)
+		if !ok {
+			t.Fatalf("expected in-game message for seq=%d", seq)
+		}
+		return msg
+	}
+
+	// 1. 第 1 轮出现 [1101, 1102, 1103] -> 查 Stage 1（槽 1 52.0% 推荐）。
+	m1 := push("match-anchor-0001", 1, 3, MayhemTriggerAppear, []MayhemRecognizerSlotState{
+		{Slot: 0, Status: MayhemSlotStatusReady, AugmentID: 1101},
+		{Slot: 1, Status: MayhemSlotStatusReady, AugmentID: 1102},
+		{Slot: 2, Status: MayhemSlotStatusReady, AugmentID: 1103},
+	})
+	if m1.Round != 1 || m1.Cards[0].WinRate == nil || *m1.Cards[0].WinRate != 0.490 || !m1.Cards[1].Recommended {
+		t.Fatalf("initial round 1 mismatch: %+v", m1)
+	}
+
+	// 收起软隐藏，再展开时引擎误把轮次 +1 成 Round=2（甚至 Round=3），但卡组相同 -> 必须锚定回 Round=1 且结果完全不变！
+	a.HideMayhemInGameOverlay(false)
+	_ = sub.drain()
+	mExpandDrift := push("match-anchor-0001", 2, 3, MayhemTriggerAppear, []MayhemRecognizerSlotState{
+		{Slot: 0, Status: MayhemSlotStatusReady, AugmentID: 1101},
+		{Slot: 1, Status: MayhemSlotStatusReady, AugmentID: 1102},
+		{Slot: 2, Status: MayhemSlotStatusReady, AugmentID: 1103},
+	})
+	if mExpandDrift.Round != 1 || !reflect.DeepEqual(mExpandDrift.Cards, m1.Cards) {
+		t.Fatalf("expand with drifted engine round=2 must anchor back to round 1 with identical cards: got round=%d cards=%+v want=%+v",
+			mExpandDrift.Round, mExpandDrift.Cards, m1.Cards)
+	}
+
+	// 2. 重随改一张（槽 2: 1103 -> 1203，即使引擎仍给误增的 Round=2）-> 保持同一轮 Round=1，槽 0/1 指标零变化，仅槽 2 更新为 Stage 1 的 1203 并重算推荐。
+	mRerollOne := push("match-anchor-0001", 2, 3, MayhemTriggerReroll, []MayhemRecognizerSlotState{
+		{Slot: 0, Status: MayhemSlotStatusReady, AugmentID: 1101},
+		{Slot: 1, Status: MayhemSlotStatusReady, AugmentID: 1102},
+		{Slot: 2, Status: MayhemSlotStatusReady, AugmentID: 1203},
+	})
+	if mRerollOne.Round != 1 {
+		t.Fatalf("reroll 1 card (2/3 overlap) must stay on round 1, got round=%d", mRerollOne.Round)
+	}
+	if mRerollOne.Cards[0].WinRate == nil || *mRerollOne.Cards[0].WinRate != 0.490 ||
+		mRerollOne.Cards[1].WinRate == nil || *mRerollOne.Cards[1].WinRate != 0.520 {
+		t.Fatalf("unchanged cards must keep Stage 1 locked metrics, got %+v", mRerollOne.Cards)
+	}
+	if mRerollOne.Cards[2].AugmentID != 1203 || mRerollOne.Cards[2].WinRate == nil || *mRerollOne.Cards[2].WinRate != 0.568 || !mRerollOne.Cards[2].Recommended || mRerollOne.Cards[1].Recommended {
+		t.Fatalf("changed slot 2 must enrich with Stage 1 (1203 56.8%%) and take recommended badge, got %+v", mRerollOne.Cards)
+	}
+
+	// 3. unknown 槽与 ID<1000 不参与匹配：仅 1 个有效 ID（其余为 unknown 或 Arena ID 28/3）不应误命中锚定。
+	mOnlyOneValid := push("match-anchor-0001", 2, 3, MayhemTriggerAppear, []MayhemRecognizerSlotState{
+		{Slot: 0, Status: MayhemSlotStatusReady, AugmentID: 1101},
+		{Slot: 1, Status: MayhemSlotStatusUnknown, AugmentID: 0},
+		{Slot: 2, Status: MayhemSlotStatusReady, AugmentID: 28},
+	})
+	if mOnlyOneValid.Round != 2 {
+		t.Fatalf("unknown and ID<1000 slots must NOT count toward anchor overlap, expected engine round=2 got %d", mOnlyOneValid.Round)
+	}
+
+	// 4. 三张全换 [2101, 2102, 2103] -> 无匹配，当作新一轮使用引擎给的 Round=2（查 Stage 2）。
+	mNewRound := push("match-anchor-0001", 2, 3, MayhemTriggerAppear, []MayhemRecognizerSlotState{
+		{Slot: 0, Status: MayhemSlotStatusReady, AugmentID: 2101},
+		{Slot: 1, Status: MayhemSlotStatusReady, AugmentID: 2102},
+		{Slot: 2, Status: MayhemSlotStatusReady, AugmentID: 2103},
+	})
+	if mNewRound.Round != 2 || mNewRound.Cards[0].WinRate == nil || *mNewRound.Cards[0].WinRate != 0.555 || !mNewRound.Cards[0].Recommended {
+		t.Fatalf("all 3 cards changed must advance to engine round 2 with Stage 2 stats, got %+v", mNewRound)
+	}
+
+	// 5. 4 张卡按至少 N-1 (3) 张相同锚定：4/4 与 3/4 沿用第 1 轮，2/4 改两张进入新一轮。
+	a.HideMayhemInGameOverlay(true)
+	_ = sub.drain()
+	m4Init := push("match-anchor-4card", 1, 4, MayhemTriggerAppear, []MayhemRecognizerSlotState{
+		{Slot: 0, Status: MayhemSlotStatusReady, AugmentID: 1101},
+		{Slot: 1, Status: MayhemSlotStatusReady, AugmentID: 1102},
+		{Slot: 2, Status: MayhemSlotStatusReady, AugmentID: 1103},
+		{Slot: 3, Status: MayhemSlotStatusReady, AugmentID: 1104},
+	})
+	if m4Init.Round != 1 {
+		t.Fatalf("4-card initial round mismatch: %d", m4Init.Round)
+	}
+	a.HideMayhemInGameOverlay(false)
+	_ = sub.drain()
+	// 3/4 相同（仅槽 3 换 1204），引擎误报 Round=2 -> 仍沿用第 1 轮且槽 3 查 Stage 1（54.8% 推荐）。
+	m4ThreeSame := push("match-anchor-4card", 2, 4, MayhemTriggerAppear, []MayhemRecognizerSlotState{
+		{Slot: 0, Status: MayhemSlotStatusReady, AugmentID: 1101},
+		{Slot: 1, Status: MayhemSlotStatusReady, AugmentID: 1102},
+		{Slot: 2, Status: MayhemSlotStatusReady, AugmentID: 1103},
+		{Slot: 3, Status: MayhemSlotStatusReady, AugmentID: 1204},
+	})
+	if m4ThreeSame.Round != 1 || m4ThreeSame.Cards[3].WinRate == nil || *m4ThreeSame.Cards[3].WinRate != 0.548 || !m4ThreeSame.Cards[3].Recommended {
+		t.Fatalf("4-card 3/4 overlap must stay on round 1 and update slot 3 with Stage 1 stats, got round=%d cards=%+v",
+			m4ThreeSame.Round, m4ThreeSame.Cards)
+	}
+	// 2/4 相同（改了槽 0 和槽 2，重合 2 < N-1=3）-> 当作新一轮 Round=2。
+	m4TwoSame := push("match-anchor-4card", 2, 4, MayhemTriggerAppear, []MayhemRecognizerSlotState{
+		{Slot: 0, Status: MayhemSlotStatusReady, AugmentID: 2101},
+		{Slot: 1, Status: MayhemSlotStatusReady, AugmentID: 1102},
+		{Slot: 2, Status: MayhemSlotStatusReady, AugmentID: 2103},
+		{Slot: 3, Status: MayhemSlotStatusReady, AugmentID: 1204},
+	})
+	if m4TwoSame.Round != 2 {
+		t.Fatalf("4-card only 2/4 overlap (< N-1=3) must start new round 2, got round=%d", m4TwoSame.Round)
+	}
+
+	// 6. 换局（GameIDHash 切换）与对局结束（destroy=true）必须清空锚定记录。
+	mNewGame := push("match-anchor-0002", 2, 3, MayhemTriggerAppear, []MayhemRecognizerSlotState{
+		{Slot: 0, Status: MayhemSlotStatusReady, AugmentID: 1101},
+		{Slot: 1, Status: MayhemSlotStatusReady, AugmentID: 1102},
+		{Slot: 2, Status: MayhemSlotStatusReady, AugmentID: 1103},
+	})
+	if mNewGame.Round != 2 || mNewGame.Cards[0].WinRate == nil || *mNewGame.Cards[0].WinRate != 0.590 {
+		t.Fatalf("new game must clear prior deck anchors and use engine round 2 (Stage 2 59.0%%), got round=%d cards=%+v",
+			mNewGame.Round, mNewGame.Cards)
+	}
+	a.HideMayhemInGameOverlay(true)
+	_ = sub.drain()
+	hub.mu.Lock()
+	anchorsAfterDestroy := len(hub.inGameDeckAnchors)
+	hub.mu.Unlock()
+	if anchorsAfterDestroy != 0 {
+		t.Fatalf("game end destroy=true must clear inGameDeckAnchors, got %d", anchorsAfterDestroy)
+	}
+}
+
+// TestR327T29B1NoDeadlockOnPersistentMidRangeChange 复现并验收复审缺陷 B1：
+// 已落定槽出现落在 (StableIconMAD=5.5, RerollIconMAD=18.0) 的持久亮度/画面变化（如灰区恢复清晰、鼠标悬停高亮）时，
+// 除 multiSlotSurge 拦截帧外必须更新 prevIconThumb/prevTitleThumb，确保下一静止帧立刻收敛 curStable=true 恢复重试不死锁，
+// 同时收起前轻度淡出仍靠 settled* 防止污染挂起快照。
+func TestR327T29B1NoDeadlockOnPersistentMidRangeChange(t *testing.T) {
+	rect := MayhemRecognizerRect{W: 1920, H: 1080}
+	lay3, _ := ComputeMayhemLayout(rect, 3, 1.0, nil)
+	t0 := time.Date(2026, 12, 12, 14, 0, 0, 0, time.UTC)
+
+	sharedIcon := r327SynthIconVec(91001)
+	iconMap := map[int64][]byte{1101: sharedIcon, 1102: sharedIcon, 1103: sharedIcon}
+	catalog := []MayhemCatalogEntry{
+		{ID: 1101, Name: "甲卡", Rarity: MayhemRaritySilver, IconVec: sharedIcon},
+		{ID: 1102, Name: "乙卡", Rarity: MayhemRaritySilver, IconVec: sharedIcon},
+		{ID: 1103, Name: "丙卡", Rarity: MayhemRaritySilver, IconVec: sharedIcon},
+	}
+	clearView := r327BuildCardsPanelFrame(rect, MayhemRaritySilver, []int64{1101, 1102, 1103}, iconMap, nil)
+	// 偏移 -11 落在 (5.5, 18.0) 中间区间：既不满足 curStable(<=5.5) 也不触发 reroll(>=18.0)。
+	midShiftAll := r327CloneModifySlotROIs(clearView, lay3, []int{0, 1, 2}, -11, 0, false)
+	hoverSlot1 := r327CloneModifySlotROIs(clearView, lay3, []int{1}, +10, 0, false)
+
+	t.Run("GrayZoneUnknownToClearImageRecoversWithoutDeadlock", func(t *testing.T) {
+		ocr := &r327ScriptedSlotOCR{available: true}
+		ocr.setLayoutAndTexts(lay3, map[int]string{0: "", 1: "", 2: ""})
+		engCfg := DefaultMayhemEngineConfig()
+		engCfg.Now = newDeterministicRecognizerClock(t0, time.Millisecond)
+		eng := NewMayhemRecognizerEngine(NewMayhemCatalogMatcher(catalog, nil), NewMayhemTitleCache(32), ocr, nil, nil, &engCfg)
+		eng.HandleCommand(MayhemRecognizerCommand{Cmd: MayhemCmdStart, Seq: 1, Settings: &MayhemRecognizerSettings{AugmentCards: true}})
+
+		// 首轮以灰区稳定图入场，3 槽落成 unknown（prevIconThumb = midShiftAll）。
+		eng.ProcessFrame(MayhemFrameInput{View: midShiftAll, GameRect: rect, DPIScale: 1.0, Timestamp: t0})
+		outInit := eng.ProcessFrame(MayhemFrameInput{View: midShiftAll, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(80 * time.Millisecond)})
+		if len(outInit.StateEvents) != 1 || outInit.StateEvents[0].Slots[0].Status != MayhemSlotStatusUnknown {
+			t.Fatalf("expected initial unknown slots on gray frame, got %+v", outInit.StateEvents)
+		}
+
+		// 随后画面恢复清晰（相对 midShiftAll 的 iconMAD≈11，处于 (5.5, 18.0)）：
+		// 原缺陷因非稳态冻结 prevIconThumb 会永远死锁 curStable==false 永不重试；修复后第 1 帧更新 prev*，第 2 帧起即可收敛并重试恢复 ready！
+		ocr.setLayoutAndTexts(lay3, map[int]string{0: "甲卡", 1: "乙卡", 2: "丙卡"})
+		ocr.mu.Lock()
+		ocr.binTexts = map[int]string{0: "甲卡", 1: "乙卡", 2: "丙卡"}
+		ocr.mu.Unlock()
+		eng.ProcessFrame(MayhemFrameInput{View: clearView, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(160 * time.Millisecond)})
+		outRec := eng.ProcessFrame(MayhemFrameInput{View: clearView, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(420 * time.Millisecond)})
+		if len(outRec.StateEvents) != 1 || outRec.StateEvents[0].Trigger != MayhemTriggerUpdate {
+			t.Fatalf("expected unknown retry recovery after mid-range brightness shift without deadlock, got %+v", outRec.StateEvents)
+		}
+		wantIDs := []int64{1101, 1102, 1103}
+		for i, wantID := range wantIDs {
+			if sl := outRec.StateEvents[0].Slots[i]; sl.Status != MayhemSlotStatusReady || sl.AugmentID != wantID {
+				t.Fatalf("slot %d did not recover from mid-range shift: got %+v want %d", i, sl, wantID)
+			}
+		}
+	})
+
+	t.Run("UnknownSlotHoverShiftRecoversWithoutDeadlock", func(t *testing.T) {
+		ocr := &r327ScriptedSlotOCR{available: true}
+		ocr.setLayoutAndTexts(lay3, map[int]string{0: "甲卡", 1: "", 2: "丙卡"})
+		engCfg := DefaultMayhemEngineConfig()
+		engCfg.Now = newDeterministicRecognizerClock(t0, time.Millisecond)
+		eng := NewMayhemRecognizerEngine(NewMayhemCatalogMatcher(catalog, nil), NewMayhemTitleCache(32), ocr, nil, nil, &engCfg)
+		eng.HandleCommand(MayhemRecognizerCommand{Cmd: MayhemCmdStart, Seq: 1, Settings: &MayhemRecognizerSettings{AugmentCards: true}})
+
+		eng.ProcessFrame(MayhemFrameInput{View: clearView, GameRect: rect, DPIScale: 1.0, Timestamp: t0})
+		eng.ProcessFrame(MayhemFrameInput{View: clearView, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(80 * time.Millisecond)})
+
+		// 玩家鼠标悬停槽 1 产生持续高亮（iconMAD≈10，落在 (5.5, 18.0)）后保持静止，250ms 后自动重试恢复 ready(1102)。
+		ocr.setLayoutAndTexts(lay3, map[int]string{0: "甲卡", 1: "乙卡", 2: "丙卡"})
+		eng.ProcessFrame(MayhemFrameInput{View: hoverSlot1, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(160 * time.Millisecond)})
+		outHoverRec := eng.ProcessFrame(MayhemFrameInput{View: hoverSlot1, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(420 * time.Millisecond)})
+		if len(outHoverRec.StateEvents) != 1 || outHoverRec.StateEvents[0].Slots[1].Status != MayhemSlotStatusReady || outHoverRec.StateEvents[0].Slots[1].AugmentID != 1102 {
+			t.Fatalf("unknown slot under persistent hover brightness shift deadlocked: got %+v", outHoverRec.StateEvents)
+		}
+	})
+}
+
+// TestR327T29B2PendingRoundCheckDoesNotSwallowRound2AndRestoresAllSlots 复现并验收复审缺陷 B2：
+// 1. 过渡期 3 槽落成 unknown 后清晰第 2 轮到来不被误当单槽重随吞掉，准确推进 Round 2；
+// 2. 淡入期仅 1 槽停稳成 unknown、另 2 槽仍 loading 时清晰第 2 轮到来不被吞掉，准确推进 Round 2；
+// 3. uncertain 首帧把原 ready 槽保留成 loading；即使后续灰区停稳落成非 loading（unknown/误识），延迟 resume 仍恢复全部匹配原 ready 槽。
+func TestR327T29B2PendingRoundCheckDoesNotSwallowRound2AndRestoresAllSlots(t *testing.T) {
+	rect := MayhemRecognizerRect{W: 1920, H: 1080}
+	lay3, _ := ComputeMayhemLayout(rect, 3, 1.0, nil)
+	t0 := time.Date(2026, 12, 12, 14, 10, 0, 0, time.UTC)
+
+	sharedIcon := r327SynthIconVec(92001)
+	iconMap := map[int64][]byte{1101: sharedIcon, 1102: sharedIcon, 1103: sharedIcon}
+	catalog := []MayhemCatalogEntry{
+		{ID: 1101, Name: "甲卡", Rarity: MayhemRaritySilver, IconVec: sharedIcon},
+		{ID: 1102, Name: "乙卡", Rarity: MayhemRaritySilver, IconVec: sharedIcon},
+		{ID: 1103, Name: "丙卡", Rarity: MayhemRaritySilver, IconVec: sharedIcon},
+		{ID: 2101, Name: "新甲", Rarity: MayhemRaritySilver, IconVec: r327SynthIconVec(2101)},
+		{ID: 2102, Name: "新乙", Rarity: MayhemRaritySilver, IconVec: r327SynthIconVec(2102)},
+		{ID: 2103, Name: "新丙", Rarity: MayhemRaritySilver, IconVec: r327SynthIconVec(2103)},
+	}
+	r1View := r327BuildCardsPanelFrame(rect, MayhemRaritySilver, []int64{1101, 1102, 1103}, iconMap, nil)
+	grayZoneView := r327CloneModifySlotROIs(r1View, lay3, []int{0, 1, 2}, -13, 0, true)
+	r2View := r327BuildCardsPanelFrame(rect, MayhemRaritySilver, []int64{2101, 2102, 2103}, nil, nil)
+	emptyView := r327CachedBasePanelFrame(rect, 3, MayhemRaritySilver, false, true)
+
+	t.Run("TransitionUnknownThenClearRound2Advances", func(t *testing.T) {
+		ocr := &r327ScriptedSlotOCR{available: true}
+		ocr.setLayoutAndTexts(lay3, map[int]string{0: "甲卡", 1: "乙卡", 2: "丙卡"})
+		engCfg := DefaultMayhemEngineConfig()
+		engCfg.Now = newDeterministicRecognizerClock(t0, time.Millisecond)
+		eng := NewMayhemRecognizerEngine(NewMayhemCatalogMatcher(catalog, nil), NewMayhemTitleCache(64), ocr, nil, nil, &engCfg)
+		eng.HandleCommand(MayhemRecognizerCommand{Cmd: MayhemCmdStart, Seq: 1, Settings: &MayhemRecognizerSettings{AugmentCards: true}})
+
+		// 第 1 轮出现 -> 收起。
+		eng.ProcessFrame(MayhemFrameInput{View: r1View, GameRect: rect, DPIScale: 1.0, Timestamp: t0})
+		eng.ProcessFrame(MayhemFrameInput{View: r1View, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(80 * time.Millisecond)})
+		eng.ProcessFrame(MayhemFrameInput{View: emptyView, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(160 * time.Millisecond)})
+		eng.ProcessFrame(MayhemFrameInput{View: emptyView, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(240 * time.Millisecond)})
+
+		// 过渡灰区静止 4 帧（enterActive 判 uncertain，后续停稳使 3 槽落成 unknown，但仍在 pendingRoundCheck 内）。
+		ocr.setLayoutAndTexts(lay3, map[int]string{0: "", 1: "", 2: ""})
+		for k := 0; k < 4; k++ {
+			eng.ProcessFrame(MayhemFrameInput{View: grayZoneView, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(400*time.Millisecond + time.Duration(k)*80*time.Millisecond)})
+		}
+		eng.mu.Lock()
+		allUnknownAndPending := eng.pendingRoundCheck && eng.slots[0].state.Status == MayhemSlotStatusUnknown &&
+			eng.slots[1].state.Status == MayhemSlotStatusUnknown && eng.slots[2].state.Status == MayhemSlotStatusUnknown
+		eng.mu.Unlock()
+		if !allUnknownAndPending {
+			t.Fatal("expected all 3 slots settled to unknown while pendingRoundCheck=true before round 2 arrives")
+		}
+
+		// 清晰第 2 轮 3 张新卡出现：绝不能被误判为单槽重随吞掉第 2 轮！
+		eng.ProcessFrame(MayhemFrameInput{View: r2View, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(720 * time.Millisecond)})
+		outR2 := eng.ProcessFrame(MayhemFrameInput{View: r2View, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(800 * time.Millisecond)})
+		if eng.CompletedRounds() != 1 || eng.CurrentRound() != 2 || len(outR2.StateEvents) != 1 || outR2.StateEvents[0].Round != 2 {
+			t.Fatalf("clear round 2 after transition unknown was swallowed: completed=%d current=%d events=%+v",
+				eng.CompletedRounds(), eng.CurrentRound(), outR2.StateEvents)
+		}
+		if outR2.StateEvents[0].Slots[0].AugmentID != 2101 || outR2.StateEvents[0].Slots[1].AugmentID != 2102 || outR2.StateEvents[0].Slots[2].AugmentID != 2103 {
+			t.Fatalf("expected round 2 new cards recognized, got %+v", outR2.StateEvents[0].Slots)
+		}
+	})
+
+	t.Run("SingleSlotUnknownWhileOthersLoadingDoesNotSwallowRound2", func(t *testing.T) {
+		engCfg := DefaultMayhemEngineConfig()
+		engCfg.Now = newDeterministicRecognizerClock(t0, time.Millisecond)
+		eng := NewMayhemRecognizerEngine(NewMayhemCatalogMatcher(catalog, nil), NewMayhemTitleCache(64), nil, nil, nil, &engCfg)
+		eng.HandleCommand(MayhemRecognizerCommand{Cmd: MayhemCmdStart, Seq: 1, Settings: &MayhemRecognizerSettings{AugmentCards: true}})
+
+		// 第 1 轮出现（3 槽图标共享且无 OCR -> 3 槽均为 unknown）-> 收起挂起。
+		eng.ProcessFrame(MayhemFrameInput{View: r1View, GameRect: rect, DPIScale: 1.0, Timestamp: t0})
+		eng.ProcessFrame(MayhemFrameInput{View: r1View, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(80 * time.Millisecond)})
+		eng.ProcessFrame(MayhemFrameInput{View: emptyView, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(160 * time.Millisecond)})
+		eng.ProcessFrame(MayhemFrameInput{View: emptyView, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(240 * time.Millisecond)})
+
+		// 展开淡入：槽 0 两帧相同停稳落成 unknown，槽 1/2 两帧不同仍在 loading -> enterActive 判 uncertain。
+		partialFade1 := r327CloneModifySlotROIs(r1View, lay3, []int{0}, -13, 0, true)
+		partialFade1 = r327CloneModifySlotROIs(partialFade1, lay3, []int{1, 2}, -22, 0, true)
+		partialFade2 := r327CloneModifySlotROIs(r1View, lay3, []int{0}, -13, 0, true)
+		partialFade2 = r327CloneModifySlotROIs(partialFade2, lay3, []int{1, 2}, -12, 0, true)
+		eng.ProcessFrame(MayhemFrameInput{View: partialFade1, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(400 * time.Millisecond)})
+		eng.ProcessFrame(MayhemFrameInput{View: partialFade2, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(480 * time.Millisecond)})
+
+		// 清晰第 2 轮到来：槽 0 变化（changedStableSlots==1）但槽 1/2 处于 loading，不得误当单槽重随吞掉第 2 轮！
+		eng.ProcessFrame(MayhemFrameInput{View: r2View, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(560 * time.Millisecond)})
+		outR2 := eng.ProcessFrame(MayhemFrameInput{View: r2View, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(640 * time.Millisecond)})
+		if eng.CompletedRounds() != 1 || eng.CurrentRound() != 2 || len(outR2.StateEvents) != 1 || outR2.StateEvents[0].Round != 2 {
+			t.Fatalf("partial 1-slot unknown + 2-slot loading must not swallow round 2: completed=%d current=%d events=%+v",
+				eng.CompletedRounds(), eng.CurrentRound(), outR2.StateEvents)
+		}
+	})
+
+	t.Run("UncertainFirstFrameKeepsReadyLoadingAndDelayedResumeRestoresNonLoadingSlots", func(t *testing.T) {
+		ocr := &r327ScriptedSlotOCR{available: true}
+		ocr.setLayoutAndTexts(lay3, map[int]string{0: "甲卡", 1: "乙卡", 2: "丙卡"})
+		engCfg := DefaultMayhemEngineConfig()
+		engCfg.Now = newDeterministicRecognizerClock(t0, time.Millisecond)
+		eng := NewMayhemRecognizerEngine(NewMayhemCatalogMatcher(catalog, nil), NewMayhemTitleCache(64), ocr, nil, nil, &engCfg)
+		eng.HandleCommand(MayhemRecognizerCommand{Cmd: MayhemCmdStart, Seq: 1, Settings: &MayhemRecognizerSettings{AugmentCards: true}})
+
+		// 第 1 轮 3 槽全部 ready -> 收起。
+		eng.ProcessFrame(MayhemFrameInput{View: r1View, GameRect: rect, DPIScale: 1.0, Timestamp: t0})
+		eng.ProcessFrame(MayhemFrameInput{View: r1View, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(80 * time.Millisecond)})
+		eng.ProcessFrame(MayhemFrameInput{View: emptyView, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(160 * time.Millisecond)})
+		eng.ProcessFrame(MayhemFrameInput{View: emptyView, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(240 * time.Millisecond)})
+
+		// 构造灰区帧：3 槽图标偏移 -13（落在 (10,18) 灰区），槽 0/2 清空标题（落成 unknown），
+		// 槽 1 保留非遮挡但不同于缓存的暗淡标题（不触发 TooltipBlocked），让灰区停稳后槽 1 触发 OCR 误识为 1101，
+		// 此时 matched=0、mismatched<=1，enterActive 仍严格判 uncertain。
+		r1Slot1DiffTitle := r327BuildCardsPanelFrame(rect, MayhemRaritySilver, []int64{1101, 1999, 1103}, map[int64][]byte{1101: sharedIcon, 1999: sharedIcon, 1103: sharedIcon}, nil)
+		grayMisrecView := r327CloneModifySlotROIs(r1Slot1DiffTitle, lay3, []int{0, 2}, -13, 0, true)
+		grayMisrecView = r327CloneModifySlotROIs(grayMisrecView, lay3, []int{1}, -13, 0, false)
+
+		// 模拟灰区帧若被识别会出错：槽 0 变 unknown，槽 1 误识成同图标候选「甲卡」(1101)，槽 2 变 unknown。
+		ocr.setLayoutAndTexts(lay3, map[int]string{0: "", 1: "甲卡", 2: ""})
+		eng.ProcessFrame(MayhemFrameInput{View: grayMisrecView, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(400 * time.Millisecond)})
+		outEnter := eng.ProcessFrame(MayhemFrameInput{View: grayMisrecView, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(480 * time.Millisecond)})
+		if len(outEnter.StateEvents) != 0 {
+			t.Fatalf("uncertain first frame must not emit event, got %+v", outEnter.StateEvents)
+		}
+		// 断言 uncertain 首帧把原 ready 槽全部保留为 loading（而非立即识别成 unknown/误识 ready）。
+		eng.mu.Lock()
+		for i := 0; i < 3; i++ {
+			if eng.slots[i].state.Status != MayhemSlotStatusLoading {
+				t.Fatalf("uncertain first frame must keep originally ready slot %d as loading, got %+v", i, eng.slots[i].state)
+			}
+		}
+		eng.mu.Unlock()
+
+		// 再推进 2 帧灰区静止帧，使 3 槽脱离 loading（落成 unknown 与误识 ready(1101)），期间仍不得向 Hub 发旧轮事件。
+		outG1 := eng.ProcessFrame(MayhemFrameInput{View: grayMisrecView, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(560 * time.Millisecond)})
+		outG2 := eng.ProcessFrame(MayhemFrameInput{View: grayMisrecView, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(640 * time.Millisecond)})
+		if len(outG1.StateEvents) != 0 || len(outG2.StateEvents) != 0 {
+			t.Fatalf("events must stay suppressed during pendingRoundCheck, got %+v / %+v", outG1.StateEvents, outG2.StateEvents)
+		}
+		eng.mu.Lock()
+		s0, s1, s2 := eng.slots[0].state, eng.slots[1].state, eng.slots[2].state
+		eng.mu.Unlock()
+		if s0.Status != MayhemSlotStatusUnknown || s1.Status != MayhemSlotStatusReady || s1.AugmentID != 1101 {
+			t.Fatalf("expected gray-zone steady frames to settle into unknown/misrecognized(1101) before clear resume, got s0=%+v s1=%+v s2=%+v", s0, s1, s2)
+		}
+
+		// 清晰原第 1 轮到达 -> 延迟 resume 必须恢复全部 3 个匹配的原 ready 槽（覆盖 unknown 与误识的 1101）！
+		outResume := eng.ProcessFrame(MayhemFrameInput{View: r1View, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(720 * time.Millisecond)})
+		if eng.CompletedRounds() != 0 || eng.CurrentRound() != 1 || len(outResume.StateEvents) != 1 || outResume.StateEvents[0].Trigger != MayhemTriggerAppear || outResume.StateEvents[0].Round != 1 {
+			t.Fatalf("delayed resume should restore round 1 appear, completed=%d current=%d events=%+v",
+				eng.CompletedRounds(), eng.CurrentRound(), outResume.StateEvents)
+		}
+		wantIDs := []int64{1101, 1102, 1103}
+		for i, wantID := range wantIDs {
+			if sl := outResume.StateEvents[0].Slots[i]; sl.Status != MayhemSlotStatusReady || sl.AugmentID != wantID {
+				t.Fatalf("delayed resume failed to restore non-loading slot %d: got %+v want ready(%d)", i, sl, wantID)
+			}
+		}
+	})
+}
+
+// TestR327T29B3PendingTimeoutRelaxedAndNoOldLoadingFlashToHub 复现并验收复审缺陷 B3：
+// 1. 55ms 轮询下长达 770ms（14 帧）的棱彩淡入动画（loading 动画帧不计入上限）绝不提前超时锁死旧轮次；
+// 2. uncertain 期间不向 Hub 推旧轮的 loading，避免新一轮淡入时在叠加层闪现上一轮旧卡。
+func TestR327T29B3PendingTimeoutRelaxedAndNoOldLoadingFlashToHub(t *testing.T) {
+	rect := MayhemRecognizerRect{W: 1920, H: 1080}
+	lay3, _ := ComputeMayhemLayout(rect, 3, 1.0, nil)
+	t0 := time.Date(2026, 12, 12, 14, 20, 0, 0, time.UTC)
+
+	catalog := []MayhemCatalogEntry{
+		{ID: 1101, Name: "旧甲", Rarity: MayhemRarityPrismatic, IconVec: r327SynthIconVec(1101)},
+		{ID: 1102, Name: "旧乙", Rarity: MayhemRarityPrismatic, IconVec: r327SynthIconVec(1102)},
+		{ID: 1103, Name: "旧丙", Rarity: MayhemRarityPrismatic, IconVec: r327SynthIconVec(1103)},
+		{ID: 2101, Name: "棱甲", Rarity: MayhemRarityPrismatic, IconVec: r327SynthIconVec(2101)},
+		{ID: 2102, Name: "棱乙", Rarity: MayhemRarityPrismatic, IconVec: r327SynthIconVec(2102)},
+		{ID: 2103, Name: "棱丙", Rarity: MayhemRarityPrismatic, IconVec: r327SynthIconVec(2103)},
+	}
+	r1View := r327BuildCardsPanelFrame(rect, MayhemRarityPrismatic, []int64{1101, 1102, 1103}, nil, nil)
+	r2View := r327BuildCardsPanelFrame(rect, MayhemRarityPrismatic, []int64{2101, 2102, 2103}, nil, nil)
+	emptyView := r327CachedBasePanelFrame(rect, 3, MayhemRarityPrismatic, false, true)
+
+	// 基于第 2 轮新卡构造 2 个交替亮度淡入帧（相邻帧 iconMAD≈10 > StableIconMAD(5.5) 且不匹配第 1 轮），模拟棱彩持续淡入未停稳动画。
+	fadeA := r327CloneModifySlotROIs(r2View, lay3, []int{0, 1, 2}, -22, 0, true)
+	fadeB := r327CloneModifySlotROIs(r2View, lay3, []int{0, 1, 2}, -12, 0, true)
+
+	hero := &mayhemInGameHeroData{
+		ChampionID:      61,
+		Patch:           "16.24",
+		ChampionWinRate: 0.500,
+		AugmentNames:    map[int64]string{1101: "旧甲", 1102: "旧乙", 1103: "旧丙", 2101: "棱甲", 2102: "棱乙", 2103: "棱丙"},
+		Stages: map[int]map[int64]mayhemInGameAugmentStat{
+			1: {
+				1101: {Tier: "A", WinRate: 0.520, StageRank: 10, StageTotal: 100, Games: 1200},
+				1102: {Tier: "B", WinRate: 0.490, StageRank: 40, StageTotal: 100, Games: 1100},
+				1103: {Tier: "B", WinRate: 0.485, StageRank: 45, StageTotal: 100, Games: 1000},
+			},
+			2: {
+				2101: {Tier: "OP", WinRate: 0.570, StageRank: 1, StageTotal: 100, Games: 1800},
+				2102: {Tier: "A", WinRate: 0.515, StageRank: 18, StageTotal: 100, Games: 1400},
+				2103: {Tier: "B", WinRate: 0.495, StageRank: 35, StageTotal: 100, Games: 1300},
+			},
+		},
+		Styles: []MayhemStyle{},
+	}
+
+	var clockMu sync.Mutex
+	curNow := t0
+	getNow := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return curNow
+	}
+	setNow := func(ts time.Time) {
+		clockMu.Lock()
+		curNow = ts
+		clockMu.Unlock()
+	}
+
+	engCfg := DefaultMayhemEngineConfig()
+	engCfg.ActivePollInterval = 55 * time.Millisecond
+	engCfg.Now = getNow
+	eng := NewMayhemRecognizerEngine(NewMayhemCatalogMatcher(catalog, nil), NewMayhemTitleCache(32), nil, nil, nil, &engCfg)
+	settings := MayhemRecognizerSettings{AugmentCards: true, RecommendBadge: true, StyleFitHint: true}
+	eng.HandleCommand(MayhemRecognizerCommand{
+		Cmd:        MayhemCmdStart,
+		Seq:        1,
+		GameIDHash: "prismatic-55ms-01",
+		ChampionID: 61,
+		Patch:      "16.24",
+		Settings:   &settings,
+	})
+
+	a := r175App(t)
+	a.SetMayhemInGameOverlayEmit(true)
+	hub := a.mayhemOverlayHub()
+	hub.mu.Lock()
+	hub.inGameWarmNow = getNow
+	hub.loadInGameHeroFn = func(context.Context, int) (*mayhemInGameHeroData, error) { return hero, nil }
+	hub.probeGameWindow = func() (MayhemGameWindow, bool) {
+		return MayhemGameWindow{
+			Found: true, Visible: true, Foreground: true, ScaleFactor: 1.0,
+			ClientRect: MayhemWindowRect{W: 1920, H: 1080}, ClientRectDip: MayhemWindowRect{W: 1920, H: 1080},
+		}, true
+	}
+	hub.mu.Unlock()
+	sub, _, _, _, _ := hub.subscribe()
+	defer hub.unsubscribe(sub)
+
+	step := func(view MayhemPixelView, ts time.Time) {
+		setNow(ts)
+		out := eng.ProcessFrame(MayhemFrameInput{View: view, GameRect: rect, DPIScale: 1.0, Timestamp: ts})
+		for _, ev := range out.StateEvents {
+			a.HandleMayhemRecognizerInGameState(MayhemInGameStateUpdate{
+				GameIDHash:  "prismatic-55ms-01",
+				ChampionID:  61,
+				Patch:       "16.24",
+				OverlayEmit: true,
+				Settings:    settings,
+				State:       ev,
+			})
+		}
+	}
+
+	// 第 1 轮出现并被 Hub 锁定 -> 收起。
+	step(r1View, t0)
+	step(r1View, t0.Add(55*time.Millisecond))
+	m1, ok := r327DrainLastInGameMsg(t, sub)
+	if !ok || m1.Round != 1 || m1.Cards[0].AugmentID != 1101 {
+		t.Fatalf("expected round 1 locked in hub, ok=%v msg=%+v", ok, m1)
+	}
+	step(emptyView, t0.Add(110*time.Millisecond))
+	step(emptyView, t0.Add(165*time.Millisecond))
+	_ = sub.drain()
+
+	// 第 2 轮以 55ms 轮询经历 14 帧（770ms）棱彩淡入动画（全部 loading 动画帧）：
+	// 1. 不可提前超时锁死在 Round 1；2. 整个 uncertain 期间 Hub 必须收到 0 条旧轮消息（绝不闪现第 1 轮旧卡）。
+	fadeStart := t0.Add(300 * time.Millisecond)
+	for k := 0; k < 14; k++ {
+		v := fadeA
+		if k%2 == 1 {
+			v = fadeB
+		}
+		step(v, fadeStart.Add(time.Duration(k)*55*time.Millisecond))
+		if flashed := sub.drain(); len(flashed) != 0 {
+			t.Fatalf("uncertain fade-in frame #%d leaked stale round message to Hub: %d frames", k, len(flashed))
+		}
+	}
+
+	// 淡入结束，第 15-16 帧停稳为清晰第 2 轮新卡 -> 推进 Round 2 并直接向 Hub 推送第 2 轮新卡。
+	step(r2View, fadeStart.Add(14*55*time.Millisecond))
+	step(r2View, fadeStart.Add(15*55*time.Millisecond))
+	m2, ok := r327DrainLastInGameMsg(t, sub)
+	if !ok || eng.CompletedRounds() != 1 || eng.CurrentRound() != 2 || m2.Round != 2 {
+		t.Fatalf("55ms prismatic fade-in should advance cleanly to round 2 without premature timeout: ok=%v completed=%d current=%d msgRound=%d",
+			ok, eng.CompletedRounds(), eng.CurrentRound(), m2.Round)
+	}
+	if m2.Cards[0].AugmentID != 2101 || m2.Cards[1].AugmentID != 2102 || m2.Cards[2].AugmentID != 2103 || !m2.Cards[0].Recommended {
+		t.Fatalf("expected round 2 prismatic cards in hub, got %+v", m2.Cards)
+	}
+}
+
+// TestR327T29B4StaticRetryAlternatesBinarizedAndTimeoutDoesNotLatch 复现并验收复审缺陷 B4：
+// 1. 静止帧重试按奇偶交替使用 RawOnly 与 BinarizedOnly（严格单槽 1 次 OCR，不永久放弃二值化），2 字短标题可在后续二值化重试恢复；
+// 2. 初识或重试中二值化 OCR 超时/报错（binErr != nil）时绝不将 binarizedTried 置为 true，下一次重试优先补试 BinarizedOnly。
+func TestR327T29B4StaticRetryAlternatesBinarizedAndTimeoutDoesNotLatch(t *testing.T) {
+	rect := MayhemRecognizerRect{W: 1920, H: 1080}
+	lay3, _ := ComputeMayhemLayout(rect, 3, 1.0, nil)
+	t0 := time.Date(2026, 12, 12, 14, 30, 0, 0, time.UTC)
+
+	sharedIcon := r327SynthIconVec(94001)
+	catalog := []MayhemCatalogEntry{
+		{ID: 1028, Name: "侵蚀", Rarity: MayhemRaritySilver, IconVec: sharedIcon},
+		{ID: 2064, Name: "快步", Rarity: MayhemRaritySilver, IconVec: sharedIcon},
+		{ID: 2018, Name: "护盾专家", Rarity: MayhemRaritySilver, IconVec: r327SynthIconVec(2018)},
+		{ID: 1087, Name: "台风", Rarity: MayhemRaritySilver, IconVec: r327SynthIconVec(1087)},
+	}
+	panelView := r327BuildCardsPanelFrame(rect, MayhemRaritySilver, []int64{2018, 1028, 1087}, map[int64][]byte{1028: sharedIcon}, nil)
+
+	t.Run("StaticRetriesAlternateRawAndBinarized", func(t *testing.T) {
+		ocr := &r327ScriptedSlotOCR{available: true}
+		ocr.setLayoutAndTexts(lay3, map[int]string{1: ""})
+		engCfg := DefaultMayhemEngineConfig()
+		engCfg.Now = newDeterministicRecognizerClock(t0, time.Millisecond)
+		eng := NewMayhemRecognizerEngine(NewMayhemCatalogMatcher(catalog, nil), NewMayhemTitleCache(32), ocr, nil, nil, &engCfg)
+		eng.HandleCommand(MayhemRecognizerCommand{Cmd: MayhemCmdStart, Seq: 1, Settings: &MayhemRecognizerSettings{AugmentCards: true}})
+
+		// 初识（raw + bin）后推进 5 次 300ms 静止重试。
+		eng.ProcessFrame(MayhemFrameInput{View: panelView, GameRect: rect, DPIScale: 1.0, Timestamp: t0})
+		eng.ProcessFrame(MayhemFrameInput{View: panelView, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(80 * time.Millisecond)})
+		for k := 1; k <= 5; k++ {
+			eng.ProcessFrame(MayhemFrameInput{
+				View:      panelView,
+				GameRect:  rect,
+				DPIScale:  1.0,
+				Timestamp: t0.Add(80*time.Millisecond + time.Duration(k)*300*time.Millisecond),
+			})
+		}
+		wantSeq := []string{"raw", "bin", "raw", "bin", "raw", "bin", "raw"}
+		if gotSeq := ocr.snapshotCallKinds(); !reflect.DeepEqual(gotSeq, wantSeq) {
+			t.Fatalf("static retries must alternate raw and bin: got=%v want=%v", gotSeq, wantSeq)
+		}
+	})
+
+	t.Run("BinarizedTimeoutDoesNotSetBinarizedTriedAndRetriesBinarizedNext", func(t *testing.T) {
+		ocr := &r327ScriptedSlotOCR{
+			available:    true,
+			binTexts:     map[int]string{1: "侵蚀"},
+			binErrCounts: map[int]int{1: 1}, // 初识二值化触发 WinRT 超时报错
+			binErr:       context.DeadlineExceeded,
+		}
+		ocr.setLayoutAndTexts(lay3, map[int]string{1: ""}) // 原图 OCR 持续空串，只有二值化能认出「侵蚀」
+		engCfg := DefaultMayhemEngineConfig()
+		engCfg.Now = newDeterministicRecognizerClock(t0, time.Millisecond)
+		eng := NewMayhemRecognizerEngine(NewMayhemCatalogMatcher(catalog, nil), NewMayhemTitleCache(32), ocr, nil, nil, &engCfg)
+		eng.HandleCommand(MayhemRecognizerCommand{Cmd: MayhemCmdStart, Seq: 1, Settings: &MayhemRecognizerSettings{AugmentCards: true}})
+
+		eng.ProcessFrame(MayhemFrameInput{View: panelView, GameRect: rect, DPIScale: 1.0, Timestamp: t0})
+		eng.ProcessFrame(MayhemFrameInput{View: panelView, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(80 * time.Millisecond)})
+		eng.mu.Lock()
+		latched := eng.slots[1].binarizedTried
+		eng.mu.Unlock()
+		if latched {
+			t.Fatal("binarized OCR timeout/error must NOT latch binarizedTried=true")
+		}
+
+		// 满 250ms 后第 1 次重试必须立刻优先补跑 BinarizedOnly，直接认出「侵蚀」(1028)！
+		outRec := eng.ProcessFrame(MayhemFrameInput{View: panelView, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(340 * time.Millisecond)})
+		if len(outRec.StateEvents) != 1 || outRec.StateEvents[0].Slots[1].Status != MayhemSlotStatusReady || outRec.StateEvents[0].Slots[1].AugmentID != 1028 {
+			t.Fatalf("first retry after binarized timeout must immediately retry BinarizedOnly and recover 1028, got %+v", outRec.StateEvents)
+		}
+		wantSeq := []string{"raw", "bin", "bin"}
+		if gotSeq := ocr.snapshotCallKinds(); !reflect.DeepEqual(gotSeq, wantSeq) {
+			t.Fatalf("expected raw->bin(timeout)->bin(retry #1) sequence, got %v", gotSeq)
+		}
+	})
+}
+
+// TestR327T29B5HubRejectsArenaIDOverwrite 复现并验收复审缺陷 B5：
+// Hub 在放行 ready(A)->ready(B) 时必须拦截 cur.AugmentID < mayhemMinAugmentID (1000)，
+// 防止上游或异常事件携带斗魂竞技场 Arena ID 覆写已锁定的合法海斗海克斯。
+func TestR327T29B5HubRejectsArenaIDOverwrite(t *testing.T) {
+	lock := &mayhemInGameRoundLock{
+		valid: true,
+		slots: []mayhemInGameLockedSlot{
+			{status: MayhemSlotStatusReady, augmentID: 1101},
+			{status: MayhemSlotStatusReady, augmentID: 1056},
+			{status: MayhemSlotStatusUnknown, augmentID: 0},
+		},
+	}
+
+	// 传入 Arena ID=28、999、3 试图覆写已锁定的合法海斗 ID 与 unknown 槽 -> 全部拦截。
+	reconciled, changed := reconcileMayhemInGameLockedSlots(lock, []MayhemOverlayInGameCard{
+		{Slot: 0, Status: MayhemSlotStatusReady, AugmentID: 28},
+		{Slot: 1, Status: MayhemSlotStatusReady, AugmentID: 999},
+		{Slot: 2, Status: MayhemSlotStatusReady, AugmentID: 3},
+	}, MayhemTriggerUpdate)
+	if changed {
+		t.Fatalf("Arena IDs (<1000) must be rejected without marking slots changed, got %+v", reconciled)
+	}
+	if reconciled[0].AugmentID != 1101 || reconciled[1].AugmentID != 1056 || reconciled[2].Status != MayhemSlotStatusUnknown || reconciled[2].AugmentID != 0 {
+		t.Fatalf("Arena IDs overwrote locked slots: %+v", reconciled)
+	}
+
+	// 合法海斗新 ID (>=1000) 正常放行。
+	reconciledOK, changedOK := reconcileMayhemInGameLockedSlots(lock, []MayhemOverlayInGameCard{
+		{Slot: 0, Status: MayhemSlotStatusReady, AugmentID: 1101},
+		{Slot: 1, Status: MayhemSlotStatusReady, AugmentID: 1203},
+		{Slot: 2, Status: MayhemSlotStatusReady, AugmentID: 1028},
+	}, MayhemTriggerUpdate)
+	if !changedOK || reconciledOK[1].AugmentID != 1203 || reconciledOK[2].AugmentID != 1028 {
+		t.Fatalf("valid mayhem IDs (>=1000) should be allowed to update/upgrade: changed=%v cards=%+v", changedOK, reconciledOK)
 	}
 }

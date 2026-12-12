@@ -1285,7 +1285,8 @@ type MayhemSlotRecognitionResult struct {
 	TitleFP           MayhemTitleFingerprint
 	LearnedTitleCache *MayhemTitleCacheEntry // 本次 OCR 高置信命中新学到的标题指纹条目，供回传主后端落盘
 	OCRCalls          int                    // 本次识别实际触发的 OCR 调用次数（原图 + 二值化）
-	BinarizedTried    bool                   // 本次识别是否已尝试过白底黑字二值化 OCR 变体
+	BinarizedCalled   bool                   // 本次识别是否实际调用了白底黑字二值化 OCR（用于单帧预算控制）
+	BinarizedTried    bool                   // 本次识别是否已完成一次无报错的二值化 OCR（超时或报错时保持 false）
 }
 
 // mayhemOCRStrategy 控制 RecognizeSlot 在第 3 层 OCR 阶段的调用模式，避免静止帧重试与多槽并发失败时单帧叠加过多 OCR 耗时。
@@ -1442,8 +1443,11 @@ func (m *MayhemCatalogMatcher) recognizeSlotWithOCRStrategy(
 		case mayhemOCRStrategyBinarizedOnly:
 			if binOCR, ok := ocr.(MayhemBinarizedTitleOCR); ok {
 				res.OCRCalls++
-				res.BinarizedTried = true
+				res.BinarizedCalled = true
 				binOut, binErr := binOCR.RecognizeTitleBinarized(view, slot.TitleRect)
+				if binErr == nil {
+					res.BinarizedTried = true
+				}
 				if tryOCR(binOut, binErr) {
 					return res
 				}
@@ -1468,8 +1472,11 @@ func (m *MayhemCatalogMatcher) recognizeSlotWithOCRStrategy(
 			}
 			if binOCR, ok := ocr.(MayhemBinarizedTitleOCR); ok {
 				res.OCRCalls++
-				res.BinarizedTried = true
+				res.BinarizedCalled = true
 				binOut, binErr := binOCR.RecognizeTitleBinarized(view, slot.TitleRect)
+				if binErr == nil {
+					res.BinarizedTried = true
+				}
 				if tryOCR(binOut, binErr) {
 					return res
 				}
