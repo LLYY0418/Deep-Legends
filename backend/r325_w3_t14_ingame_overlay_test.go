@@ -713,7 +713,7 @@ func TestR325W3T14LocalAramkitFixtureEnrichmentAndWarmup(t *testing.T) {
 			Visible:   true,
 			Round:     2,
 			Rarity:    MayhemRarityGold,
-			CardCount: 3,
+			CardCount: 2,
 			GameRect:  MayhemRecognizerRect{X: 0, Y: 0, W: 1920, H: 1080},
 			Slots: []MayhemRecognizerSlotState{
 				{Slot: 0, Status: MayhemSlotStatusReady, AugmentID: 3086},
@@ -951,7 +951,7 @@ func TestR325T14bBackoffAndFailedExitCleansUpOverlayAndCache(t *testing.T) {
 				Trigger:   MayhemTriggerAppear,
 				Round:     2,
 				Rarity:    MayhemRarityGold,
-				CardCount: 3,
+				CardCount: 2,
 				GameRect:  MayhemRecognizerRect{X: 0, Y: 0, W: 1920, H: 1080},
 				Slots: []MayhemRecognizerSlotState{
 					{Slot: 0, Status: MayhemSlotStatusReady, AugmentID: 3086},

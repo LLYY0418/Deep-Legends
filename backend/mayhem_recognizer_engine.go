@@ -1208,8 +1208,10 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 						}
 						tr := &e.slots[i]
 						prev := &e.suspended.slots[i]
+						// 与延迟 resume（L1104）保持一致：只要未重随且未明确变化，无条件恢复原挂起合法 ready，
+						// 同时修复灰区首帧退化为 unknown 或误识为错误 ready ID 的情况。
 						if prev.state.Status == MayhemSlotStatusReady && prev.state.AugmentID >= mayhemMinAugmentID &&
-							tr.state.Status != MayhemSlotStatusReady && !slotDefinitelyChanged[i] {
+							!slotDefinitelyChanged[i] {
 							restored := prev.state
 							restored.Slot = i
 							restored.ElapsedMs = 0

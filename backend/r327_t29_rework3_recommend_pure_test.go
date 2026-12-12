@@ -180,10 +180,11 @@ func TestR327T29Rework3RecommendPureAllSixPermutationsAndStrictTotalOrder(t *tes
 		}
 	})
 
-	t.Run("SingleTableForWholeGroupNoPerCardFallbackToAll", func(t *testing.T) {
+	t.Run("SingleTableForWholeGroupFixedByHeroAndRound", func(t *testing.T) {
 		// 3055 在 Stages[1] 为 48.5%、在 All 为 53.0%；1056 仅存在于 All（50.1%），缺失于 Stages[1]；
 		// 1028 在 Stages[1] 为 47.0%、在 All 为 47.6%。
-		// 缺 1 卡时整组必须统一退回 All，此时 3055(All 53.0%) 胜过 1056(All 50.1%)，绝不能 3055 用 Stage1(48.5%) 而 1056 偷用 All(50.1%)！
+		// 当 round=1 且 Stages[1] 非空时，整组固定查 Stages[1]（绝不因 1056 缺失而将整组退回 All 导致未变卡数字跳变），
+		// 1056 在 Stages[1] 查不到自然按样本不足处理（WinRate=nil, Games=0），推荐 3055(Stage1 48.5%)！
 		hero := &mayhemInGameHeroData{
 			ChampionID:      61,
 			Patch:           "16.24",
@@ -207,25 +208,40 @@ func TestR327T29Rework3RecommendPureAllSixPermutationsAndStrictTotalOrder(t *tes
 			{Slot: 2, Status: MayhemSlotStatusReady, AugmentID: 1028},
 		}, 1, settings, hero, nil)
 
-		if got[0].StageTotal != 138 || got[1].StageTotal != 138 || got[2].StageTotal != 138 {
-			t.Fatalf("expected whole group to fall back to All (stageTotal=138), got %+v", got)
+		if got[0].StageTotal != 111 || got[2].StageTotal != 111 {
+			t.Fatalf("expected whole group to stay on Stages[1] (stageTotal=111), got %+v", got)
 		}
-		if got[0].WinRate == nil || *got[0].WinRate != 0.530 || !got[0].Recommended || got[1].Recommended {
-			t.Fatalf("expected 3055(All 53.0%%) recommended under uniform All table, got %+v", got)
+		if got[0].WinRate == nil || *got[0].WinRate != 0.485 || !got[0].Recommended || got[1].Recommended || got[2].Recommended {
+			t.Fatalf("expected 3055(Stage1 48.5%%) recommended under fixed Stages[1] table, got %+v", got)
+		}
+		if got[1].WinRate != nil || got[1].Games != 0 || got[1].StageTotal != 0 {
+			t.Fatalf("missing card 1056 in Stages[1] must degrade to low-sample without falling back to All, got %+v", got[1])
 		}
 
-		// 若 Stages[1] 包含全部卡，则整组统一使用 Stages[1]（stageTotal=111）。
-		hero.Stages[1][1056] = mayhemInGameAugmentStat{Tier: "B", WinRate: 0.460, PickRate: 0.02, StageRank: 80, StageTotal: 111, Games: 600}
-		gotStage := enrichMayhemInGameCards([]MayhemOverlayInGameCard{
+		// 仅当该轮 Stages[round] 为空（例如 round=3）时，整组才统一退回 All（stageTotal=138），且 UsedAllTable=true。
+		resAll := computeMayhemInGameRecommendation(mayhemInGameRecommendInput{
+			ChampionID:    61,
+			Patch:         "16.24",
+			Round:         3,
+			CardCount:     3,
+			Settings:      settings,
+			Hero:          hero,
+			SortedIDs:     []int64{1028, 1056, 3055},
+			AllSlotsReady: true,
+		})
+		if resAll.StatRound != 0 || !resAll.UsedAllTable {
+			t.Fatalf("empty Stages[3] must fall back to All with StatRound=0 & UsedAllTable=true, got %+v", resAll)
+		}
+		gotAll := projectMayhemInGameRecommendation([]MayhemOverlayInGameCard{
 			{Slot: 0, Status: MayhemSlotStatusReady, AugmentID: 3055},
 			{Slot: 1, Status: MayhemSlotStatusReady, AugmentID: 1056},
 			{Slot: 2, Status: MayhemSlotStatusReady, AugmentID: 1028},
-		}, 1, settings, hero, nil)
-		if gotStage[0].StageTotal != 111 || gotStage[1].StageTotal != 111 || gotStage[2].StageTotal != 111 {
-			t.Fatalf("expected whole group to use Stages[1] (stageTotal=111), got %+v", gotStage)
+		}, resAll)
+		if gotAll[0].StageTotal != 138 || gotAll[1].StageTotal != 138 || gotAll[2].StageTotal != 138 {
+			t.Fatalf("expected whole group to fall back to All when Stages[3] is empty, got %+v", gotAll)
 		}
-		if gotStage[0].WinRate == nil || *gotStage[0].WinRate != 0.485 || !gotStage[0].Recommended {
-			t.Fatalf("expected 3055(Stage1 48.5%%) recommended under uniform Stages[1] table, got %+v", gotStage)
+		if gotAll[0].WinRate == nil || *gotAll[0].WinRate != 0.530 || !gotAll[0].Recommended {
+			t.Fatalf("expected 3055(All 53.0%%) recommended under All fallback, got %+v", gotAll)
 		}
 	})
 
@@ -827,13 +843,13 @@ func TestR327T29Rework3FallbackStylesDoesNotLatchAndUpgradesToRealStyles(t *test
 			},
 		})
 
-		// 首帧应展示临时 fallbackStyles（槽 2 命中旧选人期流派），但 StylesReady 保持 false 且不把 hero.Styles 锁死！
+		// 首帧 StylesReady=false 时前端隐藏流派底行，不再浪费算力计算选人期回退流派，且不把 hero.Styles 锁死！
 		firstFrame, ok := r327DrainLastInGameMsg(t, sub)
 		if !ok || !firstFrame.StatsReady || firstFrame.StylesReady {
-			t.Fatalf("first frame with fallbackStyles must keep StylesReady=false, got ok=%v msg=%+v", ok, firstFrame)
+			t.Fatalf("first frame without real hero.Styles must keep StylesReady=false, got ok=%v msg=%+v", ok, firstFrame)
 		}
-		if firstFrame.Cards[2].StyleFit == nil || firstFrame.Cards[2].StyleFit.Name != "旧选人期回退流派" || firstFrame.Cards[0].StyleFit != nil {
-			t.Fatalf("first frame should temporarily show fallbackStyles on slot 2, got %+v", firstFrame.Cards)
+		if firstFrame.Cards[0].StyleFit != nil || firstFrame.Cards[1].StyleFit != nil || firstFrame.Cards[2].StyleFit != nil {
+			t.Fatalf("first frame with StylesReady=false should not compute unseen fallbackStyles, got %+v", firstFrame.Cards)
 		}
 		if !firstFrame.Cards[0].Recommended {
 			t.Fatalf("first frame should recommend 3086, got %+v", firstFrame.Cards)

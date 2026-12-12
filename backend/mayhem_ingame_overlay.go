@@ -80,15 +80,14 @@ type mayhemInGameRoundTracker struct {
 
 // mayhemInGameRecommendInput 封装局内推荐纯函数的全部确定性输入（零隐式状态、零槽位顺序依赖）。
 type mayhemInGameRecommendInput struct {
-	ChampionID     int
-	Patch          string
-	Round          int
-	CardCount      int
-	Settings       MayhemOverlayInGameSettings
-	Hero           *mayhemInGameHeroData // 本局冻结的只读快照
-	FallbackStyles []MayhemStyle         // 仅在 Hero.Styles == nil 且同 Patch 时作临时流派展示，绝不锁死 stylesReady 或 hero.Styles
-	SortedIDs      []int64               // 已去重升序的合法海克斯 ID 集合（>= mayhemMinAugmentID）
-	AllSlotsReady  bool                  // 是否所有槽位均已 ready 且为合法海斗 ID（D9 完备门禁）
+	ChampionID    int
+	Patch         string
+	Round         int
+	CardCount     int
+	Settings      MayhemOverlayInGameSettings
+	Hero          *mayhemInGameHeroData // 本局冻结的只读快照
+	SortedIDs     []int64               // 已去重升序的合法海克斯 ID 集合（>= mayhemMinAugmentID）
+	AllSlotsReady bool                  // 是否所有槽位均已 ready、无重复 ID 且为合法海斗 ID（D9 完备门禁）
 }
 
 // mayhemInGameRecommendationResult 为纯函数产出的按 AugmentID 索引的卡片指标与唯一推荐 ID。
@@ -96,6 +95,8 @@ type mayhemInGameRecommendationResult struct {
 	Patch         string
 	StatsReady    bool
 	StylesReady   bool
+	StatRound     int  // 实际查询的统计表轮次：1..4 表示 hero.Stages[round]，0 表示非分轮表（hero.All 或无统计）
+	UsedAllTable  bool // true 表示本次实际回退查询了非空 hero.All，前端不得标注「第 N 轮胜率」
 	CardsByID     map[int64]MayhemOverlayInGameCard
 	RecommendedID int64
 }
@@ -643,13 +644,18 @@ func canonicalizeMayhemAugmentIDs(ids []int64) []int64 {
 	return out
 }
 
-// normalizeMayhemSlotIDs 提取当前槽位列表的规范化海克斯 ID 集合（排序去重）以及是否全部槽位均已 ready 且为合法 ID（D9）。
-func normalizeMayhemSlotIDs(cards []MayhemOverlayInGameCard) ([]int64, bool) {
+// normalizeMayhemSlotIDs 提取当前槽位列表的规范化海克斯 ID 集合（排序去重），
+// 仅当槽位数与 cardCount 一致、全部槽位均已 ready 且为合法海斗 ID、且无重复 ID 时返回 allSlotsReady=true（D9）。
+func normalizeMayhemSlotIDs(cards []MayhemOverlayInGameCard, cardCount int) ([]int64, bool) {
 	if len(cards) == 0 {
 		return nil, false
 	}
+	expectedCount := cardCount
+	if expectedCount <= 0 {
+		expectedCount = len(cards)
+	}
 	ids := make([]int64, 0, len(cards))
-	allSlotsReady := true
+	allSlotsReady := len(cards) == expectedCount
 	for _, c := range cards {
 		if c.Status != MayhemSlotStatusReady || c.AugmentID < mayhemMinAugmentID {
 			allSlotsReady = false
@@ -657,31 +663,26 @@ func normalizeMayhemSlotIDs(cards []MayhemOverlayInGameCard) ([]int64, bool) {
 		}
 		ids = append(ids, c.AugmentID)
 	}
-	return canonicalizeMayhemAugmentIDs(ids), allSlotsReady
+	sortedIDs := canonicalizeMayhemAugmentIDs(ids)
+	if len(sortedIDs) != expectedCount {
+		allSlotsReady = false
+	}
+	return sortedIDs, allSlotsReady
 }
 
-// selectMayhemInGameStatTable 为整组海克斯选择同一张统计表：
-// 当 round 在 [1..4] 且 Stages[round] 对当前组内所有已识别海克斯都存在时全组使用 Stages[round]，
-// 否则全组统一退回 All，严禁某一张卡单独退回 All 造成跨口径混比。
-func selectMayhemInGameStatTable(hero *mayhemInGameHeroData, round int, sortedIDs []int64) map[int64]mayhemInGameAugmentStat {
+// selectMayhemInGameStatTable 仅依据英雄与轮次为整组海克斯选择同一张统计表，绝不看组内包含哪些卡：
+// 当 round∈[1..4] 且 hero.Stages[round] 非空时，整组固定查 hero.Stages[round]（某张卡查不到时按样本不足处理）；
+// 否则整组统一退回 hero.All，并将返回的分轮口径号置为 0。
+func selectMayhemInGameStatTable(hero *mayhemInGameHeroData, round int) (map[int64]mayhemInGameAugmentStat, int) {
 	if hero == nil {
-		return nil
+		return nil, 0
 	}
-	if round >= 1 && round <= 4 && len(sortedIDs) > 0 {
+	if round >= 1 && round <= 4 {
 		if stageMap := hero.Stages[round]; len(stageMap) > 0 {
-			allPresent := true
-			for _, id := range sortedIDs {
-				if _, ok := stageMap[id]; !ok {
-					allPresent = false
-					break
-				}
-			}
-			if allPresent {
-				return stageMap
-			}
+			return stageMap, round
 		}
 	}
-	return hero.All
+	return hero.All, 0
 }
 
 // quantizeMayhemRate 将 0..1 比率量化为百万分之一整数，消除二进制浮点误差并保证严格弱序传递性。
@@ -738,15 +739,15 @@ func computeMayhemInGameRecommendation(in mayhemInGameRecommendInput) mayhemInGa
 	}
 
 	var styles []MayhemStyle
-	if hero != nil && hero.Styles != nil {
+	if res.StylesReady {
+		// 仅在真实流派已就绪（StylesReady=true）时计算 StyleFit；StylesReady=false 时前端隐藏底行，不再计算回退流派。
 		styles = hero.Styles
-	} else if len(in.FallbackStyles) > 0 {
-		// 选人期回退流派仅作临时展示，绝不把 StylesReady 或 hero.Styles 锁死为终态。
-		styles = in.FallbackStyles
 	}
 
 	bundledNames := bundledMayhemAugmentNames()
-	statTable := selectMayhemInGameStatTable(hero, in.Round, sortedIDs)
+	statTable, statRound := selectMayhemInGameStatTable(hero, in.Round)
+	res.StatRound = statRound
+	res.UsedAllTable = statRound == 0 && len(statTable) > 0
 
 	var best mayhemRecommendCandidate
 	hasBest := false
@@ -824,10 +825,17 @@ func projectMayhemInGameRecommendation(slots []MayhemOverlayInGameCard, res mayh
 	recommendedAssigned := false
 	for i, slot := range slots {
 		if slot.Status != MayhemSlotStatusReady || slot.AugmentID < mayhemMinAugmentID {
+			status := slot.Status
+			augID := slot.AugmentID
+			if status == MayhemSlotStatusReady {
+				// 拦截非法海克斯 ID（< mayhemMinAugmentID）时降级为 unknown 并清零 ID，避免前端误渲染为「样本不足」。
+				status = MayhemSlotStatusUnknown
+				augID = 0
+			}
 			out[i] = MayhemOverlayInGameCard{
 				Slot:      slot.Slot,
-				Status:    slot.Status,
-				AugmentID: slot.AugmentID,
+				Status:    status,
+				AugmentID: augID,
 			}
 			continue
 		}
@@ -874,12 +882,12 @@ func enrichMayhemInGameCards(
 	round int,
 	settings MayhemOverlayInGameSettings,
 	hero *mayhemInGameHeroData,
-	fallbackStyles []MayhemStyle,
+	_ []MayhemStyle,
 ) []MayhemOverlayInGameCard {
 	if len(cards) == 0 {
 		return cards
 	}
-	sortedIDs, allSlotsReady := normalizeMayhemSlotIDs(cards)
+	sortedIDs, allSlotsReady := normalizeMayhemSlotIDs(cards, len(cards))
 	champID := 0
 	patch := ""
 	if hero != nil {
@@ -887,15 +895,14 @@ func enrichMayhemInGameCards(
 		patch = hero.Patch
 	}
 	res := computeMayhemInGameRecommendation(mayhemInGameRecommendInput{
-		ChampionID:     champID,
-		Patch:          patch,
-		Round:          round,
-		CardCount:      len(cards),
-		Settings:       settings,
-		Hero:           hero,
-		FallbackStyles: fallbackStyles,
-		SortedIDs:      sortedIDs,
-		AllSlotsReady:  allSlotsReady,
+		ChampionID:    champID,
+		Patch:         patch,
+		Round:         round,
+		CardCount:     len(cards),
+		Settings:      settings,
+		Hero:          hero,
+		SortedIDs:     sortedIDs,
+		AllSlotsReady: allSlotsReady,
 	})
 	return projectMayhemInGameRecommendation(cards, res)
 }
@@ -1045,6 +1052,19 @@ func countSortedInt64Overlap(a, b []int64) int {
 	return overlap
 }
 
+// isSubsetOrSupersetSortedInt64 判断两个已升序去重的非空集合是否为子集或超集关系（无旧卡被新卡替换）。
+func isSubsetOrSupersetSortedInt64(a, b []int64) bool {
+	if len(a) == 0 || len(b) == 0 {
+		return false
+	}
+	return countSortedInt64Overlap(a, b) == min(len(a), len(b))
+}
+
+// isStrictSubsetSortedInt64 判断已升序去重的 a 是否为 b 的真子集。
+func isStrictSubsetSortedInt64(a, b []int64) bool {
+	return len(a) < len(b) && countSortedInt64Overlap(a, b) == len(a)
+}
+
 // isSameMayhemRoundDeck 判定当前帧与当前轮次卡组是否属于同一轮：
 // 排序后 ID 集合完全相同，或重合数 >= max(2, N-1)（覆盖重随改 1 张）。
 func isSameMayhemRoundDeck(curSortedIDs, prevSortedIDs []int64, cardCount int) bool {
@@ -1059,9 +1079,11 @@ func isSameMayhemRoundDeck(curSortedIDs, prevSortedIDs []int64, cardCount int) b
 }
 
 // resolveInGameEffectiveRoundLocked 仅与「当前这一轮」的卡组比对决定本帧有效轮次：
-// 1. 排序后 ID 集合完全相同或重合 >= max(2, N-1)（且稀有度未明确变更）视为同一轮，沿用当前轮次；
-// 2. 活跃轮内 MayhemTriggerUpdate / MayhemTriggerReroll 在有效 ID 暂不足门槛时沿用当前轮次；
-// 3. 否则视为新一轮，要求 round 严格单调递增，绝不与更早的历史轮次比对。
+//  1. 软隐藏后若引擎上报更大轮次（evRound > cur.round），仅当新卡组与当前卡组是子集/超集关系（无旧卡被新卡替换）
+//     且重合达门槛时才拉回当前轮，否则按新一轮处理；
+//  2. 其他未变稀有度场景下，排序后 ID 集合相同或重合 >= max(2, N-1) 视为同一轮，沿用当前轮次；
+//  3. 活跃轮内 MayhemTriggerReroll，或有效 ID 暂不足门槛的 MayhemTriggerUpdate 沿用当前轮次；
+//  4. 否则进入新一轮时严格单调递增，有效 ID 不足门槛时用 max(evRound, cur.round) 兜底防轮次倒退。
 func (h *mayhemOverlayHub) resolveInGameEffectiveRoundLocked(
 	gameIDHash string,
 	championID int,
@@ -1087,12 +1109,22 @@ func (h *mayhemOverlayHub) resolveInGameEffectiveRoundLocked(
 		rarity != cur.rarity
 
 	minOverlap := mayhemInGameDeckMinOverlap(cardCount)
-	if !rarityChanged && len(curSortedIDs) >= minOverlap && isSameMayhemRoundDeck(curSortedIDs, cur.deckIDs, cardCount) {
-		return cur.round
+	if !rarityChanged && len(curSortedIDs) >= minOverlap {
+		sameRound := false
+		if cur.softHidden && evRound > cur.round {
+			// 软隐藏状态下无法重随：引擎推进轮次后，仅当新旧卡组为子集或超集关系（没有旧卡被新卡替换）且重合达门槛才拉回旧轮。
+			sameRound = isSubsetOrSupersetSortedInt64(curSortedIDs, cur.deckIDs) &&
+				countSortedInt64Overlap(curSortedIDs, cur.deckIDs) >= minOverlap
+		} else {
+			sameRound = isSameMayhemRoundDeck(curSortedIDs, cur.deckIDs, cardCount)
+		}
+		if sameRound {
+			return cur.round
+		}
 	}
 	if !cur.softHidden && !rarityChanged &&
-		(trigger == MayhemTriggerReroll || trigger == MayhemTriggerUpdate) &&
-		(cur.engineRound == evRound || evRound <= 0) {
+		(cur.engineRound == evRound || evRound <= 0) &&
+		(trigger == MayhemTriggerReroll || (trigger == MayhemTriggerUpdate && len(curSortedIDs) < minOverlap)) {
 		return cur.round
 	}
 	if rarityChanged || len(curSortedIDs) >= minOverlap {
@@ -1102,11 +1134,13 @@ func (h *mayhemOverlayHub) resolveInGameEffectiveRoundLocked(
 		}
 		return next
 	}
-	return evRound
+	return max(evRound, cur.round)
 }
 
 // upsertInGameCurrentRoundLocked 更新当前轮次追踪器：
-// 同轮仅原地更新 round 相同的记录（有效 ID 不足门槛时保留原 deckIDs）；
+// 同轮仅原地更新 round 相同的记录：
+// - 若当前仍处于 softHidden 且本帧有效 ID 不足门槛（例如首帧全 loading），保留 softHidden 不清除；
+// - 若非 reroll 帧因瞬态 unknown 导致当前有效 ID 变成 cur.deckIDs 的真子集，不截短原更完整的 deckIDs；
 // 新一轮仅在有效 ID 达到门槛时直接替换当前轮，丢弃旧轮不留历史。
 func (h *mayhemOverlayHub) upsertInGameCurrentRoundLocked(
 	gameIDHash string,
@@ -1115,6 +1149,7 @@ func (h *mayhemOverlayHub) upsertInGameCurrentRoundLocked(
 	rarity string,
 	effectiveRound int,
 	engineRound int,
+	trigger string,
 	curSortedIDs []int64,
 ) {
 	if len(h.subscribers) == 0 || effectiveRound <= 0 || cardCount <= 0 {
@@ -1124,13 +1159,19 @@ func (h *mayhemOverlayHub) upsertInGameCurrentRoundLocked(
 	cur := &h.inGameCurrentRound
 	if cur.valid && cur.gameIDHash == gameIDHash && cur.championID == championID &&
 		cur.cardCount == cardCount && cur.round == effectiveRound {
+		if cur.softHidden && len(curSortedIDs) < minOverlap {
+			// 软隐藏后首帧全 loading / 未达门槛时不清掉 softHidden，避免后续新一轮完整卡组被吞进旧轮。
+			return
+		}
 		cur.softHidden = false
 		cur.engineRound = engineRound
 		if rarity != "" && rarity != MayhemRarityUnknown {
 			cur.rarity = rarity
 		}
 		if len(curSortedIDs) >= minOverlap {
-			cur.deckIDs = append([]int64(nil), curSortedIDs...)
+			if trigger == MayhemTriggerReroll || !isStrictSubsetSortedInt64(curSortedIDs, cur.deckIDs) {
+				cur.deckIDs = append([]int64(nil), curSortedIDs...)
+			}
 		}
 		return
 	}
@@ -1216,12 +1257,10 @@ func (h *mayhemOverlayHub) clearInGameRecommendCacheLocked() {
 	h.inGameMemoOrder = nil
 }
 
-func encodeMayhemStylesEpoch(baseEpoch uint64, hero *mayhemInGameHeroData, fallbackStyles []MayhemStyle) uint64 {
+func encodeMayhemStylesEpoch(baseEpoch uint64, hero *mayhemInGameHeroData) uint64 {
 	var source uint64
 	switch {
 	case hero != nil && hero.Styles != nil:
-		source = 3
-	case len(fallbackStyles) > 0:
 		source = 2
 	case hero != nil:
 		source = 1
@@ -1235,27 +1274,15 @@ func encodeMayhemStylesEpoch(baseEpoch uint64, hero *mayhemInGameHeroData, fallb
 	return (baseEpoch << 3) | (namesBit << 2) | source
 }
 
-func (h *mayhemOverlayHub) selectFallbackStylesLocked(championID int, targetPatch string) []MayhemStyle {
-	if !h.cache.hasStyles || h.cache.stylesChampID != championID || len(h.cache.styles) == 0 {
-		return nil
-	}
-	cachedPatch := strings.TrimSpace(h.cache.stylesPatch)
-	targetPatch = strings.TrimSpace(targetPatch)
-	if cachedPatch != "" && targetPatch != "" && cachedPatch != targetPatch {
-		return nil
-	}
-	return cloneMayhemInGameStyles(h.cache.styles)
-}
-
-// resolveInGameHeroData 返回当前对局的冻结英雄快照、同 Patch 临时回退流派、流派版本 epoch 与本局冻结 Patch。
-func (h *mayhemOverlayHub) resolveInGameHeroData(championID int, frame mayhemInGameFrame) (*mayhemInGameHeroData, []MayhemStyle, uint64, string) {
+// resolveInGameHeroData 返回当前对局的冻结英雄快照、流派版本 epoch 与本局冻结 Patch。
+func (h *mayhemOverlayHub) resolveInGameHeroData(championID int, frame mayhemInGameFrame) (*mayhemInGameHeroData, uint64, string) {
 	if championID <= 0 {
-		return nil, nil, 0, ""
+		return nil, 0, ""
 	}
 	h.mu.Lock()
 	if !h.isCurrentInGameFrameLocked(frame) || !h.app.mayhemAssistEnabled("augmentCards") {
 		h.mu.Unlock()
-		return nil, nil, 0, ""
+		return nil, 0, ""
 	}
 	frozenPatch := h.inGameFrozenPatch
 	hero := h.inGameHeroCache[championID]
@@ -1264,9 +1291,9 @@ func (h *mayhemOverlayHub) resolveInGameHeroData(championID int, frame mayhemInG
 			frozenPatch = hero.Patch
 			h.inGameFrozenPatch = frozenPatch
 		}
-		epoch := encodeMayhemStylesEpoch(h.inGameStylesEpoch, hero, nil)
+		epoch := encodeMayhemStylesEpoch(h.inGameStylesEpoch, hero)
 		h.mu.Unlock()
-		return hero, nil, epoch, frozenPatch
+		return hero, epoch, frozenPatch
 	}
 	partial := h.inGameHeroStats
 	loader := h.loadInGameHeroFn
@@ -1279,10 +1306,9 @@ func (h *mayhemOverlayHub) resolveInGameHeroData(championID int, frame mayhemInG
 			// 无订阅者时写入的半成品统计在订阅恢复后可能尚未启动预热，此处持锁幂等补触发。
 			h.triggerInGameHeroWarmLocked(championID, frame.dataVersion)
 		}
-		fallbackStyles := h.selectFallbackStylesLocked(championID, frozenPatch)
-		epoch := encodeMayhemStylesEpoch(h.inGameStylesEpoch, partial, fallbackStyles)
+		epoch := encodeMayhemStylesEpoch(h.inGameStylesEpoch, partial)
 		h.mu.Unlock()
-		return partial, fallbackStyles, epoch, frozenPatch
+		return partial, epoch, frozenPatch
 	}
 	provider := h.app.champions
 	h.mu.Unlock()
@@ -1302,7 +1328,7 @@ func (h *mayhemOverlayHub) resolveInGameHeroData(championID int, frame mayhemInG
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if !h.isCurrentInGameFrameLocked(frame) || !h.app.mayhemAssistEnabled("augmentCards") {
-		return nil, nil, 0, ""
+		return nil, 0, ""
 	}
 	var base *mayhemInGameHeroData
 	if h.inGameHeroStats != nil && h.inGameHeroStats.ChampionID == championID {
@@ -1337,12 +1363,8 @@ func (h *mayhemOverlayHub) resolveInGameHeroData(championID int, frame mayhemInG
 	if frozenPatch == "" && merged != nil && merged.Patch != "" {
 		frozenPatch = merged.Patch
 	}
-	var fallbackStyles []MayhemStyle
-	if merged == nil || merged.Styles == nil {
-		fallbackStyles = h.selectFallbackStylesLocked(championID, frozenPatch)
-	}
-	epoch := encodeMayhemStylesEpoch(h.inGameStylesEpoch, merged, fallbackStyles)
-	return merged, fallbackStyles, epoch, frozenPatch
+	epoch := encodeMayhemStylesEpoch(h.inGameStylesEpoch, merged)
+	return merged, epoch, frozenPatch
 }
 
 func (h *mayhemOverlayHub) storeInGameHeroCacheLocked(hero *mayhemInGameHeroData) {

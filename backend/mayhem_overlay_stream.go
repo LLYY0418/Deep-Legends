@@ -707,12 +707,13 @@ func (a *app) adaptMayhemInGameStateUpdate(frame mayhemInGameFrame) MayhemOverla
 	var foreground *bool
 	var statsReady, stylesReady bool
 	effectiveRound := ev.Round
+	displayRound := effectiveRound
 	effectiveCardCount := ev.CardCount
 	if effectiveCardCount <= 0 {
 		effectiveCardCount = len(cards)
 	}
 	if hub != nil {
-		curSortedIDs, allSlotsReady := normalizeMayhemSlotIDs(cards)
+		curSortedIDs, allSlotsReady := normalizeMayhemSlotIDs(cards, effectiveCardCount)
 		hub.mu.Lock()
 		emitEnabled := hub.isCurrentInGameFrameLocked(frame)
 		probeGameFn := hub.probeGameWindow
@@ -730,6 +731,7 @@ func (a *app) adaptMayhemInGameStateUpdate(frame mayhemInGameFrame) MayhemOverla
 				ev.Trigger,
 				curSortedIDs,
 			)
+			displayRound = effectiveRound
 		}
 		nowFn := hub.inGameWarmNow
 		if nowFn == nil {
@@ -738,7 +740,7 @@ func (a *app) adaptMayhemInGameStateUpdate(frame mayhemInGameFrame) MayhemOverla
 		probeCache := hub.inGameWindowProbeCache
 		hub.mu.Unlock()
 		if emitEnabled {
-			hero, fallbackStyles, stylesEpoch, frozenPatch := hub.resolveInGameHeroData(championID, frame)
+			hero, stylesEpoch, frozenPatch := hub.resolveInGameHeroData(championID, frame)
 			computePatch := strings.TrimSpace(frozenPatch)
 			if computePatch == "" && hero != nil {
 				computePatch = strings.TrimSpace(hero.Patch)
@@ -773,21 +775,25 @@ func (a *app) adaptMayhemInGameStateUpdate(frame mayhemInGameFrame) MayhemOverla
 			}
 			if !cacheHit {
 				recResult = computeMayhemInGameRecommendation(mayhemInGameRecommendInput{
-					ChampionID:     championID,
-					Patch:          computePatch,
-					Round:          effectiveRound,
-					CardCount:      effectiveCardCount,
-					Settings:       igSettings,
-					Hero:           hero,
-					FallbackStyles: fallbackStyles,
-					SortedIDs:      curSortedIDs,
-					AllSlotsReady:  allSlotsReady,
+					ChampionID:    championID,
+					Patch:         computePatch,
+					Round:         effectiveRound,
+					CardCount:     effectiveCardCount,
+					Settings:      igSettings,
+					Hero:          hero,
+					SortedIDs:     curSortedIDs,
+					AllSlotsReady: allSlotsReady,
 				})
 			}
 
 			cards = projectMayhemInGameRecommendation(cards, recResult)
 			statsReady = recResult.StatsReady
 			stylesReady = recResult.StylesReady
+			if recResult.UsedAllTable && displayRound >= 1 && displayRound <= 4 {
+				// 实际退回查询全轮 hero.All 时下发 Round=0，使前端从「第 N 轮胜率」降级为「本轮胜率」，
+				// 保证 UI 标注与实际查询统计表一致；内部追踪器仍保留真实轮次 effectiveRound。
+				displayRound = 0
+			}
 			if patch == "" && recResult.Patch != "" {
 				patch = recResult.Patch
 			}
@@ -804,6 +810,7 @@ func (a *app) adaptMayhemInGameStateUpdate(frame mayhemInGameFrame) MayhemOverla
 					ev.Rarity,
 					effectiveRound,
 					ev.Round,
+					ev.Trigger,
 					curSortedIDs,
 				)
 			}
@@ -874,7 +881,7 @@ func (a *app) adaptMayhemInGameStateUpdate(frame mayhemInGameFrame) MayhemOverla
 		ChampionID:    championID,
 		ChampionIcon:  mayhemOverlayChampionIconURL(championID),
 		Patch:         patch,
-		Round:         effectiveRound,
+		Round:         displayRound,
 		Rarity:        ev.Rarity,
 		CardCount:     ev.CardCount,
 		StatsReady:    statsReady,

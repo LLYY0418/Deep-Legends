@@ -2629,15 +2629,25 @@ func TestR327T29HubDeckAnchorRoundAndResultFallback(t *testing.T) {
 	}
 	a.HideMayhemInGameOverlay(false)
 	_ = sub.drain()
-	// 3/4 相同（仅槽 3 换 1204），引擎误报 Round=2 -> 仍沿用第 1 轮且槽 3 查 Stage 1（54.8% 推荐）。
-	m4ThreeSame := push("match-anchor-4card", 2, 4, MayhemTriggerAppear, []MayhemRecognizerSlotState{
+	// 4 卡软隐藏再展开 4/4 相同（引擎误报 Round=2）-> 准确拉回第 1 轮。
+	m4ExpandSame := push("match-anchor-4card", 2, 4, MayhemTriggerAppear, []MayhemRecognizerSlotState{
+		{Slot: 0, Status: MayhemSlotStatusReady, AugmentID: 1101},
+		{Slot: 1, Status: MayhemSlotStatusReady, AugmentID: 1102},
+		{Slot: 2, Status: MayhemSlotStatusReady, AugmentID: 1103},
+		{Slot: 3, Status: MayhemSlotStatusReady, AugmentID: 1104},
+	})
+	if m4ExpandSame.Round != 1 {
+		t.Fatalf("4-card expand 4/4 same must pull back to round 1, got round=%d", m4ExpandSame.Round)
+	}
+	// 可见态重随 3/4 相同（仅槽 3 换 1204），引擎误报 Round=2 -> 仍沿用第 1 轮且槽 3 查 Stage 1（54.8% 推荐）。
+	m4ThreeSame := push("match-anchor-4card", 2, 4, MayhemTriggerReroll, []MayhemRecognizerSlotState{
 		{Slot: 0, Status: MayhemSlotStatusReady, AugmentID: 1101},
 		{Slot: 1, Status: MayhemSlotStatusReady, AugmentID: 1102},
 		{Slot: 2, Status: MayhemSlotStatusReady, AugmentID: 1103},
 		{Slot: 3, Status: MayhemSlotStatusReady, AugmentID: 1204},
 	})
 	if m4ThreeSame.Round != 1 || m4ThreeSame.Cards[3].WinRate == nil || *m4ThreeSame.Cards[3].WinRate != 0.548 || !m4ThreeSame.Cards[3].Recommended {
-		t.Fatalf("4-card 3/4 overlap must stay on round 1 and update slot 3 with Stage 1 stats, got round=%d cards=%+v",
+		t.Fatalf("4-card visible reroll 3/4 overlap must stay on round 1 and update slot 3 with Stage 1 stats, got round=%d cards=%+v",
 			m4ThreeSame.Round, m4ThreeSame.Cards)
 	}
 	// 2/4 相同（改了槽 0 和槽 2，重合 2 < N-1=3）-> 当作新一轮 Round=2。
