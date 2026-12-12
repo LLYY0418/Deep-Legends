@@ -2129,3 +2129,172 @@ test("R325 T14b：窗口未就绪时收到 hide_slot 清空缓存旧帧，就绪
   assert.equal(win.sent[0].payload.seq, 2);
   controller.dispose();
 });
+
+test("R327 T32 收尾：对齐后端 prewarm/dpiScale/foreground 契约的异 DPI 副屏与切后台完整链路", async () => {
+  const { FakeBrowserWindow, instances } = create_fake_browser_window_factory();
+  let screen_to_dip_calls = 0;
+  const controller = createMayhemOverlayController({
+    BrowserWindow: FakeBrowserWindow,
+    screen: {
+      screenToDipRect(_win, rect) {
+        screen_to_dip_calls += 1;
+        // 模拟左副屏 150% DPI（物理起点 -2880 对应虚拟桌面 DIP 起点 -1920）
+        return {
+          x: -1920 + Math.round((rect.x - (-2880)) / 1.5),
+          y: Math.round(rect.y / 1.5),
+          width: Math.round(rect.width / 1.5),
+          height: Math.round(rect.height / 1.5),
+        };
+      },
+    },
+    getBackendReady: () => ({ baseUrl: "http://127.0.0.1:47391", token: VALID_TOKEN }),
+  });
+
+  // 1. 后端进局发出 MayhemOverlayPrewarmMessage（含负物理坐标副屏 gameRect 与 dpiScale:1.5）。
+  controller.handleMessage({
+    type: "prewarm",
+    target: TARGET_IN_GAME,
+    gameRect: { x: -2880, y: 0, w: 2880, h: 1800 },
+    clientRectDip: { x: -1920, y: 0, w: 1920, h: 1200 },
+    dpiScale: 1.5,
+  });
+  await flush_microtasks();
+  assert.equal(instances.length, 1);
+  const win = instances[0];
+  assert.equal(win.visible, false, "进局 prewarm 必须保持隐藏");
+  assert.equal(controller.getState().slotStates[TARGET_IN_GAME], "ready");
+
+  // 2. 后端透传 dpiScale + foreground:true 首帧：复用预建窗直接 showInactive 并精确落在副屏 DIP 坐标。
+  controller.handleMessage({
+    type: TARGET_IN_GAME,
+    visible: true,
+    foreground: true,
+    gameRect: { x: -2880, y: 0, w: 2880, h: 1800 },
+    overlayRect: { x: -2449, y: 117, w: 2018, h: 185 },
+    clientRectDip: { x: -1920, y: 0, w: 1920, h: 1200 },
+    dpiScale: 1.5,
+    round: 1,
+    cardCount: 3,
+    cards: [{ slot: 0, status: "ready", augmentId: 1029 }],
+  });
+  assert.equal(instances.length, 1, "必须复用预建窗");
+  assert.equal(win.visible, true);
+  assert.ok(screen_to_dip_calls >= 1, "异 DPI 副屏定位必须走 screenToDipRect");
+  assert.equal(win.sent.at(-1).payload.dpiScale, 1.5);
+
+  // 3. 游戏切后台（后端补发 foreground:false）：立刻软隐藏但不销毁预建窗。
+  controller.handleMessage({
+    type: TARGET_IN_GAME,
+    visible: true,
+    foreground: false,
+    gameRect: { x: -2880, y: 0, w: 2880, h: 1800 },
+    overlayRect: { x: -2449, y: 117, w: 2018, h: 185 },
+    dpiScale: 1.5,
+    round: 1,
+    cardCount: 3,
+    cards: [{ slot: 0, status: "ready", augmentId: 1029 }],
+  });
+  assert.equal(win.visible, false, "foreground:false 必须立刻隐藏");
+  assert.equal(win.destroyed, false, "切后台不得销毁叠加窗");
+
+  // 4. 切回前台（foreground:true）：立刻复用窗口恢复显示。
+  controller.handleMessage({
+    type: TARGET_IN_GAME,
+    visible: true,
+    foreground: true,
+    gameRect: { x: -2880, y: 0, w: 2880, h: 1800 },
+    overlayRect: { x: -2449, y: 117, w: 2018, h: 185 },
+    dpiScale: 1.5,
+    round: 1,
+    cardCount: 3,
+    cards: [{ slot: 0, status: "ready", augmentId: 1029 }],
+  });
+  assert.equal(win.visible, true, "切回前台必须立即恢复显示");
+  assert.equal(instances.length, 1);
+
+  // 5. 换局或离局发 hide(destroy:true) 彻底销毁，新局 prewarm 重新建窗。
+  controller.handleMessage({ type: "hide", target: TARGET_IN_GAME, destroy: true });
+  assert.equal(win.destroyed, true);
+  controller.handleMessage({ type: "prewarm", target: TARGET_IN_GAME, dpiScale: 1.25 });
+  await flush_microtasks();
+  assert.equal(instances.length, 2, "新局 prewarm 应重建隐藏窗");
+  assert.equal(instances[1].visible, false);
+
+  controller.dispose();
+});
+
+test("R327 T32 返工：异常 dpiScale（非有限或超出 0.5-4）按未知 0 忽略，缺失 foreground 默认前台可见", async () => {
+  const { FakeBrowserWindow, instances } = create_fake_browser_window_factory();
+  let display_probes = 0;
+  const controller = createMayhemOverlayController({
+    BrowserWindow: FakeBrowserWindow,
+    screen: {
+      getDisplayMatching() {
+        display_probes += 1;
+        return { scaleFactor: 1 };
+      },
+    },
+    getBackendReady: () => ({ baseUrl: "http://127.0.0.1:47391", token: VALID_TOKEN }),
+  });
+
+  // 1. prewarm 带超范围或非有限 dpiScale：全部当作未知（0），不得污染缓存的 dpiScale。
+  for (const bad_dpi of [0, -1, 0.25, 0.49, 4.01, 5, 99, Number.NaN, Number.POSITIVE_INFINITY]) {
+    controller.handleMessage({
+      type: "prewarm",
+      target: TARGET_IN_GAME,
+      dpiScale: bad_dpi,
+    });
+  }
+  await flush_microtasks();
+  assert.equal(instances.length, 1);
+
+  // 2. 缺失 foreground 且带超范围 dpiScale:5：按默认前台可见显示，且触发降级探测（证明非法 dpiScale 未被采纳）。
+  controller.handleMessage({
+    type: TARGET_IN_GAME,
+    visible: true,
+    gameRect: { x: 0, y: 0, w: 1920, h: 1080 },
+    overlayRect: { x: 288, y: 70, w: 1344, h: 111 },
+    dpiScale: 5,
+    round: 1,
+    cardCount: 3,
+    cards: [{ slot: 0, status: "ready", augmentId: 1029 }],
+  });
+  const win = instances[0];
+  assert.equal(win.visible, true, "缺失 foreground 必须默认前台可见");
+  assert.ok(display_probes >= 1, "超范围 dpiScale:5 必须按未知 0 忽略并回退探测");
+
+  // 3. 合法边界 dpiScale:0.5 与 4.0 应正常被记住并免探测透传。
+  controller.handleMessage({ type: "hide", target: TARGET_IN_GAME, destroy: true });
+  const probes_before_05 = display_probes;
+  controller.handleMessage({ type: "prewarm", target: TARGET_IN_GAME, dpiScale: 0.5 });
+  await flush_microtasks();
+  controller.handleMessage({
+    type: TARGET_IN_GAME,
+    visible: true,
+    gameRect: { x: 0, y: 0, w: 1920, h: 1080 },
+    overlayRect: { x: 288, y: 70, w: 1344, h: 111 },
+    round: 1,
+    cardCount: 3,
+    cards: [{ slot: 0, status: "ready", augmentId: 1029 }],
+  });
+  assert.equal(display_probes, probes_before_05, "边界 0.5 有效，不应回退探测");
+  assert.equal(instances[1].sent.at(-1).payload.dpiScale, 0.5, "边界 0.5 应被有效记住并透传");
+
+  controller.handleMessage({ type: "hide", target: TARGET_IN_GAME, destroy: true });
+  const probes_before_4 = display_probes;
+  controller.handleMessage({ type: "prewarm", target: TARGET_IN_GAME, dpiScale: 4 });
+  await flush_microtasks();
+  controller.handleMessage({
+    type: TARGET_IN_GAME,
+    visible: true,
+    gameRect: { x: 0, y: 0, w: 1920, h: 1080 },
+    overlayRect: { x: 288, y: 70, w: 1344, h: 111 },
+    round: 1,
+    cardCount: 3,
+    cards: [{ slot: 0, status: "ready", augmentId: 1029 }],
+  });
+  assert.equal(display_probes, probes_before_4, "边界 4.0 有效，不应回退探测");
+  assert.equal(instances[2].sent.at(-1).payload.dpiScale, 4, "边界 4.0 应被有效记住并透传");
+
+  controller.dispose();
+});

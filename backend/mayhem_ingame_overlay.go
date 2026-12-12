@@ -1740,10 +1740,14 @@ func (h *mayhemOverlayHub) invalidateInGameDataLocked() (context.CancelFunc, cha
 	return h.cancelInGameWarmLocked()
 }
 
-// clearInGameRuntimeStateLocked 清空局内可见态、英雄查表缓存、当前轮次追踪器、推荐记忆化缓存与最新识别事件快照，并摘除在途预热协程。
+// clearInGameRuntimeStateLocked 清空局内可见态、预热去重状态、英雄查表缓存、当前轮次追踪器、推荐记忆化缓存与最新识别事件快照，并摘除在途预热协程。
 func (h *mayhemOverlayHub) clearInGameRuntimeStateLocked() (context.CancelFunc, chan struct{}) {
 	h.cache.inGameVisible = false
 	h.cache.lastInGameFrame = nil
+	h.inGamePrewarmKey = ""
+	h.inGamePrewarmSent = false
+	h.inGamePrewarmFrame = nil
+	h.inGameSessionEpoch++
 	h.lastInGameUpdate = nil
 	h.inGameGameIDHash = ""
 	h.inGameFrameVersion++

@@ -3,11 +3,11 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"image"
 	"runtime"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 	"unsafe"
@@ -21,15 +21,18 @@ import (
 // 严格不写磁盘、不调用 OpenProcess、不触碰游戏进程。
 
 const (
-	mayhemRoInitMultithreaded  = 1
-	mayhemBitmapFormatBgra8    = 87
-	mayhemBitmapAlphaIgnore    = 2
-	mayhemBitmapAccessWrite    = 2
-	mayhemAsyncStatusStarted   = 0
-	mayhemAsyncStatusCompleted = 1
-	mayhemWinRTOCRTimeout      = 220 * time.Millisecond
-	mayhemWinRTOCRCancelWait   = 20 * time.Millisecond
-	mayhemWinRTOCRPollInterval = 2 * time.Millisecond
+	mayhemRoInitMultithreaded   = 1
+	mayhemBitmapFormatBgra8     = 87
+	mayhemBitmapAlphaIgnore     = 2
+	mayhemBitmapAccessWrite     = 2
+	mayhemAsyncStatusStarted    = 0
+	mayhemAsyncStatusCompleted  = 1
+	mayhemWinRTOCRTimeout       = 220 * time.Millisecond
+	mayhemWinRTOCRWarmupTimeout = 2 * time.Second
+	mayhemWinRTOCRWarmupWidth   = 64
+	mayhemWinRTOCRWarmupHeight  = 32
+	mayhemWinRTOCRCancelWait    = 20 * time.Millisecond
+	mayhemWinRTOCRPollInterval  = 2 * time.Millisecond
 )
 
 var (
@@ -176,24 +179,11 @@ func winrtActivationFactory(className string, iid *windows.GUID) (*mayhemWinRTOb
 	return factory, nil
 }
 
-type winrtOCRRequest struct {
-	bgra   []byte
-	width  int
-	height int
-	reply  chan winrtOCRResponse
-}
-
-type winrtOCRResponse struct {
-	text string
-	err  error
-}
-
-// winrtMayhemTitleOCR 在独立锁线程 COM MTA worker 内运行 Windows.Media.Ocr，避免跨线程单元冲突。
+// winrtMayhemTitleOCR 在独立锁线程 COM MTA worker 内运行 Windows.Media.Ocr，避免跨线程单元冲突；
+// 并发队列、真实请求抢占预热与毫秒级取消关闭统一交由跨平台 mayhemOCRWorker 调度。
 type winrtMayhemTitleOCR struct {
 	available bool
-	reqCh     chan winrtOCRRequest
-	doneCh    chan struct{}
-	closeOnce sync.Once
+	worker    *mayhemOCRWorker
 }
 
 func newNativeMayhemOCR() MayhemTitleOCR {
@@ -205,14 +195,13 @@ func newNativeMayhemOCR() MayhemTitleOCR {
 	}
 
 	ocr := &winrtMayhemTitleOCR{
-		reqCh:  make(chan winrtOCRRequest, 2),
-		doneCh: make(chan struct{}),
+		worker: newMayhemOCRWorker(),
 	}
 	initDone := make(chan bool, 1)
 
 	go func() {
 		defer recoverPanic("mayhem_ocr_windows.worker")
-		defer close(ocr.doneCh)
+		defer ocr.worker.finish()
 		runtime.LockOSThread()
 		defer runtime.UnlockOSThread()
 
@@ -236,10 +225,13 @@ func newNativeMayhemOCR() MayhemTitleOCR {
 		defer sbFactory.release()
 
 		initDone <- true
-		for req := range ocr.reqCh {
-			text, err := recognizeBGRAWithWinRT(engine, sbFactory, req.bgra, req.width, req.height)
-			req.reply <- winrtOCRResponse{text: text, err: err}
-		}
+		ocr.worker.runLoop(func(ctx context.Context, stopCh <-chan struct{}, req mayhemOCRWorkItem) (string, error) {
+			timeout := req.timeout
+			if timeout <= 0 {
+				timeout = mayhemWinRTOCRTimeout
+			}
+			return recognizeBGRAWithWinRT(ctx, stopCh, engine, sbFactory, req.bgra, req.width, req.height, timeout)
+		})
 	}()
 
 	ocr.available = <-initDone
@@ -305,17 +297,23 @@ func (o *winrtMayhemTitleOCR) Available() bool {
 }
 
 func (o *winrtMayhemTitleOCR) Close() {
-	if o == nil {
+	if o == nil || o.worker == nil {
 		return
 	}
-	o.closeOnce.Do(func() {
-		if o.reqCh != nil {
-			close(o.reqCh)
-		}
-		if o.doneCh != nil {
-			<-o.doneCh
-		}
-	})
+	o.worker.Close()
+}
+
+// Warmup 通过一张 64×32 纯黑内存空图触发一次 WinRT RecognizeAsync，提前加载中文 OCR 识别模型，消除首帧冷启动耗时。
+// 预热优先级严格低于真实识别且单进程最多执行一次；真实识别到来或关停时立即取消让出 COM 线程，失败绝不修改 available 且不重试。
+func (o *winrtMayhemTitleOCR) Warmup(ctx context.Context) error {
+	if !o.Available() || o.worker == nil {
+		return errors.New("winrt ocr unavailable")
+	}
+	bgra := make([]byte, mayhemWinRTOCRWarmupWidth*mayhemWinRTOCRWarmupHeight*4)
+	for i := 3; i < len(bgra); i += 4 {
+		bgra[i] = 255
+	}
+	return o.worker.Warmup(ctx, bgra, mayhemWinRTOCRWarmupWidth, mayhemWinRTOCRWarmupHeight, mayhemWinRTOCRWarmupTimeout)
 }
 
 func (o *winrtMayhemTitleOCR) RecognizeTitle(view MayhemPixelView, rect image.Rectangle) (MayhemOCRResult, error) {
@@ -342,34 +340,37 @@ func (o *winrtMayhemTitleOCR) RecognizeTitleBinarized(view MayhemPixelView, rect
 }
 
 func (o *winrtMayhemTitleOCR) recognizePreparedBGRA(bgra []byte, w, h int) (MayhemOCRResult, error) {
-	reply := make(chan winrtOCRResponse, 1)
-	timer := time.NewTimer(mayhemWinRTOCRTimeout)
-	defer timer.Stop()
-
-	select {
-	case o.reqCh <- winrtOCRRequest{bgra: bgra, width: w, height: h, reply: reply}:
-	case <-timer.C:
-		return MayhemOCRResult{}, errors.New("winrt ocr queue timeout")
+	if o == nil || o.worker == nil {
+		return MayhemOCRResult{}, errors.New("winrt ocr unavailable")
 	}
-
-	select {
-	case resp := <-reply:
-		if resp.err != nil {
-			return MayhemOCRResult{}, resp.err
-		}
-		text := strings.TrimSpace(resp.text)
-		if text == "" {
-			return MayhemOCRResult{}, nil
-		}
-		return MayhemOCRResult{Text: text, Confidence: 0.90}, nil
-	case <-timer.C:
-		return MayhemOCRResult{}, errors.New("winrt ocr recognize timeout")
+	rawText, err := o.worker.Recognize(context.Background(), bgra, w, h, mayhemWinRTOCRTimeout)
+	if err != nil {
+		return MayhemOCRResult{}, err
 	}
+	text := strings.TrimSpace(rawText)
+	if text == "" {
+		return MayhemOCRResult{}, nil
+	}
+	return MayhemOCRResult{Text: text, Confidence: 0.90}, nil
 }
 
-func recognizeBGRAWithWinRT(engine, sbFactory *mayhemWinRTObject, bgra []byte, w, h int) (string, error) {
+func recognizeBGRAWithWinRT(ctx context.Context, stopCh <-chan struct{}, engine, sbFactory *mayhemWinRTObject, bgra []byte, w, h int, timeout time.Duration) (string, error) {
 	if engine == nil || sbFactory == nil || len(bgra) < w*h*4 || w <= 0 || h <= 0 {
 		return "", errors.New("invalid ocr bitmap input")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	select {
+	case <-stopCh:
+		return "", errMayhemOCRClosed
+	default:
+	}
+	if timeout <= 0 {
+		timeout = mayhemWinRTOCRTimeout
 	}
 
 	var sb *mayhemWinRTObject
@@ -390,6 +391,15 @@ func recognizeBGRAWithWinRT(engine, sbFactory *mayhemWinRTObject, bgra []byte, w
 	// 写入像素到 SoftwareBitmap 并确保在 RecognizeAsync 前释放锁。
 	if err := writeBGRAToSoftwareBitmap(sb, bgra, w, h); err != nil {
 		return "", err
+	}
+
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	select {
+	case <-stopCh:
+		return "", errMayhemOCRClosed
+	default:
 	}
 
 	var asyncOp *mayhemWinRTObject
@@ -414,8 +424,35 @@ func recognizeBGRAWithWinRT(engine, sbFactory *mayhemWinRTObject, bgra []byte, w
 		asyncInfo.release()
 	}()
 
-	deadline := time.Now().Add(mayhemWinRTOCRTimeout)
+	cancelAsync := func() {
+		asyncInfo.call(9) // IAsyncInfo::Cancel
+		// T11-4：Cancel 为异步请求，短暂等待脱离 Started 态；若仍为 Started，跳过 Close 仅 Release 避免与后台线程读竞争。
+		if !waitWinRTAsyncNotStarted(asyncInfo, mayhemWinRTOCRCancelWait) {
+			canCloseAsync = false
+			canCloseBitmap = false
+		}
+	}
+
+	var pollTimer *time.Timer
+	defer func() {
+		if pollTimer != nil {
+			pollTimer.Stop()
+		}
+	}()
+
+	deadline := time.Now().Add(timeout)
 	for {
+		if err := ctx.Err(); err != nil {
+			cancelAsync()
+			return "", err
+		}
+		select {
+		case <-stopCh:
+			cancelAsync()
+			return "", errMayhemOCRClosed
+		default:
+		}
+
 		var status uint32
 		hrStatus := asyncInfo.call(7, uintptr(unsafe.Pointer(&status))) // IAsyncInfo::get_Status
 		runtime.KeepAlive(&status)
@@ -431,15 +468,23 @@ func recognizeBGRAWithWinRT(engine, sbFactory *mayhemWinRTObject, bgra []byte, w
 			return "", errors.New("OcrEngine async failed or canceled")
 		}
 		if time.Now().After(deadline) {
-			asyncInfo.call(9) // IAsyncInfo::Cancel
-			// T11-4：Cancel 为异步请求，短暂等待脱离 Started 态；若仍为 Started，跳过 Close 仅 Release 避免与后台线程读竞争。
-			if !waitWinRTAsyncNotStarted(asyncInfo, mayhemWinRTOCRCancelWait) {
-				canCloseAsync = false
-				canCloseBitmap = false
-			}
+			cancelAsync()
 			return "", errors.New("OcrEngine async timeout")
 		}
-		time.Sleep(mayhemWinRTOCRPollInterval)
+		if pollTimer == nil {
+			pollTimer = time.NewTimer(mayhemWinRTOCRPollInterval)
+		} else {
+			pollTimer.Reset(mayhemWinRTOCRPollInterval)
+		}
+		select {
+		case <-ctx.Done():
+			cancelAsync()
+			return "", ctx.Err()
+		case <-stopCh:
+			cancelAsync()
+			return "", errMayhemOCRClosed
+		case <-pollTimer.C:
+		}
 	}
 
 	var ocrResult *mayhemWinRTObject
