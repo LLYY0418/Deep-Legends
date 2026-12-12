@@ -461,9 +461,16 @@ func TestT21InGameWarmRetryCapPreservesStatsAndResets(t *testing.T) {
 		t.Fatalf("expected available stats retained and incomplete hero uncached, got stats=%+v, cache=%+v", keptStats, cachedComplete)
 	}
 
-	// 同一局再收到新识别帧时，继续使用保留统计且不重启超限预热。
+	// 同一局上一轮消失后再收到新一轮识别帧时，继续使用保留统计且不重启超限预热（D10：需经过消失并含新卡推进到第 3 轮）。
+	a.HideMayhemInGameOverlay(false)
+	_ = sub.drain()
 	nextUpdate := t21InGameUpdate(3086)
 	nextUpdate.State.Round = 3
+	nextUpdate.State.CardCount = 2
+	nextUpdate.State.Slots = []MayhemRecognizerSlotState{
+		{Slot: 0, Status: MayhemSlotStatusReady, AugmentID: 3086},
+		{Slot: 1, Status: MayhemSlotStatusReady, AugmentID: 1029},
+	}
 	a.HandleMayhemRecognizerInGameState(nextUpdate)
 	frame := t21WaitOverlayFrame(t, sub, func(msg MayhemOverlayInGameMessage) bool {
 		return msg.Round == 3 && msg.StatsReady && msg.Cards[0].WinRate != nil && msg.Cards[0].Recommended

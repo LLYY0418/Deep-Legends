@@ -556,6 +556,7 @@ func TestR325W3T14InternalSwitchDefaultEndToEndCallbackToSSE(t *testing.T) {
 	}
 
 	// 场景 6：离开对局（监管器判定离开对局停机）→ 回收子进程、清空英雄缓存并广播 hide(destroy:true)。
+	// 按 D10 规则 2，软隐藏后出现不在第 2 轮 deckIDs([1029,1068,1088]) 中的新卡 1099，推进至第 3 轮。
 	writeEvent(MayhemRecognizerStateEvent{
 		Type:      MayhemMsgState,
 		Seq:       5,
@@ -565,7 +566,7 @@ func TestR325W3T14InternalSwitchDefaultEndToEndCallbackToSSE(t *testing.T) {
 		Rarity:    MayhemRarityPrismatic,
 		CardCount: 3,
 		GameRect:  MayhemRecognizerRect{X: 0, Y: 0, W: 1920, H: 1080},
-		Slots:     []MayhemRecognizerSlotState{{Slot: 0, Status: MayhemSlotStatusReady, AugmentID: 1029}},
+		Slots:     []MayhemRecognizerSlotState{{Slot: 0, Status: MayhemSlotStatusReady, AugmentID: 1099}},
 	})
 	waitR325T13SSEFrame(t, frames, 2*time.Second, func(f r325T13SSEFrame) bool {
 		return strings.Contains(f.Data, `"round":3`)

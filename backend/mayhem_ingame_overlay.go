@@ -64,18 +64,19 @@ const (
 	mayhemInGameRecommendCacheLimit = 32
 )
 
-// mayhemInGameRoundTracker 仅追踪单局「当前这一轮」的轮次号与合法海克斯 ID 集合（排序去重），
-// 用于防止引擎偶发误增 round；不保存更早历史轮次，不锁死推荐结果，也不按旧下标回填槽位。
+// mayhemInGameRoundTracker 仅追踪单局「当前这一轮」的轮次号、按槽位记录的合法海克斯 ID 与排序去重集合（D10）：
+//   - 卡组一直可见时（!softHidden）：仅 MayhemTriggerReroll 更新对应槽位，其他触发一律不改轮次；
+//   - 卡组消失后再出现（softHidden）：只要任一已识别 ID 不在 deckIDs 里立刻判新一轮（round+1）；
+//     全部在 deckIDs 里则暂定当前轮以命中缓存，待全部槽到齐且排序集合与 deckIDs 完全相等时确认是同一轮。
 type mayhemInGameRoundTracker struct {
-	valid       bool
-	softHidden  bool
-	gameIDHash  string
-	championID  int
-	cardCount   int
-	rarity      string
-	round       int
-	engineRound int
-	deckIDs     []int64
+	valid      bool
+	softHidden bool
+	gameIDHash string
+	championID int
+	cardCount  int
+	round      int
+	slotIDs    []int64
+	deckIDs    []int64
 }
 
 // mayhemInGameRecommendInput 封装局内推荐纯函数的全部确定性输入（零隐式状态、零槽位顺序依赖）。
@@ -717,7 +718,7 @@ func isBetterMayhemRecommendCandidate(a, b mayhemRecommendCandidate) bool {
 }
 
 // computeMayhemInGameRecommendation 为局内海克斯推荐纯函数：
-// 仅依赖英雄、本局冻结 Patch、轮次、卡数、设置、冻结的 hero 快照、临时流派、排序去重后的 ID 集合与槽位完备标志；
+// 仅依赖英雄、本局冻结 Patch、轮次、卡数、设置、冻结的 hero 快照、排序去重后的 ID 集合与槽位完备标志；
 // 满足全组同口径统计表、严格全序打破并列以及 D9 完备门禁（任意槽未 ready 或统计未齐时整组不亮推荐角标）。
 func computeMayhemInGameRecommendation(in mayhemInGameRecommendInput) mayhemInGameRecommendationResult {
 	hero := in.Hero
@@ -1015,12 +1016,41 @@ func mergeFrozenMayhemInGameHeroData(base, incoming *mayhemInGameHeroData) (*may
 	return &merged, true
 }
 
-// mayhemInGameDeckMinOverlap 返回当前轮次卡组比对所需的最小重合有效海克斯 ID 数：max(2, N-1)。
-func mayhemInGameDeckMinOverlap(cardCount int) int {
-	if cardCount >= 3 {
-		return cardCount - 1
+// extractMayhemSlotIDs 按槽位下标提取当前帧中已识别且合法（ready 且 >= mayhemMinAugmentID）的海克斯 ID，
+// 未就绪或非法槽位记为 0，用于可见态下仅按槽位更新重随或补齐空槽。
+func extractMayhemSlotIDs(cards []MayhemOverlayInGameCard, cardCount int) []int64 {
+	expected := cardCount
+	if expected <= 0 {
+		expected = len(cards)
 	}
-	return 2
+	if expected <= 0 {
+		return nil
+	}
+	slots := make([]int64, expected)
+	for i, c := range cards {
+		idx := c.Slot
+		if idx < 0 || idx >= expected {
+			idx = i
+		}
+		if idx < 0 || idx >= expected {
+			continue
+		}
+		if c.Status == MayhemSlotStatusReady && c.AugmentID >= mayhemMinAugmentID {
+			slots[idx] = c.AugmentID
+		}
+	}
+	return slots
+}
+
+// clampMayhemInitialRound 将本局首个卡组的初始轮次收敛在 [1..4]，引擎未提供或非法时取 1（D10 规则 3）。
+func clampMayhemInitialRound(evRound int) int {
+	if evRound < 1 {
+		return 1
+	}
+	if evRound > 4 {
+		return 4
+	}
+	return evRound
 }
 
 func slicesEqualInt64(a, b []int64) bool {
@@ -1035,159 +1065,136 @@ func slicesEqualInt64(a, b []int64) bool {
 	return true
 }
 
-func countSortedInt64Overlap(a, b []int64) int {
-	i, j, overlap := 0, 0, 0
-	for i < len(a) && j < len(b) {
-		switch {
-		case a[i] == b[j]:
-			overlap++
-			i++
-			j++
-		case a[i] < b[j]:
-			i++
-		default:
-			j++
-		}
-	}
-	return overlap
-}
-
-// isSubsetOrSupersetSortedInt64 判断两个已升序去重的非空集合是否为子集或超集关系（无旧卡被新卡替换）。
-func isSubsetOrSupersetSortedInt64(a, b []int64) bool {
-	if len(a) == 0 || len(b) == 0 {
-		return false
-	}
-	return countSortedInt64Overlap(a, b) == min(len(a), len(b))
-}
-
-// isStrictSubsetSortedInt64 判断已升序去重的 a 是否为 b 的真子集。
-func isStrictSubsetSortedInt64(a, b []int64) bool {
-	return len(a) < len(b) && countSortedInt64Overlap(a, b) == len(a)
-}
-
-// isSameMayhemRoundDeck 判定当前帧与当前轮次卡组是否属于同一轮：
-// 排序后 ID 集合完全相同，或重合数 >= max(2, N-1)（覆盖重随改 1 张）。
-func isSameMayhemRoundDeck(curSortedIDs, prevSortedIDs []int64, cardCount int) bool {
-	minOverlap := mayhemInGameDeckMinOverlap(cardCount)
-	if len(curSortedIDs) < minOverlap || len(prevSortedIDs) == 0 {
-		return false
-	}
-	if slicesEqualInt64(curSortedIDs, prevSortedIDs) {
+// allSortedInt64InSet 判断升序去重切片 ids 中的每个元素是否都在升序去重集合 set 中（空切片视为全部在集合内）。
+func allSortedInt64InSet(ids, set []int64) bool {
+	if len(ids) == 0 {
 		return true
 	}
-	return countSortedInt64Overlap(curSortedIDs, prevSortedIDs) >= minOverlap
+	if len(set) == 0 {
+		return false
+	}
+	i, j := 0, 0
+	for i < len(ids) && j < len(set) {
+		switch {
+		case ids[i] == set[j]:
+			i++
+			j++
+		case ids[i] > set[j]:
+			j++
+		default:
+			return false
+		}
+	}
+	return i == len(ids)
 }
 
-// resolveInGameEffectiveRoundLocked 仅与「当前这一轮」的卡组比对决定本帧有效轮次：
-//  1. 软隐藏后若引擎上报更大轮次（evRound > cur.round），仅当新卡组与当前卡组是子集/超集关系（无旧卡被新卡替换）
-//     且重合达门槛时才拉回当前轮，否则按新一轮处理；
-//  2. 其他未变稀有度场景下，排序后 ID 集合相同或重合 >= max(2, N-1) 视为同一轮，沿用当前轮次；
-//  3. 活跃轮内 MayhemTriggerReroll，或有效 ID 暂不足门槛的 MayhemTriggerUpdate 沿用当前轮次；
-//  4. 否则进入新一轮时严格单调递增，有效 ID 不足门槛时用 max(evRound, cur.round) 兜底防轮次倒退。
+// resolveInGameEffectiveRoundLocked 按 D10 消失后集合比对规则决定本帧有效轮次（不采用引擎 evRound 漂移值）：
+//  1. 本局首个卡组（或换局/换英雄重置后）：取引擎 evRound 并限制在 [1..4]，无值取 1；
+//  2. 卡组一直可见（!softHidden）：一律保持当前轮次不变；
+//  3. 卡组消失后再出现（softHidden）：若卡数变化，或已识别 ID（ready 且 >=1000）里只要有一个不在当前轮 deckIDs 中，
+//     立刻判为新一轮（cur.round + 1）；若全部在 deckIDs 中（含空集/全 unknown），暂定为当前轮以命中缓存。
 func (h *mayhemOverlayHub) resolveInGameEffectiveRoundLocked(
 	gameIDHash string,
 	championID int,
 	cardCount int,
-	rarity string,
 	evRound int,
-	trigger string,
 	curSortedIDs []int64,
 ) int {
 	cur := &h.inGameCurrentRound
 	if !cur.valid || cur.round <= 0 || cur.gameIDHash != gameIDHash || cur.championID != championID {
-		return evRound
+		return clampMayhemInitialRound(evRound)
 	}
-	if cur.cardCount != cardCount {
-		next := evRound
-		if next <= cur.round {
-			next = cur.round + 1
-		}
-		return next
-	}
-	rarityChanged := cur.rarity != "" && cur.rarity != MayhemRarityUnknown &&
-		rarity != "" && rarity != MayhemRarityUnknown &&
-		rarity != cur.rarity
-
-	minOverlap := mayhemInGameDeckMinOverlap(cardCount)
-	if !rarityChanged && len(curSortedIDs) >= minOverlap {
-		sameRound := false
-		if cur.softHidden && evRound > cur.round {
-			// 软隐藏状态下无法重随：引擎推进轮次后，仅当新旧卡组为子集或超集关系（没有旧卡被新卡替换）且重合达门槛才拉回旧轮。
-			sameRound = isSubsetOrSupersetSortedInt64(curSortedIDs, cur.deckIDs) &&
-				countSortedInt64Overlap(curSortedIDs, cur.deckIDs) >= minOverlap
-		} else {
-			sameRound = isSameMayhemRoundDeck(curSortedIDs, cur.deckIDs, cardCount)
-		}
-		if sameRound {
-			return cur.round
-		}
-	}
-	if !cur.softHidden && !rarityChanged &&
-		(cur.engineRound == evRound || evRound <= 0) &&
-		(trigger == MayhemTriggerReroll || (trigger == MayhemTriggerUpdate && len(curSortedIDs) < minOverlap)) {
+	if !cur.softHidden {
 		return cur.round
 	}
-	if rarityChanged || len(curSortedIDs) >= minOverlap {
-		next := evRound
-		if next <= cur.round {
-			next = cur.round + 1
-		}
-		return next
+	if len(cur.deckIDs) == 0 {
+		return cur.round
 	}
-	return max(evRound, cur.round)
+	if cur.cardCount > 0 && cardCount > 0 && cur.cardCount != cardCount {
+		return cur.round + 1
+	}
+	if !allSortedInt64InSet(curSortedIDs, cur.deckIDs) {
+		return cur.round + 1
+	}
+	return cur.round
 }
 
-// upsertInGameCurrentRoundLocked 更新当前轮次追踪器：
-// 同轮仅原地更新 round 相同的记录：
-// - 若当前仍处于 softHidden 且本帧有效 ID 不足门槛（例如首帧全 loading），保留 softHidden 不清除；
-// - 若非 reroll 帧因瞬态 unknown 导致当前有效 ID 变成 cur.deckIDs 的真子集，不截短原更完整的 deckIDs；
-// 新一轮仅在有效 ID 达到门槛时直接替换当前轮，丢弃旧轮不留历史。
+// upsertInGameCurrentRoundLocked 按 D10 规则维护当前轮次追踪器状态：
+//   - 本局首个卡组或已判定为新一轮（effectiveRound != cur.round）：写入新轮次记录并进入可见态；
+//   - 卡组消失后再出现且暂定为当前轮（softHidden == true）：仅当全部槽到齐且排序集合与 deckIDs 完全相等，
+//     或引擎发出 MayhemTriggerReroll（已识别 ID 全在 deckIDs 内），才结束暂定态；其余分批/unknown 帧保留 softHidden 与原 deckIDs；
+//   - 卡组一直可见（softHidden == false）：仅 MayhemTriggerReroll 直接更新对应槽位；非 reroll 帧仅补齐原本为空（0）的槽位，
+//     不覆写已有合法 ID 也不因瞬态 unknown 截短 deckIDs。
 func (h *mayhemOverlayHub) upsertInGameCurrentRoundLocked(
 	gameIDHash string,
 	championID int,
 	cardCount int,
-	rarity string,
 	effectiveRound int,
-	engineRound int,
 	trigger string,
+	curSlotIDs []int64,
 	curSortedIDs []int64,
+	allSlotsReady bool,
 ) {
 	if len(h.subscribers) == 0 || effectiveRound <= 0 || cardCount <= 0 {
 		return
 	}
-	minOverlap := mayhemInGameDeckMinOverlap(cardCount)
 	cur := &h.inGameCurrentRound
-	if cur.valid && cur.gameIDHash == gameIDHash && cur.championID == championID &&
-		cur.cardCount == cardCount && cur.round == effectiveRound {
-		if cur.softHidden && len(curSortedIDs) < minOverlap {
-			// 软隐藏后首帧全 loading / 未达门槛时不清掉 softHidden，避免后续新一轮完整卡组被吞进旧轮。
+	sameMatch := cur.valid && cur.gameIDHash == gameIDHash && cur.championID == championID
+
+	if !sameMatch || cur.round != effectiveRound {
+		slotCopy := append([]int64(nil), curSlotIDs...)
+		h.inGameCurrentRound = mayhemInGameRoundTracker{
+			valid:      true,
+			softHidden: false,
+			gameIDHash: gameIDHash,
+			championID: championID,
+			cardCount:  cardCount,
+			round:      effectiveRound,
+			slotIDs:    slotCopy,
+			deckIDs:    canonicalizeMayhemAugmentIDs(slotCopy),
+		}
+		return
+	}
+
+	if cur.softHidden {
+		if len(cur.deckIDs) == 0 {
+			cur.softHidden = false
+			cur.cardCount = cardCount
+			cur.slotIDs = append([]int64(nil), curSlotIDs...)
+			cur.deckIDs = canonicalizeMayhemAugmentIDs(cur.slotIDs)
 			return
 		}
-		cur.softHidden = false
-		cur.engineRound = engineRound
-		if rarity != "" && rarity != MayhemRarityUnknown {
-			cur.rarity = rarity
+		if allSlotsReady && slicesEqualInt64(curSortedIDs, cur.deckIDs) {
+			cur.softHidden = false
+			cur.slotIDs = append([]int64(nil), curSlotIDs...)
+			return
 		}
-		if len(curSortedIDs) >= minOverlap {
-			if trigger == MayhemTriggerReroll || !isStrictSubsetSortedInt64(curSortedIDs, cur.deckIDs) {
-				cur.deckIDs = append([]int64(nil), curSortedIDs...)
-			}
+		if trigger == MayhemTriggerReroll {
+			cur.softHidden = false
+			cur.slotIDs = append([]int64(nil), curSlotIDs...)
+			cur.deckIDs = canonicalizeMayhemAugmentIDs(cur.slotIDs)
+			return
 		}
 		return
 	}
-	if len(curSortedIDs) < minOverlap {
+
+	if trigger == MayhemTriggerReroll {
+		cur.slotIDs = append([]int64(nil), curSlotIDs...)
+		cur.deckIDs = canonicalizeMayhemAugmentIDs(cur.slotIDs)
 		return
 	}
-	h.inGameCurrentRound = mayhemInGameRoundTracker{
-		valid:       true,
-		softHidden:  false,
-		gameIDHash:  gameIDHash,
-		championID:  championID,
-		cardCount:   cardCount,
-		rarity:      rarity,
-		round:       effectiveRound,
-		engineRound: engineRound,
-		deckIDs:     append([]int64(nil), curSortedIDs...),
+	if len(cur.slotIDs) != len(curSlotIDs) {
+		return
+	}
+	updated := false
+	for i, id := range curSlotIDs {
+		if cur.slotIDs[i] == 0 && id >= mayhemMinAugmentID {
+			cur.slotIDs[i] = id
+			updated = true
+		}
+	}
+	if updated {
+		cur.deckIDs = canonicalizeMayhemAugmentIDs(cur.slotIDs)
 	}
 }
 

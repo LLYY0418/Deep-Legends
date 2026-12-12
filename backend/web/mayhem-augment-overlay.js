@@ -254,9 +254,10 @@
     const tier_cls = TIER_CLASS_MAP[tier] || "";
     const is_best = settings.recommendBadge && card.recommended === true;
     const rec_html = is_best ? `<span class="mayhem-ao-rec" data-overlay-recommended>${REC_STAR_SVG}<span>推荐</span></span>` : "";
-    const wr_label = Number.isInteger(round_num) && round_num >= 1 && round_num <= 4
-      ? `第 ${round_num} 轮胜率`
-      : "本轮胜率";
+    // 仅当后端下发有效分轮号 1..4 时显示分轮口径，否则（如退回全轮表 Round=0）显示总胜率与总排名。
+    const has_stage_round = Number.isInteger(round_num) && round_num >= 1 && round_num <= 4;
+    const wr_label = has_stage_round ? `第 ${round_num} 轮胜率` : "总胜率";
+    const rank_label = has_stage_round ? "本轮排名" : "总排名";
 
     const delta_info = format_delta_value(card.deltaWinRate);
     const delta_html = delta_info
@@ -290,7 +291,7 @@
     }
 
     const best_cls = is_best ? " is-best" : "";
-    return `<div class="mayhem-ao-slot" data-overlay-slot="${slot_index}" data-card-status="ready" data-augment-id="${Number(card.augmentId) || 0}"><div class="${base_cls}${best_cls}">${rec_html}<div class="mayhem-ao-main">${render_tier_badge(tier)}<div class="mayhem-ao-wr"><b class="mayhem-ao-wr-val ${tier_cls}">${escape_html(wr_num)}<small class="mayhem-ao-wr-unit">%</small></b><span class="mayhem-ao-wr-label">${wr_label}</span></div>${delta_html}</div><div class="mayhem-ao-stats"><div class="mayhem-ao-stat"><em class="mayhem-ao-stat-label">选取率</em><b class="mayhem-ao-stat-val mayhem-ao-stat-pick">${escape_html(pick_text)}</b></div><div class="mayhem-ao-stat"><em class="mayhem-ao-stat-label">本轮排名</em><b class="mayhem-ao-stat-val mayhem-ao-stat-rank">${rank_html}</b></div><div class="mayhem-ao-stat"><em class="mayhem-ao-stat-label">场次</em><b class="mayhem-ao-stat-val mayhem-ao-stat-games">${escape_html(games_text)}</b></div></div>${tag_html}</div></div>`;
+    return `<div class="mayhem-ao-slot" data-overlay-slot="${slot_index}" data-card-status="ready" data-augment-id="${Number(card.augmentId) || 0}"><div class="${base_cls}${best_cls}">${rec_html}<div class="mayhem-ao-main">${render_tier_badge(tier)}<div class="mayhem-ao-wr"><b class="mayhem-ao-wr-val ${tier_cls}">${escape_html(wr_num)}<small class="mayhem-ao-wr-unit">%</small></b><span class="mayhem-ao-wr-label">${wr_label}</span></div>${delta_html}</div><div class="mayhem-ao-stats"><div class="mayhem-ao-stat"><em class="mayhem-ao-stat-label">选取率</em><b class="mayhem-ao-stat-val mayhem-ao-stat-pick">${escape_html(pick_text)}</b></div><div class="mayhem-ao-stat"><em class="mayhem-ao-stat-label">${rank_label}</em><b class="mayhem-ao-stat-val mayhem-ao-stat-rank">${rank_html}</b></div><div class="mayhem-ao-stat"><em class="mayhem-ao-stat-label">场次</em><b class="mayhem-ao-stat-val mayhem-ao-stat-games">${escape_html(games_text)}</b></div></div>${tag_html}</div></div>`;
   }
 
   function create_instance(root) {

@@ -220,41 +220,54 @@ func TestR327T29Rework4StatTableFixedByHeroAndRound(t *testing.T) {
 			t.Fatalf("round 1 with non-empty Stages[1] must emit Round=1 & stageTotal=111, got %+v", m1)
 		}
 
-		// 第 3 轮 Stages[3] 为空：整组回退查 All（stageTotal=138），且下发 msg.Round=0 使前端显示「本轮胜率」而非误标「第 3 轮胜率」，
-		// 同时内部追踪器仍保留真实轮次 round=3。
+		// 第 2 轮（即便引擎漂移报 evRound=3，按 D10 规则 3 Hub 自己 +1 到 round=2）Stages[2] 为空：
+		// 整组回退查 All（stageTotal=138），且下发 msg.Round=0 使前端显示「总胜率」「总排名」，
+		// 同时内部追踪器仍保留真实轮次 round=2。
 		a.HideMayhemInGameOverlay(false)
 		_ = sub.drain()
-		m3 := push("rework4-ui-label-01", 3, MayhemRaritySilver, 3, MayhemTriggerAppear, []MayhemRecognizerSlotState{
+		m2 := push("rework4-ui-label-01", 3, MayhemRaritySilver, 3, MayhemTriggerAppear, []MayhemRecognizerSlotState{
 			{Slot: 0, Status: MayhemSlotStatusReady, AugmentID: 3055},
 			{Slot: 1, Status: MayhemSlotStatusReady, AugmentID: 1028},
 			{Slot: 2, Status: MayhemSlotStatusReady, AugmentID: 1056},
 		})
-		if m3.Round != 0 {
-			t.Fatalf("fallback to All table must emit msg.Round=0 so UI renders 本轮胜率 instead of 第 3 轮胜率, got round=%d", m3.Round)
+		if m2.Round != 0 {
+			t.Fatalf("fallback to All table must emit msg.Round=0 so UI renders 总胜率/总排名, got round=%d", m2.Round)
 		}
-		if m3.Cards[0].StageTotal != 138 || m3.Cards[2].StageTotal != 138 || *m3.Cards[0].WinRate != 0.530 {
-			t.Fatalf("expected All table stats on empty Stages[3], got %+v", m3.Cards)
+		if m2.Cards[0].StageTotal != 138 || m2.Cards[2].StageTotal != 138 || *m2.Cards[0].WinRate != 0.530 {
+			t.Fatalf("expected All table stats on empty Stages[2], got %+v", m2.Cards)
 		}
 		hub.mu.Lock()
 		trackedRound := hub.inGameCurrentRound.round
 		hub.mu.Unlock()
-		if trackedRound != 3 {
-			t.Fatalf("internal round tracker must retain real round=3 despite displayRound=0, got %d", trackedRound)
+		if trackedRound != 2 {
+			t.Fatalf("internal round tracker must retain real round=2 (D10 +1) despite displayRound=0, got %d", trackedRound)
 		}
 
 		// 切回缓存命中路径（同卡组展开）：从缓存读出的结果也必须继续下发 msg.Round=0。
 		a.HideMayhemInGameOverlay(false)
 		_ = sub.drain()
-		m3Cached := push("rework4-ui-label-01", 3, MayhemRaritySilver, 3, MayhemTriggerAppear, []MayhemRecognizerSlotState{
+		m2Cached := push("rework4-ui-label-01", 3, MayhemRaritySilver, 3, MayhemTriggerAppear, []MayhemRecognizerSlotState{
 			{Slot: 0, Status: MayhemSlotStatusReady, AugmentID: 3055},
 			{Slot: 1, Status: MayhemSlotStatusReady, AugmentID: 1028},
 			{Slot: 2, Status: MayhemSlotStatusReady, AugmentID: 1056},
 		})
-		if m3Cached.Round != 0 || !reflect.DeepEqual(m3Cached.Cards, m3.Cards) {
-			t.Fatalf("cached All-fallback frame must still emit Round=0 with identical cards, got round=%d cards=%+v", m3Cached.Round, m3Cached.Cards)
+		if m2Cached.Round != 0 || !reflect.DeepEqual(m2Cached.Cards, m2.Cards) {
+			t.Fatalf("cached All-fallback frame must still emit Round=0 with identical cards, got round=%d cards=%+v", m2Cached.Round, m2Cached.Cards)
 		}
 
-		// 第 4 轮 Stages[4] 非空：恢复查 Stages[4] 并下发 msg.Round=4（前端显示「第 4 轮胜率」）。
+		// 第 3 轮（换出新卡 1099，Stages[3] 仍为空 -> Hub +1 到 round=3，继续退回 All 下发 Round=0）。
+		a.HideMayhemInGameOverlay(false)
+		_ = sub.drain()
+		m3 := push("rework4-ui-label-01", 3, MayhemRarityGold, 3, MayhemTriggerAppear, []MayhemRecognizerSlotState{
+			{Slot: 0, Status: MayhemSlotStatusReady, AugmentID: 3055},
+			{Slot: 1, Status: MayhemSlotStatusReady, AugmentID: 1028},
+			{Slot: 2, Status: MayhemSlotStatusReady, AugmentID: 1099},
+		})
+		if m3.Round != 0 || m3.Cards[0].StageTotal != 138 {
+			t.Fatalf("round 3 with empty Stages[3] must fall back to All and emit Round=0, got %+v", m3)
+		}
+
+		// 第 4 轮（换出不在第 3 轮的 1056，Stages[4] 非空）：恢复查 Stages[4] 并下发 msg.Round=4（前端显示「第 4 轮胜率」）。
 		a.HideMayhemInGameOverlay(false)
 		_ = sub.drain()
 		m4 := push("rework4-ui-label-01", 4, MayhemRarityPrismatic, 3, MayhemTriggerAppear, []MayhemRecognizerSlotState{
@@ -264,6 +277,24 @@ func TestR327T29Rework4StatTableFixedByHeroAndRound(t *testing.T) {
 		})
 		if m4.Round != 4 || m4.Cards[0].StageTotal != 95 || *m4.Cards[0].WinRate != 0.562 {
 			t.Fatalf("round 4 with non-empty Stages[4] must emit Round=4 & Stage4 stats, got %+v", m4)
+		}
+
+		// 第 5 轮（effectiveRound=5 不在 1..4 内）：退回 All 且 displayRound 强制置 0，内部追踪器保留 round=5。
+		a.HideMayhemInGameOverlay(false)
+		_ = sub.drain()
+		m5 := push("rework4-ui-label-01", 5, MayhemRarityPrismatic, 3, MayhemTriggerAppear, []MayhemRecognizerSlotState{
+			{Slot: 0, Status: MayhemSlotStatusReady, AugmentID: 3055},
+			{Slot: 1, Status: MayhemSlotStatusReady, AugmentID: 1028},
+			{Slot: 2, Status: MayhemSlotStatusReady, AugmentID: 1099},
+		})
+		if m5.Round != 0 || m5.Cards[0].StageTotal != 138 {
+			t.Fatalf("round 5 out of 1..4 must fall back to All and emit Round=0, got %+v", m5)
+		}
+		hub.mu.Lock()
+		trackedRound5 := hub.inGameCurrentRound.round
+		hub.mu.Unlock()
+		if trackedRound5 != 5 {
+			t.Fatalf("internal round tracker must retain round=5 while displayRound=0, got %d", trackedRound5)
 		}
 	})
 }
@@ -420,7 +451,8 @@ func TestR327T29Rework4SoftHiddenAndDeckTrackerFourScenarios(t *testing.T) {
 			t.Fatalf("expand strict subset with drifted round=2 must pull back to round 1, got %+v", mExpandSubset)
 		}
 
-		// 3c. 新局收起前仅识别 2 卡 [1101, 1102]，展开补齐为超集 [1101, 1102, 1103]（引擎误报 Round=2）-> 拉回第 1 轮。
+		// 3c. 按 D10 规则 2+5（已删除超集分支）：收起前仅识别 2 卡 [1101, 1102]，消失后再出现不在 deckIDs 中的 1103，
+		// 立刻判为新一轮 round=2，不再走旧超集回拉逻辑。
 		a.HideMayhemInGameOverlay(true)
 		_ = sub.drain()
 		_ = push("rework4-expand-02", 1, MayhemRarityGold, 3, MayhemTriggerAppear, []MayhemRecognizerSlotState{
@@ -430,13 +462,13 @@ func TestR327T29Rework4SoftHiddenAndDeckTrackerFourScenarios(t *testing.T) {
 		})
 		a.HideMayhemInGameOverlay(false)
 		_ = sub.drain()
-		mExpandSuperset := push("rework4-expand-02", 2, MayhemRarityGold, 3, MayhemTriggerAppear, []MayhemRecognizerSlotState{
+		mExpandUnseenID := push("rework4-expand-02", 2, MayhemRarityGold, 3, MayhemTriggerAppear, []MayhemRecognizerSlotState{
 			{Slot: 0, Status: MayhemSlotStatusReady, AugmentID: 1101},
 			{Slot: 1, Status: MayhemSlotStatusReady, AugmentID: 1102},
 			{Slot: 2, Status: MayhemSlotStatusReady, AugmentID: 1103},
 		})
-		if mExpandSuperset.Round != 1 || !mExpandSuperset.Cards[0].Recommended || *mExpandSuperset.Cards[0].WinRate != 0.560 {
-			t.Fatalf("expand superset with drifted round=2 must pull back to round 1, got %+v", mExpandSuperset)
+		if mExpandUnseenID.Round != 2 {
+			t.Fatalf("D10: unseen ID 1103 after disappear (not in deckIDs [1101,1102]) must advance to round 2, got %+v", mExpandUnseenID)
 		}
 	})
 
@@ -546,7 +578,7 @@ func TestR327T29Rework4TrackerUpdateSoftHiddenAndMonotonicFloor(t *testing.T) {
 	})
 
 	t.Run("ActiveUpdateOnlyKeepsRoundWhenBelowMinOverlap", func(t *testing.T) {
-		_, _, _, push := newR327Rework4HubHarness(t, hero)
+		a, _, sub, push := newR327Rework4HubHarness(t, hero)
 
 		_ = push("rework4-update-01", 1, MayhemRarityGold, 3, MayhemTriggerAppear, []MayhemRecognizerSlotState{
 			{Slot: 0, Status: MayhemSlotStatusReady, AugmentID: 1101},
@@ -554,24 +586,35 @@ func TestR327T29Rework4TrackerUpdateSoftHiddenAndMonotonicFloor(t *testing.T) {
 			{Slot: 2, Status: MayhemSlotStatusReady, AugmentID: 1103},
 		})
 
-		// 活跃轮内有效 ID 不足门槛（len=1 < 2）的 MayhemTriggerUpdate 沿用当前第 1 轮。
+		// D10 规则 1：卡组一直可见、中间没消失过，非 reroll 触发一律不改轮次（无论有效 ID 数量多少）。
 		mPartial := push("rework4-update-01", 1, MayhemRarityGold, 3, MayhemTriggerUpdate, []MayhemRecognizerSlotState{
 			{Slot: 0, Status: MayhemSlotStatusReady, AugmentID: 1101},
 			{Slot: 1, Status: MayhemSlotStatusLoading},
 			{Slot: 2, Status: MayhemSlotStatusUnknown},
 		})
 		if mPartial.Round != 1 {
-			t.Fatalf("active update below minOverlap must keep round 1, got %d", mPartial.Round)
+			t.Fatalf("visible update with partial IDs must keep round 1, got %d", mPartial.Round)
 		}
 
-		// 活跃轮内有效 ID 达到门槛（len=3 >= 2）且与旧卡组完全不重合的 MayhemTriggerUpdate 不得沿用旧轮，必须推进到第 2 轮。
-		mFullNew := push("rework4-update-01", 1, MayhemRarityGold, 3, MayhemTriggerUpdate, []MayhemRecognizerSlotState{
+		mVisibleNew := push("rework4-update-01", 2, MayhemRarityGold, 3, MayhemTriggerUpdate, []MayhemRecognizerSlotState{
 			{Slot: 0, Status: MayhemSlotStatusReady, AugmentID: 2101},
 			{Slot: 1, Status: MayhemSlotStatusReady, AugmentID: 2102},
 			{Slot: 2, Status: MayhemSlotStatusReady, AugmentID: 2103},
 		})
-		if mFullNew.Round != 2 {
-			t.Fatalf("active update with 3 completely new cards must advance to round 2, got %d", mFullNew.Round)
+		if mVisibleNew.Round != 1 {
+			t.Fatalf("D10: visible update without prior disappear must keep round 1, got %d", mVisibleNew.Round)
+		}
+
+		// 卡组消失后再出现全新卡组，按 D10 规则 2 立刻推进到第 2 轮。
+		a.HideMayhemInGameOverlay(false)
+		_ = sub.drain()
+		mAfterDisappear := push("rework4-update-01", 1, MayhemRarityGold, 3, MayhemTriggerAppear, []MayhemRecognizerSlotState{
+			{Slot: 0, Status: MayhemSlotStatusReady, AugmentID: 2101},
+			{Slot: 1, Status: MayhemSlotStatusReady, AugmentID: 2102},
+			{Slot: 2, Status: MayhemSlotStatusReady, AugmentID: 2103},
+		})
+		if mAfterDisappear.Round != 2 {
+			t.Fatalf("new cards after disappear must advance to round 2, got %d", mAfterDisappear.Round)
 		}
 	})
 

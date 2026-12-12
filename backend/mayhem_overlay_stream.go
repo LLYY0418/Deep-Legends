@@ -714,6 +714,7 @@ func (a *app) adaptMayhemInGameStateUpdate(frame mayhemInGameFrame) MayhemOverla
 	}
 	if hub != nil {
 		curSortedIDs, allSlotsReady := normalizeMayhemSlotIDs(cards, effectiveCardCount)
+		curSlotIDs := extractMayhemSlotIDs(cards, effectiveCardCount)
 		hub.mu.Lock()
 		emitEnabled := hub.isCurrentInGameFrameLocked(frame)
 		probeGameFn := hub.probeGameWindow
@@ -726,9 +727,7 @@ func (a *app) adaptMayhemInGameStateUpdate(frame mayhemInGameFrame) MayhemOverla
 				effectiveGameIDHash,
 				championID,
 				effectiveCardCount,
-				ev.Rarity,
 				ev.Round,
-				ev.Trigger,
 				curSortedIDs,
 			)
 			displayRound = effectiveRound
@@ -789,9 +788,9 @@ func (a *app) adaptMayhemInGameStateUpdate(frame mayhemInGameFrame) MayhemOverla
 			cards = projectMayhemInGameRecommendation(cards, recResult)
 			statsReady = recResult.StatsReady
 			stylesReady = recResult.StylesReady
-			if recResult.UsedAllTable && displayRound >= 1 && displayRound <= 4 {
-				// 实际退回查询全轮 hero.All 时下发 Round=0，使前端从「第 N 轮胜率」降级为「本轮胜率」，
-				// 保证 UI 标注与实际查询统计表一致；内部追踪器仍保留真实轮次 effectiveRound。
+			if recResult.UsedAllTable || effectiveRound < 1 || effectiveRound > 4 {
+				// 实际退回查询全轮 hero.All 或有效轮次不在 1..4 内时下发 Round=0，
+				// 使前端显示「总胜率」「总排名」；内部追踪器仍保留真实轮次 effectiveRound。
 				displayRound = 0
 			}
 			if patch == "" && recResult.Patch != "" {
@@ -807,11 +806,11 @@ func (a *app) adaptMayhemInGameStateUpdate(frame mayhemInGameFrame) MayhemOverla
 					effectiveGameIDHash,
 					championID,
 					effectiveCardCount,
-					ev.Rarity,
 					effectiveRound,
-					ev.Round,
 					ev.Trigger,
+					curSlotIDs,
 					curSortedIDs,
+					allSlotsReady,
 				)
 			}
 			hub.mu.Unlock()

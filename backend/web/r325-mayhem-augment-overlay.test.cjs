@@ -373,3 +373,44 @@ test("R325 W3 T14：高 DPI 首帧隐藏态回退优先结合 clientRectDip 推�
     h.close();
   }
 });
+
+test("R327 T29：round 不在 1..4（如退回全轮 All 表下发 0 或超界 5）时显示总胜率与总排名且无口径说明", () => {
+  const h = createAugmentOverlayHarness();
+  try {
+    // 退回全轮 All 表：后端下发 round=0，前端显示「总胜率」「总排名」并移除 stage.dataset.round。
+    h.push(sampleInGameOverlayPayload({ round: 0 }));
+    assert.equal(h.stage.hidden, false);
+    assert.equal(h.stage.dataset.round, undefined);
+    const slots_zero = [...h.stage.querySelectorAll("[data-overlay-slot]")];
+    assert.equal(slots_zero.length, 3);
+    for (const slot of slots_zero) {
+      assert.match(slot.textContent, /总胜率/);
+      assert.match(slot.textContent, /总排名/);
+      assert.doesNotMatch(slot.textContent, /第\s*\d+\s*轮胜率|本轮胜率|本轮排名/);
+    }
+    assert.doesNotMatch(h.stage.textContent, /统计口径|口径|免责|预估胜率|五人贡献|ARAMKit|仅供参考|强烈建议/i);
+
+    // 超界轮次（round=5）：同样降级为「总胜率」「总排名」。
+    h.push(sampleInGameOverlayPayload({ round: 5 }));
+    const slots_five = [...h.stage.querySelectorAll("[data-overlay-slot]")];
+    for (const slot of slots_five) {
+      assert.match(slot.textContent, /总胜率/);
+      assert.match(slot.textContent, /总排名/);
+      assert.doesNotMatch(slot.textContent, /第\s*5\s*轮胜率|本轮胜率|本轮排名/);
+    }
+
+    // 正常分轮（round=1 与 round=4）：保持「第 N 轮胜率」「本轮排名」。
+    for (const stage_round of [1, 4]) {
+      h.push(sampleInGameOverlayPayload({ round: stage_round }));
+      assert.equal(h.stage.dataset.round, String(stage_round));
+      const slots_stage = [...h.stage.querySelectorAll("[data-overlay-slot]")];
+      for (const slot of slots_stage) {
+        assert.match(slot.textContent, new RegExp(`第 ${stage_round} 轮胜率`));
+        assert.match(slot.textContent, /本轮排名/);
+        assert.doesNotMatch(slot.textContent, /总胜率|总排名/);
+      }
+    }
+  } finally {
+    h.close();
+  }
+});

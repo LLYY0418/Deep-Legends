@@ -1085,28 +1085,8 @@ func TestR327T29OverlayHubRoundLockUnidirectionalUpgradeRerollAndSettings(t *tes
 		t.Fatalf("frozen hero snapshot must keep stats 0.485 and D9 no recommended while slot2 unknown, got %+v", m4.Cards[0])
 	}
 
-	// 5. 软隐藏（收起）后再展开同卡组：命中记忆化缓存与完整英雄缓存，零额外调 loadInGameHeroFn，结果逐字段一致；
-	// 同时软隐藏清除了探窗缓存且 appear 首帧重新探窗，避免 Alt+Tab 后陈旧前台状态滞留。
-	loadsBeforeCollapse := heroLoadCalls.Load()
-	a.HideMayhemInGameOverlay(false)
-	_ = sub.drain()
-	a.HandleMayhemRecognizerInGameState(mkUpdate(MayhemTriggerAppear, rect1080,
-		MayhemRecognizerSlotState{Slot: 0, Status: MayhemSlotStatusReady, AugmentID: 3055},
-		MayhemRecognizerSlotState{Slot: 1, Status: MayhemSlotStatusReady, AugmentID: 1056},
-		MayhemRecognizerSlotState{Slot: 2, Status: MayhemSlotStatusUnknown, AugmentID: 0},
-	))
-	m5, ok := r327DrainLastInGameMsg(t, sub)
-	if !ok || !reflect.DeepEqual(m5.Cards, m4.Cards) {
-		t.Fatalf("expand after soft hide must hit memo cache identically!\ngot:  %+v\nwant: %+v", m5.Cards, m4.Cards)
-	}
-	if heroLoadCalls.Load() != loadsBeforeCollapse {
-		t.Fatalf("cached expand should skip hero reload: before=%d after=%d", loadsBeforeCollapse, heroLoadCalls.Load())
-	}
-	if probeCalls.Load() != 2 {
-		t.Fatalf("soft hide + appear must re-probe game window (2 calls), got %d", probeCalls.Load())
-	}
-
-	// 6. 槽 2 从 unknown -> ready(1028)，全部槽位就绪后一次性点亮唯一推荐角标（槽 2 51.5%）。
+	// 5. 槽 2 从 unknown -> ready(1028)（卡组一直可见）：全部槽位就绪后一次性点亮唯一推荐角标（槽 2 51.5%），
+	// 同可见轮 2s TTL 内连续 update 复用探窗缓存，不额外探窗。
 	mu.Lock()
 	curHero.Stages[1][3055] = mayhemInGameAugmentStat{Tier: "B", WinRate: 0.485, PickRate: 0.064, StageRank: 43, StageTotal: 111, Games: 1271}
 	mu.Unlock()
@@ -1122,9 +1102,29 @@ func TestR327T29OverlayHubRoundLockUnidirectionalUpgradeRerollAndSettings(t *tes
 	if m6.Cards[2].Status != MayhemSlotStatusReady || m6.Cards[2].AugmentID != 1028 || !m6.Cards[2].Recommended || m6.Cards[0].Recommended {
 		t.Fatalf("all slots ready should compute recommendation to slot2 (51.5%%), got %+v", m6.Cards)
 	}
-	// 同可见轮 2s TTL 内连续 update 复用探窗缓存，不额外探窗。
+	if probeCalls.Load() != 1 {
+		t.Fatalf("expected cached window probe on update within TTL (still 1 call), got %d", probeCalls.Load())
+	}
+
+	// 6. 软隐藏（收起）后再展开同卡组：命中记忆化缓存与完整英雄缓存，零额外调 loadInGameHeroFn，结果逐字段一致；
+	// 同时软隐藏清除了探窗缓存且 appear 首帧重新探窗，避免 Alt+Tab 后陈旧前台状态滞留。
+	loadsBeforeCollapse := heroLoadCalls.Load()
+	a.HideMayhemInGameOverlay(false)
+	_ = sub.drain()
+	a.HandleMayhemRecognizerInGameState(mkUpdate(MayhemTriggerAppear, rect1080,
+		MayhemRecognizerSlotState{Slot: 0, Status: MayhemSlotStatusReady, AugmentID: 3055},
+		MayhemRecognizerSlotState{Slot: 1, Status: MayhemSlotStatusReady, AugmentID: 1056},
+		MayhemRecognizerSlotState{Slot: 2, Status: MayhemSlotStatusReady, AugmentID: 1028},
+	))
+	m5, ok := r327DrainLastInGameMsg(t, sub)
+	if !ok || !reflect.DeepEqual(m5.Cards, m6.Cards) {
+		t.Fatalf("expand after soft hide must hit memo cache identically!\ngot:  %+v\nwant: %+v", m5.Cards, m6.Cards)
+	}
+	if heroLoadCalls.Load() != loadsBeforeCollapse {
+		t.Fatalf("cached expand should skip hero reload: before=%d after=%d", loadsBeforeCollapse, heroLoadCalls.Load())
+	}
 	if probeCalls.Load() != 2 {
-		t.Fatalf("expected cached window probe on update within TTL (still 2 calls), got %d", probeCalls.Load())
+		t.Fatalf("soft hide + appear must re-probe game window (2 calls), got %d", probeCalls.Load())
 	}
 
 	// 6b. 误识别纠正更新：非 reroll 帧将 ready(1056) 纠正为有效新 ID ready(2018) 必须放行并重算推荐角标。
@@ -1705,6 +1705,11 @@ func TestR327T29EndToEndExpandWithOneCardChangedUpdatesHub(t *testing.T) {
 				1103: {Tier: "B", WinRate: 0.480, PickRate: 0.04, StageRank: 55, StageTotal: 110, Games: 1100},
 				1203: {Tier: "OP", WinRate: 0.562, PickRate: 0.08, StageRank: 1, StageTotal: 110, Games: 2000},
 			},
+			2: {
+				1101: {Tier: "B", WinRate: 0.490, PickRate: 0.05, StageRank: 40, StageTotal: 110, Games: 1200},
+				1102: {Tier: "A", WinRate: 0.515, PickRate: 0.06, StageRank: 20, StageTotal: 110, Games: 1400},
+				1203: {Tier: "OP", WinRate: 0.562, PickRate: 0.08, StageRank: 1, StageTotal: 110, Games: 2000},
+			},
 		},
 		Styles: []MayhemStyle{},
 	}
@@ -1790,13 +1795,15 @@ func TestR327T29EndToEndExpandWithOneCardChangedUpdatesHub(t *testing.T) {
 	step(emptyView, t0.Add(280*time.Millisecond))
 	_ = sub.drain()
 
-	// 展开时第 3 张卡已更换为 1203（2/3 重合）：Engine 保持第 1 轮、仅新卡调 1 次 OCR；Hub 必须更新槽 2 为 1203 且推荐切到槽 2！
+	// 展开时第 3 张卡已更换为 1203：Engine 侧未变 2 槽零额外 OCR（仅新卡调 1 次 OCR）；
+	// Hub 侧按 D10 规则 2，卡组消失后再出现包含不在旧轮 deckIDs 中的 1203，立刻判为新一轮（Round=2），
+	// 并放行槽 2 更新为 1203、查 Stages[2] 重算推荐切到槽 2！
 	ocr.setLayoutAndTexts(lay3, map[int]string{0: "甲卡", 1: "乙卡", 2: "己卡"})
 	step(r1ChangedView, t0.Add(400*time.Millisecond))
 	step(r1ChangedView, t0.Add(480*time.Millisecond))
 	m2, ok := r327DrainLastInGameMsg(t, sub)
-	if !ok || m2.Round != 1 || eng.CompletedRounds() != 0 {
-		t.Fatalf("expected round 1 after 2/3 expand, ok=%v round=%d completed=%d", ok, m2.Round, eng.CompletedRounds())
+	if !ok || m2.Round != 2 || eng.CompletedRounds() != 0 {
+		t.Fatalf("expected Hub round 2 (D10) with engine completed=0 after disappear+new card 1203, ok=%v round=%d completed=%d", ok, m2.Round, eng.CompletedRounds())
 	}
 	if m2.Cards[0].AugmentID != 1101 || m2.Cards[1].AugmentID != 1102 || m2.Cards[2].AugmentID != 1203 {
 		t.Fatalf("Hub locked stale card instead of updating changed slot 2 to 1203: %+v", m2.Cards)
@@ -2595,17 +2602,23 @@ func TestR327T29HubDeckAnchorRoundAndResultFallback(t *testing.T) {
 		t.Fatalf("changed slot 2 must enrich with Stage 1 (1203 56.8%%) and take recommended badge, got %+v", mRerollOne.Cards)
 	}
 
-	// 3. unknown 槽与 ID<1000 不参与匹配：仅 1 个有效 ID（其余为 unknown 或 Arena ID 28/3）不应误命中锚定。
+	// 3. 卡组消失后再出现：unknown 槽与 ID<1000 不参与新卡判定，仅合法已识别 ID 1101（在 deckIDs 内）暂定保持第 1 轮，
+	// 且 Arena ID 28 降级为 unknown、整组按 D9 不亮推荐。
+	a.HideMayhemInGameOverlay(false)
+	_ = sub.drain()
 	mOnlyOneValid := push("match-anchor-0001", 2, 3, MayhemTriggerAppear, []MayhemRecognizerSlotState{
 		{Slot: 0, Status: MayhemSlotStatusReady, AugmentID: 1101},
 		{Slot: 1, Status: MayhemSlotStatusUnknown, AugmentID: 0},
 		{Slot: 2, Status: MayhemSlotStatusReady, AugmentID: 28},
 	})
-	if mOnlyOneValid.Round != 2 {
-		t.Fatalf("unknown and ID<1000 slots must NOT count toward anchor overlap, expected engine round=2 got %d", mOnlyOneValid.Round)
+	if mOnlyOneValid.Round != 1 || mOnlyOneValid.Cards[2].Status != MayhemSlotStatusUnknown || mOnlyOneValid.Cards[2].AugmentID != 0 {
+		t.Fatalf("softHidden frame with only valid ID 1101 in deckIDs and invalid ID 28 must stay round=1 and downgrade slot 2 to unknown, got round=%d cards=%+v", mOnlyOneValid.Round, mOnlyOneValid.Cards)
+	}
+	if mOnlyOneValid.Cards[0].Recommended || mOnlyOneValid.Cards[1].Recommended || mOnlyOneValid.Cards[2].Recommended {
+		t.Fatalf("D9: incomplete slots with unknown/invalid ID must suppress recommended badge, got %+v", mOnlyOneValid.Cards)
 	}
 
-	// 4. 三张全换 [2101, 2102, 2103] -> 无匹配，当作新一轮使用引擎给的 Round=2（查 Stage 2）。
+	// 4. 消失后三张全换 [2101, 2102, 2103] -> 存在不在 deckIDs 里的 ID，立刻判为新一轮 Round=2（查 Stage 2）。
 	mNewRound := push("match-anchor-0001", 2, 3, MayhemTriggerAppear, []MayhemRecognizerSlotState{
 		{Slot: 0, Status: MayhemSlotStatusReady, AugmentID: 2101},
 		{Slot: 1, Status: MayhemSlotStatusReady, AugmentID: 2102},
@@ -2615,7 +2628,7 @@ func TestR327T29HubDeckAnchorRoundAndResultFallback(t *testing.T) {
 		t.Fatalf("all 3 cards changed must advance to engine round 2 with Stage 2 stats, got %+v", mNewRound)
 	}
 
-	// 5. 4 张卡按至少 N-1 (3) 张相同锚定：4/4 与 3/4 沿用第 1 轮，2/4 改两张进入新一轮。
+	// 5. 4 张卡：收起再展开 4/4 相同保持第 1 轮；可见态重随 1 张保持第 1 轮；选完消失后出现含新卡立刻进入新一轮 Round=2。
 	a.HideMayhemInGameOverlay(true)
 	_ = sub.drain()
 	m4Init := push("match-anchor-4card", 1, 4, MayhemTriggerAppear, []MayhemRecognizerSlotState{
@@ -2650,7 +2663,9 @@ func TestR327T29HubDeckAnchorRoundAndResultFallback(t *testing.T) {
 		t.Fatalf("4-card visible reroll 3/4 overlap must stay on round 1 and update slot 3 with Stage 1 stats, got round=%d cards=%+v",
 			m4ThreeSame.Round, m4ThreeSame.Cards)
 	}
-	// 2/4 相同（改了槽 0 和槽 2，重合 2 < N-1=3）-> 当作新一轮 Round=2。
+	// 选完消失后再出现含新卡 2101/2103 -> 按 D10 立刻进入新一轮 Round=2。
+	a.HideMayhemInGameOverlay(false)
+	_ = sub.drain()
 	m4TwoSame := push("match-anchor-4card", 2, 4, MayhemTriggerAppear, []MayhemRecognizerSlotState{
 		{Slot: 0, Status: MayhemSlotStatusReady, AugmentID: 2101},
 		{Slot: 1, Status: MayhemSlotStatusReady, AugmentID: 1102},
@@ -2658,7 +2673,7 @@ func TestR327T29HubDeckAnchorRoundAndResultFallback(t *testing.T) {
 		{Slot: 3, Status: MayhemSlotStatusReady, AugmentID: 1204},
 	})
 	if m4TwoSame.Round != 2 {
-		t.Fatalf("4-card only 2/4 overlap (< N-1=3) must start new round 2, got round=%d", m4TwoSame.Round)
+		t.Fatalf("4-card disappear then new cards 2101/2103 must start new round 2, got round=%d", m4TwoSame.Round)
 	}
 
 	// 6. 换局（GameIDHash 切换）与对局结束（destroy=true）必须清空锚定记录。
