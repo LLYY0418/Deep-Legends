@@ -299,10 +299,19 @@ func (a *app) runConnectedSession(ctx context.Context, client *LCUClient) error 
 		a.maybeStartupPrefetch(client, time.Now())
 		a.mu.RLock()
 		at := a.startupIdleAt
-		done := a.startupPrefetchDone && (a.startupConnectionsWarmed || a.champions == nil)
+		champions := a.champions
+		done := a.startupPrefetchDone && (a.startupConnectionsWarmed || champions == nil)
 		a.mu.RUnlock()
+		if done && champions != nil && !champions.recommendationStartupWarmed() {
+			done = false
+		}
 		if !at.IsZero() && !done {
 			delay := time.Until(at.Add(10 * time.Second))
+			if champions != nil {
+				if retryAfter := champions.recommendationStartupRetryAfter(time.Now()); retryAfter > delay {
+					delay = retryAfter
+				}
+			}
 			if delay > 0 {
 				startupIdleTimer = time.NewTimer(delay)
 				startupIdleTick = startupIdleTimer.C
@@ -957,19 +966,27 @@ func (a *app) maybeStartupPrefetch(client *LCUClient, now time.Time) bool {
 	if a.startupIdleAt.IsZero() {
 		a.startupIdleAt = now
 	}
-	warm := !a.startupConnectionsWarmed && a.champions != nil && now.Sub(a.startupIdleAt) >= 10*time.Second
+	idleLongEnough := now.Sub(a.startupIdleAt) >= 10*time.Second
+	champions := a.champions
+	warm := !a.startupConnectionsWarmed && champions != nil && idleLongEnough
 	if warm {
 		a.startupConnectionsWarmed = true
 	}
-	ready := !a.startupPrefetchDone && !a.collectionRequested && !a.snapshotReady && now.Sub(a.startupIdleAt) >= 10*time.Second
+	warmRecommendations := champions != nil && idleLongEnough
+	ready := !a.startupPrefetchDone && !a.collectionRequested && !a.snapshotReady && idleLongEnough
 	// Existing collection work owns its retry lifecycle. The idle prefetch must
 	// not wait for it or schedule a second collection request after it finishes.
-	if now.Sub(a.startupIdleAt) >= 10*time.Second && (ready || a.collectionRequested || a.snapshotReady) {
+	if idleLongEnough && (ready || a.collectionRequested || a.snapshotReady) {
 		a.startupPrefetchDone = true
 	}
 	a.mu.Unlock()
 	if warm {
-		a.champions.prewarmArenaConnections()
+		champions.prewarmArenaConnections()
+	}
+	if warmRecommendations {
+		// 放到客户端连接后空闲 10s 窗口再低并发预热推荐静态数据，避开启动首屏峰值；
+		// 全部失败时由 championProvider 冷却后自动允许重试。
+		champions.warmRecommendationStartupAsync(now)
 	}
 	if ready {
 		a.requestCollectionRefresh("startup_prefetch")

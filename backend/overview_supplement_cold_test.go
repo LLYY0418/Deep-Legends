@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -28,9 +29,13 @@ func TestOPGGSupplementsRecoverColdChampionCatalog(t *testing.T) {
 			a.champions.championMeta = map[int]championMetadata{}
 			a.opgg = newOPGGInsights()
 			current = []byte(strings.ReplaceAll(string(current), "2026-09-09T00:56:11+09:00", time.Now().Add(-4*time.Minute).UTC().Format(time.RFC3339)))
+			var pathsMu sync.Mutex
 			paths := map[string]int{}
 			a.champions.client = &http.Client{Transport: gameplayRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+				// loadCatalog 并行拉取中英文目录，mock transport 计数必须加锁避免 -race 竞态。
+				pathsMu.Lock()
 				paths[r.URL.Host+r.URL.Path]++
+				pathsMu.Unlock()
 				var body []byte
 				if r.URL.Host == "ddragon.leagueoflegends.com" {
 					switch r.URL.Path {
@@ -77,15 +82,18 @@ func TestOPGGSupplementsRecoverColdChampionCatalog(t *testing.T) {
 					t.Fatalf("status=%s", got.Status)
 				}
 			}
+			pathsMu.Lock()
 			for _, path := range []string{"/api/versions.json", "/cdn/16.18.1/data/zh_CN/champion.json", "/cdn/16.18.1/data/en_US/champion.json"} {
 				want := 1
 				if kind == "none" {
 					want = 0
 				}
 				if paths["ddragon.leagueoflegends.com"+path] != want {
+					pathsMu.Unlock()
 					t.Fatalf("catalog fetch %s: %v", path, paths)
 				}
 			}
+			pathsMu.Unlock()
 		})
 	}
 }

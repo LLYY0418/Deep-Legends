@@ -202,14 +202,17 @@ func TestR326RecommendationAndSpecialistColdStart(t *testing.T) {
 		!reflect.DeepEqual(final.Runes[0].SelectedPerkIDs, partial.Runes[0].SelectedPerkIDs) {
 		t.Fatalf("partial/final/cached runes disagree, legacy=%d %s, err=%v", existing.code, existing.body, err)
 	}
-	// A single position probe and a single full recommendation. The specialist
-	// reuses position data and its positioned leaderboard's warm-up flight.
+	// T30 起对局推荐不再重复下载无分路的 top_players 791KB HTML（仅绝活哥按分路拉取），
+	// 其余探测、构筑、后台补齐与绝活哥链路保持单次并行执行。
 	mu.Lock()
 	defer mu.Unlock()
+	if requests["/zh-cn/lol/leaderboards/champions/ryze"] != 0 {
+		t.Errorf("/zh-cn/lol/leaderboards/champions/ryze requests=%d, want 0", requests["/zh-cn/lol/leaderboards/champions/ryze"])
+	}
 	for _, path := range []string{
 		"/api/KR/champions/ranked/13/MID", "/api/KR/champions/ranked/13/TOP",
 		"/zh-cn/lol/champions/ryze/build/top", "/zh-cn/lol/champions/ryze/counters/top",
-		"/zh-cn/lol/leaderboards/champions/ryze", "/zh-cn/lol/leaderboards/champions/ryze?top",
+		"/zh-cn/lol/leaderboards/champions/ryze?top",
 		"/riot/account/v1/accounts/by-riot-id/Fixture/KR1",
 	} {
 		if requests[path] != 1 {
@@ -221,9 +224,8 @@ func TestR326RecommendationAndSpecialistColdStart(t *testing.T) {
 			t.Errorf("position probe unexpectedly fetched %s", path)
 		}
 	}
-	if !startedAt["/zh-cn/lol/leaderboards/champions/ryze"].Before(startedAt["/api/KR/champions/ranked/13/TOP"].Add(620*time.Millisecond)) ||
-		!startedAt["/zh-cn/lol/champions/ryze/counters/top"].Before(startedAt["/zh-cn/lol/champions/ryze/build/top"].Add(2210*time.Millisecond)) {
-		t.Errorf("top-player and counter loads did not overlap structured detail: %v", startedAt)
+	if !startedAt["/zh-cn/lol/champions/ryze/counters/top"].Before(startedAt["/zh-cn/lol/champions/ryze/build/top"].Add(2210 * time.Millisecond)) {
+		t.Errorf("counter load did not overlap structured detail: %v", startedAt)
 	}
 	if !startedAt["/zh-cn/lol/leaderboards/champions/ryze?top"].Before(startedAt["/api/KR/champions/ranked/13/TOP"]) ||
 		!startedAt["/riot/account/v1/accounts/by-riot-id/Fixture/KR1"].Before(startedAt["/zh-cn/lol/champions/ryze/counters/top"].Add(championCounterPageWait)) ||
@@ -514,8 +516,8 @@ func TestR326KnownPositionRecommendationSkipsPositionProbe(t *testing.T) {
 		t.Fatalf("TOP structured requests=%d, want 1", requests["/api/KR/champions/ranked/13/TOP"])
 	}
 	topDone := finishedAt["/api/KR/champions/ranked/13/TOP"]
-	if !startedAt["/zh-cn/lol/leaderboards/champions/ryze"].Before(topDone) {
-		t.Fatalf("topPlayers started after TOP structured finished, loadRecommendationPositions still blocked loadDetail")
+	if requests["/zh-cn/lol/leaderboards/champions/ryze"] != 0 {
+		t.Fatalf("live recommendation unexpectedly fetched unpositioned topPlayers HTML: %d", requests["/zh-cn/lol/leaderboards/champions/ryze"])
 	}
 	if !startedAt[qq101RiftPath+"_build"].Before(topDone) {
 		t.Fatalf("qq101 build started after TOP structured finished, loadRecommendationPositions still blocked loadDetail")
