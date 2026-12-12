@@ -1582,3 +1582,64 @@ test("R326 T22：冷加载期间快速最小化/还原只呈现最后一帧，�
   assert.equal(win.visible, false, "最后一条消息是隐藏时窗口必须处于隐藏");
   controller.dispose();
 });
+
+test("R325 T14b：窗口未就绪时收到 hide_slot 清空缓存旧帧，就绪后不发送旧帧", async () => {
+  let resolve_load;
+  const factory = create_fake_browser_window_factory({
+    on_load_url(win, url) {
+      return new Promise((resolve) => {
+        resolve_load = () => {
+          win.webContents.emit("did-navigate", {}, url, 200, "OK");
+          resolve();
+        };
+      });
+    },
+  });
+  const controller = createMayhemOverlayController({
+    BrowserWindow: factory.FakeBrowserWindow,
+    screen: { screenToDipRect: (_w, rect) => ({ ...rect }) },
+    getBackendReady: () => ({ baseUrl: "http://127.0.0.1:47391", token: VALID_TOKEN }),
+  });
+
+  const make_in_game_frame = (seq) => ({
+    type: TARGET_IN_GAME,
+    visible: true,
+    foreground: true,
+    gameRect: { x: 0, y: 0, w: 1920, h: 1080 },
+    overlayRect: { x: 431, y: 70, w: 1058, h: 111 },
+    cardCount: 3,
+    seq,
+  });
+
+  // 1. 推送首帧触发创建局内窗口，此时窗口停留在 loading（未就绪）态并缓存了 seq=1。
+  controller.handleMessage(make_in_game_frame(1));
+  await flush_microtasks();
+  assert.equal(factory.instances.length, 1);
+  const win = factory.instances[0];
+  assert.equal(win.visible, false, "窗口未就绪时不得提前显示");
+  assert.equal(win.sent.length, 0, "窗口未就绪时不得发送旧帧");
+
+  // 2. 窗口尚未就绪时收到软隐藏 hide_slot，应立刻清空 latest_payload 且不向未就绪页面发 IPC。
+  controller.handleMessage({ type: "hide", target: TARGET_IN_GAME, destroy: false });
+  assert.equal(win.destroyed, false, "软隐藏不得销毁窗口");
+  assert.equal(win.visible, false);
+  assert.equal(win.sent.length, 0, "未就绪态 hide_slot 不得向渲染页发送 IPC");
+
+  // 3. 窗口加载完成后进入 ready 态：不得显示窗口，也不得发送隐藏前的旧帧 seq=1。
+  resolve_load();
+  await flush_microtasks();
+  assert.equal(win.visible, false, "未就绪期已隐藏的窗口在晚就绪后必须保持隐藏");
+  assert.equal(win.sent.length, 0, "晚就绪后不得发送被 hide_slot 清除的旧帧");
+  assert.equal(win.actions.filter(([name]) => name === "showInactive").length, 0);
+
+  // 4. 就绪后再次收到软隐藏：由于未就绪期已清掉 latest_payload，不得残留旧帧引用而误发 hide IPC。
+  controller.handleMessage({ type: "hide", target: TARGET_IN_GAME, destroy: false });
+  assert.equal(win.sent.length, 0, "未就绪期 hide_slot 必须已清空 latest_payload，就绪后再次隐藏不应补发 hide");
+
+  // 5. 后续真正到来新帧 seq=2 时正常显示且仅发送新帧，不含旧帧 seq=1。
+  controller.handleMessage(make_in_game_frame(2));
+  assert.equal(win.visible, true);
+  assert.equal(win.sent.length, 1);
+  assert.equal(win.sent[0].payload.seq, 2);
+  controller.dispose();
+});
