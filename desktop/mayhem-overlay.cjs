@@ -450,12 +450,25 @@ function coalesce_batch_messages(messages) {
   const result = [];
   const latest_index_by_target = new Map();
 
+  // 判断队列中的待发消息是否作用于指定槽位（兼容 prewarm 缺省槽与 hide(all) 广播）。
+  function matches_target(item, target) {
+    if (!item) return false;
+    if (item.type === "prewarm") return resolve_prewarm_target(item.target) === target;
+    if (item.type === "hide") return resolve_hide_targets(item.target).includes(target);
+    return item.type === target;
+  }
+
+  // 清除指定槽位自上次 destroy:true 以来全部待发的非销毁消息，防止 [hide(destroy:false), prewarm, visible:true] 残留软隐藏引发闪烁。
   function clear_pending_for(target) {
-    const previous_index = latest_index_by_target.get(target);
-    if (previous_index !== undefined) {
-      result[previous_index] = null;
-      latest_index_by_target.delete(target);
+    for (let i = result.length - 1; i >= 0; i -= 1) {
+      const item = result[i];
+      if (!item || !matches_target(item, target)) continue;
+      if (item.type === "hide" && item.destroy === true) {
+        break;
+      }
+      result[i] = null;
     }
+    latest_index_by_target.delete(target);
   }
 
   for (const message of messages) {
@@ -471,9 +484,9 @@ function coalesce_batch_messages(messages) {
       if (is_visible_state_message(previous)) {
         continue;
       }
-      // 仅折叠同槽连续 prewarm，不抹除前面待执行的软隐藏（hide/visible:false）。
+      // 仅折叠同槽紧邻的重复 prewarm，绝不抹除前面待执行的软隐藏（hide/visible:false）。
       if (is_prewarm_message(previous)) {
-        clear_pending_for(target);
+        result[previous_index] = null;
       }
       latest_index_by_target.set(target, result.length);
       result.push(message.type === "prewarm" ? { ...message, type: "prewarm", target } : message);

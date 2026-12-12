@@ -465,6 +465,10 @@ func TestR327T32CaptureBandCroppingAndProbeUpgrade(t *testing.T) {
 		if !okSkip || isProbeSkip || bIdleSkip != unionBand {
 			t.Fatalf("skipProbe=true 时 Idle 应跳过顶带直接选择完整并集带: band=%v isProbe=%v ok=%v", bIdleSkip, isProbeSkip, okSkip)
 		}
+		bIdleForce, isProbeForce, okForce := selectMayhemCaptureBand(rc, mayhemCaptureHint{Phase: MayhemPhaseIdle, ForceFullBand: true}, nil)
+		if !okForce || isProbeForce || bIdleForce != unionBand {
+			t.Fatalf("ForceFullBand=true 时 Idle 应跳过顶带直接选择完整并集带: band=%v isProbe=%v ok=%v", bIdleForce, isProbeForce, okForce)
+		}
 		bAct3, isProbeAct3, okAct3 := selectMayhemCaptureBand(rc, mayhemCaptureHint{Phase: MayhemPhaseActive, ActiveCardCount: 3}, nil)
 		if !okAct3 || isProbeAct3 || bAct3 != band3 {
 			t.Fatalf("Active 3 槽阶段应选择 3 槽裁剪带: band=%v isProbe=%v ok=%v", bAct3, isProbeAct3, okAct3)
@@ -697,6 +701,57 @@ func TestR327T32CaptureBackendStatePreferPrintWindowProbeSkipAndFullBandBlackChe
 		}
 		if !view.Empty() || state.blackStreak != 0 {
 			t.Fatalf("ProbeSkipped 不应暴露残缺窄带且 blackStreak=0: empty=%v blackStreak=%d", view.Empty(), state.blackStreak)
+		}
+	})
+
+	t.Run("ForceFullBand为真时即使无黑屏连击也跳过顶带送完整带_复原后切回ProbeSkipped", func(t *testing.T) {
+		state := mayhemCaptureBackendState{engineName: "bitblt"}
+		var mu sync.Mutex
+		var seenBands []image.Rectangle
+		var seenProbeFlags []bool
+
+		bitbltOp := func(band image.Rectangle, useProbeDIB bool) (MayhemPixelView, bool) {
+			mu.Lock()
+			seenBands = append(seenBands, band)
+			seenProbeFlags = append(seenProbeFlags, useProbeDIB)
+			mu.Unlock()
+			return makeUniformView(band, 64, 70, 82), true
+		}
+		pwOp := func(image.Rectangle, bool) (MayhemPixelView, bool) {
+			t.Error("非黑明亮画面不应调用 PrintWindow")
+			return MayhemPixelView{}, false
+		}
+
+		// 第 1 帧：ForceFullBand=true，必须跳过顶带快检直接返回完整并集带，probeSkipped=false。
+		view1, engine1, probeSkipped1, ok1 := state.captureWithOps(
+			rc,
+			false,
+			mayhemCaptureHint{Phase: MayhemPhaseIdle, ForceFullBand: true},
+			nil,
+			bitbltOp,
+			pwOp,
+		)
+		if !ok1 || probeSkipped1 || engine1 != "bitblt" || view1.Bounds != fullBand {
+			t.Fatalf("ForceFullBand=true 应直接返回完整带: ok=%v probeSkipped=%v engine=%s bounds=%v want=%v", ok1, probeSkipped1, engine1, view1.Bounds, fullBand)
+		}
+
+		// 第 2 帧：ForceFullBand=false，应立即恢复轻量顶带快检并返回 probeSkipped=true。
+		view2, engine2, probeSkipped2, ok2 := state.captureWithOps(
+			rc,
+			false,
+			mayhemCaptureHint{Phase: MayhemPhaseIdle, ForceFullBand: false},
+			nil,
+			bitbltOp,
+			pwOp,
+		)
+		if !ok2 || !probeSkipped2 || engine2 != "bitblt" || !view2.Empty() {
+			t.Fatalf("ForceFullBand=false 应切回顶带快检: ok=%v probeSkipped=%v engine=%s empty=%v", ok2, probeSkipped2, engine2, view2.Empty())
+		}
+
+		mu.Lock()
+		defer mu.Unlock()
+		if len(seenBands) != 2 || seenBands[0] != fullBand || seenProbeFlags[0] || seenBands[1] != probeBand || !seenProbeFlags[1] {
+			t.Fatalf("截屏带切换序列不符预期: bands=%v probeFlags=%v", seenBands, seenProbeFlags)
 		}
 	})
 

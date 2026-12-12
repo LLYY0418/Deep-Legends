@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"image"
+	"image/color"
 	"io"
 	"sync"
 	"sync/atomic"
@@ -379,4 +380,496 @@ func TestR327T32SubprocessLoopDeductsElapsedPassesHintsAndRecordsCaptureMs(t *te
 	if metrics[0].BlackFrames != 0 {
 		t.Fatalf("ProbeSkipped 帧已跳过 EvaluateMayhemGate，绝不应累加 BlackFrames: %+v", metrics[0])
 	}
+}
+
+type backendCaptureScriptStep struct {
+	bitbltFrame         MayhemPixelView
+	printWindowFrame    MayhemPixelView
+	exclusiveFullscreen bool
+	captureMs           float64
+	captureWork         time.Duration
+	recognizeWork       time.Duration
+}
+
+type backendCaptureRecord struct {
+	hint             mayhemCaptureHint
+	probeSkipped     bool
+	usedEngine       string
+	bands            []image.Rectangle
+	preferPWAfter    bool
+	blackStreakAfter int
+}
+
+// backendDrivenMayhemCapturer 将真实 mayhemCaptureBackendState.captureWithOps 接入识别子进程循环，
+// 用于端到端验证 ForceFullBand 提示如何驱动截屏器跳过 ProbeSkipped 并解锁引擎降频状态。
+type backendDrivenMayhemCapturer struct {
+	mu      sync.Mutex
+	rect    MayhemRecognizerRect
+	backend mayhemCaptureBackendState
+	hint    mayhemCaptureHint
+	steps   []backendCaptureScriptStep
+	idx     int
+	records []backendCaptureRecord
+
+	advanceClock            func(time.Duration)
+	pendingRecognizeAdvance *atomic.Int64
+	engineFrameStarted      *atomic.Bool
+	doneCh                  chan struct{}
+	closed                  bool
+}
+
+func (c *backendDrivenMayhemCapturer) EngineName() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.backend.engineName == "" {
+		return "bitblt"
+	}
+	return c.backend.engineName
+}
+
+func (c *backendDrivenMayhemCapturer) SetCaptureHint(hint mayhemCaptureHint) {
+	c.mu.Lock()
+	c.hint = hint
+	c.mu.Unlock()
+}
+
+func (c *backendDrivenMayhemCapturer) Capture(geom *MayhemGeometryTable) (MayhemCapturedFrame, bool, error) {
+	c.mu.Lock()
+	if c.idx >= len(c.steps) {
+		if !c.closed && c.doneCh != nil {
+			c.closed = true
+			close(c.doneCh)
+		}
+		engineName := c.backend.engineName
+		c.mu.Unlock()
+		return MayhemCapturedFrame{CaptureEngine: engineName}, false, nil
+	}
+	step := c.steps[c.idx]
+	c.idx++
+	hint := c.hint
+	rect := c.rect
+	adv := c.advanceClock
+	pendingAdv := c.pendingRecognizeAdvance
+	frameStarted := c.engineFrameStarted
+
+	var bandsMu sync.Mutex
+	var seenBands []image.Rectangle
+	cropRect := func(full MayhemPixelView, band image.Rectangle) (MayhemPixelView, bool) {
+		if full.Empty() {
+			return MayhemPixelView{}, false
+		}
+		img := image.NewNRGBA(image.Rect(0, 0, band.Dx(), band.Dy()))
+		for y := band.Min.Y; y < band.Max.Y; y++ {
+			for x := band.Min.X; x < band.Max.X; x++ {
+				r, g, b, ok := full.PixelRGB(x, y)
+				if ok {
+					img.SetNRGBA(x-band.Min.X, y-band.Min.Y, color.NRGBA{R: r, G: g, B: b, A: 255})
+				}
+			}
+		}
+		return NewMayhemPixelViewFromImage(img, band.Min), true
+	}
+
+	view, usedEngine, probeSkipped, ok := c.backend.captureWithOps(
+		rect,
+		step.exclusiveFullscreen,
+		hint,
+		geom,
+		func(band image.Rectangle, _ bool) (MayhemPixelView, bool) {
+			bandsMu.Lock()
+			seenBands = append(seenBands, band)
+			bandsMu.Unlock()
+			return cropRect(step.bitbltFrame, band)
+		},
+		func(band image.Rectangle, _ bool) (MayhemPixelView, bool) {
+			bandsMu.Lock()
+			seenBands = append(seenBands, band)
+			bandsMu.Unlock()
+			return cropRect(step.printWindowFrame, band)
+		},
+	)
+	bandsMu.Lock()
+	bandsCopy := append([]image.Rectangle(nil), seenBands...)
+	bandsMu.Unlock()
+	c.records = append(c.records, backendCaptureRecord{
+		hint:             hint,
+		probeSkipped:     probeSkipped,
+		usedEngine:       usedEngine,
+		bands:            bandsCopy,
+		preferPWAfter:    c.backend.preferPrintWindow,
+		blackStreakAfter: c.backend.blackStreak,
+	})
+	c.mu.Unlock()
+
+	if step.captureWork > 0 && adv != nil {
+		adv(step.captureWork)
+	}
+	if pendingAdv != nil && frameStarted != nil {
+		frameStarted.Store(false)
+		pendingAdv.Store(int64(step.recognizeWork))
+	}
+
+	return MayhemCapturedFrame{
+		View:          view,
+		GameRect:      rect,
+		DPIScale:      1.0,
+		WindowMode:    MayhemWindowModeBorderless,
+		CaptureMs:     step.captureMs,
+		CaptureEngine: usedEngine,
+		WindowFound:   true,
+		Foreground:    true,
+		ProbeSkipped:  probeSkipped,
+	}, ok, nil
+}
+
+func (c *backendDrivenMayhemCapturer) Close() {}
+
+func (c *backendDrivenMayhemCapturer) snapshotRecords() []backendCaptureRecord {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]backendCaptureRecord(nil), c.records...)
+}
+
+func TestR327T32ForceFullBandUnlocksIdleThrottlingBackTo180ms(t *testing.T) {
+	rect := MayhemRecognizerRect{X: 0, Y: 0, W: 1920, H: 1080}
+	fullBand, okFull := ComputeMayhemCaptureUnionBand(rect, nil)
+	probeBand, okProbe := ComputeMayhemCaptureProbeBand(rect, nil)
+	if !okFull || !okProbe {
+		t.Fatalf("计算截屏带失败: full=%v probe=%v", okFull, okProbe)
+	}
+
+	makeUniformFullFrame := func(r, g, b uint8) MayhemPixelView {
+		img := image.NewNRGBA(image.Rect(0, 0, rect.W, rect.H))
+		for i := 0; i < len(img.Pix); i += 4 {
+			img.Pix[i], img.Pix[i+1], img.Pix[i+2], img.Pix[i+3] = r, g, b, 255
+		}
+		return NewMayhemPixelViewFromImage(img, image.Point{})
+	}
+
+	blackFrame := makeUniformFullFrame(0, 0, 0)
+	// RGB(6,6,6) 亮度为 6.0，精确落在截屏器判黑阈值(4.0)与引擎判黑阈值(8.0)之间，用于复现黑屏淡入阈值差。
+	dimFadeFrame := makeUniformFullFrame(6, 6, 6)
+	brightIdleFrame := makeUniformFullFrame(64, 70, 82)
+	cardFrame := paintPatternedCardSlots(rect, "old")
+
+	runScenario := func(
+		t *testing.T,
+		initialBackend mayhemCaptureBackendState,
+		engCfg MayhemEngineConfig,
+		steps []backendCaptureScriptStep,
+	) ([]backendCaptureRecord, []recordedPollDelay) {
+		t.Helper()
+
+		var clockNs atomic.Int64
+		clockNs.Store(time.Date(2026, 12, 13, 0, 0, 0, 0, time.UTC).UnixNano())
+		virtualNow := func() time.Time {
+			return time.Unix(0, clockNs.Load()).UTC()
+		}
+		advanceClock := func(d time.Duration) {
+			clockNs.Add(int64(d))
+		}
+		var pendingRecognizeAdvance atomic.Int64
+		var engineFrameStarted atomic.Bool
+		// 仅在 ProcessFrame 内按脚本推进识别耗时，使单帧耗时与节拍扣时完全确定、零墙钟抖动。
+		engCfg.Now = func() time.Time {
+			if pendingRecognizeAdvance.Load() > 0 {
+				if engineFrameStarted.CompareAndSwap(false, true) {
+					return virtualNow()
+				}
+				if adv := pendingRecognizeAdvance.Swap(0); adv > 0 {
+					advanceClock(time.Duration(adv))
+				}
+			}
+			return virtualNow()
+		}
+
+		capStub := &backendDrivenMayhemCapturer{
+			rect:                    rect,
+			backend:                 initialBackend,
+			steps:                   steps,
+			advanceClock:            advanceClock,
+			pendingRecognizeAdvance: &pendingRecognizeAdvance,
+			engineFrameStarted:      &engineFrameStarted,
+			doneCh:                  make(chan struct{}),
+		}
+
+		var (
+			delaysMu       sync.Mutex
+			recordedDelays []recordedPollDelay
+		)
+		inR, inW := io.Pipe()
+		outR, outW := io.Pipe()
+
+		var exitCode atomic.Int32
+		procDone := make(chan struct{})
+		go func() {
+			defer close(procDone)
+			code := runMayhemRecognizerProcess(inR, outW, &MayhemRecognizerProcConfig{
+				Capturer:        capStub,
+				OCR:             &fakeMayhemOCR{available: false},
+				EngineCfg:       &engCfg,
+				MetricsInterval: time.Hour,
+				Now:             virtualNow,
+				PID:             5233,
+				onPollDelay: func(phase MayhemRecognizerPhase, elapsed, delay time.Duration) {
+					delaysMu.Lock()
+					recordedDelays = append(recordedDelays, recordedPollDelay{
+						phase:   phase,
+						elapsed: elapsed,
+						delay:   delay,
+					})
+					delaysMu.Unlock()
+				},
+			})
+			exitCode.Store(int32(code))
+			_ = outW.Close()
+		}()
+
+		reader := NewMayhemRecognizerLineReader(outR)
+		if _, err := reader.ReadMessage(); err != nil {
+			t.Fatalf("read ready: %v", err)
+		}
+		if err := WriteMayhemRecognizerLine(inW, MayhemRecognizerCommand{
+			Cmd:         MayhemCmdStart,
+			Seq:         1,
+			GameIDHash:  "t32unlock",
+			ChampionID:  61,
+			OverlayEmit: true,
+			Settings:    &MayhemRecognizerSettings{AugmentCards: true, RecommendBadge: true, StyleFitHint: true},
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		readDone := make(chan struct{})
+		go func() {
+			defer close(readDone)
+			for {
+				if _, err := reader.ReadMessage(); err != nil {
+					return
+				}
+			}
+		}()
+
+		select {
+		case <-capStub.doneCh:
+		case <-time.After(15 * time.Second):
+			t.Fatal("等待脚本化帧耗尽超时")
+		}
+
+		_ = WriteMayhemRecognizerLine(inW, MayhemRecognizerCommand{Cmd: MayhemCmdStop, Reason: "t32-unlock-done"})
+		_ = inW.Close()
+		<-procDone
+		<-readDone
+
+		if exitCode.Load() != 0 {
+			t.Fatalf("subprocess exit code = %d, want 0", exitCode.Load())
+		}
+
+		delaysMu.Lock()
+		delays := append([]recordedPollDelay(nil), recordedDelays...)
+		delaysMu.Unlock()
+		return capStub.snapshotRecords(), delays
+	}
+
+	t.Run("黑屏淡入阈值差(4<luma<=8)触发ForceFullBand解锁1000ms回到180ms", func(t *testing.T) {
+		engCfg := defaultMayhemProcEngineConfig()
+		if engCfg.IdlePollInterval != 180*time.Millisecond || engCfg.BlackFramePauseCount != 10 {
+			t.Fatalf("前置默认配置不符预期: idle=%v blackPause=%d", engCfg.IdlePollInterval, engCfg.BlackFramePauseCount)
+		}
+
+		var steps []backendCaptureScriptStep
+		// 帧 0..9：连续 10 帧全黑（exclusiveFullscreen=true 避免 PrintWindow 切换），引擎进入 1000ms 降频态。
+		for i := 0; i < 10; i++ {
+			steps = append(steps, backendCaptureScriptStep{
+				bitbltFrame:         blackFrame,
+				exclusiveFullscreen: true,
+				captureMs:           4.0,
+				captureWork:         10 * time.Millisecond,
+			})
+		}
+		// 帧 10：暗灰淡入帧 RGB(6,6,6)，截屏器均值 6.0>4.0 清零 s.blackStreak，但引擎 maxLuma 6.0<=8.0 仍判黑维持 1000ms。
+		steps = append(steps, backendCaptureScriptStep{
+			bitbltFrame:         dimFadeFrame,
+			exclusiveFullscreen: true,
+			captureMs:           4.0,
+			captureWork:         10 * time.Millisecond,
+		})
+		// 帧 11：恢复正常明亮画面，截屏器 s.blackStreak=0 但 proc 必须下发 ForceFullBand=true 强制完整带解锁回 180ms。
+		steps = append(steps, backendCaptureScriptStep{
+			bitbltFrame:         brightIdleFrame,
+			exclusiveFullscreen: true,
+			captureMs:           4.0,
+			captureWork:         10 * time.Millisecond,
+		})
+		// 帧 12：解锁后下一帧正常明亮画面应自动关闭 ForceFullBand 并恢复轻量 ProbeSkipped，稳态保持 180ms。
+		steps = append(steps, backendCaptureScriptStep{
+			bitbltFrame:         brightIdleFrame,
+			exclusiveFullscreen: true,
+			captureMs:           3.0,
+			captureWork:         10 * time.Millisecond,
+		})
+
+		records, delays := runScenario(t, mayhemCaptureBackendState{engineName: "bitblt"}, engCfg, steps)
+		if len(records) != len(steps) || len(delays) < len(steps) {
+			t.Fatalf("采样记录不足: records=%d delays=%d want=%d", len(records), len(delays), len(steps))
+		}
+
+		// 验证第 10 帧进入 1000ms 降频（1000ms - 10ms = 990ms）。
+		if got := delays[9].delay + delays[9].elapsed; got != time.Second {
+			t.Fatalf("第 10 帧全黑应进入 1000ms 降频: got effective=%v (%+v)", got, delays[9])
+		}
+		// 验证暗灰淡入帧清零了截屏器 blackStreak，但引擎仍锁在 1000ms。
+		if records[10].blackStreakAfter != 0 {
+			t.Fatalf("暗灰淡入帧(luma=6)应清零截屏器 blackStreak，实际=%d", records[10].blackStreakAfter)
+		}
+		if got := delays[10].delay + delays[10].elapsed; got != time.Second {
+			t.Fatalf("暗灰淡入帧引擎仍应处于 1000ms 降频: got effective=%v (%+v)", got, delays[10])
+		}
+		// 关键验证：明亮首帧必须下发 ForceFullBand=true、强制截完整带不跳过门禁，且节拍立即解锁回 180ms。
+		if !records[11].hint.ForceFullBand || records[11].probeSkipped {
+			t.Fatalf("暗灰淡入后的明亮首帧必须 ForceFullBand=true 且不跳过门禁: %+v", records[11])
+		}
+		if len(records[11].bands) != 1 || records[11].bands[0] != fullBand {
+			t.Fatalf("解锁帧应直接单次截取完整并集带: bands=%v want=%v", records[11].bands, fullBand)
+		}
+		if got := delays[11].delay + delays[11].elapsed; got != 180*time.Millisecond {
+			t.Fatalf("解锁帧结束后应立即回到 180ms 节拍: got effective=%v (%+v)", got, delays[11])
+		}
+		// 稳态验证：解锁后的下一帧必须恢复轻量 ProbeSkipped 并维持 180ms 节拍。
+		if records[12].hint.ForceFullBand || !records[12].probeSkipped {
+			t.Fatalf("解锁后的稳态明亮帧应关闭 ForceFullBand 并恢复 ProbeSkipped: %+v", records[12])
+		}
+		if len(records[12].bands) != 1 || records[12].bands[0] != probeBand {
+			t.Fatalf("稳态明亮帧应恢复顶带快检: bands=%v want=%v", records[12].bands, probeBand)
+		}
+		if got := delays[12].delay + delays[12].elapsed; got != 180*time.Millisecond {
+			t.Fatalf("恢复 ProbeSkipped 后应维持 180ms 节拍: got effective=%v (%+v)", got, delays[12])
+		}
+	})
+
+	t.Run("PrintWindow连黑5帧清零blackStreak触发ForceFullBand解锁1000ms回到180ms", func(t *testing.T) {
+		engCfg := defaultMayhemProcEngineConfig()
+		// 将引擎黑屏降频门槛对齐到 PrintWindow 连黑退出阈值(5)，纯正隔离 PrintWindow 归零路径（零阈值差依赖）。
+		engCfg.BlackFramePauseCount = mayhemPrintWindowProbeEvery
+
+		var steps []backendCaptureScriptStep
+		// 帧 0..4：处于 preferPrintWindow=true 下连续 5 帧全黑，第 5 帧同时把 s.preferPrintWindow/s.blackStreak 清零并让引擎进入 1000ms。
+		for i := 0; i < mayhemPrintWindowProbeEvery; i++ {
+			steps = append(steps, backendCaptureScriptStep{
+				bitbltFrame:      blackFrame,
+				printWindowFrame: blackFrame,
+				captureMs:        4.0,
+				captureWork:      10 * time.Millisecond,
+			})
+		}
+		// 帧 5：无需暗灰过渡，直接恢复明亮画面；截屏器已退出 PrintWindow 且 blackStreak=0，依靠 ForceFullBand=true 强制完整带解锁。
+		steps = append(steps, backendCaptureScriptStep{
+			bitbltFrame:      brightIdleFrame,
+			printWindowFrame: brightIdleFrame,
+			captureMs:        4.0,
+			captureWork:      10 * time.Millisecond,
+		})
+		// 帧 6：解锁后恢复轻量 ProbeSkipped 且保持 180ms 节拍。
+		steps = append(steps, backendCaptureScriptStep{
+			bitbltFrame:      brightIdleFrame,
+			printWindowFrame: brightIdleFrame,
+			captureMs:        3.0,
+			captureWork:      10 * time.Millisecond,
+		})
+
+		records, delays := runScenario(
+			t,
+			mayhemCaptureBackendState{engineName: "printwindow", preferPrintWindow: true},
+			engCfg,
+			steps,
+		)
+		if len(records) != len(steps) || len(delays) < len(steps) {
+			t.Fatalf("采样记录不足: records=%d delays=%d want=%d", len(records), len(delays), len(steps))
+		}
+
+		// 验证第 5 帧退出 PrintWindow 并清零 s.blackStreak，同时引擎已进入 1000ms 降频。
+		if records[4].preferPWAfter || records[4].blackStreakAfter != 0 {
+			t.Fatalf("PrintWindow 连黑 5 帧后应退出 preferPrintWindow 并清零 blackStreak: %+v", records[4])
+		}
+		if got := delays[4].delay + delays[4].elapsed; got != time.Second {
+			t.Fatalf("第 5 帧全黑后引擎应进入 1000ms 降频: got effective=%v (%+v)", got, delays[4])
+		}
+		// 关键验证：第 6 帧明亮首帧强制完整带解锁，立即回到 180ms 节拍。
+		if !records[5].hint.ForceFullBand || records[5].probeSkipped || records[5].usedEngine != "bitblt" {
+			t.Fatalf("PrintWindow 退回清零后的明亮首帧必须 ForceFullBand=true 且切回 bitblt 完整带: %+v", records[5])
+		}
+		if len(records[5].bands) != 1 || records[5].bands[0] != fullBand {
+			t.Fatalf("解锁帧应直接单次截取完整并集带: bands=%v want=%v", records[5].bands, fullBand)
+		}
+		if got := delays[5].delay + delays[5].elapsed; got != 180*time.Millisecond {
+			t.Fatalf("解锁帧结束后应立即回到 180ms 节拍: got effective=%v (%+v)", got, delays[5])
+		}
+		// 稳态验证：第 7 帧自动恢复轻量 ProbeSkipped 并维持 180ms 节拍。
+		if records[6].hint.ForceFullBand || !records[6].probeSkipped {
+			t.Fatalf("解锁后的稳态明亮帧应关闭 ForceFullBand 并恢复 ProbeSkipped: %+v", records[6])
+		}
+		if len(records[6].bands) != 1 || records[6].bands[0] != probeBand {
+			t.Fatalf("稳态明亮帧应恢复顶带快检: bands=%v want=%v", records[6].bands, probeBand)
+		}
+		if got := delays[6].delay + delays[6].elapsed; got != 180*time.Millisecond {
+			t.Fatalf("恢复 ProbeSkipped 后应维持 180ms 节拍: got effective=%v (%+v)", got, delays[6])
+		}
+	})
+
+	t.Run("Active慢帧降频360ms退回Idle触发ForceFullBand解锁回到180ms", func(t *testing.T) {
+		engCfg := defaultMayhemProcEngineConfig()
+		if engCfg.IdlePollInterval != 180*time.Millisecond || engCfg.ActivePollInterval != 55*time.Millisecond {
+			t.Fatalf("前置默认配置不符预期: idle=%v active=%v", engCfg.IdlePollInterval, engCfg.ActivePollInterval)
+		}
+
+		steps := []backendCaptureScriptStep{
+			// 帧 0..1：两帧合成 3 槽选卡帧进入 Active。
+			{bitbltFrame: cardFrame, captureMs: 4.0, captureWork: 10 * time.Millisecond},
+			{bitbltFrame: cardFrame, captureMs: 4.0, captureWork: 10 * time.Millisecond},
+			// 帧 2..4：Active 连续 3 帧慢识别(60ms > 50ms 预算)，触发 engine.throttled=true；CaptureMs 仅 4ms 排除 pacer 退避。
+			{bitbltFrame: cardFrame, captureMs: 4.0, recognizeWork: 60 * time.Millisecond},
+			{bitbltFrame: cardFrame, captureMs: 4.0, recognizeWork: 60 * time.Millisecond},
+			{bitbltFrame: cardFrame, captureMs: 4.0, recognizeWork: 60 * time.Millisecond},
+			// 帧 5..6：选卡消失退回 Idle（仍处于慢帧高负载期），使引擎带着 throttled=true 回到 Idle -> 360ms。
+			{bitbltFrame: brightIdleFrame, captureMs: 4.0, recognizeWork: 60 * time.Millisecond},
+			{bitbltFrame: brightIdleFrame, captureMs: 4.0, recognizeWork: 60 * time.Millisecond},
+			// 帧 7：负载恢复正常（快帧），此时无黑屏但 Idle SuggestedPollInterval=360ms > 180ms，必须 ForceFullBand=true 解锁回 180ms。
+			{bitbltFrame: brightIdleFrame, captureMs: 4.0, captureWork: 10 * time.Millisecond},
+			// 帧 8：解锁后的稳态明亮帧恢复 ProbeSkipped，节拍保持 180ms。
+			{bitbltFrame: brightIdleFrame, captureMs: 3.0, captureWork: 10 * time.Millisecond},
+		}
+
+		records, delays := runScenario(t, mayhemCaptureBackendState{engineName: "bitblt"}, engCfg, steps)
+		if len(records) != len(steps) || len(delays) < len(steps) {
+			t.Fatalf("采样记录不足: records=%d delays=%d want=%d", len(records), len(delays), len(steps))
+		}
+
+		// 验证第 7 帧（索引 6）已回到 Idle 且处于 360ms 慢帧降频态（180ms * 2 = 360ms）。
+		if delays[6].phase != MayhemPhaseIdle {
+			t.Fatalf("帧 6 消失后应回到 Idle，实际 phase=%v", delays[6].phase)
+		}
+		if got := delays[6].delay + delays[6].elapsed; got != 360*time.Millisecond {
+			t.Fatalf("带着 engine.throttled 回到 Idle 时应处于 360ms 降频: got effective=%v (%+v)", got, delays[6])
+		}
+		// 关键验证：帧 7 尽管非黑且截屏器 blackStreak=0，仍必须靠 SuggestedPollInterval>IdlePollInterval 触发 ForceFullBand=true 并解锁回 180ms。
+		if !records[7].hint.ForceFullBand || records[7].probeSkipped {
+			t.Fatalf("Idle 360ms 降频恢复首帧必须 ForceFullBand=true 且不跳过门禁: %+v", records[7])
+		}
+		if len(records[7].bands) != 1 || records[7].bands[0] != fullBand {
+			t.Fatalf("慢帧降频解锁帧应直接单次截取完整并集带: bands=%v want=%v", records[7].bands, fullBand)
+		}
+		if got := delays[7].delay + delays[7].elapsed; got != 180*time.Millisecond {
+			t.Fatalf("快帧消费后应立即解除 throttled 并回到 180ms 节拍: got effective=%v (%+v)", got, delays[7])
+		}
+		// 稳态验证：帧 8 自动关闭 ForceFullBand 并恢复轻量 ProbeSkipped，节拍维持 180ms。
+		if records[8].hint.ForceFullBand || !records[8].probeSkipped {
+			t.Fatalf("解锁后的稳态 Idle 帧应关闭 ForceFullBand 并恢复 ProbeSkipped: %+v", records[8])
+		}
+		if len(records[8].bands) != 1 || records[8].bands[0] != probeBand {
+			t.Fatalf("稳态 Idle 帧应恢复顶带快检: bands=%v want=%v", records[8].bands, probeBand)
+		}
+		if got := delays[8].delay + delays[8].elapsed; got != 180*time.Millisecond {
+			t.Fatalf("恢复 ProbeSkipped 后应维持 180ms 节拍: got effective=%v (%+v)", got, delays[8])
+		}
+	})
 }

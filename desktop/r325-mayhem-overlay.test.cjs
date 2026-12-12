@@ -1783,6 +1783,26 @@ test("R327 T32：进入海斗对局预建隐藏局内叠加窗，首轮零冷创
     progress: () => ({ visible: sse_factory.instances[0].visible, bounds: sse_factory.instances[0].bounds }),
   });
 
+  // 场景 6：同批 TCP chunk 收到 [hide(destroy:false), prewarm, visible:true]，必须清掉前置软隐藏避免多余 hide→showInactive 闪烁。
+  const action_count_before_fold = sse_factory.instances[0].actions.length;
+  sse_res.write(
+    `data: ${JSON.stringify({ type: "hide", target: TARGET_IN_GAME, destroy: false })}\n\n`
+    + `data: ${JSON.stringify({ type: "prewarm", target: TARGET_IN_GAME, gameRect: { x: 0, y: 0, w: 1280, h: 720 } })}\n\n`
+    + `data: ${JSON.stringify({ type: TARGET_IN_GAME, visible: true, foreground: true, overlayRect: { x: 468, y: 76, w: 1058, h: 111 }, round: 4 })}\n\n`,
+  );
+  await waitFor(() => sse_factory.instances[0].visible === true && sse_factory.instances[0].bounds.x === 468, {
+    label: "等待同批 [hide(destroy:false), prewarm, visible:true] 直接更新可见帧",
+    idleMs: 2000,
+    hardMs: 5000,
+    progress: () => ({ visible: sse_factory.instances[0].visible, bounds: sse_factory.instances[0].bounds }),
+  });
+  const actions_after_fold = sse_factory.instances[0].actions.slice(action_count_before_fold);
+  assert.equal(
+    actions_after_fold.some(([action]) => action === "hide"),
+    false,
+    `同批 [hide(destroy:false), prewarm, visible:true] 不应残留 hide 引发闪烁: ${JSON.stringify(actions_after_fold)}`,
+  );
+
   // 纯函数级核验 coalesceBatchMessages 各种组合边界。
   const visible_frame = { type: TARGET_IN_GAME, visible: true, foreground: true, round: 1 };
   assert.deepEqual(
@@ -1805,6 +1825,75 @@ test("R327 T32：进入海斗对局预建隐藏局内叠加窗，首轮零冷创
       { type: "prewarm", target: TARGET_IN_GAME },
     ],
     "同批 [hide(destroy:false), prewarm] 不得抹除前置软隐藏指令",
+  );
+  assert.deepEqual(
+    coalesceBatchMessages([
+      { type: "hide", target: TARGET_IN_GAME, destroy: false },
+      { type: "prewarm", target: TARGET_IN_GAME, dpiScale: 1.25 },
+      { type: "prewarm", target: TARGET_IN_GAME, dpiScale: 1.5 },
+    ]),
+    [
+      { type: "hide", target: TARGET_IN_GAME, destroy: false },
+      { type: "prewarm", target: TARGET_IN_GAME, dpiScale: 1.5 },
+    ],
+    "同批 [hide(destroy:false), prewarm1, prewarm2] 应折叠重复 prewarm 且保留前置软隐藏",
+  );
+  assert.deepEqual(
+    coalesceBatchMessages([
+      { type: "hide", target: TARGET_IN_GAME, destroy: false },
+      { type: "prewarm", target: TARGET_IN_GAME },
+      visible_frame,
+    ]),
+    [visible_frame],
+    "同批 [hide(destroy:false), prewarm, visible:true] 必须清掉前置软隐藏与 prewarm，避免闪烁",
+  );
+  assert.deepEqual(
+    coalesceBatchMessages([
+      { type: "hide", target: TARGET_IN_GAME, destroy: false },
+      { type: TARGET_IN_GAME, visible: false, prewarm: true },
+      visible_frame,
+    ]),
+    [visible_frame],
+    "同批 [hide(destroy:false), visible:false+prewarm:true, visible:true] 必须清掉前置软隐藏与 prewarm",
+  );
+  assert.deepEqual(
+    coalesceBatchMessages([
+      { type: "hide", target: TARGET_IN_GAME, destroy: true },
+      { type: "hide", target: TARGET_IN_GAME, destroy: false },
+      { type: "prewarm", target: TARGET_IN_GAME },
+      visible_frame,
+    ]),
+    [
+      { type: "hide", target: TARGET_IN_GAME, destroy: true },
+      visible_frame,
+    ],
+    "clear_pending_for 仅清除上次 destroy:true 之后的待发非销毁消息，必须保留 destroy:true 边界",
+  );
+  assert.deepEqual(
+    coalesceBatchMessages([
+      { type: "hide", target: "all", destroy: true },
+      { type: "hide", target: TARGET_IN_GAME, destroy: false },
+      { type: "prewarm", target: TARGET_IN_GAME },
+      visible_frame,
+    ]),
+    [
+      { type: "hide", target: "all", destroy: true },
+      visible_frame,
+    ],
+    "broadcast destroy:true 边界同样不得被后续 clear_pending_for 误删",
+  );
+  assert.deepEqual(
+    coalesceBatchMessages([
+      { type: "hide", target: TARGET_CHAMP_SELECT, destroy: false },
+      { type: "hide", target: TARGET_IN_GAME, destroy: false },
+      { type: "prewarm", target: TARGET_IN_GAME },
+      visible_frame,
+    ]),
+    [
+      { type: "hide", target: TARGET_CHAMP_SELECT, destroy: false },
+      visible_frame,
+    ],
+    "clear_pending_for 必须严格按槽位隔离，不得误清其他槽的待发消息",
   );
   assert.deepEqual(
     coalesceBatchMessages([

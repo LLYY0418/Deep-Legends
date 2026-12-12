@@ -51,11 +51,12 @@ type MayhemFrameCapturer interface {
 	Close()
 }
 
-// mayhemCaptureHint 向截屏器传递当前识别状态机阶段与已确认槽数，按需裁剪截屏区域以降低 GDI 开销。
+// mayhemCaptureHint 向截屏器传递当前识别状态机阶段、已确认槽数与引擎降频恢复需求，按需裁剪截屏区域以降低 GDI 开销。
 type mayhemCaptureHint struct {
 	Phase           MayhemRecognizerPhase
 	ActiveCardCount int
 	GateCfg         *MayhemGateConfig
+	ForceFullBand   bool // 上一帧引擎判黑或 Idle 处于降频态时置 true，强制截完整带以清零引擎降频状态
 }
 
 // mayhemHintedCapturer 为截屏器的可选扩展接口，保持对旧测试桩与跨平台桩的完全兼容。
@@ -152,8 +153,12 @@ func ComputeMayhemCaptureProbeBand(gameRect MayhemRecognizerRect, table *MayhemG
 	return union, true
 }
 
-// selectMayhemCaptureBand 根据识别阶段与槽数选择本次截屏的目标区域与是否处于 Idle 顶带快检模式。
+// selectMayhemCaptureBand 根据识别阶段、槽数与强制完整带标记选择本次截屏的目标区域与是否处于 Idle 顶带快检模式。
 func selectMayhemCaptureBand(gameRect MayhemRecognizerRect, hint mayhemCaptureHint, table *MayhemGeometryTable) (band image.Rectangle, isProbe bool, ok bool) {
+	if hint.ForceFullBand {
+		full, fullOK := ComputeMayhemCaptureUnionBand(gameRect, table)
+		return full, false, fullOK
+	}
 	switch hint.Phase {
 	case MayhemPhaseIdle:
 		if probe, probeOK := ComputeMayhemCaptureProbeBand(gameRect, table); probeOK {
@@ -171,9 +176,9 @@ func selectMayhemCaptureBand(gameRect MayhemRecognizerRect, hint mayhemCaptureHi
 }
 
 // selectMayhemCaptureBandForMode 在 selectMayhemCaptureBand 基础上支持按当前引擎/恢复态跳过 Idle 顶带快检：
-// 当处于 preferPrintWindow 或黑屏恢复探测态时，Idle 直接截取完整并集带，避免 PrintWindow 同帧二次整窗渲染或漏清黑屏状态。
+// 当处于 preferPrintWindow、黑屏恢复探测态或 ForceFullBand 降频解锁态时，Idle 直接截取完整并集带，避免 PrintWindow 同帧二次整窗渲染或漏清引擎降频状态。
 func selectMayhemCaptureBandForMode(gameRect MayhemRecognizerRect, hint mayhemCaptureHint, table *MayhemGeometryTable, skipProbe bool) (band image.Rectangle, isProbe bool, ok bool) {
-	if skipProbe && hint.Phase == MayhemPhaseIdle {
+	if (skipProbe || hint.ForceFullBand) && hint.Phase == MayhemPhaseIdle {
 		full, fullOK := ComputeMayhemCaptureUnionBand(gameRect, table)
 		return full, false, fullOK
 	}
@@ -303,8 +308,8 @@ func (s *mayhemCaptureBackendState) captureWithOps(
 	if s.engineName == "" {
 		s.engineName = "bitblt"
 	}
-	// preferPrintWindow 下整窗渲染无裁剪收益，且黑屏连击期间需直接用完整带复核与清除引擎黑屏状态，均跳过顶带快检。
-	skipProbe := s.preferPrintWindow || s.blackStreak > 0
+	// preferPrintWindow 下整窗渲染无裁剪收益，且黑屏连击或引擎待解锁降频期间需直接用完整带复核与清除引擎状态，均跳过顶带快检。
+	skipProbe := s.preferPrintWindow || s.blackStreak > 0 || hint.ForceFullBand
 	band, isProbe, bandOK := selectMayhemCaptureBandForMode(gameRect, hint, geom, skipProbe)
 	if !bandOK {
 		return MayhemPixelView{}, s.engineName, false, false

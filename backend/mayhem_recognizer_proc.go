@@ -587,6 +587,7 @@ func runMayhemRecognizerProcess(stdin io.Reader, stdout io.Writer, cfg *MayhemRe
 	var (
 		started            bool
 		hasMetricsSample   bool
+		engineBlackPending bool
 		droppedStdinCount  int
 		lastErrorDiagAt    time.Time
 		metricsWindowStart = c.Now()
@@ -717,6 +718,7 @@ func runMayhemRecognizerProcess(stdin io.Reader, stdout io.Writer, cfg *MayhemRe
 			switch cmd.Cmd {
 			case MayhemCmdStart:
 				started = true
+				engineBlackPending = false
 				tracker.resetSession(cmd.GameIDHash, cmd.ChampionID)
 				pacer = mayhemPollPacer{}
 				metricsWindowStart = now
@@ -755,10 +757,13 @@ func runMayhemRecognizerProcess(stdin io.Reader, stdout io.Writer, cfg *MayhemRe
 					if phase == MayhemPhaseActive && tracker.active {
 						activeCards = tracker.cardCount
 					}
+					// 当上一帧引擎仍判定黑屏，或 Idle 处于黑屏/慢帧降频保护态时，强制送完整带进引擎解锁，防止 ProbeSkipped 锁死低频节拍。
+					forceFullBand := engineBlackPending || (phase == MayhemPhaseIdle && engine.SuggestedPollInterval() > engineCfg.IdlePollInterval)
 					hintedCapturer.SetCaptureHint(mayhemCaptureHint{
 						Phase:           phase,
 						ActiveCardCount: activeCards,
 						GateCfg:         c.GateCfg,
+						ForceFullBand:   forceFullBand,
 					})
 				}
 				frame, captured, capErr = capturer.Capture(c.GeomCfg)
@@ -792,6 +797,7 @@ func runMayhemRecognizerProcess(stdin io.Reader, stdout io.Writer, cfg *MayhemRe
 							Timestamp: frameStart,
 							CaptureMs: frame.CaptureMs,
 						})
+						engineBlackPending = out.Gate.BlackFrame
 						if !emitStepOutput(out, frameStart) {
 							return 1
 						}
@@ -804,6 +810,7 @@ func runMayhemRecognizerProcess(stdin io.Reader, stdout io.Writer, cfg *MayhemRe
 						Timestamp: frameStart,
 						CaptureMs: -1,
 					})
+					engineBlackPending = out.Gate.BlackFrame
 					if !emitStepOutput(out, frameStart) {
 						return 1
 					}
