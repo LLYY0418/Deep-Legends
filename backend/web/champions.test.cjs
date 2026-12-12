@@ -6096,8 +6096,10 @@ test("R61 every mandatory contract rejects its documented production mutation", 
 		assert.doesNotMatch(lootEnrichment, /"event": "loot_name_fallback"[\s\S]{0,400}"count":\s+item\.Count/);
 		assert.match(sources.catalog, /NewObservedLootAPI\(client, observe\)\.PlayerLoot\(\)/);
 
-		const depthResolver = goFunctionSource(sources.structured, "resolveRankedItemDepths");
-		assert.match(depthResolver, /opggDepths, depthFetchedAt, opggErr := p\.loadOPGGDepthRows/); // C-1
+		const depthResolver = goFunctionSource(sources.structured, "applyRankedItemDepths");
+		const detail = goFunctionSource(sources.structured, "loadStructuredDetailWithCounters");
+		assert.match(detail, /itemDepths = p\.startOPGGItemDepths[\s\S]*p\.awaitOPGGItemDepths[\s\S]*p\.applyRankedItemDepths/); // C-1
+		assert.match(goFunctionSource(sources.structured, "startOPGGItemDepths"), /p\.loadOPGGDepthRows/);
 		assert.match(depthResolver, /if opggErr == nil/);
 		assert.match(sources.structured, /"event": "opgg_item_depths_parsed_zero"/);
 		assert.doesNotMatch(sources.structured, /"event": "opgg_item_depths_failed"[^\n]+"errorKind"/);
@@ -6177,10 +6179,10 @@ test("R63 mandatory contracts reject every documented production regression", ()
 		assert.match(ordering, /leftPick := candidates\[i\]\.row\.PickRate[\s\S]*rightPick := candidates\[j\]\.row\.PickRate[\s\S]*return leftPick > rightPick/); // A-1
 		const depthLoader = goFunctionSource(sources.structured, "loadOPGGDepthRows");
 		assert.match(depthLoader, /patch, freshnessMarker/); // A-3 shared version + snapshot marker
-		assert.match(goFunctionSource(sources.structured, "resolveRankedItemDepths"), /depthFetchedAt\.Before\(response\.FetchedAt\)/);
+		assert.match(goFunctionSource(sources.structured, "applyRankedItemDepths"), /depthFetchedAt\.Before\(response\.FetchedAt\)/);
 		// Both cached and freshly fetched depths must preserve the oldest time.
 		// Matching one Before() alone lets a mutant in the other branch survive.
-		assert.doesNotMatch(goFunctionSource(sources.structured, "resolveRankedItemDepths"), /depthFetchedAt\.After\(response\.FetchedAt\)/);
+		assert.doesNotMatch(goFunctionSource(sources.structured, "applyRankedItemDepths"), /depthFetchedAt\.After\(response\.FetchedAt\)/);
 		assert.doesNotMatch(functionSource(sources.championsJS, "renderBuildDepthGroups"), /item-chain-source|sourceNote/); // A-4
 		assert.match(functionSource(sources.championsJS, "renderRankedBuild"), /build-primary-source">OP\.GG · 当前版本/);
 

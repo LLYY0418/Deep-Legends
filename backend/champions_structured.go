@@ -398,6 +398,8 @@ func (p *championProvider) loadStructuredCounterRows(ctx context.Context, mode, 
 }
 
 func (p *championProvider) loadOPGGPageCounters(ctx context.Context, champion, position, tier, patch string) (championCounterSections, error) {
+	ctx, cancel := context.WithTimeout(ctx, championCounterPageWait)
+	defer cancel()
 	slug := strings.ToLower(strings.TrimSpace(champion))
 	if !championSlugPattern.MatchString(slug) {
 		return championCounterSections{}, errors.New("invalid OP.GG counter champion")
@@ -536,7 +538,116 @@ func parseExpandedOPGGDepthRows(expanded string) map[int][]championMetricRow {
 	return result
 }
 
+const (
+	// OP.GG 4/5/6 件套页面熔断阈值：
+	// 仅在网络响应含 "depth_" 字段但解析出 0 行（说明页面结构发生变化）时计数；
+	// 在 10 分钟时间窗内连续累计 3 次即对该 tier|patch 熔断 30 分钟。
+	// 不含 "depth_" 的冷门无样本页面完全不计入熔断。
+	// 熔断关闭期间，任一次网络成功解析都会清空当前窗口内的连续失败计数；
+	// 熔断打开后会直接拦截该 tier|patch 的网络请求，仅在 30 分钟 TTL 到期后自动恢复。
+	opggItemDepthBreakerTTL         = 30 * time.Minute
+	opggItemDepthBreakerWindow      = 10 * time.Minute
+	opggItemDepthBreakerMinConsec   = 3
+	championCounterPageWait         = 1500 * time.Millisecond
+	liveRecommendationItemDepthWait = 1400 * time.Millisecond
+)
+
+type liveRecommendationLoadKey struct{}
+
+type opggItemDepthBreakerState struct {
+	openUntil        time.Time
+	structuralEvents []time.Time
+}
+
+var (
+	errOPGGItemDepthCircuitOpen = errors.New("OP.GG item-depth circuit is open")
+	errOPGGItemDepthDeferred    = errors.New("OP.GG item-depth wait budget expired")
+)
+
+// opggItemDepthCircuitOpen 按 tier|patch 查询熔断器是否处于打开状态；
+// 熔断打开后网络请求全部被拦截，仅在 TTL 到期后恢复；已有成功缓存仍优先于熔断器。
+func (p *championProvider) opggItemDepthCircuitOpen(tier, patch string) bool {
+	cache := p.cache
+	if cache == nil {
+		return false
+	}
+	key := tier + "|" + patch
+	now := cache.cacheNow()
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	state := cache.opggDepthBreakers[key]
+	return state != nil && now.Before(state.openUntil)
+}
+
+// recordOPGGItemDepthParseZero 记录网络拉取的 parse-zero 事件：
+// 仅当响应含 "depth_" 字段却解析出 0 行（structural=true，页面结构漂移）时计入 10 分钟时间窗，
+// 连续累计达到 3 次后对该 tier|patch 熔断 30 分钟；
+// 不含 "depth_" 的冷门无样本页面（structural=false）完全不计入熔断。
+// 返回记录后该 tier|patch 的熔断器是否处于打开状态。
+func (p *championProvider) recordOPGGItemDepthParseZero(tier, patch string, structural bool) bool {
+	cache := p.cache
+	if cache == nil {
+		return false
+	}
+	if !structural {
+		return p.opggItemDepthCircuitOpen(tier, patch)
+	}
+	key := tier + "|" + patch
+	now := cache.cacheNow()
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	if cache.opggDepthBreakers == nil {
+		cache.opggDepthBreakers = make(map[string]*opggItemDepthBreakerState)
+	}
+	state := cache.opggDepthBreakers[key]
+	if state == nil {
+		state = &opggItemDepthBreakerState{}
+		cache.opggDepthBreakers[key] = state
+	}
+	if now.Before(state.openUntil) {
+		return true
+	}
+	kept := state.structuralEvents[:0]
+	for _, at := range state.structuralEvents {
+		if at.After(now) || now.Sub(at) >= opggItemDepthBreakerWindow {
+			continue
+		}
+		kept = append(kept, at)
+	}
+	state.structuralEvents = append(kept, now)
+	if len(state.structuralEvents) >= opggItemDepthBreakerMinConsec {
+		state.openUntil = now.Add(opggItemDepthBreakerTTL)
+		state.structuralEvents = nil
+		return true
+	}
+	return false
+}
+
+// clearOPGGItemDepthFailureWindow 在熔断关闭期间、网络拉取成功解析出深度行后，
+// 清空当前 10 分钟时间窗内的结构漂移失败计数；
+// 该方法不会提前关闭已经打开的熔断器（熔断打开后网络请求由 loader 拦截，需等待 TTL 到期恢复）。
+func (p *championProvider) clearOPGGItemDepthFailureWindow(tier, patch string) {
+	cache := p.cache
+	if cache == nil {
+		return
+	}
+	key := tier + "|" + patch
+	now := cache.cacheNow()
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	state := cache.opggDepthBreakers[key]
+	if state == nil {
+		return
+	}
+	state.structuralEvents = nil
+	// 仅在熔断未打开或 TTL 已到期时回收状态项，避免提前清除尚未到期的 openUntil。
+	if !now.Before(state.openUntil) {
+		delete(cache.opggDepthBreakers, key)
+	}
+}
+
 func (p *championProvider) loadOPGGDepthRows(ctx context.Context, champion, position, tier, patch string, detailFetchedAt time.Time) (map[int][]championMetricRow, time.Time, error) {
+	started := time.Now()
 	slug := strings.ToLower(strings.TrimSpace(champion))
 	pagePosition, err := normalizeOPGGPosition(position)
 	if err != nil || !championSlugPattern.MatchString(slug) || pagePosition == "" {
@@ -558,7 +669,57 @@ func (p *championProvider) loadOPGGDepthRows(ctx context.Context, champion, posi
 		freshnessMarker = detailFetchedAt.UTC().Format(time.RFC3339Nano)
 	}
 	cacheKey := strings.Join([]string{"v3", "opgg-depth", slug, pagePosition, tier, patch, freshnessMarker}, "|")
-	loader := func(loadCtx context.Context) ([]byte, error) { return p.fetchOPGGRSCDirect(loadCtx, requestPath) }
+	parse := func(data []byte, fromNetwork bool) (map[int][]championMetricRow, error) {
+		expanded := expandedOPGGItemDepths(data)
+		depths := parseExpandedOPGGDepthRows(expanded)
+		var failedDepths []int
+		for _, depth := range []int{4, 5, 6} {
+			if len(depths[depth]) == 0 && strings.Contains(expanded, `"depth_`+strconv.Itoa(depth)+`_item_`) {
+				failedDepths = append(failedDepths, depth)
+			}
+		}
+		zero := !itemDepthRowsAvailable(depths)
+		// 仅响应包含 "depth_" 字段但解析出 0 行说明页面结构发生变化，才会计入熔断；不含该字段的冷门无样本页面完全不计入熔断。
+		hasDepthField := len(failedDepths) > 0 || strings.Contains(expanded, `"depth_`) || bytes.Contains(data, []byte(`"depth_`))
+		if !zero && fromNetwork {
+			p.clearOPGGItemDepthFailureWindow(tier, patch)
+		}
+		if zero || len(failedDepths) > 0 {
+			circuitOpen := false
+			if zero && fromNetwork && hasDepthField {
+				circuitOpen = p.recordOPGGItemDepthParseZero(tier, patch, true)
+			}
+			if p.diag != nil {
+				p.diag(map[string]any{
+					"event": "opgg_item_depths_parsed_zero", "champion": slug, "position": pagePosition, "tier": tier,
+					"fields": bytes.Count(data, []byte(`"depth_`)), "rows": len(depths[4]) + len(depths[5]) + len(depths[6]),
+					"fourth": len(depths[4]), "fifth": len(depths[5]), "sixth": len(depths[6]),
+					"failed_depths": failedDepths, "circuit_open": circuitOpen, "duration_ms": time.Since(started).Milliseconds(),
+				})
+			}
+			return depths, &opggDepthParseError{depths: failedDepths}
+		}
+		return depths, nil
+	}
+	var loadedRows map[int][]championMetricRow
+	var loadedParseErr error
+	loader := func(loadCtx context.Context) ([]byte, error) {
+		// 熔断打开期间直接拦截网络请求，仅等待 30 分钟 TTL 到期后自动恢复。
+		if p.opggItemDepthCircuitOpen(tier, patch) {
+			return nil, errOPGGItemDepthCircuitOpen
+		}
+		data, err := p.fetchOPGGRSCDirect(loadCtx, requestPath)
+		if err != nil {
+			return nil, err
+		}
+		// Keep partial successes mergeable, but prevent parse-zero pages from
+		// occupying the six-hour cache and extending the breaker on each read.
+		loadedRows, loadedParseErr = parse(data, true)
+		if !itemDepthRowsAvailable(loadedRows) {
+			return nil, loadedParseErr
+		}
+		return data, nil
+	}
 	var data []byte
 	var fetchedAt time.Time
 	if p.cache != nil {
@@ -569,32 +730,18 @@ func (p *championProvider) loadOPGGDepthRows(ctx context.Context, champion, posi
 		fetchedAt = time.Now()
 	}
 	if err != nil {
+		if errors.Is(err, errOPGGItemDepthCircuitOpen) && p.diag != nil {
+			p.diag(map[string]any{"event": "opgg_item_depths_skipped", "champion": slug, "position": pagePosition, "tier": tier,
+				"circuit_open": true, "duration_ms": time.Since(started).Milliseconds()})
+		}
 		return nil, time.Time{}, err
 	}
-	expanded := expandedOPGGItemDepths(data)
-	depths := parseExpandedOPGGDepthRows(expanded)
-	// A late item stage may be absent altogether on a new patch or a small
-	// champion/position sample. Only reject rows that were actually supplied
-	// but could not be parsed; never discard the other stages with real data.
-	var failedDepths []int
-	for _, depth := range []int{4, 5, 6} {
-		if len(depths[depth]) == 0 && strings.Contains(expanded, `"depth_`+strconv.Itoa(depth)+`_item_`) {
-			failedDepths = append(failedDepths, depth)
-		}
+	depths, parseErr := loadedRows, loadedParseErr
+	if !itemDepthRowsAvailable(depths) {
+		depths, parseErr = parse(data, false)
 	}
-	var parseErr error
-	if !itemDepthRowsAvailable(depths) || len(failedDepths) > 0 {
-		parseErr = &opggDepthParseError{depths: failedDepths}
-	}
-	if parseErr != nil {
-		if p.diag != nil {
-			p.diag(map[string]any{
-				"event": "opgg_item_depths_parsed_zero", "champion": slug, "position": pagePosition, "tier": tier,
-				"fields": bytes.Count(data, []byte(`"depth_`)), "rows": len(depths[4]) + len(depths[5]) + len(depths[6]),
-				"fourth": len(depths[4]), "fifth": len(depths[5]), "sixth": len(depths[6]),
-				"failed_depths": failedDepths,
-			})
-		}
+	if !itemDepthRowsAvailable(depths) && p.cache != nil {
+		p.cache.invalidate(cacheKey)
 	}
 	for _, depth := range []int{4, 5, 6} {
 		for rowIndex := range depths[depth] {
@@ -605,7 +752,7 @@ func (p *championProvider) loadOPGGDepthRows(ctx context.Context, champion, posi
 		}
 	}
 	if p.diag != nil && parseErr == nil {
-		p.diag(map[string]any{"event": "opgg_item_depths_resolved", "champion": slug, "position": pagePosition, "tier": tier, "fourth": len(depths[4]), "fifth": len(depths[5]), "sixth": len(depths[6])})
+		p.diag(map[string]any{"event": "opgg_item_depths_resolved", "duration_ms": time.Since(started).Milliseconds(), "champion": slug, "position": pagePosition, "tier": tier, "fourth": len(depths[4]), "fifth": len(depths[5]), "sixth": len(depths[6])})
 	}
 	return depths, fetchedAt, parseErr
 }
@@ -676,10 +823,66 @@ func (p *championProvider) resolveRankedItemDepths(ctx context.Context, champion
 	if response == nil {
 		return
 	}
+	rows, fetchedAt, err := p.loadOPGGDepthRows(ctx, champion, position, tier, opggPatch, response.FetchedAt)
+	p.applyRankedItemDepths(champion, position, tier, opggItemDepthResult{rows, fetchedAt, err}, qq101Depths, qq101Patch, qq101Err, qq101Received, qq101Deferred, response)
+}
+
+type opggItemDepthResult struct {
+	rows      map[int][]championMetricRow
+	fetchedAt time.Time
+	err       error
+}
+
+func (p *championProvider) startOPGGItemDepths(ctx context.Context, champion, position, tier, patch string, detailFetchedAt time.Time) <-chan opggItemDepthResult {
+	ready := make(chan opggItemDepthResult, 1)
+	go func() {
+		defer recoverPanic("champions_structured.startOPGGItemDepths")
+		defer close(ready)
+		rows, fetchedAt, err := p.loadOPGGDepthRows(ctx, champion, position, tier, patch, detailFetchedAt)
+		ready <- opggItemDepthResult{rows, fetchedAt, err}
+	}()
+	return ready
+}
+
+func (p *championProvider) awaitOPGGItemDepths(ctx context.Context, ready <-chan opggItemDepthResult, deadline time.Time, hasFallback bool) opggItemDepthResult {
+	var timeout <-chan time.Time
+	if hasFallback && !deadline.IsZero() {
+		timer := time.NewTimer(time.Until(deadline))
+		defer timer.Stop()
+		timeout = timer.C
+	}
+	read := func(result opggItemDepthResult, ok bool) opggItemDepthResult {
+		if !ok {
+			result.err = errors.New("OP.GG item-depth load failed")
+		}
+		return result
+	}
+	select {
+	case result, ok := <-ready:
+		return read(result, ok)
+	case <-ctx.Done():
+		return opggItemDepthResult{err: ctx.Err()}
+	case <-timeout:
+		select {
+		case result, ok := <-ready:
+			return read(result, ok)
+		default:
+		}
+		if p.diag != nil {
+			p.diag(map[string]any{"event": "opgg_item_depths_deferred", "duration_ms": liveRecommendationItemDepthWait.Milliseconds(), "parallel": true})
+		}
+		return opggItemDepthResult{err: errOPGGItemDepthDeferred}
+	}
+}
+
+func (p *championProvider) applyRankedItemDepths(champion, position, tier string, depthResult opggItemDepthResult, qq101Depths map[int][]championMetricRow, qq101Patch string, qq101Err error, qq101Received, qq101Deferred bool, response *championDetailResponse) {
+	if response == nil {
+		return
+	}
 	build := &response.Build
 	qq101Useful := qq101Received && !qq101Deferred && qq101Err == nil && p.featureGates.enabled(featureGateQQ101) && itemDepthRowsAvailable(qq101Depths)
 	qq101Ready := itemDepthRowsReady(qq101Depths)
-	opggDepths, depthFetchedAt, opggErr := p.loadOPGGDepthRows(ctx, champion, position, tier, opggPatch, response.FetchedAt)
+	opggDepths, depthFetchedAt, opggErr := depthResult.rows, depthResult.fetchedAt, depthResult.err
 	if opggErr == nil {
 		build.ItemAttempts = append(build.ItemAttempts, DataSourceAttempt{Source: dataSourceOPGG, Outcome: dataSourceSuccess})
 		applyChampionItemDepths(build, opggDepths)
@@ -695,7 +898,7 @@ func (p *championProvider) resolveRankedItemDepths(ctx context.Context, champion
 	}
 	build.ItemAttempts = append(build.ItemAttempts, championItemAttempt(dataSourceOPGG, opggErr))
 	build.ItemFallback = "opgg-failed"
-	if p.diag != nil && !isCancellation(opggErr) && !isOPGGDepthParseError(opggErr) {
+	if p.diag != nil && !isCancellation(opggErr) && !isOPGGDepthParseError(opggErr) && !errors.Is(opggErr, errOPGGItemDepthCircuitOpen) && !errors.Is(opggErr, errOPGGItemDepthDeferred) {
 		p.diag(map[string]any{"event": "opgg_item_depths_failed", "champion": champion, "position": position, "tier": tier, "error_kind": championProviderErrorKind(opggErr)})
 	}
 	switch {
@@ -850,24 +1053,81 @@ func (p *championProvider) loadDetailOnce(ctx context.Context, mode, champion, p
 	if mode == "hextech-aram" {
 		return p.loadMayhemDetail(ctx, champion)
 	}
-	response, err := p.loadStructuredDetail(ctx, mode, champion, position, tier)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	started := time.Now()
+	type topPlayersResult struct {
+		rows []championTopPlayer
+		ms   int64
+	}
+	var topPlayers chan topPlayersResult
+	if spec.HasTopPlayers {
+		topPlayers = make(chan topPlayersResult, 1)
+		go func() {
+			defer recoverPanic("champions_structured.loadDetailOnce.topPlayers")
+			defer close(topPlayers)
+			start := time.Now()
+			rows := p.loadTopPlayers(ctx, champion)
+			topPlayers <- topPlayersResult{rows, time.Since(start).Milliseconds()}
+		}()
+	}
+	type counterResult struct {
+		rows championCounterSections
+		err  error
+		ms   int64
+	}
+	var counters chan counterResult
+	var counterDone <-chan struct{}
+	response, err := p.loadStructuredDetailWithCounters(ctx, mode, champion, position, tier, func(patch string) {
+		ready := make(chan counterResult, 1)
+		counters = ready
+		counterCtx, cancelCounters := context.WithTimeout(ctx, championCounterPageWait)
+		counterDone = counterCtx.Done()
+		go func() {
+			defer recoverPanic("champions_structured.loadDetailOnce.counters")
+			defer cancelCounters()
+			defer close(ready)
+			start := time.Now()
+			rows, err := p.loadOPGGPageCounters(counterCtx, champion, position, tier, patch)
+			ready <- counterResult{rows, err, time.Since(start).Milliseconds()}
+		}()
+	})
+	structuredMS := time.Since(started).Milliseconds()
 	if err != nil {
 		p.reportStructuredDrift(mode, champion, err)
 		return championDetailResponse{}, err
 	}
-	if spec.HasTopPlayers {
-		response.TopPlayers = p.loadTopPlayers(ctx, champion)
-	}
-	if spec.HasCounters {
-		// The page has explicit "优势/劣势" groups and is the authoritative
-		// direction source. Prefer it whenever available, even if the structured
-		// endpoint returned a non-empty but incomplete/ambiguous array.
-		if counters, counterErr := p.loadOPGGPageCounters(ctx, champion, position, tier, response.Patch); counterErr == nil {
-			response.Counters = counters
-			response.CountersTier = tier
-		} else if championCountersNeedFallback(response.Counters) && p.diag != nil {
-			p.diag(map[string]any{"event": "opgg_page_counters_fallback", "champion": champion, "position": position, "tier": tier, "errorKind": championProviderErrorKind(counterErr)})
+	var topMS, counterMS int64
+	if topPlayers != nil {
+		select {
+		case result := <-topPlayers:
+			response.TopPlayers, topMS = result.rows, result.ms
+		case <-ctx.Done():
 		}
+	}
+	if counters != nil {
+		var result counterResult
+		select {
+		case result = <-counters:
+		case <-counterDone:
+			select {
+			case result = <-counters:
+			default:
+				result.err = context.DeadlineExceeded
+				result.ms = championCounterPageWait.Milliseconds()
+			}
+		}
+		counterMS = result.ms
+		if result.err == nil && len(result.rows.WeakAgainst) > 0 {
+			response.Counters = result.rows
+			response.CountersTier = tier
+		} else if result.err != nil && championCountersNeedFallback(response.Counters) && p.diag != nil {
+			p.diag(map[string]any{"event": "opgg_page_counters_fallback", "champion": champion, "position": position, "tier": tier, "errorKind": championProviderErrorKind(result.err)})
+		}
+	}
+	if p.diag != nil && (spec.HasTopPlayers || spec.HasCounters) {
+		p.diag(map[string]any{"event": "champion_detail_timing", "champion": champion, "position": position, "tier": tier, "parallel": true,
+			"structured_ms": structuredMS, "top_players_ms": topMS, "counters_ms": counterMS, "duration_ms": time.Since(started).Milliseconds()})
 	}
 	return response, nil
 }
@@ -1160,6 +1420,135 @@ func (p *championProvider) championMetadataByID(ctx context.Context, championID 
 }
 
 func (p *championProvider) loadStructuredDetail(ctx context.Context, mode, champion, position, tier string) (championDetailResponse, error) {
+	return p.loadStructuredDetailWithCounters(ctx, mode, champion, position, tier, nil)
+}
+
+func (p *championProvider) fetchStructuredDetail(ctx context.Context, mode string, id int, spec opggModeSpec, requestPath string, query url.Values, position, tier string) (opggStructuredDetail, time.Time, error) {
+	var payload opggStructuredDetail
+	query, version, err := p.applyOPGGRequestVersion(ctx, spec, query)
+	if err != nil {
+		return payload, time.Time{}, err
+	}
+	key := opggDetailCacheKey(mode, spec.Region, id, spec.requestPosition(position), tier, version)
+	var data []byte
+	var fetchedAt time.Time
+	if mode == "arena" {
+		data, fetchedAt, err = p.fetchArenaWithMetadata(ctx, opggChampionHost, requestPath, query, key)
+	} else {
+		data, fetchedAt, err = p.fetchWithMetadataCacheKey(ctx, opggChampionHost, requestPath, query, championJSONMax, "application/json", key)
+	}
+	if err == nil && (json.Unmarshal(data, &payload) != nil || payload.Data.Summary.ID != id) {
+		return opggStructuredDetail{}, fetchedAt, errors.New("OP.GG champion detail response changed")
+	}
+	return payload, fetchedAt, err
+}
+
+func structuredChampionPositions(payload opggStructuredDetail) []championPositionOption {
+	positions := make([]championPositionOption, 0, len(payload.Data.Summary.Positions))
+	for _, raw := range payload.Data.Summary.Positions {
+		positionName := normalizeQQ101Position(raw.Name)
+		upstreamName, ok := championPositionNames[positionName]
+		if !ok || upstreamName == "" {
+			continue
+		}
+		tierValue, rankValue := opggTierRank(raw.Stats)
+		roleRate := fractionToPercent(raw.Stats.RoleRate)
+		if roleRate == 0 && raw.Stats.Play > 0 && payload.Data.Summary.AverageStats.Play > 0 {
+			roleRate = percentOf(raw.Stats.Play, payload.Data.Summary.AverageStats.Play)
+		}
+		positions = append(positions, championPositionOption{
+			Position: positionName,
+			WinRate:  fractionToPercent(raw.Stats.WinRate),
+			PickRate: fractionToPercent(raw.Stats.PickRate),
+			BanRate:  fractionToPercent(raw.Stats.BanRate),
+			RoleRate: roleRate,
+			Play:     raw.Stats.Play,
+			Tier:     tierValue,
+			Grade:    normalizeChampionGrade("opgg", tierValue, ""),
+			Rank:     rankValue,
+		})
+	}
+	return positions
+}
+
+// Warm the same Data Dragon entries used by detail decoration while
+// OP.GG and QQ101 are determining the lane.
+func (p *championProvider) warmRecommendationAssets(ctx context.Context, champion string) {
+	if p.cache == nil {
+		return
+	}
+	go func() {
+		defer recoverPanic("champions_structured.warmRecommendationAssets.static")
+		p.loadStaticDescriptions(ctx)
+	}()
+	go func() {
+		defer recoverPanic("champions_structured.warmRecommendationAssets.abilities")
+		p.loadChampionAbilityDescriptions(ctx, champion)
+	}()
+}
+
+func (p *championProvider) loadRecommendationPositions(ctx context.Context, championID int, requestedPosition, tier string, onOfficialPositions func([]championPositionOption)) ([]championPositionOption, error) {
+	started := time.Now()
+	position := firstNonEmpty(requestedPosition, "mid")
+	var official chan []championPositionOption
+	var officialDone <-chan struct{}
+	parallel := p.featureGates.enabled(featureGateQQ101)
+	defer func() {
+		if p.diag != nil {
+			p.diag(map[string]any{"event": "recommendation_position_load", "champion_id": championID, "position": position, "tier": tier, "parallel": parallel, "duration_ms": time.Since(started).Milliseconds()})
+		}
+	}()
+	if parallel {
+		budget := p.qq101Wait
+		if budget <= 0 {
+			budget = qq101DetailWait
+		}
+		officialCtx, cancel := context.WithTimeout(ctx, budget)
+		defer cancel()
+		officialDone = officialCtx.Done()
+		ready := make(chan []championPositionOption, 1)
+		official = ready
+		go func() {
+			defer recoverPanic("champions_structured.loadRecommendationPositions")
+			defer close(ready)
+			rows, _, err := p.loadQQ101Positions(officialCtx, championID, tier)
+			if err == nil {
+				if onOfficialPositions != nil && len(rows) > 0 && officialCtx.Err() == nil {
+					onOfficialPositions(rows)
+				}
+				ready <- rows
+			}
+		}()
+	}
+	spec, path, query, err := opggDetailRequest("ranked", championID, position, tier)
+	if err != nil {
+		return nil, err
+	}
+	payload, _, err := p.fetchStructuredDetail(ctx, "ranked", championID, spec, path, query, position, tier)
+	if err != nil && tier != championCounterFallbackTier && ctx.Err() == nil {
+		query.Set("tier", championCounterFallbackTier)
+		payload, _, err = p.fetchStructuredDetail(ctx, "ranked", championID, spec, path, query, position, championCounterFallbackTier)
+	}
+	if err != nil {
+		return nil, err
+	}
+	positions := structuredChampionPositions(payload)
+	if official != nil {
+		select {
+		case rows := <-official:
+			positions = mergeQQ101PositionShares(positions, rows)
+		case <-officialDone:
+			select {
+			case rows := <-official:
+				positions = mergeQQ101PositionShares(positions, rows)
+			default:
+			}
+		}
+	}
+	return positions, ctx.Err()
+}
+
+func (p *championProvider) loadStructuredDetailWithCounters(ctx context.Context, mode, champion, position, tier string, onPatch func(string)) (championDetailResponse, error) {
 	mode = normalizeInternalChampionMode(mode)
 	id, metadata, err := p.resolveChampionID(ctx, champion)
 	if err != nil {
@@ -1241,32 +1630,14 @@ func (p *championProvider) loadStructuredDetail(ctx context.Context, mode, champ
 	if err != nil {
 		return championDetailResponse{}, err
 	}
-	query, dataVersion, err := p.applyOPGGRequestVersion(ctx, spec, query)
-	if err != nil && mode != "arena" {
-		return championDetailResponse{}, err
-	}
-	opggErr := err
-	requestPosition := spec.requestPosition(position)
-	cacheKey := opggDetailCacheKey(mode, spec.Region, id, requestPosition, tier, dataVersion)
-	var data []byte
-	var fetchedAt time.Time
-	if opggErr == nil {
-		if mode == "arena" {
-			data, fetchedAt, opggErr = p.fetchArenaWithMetadata(ctx, opggChampionHost, requestPath, query, cacheKey)
-		} else {
-			data, fetchedAt, opggErr = p.fetchWithMetadataCacheKey(ctx, opggChampionHost, requestPath, query, championJSONMax, "application/json", cacheKey)
-		}
-	}
+	payload, fetchedAt, opggErr := p.fetchStructuredDetail(ctx, mode, id, spec, requestPath, query, position, tier)
 	if opggErr != nil && mode != "arena" {
 		return championDetailResponse{}, opggErr
 	}
-	var payload opggStructuredDetail
-	if opggErr == nil && (json.Unmarshal(data, &payload) != nil || payload.Data.Summary.ID != id) {
-		opggErr = errors.New("OP.GG champion detail response changed")
-		if mode != "arena" {
-			return championDetailResponse{}, opggErr
-		}
+	if spec.HasCounters && onPatch != nil {
+		onPatch(payload.Meta.Version)
 	}
+	requestPosition := spec.requestPosition(position)
 	currentVersion := p.currentPatch()
 	response := championDetailResponse{
 		Mode: mode, Region: spec.Region, Tier: tier, Position: strings.ToLower(requestPosition), Patch: payload.Meta.Version,
@@ -1283,33 +1654,25 @@ func (p *championProvider) loadStructuredDetail(ctx context.Context, mode, champ
 		response.Stats.Grade = normalizeChampionGrade("opgg", *stats.Tier, "")
 	}
 	if spec.PositionMode == opggPositionRequired {
-		response.Positions = make([]championPositionOption, 0, len(payload.Data.Summary.Positions))
-		for _, raw := range payload.Data.Summary.Positions {
-			positionName := normalizeQQ101Position(raw.Name)
-			upstreamName, ok := championPositionNames[positionName]
-			if !ok || upstreamName == "" {
-				continue
-			}
-			tierValue, rankValue := opggTierRank(raw.Stats)
-			roleRate := fractionToPercent(raw.Stats.RoleRate)
-			if roleRate == 0 && raw.Stats.Play > 0 && payload.Data.Summary.AverageStats.Play > 0 {
-				roleRate = percentOf(raw.Stats.Play, payload.Data.Summary.AverageStats.Play)
-			}
-			response.Positions = append(response.Positions, championPositionOption{
-				Position: positionName,
-				WinRate:  fractionToPercent(raw.Stats.WinRate),
-				PickRate: fractionToPercent(raw.Stats.PickRate),
-				BanRate:  fractionToPercent(raw.Stats.BanRate),
-				RoleRate: roleRate,
-				Play:     raw.Stats.Play,
-				Tier:     tierValue,
-				Grade:    normalizeChampionGrade("opgg", tierValue, ""),
-				Rank:     rankValue,
-			})
-		}
+		response.Positions = structuredChampionPositions(payload)
 		if len(response.Positions) > 0 {
 			response.PositionsSource = "OP.GG"
 		}
+	}
+	var itemDepths <-chan opggItemDepthResult
+	var itemDepthDeadline time.Time
+	if spec.SupportsItemDepths {
+		itemDepthCtx := ctx
+		if ctx.Value(liveRecommendationLoadKey{}) != nil && p.cache != nil && qq101BuildC != nil {
+			itemDepthDeadline = time.Now().Add(liveRecommendationItemDepthWait)
+			// Let a late response validate the source and populate the existing
+			// cache, even if this recommendation has already returned QQ101.
+			itemDepthCtx = context.WithoutCancel(ctx)
+		}
+		itemDepths = p.startOPGGItemDepths(itemDepthCtx, metadata.Slug, position, tier, payload.Meta.Version, response.FetchedAt)
+	}
+	if spec.HasRunes {
+		response.Runes = p.structuredRunes(ctx, payload.Data.RunePages)
 	}
 	var qq101Positions *qq101PositionsResult
 	var qq101Build *qq101BuildResult
@@ -1404,11 +1767,9 @@ func (p *championProvider) loadStructuredDetail(ctx context.Context, mode, champ
 			if qq101Build != nil {
 				qq101Depths, qq101Patch, qq101Err = qq101Build.depths, qq101Build.patch, qq101Build.err
 			}
-			p.resolveRankedItemDepths(ctx, metadata.Slug, position, tier, payload.Meta.Version, qq101Depths, qq101Patch, qq101Err, qq101Build != nil, buildDeferred, &response)
+			depthResult := p.awaitOPGGItemDepths(ctx, itemDepths, itemDepthDeadline, itemDepthRowsReady(qq101Depths) && qq101Err == nil)
+			p.applyRankedItemDepths(metadata.Slug, position, tier, depthResult, qq101Depths, qq101Patch, qq101Err, qq101Build != nil, buildDeferred, &response)
 		}
-	}
-	if spec.HasRunes {
-		response.Runes = p.structuredRunes(ctx, payload.Data.RunePages)
 	}
 	if spec.HasCounters {
 		response.Counters = p.structuredCountersForChampion(payload.Data.Counters, id)

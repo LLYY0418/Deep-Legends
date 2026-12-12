@@ -84,7 +84,8 @@ type championDataCache struct {
 	writtenSincePrune int64
 	migrationErr      error
 
-	mayhemReleaseAfter time.Time // guarded by mu
+	mayhemReleaseAfter time.Time                             // guarded by mu
+	opggDepthBreakers  map[string]*opggItemDepthBreakerState // guarded by mu
 }
 
 func newChampionDataCache(store *localStore) *championDataCache {
