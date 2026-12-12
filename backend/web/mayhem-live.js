@@ -1250,8 +1250,8 @@
       style_cache_epoch += 1;
       style_cache.clear();
       style_flights.clear();
-      const active_data = last_context?.data || get_host().state?.live;
-      if (is_live_styles_enabled() || (is_champ_select_panel_enabled() && active_data?.phase === "ChampSelect")) {
+      // R327-P3：流派开关关闭时对局页不展示流派，数据变化无需重绘。
+      if (is_live_styles_enabled()) {
         notify_update("mayhem-data-changed");
       }
     }
