@@ -117,7 +117,11 @@ type championProvider struct {
 	liveEnrichMu          sync.Mutex
 	liveEnrich            map[string]*liveRecommendationEnrichment
 	liveSoftWait          time.Duration
-	startupWarmOnce       sync.Once
+	startupWarmMu         sync.Mutex
+	startupWarmDone       bool
+	startupWarmInFlight   bool
+	startupWarmFailedAt   time.Time
+	startupWarmCooldown   time.Duration
 	yourGGMu              sync.Mutex
 	yourGGLast            time.Time
 	arenaItemsAt          time.Time

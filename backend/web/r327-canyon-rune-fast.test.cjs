@@ -353,3 +353,320 @@ test("T30 增量期间不盖 loading 遮罩，且空增量不倒退已有 QQ101 
   assert.equal(merged.build.itemChainStatus, "ready");
   assert.equal(merged.hero.strongAgainst[0].championId, 24);
 });
+
+test("T30 返工1：第 2 次 supplement 仍然 pending 时强制收敛，不再卡死也不无限重试", async () => {
+  const data = { gameMode: "CLASSIC", mapId: 11, queueId: 420, phase: "ChampSelect" };
+  const target = {
+    key: "13:top:CLASSIC:420:emerald_plus", championId: 13, clientPosition: "top", position: "top",
+    gameMode: "CLASSIC", mapId: 11, queueId: 420, tier: "emerald_plus",
+  };
+  const state = {
+    live: data, liveGameGeneration: 7,
+    liveRecommendations: new Map([[target.key, {
+      resolvedPosition: "top", detailsPending: true,
+      runes: { opgg: [{ key: "opgg", selectedPerkIds: [8230] }] },
+      hero: { winRate: 52.5, strongAgainst: [], weakAgainst: [] },
+      build: { position: "top", itemChainStatus: "pending", coreOptions: [{ ids: [3040] }] },
+    }]]),
+    liveRecommendationSupplementFlights: new Map(),
+  };
+  const timers = [];
+  const requests = [];
+  const renders = [];
+  const customSandbox = {
+    URLSearchParams, Date, Number, String, Array, Map, Set, Object, Error, Promise,
+    setTimeout: (fn, delay) => { const id = timers.length + 1; timers.push({ id, fn, delay, cleared: false }); return id; },
+    clearTimeout: (id) => { const t = timers.find(x => x.id === id); if (t) t.cleared = true; },
+    deepLegendsSections: { register: () => {} },
+  };
+  customSandbox.window = customSandbox;
+  customSandbox.globalThis = customSandbox;
+  vm.runInNewContext(specialistSource, customSandbox, { filename: "live-specialist-runes.js" });
+  const mod = customSandbox.deepLegendsSpecialistRunes;
+  const api = (url, options, key) => new Promise((resolve, reject) => {
+    requests.push({ url: new URL(url, "http://fixture.invalid"), options, key, resolve, reject });
+  });
+  const usable = r => Boolean(r && (r.runes?.opgg?.length || r.build?.coreOptions?.length));
+  const deps = { state, api, usable, target: () => target, render: r => renders.push(r) };
+
+  const p0 = mod.supplementRecommendation(target, new URLSearchParams({ championId: "13", position: "top" }), 7, deps, 0);
+  assert.equal(requests.length, 1);
+  // 第 1 次 supplement 仍然 pending -> 保持 pending 并调度 600ms 重试。
+  requests[0].resolve({
+    recommendations: {
+      resolvedPosition: "top", detailsPending: true,
+      hero: { winRate: 52.5, strongAgainst: [], weakAgainst: [] },
+      runes: { opgg: [] },
+      build: { position: "top", itemChainStatus: "pending", coreOptions: [{ ids: [3040] }] },
+    },
+  });
+  await p0;
+  assert.equal(state.liveRecommendations.get(target.key).detailsPending, true);
+  assert.equal(timers.length, 1);
+  assert.equal(timers[0].delay, 600);
+
+  // 触发第 2 次 supplement：依然返回 detailsPending: true -> 必须立即收敛！
+  timers[0].fn();
+  assert.equal(requests.length, 2);
+  requests[1].resolve({
+    recommendations: {
+      resolvedPosition: "top", detailsPending: true,
+      hero: { winRate: 52.5, strongAgainst: [], weakAgainst: [] },
+      runes: { opgg: [] },
+      build: { position: "top", itemChainStatus: "pending", coreOptions: [{ ids: [3040] }] },
+    },
+  });
+  await new Promise(setImmediate);
+
+  const settled = state.liveRecommendations.get(target.key);
+  assert.equal(settled.detailsPending, false);
+  assert.equal(settled.build.itemChainStatus, "unavailable");
+  assert.equal(settled.runes.opgg.length, 1, "收敛后不能丢失已有符文");
+  assert.equal(requests.length, 2, "达到上限后不再发第 3 次请求");
+  assert.equal(timers.length, 1, "达到上限后不再排新定时器");
+  assert.equal(state.liveRecommendationSupplementFlights.size, 0);
+  assert.ok(renders.length >= 2);
+});
+
+test("T30 返工1：补齐期间切英雄跳过、切英雄再切回、同局取消与换局均收敛不卡死", async () => {
+  const heroA = { key: "13:top:CLASSIC:420:emerald_plus", championId: 13, position: "top", gameMode: "CLASSIC", mapId: 11, queueId: 420, tier: "emerald_plus" };
+  const heroB = { key: "24:top:CLASSIC:420:emerald_plus", championId: 24, position: "top", gameMode: "CLASSIC", mapId: 11, queueId: 420, tier: "emerald_plus" };
+  let currentTarget = heroA;
+
+  const timers = [];
+  const clearedTimers = [];
+  const customSandbox = {
+    URLSearchParams, Date, Number, String, Array, Map, Set, Object, Error, Promise,
+    setTimeout: (fn, delay) => { const id = timers.length + 1; timers.push({ id, fn, delay }); return id; },
+    clearTimeout: (id) => { if (id) clearedTimers.push(id); },
+    deepLegendsSections: { register: () => {} },
+  };
+  customSandbox.window = customSandbox;
+  customSandbox.globalThis = customSandbox;
+  vm.runInNewContext(specialistSource, customSandbox, { filename: "live-specialist-runes.js" });
+  const mod = customSandbox.deepLegendsSpecialistRunes;
+
+  const state = {
+    live: { phase: "ChampSelect", gameMode: "CLASSIC", mapId: 11, queueId: 420 },
+    liveGameGeneration: 10,
+    controllers: new Map(),
+    liveRecommendations: new Map([[heroA.key, {
+      resolvedPosition: "top", detailsPending: true,
+      runes: { opgg: [{ key: "opgg", selectedPerkIds: [8230] }] },
+      build: { position: "top", itemChainStatus: "pending", coreOptions: [{ ids: [3040] }] },
+    }]]),
+    liveRecommendationFlights: new Map(),
+    liveRecommendationSupplementFlights: new Map(),
+    liveRecommendationTraces: new Map(),
+    liveRecommendationFailures: new Map(),
+    liveRecommendationRosters: new Map(),
+  };
+  const requests = [];
+  const aborted = [];
+  const api = (url, options, key) => {
+    state.controllers.set(key, { abort: () => aborted.push(key) });
+    return new Promise((resolve, reject) => {
+      requests.push({ url: new URL(url, "http://fixture.invalid"), options, key, resolve, reject });
+    });
+  };
+  const usable = r => Boolean(r && (r.runes?.opgg?.length || r.build?.coreOptions?.length));
+  const noop = () => {};
+  const deps = { state, api, usable, target: () => currentTarget, render: noop };
+
+  // 1. 英雄 A 收到 detailsPending:true 并排定 600ms 重试；600ms 触发前玩家切去英雄 B。
+  const pA = mod.supplementRecommendation(heroA, new URLSearchParams({ championId: "13", position: "top" }), 10, deps, 0);
+  requests[0].resolve({
+    recommendations: {
+      resolvedPosition: "top", detailsPending: true,
+      runes: { opgg: [] },
+      build: { position: "top", itemChainStatus: "pending", coreOptions: [{ ids: [3040] }] },
+    },
+  });
+  await pA;
+  currentTarget = heroB;
+  timers[0].fn();
+  // 因切英雄被跳过：英雄 A 必须立刻收敛为 detailsPending:false / unavailable，切回后不会卡死！
+  assert.equal(state.liveRecommendations.get(heroA.key).detailsPending, false);
+  assert.equal(state.liveRecommendations.get(heroA.key).build.itemChainStatus, "unavailable");
+  assert.equal(requests.length, 1);
+
+  // 2. 切回英雄 A 时若缓存因故仍为 detailsPending:true，ensureLiveRecommendations 命中缓存时自动补发 supplement。
+  currentTarget = heroA;
+  state.liveRecommendations.set(heroA.key, {
+    resolvedPosition: "top", detailsPending: true,
+    runes: { opgg: [{ key: "opgg", selectedPerkIds: [8230] }] },
+    build: { position: "top", itemChainStatus: "pending", coreOptions: [{ ids: [3040] }] },
+  });
+  const funcs = compile(source, [
+    "ensureLiveRecommendations", "hasUsableLiveRecommendations", "liveRecommendationFlightActive", "resetLiveGameScopedState",
+  ], {
+    state, URLSearchParams, setTimeout: customSandbox.setTimeout, clearTimeout: customSandbox.clearTimeout,
+    globalThis: { deepLegendsSpecialistRunes: mod },
+    liveRecommendationTarget: () => currentTarget,
+    liveRecommendationRoster: () => null,
+    newLiveRecommendationTraceId: () => "trace-reenter",
+    recordItemSetClientDiagnostic: noop, recordLiveRecommendationSkip: noop,
+    noteChampSelectReady: noop, ensurePerks: noop, ensureItems: noop, ensureSummonerSpells: noop,
+    ensureSpecialistRunes: noop, clearRuneStarterRetries: noop, renderLive: noop, api,
+  });
+  await funcs.ensureLiveRecommendations(state.live);
+  assert.equal(requests.length, 2);
+  assert.equal(requests[1].url.searchParams.get("supplement"), "1");
+
+  // 3. 同局 supplement 被 RequestCancelled 取消：必须收敛 pending。
+  const cancelErr = Object.assign(new Error("cancelled"), { name: "RequestCancelled" });
+  requests[1].reject(cancelErr);
+  await new Promise(setImmediate);
+  assert.equal(state.liveRecommendations.get(heroA.key).detailsPending, false);
+  assert.equal(state.liveRecommendations.get(heroA.key).build.itemChainStatus, "unavailable");
+
+  // 4. 换局 resetLiveGameScopedState：同步 abort 在途 supplement、清理挂起 timer 并清空 map。
+  state.liveRecommendations.set(heroA.key, {
+    resolvedPosition: "top", detailsPending: true,
+    runes: { opgg: [{ key: "opgg", selectedPerkIds: [8230] }] },
+    build: { position: "top", itemChainStatus: "pending", coreOptions: [{ ids: [3040] }] },
+  });
+  const pReset = mod.supplementRecommendation(heroA, new URLSearchParams({ championId: "13", position: "top" }), 10, deps, 0);
+  assert.equal(requests.length, 3);
+  state.liveRecommendationSupplementFlights.get(`10:${heroA.key}`).timer = 999;
+  funcs.resetLiveGameScopedState();
+  assert.ok(aborted.includes(`live-recommendations-supplement:${heroA.key}`), "换局必须 abort 在途 supplement");
+  assert.ok(clearedTimers.includes(999), "换局必须 clearTimeout 挂起的重试定时器");
+  assert.equal(state.liveRecommendationSupplementFlights.size, 0, "换局必须清空 liveRecommendationSupplementFlights");
+  requests[2].reject(cancelErr);
+  await pReset;
+});
+
+test("T30 返工1：ensureProRunes 守卫、分阶段样本兜底与冷门分路自动回退携带 resolvedPosition", async () => {
+  // 1. ensureProRunes 按需加载期间同局换英雄不发旧请求；跨局失败不污染新局缓存。
+  let activeChampId = 13;
+  let resolveLoad, rejectLoad;
+  const createdProCalls = [];
+  const statePro = {
+    live: { phase: "ChampSelect", gameMode: "CLASSIC", mapId: 11 },
+    liveGameGeneration: 1,
+    proRunes: new Map(),
+    proRuneFlights: new Map(),
+  };
+  const win1 = {
+    deepLegendsSpecialistRunes: {},
+    deepLegendsSections: {
+      load: () => new Promise((res) => { resolveLoad = res; }),
+    },
+  };
+  const proFuncs1 = compile(source, ["ensureProRunes"], {
+    state: statePro,
+    requestProRunes: null,
+    window: win1,
+    proRequestTarget: () => ({ key: `${activeChampId}:mid`, championId: activeChampId, position: "mid" }),
+    noteChampSelectReady: () => {}, api: () => {}, retainRuneStarterItems: () => {},
+    ensurePerks: () => {}, ensureItems: () => {}, renderLive: () => {},
+  });
+  const pSwitch = proFuncs1.ensureProRunes(statePro.live);
+  activeChampId = 24; // 同局换英雄
+  win1.deepLegendsSpecialistRunes.createPro = () => (d, f) => createdProCalls.push({ d, f });
+  resolveLoad();
+  await pSwitch;
+  assert.equal(createdProCalls.length, 0, "按需加载期间同局换英雄后，旧调用醒来不得发起旧英雄请求");
+
+  const statePro2 = {
+    live: { phase: "ChampSelect", gameMode: "CLASSIC", mapId: 11 },
+    liveGameGeneration: 2,
+    proRunes: new Map(),
+    proRuneFlights: new Map(),
+  };
+  const proFuncs2 = compile(source, ["ensureProRunes"], {
+    state: statePro2,
+    requestProRunes: null,
+    window: {
+      deepLegendsSpecialistRunes: {},
+      deepLegendsSections: { load: () => new Promise((_, rej) => { rejectLoad = rej; }) },
+    },
+    proRequestTarget: () => ({ key: "13:mid", championId: 13, position: "mid" }),
+    noteChampSelectReady: () => {}, api: () => {}, retainRuneStarterItems: () => {},
+    ensurePerks: () => {}, ensureItems: () => {}, renderLive: () => {},
+  });
+  const pCrossGameFail = proFuncs2.ensureProRunes(statePro2.live);
+  statePro2.liveGameGeneration = 3; // 跨局
+  rejectLoad(new Error("chunk failed"));
+  await pCrossGameFail;
+  assert.equal(statePro2.proRunes.size, 0, "跨局加载失败不得把旧局错误态写进新局 proRunes");
+
+  // 2. mergeRecommendationSupplement 分阶段独立保留样本和元信息。
+  const partialMerged = specialistModule.mergeRecommendationSupplement(
+    {
+      detailsPending: true,
+      build: {
+        position: "mid", itemSource: "QQ101", itemWindow: "国服 16.17", itemChainStatus: "ready",
+        fourthOptions: [{ ids: [3157] }], fifthOptions: [{ ids: [3089] }], sixthOptions: [{ ids: [3135] }],
+        fourthSample: 100, fifthSample: 80, sixthSample: 60,
+      },
+    },
+    {
+      detailsPending: false,
+      build: {
+        position: "mid", itemSource: "OP.GG", itemWindow: "当前版本", itemChainStatus: "ready",
+        fourthOptions: [{ ids: [3116] }], fifthOptions: [], sixthOptions: [],
+        fourthSample: 500, fifthSample: 0, sixthSample: 0,
+      },
+    },
+  );
+  assert.equal(partialMerged.build.fourthOptions[0].ids[0], 3116);
+  assert.equal(partialMerged.build.fourthSample, 500);
+  assert.equal(partialMerged.build.fifthOptions[0].ids[0], 3089);
+  assert.equal(partialMerged.build.fifthSample, 80, "新包第五件为空时必须保留旧第五件样本数");
+  assert.equal(partialMerged.build.sixthSample, 60, "新包第六件为空时必须保留旧第六件样本数");
+
+  const fifthOnlyFallback = specialistModule.mergeRecommendationSupplement(
+    {
+      detailsPending: true,
+      build: {
+        position: "mid", itemSource: "QQ101", itemWindow: "国服 16.17", itemChainStatus: "ready",
+        fourthOptions: [], fifthOptions: [{ ids: [3089] }], sixthOptions: [],
+        fifthSample: 77,
+      },
+    },
+    {
+      detailsPending: false,
+      build: {
+        position: "mid", itemChainStatus: "unavailable",
+        fourthOptions: [], fifthOptions: [], sixthOptions: [],
+      },
+    },
+  );
+  assert.equal(fifthOnlyFallback.build.fifthSample, 77);
+  assert.equal(fifthOnlyFallback.build.itemSource, "QQ101");
+  assert.equal(fifthOnlyFallback.build.itemChainStatus, "ready");
+
+  // 3. 冷门分路（非 other，如 support）自动回退到 mid 时，supplement 携带 resolvedPosition=mid；
+  // 若用户手动覆盖了 positionOverride，则尊重手动覆盖。
+  const suppQueries = [];
+  const statePos = {
+    live: { phase: "ChampSelect" },
+    liveGameGeneration: 1,
+    liveRecommendations: new Map([
+      ["13:support", { resolvedPosition: "mid", detailsPending: true, runes: { opgg: [{ key: "opgg" }] } }],
+      ["13:top-override", { resolvedPosition: "mid", detailsPending: true, runes: { opgg: [{ key: "opgg" }] } }],
+    ]),
+    liveRecommendationSupplementFlights: new Map(),
+  };
+  const posApi = async (url) => {
+    suppQueries.push(new URL(url, "http://fixture.invalid"));
+    return { recommendations: { detailsPending: false, runes: { opgg: [{ key: "opgg" }] } } };
+  };
+  await specialistModule.supplementRecommendation(
+    { key: "13:support", championId: 13, position: "support", positionOverride: "" },
+    new URLSearchParams({ championId: "13", position: "support" }),
+    1,
+    { state: statePos, api: posApi, usable: () => true, target: () => ({ key: "13:support" }), render: () => {} },
+  );
+  assert.equal(suppQueries[0].searchParams.get("position"), "mid");
+
+  await specialistModule.supplementRecommendation(
+    { key: "13:top-override", championId: 13, position: "top", positionOverride: "top" },
+    new URLSearchParams({ championId: "13", position: "top" }),
+    1,
+    { state: statePos, api: posApi, usable: () => true, target: () => ({ key: "13:top-override" }), render: () => {} },
+  );
+  assert.equal(suppQueries[1].searchParams.get("position"), "top");
+});

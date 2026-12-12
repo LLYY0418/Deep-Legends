@@ -245,8 +245,13 @@ func cloneChampionTopPlayers(rows []championTopPlayer) []championTopPlayer {
 }
 
 func (p *championProvider) cachedOPGGVersion(mode string) string {
+	version, _ := p.cachedOPGGVersionWithKnown(mode)
+	return version
+}
+
+func (p *championProvider) cachedOPGGVersionWithKnown(mode string) (string, bool) {
 	if p == nil {
-		return "default"
+		return "default", false
 	}
 	spec, ok := opggModeSpecs[normalizeInternalChampionMode(mode)]
 	if ok {
@@ -257,18 +262,18 @@ func (p *championProvider) cachedOPGGVersion(mode string) string {
 		if spec.APIMode == "arena" && p.arenaVersion != "" {
 			v := p.arenaVersion
 			p.mu.Unlock()
-			return v
+			return v, true
 		}
 		if entry, exists := p.opggVersions[key]; exists && entry.version != "" {
 			p.mu.Unlock()
-			return entry.version
+			return entry.version, true
 		}
 		p.mu.Unlock()
 	}
 	if patch := strings.TrimSpace(p.currentPatch()); patch != "" {
-		return patch
+		return patch, false
 	}
-	return "default"
+	return "default", false
 }
 
 func (p *championProvider) loadOPGGLatestVersion(ctx context.Context, spec opggModeSpec) (string, error) {
@@ -326,46 +331,104 @@ func (p *championProvider) loadOPGGLatestVersion(ctx context.Context, spec opggM
 	return version, nil
 }
 
-// warmRecommendationStartupData 低优先级预热 OP.GG /versions 与 Data Dragon 必要数据。
-// 任意子项失败均静默降级且不写负缓存，不影响后续正常推荐功能。
-func (p *championProvider) warmRecommendationStartupData(ctx context.Context) {
+// warmRecommendationStartupData 低并发顺序预热 OP.GG /versions 与 Data Dragon 必要数据，
+// 避开启动峰值；任意子项失败均静默降级且不写负缓存，返回是否至少有一项成功以便全失败时允许重试。
+func (p *championProvider) warmRecommendationStartupData(ctx context.Context) bool {
 	if p == nil {
-		return
+		return false
 	}
 	warmCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	var wg sync.WaitGroup
-	wg.Add(3)
-	go func() {
-		defer recoverPanic("champions_structured.warmStartup.rankedVersions")
-		defer wg.Done()
-		_, _ = p.loadOPGGLatestVersion(warmCtx, opggModeSpecs["ranked"])
-	}()
-	go func() {
-		defer recoverPanic("champions_structured.warmStartup.aramVersions")
-		defer wg.Done()
-		_, _ = p.loadOPGGLatestVersion(warmCtx, opggModeSpecs["aram"])
-	}()
-	go func() {
-		defer recoverPanic("champions_structured.warmStartup.ddragon")
-		defer wg.Done()
-		_, _ = p.loadCatalog(warmCtx)
-		_, _ = p.loadStaticDescriptions(warmCtx)
-	}()
-	wg.Wait()
+	succeeded := 0
+	if warmCtx.Err() == nil {
+		if _, err := p.loadOPGGLatestVersion(warmCtx, opggModeSpecs["ranked"]); err == nil {
+			succeeded++
+		}
+	}
+	if warmCtx.Err() == nil {
+		if _, err := p.loadOPGGLatestVersion(warmCtx, opggModeSpecs["aram"]); err == nil {
+			succeeded++
+		}
+	}
+	if warmCtx.Err() == nil {
+		if _, err := p.loadCatalog(warmCtx); err == nil {
+			succeeded++
+		}
+	}
+	if warmCtx.Err() == nil {
+		if _, err := p.loadStaticDescriptions(warmCtx); err == nil {
+			succeeded++
+		}
+	}
+	return succeeded > 0
 }
 
-// warmRecommendationStartupOnce 在应用启动或客户端连接后仅触发一次低优先级后台预热。
-func (p *championProvider) warmRecommendationStartupOnce() {
-	if p == nil {
-		return
+func (p *championProvider) startupWarmRetryCooldown() time.Duration {
+	if p != nil && p.startupWarmCooldown > 0 {
+		return p.startupWarmCooldown
 	}
-	p.startupWarmOnce.Do(func() {
-		go func() {
-			defer recoverPanic("champions_structured.warmStartupOnce")
-			p.warmRecommendationStartupData(context.Background())
-		}()
-	})
+	return recommendationStartupWarmRetryCooldown
+}
+
+func (p *championProvider) recommendationStartupWarmed() bool {
+	if p == nil {
+		return true
+	}
+	p.startupWarmMu.Lock()
+	defer p.startupWarmMu.Unlock()
+	return p.startupWarmDone
+}
+
+func (p *championProvider) recommendationStartupRetryAfter(now time.Time) time.Duration {
+	if p == nil {
+		return 0
+	}
+	cooldown := p.startupWarmRetryCooldown()
+	p.startupWarmMu.Lock()
+	defer p.startupWarmMu.Unlock()
+	if p.startupWarmDone || p.startupWarmInFlight || p.startupWarmFailedAt.IsZero() {
+		return 0
+	}
+	remaining := cooldown - now.Sub(p.startupWarmFailedAt)
+	if remaining <= 0 {
+		return 0
+	}
+	return remaining
+}
+
+// warmRecommendationStartupAsync 在空闲窗口触发低并发后台预热；若全部失败则记录冷却时间，
+// 冷却结束后允许重试，不会被 sync.Once 永久耗尽。
+func (p *championProvider) warmRecommendationStartupAsync(now time.Time) bool {
+	if p == nil {
+		return false
+	}
+	cooldown := p.startupWarmRetryCooldown()
+	p.startupWarmMu.Lock()
+	if p.startupWarmDone || p.startupWarmInFlight {
+		p.startupWarmMu.Unlock()
+		return false
+	}
+	if !p.startupWarmFailedAt.IsZero() && now.Sub(p.startupWarmFailedAt) < cooldown {
+		p.startupWarmMu.Unlock()
+		return false
+	}
+	p.startupWarmInFlight = true
+	p.startupWarmMu.Unlock()
+	go func() {
+		defer recoverPanic("champions_structured.warmStartupAsync")
+		ok := p.warmRecommendationStartupData(context.Background())
+		finishedAt := p.now()
+		p.startupWarmMu.Lock()
+		p.startupWarmInFlight = false
+		if ok {
+			p.startupWarmDone = true
+			p.startupWarmFailedAt = time.Time{}
+		} else {
+			p.startupWarmFailedAt = finishedAt
+		}
+		p.startupWarmMu.Unlock()
+	}()
+	return true
 }
 
 func (p *championProvider) applyOPGGRequestVersion(ctx context.Context, spec opggModeSpec, query url.Values) (url.Values, string, error) {
@@ -700,16 +763,19 @@ const (
 	// 不含 "depth_" 的冷门无样本页面完全不计入熔断。
 	// 熔断关闭期间，任一次网络成功解析都会清空当前窗口内的连续失败计数；
 	// 熔断打开后会直接拦截该 tier|patch 的网络请求，仅在 30 分钟 TTL 到期后自动恢复。
-	opggItemDepthBreakerTTL         = 30 * time.Minute
-	opggItemDepthBreakerWindow      = 10 * time.Minute
-	opggItemDepthBreakerMinConsec   = 3
-	championCounterPageWait         = 1500 * time.Millisecond
-	liveRecommendationItemDepthWait = 200 * time.Millisecond
-	opggVersionCacheTTL             = 20 * time.Minute
-	topPlayersCacheTTL              = 30 * time.Minute
-	liveEnrichmentTTL               = 5 * time.Minute
-	liveEnrichmentBGTimeout         = 8 * time.Second
-	liveSupplementWait              = 4 * time.Second
+	opggItemDepthBreakerTTL                = 30 * time.Minute
+	opggItemDepthBreakerWindow             = 10 * time.Minute
+	opggItemDepthBreakerMinConsec          = 3
+	championCounterPageWait                = 1500 * time.Millisecond
+	liveRecommendationItemDepthWait        = 200 * time.Millisecond
+	opggVersionCacheTTL                    = 20 * time.Minute
+	topPlayersCacheTTL                     = 30 * time.Minute
+	topPlayersUnknownVersionTTL            = 2 * time.Minute
+	liveEnrichmentTTL                      = 5 * time.Minute
+	liveEnrichmentFailTTL                  = 15 * time.Second
+	liveEnrichmentBGTimeout                = 8 * time.Second
+	liveSupplementWait                     = 4 * time.Second
+	recommendationStartupWarmRetryCooldown = 60 * time.Second
 )
 
 type liveRecommendationLoadKey struct{}
@@ -717,28 +783,56 @@ type liveRecommendationLoadKey struct{}
 // liveRecommendationSupplementKey 标记前端发起的慢依赖增量补齐请求。
 type liveRecommendationSupplementKey struct{}
 
+type qq101PositionsResult struct {
+	positions []championPositionOption
+	patch     string
+	err       error
+}
+
+type qq101BuildResult struct {
+	depths map[int][]championMetricRow
+	patch  string
+	err    error
+}
+
+type depthsWaitState struct {
+	done   chan struct{}
+	result opggItemDepthResult
+}
+
 // liveRecommendationEnrichment 协调对局推荐慢依赖（counters HTML、item_depths、慢 QQ101）的后台补齐状态，
-// 让首次符文推荐零阻塞返回，后续增量请求可直接拿到补齐结果或等待在途后台任务完成。
+// 让首次符文推荐零阻塞返回；只缓存成功结果（liveEnrichmentTTL），失败仅用于当次 supplement 收敛后即清除，
+// 下次普通请求或 supplement 均可立即重试恢复。
 type liveRecommendationEnrichment struct {
-	mu              sync.Mutex
-	done            chan struct{}
-	activeTasks     int
-	pending         bool
-	expiresAt       time.Time
-	countersStarted bool
-	countersDone    bool
-	counters        championCounterSections
-	countersTier    string
-	countersErr     error
-	depthsStarted   bool
-	depthsDone      bool
-	depthsWait      chan struct{}
-	depths          opggItemDepthResult
-	qq101Started    bool
-	qq101Done       bool
-	qq101Depths     map[int][]championMetricRow
-	qq101Patch      string
-	qq101Err        error
+	mu                    sync.Mutex
+	done                  chan struct{}
+	activeTasks           int
+	pending               bool
+	expiresAt             time.Time
+	countersStarted       bool
+	countersOK            bool
+	counters              championCounterSections
+	countersTier          string
+	countersFailed        bool
+	countersFailedAt      time.Time
+	depthsStarted         bool
+	depthsOK              bool
+	depthsWait            *depthsWaitState
+	depths                opggItemDepthResult
+	depthsFailed          bool
+	depthsFailedErr       error
+	depthsFailedAt        time.Time
+	qq101Started          bool
+	qq101OK               bool
+	qq101Depths           map[int][]championMetricRow
+	qq101Patch            string
+	qq101Failed           bool
+	qq101FailedErr        error
+	qq101FailedAt         time.Time
+	qq101PositionsStarted bool
+	qq101PositionsOK      bool
+	qq101Positions        []championPositionOption
+	qq101PositionsPatch   string
 }
 
 func liveRecommendationEnrichmentKey(mode, champion, position, tier string) string {
@@ -773,7 +867,7 @@ func (p *championProvider) getLiveEnrichment(key string) *liveRecommendationEnri
 		return nil
 	}
 	entry.mu.Lock()
-	valid := entry.pending || now.Before(entry.expiresAt)
+	valid := entry.pending || entry.qq101PositionsStarted || now.Before(entry.expiresAt)
 	entry.mu.Unlock()
 	if !valid {
 		delete(p.liveEnrich, key)
@@ -791,7 +885,7 @@ func (p *championProvider) ensureLiveEnrichment(key string) *liveRecommendationE
 	}
 	if entry := p.liveEnrich[key]; entry != nil {
 		entry.mu.Lock()
-		valid := entry.pending || now.Before(entry.expiresAt)
+		valid := entry.pending || entry.qq101PositionsStarted || now.Before(entry.expiresAt)
 		entry.mu.Unlock()
 		if valid {
 			return entry
@@ -800,7 +894,7 @@ func (p *championProvider) ensureLiveEnrichment(key string) *liveRecommendationE
 	}
 	for oldKey, old := range p.liveEnrich {
 		old.mu.Lock()
-		expired := !old.pending && !now.Before(old.expiresAt)
+		expired := !old.pending && !old.qq101PositionsStarted && !now.Before(old.expiresAt)
 		old.mu.Unlock()
 		if expired {
 			delete(p.liveEnrich, oldKey)
@@ -809,7 +903,7 @@ func (p *championProvider) ensureLiveEnrichment(key string) *liveRecommendationE
 	if len(p.liveEnrich) >= 64 {
 		for oldKey, old := range p.liveEnrich {
 			old.mu.Lock()
-			removable := !old.pending
+			removable := !old.pending && !old.qq101PositionsStarted
 			old.mu.Unlock()
 			if removable {
 				delete(p.liveEnrich, oldKey)
@@ -822,6 +916,16 @@ func (p *championProvider) ensureLiveEnrichment(key string) *liveRecommendationE
 	entry := &liveRecommendationEnrichment{done: make(chan struct{}), expiresAt: now.Add(liveEnrichmentTTL)}
 	p.liveEnrich[key] = entry
 	return entry
+}
+
+func (e *liveRecommendationEnrichment) hasValidSuccessLocked() bool {
+	return e.countersOK || e.depthsOK || e.qq101OK || e.qq101PositionsOK
+}
+
+func (e *liveRecommendationEnrichment) hasUnconsumedFailureLocked(now time.Time) bool {
+	return (e.countersFailed && now.Sub(e.countersFailedAt) < liveEnrichmentFailTTL) ||
+		(e.depthsFailed && now.Sub(e.depthsFailedAt) < liveEnrichmentFailTTL) ||
+		(e.qq101Failed && now.Sub(e.qq101FailedAt) < liveEnrichmentFailTTL)
 }
 
 func (e *liveRecommendationEnrichment) beginTaskLocked() {
@@ -841,7 +945,15 @@ func (e *liveRecommendationEnrichment) finishTaskLocked(now time.Time) {
 	if e.activeTasks <= 0 {
 		e.activeTasks = 0
 		e.pending = false
-		e.expiresAt = now.Add(liveEnrichmentTTL)
+		switch {
+		case e.hasValidSuccessLocked():
+			e.expiresAt = now.Add(liveEnrichmentTTL)
+		case e.hasUnconsumedFailureLocked(now):
+			// 全部失败时仅保留极短窗口供紧随的当次 supplement 收敛，不负缓存 5 分钟。
+			e.expiresAt = now.Add(liveEnrichmentFailTTL)
+		default:
+			e.expiresAt = now
+		}
 		select {
 		case <-e.done:
 		default:
@@ -878,16 +990,58 @@ func (e *liveRecommendationEnrichment) isPending() bool {
 	return e.pending
 }
 
-func (e *liveRecommendationEnrichment) completedCounters() (championCounterSections, string, error, bool) {
+func (e *liveRecommendationEnrichment) isDepthsPending() bool {
 	if e == nil {
-		return championCounterSections{}, "", nil, false
+		return false
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if !e.countersDone {
-		return championCounterSections{}, "", nil, false
+	return e.depthsStarted && !e.depthsOK
+}
+
+func (e *liveRecommendationEnrichment) isQQ101BuildPending() bool {
+	if e == nil {
+		return false
 	}
-	return e.counters, e.countersTier, e.countersErr, true
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.qq101Started && !e.qq101OK
+}
+
+func (e *liveRecommendationEnrichment) isQQ101PositionsPending() bool {
+	if e == nil {
+		return false
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.qq101PositionsStarted && !e.qq101PositionsOK
+}
+
+func (e *liveRecommendationEnrichment) completedCounters() (championCounterSections, string, bool) {
+	if e == nil {
+		return championCounterSections{}, "", false
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if !e.countersOK {
+		return championCounterSections{}, "", false
+	}
+	return e.counters, e.countersTier, true
+}
+
+func (e *liveRecommendationEnrichment) consumeFailedCounters(now time.Time) bool {
+	if e == nil {
+		return false
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if !e.countersFailed {
+		return false
+	}
+	recent := now.Sub(e.countersFailedAt) < liveEnrichmentFailTTL
+	e.countersFailed = false
+	e.countersFailedAt = time.Time{}
+	return recent
 }
 
 func (e *liveRecommendationEnrichment) completedDepths() (opggItemDepthResult, bool) {
@@ -896,10 +1050,33 @@ func (e *liveRecommendationEnrichment) completedDepths() (opggItemDepthResult, b
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if !e.depthsDone {
+	if !e.depthsOK {
 		return opggItemDepthResult{}, false
 	}
 	return e.depths, true
+}
+
+func (e *liveRecommendationEnrichment) consumeFailedDepths(now time.Time) (error, bool) {
+	if e == nil {
+		return nil, false
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if !e.depthsFailed {
+		return nil, false
+	}
+	recent := now.Sub(e.depthsFailedAt) < liveEnrichmentFailTTL
+	err := e.depthsFailedErr
+	e.depthsFailed = false
+	e.depthsFailedErr = nil
+	e.depthsFailedAt = time.Time{}
+	if !recent {
+		return nil, false
+	}
+	if err == nil {
+		err = errors.New("OP.GG item-depth load failed")
+	}
+	return err, true
 }
 
 func (e *liveRecommendationEnrichment) inFlightDepthsChannel() (<-chan opggItemDepthResult, bool) {
@@ -907,7 +1084,7 @@ func (e *liveRecommendationEnrichment) inFlightDepthsChannel() (<-chan opggItemD
 		return nil, false
 	}
 	e.mu.Lock()
-	if !e.depthsStarted || e.depthsDone || e.depthsWait == nil {
+	if !e.depthsStarted || e.depthsOK || e.depthsWait == nil {
 		e.mu.Unlock()
 		return nil, false
 	}
@@ -917,65 +1094,210 @@ func (e *liveRecommendationEnrichment) inFlightDepthsChannel() (<-chan opggItemD
 	go func() {
 		defer recoverPanic("champions_structured.enrichment.inFlightDepths")
 		defer close(ready)
-		<-wait
+		<-wait.done
 		e.mu.Lock()
-		res := e.depths
+		res := wait.result
 		e.mu.Unlock()
 		ready <- res
 	}()
 	return ready, true
 }
 
-func (e *liveRecommendationEnrichment) completedQQ101Build() (map[int][]championMetricRow, string, error, bool) {
+func (e *liveRecommendationEnrichment) completedQQ101Build() (map[int][]championMetricRow, string, bool) {
 	if e == nil {
-		return nil, "", nil, false
+		return nil, "", false
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if !e.qq101Done {
-		return nil, "", nil, false
+	if !e.qq101OK {
+		return nil, "", false
 	}
-	return e.qq101Depths, e.qq101Patch, e.qq101Err, true
+	return e.qq101Depths, e.qq101Patch, true
 }
 
-func (e *liveRecommendationEnrichment) storeQQ101Build(depths map[int][]championMetricRow, patch string, err error) {
+func (e *liveRecommendationEnrichment) consumeFailedQQ101Build(now time.Time) (error, bool) {
 	if e == nil {
+		return nil, false
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if !e.qq101Failed {
+		return nil, false
+	}
+	recent := now.Sub(e.qq101FailedAt) < liveEnrichmentFailTTL
+	err := e.qq101FailedErr
+	e.qq101Failed = false
+	e.qq101FailedErr = nil
+	e.qq101FailedAt = time.Time{}
+	if !recent {
+		return nil, false
+	}
+	if err == nil {
+		err = errors.New("QQ101 build load failed")
+	}
+	return err, true
+}
+
+func (e *liveRecommendationEnrichment) storeQQ101Build(depths map[int][]championMetricRow, patch string, err error, now time.Time) {
+	if e == nil || err != nil || !itemDepthRowsAvailable(depths) {
 		return
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.qq101Done {
+	if e.qq101OK {
 		return
 	}
-	e.qq101Started = true
-	e.qq101Done = true
+	e.qq101OK = true
 	e.qq101Depths = depths
 	e.qq101Patch = patch
-	e.qq101Err = err
+	e.qq101Failed = false
+	e.qq101FailedErr = nil
+	e.qq101FailedAt = time.Time{}
+	if !e.pending {
+		e.expiresAt = now.Add(liveEnrichmentTTL)
+	}
 }
 
-func (e *liveRecommendationEnrichment) storeDepths(result opggItemDepthResult) {
+func (e *liveRecommendationEnrichment) completedQQ101Positions() ([]championPositionOption, string, bool) {
 	if e == nil {
+		return nil, "", false
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if !e.qq101PositionsOK {
+		return nil, "", false
+	}
+	return append([]championPositionOption(nil), e.qq101Positions...), e.qq101PositionsPatch, true
+}
+
+func (e *liveRecommendationEnrichment) storeQQ101Positions(positions []championPositionOption, patch string, err error, now time.Time) {
+	if e == nil || err != nil || len(positions) == 0 {
 		return
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.depthsDone {
+	if e.qq101PositionsOK {
 		return
 	}
-	e.depthsStarted = true
-	e.depthsDone = true
+	e.qq101PositionsOK = true
+	e.qq101Positions = append([]championPositionOption(nil), positions...)
+	e.qq101PositionsPatch = patch
+	if !e.pending {
+		e.expiresAt = now.Add(liveEnrichmentTTL)
+	}
+}
+
+// trackQQ101Positions 在后台静默承接超过 200ms 短预算的 QQ101 分路补位结果，
+// 不丢失结果也不单独触发 DetailsPending，成功后自动合并到后续请求或增量补齐中。
+func (e *liveRecommendationEnrichment) trackQQ101Positions(ready <-chan qq101PositionsResult, nowFn func() time.Time) bool {
+	if e == nil || ready == nil {
+		return false
+	}
+	e.mu.Lock()
+	if e.qq101PositionsStarted || e.qq101PositionsOK {
+		e.mu.Unlock()
+		return false
+	}
+	e.qq101PositionsStarted = true
+	e.mu.Unlock()
+	go func() {
+		defer recoverPanic("champions_structured.enrichment.qq101Positions")
+		res, ok := <-ready
+		now := nowFn()
+		e.mu.Lock()
+		e.qq101PositionsStarted = false
+		if ok && res.err == nil && len(res.positions) > 0 {
+			e.qq101Positions = append([]championPositionOption(nil), res.positions...)
+			e.qq101PositionsPatch = res.patch
+			e.qq101PositionsOK = true
+			if !e.pending {
+				e.expiresAt = now.Add(liveEnrichmentTTL)
+			}
+		}
+		e.mu.Unlock()
+	}()
+	return true
+}
+
+func (e *liveRecommendationEnrichment) trackQQ101Build(ready <-chan qq101BuildResult, nowFn func() time.Time) bool {
+	if e == nil || ready == nil {
+		return false
+	}
+	e.mu.Lock()
+	if e.qq101Started || e.qq101OK {
+		e.mu.Unlock()
+		return false
+	}
+	e.qq101Started = true
+	e.qq101Failed = false
+	e.qq101FailedErr = nil
+	e.qq101FailedAt = time.Time{}
+	e.beginTaskLocked()
+	e.mu.Unlock()
+	go func() {
+		defer recoverPanic("champions_structured.enrichment.qq101Build")
+		res, ok := <-ready
+		now := nowFn()
+		e.mu.Lock()
+		e.qq101Started = false
+		if ok && res.err == nil && itemDepthRowsAvailable(res.depths) {
+			e.qq101Depths = res.depths
+			e.qq101Patch = res.patch
+			e.qq101OK = true
+			e.qq101Failed = false
+			e.qq101FailedErr = nil
+			e.qq101FailedAt = time.Time{}
+		} else {
+			err := res.err
+			if !ok && err == nil {
+				err = errors.New("QQ101 build load failed")
+			} else if err == nil {
+				err = errors.New("QQ101 build empty")
+			}
+			e.qq101Failed = true
+			e.qq101FailedErr = err
+			e.qq101FailedAt = now
+		}
+		e.finishTaskLocked(now)
+		e.mu.Unlock()
+	}()
+	return true
+}
+
+func (e *liveRecommendationEnrichment) storeDepths(result opggItemDepthResult, now time.Time) {
+	if e == nil || result.err != nil {
+		return
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.depthsOK {
+		return
+	}
+	e.depthsOK = true
 	e.depths = result
+	e.depthsFailed = false
+	e.depthsFailedErr = nil
+	e.depthsFailedAt = time.Time{}
+	if !e.pending {
+		e.expiresAt = now.Add(liveEnrichmentTTL)
+	}
 }
 
 func (e *liveRecommendationEnrichment) trackDepths(ready <-chan opggItemDepthResult, cancel context.CancelFunc, nowFn func() time.Time) {
 	e.mu.Lock()
-	if e.depthsStarted {
+	if e.depthsStarted || e.depthsOK {
 		e.mu.Unlock()
+		// 并发重入已有在途或已成功缓存时，立即取消多余的 8s 后台上下文，避免连接与协程泄漏。
+		if cancel != nil {
+			cancel()
+		}
 		return
 	}
 	e.depthsStarted = true
-	wait := make(chan struct{})
+	e.depthsFailed = false
+	e.depthsFailedErr = nil
+	e.depthsFailedAt = time.Time{}
+	wait := &depthsWaitState{done: make(chan struct{})}
 	e.depthsWait = wait
 	e.beginTaskLocked()
 	e.mu.Unlock()
@@ -988,22 +1310,39 @@ func (e *liveRecommendationEnrichment) trackDepths(ready <-chan opggItemDepthRes
 		if !ok {
 			res.err = errors.New("OP.GG item-depth load failed")
 		}
+		now := nowFn()
 		e.mu.Lock()
-		e.depths = res
-		e.depthsDone = true
-		close(wait)
-		e.finishTaskLocked(nowFn())
+		wait.result = res
+		e.depthsStarted = false
+		if e.depthsWait == wait {
+			e.depthsWait = nil
+		}
+		if res.err == nil {
+			e.depths = res
+			e.depthsOK = true
+			e.depthsFailed = false
+			e.depthsFailedErr = nil
+			e.depthsFailedAt = time.Time{}
+		} else {
+			e.depthsFailed = true
+			e.depthsFailedErr = res.err
+			e.depthsFailedAt = now
+		}
+		close(wait.done)
+		e.finishTaskLocked(now)
 		e.mu.Unlock()
 	}()
 }
 
 func (p *championProvider) startLiveCountersEnrichment(ctx context.Context, enrichment *liveRecommendationEnrichment, mode, champion, position, tier, patch string) {
 	enrichment.mu.Lock()
-	if enrichment.countersStarted {
+	if enrichment.countersStarted || enrichment.countersOK {
 		enrichment.mu.Unlock()
 		return
 	}
 	enrichment.countersStarted = true
+	enrichment.countersFailed = false
+	enrichment.countersFailedAt = time.Time{}
 	enrichment.beginTaskLocked()
 	enrichment.mu.Unlock()
 	go func() {
@@ -1030,12 +1369,20 @@ func (p *championProvider) startLiveCountersEnrichment(ctx context.Context, enri
 		if err != nil && p.diag != nil {
 			p.diag(map[string]any{"event": "opgg_page_counters_fallback", "champion": champion, "position": position, "tier": tier, "errorKind": championProviderErrorKind(err)})
 		}
+		now := p.now()
 		enrichment.mu.Lock()
-		enrichment.counters = rows
-		enrichment.countersTier = resolvedTier
-		enrichment.countersErr = err
-		enrichment.countersDone = true
-		enrichment.finishTaskLocked(p.now())
+		enrichment.countersStarted = false
+		if err == nil && (len(rows.WeakAgainst) > 0 || len(rows.StrongAgainst) > 0) {
+			enrichment.counters = rows
+			enrichment.countersTier = resolvedTier
+			enrichment.countersOK = true
+			enrichment.countersFailed = false
+			enrichment.countersFailedAt = time.Time{}
+		} else {
+			enrichment.countersFailed = true
+			enrichment.countersFailedAt = now
+		}
+		enrichment.finishTaskLocked(now)
 		enrichment.mu.Unlock()
 	}()
 }
@@ -1823,17 +2170,20 @@ func (p *championProvider) loadTopPlayers(ctx context.Context, champion string) 
 func (p *championProvider) loadTopPlayersForPosition(ctx context.Context, champion, position string) []championTopPlayer {
 	slug := strings.ToLower(strings.TrimSpace(champion))
 	pos := strings.ToLower(strings.TrimSpace(position))
-	version := p.cachedOPGGVersion("ranked")
-	cacheKey := slug + "|" + pos + "|" + version
+	// OP.GG leaderboard URL 本身不带版本号，singleflight 去重键只用 slug|pos，
+	// 防止冷启动期间 /versions 晚到导致预热与主链路键漂移而重复下载 791KB HTML。
+	flightKey := slug + "|" + pos
 	for {
 		now := p.now()
+		version, _ := p.cachedOPGGVersionWithKnown("ranked")
+		cacheKey := flightKey + "|" + version
 		p.topPlayersMu.Lock()
 		if entry, ok := p.topPlayersCache[cacheKey]; ok && now.Before(entry.expiresAt) {
 			rows := cloneChampionTopPlayers(entry.rows)
 			p.topPlayersMu.Unlock()
 			return rows
 		}
-		if flight := p.topPlayersFlights[cacheKey]; flight != nil {
+		if flight := p.topPlayersFlights[flightKey]; flight != nil {
 			done := flight.done
 			p.topPlayersMu.Unlock()
 			select {
@@ -1850,13 +2200,16 @@ func (p *championProvider) loadTopPlayersForPosition(ctx context.Context, champi
 			p.topPlayersFlights = make(map[string]*topPlayersFlight)
 		}
 		flight := &topPlayersFlight{done: make(chan struct{})}
-		p.topPlayersFlights[cacheKey] = flight
+		p.topPlayersFlights[flightKey] = flight
 		p.topPlayersMu.Unlock()
 
 		var result []championTopPlayer
 		var fetchErr error
 		func() {
 			defer func() {
+				// 写缓存时再读取最新 OP.GG 版本绑定版本键，并在 topPlayersMu 外读 p.mu 避免锁序问题。
+				finishedVersion, knownVersion := p.cachedOPGGVersionWithKnown("ranked")
+				finishedAt := p.now()
 				p.topPlayersMu.Lock()
 				flight.rows = cloneChampionTopPlayers(result)
 				flight.canceled = isCancellation(fetchErr)
@@ -1864,15 +2217,19 @@ func (p *championProvider) loadTopPlayersForPosition(ctx context.Context, champi
 					if p.topPlayersCache == nil {
 						p.topPlayersCache = make(map[string]topPlayersCacheEntry)
 					}
-					finishedAt := p.now()
-					p.topPlayersCache[cacheKey] = topPlayersCacheEntry{
+					ttl := topPlayersCacheTTL
+					if !knownVersion {
+						ttl = topPlayersUnknownVersionTTL
+					}
+					writeKey := flightKey + "|" + finishedVersion
+					p.topPlayersCache[writeKey] = topPlayersCacheEntry{
 						rows:      cloneChampionTopPlayers(result),
-						expiresAt: finishedAt.Add(topPlayersCacheTTL),
+						expiresAt: finishedAt.Add(ttl),
 					}
 					pruneTTLCache(p.topPlayersCache, finishedAt, 128, func(v topPlayersCacheEntry) time.Time { return v.expiresAt })
 				}
-				if p.topPlayersFlights[cacheKey] == flight {
-					delete(p.topPlayersFlights, cacheKey)
+				if p.topPlayersFlights[flightKey] == flight {
+					delete(p.topPlayersFlights, flightKey)
 				}
 				close(flight.done)
 				p.topPlayersMu.Unlock()
@@ -2114,6 +2471,7 @@ func (p *championProvider) loadStructuredDetailWithCounters(ctx context.Context,
 		champion = metadata.Slug
 	}
 	isLive := ctx.Value(liveRecommendationLoadKey{}) != nil
+	isSupplement := isLive && ctx.Value(liveRecommendationSupplementKey{}) != nil
 	softWait := p.liveSoftWaitBudget()
 	enrichKey := liveRecommendationEnrichmentKey(mode, champion, position, tier)
 	var existingEnrich *liveRecommendationEnrichment
@@ -2141,86 +2499,106 @@ func (p *championProvider) loadStructuredDetailWithCounters(ctx context.Context,
 	if mode == "ranked" {
 		p.startQQ101Probe(ctx, champion, id, tier, position)
 	}
-	type qq101PositionsResult struct {
-		positions []championPositionOption
-		patch     string
-		err       error
-	}
-	type qq101BuildResult struct {
-		depths map[int][]championMetricRow
-		patch  string
-		err    error
-	}
 	var qq101PositionsC chan qq101PositionsResult
+	var qq101PositionsRawCh chan qq101PositionsResult
 	var qq101BuildC chan qq101BuildResult
 	var qq101BuildRawCh chan qq101BuildResult
 	var cancelQQ101 context.CancelFunc
 	var qq101BGManaged bool
+	var qq101KeepAlive bool
 	var qq101Deadline time.Time
+	var cachedQQ101Positions *qq101PositionsResult
 	var cachedQQ101Build *qq101BuildResult
+	var qq101PositionsInFlight, qq101BuildInFlight bool
 	if mode == "ranked" && p.featureGates.enabled(featureGateQQ101) {
 		waitBudget := p.qq101Wait
 		if waitBudget <= 0 {
 			waitBudget = qq101DetailWait
 		}
 		qq101Deadline = time.Now().Add(waitBudget)
-		var qq101Ctx context.Context
 		if isLive {
-			if depths, patch, buildErr, ok := existingEnrich.completedQQ101Build(); ok {
-				cachedQQ101Build = &qq101BuildResult{depths: depths, patch: patch, err: buildErr}
+			if positions, patch, ok := existingEnrich.completedQQ101Positions(); ok {
+				cachedQQ101Positions = &qq101PositionsResult{positions: positions, patch: patch}
+			} else if existingEnrich.isQQ101PositionsPending() {
+				qq101PositionsInFlight = true
 			}
-			bgBudget := waitBudget
-			if liveEnrichmentBGTimeout > bgBudget {
-				bgBudget = liveEnrichmentBGTimeout
+			if depths, patch, ok := existingEnrich.completedQQ101Build(); ok {
+				cachedQQ101Build = &qq101BuildResult{depths: depths, patch: patch}
+			} else if existingEnrich.isQQ101BuildPending() {
+				qq101BuildInFlight = true
+			} else if isSupplement {
+				if failedErr, ok := existingEnrich.consumeFailedQQ101Build(p.now()); ok {
+					cachedQQ101Build = &qq101BuildResult{err: failedErr}
+				}
 			}
-			var cancel context.CancelFunc
-			qq101Ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), bgBudget)
-			cancelQQ101 = cancel
-			qq101BGManaged = true
-		} else {
-			var cancel context.CancelFunc
-			qq101Ctx, cancel = context.WithDeadline(ctx, qq101Deadline)
-			cancelQQ101 = cancel
-			defer cancel()
 		}
-		// P2-1（R120）：闭包必须捕获局部通道变量。原来两个 goroutine 直接引用外层的
-		// qq101PositionsC / qq101BuildC，而父协程收完结果或预算超时后会把这两个变量
-		// 置为 nil（见下面 select 的 timer.C 分支），后果有两层：① `-race` 报置空处与
-		// 发送处的数据竞争；② 晚到的 goroutine 读到 nil 通道，向 nil 通道发送会永久
-		// 阻塞，goroutine 泄漏且结果丢失。这里先建好带缓冲（cap 1）的局部通道再启动，
-		// 发送永远不需要接收方在场；父侧的置空只作用于它自己的等待状态，两边不共享变量。
-		positionsCh := make(chan qq101PositionsResult, 1)
-		qq101PositionsC = positionsCh
-		var bgWG sync.WaitGroup
-		bgWG.Add(1)
-		go func() {
-			defer recoverPanic("champions_structured.loadStructuredDetail.2")
-			defer bgWG.Done()
-			defer close(positionsCh)
+		needPositions := cachedQQ101Positions == nil && !qq101PositionsInFlight
+		needBuild := cachedQQ101Build == nil && !qq101BuildInFlight
+		if needPositions || needBuild {
+			var qq101Ctx context.Context
+			if isLive {
+				bgBudget := waitBudget
+				if liveEnrichmentBGTimeout > bgBudget {
+					bgBudget = liveEnrichmentBGTimeout
+				}
+				var cancel context.CancelFunc
+				qq101Ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), bgBudget)
+				cancelQQ101 = cancel
+				qq101BGManaged = true
+				defer func() {
+					// 若提前报错返回或不需要任何 QQ101 后台补齐，立刻取消避免 8s 上下文泄漏。
+					if !qq101KeepAlive && cancelQQ101 != nil {
+						cancelQQ101()
+					}
+				}()
+			} else {
+				var cancel context.CancelFunc
+				qq101Ctx, cancel = context.WithDeadline(ctx, qq101Deadline)
+				cancelQQ101 = cancel
+				defer cancel()
+			}
+			// P2-1（R120）：闭包必须捕获局部通道变量。原来两个 goroutine 直接引用外层的
+			// qq101PositionsC / qq101BuildC，而父协程收完结果或预算超时后会把这两个变量
+			// 置为 nil（见下面 select 的 timer.C 分支），后果有两层：① `-race` 报置空处与
+			// 发送处的数据竞争；② 晚到的 goroutine 读到 nil 通道，向 nil 通道发送会永久
+			// 阻塞，goroutine 泄漏且结果丢失。这里先建好带缓冲（cap 1）的局部通道再启动，
+			// 发送永远不需要接收方在场；父侧的置空只作用于它自己的等待状态，两边不共享变量。
+			var bgWG sync.WaitGroup
+			if needPositions {
+				positionsCh := make(chan qq101PositionsResult, 1)
+				qq101PositionsC = positionsCh
+				qq101PositionsRawCh = positionsCh
+				bgWG.Add(1)
+				go func() {
+					defer recoverPanic("champions_structured.loadStructuredDetail.2")
+					defer bgWG.Done()
+					defer close(positionsCh)
 
-			positions, patch, loadErr := p.loadQQ101Positions(qq101Ctx, id, tier)
-			positionsCh <- qq101PositionsResult{positions: positions, patch: patch, err: loadErr}
-		}()
-		if cachedQQ101Build == nil {
-			buildCh := make(chan qq101BuildResult, 1)
-			qq101BuildC = buildCh
-			qq101BuildRawCh = buildCh
-			bgWG.Add(1)
-			go func() {
-				defer recoverPanic("champions_structured.loadStructuredDetail.3")
-				defer bgWG.Done()
-				defer close(buildCh)
+					positions, patch, loadErr := p.loadQQ101Positions(qq101Ctx, id, tier)
+					positionsCh <- qq101PositionsResult{positions: positions, patch: patch, err: loadErr}
+				}()
+			}
+			if needBuild {
+				buildCh := make(chan qq101BuildResult, 1)
+				qq101BuildC = buildCh
+				qq101BuildRawCh = buildCh
+				bgWG.Add(1)
+				go func() {
+					defer recoverPanic("champions_structured.loadStructuredDetail.3")
+					defer bgWG.Done()
+					defer close(buildCh)
 
-				depths, patch, loadErr := p.loadQQ101BuildRows(qq101Ctx, id, tier, position)
-				buildCh <- qq101BuildResult{depths: depths, patch: patch, err: loadErr}
-			}()
-		}
-		if qq101BGManaged {
-			go func() {
-				defer recoverPanic("champions_structured.loadStructuredDetail.qq101Cleanup")
-				bgWG.Wait()
-				cancelQQ101()
-			}()
+					depths, patch, loadErr := p.loadQQ101BuildRows(qq101Ctx, id, tier, position)
+					buildCh <- qq101BuildResult{depths: depths, patch: patch, err: loadErr}
+				}()
+			}
+			if qq101BGManaged {
+				go func() {
+					defer recoverPanic("champions_structured.loadStructuredDetail.qq101Cleanup")
+					bgWG.Wait()
+					cancelQQ101()
+				}()
+			}
 		}
 	}
 	spec, requestPath, query, err := opggDetailRequest(mode, id, position, tier)
@@ -2240,25 +2618,32 @@ func (p *championProvider) loadStructuredDetailWithCounters(ctx context.Context,
 	}
 	if spec.HasCounters {
 		response.Counters = p.structuredCountersForChampion(payload.Data.Counters, id)
-		// 仅当 OP.GG 结构化 JSON 的对位数据不足时才触发 HTML 克制页抓取；
-		// JSON 充足时直接跳过，避免无意义的 1500ms HTML 等待。
-		if championCountersNeedFallback(response.Counters) {
-			if !isLive {
-				if onPatch != nil {
-					onPatch(payload.Meta.Version)
-				}
-			} else if rows, resolvedTier, counterErr, done := existingEnrich.completedCounters(); done {
-				if counterErr == nil && len(rows.WeakAgainst) > 0 {
-					if resolvedTier == tier {
+		if !isLive {
+			// 非对局英雄详情页保持原有口径：始终触发 OP.GG HTML 克制页抓取与排序。
+			if onPatch != nil {
+				onPatch(payload.Meta.Version)
+			}
+		} else if championCountersNeedFallback(response.Counters) {
+			// 对局快显路径：仅当 OP.GG 结构化 JSON 对位数据不足时才走后台 HTML 克制页补齐，
+			// JSON 充足时直接跳过避免 1500ms 等待。
+			if rows, resolvedTier, ok := existingEnrich.completedCounters(); ok {
+				if len(rows.WeakAgainst) > 0 || len(rows.StrongAgainst) > 0 {
+					if resolvedTier == tier && ((len(rows.WeakAgainst) > 0 && len(rows.StrongAgainst) > 0) ||
+						(len(rows.WeakAgainst) > 0 && len(response.Counters.StrongAgainst) == 0) ||
+						(len(rows.StrongAgainst) > 0 && len(response.Counters.WeakAgainst) == 0)) {
 						response.Counters = rows
 						response.CountersTier = tier
 					} else if fillMissingChampionCounters(&response.Counters, rows) {
 						response.CountersTier = resolvedTier
 					}
 				}
+			} else if isSupplement && existingEnrich.consumeFailedCounters(p.now()) {
+				// 后台 counters 刚刚失败：仅用于本次 supplement 收敛，不负缓存。
 			} else if cachedCounters, ok := p.lookupCachedOPGGPageCounters(ctx, champion, position, tier, payload.Meta.Version); ok {
-				response.Counters = cachedCounters
-				response.CountersTier = tier
+				if len(cachedCounters.WeakAgainst) > 0 || len(cachedCounters.StrongAgainst) > 0 {
+					response.Counters = cachedCounters
+					response.CountersTier = tier
+				}
 			} else {
 				enrichment := p.ensureLiveEnrichment(enrichKey)
 				existingEnrich = enrichment
@@ -2297,6 +2682,10 @@ func (p *championProvider) loadStructuredDetailWithCounters(ctx context.Context,
 			} else if ch, ok := existingEnrich.inFlightDepthsChannel(); ok {
 				inFlightCh = ch
 				itemDepthReusedInFlight = true
+			} else if isSupplement {
+				if failedErr, ok := existingEnrich.consumeFailedDepths(p.now()); ok {
+					cachedDepths = &opggItemDepthResult{err: failedErr}
+				}
 			}
 		}
 		if cachedDepths != nil {
@@ -2325,7 +2714,7 @@ func (p *championProvider) loadStructuredDetailWithCounters(ctx context.Context,
 	if spec.HasRunes {
 		response.Runes = p.structuredRunes(ctx, payload.Data.RunePages)
 	}
-	var qq101Positions *qq101PositionsResult
+	qq101Positions := cachedQQ101Positions
 	qq101Build := cachedQQ101Build
 	var positionsDeferred, buildDeferred bool
 	if qq101PositionsC != nil || qq101BuildC != nil {
@@ -2392,43 +2781,23 @@ func (p *championProvider) loadStructuredDetailWithCounters(ctx context.Context,
 		if !budgetExpired {
 			timer.Stop()
 		}
-		if !qq101BGManaged {
+		if !qq101BGManaged && cancelQQ101 != nil {
 			cancelQQ101()
 		}
 	}
-	if isLive && buildDeferred && qq101BuildRawCh != nil {
-		// QQ101 4-6 件未在短预算内返回：挂入后台增量协调器，完成后供前端补齐。
+	if isLive && positionsDeferred && qq101PositionsRawCh != nil {
+		// 超过 200ms 才到达的 QQ101 分路补位结果不丢弃，后台承接并写入成功缓存供后续合并。
 		enrichment := p.ensureLiveEnrichment(enrichKey)
 		existingEnrich = enrichment
-		enrichment.mu.Lock()
-		needTrackQQ := !enrichment.qq101Started
-		if needTrackQQ {
-			enrichment.qq101Started = true
-			enrichment.beginTaskLocked()
+		if enrichment.trackQQ101Positions(qq101PositionsRawCh, p.now) {
+			qq101KeepAlive = true
 		}
-		enrichment.mu.Unlock()
-		if needTrackQQ {
-			rawCh := qq101BuildRawCh
-			go func() {
-				defer recoverPanic("champions_structured.enrichment.qq101Build")
-				res, ok := <-rawCh
-				enrichment.mu.Lock()
-				if ok {
-					enrichment.qq101Depths = res.depths
-					enrichment.qq101Patch = res.patch
-					enrichment.qq101Err = res.err
-				} else {
-					enrichment.qq101Err = errors.New("QQ101 build load failed")
-				}
-				enrichment.qq101Done = true
-				enrichment.finishTaskLocked(p.now())
-				enrichment.mu.Unlock()
-			}()
-		}
-		response.DetailsPending = true
 	}
 	if qq101Positions != nil {
 		if qq101Positions.err == nil {
+			if isLive && existingEnrich != nil && len(qq101Positions.positions) > 0 {
+				existingEnrich.storeQQ101Positions(qq101Positions.positions, qq101Positions.patch, nil, p.now())
+			}
 			before := len(response.Positions)
 			response.Positions = mergeQQ101PositionShares(response.Positions, qq101Positions.positions)
 			if len(response.Positions) > before {
@@ -2467,28 +2836,45 @@ func (p *championProvider) loadStructuredDetailWithCounters(ctx context.Context,
 			}
 			hasBoundedWait := isLive || (itemDepthRowsReady(qq101Depths) && qq101Err == nil)
 			depthResult := p.awaitOPGGItemDepths(ctx, itemDepths, itemDepthDeadline, hasBoundedWait)
+			itemDepthsPending := false
 			if isLive && errors.Is(depthResult.err, errOPGGItemDepthDeferred) {
 				enrichment := p.ensureLiveEnrichment(enrichKey)
 				existingEnrich = enrichment
-				if qq101Build != nil {
-					enrichment.storeQQ101Build(qq101Depths, qq101Patch, qq101Err)
+				if qq101Build != nil && qq101Err == nil && itemDepthRowsAvailable(qq101Depths) {
+					enrichment.storeQQ101Build(qq101Depths, qq101Patch, qq101Err, p.now())
 				}
 				if !itemDepthReusedInFlight {
 					enrichment.trackDepths(itemDepths, cancelItemDepths, p.now)
 					cancelItemDepths = nil
 				}
 				response.DetailsPending = true
+				itemDepthsPending = true
 			} else {
-				if isLive && existingEnrich != nil && !itemDepthReusedInFlight {
-					existingEnrich.storeDepths(depthResult)
+				if isLive && depthResult.err == nil && existingEnrich != nil && !itemDepthReusedInFlight {
+					existingEnrich.storeDepths(depthResult, p.now())
 				}
 				if cancelItemDepths != nil {
 					cancelItemDepths()
 					cancelItemDepths = nil
 				}
 			}
+			// 仅当 OP.GG 深度未成功（需要 QQ101 兜底或补位）时，才因慢 QQ101 挂入后台并设置 DetailsPending。
+			if isLive && depthResult.err != nil {
+				if buildDeferred && qq101BuildRawCh != nil {
+					enrichment := p.ensureLiveEnrichment(enrichKey)
+					existingEnrich = enrichment
+					if enrichment.trackQQ101Build(qq101BuildRawCh, p.now) {
+						qq101KeepAlive = true
+					}
+					response.DetailsPending = true
+					itemDepthsPending = true
+				} else if qq101BuildInFlight {
+					response.DetailsPending = true
+					itemDepthsPending = true
+				}
+			}
 			p.applyRankedItemDepths(metadata.Slug, position, tier, depthResult, qq101Depths, qq101Patch, qq101Err, qq101Build != nil, buildDeferred, &response)
-			if isLive && response.DetailsPending && response.Build.ItemChainStatus == "unavailable" &&
+			if isLive && itemDepthsPending && response.Build.ItemChainStatus == "unavailable" &&
 				len(response.Build.FourthItems)+len(response.Build.FifthItems)+len(response.Build.SixthItems) == 0 {
 				// 后台 item_depths / QQ101 仍在途，暂标为 pending，待增量完成后再决定 ready 或 unavailable。
 				response.Build.ItemChainStatus = "pending"

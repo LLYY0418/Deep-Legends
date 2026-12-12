@@ -7561,22 +7561,12 @@ func filterArenaChampSelectPlayers(players []struct {
 	return visible, filtered
 }
 
-// warmRecommendationStartupOnce 在客户端连接后低优先级后台预热 /versions 与 Data Dragon 必要数据一次。
-// 仅在 app 已装配 championProvider 时触发，失败静默降级不影响功能。
-func (a *app) warmRecommendationStartupOnce() {
-	if a == nil || a.champions == nil {
-		return
-	}
-	a.champions.warmRecommendationStartupOnce()
-}
-
 func (a *app) handleGameplayPhase(w http.ResponseWriter, r *http.Request) {
 	client, _, err := a.gameplayClient()
 	if err != nil {
 		respondJSON(w, gameplayPhaseIdentity{Phase: "None", Connected: false})
 		return
 	}
-	a.warmRecommendationStartupOnce()
 	ctx, cancel := context.WithTimeout(r.Context(), 6*time.Second)
 	defer cancel()
 	revision := a.updates.updateGamePhaseRevision()
@@ -7600,7 +7590,6 @@ func (a *app) handleGameplayLive(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusConflict)
 		return
 	}
-	a.warmRecommendationStartupOnce()
 	manualRefresh := r.URL.Query().Get("refresh") == "1"
 	var phase string
 	if err := client.RequestJSON(r.Context(), http.MethodGet, "/lol-gameflow/v1/gameflow-phase", nil, &phase); err != nil {

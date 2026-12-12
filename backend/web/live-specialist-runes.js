@@ -278,13 +278,19 @@
       sixthOptions: preferList(nextBuild.sixthOptions, prevBuild.sixthOptions),
       prismOptions: preferList(nextBuild.prismOptions, prevBuild.prismOptions),
     };
-    if (!nextBuild.fourthOptions?.length && prevBuild.fourthOptions?.length) {
-      mergedBuild.fourthSample = prevBuild.fourthSample;
-      mergedBuild.fifthSample = prevBuild.fifthSample;
-      mergedBuild.sixthSample = prevBuild.sixthSample;
+    const keptFourth = !(Array.isArray(nextBuild.fourthOptions) && nextBuild.fourthOptions.length) && Array.isArray(prevBuild.fourthOptions) && prevBuild.fourthOptions.length > 0;
+    const keptFifth = !(Array.isArray(nextBuild.fifthOptions) && nextBuild.fifthOptions.length) && Array.isArray(prevBuild.fifthOptions) && prevBuild.fifthOptions.length > 0;
+    const keptSixth = !(Array.isArray(nextBuild.sixthOptions) && nextBuild.sixthOptions.length) && Array.isArray(prevBuild.sixthOptions) && prevBuild.sixthOptions.length > 0;
+    if (keptFourth) mergedBuild.fourthSample = prevBuild.fourthSample;
+    if (keptFifth) mergedBuild.fifthSample = prevBuild.fifthSample;
+    if (keptSixth) mergedBuild.sixthSample = prevBuild.sixthSample;
+    const nextHasAnyDepth = Boolean(nextBuild.fourthOptions?.length || nextBuild.fifthOptions?.length || nextBuild.sixthOptions?.length);
+    if ((keptFourth || keptFifth || keptSixth) && !nextHasAnyDepth) {
       if (prevBuild.itemSource) mergedBuild.itemSource = prevBuild.itemSource;
       if (prevBuild.itemWindow) mergedBuild.itemWindow = prevBuild.itemWindow;
       if (prevBuild.itemChainStatus === "ready") mergedBuild.itemChainStatus = "ready";
+    } else if ((keptFourth || keptFifth || keptSixth) && prevBuild.itemChainStatus === "ready" && mergedBuild.itemChainStatus !== "ready") {
+      mergedBuild.itemChainStatus = "ready";
     }
     return {
       ...previous,
@@ -299,16 +305,14 @@
     };
   }
 
-  // T30：首帧符文显示后，静默发起单次 supplement=1 增量补齐请求，不触发 loading 遮罩。
+  // T30：首帧符文显示后，静默发起 supplement=1 增量补齐请求，不触发 loading 遮罩；
+  // 达到重试上限、因切英雄跳过、或同局被取消时一律收敛为 detailsPending:false / itemChainStatus:"unavailable"。
   async function supplementRecommendation(target, baseQuery, gameGeneration, deps = {}, attempt = 0) {
     const state = deps.state;
     const targetKey = target?.key;
-    if (!state || !targetKey || attempt >= 2 || gameGeneration !== Number(state.liveGameGeneration || 0)) return;
-    const flights = (state.liveRecommendationSupplementFlights ||= new Map());
-    const flightKey = `${gameGeneration}:${targetKey}`;
-    if (flights.has(flightKey)) return;
-    flights.set(flightKey, Date.now());
+    if (!state || !targetKey || gameGeneration !== Number(state.liveGameGeneration || 0)) return;
     const settlePending = () => {
+      if (gameGeneration !== Number(state.liveGameGeneration || 0)) return;
       const previous = state.liveRecommendations?.get?.(targetKey);
       if (!previous?.detailsPending) return;
       const settled = { ...previous, detailsPending: false };
@@ -320,10 +324,31 @@
         deps.render?.("recommendation");
       }
     };
-    const query = new URLSearchParams(baseQuery);
+    if (attempt >= 2) {
+      settlePending();
+      return;
+    }
+    const flights = (state.liveRecommendationSupplementFlights ||= new Map());
+    const flightKey = `${gameGeneration}:${targetKey}`;
+    if (flights.has(flightKey)) return;
+    const flightEntry = { key: targetKey, timer: 0 };
+    flights.set(flightKey, flightEntry);
+    const query = baseQuery
+      ? new URLSearchParams(baseQuery)
+      : new URLSearchParams({
+          championId: String(target.championId || 0),
+          position: target.position || "other",
+          queueId: String(target.queueId || 0),
+          gameMode: target.gameMode || "",
+          mapId: String(target.mapId || 0),
+          tier: target.tier || "",
+          recommendationKey: targetKey,
+        });
     query.set("supplement", "1");
     const currentCached = state.liveRecommendations?.get?.(targetKey);
-    if (currentCached?.resolvedPosition && (!query.get("position") || query.get("position") === "other")) {
+    // 冷门分路自动回退时直接使用后端解析后的 resolvedPosition，避免 supplement 先等错误分路；
+    // 若用户显式手动覆盖了分路（positionOverride），仍尊重用户选择。
+    if (currentCached?.resolvedPosition && !target?.positionOverride) {
       query.set("position", currentCached.resolvedPosition);
     }
     let scheduleRetry = false;
@@ -337,25 +362,40 @@
       }
       const previous = state.liveRecommendations.get(targetKey);
       const merged = mergeRecommendationSupplement(previous, incoming);
+      if (merged.detailsPending) {
+        if (attempt + 1 < 2) {
+          scheduleRetry = true;
+        } else {
+          // 第 2 次 supplement 仍未完成时强制收敛，禁止 UI 永久卡在「正在补充…」。
+          merged.detailsPending = false;
+          if (merged.build?.itemChainStatus === "pending") {
+            merged.build = { ...merged.build, itemChainStatus: "unavailable" };
+          }
+        }
+      }
       state.liveRecommendations.set(targetKey, merged);
       if (!deps.target || deps.target(state.live)?.key === targetKey) {
         deps.render?.("recommendation");
       }
-      if (merged.detailsPending && attempt + 1 < 2) {
-        scheduleRetry = true;
-      }
-    } catch (error) {
-      if (gameGeneration === Number(state.liveGameGeneration || 0) && error?.name !== "RequestCancelled") {
+    } catch (_) {
+      // 同局内无论网络失败还是被取消（含 RequestCancelled）均须收敛 pending；跨局已由 generation 隔离。
+      if (gameGeneration === Number(state.liveGameGeneration || 0)) {
         settlePending();
       }
     } finally {
-      flights.delete(flightKey);
-      if (scheduleRetry) {
-        setTimeout(() => {
-          if (gameGeneration === Number(state.liveGameGeneration || 0) && (!deps.target || deps.target(state.live)?.key === targetKey)) {
-            void supplementRecommendation(target, baseQuery, gameGeneration, deps, attempt + 1);
+      if (scheduleRetry && gameGeneration === Number(state.liveGameGeneration || 0)) {
+        flightEntry.timer = setTimeout(() => {
+          if (flights.get(flightKey) === flightEntry) flights.delete(flightKey);
+          if (gameGeneration !== Number(state.liveGameGeneration || 0)) return;
+          if (deps.target && deps.target(state.live)?.key !== targetKey) {
+            // 补齐重试期间玩家已切英雄：跳过请求并立即收敛旧英雄缓存，防止切回后永久卡住。
+            settlePending();
+            return;
           }
+          void supplementRecommendation(target, query, gameGeneration, deps, attempt + 1);
         }, 600);
+      } else if (flights.get(flightKey) === flightEntry) {
+        flights.delete(flightKey);
       }
     }
   }
