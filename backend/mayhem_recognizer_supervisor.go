@@ -660,6 +660,8 @@ func (s *MayhemRecognizerSupervisor) runLoop(ctx context.Context) {
 			clearBackoffTimer()
 			// 关闭设置或离开对局/换局时重置崩溃上限标记，使下次开启或新对局可重新启动。
 			s.mu.Lock()
+			wasRetrying := inst == nil && (s.state == MayhemRecognizerStateBackoff || s.state == MayhemRecognizerStateFailed)
+			overlayEmit := s.overlayEmit
 			if decision.Reason == "settings-disabled" || (decision.SessionKey != "" && decision.SessionKey != exhaustedKey) || decision.SessionKey == "" {
 				s.restartCount = 0
 				s.exhaustedKey = ""
@@ -667,6 +669,9 @@ func (s *MayhemRecognizerSupervisor) runLoop(ctx context.Context) {
 			s.mu.Unlock()
 			if inst != nil {
 				s.stopActiveProcess(decision.Reason)
+			} else if wasRetrying && overlayEmit && s.app != nil {
+				// 子进程崩溃退避或失败期间离局或关闭开关时，同样触发一次局内叠加窗销毁与缓存清理。
+				s.app.HideMayhemInGameOverlay(true)
 			}
 			s.setState(MayhemRecognizerStateOff)
 			return
