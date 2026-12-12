@@ -424,7 +424,7 @@ func TestR325W3T14InternalSwitchDefaultEndToEndCallbackToSSE(t *testing.T) {
 		t.Fatalf("expected hero loader called once and cached, got %d", heroLoadCalls.Load())
 	}
 
-	// 场景 2：点击槽 0 刷新 → 槽 0 立即清旧进入 loading，槽 1 自动接管推荐；复用缓存零额外查表。
+	// 场景 2：点击槽 0 刷新 → 槽 0 立即清旧进入 loading；按 D9 有任意槽为 loading 时整组不亮推荐角标，已识别槽 1 照常显示胜率与流派；复用缓存零额外查表。
 	writeEvent(MayhemRecognizerStateEvent{
 		Type:      MayhemMsgState,
 		Seq:       2,
@@ -450,19 +450,24 @@ func TestR325W3T14InternalSwitchDefaultEndToEndCallbackToSSE(t *testing.T) {
 	if ig2.Cards[0].WinRate != nil || ig2.Cards[0].Recommended || ig2.Cards[0].StyleFit != nil {
 		t.Fatalf("loading slot must clear all old fields: %+v", ig2.Cards[0])
 	}
-	if !ig2.Cards[1].Recommended {
-		t.Fatalf("slot 1 should become recommended during slot 0 reroll: %+v", ig2.Cards)
+	if ig2.Cards[1].WinRate == nil || math.Abs(*ig2.Cards[1].WinRate-0.529) > 1e-6 || ig2.Cards[1].StyleFit == nil {
+		t.Fatalf("ready slot 1 must keep stats & styleFit while slot 0 is loading: %+v", ig2.Cards[1])
+	}
+	for _, c := range ig2.Cards {
+		if c.Recommended {
+			t.Fatalf("D9: no card may show recommended while any slot is loading: %+v", ig2.Cards)
+		}
 	}
 	if heroLoadCalls.Load() != 1 {
 		t.Fatalf("reroll must reuse cached hero data, got %d loads", heroLoadCalls.Load())
 	}
 
-	// 场景 3：刷新完成槽 0 识别为虚幻武器（OP 56.4%）→ 推荐角标重算回槽 0。
+	// 场景 3：刷新完成槽 0 识别为虚幻武器（OP 56.4%）、槽 2 模拟刷新未识别 → 按 D9 含 unknown 槽时整组不亮推荐，已识别槽 0 照常出 OP 胜率。
 	writeEvent(MayhemRecognizerStateEvent{
 		Type:      MayhemMsgState,
 		Seq:       3,
 		Visible:   true,
-		Trigger:   MayhemTriggerUpdate,
+		Trigger:   MayhemTriggerReroll,
 		Round:     2,
 		Rarity:    MayhemRarityGold,
 		CardCount: 3,
@@ -480,8 +485,35 @@ func TestR325W3T14InternalSwitchDefaultEndToEndCallbackToSSE(t *testing.T) {
 	if err := json.Unmarshal([]byte(f3.Data), &ig3); err != nil {
 		t.Fatalf("unmarshal ig3 failed: %v", err)
 	}
-	if !ig3.Cards[0].Recommended || ig3.Cards[0].Tier != "OP" || ig3.Cards[1].Recommended || ig3.Cards[2].Status != MayhemSlotStatusUnknown {
-		t.Fatalf("ig3 cards mismatch: %+v", ig3.Cards)
+	if ig3.Cards[0].Recommended || ig3.Cards[0].Tier != "OP" || ig3.Cards[0].WinRate == nil || ig3.Cards[1].Recommended || ig3.Cards[2].Status != MayhemSlotStatusUnknown {
+		t.Fatalf("ig3 cards mismatch under D9 (unknown slot suppresses recommend badge): %+v", ig3.Cards)
+	}
+
+	// 场景 3b：槽 2 识别完成（全部槽 ready）→ 一次性点亮唯一推荐角标（槽 0 虚幻武器 OP 56.4%）。
+	writeEvent(MayhemRecognizerStateEvent{
+		Type:      MayhemMsgState,
+		Seq:       4,
+		Visible:   true,
+		Trigger:   MayhemTriggerUpdate,
+		Round:     2,
+		Rarity:    MayhemRarityGold,
+		CardCount: 3,
+		GameRect:  MayhemRecognizerRect{X: 0, Y: 0, W: 1920, H: 1080},
+		Slots: []MayhemRecognizerSlotState{
+			{Slot: 0, Status: MayhemSlotStatusReady, AugmentID: 1088},
+			{Slot: 1, Status: MayhemSlotStatusReady, AugmentID: 1068},
+			{Slot: 2, Status: MayhemSlotStatusReady, AugmentID: 1029},
+		},
+	})
+	f3b := waitR325T13SSEFrame(t, frames, 2*time.Second, func(f r325T13SSEFrame) bool {
+		return strings.Contains(f.Data, `"augmentId":1088`) && strings.Contains(f.Data, `"recommended":true`)
+	})
+	var ig3b MayhemOverlayInGameMessage
+	if err := json.Unmarshal([]byte(f3b.Data), &ig3b); err != nil {
+		t.Fatalf("unmarshal ig3b failed: %v", err)
+	}
+	if !ig3b.Cards[0].Recommended || ig3b.Cards[1].Recommended || ig3b.Cards[2].Recommended {
+		t.Fatalf("ig3b expected slot 0 recommended once all slots ready: %+v", ig3b.Cards)
 	}
 
 	// 场景 4：运行期关闭 recommendBadge 与 styleFitHint → 立即重推无推荐标、无流派契合。
@@ -524,6 +556,7 @@ func TestR325W3T14InternalSwitchDefaultEndToEndCallbackToSSE(t *testing.T) {
 	}
 
 	// 场景 6：离开对局（监管器判定离开对局停机）→ 回收子进程、清空英雄缓存并广播 hide(destroy:true)。
+	// 按 D10 规则 2，软隐藏后出现不在第 2 轮 deckIDs([1029,1068,1088]) 中的新卡 1099，推进至第 3 轮。
 	writeEvent(MayhemRecognizerStateEvent{
 		Type:      MayhemMsgState,
 		Seq:       5,
@@ -533,7 +566,7 @@ func TestR325W3T14InternalSwitchDefaultEndToEndCallbackToSSE(t *testing.T) {
 		Rarity:    MayhemRarityPrismatic,
 		CardCount: 3,
 		GameRect:  MayhemRecognizerRect{X: 0, Y: 0, W: 1920, H: 1080},
-		Slots:     []MayhemRecognizerSlotState{{Slot: 0, Status: MayhemSlotStatusReady, AugmentID: 1029}},
+		Slots:     []MayhemRecognizerSlotState{{Slot: 0, Status: MayhemSlotStatusReady, AugmentID: 1099}},
 	})
 	waitR325T13SSEFrame(t, frames, 2*time.Second, func(f r325T13SSEFrame) bool {
 		return strings.Contains(f.Data, `"round":3`)
@@ -681,7 +714,7 @@ func TestR325W3T14LocalAramkitFixtureEnrichmentAndWarmup(t *testing.T) {
 			Visible:   true,
 			Round:     2,
 			Rarity:    MayhemRarityGold,
-			CardCount: 3,
+			CardCount: 2,
 			GameRect:  MayhemRecognizerRect{X: 0, Y: 0, W: 1920, H: 1080},
 			Slots: []MayhemRecognizerSlotState{
 				{Slot: 0, Status: MayhemSlotStatusReady, AugmentID: 3086},
@@ -919,7 +952,7 @@ func TestR325T14bBackoffAndFailedExitCleansUpOverlayAndCache(t *testing.T) {
 				Trigger:   MayhemTriggerAppear,
 				Round:     2,
 				Rarity:    MayhemRarityGold,
-				CardCount: 3,
+				CardCount: 2,
 				GameRect:  MayhemRecognizerRect{X: 0, Y: 0, W: 1920, H: 1080},
 				Slots: []MayhemRecognizerSlotState{
 					{Slot: 0, Status: MayhemSlotStatusReady, AugmentID: 3086},

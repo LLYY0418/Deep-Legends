@@ -1,0 +1,70 @@
+{
+  "version": 1,
+  "description": "R327 T29 脱敏回放夹具：基于末局发条(ch=61)真实事件序列，不含任何账号/个人标识，用于验证 6 次收起再展开轮次与推荐结果逐字段锁定，以及真实下一轮正常前进。",
+  "gameIdHash": "679881e46d3ca8f2",
+  "championId": 61,
+  "patch": "16.24",
+  "championWinRate": 0.492,
+  "gameRect": { "x": 0, "y": 0, "w": 1920, "h": 1080 },
+  "augmentNames": {
+    "1347": "吵闹鬼",
+    "2018": "护盾专家",
+    "1087": "台风",
+    "3055": "终极循环往复",
+    "1056": "由心及物",
+    "1028": "侵蚀",
+    "1029": "尖端发明家",
+    "1068": "火上浇油",
+    "1088": "虚幻武器"
+  },
+  "stages": {
+    "1": {
+      "1347": { "tier": "C", "winRate": 0.440, "pickRate": 0.008, "stageRank": 98, "stageTotal": 111, "games": 84 },
+      "2018": { "tier": "A", "winRate": 0.506, "pickRate": 0.052, "stageRank": 21, "stageTotal": 111, "games": 1045 },
+      "1087": { "tier": "C", "winRate": 0.451, "pickRate": 0.011, "stageRank": 87, "stageTotal": 111, "games": 217 },
+      "3055": { "tier": "B", "winRate": 0.485, "pickRate": 0.064, "stageRank": 43, "stageTotal": 111, "games": 1271 },
+      "1056": { "tier": "B", "winRate": 0.489, "pickRate": 0.015, "stageRank": 36, "stageTotal": 111, "games": 291 },
+      "1028": { "tier": "C", "winRate": 0.462, "pickRate": 0.009, "stageRank": 74, "stageTotal": 111, "games": 186 }
+    },
+    "2": {
+      "3055": { "tier": "B", "winRate": 0.470, "pickRate": 0.068, "stageRank": 60, "stageTotal": 118, "games": 3394 },
+      "1056": { "tier": "A", "winRate": 0.528, "pickRate": 0.036, "stageRank": 9, "stageTotal": 118, "games": 729 },
+      "1028": { "tier": "B", "winRate": 0.481, "pickRate": 0.029, "stageRank": 48, "stageTotal": 118, "games": 520 },
+      "1029": { "tier": "S", "winRate": 0.552, "pickRate": 0.124, "stageRank": 2, "stageTotal": 118, "games": 4200 },
+      "1068": { "tier": "A", "winRate": 0.529, "pickRate": 0.068, "stageRank": 8, "stageTotal": 118, "games": 2840 },
+      "1088": { "tier": "OP", "winRate": 0.564, "pickRate": 0.093, "stageRank": 1, "stageTotal": 118, "games": 3915 }
+    },
+    "3": {
+      "3055": { "tier": "B", "winRate": 0.460, "pickRate": 0.061, "stageRank": 67, "stageTotal": 113, "games": 3100 },
+      "1056": { "tier": "B", "winRate": 0.477, "pickRate": 0.033, "stageRank": 54, "stageTotal": 113, "games": 738 }
+    },
+    "4": {
+      "3055": { "tier": "B", "winRate": 0.456, "pickRate": 0.059, "stageRank": 70, "stageTotal": 111, "games": 2950 },
+      "1056": { "tier": "A", "winRate": 0.497, "pickRate": 0.035, "stageRank": 29, "stageTotal": 111, "games": 762 }
+    }
+  },
+  "all": {
+    "3055": { "tier": "B", "winRate": 0.465, "pickRate": 0.062, "stageRank": 72, "stageTotal": 138, "games": 11000 },
+    "1056": { "tier": "A", "winRate": 0.501, "pickRate": 0.034, "stageRank": 26, "stageTotal": 138, "games": 2520 },
+    "1028": { "tier": "B", "winRate": 0.476, "pickRate": 0.025, "stageRank": 65, "stageTotal": 138, "games": 1953 }
+  },
+  "steps": [
+    { "offsetMs": 18200, "action": "appear", "rarity": "silver", "slots": [1347, 2018, 1087], "expectedRound": 1, "note": "初盘第1轮出现" },
+    { "offsetMs": 29600, "action": "reroll", "rerollSlot": 0, "rarity": "silver", "slots": [3055, 2018, 1087], "expectedRound": 1, "note": "槽0重随为3055终极循环往复" },
+    { "offsetMs": 31500, "action": "reroll", "rerollSlot": 2, "rarity": "silver", "slots": [3055, 2018, 1028], "failFirstOcrSlot": 2, "expectedRound": 1, "note": "槽2重随为1028侵蚀，首帧OCR失败后250ms自动重试恢复" },
+    { "offsetMs": 35000, "action": "reroll", "rerollSlot": 1, "rarity": "silver", "slots": [3055, 1056, 1028], "expectedRound": 1, "note": "槽1重随为1056由心及物，锁定本轮基准推荐" },
+    { "offsetMs": 44600, "action": "collapse", "expectedRound": 1, "note": "第1次收起" },
+    { "offsetMs": 58100, "action": "expand", "rarity": "silver", "slots": [3055, 1056, 1028], "expectedRound": 1, "note": "第1次展开（旧逻辑误增r=2）" },
+    { "offsetMs": 62400, "action": "collapse", "expectedRound": 1, "note": "第2次收起" },
+    { "offsetMs": 63900, "action": "expand", "rarity": "silver", "slots": [3055, 1056, 1028], "expectedRound": 1, "note": "第2次展开（旧逻辑误增r=3）" },
+    { "offsetMs": 65400, "action": "collapse", "expectedRound": 1, "note": "第3次收起" },
+    { "offsetMs": 66600, "action": "expand", "rarity": "silver", "slots": [3055, 1056, 1028], "expectedRound": 1, "note": "第3次展开（旧逻辑误增r=4）" },
+    { "offsetMs": 69500, "action": "collapse", "expectedRound": 1, "note": "第4次收起" },
+    { "offsetMs": 70100, "action": "flash_expand_collapse", "rarity": "silver", "slots": [3055, 1056, 1028], "expectedRound": 1, "note": "第4次后闪展开未落稳即收起（对应日志L1623，旧逻辑误增r=5）" },
+    { "offsetMs": 71900, "action": "expand", "rarity": "silver", "slots": [3055, 1056, 1028], "expectedRound": 1, "note": "第5次展开（旧逻辑误增r=6回退All）" },
+    { "offsetMs": 72900, "action": "collapse", "expectedRound": 1, "note": "第6次收起" },
+    { "offsetMs": 74000, "action": "expand", "rarity": "silver", "slots": [3055, 1056, 1028], "expectedRound": 1, "note": "第6次展开（对应图五，旧逻辑误增r=7；修复后必须仍为r=1且推荐结果逐字段一致）" },
+    { "offsetMs": 95000, "action": "collapse", "expectedRound": 1, "note": "玩家选定第1轮海克斯，面板关闭" },
+    { "offsetMs": 180000, "action": "expand", "rarity": "gold", "slots": [1029, 1068, 1088], "expectedRound": 2, "note": "真正第2轮不同三张卡出现，轮次正确推进到2并查Stage2" }
+  ]
+}

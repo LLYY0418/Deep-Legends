@@ -49,7 +49,7 @@ const (
 	defaultMayhemSupervisorRoundDiagMaxPerMin  = 60
 	defaultMayhemSupervisorProtocolErrInterval = 10 * time.Second
 	defaultMayhemSupervisorSessionCacheTTL     = 5 * time.Second
-	defaultMayhemSupervisorMaxLCUIconFetch     = 24
+	defaultMayhemSupervisorMaxLCUIconFetch     = 64
 	defaultMayhemSupervisorMaxDiagStringBytes  = 128
 )
 
@@ -1105,7 +1105,21 @@ func (s *MayhemRecognizerSupervisor) handleSubprocessTitleCache(ev MayhemRecogni
 	if !s.titleCacheLoaded {
 		s.loadTitleCacheLocked()
 	}
-	s.titleCache.ImportEntries(ev.Entries, ev.Replace)
+	// 过滤掉斗魂竞技场（ID < 1000）的脏条目，防止子进程异常数据写入持久化缓存。
+	filtered := make([]MayhemTitleCacheEntry, 0, len(ev.Entries))
+	for _, entry := range ev.Entries {
+		if entry.AugmentID >= mayhemMinAugmentID {
+			filtered = append(filtered, entry)
+		}
+	}
+	if !ev.Replace && len(filtered) == 0 {
+		return
+	}
+	s.titleCache.ImportEntries(filtered, ev.Replace)
+	s.persistTitleCacheLocked()
+}
+
+func (s *MayhemRecognizerSupervisor) persistTitleCacheLocked() {
 	if s.app == nil || s.app.storage == nil {
 		return
 	}
@@ -1139,7 +1153,25 @@ func (s *MayhemRecognizerSupervisor) loadTitleCacheLocked() {
 	if err != nil || len(raw) == 0 {
 		return
 	}
-	_ = s.titleCache.UnmarshalJSON(raw)
+	// 检测历史磁盘缓存中是否存在 ID < 1000 的斗魂竞技场脏条目；
+	// UnmarshalJSON -> ImportEntries 会自动过滤丢弃脏条目，发现脏条目时立即重写清洗磁盘文件。
+	hasLegacyDirty := false
+	if len(raw) <= MayhemTitleCacheMaxBytes {
+		var payload struct {
+			Entries []MayhemTitleCacheEntry `json:"entries"`
+		}
+		if json.Unmarshal(raw, &payload) == nil {
+			for _, e := range payload.Entries {
+				if e.AugmentID < mayhemMinAugmentID {
+					hasLegacyDirty = true
+					break
+				}
+			}
+		}
+	}
+	if err := s.titleCache.UnmarshalJSON(raw); err == nil && hasLegacyDirty {
+		s.persistTitleCacheLocked()
+	}
 }
 
 // marshalBoundedMayhemTitleCache 序列化标题指纹缓存并保证字节数严格 ≤ 128 KiB（超限时淘汰最旧条目）。
@@ -1619,49 +1651,22 @@ func (s *MayhemRecognizerSupervisor) buildMemoryCatalog(ctx context.Context) []M
 	s.catalogMu.Unlock()
 
 	entries := BuildBundledMayhemCatalog()
-	indexByID := make(map[int64]int, len(entries))
-	for i, e := range entries {
-		indexByID[e.ID] = i
-	}
 
-	// 若 LCU 已连接，仅补充新版本新增或缺失图标向量的海克斯条目，限时防阻塞，失败静默沿用内置库。
+	// 若 LCU 已连接，仅补充海斗命名空间（ID >= 1000）的新增或缺失图标向量条目，过滤斗魂竞技场旧条目避免同名冲突与配额耗尽。
 	if client != nil {
 		if lcuAugs, err := loadGameplayAugmentsFromClient(client); err == nil && len(lcuAugs) > 0 {
-			fetchedIcons := 0
-			iconDeadline := time.Now().Add(1500 * time.Millisecond)
-			for _, aug := range lcuAugs {
-				if aug.ID <= 0 || strings.TrimSpace(aug.Name) == "" {
-					continue
-				}
-				idx, exists := indexByID[aug.ID]
-				if !exists {
-					entry := MayhemCatalogEntry{
-						ID:     aug.ID,
-						Name:   strings.TrimSpace(aug.Name),
-						Rarity: NormalizeMayhemRarity(aug.Rarity),
+			iconDeadline := time.Now().Add(2500 * time.Millisecond)
+			entries = mergeLCUMayhemCatalog(
+				entries,
+				lcuAugs,
+				defaultMayhemSupervisorMaxLCUIconFetch,
+				func(primary, fallback string) ([]byte, bool) {
+					if !time.Now().Before(iconDeadline) || ctx.Err() != nil {
+						return nil, false
 					}
-					if fetchedIcons < defaultMayhemSupervisorMaxLCUIconFetch && time.Now().Before(iconDeadline) && ctx.Err() == nil {
-						if vec, ok := fetchMayhemIconVecFromLCU(client, aug.IconPath, aug.FallbackIconPath); ok {
-							entry.IconVec = vec
-							fetchedIcons++
-						}
-					}
-					indexByID[aug.ID] = len(entries)
-					entries = append(entries, entry)
-					continue
-				}
-				if entries[idx].Rarity == MayhemRarityUnknown {
-					if norm := NormalizeMayhemRarity(aug.Rarity); norm != MayhemRarityUnknown {
-						entries[idx].Rarity = norm
-					}
-				}
-				if len(entries[idx].IconVec) == 0 && fetchedIcons < defaultMayhemSupervisorMaxLCUIconFetch && time.Now().Before(iconDeadline) && ctx.Err() == nil {
-					if vec, ok := fetchMayhemIconVecFromLCU(client, aug.IconPath, aug.FallbackIconPath); ok {
-						entries[idx].IconVec = vec
-						fetchedIcons++
-					}
-				}
-			}
+					return fetchMayhemIconVecFromLCU(client, primary, fallback)
+				},
+			)
 		}
 	}
 
@@ -1669,6 +1674,58 @@ func (s *MayhemRecognizerSupervisor) buildMemoryCatalog(ctx context.Context) []M
 	s.catalogClient = client
 	s.catalogEntries = cloneMayhemCatalogEntries(entries)
 	s.catalogMu.Unlock()
+	return entries
+}
+
+// mergeLCUMayhemCatalog 将 LCU cherry-augments 合并到内置海斗词典：
+// 1) 严格过滤 ID < 1000 的斗魂竞技场（Arena）旧海克斯，防止制造同名冲突及吃光图标配额；
+// 2) 在 maxIconFetch 配额内优先为缺图标的海斗条目（含 3000+ 新增海斗海克斯）拉取图标向量。
+func mergeLCUMayhemCatalog(
+	bundled []MayhemCatalogEntry,
+	lcuAugs []gameplayAugment,
+	maxIconFetch int,
+	fetchIcon func(primary, fallback string) ([]byte, bool),
+) []MayhemCatalogEntry {
+	entries := cloneMayhemCatalogEntries(bundled)
+	indexByID := make(map[int64]int, len(entries))
+	for i, e := range entries {
+		indexByID[e.ID] = i
+	}
+	fetchedIcons := 0
+	for _, aug := range lcuAugs {
+		// 海斗海克斯 ID 全部 >= 1000；ID < 1000 属于斗魂竞技场，存在大量同名同图双胞胎，严禁混入。
+		if aug.ID < mayhemMinAugmentID || strings.TrimSpace(aug.Name) == "" {
+			continue
+		}
+		idx, exists := indexByID[aug.ID]
+		if !exists {
+			entry := MayhemCatalogEntry{
+				ID:     aug.ID,
+				Name:   strings.TrimSpace(aug.Name),
+				Rarity: NormalizeMayhemRarity(aug.Rarity),
+			}
+			if fetchIcon != nil && fetchedIcons < maxIconFetch {
+				if vec, ok := fetchIcon(aug.IconPath, aug.FallbackIconPath); ok {
+					entry.IconVec = vec
+					fetchedIcons++
+				}
+			}
+			indexByID[aug.ID] = len(entries)
+			entries = append(entries, entry)
+			continue
+		}
+		if entries[idx].Rarity == MayhemRarityUnknown {
+			if norm := NormalizeMayhemRarity(aug.Rarity); norm != MayhemRarityUnknown {
+				entries[idx].Rarity = norm
+			}
+		}
+		if len(entries[idx].IconVec) == 0 && fetchIcon != nil && fetchedIcons < maxIconFetch {
+			if vec, ok := fetchIcon(aug.IconPath, aug.FallbackIconPath); ok {
+				entries[idx].IconVec = vec
+				fetchedIcons++
+			}
+		}
+	}
 	return entries
 }
 

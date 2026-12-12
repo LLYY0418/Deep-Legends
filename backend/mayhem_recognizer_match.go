@@ -39,6 +39,18 @@ type MayhemTitleOCR interface {
 	RecognizeTitle(view MayhemPixelView, rect image.Rectangle) (MayhemOCRResult, error)
 }
 
+// MayhemBinarizedTitleOCR 为支持白底黑字高对比二值化变体的可选 OCR 扩展接口。
+// 原图 OCR 未命中词典时由 RecognizeSlot 按需兜底调用，兼容仅实现 MayhemTitleOCR 的离线测试桩。
+type MayhemBinarizedTitleOCR interface {
+	RecognizeTitleBinarized(view MayhemPixelView, rect image.Rectangle) (MayhemOCRResult, error)
+}
+
+const (
+	mayhemWinRTOCRPaddingPx   = 16
+	mayhemWinRTOCRMinHeightPx = 44
+	mayhemMinAugmentID        = 1000
+)
+
 // NormalizeMayhemRarity 将 LCU/内置目录/协议中的稀有度字符串统一为 silver/gold/prismatic/unknown。
 func NormalizeMayhemRarity(raw string) string {
 	s := strings.ToLower(strings.TrimSpace(raw))
@@ -768,11 +780,12 @@ func ComputeMayhemTitleFingerprint(view MayhemPixelView, rect image.Rectangle) M
 }
 
 type mayhemTitleCacheItem struct {
-	fp        MayhemTitleFingerprint
-	hexKey    string
-	augmentID int64
-	rarity    string
-	lastUsed  uint64
+	fp          MayhemTitleFingerprint
+	hexKey      string
+	augmentID   int64
+	rarity      string
+	lastUsed    uint64
+	sessionOnly bool // 仅内存会话级去重条目，不导出落盘以保持磁盘指纹库高纯度
 }
 
 // MayhemTitleCache 为有界 LRU 标题指纹缓存（上限 512 条 / 128 KiB），仅内存维护与 JSON 序列化，不直接操作磁盘。
@@ -801,9 +814,9 @@ func (c *MayhemTitleCache) Len() int {
 	return len(c.items)
 }
 
-// Put 写入或更新一条标题指纹到海克斯 ID 的映射，超上限时按 LRU 淘汰最久未用项。
+// Put 写入或更新一条标题指纹到海克斯 ID 的映射（可持久化，拒绝 ID < 1000 的非海斗条目），超上限时按 LRU 淘汰最久未用项。
 func (c *MayhemTitleCache) Put(fp MayhemTitleFingerprint, augmentID int64, rarity string) {
-	if !fp.Valid || augmentID <= 0 {
+	if !fp.Valid || augmentID < mayhemMinAugmentID {
 		return
 	}
 	hexKey := fp.Hex()
@@ -811,17 +824,34 @@ func (c *MayhemTitleCache) Put(fp MayhemTitleFingerprint, augmentID int64, rarit
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.putLocked(fp, hexKey, augmentID, rarity)
+	c.putLocked(fp, hexKey, augmentID, rarity, false)
 }
 
-func (c *MayhemTitleCache) putLocked(fp MayhemTitleFingerprint, hexKey string, augmentID int64, rarity string) {
+// PutSession 写入仅在当前进程内存生效的会话级标题去重映射（拒绝 ID < 1000 的非海斗条目），不随 ExportEntries/MarshalJSON 落盘。
+func (c *MayhemTitleCache) PutSession(fp MayhemTitleFingerprint, augmentID int64, rarity string) {
+	if !fp.Valid || augmentID < mayhemMinAugmentID {
+		return
+	}
+	hexKey := fp.Hex()
+	rarity = NormalizeMayhemRarity(rarity)
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.putLocked(fp, hexKey, augmentID, rarity, true)
+}
+
+func (c *MayhemTitleCache) putLocked(fp MayhemTitleFingerprint, hexKey string, augmentID int64, rarity string, sessionOnly bool) {
 	c.clock++
 	for i := range c.items {
 		if c.items[i].hexKey == hexKey {
+			keepPersistent := !c.items[i].sessionOnly && c.items[i].augmentID == augmentID
 			c.items[i].augmentID = augmentID
 			c.items[i].rarity = rarity
 			c.items[i].fp = fp
 			c.items[i].lastUsed = c.clock
+			if !keepPersistent {
+				c.items[i].sessionOnly = sessionOnly
+			}
 			return
 		}
 	}
@@ -833,20 +863,22 @@ func (c *MayhemTitleCache) putLocked(fp MayhemTitleFingerprint, hexKey string, a
 			}
 		}
 		c.items[evictIdx] = mayhemTitleCacheItem{
-			fp:        fp,
-			hexKey:    hexKey,
-			augmentID: augmentID,
-			rarity:    rarity,
-			lastUsed:  c.clock,
+			fp:          fp,
+			hexKey:      hexKey,
+			augmentID:   augmentID,
+			rarity:      rarity,
+			lastUsed:    c.clock,
+			sessionOnly: sessionOnly,
 		}
 		return
 	}
 	c.items = append(c.items, mayhemTitleCacheItem{
-		fp:        fp,
-		hexKey:    hexKey,
-		augmentID: augmentID,
-		rarity:    rarity,
-		lastUsed:  c.clock,
+		fp:          fp,
+		hexKey:      hexKey,
+		augmentID:   augmentID,
+		rarity:      rarity,
+		lastUsed:    c.clock,
+		sessionOnly: sessionOnly,
 	})
 }
 
@@ -888,6 +920,10 @@ func (c *MayhemTitleCache) Lookup(
 	secondOtherDist := 256
 	for i := range c.items {
 		it := &c.items[i]
+		// 过滤历史或异常残留的斗魂竞技场（ID < 1000）条目，防止无 allowedIDs 补查误命中脏数据。
+		if it.augmentID < mayhemMinAugmentID {
+			continue
+		}
 		if !allowed(it.augmentID) {
 			continue
 		}
@@ -928,23 +964,26 @@ func (c *MayhemTitleCache) Lookup(
 	return c.items[bestIdx].augmentID, conf, true
 }
 
-// ExportEntries 导出当前缓存条目，供协议下发或主后端持久化。
+// ExportEntries 导出当前可持久化缓存条目（跳过会话级临时条目与 ID < 1000 的非海斗条目），供协议下发或主后端落盘。
 func (c *MayhemTitleCache) ExportEntries() []MayhemTitleCacheEntry {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	out := make([]MayhemTitleCacheEntry, len(c.items))
-	for i, it := range c.items {
-		out[i] = MayhemTitleCacheEntry{
+	out := make([]MayhemTitleCacheEntry, 0, len(c.items))
+	for _, it := range c.items {
+		if it.sessionOnly || it.augmentID < mayhemMinAugmentID {
+			continue
+		}
+		out = append(out, MayhemTitleCacheEntry{
 			Fingerprint: it.hexKey,
 			AspectQ:     it.fp.AspectQ,
 			AugmentID:   it.augmentID,
 			Rarity:      it.rarity,
-		}
+		})
 	}
 	return out
 }
 
-// ImportEntries 批量导入标题指纹条目（忽略非法条目并受 maxSize 上限保护，单次持锁原子生效）。
+// ImportEntries 批量导入标题指纹条目（忽略非法条目与 ID < 1000 的非海斗脏条目，并受 maxSize 上限保护，单次持锁原子生效）。
 func (c *MayhemTitleCache) ImportEntries(entries []MayhemTitleCacheEntry, replace bool) {
 	type parsedEntry struct {
 		fp        MayhemTitleFingerprint
@@ -955,7 +994,7 @@ func (c *MayhemTitleCache) ImportEntries(entries []MayhemTitleCacheEntry, replac
 	parsed := make([]parsedEntry, 0, len(entries))
 	for _, e := range entries {
 		fp, ok := ParseMayhemTitleFingerprintHex(e.Fingerprint, e.AspectQ)
-		if !ok || e.AugmentID <= 0 {
+		if !ok || e.AugmentID < mayhemMinAugmentID {
 			continue
 		}
 		parsed = append(parsed, parsedEntry{
@@ -971,7 +1010,7 @@ func (c *MayhemTitleCache) ImportEntries(entries []MayhemTitleCacheEntry, replac
 		c.items = c.items[:0]
 	}
 	for _, p := range parsed {
-		c.putLocked(p.fp, p.hexKey, p.augmentID, p.rarity)
+		c.putLocked(p.fp, p.hexKey, p.augmentID, p.rarity, false)
 	}
 }
 
@@ -1133,28 +1172,55 @@ func (m *MayhemCatalogMatcher) MatchOCRText(
 
 	var bestScore, secondScore float64
 	var bestCand MayhemMatchCandidate
+	var bestNormName string
 	var bestTextSim float64
 
+	// 同名同分时优先海斗命名空间（ID >= 1000），避免残留 Arena 同名项抢占或抵消 margin。
+	preferSameName := func(curID, prevID int64) bool {
+		return curID >= mayhemMinAugmentID && prevID < mayhemMinAugmentID
+	}
+
 	if len(iconCandidates) > 0 {
+		type scoredIconCand struct {
+			cand     MayhemMatchCandidate
+			normName string
+			score    float64
+			sim      float64
+		}
+		scored := make([]scoredIconCand, 0, len(iconCandidates))
 		for _, ic := range iconCandidates {
 			idx, ok := m.byID[ic.AugmentID]
 			if !ok {
 				continue
 			}
-			sim := MayhemNameSimilarity(norm, m.templates[idx].normName)
+			tpl := &m.templates[idx]
+			sim := MayhemNameSimilarity(norm, tpl.normName)
 			fused := 0.35*clamp01(ic.Score) + 0.65*sim
-			if fused > bestScore {
-				secondScore = bestScore
-				bestScore = fused
-				bestCand = MayhemMatchCandidate{
+			sc := scoredIconCand{
+				cand: MayhemMatchCandidate{
 					AugmentID: ic.AugmentID,
-					Name:      m.templates[idx].name,
-					Rarity:    m.templates[idx].rarity,
+					Name:      tpl.name,
+					Rarity:    tpl.rarity,
 					Score:     fused,
-				}
+				},
+				normName: tpl.normName,
+				score:    fused,
+				sim:      sim,
+			}
+			scored = append(scored, sc)
+			if fused > bestScore+1e-9 || (bestCand.AugmentID > 0 && math.Abs(fused-bestScore) <= 1e-9 && tpl.normName == bestNormName && preferSameName(ic.AugmentID, bestCand.AugmentID)) {
+				bestScore = fused
+				bestCand = sc.cand
+				bestNormName = tpl.normName
 				bestTextSim = sim
-			} else if fused > secondScore {
-				secondScore = fused
+			}
+		}
+		for _, sc := range scored {
+			if sc.normName == bestNormName {
+				continue
+			}
+			if sc.score > secondScore {
+				secondScore = sc.score
 			}
 		}
 		if bestTextSim >= m.cfg.OCRCandidateMinSim {
@@ -1163,17 +1229,17 @@ func (m *MayhemCatalogMatcher) MatchOCRText(
 	}
 
 	// 兜底：在同稀有度（或全词典）中检索，兼容 LCU 图标未收录或新版新海克斯。
-	bestScore, secondScore, bestTextSim = 0, 0, 0
-	bestCand = MayhemMatchCandidate{}
 	scanPool := func(filterRarity string) {
+		bestScore, secondScore, bestTextSim = 0, 0, 0
+		bestCand = MayhemMatchCandidate{}
+		bestNormName = ""
 		for i := range m.templates {
 			tpl := &m.templates[i]
 			if filterRarity != MayhemRarityUnknown && tpl.rarity != MayhemRarityUnknown && tpl.rarity != filterRarity {
 				continue
 			}
 			sim := MayhemNameSimilarity(norm, tpl.normName)
-			if sim > bestScore {
-				secondScore = bestScore
+			if sim > bestScore+1e-9 || (bestCand.AugmentID > 0 && math.Abs(sim-bestScore) <= 1e-9 && tpl.normName == bestNormName && preferSameName(tpl.id, bestCand.AugmentID)) {
 				bestScore = sim
 				bestCand = MayhemMatchCandidate{
 					AugmentID: tpl.id,
@@ -1181,16 +1247,29 @@ func (m *MayhemCatalogMatcher) MatchOCRText(
 					Rarity:    tpl.rarity,
 					Score:     sim,
 				}
+				bestNormName = tpl.normName
 				bestTextSim = sim
-			} else if sim > secondScore {
+			}
+		}
+		if bestCand.AugmentID == 0 {
+			return
+		}
+		for i := range m.templates {
+			tpl := &m.templates[i]
+			if filterRarity != MayhemRarityUnknown && tpl.rarity != MayhemRarityUnknown && tpl.rarity != filterRarity {
+				continue
+			}
+			if tpl.normName == bestNormName {
+				continue
+			}
+			sim := MayhemNameSimilarity(norm, tpl.normName)
+			if sim > secondScore {
 				secondScore = sim
 			}
 		}
 	}
 	scanPool(rarity)
 	if bestTextSim < m.cfg.OCRGlobalMinSim && rarity != MayhemRarityUnknown {
-		bestScore, secondScore, bestTextSim = 0, 0, 0
-		bestCand = MayhemMatchCandidate{}
 		scanPool(MayhemRarityUnknown)
 	}
 	return bestCand, bestScore - secondScore, bestTextSim
@@ -1205,7 +1284,19 @@ type MayhemSlotRecognitionResult struct {
 	TooltipBlocked    bool
 	TitleFP           MayhemTitleFingerprint
 	LearnedTitleCache *MayhemTitleCacheEntry // 本次 OCR 高置信命中新学到的标题指纹条目，供回传主后端落盘
+	OCRCalls          int                    // 本次识别实际触发的 OCR 调用次数（原图 + 二值化）
+	BinarizedCalled   bool                   // 本次识别是否实际调用了白底黑字二值化 OCR（用于单帧预算控制）
+	BinarizedTried    bool                   // 本次识别是否已完成一次无报错的二值化 OCR（超时或报错时保持 false）
 }
+
+// mayhemOCRStrategy 控制 RecognizeSlot 在第 3 层 OCR 阶段的调用模式，避免静止帧重试与多槽并发失败时单帧叠加过多 OCR 耗时。
+type mayhemOCRStrategy uint8
+
+const (
+	mayhemOCRStrategyRawThenBinarized mayhemOCRStrategy = iota // 先原图 OCR，未命中时再兜底二值化 OCR
+	mayhemOCRStrategyRawOnly                                   // 仅调用原图 OCR（单次调用）
+	mayhemOCRStrategyBinarizedOnly                             // 仅调用二值化 OCR（不支持时退回单次原图 OCR）
+)
 
 // RecognizeSlot 对单张卡片执行完整三层融合识别：
 // 1) 图标比对（抗 Tooltip 遮挡，唯一时直接锁定）；
@@ -1218,6 +1309,18 @@ func (m *MayhemCatalogMatcher) RecognizeSlot(
 	tooltipBlocked bool,
 	cache *MayhemTitleCache,
 	ocr MayhemTitleOCR,
+) MayhemSlotRecognitionResult {
+	return m.recognizeSlotWithOCRStrategy(view, slot, rarity, tooltipBlocked, cache, ocr, mayhemOCRStrategyRawThenBinarized)
+}
+
+func (m *MayhemCatalogMatcher) recognizeSlotWithOCRStrategy(
+	view MayhemPixelView,
+	slot MayhemCardLayout,
+	rarity string,
+	tooltipBlocked bool,
+	cache *MayhemTitleCache,
+	ocr MayhemTitleOCR,
+	ocrStrategy mayhemOCRStrategy,
 ) MayhemSlotRecognitionResult {
 	var res MayhemSlotRecognitionResult
 	res.Status = MayhemSlotStatusUnknown
@@ -1258,21 +1361,36 @@ func (m *MayhemCatalogMatcher) RecognizeSlot(
 		}
 	}
 
-	// 第 2 层：标题指纹缓存查表（<1ms）。
+	// 第 2 层：标题指纹缓存查表（<1ms），仅接受海斗命名空间 ID >= 1000。
 	if cache != nil && fp.Valid {
-		if id, conf, hit := cache.Lookup(fp, rarity, allowedIDs, m.cfg.TitleCacheMaxHamming, m.cfg.TitleCacheMaxAspectD); hit {
+		if id, conf, hit := cache.Lookup(fp, rarity, allowedIDs, m.cfg.TitleCacheMaxHamming, m.cfg.TitleCacheMaxAspectD); hit && id >= mayhemMinAugmentID {
 			res.Status = MayhemSlotStatusReady
 			res.AugmentID = id
 			res.Method = MayhemMethodCache
 			res.Confidence = roundConfidence(conf)
 			return res
 		}
+		// 若受图标候选集约束未命中，对缺图标模板（如 3000+ 新海斗）或英雄专属技能图标场景，
+		// 用更严格的低汉明距与宽高比门槛补查一次无 allowedIDs 约束的缓存，防止重复回落 OCR；严拒 ID < 1000 脏条目。
+		if len(allowedIDs) > 0 {
+			strictHamming := mayhemMinInt(16, m.cfg.TitleCacheMaxHamming)
+			strictAspect := mayhemMinInt(2, m.cfg.TitleCacheMaxAspectD)
+			if id, conf, hit := cache.Lookup(fp, rarity, nil, strictHamming, strictAspect); hit && id >= mayhemMinAugmentID {
+				res.Status = MayhemSlotStatusReady
+				res.AugmentID = id
+				res.Method = MayhemMethodCache
+				res.Confidence = roundConfidence(conf)
+				return res
+			}
+		}
 	}
 
-	// 第 3 层：按需调用标题 OCR 并与图标候选融合匹配。
+	// 第 3 层：按需调用标题 OCR 并与图标候选融合匹配；根据 ocrStrategy 控制原图与二值化调用次数以守住单帧耗时预算。
 	if ocr != nil && ocr.Available() {
-		ocrOut, err := ocr.RecognizeTitle(view, slot.TitleRect)
-		if err == nil && strings.TrimSpace(ocrOut.Text) != "" {
+		tryOCR := func(ocrOut MayhemOCRResult, err error) bool {
+			if err != nil || strings.TrimSpace(ocrOut.Text) == "" {
+				return false
+			}
 			cand, margin, textSim := m.MatchOCRText(ocrOut.Text, rarity, iconRes.Candidates)
 			ocrConf := ocrOut.Confidence
 			if ocrConf <= 0 || ocrConf > 1 {
@@ -1291,15 +1409,18 @@ func (m *MayhemCatalogMatcher) RecognizeSlot(
 			} else {
 				qualified = textSim >= m.cfg.OCRGlobalMinSim && (margin >= m.cfg.OCRMinMargin || textSim >= 0.92)
 			}
-			if qualified && cand.AugmentID > 0 {
-				finalConf := clamp01(cand.Score * (0.75 + 0.25*ocrConf))
-				res.Status = MayhemSlotStatusReady
-				res.AugmentID = cand.AugmentID
-				res.Method = MayhemMethodOCR
-				res.Confidence = roundConfidence(finalConf)
-				// 高置信度 OCR 命中且无 Tooltip 遮挡时回写标题指纹缓存，并导出条目供主后端经 writeLocalStoreFile 落盘。
-				if fp.Valid && textSim >= m.cfg.TitleCacheWriteMin {
-					normRarity := NormalizeMayhemRarity(rarity)
+			if !qualified || cand.AugmentID < mayhemMinAugmentID {
+				return false
+			}
+			finalConf := clamp01(cand.Score * (0.75 + 0.25*ocrConf))
+			res.Status = MayhemSlotStatusReady
+			res.AugmentID = cand.AugmentID
+			res.Method = MayhemMethodOCR
+			res.Confidence = roundConfidence(finalConf)
+			if fp.Valid {
+				normRarity := NormalizeMayhemRarity(rarity)
+				if textSim >= m.cfg.TitleCacheWriteMin {
+					// 高置信度 OCR 命中且无 Tooltip 遮挡时回写标题指纹缓存，并导出条目供主后端经 writeLocalStoreFile 落盘。
 					if cache != nil {
 						cache.Put(fp, cand.AugmentID, normRarity)
 					}
@@ -1310,14 +1431,356 @@ func (m *MayhemCatalogMatcher) RecognizeSlot(
 						Rarity:      normRarity,
 					}
 					res.LearnedTitleCache = &entry
+				} else if cache != nil {
+					// 通过候选集门槛但低于落盘阈值时，仅写入会话级内存去重缓存，避免重复调用 OCR 且不污染落盘缓存。
+					cache.PutSession(fp, cand.AugmentID, normRarity)
 				}
+			}
+			return true
+		}
+
+		switch ocrStrategy {
+		case mayhemOCRStrategyBinarizedOnly:
+			if binOCR, ok := ocr.(MayhemBinarizedTitleOCR); ok {
+				res.OCRCalls++
+				res.BinarizedCalled = true
+				binOut, binErr := binOCR.RecognizeTitleBinarized(view, slot.TitleRect)
+				if binErr == nil {
+					res.BinarizedTried = true
+				}
+				if tryOCR(binOut, binErr) {
+					return res
+				}
+				break
+			}
+			res.OCRCalls++
+			ocrOut, err := ocr.RecognizeTitle(view, slot.TitleRect)
+			if tryOCR(ocrOut, err) {
 				return res
+			}
+		case mayhemOCRStrategyRawOnly:
+			res.OCRCalls++
+			ocrOut, err := ocr.RecognizeTitle(view, slot.TitleRect)
+			if tryOCR(ocrOut, err) {
+				return res
+			}
+		default:
+			res.OCRCalls++
+			ocrOut, err := ocr.RecognizeTitle(view, slot.TitleRect)
+			if tryOCR(ocrOut, err) {
+				return res
+			}
+			if binOCR, ok := ocr.(MayhemBinarizedTitleOCR); ok {
+				res.OCRCalls++
+				res.BinarizedCalled = true
+				binOut, binErr := binOCR.RecognizeTitleBinarized(view, slot.TitleRect)
+				if binErr == nil {
+					res.BinarizedTried = true
+				}
+				if tryOCR(binOut, binErr) {
+					return res
+				}
 			}
 		}
 	}
 
 	// 所有层级均未达标：明确降级为 unknown，绝不猜测或沿用旧海克斯。
 	return res
+}
+
+type mayhemOCRTitleStats struct {
+	bg        float64
+	maxL      float64
+	thrLo     float64
+	thrHi     float64
+	hasBright bool
+	tight     image.Rectangle
+	tightOK   bool
+	shortWord bool
+}
+
+// analyzeMayhemOCRTitleStats 提取标题条背景/亮字亮度统计与居中亮字紧包围盒，用于 2 字短词放大与白底黑字二值化。
+func analyzeMayhemOCRTitleStats(view MayhemPixelView, r image.Rectangle) mayhemOCRTitleStats {
+	var st mayhemOCRTitleStats
+	w, h := r.Dx(), r.Dy()
+	if w < 8 || h < 6 || view.Empty() {
+		return st
+	}
+	var samples [256]float64
+	sCount := 0
+	maxL := 0.0
+	stepX := mayhemMaxInt(1, w/32)
+	stepY := mayhemMaxInt(1, h/8)
+	for y := r.Min.Y; y < r.Max.Y && sCount < len(samples); y += stepY {
+		for x := r.Min.X; x < r.Max.X && sCount < len(samples); x += stepX {
+			l := view.pixelLumaInline(x, y)
+			samples[sCount] = l
+			sCount++
+			if l > maxL {
+				maxL = l
+			}
+		}
+	}
+	if sCount < 8 {
+		return st
+	}
+	insertionSortFloat64(samples[:sCount])
+	bg := samples[sCount/7]
+	st.bg = bg
+	st.maxL = maxL
+	if maxL-bg < 45.0 {
+		return st
+	}
+	st.hasBright = true
+	st.thrHi = bg + math.Max(42.0, 0.40*(maxL-bg))
+	st.thrLo = bg + math.Max(18.0, 0.20*(maxL-bg))
+
+	// 定位亮字紧包围盒（从水平中线向外连通扩展，自动切掉两侧卡片边框与离群噪点）。
+	var colCnt [1024]uint16
+	colStep := 1
+	if w > len(colCnt) {
+		colStep = (w + len(colCnt) - 1) / len(colCnt)
+	}
+	numCols := (w + colStep - 1) / colStep
+	for y := r.Min.Y; y < r.Max.Y; y++ {
+		for cx := 0; cx < numCols; cx++ {
+			x := r.Min.X + cx*colStep
+			if view.pixelLumaInline(x, y) >= st.thrHi {
+				colCnt[cx]++
+			}
+		}
+	}
+	minColPixels := uint16(2)
+	if h < 14 {
+		minColPixels = 1
+	}
+	maxGapCols := mayhemMaxInt(4, mayhemRoundInt(0.75*float64(h)/float64(colStep)))
+	mid := numCols / 2
+	seed := -1
+	for d := 0; d <= numCols/3; d++ {
+		if mid+d < numCols && colCnt[mid+d] >= minColPixels {
+			seed = mid + d
+			break
+		}
+		if mid-d >= 0 && colCnt[mid-d] >= minColPixels {
+			seed = mid - d
+			break
+		}
+	}
+	if seed < 0 {
+		return st
+	}
+	minC, maxC := seed, seed
+	gap := 0
+	for cx := seed - 1; cx >= 0; cx-- {
+		if colCnt[cx] >= minColPixels {
+			minC = cx
+			gap = 0
+		} else {
+			gap++
+			if gap > maxGapCols {
+				break
+			}
+		}
+	}
+	gap = 0
+	for cx := seed + 1; cx < numCols; cx++ {
+		if colCnt[cx] >= minColPixels {
+			maxC = cx
+			gap = 0
+		} else {
+			gap++
+			if gap > maxGapCols {
+				break
+			}
+		}
+	}
+	minX := r.Min.X + minC*colStep
+	maxX := mayhemMinInt(r.Max.X-1, r.Min.X+(maxC+1)*colStep-1)
+	minY, maxY := r.Max.Y, r.Min.Y
+	for y := r.Min.Y; y < r.Max.Y; y++ {
+		cnt := 0
+		for x := minX; x <= maxX; x++ {
+			if view.pixelLumaInline(x, y) >= st.thrHi {
+				cnt++
+			}
+		}
+		if cnt >= int(minColPixels) {
+			if y < minY {
+				minY = y
+			}
+			if y > maxY {
+				maxY = y
+			}
+		}
+	}
+	if maxX > minX+4 && maxY > minY+3 {
+		st.tight = image.Rect(minX, minY, maxX+1, maxY+1)
+		st.tightOK = true
+		// 2 字短标题宽高比通常在 1.8~2.8，<= 3.2 视为短词以启用 2x 放大。
+		st.shortWord = float64(st.tight.Dx()) <= float64(st.tight.Dy())*3.2
+	}
+	return st
+}
+
+// prepareMayhemOCRTitleBGRA 在内存中裁剪卡片标题条并做适度放大与 16px 暗底留白，提高 Windows.Media.Ocr 小字与 2 字短标题识别率。
+func prepareMayhemOCRTitleBGRA(view MayhemPixelView, rect image.Rectangle) ([]byte, int, int, bool) {
+	r := rect.Intersect(view.Bounds)
+	if r.Dx() < 8 || r.Dy() < 6 || view.Empty() {
+		return nil, 0, 0, false
+	}
+	stats := analyzeMayhemOCRTitleStats(view, r)
+	scale := 1
+	if r.Dy() < mayhemWinRTOCRMinHeightPx || stats.shortWord {
+		scale = 2
+	}
+	contentW := r.Dx() * scale
+	contentH := r.Dy() * scale
+	outW := contentW + mayhemWinRTOCRPaddingPx*2
+	if rem := outW % 16; rem != 0 {
+		outW += 16 - rem
+	}
+	outH := contentH + mayhemWinRTOCRPaddingPx*2
+	if outW > 2048 || outH > 512 {
+		scale = 1
+		contentW = r.Dx()
+		contentH = r.Dy()
+		outW = contentW + mayhemWinRTOCRPaddingPx*2
+		if rem := outW % 16; rem != 0 {
+			outW += 16 - rem
+		}
+		outH = contentH + mayhemWinRTOCRPaddingPx*2
+		if outW > 2048 || outH > 512 {
+			return nil, 0, 0, false
+		}
+	}
+
+	buf := make([]byte, outW*outH*4)
+	// 用暗底填充 16px 留白，Alpha 置 255。
+	for i := 0; i < len(buf); i += 4 {
+		buf[i] = 18
+		buf[i+1] = 14
+		buf[i+2] = 12
+		buf[i+3] = 255
+	}
+	for y := 0; y < r.Dy(); y++ {
+		for x := 0; x < r.Dx(); x++ {
+			red, green, blue, ok := view.PixelRGB(r.Min.X+x, r.Min.Y+y)
+			if !ok {
+				continue
+			}
+			for sy := 0; sy < scale; sy++ {
+				dy := mayhemWinRTOCRPaddingPx + y*scale + sy
+				rowOff := dy * outW * 4
+				for sx := 0; sx < scale; sx++ {
+					dx := mayhemWinRTOCRPaddingPx + x*scale + sx
+					off := rowOff + dx*4
+					buf[off] = blue
+					buf[off+1] = green
+					buf[off+2] = red
+					buf[off+3] = 255
+				}
+			}
+		}
+	}
+	return buf, outW, outH, true
+}
+
+// prepareMayhemOCRTitleBinarizedBGRA 将暗底亮字标题条转为高对比白底黑字图像（带自适应阈值、2 字短词 2x 放大与 16px 纯白留白），
+// 显著提升 WinRT OCR 对 2 字短中文标题（「快步」「侵蚀」）的召回率。
+func prepareMayhemOCRTitleBinarizedBGRA(view MayhemPixelView, rect image.Rectangle) ([]byte, int, int, bool) {
+	r := rect.Intersect(view.Bounds)
+	if r.Dx() < 8 || r.Dy() < 6 || view.Empty() {
+		return nil, 0, 0, false
+	}
+	stats := analyzeMayhemOCRTitleStats(view, r)
+	if !stats.hasBright {
+		return nil, 0, 0, false
+	}
+	crop := r
+	if stats.tightOK {
+		margin := mayhemMaxInt(4, stats.tight.Dy()/4)
+		crop = image.Rect(
+			stats.tight.Min.X-margin,
+			stats.tight.Min.Y-margin,
+			stats.tight.Max.X+margin,
+			stats.tight.Max.Y+margin,
+		).Intersect(r)
+		if crop.Dx() < 8 || crop.Dy() < 6 {
+			crop = r
+		}
+	}
+	scale := 1
+	if crop.Dy() < mayhemWinRTOCRMinHeightPx || stats.shortWord {
+		scale = 2
+	}
+	contentW := crop.Dx() * scale
+	contentH := crop.Dy() * scale
+	outW := contentW + mayhemWinRTOCRPaddingPx*2
+	if rem := outW % 16; rem != 0 {
+		outW += 16 - rem
+	}
+	outH := contentH + mayhemWinRTOCRPaddingPx*2
+	if outW > 2048 || outH > 512 {
+		scale = 1
+		contentW = crop.Dx()
+		contentH = crop.Dy()
+		outW = contentW + mayhemWinRTOCRPaddingPx*2
+		if rem := outW % 16; rem != 0 {
+			outW += 16 - rem
+		}
+		outH = contentH + mayhemWinRTOCRPaddingPx*2
+		if outW > 2048 || outH > 512 {
+			return nil, 0, 0, false
+		}
+	}
+
+	buf := make([]byte, outW*outH*4)
+	// 用纯白填充 16px 留白，Alpha 置 255。
+	for i := 0; i < len(buf); i += 4 {
+		buf[i] = 255
+		buf[i+1] = 255
+		buf[i+2] = 255
+		buf[i+3] = 255
+	}
+	span := stats.thrHi - stats.thrLo
+	if span < 1.0 {
+		span = 1.0
+	}
+	for y := 0; y < crop.Dy(); y++ {
+		for x := 0; x < crop.Dx(); x++ {
+			luma := view.pixelLumaInline(crop.Min.X+x, crop.Min.Y+y)
+			var gray uint8
+			switch {
+			case luma >= stats.thrHi:
+				gray = 0 // 亮字反色为纯黑
+			case luma <= stats.thrLo:
+				gray = 255 // 暗底反色为纯白
+			default:
+				// 边缘抗锯齿线性过渡，避免硬二值化导致汉字笔画断裂
+				v := int(math.Round(255.0 * (stats.thrHi - luma) / span))
+				if v < 0 {
+					v = 0
+				} else if v > 255 {
+					v = 255
+				}
+				gray = uint8(v)
+			}
+			for sy := 0; sy < scale; sy++ {
+				dy := mayhemWinRTOCRPaddingPx + y*scale + sy
+				rowOff := dy * outW * 4
+				for sx := 0; sx < scale; sx++ {
+					dx := mayhemWinRTOCRPaddingPx + x*scale + sx
+					off := rowOff + dx*4
+					buf[off] = gray
+					buf[off+1] = gray
+					buf[off+2] = gray
+					buf[off+3] = 255
+				}
+			}
+		}
+	}
+	return buf, outW, outH, true
 }
 
 func clamp01(v float64) float64 {

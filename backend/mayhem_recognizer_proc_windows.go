@@ -30,8 +30,6 @@ const (
 	mayhemWinRTOCRTimeout      = 220 * time.Millisecond
 	mayhemWinRTOCRCancelWait   = 20 * time.Millisecond
 	mayhemWinRTOCRPollInterval = 2 * time.Millisecond
-	mayhemWinRTOCRPaddingPx    = 8
-	mayhemWinRTOCRMinHeightPx  = 44
 )
 
 var (
@@ -328,6 +326,22 @@ func (o *winrtMayhemTitleOCR) RecognizeTitle(view MayhemPixelView, rect image.Re
 	if !ok {
 		return MayhemOCRResult{}, errors.New("empty title roi")
 	}
+	return o.recognizePreparedBGRA(bgra, w, h)
+}
+
+// RecognizeTitleBinarized 使用反色白底黑字高对比预处理图像调用 WinRT OCR，提升 2 字短标题识别率。
+func (o *winrtMayhemTitleOCR) RecognizeTitleBinarized(view MayhemPixelView, rect image.Rectangle) (MayhemOCRResult, error) {
+	if !o.Available() || view.Empty() {
+		return MayhemOCRResult{}, errors.New("winrt ocr unavailable")
+	}
+	bgra, w, h, ok := prepareMayhemOCRTitleBinarizedBGRA(view, rect)
+	if !ok {
+		return MayhemOCRResult{}, errors.New("empty binarized title roi")
+	}
+	return o.recognizePreparedBGRA(bgra, w, h)
+}
+
+func (o *winrtMayhemTitleOCR) recognizePreparedBGRA(bgra []byte, w, h int) (MayhemOCRResult, error) {
 	reply := make(chan winrtOCRResponse, 1)
 	timer := time.NewTimer(mayhemWinRTOCRTimeout)
 	defer timer.Stop()
@@ -351,59 +365,6 @@ func (o *winrtMayhemTitleOCR) RecognizeTitle(view MayhemPixelView, rect image.Re
 	case <-timer.C:
 		return MayhemOCRResult{}, errors.New("winrt ocr recognize timeout")
 	}
-}
-
-// prepareMayhemOCRTitleBGRA 在内存中裁剪卡片标题条并做适度放大与暗底留白，提高 Windows.Media.Ocr 小字识别率。
-func prepareMayhemOCRTitleBGRA(view MayhemPixelView, rect image.Rectangle) ([]byte, int, int, bool) {
-	r := rect.Intersect(view.Bounds)
-	if r.Dx() < 8 || r.Dy() < 6 {
-		return nil, 0, 0, false
-	}
-	scale := 1
-	if r.Dy() < mayhemWinRTOCRMinHeightPx {
-		scale = 2
-	}
-	contentW := r.Dx() * scale
-	contentH := r.Dy() * scale
-	outW := contentW + mayhemWinRTOCRPaddingPx*2
-	// 宽度向上对齐到 16 像素，兼容各类 WinRT BitmapBuffer 对齐策略。
-	if rem := outW % 16; rem != 0 {
-		outW += 16 - rem
-	}
-	outH := contentH + mayhemWinRTOCRPaddingPx*2
-	if outW > 2048 || outH > 512 {
-		return nil, 0, 0, false
-	}
-
-	buf := make([]byte, outW*outH*4)
-	// 用暗底填充留白，Alpha 置 255。
-	for i := 0; i < len(buf); i += 4 {
-		buf[i] = 18
-		buf[i+1] = 14
-		buf[i+2] = 12
-		buf[i+3] = 255
-	}
-	for y := 0; y < r.Dy(); y++ {
-		for x := 0; x < r.Dx(); x++ {
-			red, green, blue, ok := view.PixelRGB(r.Min.X+x, r.Min.Y+y)
-			if !ok {
-				continue
-			}
-			for sy := 0; sy < scale; sy++ {
-				dy := mayhemWinRTOCRPaddingPx + y*scale + sy
-				rowOff := dy * outW * 4
-				for sx := 0; sx < scale; sx++ {
-					dx := mayhemWinRTOCRPaddingPx + x*scale + sx
-					off := rowOff + dx*4
-					buf[off] = blue
-					buf[off+1] = green
-					buf[off+2] = red
-					buf[off+3] = 255
-				}
-			}
-		}
-	}
-	return buf, outW, outH, true
 }
 
 func recognizeBGRAWithWinRT(engine, sbFactory *mayhemWinRTObject, bgra []byte, w, h int) (string, error) {

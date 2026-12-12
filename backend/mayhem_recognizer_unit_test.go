@@ -745,17 +745,57 @@ func TestR325RecognizerStateMachineCommandsAndSelfProtection(t *testing.T) {
 		t.Fatalf("expected round 1 appear state, phase=%v events=%+v", eng.Phase(), stepAppear.StateEvents)
 	}
 
-	// 3. 连续 2 帧关闭 -> 完成第 1 轮；再次出现 -> 轮次自动递进到第 2 轮。
+	// 3. 连续 2 帧消失 -> 挂起当前第 1 轮（不自增）；同一组卡再次展开 -> 保持第 1 轮；换不同卡组后才进入第 2 轮。
 	eng.ProcessFrame(MayhemFrameInput{View: emptyView, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(460 * time.Millisecond)})
 	stepDisappear := eng.ProcessFrame(MayhemFrameInput{View: emptyView, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(540 * time.Millisecond)})
-	if eng.Phase() != MayhemPhaseIdle || eng.CompletedRounds() != 1 || len(stepDisappear.StateEvents) != 1 || stepDisappear.StateEvents[0].Visible {
-		t.Fatalf("expected disappear and completedRounds=1, phase=%v rounds=%d events=%+v", eng.Phase(), eng.CompletedRounds(), stepDisappear.StateEvents)
+	if eng.Phase() != MayhemPhaseIdle || eng.CompletedRounds() != 0 || eng.CurrentRound() != 1 || len(stepDisappear.StateEvents) != 1 || stepDisappear.StateEvents[0].Visible {
+		t.Fatalf("expected suspended disappear with completedRounds=0 round=1, phase=%v completed=%d current=%d events=%+v",
+			eng.Phase(), eng.CompletedRounds(), eng.CurrentRound(), stepDisappear.StateEvents)
 	}
 
-	eng.ProcessFrame(MayhemFrameInput{View: panelView, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(2000 * time.Millisecond)})
-	stepR2 := eng.ProcessFrame(MayhemFrameInput{View: panelView, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(2080 * time.Millisecond)})
-	if eng.Phase() != MayhemPhaseActive || len(stepR2.StateEvents) != 1 || stepR2.StateEvents[0].Round != 2 {
-		t.Fatalf("expected round 2 appear, phase=%v events=%+v", eng.Phase(), stepR2.StateEvents)
+	// 同组卡再次出现（收起再展开）：轮次保持 1，绝不递增（CaptureMs:-1 避免改变后续第 5 步原有 P50 样本数）。
+	eng.ProcessFrame(MayhemFrameInput{View: panelView, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(1200 * time.Millisecond), CaptureMs: -1})
+	stepResume := eng.ProcessFrame(MayhemFrameInput{View: panelView, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(1280 * time.Millisecond), CaptureMs: -1})
+	if eng.Phase() != MayhemPhaseActive || eng.CompletedRounds() != 0 || len(stepResume.StateEvents) != 1 || stepResume.StateEvents[0].Round != 1 {
+		t.Fatalf("expected same-card resume to stay on round 1, phase=%v completed=%d events=%+v",
+			eng.Phase(), eng.CompletedRounds(), stepResume.StateEvents)
+	}
+
+	// 选完关闭后出现不同三张卡（变更三槽图标与稀有度）：推进到第 2 轮。
+	eng.ProcessFrame(MayhemFrameInput{View: emptyView, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(1500 * time.Millisecond), CaptureMs: -1})
+	eng.ProcessFrame(MayhemFrameInput{View: emptyView, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(1580 * time.Millisecond), CaptureMs: -1})
+	panelView2 := buildSyntheticPanelFrame(rect, 3, MayhemRaritySilver, false, false, false)
+	layRound2, _ := ComputeMayhemLayout(rect, 3, 1.0, nil)
+	pix2 := make([]byte, len(panelView2.Pix))
+	copy(pix2, panelView2.Pix)
+	for sIdx := 0; sIdx < 3; sIdx++ {
+		ir := layRound2.Slots[sIdx].IconRect
+		midX := (ir.Min.X + ir.Max.X) / 2
+		midY := (ir.Min.Y + ir.Max.Y) / 2
+		for y := ir.Min.Y + 2; y < ir.Max.Y-2; y++ {
+			for x := ir.Min.X + 2; x < ir.Max.X-2; x++ {
+				off := (y-panelView2.Bounds.Min.Y)*panelView2.Stride + (x-panelView2.Bounds.Min.X)*4
+				// 低频反相四象限图标，与第 1 轮居中单色方框形成大帧差且满足门禁方差。
+				if (x < midX) != (y < midY) {
+					pix2[off+0] = 240
+					pix2[off+1] = 225
+					pix2[off+2] = 190
+				} else {
+					pix2[off+0] = 12
+					pix2[off+1] = 18
+					pix2[off+2] = 24
+				}
+				pix2[off+3] = 255
+			}
+		}
+	}
+	panelView2 = MayhemPixelView{Pix: pix2, Stride: panelView2.Stride, Format: panelView2.Format, Bounds: panelView2.Bounds}
+
+	eng.ProcessFrame(MayhemFrameInput{View: panelView2, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(2000 * time.Millisecond)})
+	stepR2 := eng.ProcessFrame(MayhemFrameInput{View: panelView2, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(2080 * time.Millisecond)})
+	if eng.Phase() != MayhemPhaseActive || eng.CompletedRounds() != 1 || len(stepR2.StateEvents) != 1 || stepR2.StateEvents[0].Round != 2 {
+		t.Fatalf("expected round 2 appear after distinct cards, phase=%v completed=%d events=%+v",
+			eng.Phase(), eng.CompletedRounds(), stepR2.StateEvents)
 	}
 
 	// 4. 关闭设置开关 augmentCards=false -> 立即发出 disappear 隐藏叠加窗。
@@ -1042,14 +1082,21 @@ func TestR325RecognizerActiveCardCountJumpResetsTrackers(t *testing.T) {
 		t.Fatalf("expected 3-card active state and diag, got states=%+v diags=%+v", step3.StateEvents, step3.DiagEvents)
 	}
 
-	// 活跃期槽数从 3 跳变到 4：应先清理旧 3 槽追踪快照与 roundObserved，干净重入 4 槽并重新上报 diag。
+	// 活跃期槽数从 3 跳变到 4（此前 appearEmitted=true）：
+	// 必须先补发 disappear（Visible:false）通知下游收起旧卡组，再清理旧 3 槽追踪快照与 roundObserved，干净重入 4 槽并重新上报 diag。
 	step4 := eng.ProcessFrame(MayhemFrameInput{View: panel4, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(160 * time.Millisecond)})
-	if eng.Phase() != MayhemPhaseActive || len(step4.StateEvents) != 1 || step4.StateEvents[0].CardCount != 4 {
-		t.Fatalf("expected clean 4-card re-entry, phase=%v states=%+v", eng.Phase(), step4.StateEvents)
+	if eng.Phase() != MayhemPhaseActive || len(step4.StateEvents) != 2 {
+		t.Fatalf("expected disappear + clean 4-card re-entry, phase=%v states=%+v", eng.Phase(), step4.StateEvents)
 	}
-	for _, sl := range step4.StateEvents[0].Slots {
+	if step4.StateEvents[0].Visible || step4.StateEvents[0].Trigger != MayhemTriggerDisappear || step4.StateEvents[0].CardCount != 0 {
+		t.Fatalf("expected first event to be disappear on active cardCount jump, got %+v", step4.StateEvents[0])
+	}
+	if !step4.StateEvents[1].Visible || step4.StateEvents[1].Trigger != MayhemTriggerAppear || step4.StateEvents[1].CardCount != 4 || step4.StateEvents[1].Round != 2 {
+		t.Fatalf("expected second event to be 4-card appear round 2, got %+v", step4.StateEvents[1])
+	}
+	for _, sl := range step4.StateEvents[1].Slots {
 		if sl.Status == MayhemSlotStatusLoading {
-			t.Fatalf("stale 3-card snapshot polluted 4-card re-entry (slot %d stuck in loading): %+v", sl.Slot, step4.StateEvents[0].Slots)
+			t.Fatalf("stale 3-card snapshot polluted 4-card re-entry (slot %d stuck in loading): %+v", sl.Slot, step4.StateEvents[1].Slots)
 		}
 	}
 	if len(step4.DiagEvents) != 1 {
