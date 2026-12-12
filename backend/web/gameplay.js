@@ -6100,7 +6100,7 @@
   async function ensureFastClientRecommendation(data) {
     if (data?.phase !== "ChampSelect") return;
     const target = liveRecommendationTarget(data);
-    if (!target) return;
+    if (!target || !target.clientPosition?.trim() || target.clientPosition.toLowerCase().trim() === "other") return;
     const cache = state.clientRuneCache ||= new Map(), flights = state.clientRuneFlights ||= new Map(), failures = state.clientRuneFailures ||= new Map();
     if (cache.has(target.key)) { if (liveRecommendationTarget(state.live)?.key === target.key) state.live.clientRecommendation = cache.get(target.key); noteChampSelectReady("client_ready", liveRecommendationTarget(state.live)?.key === target.key); return; }
     if (flights.has(target.key) || failures.has(target.key) && Date.now() - failures.get(target.key) < 60000) return;

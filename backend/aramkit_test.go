@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -474,4 +475,191 @@ func newARAMKitFixtureProvider(t *testing.T, root string) (*championProvider, ma
 	}
 	p.aramkitClient().dir = root
 	return p, calls
+}
+
+type t31CancelReader struct {
+	cancel context.CancelFunc
+}
+
+func (r *t31CancelReader) Read(_ []byte) (int, error) {
+	r.cancel()
+	return 0, context.Canceled
+}
+
+func (r *t31CancelReader) Close() error { return nil }
+
+func TestT31ARAMKitRequestCancelDoesNotLogReadFailed(t *testing.T) {
+	t.Run("Do阶段主动取消不记失败且不回退第二域名", func(t *testing.T) {
+		p := newChampionProvider()
+		var diagMu sync.Mutex
+		diagEvents := []map[string]any{}
+		p.diag = func(e map[string]any) {
+			diagMu.Lock()
+			diagEvents = append(diagEvents, e)
+			diagMu.Unlock()
+		}
+		var calls atomic.Int32
+		ctx, cancel := context.WithCancel(context.Background())
+		p.client = &http.Client{Transport: r307Transport(func(req *http.Request) (*http.Response, error) {
+			calls.Add(1)
+			cancel()
+			return nil, context.Canceled
+		})}
+		c := p.aramkitClient()
+		_, _, _, err := c.request(ctx, "data/build/stats/all/champion-details/61-single-augments.json", nil)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled", err)
+		}
+		if calls.Load() != 1 {
+			t.Fatalf("canceled request should not fall back to second host, calls=%d", calls.Load())
+		}
+		diagMu.Lock()
+		defer diagMu.Unlock()
+		for _, e := range diagEvents {
+			if e["event"] == "aramkit_read_failed" {
+				t.Fatalf("canceled request must not log aramkit_read_failed: %+v", e)
+			}
+		}
+	})
+
+	t.Run("读体阶段主动取消不记失败且不回退第二域名", func(t *testing.T) {
+		p := newChampionProvider()
+		var diagMu sync.Mutex
+		diagEvents := []map[string]any{}
+		p.diag = func(e map[string]any) {
+			diagMu.Lock()
+			diagEvents = append(diagEvents, e)
+			diagMu.Unlock()
+		}
+		var calls atomic.Int32
+		ctx, cancel := context.WithCancel(context.Background())
+		p.client = &http.Client{Transport: r307Transport(func(req *http.Request) (*http.Response, error) {
+			calls.Add(1)
+			return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: &t31CancelReader{cancel: cancel}}, nil
+		})}
+		c := p.aramkitClient()
+		_, _, _, err := c.request(ctx, "data/build/stats/all/champion-details/68-single-augments.json", nil)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled", err)
+		}
+		if calls.Load() != 1 {
+			t.Fatalf("body-canceled request should not fall back, calls=%d", calls.Load())
+		}
+		diagMu.Lock()
+		defer diagMu.Unlock()
+		for _, e := range diagEvents {
+			if e["event"] == "aramkit_read_failed" {
+				t.Fatalf("body-canceled request must not log aramkit_read_failed: %+v", e)
+			}
+		}
+	})
+
+	t.Run("底层未包装canceled错误但ctx已取消时不记失败也不写退避", func(t *testing.T) {
+		p := newChampionProvider()
+		var diagMu sync.Mutex
+		diagEvents := []map[string]any{}
+		p.diag = func(e map[string]any) {
+			diagMu.Lock()
+			diagEvents = append(diagEvents, e)
+			diagMu.Unlock()
+		}
+		var calls atomic.Int32
+		ctx, cancel := context.WithCancel(context.Background())
+		p.client = &http.Client{Transport: r307Transport(func(req *http.Request) (*http.Response, error) {
+			calls.Add(1)
+			cancel()
+			return nil, errors.New("transport aborted without wrapping canceled")
+		})}
+		c := p.aramkitClient()
+		c.dir = t.TempDir()
+		path := "data/build/stats/all/champion-details/145.json"
+		_, err := c.immutable(ctx, path)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled", err)
+		}
+		if calls.Load() != 1 {
+			t.Fatalf("unwrapped canceled request should not fall back, calls=%d", calls.Load())
+		}
+		c.mu.Lock()
+		_, hasBackoff := c.retry[path]
+		c.mu.Unlock()
+		if hasBackoff {
+			t.Fatal("canceled immutable read must not record retry backoff")
+		}
+		// 对齐验证 current() 在 ctx 已取消且底层返回未包装错误时同样不写入退避。
+		ctxVer, cancelVer := context.WithCancel(context.Background())
+		p.client = &http.Client{Transport: r307Transport(func(req *http.Request) (*http.Response, error) {
+			cancelVer()
+			return nil, errors.New("versions transport aborted without wrapping canceled")
+		})}
+		if _, err := c.current(ctxVer); !errors.Is(err, context.Canceled) {
+			t.Fatalf("current err = %v, want context.Canceled", err)
+		}
+		c.mu.Lock()
+		_, hasVersionBackoff := c.retry["versions"]
+		c.mu.Unlock()
+		if hasVersionBackoff {
+			t.Fatal("canceled current() read must not record versions retry backoff")
+		}
+		diagMu.Lock()
+		defer diagMu.Unlock()
+		for _, e := range diagEvents {
+			if e["event"] == "aramkit_read_failed" {
+				t.Fatalf("unwrapped canceled request must not log aramkit_read_failed: %+v", e)
+			}
+		}
+	})
+
+	t.Run("真实失败和超时正常记录aramkit_read_failed及error_kind", func(t *testing.T) {
+		for _, tc := range []struct {
+			name     string
+			respErr  error
+			status   int
+			wantKind string
+		}{
+			{name: "http-503", status: http.StatusServiceUnavailable, wantKind: "http-503"},
+			{name: "timeout", respErr: context.DeadlineExceeded, wantKind: "timeout"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				p := newChampionProvider()
+				var diagMu sync.Mutex
+				diagEvents := []map[string]any{}
+				p.diag = func(e map[string]any) {
+					diagMu.Lock()
+					diagEvents = append(diagEvents, e)
+					diagMu.Unlock()
+				}
+				var calls atomic.Int32
+				p.client = &http.Client{Transport: r307Transport(func(req *http.Request) (*http.Response, error) {
+					calls.Add(1)
+					if tc.respErr != nil {
+						return nil, tc.respErr
+					}
+					return &http.Response{StatusCode: tc.status, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+				})}
+				c := p.aramkitClient()
+				_, _, _, err := c.request(context.Background(), "data/build/stats/all/champion-details/238.json", nil)
+				if err == nil {
+					t.Fatal("expected error")
+				}
+				if calls.Load() != 2 {
+					t.Fatalf("real failure should try both hosts, calls=%d", calls.Load())
+				}
+				diagMu.Lock()
+				defer diagMu.Unlock()
+				found := false
+				for _, e := range diagEvents {
+					if e["event"] == "aramkit_read_failed" {
+						found = true
+						if e["error_kind"] != tc.wantKind {
+							t.Fatalf("error_kind=%v, want %s", e["error_kind"], tc.wantKind)
+						}
+					}
+				}
+				if !found {
+					t.Fatalf("missing aramkit_read_failed for real failure %s", tc.name)
+				}
+			})
+		}
+	})
 }

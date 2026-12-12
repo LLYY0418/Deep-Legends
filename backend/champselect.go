@@ -132,54 +132,56 @@ type champSelectRuntimeRecord struct {
 }
 
 type champSelectRuntimeStore struct {
-	subsetClient          *LCUClient
-	subsetEndpoint        string
-	subsetDiscovered      bool
-	subsetIDs             []int64
-	subsetSource          string
-	subsetRecordKey       string
-	pickAttempts          map[int64]map[int64]int
-	pickFailures          map[string]map[int64]int
-	pickFailed            map[string]map[int64]bool
-	benchFailed           map[string]bool
-	benchPreFinalFailures map[string]int
-	runtimeID             string
-	attempts              map[string]int
-	banEvidence           map[int64]struct{}
-	banEvidenceScope      string
-	banSource             string
-	writeContext          context.Context
-	writeCancel           context.CancelFunc
-	phase                 string
-	active                bool
-	processing            bool
-	queued                bool
-	groupID               string
-	position              string
-	remainingMS           int
-	benchEnabled          bool
-	sessionPaused         bool
-	gridLoaded            bool
-	grid                  map[int64]champSelectGridChampion
-	pickable              map[int64]struct{}
-	bannable              map[int64]struct{}
-	decision              map[string]champSelectDecision
-	submitted             map[int64]champSelectSubmitRecord
-	inFlight              map[int64]bool
-	takeover              map[string]bool
-	takeoverChampion      map[string]int64
-	benchObserved         bool
-	benchChampionID       int64
-	benchSwap             *champSelectBenchSubmission
-	exhausted             map[string]bool
-	benchFirstSeen        map[int64]time.Time
-	records               []champSelectRuntimeRecord
-	lastSession           lcuChampSelectSession
-	diagnosticKey         string
-	readFailures          map[string]bool
-	candidateKey          string
-	skippedKey            string
-	sourceKey             string
+	subsetClient           *LCUClient
+	subsetEndpoint         string
+	subsetDiscovered       bool
+	subsetIDs              []int64
+	subsetSource           string
+	subsetRecordKey        string
+	subsetProbeKey         string
+	pickAttempts           map[int64]map[int64]int
+	pickFailures           map[string]map[int64]int
+	pickFailed             map[string]map[int64]bool
+	benchFailed            map[string]bool
+	benchPreFinalFailures  map[string]int
+	runtimeID              string
+	attempts               map[string]int
+	banEvidence            map[int64]struct{}
+	banEvidenceScope       string
+	banEvidenceProbedScope string
+	banSource              string
+	writeContext           context.Context
+	writeCancel            context.CancelFunc
+	phase                  string
+	active                 bool
+	processing             bool
+	queued                 bool
+	groupID                string
+	position               string
+	remainingMS            int
+	benchEnabled           bool
+	sessionPaused          bool
+	gridLoaded             bool
+	grid                   map[int64]champSelectGridChampion
+	pickable               map[int64]struct{}
+	bannable               map[int64]struct{}
+	decision               map[string]champSelectDecision
+	submitted              map[int64]champSelectSubmitRecord
+	inFlight               map[int64]bool
+	takeover               map[string]bool
+	takeoverChampion       map[string]int64
+	benchObserved          bool
+	benchChampionID        int64
+	benchSwap              *champSelectBenchSubmission
+	exhausted              map[string]bool
+	benchFirstSeen         map[int64]time.Time
+	records                []champSelectRuntimeRecord
+	lastSession            lcuChampSelectSession
+	diagnosticKey          string
+	readFailures           map[string]bool
+	candidateKey           string
+	skippedKey             string
+	sourceKey              string
 }
 
 type champSelectRuntimeResponse struct {
@@ -544,6 +546,76 @@ func mergeChampSelectTeamState(grid map[int64]champSelectGridChampion, session l
 	}
 }
 
+// 在跳过 all-grid-champions 轮询前，仅根据最新 session 在内存中同步已有 grid 的队伍选禁状态，
+// 零额外 LCU 请求，同时避免将不存在于 grid 的英雄误变为候选。
+func refreshChampSelectGridTeamState(grid map[int64]champSelectGridChampion, session lcuChampSelectSession) {
+	if len(grid) == 0 {
+		return
+	}
+	for id, champion := range grid {
+		champion.TeammatePicked = false
+		champion.TeammateIntent = false
+		champion.LocalIntent = false
+		grid[id] = champion
+	}
+	mergeChampSelectTeamState(grid, session)
+}
+
+func champSelectBanEvidenceScope(session lcuChampSelectSession, api string) string {
+	cell := int64(-1)
+	if session.LocalPlayerCellID != nil {
+		cell = *session.LocalPlayerCellID
+	}
+	return fmt.Sprintf("%s:%d:%d:%d", api, session.GameID, session.QueueID, cell)
+}
+
+// 仅开启自动禁用、未开启自动选用时，在 PLANNING 阶段提前返回前采集一次 bannable 证据，
+// 防止正式禁用回合返回 [-1] 哨兵时退化为全网格亮出验证。
+func (r *watchRunner) collectChampSelectBanEvidenceOnce(ctx context.Context, client *LCUClient, session lcuChampSelectSession, sessionAPI string, definition champSelectGroupDefinition, group champSelectGroupConfig) {
+	if !definition.HasBan || !group.Ban.Enabled || !champSelectSessionHasActionType(session, "ban") {
+		return
+	}
+	scope := champSelectBanEvidenceScope(session, sessionAPI)
+	r.mu.Lock()
+	alreadyCollected := (r.champSelect.banEvidenceScope == scope && len(r.champSelect.banEvidence) > 0) ||
+		r.champSelect.banEvidenceProbedScope == scope
+	r.mu.Unlock()
+	if alreadyCollected {
+		return
+	}
+	bannableIDs := []int64{}
+	var status atomic.Int64
+	err := client.RequestJSON(context.WithValue(ctx, lcuResponseStatusKey{}, &status), http.MethodGet, sessionAPI+"/bannable-champion-ids", nil, &bannableIDs)
+	banProbe := map[string]any{
+		"event":          "champselect_ban_probe",
+		"queue_id":       session.QueueID,
+		"has_ban_action": true,
+		"requested":      true,
+		"status_code":    status.Load(),
+		"raw_count":      len(bannableIDs),
+		"raw_head":       append([]int64{}, bannableIDs[:min(3, len(bannableIDs))]...),
+	}
+	if err != nil {
+		banProbe["error_class"] = diagnosticErrorKind(err)
+		r.record(banProbe)
+		r.champSelectReadFailed("bannable-champion-ids", err)
+		return
+	}
+	r.record(banProbe)
+	ids := champSelectIDSet(bannableIDs)
+	r.mu.Lock()
+	r.champSelect.banEvidenceProbedScope = scope
+	if r.champSelect.banEvidenceScope != scope {
+		r.champSelect.banEvidenceScope = scope
+		r.champSelect.banEvidence = map[int64]struct{}{}
+	}
+	if len(ids) > 0 {
+		r.champSelect.banEvidence = ids
+		r.champSelect.bannable = ids
+	}
+	r.mu.Unlock()
+}
+
 func champSelectDelay(configuredMS, remainingMS int) int {
 	if configuredMS < 0 {
 		configuredMS = 0
@@ -803,14 +875,72 @@ func (r *watchRunner) evaluateChampSelect(client *LCUClient, settings champSelec
 	r.observeChampSelectBench(session, definition, group, champSelectPoolPosition(definition, champSelectAssignedPosition(session)), "")
 	r.recordChampSelectPostflight(session)
 	r.reconcileChampSelectSubmissions(session)
+	assigned := champSelectAssignedPosition(session)
+	position := champSelectPoolPosition(definition, assigned)
+	remaining := champSelectRemainingMS(session)
 	r.mu.Lock()
 	r.champSelect.active = true
 	r.champSelect.groupID = groupID
-	r.champSelect.position = champSelectPoolPosition(definition, champSelectAssignedPosition(session))
+	r.champSelect.position = position
+	r.champSelect.remainingMS = remaining
+	r.champSelect.benchEnabled = session.BenchEnabled
 	r.champSelect.lastSession = session
-	r.champSelect.remainingMS = champSelectRemainingMS(session)
+	// 跳过 grid/bannable 之前先把队伍状态合并到内存，保证选禁页状态持续更新。
+	refreshChampSelectGridTeamState(r.champSelect.grid, session)
+	firstRecord := len(r.champSelect.records) == 0
 	r.mu.Unlock()
+	if firstRecord {
+		poolDescription := "使用共用序列"
+		if len(definition.Positions) > 1 {
+			poolDescription = fmt.Sprintf("禁用使用共用序列，选用使用%s序列", champSelectPositionName(position))
+		}
+		r.champSelectLog("ok", fmt.Sprintf("进入英雄选择，识别为%s，%s", definition.Name, poolDescription))
+	}
 	r.recordChampSelectEvaluation(session, groupID, settings)
+	// 备战席自动换英雄仅依赖 session 与配置，先于选禁可用性轮询执行，确保 FINALIZATION 与仅开备战席时正常生效。
+	r.evaluateChampSelectBench(client, session, definition, group, position)
+	// 非选禁可执行阶段（如 FINALIZATION/GAME_STARTING/已锁定）或当前侧未开启选禁时，
+	// 跳过 all-grid-champions、subset/pickable 与 bannable 轮询，消除无效 LCU 负载。
+	intent := strings.EqualFold(session.Timer.Phase, "PLANNING") && !session.BenchEnabled
+	action, found := champSelectExecutableAction(session, intent)
+	if intent {
+		r.clearChampSelectDecision(champSelectActionBan)
+	}
+	if !found {
+		if intent {
+			r.collectChampSelectBanEvidenceOnce(ctx, client, session, sessionAPI, definition, group)
+		}
+		r.champDiagnostic("candidate-gate", "no-executable-action-in-phase", champSelectDecision{}, map[string]any{"timer_phase": session.Timer.Phase, "local_cell_present": session.LocalPlayerCellID != nil, "action_groups": len(session.Actions)})
+		r.clearChampSelectDecision(champSelectActionBan)
+		r.clearChampSelectDecision(champSelectActionPick)
+		return
+	}
+	side := strings.ToLower(strings.TrimSpace(action.Type))
+	if side != "ban" && side != "pick" {
+		return
+	}
+	if side == "ban" {
+		r.clearChampSelectDecision(champSelectActionPick)
+	} else {
+		r.clearChampSelectDecision(champSelectActionBan)
+	}
+	if side == "ban" && !definition.HasBan {
+		return
+	}
+	config := group.Pick
+	actionName := champSelectActionPick
+	if side == "ban" {
+		config = group.Ban
+		actionName = champSelectActionBan
+	}
+	if !config.Enabled {
+		if intent {
+			r.collectChampSelectBanEvidenceOnce(ctx, client, session, sessionAPI, definition, group)
+		}
+		r.champDiagnostic("candidate-gate", "side-disabled", champSelectDecision{Action: actionName, ActionID: action.ID}, nil)
+		r.clearChampSelectDecision(actionName)
+		return
+	}
 	// The grid includes live ban/pick/intent flags, not just a static catalog.
 	// Re-read it for every evaluation; cached flags otherwise survive hover changes.
 	{
@@ -863,18 +993,9 @@ func (r *watchRunner) evaluateChampSelect(client *LCUClient, settings champSelec
 	pickable := champSelectIDSet(pickableIDs)
 	bannable := champSelectIDSet(bannableIDs)
 	r.recordChampSelectSource(sessionAPI, sourceReason, session, pickableIDs, bannableIDs)
-	assigned := champSelectAssignedPosition(session)
-	position := champSelectPoolPosition(definition, assigned)
-	remaining := champSelectRemainingMS(session)
 	r.mu.Lock()
-	r.champSelect.active = true
-	r.champSelect.groupID = groupID
-	r.champSelect.position = position
-	r.champSelect.remainingMS = remaining
-	r.champSelect.benchEnabled = session.BenchEnabled
 	r.champSelect.pickable = pickable
 	r.champSelect.bannable = bannable
-	r.champSelect.lastSession = session
 	grid := r.champSelect.grid
 	mergeChampSelectTeamState(grid, session)
 	r.mu.Unlock()
@@ -882,57 +1003,14 @@ func (r *watchRunner) evaluateChampSelect(client *LCUClient, settings champSelec
 	r.mu.Lock()
 	r.champSelect.bannable, r.champSelect.banSource = bannable, banSource
 	r.mu.Unlock()
-	r.mu.Lock()
-	firstRecord := len(r.champSelect.records) == 0
-	r.mu.Unlock()
-	if firstRecord {
-		poolDescription := "使用共用序列"
-		if len(definition.Positions) > 1 {
-			poolDescription = fmt.Sprintf("禁用使用共用序列，选用使用%s序列", champSelectPositionName(position))
-		}
-		r.champSelectLog("ok", fmt.Sprintf("进入英雄选择，识别为%s，%s", definition.Name, poolDescription))
-	}
-	r.evaluateChampSelectBench(client, session, definition, group, position)
 	if !pickableReady {
 		r.clearChampSelectDecision(champSelectActionBan)
 		r.clearChampSelectDecision(champSelectActionPick)
 		return
 	}
-	intent := strings.EqualFold(session.Timer.Phase, "PLANNING") && !session.BenchEnabled
-	action, found := champSelectExecutableAction(session, intent)
-	if intent {
-		r.clearChampSelectDecision(champSelectActionBan)
-	}
-	if !found {
-		r.champDiagnostic("candidate-gate", "no-executable-action-in-phase", champSelectDecision{}, map[string]any{"timer_phase": session.Timer.Phase, "local_cell_present": session.LocalPlayerCellID != nil, "action_groups": len(session.Actions)})
-		r.clearChampSelectDecision(champSelectActionBan)
-		r.clearChampSelectDecision(champSelectActionPick)
-		return
-	}
-	side := strings.ToLower(strings.TrimSpace(action.Type))
-	if side != "ban" && side != "pick" {
-		return
-	}
-	if side == "ban" {
-		r.clearChampSelectDecision(champSelectActionPick)
-	} else {
-		r.clearChampSelectDecision(champSelectActionBan)
-	}
-	if side == "ban" && !definition.HasBan {
-		return
-	}
-	config := group.Pick
 	available := pickable
-	actionName := champSelectActionPick
 	if side == "ban" {
-		config = group.Ban
 		available = bannable
-		actionName = champSelectActionBan
-	}
-	if !config.Enabled {
-		r.champDiagnostic("candidate-gate", "side-disabled", champSelectDecision{Action: actionName, ActionID: action.ID}, nil)
-		r.clearChampSelectDecision(actionName)
-		return
 	}
 	champions, poolPosition := champSelectConfiguredPool(config, definition, assigned, side)
 	if len(champions) == 0 {

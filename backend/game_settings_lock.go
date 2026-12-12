@@ -7,7 +7,71 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"weak"
 )
+
+type cachedInstallDirEntry struct {
+	client      weak.Pointer[LCUClient]
+	baseURL     string
+	port        int
+	installRoot string
+}
+
+// 按客户端连接缓存 /data-store/v1/install-dir 返回的安装根目录，避免同一连接内反复触发 300-460ms 慢查询；
+// 连接切换、客户端重启（新 *LCUClient 或 baseURL/port 变更）时缓存自动失效，且弱引用不阻碍 GC。
+var installDirCache struct {
+	mu      sync.Mutex
+	entries []cachedInstallDirEntry
+}
+
+func installDirClientIdentity(client *LCUClient) (string, int) {
+	client.mu.RLock()
+	baseURL, port := client.baseURL, client.port
+	client.mu.RUnlock()
+	return baseURL, port
+}
+
+func loadCachedInstallRoot(client *LCUClient) (string, bool) {
+	if client == nil {
+		return "", false
+	}
+	baseURL, port := installDirClientIdentity(client)
+	installDirCache.mu.Lock()
+	defer installDirCache.mu.Unlock()
+	for _, entry := range installDirCache.entries {
+		if entry.client.Value() == client && entry.baseURL == baseURL && entry.port == port {
+			return entry.installRoot, true
+		}
+	}
+	return "", false
+}
+
+func storeCachedInstallRoot(client *LCUClient, installRoot string) {
+	if client == nil || installRoot == "" {
+		return
+	}
+	baseURL, port := installDirClientIdentity(client)
+	installDirCache.mu.Lock()
+	defer installDirCache.mu.Unlock()
+	kept := installDirCache.entries[:0]
+	for _, existing := range installDirCache.entries {
+		v := existing.client.Value()
+		if v == nil || v == client {
+			continue
+		}
+		kept = append(kept, existing)
+	}
+	if len(kept) >= 8 {
+		kept = kept[len(kept)-7:]
+	}
+	installDirCache.entries = append(kept, cachedInstallDirEntry{
+		client:      weak.Make(client),
+		baseURL:     baseURL,
+		port:        port,
+		installRoot: installRoot,
+	})
+}
 
 type rigStatus struct {
 	CameraMode     string `json:"cameraMode"`
@@ -32,25 +96,38 @@ type settingsLocation struct {
 
 var errUnsafeSettingsFile = errors.New("设置文件不可安全操作")
 
+// locateGameSettings 定位客户端设置目录，默认复用当前连接缓存（仅限只读路径使用）；
+// 任何往客户端目录写文件、删文件或改权限的路径必须调用 locateGameSettingsWithRefresh(ctx, client, true) 强制刷新。
 func locateGameSettings(ctx context.Context, client *LCUClient) (settingsLocation, error) {
+	return locateGameSettingsWithRefresh(ctx, client, false)
+}
+
+func locateGameSettingsWithRefresh(ctx context.Context, client *LCUClient, forceRefresh bool) (settingsLocation, error) {
 	if client == nil {
 		return settingsLocation{}, errors.New("未连接英雄联盟客户端")
 	}
-	var payload any
-	if err := client.RequestJSON(ctx, http.MethodGet, "/data-store/v1/install-dir", nil, &payload); err != nil {
-		return settingsLocation{}, errors.New("无法定位安装目录")
-	}
 	installRoot := ""
-	switch typed := payload.(type) {
-	case string:
-		installRoot = strings.TrimSpace(typed)
-	case map[string]any:
-		installRoot = anyString(typed, "installDir", "path", "directory")
+	if !forceRefresh {
+		installRoot, _ = loadCachedInstallRoot(client)
 	}
 	if installRoot == "" {
-		return settingsLocation{}, errors.New("无法定位安装目录")
+		var payload any
+		if err := client.RequestJSON(ctx, http.MethodGet, "/data-store/v1/install-dir", nil, &payload); err != nil {
+			return settingsLocation{}, errors.New("无法定位安装目录")
+		}
+		switch typed := payload.(type) {
+		case string:
+			installRoot = strings.TrimSpace(typed)
+		case map[string]any:
+			installRoot = anyString(typed, "installDir", "path", "directory")
+		}
+		if installRoot == "" {
+			return settingsLocation{}, errors.New("无法定位安装目录")
+		}
+		installRoot = filepath.Clean(installRoot)
+		storeCachedInstallRoot(client, installRoot)
 	}
-	installRoot = filepath.Clean(installRoot)
+	// 根据当前最新的 region 实时计算配置路径，避免连接初期 region 尚未探测完成时锁死旧路径。
 	region, _ := client.platformInfo()
 	configRoot := filepath.Join(installRoot, "Config")
 	allowedRoot := installRoot
@@ -111,6 +188,10 @@ func safeSettingsFile(location settingsLocation) (string, os.FileInfo, error) {
 }
 
 func readRigStatus(ctx context.Context, client *LCUClient) rigStatus {
+	return readRigStatusWithRefresh(ctx, client, false)
+}
+
+func readRigStatusWithRefresh(ctx context.Context, client *LCUClient, forceRefresh bool) rigStatus {
 	status := rigStatus{}
 	if client == nil {
 		status.Reason = "未连接英雄联盟客户端"
@@ -118,7 +199,7 @@ func readRigStatus(ctx context.Context, client *LCUClient) rigStatus {
 	}
 	status.Connected = true
 	status.Region, status.Platform = client.platformInfo()
-	location, err := locateGameSettings(ctx, client)
+	location, err := locateGameSettingsWithRefresh(ctx, client, forceRefresh)
 	if err != nil {
 		status.Reason = err.Error()
 	} else {
@@ -154,7 +235,10 @@ func (a *app) handleRigStatus(w http.ResponseWriter, r *http.Request) {
 		respondJSON(w, rigStatus{Reason: "未连接英雄联盟客户端", CameraMode: a.cameraModePreference()})
 		return
 	}
-	status := readRigStatus(r.Context(), client)
+	// 只读状态查询默认复用当前连接的安装目录缓存；显式传入 refresh 参数时按需强制刷新。
+	refreshParam := strings.TrimSpace(r.URL.Query().Get("refresh"))
+	forceRefresh := refreshParam == "1" || strings.EqualFold(refreshParam, "true")
+	status := readRigStatusWithRefresh(r.Context(), client, forceRefresh)
 	status.CameraMode = a.cameraModePreference()
 	result := "ok"
 	if status.InstallRoot == "" {
@@ -178,7 +262,8 @@ func (a *app) handleSettingsLock(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "未连接英雄联盟客户端", http.StatusConflict)
 		return
 	}
-	location, err := locateGameSettings(r.Context(), client)
+	// 修改设置文件只读权限前先强制刷新安装目录，避免写文件前使用缓存路径。
+	location, err := locateGameSettingsWithRefresh(r.Context(), client, true)
 	if err != nil {
 		a.recordDiagnostic(map[string]any{"event": "rig_maintenance", "action": "settings-lock", "result": "locate-failed", "settings_locked": false, "path_kind": ""})
 		http.Error(w, err.Error(), http.StatusUnprocessableEntity)
@@ -204,7 +289,8 @@ func (a *app) handleSettingsLock(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "无法修改设置文件只读状态", http.StatusServiceUnavailable)
 		return
 	}
-	status := readRigStatus(r.Context(), client)
+	// 修改只读权限后强制新鲜核实一次安装目录与文件状态，同时刷新缓存。
+	status := readRigStatusWithRefresh(r.Context(), client, true)
 	status.CameraMode = a.cameraModePreference()
 	// Do not report success if the filesystem did not retain the requested state.
 	if !status.SettingsKnown || status.SettingsLocked != request.Locked {

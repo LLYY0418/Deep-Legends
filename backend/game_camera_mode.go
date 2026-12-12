@@ -205,7 +205,8 @@ func (a *app) applyGameCameraMode(parent context.Context, client *LCUClient, sta
 		event["file_skipped"] = "game_running"
 		return
 	}
-	location, err := locateGameSettings(ctx, client)
+	// 修改客户端本地配置文件前强制刷新安装目录，避免写盘时使用缓存路径。
+	location, err := locateGameSettingsWithRefresh(ctx, client, true)
 	if err != nil {
 		event["file_result"] = "not_found"
 		return

@@ -221,7 +221,8 @@ func applyRecommendedItemSet(ctx context.Context, client *LCUClient, current Sum
 		ExpectedBlocks: stats.WrittenBlocks, ExpectedOrderDigest: stats.WrittenOrderDigest,
 	}
 	stats.WrittenBlockStats, stats.WrittenItemCount = itemSetStats(set)
-	location, err := locateGameSettings(ctx, client)
+	// 写入与归档客户端推荐出装文件前强制刷新安装目录，避免命中过期缓存写错目录。
+	location, err := locateGameSettingsWithRefresh(ctx, client, true)
 	if err != nil {
 		stats.WriteTrace.FailureCode = "locate-failed"
 		return "", "", stats, err

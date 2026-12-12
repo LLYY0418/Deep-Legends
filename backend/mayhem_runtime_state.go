@@ -549,12 +549,12 @@ func (a *app) handleMayhemWindowModeBorderless(w http.ResponseWriter, r *http.Re
 }
 
 // syncMayhemBorderlessDiskFiles 在游戏未运行时同步 PersistedSettings.json 与 game.cfg 中的 General.WindowMode 为 2。
-// 复用 locateGameSettings / safeSettingsFile / settingsWatchNoSymlinks；遇只读锁定直接跳过，绝不强行解除只读属性。
+// 写盘前通过 locateGameSettingsWithRefresh 强制刷新安装目录（不复用缓存），遇只读锁定直接跳过，绝不强行解除只读属性。
 func syncMayhemBorderlessDiskFiles(ctx context.Context, client *LCUClient, safeToWrite func() bool) string {
 	if !safeToWrite() {
 		return "unchanged"
 	}
-	location, err := locateGameSettings(ctx, client)
+	location, err := locateGameSettingsWithRefresh(ctx, client, true)
 	if err != nil {
 		return "not_found"
 	}
