@@ -1030,7 +1030,8 @@ func TestR327T29OverlayHubRoundLockUnidirectionalUpgradeRerollAndSettings(t *tes
 		t.Fatalf("expected 1 window probe on initial frame, got %d", probeCalls.Load())
 	}
 
-	// 2. statsReady: false -> true 单向升级（此时仍无流派，槽 2 从 loading -> unknown）。
+	// 2. statsReady: false -> true（此时仍无流派，槽 2 从 loading -> unknown）：
+	// 按 D9 槽 2 仍为 unknown 时整组不得亮推荐角标，但已识别槽 0 照常展示胜率 48.5%。
 	statsLoaded.Store(true)
 	a.HandleMayhemRecognizerInGameState(mkUpdate(MayhemTriggerUpdate, rect1080,
 		MayhemRecognizerSlotState{Slot: 0, Status: MayhemSlotStatusReady, AugmentID: 3055},
@@ -1038,26 +1039,27 @@ func TestR327T29OverlayHubRoundLockUnidirectionalUpgradeRerollAndSettings(t *tes
 		MayhemRecognizerSlotState{Slot: 2, Status: MayhemSlotStatusUnknown, AugmentID: 0},
 	))
 	m2, ok := r327DrainLastInGameMsg(t, sub)
-	if !ok || !m2.StatsReady || m2.StylesReady || m2.Cards[0].WinRate == nil || *m2.Cards[0].WinRate != 0.485 || !m2.Cards[0].Recommended {
-		t.Fatalf("step 2 expected statsReady=true upgrade with slot0 recommended, got %+v", m2)
+	if !ok || !m2.StatsReady || m2.StylesReady || m2.Cards[0].WinRate == nil || *m2.Cards[0].WinRate != 0.485 || m2.Cards[0].Recommended || m2.Cards[1].Recommended || m2.Cards[2].Recommended {
+		t.Fatalf("step 2 expected statsReady=true with slot0 stats and D9 no recommended while slot2 unknown, got %+v", m2)
 	}
 	// 同一游戏窗口尺寸且 2s TTL 内，probeGameWindow 绝不重复调用！
 	if probeCalls.Load() != 1 {
 		t.Fatalf("expected cached window probe (still 1 call), got %d", probeCalls.Load())
 	}
 
-	// 3. 禁止退化：非 reroll 帧把已 ready 槽 0 报成 unknown、把槽 2 从 unknown 报回 loading -> 被锁拒绝，保持锁定状态。
+	// 3. 纯函数严格过滤非法 Arena ID (<1000)：传入 ID=28 时清空该槽指标且整组不亮推荐。
 	a.HandleMayhemRecognizerInGameState(mkUpdate(MayhemTriggerUpdate, rect1080,
-		MayhemRecognizerSlotState{Slot: 0, Status: MayhemSlotStatusUnknown, AugmentID: 0},
+		MayhemRecognizerSlotState{Slot: 0, Status: MayhemSlotStatusReady, AugmentID: 3055},
 		MayhemRecognizerSlotState{Slot: 1, Status: MayhemSlotStatusReady, AugmentID: 1056},
-		MayhemRecognizerSlotState{Slot: 2, Status: MayhemSlotStatusLoading, AugmentID: 0},
+		MayhemRecognizerSlotState{Slot: 2, Status: MayhemSlotStatusReady, AugmentID: 28},
 	))
 	m3, ok := r327DrainLastInGameMsg(t, sub)
-	if !ok || m3.Cards[0].Status != MayhemSlotStatusReady || m3.Cards[0].AugmentID != 3055 || m3.Cards[2].Status != MayhemSlotStatusUnknown {
-		t.Fatalf("non-reroll downgrade must be rejected by round lock, got %+v", m3.Cards)
+	if !ok || m3.Cards[2].WinRate != nil || m3.Cards[2].Name != "" || m3.Cards[0].Recommended || m3.Cards[2].Recommended {
+		t.Fatalf("Arena ID (<1000) must clear card metrics and suppress recommendation, got %+v", m3.Cards)
 	}
 
-	// 4. stylesReady: false -> true 单向升级：即使底层统计被探针改写为 0.99，也绝不允许篡改已锁定的胜率与推荐角标，只回填 StyleFit 和空名称。
+	// 4. stylesReady: false -> true 单向升级：单局冻结快照保护已加载的统计不被底层篡改（仍为 0.485），仅补齐 StyleFit 和空名称；
+	// 且槽 2 仍为 unknown，按 D9 依然不亮推荐角标。
 	mu.Lock()
 	curHero.AugmentNames[3055] = "终极循环往复"
 	curHero.Stages[1][3055] = mayhemInGameAugmentStat{Tier: "OP", WinRate: 0.99, PickRate: 0.99, StageRank: 1, StageTotal: 111, Games: 99999}
@@ -1079,11 +1081,11 @@ func TestR327T29OverlayHubRoundLockUnidirectionalUpgradeRerollAndSettings(t *tes
 	if !ok || !m4.StylesReady || m4.Cards[0].StyleFit == nil || m4.Cards[0].StyleFit.Name != "大招冷却流" || m4.Cards[0].Name != "终极循环往复" {
 		t.Fatalf("step 4 expected StyleFit & Name backfill, got %+v", m4)
 	}
-	if m4.Cards[0].WinRate == nil || *m4.Cards[0].WinRate != 0.485 || m4.Cards[0].Tier != "B" || m4.Cards[0].Games != 1271 || !m4.Cards[0].Recommended {
-		t.Fatalf("stylesReady upgrade must NOT mutate locked stats/recommended, got %+v", m4.Cards[0])
+	if m4.Cards[0].WinRate == nil || *m4.Cards[0].WinRate != 0.485 || m4.Cards[0].Tier != "B" || m4.Cards[0].Games != 1271 || m4.Cards[0].Recommended {
+		t.Fatalf("frozen hero snapshot must keep stats 0.485 and D9 no recommended while slot2 unknown, got %+v", m4.Cards[0])
 	}
 
-	// 5. 软隐藏（收起）后再展开同卡组：直接零重算复用锁定卡片，不额外调 loadInGameHeroFn；
+	// 5. 软隐藏（收起）后再展开同卡组：命中记忆化缓存与完整英雄缓存，零额外调 loadInGameHeroFn，结果逐字段一致；
 	// 同时软隐藏清除了探窗缓存且 appear 首帧重新探窗，避免 Alt+Tab 后陈旧前台状态滞留。
 	loadsBeforeCollapse := heroLoadCalls.Load()
 	a.HideMayhemInGameOverlay(false)
@@ -1095,30 +1097,30 @@ func TestR327T29OverlayHubRoundLockUnidirectionalUpgradeRerollAndSettings(t *tes
 	))
 	m5, ok := r327DrainLastInGameMsg(t, sub)
 	if !ok || !reflect.DeepEqual(m5.Cards, m4.Cards) {
-		t.Fatalf("expand after soft hide must reuse locked cards identically!\ngot:  %+v\nwant: %+v", m5.Cards, m4.Cards)
+		t.Fatalf("expand after soft hide must hit memo cache identically!\ngot:  %+v\nwant: %+v", m5.Cards, m4.Cards)
 	}
 	if heroLoadCalls.Load() != loadsBeforeCollapse {
-		t.Fatalf("locked expand should skip hero reload: before=%d after=%d", loadsBeforeCollapse, heroLoadCalls.Load())
+		t.Fatalf("cached expand should skip hero reload: before=%d after=%d", loadsBeforeCollapse, heroLoadCalls.Load())
 	}
 	if probeCalls.Load() != 2 {
 		t.Fatalf("soft hide + appear must re-probe game window (2 calls), got %d", probeCalls.Load())
 	}
 
-	// 6. 单向升级 unknown -> ready（槽 2 认出 1028）：解锁并合法重算推荐角标；同时验证单槽防退化不被他槽升级削弱。
+	// 6. 槽 2 从 unknown -> ready(1028)，全部槽位就绪后一次性点亮唯一推荐角标（槽 2 51.5%）。
 	mu.Lock()
 	curHero.Stages[1][3055] = mayhemInGameAugmentStat{Tier: "B", WinRate: 0.485, PickRate: 0.064, StageRank: 43, StageTotal: 111, Games: 1271}
 	mu.Unlock()
 	a.HandleMayhemRecognizerInGameState(mkUpdate(MayhemTriggerUpdate, rect1080,
-		MayhemRecognizerSlotState{Slot: 0, Status: MayhemSlotStatusUnknown, AugmentID: 0}, // 故意尝试退化槽 0
+		MayhemRecognizerSlotState{Slot: 0, Status: MayhemSlotStatusReady, AugmentID: 3055},
 		MayhemRecognizerSlotState{Slot: 1, Status: MayhemSlotStatusReady, AugmentID: 1056},
-		MayhemRecognizerSlotState{Slot: 2, Status: MayhemSlotStatusReady, AugmentID: 1028}, // 槽 2 升级 ready
+		MayhemRecognizerSlotState{Slot: 2, Status: MayhemSlotStatusReady, AugmentID: 1028},
 	))
 	m6, ok := r327DrainLastInGameMsg(t, sub)
 	if !ok || m6.Cards[0].Status != MayhemSlotStatusReady || m6.Cards[0].AugmentID != 3055 {
-		t.Fatalf("slot 2 upgrade must NOT weaken slot 0 anti-downgrade protection, got %+v", m6.Cards)
+		t.Fatalf("slot 0 unexpected after slot 2 ready: %+v", m6.Cards)
 	}
 	if m6.Cards[2].Status != MayhemSlotStatusReady || m6.Cards[2].AugmentID != 1028 || !m6.Cards[2].Recommended || m6.Cards[0].Recommended {
-		t.Fatalf("unknown->ready upgrade should recompute recommendation to slot2 (51.5%%), got %+v", m6.Cards)
+		t.Fatalf("all slots ready should compute recommendation to slot2 (51.5%%), got %+v", m6.Cards)
 	}
 	// 同可见轮 2s TTL 内连续 update 复用探窗缓存，不额外探窗。
 	if probeCalls.Load() != 2 {
@@ -1178,14 +1180,15 @@ func TestR327T29OverlayHubRoundLockUnidirectionalUpgradeRerollAndSettings(t *tes
 		t.Fatalf("expected window re-probe after TTL expiry (3 calls), got %d", probeCalls.Load())
 	}
 
-	// 10. 离局 destroy=true 清空锁与探窗缓存。
+	// 10. 离局 destroy=true 清空当前轮次追踪、记忆化缓存与探窗缓存。
 	a.HideMayhemInGameOverlay(true)
 	hub.mu.Lock()
-	lockValid := hub.inGameRoundLock.valid
+	roundValid := hub.inGameCurrentRound.valid
+	memoLen := len(hub.inGameMemoCache)
 	probeValid := hub.inGameWindowProbeCache.valid
 	hub.mu.Unlock()
-	if lockValid || probeValid {
-		t.Fatalf("destroy hide must clear round lock and probe cache: lock=%v probe=%v", lockValid, probeValid)
+	if roundValid || memoLen != 0 || probeValid {
+		t.Fatalf("destroy hide must clear round tracker, memo cache and probe cache: round=%v memo=%d probe=%v", roundValid, memoLen, probeValid)
 	}
 }
 
@@ -2049,11 +2052,11 @@ func TestR327T29PendingRoundCheckRerollCancelTimeoutAndResumeRestore(t *testing.
 		eng.ProcessFrame(MayhemFrameInput{View: emptyView, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(160 * time.Millisecond)})
 		eng.ProcessFrame(MayhemFrameInput{View: emptyView, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(240 * time.Millisecond)})
 
-		// 展开进入灰区 -> 连续推进达到 >=12 帧且 >=1000ms（80ms*13=1040ms）后超时落定在当前轮并补发 appear。
+		// 展开进入全槽停稳灰区 -> 连续推进达到 5 帧（80ms*5=400ms <= 400ms）后快速超时落定当前轮并补发 appear，且期间不消耗 unknownRetries。
 		eng.ProcessFrame(MayhemFrameInput{View: grayZoneView, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(400 * time.Millisecond)})
 		eng.ProcessFrame(MayhemFrameInput{View: grayZoneView, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(480 * time.Millisecond)})
 		var lastOut MayhemStepOutput
-		for k := 1; k <= mayhemPendingRoundCheckMaxFrames+1; k++ {
+		for k := 1; k <= mayhemPendingRoundCheckStableGrayMaxFrames; k++ {
 			lastOut = eng.ProcessFrame(MayhemFrameInput{
 				View:      grayZoneView,
 				GameRect:  rect,
@@ -2064,10 +2067,14 @@ func TestR327T29PendingRoundCheckRerollCancelTimeoutAndResumeRestore(t *testing.
 		eng.mu.Lock()
 		stillPending := eng.pendingRoundCheck
 		stillSuspended := eng.suspended.valid
+		retries0 := eng.slots[0].unknownRetries
 		eng.mu.Unlock()
 		if stillPending || stillSuspended || eng.CompletedRounds() != 0 || eng.CurrentRound() != 1 {
-			t.Fatalf("pendingRoundCheck must time out and settle in round 1: pending=%v suspended=%v completed=%d current=%d",
+			t.Fatalf("pendingRoundCheck stable gray zone must converge within 5 frames/400ms in round 1: pending=%v suspended=%v completed=%d current=%d",
 				stillPending, stillSuspended, eng.CompletedRounds(), eng.CurrentRound())
+		}
+		if retries0 != 0 {
+			t.Fatalf("pendingRoundCheck must not consume unknownRetries, got %d", retries0)
 		}
 		if len(lastOut.StateEvents) != 1 || lastOut.StateEvents[0].Trigger != MayhemTriggerAppear || lastOut.StateEvents[0].Round != 1 {
 			t.Fatalf("timeout settlement must emit deferred round 1 appear event, got %+v", lastOut.StateEvents)
@@ -2657,10 +2664,11 @@ func TestR327T29HubDeckAnchorRoundAndResultFallback(t *testing.T) {
 	a.HideMayhemInGameOverlay(true)
 	_ = sub.drain()
 	hub.mu.Lock()
-	anchorsAfterDestroy := len(hub.inGameDeckAnchors)
+	roundValidAfterDestroy := hub.inGameCurrentRound.valid
+	memoLenAfterDestroy := len(hub.inGameMemoCache)
 	hub.mu.Unlock()
-	if anchorsAfterDestroy != 0 {
-		t.Fatalf("game end destroy=true must clear inGameDeckAnchors, got %d", anchorsAfterDestroy)
+	if roundValidAfterDestroy || memoLenAfterDestroy != 0 {
+		t.Fatalf("game end destroy=true must clear current round tracker and memo cache, got roundValid=%v memo=%d", roundValidAfterDestroy, memoLenAfterDestroy)
 	}
 }
 
@@ -3113,39 +3121,68 @@ func TestR327T29B4StaticRetryAlternatesBinarizedAndTimeoutDoesNotLatch(t *testin
 	})
 }
 
-// TestR327T29B5HubRejectsArenaIDOverwrite 复现并验收复审缺陷 B5：
-// Hub 在放行 ready(A)->ready(B) 时必须拦截 cur.AugmentID < mayhemMinAugmentID (1000)，
-// 防止上游或异常事件携带斗魂竞技场 Arena ID 覆写已锁定的合法海斗海克斯。
+// TestR327T29B5HubRejectsArenaIDOverwrite 复现并验收复审缺陷 B5 与建议 #6：
+// 首帧与 Reroll 富化统一以 < mayhemMinAugmentID (1000) 严拒 Arena 脏 ID，
+// 防止非法 ID 被富化、参与推荐或让整组误亮推荐角标。
 func TestR327T29B5HubRejectsArenaIDOverwrite(t *testing.T) {
-	lock := &mayhemInGameRoundLock{
-		valid: true,
-		slots: []mayhemInGameLockedSlot{
-			{status: MayhemSlotStatusReady, augmentID: 1101},
-			{status: MayhemSlotStatusReady, augmentID: 1056},
-			{status: MayhemSlotStatusUnknown, augmentID: 0},
+	hero := &mayhemInGameHeroData{
+		ChampionID:      61,
+		Patch:           "16.24",
+		ChampionWinRate: 0.50,
+		AugmentNames: map[int64]string{
+			28:   "非法竞技场28",
+			999:  "非法竞技场999",
+			1101: "合法海斗一",
+			1203: "合法海斗二",
+			1028: "合法海斗三",
+		},
+		Stages: map[int]map[int64]mayhemInGameAugmentStat{
+			1: {
+				28:   {Tier: "OP", WinRate: 0.90, StageRank: 1, StageTotal: 100, Games: 5000},
+				999:  {Tier: "OP", WinRate: 0.88, StageRank: 2, StageTotal: 100, Games: 5000},
+				1101: {Tier: "A", WinRate: 0.52, StageRank: 10, StageTotal: 100, Games: 1500},
+				1203: {Tier: "S", WinRate: 0.56, StageRank: 3, StageTotal: 100, Games: 1800},
+				1028: {Tier: "B", WinRate: 0.50, StageRank: 30, StageTotal: 100, Games: 1200},
+			},
+		},
+		Styles: []MayhemStyle{
+			{
+				Kind:      "topWinRate",
+				Name:      "测试流派",
+				CoreItems: []int{3089},
+				Augments: []MayhemAugmentRef{
+					{ID: 28, Name: "非法竞技场28", Core: true},
+					{ID: 1203, Name: "合法海斗二", Core: true},
+				},
+			},
 		},
 	}
+	settings := MayhemOverlayInGameSettings{RecommendBadge: true, StyleFitHint: true}
 
-	// 传入 Arena ID=28、999、3 试图覆写已锁定的合法海斗 ID 与 unknown 槽 -> 全部拦截。
-	reconciled, changed := reconcileMayhemInGameLockedSlots(lock, []MayhemOverlayInGameCard{
-		{Slot: 0, Status: MayhemSlotStatusReady, AugmentID: 28},
-		{Slot: 1, Status: MayhemSlotStatusReady, AugmentID: 999},
-		{Slot: 2, Status: MayhemSlotStatusReady, AugmentID: 3},
-	}, MayhemTriggerUpdate)
-	if changed {
-		t.Fatalf("Arena IDs (<1000) must be rejected without marking slots changed, got %+v", reconciled)
+	// 传入 Arena ID=28、999、3 -> 全部清空指标、无流派契合，且整组不亮推荐。
+	dirtyCards := enrichMayhemInGameCards([]MayhemOverlayInGameCard{
+		{Slot: 0, Status: MayhemSlotStatusReady, AugmentID: 1101},
+		{Slot: 1, Status: MayhemSlotStatusReady, AugmentID: 28},
+		{Slot: 2, Status: MayhemSlotStatusReady, AugmentID: 999},
+	}, 1, settings, hero, nil)
+	if dirtyCards[1].WinRate != nil || dirtyCards[1].Name != "" || dirtyCards[1].StyleFit != nil ||
+		dirtyCards[2].WinRate != nil || dirtyCards[2].Name != "" {
+		t.Fatalf("Arena IDs (<1000) must not be enriched: %+v", dirtyCards)
 	}
-	if reconciled[0].AugmentID != 1101 || reconciled[1].AugmentID != 1056 || reconciled[2].Status != MayhemSlotStatusUnknown || reconciled[2].AugmentID != 0 {
-		t.Fatalf("Arena IDs overwrote locked slots: %+v", reconciled)
+	if dirtyCards[0].Recommended || dirtyCards[1].Recommended || dirtyCards[2].Recommended {
+		t.Fatalf("Arena ID (<1000) in group must suppress recommendation badge under D9: %+v", dirtyCards)
+	}
+	if dirtyCards[0].WinRate == nil || *dirtyCards[0].WinRate != 0.52 {
+		t.Fatalf("valid ready slot 0 should still display stats: %+v", dirtyCards[0])
 	}
 
-	// 合法海斗新 ID (>=1000) 正常放行。
-	reconciledOK, changedOK := reconcileMayhemInGameLockedSlots(lock, []MayhemOverlayInGameCard{
+	// 全部替换为合法海斗 ID (>=1000) -> 全部正常富化并唯一推荐 1203。
+	cleanCards := enrichMayhemInGameCards([]MayhemOverlayInGameCard{
 		{Slot: 0, Status: MayhemSlotStatusReady, AugmentID: 1101},
 		{Slot: 1, Status: MayhemSlotStatusReady, AugmentID: 1203},
 		{Slot: 2, Status: MayhemSlotStatusReady, AugmentID: 1028},
-	}, MayhemTriggerUpdate)
-	if !changedOK || reconciledOK[1].AugmentID != 1203 || reconciledOK[2].AugmentID != 1028 {
-		t.Fatalf("valid mayhem IDs (>=1000) should be allowed to update/upgrade: changed=%v cards=%+v", changedOK, reconciledOK)
+	}, 1, settings, hero, nil)
+	if !cleanCards[1].Recommended || cleanCards[0].Recommended || cleanCards[2].Recommended || cleanCards[1].StyleFit == nil {
+		t.Fatalf("all valid mayhem IDs (>=1000) should enrich and recommend 1203: %+v", cleanCards)
 	}
 }

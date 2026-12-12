@@ -76,12 +76,20 @@ func DefaultMayhemEngineConfig() MayhemEngineConfig {
 }
 
 const (
-	// mayhemPendingRoundCheckMaxFrames 与 mayhemPendingRoundCheckMaxWindow 限制入场判据不确定时的最大复核窗口：
-	// 放宽至不少于 12 帧且约 1000ms，loading 动画帧不计入帧数上限，避免 55-60ms 轮询下棱彩淡入提前超时锁死旧轮次；
-	// mayhemPendingRoundCheckHardMaxWindow 作为异常持续动画的兜底硬超时，防止永久滞留未发帧。
-	mayhemPendingRoundCheckMaxFrames     = 12
-	mayhemPendingRoundCheckMaxWindow     = 1000 * time.Millisecond
-	mayhemPendingRoundCheckHardMaxWindow = 2000 * time.Millisecond
+	// mayhemPendingRoundCheckStableGrayMaxFrames 与 mayhemPendingRoundCheckStableGrayMaxWindow 限制全槽已停稳但处于灰区时的复核窗口：
+	// 缩窄至 5 帧且 <=400ms 快速收敛落定当前轮，避免已停稳卡组被闷屏 1 秒以上。
+	mayhemPendingRoundCheckStableGrayMaxFrames = 5
+	mayhemPendingRoundCheckStableGrayMaxWindow = 400 * time.Millisecond
+	// mayhemPendingRoundCheckMaxFrames 与 mayhemPendingRoundCheckMaxWindow 仅用于含 loading 淡入动画帧的复核窗口：
+	// 给足 1000ms 等待，避免 55-60ms 轮询下棱彩淡入（~770ms）提前超时锁死旧轮次。
+	mayhemPendingRoundCheckMaxFrames = 12
+	mayhemPendingRoundCheckMaxWindow = 1000 * time.Millisecond
+	// mayhemSettledSnapStableFrames 要求已稳定槽连续稳定达到该帧数后才更新 settled* 基准快照，
+	// 避免收起慢淡出重复帧污染挂起快照。
+	mayhemSettledSnapStableFrames = 3
+	// mayhemSettledDarkenGuardLuma 与 mayhemPanelDarkenSlotLuma 防止整体变暗/淡出帧覆盖清晰的 settled* 基准快照。
+	mayhemSettledDarkenGuardLuma = 8.0
+	mayhemPanelDarkenSlotLuma    = 6.0
 	// mayhemMultiSlotSurgeConfirmFrames 要求多槽（>=2）同时剧变连续达到确认帧数才触发重随，
 	// 屏蔽游戏原生收起/关闭前 1~2 帧淡出位移过渡帧对 prevIconThumb、lastTitleFP 与稳态快照的污染。
 	mayhemMultiSlotSurgeConfirmFrames = 3
@@ -108,6 +116,7 @@ type mayhemSlotTracker struct {
 	rerollStartedAt       time.Time
 	stabilizedAt          time.Time
 	stableStreak          int
+	steadySnapStreak      int
 	unknownRetries        int
 	unknownMicroBurstUsed bool
 	lastRetryAt           time.Time
@@ -218,25 +227,27 @@ type MayhemRecognizerEngine struct {
 	stopped     bool
 
 	// 轮次与面板状态机。
-	phase                 MayhemRecognizerPhase
-	seq                   int64
-	completedRounds       int
-	currentRound          int
-	activeCardCount       int
-	activeRarity          string
-	activeGameRect        MayhemRecognizerRect
-	appearStreak          int
-	appearFirstAt         time.Time
-	lastFrameAt           time.Time
-	absentStreak          int
-	roundObserved         bool
-	suspended             mayhemSuspendedRound
-	pendingRoundCheck     bool
-	pendingRoundFrames    int
-	pendingRoundStartedAt time.Time
-	appearEmitted         bool
-	multiSlotSurgeStreak  int
-	slots                 [4]mayhemSlotTracker
+	phase                      MayhemRecognizerPhase
+	seq                        int64
+	completedRounds            int
+	currentRound               int
+	activeCardCount            int
+	activeRarity               string
+	activeGameRect             MayhemRecognizerRect
+	appearStreak               int
+	appearFirstAt              time.Time
+	lastFrameAt                time.Time
+	absentStreak               int
+	roundObserved              bool
+	suspended                  mayhemSuspendedRound
+	pendingRoundCheck          bool
+	pendingRoundFrames         int
+	pendingRoundStartedAt      time.Time
+	pendingStableGrayFrames    int
+	pendingStableGrayStartedAt time.Time
+	appearEmitted              bool
+	multiSlotSurgeStreak       int
+	slots                      [4]mayhemSlotTracker
 
 	// 自我保护降频状态。
 	slowStreak  int
@@ -407,6 +418,8 @@ func (e *MayhemRecognizerEngine) clearPendingRoundCheck() {
 	e.pendingRoundCheck = false
 	e.pendingRoundFrames = 0
 	e.pendingRoundStartedAt = time.Time{}
+	e.pendingStableGrayFrames = 0
+	e.pendingStableGrayStartedAt = time.Time{}
 }
 
 func (e *MayhemRecognizerEngine) resetRoundOnly() {
@@ -504,12 +517,12 @@ func (e *MayhemRecognizerEngine) classifySuspendedResume(
 	curIconOK *[4]bool,
 	curFPs *[4]MayhemTitleFingerprint,
 	curStable *[4]bool,
-) (decision mayhemSuspendDecision, slotMatched [4]bool) {
+) (decision mayhemSuspendDecision, slotMatched [4]bool, slotDefinitelyChanged [4]bool) {
 	if !e.suspended.valid || e.suspended.round <= 0 {
-		return mayhemSuspendNone, slotMatched
+		return mayhemSuspendNone, slotMatched, slotDefinitelyChanged
 	}
 	if gate.CardCount != e.suspended.cardCount {
-		return mayhemSuspendAdvance, slotMatched
+		return mayhemSuspendAdvance, slotMatched, slotDefinitelyChanged
 	}
 	titleDiffLimit := e.engineCfg.RerollTitleHamming
 	if titleDiffLimit <= 34 {
@@ -540,9 +553,11 @@ func (e *MayhemRecognizerEngine) classifySuspendedResume(
 		iconDefinitelyDifferent := iconMAD >= iconDiffLimit
 		titleMatched := titleDist >= 0 && titleDist <= 34
 		titleDefinitelyDifferent := titleDist >= 0 && titleDist > titleDiffLimit
+		definitelyChanged := iconDefinitelyDifferent || titleDefinitelyDifferent
+		slotDefinitelyChanged[i] = definitelyChanged
 
 		// 当两轮稀有度均已知且明确变化（如银->金）时，不再仅凭无标题佐证的共享图标判为同卡。
-		slotSame := !iconDefinitelyDifferent && !titleDefinitelyDifferent &&
+		slotSame := !definitelyChanged &&
 			(titleMatched || (iconMatched && !rarityDefinitelyDifferent))
 		if slotSame {
 			slotMatched[i] = true
@@ -550,22 +565,22 @@ func (e *MayhemRecognizerEngine) classifySuspendedResume(
 			continue
 		}
 		// 仅「确定不同」的稳定槽才计入不匹配；灰区（如 10 < iconMAD < 18 且标题未明确不同）不计入不匹配。
-		if curStable[i] && (iconDefinitelyDifferent || titleDefinitelyDifferent) {
+		if curStable[i] && definitelyChanged {
 			mismatchedStableCount++
 		}
 	}
 
 	minMatch := mayhemMaxInt(1, gate.CardCount-1)
 	if matchedCount >= minMatch {
-		return mayhemSuspendResume, slotMatched
+		return mayhemSuspendResume, slotMatched, slotDefinitelyChanged
 	}
 	if mismatchedStableCount >= 2 {
-		return mayhemSuspendAdvance, slotMatched
+		return mayhemSuspendAdvance, slotMatched, slotDefinitelyChanged
 	}
 	if rarityDefinitelyDifferent && matchedCount == 0 && mismatchedStableCount >= 1 {
-		return mayhemSuspendAdvance, slotMatched
+		return mayhemSuspendAdvance, slotMatched, slotDefinitelyChanged
 	}
-	return mayhemSuspendUncertain, slotMatched
+	return mayhemSuspendUncertain, slotMatched, slotDefinitelyChanged
 }
 
 // FlushMetrics 输出统计周期内的 §3.1 metrics 事件并重置窗口样本。
@@ -765,15 +780,17 @@ func (e *MayhemRecognizerEngine) enterActive(in MayhemFrameInput, gate MayhemGat
 
 	var resumedFrom mayhemSuspendedRound
 	var slotMatched [4]bool
+	var slotDefinitelyChanged [4]bool
 	resuming := false
 
 	if e.suspended.valid {
-		decision, matched := e.classifySuspendedResume(gate, &curIcons, &curIconOK, &curFPs, &curStable)
+		decision, matched, defChanged := e.classifySuspendedResume(gate, &curIcons, &curIconOK, &curFPs, &curStable)
 		switch decision {
 		case mayhemSuspendResume:
 			resuming = true
 			resumedFrom = e.suspended
 			slotMatched = matched
+			slotDefinitelyChanged = defChanged
 			e.currentRound = e.suspended.round
 			e.suspended = mayhemSuspendedRound{}
 		case mayhemSuspendAdvance:
@@ -786,6 +803,16 @@ func (e *MayhemRecognizerEngine) enterActive(in MayhemFrameInput, gate MayhemGat
 			e.pendingRoundCheck = true
 			e.pendingRoundFrames = 0
 			e.pendingRoundStartedAt = ts
+			allStableAtEnter := gate.CardCount > 0
+			for i := 0; i < gate.CardCount; i++ {
+				if !curStable[i] {
+					allStableAtEnter = false
+					break
+				}
+			}
+			if allStableAtEnter {
+				e.pendingStableGrayStartedAt = ts
+			}
 		default:
 			e.currentRound = e.completedRounds + 1
 		}
@@ -798,6 +825,7 @@ func (e *MayhemRecognizerEngine) enterActive(in MayhemFrameInput, gate MayhemGat
 	var learnedCacheEntries []MayhemTitleCacheEntry
 	for i := 0; i < gate.CardCount; i++ {
 		tr := &e.slots[i]
+		tr.steadySnapStreak = 0
 		tr.unknownRetries = 0
 		tr.unknownMicroBurstUsed = false
 		tr.lastRetryAt = time.Time{}
@@ -815,24 +843,32 @@ func (e *MayhemRecognizerEngine) enterActive(in MayhemFrameInput, gate MayhemGat
 		}
 		tooltipBlk := curTooltipBlk[i]
 
-		// 同一轮展开恢复：已 ready 且像素重合的槽位直接复用原识别结果与指纹，跳过重新识别与额外 OCR。
-		if resuming && slotMatched[i] && resumedFrom.slots[i].state.Status == MayhemSlotStatusReady {
+		// 同一轮展开恢复：已 ready 且像素重合、或在 2/3 恢复时落入灰区但无明确变化的槽位，
+		// 直接沿用原识别结果与指纹，跳过重新识别与额外 OCR，防止灰区误识。
+		restoreReady := resuming &&
+			resumedFrom.slots[i].state.Status == MayhemSlotStatusReady &&
+			resumedFrom.slots[i].state.AugmentID >= mayhemMinAugmentID &&
+			(slotMatched[i] || !slotDefinitelyChanged[i])
+		if restoreReady {
 			restored := resumedFrom.slots[i].state
 			restored.Slot = i
 			restored.ElapsedMs = 0
 			restored.TooltipBlocked = tooltipBlk
 			tr.state = restored
-			if curFPs[i].Valid {
+			if slotMatched[i] && curFPs[i].Valid {
 				tr.lastTitleFP = curFPs[i]
 			} else if resumedFrom.slots[i].lastTitleFP.Valid {
 				tr.lastTitleFP = resumedFrom.slots[i].lastTitleFP
+			} else if curFPs[i].Valid {
+				tr.lastTitleFP = curFPs[i]
 			}
+			// 灰区未明确变化槽优先沿用挂起时的清晰基准快照，避免灰区暗图污染 settled*。
 			snapIcon, snapIconOK := curIcons[i], curIconOK[i]
-			if !snapIconOK && resumedFrom.slots[i].hasPrevIcon {
+			if (!slotMatched[i] || !snapIconOK) && resumedFrom.slots[i].hasPrevIcon {
 				snapIcon, snapIconOK = resumedFrom.slots[i].prevIconThumb, true
 			}
 			snapTitle, snapTitleOK := curTitles[i], curTitleOK[i]
-			if !snapTitleOK && resumedFrom.slots[i].hasPrevTitle {
+			if (!slotMatched[i] || !snapTitleOK) && resumedFrom.slots[i].hasPrevTitle {
 				snapTitle, snapTitleOK = resumedFrom.slots[i].prevTitleThumb, true
 			}
 			tr.captureSettledSnapshot(snapIcon, snapIconOK, snapTitle, snapTitleOK)
@@ -945,9 +981,12 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 	var iconMADs [4]float64
 	var titleMADs [4]float64
 	var slotWillReroll [4]bool
+	var slotDarkening [4]bool
 	changedStableSlots := 0
+	darkeningSlots := 0
+	wasPendingThisFrame := e.pendingRoundCheck
 
-	// 预扫描各槽缩略图、帧差与稳态标记，以便识别多槽同步淡出过渡帧并在识别前完成挂起轮次复核。
+	// 预扫描各槽缩略图、帧差、整体变暗与稳态标记，以便识别多槽同步淡出过渡帧并在识别前完成挂起轮次复核。
 	for i := 0; i < e.activeCardCount; i++ {
 		tr := &e.slots[i]
 		slotLayout := gate.Layout.Slots[i]
@@ -972,12 +1011,27 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 		iconMADs[i] = iconMAD
 		titleMADs[i] = titleMAD
 		curStable[i] = slotPassed[i] && iconOK && iconMAD <= e.engineCfg.StableIconMAD && (tooltipBlk[i] || tr.prevTooltipBlk || !titleOK || titleMAD <= e.engineCfg.StableTitleMAD)
+		if tr.hasSettledSnap && tr.settledHasIcon && iconOK {
+			lumaDrop := thumbMeanLuma256(&tr.settledIconThumb) - thumbMeanLuma256(&iconThumb)
+			if lumaDrop >= mayhemSettledDarkenGuardLuma {
+				slotDarkening[i] = true
+			}
+			if lumaDrop >= mayhemPanelDarkenSlotLuma {
+				darkeningSlots++
+			}
+		}
 		if e.pendingRoundCheck && !tooltipBlk[i] {
 			curFPs[i] = ComputeMayhemTitleFingerprint(in.View, slotLayout.TitleRect)
 		}
 
 		if !tr.rerolling && tr.state.Status != MayhemSlotStatusLoading {
 			iconChanged := iconOK && tr.hasPrevIcon && iconMAD >= e.engineCfg.RerollIconMAD
+			// 补充参照 settled* 累计帧差检测慢渐变单槽重随（排除变暗淡出与静止帧防误触）。
+			if !iconChanged && iconOK && tr.hasSettledSnap && tr.settledHasIcon && !curStable[i] && !slotDarkening[i] {
+				if thumbMAD256(&tr.settledIconThumb, &iconThumb) >= e.engineCfg.RerollIconMAD {
+					iconChanged = true
+				}
+			}
 			titleChanged := false
 			if !tooltipBlk[i] && !tr.prevTooltipBlk && titleOK && tr.hasPrevTitle && titleMAD >= e.engineCfg.RerollTitleMAD {
 				curFP := curFPs[i]
@@ -997,6 +1051,7 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 			}
 		}
 	}
+	panelDarkening := darkeningSlots >= 2
 
 	// 单帧内 >= 2 个已稳定槽同时爆发高帧差多为原生收起/淡出过渡帧（真实重随一次只改 1 张卡）；
 	// 仅在活跃轮已落定（!e.pendingRoundCheck）时启用多槽突变拦截，防止收起淡出帧误发 reroll 或污染快照；
@@ -1030,20 +1085,26 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 
 	// 若入场首帧未稳定或落入灰区导致轮次待复核：
 	// - 先执行 classifySuspendedResume：明确命中 resume/advance 立即落定；
-	// - 延迟 resume 时恢复所有匹配的原 ready 槽（含 loading 与灰区落成的 unknown/误识非 loading 槽）；
-	// - 仍 uncertain 时仅在「单槽真重随」才取消复核，或放宽至 >=12 帧且 >=1000ms（loading 动画帧不计入）后超时落定当前轮。
+	// - 延迟 resume 时恢复所有匹配以及灰区无明确变化的原 ready 槽（防止灰区误识）；
+	// - 仍 uncertain 时：
+	//   * 若发生单槽真重随，先对未重随且原挂起为合法 ready（未明确变化）的槽恢复 ready，再取消复核落定当前轮；
+	//   * 若全槽已停稳仅处于灰区，缩窄等待至 4-6 帧且 <=400ms 快速收敛；
+	//   * 1s（1000ms）等待窗口仅留给仍含 loading 动画帧的淡入过程。
 	var restoredInPending [4]bool
 	if e.pendingRoundCheck {
 		if !e.suspended.valid {
 			e.clearPendingRoundCheck()
 		} else {
-			decision, slotMatched := e.classifySuspendedResume(gate, &curIcons, &curIconOK, &curFPs, &curStable)
+			decision, slotMatched, slotDefinitelyChanged := e.classifySuspendedResume(gate, &curIcons, &curIconOK, &curFPs, &curStable)
 			switch decision {
 			case mayhemSuspendResume:
 				for i := 0; i < e.activeCardCount && i < len(e.suspended.slots); i++ {
 					tr := &e.slots[i]
 					prev := &e.suspended.slots[i]
-					if slotMatched[i] && prev.state.Status == MayhemSlotStatusReady {
+					restoreReady := prev.state.Status == MayhemSlotStatusReady &&
+						prev.state.AugmentID >= mayhemMinAugmentID &&
+						(slotMatched[i] || !slotDefinitelyChanged[i])
+					if restoreReady {
 						restored := prev.state
 						restored.Slot = i
 						restored.ElapsedMs = 0
@@ -1051,30 +1112,33 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 						tr.state = restored
 						tr.rerolling = false
 						tr.stableStreak = 0
+						tr.steadySnapStreak = 0
 						tr.unknownRetries = 0
 						tr.unknownMicroBurstUsed = false
 						tr.lastRetryAt = time.Time{}
 						tr.binarizedTried = false
 						tr.binarizedTriedFP = MayhemTitleFingerprint{}
 						tr.lastOCRBinarized = false
-						if curFPs[i].Valid {
+						if slotMatched[i] && curFPs[i].Valid {
 							tr.lastTitleFP = curFPs[i]
 						} else if prev.lastTitleFP.Valid {
 							tr.lastTitleFP = prev.lastTitleFP
+						} else if curFPs[i].Valid {
+							tr.lastTitleFP = curFPs[i]
 						}
 						snapIcon, snapIconOK := curIcons[i], curIconOK[i]
-						if !snapIconOK && prev.hasPrevIcon {
+						if (!slotMatched[i] || !snapIconOK) && prev.hasPrevIcon {
 							snapIcon, snapIconOK = prev.prevIconThumb, true
 						}
 						snapTitle, snapTitleOK := curTitles[i], curTitleOK[i]
-						if !snapTitleOK && prev.hasPrevTitle {
+						if (!slotMatched[i] || !snapTitleOK) && prev.hasPrevTitle {
 							snapTitle, snapTitleOK = prev.prevTitleThumb, true
 						}
 						tr.captureSettledSnapshot(snapIcon, snapIconOK, snapTitle, snapTitleOK)
 						restoredInPending[i] = true
 						updatedAny = true
 					} else if !slotMatched[i] && tr.state.Status != MayhemSlotStatusLoading {
-						// 2/3 匹配中未匹配的槽若曾在灰区落成非 loading，重设为 loading 以重新识别清晰卡面。
+						// 2/3 匹配中明确变化或原非 ready 的槽重设为 loading 以重新识别清晰卡面。
 						tr.state = MayhemRecognizerSlotState{
 							Slot:           i,
 							Status:         MayhemSlotStatusLoading,
@@ -1083,6 +1147,7 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 						}
 						tr.rerolling = false
 						tr.stableStreak = 0
+						tr.steadySnapStreak = 0
 						tr.unknownRetries = 0
 						tr.unknownMicroBurstUsed = false
 						tr.lastRetryAt = time.Time{}
@@ -1114,6 +1179,7 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 						TooltipBlocked: tooltipBlk[i],
 					}
 					tr.rerolling = false
+					tr.steadySnapStreak = 0
 					tr.unknownRetries = 0
 					tr.unknownMicroBurstUsed = false
 					tr.lastRetryAt = time.Time{}
@@ -1134,26 +1200,95 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 				}
 			default:
 				if isSingleSlotTrueReroll {
+					// 单槽真重随确定留在当前轮：未重随且原挂起为合法 ready（未明确变化）的槽立即恢复原 ready，
+					// 防止 Reroll 帧把没有重随的已 ready 槽退化成 unknown。
+					for i := 0; i < e.activeCardCount && i < len(e.suspended.slots); i++ {
+						if slotWillReroll[i] {
+							continue
+						}
+						tr := &e.slots[i]
+						prev := &e.suspended.slots[i]
+						if prev.state.Status == MayhemSlotStatusReady && prev.state.AugmentID >= mayhemMinAugmentID &&
+							tr.state.Status != MayhemSlotStatusReady && !slotDefinitelyChanged[i] {
+							restored := prev.state
+							restored.Slot = i
+							restored.ElapsedMs = 0
+							restored.TooltipBlocked = tooltipBlk[i]
+							tr.state = restored
+							tr.rerolling = false
+							tr.stableStreak = 0
+							tr.steadySnapStreak = 0
+							tr.unknownRetries = 0
+							tr.unknownMicroBurstUsed = false
+							tr.lastRetryAt = time.Time{}
+							tr.binarizedTried = false
+							tr.binarizedTriedFP = MayhemTitleFingerprint{}
+							tr.lastOCRBinarized = false
+							if prev.lastTitleFP.Valid {
+								tr.lastTitleFP = prev.lastTitleFP
+							} else if curFPs[i].Valid {
+								tr.lastTitleFP = curFPs[i]
+							}
+							snapIcon, snapIconOK := curIcons[i], curIconOK[i]
+							if prev.hasPrevIcon {
+								snapIcon, snapIconOK = prev.prevIconThumb, true
+							}
+							snapTitle, snapTitleOK := curTitles[i], curTitleOK[i]
+							if prev.hasPrevTitle {
+								snapTitle, snapTitleOK = prev.prevTitleThumb, true
+							}
+							tr.captureSettledSnapshot(snapIcon, snapIconOK, snapTitle, snapTitleOK)
+							restoredInPending[i] = true
+						}
+					}
 					e.suspended = mayhemSuspendedRound{}
 					e.clearPendingRoundCheck()
 				} else {
-					// 仍有槽处于 loading 且尚未停稳（淡入动画帧）时不计入复核帧数上限。
+					// 区分「仍有 loading 淡入动画帧」与「全槽已停稳但处于灰区」：
+					// 全槽停稳灰区缩到 4-6 帧且 <=400ms 快速收敛，1000ms 等待只给 loading 动画帧。
 					isLoadingAnimFrame := false
+					allCurStable := e.activeCardCount > 0
 					for i := 0; i < e.activeCardCount; i++ {
 						if e.slots[i].state.Status == MayhemSlotStatusLoading && !curStable[i] {
 							isLoadingAnimFrame = true
-							break
 						}
-					}
-					if !isLoadingAnimFrame {
-						e.pendingRoundFrames++
+						if !curStable[i] || e.slots[i].rerolling {
+							allCurStable = false
+						}
 					}
 					elapsed := time.Duration(0)
 					if !e.pendingRoundStartedAt.IsZero() && ts.After(e.pendingRoundStartedAt) {
 						elapsed = ts.Sub(e.pendingRoundStartedAt)
 					}
-					timedOut := (e.pendingRoundFrames >= mayhemPendingRoundCheckMaxFrames && elapsed >= mayhemPendingRoundCheckMaxWindow) ||
-						elapsed >= mayhemPendingRoundCheckHardMaxWindow
+					timedOut := false
+					if isLoadingAnimFrame {
+						e.pendingStableGrayFrames = 0
+						e.pendingStableGrayStartedAt = time.Time{}
+						timedOut = elapsed >= mayhemPendingRoundCheckMaxWindow
+					} else {
+						e.pendingRoundFrames++
+						if allCurStable {
+							if e.pendingStableGrayStartedAt.IsZero() {
+								e.pendingStableGrayStartedAt = ts
+							}
+							e.pendingStableGrayFrames++
+							grayElapsed := time.Duration(0)
+							if ts.After(e.pendingStableGrayStartedAt) {
+								grayElapsed = ts.Sub(e.pendingStableGrayStartedAt)
+							}
+							if e.pendingStableGrayFrames >= mayhemPendingRoundCheckStableGrayMaxFrames ||
+								(e.pendingStableGrayFrames >= 2 && grayElapsed >= mayhemPendingRoundCheckStableGrayMaxWindow) {
+								timedOut = true
+							}
+						} else {
+							e.pendingStableGrayFrames = 0
+							e.pendingStableGrayStartedAt = time.Time{}
+							if (e.pendingRoundFrames >= mayhemPendingRoundCheckStableGrayMaxFrames+1 && elapsed >= mayhemPendingRoundCheckStableGrayMaxWindow) ||
+								elapsed >= mayhemPendingRoundCheckMaxWindow {
+								timedOut = true
+							}
+						}
+					}
 					if timedOut {
 						e.suspended = mayhemSuspendedRound{}
 						e.clearPendingRoundCheck()
@@ -1201,6 +1336,7 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 				tr.rerollStartedAt = ts
 				tr.stabilizedAt = time.Time{}
 				tr.stableStreak = 0
+				tr.steadySnapStreak = 0
 				tr.unknownRetries = 0
 				tr.unknownMicroBurstUsed = false
 				tr.lastRetryAt = time.Time{}
@@ -1258,10 +1394,12 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 				if tr.state.Status == MayhemSlotStatusReady {
 					resolvedReady = true
 				}
+				tr.steadySnapStreak = 0
 				tr.captureSettledSnapshot(iconThumb, iconOK, titleThumb, titleOK)
 				updatedAny = true
-			} else if !multiSlotSurge && tr.state.Status == MayhemSlotStatusUnknown && !tr.state.TooltipBlocked && !tBlk && curStable[i] {
+			} else if !multiSlotSurge && !wasPendingThisFrame && !e.pendingRoundCheck && tr.state.Status == MayhemSlotStatusUnknown && !tr.state.TooltipBlocked && !tBlk && curStable[i] {
 				// 非 Tooltip 遮挡的 unknown 槽：按 250ms 间隔自动重试，单槽总重试次数硬性封顶 UnknownMaxRetries（默认 5 次）；
+				// pendingRoundCheck 复核期间不触发自动重试、不消耗 unknownRetries 预算；
 				// 画面微变最多提前跳过 1 次 250ms 冷却但共用同一上限，静止重试按奇偶交替 BinarizedOnly / RawOnly（单槽严格仅 1 次 OCR）。
 				maxRetries := e.engineCfg.UnknownMaxRetries
 				retryInterval := e.engineCfg.UnknownRetryInterval
@@ -1302,12 +1440,24 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 					if tr.state.Status == MayhemSlotStatusReady {
 						resolvedReady = true
 						updatedAny = true
+						tr.steadySnapStreak = 0
+						tr.captureSettledSnapshot(iconThumb, iconOK, titleThumb, titleOK)
 					}
 				}
-				tr.captureSettledSnapshot(iconThumb, iconOK, titleThumb, titleOK)
+				if tr.state.Status != MayhemSlotStatusReady {
+					tr.steadySnapStreak++
+					if tr.steadySnapStreak >= mayhemSettledSnapStableFrames && !slotDarkening[i] && !panelDarkening {
+						tr.captureSettledSnapshot(iconThumb, iconOK, titleThumb, titleOK)
+					}
+				}
 			} else if !multiSlotSurge && curStable[i] {
-				// 仅在稳态帧更新 settled* 基准快照；非稳态帧仅更新 prev* 供下一帧收敛稳态，绝不污染挂起稳态快照。
-				tr.captureSettledSnapshot(iconThumb, iconOK, titleThumb, titleOK)
+				// 更新 settled* 基准快照前要求连续多帧稳定，且禁止在单槽或整体变暗（淡出）时覆盖原清晰快照。
+				tr.steadySnapStreak++
+				if tr.steadySnapStreak >= mayhemSettledSnapStableFrames && !slotDarkening[i] && !panelDarkening {
+					tr.captureSettledSnapshot(iconThumb, iconOK, titleThumb, titleOK)
+				}
+			} else {
+				tr.steadySnapStreak = 0
 			}
 		} else {
 			// 2. 正在刷新/加载中的槽位：判定动画停稳，连续稳态后只重识该槽（≤0.25s 出新）。
@@ -1331,6 +1481,7 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 					}
 					wasReroll := tr.rerolling
 					tr.rerolling = false
+					tr.steadySnapStreak = 0
 					tr.captureSettledSnapshot(iconThumb, iconOK, titleThumb, titleOK)
 					if wasReroll {
 						rerollReadyAny = true
@@ -1659,6 +1810,14 @@ func thumbMAD256(a, b *[256]uint8) float64 {
 			d = -d
 		}
 		sum += d
+	}
+	return float64(sum) / 256.0
+}
+
+func thumbMeanLuma256(a *[256]uint8) float64 {
+	var sum int
+	for i := 0; i < 256; i++ {
+		sum += int(a[i])
 	}
 	return float64(sum) / 256.0
 }

@@ -489,7 +489,7 @@ func assembleMayhemStyles(
 		all = append(all, item)
 	}
 
-	// 按收缩后胜率降序排列（平手按场次降序、原始胜率降序、名称字典序保证确定性）。
+	// 按收缩后胜率降序排列（平手按场次降序、原始胜率降序、名称字典序、组合键兜底保证确定性）。
 	sort.Slice(all, func(i, j int) bool {
 		if all[i].shrunk != all[j].shrunk {
 			return all[i].shrunk > all[j].shrunk
@@ -500,7 +500,10 @@ func assembleMayhemStyles(
 		if all[i].style.WinRate != all[j].style.WinRate {
 			return all[i].style.WinRate > all[j].style.WinRate
 		}
-		return all[i].style.Name < all[j].style.Name
+		if all[i].style.Name != all[j].style.Name {
+			return all[i].style.Name < all[j].style.Name
+		}
+		return all[i].comboKey < all[j].comboKey
 	})
 
 	candLimit := min(len(all), mayhemCandidatesLimit)
@@ -519,7 +522,7 @@ func assembleMayhemStyles(
 		}
 	}
 
-	// topGames：按场次降序（平手按收缩胜率降序）取最高者；若与 topWinRate 同一组合，则顺延到第二。
+	// topGames：按场次降序（平手按收缩胜率降序、原始胜率降序、名称字典序、组合键兜底）取最高者；若与 topWinRate 同一组合，则顺延到第二。
 	byGames := append([]scoredMayhemStyle(nil), all...)
 	sort.Slice(byGames, func(i, j int) bool {
 		if byGames[i].style.Games != byGames[j].style.Games {
@@ -531,7 +534,10 @@ func assembleMayhemStyles(
 		if byGames[i].style.WinRate != byGames[j].style.WinRate {
 			return byGames[i].style.WinRate > byGames[j].style.WinRate
 		}
-		return byGames[i].style.Name < byGames[j].style.Name
+		if byGames[i].style.Name != byGames[j].style.Name {
+			return byGames[i].style.Name < byGames[j].style.Name
+		}
+		return byGames[i].comboKey < byGames[j].comboKey
 	})
 	for _, item := range byGames {
 		if topWinRateKey != "" && item.comboKey == topWinRateKey {

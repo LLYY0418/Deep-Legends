@@ -283,6 +283,7 @@ type mayhemOverlayChampCache struct {
 	insight          MayhemChampSelectInsight
 	hasInsight       bool
 	stylesChampID    int
+	stylesPatch      string
 	styles           []MayhemStyle
 	hasStyles        bool
 	activeVisible    bool
@@ -332,8 +333,11 @@ type mayhemOverlayHub struct {
 	inGameOverlayWired     bool
 	inGameHeroCache        map[int]*mayhemInGameHeroData
 	inGameHeroStats        *mayhemInGameHeroData
-	inGameRoundLock        mayhemInGameRoundLock
-	inGameDeckAnchors      []mayhemInGameDeckAnchor
+	inGameCurrentRound     mayhemInGameRoundTracker
+	inGameFrozenPatch      string
+	inGameStylesEpoch      uint64
+	inGameMemoCache        map[mayhemInGameRecommendCacheKey]mayhemInGameRecommendationResult
+	inGameMemoOrder        []mayhemInGameRecommendCacheKey
 	inGameWindowProbeCache mayhemInGameWindowProbeCache
 	inGameDataVersion      uint64
 	inGameFrameVersion     uint64
@@ -547,8 +551,8 @@ func (a *app) HideMayhemInGameOverlay(destroy bool) {
 		hub.lastInGameUpdate = nil
 		hub.inGameFrameVersion++
 		hub.inGameWindowProbeCache = mayhemInGameWindowProbeCache{}
-		if hub.inGameRoundLock.valid {
-			hub.inGameRoundLock.softHidden = true
+		if hub.inGameCurrentRound.valid {
+			hub.inGameCurrentRound.softHidden = true
 		}
 	}
 	// 在同一把锁内提交快照和排队，避免并发的旧帧在隐藏指令之后入队。
@@ -708,16 +712,25 @@ func (a *app) adaptMayhemInGameStateUpdate(frame mayhemInGameFrame) MayhemOverla
 		effectiveCardCount = len(cards)
 	}
 	if hub != nil {
-		curValidIDs := extractValidMayhemAugmentIDSet(cards)
+		curSortedIDs, allSlotsReady := normalizeMayhemSlotIDs(cards)
 		hub.mu.Lock()
 		emitEnabled := hub.isCurrentInGameFrameLocked(frame)
 		probeGameFn := hub.probeGameWindow
-		lock := hub.cloneInGameRoundLockLocked()
 		effectiveGameIDHash := strings.TrimSpace(update.GameIDHash)
 		if effectiveGameIDHash == "" {
 			effectiveGameIDHash = hub.inGameGameIDHash
 		}
-		anchored, hasAnchor := hub.matchInGameDeckAnchorLocked(effectiveGameIDHash, championID, effectiveCardCount, curValidIDs)
+		if emitEnabled {
+			effectiveRound = hub.resolveInGameEffectiveRoundLocked(
+				effectiveGameIDHash,
+				championID,
+				effectiveCardCount,
+				ev.Rarity,
+				ev.Round,
+				ev.Trigger,
+				curSortedIDs,
+			)
+		}
 		nowFn := hub.inGameWarmNow
 		if nowFn == nil {
 			nowFn = time.Now
@@ -725,79 +738,76 @@ func (a *app) adaptMayhemInGameStateUpdate(frame mayhemInGameFrame) MayhemOverla
 		probeCache := hub.inGameWindowProbeCache
 		hub.mu.Unlock()
 		if emitEnabled {
-			if hasAnchor && anchored.round > 0 {
-				// D6 卡组锚定兜底：与本局已展示卡组重合达到 max(2, N-1) 张有效 ID 时，沿用原轮次与已锁定结果，忽略引擎误增轮次。
-				effectiveRound = anchored.round
-				if anchored.lock.valid {
-					lock = anchored.lock
-				}
-			} else if ev.Trigger == MayhemTriggerReroll && lock.valid &&
-				lock.gameIDHash == effectiveGameIDHash && lock.championID == championID &&
-				lock.engineRound == ev.Round && lock.round > 0 {
-				// 同轮被卡组锚定后若单帧多槽重随导致有效 ID 暂不足门槛，延续当前已锚定轮次。
-				effectiveRound = lock.round
+			hero, fallbackStyles, stylesEpoch, frozenPatch := hub.resolveInGameHeroData(championID, frame)
+			computePatch := strings.TrimSpace(frozenPatch)
+			if computePatch == "" && hero != nil {
+				computePatch = strings.TrimSpace(hero.Patch)
+			}
+			if computePatch == "" {
+				computePatch = patch
+			}
+			if patch == "" && computePatch != "" {
+				patch = computePatch
 			}
 
-			scopeMatch := sameMayhemInGameLockScope(&lock, effectiveGameIDHash, championID, effectiveRound, igSettings, frame.dataVersion, len(cards))
-			slotsChanged := true
-			if scopeMatch {
-				cards, slotsChanged = reconcileMayhemInGameLockedSlots(&lock, cards, ev.Trigger)
-			}
-
-			needRecompute := !scopeMatch || slotsChanged || !lock.statsReady
-			if scopeMatch && !slotsChanged && lock.statsReady && lock.stylesReady && !hasMissingReadyCardName(lock.cards) {
-				// 同局同轮同组卡且统计与流派均已锁定就绪：收起再展开直接复用缓存结果，不重算统计或推荐角标。
-				cards = cloneMayhemInGameCards(lock.cards)
-				statsReady = true
-				stylesReady = true
-				if patch == "" && lock.patch != "" {
-					patch = lock.patch
-				}
-				if lock.softHidden || hasAnchor {
-					hub.mu.Lock()
-					if hub.isCurrentInGameFrameLocked(frame) {
-						synced := cloneMayhemInGameRoundLock(lock)
-						synced.softHidden = false
-						synced.engineRound = ev.Round
-						hub.inGameRoundLock = synced
-						hub.upsertInGameDeckAnchorLocked(effectiveGameIDHash, championID, effectiveCardCount, effectiveRound, synced)
-					}
-					hub.mu.Unlock()
-				}
-			} else {
-				hero, fallbackStyles := hub.resolveInGameHeroData(championID, frame)
-				newStatsReady := hero != nil
-				newStylesReady := len(fallbackStyles) > 0 || (hero != nil && hero.Styles != nil)
-				if patch == "" && hero != nil && hero.Patch != "" {
-					patch = hero.Patch
-				} else if patch == "" && scopeMatch && lock.patch != "" {
-					patch = lock.patch
-				}
-
-				if !needRecompute {
-					// 统计已锁定且卡组未变：严禁降级或篡改已锁定统计/推荐角标，仅单向补齐流派与缺失中文名。
-					statsReady = true
-					stylesReady = lock.stylesReady || newStylesReady
-					allowStyleFit := !lock.stylesReady && newStylesReady
-					cards = backfillMayhemInGameLockedCards(lock.cards, igSettings, hero, fallbackStyles, allowStyleFit)
-				} else if scopeMatch && lock.statsReady && newStatsReady {
-					// 同轮（含重随改 1 张卡或单槽升级）：未变化的已锁定海克斯保留原有统计，仅富化新变动槽位并重算推荐角标。
-					statsReady = true
-					stylesReady = lock.stylesReady || newStylesReady
-					allowStyleBackfill := !lock.stylesReady && newStylesReady
-					cards = enrichMayhemInGameCardsPreservingLocked(cards, lock.cards, effectiveRound, igSettings, hero, fallbackStyles, allowStyleBackfill)
-				} else {
-					statsReady = newStatsReady
-					stylesReady = newStylesReady
-					cards = enrichMayhemInGameCards(cards, effectiveRound, igSettings, hero, fallbackStyles)
-				}
-
+			var recResult mayhemInGameRecommendationResult
+			cacheHit := false
+			cacheKey, cacheable := buildMayhemInGameRecommendCacheKey(
+				effectiveGameIDHash,
+				championID,
+				computePatch,
+				effectiveRound,
+				effectiveCardCount,
+				frame.dataVersion,
+				igSettings,
+				stylesEpoch,
+				allSlotsReady,
+				curSortedIDs,
+			)
+			if hero != nil && cacheable {
 				hub.mu.Lock()
 				if hub.isCurrentInGameFrameLocked(frame) {
-					hub.storeInGameRoundLockLocked(effectiveGameIDHash, championID, effectiveCardCount, effectiveRound, ev.Round, igSettings, frame.dataVersion, statsReady, stylesReady, patch, cards)
+					recResult, cacheHit = hub.lookupInGameRecommendCacheLocked(cacheKey)
 				}
 				hub.mu.Unlock()
 			}
+			if !cacheHit {
+				recResult = computeMayhemInGameRecommendation(mayhemInGameRecommendInput{
+					ChampionID:     championID,
+					Patch:          computePatch,
+					Round:          effectiveRound,
+					CardCount:      effectiveCardCount,
+					Settings:       igSettings,
+					Hero:           hero,
+					FallbackStyles: fallbackStyles,
+					SortedIDs:      curSortedIDs,
+					AllSlotsReady:  allSlotsReady,
+				})
+			}
+
+			cards = projectMayhemInGameRecommendation(cards, recResult)
+			statsReady = recResult.StatsReady
+			stylesReady = recResult.StylesReady
+			if patch == "" && recResult.Patch != "" {
+				patch = recResult.Patch
+			}
+
+			hub.mu.Lock()
+			if hub.isCurrentInGameFrameLocked(frame) {
+				if !cacheHit && hero != nil && cacheable {
+					hub.storeInGameRecommendCacheLocked(cacheKey, recResult)
+				}
+				hub.upsertInGameCurrentRoundLocked(
+					effectiveGameIDHash,
+					championID,
+					effectiveCardCount,
+					ev.Rarity,
+					effectiveRound,
+					ev.Round,
+					curSortedIDs,
+				)
+			}
+			hub.mu.Unlock()
 
 			// 复用短 TTL 有效前台游戏窗口探测缓存（软隐藏与 appear 首帧已清空缓存，仅缓存可见/未最小化/前台游戏窗），
 			// 避免同一可见轮内连续补推/重试反复同步探窗，同时防止 Alt+Tab 后最多 2s 推送陈旧 foreground 状态。
@@ -904,8 +914,8 @@ func (a *app) HandleMayhemRecognizerInGameState(update MayhemInGameStateUpdate) 
 	var prevWarmCancel context.CancelFunc
 	if gameIDHash := strings.TrimSpace(update.GameIDHash); gameIDHash != "" {
 		if hub.inGameGameIDHash != "" && hub.inGameGameIDHash != gameIDHash {
-			// 新一局开始时重置上一局的预热重试计数、临时统计、卡组锚定记录与在途预热。
-			hub.inGameDeckAnchors = nil
+			// 新一局开始时重置上一局的预热重试计数、临时统计、当前轮次追踪、记忆化缓存与在途预热。
+			hub.inGameCurrentRound = mayhemInGameRoundTracker{}
 			prevWarmCancel, _ = hub.invalidateInGameDataLocked()
 		}
 		hub.inGameGameIDHash = gameIDHash
@@ -1259,10 +1269,8 @@ func (h *mayhemOverlayHub) onSettingsChanged() {
 		h.app.HideMayhemInGameOverlay(true)
 		return
 	}
-	// 若局内卡片正处于可见态且子开关（推荐标记/流派契合）发生变化，清空结果锁立即重算并补推最新一帧（保留卡组->轮次锚定）。
+	// 若局内卡片正处于可见态且子开关（推荐标记/流派契合）发生变化，立即按新设置键重算并补推最新一帧。
 	h.mu.Lock()
-	h.inGameRoundLock = mayhemInGameRoundLock{}
-	h.clearInGameDeckAnchorLocksLocked()
 	if h.inGameOverlayEmit && h.lastInGameUpdate != nil {
 		cp := *h.lastInGameUpdate
 		cp.Settings = MayhemRecognizerSettings{
@@ -1282,6 +1290,7 @@ func (h *mayhemOverlayHub) onDataChanged() {
 	h.cache.insightKey = ""
 	h.cache.hasInsight = false
 	h.cache.stylesChampID = 0
+	h.cache.stylesPatch = ""
 	h.cache.styles = nil
 	h.cache.hasStyles = false
 	warmCancel, _ := h.invalidateInGameDataLocked()
@@ -1305,6 +1314,7 @@ func (h *mayhemOverlayHub) resetChampDataCacheLocked() {
 	h.cache.insight = MayhemChampSelectInsight{}
 	h.cache.hasInsight = false
 	h.cache.stylesChampID = 0
+	h.cache.stylesPatch = ""
 	h.cache.styles = nil
 	h.cache.hasStyles = false
 	h.cache.dataLoadingSeq = 0
@@ -1621,8 +1631,10 @@ func (h *mayhemOverlayHub) evaluateChampSelect(ctx context.Context, seq uint64, 
 					return
 				}
 				h.cache.stylesChampID = selfID
+				h.cache.stylesPatch = strings.TrimSpace(loadedStyles.Patch)
 				h.cache.styles = styles
 				h.cache.hasStyles = true
+				h.inGameStylesEpoch++
 				h.mu.Unlock()
 			}
 		}
