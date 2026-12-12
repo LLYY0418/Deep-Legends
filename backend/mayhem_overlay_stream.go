@@ -300,16 +300,19 @@ type mayhemOverlayHub struct {
 	loadInGameHeroFn  func(ctx context.Context, championID int) (*mayhemInGameHeroData, error)
 
 	// 运行时后台协程控制：仅在存在活跃订阅者时运行，最后一个连接断开后全部停止退出，零泄漏。
-	bridgeCancel     context.CancelFunc
-	bridgeDone       chan struct{}
-	pollCancel       context.CancelFunc
-	pollDone         chan struct{}
-	evalSeq          uint64
-	evalCancel       context.CancelFunc
-	evalDone         chan struct{}
-	inGameWarmCancel context.CancelFunc
-	inGameWarmDone   chan struct{}
-	inGameWarmChamp  int
+	bridgeCancel            context.CancelFunc
+	bridgeDone              chan struct{}
+	pollCancel              context.CancelFunc
+	pollDone                chan struct{}
+	evalSeq                 uint64
+	evalCancel              context.CancelFunc
+	evalDone                chan struct{}
+	inGameWarmCancel        context.CancelFunc
+	inGameWarmDone          chan struct{}
+	inGameWarmChamp         int
+	inGameWarmRetryDelay    time.Duration
+	inGameWarmMaxRetryDelay time.Duration
+	inGameWarmAttempts      map[int]int
 
 	inChampSelect      bool
 	inGameOverlayWired bool
@@ -317,6 +320,7 @@ type mayhemOverlayHub struct {
 	inGameHeroStats    *mayhemInGameHeroData
 	inGameDataVersion  uint64
 	inGameFrameVersion uint64
+	inGameGameIDHash   string
 	lastInGameUpdate   *MayhemInGameStateUpdate
 	cache              mayhemOverlayChampCache
 	lastAccess         time.Time
@@ -412,20 +416,37 @@ func (a *app) PublishMayhemInGameOverlayState(msg MayhemOverlayInGameMessage) bo
 	return a.mayhemOverlayHub().publishInGameFrame(msg, nil)
 }
 
-func (hub *mayhemOverlayHub) publishInGameFrame(msg MayhemOverlayInGameMessage, frame *mayhemInGameFrame) bool {
-	hub.mu.Lock()
-	emitEnabled := hub.inGameOverlayEmit
-	hub.mu.Unlock()
+// clearDisabledAugmentCardsLocked 在锁内复核局内海克斯卡片开关；
+// 已关闭时同步清理残留的 lastInGameUpdate、缓存与在途预热，并向订阅者入队 destroy 边界。
+func (hub *mayhemOverlayHub) clearDisabledAugmentCardsLocked() (context.CancelFunc, bool) {
+	if !hub.inGameOverlayEmit || hub.app.mayhemAssistEnabled("augmentCards") {
+		return nil, false
+	}
+	wasVisible := hub.cache.inGameVisible || len(hub.cache.lastInGameFrame) > 0
+	warmCancel, _ := hub.clearInGameRuntimeStateLocked()
+	if wasVisible || hub.inGameOverlayEmit {
+		hub.enqueueInGameFrameLocked(true, nil)
+	}
+	return warmCancel, true
+}
 
-	if !emitEnabled {
+func (hub *mayhemOverlayHub) publishInGameFrame(msg MayhemOverlayInGameMessage, frame *mayhemInGameFrame) bool {
+	// 先在锁外触发偏好冷读取，随后在锁内复核开关并在拦截时同步清理残留状态。
+	_ = hub.app.mayhemAssistEnabled("augmentCards")
+	hub.mu.Lock()
+	if !hub.inGameOverlayEmit {
+		hub.mu.Unlock()
 		return false
 	}
-	if !hub.app.mayhemAssistEnabled("augmentCards") {
-		if frame == nil {
-			hub.app.HideMayhemInGameOverlay(true)
+	if warmCancel, disabled := hub.clearDisabledAugmentCardsLocked(); disabled {
+		hub.mu.Unlock()
+		if warmCancel != nil {
+			warmCancel()
 		}
 		return false
 	}
+	hub.mu.Unlock()
+
 	msg.Type = mayhemOverlayTargetInGame
 	if !msg.Visible {
 		hub.app.HideMayhemInGameOverlay(false)
@@ -465,13 +486,25 @@ func (hub *mayhemOverlayHub) publishInGameFrame(msg MayhemOverlayInGameMessage, 
 		return false
 	}
 	hub.mu.Lock()
-	defer hub.mu.Unlock()
-	if !hub.inGameOverlayEmit || (frame != nil && !hub.isCurrentInGameFrameLocked(*frame)) {
+	if !hub.inGameOverlayEmit {
+		hub.mu.Unlock()
+		return false
+	}
+	if warmCancel, disabled := hub.clearDisabledAugmentCardsLocked(); disabled {
+		hub.mu.Unlock()
+		if warmCancel != nil {
+			warmCancel()
+		}
+		return false
+	}
+	if frame != nil && !hub.isCurrentInGameFrameLocked(*frame) {
+		hub.mu.Unlock()
 		return false
 	}
 	hub.cache.inGameVisible = true
 	hub.cache.lastInGameFrame = raw
 	hub.enqueueInGameFrameLocked(false, raw)
+	hub.mu.Unlock()
 	return true
 }
 
@@ -713,21 +746,35 @@ func (a *app) HandleMayhemRecognizerInGameState(update MayhemInGameStateUpdate) 
 		a.HideMayhemInGameOverlay(false)
 		return
 	}
-	canShowCards := a.mayhemAssistEnabled("augmentCards")
+	// 先在锁外触发偏好冷读取，随后在锁内复核开关，避免与并发关闭开关竞争导致残留脏状态或无效预热。
+	_ = a.mayhemAssistEnabled("augmentCards")
 	hub.mu.Lock()
 	if !hub.inGameOverlayEmit {
 		hub.mu.Unlock()
 		return
 	}
-	if !canShowCards {
+	if warmCancel, disabled := hub.clearDisabledAugmentCardsLocked(); disabled {
 		hub.mu.Unlock()
-		a.HideMayhemInGameOverlay(true)
+		if warmCancel != nil {
+			warmCancel()
+		}
 		return
+	}
+	var prevWarmCancel context.CancelFunc
+	if gameIDHash := strings.TrimSpace(update.GameIDHash); gameIDHash != "" {
+		if hub.inGameGameIDHash != "" && hub.inGameGameIDHash != gameIDHash {
+			// 新一局开始时重置上一局的预热重试计数、临时统计与在途预热。
+			prevWarmCancel, _ = hub.invalidateInGameDataLocked()
+		}
+		hub.inGameGameIDHash = gameIDHash
 	}
 	update.State.Slots = append([]MayhemRecognizerSlotState(nil), update.State.Slots...)
 	hub.lastInGameUpdate = &update
 	frame := hub.nextInGameFrameLocked()
 	hub.mu.Unlock()
+	if prevWarmCancel != nil {
+		prevWarmCancel()
+	}
 	hub.renderInGameFrame(frame)
 }
 

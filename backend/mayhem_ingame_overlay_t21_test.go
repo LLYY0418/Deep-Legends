@@ -96,16 +96,24 @@ func TestT21InGameHeroLoadReturnsAugmentResourceError(t *testing.T) {
 	hero, err := loadMayhemInGameHeroDataFromProvider(context.Background(), p, 145, func(data *mayhemInGameHeroData) {
 		publishedStats.Store(data)
 	})
-	if !errors.Is(err, context.Canceled) || hero != nil {
-		t.Fatalf("wanted list load error and no complete hero, got hero=%+v, err=%v", hero, err)
+	if !errors.Is(err, context.Canceled) || mayhemInGameWarmErrorStage(err) != mayhemInGameWarmStageNames {
+		t.Fatalf("wanted names stage cancel error, got hero=%+v, err=%v (stage=%q)", hero, err, mayhemInGameWarmErrorStage(err))
+	}
+	if hero == nil || hero.isComplete() || !hero.namesPending || hero.Styles != nil || hero.All[3086].Games == 0 {
+		t.Fatalf("names error must preserve available stats without marking complete: %+v", hero)
 	}
 	if stats := publishedStats.Load(); stats == nil || stats.Styles != nil || stats.All[3086].Games == 0 {
 		t.Fatalf("available stats were not delivered: %+v", stats)
 	}
 
-	hero, err = loadMayhemInGameHeroDataFromProvider(context.Background(), p, 145, nil)
-	if err != nil || hero == nil || len(hero.Styles) == 0 || hero.AugmentNames[3086] == "" {
-		t.Fatalf("retry did not load names and styles: hero=%+v, err=%v", hero, err)
+	// 从保留的统计快照直接续传 names 和 styles 阶段即可补齐完整数据。
+	hero, err = loadMayhemInGameHeroNames(context.Background(), p, hero, nil)
+	if err != nil || hero == nil || hero.namesPending || hero.AugmentNames[3086] == "" {
+		t.Fatalf("names retry did not load augment names: hero=%+v, err=%v", hero, err)
+	}
+	hero, err = loadMayhemInGameHeroStyles(context.Background(), p, hero)
+	if err != nil || hero == nil || !hero.isComplete() || len(hero.Styles) == 0 {
+		t.Fatalf("styles load after names retry failed: hero=%+v, err=%v", hero, err)
 	}
 }
 
@@ -352,5 +360,455 @@ func TestT21InGameDataRepushCannotRestoreHiddenFrame(t *testing.T) {
 	queued := sub.drain()
 	if len(queued) != 1 || string(queued[0]) != string(marshalMayhemOverlayHide(mayhemOverlayTargetInGame, false)) {
 		t.Fatalf("should still have only the hide frame queued, got %q", queued)
+	}
+}
+
+// TestT21InGameWarmRetryCapPreservesStatsAndResets 覆盖返工项 1：
+// 上游持续失败时重试次数受限、协程正常退出、只写一条达上限诊断且保留已有统计，onDataChanged 后重置计数恢复加载。
+func TestT21InGameWarmRetryCapPreservesStatsAndResets(t *testing.T) {
+	p := t21WarmupProvider(t)
+	fixtureTransport := p.client.Transport
+	var failStyles atomic.Bool
+	failStyles.Store(true)
+	var styleAttempts atomic.Int32
+	p.client.Transport = r307Transport(func(req *http.Request) (*http.Response, error) {
+		if strings.HasSuffix(req.URL.Path, "/145-single-augments.json") && failStyles.Load() {
+			if req.URL.Host == aramkitDataCN {
+				styleAttempts.Add(1)
+			}
+			return nil, context.Canceled
+		}
+		return fixtureTransport.RoundTrip(req)
+	})
+
+	a := r175App(t)
+	a.champions = p
+	a.SetMayhemInGameOverlayEmit(true)
+	h := a.mayhemOverlayHub()
+	h.mu.Lock()
+	h.inGameWarmRetryDelay = time.Millisecond
+	h.inGameWarmMaxRetryDelay = 2 * time.Millisecond
+	h.mu.Unlock()
+	sub, _, _, _, _ := h.subscribe()
+	defer h.unsubscribe(sub)
+
+	a.HandleMayhemRecognizerInGameState(t21InGameUpdate(3086))
+	t21WaitOverlayFrame(t, sub, func(msg MayhemOverlayInGameMessage) bool {
+		return msg.StatsReady && !msg.StylesReady && msg.Cards[0].Recommended
+	})
+
+	// 等待预热协程在达到上限后自动退出。
+	r325T11WaitCondition(t, 4*time.Second, "warmup goroutine exits at retry cap", func() bool {
+		h.mu.Lock()
+		done := h.inGameWarmDone == nil && h.inGameWarmAttempts[145] >= mayhemInGameWarmMaxAttempts
+		h.mu.Unlock()
+		return done
+	})
+
+	if got := int(styleAttempts.Load()); got != mayhemInGameWarmMaxAttempts {
+		t.Fatalf("styles attempts = %d, want %d", got, mayhemInGameWarmMaxAttempts)
+	}
+
+	// 退出后必须保留已经可用的统计，不能被 defer 误清。
+	h.mu.Lock()
+	keptStats := h.inGameHeroStats
+	cachedComplete := h.inGameHeroCache[145]
+	h.mu.Unlock()
+	if keptStats == nil || keptStats.All[3086].Games == 0 || cachedComplete != nil {
+		t.Fatalf("expected available stats retained and incomplete hero uncached, got stats=%+v, cache=%+v", keptStats, cachedComplete)
+	}
+
+	// 同一局再收到新识别帧时，继续使用保留统计且不重启超限预热。
+	nextUpdate := t21InGameUpdate(3086)
+	nextUpdate.State.Round = 3
+	a.HandleMayhemRecognizerInGameState(nextUpdate)
+	frame := t21WaitOverlayFrame(t, sub, func(msg MayhemOverlayInGameMessage) bool {
+		return msg.Round == 3 && msg.StatsReady && msg.Cards[0].WinRate != nil && msg.Cards[0].Recommended
+	})
+	if frame.StylesReady {
+		t.Fatalf("styles should remain unready after cap: %+v", frame)
+	}
+	if got := int(styleAttempts.Load()); got != mayhemInGameWarmMaxAttempts {
+		t.Fatalf("subsequent frame restarted exhausted warmup: attempts=%d", got)
+	}
+
+	exhaustedEvents := r175Events(t, a, "mayhem_ingame_hero_warm_exhausted")
+	if len(exhaustedEvents) != 1 || exhaustedEvents[0]["stage"] != mayhemInGameWarmStageStyles {
+		t.Fatalf("expected exactly 1 exhausted diagnostic for styles, got %+v", exhaustedEvents)
+	}
+	retryEvents := r175Events(t, a, "mayhem_ingame_hero_warm_retry")
+	if len(retryEvents) != mayhemInGameWarmMaxAttempts-1 {
+		t.Fatalf("expected %d retry diagnostics before cap, got %d (%+v)", mayhemInGameWarmMaxAttempts-1, len(retryEvents), retryEvents)
+	}
+
+	// onDataChanged 后重置重试计数，恢复上游后能够重新预热并补齐流派。
+	failStyles.Store(false)
+	h.onDataChanged()
+	full := t21WaitOverlayFrame(t, sub, func(msg MayhemOverlayInGameMessage) bool {
+		return msg.StylesReady && msg.Cards[0].StyleFit != nil && msg.Cards[0].Recommended
+	})
+	if full.Round != 3 {
+		t.Fatalf("expected refreshed round 3 frame after data change, got %+v", full)
+	}
+}
+
+// TestT21InGameWarmStatsCapAndNewMatchReset 覆盖返工项 1（统计阶段持续失败上限与新局重置）：
+// 统计阶段持续失败达到上限后停止且不再重刷诊断，进入新一局后重置重试计数并成功加载。
+func TestT21InGameWarmStatsCapAndNewMatchReset(t *testing.T) {
+	p := t21WarmupProvider(t)
+	fixtureTransport := p.client.Transport
+	var failStats atomic.Bool
+	failStats.Store(true)
+	var statsAttempts atomic.Int32
+	p.client.Transport = r307Transport(func(req *http.Request) (*http.Response, error) {
+		if strings.HasSuffix(req.URL.Path, "/champion-details/145.json") && failStats.Load() {
+			if req.URL.Host == aramkitDataCN {
+				statsAttempts.Add(1)
+			}
+			return nil, context.Canceled
+		}
+		return fixtureTransport.RoundTrip(req)
+	})
+
+	a := r175App(t)
+	a.champions = p
+	a.SetMayhemInGameOverlayEmit(true)
+	h := a.mayhemOverlayHub()
+	h.mu.Lock()
+	h.inGameWarmRetryDelay = time.Millisecond
+	h.inGameWarmMaxRetryDelay = 2 * time.Millisecond
+	h.mu.Unlock()
+	sub, _, _, _, _ := h.subscribe()
+	defer h.unsubscribe(sub)
+
+	match1 := t21InGameUpdate(3086)
+	match1.GameIDHash = "match-1"
+	a.HandleMayhemRecognizerInGameState(match1)
+
+	r325T11WaitCondition(t, 4*time.Second, "stats warmup stops at cap", func() bool {
+		h.mu.Lock()
+		done := h.inGameWarmDone == nil && h.inGameWarmAttempts[145] >= mayhemInGameWarmMaxAttempts
+		h.mu.Unlock()
+		return done
+	})
+	if got := int(statsAttempts.Load()); got != mayhemInGameWarmMaxAttempts {
+		t.Fatalf("stats attempts = %d, want %d", got, mayhemInGameWarmMaxAttempts)
+	}
+
+	// 同局再次推送状态帧，不再重启预热也不追加诊断。
+	match1Next := match1
+	match1Next.State.Round = 3
+	a.HandleMayhemRecognizerInGameState(match1Next)
+	h.mu.Lock()
+	warmRunning := h.inGameWarmDone != nil
+	h.mu.Unlock()
+	if warmRunning || int(statsAttempts.Load()) != mayhemInGameWarmMaxAttempts {
+		t.Fatalf("same match restarted warmup after cap: running=%v attempts=%d", warmRunning, statsAttempts.Load())
+	}
+	if exhausted := r175Events(t, a, "mayhem_ingame_hero_warm_exhausted"); len(exhausted) != 1 || exhausted[0]["stage"] != mayhemInGameWarmStageStats {
+		t.Fatalf("expected single stats exhausted diagnostic, got %+v", exhausted)
+	}
+
+	// 新的一局开始，重置重试计数并成功加载统计与流派。
+	failStats.Store(false)
+	match2 := t21InGameUpdate(3086)
+	match2.GameIDHash = "match-2"
+	match2.State.Round = 1
+	a.HandleMayhemRecognizerInGameState(match2)
+	full := t21WaitOverlayFrame(t, sub, func(msg MayhemOverlayInGameMessage) bool {
+		return msg.Round == 1 && msg.StatsReady && msg.StylesReady && msg.Cards[0].StyleFit != nil
+	})
+	if !full.Cards[0].Recommended {
+		t.Fatalf("new match did not enrich recommendations after retry reset: %+v", full)
+	}
+}
+
+// TestT21InGameWarmNamesAndStylesStagesSeparatedNoDuplicateStatsFrame 覆盖返工项 2：
+// names 与 styles 阶段失败分开处理、诊断 stage 准确区分，且重试期间不重复拉取/重推同一版本的统计帧。
+func TestT21InGameWarmNamesAndStylesStagesSeparatedNoDuplicateStatsFrame(t *testing.T) {
+	p := t21WarmupProvider(t)
+	fixtureTransport := p.client.Transport
+	var detailAttempts, namesAttempts, styleAttempts atomic.Int32
+	p.client.Transport = r307Transport(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Host == aramkitDataCN {
+			switch {
+			case strings.HasSuffix(req.URL.Path, "/champion-details/145.json"):
+				detailAttempts.Add(1)
+			case strings.HasSuffix(req.URL.Path, "/zh-CN/resources/augments.json"):
+				if namesAttempts.Add(1) <= 2 {
+					return nil, context.Canceled
+				}
+			case strings.HasSuffix(req.URL.Path, "/145-single-augments.json"):
+				if styleAttempts.Add(1) <= 1 {
+					return nil, context.Canceled
+				}
+			}
+		} else {
+			// COM 备用节点与 CN 同步模拟对应阶段失败。
+			switch {
+			case strings.HasSuffix(req.URL.Path, "/zh-CN/resources/augments.json") && namesAttempts.Load() <= 2:
+				return nil, context.Canceled
+			case strings.HasSuffix(req.URL.Path, "/145-single-augments.json") && styleAttempts.Load() <= 1:
+				return nil, context.Canceled
+			}
+		}
+		return fixtureTransport.RoundTrip(req)
+	})
+
+	a := r175App(t)
+	a.champions = p
+	a.SetMayhemInGameOverlayEmit(true)
+	h := a.mayhemOverlayHub()
+	var renderCalls atomic.Int32
+	h.mu.Lock()
+	h.inGameWarmRetryDelay = time.Millisecond
+	h.inGameWarmMaxRetryDelay = 2 * time.Millisecond
+	h.probeGameWindow = func() (MayhemGameWindow, bool) {
+		renderCalls.Add(1)
+		return MayhemGameWindow{}, false
+	}
+	h.mu.Unlock()
+	sub, _, _, _, _ := h.subscribe()
+	defer h.unsubscribe(sub)
+
+	a.HandleMayhemRecognizerInGameState(t21InGameUpdate(3086))
+	full := t21WaitOverlayFrame(t, sub, func(msg MayhemOverlayInGameMessage) bool {
+		return msg.StatsReady && msg.StylesReady && msg.Cards[0].StyleFit != nil
+	})
+	if full.Cards[0].Name == "" || !full.Cards[0].Recommended {
+		t.Fatalf("expected complete frame with name and recommendation, got %+v", full)
+	}
+
+	// 仅应渲染 3 次：冷启动首帧 + 同版本统计就绪帧（1 次）+ 完整流派帧（1 次）；names/styles 重试不得重推统计帧。
+	if got := renderCalls.Load(); got != 3 {
+		t.Fatalf("renderCalls = %d, want 3 (initial + single stats + complete)", got)
+	}
+	if got := detailAttempts.Load(); got != 1 {
+		t.Fatalf("detail loaded %d times, want 1 (stats must not be cleared on names failure)", got)
+	}
+
+	retries := r175Events(t, a, "mayhem_ingame_hero_warm_retry")
+	if len(retries) != 3 {
+		t.Fatalf("expected 3 retry diagnostics (2 names + 1 styles), got %d: %+v", len(retries), retries)
+	}
+	if retries[0]["stage"] != mayhemInGameWarmStageNames || retries[1]["stage"] != mayhemInGameWarmStageNames {
+		t.Fatalf("expected first 2 retries on names stage, got %+v", retries[:2])
+	}
+	if retries[2]["stage"] != mayhemInGameWarmStageStyles {
+		t.Fatalf("expected 3rd retry on styles stage, got %+v", retries[2])
+	}
+}
+
+// TestT21InGameConcurrentDisableClearsDirtyStateAndSkipsWarmup 覆盖返工项 3：
+// 并发关闭 augmentCards 开关时，锁内复核与 publishInGameFrame 拦截均同步清理脏状态且不触发无效预热。
+func TestT21InGameConcurrentDisableClearsDirtyStateAndSkipsWarmup(t *testing.T) {
+	// 子场景 1：模拟 HandleMayhemRecognizerInGameState 刚过锁外读取、尚未拿到 hub.mu 时并发关闭开关。
+	t.Run("LockRecheckPreventsDirtyUpdateAndWarmup", func(t *testing.T) {
+		p := t21WarmupProvider(t)
+		fixtureTransport := p.client.Transport
+		var upstreamReqs atomic.Int32
+		p.client.Transport = r307Transport(func(req *http.Request) (*http.Response, error) {
+			upstreamReqs.Add(1)
+			return fixtureTransport.RoundTrip(req)
+		})
+
+		a := r175App(t)
+		a.champions = p
+		a.SetMayhemInGameOverlayEmit(true)
+		h := a.mayhemOverlayHub()
+		sub, _, _, _, _ := h.subscribe()
+		defer h.unsubscribe(sub)
+
+		// 预热偏好缓存为开启状态，然后占住 hub.mu 构造“锁外为开、锁内已关”的确定性窗口。
+		on := defaultMayhemAssistSettings()
+		setCachedMayhemAssistSettings(a.storage, on)
+		h.mu.Lock()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			a.HandleMayhemRecognizerInGameState(t21InGameUpdate(3086))
+		}()
+		// 等待一小会确保协程推进到锁外读取之后再关闭开关并释放 hub.mu。
+		time.Sleep(15 * time.Millisecond)
+		off := defaultMayhemAssistSettings()
+		off.AugmentCards = false
+		setCachedMayhemAssistSettings(a.storage, off)
+		h.mu.Unlock()
+		t21WaitChannel(t, done, "concurrent HandleMayhemRecognizerInGameState")
+
+		h.mu.Lock()
+		dirtyUpdate := h.lastInGameUpdate
+		warmRunning := h.inGameWarmCancel != nil
+		visible := h.cache.inGameVisible
+		h.mu.Unlock()
+		if dirtyUpdate != nil || warmRunning || visible {
+			t.Fatalf("disabled augmentCards left dirty state: update=%+v warm=%v visible=%v", dirtyUpdate, warmRunning, visible)
+		}
+		if upstreamReqs.Load() != 0 {
+			t.Fatalf("disabled augmentCards triggered %d upstream warmup requests", upstreamReqs.Load())
+		}
+		for _, raw := range sub.drain() {
+			if strings.Contains(string(raw), `"type":"in-game"`) {
+				t.Fatalf("disabled augmentCards emitted visible frame: %s", raw)
+			}
+		}
+	})
+
+	// 子场景 2：渲染中途关闭开关，publishInGameFrame 拦截时必须同步清理 lastInGameUpdate 并下发 destroy。
+	t.Run("PublishInterceptClearsState", func(t *testing.T) {
+		a := r175App(t)
+		a.SetMayhemInGameOverlayEmit(true)
+		h := a.mayhemOverlayHub()
+		h.mu.Lock()
+		h.loadInGameHeroFn = func(context.Context, int) (*mayhemInGameHeroData, error) {
+			return &mayhemInGameHeroData{
+				ChampionID: 145,
+				Styles:     []MayhemStyle{},
+				All:        map[int64]mayhemInGameAugmentStat{3086: {Games: 1000, WinRate: 0.61}},
+			}, nil
+		}
+		h.probeGameWindow = func() (MayhemGameWindow, bool) {
+			// 在进入 publishInGameFrame 前关闭开关，验证拦截时清理残留状态。
+			off := defaultMayhemAssistSettings()
+			off.AugmentCards = false
+			setCachedMayhemAssistSettings(a.storage, off)
+			return MayhemGameWindow{}, false
+		}
+		h.mu.Unlock()
+		sub, _, _, _, _ := h.subscribe()
+		defer h.unsubscribe(sub)
+
+		a.HandleMayhemRecognizerInGameState(t21InGameUpdate(3086))
+
+		h.mu.Lock()
+		dirtyUpdate := h.lastInGameUpdate
+		visible := h.cache.inGameVisible
+		cachedLen := len(h.inGameHeroCache)
+		h.mu.Unlock()
+		if dirtyUpdate != nil || visible || cachedLen != 0 {
+			t.Fatalf("publishInGameFrame intercept failed to clear state: update=%+v visible=%v cache=%d", dirtyUpdate, visible, cachedLen)
+		}
+		frames := sub.drain()
+		if len(frames) != 1 || string(frames[0]) != string(marshalMayhemOverlayHide(mayhemOverlayTargetInGame, true)) {
+			t.Fatalf("expected destroy hide frame after intercept, got %q", frames)
+		}
+	})
+}
+
+// TestT21InGameNoEligibleComboStillLoadsNewAugmentNames 覆盖返工项 4：
+// 无合格流派组合时仍加载海克斯名称资源，新版本不在内置包中的海克斯具备中文名且不请求 single-augments；
+// 名称资源持续失败时降级保留统计与内置词典。
+func TestT21InGameNoEligibleComboStillLoadsNewAugmentNames(t *testing.T) {
+	const newAugmentID int64 = 990001
+	const newAugmentName = "新版本棱彩海克斯"
+	if bundledMayhemAugmentNames()[newAugmentID] != "" {
+		t.Fatalf("test assumption violated: %d already exists in bundled names", newAugmentID)
+	}
+
+	var versions aramkitVersions
+	r325Fixture(t, "versions", &versions)
+	v, err := selectARAMKitVersion(versions)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var detail aramkitRawDetail
+	r325Fixture(t, "champion-145", &detail)
+	detail.AugmentCombinations = nil
+	detail.Augments = aramkitTable{
+		All: []aramkitStat{
+			{ID: int(newAugmentID), Rank: 1, Tier: "OP", SampleCount: 1200, WinRate: 0.62, PickRate: 0.12},
+			{ID: 1068, Rank: 2, Tier: "A", SampleCount: 1000, WinRate: 0.54, PickRate: 0.08},
+		},
+	}
+	detailRaw, err := json.Marshal(detail)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var augments map[string]aramkitResource
+	r325Fixture(t, "augment-resources", &augments)
+	augments["990001"] = aramkitResource{Name: newAugmentName}
+	augRaw, err := json.Marshal(augments)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	p, _, _ := newR325ARAMKitProvider(t, map[string][]byte{
+		"/" + v.DataPath + "/stats/all/champion-details/145.json": detailRaw,
+		"/" + v.ResourcePath + "/zh-CN/resources/augments.json":   augRaw,
+	})
+	fixtureTransport := p.client.Transport
+	var singleCalls atomic.Int32
+	p.client.Transport = r307Transport(func(req *http.Request) (*http.Response, error) {
+		if strings.HasSuffix(req.URL.Path, "-single-augments.json") {
+			singleCalls.Add(1)
+		}
+		return fixtureTransport.RoundTrip(req)
+	})
+
+	hero, err := loadMayhemInGameHeroDataFromProvider(context.Background(), p, 145, nil)
+	if err != nil || hero == nil || !hero.isComplete() {
+		t.Fatalf("expected complete hero with loaded names, got hero=%+v, err=%v", hero, err)
+	}
+	if len(hero.Styles) != 0 || singleCalls.Load() != 0 {
+		t.Fatalf("no-combo hero should keep empty styles without fetching single-augments: styles=%d calls=%d", len(hero.Styles), singleCalls.Load())
+	}
+	if hero.AugmentNames[newAugmentID] != newAugmentName {
+		t.Fatalf("new augment name = %q, want %q", hero.AugmentNames[newAugmentID], newAugmentName)
+	}
+	enriched := enrichMayhemInGameCards(
+		[]MayhemOverlayInGameCard{{Slot: 0, Status: MayhemSlotStatusReady, AugmentID: newAugmentID}},
+		2,
+		MayhemOverlayInGameSettings{RecommendBadge: true, StyleFitHint: true},
+		hero,
+		nil,
+	)
+	if enriched[0].Name != newAugmentName || !enriched[0].Recommended {
+		t.Fatalf("new augment card was not enriched with ARAMKit name: %+v", enriched[0])
+	}
+
+	// 名称资源持续失败时，无流派组合英雄仍应交付统计并在耗尽后保留统计、降级使用内置海克斯词典。
+	pFail, _, _ := newR325ARAMKitProvider(t, map[string][]byte{
+		"/" + v.DataPath + "/stats/all/champion-details/145.json": detailRaw,
+	})
+	failTransport := pFail.client.Transport
+	pFail.client.Transport = r307Transport(func(req *http.Request) (*http.Response, error) {
+		if strings.HasSuffix(req.URL.Path, "/zh-CN/resources/augments.json") {
+			return nil, context.Canceled
+		}
+		return failTransport.RoundTrip(req)
+	})
+
+	a := r175App(t)
+	a.champions = pFail
+	a.SetMayhemInGameOverlayEmit(true)
+	h := a.mayhemOverlayHub()
+	h.mu.Lock()
+	h.inGameWarmRetryDelay = time.Millisecond
+	h.inGameWarmMaxRetryDelay = 2 * time.Millisecond
+	h.mu.Unlock()
+	sub, _, _, _, _ := h.subscribe()
+	defer h.unsubscribe(sub)
+
+	a.HandleMayhemRecognizerInGameState(t21InGameUpdate(1068))
+	fallbackFrame := t21WaitOverlayFrame(t, sub, func(msg MayhemOverlayInGameMessage) bool {
+		return msg.StatsReady && msg.StylesReady && msg.Cards[0].Recommended
+	})
+	if fallbackFrame.Cards[0].Name == "" {
+		t.Fatalf("expected bundled fallback name for augment 1068, got %+v", fallbackFrame.Cards[0])
+	}
+	r325T11WaitCondition(t, 4*time.Second, "names warmup stops at cap for no-combo hero", func() bool {
+		h.mu.Lock()
+		done := h.inGameWarmDone == nil && h.inGameWarmAttempts[145] >= mayhemInGameWarmMaxAttempts
+		h.mu.Unlock()
+		return done
+	})
+	h.mu.Lock()
+	keptStats := h.inGameHeroStats
+	h.mu.Unlock()
+	if keptStats == nil || keptStats.All[1068].Games == 0 {
+		t.Fatalf("expected stats preserved after names failure cap, got %+v", keptStats)
+	}
+	if exhausted := r175Events(t, a, "mayhem_ingame_hero_warm_exhausted"); len(exhausted) != 1 || exhausted[0]["stage"] != mayhemInGameWarmStageNames {
+		t.Fatalf("expected single names exhausted diagnostic, got %+v", exhausted)
 	}
 }

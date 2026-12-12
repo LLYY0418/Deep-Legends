@@ -29,7 +29,45 @@ const (
 
 	// mayhemInGameMaxStyleCoreItems 局内卡片底行流派契合最多展示 2 件核心装图标（对齐设计稿）。
 	mayhemInGameMaxStyleCoreItems = 2
+
+	// mayhemInGameWarmMaxAttempts 限制单局同一数据版本下单个英雄的预热最大尝试次数（首次尝试 + 最多 5 次重试 = 6 次），
+	// 防止上游持续故障时整局无限重试并持续刷写诊断日志。
+	mayhemInGameWarmMaxAttempts = 6
+
+	// mayhemInGameWarmAttemptTimeout 限制单次预热加载尝试的超时上限，避免慢请求阻塞退避节奏。
+	mayhemInGameWarmAttemptTimeout = 5 * time.Second
+
+	// mayhemInGameWarmInitialRetryDelay 与 mayhemInGameWarmMaxRetryDelay 定义预热指数退避的起始间隔与单次最大间隔。
+	mayhemInGameWarmInitialRetryDelay = time.Second
+	mayhemInGameWarmMaxRetryDelay     = 30 * time.Second
+
+	// mayhemInGameWarmStage* 标识局内英雄预热各阶段，用于分阶段重试与诊断归因。
+	mayhemInGameWarmStageStats  = "stats"
+	mayhemInGameWarmStageNames  = "names"
+	mayhemInGameWarmStageStyles = "styles"
 )
+
+// mayhemInGameHeroLoadError 携带预热加载失败所处的阶段，区分 stats/names/styles 故障。
+type mayhemInGameHeroLoadError struct {
+	stage string
+	err   error
+}
+
+func (e *mayhemInGameHeroLoadError) Error() string {
+	return fmt.Sprintf("load in-game hero %s: %v", e.stage, e.err)
+}
+
+func (e *mayhemInGameHeroLoadError) Unwrap() error {
+	return e.err
+}
+
+func mayhemInGameWarmErrorStage(err error) string {
+	var stageErr *mayhemInGameHeroLoadError
+	if errors.As(err, &stageErr) && stageErr.stage != "" {
+		return stageErr.stage
+	}
+	return ""
+}
 
 // mayhemInGameAugmentStat 保存单个海克斯在某一轮次（或全轮兜底）的只读统计指标。
 type mayhemInGameAugmentStat struct {
@@ -42,6 +80,7 @@ type mayhemInGameAugmentStat struct {
 }
 
 // mayhemInGameHeroData 保存单个英雄在局内选卡期间所需的 O(1) 内存查表快照。
+// 发布后只读，更新名称或流派时必须复制结构体后再替换字段。
 type mayhemInGameHeroData struct {
 	ChampionID      int
 	Patch           string
@@ -50,6 +89,12 @@ type mayhemInGameHeroData struct {
 	All             map[int64]mayhemInGameAugmentStat
 	AugmentNames    map[int64]string
 	Styles          []MayhemStyle // nil 表示尚未加载，非 nil 空切片表示已确认没有流派。
+	namesPending    bool          // true 表示尚未从 ARAMKit 加载当前版本海克斯中文名表。
+}
+
+// isComplete 判断该英雄局内快照是否已同时完成名称与流派加载，可写入整局缓存。
+func (d *mayhemInGameHeroData) isComplete() bool {
+	return d != nil && d.Styles != nil && !d.namesPending
 }
 
 // mayhemInGameOverlayConfig 返回实际开关和脱敏配置来源。
@@ -170,6 +215,25 @@ func cloneMayhemInGameStyles(styles []MayhemStyle) []MayhemStyle {
 	return out
 }
 
+// tryLoadMayhemInGameAugmentNamesFromMemory 零阻塞读取内存中已缓存的当前版本海克斯中文名表。
+func tryLoadMayhemInGameAugmentNamesFromMemory(c *aramkitClient, v aramkitVersion) (map[string]aramkitResource, bool) {
+	if c == nil || strings.TrimSpace(v.ResourcePath) == "" {
+		return nil, false
+	}
+	augPath := v.ResourcePath + "/zh-CN/resources/augments.json"
+	c.mu.Lock()
+	augBytes := c.memory[augPath]
+	c.mu.Unlock()
+	if len(augBytes) == 0 {
+		return nil, false
+	}
+	var augments map[string]aramkitResource
+	if json.Unmarshal(augBytes, &augments) != nil {
+		return nil, false
+	}
+	return augments, true
+}
+
 // tryLoadMayhemInGameHeroFromMemory 仅从 aramkitClient 已有内存缓存零阻塞组装局内查表，绝不发起网络或磁盘 IO。
 func tryLoadMayhemInGameHeroFromMemory(p *championProvider, championID int, fallbackStyles []MayhemStyle) *mayhemInGameHeroData {
 	if p == nil || championID <= 0 {
@@ -204,8 +268,11 @@ func tryLoadMayhemInGameHeroFromMemory(p *championProvider, championID int, fall
 		return nil
 	}
 	var augments map[string]aramkitResource
+	namesLoaded := false
 	if len(augBytes) > 0 {
-		_ = json.Unmarshal(augBytes, &augments)
+		if json.Unmarshal(augBytes, &augments) == nil {
+			namesLoaded = true
+		}
 	}
 	patch := aramkitPatch(v.Version)
 	if patch == "" {
@@ -229,55 +296,125 @@ func tryLoadMayhemInGameHeroFromMemory(p *championProvider, championID int, fall
 		)
 		styles = append([]MayhemStyle{}, assembled.Styles...)
 	}
-	return buildMayhemInGameHeroData(championID, patch, rawDetail, augments, styles)
+	hero := buildMayhemInGameHeroData(championID, patch, rawDetail, augments, styles)
+	hero.namesPending = !namesLoaded
+	return hero
 }
 
-// loadMayhemInGameHeroDataFromProvider 先交付统计快照，再加载流派；后一步失败时保留统计并返回错误。
+// loadMayhemInGameHeroDataFromProvider 按 stats -> names -> styles 顺序加载局内英雄数据：
+// 先交付统计快照，再加载海克斯中文名称资源（即使无流派组合也补齐新版本名称），最后按需加载流派；
+// 后续阶段失败时保留已就绪的统计与名称，并返回携带失败阶段的错误。
 func loadMayhemInGameHeroDataFromProvider(ctx context.Context, p *championProvider, championID int, onStats func(*mayhemInGameHeroData)) (*mayhemInGameHeroData, error) {
 	if p == nil || championID <= 0 {
-		return nil, fmt.Errorf("invalid hero provider or championId=%d", championID)
+		return nil, &mayhemInGameHeroLoadError{
+			stage: mayhemInGameWarmStageStats,
+			err:   fmt.Errorf("invalid hero provider or championId=%d", championID),
+		}
 	}
 	c := p.aramkitClient()
 	v, err := c.current(ctx)
 	if err != nil {
-		return nil, err
+		return nil, &mayhemInGameHeroLoadError{stage: mayhemInGameWarmStageStats, err: err}
 	}
 	rawDetail, err := p.loadARAMKitRawDetail(ctx, v, championID)
 	if err != nil {
-		return nil, err
+		return nil, &mayhemInGameHeroLoadError{stage: mayhemInGameWarmStageStats, err: err}
 	}
 	patch := aramkitPatch(v.Version)
 	if patch == "" {
 		patch = v.Version
 	}
-	hero := buildMayhemInGameHeroData(championID, patch, rawDetail, nil, nil)
+	cachedAugments, hasCachedNames := tryLoadMayhemInGameAugmentNamesFromMemory(c, v)
+	hero := buildMayhemInGameHeroData(championID, patch, rawDetail, cachedAugments, nil)
+	hero.namesPending = !hasCachedNames
 	if !hasEligibleMayhemCombo(rawDetail.AugmentCombinations) {
+		// 该英雄无合格流派组合，标记为空切片避免拉取 single-augments，但仍需保证名称表就绪。
 		hero.Styles = []MayhemStyle{}
-		return hero, nil
+		if hero.isComplete() {
+			return hero, nil
+		}
 	}
 	if onStats != nil {
 		onStats(hero)
 	}
+	if hero.namesPending {
+		hero, err = loadMayhemInGameHeroNames(ctx, p, hero, &v)
+		if err != nil {
+			return hero, err
+		}
+	}
+	if hero.Styles != nil {
+		return hero, nil
+	}
+	return loadMayhemInGameHeroStyles(ctx, p, hero)
+}
+
+// loadMayhemInGameHeroNames 单独加载并补齐当前版本海克斯中文名表；失败时保留已有统计并标注 names 阶段。
+func loadMayhemInGameHeroNames(ctx context.Context, p *championProvider, hero *mayhemInGameHeroData, knownVersion *aramkitVersion) (*mayhemInGameHeroData, error) {
+	if hero == nil {
+		return nil, &mayhemInGameHeroLoadError{
+			stage: mayhemInGameWarmStageStats,
+			err:   errors.New("missing hero stats before loading augment names"),
+		}
+	}
+	if !hero.namesPending {
+		return hero, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return hero, &mayhemInGameHeroLoadError{stage: mayhemInGameWarmStageNames, err: err}
+	}
+	var v aramkitVersion
+	if knownVersion != nil {
+		v = *knownVersion
+	} else {
+		var err error
+		v, err = p.aramkitClient().current(ctx)
+		if err != nil {
+			return hero, &mayhemInGameHeroLoadError{stage: mayhemInGameWarmStageNames, err: err}
+		}
+		patch := aramkitPatch(v.Version)
+		if patch == "" {
+			patch = v.Version
+		}
+		if hero.Patch != "" && patch != hero.Patch {
+			return nil, &mayhemInGameHeroLoadError{
+				stage: mayhemInGameWarmStageNames,
+				err:   fmt.Errorf("ARAMKit patch changed during in-game hero warmup"),
+			}
+		}
+	}
 	augments, err := p.loadARAMKitAugmentResources(ctx, v)
 	if err != nil {
-		// 统计已交付，重试时重新加载名称和流派。
-		return nil, fmt.Errorf("load ARAMKit augment resources: %w", err)
+		return hero, &mayhemInGameHeroLoadError{stage: mayhemInGameWarmStageNames, err: err}
 	}
 	withNames := *hero
 	withNames.AugmentNames = buildMayhemInGameAugmentNames(augments)
-	return loadMayhemInGameHeroStyles(ctx, p, &withNames)
+	withNames.namesPending = false
+	return &withNames, nil
 }
 
 func loadMayhemInGameHeroStyles(ctx context.Context, p *championProvider, hero *mayhemInGameHeroData) (*mayhemInGameHeroData, error) {
+	if hero == nil {
+		return nil, &mayhemInGameHeroLoadError{
+			stage: mayhemInGameWarmStageStats,
+			err:   errors.New("missing hero stats before loading styles"),
+		}
+	}
+	if hero.Styles != nil {
+		return hero, nil
+	}
 	if err := ctx.Err(); err != nil {
-		return hero, err
+		return hero, &mayhemInGameHeroLoadError{stage: mayhemInGameWarmStageStyles, err: err}
 	}
 	result, err := p.loadMayhemStyles(ctx, hero.ChampionID)
 	if err != nil {
-		return hero, err
+		return hero, &mayhemInGameHeroLoadError{stage: mayhemInGameWarmStageStyles, err: err}
 	}
 	if result.Patch != hero.Patch {
-		return nil, fmt.Errorf("ARAMKit patch changed during in-game hero warmup")
+		return nil, &mayhemInGameHeroLoadError{
+			stage: mayhemInGameWarmStageStyles,
+			err:   fmt.Errorf("ARAMKit patch changed during in-game hero warmup"),
+		}
 	}
 	full := *hero
 	full.Styles = cloneMayhemInGameStyles(result.Styles)
@@ -459,7 +596,7 @@ func (h *mayhemOverlayHub) resolveInGameHeroData(championID int, frame mayhemInG
 		return nil, nil
 	}
 	h.mu.Lock()
-	if !h.isCurrentInGameFrameLocked(frame) {
+	if !h.isCurrentInGameFrameLocked(frame) || !h.app.mayhemAssistEnabled("augmentCards") {
 		h.mu.Unlock()
 		return nil, nil
 	}
@@ -494,12 +631,16 @@ func (h *mayhemOverlayHub) resolveInGameHeroData(championID int, frame mayhemInG
 
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if !h.isCurrentInGameFrameLocked(frame) {
+	if !h.isCurrentInGameFrameLocked(frame) || !h.app.mayhemAssistEnabled("augmentCards") {
 		return nil, nil
 	}
-	if hero != nil && hero.Styles != nil {
+	if hero != nil && hero.isComplete() {
 		h.storeInGameHeroCacheLocked(hero)
 	} else if loader == nil {
+		// 若内存中已有统计快照（仅缺名称或流派），保留为已就绪统计，供当前与后续帧复用并避免预热重复推统计帧。
+		if hero != nil && (h.inGameHeroStats == nil || h.inGameHeroStats.ChampionID != championID) {
+			h.inGameHeroStats = hero
+		}
 		h.triggerInGameHeroWarmLocked(championID, frame.dataVersion)
 	}
 	return hero, fallbackStyles
@@ -517,9 +658,12 @@ func (h *mayhemOverlayHub) storeInGameHeroCacheLocked(hero *mayhemInGameHeroData
 	h.inGameHeroCache[hero.ChampionID] = hero
 }
 
-// triggerInGameHeroWarmLocked 单飞预热，独立限制每次请求的耗时并逐步延长重试间隔。
+// triggerInGameHeroWarmLocked 单飞预热，独立限制每次请求的耗时、总尝试次数上限并逐步延长重试间隔。
 func (h *mayhemOverlayHub) triggerInGameHeroWarmLocked(championID int, dataVersion uint64) {
-	if len(h.subscribers) == 0 || h.app.champions == nil {
+	if len(h.subscribers) == 0 || h.app.champions == nil || !h.inGameOverlayEmit || !h.app.mayhemAssistEnabled("augmentCards") {
+		return
+	}
+	if h.inGameWarmAttempts[championID] >= mayhemInGameWarmMaxAttempts {
 		return
 	}
 	if h.inGameWarmCancel != nil {
@@ -535,6 +679,23 @@ func (h *mayhemOverlayHub) triggerInGameHeroWarmLocked(championID int, dataVersi
 	h.inGameWarmDone = done
 	h.inGameWarmChamp = championID
 	provider := h.app.champions
+	initialDelay := h.inGameWarmRetryDelay
+	if initialDelay <= 0 {
+		initialDelay = mayhemInGameWarmInitialRetryDelay
+	}
+	maxDelay := h.inGameWarmMaxRetryDelay
+	if maxDelay <= 0 {
+		maxDelay = mayhemInGameWarmMaxRetryDelay
+	}
+	if initialDelay > maxDelay {
+		maxDelay = initialDelay
+	}
+	var initialStats *mayhemInGameHeroData
+	var publishedStatsPatch string
+	if h.inGameHeroStats != nil && h.inGameHeroStats.ChampionID == championID {
+		initialStats = h.inGameHeroStats
+		publishedStatsPatch = initialStats.Patch
+	}
 
 	isCurrentLocked := func() bool {
 		return ctx.Err() == nil && h.inGameWarmDone == done && h.inGameDataVersion == dataVersion
@@ -546,13 +707,17 @@ func (h *mayhemOverlayHub) triggerInGameHeroWarmLocked(championID int, dataVersi
 			h.mu.Lock()
 			if h.inGameWarmDone == done {
 				h.cancelInGameWarmLocked()
-				h.inGameHeroStats = nil
+				// 完整数据已落缓存或统计不属于当前英雄时才清理临时统计；达到重试上限退出时必须保留已可用统计。
+				if h.inGameHeroCache[championID] != nil || (h.inGameHeroStats != nil && h.inGameHeroStats.ChampionID != championID) {
+					h.inGameHeroStats = nil
+				}
 			}
 			h.mu.Unlock()
 			close(done)
 		}()
 
-		var stats *mayhemInGameHeroData
+		stats := initialStats
+		publishedNames := stats != nil && !stats.namesPending
 		publishStats := func(hero *mayhemInGameHeroData) {
 			stats = hero
 			h.mu.Lock()
@@ -560,59 +725,124 @@ func (h *mayhemOverlayHub) triggerInGameHeroWarmLocked(championID int, dataVersi
 				h.mu.Unlock()
 				return
 			}
+			// 同一版本的统计已推送过时不再重复推帧，仅同步最新快照。
+			samePatch := hero.Patch != "" && publishedStatsPatch == hero.Patch &&
+				h.inGameHeroStats != nil && h.inGameHeroStats.ChampionID == championID && h.inGameHeroStats.Patch == hero.Patch
 			h.inGameHeroStats = hero
+			if samePatch {
+				h.mu.Unlock()
+				return
+			}
+			publishedStatsPatch = hero.Patch
+			if !hero.namesPending {
+				publishedNames = true
+			}
 			frame := h.nextInGameFrameLocked()
 			h.mu.Unlock()
 			h.renderInGameFrame(frame)
 		}
 
-		for delay := time.Second; ctx.Err() == nil; delay = min(delay*2, 30*time.Second) {
-			attemptCtx, endAttempt := context.WithTimeout(ctx, 5*time.Second)
+		for delay := initialDelay; ctx.Err() == nil; delay = min(delay*2, maxDelay) {
+			attemptCtx, endAttempt := context.WithTimeout(ctx, mayhemInGameWarmAttemptTimeout)
 			var loaded *mayhemInGameHeroData
 			var err error
 			if stats == nil {
 				loaded, err = loadMayhemInGameHeroDataFromProvider(attemptCtx, provider, championID, publishStats)
+			} else if stats.namesPending {
+				loaded, err = loadMayhemInGameHeroNames(attemptCtx, provider, stats, nil)
+				if err == nil && loaded != nil && loaded.Styles == nil {
+					loaded, err = loadMayhemInGameHeroStyles(attemptCtx, provider, loaded)
+				}
 			} else {
 				loaded, err = loadMayhemInGameHeroStyles(attemptCtx, provider, stats)
 			}
-			if err == nil {
+			if err == nil && (loaded == nil || !loaded.isComplete()) {
 				err = attemptCtx.Err()
 			}
 			endAttempt()
+
+			if ctx.Err() != nil {
+				return
+			}
 
 			h.mu.Lock()
 			if !isCurrentLocked() {
 				h.mu.Unlock()
 				return
 			}
-			if err == nil && loaded != nil && loaded.Styles != nil {
+			if err == nil && loaded != nil && loaded.isComplete() {
 				h.storeInGameHeroCacheLocked(loaded)
+				delete(h.inGameWarmAttempts, championID)
 				frame := h.nextInGameFrameLocked()
 				h.mu.Unlock()
 				h.renderInGameFrame(frame)
 				return
 			}
-			h.mu.Unlock()
 
-			// 仅保留同版本统计。版本推进后，下一次重新读取统计。
-			stage := "stats"
-			if loaded != nil {
-				stage = "styles"
-				if loaded.Styles == nil {
-					stats = loaded
+			// 区分 stats/names/styles 失败阶段，用于诊断归因与断点续传。
+			stage := mayhemInGameWarmErrorStage(err)
+			if stage == "" {
+				switch {
+				case loaded == nil:
+					stage = mayhemInGameWarmStageStats
+				case loaded.namesPending:
+					stage = mayhemInGameWarmStageNames
+				default:
+					stage = mayhemInGameWarmStageStyles
 				}
+			}
+
+			// 仅保留同版本统计（含已补齐的名称）；版本推进导致 loaded==nil 时清空，下次重试重载新版本统计。
+			if loaded != nil {
+				stats = loaded
+				h.inGameHeroStats = loaded
 			} else {
 				stats = nil
+				h.inGameHeroStats = nil
+				publishedStatsPatch = ""
+				publishedNames = false
 			}
+
+			if h.inGameWarmAttempts == nil {
+				h.inGameWarmAttempts = make(map[int]int, 2)
+			}
+			h.inGameWarmAttempts[championID]++
+			attempts := h.inGameWarmAttempts[championID]
+			exhausted := attempts >= mayhemInGameWarmMaxAttempts
+
+			var degradeFrame mayhemInGameFrame
+			if exhausted && stats != nil && !stats.namesPending && !publishedNames {
+				// 流派最终耗尽但海克斯名称表已加载成功，退出前补推一次让当前卡展示完整中文名。
+				publishedNames = true
+				degradeFrame = h.nextInGameFrameLocked()
+			}
+			h.mu.Unlock()
+
+			if degradeFrame.update != nil {
+				h.renderInGameFrame(degradeFrame)
+			}
+
 			reason := "load-failed"
 			if errors.Is(err, context.DeadlineExceeded) {
 				reason = "timeout"
+			}
+			if exhausted {
+				// 达到重试上限后仅记录一条终止诊断并退出，保留已经可用的统计。
+				h.app.recordDiagnostic(map[string]any{
+					"event":       "mayhem_ingame_hero_warm_exhausted",
+					"champion_id": championID,
+					"stage":       stage,
+					"reason":      reason,
+					"attempts":    attempts,
+				})
+				return
 			}
 			h.app.recordDiagnostic(map[string]any{
 				"event":       "mayhem_ingame_hero_warm_retry",
 				"champion_id": championID,
 				"stage":       stage,
 				"reason":      reason,
+				"attempt":     attempts,
 				"delay_ms":    delay.Milliseconds(),
 			})
 			timer := time.NewTimer(delay)
@@ -640,6 +870,7 @@ func (h *mayhemOverlayHub) invalidateInGameDataLocked() (context.CancelFunc, cha
 	h.inGameDataVersion++
 	h.inGameHeroCache = nil
 	h.inGameHeroStats = nil
+	h.inGameWarmAttempts = nil
 	return h.cancelInGameWarmLocked()
 }
 
@@ -648,6 +879,7 @@ func (h *mayhemOverlayHub) clearInGameRuntimeStateLocked() (context.CancelFunc, 
 	h.cache.inGameVisible = false
 	h.cache.lastInGameFrame = nil
 	h.lastInGameUpdate = nil
+	h.inGameGameIDHash = ""
 	h.inGameFrameVersion++
 	return h.invalidateInGameDataLocked()
 }
