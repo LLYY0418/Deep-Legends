@@ -328,17 +328,19 @@ type mayhemOverlayHub struct {
 	inGameWarmWait          func(context.Context, time.Duration) error
 	inGameWarmAttempts      map[int]int
 
-	inChampSelect      bool
-	inGameOverlayWired bool
-	inGameHeroCache    map[int]*mayhemInGameHeroData
-	inGameHeroStats    *mayhemInGameHeroData
-	inGameDataVersion  uint64
-	inGameFrameVersion uint64
-	inGameGameIDHash   string
-	lastInGameUpdate   *MayhemInGameStateUpdate
-	cache              mayhemOverlayChampCache
-	lastAccess         time.Time
-	windowProbeSeq     uint64 // 窗口探测序号：探测启动时递增，提交前若已被后续探测超越则整帧丢弃（R326 T22）
+	inChampSelect          bool
+	inGameOverlayWired     bool
+	inGameHeroCache        map[int]*mayhemInGameHeroData
+	inGameHeroStats        *mayhemInGameHeroData
+	inGameRoundLock        mayhemInGameRoundLock
+	inGameWindowProbeCache mayhemInGameWindowProbeCache
+	inGameDataVersion      uint64
+	inGameFrameVersion     uint64
+	inGameGameIDHash       string
+	lastInGameUpdate       *MayhemInGameStateUpdate
+	cache                  mayhemOverlayChampCache
+	lastAccess             time.Time
+	windowProbeSeq         uint64 // 窗口探测序号：探测启动时递增，提交前若已被后续探测超越则整帧丢弃（R326 T22）
 }
 
 var (
@@ -543,6 +545,10 @@ func (a *app) HideMayhemInGameOverlay(destroy bool) {
 		hub.cache.inGameVisible = false
 		hub.lastInGameUpdate = nil
 		hub.inGameFrameVersion++
+		hub.inGameWindowProbeCache = mayhemInGameWindowProbeCache{}
+		if hub.inGameRoundLock.valid {
+			hub.inGameRoundLock.softHidden = true
+		}
 	}
 	// 在同一把锁内提交快照和排队，避免并发的旧帧在隐藏指令之后入队。
 	if destroy && (wasVisible || emitEnabled) {
@@ -699,20 +705,109 @@ func (a *app) adaptMayhemInGameStateUpdate(frame mayhemInGameFrame) MayhemOverla
 		hub.mu.Lock()
 		emitEnabled := hub.isCurrentInGameFrameLocked(frame)
 		probeGameFn := hub.probeGameWindow
+		lock := hub.cloneInGameRoundLockLocked()
+		effectiveGameIDHash := strings.TrimSpace(update.GameIDHash)
+		if effectiveGameIDHash == "" {
+			effectiveGameIDHash = hub.inGameGameIDHash
+		}
+		nowFn := hub.inGameWarmNow
+		if nowFn == nil {
+			nowFn = time.Now
+		}
+		probeCache := hub.inGameWindowProbeCache
 		hub.mu.Unlock()
 		if emitEnabled {
-			hero, fallbackStyles := hub.resolveInGameHeroData(championID, frame)
-			statsReady = hero != nil
-			stylesReady = len(fallbackStyles) > 0 || (hero != nil && hero.Styles != nil)
-			if patch == "" && hero != nil && hero.Patch != "" {
-				patch = hero.Patch
+			scopeMatch := sameMayhemInGameLockScope(&lock, effectiveGameIDHash, championID, ev.Round, igSettings, frame.dataVersion, len(cards))
+			slotsChanged := true
+			if scopeMatch {
+				cards, slotsChanged = reconcileMayhemInGameLockedSlots(&lock, cards, ev.Trigger)
 			}
-			cards = enrichMayhemInGameCards(cards, ev.Round, igSettings, hero, fallbackStyles)
 
-			if probeGameFn == nil {
-				probeGameFn = ProbeLeagueGameWindow
+			needRecompute := !scopeMatch || slotsChanged || !lock.statsReady
+			if scopeMatch && !slotsChanged && lock.statsReady && lock.stylesReady && !hasMissingReadyCardName(lock.cards) {
+				// 同局同轮同组卡且统计与流派均已锁定就绪：收起再展开直接复用缓存结果，不重算统计或推荐角标。
+				cards = cloneMayhemInGameCards(lock.cards)
+				statsReady = true
+				stylesReady = true
+				if patch == "" && lock.patch != "" {
+					patch = lock.patch
+				}
+				if lock.softHidden {
+					hub.mu.Lock()
+					if hub.isCurrentInGameFrameLocked(frame) && hub.inGameRoundLock.valid {
+						hub.inGameRoundLock.softHidden = false
+					}
+					hub.mu.Unlock()
+				}
+			} else {
+				hero, fallbackStyles := hub.resolveInGameHeroData(championID, frame)
+				newStatsReady := hero != nil
+				newStylesReady := len(fallbackStyles) > 0 || (hero != nil && hero.Styles != nil)
+				if patch == "" && hero != nil && hero.Patch != "" {
+					patch = hero.Patch
+				} else if patch == "" && scopeMatch && lock.patch != "" {
+					patch = lock.patch
+				}
+
+				if !needRecompute {
+					// 统计已锁定且卡组未变：严禁降级或篡改已锁定统计/推荐角标，仅单向补齐流派与缺失中文名。
+					statsReady = true
+					stylesReady = lock.stylesReady || newStylesReady
+					allowStyleFit := !lock.stylesReady && newStylesReady
+					cards = backfillMayhemInGameLockedCards(lock.cards, igSettings, hero, fallbackStyles, allowStyleFit)
+				} else {
+					statsReady = newStatsReady
+					stylesReady = newStylesReady
+					cards = enrichMayhemInGameCards(cards, ev.Round, igSettings, hero, fallbackStyles)
+				}
+
+				hub.mu.Lock()
+				if hub.isCurrentInGameFrameLocked(frame) {
+					hub.storeInGameRoundLockLocked(effectiveGameIDHash, championID, ev.Round, igSettings, frame.dataVersion, statsReady, stylesReady, patch, cards)
+				}
+				hub.mu.Unlock()
 			}
-			if gameWin, ok := probeGameFn(); ok && gameWin.Found {
+
+			// 复用短 TTL 有效前台游戏窗口探测缓存（软隐藏与 appear 首帧已清空缓存，仅缓存可见/未最小化/前台游戏窗），
+			// 避免同一可见轮内连续补推/重试反复同步探窗，同时防止 Alt+Tab 后最多 2s 推送陈旧 foreground 状态。
+			var gameWin MayhemGameWindow
+			var winOK bool
+			now := nowFn()
+			if probeCache.valid && probeCache.gameRect == ev.GameRect && !now.Before(probeCache.probedAt) && now.Sub(probeCache.probedAt) < mayhemInGameWindowProbeCacheTTL {
+				gameWin = probeCache.window
+				winOK = true
+			} else {
+				if probeGameFn == nil {
+					probeGameFn = ProbeLeagueGameWindow
+				}
+				if probed, ok := probeGameFn(); ok && probed.Found {
+					gameWin = probed
+					winOK = true
+					cacheable := probed.Visible && !probed.Minimized && probed.Foreground &&
+						(probed.ClientRect.Valid() || probed.ClientRectDip.Valid())
+					hub.mu.Lock()
+					if hub.isCurrentInGameFrameLocked(frame) {
+						if cacheable {
+							hub.inGameWindowProbeCache = mayhemInGameWindowProbeCache{
+								valid:    true,
+								gameRect: ev.GameRect,
+								probedAt: nowFn(),
+								window:   probed,
+							}
+						} else {
+							hub.inGameWindowProbeCache = mayhemInGameWindowProbeCache{}
+						}
+					}
+					hub.mu.Unlock()
+				} else {
+					hub.mu.Lock()
+					if hub.isCurrentInGameFrameLocked(frame) {
+						hub.inGameWindowProbeCache = mayhemInGameWindowProbeCache{}
+					}
+					hub.mu.Unlock()
+				}
+			}
+			if winOK && gameWin.Found {
 				if gameWin.ClientRectDip.Valid() && (gameRect == nil || (gameWin.ClientRect.W == gameRect.W && gameWin.ClientRect.H == gameRect.H)) {
 					dip := gameWin.ClientRectDip
 					clientRectDip = &dip
@@ -782,6 +877,10 @@ func (a *app) HandleMayhemRecognizerInGameState(update MayhemInGameStateUpdate) 
 			prevWarmCancel, _ = hub.invalidateInGameDataLocked()
 		}
 		hub.inGameGameIDHash = gameIDHash
+	}
+	if update.State.Trigger == MayhemTriggerAppear {
+		// appear 首帧清掉探窗缓存，确保每次展开重新核验真实前台状态；随后同轮预热补推/重推可复用该首帧写入的有效前台缓存。
+		hub.inGameWindowProbeCache = mayhemInGameWindowProbeCache{}
 	}
 	update.State.Slots = append([]MayhemRecognizerSlotState(nil), update.State.Slots...)
 	hub.lastInGameUpdate = &update
@@ -1128,8 +1227,9 @@ func (h *mayhemOverlayHub) onSettingsChanged() {
 		h.app.HideMayhemInGameOverlay(true)
 		return
 	}
-	// 若局内卡片正处于可见态且子开关（推荐标记/流派契合）发生变化，立即重算并补推最新一帧。
+	// 若局内卡片正处于可见态且子开关（推荐标记/流派契合）发生变化，清空结果锁立即重算并补推最新一帧。
 	h.mu.Lock()
+	h.inGameRoundLock = mayhemInGameRoundLock{}
 	if h.inGameOverlayEmit && h.lastInGameUpdate != nil {
 		cp := *h.lastInGameUpdate
 		cp.Settings = MayhemRecognizerSettings{

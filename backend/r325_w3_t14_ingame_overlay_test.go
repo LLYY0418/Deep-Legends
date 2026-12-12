@@ -457,12 +457,13 @@ func TestR325W3T14InternalSwitchDefaultEndToEndCallbackToSSE(t *testing.T) {
 		t.Fatalf("reroll must reuse cached hero data, got %d loads", heroLoadCalls.Load())
 	}
 
-	// 场景 3：刷新完成槽 0 识别为虚幻武器（OP 56.4%）→ 推荐角标重算回槽 0。
+	// 场景 3：刷新完成槽 0 识别为虚幻武器（OP 56.4%）、槽 2 模拟刷新未识别 → 推荐角标重算回槽 0。
+	// 注：R327 T29 起按单槽禁止非 reroll 帧把已 ready 槽退化为 unknown，此处按真实引擎刷新完成契约使用 MayhemTriggerReroll。
 	writeEvent(MayhemRecognizerStateEvent{
 		Type:      MayhemMsgState,
 		Seq:       3,
 		Visible:   true,
-		Trigger:   MayhemTriggerUpdate,
+		Trigger:   MayhemTriggerReroll,
 		Round:     2,
 		Rarity:    MayhemRarityGold,
 		CardCount: 3,
