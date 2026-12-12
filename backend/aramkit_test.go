@@ -586,6 +586,21 @@ func TestT31ARAMKitRequestCancelDoesNotLogReadFailed(t *testing.T) {
 		if hasBackoff {
 			t.Fatal("canceled immutable read must not record retry backoff")
 		}
+		// 对齐验证 current() 在 ctx 已取消且底层返回未包装错误时同样不写入退避。
+		ctxVer, cancelVer := context.WithCancel(context.Background())
+		p.client = &http.Client{Transport: r307Transport(func(req *http.Request) (*http.Response, error) {
+			cancelVer()
+			return nil, errors.New("versions transport aborted without wrapping canceled")
+		})}
+		if _, err := c.current(ctxVer); !errors.Is(err, context.Canceled) {
+			t.Fatalf("current err = %v, want context.Canceled", err)
+		}
+		c.mu.Lock()
+		_, hasVersionBackoff := c.retry["versions"]
+		c.mu.Unlock()
+		if hasVersionBackoff {
+			t.Fatal("canceled current() read must not record versions retry backoff")
+		}
 		diagMu.Lock()
 		defer diagMu.Unlock()
 		for _, e := range diagEvents {

@@ -89,7 +89,10 @@ func (a *app) triggerMatchmakingAcceptFocusInspection(ctx context.Context, clien
 		return false
 	}
 	a.goSafe("connection_manager.runConnectedSession.6", func() {
-		a.collectAcceptFocusInspectionAt(ctx, client, "matchmaking-not-at-accept")
+		if !a.collectAcceptFocusInspectionAt(ctx, client, "matchmaking-not-at-accept") {
+			// 若首次 Matchmaking 恰好撞上手动诊断导出锁，则复位标志以便下次 Matchmaking 补采。
+			triggered.Store(false)
+		}
 	})
 	return true
 }
@@ -316,14 +319,14 @@ func (a *app) collectAcceptFocusInspection(ctx context.Context, client *LCUClien
 	a.collectAcceptFocusInspectionAt(ctx, client, "export-not-at-accept")
 }
 
-func (a *app) collectAcceptFocusInspectionAt(ctx context.Context, client *LCUClient, timing string) {
+func (a *app) collectAcceptFocusInspectionAt(ctx context.Context, client *LCUClient, timing string) bool {
 	if client == nil {
 		a.recordDiagnostic(map[string]any{"event": "accept_focus_inspection_end", "result": "client-unavailable"})
-		return
+		return false
 	}
 	if !client.acceptFocusInspection.mu.TryLock() {
 		a.recordDiagnostic(map[string]any{"event": "accept_focus_inspection_end", "result": "inspection-already-active"})
-		return
+		return false
 	}
 	defer client.acceptFocusInspection.mu.Unlock()
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -394,7 +397,7 @@ func (a *app) collectAcceptFocusInspectionAt(ctx context.Context, client *LCUCli
 	location, err := locateGameSettings(ctx, client)
 	if err != nil {
 		record(map[string]any{"event": "accept_focus_config", "result": "install-location-unavailable", "error_class": focusErrorClass(err)})
-		return
+		return true
 	}
 	for _, name := range []string{"LCULocalPreferences.yaml", "LCUAccountPreferences.yaml", "LeagueClientSettings.yaml"} {
 		// Client Config, NOT Game/Config. File names are fixed and never logged as
@@ -430,6 +433,7 @@ func (a *app) collectAcceptFocusInspectionAt(ctx context.Context, client *LCUCli
 		}
 		record(event)
 	}
+	return true
 }
 
 func focusErrorClass(err error) string {

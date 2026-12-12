@@ -354,3 +354,99 @@ func TestT31ClientRecommendationOtherPositionReturnsEmptyNot502(t *testing.T) {
 		t.Fatalf("upstream failure should still return 502, got %d", failRec.Code)
 	}
 }
+
+func TestT31LoadGameplayLiveOtherPositionOmitsClientRecommendationCapability(t *testing.T) {
+	selfPUUID := "t31-live-rec-self-puuid-0001"
+	current := Summoner{PUUID: selfPUUID, GameName: "Self", TagLine: "CN1"}
+
+	runCase := func(t *testing.T, queueID, mapID int64, gameMode, selectedPosition string, wantAvailable bool) {
+		t.Helper()
+		sessionBytes, err := json.Marshal(map[string]any{
+			"phase": "InProgress",
+			"gameData": map[string]any{
+				"gameId": int64(310001),
+				"queue":  map[string]any{"id": queueID, "mapId": mapID, "gameMode": gameMode},
+				"teamOne": []map[string]any{
+					{"puuid": selfPUUID, "championId": int64(103), "selectedPosition": selectedPosition},
+				},
+				"teamTwo": []map[string]any{},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sessionJSON := string(sessionBytes)
+		var recReads atomic.Int32
+		client := &LCUClient{
+			baseURL: "https://127.0.0.1:54321",
+			token:   "t31-fixture-token",
+			http: &http.Client{Transport: gameplayRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+				jsonResp := func(status int, body string) *http.Response {
+					return &http.Response{
+						StatusCode: status,
+						Header:     http.Header{"Content-Type": []string{"application/json"}},
+						Body:       io.NopCloser(strings.NewReader(body)),
+						Request:    r,
+					}
+				}
+				switch {
+				case r.URL.Path == "/lol-gameflow/v1/session":
+					return jsonResp(http.StatusOK, sessionJSON), nil
+				case strings.HasPrefix(r.URL.Path, "/lol-summoner/v2/summoners/puuid/"):
+					return jsonResp(http.StatusOK, fmt.Sprintf(`{"puuid":%q,"gameName":"Self","tagLine":"CN1"}`, selfPUUID)), nil
+				case strings.HasPrefix(r.URL.Path, "/lol-ranked/v1/ranked-stats/"):
+					return jsonResp(http.StatusOK, `{"queues":[]}`), nil
+				case strings.HasPrefix(r.URL.Path, "/lol-match-history/v1/products/lol/"):
+					return jsonResp(http.StatusOK, `{"games":{"gameCount":0,"games":[]}}`), nil
+				case strings.HasPrefix(r.URL.Path, "/lol-perks/v1/recommended-pages/"):
+					recReads.Add(1)
+					return jsonResp(http.StatusOK, `[{"recommendationId":"mid-rec","primaryPerkStyleId":8000,"secondaryPerkStyleId":8100,"keystone":{"id":8005},"perks":[{"id":9111},{"id":9104},{"id":8014},{"id":8139},{"id":8135}]}]`), nil
+				case strings.HasPrefix(r.URL.Path, "/lol-game-data/assets/v1/champions/"):
+					return jsonResp(http.StatusOK, `{"id":103,"name":"Ahri","spells":[]}`), nil
+				default:
+					return jsonResp(http.StatusNotFound, `{}`), nil
+				}
+			})},
+		}
+		a := &app{}
+		resp := a.loadGameplayLive(context.Background(), client, current, "InProgress")
+		if resp.ResolvedChampionID != 103 {
+			t.Fatalf("resolvedChampionId = %d, want 103", resp.ResolvedChampionID)
+		}
+		var foundCap *EndpointCapability
+		for i := range resp.Capabilities {
+			if resp.Capabilities[i].Name == "client-rune-recommendation" {
+				foundCap = &resp.Capabilities[i]
+				break
+			}
+		}
+		if wantAvailable {
+			if resp.ClientRecommendation == nil || foundCap == nil || foundCap.State != capabilityAvailable || foundCap.Count != 1 {
+				t.Fatalf("valid lane should report available recommendation: rec=%+v cap=%+v", resp.ClientRecommendation, foundCap)
+			}
+			if recReads.Load() != 1 {
+				t.Fatalf("valid lane recReads = %d, want 1", recReads.Load())
+			}
+			return
+		}
+		if resp.ClientRecommendation != nil {
+			t.Fatalf("other/empty position must have nil ClientRecommendation, got %+v", resp.ClientRecommendation)
+		}
+		if foundCap != nil {
+			t.Fatalf("other/empty position must not mark client-rune-recommendation available: %+v", foundCap)
+		}
+		if recReads.Load() != 0 {
+			t.Fatalf("other/empty position must not call LCU recommended-pages, got %d", recReads.Load())
+		}
+	}
+
+	t.Run("ARAM无分路不记推荐符文可用", func(t *testing.T) {
+		runCase(t, 450, 12, "ARAM", "", false)
+	})
+	t.Run("other分路不记推荐符文可用", func(t *testing.T) {
+		runCase(t, 450, 12, "ARAM", "OTHER", false)
+	})
+	t.Run("有效中单分路正常记推荐符文可用", func(t *testing.T) {
+		runCase(t, 420, 11, "CLASSIC", "MIDDLE", true)
+	})
+}

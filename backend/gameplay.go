@@ -8261,7 +8261,10 @@ func (a *app) loadGameplayLive(ctx context.Context, client *LCUClient, current S
 		recommendationWait.Wait()
 		if recommendationErr == nil {
 			response.ClientRecommendation = recommendation
-			response.Capabilities = append(response.Capabilities, EndpointCapability{Name: "client-rune-recommendation", Path: "/lol-perks/v1/recommended-pages/...", State: capabilityAvailable, Count: 1})
+			// 无分路或 other 位置返回 nil, nil 时没有客户端推荐符文，不得误报为可用（Count: 1）。
+			if recommendation != nil {
+				response.Capabilities = append(response.Capabilities, EndpointCapability{Name: "client-rune-recommendation", Path: "/lol-perks/v1/recommended-pages/...", State: capabilityAvailable, Count: 1})
+			}
 		} else {
 			response.Capabilities = append(response.Capabilities, gameplayCapabilityError("client-rune-recommendation", "/lol-perks/v1/recommended-pages/...", recommendationErr))
 		}

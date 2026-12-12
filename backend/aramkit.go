@@ -156,10 +156,10 @@ func (c *aramkitClient) request(ctx context.Context, requestPath string, conditi
 		if e != nil {
 			last = e
 			lastStatus = 0
-			// 请求被调用方主动取消（context.Canceled）时立即结束，不回退另一域名也不记失败日志；
-			// 若底层 transport 未包装 context.Canceled，统一返回 ctx.Err() 避免污染重试退避。
-			if isCancellation(e) || isCancellation(ctx.Err()) {
-				if !isCancellation(e) && isCancellation(ctx.Err()) {
+			// 仅当调用方 ctx 确实被主动取消时立即结束，不回退另一域名也不记失败日志；
+			// 若 ctx 未取消但单次传输层返回 canceled，允许尝试第二域名，两域名均 canceled 时由末尾同样豁免失败日志与退避。
+			if isCancellation(ctx.Err()) {
+				if !isCancellation(e) {
 					return nil, nil, 0, ctx.Err()
 				}
 				return nil, nil, 0, last
@@ -186,8 +186,8 @@ func (c *aramkitClient) request(ctx context.Context, requestPath string, conditi
 		if e != nil {
 			last = e
 			lastStatus = 0
-			if isCancellation(e) || isCancellation(ctx.Err()) {
-				if !isCancellation(e) && isCancellation(ctx.Err()) {
+			if isCancellation(ctx.Err()) {
+				if !isCancellation(e) {
 					return nil, nil, 0, ctx.Err()
 				}
 				return nil, nil, 0, last
@@ -342,7 +342,7 @@ func (c *aramkitClient) current(ctx context.Context) (aramkitVersion, error) {
 		if e == nil {
 			c.versions = next
 			c.checked = c.clockNow()
-		} else if !isCancellation(e) && c.provider.featureGates.enabled(featureGateAramkit) {
+		} else if !isCancellation(e) && !isCancellation(ctx.Err()) && c.provider.featureGates.enabled(featureGateAramkit) {
 			c.retry["versions"] = c.clockNow().Add(aramkitRetryBackoffDuration)
 		}
 		v := c.versions.Payload

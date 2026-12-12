@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 )
@@ -169,5 +170,90 @@ func TestT31LocateGameSettingsCachesPerClientAndInvalidatesOnChange(t *testing.T
 	}
 	if reads.Load() != 4 {
 		t.Fatalf("second read on client2 should hit cache: reads=%d", reads.Load())
+	}
+}
+
+func TestT31RigStatusUsesCacheAndSettingsLockForcesRefreshBeforeWrite(t *testing.T) {
+	base1 := t.TempDir()
+	base2 := t.TempDir()
+	setupSettings := func(base string) string {
+		file := filepath.Join(base, "Game", "Config", "PersistedSettings.json")
+		if err := os.MkdirAll(filepath.Dir(file), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file, []byte(`{}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(file, 0o600) })
+		return file
+	}
+	file1 := setupSettings(base1)
+	file2 := setupSettings(base2)
+
+	var mu sync.Mutex
+	currentInstallDir := filepath.Join(base1, "LeagueClient")
+	var reads atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/data-store/v1/install-dir":
+			reads.Add(1)
+			mu.Lock()
+			dir := currentInstallDir
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(dir)
+		case "/riotclient/ux-state":
+			_ = json.NewEncoder(w).Encode("Running")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	client := &LCUClient{baseURL: server.URL, port: 21001, token: "lock-test", http: server.Client(), region: "TENCENT", platformProbe: true}
+	a := &app{connected: true, lcu: client}
+
+	// 1. 只读 handleRigStatus 首次拉取并缓存，第二次默认走缓存，带 refresh=1 时按需强制刷新。
+	rec1 := httptest.NewRecorder()
+	a.handleRigStatus(rec1, httptest.NewRequest(http.MethodGet, "/api/rig/status", nil))
+	if rec1.Code != http.StatusOK || reads.Load() != 1 {
+		t.Fatalf("first rig status: code=%d reads=%d", rec1.Code, reads.Load())
+	}
+	rec2 := httptest.NewRecorder()
+	a.handleRigStatus(rec2, httptest.NewRequest(http.MethodGet, "/api/rig/status", nil))
+	if rec2.Code != http.StatusOK || reads.Load() != 1 {
+		t.Fatalf("second rig status should reuse cache: code=%d reads=%d", rec2.Code, reads.Load())
+	}
+	recRefresh := httptest.NewRecorder()
+	a.handleRigStatus(recRefresh, httptest.NewRequest(http.MethodGet, "/api/rig/status?refresh=1", nil))
+	if recRefresh.Code != http.StatusOK || reads.Load() != 2 {
+		t.Fatalf("rig status with refresh=1 should bypass cache: code=%d reads=%d", recRefresh.Code, reads.Load())
+	}
+
+	// 2. 缓存中仍指向 base1；此时服务端返回的新安装目录变为 base2，
+	// 调用 handleSettingsLock 必须在写文件前强制刷新（forceRefresh=true）并写后核实，共新增 2 次查询，且锁定的是 file2 而非旧缓存的 file1。
+	mu.Lock()
+	currentInstallDir = filepath.Join(base2, "LeagueClient")
+	mu.Unlock()
+	lockRec := httptest.NewRecorder()
+	a.handleSettingsLock(lockRec, httptest.NewRequest(http.MethodPost, "/api/rig/settings-lock", strings.NewReader(`{"locked":true}`)))
+	if lockRec.Code != http.StatusOK {
+		t.Fatalf("settings-lock failed: code=%d body=%s", lockRec.Code, lockRec.Body.String())
+	}
+	if reads.Load() != 4 {
+		t.Fatalf("handleSettingsLock should force refresh before and after chmod: reads=%d, want 4", reads.Load())
+	}
+	info1, err := os.Stat(file1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info2, err := os.Stat(file2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gameSettingsReadOnly(file1, info1) {
+		t.Fatal("stale cached file1 must not be modified")
+	}
+	if !gameSettingsReadOnly(file2, info2) {
+		t.Fatal("freshly located file2 should be locked read-only")
 	}
 }

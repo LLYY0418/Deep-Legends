@@ -233,8 +233,10 @@ func (a *app) handleRigStatus(w http.ResponseWriter, r *http.Request) {
 		respondJSON(w, rigStatus{Reason: "未连接英雄联盟客户端", CameraMode: a.cameraModePreference()})
 		return
 	}
-	// 修改只读权限后强制新鲜核实一次安装目录与文件状态，同时刷新缓存。
-	status := readRigStatusWithRefresh(r.Context(), client, true)
+	// 只读状态查询默认复用当前连接的安装目录缓存；显式传入 refresh 参数时按需强制刷新。
+	refreshParam := strings.TrimSpace(r.URL.Query().Get("refresh"))
+	forceRefresh := refreshParam == "1" || strings.EqualFold(refreshParam, "true")
+	status := readRigStatusWithRefresh(r.Context(), client, forceRefresh)
 	status.CameraMode = a.cameraModePreference()
 	result := "ok"
 	if status.InstallRoot == "" {
@@ -258,7 +260,8 @@ func (a *app) handleSettingsLock(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "未连接英雄联盟客户端", http.StatusConflict)
 		return
 	}
-	location, err := locateGameSettings(r.Context(), client)
+	// 修改设置文件只读权限前先强制刷新安装目录，避免写文件前使用缓存路径。
+	location, err := locateGameSettingsWithRefresh(r.Context(), client, true)
 	if err != nil {
 		a.recordDiagnostic(map[string]any{"event": "rig_maintenance", "action": "settings-lock", "result": "locate-failed", "settings_locked": false, "path_kind": ""})
 		http.Error(w, err.Error(), http.StatusUnprocessableEntity)
