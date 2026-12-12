@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"os"
 	"strings"
@@ -78,6 +79,34 @@ func t21WarmupProvider(t *testing.T) *championProvider {
 		"/" + v.DataPath + "/stats/all/champion-details/145.json": raw,
 	})
 	return p
+}
+
+func TestT21InGameHeroLoadReturnsAugmentResourceError(t *testing.T) {
+	p := t21WarmupProvider(t)
+	fixtureTransport := p.client.Transport
+	var namesCalls atomic.Int32
+	p.client.Transport = r307Transport(func(req *http.Request) (*http.Response, error) {
+		if strings.HasSuffix(req.URL.Path, "/zh-CN/resources/augments.json") && namesCalls.Add(1) <= 2 {
+			return nil, context.Canceled
+		}
+		return fixtureTransport.RoundTrip(req)
+	})
+
+	var publishedStats atomic.Pointer[mayhemInGameHeroData]
+	hero, err := loadMayhemInGameHeroDataFromProvider(context.Background(), p, 145, func(data *mayhemInGameHeroData) {
+		publishedStats.Store(data)
+	})
+	if !errors.Is(err, context.Canceled) || hero != nil {
+		t.Fatalf("wanted list load error and no complete hero, got hero=%+v, err=%v", hero, err)
+	}
+	if stats := publishedStats.Load(); stats == nil || stats.Styles != nil || stats.All[3086].Games == 0 {
+		t.Fatalf("available stats were not delivered: %+v", stats)
+	}
+
+	hero, err = loadMayhemInGameHeroDataFromProvider(context.Background(), p, 145, nil)
+	if err != nil || hero == nil || len(hero.Styles) == 0 || hero.AugmentNames[3086] == "" {
+		t.Fatalf("retry did not load names and styles: hero=%+v, err=%v", hero, err)
+	}
 }
 
 func TestT21InGameStyleWarmRetriesAfterFailure(t *testing.T) {

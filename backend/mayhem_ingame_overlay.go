@@ -54,16 +54,15 @@ type mayhemInGameHeroData struct {
 
 // mayhemInGameOverlayConfig 返回实际开关和脱敏配置来源。
 func mayhemInGameOverlayConfig() (enabled bool, source string) {
-	raw := strings.ToLower(strings.TrimSpace(os.Getenv(mayhemInGameOverlayInternalEnv)))
+	raw := strings.ToLower(os.Getenv(mayhemInGameOverlayInternalEnv))
 	switch raw {
 	case "":
 		return true, "default"
-	case "1", "true", "yes", "on":
-		return true, "env"
-	case "0", "false", "no", "off":
+	case "0", "false", "off":
+		// 仅这三个值显式关闭，其余任何取值都保持默认接通。
 		return false, "env"
 	default:
-		return false, "env-invalid"
+		return true, "env"
 	}
 }
 
@@ -259,7 +258,11 @@ func loadMayhemInGameHeroDataFromProvider(ctx context.Context, p *championProvid
 	if onStats != nil {
 		onStats(hero)
 	}
-	augments, _ := p.loadARAMKitAugmentResources(ctx, v)
+	augments, err := p.loadARAMKitAugmentResources(ctx, v)
+	if err != nil {
+		// 统计已交付，重试时重新加载名称和流派。
+		return nil, fmt.Errorf("load ARAMKit augment resources: %w", err)
+	}
 	withNames := *hero
 	withNames.AugmentNames = buildMayhemInGameAugmentNames(augments)
 	return loadMayhemInGameHeroStyles(ctx, p, &withNames)

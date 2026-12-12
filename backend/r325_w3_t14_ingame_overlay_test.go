@@ -28,23 +28,18 @@ func TestR325W3T14InternalSwitchExplicitOffZeroSideEffects(t *testing.T) {
 	if enabled, source := mayhemInGameOverlayConfig(); !enabled || source != "default" {
 		t.Fatalf("blank %s resolved to %v (%s), want true (default)", mayhemInGameOverlayInternalEnv, enabled, source)
 	}
-	for _, falsy := range []string{"0", "false", "FALSE", "off", "no"} {
+	for _, falsy := range []string{"0", "false", "FALSE", "off", "OFF"} {
 		t.Setenv(mayhemInGameOverlayInternalEnv, falsy)
 		if enabled, source := mayhemInGameOverlayConfig(); enabled || source != "env" {
 			t.Fatalf("%s=%q resolved to %v (%s), want false (env)", mayhemInGameOverlayInternalEnv, falsy, enabled, source)
 		}
 	}
-	for _, truthy := range []string{"1", "true", "TRUE", "yes", "on"} {
+	for _, truthy := range []string{"1", "true", "TRUE", "yes", "on", "no", "random", " off "} {
 		t.Setenv(mayhemInGameOverlayInternalEnv, truthy)
 		if enabled, source := mayhemInGameOverlayConfig(); !enabled || source != "env" {
 			t.Fatalf("%s=%q resolved to %v (%s), want true (env)", mayhemInGameOverlayInternalEnv, truthy, enabled, source)
 		}
 	}
-	t.Setenv(mayhemInGameOverlayInternalEnv, "random")
-	if enabled, source := mayhemInGameOverlayConfig(); enabled || source != "env-invalid" {
-		t.Fatalf("invalid %s resolved to %v (%s), want false (env-invalid)", mayhemInGameOverlayInternalEnv, enabled, source)
-	}
-
 	// 显式关闭后启动监管器：overlayEmit=false、不注册全局回调、不提前建 hub。
 	t.Setenv(mayhemInGameOverlayInternalEnv, "off")
 	SetMayhemInGameStateHandler(nil)
