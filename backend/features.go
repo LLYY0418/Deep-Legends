@@ -337,10 +337,12 @@ type clientDiagnosticRequest struct {
 	ErrorDeferred           int                         `json:"errorDeferred,omitempty"`
 }
 
+// 绝活哥符文前端跳过/失败上报白名单，与前端 recordSpecialistRuneClientSkip 枚举保持一致。
 var specialistRuneClientReasons = map[string]bool{
 	"no-target": true, "no-top-players": true, "embedded": true,
 	"cached": true, "cached-empty": true, "in-flight": true,
 	"riot-key-missing-cooldown": true, "recent-failure-cooldown": true,
+	"module-load-failed": true, "enrichment-failed": true,
 }
 
 var clientDiagnosticEvents = map[string]map[string]bool{

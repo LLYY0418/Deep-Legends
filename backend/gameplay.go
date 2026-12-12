@@ -5204,19 +5204,37 @@ func (a *app) handleGameplayRecommendations(w http.ResponseWriter, r *http.Reque
 	var detail championDetailResponse
 	if spec.PositionMode == opggPositionRequired {
 		provider.warmRecommendationAssets(ctx, metadata.Slug)
-		positions, positionErr := provider.loadRecommendationPositions(ctx, int(championID), requestedPosition, tier, nil)
-		if positionErr != nil {
-			http.Error(w, "推荐数据暂不可用", http.StatusBadGateway)
-			return
+		liveCtx := context.WithValue(ctx, liveRecommendationLoadKey{}, true)
+		if requestedPosition != "" {
+			// 已知位置时直接进入 loadDetail 并行拉取构筑与榜单，避免被前置位置探测阻塞。
+			detail, err = provider.loadDetail(liveCtx, resolution.InternalMode, metadata.Slug, requestedPosition, tier)
+			if err == nil {
+				diagnosticStage = "position-resolution"
+				position, positionSource, err = resolveGameplayRecommendationPosition(requestedPosition, detail.Positions)
+				if err != nil {
+					http.Error(w, "推荐位置无法推断", http.StatusBadGateway)
+					return
+				}
+				if position != requestedPosition {
+					diagnosticStage = "detail-load"
+					detail, err = provider.loadDetail(liveCtx, resolution.InternalMode, metadata.Slug, position, tier)
+				}
+			}
+		} else {
+			positions, positionErr := provider.loadRecommendationPositions(ctx, int(championID), requestedPosition, tier, nil)
+			if positionErr != nil {
+				http.Error(w, "推荐数据暂不可用", http.StatusBadGateway)
+				return
+			}
+			diagnosticStage = "position-resolution"
+			position, positionSource, err = resolveGameplayRecommendationPosition(requestedPosition, positions)
+			if err != nil {
+				http.Error(w, "推荐位置无法推断", http.StatusBadGateway)
+				return
+			}
+			diagnosticStage = "detail-load"
+			detail, err = provider.loadDetail(liveCtx, resolution.InternalMode, metadata.Slug, position, tier)
 		}
-		diagnosticStage = "position-resolution"
-		position, positionSource, err = resolveGameplayRecommendationPosition(requestedPosition, positions)
-		if err != nil {
-			http.Error(w, "推荐位置无法推断", http.StatusBadGateway)
-			return
-		}
-		diagnosticStage = "detail-load"
-		detail, err = provider.loadDetail(context.WithValue(ctx, liveRecommendationLoadKey{}, true), resolution.InternalMode, metadata.Slug, position, tier)
 	} else {
 		positionSource = "requested"
 		if resolution.InternalMode == "arena" {

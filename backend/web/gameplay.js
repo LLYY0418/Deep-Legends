@@ -6437,7 +6437,7 @@
     state.runeStarterRequests?.clear?.();
     clearTimeout(state.proRuneTimer);
     for (const key of state.proRuneFlights?.keys?.() || []) state.controllers?.get?.(`live-pro-runes:${key}`)?.abort?.();
-    for (const collection of [state.liveRecommendationScopes, state.liveRecommendationSpells, state.proRunes, state.proRuneFlights, state.liveRecommendations, state.liveRecommendationTraces, state.specialistRunes, state.liveRecommendationFailures, state.liveRecommendationFlights, state.specialistRuneFailures, state.specialistRuneFlights, state.livePositionOverride, state.liveRecommendationSkipDiagnostics, state.specialistRuneSkipDiagnostics, state.liveRosterRenderDiagnostics, state.specialistPlayerTabs, state.liveRecommendationRosters, state.laneMatchupCandidates, state.laneMatchupPairs, state.laneMatchupCardDiagnostics, state.laneMatchupDiagnosticSkips]) collection?.clear?.();
+    for (const collection of [state.liveRecommendationScopes, state.liveRecommendationSpells, state.proRunes, state.proRuneFlights, state.liveRecommendations, state.liveRecommendationTraces, state.specialistRunes, state.liveRecommendationFailures, state.liveRecommendationFlights, state.specialistRuneFailures, state.specialistRuneFlights, state.specialistRuneFlightTokens, state.livePositionOverride, state.liveRecommendationSkipDiagnostics, state.specialistRuneSkipDiagnostics, state.liveRosterRenderDiagnostics, state.specialistPlayerTabs, state.liveRecommendationRosters, state.laneMatchupCandidates, state.laneMatchupPairs, state.laneMatchupCardDiagnostics, state.laneMatchupDiagnosticSkips]) collection?.clear?.();
     state.recommendationTab = "runes";
     state.recommendationTabTouched = false;
     state.runeSourceTab = "opgg";
@@ -6863,10 +6863,13 @@
       try {
         if (!window.deepLegendsSpecialistRunes) await window.deepLegendsSections.load("live-specialist-runes");
         if (gameGeneration !== state.liveGameGeneration || keyGeneration !== state.riotKeyGeneration) return;
+        // 按需加载期间同局换英雄不会递增 liveGameGeneration，醒来后需核对当前仍是原英雄。
+        const currentTarget = specialistRequestTarget(state.live);
+        if (!currentTarget || Number(currentTarget.championId) !== Number(target.championId)) return;
         requestSpecialistRunes ||= window.deepLegendsSpecialistRunes.create({
           state, specialistRequestTarget, recommendationQueueHasTopPlayers, recordSpecialistRuneClientSkip,
-          liveRecommendationsFor, noteChampSelectReady, specialistRuneFlightActive, specialistRuneFailure,
-          renderLive, api, retainRuneStarterItems, ensurePerks,
+          liveRecommendationsFor, noteChampSelectReady, specialistRuneFlightActive, specialistRuneTargetFlightActive,
+          specialistRuneFailure, renderLive, api, retainRuneStarterItems, ensurePerks,
         });
       } catch (_) {
         recordSpecialistRuneClientSkip("module-load-failed", target, data);
@@ -6982,7 +6985,19 @@
 	  const startedAt = Number(state.specialistRuneFlights.get(key) || 0);
 	  if (startedAt > 0 && now - startedAt < 60_000) return true;
 	  state.specialistRuneFlights.delete(key);
+	  state.specialistRuneFlightTokens?.delete(key);
 	  return false;
+	}
+
+	// 同时检查当前目标 key 与推荐解析分路前的 autoKey，避免空窗期误显空态。
+	function specialistRuneTargetFlightActive(target, recommendation, now = Date.now()) {
+	  if (!target) return false;
+	  if (specialistRuneFlightActive(target.key, now)) return true;
+	  if (!recommendation?.resolvedPosition || target.positionOverride || target.championId == null) return false;
+	  const clientPosition = target.clientPosition;
+	  const autoKey = !clientPosition || /^(other|none)$/i.test(clientPosition)
+	    ? `${target.championId}:auto:${target.tier}` : `${target.championId}:${clientPosition}`;
+	  return autoKey !== target.key && specialistRuneFlightActive(autoKey, now);
 	}
 
 	function recordSpecialistRuneClientSkip(reason, target, data) {
@@ -8105,7 +8120,7 @@
     const sections = [custom ? {key:"custom",title:"自配置",items:[custom]} : { key: "opgg", title: "OPGG", items: opggFallback }];
 	const hasTopPlayers = recommendationQueueHasTopPlayers(data);
 	if (proRequestTarget(data)) sections.push({ key: "pro", title: "职业选手", items: proRunesFor(data), proStatus: state.proRunes?.get(proRequestTarget(data).key), loading: state.proRuneFlights?.has(proRequestTarget(data).key) });
-	sections.push({ key: "specialist", title: "绝活哥", items: hasTopPlayers ? specialistRunesFor(data) : [], loading: Boolean(hasTopPlayers && specialistTarget && specialistRuneFlightActive(specialistTarget.key)), failed: specialistFailed, unsupported: !hasTopPlayers });
+	sections.push({ key: "specialist", title: "绝活哥", items: hasTopPlayers ? specialistRunesFor(data) : [], loading: Boolean(hasTopPlayers && specialistRuneTargetFlightActive(specialistTarget, payload)), failed: specialistFailed, unsupported: !hasTopPlayers });
     const activeKey = sections.some((section) => section.key === state.runeSourceTab) ? state.runeSourceTab : sections[0]?.key || "opgg";
     if (state.runeSourceTab !== activeKey) state.runeSourceTab = activeKey;
     const sourceTabs = sections.map((section) => `<button type="button" class="rune-source-tab${section.key === activeKey ? " is-active" : ""}" data-rune-source="${section.key}" role="tab" aria-selected="${section.key === activeKey}">${escapeHTML(section.title)}</button>`).join("");
@@ -9544,6 +9559,7 @@
 	state.riotKeyGeneration = Number(state.riotKeyGeneration || 0) + 1;
 	for (const key of state.specialistRuneFlights.keys()) state.controllers?.get?.(`live-specialist-runes:${key}`)?.abort?.();
 	state.specialistRuneFlights.clear();
+	state.specialistRuneFlightTokens?.clear();
     state.specialistRunes.clear(); state.specialistRuneFailures.clear();
     if (state.live) void ensureSpecialistRunes(state.live);
   });

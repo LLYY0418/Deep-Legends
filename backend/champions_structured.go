@@ -539,37 +539,108 @@ func parseExpandedOPGGDepthRows(expanded string) map[int][]championMetricRow {
 }
 
 const (
+	// OP.GG 4/5/6 件套页面熔断阈值：
+	// 在 10 分钟时间窗内连续出现 3 次 parse-zero，或涉及至少 2 个不同英雄/位置时，
+	// 才对该 tier|patch 熔断 30 分钟，避免单个冷门分路无样本连带熔断热门英雄。
 	opggItemDepthBreakerTTL         = 30 * time.Minute
+	opggItemDepthBreakerWindow      = 10 * time.Minute
+	opggItemDepthBreakerMinConsec   = 3
+	opggItemDepthBreakerMinTargets  = 2
 	championCounterPageWait         = 1500 * time.Millisecond
 	liveRecommendationItemDepthWait = 1400 * time.Millisecond
 )
 
 type liveRecommendationLoadKey struct{}
 
+type opggItemDepthZeroEvent struct {
+	at     time.Time
+	target string
+}
+
+type opggItemDepthBreakerState struct {
+	openUntil time.Time
+	events    []opggItemDepthZeroEvent
+}
+
 var (
 	errOPGGItemDepthCircuitOpen = errors.New("OP.GG item-depth circuit is open")
 	errOPGGItemDepthDeferred    = errors.New("OP.GG item-depth wait budget expired")
 )
 
-// The source breaker is scoped by dataset, across champions and positions.
-// Existing success entries still take precedence over the circuit.
-func (p *championProvider) opggItemDepthCircuit(tier, patch string, trip bool) bool {
+// opggItemDepthCircuitOpen 按 tier|patch 查询熔断器是否打开；已有成功缓存仍优先于熔断器。
+func (p *championProvider) opggItemDepthCircuitOpen(tier, patch string) bool {
 	cache := p.cache
 	if cache == nil {
 		return false
 	}
-	key := "opgg-depth-circuit|" + tier + "|" + patch
+	key := tier + "|" + patch
 	now := cache.cacheNow()
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
-	if trip {
-		cache.storeMemoryLocked(key, championCacheEnvelope{ExpiresAt: now.Add(opggItemDepthBreakerTTL)})
+	state := cache.opggDepthBreakers[key]
+	return state != nil && now.Before(state.openUntil)
+}
+
+// recordOPGGItemDepthParseZero 记录网络拉取的 parse-zero 事件；仅在时间窗内达到连续次数
+// 或跨英雄/位置阈值时触发熔断，返回记录后熔断器是否处于打开状态。
+func (p *championProvider) recordOPGGItemDepthParseZero(tier, patch, champion, position string) bool {
+	cache := p.cache
+	if cache == nil {
+		return false
 	}
-	if now.Before(cache.entries[key].ExpiresAt) {
-		cache.touchLocked(key)
+	key := tier + "|" + patch
+	target := champion + "|" + position
+	now := cache.cacheNow()
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	if cache.opggDepthBreakers == nil {
+		cache.opggDepthBreakers = make(map[string]*opggItemDepthBreakerState)
+	}
+	state := cache.opggDepthBreakers[key]
+	if state == nil {
+		state = &opggItemDepthBreakerState{}
+		cache.opggDepthBreakers[key] = state
+	}
+	if now.Before(state.openUntil) {
+		return true
+	}
+	kept := state.events[:0]
+	for _, event := range state.events {
+		if !event.at.After(now) && now.Sub(event.at) < opggItemDepthBreakerWindow {
+			kept = append(kept, event)
+		}
+	}
+	state.events = append(kept, opggItemDepthZeroEvent{at: now, target: target})
+	distinctTargets := make(map[string]struct{}, len(state.events))
+	for _, event := range state.events {
+		distinctTargets[event.target] = struct{}{}
+	}
+	if len(state.events) >= opggItemDepthBreakerMinConsec || len(distinctTargets) >= opggItemDepthBreakerMinTargets {
+		state.openUntil = now.Add(opggItemDepthBreakerTTL)
+		state.events = nil
 		return true
 	}
 	return false
+}
+
+// resetOPGGItemDepthCircuit 在网络拉取成功解析出深度行后清空当前时间窗内的连续失败计数。
+func (p *championProvider) resetOPGGItemDepthCircuit(tier, patch string) {
+	cache := p.cache
+	if cache == nil {
+		return
+	}
+	key := tier + "|" + patch
+	now := cache.cacheNow()
+	cache.mu.Lock()
+	defer cache.mu.Unlock()
+	state := cache.opggDepthBreakers[key]
+	if state == nil {
+		return
+	}
+	state.events = nil
+	if !now.Before(state.openUntil) {
+		delete(cache.opggDepthBreakers, key)
+	}
 }
 
 func (p *championProvider) loadOPGGDepthRows(ctx context.Context, champion, position, tier, patch string, detailFetchedAt time.Time) (map[int][]championMetricRow, time.Time, error) {
@@ -595,7 +666,7 @@ func (p *championProvider) loadOPGGDepthRows(ctx context.Context, champion, posi
 		freshnessMarker = detailFetchedAt.UTC().Format(time.RFC3339Nano)
 	}
 	cacheKey := strings.Join([]string{"v3", "opgg-depth", slug, pagePosition, tier, patch, freshnessMarker}, "|")
-	parse := func(data []byte) (map[int][]championMetricRow, error) {
+	parse := func(data []byte, fromNetwork bool) (map[int][]championMetricRow, error) {
 		expanded := expandedOPGGItemDepths(data)
 		depths := parseExpandedOPGGDepthRows(expanded)
 		var failedDepths []int
@@ -605,16 +676,20 @@ func (p *championProvider) loadOPGGDepthRows(ctx context.Context, champion, posi
 			}
 		}
 		zero := !itemDepthRowsAvailable(depths)
+		if !zero && fromNetwork {
+			p.resetOPGGItemDepthCircuit(tier, patch)
+		}
 		if zero || len(failedDepths) > 0 {
-			if zero {
-				p.opggItemDepthCircuit(tier, patch, true)
+			circuitOpen := false
+			if zero && fromNetwork {
+				circuitOpen = p.recordOPGGItemDepthParseZero(tier, patch, slug, pagePosition)
 			}
 			if p.diag != nil {
 				p.diag(map[string]any{
 					"event": "opgg_item_depths_parsed_zero", "champion": slug, "position": pagePosition, "tier": tier,
 					"fields": bytes.Count(data, []byte(`"depth_`)), "rows": len(depths[4]) + len(depths[5]) + len(depths[6]),
 					"fourth": len(depths[4]), "fifth": len(depths[5]), "sixth": len(depths[6]),
-					"failed_depths": failedDepths, "circuit_open": zero, "duration_ms": time.Since(started).Milliseconds(),
+					"failed_depths": failedDepths, "circuit_open": circuitOpen, "duration_ms": time.Since(started).Milliseconds(),
 				})
 			}
 			return depths, &opggDepthParseError{depths: failedDepths}
@@ -624,7 +699,7 @@ func (p *championProvider) loadOPGGDepthRows(ctx context.Context, champion, posi
 	var loadedRows map[int][]championMetricRow
 	var loadedParseErr error
 	loader := func(loadCtx context.Context) ([]byte, error) {
-		if p.opggItemDepthCircuit(tier, patch, false) {
+		if p.opggItemDepthCircuitOpen(tier, patch) {
 			return nil, errOPGGItemDepthCircuitOpen
 		}
 		data, err := p.fetchOPGGRSCDirect(loadCtx, requestPath)
@@ -633,7 +708,7 @@ func (p *championProvider) loadOPGGDepthRows(ctx context.Context, champion, posi
 		}
 		// Keep partial successes mergeable, but prevent parse-zero pages from
 		// occupying the six-hour cache and extending the breaker on each read.
-		loadedRows, loadedParseErr = parse(data)
+		loadedRows, loadedParseErr = parse(data, true)
 		if !itemDepthRowsAvailable(loadedRows) {
 			return nil, loadedParseErr
 		}
@@ -657,7 +732,7 @@ func (p *championProvider) loadOPGGDepthRows(ctx context.Context, champion, posi
 	}
 	depths, parseErr := loadedRows, loadedParseErr
 	if !itemDepthRowsAvailable(depths) {
-		depths, parseErr = parse(data)
+		depths, parseErr = parse(data, false)
 	}
 	if !itemDepthRowsAvailable(depths) && p.cache != nil {
 		p.cache.invalidate(cacheKey)
