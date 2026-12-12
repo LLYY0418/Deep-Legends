@@ -1095,7 +1095,21 @@ func (s *MayhemRecognizerSupervisor) handleSubprocessTitleCache(ev MayhemRecogni
 	if !s.titleCacheLoaded {
 		s.loadTitleCacheLocked()
 	}
-	s.titleCache.ImportEntries(ev.Entries, ev.Replace)
+	// 过滤掉斗魂竞技场（ID < 1000）的脏条目，防止子进程异常数据写入持久化缓存。
+	filtered := make([]MayhemTitleCacheEntry, 0, len(ev.Entries))
+	for _, entry := range ev.Entries {
+		if entry.AugmentID >= mayhemMinAugmentID {
+			filtered = append(filtered, entry)
+		}
+	}
+	if !ev.Replace && len(filtered) == 0 {
+		return
+	}
+	s.titleCache.ImportEntries(filtered, ev.Replace)
+	s.persistTitleCacheLocked()
+}
+
+func (s *MayhemRecognizerSupervisor) persistTitleCacheLocked() {
 	if s.app == nil || s.app.storage == nil {
 		return
 	}
@@ -1129,7 +1143,25 @@ func (s *MayhemRecognizerSupervisor) loadTitleCacheLocked() {
 	if err != nil || len(raw) == 0 {
 		return
 	}
-	_ = s.titleCache.UnmarshalJSON(raw)
+	// 检测历史磁盘缓存中是否存在 ID < 1000 的斗魂竞技场脏条目；
+	// UnmarshalJSON -> ImportEntries 会自动过滤丢弃脏条目，发现脏条目时立即重写清洗磁盘文件。
+	hasLegacyDirty := false
+	if len(raw) <= MayhemTitleCacheMaxBytes {
+		var payload struct {
+			Entries []MayhemTitleCacheEntry `json:"entries"`
+		}
+		if json.Unmarshal(raw, &payload) == nil {
+			for _, e := range payload.Entries {
+				if e.AugmentID < mayhemMinAugmentID {
+					hasLegacyDirty = true
+					break
+				}
+			}
+		}
+	}
+	if err := s.titleCache.UnmarshalJSON(raw); err == nil && hasLegacyDirty {
+		s.persistTitleCacheLocked()
+	}
 }
 
 // marshalBoundedMayhemTitleCache 序列化标题指纹缓存并保证字节数严格 ≤ 128 KiB（超限时淘汰最旧条目）。

@@ -776,9 +776,11 @@ func sameMayhemInGameLockScope(
 		len(lock.cards) == cardCount
 }
 
-// reconcileMayhemInGameLockedSlots 在同轮锁定作用域下校验各槽单向状态转移：
-// - 收起再展开（lock.softHidden 或 trigger=="appear"）以及不带新槽升级的纯退化帧，严禁把已 ready 槽退回 loading/unknown 或改写 augmentId，也禁止 unknown 退回 loading；
-// - reroll 帧、单向升级（loading/unknown -> ready）及活跃期含真实槽位升级的显式 update 帧放行并标记 slotsChanged 以触发合法重算。
+// reconcileMayhemInGameLockedSlots 在同轮锁定作用域下按单个槽校验状态转移：
+//   - reroll 帧完全放行（由识别引擎显式触发单槽刷新清旧/出新）；
+//   - 非 reroll 帧按单槽独立禁止退化：已 ready(id>0) 槽禁止退回 loading/unknown（或无效 ID），unknown 槽禁止退回 loading；
+//   - 非 reroll 帧放行有效状态前进与更正：loading/unknown -> ready(id>0) 单向升级，以及 ready(A) -> ready(B)（B>0，覆盖收起展开改 1 张卡与误识别纠正），
+//     且单个槽升级绝不削弱同帧其他槽的防退化保护。
 func reconcileMayhemInGameLockedSlots(
 	lock *mayhemInGameRoundLock,
 	incoming []MayhemOverlayInGameCard,
@@ -787,34 +789,20 @@ func reconcileMayhemInGameLockedSlots(
 	out := make([]MayhemOverlayInGameCard, len(incoming))
 	copy(out, incoming)
 	isReroll := trigger == MayhemTriggerReroll
-	strictExpandLock := lock.softHidden || trigger == MayhemTriggerAppear
 
-	// 活跃期（非软隐藏恢复）的显式 update 帧若伴随某槽从 loading/unknown -> ready 升级，保留调用方整帧状态以兼容既有 T14 契约；
-	// 其余非 reroll 帧（尤其是收起再展开或纯退化抖动）一律拦截退化。
-	hasSlotUpgrade := false
-	if !isReroll && !strictExpandLock && trigger == MayhemTriggerUpdate {
-		for i := range out {
-			prev := lock.slots[i]
-			cur := out[i]
-			if prev.status != MayhemSlotStatusReady && cur.Status == MayhemSlotStatusReady && cur.AugmentID > 0 {
-				hasSlotUpgrade = true
-				break
-			}
-		}
-	}
-
-	enforceMonotonic := !isReroll && (strictExpandLock || !hasSlotUpgrade)
 	slotsChanged := false
 	for i := range out {
 		prev := lock.slots[i]
 		cur := &out[i]
-		if enforceMonotonic {
+		if !isReroll {
 			if prev.status == MayhemSlotStatusReady && prev.augmentID > 0 {
-				if cur.Status != MayhemSlotStatusReady || cur.AugmentID != prev.augmentID {
+				// 禁止已 ready 槽退化为 loading/unknown，但放行切换为另一个有效 augmentID（重随改一张卡、误识别纠正）。
+				if cur.Status != MayhemSlotStatusReady || cur.AugmentID <= 0 {
 					cur.Status = prev.status
 					cur.AugmentID = prev.augmentID
 				}
 			} else if prev.status == MayhemSlotStatusUnknown && cur.Status == MayhemSlotStatusLoading {
+				// 禁止已落稳 unknown 槽退回 loading。
 				cur.Status = prev.status
 				cur.AugmentID = prev.augmentID
 			}

@@ -814,9 +814,9 @@ func (c *MayhemTitleCache) Len() int {
 	return len(c.items)
 }
 
-// Put 写入或更新一条标题指纹到海克斯 ID 的映射（可持久化），超上限时按 LRU 淘汰最久未用项。
+// Put 写入或更新一条标题指纹到海克斯 ID 的映射（可持久化，拒绝 ID < 1000 的非海斗条目），超上限时按 LRU 淘汰最久未用项。
 func (c *MayhemTitleCache) Put(fp MayhemTitleFingerprint, augmentID int64, rarity string) {
-	if !fp.Valid || augmentID <= 0 {
+	if !fp.Valid || augmentID < mayhemMinAugmentID {
 		return
 	}
 	hexKey := fp.Hex()
@@ -827,9 +827,9 @@ func (c *MayhemTitleCache) Put(fp MayhemTitleFingerprint, augmentID int64, rarit
 	c.putLocked(fp, hexKey, augmentID, rarity, false)
 }
 
-// PutSession 写入仅在当前进程内存生效的会话级标题去重映射，不随 ExportEntries/MarshalJSON 落盘。
+// PutSession 写入仅在当前进程内存生效的会话级标题去重映射（拒绝 ID < 1000 的非海斗条目），不随 ExportEntries/MarshalJSON 落盘。
 func (c *MayhemTitleCache) PutSession(fp MayhemTitleFingerprint, augmentID int64, rarity string) {
-	if !fp.Valid || augmentID <= 0 {
+	if !fp.Valid || augmentID < mayhemMinAugmentID {
 		return
 	}
 	hexKey := fp.Hex()
@@ -920,6 +920,10 @@ func (c *MayhemTitleCache) Lookup(
 	secondOtherDist := 256
 	for i := range c.items {
 		it := &c.items[i]
+		// 过滤历史或异常残留的斗魂竞技场（ID < 1000）条目，防止无 allowedIDs 补查误命中脏数据。
+		if it.augmentID < mayhemMinAugmentID {
+			continue
+		}
 		if !allowed(it.augmentID) {
 			continue
 		}
@@ -960,13 +964,13 @@ func (c *MayhemTitleCache) Lookup(
 	return c.items[bestIdx].augmentID, conf, true
 }
 
-// ExportEntries 导出当前可持久化缓存条目（跳过会话级临时条目），供协议下发或主后端落盘。
+// ExportEntries 导出当前可持久化缓存条目（跳过会话级临时条目与 ID < 1000 的非海斗条目），供协议下发或主后端落盘。
 func (c *MayhemTitleCache) ExportEntries() []MayhemTitleCacheEntry {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	out := make([]MayhemTitleCacheEntry, 0, len(c.items))
 	for _, it := range c.items {
-		if it.sessionOnly {
+		if it.sessionOnly || it.augmentID < mayhemMinAugmentID {
 			continue
 		}
 		out = append(out, MayhemTitleCacheEntry{
@@ -979,7 +983,7 @@ func (c *MayhemTitleCache) ExportEntries() []MayhemTitleCacheEntry {
 	return out
 }
 
-// ImportEntries 批量导入标题指纹条目（忽略非法条目并受 maxSize 上限保护，单次持锁原子生效）。
+// ImportEntries 批量导入标题指纹条目（忽略非法条目与 ID < 1000 的非海斗脏条目，并受 maxSize 上限保护，单次持锁原子生效）。
 func (c *MayhemTitleCache) ImportEntries(entries []MayhemTitleCacheEntry, replace bool) {
 	type parsedEntry struct {
 		fp        MayhemTitleFingerprint
@@ -990,7 +994,7 @@ func (c *MayhemTitleCache) ImportEntries(entries []MayhemTitleCacheEntry, replac
 	parsed := make([]parsedEntry, 0, len(entries))
 	for _, e := range entries {
 		fp, ok := ParseMayhemTitleFingerprintHex(e.Fingerprint, e.AspectQ)
-		if !ok || e.AugmentID <= 0 {
+		if !ok || e.AugmentID < mayhemMinAugmentID {
 			continue
 		}
 		parsed = append(parsed, parsedEntry{
@@ -1280,7 +1284,18 @@ type MayhemSlotRecognitionResult struct {
 	TooltipBlocked    bool
 	TitleFP           MayhemTitleFingerprint
 	LearnedTitleCache *MayhemTitleCacheEntry // 本次 OCR 高置信命中新学到的标题指纹条目，供回传主后端落盘
+	OCRCalls          int                    // 本次识别实际触发的 OCR 调用次数（原图 + 二值化）
+	BinarizedTried    bool                   // 本次识别是否已尝试过白底黑字二值化 OCR 变体
 }
+
+// mayhemOCRStrategy 控制 RecognizeSlot 在第 3 层 OCR 阶段的调用模式，避免静止帧重试与多槽并发失败时单帧叠加过多 OCR 耗时。
+type mayhemOCRStrategy uint8
+
+const (
+	mayhemOCRStrategyRawThenBinarized mayhemOCRStrategy = iota // 先原图 OCR，未命中时再兜底二值化 OCR
+	mayhemOCRStrategyRawOnly                                   // 仅调用原图 OCR（单次调用）
+	mayhemOCRStrategyBinarizedOnly                             // 仅调用二值化 OCR（不支持时退回单次原图 OCR）
+)
 
 // RecognizeSlot 对单张卡片执行完整三层融合识别：
 // 1) 图标比对（抗 Tooltip 遮挡，唯一时直接锁定）；
@@ -1293,6 +1308,18 @@ func (m *MayhemCatalogMatcher) RecognizeSlot(
 	tooltipBlocked bool,
 	cache *MayhemTitleCache,
 	ocr MayhemTitleOCR,
+) MayhemSlotRecognitionResult {
+	return m.recognizeSlotWithOCRStrategy(view, slot, rarity, tooltipBlocked, cache, ocr, mayhemOCRStrategyRawThenBinarized)
+}
+
+func (m *MayhemCatalogMatcher) recognizeSlotWithOCRStrategy(
+	view MayhemPixelView,
+	slot MayhemCardLayout,
+	rarity string,
+	tooltipBlocked bool,
+	cache *MayhemTitleCache,
+	ocr MayhemTitleOCR,
+	ocrStrategy mayhemOCRStrategy,
 ) MayhemSlotRecognitionResult {
 	var res MayhemSlotRecognitionResult
 	res.Status = MayhemSlotStatusUnknown
@@ -1333,9 +1360,9 @@ func (m *MayhemCatalogMatcher) RecognizeSlot(
 		}
 	}
 
-	// 第 2 层：标题指纹缓存查表（<1ms）。
+	// 第 2 层：标题指纹缓存查表（<1ms），仅接受海斗命名空间 ID >= 1000。
 	if cache != nil && fp.Valid {
-		if id, conf, hit := cache.Lookup(fp, rarity, allowedIDs, m.cfg.TitleCacheMaxHamming, m.cfg.TitleCacheMaxAspectD); hit {
+		if id, conf, hit := cache.Lookup(fp, rarity, allowedIDs, m.cfg.TitleCacheMaxHamming, m.cfg.TitleCacheMaxAspectD); hit && id >= mayhemMinAugmentID {
 			res.Status = MayhemSlotStatusReady
 			res.AugmentID = id
 			res.Method = MayhemMethodCache
@@ -1343,11 +1370,11 @@ func (m *MayhemCatalogMatcher) RecognizeSlot(
 			return res
 		}
 		// 若受图标候选集约束未命中，对缺图标模板（如 3000+ 新海斗）或英雄专属技能图标场景，
-		// 用更严格的低汉明距与宽高比门槛补查一次无 allowedIDs 约束的缓存，防止重复回落 OCR。
+		// 用更严格的低汉明距与宽高比门槛补查一次无 allowedIDs 约束的缓存，防止重复回落 OCR；严拒 ID < 1000 脏条目。
 		if len(allowedIDs) > 0 {
 			strictHamming := mayhemMinInt(16, m.cfg.TitleCacheMaxHamming)
 			strictAspect := mayhemMinInt(2, m.cfg.TitleCacheMaxAspectD)
-			if id, conf, hit := cache.Lookup(fp, rarity, nil, strictHamming, strictAspect); hit {
+			if id, conf, hit := cache.Lookup(fp, rarity, nil, strictHamming, strictAspect); hit && id >= mayhemMinAugmentID {
 				res.Status = MayhemSlotStatusReady
 				res.AugmentID = id
 				res.Method = MayhemMethodCache
@@ -1357,7 +1384,7 @@ func (m *MayhemCatalogMatcher) RecognizeSlot(
 		}
 	}
 
-	// 第 3 层：按需调用标题 OCR 并与图标候选融合匹配；首次原图未命中时若支持二值化变体则自动兜底。
+	// 第 3 层：按需调用标题 OCR 并与图标候选融合匹配；根据 ocrStrategy 控制原图与二值化调用次数以守住单帧耗时预算。
 	if ocr != nil && ocr.Available() {
 		tryOCR := func(ocrOut MayhemOCRResult, err error) bool {
 			if err != nil || strings.TrimSpace(ocrOut.Text) == "" {
@@ -1381,7 +1408,7 @@ func (m *MayhemCatalogMatcher) RecognizeSlot(
 			} else {
 				qualified = textSim >= m.cfg.OCRGlobalMinSim && (margin >= m.cfg.OCRMinMargin || textSim >= 0.92)
 			}
-			if !qualified || cand.AugmentID <= 0 {
+			if !qualified || cand.AugmentID < mayhemMinAugmentID {
 				return false
 			}
 			finalConf := clamp01(cand.Score * (0.75 + 0.25*ocrConf))
@@ -1411,14 +1438,41 @@ func (m *MayhemCatalogMatcher) RecognizeSlot(
 			return true
 		}
 
-		ocrOut, err := ocr.RecognizeTitle(view, slot.TitleRect)
-		if tryOCR(ocrOut, err) {
-			return res
-		}
-		if binOCR, ok := ocr.(MayhemBinarizedTitleOCR); ok {
-			binOut, binErr := binOCR.RecognizeTitleBinarized(view, slot.TitleRect)
-			if tryOCR(binOut, binErr) {
+		switch ocrStrategy {
+		case mayhemOCRStrategyBinarizedOnly:
+			if binOCR, ok := ocr.(MayhemBinarizedTitleOCR); ok {
+				res.OCRCalls++
+				res.BinarizedTried = true
+				binOut, binErr := binOCR.RecognizeTitleBinarized(view, slot.TitleRect)
+				if tryOCR(binOut, binErr) {
+					return res
+				}
+				break
+			}
+			res.OCRCalls++
+			ocrOut, err := ocr.RecognizeTitle(view, slot.TitleRect)
+			if tryOCR(ocrOut, err) {
 				return res
+			}
+		case mayhemOCRStrategyRawOnly:
+			res.OCRCalls++
+			ocrOut, err := ocr.RecognizeTitle(view, slot.TitleRect)
+			if tryOCR(ocrOut, err) {
+				return res
+			}
+		default:
+			res.OCRCalls++
+			ocrOut, err := ocr.RecognizeTitle(view, slot.TitleRect)
+			if tryOCR(ocrOut, err) {
+				return res
+			}
+			if binOCR, ok := ocr.(MayhemBinarizedTitleOCR); ok {
+				res.OCRCalls++
+				res.BinarizedTried = true
+				binOut, binErr := binOCR.RecognizeTitleBinarized(view, slot.TitleRect)
+				if tryOCR(binOut, binErr) {
+					return res
+				}
 			}
 		}
 	}

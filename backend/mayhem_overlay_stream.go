@@ -545,6 +545,7 @@ func (a *app) HideMayhemInGameOverlay(destroy bool) {
 		hub.cache.inGameVisible = false
 		hub.lastInGameUpdate = nil
 		hub.inGameFrameVersion++
+		hub.inGameWindowProbeCache = mayhemInGameWindowProbeCache{}
 		if hub.inGameRoundLock.valid {
 			hub.inGameRoundLock.softHidden = true
 		}
@@ -767,7 +768,8 @@ func (a *app) adaptMayhemInGameStateUpdate(frame mayhemInGameFrame) MayhemOverla
 				hub.mu.Unlock()
 			}
 
-			// 复用短 TTL 有效游戏窗口探测缓存，避免同一轮进入/补推/收起展开反复同步探窗。
+			// 复用短 TTL 有效前台游戏窗口探测缓存（软隐藏与 appear 首帧已清空缓存，仅缓存可见/未最小化/前台游戏窗），
+			// 避免同一可见轮内连续补推/重试反复同步探窗，同时防止 Alt+Tab 后最多 2s 推送陈旧 foreground 状态。
 			var gameWin MayhemGameWindow
 			var winOK bool
 			now := nowFn()
@@ -781,14 +783,26 @@ func (a *app) adaptMayhemInGameStateUpdate(frame mayhemInGameFrame) MayhemOverla
 				if probed, ok := probeGameFn(); ok && probed.Found {
 					gameWin = probed
 					winOK = true
+					cacheable := probed.Visible && !probed.Minimized && probed.Foreground &&
+						(probed.ClientRect.Valid() || probed.ClientRectDip.Valid())
 					hub.mu.Lock()
 					if hub.isCurrentInGameFrameLocked(frame) {
-						hub.inGameWindowProbeCache = mayhemInGameWindowProbeCache{
-							valid:    true,
-							gameRect: ev.GameRect,
-							probedAt: nowFn(),
-							window:   probed,
+						if cacheable {
+							hub.inGameWindowProbeCache = mayhemInGameWindowProbeCache{
+								valid:    true,
+								gameRect: ev.GameRect,
+								probedAt: nowFn(),
+								window:   probed,
+							}
+						} else {
+							hub.inGameWindowProbeCache = mayhemInGameWindowProbeCache{}
 						}
+					}
+					hub.mu.Unlock()
+				} else {
+					hub.mu.Lock()
+					if hub.isCurrentInGameFrameLocked(frame) {
+						hub.inGameWindowProbeCache = mayhemInGameWindowProbeCache{}
 					}
 					hub.mu.Unlock()
 				}
@@ -863,6 +877,10 @@ func (a *app) HandleMayhemRecognizerInGameState(update MayhemInGameStateUpdate) 
 			prevWarmCancel, _ = hub.invalidateInGameDataLocked()
 		}
 		hub.inGameGameIDHash = gameIDHash
+	}
+	if update.State.Trigger == MayhemTriggerAppear {
+		// appear 首帧清掉探窗缓存，确保每次展开重新核验真实前台状态；随后同轮预热补推/重推可复用该首帧写入的有效前台缓存。
+		hub.inGameWindowProbeCache = mayhemInGameWindowProbeCache{}
 	}
 	update.State.Slots = append([]MayhemRecognizerSlotState(nil), update.State.Slots...)
 	hub.lastInGameUpdate = &update
