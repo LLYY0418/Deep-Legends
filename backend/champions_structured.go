@@ -251,14 +251,15 @@ func (p *championProvider) cachedOPGGVersion(mode string) string {
 	spec, ok := opggModeSpecs[normalizeInternalChampionMode(mode)]
 	if ok {
 		key := spec.Region + "|" + spec.APIMode
-		now := p.now()
 		p.mu.Lock()
-		if spec.APIMode == "arena" && p.arenaVersion != "" && now.Sub(p.arenaVersionAt) < opggVersionCacheTTL {
+		// 仅作为 top_players 缓存键的版本维度标签：保留最近已知版本直至新版本刷入，
+		// 避免 20 分钟版本检查窗到期后在 top_players 30 分钟 TTL 内发生伪 miss。
+		if spec.APIMode == "arena" && p.arenaVersion != "" {
 			v := p.arenaVersion
 			p.mu.Unlock()
 			return v
 		}
-		if entry, exists := p.opggVersions[key]; exists && entry.version != "" && now.Sub(entry.at) < opggVersionCacheTTL {
+		if entry, exists := p.opggVersions[key]; exists && entry.version != "" {
 			p.mu.Unlock()
 			return entry.version
 		}

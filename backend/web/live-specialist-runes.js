@@ -201,6 +201,165 @@
     return ensureSpecialistRunes;
   }
 
-  window.deepLegendsSpecialistRunes = Object.freeze({ create });
+  // T30：按需加载职业选手符文请求，减轻首屏 gameplay.js 体积预算。
+  function createPro({
+    state, proRequestTarget, noteChampSelectReady, api, retainRuneStarterItems,
+    ensurePerks, ensureItems, renderLive,
+  }) {
+    async function ensureProRunes(data, force = false) {
+      const target = proRequestTarget(data);
+      if (!target || state.proRuneFlights.has(target.key)) return;
+      const cached = state.proRunes.get(target.key);
+      if (!force && cached && Date.now() - cached.receivedAt < (cached.preparing || cached.outcomesLoading ? 3000 : cached.reason ? 60000 : 300000)) { if (!cached.preparing && !cached.outcomesLoading && !cached.stale && !cached.reason) noteChampSelectReady("pros_ready", proRequestTarget(state.live)?.key === target.key); return; }
+      const generation = Number(state.liveGameGeneration || 0);
+      state.proRuneFlights.set(target.key, true);
+      try {
+        const query = new URLSearchParams({ championId: String(target.championId), position: target.position || "", ...(force ? { refresh: "1" } : {}) });
+        const response = await api(`/api/gameplay/pro-runes?${query}`, {}, `live-pro-runes:${target.key}`, 28000);
+        if (generation !== Number(state.liveGameGeneration || 0)) return;
+        if (!Array.isArray(response?.pros)) throw new Error("职业符文数据不完整");
+        retainRuneStarterItems(response.pros, cached?.pros);
+        if (!response.preparing && !response.outcomesLoading && !response.stale && !response.reason) noteChampSelectReady("pros_ready", proRequestTarget(state.live)?.key === target.key);
+        state.proRunes.set(target.key, { ...response, receivedAt: Date.now() });
+        if (response.pros.length) { ensurePerks(); ensureItems(); }
+      } catch (error) {
+        if (generation !== Number(state.liveGameGeneration || 0) || error.name === "RequestCancelled") return;
+        state.proRunes.set(target.key, { ...cached, pros: cached?.pros || [], stale: true, reason: "network-unavailable", receivedAt: Date.now() });
+      } finally {
+        if (generation === Number(state.liveGameGeneration || 0)) {
+          state.proRuneFlights.delete(target.key);
+          if (proRequestTarget(state.live)?.key === target.key) {
+            renderLive("rune");
+            clearTimeout(state.proRuneTimer);
+            const entry = state.proRunes.get(target.key);
+            state.proRuneTimer = setTimeout(() => { if (state.section === "live") void ensureProRunes(state.live); }, entry?.preparing || entry?.outcomesLoading ? 3200 : 300000);
+          }
+        }
+      }
+    }
+
+    return ensureProRunes;
+  }
+
+  // T30：将对局推荐的慢依赖增量补齐结果（counters / item_depths）无闪烁合并进首帧快照，
+  // 绝不清除或降级已显示的符文与已有有效装备选项。
+  function mergeRecommendationSupplement(previous, incoming) {
+    if (!previous || typeof previous !== "object") return incoming;
+    if (!incoming || typeof incoming !== "object") return previous;
+    const prevRunes = previous.runes || {};
+    const nextRunes = incoming.runes || {};
+    const mergedRunes = {
+      ...prevRunes,
+      ...nextRunes,
+      opgg: Array.isArray(nextRunes.opgg) && nextRunes.opgg.length ? nextRunes.opgg : (prevRunes.opgg || []),
+      specialists: Array.isArray(nextRunes.specialists) && nextRunes.specialists.length ? nextRunes.specialists : (prevRunes.specialists || []),
+      pros: Array.isArray(nextRunes.pros) && nextRunes.pros.length ? nextRunes.pros : (prevRunes.pros || []),
+    };
+    const prevHero = previous.hero || {};
+    const nextHero = incoming.hero || {};
+    const mergedHero = {
+      ...prevHero,
+      ...nextHero,
+      strongAgainst: Array.isArray(nextHero.strongAgainst) && nextHero.strongAgainst.length ? nextHero.strongAgainst : (prevHero.strongAgainst || []),
+      weakAgainst: Array.isArray(nextHero.weakAgainst) && nextHero.weakAgainst.length ? nextHero.weakAgainst : (prevHero.weakAgainst || []),
+    };
+    const prevBuild = previous.build || {};
+    const nextBuild = incoming.build || {};
+    const preferList = (nextList, prevList) => (Array.isArray(nextList) && nextList.length ? nextList : (prevList || []));
+    const mergedBuild = {
+      ...prevBuild,
+      ...nextBuild,
+      spellOptions: preferList(nextBuild.spellOptions, prevBuild.spellOptions),
+      starterOptions: preferList(nextBuild.starterOptions, prevBuild.starterOptions),
+      bootOptions: preferList(nextBuild.bootOptions, prevBuild.bootOptions),
+      coreOptions: preferList(nextBuild.coreOptions, prevBuild.coreOptions),
+      fourthOptions: preferList(nextBuild.fourthOptions, prevBuild.fourthOptions),
+      fifthOptions: preferList(nextBuild.fifthOptions, prevBuild.fifthOptions),
+      sixthOptions: preferList(nextBuild.sixthOptions, prevBuild.sixthOptions),
+      prismOptions: preferList(nextBuild.prismOptions, prevBuild.prismOptions),
+    };
+    if (!nextBuild.fourthOptions?.length && prevBuild.fourthOptions?.length) {
+      mergedBuild.fourthSample = prevBuild.fourthSample;
+      mergedBuild.fifthSample = prevBuild.fifthSample;
+      mergedBuild.sixthSample = prevBuild.sixthSample;
+      if (prevBuild.itemSource) mergedBuild.itemSource = prevBuild.itemSource;
+      if (prevBuild.itemWindow) mergedBuild.itemWindow = prevBuild.itemWindow;
+      if (prevBuild.itemChainStatus === "ready") mergedBuild.itemChainStatus = "ready";
+    }
+    return {
+      ...previous,
+      ...incoming,
+      traceId: previous.traceId || incoming.traceId,
+      recommendationKey: previous.recommendationKey || incoming.recommendationKey,
+      positions: Array.isArray(incoming.positions) && incoming.positions.length ? incoming.positions : (previous.positions || []),
+      runes: mergedRunes,
+      hero: mergedHero,
+      build: mergedBuild,
+      detailsPending: Boolean(incoming.detailsPending),
+    };
+  }
+
+  // T30：首帧符文显示后，静默发起单次 supplement=1 增量补齐请求，不触发 loading 遮罩。
+  async function supplementRecommendation(target, baseQuery, gameGeneration, deps = {}, attempt = 0) {
+    const state = deps.state;
+    const targetKey = target?.key;
+    if (!state || !targetKey || attempt >= 2 || gameGeneration !== Number(state.liveGameGeneration || 0)) return;
+    const flights = (state.liveRecommendationSupplementFlights ||= new Map());
+    const flightKey = `${gameGeneration}:${targetKey}`;
+    if (flights.has(flightKey)) return;
+    flights.set(flightKey, Date.now());
+    const settlePending = () => {
+      const previous = state.liveRecommendations?.get?.(targetKey);
+      if (!previous?.detailsPending) return;
+      const settled = { ...previous, detailsPending: false };
+      if (settled.build?.itemChainStatus === "pending") {
+        settled.build = { ...settled.build, itemChainStatus: "unavailable" };
+      }
+      state.liveRecommendations.set(targetKey, settled);
+      if (!deps.target || deps.target(state.live)?.key === targetKey) {
+        deps.render?.("recommendation");
+      }
+    };
+    const query = new URLSearchParams(baseQuery);
+    query.set("supplement", "1");
+    const currentCached = state.liveRecommendations?.get?.(targetKey);
+    if (currentCached?.resolvedPosition && (!query.get("position") || query.get("position") === "other")) {
+      query.set("position", currentCached.resolvedPosition);
+    }
+    let scheduleRetry = false;
+    try {
+      const response = await deps.api(`/api/gameplay/recommendations?${query}`, { priority: "low" }, `live-recommendations-supplement:${targetKey}`, 12000);
+      if (gameGeneration !== Number(state.liveGameGeneration || 0)) return;
+      const incoming = response?.recommendations;
+      if (!incoming || (typeof deps.usable === "function" && !deps.usable(incoming))) {
+        settlePending();
+        return;
+      }
+      const previous = state.liveRecommendations.get(targetKey);
+      const merged = mergeRecommendationSupplement(previous, incoming);
+      state.liveRecommendations.set(targetKey, merged);
+      if (!deps.target || deps.target(state.live)?.key === targetKey) {
+        deps.render?.("recommendation");
+      }
+      if (merged.detailsPending && attempt + 1 < 2) {
+        scheduleRetry = true;
+      }
+    } catch (error) {
+      if (gameGeneration === Number(state.liveGameGeneration || 0) && error?.name !== "RequestCancelled") {
+        settlePending();
+      }
+    } finally {
+      flights.delete(flightKey);
+      if (scheduleRetry) {
+        setTimeout(() => {
+          if (gameGeneration === Number(state.liveGameGeneration || 0) && (!deps.target || deps.target(state.live)?.key === targetKey)) {
+            void supplementRecommendation(target, baseQuery, gameGeneration, deps, attempt + 1);
+          }
+        }, 600);
+      }
+    }
+  }
+
+  window.deepLegendsSpecialistRunes = Object.freeze({ create, createPro, mergeRecommendationSupplement, supplementRecommendation });
   window.deepLegendsSections.register("live-specialist-runes", () => {});
 })();
