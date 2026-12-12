@@ -534,3 +534,72 @@ test("R326 手动 override 分路后，未作废的旧 auto 失败不得污染�
   assert.equal(state.specialistRuneFailures.has("13:mid"), false);
   assert.deepEqual(renders, []);
 });
+
+test("R326 auto 返回 position-source-unavailable 且无已知分路时不补拉、不卡 loading 也不空白", async () => {
+  let now = 70_000;
+  const clock = { now: () => now };
+  const data = { gameMode: "PRACTICETOOL", mapId: 11, queueId: 3140 };
+  const target = {
+    key: "build", championId: 13, clientPosition: "other", position: "other",
+    positionOverride: "", gameMode: "PRACTICETOOL", mapId: 11, queueId: 3140, tier: "emerald_plus", spellKey: "4-12",
+  };
+  const state = {
+    live: data, runeSourceTab: "specialist", liveGameGeneration: 1, riotKeyGeneration: 1,
+    liveRecommendations: new Map(), specialistRunes: new Map(),
+    specialistRuneFailures: new Map(), specialistRuneFlights: new Map(),
+  };
+  const requests = [];
+  const renders = [];
+  const noop = () => {};
+  const browser = { deepLegendsSections: { register: noop } };
+  Function("window", "Date", specialistSource)(browser, clock);
+  const functions = compile(source, [
+    "recommendationQueueHasTopPlayers", "specialistPosition", "specialistRequestTarget",
+    "ensureSpecialistRunes", "retainRuneStarterItems", "specialistRuneFlightActive",
+    "specialistRuneTargetFlightActive", "specialistRuneFailure", "specialistRunesFor",
+    "renderRuneRecommendations", "renderRuneSourceSection",
+  ], {
+    state, URLSearchParams, Date: clock, window: browser, requestSpecialistRunes: undefined,
+    escapeHTML: value => String(value ?? ""),
+    positionLabel: value => value,
+    livePositionDisplay: value => value,
+    liveRecommendationTarget: () => target,
+    liveRecommendationsFor: () => state.liveRecommendations.get("build"),
+    proRequestTarget: () => null,
+    renderSpecialistPlayers: items => `<div class="specialist-ok">${items.length}</div>`,
+    renderRuneChoice: () => "",
+    recommendedRuneSpellIDs: () => [],
+    renderRuneSpellPair: () => "",
+    noteChampSelectReady: noop, recordSpecialistRuneClientSkip: noop, ensurePerks: noop,
+    renderLive: reason => renders.push(reason),
+    api: url => new Promise((resolve, reject) => requests.push({ url: new URL(url, "http://fixture.invalid"), resolve, reject })),
+  });
+
+  // 1. 推荐尚未返回（无已知分路），auto 请求返回 position-source-unavailable。
+  const autoReq = functions.ensureSpecialistRunes(data);
+  await new Promise(setImmediate);
+  assert.equal(requests.length, 1);
+  renders.length = 0;
+  requests[0].resolve({ reason: "position-source-unavailable", runes: [] });
+  await autoReq;
+
+  // 不会触发补拉，直接落到 upstream-error、退出 loading 并展示可重试错误文案（不空白）。
+  assert.equal(requests.length, 1);
+  assert.equal(state.specialistRuneFlights.size, 0);
+  assert.equal(state.specialistRuneFailures.get("13:auto:emerald_plus")?.reason, "upstream-error");
+  assert.deepEqual(renders, ["rune"]);
+  const html = functions.renderRuneRecommendations(data, true);
+  assert.doesNotMatch(html, /正在读取韩服绝活哥符文/);
+  assert.match(html, /上游数据异常[\s\S]*data-retry-specialist-runes/);
+
+  // 2. 随后推荐解析出 top，再次触发 ensureSpecialistRunes 按已知分路正常拉取。
+  state.liveRecommendations.set("build", { resolvedPosition: "top", runes: { opgg: [] }, hasTopPlayers: true });
+  const explicitReq = functions.ensureSpecialistRunes(data);
+  await new Promise(setImmediate);
+  assert.equal(requests.length, 2);
+  assert.equal(requests[1].url.searchParams.get("position"), "top");
+  assert.equal(requests[1].url.searchParams.get("resolvePosition"), null);
+  requests[1].resolve({ position: "top", pending: false, runes: [{ key: "specialist-0", position: "top", selectedPerkIDs: [8005] }] });
+  await explicitReq;
+  assert.match(functions.renderRuneRecommendations(data, true), /specialist-ok/);
+});

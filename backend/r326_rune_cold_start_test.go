@@ -235,7 +235,7 @@ func TestR326RecommendationAndSpecialistColdStart(t *testing.T) {
 func TestR326ItemDepthCircuitSkipsAndRecovers(t *testing.T) {
 	var timeShift atomic.Int64
 	var calls atomic.Int64
-	var mode atomic.Int32 // 0=无 depth_ 冷门空页，1=正常深度页，2=含 depth_ 字段的结构变化页
+	var mode atomic.Int32 // 0=无 depth_ 冷门无样本页，1=正常深度页，2=含 depth_ 字段的结构漂移页
 	const (
 		modeNoDepthField = 0
 		modeValidDepths  = 1
@@ -261,81 +261,98 @@ func TestR326ItemDepthCircuitSkipsAndRecovers(t *testing.T) {
 		return rows, err
 	}
 
-	// 1. 同一英雄切换多个冷门分路（无 "depth_" 字段）不触发熔断，且成功解析会清空窗口。
-	for _, lane := range []string{"adc", "support", "jungle", "mid"} {
-		if _, err := load("ryze", lane); !isOPGGDepthParseError(err) {
-			t.Fatalf("same champion cold lane %s err=%v", lane, err)
+	// 1. 超过 3 个不同冷门英雄（及同英雄多分路）均不含 "depth_" 字段，完全不计入熔断，后续热门英雄照常请求。
+	coldCases := []struct{ champion, lane string }{
+		{"ryze", "adc"}, {"ryze", "support"}, {"ahri", "top"}, {"garen", "mid"}, {"lux", "jungle"}, {"yasuo", "support"},
+	}
+	for _, tc := range coldCases {
+		if _, err := load(tc.champion, tc.lane); !isOPGGDepthParseError(err) {
+			t.Fatalf("cold champion %s/%s err=%v", tc.champion, tc.lane, err)
 		}
 	}
-	if calls.Load() != 4 || provider.opggItemDepthCircuitOpen("emerald_plus", "16.17") {
-		t.Fatalf("same champion across 4 lanes unexpectedly opened circuit: calls=%d", calls.Load())
+	if calls.Load() != int64(len(coldCases)) || provider.opggItemDepthCircuitOpen("emerald_plus", "16.17") {
+		t.Fatalf("cold champions without depth_ unexpectedly opened circuit: calls=%d", calls.Load())
+	}
+	// 直接传 structural=false 也不计入熔断。
+	for i := 0; i < opggItemDepthBreakerMinConsec+2; i++ {
+		if provider.recordOPGGItemDepthParseZero("emerald_plus", "16.17", false) {
+			t.Fatalf("structural=false must never open circuit on call %d", i+1)
+		}
 	}
 	mode.Store(modeValidDepths)
-	if rows, err := load("jax", "top"); err != nil || len(rows[4]) == 0 || calls.Load() != 5 {
-		t.Fatalf("popular lane should not be tripped by single champion cold lanes: rows=%#v err=%v calls=%d", rows, err, calls.Load())
-	}
-	mode.Store(modeNoDepthField)
-
-	// 2. 2 个不同冷门英雄或超过 10 分钟时间窗的 parse-zero 均不触发熔断。
-	if _, err := load("ryze", "support"); !isOPGGDepthParseError(err) || calls.Load() != 6 {
-		t.Fatalf("first cold champion err=%v calls=%d", err, calls.Load())
-	}
-	if _, err := load("ahri", "top"); !isOPGGDepthParseError(err) || calls.Load() != 7 {
-		t.Fatalf("second cold champion err=%v calls=%d", err, calls.Load())
-	}
-	if provider.opggItemDepthCircuitOpen("emerald_plus", "16.17") {
-		t.Fatal("2 distinct champions should not trip circuit")
-	}
-	timeShift.Add(int64(opggItemDepthBreakerWindow + time.Second))
-	if _, err := load("garen", "mid"); !isOPGGDepthParseError(err) || calls.Load() != 8 {
-		t.Fatalf("expired window should not trip circuit: err=%v calls=%d", err, calls.Load())
-	}
-	if provider.opggItemDepthCircuitOpen("emerald_plus", "16.17") {
-		t.Fatal("circuit should remain closed after previous window expired")
+	if rows, err := load("jax", "top"); err != nil || len(rows[4]) == 0 || calls.Load() != int64(len(coldCases))+1 {
+		t.Fatalf("popular champion should still request normally: rows=%#v err=%v calls=%d", rows, err, calls.Load())
 	}
 
-	// 3. 时间窗内凑齐 3 个不同英雄（garen + ryze + ahri）触发熔断，阻断后续请求并在 TTL 后恢复。
-	if _, err := load("ryze", "top"); !isOPGGDepthParseError(err) || calls.Load() != 9 {
-		t.Fatalf("second distinct champion in window err=%v calls=%d", err, calls.Load())
-	}
-	if provider.opggItemDepthCircuitOpen("emerald_plus", "16.17") {
-		t.Fatal("2 distinct champions in window should not trip circuit yet")
-	}
-	if _, err := load("ahri", "mid"); !isOPGGDepthParseError(err) || calls.Load() != 10 {
-		t.Fatalf("third distinct champion in window err=%v calls=%d", err, calls.Load())
-	}
-	if !provider.opggItemDepthCircuitOpen("emerald_plus", "16.17") {
-		t.Fatal("3 distinct champions in window must trip circuit")
-	}
-	if _, err := load("lux", "mid"); !errors.Is(err, errOPGGItemDepthCircuitOpen) || calls.Load() != 10 {
-		t.Fatalf("open circuit after 3 distinct champions err=%v calls=%d", err, calls.Load())
-	}
-	timeShift.Add(int64(opggItemDepthBreakerTTL))
-	mode.Store(modeValidDepths)
-	rows, err := load("ryze", "top")
-	if err != nil || len(rows[4]) == 0 || calls.Load() != 11 {
-		t.Fatalf("recovery rows=%#v err=%v calls=%d", rows, err, calls.Load())
-	}
-	cached, err := load("ryze", "top")
-	if err != nil || !reflect.DeepEqual(rows, cached) || calls.Load() != 11 {
-		t.Fatalf("success cache changed rows=%#v err=%v calls=%d", cached, err, calls.Load())
-	}
-
-	// 4. 响应包含 "depth_" 字段但解析为 0 行（结构变化）时，同一英雄连续 3 次也会触发熔断，并在 TTL 后恢复。
+	// 2. 含 "depth_" 的结构漂移：未达 3 次不熔断；网络成功解析清空窗口；超过 10 分钟窗口过期也不累计。
 	mode.Store(modeStructural)
-	for i := 0; i < opggItemDepthBreakerMinConsec; i++ {
-		if _, err := load("yasuo", "support"); !isOPGGDepthParseError(err) {
+	for i := 0; i < opggItemDepthBreakerMinConsec-1; i++ {
+		if _, err := load("ryze", "top"); !isOPGGDepthParseError(err) {
 			t.Fatalf("structural parse-zero %d err=%v", i+1, err)
 		}
 	}
-	beforeOpen := calls.Load()
-	if _, err := load("yasuo", "mid"); !errors.Is(err, errOPGGItemDepthCircuitOpen) || calls.Load() != beforeOpen {
-		t.Fatalf("open circuit after 3 structural parse-zero err=%v calls=%d want=%d", err, calls.Load(), beforeOpen)
+	if provider.opggItemDepthCircuitOpen("emerald_plus", "16.17") {
+		t.Fatal("2 structural parse-zero events should not trip circuit")
 	}
-	timeShift.Add(int64(opggItemDepthBreakerTTL))
+	// 网络成功解析出深度行后清空当前失败窗口，避免偶发异常跨请求累积。
 	mode.Store(modeValidDepths)
-	if recovered, err := load("yasuo", "mid"); err != nil || len(recovered[4]) == 0 || calls.Load() != beforeOpen+1 {
-		t.Fatalf("structural circuit recovery rows=%#v err=%v calls=%d", recovered, err, calls.Load())
+	if rows, err := load("ahri", "mid"); err != nil || len(rows[4]) == 0 {
+		t.Fatalf("successful parse should clear window: rows=%#v err=%v", rows, err)
+	}
+	mode.Store(modeStructural)
+	for i := 0; i < opggItemDepthBreakerMinConsec-1; i++ {
+		if _, err := load("garen", "top"); !isOPGGDepthParseError(err) {
+			t.Fatalf("post-clear structural parse-zero %d err=%v", i+1, err)
+		}
+	}
+	if provider.opggItemDepthCircuitOpen("emerald_plus", "16.17") {
+		t.Fatal("window was cleared so 2 structural events should not trip circuit")
+	}
+	// 时间窗过期后旧计数失效，再发生 1 次不触发熔断。
+	timeShift.Add(int64(opggItemDepthBreakerWindow + time.Second))
+	if _, err := load("lux", "mid"); !isOPGGDepthParseError(err) {
+		t.Fatalf("post-window structural parse-zero err=%v", err)
+	}
+	if provider.opggItemDepthCircuitOpen("emerald_plus", "16.17") {
+		t.Fatal("expired window should not trip circuit")
+	}
+
+	// 3. 10 分钟窗口内累计满 3 次含 "depth_" 结构漂移（lux + yasuo + zed）触发 30 分钟熔断；
+	//    熔断期间网络请求全部拦截，且仅在 TTL 到期后恢复。
+	if _, err := load("yasuo", "mid"); !isOPGGDepthParseError(err) {
+		t.Fatalf("second structural event in window err=%v", err)
+	}
+	if provider.opggItemDepthCircuitOpen("emerald_plus", "16.17") {
+		t.Fatal("2 structural events in window should not trip circuit yet")
+	}
+	if _, err := load("zed", "mid"); !isOPGGDepthParseError(err) {
+		t.Fatalf("third structural event in window err=%v", err)
+	}
+	if !provider.opggItemDepthCircuitOpen("emerald_plus", "16.17") {
+		t.Fatal("3 structural parse-zero events in window must trip circuit")
+	}
+	// 清空窗口函数不得提前关闭已经打开的熔断器。
+	provider.clearOPGGItemDepthFailureWindow("emerald_plus", "16.17")
+	if !provider.opggItemDepthCircuitOpen("emerald_plus", "16.17") {
+		t.Fatal("clearOPGGItemDepthFailureWindow must not close an already open circuit before TTL")
+	}
+	beforeOpen := calls.Load()
+	if _, err := load("viktor", "mid"); !errors.Is(err, errOPGGItemDepthCircuitOpen) || calls.Load() != beforeOpen {
+		t.Fatalf("open circuit must skip network fetch: err=%v calls=%d want=%d", err, calls.Load(), beforeOpen)
+	}
+	// TTL 到期后自动恢复，网络请求重新放行并写入成功缓存。
+	timeShift.Add(int64(opggItemDepthBreakerTTL))
+	if provider.opggItemDepthCircuitOpen("emerald_plus", "16.17") {
+		t.Fatal("circuit should close once TTL expires")
+	}
+	mode.Store(modeValidDepths)
+	recovered, err := load("viktor", "mid")
+	if err != nil || len(recovered[4]) == 0 || calls.Load() != beforeOpen+1 {
+		t.Fatalf("TTL recovery rows=%#v err=%v calls=%d", recovered, err, calls.Load())
+	}
+	cached, err := load("viktor", "mid")
+	if err != nil || !reflect.DeepEqual(recovered, cached) || calls.Load() != beforeOpen+1 {
+		t.Fatalf("success cache changed rows=%#v err=%v calls=%d", cached, err, calls.Load())
 	}
 }
 
@@ -345,23 +362,72 @@ func TestR326ItemDepthCircuitConcurrentSafe(t *testing.T) {
 	provider.cache = newChampionDataCache(nil)
 	provider.cache.now = func() time.Time { return epoch }
 
-	champions := []string{"ryze", "ahri", "garen", "lux", "yasuo"}
 	var wg sync.WaitGroup
 	for g := 0; g < 8; g++ {
 		wg.Add(1)
 		go func(worker int) {
 			defer wg.Done()
 			for i := 0; i < 20; i++ {
-				champ := champions[(worker+i)%len(champions)]
-				provider.recordOPGGItemDepthParseZero("emerald_plus", "16.17", champ, i%3 == 0)
+				provider.recordOPGGItemDepthParseZero("emerald_plus", "16.17", (worker+i)%3 == 0)
 				_ = provider.opggItemDepthCircuitOpen("emerald_plus", "16.17")
 				if i%7 == 0 {
-					provider.resetOPGGItemDepthCircuit("emerald_plus", "16.17")
+					provider.clearOPGGItemDepthFailureWindow("emerald_plus", "16.17")
 				}
 			}
 		}(g)
 	}
 	wg.Wait()
+}
+
+func TestR326SpecialistRunesHandlerPositionSourceUnavailable(t *testing.T) {
+	t.Setenv("RIOT_API_KEY", "RGAPI-test")
+	var riotCalls atomic.Int64
+	app := r326FixtureApp(t, gameplayRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if strings.Contains(req.URL.Host, "riotgames.com") {
+			riotCalls.Add(1)
+		}
+		return specialistTestResponse(req, http.StatusServiceUnavailable, `{}`)
+	}))
+	var diagMu sync.Mutex
+	var diagEvents []map[string]any
+	app.champions.diag = func(event map[string]any) {
+		diagMu.Lock()
+		diagEvents = append(diagEvents, event)
+		diagMu.Unlock()
+	}
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/gameplay/specialist-runes?championId=13&position=other&progressive=1&resolvePosition=1&tier=emerald_plus&gameMode=PRACTICETOOL", nil)
+	app.handleGameplaySpecialistRunes(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var payload struct {
+		Reason   string                       `json:"reason"`
+		Position string                       `json:"position"`
+		Runes    []gameplayRecommendationRune `json:"runes"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode response %s: %v", rec.Body.String(), err)
+	}
+	if payload.Reason != "position-source-unavailable" || payload.Position != "" || len(payload.Runes) != 0 {
+		t.Fatalf("unexpected response payload: %+v raw=%s", payload, rec.Body.String())
+	}
+	if riotCalls.Load() != 0 {
+		t.Fatalf("position source unavailable must not invoke Riot API, calls=%d", riotCalls.Load())
+	}
+	diagMu.Lock()
+	defer diagMu.Unlock()
+	matchedDiag := false
+	for _, ev := range diagEvents {
+		if ev["event"] == "specialist_runes_handler" && ev["outcome"] == "failed" && ev["reason"] == "position-source-unavailable" {
+			matchedDiag = true
+			break
+		}
+	}
+	if !matchedDiag {
+		t.Fatalf("expected specialist_runes_handler failed/position-source-unavailable diagnostic, got=%v", diagEvents)
+	}
 }
 
 func TestR326KnownPositionRecommendationSkipsPositionProbe(t *testing.T) {

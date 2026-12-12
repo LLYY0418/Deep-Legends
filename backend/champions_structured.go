@@ -540,29 +540,23 @@ func parseExpandedOPGGDepthRows(expanded string) map[int][]championMetricRow {
 
 const (
 	// OP.GG 4/5/6 件套页面熔断阈值：
-	// 在 10 分钟时间窗内，若至少 3 个不同英雄连续出现 parse-zero（按 champion 去重，
-	// 避免同一英雄切换多个冷门分路或零星冷门英雄无样本误熔断整个 tier|patch），
-	// 或响应含 "depth_" 字段却连续 3 次解析出 0 行（明确指向页面结构变化），
-	// 才对该 tier|patch 熔断 30 分钟；任一次网络成功解析或 TTL 到期后自动恢复。
-	opggItemDepthBreakerTTL          = 30 * time.Minute
-	opggItemDepthBreakerWindow       = 10 * time.Minute
-	opggItemDepthBreakerMinConsec    = 3
-	opggItemDepthBreakerMinChampions = 3
-	championCounterPageWait          = 1500 * time.Millisecond
-	liveRecommendationItemDepthWait  = 1400 * time.Millisecond
+	// 仅在网络响应含 "depth_" 字段但解析出 0 行（说明页面结构发生变化）时计数；
+	// 在 10 分钟时间窗内连续累计 3 次即对该 tier|patch 熔断 30 分钟。
+	// 不含 "depth_" 的冷门无样本页面完全不计入熔断。
+	// 熔断关闭期间，任一次网络成功解析都会清空当前窗口内的连续失败计数；
+	// 熔断打开后会直接拦截该 tier|patch 的网络请求，仅在 30 分钟 TTL 到期后自动恢复。
+	opggItemDepthBreakerTTL         = 30 * time.Minute
+	opggItemDepthBreakerWindow      = 10 * time.Minute
+	opggItemDepthBreakerMinConsec   = 3
+	championCounterPageWait         = 1500 * time.Millisecond
+	liveRecommendationItemDepthWait = 1400 * time.Millisecond
 )
 
 type liveRecommendationLoadKey struct{}
 
-type opggItemDepthZeroEvent struct {
-	at         time.Time
-	champion   string
-	structural bool
-}
-
 type opggItemDepthBreakerState struct {
-	openUntil time.Time
-	events    []opggItemDepthZeroEvent
+	openUntil        time.Time
+	structuralEvents []time.Time
 }
 
 var (
@@ -570,7 +564,8 @@ var (
 	errOPGGItemDepthDeferred    = errors.New("OP.GG item-depth wait budget expired")
 )
 
-// opggItemDepthCircuitOpen 按 tier|patch 查询熔断器是否打开；已有成功缓存仍优先于熔断器。
+// opggItemDepthCircuitOpen 按 tier|patch 查询熔断器是否处于打开状态；
+// 熔断打开后网络请求全部被拦截，仅在 TTL 到期后恢复；已有成功缓存仍优先于熔断器。
 func (p *championProvider) opggItemDepthCircuitOpen(tier, patch string) bool {
 	cache := p.cache
 	if cache == nil {
@@ -584,16 +579,20 @@ func (p *championProvider) opggItemDepthCircuitOpen(tier, patch string) bool {
 	return state != nil && now.Before(state.openUntil)
 }
 
-// recordOPGGItemDepthParseZero 记录网络拉取的 parse-zero 事件；
-// 仅在时间窗内累计至少 3 个不同英雄（按 champion 去重），或连续 3 次含 "depth_" 字段的
-// 结构变化 parse-zero 时触发熔断，返回记录后熔断器是否处于打开状态。
-func (p *championProvider) recordOPGGItemDepthParseZero(tier, patch, champion string, structural bool) bool {
+// recordOPGGItemDepthParseZero 记录网络拉取的 parse-zero 事件：
+// 仅当响应含 "depth_" 字段却解析出 0 行（structural=true，页面结构漂移）时计入 10 分钟时间窗，
+// 连续累计达到 3 次后对该 tier|patch 熔断 30 分钟；
+// 不含 "depth_" 的冷门无样本页面（structural=false）完全不计入熔断。
+// 返回记录后该 tier|patch 的熔断器是否处于打开状态。
+func (p *championProvider) recordOPGGItemDepthParseZero(tier, patch string, structural bool) bool {
 	cache := p.cache
 	if cache == nil {
 		return false
 	}
+	if !structural {
+		return p.opggItemDepthCircuitOpen(tier, patch)
+	}
 	key := tier + "|" + patch
-	championKey := strings.ToLower(strings.TrimSpace(champion))
 	now := cache.cacheNow()
 	cache.mu.Lock()
 	defer cache.mu.Unlock()
@@ -608,38 +607,26 @@ func (p *championProvider) recordOPGGItemDepthParseZero(tier, patch, champion st
 	if now.Before(state.openUntil) {
 		return true
 	}
-	kept := state.events[:0]
-	for _, event := range state.events {
-		if event.at.After(now) || now.Sub(event.at) >= opggItemDepthBreakerWindow {
+	kept := state.structuralEvents[:0]
+	for _, at := range state.structuralEvents {
+		if at.After(now) || now.Sub(at) >= opggItemDepthBreakerWindow {
 			continue
 		}
-		// 非结构变化事件按 champion 保留最新一条，避免同一冷门英雄重复刷新导致窗口切片无界增长。
-		if !structural && !event.structural && event.champion == championKey {
-			continue
-		}
-		kept = append(kept, event)
+		kept = append(kept, at)
 	}
-	state.events = append(kept, opggItemDepthZeroEvent{at: now, champion: championKey, structural: structural})
-	distinctChampions := make(map[string]struct{}, len(state.events))
-	structuralCount := 0
-	for _, event := range state.events {
-		if event.champion != "" {
-			distinctChampions[event.champion] = struct{}{}
-		}
-		if event.structural {
-			structuralCount++
-		}
-	}
-	if structuralCount >= opggItemDepthBreakerMinConsec || len(distinctChampions) >= opggItemDepthBreakerMinChampions {
+	state.structuralEvents = append(kept, now)
+	if len(state.structuralEvents) >= opggItemDepthBreakerMinConsec {
 		state.openUntil = now.Add(opggItemDepthBreakerTTL)
-		state.events = nil
+		state.structuralEvents = nil
 		return true
 	}
 	return false
 }
 
-// resetOPGGItemDepthCircuit 在网络拉取成功解析出深度行后清空当前时间窗内的连续失败计数。
-func (p *championProvider) resetOPGGItemDepthCircuit(tier, patch string) {
+// clearOPGGItemDepthFailureWindow 在熔断关闭期间、网络拉取成功解析出深度行后，
+// 清空当前 10 分钟时间窗内的结构漂移失败计数；
+// 该方法不会提前关闭已经打开的熔断器（熔断打开后网络请求由 loader 拦截，需等待 TTL 到期恢复）。
+func (p *championProvider) clearOPGGItemDepthFailureWindow(tier, patch string) {
 	cache := p.cache
 	if cache == nil {
 		return
@@ -652,7 +639,8 @@ func (p *championProvider) resetOPGGItemDepthCircuit(tier, patch string) {
 	if state == nil {
 		return
 	}
-	state.events = nil
+	state.structuralEvents = nil
+	// 仅在熔断未打开或 TTL 已到期时回收状态项，避免提前清除尚未到期的 openUntil。
 	if !now.Before(state.openUntil) {
 		delete(cache.opggDepthBreakers, key)
 	}
@@ -691,15 +679,15 @@ func (p *championProvider) loadOPGGDepthRows(ctx context.Context, champion, posi
 			}
 		}
 		zero := !itemDepthRowsAvailable(depths)
-		// 响应包含 "depth_" 字段但解析出 0 行说明页面结构发生变化；不含该字段时需跨不同英雄去重后才判定熔断。
+		// 仅响应包含 "depth_" 字段但解析出 0 行说明页面结构发生变化，才会计入熔断；不含该字段的冷门无样本页面完全不计入熔断。
 		hasDepthField := len(failedDepths) > 0 || strings.Contains(expanded, `"depth_`) || bytes.Contains(data, []byte(`"depth_`))
 		if !zero && fromNetwork {
-			p.resetOPGGItemDepthCircuit(tier, patch)
+			p.clearOPGGItemDepthFailureWindow(tier, patch)
 		}
 		if zero || len(failedDepths) > 0 {
 			circuitOpen := false
-			if zero && fromNetwork {
-				circuitOpen = p.recordOPGGItemDepthParseZero(tier, patch, slug, hasDepthField)
+			if zero && fromNetwork && hasDepthField {
+				circuitOpen = p.recordOPGGItemDepthParseZero(tier, patch, true)
 			}
 			if p.diag != nil {
 				p.diag(map[string]any{
@@ -716,6 +704,7 @@ func (p *championProvider) loadOPGGDepthRows(ctx context.Context, champion, posi
 	var loadedRows map[int][]championMetricRow
 	var loadedParseErr error
 	loader := func(loadCtx context.Context) ([]byte, error) {
+		// 熔断打开期间直接拦截网络请求，仅等待 30 分钟 TTL 到期后自动恢复。
 		if p.opggItemDepthCircuitOpen(tier, patch) {
 			return nil, errOPGGItemDepthCircuitOpen
 		}

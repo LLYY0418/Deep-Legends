@@ -209,7 +209,8 @@ func (a *app) handleGameplaySpecialistRunes(w http.ResponseWriter, r *http.Reque
 		positions, positionErr := provider.loadRecommendationPositions(ctx, int(championID), position, tier, onOfficialPositions)
 		if positionErr != nil {
 			recordHandler("failed", "position-source-unavailable")
-			respondJSON(w, map[string]any{"reason": string(specialistOutcomeError), "runes": []gameplayRecommendationRune{}})
+			// 与诊断事件及前端补拉条件保持一致，返回明确的分路源不可用原因。
+			respondJSON(w, map[string]any{"reason": "position-source-unavailable", "runes": []gameplayRecommendationRune{}})
 			return
 		}
 		position, _, err = resolveGameplayRecommendationPosition(position, positions)
