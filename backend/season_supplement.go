@@ -3,11 +3,25 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"sync"
 	"time"
 )
+
+// isSeasonSupplementUnsupported 判断 LCU 错误是否明确表示当前端点不受支持（如国服无 career-stats 接口返回 404），
+// 这类确定性不支持不视为临时失败，避免清掉会话锁引发反复撞 404。
+func isSeasonSupplementUnsupported(err error) bool {
+	var httpErr *LCUHTTPError
+	if !errors.As(err, &httpErr) {
+		return false
+	}
+	return httpErr.StatusCode == http.StatusNotFound ||
+		httpErr.StatusCode == http.StatusMethodNotAllowed ||
+		httpErr.StatusCode == http.StatusNotImplemented
+}
 
 var seasonSupplementFlights sync.Map
 
@@ -120,7 +134,7 @@ func (a *app) startSelfSeasonSupplement(client *LCUClient, reference gameplayRef
 			if !sameIdentity() {
 				return
 			}
-			if err != nil {
+			if err != nil && !isSeasonSupplementUnsupported(err) {
 				failed = true
 			}
 			infos := decodeSeasonSupplement(raw, playerRef)

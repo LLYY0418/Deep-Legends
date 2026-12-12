@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -81,5 +82,92 @@ func TestSettingsLockRejectsUnverifiedResult(t *testing.T) {
 				t.Fatalf("unverified state response = %d %s, want 503 verification failure", recorder.Code, recorder.Body.String())
 			}
 		})
+	}
+}
+
+func TestT31LocateGameSettingsCachesPerClientAndInvalidatesOnChange(t *testing.T) {
+	base := t.TempDir()
+	installDir := filepath.Join(base, "LeagueClient")
+	var reads atomic.Int32
+	var failNext atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/data-store/v1/install-dir":
+			reads.Add(1)
+			if failNext.Swap(false) {
+				http.Error(w, "busy", http.StatusInternalServerError)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(installDir)
+		case "/riotclient/ux-state":
+			_ = json.NewEncoder(w).Encode("Running")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	client1 := &LCUClient{baseURL: server.URL, port: 20001, token: "t1", http: server.Client(), platformProbe: true}
+
+	// 1. 失败结果不得写入缓存，重试成功后再缓存。
+	failNext.Store(true)
+	if _, err := locateGameSettings(context.Background(), client1); err == nil {
+		t.Fatal("expected first install-dir error")
+	}
+	if reads.Load() != 1 {
+		t.Fatalf("reads after error = %d, want 1", reads.Load())
+	}
+
+	// 2. 同一客户端连接内连续调用 locateGameSettings 与 readRigStatus 均命中缓存，仅拉取 1 次。
+	loc1, err := locateGameSettings(context.Background(), client1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loc1.configRoot != filepath.Join(installDir, "Config") {
+		t.Fatalf("initial configRoot = %s", loc1.configRoot)
+	}
+	if _, err := locateGameSettings(context.Background(), client1); err != nil {
+		t.Fatal(err)
+	}
+	_ = readRigStatus(context.Background(), client1)
+	if reads.Load() != 2 {
+		t.Fatalf("cached reads = %d, want 2 (1 failed + 1 cached)", reads.Load())
+	}
+
+	// 3. region 后续探测为 TENCENT 时，命中 installRoot 缓存且实时算出 Game/Config 路径。
+	client1.mu.Lock()
+	client1.region = "TENCENT"
+	client1.mu.Unlock()
+	locTencent, err := locateGameSettings(context.Background(), client1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if locTencent.configRoot != filepath.Join(base, "Game", "Config") || reads.Load() != 2 {
+		t.Fatalf("tencent path=%s reads=%d", locTencent.configRoot, reads.Load())
+	}
+
+	// 4. 客户端端口变化或新建客户端连接（重连/重启）时，缓存自动失效并重新查询。
+	client1.mu.Lock()
+	client1.port = 20002
+	client1.mu.Unlock()
+	if _, err := locateGameSettings(context.Background(), client1); err != nil {
+		t.Fatal(err)
+	}
+	if reads.Load() != 3 {
+		t.Fatalf("port change should invalidate cache: reads=%d", reads.Load())
+	}
+
+	client2 := &LCUClient{baseURL: server.URL, port: 20003, token: "t2", http: server.Client(), region: "TENCENT", platformProbe: true}
+	if _, err := locateGameSettings(context.Background(), client2); err != nil {
+		t.Fatal(err)
+	}
+	if reads.Load() != 4 {
+		t.Fatalf("new client should miss cache: reads=%d", reads.Load())
+	}
+	if _, err := locateGameSettings(context.Background(), client2); err != nil {
+		t.Fatal(err)
+	}
+	if reads.Load() != 4 {
+		t.Fatalf("second read on client2 should hit cache: reads=%d", reads.Load())
 	}
 }

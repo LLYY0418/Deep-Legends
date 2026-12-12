@@ -53,3 +53,18 @@ test('R297 ready diagnostics count each source once per selection and reject sta
  f.noteChampSelectReady('build_ready',true);f.noteChampSelectReady('build_ready',true);assert.equal(samples.length,3);
  h.state.live.phase='InProgress';h.state.champSelectLite.version=4;f.noteChampSelectReady('build_ready',true);assert.equal(samples.length,3);
 });
+test('T31 ensureFastClientRecommendation skips request when clientPosition is other or empty',async()=>{
+ let reads=0;
+ for(const pos of ['other','OTHER',' other ','',null,undefined]){
+  const state={liveGameGeneration:1,live:{phase:'ChampSelect',championId:103}};
+  const f=compile(source,['ensureFastClientRecommendation'],{
+   state,
+   api:async()=>{reads++;return {championId:103,clientRecommendation:{championId:103}};},
+   liveRecommendationTarget:d=>({key:`${d.championId}:${pos||''}`,championId:d.championId,clientPosition:pos,mapId:12}),
+   Date:{now:()=>1000},ensurePerks(){},renderLive(){},noteChampSelectLatency(){},
+  });
+  await f.ensureFastClientRecommendation(state.live);
+  assert.equal(state.clientRuneFailures?.size||0,0);
+ }
+ assert.equal(reads,0,'other/empty clientPosition must not request /api/gameplay/client-recommendation');
+});

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"slices"
 	"strings"
@@ -321,7 +322,15 @@ func (a *app) readChampSelectSubsetIDsAt(ctx context.Context, client *LCUClient,
 
 func (r *watchRunner) champSelectSubsetRead(ctx context.Context, client *LCUClient, path string) ([]int64, error) {
 	ids, code, parsed, err := readChampSelectSubsetAt(ctx, client, path)
-	r.record(map[string]any{"event": "subset_probe", "path": path, "status_code": code, "parse_result": parsed, "id_count": len(ids), "valid": err == nil})
+	// subset_probe 仅在首次、结果发生变化或读取失败时记录，避免同一选人阶段反复写入相同成功日志。
+	probeKey := fmt.Sprintf("%s|%d|%s|%d|%t", path, code, parsed, len(ids), err == nil)
+	r.mu.Lock()
+	shouldRecord := err != nil || r.champSelect.subsetProbeKey != probeKey
+	r.champSelect.subsetProbeKey = probeKey
+	r.mu.Unlock()
+	if shouldRecord {
+		r.record(map[string]any{"event": "subset_probe", "path": path, "status_code": code, "parse_result": parsed, "id_count": len(ids), "valid": err == nil})
+	}
 	if err != nil {
 		return nil, err
 	}

@@ -318,6 +318,7 @@ func (a *app) runConnectedSession(ctx context.Context, client *LCUClient) error 
 	eventReady := make(chan struct{}, 1)
 	recordObjectiveEvent := a.objectiveEventRecorder(sessionCtx, client)
 	var champEvents, champCoalesced atomic.Uint64
+	var matchmakingFocusInspected atomic.Bool
 	defer func() {
 		a.recordDiagnostic(map[string]any{"event": "champselect_delivery", "reason": "connection-ended", "events": champEvents.Load(), "ui_coalesced": champCoalesced.Load()})
 	}()
@@ -359,7 +360,7 @@ func (a *app) runConnectedSession(ctx context.Context, client *LCUClient) error 
 					var phase string
 					if json.Unmarshal(event.Data, &phase) == nil && phase != "" {
 						if phase == "Matchmaking" {
-							a.goSafe("connection_manager.runConnectedSession.6", func() { a.collectAcceptFocusInspectionAt(sessionCtx, client, "matchmaking-not-at-accept") })
+							a.triggerMatchmakingAcceptFocusInspection(sessionCtx, client, &matchmakingFocusInspected)
 						}
 						a.observeGameplayPhase(sessionCtx, client, phase)
 						a.broadcastEvent("gameflow:" + phase)

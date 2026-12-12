@@ -301,3 +301,56 @@ func TestR297DeadProxyFallbackLatency(t *testing.T) {
 		}
 	}
 }
+
+func TestT31ClientRecommendationOtherPositionReturnsEmptyNot502(t *testing.T) {
+	var lcuReads atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		lcuReads.Add(1)
+		if strings.Contains(r.URL.Path, "/position/mid/") {
+			_, _ = io.WriteString(w, `[{"recommendationId":"mid-rec","primaryPerkStyleId":8000,"secondaryPerkStyleId":8100,"keystone":{"id":8005},"perks":[{"id":9111},{"id":9104},{"id":8014},{"id":8139},{"id":8135}]}]`)
+			return
+		}
+		http.Error(w, "upstream failure", http.StatusInternalServerError)
+	}))
+	defer server.Close()
+
+	client := &LCUClient{baseURL: server.URL, token: "fixture", http: server.Client()}
+	a := &app{connected: true, lcu: client}
+
+	for _, pos := range []string{"other", "OTHER", " ", ""} {
+		rec, err := loadClientRecommendationContext(context.Background(), client, 103, pos, 12)
+		if err != nil || rec != nil {
+			t.Fatalf("position=%q got rec=%+v err=%v, want nil, nil", pos, rec, err)
+		}
+		recorder := httptest.NewRecorder()
+		a.handleClientRecommendation(recorder, httptest.NewRequest(http.MethodGet, "/api/gameplay/client-recommendation?championId=103&mapId=12&position="+strings.TrimSpace(pos), nil))
+		if recorder.Code != http.StatusOK {
+			t.Fatalf("position=%q status=%d body=%s, want 200", pos, recorder.Code, recorder.Body.String())
+		}
+		var payload struct {
+			ChampionID           int64                   `json:"championId"`
+			ClientRecommendation *gameplayRecommendation `json:"clientRecommendation"`
+		}
+		if err := json.Unmarshal(recorder.Body.Bytes(), &payload); err != nil {
+			t.Fatal(err)
+		}
+		if payload.ChampionID != 103 || payload.ClientRecommendation != nil {
+			t.Fatalf("position=%q unexpected payload: %+v", pos, payload)
+		}
+	}
+	if lcuReads.Load() != 0 {
+		t.Fatalf("other/empty position must not call LCU, got %d requests", lcuReads.Load())
+	}
+
+	// 合法分路仍正常返回推荐符文，真实 LCU 失败仍返回 502。
+	okRec := httptest.NewRecorder()
+	a.handleClientRecommendation(okRec, httptest.NewRequest(http.MethodGet, "/api/gameplay/client-recommendation?championId=103&mapId=11&position=mid", nil))
+	if okRec.Code != http.StatusOK || !strings.Contains(okRec.Body.String(), `"mid-rec"`) {
+		t.Fatalf("valid mid position failed: %d %s", okRec.Code, okRec.Body.String())
+	}
+	failRec := httptest.NewRecorder()
+	a.handleClientRecommendation(failRec, httptest.NewRequest(http.MethodGet, "/api/gameplay/client-recommendation?championId=103&mapId=11&position=top", nil))
+	if failRec.Code != http.StatusBadGateway {
+		t.Fatalf("upstream failure should still return 502, got %d", failRec.Code)
+	}
+}

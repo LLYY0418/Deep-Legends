@@ -8992,7 +8992,8 @@ func loadClientRecommendationContext(ctx context.Context, client *LCUClient, cha
 	}
 	position = strings.ToLower(strings.TrimSpace(position))
 	if position == "" || position == "other" {
-		return nil, errors.New("客户端位置未知")
+		// 无分路或 other 位置没有客户端分路推荐符文，返回空结果而非报错（避免接口返回 502）。
+		return nil, nil
 	}
 	if mapID <= 0 {
 		mapID = 11

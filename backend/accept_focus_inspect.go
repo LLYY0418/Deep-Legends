@@ -12,8 +12,87 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
+	"weak"
 )
+
+type cachedAcceptFocusHelp struct {
+	client        weak.Pointer[LCUClient]
+	baseURL       string
+	port          int
+	ok            bool
+	responseBytes int
+	shapeJSON     []byte
+	statusCode    int
+	errorClass    string
+}
+
+// 按客户端连接缓存 /Help?format=Full 的只读解析摘要，避免同一连接内重复拉取约 3MB 响应引发堆脉冲；
+// 使用弱引用与连接地址/端口校验，客户端断开或重连后自动失效，且不持有原始响应字节。
+var acceptFocusHelpCache struct {
+	mu      sync.Mutex
+	entries []cachedAcceptFocusHelp
+}
+
+func acceptFocusClientIdentity(client *LCUClient) (string, int) {
+	client.mu.RLock()
+	baseURL, port := client.baseURL, client.port
+	client.mu.RUnlock()
+	return baseURL, port
+}
+
+func loadCachedAcceptFocusHelp(client *LCUClient) (cachedAcceptFocusHelp, bool) {
+	if client == nil {
+		return cachedAcceptFocusHelp{}, false
+	}
+	baseURL, port := acceptFocusClientIdentity(client)
+	acceptFocusHelpCache.mu.Lock()
+	defer acceptFocusHelpCache.mu.Unlock()
+	for _, entry := range acceptFocusHelpCache.entries {
+		if entry.client.Value() == client && entry.baseURL == baseURL && entry.port == port {
+			return entry, true
+		}
+	}
+	return cachedAcceptFocusHelp{}, false
+}
+
+func storeCachedAcceptFocusHelp(client *LCUClient, entry cachedAcceptFocusHelp) {
+	if client == nil {
+		return
+	}
+	baseURL, port := acceptFocusClientIdentity(client)
+	entry.client = weak.Make(client)
+	entry.baseURL = baseURL
+	entry.port = port
+	acceptFocusHelpCache.mu.Lock()
+	defer acceptFocusHelpCache.mu.Unlock()
+	kept := acceptFocusHelpCache.entries[:0]
+	for _, existing := range acceptFocusHelpCache.entries {
+		v := existing.client.Value()
+		if v == nil || v == client {
+			continue
+		}
+		kept = append(kept, existing)
+	}
+	if len(kept) >= 8 {
+		kept = kept[len(kept)-7:]
+	}
+	acceptFocusHelpCache.entries = append(kept, entry)
+}
+
+// 同一客户端连接内仅在首次进入 Matchmaking 时触发一次焦点配置只读检查，
+// 避免每次重新匹配都重复触发检查与日志噪音。
+func (a *app) triggerMatchmakingAcceptFocusInspection(ctx context.Context, client *LCUClient, triggered *atomic.Bool) bool {
+	if client == nil || triggered == nil || !triggered.CompareAndSwap(false, true) {
+		return false
+	}
+	a.goSafe("connection_manager.runConnectedSession.6", func() {
+		a.collectAcceptFocusInspectionAt(ctx, client, "matchmaking-not-at-accept")
+	})
+	return true
+}
 
 var focusField = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_-]{0,79}$`)
 var focusSensitive = regexp.MustCompile(`(?i)auth|token|password|secret|account|puuid|summoner|session|identifier|username|gameName|tagLine|device|chat`)
@@ -264,6 +343,26 @@ func (a *app) collectAcceptFocusInspectionAt(ctx context.Context, client *LCUCli
 	// /Help case and formats are documented by MingweiSamuel/lcu-schema's
 	// update.ps1. These are read-only probes, not assumed supported by Tencent.
 	for _, path := range []string{"/Help?format=Full", "/lol-settings/v2/local/lol-user-experience", "/lol-settings/v2/local/lol-notifications"} {
+		if strings.HasPrefix(path, "/Help") {
+			if cached, ok := loadCachedAcceptFocusHelp(client); ok {
+				event := map[string]any{"event": "accept_focus_inspection", "source": timing, "method": "GET", "path": path, "ok": cached.ok, "read_only": true, "duration_ms": int64(0), "response_bytes": cached.responseBytes, "cached": true}
+				if cached.ok && len(cached.shapeJSON) > 0 {
+					var shape map[string]any
+					if json.Unmarshal(cached.shapeJSON, &shape) == nil {
+						event["shape"] = shape
+					}
+				} else if !cached.ok {
+					if cached.errorClass != "" {
+						event["error_class"] = cached.errorClass
+					}
+					if cached.statusCode > 0 {
+						event["status_code"] = cached.statusCode
+					}
+				}
+				record(event)
+				continue
+			}
+		}
 		requestStarted := time.Now()
 		callCtx, stop := context.WithTimeout(ctx, 1200*time.Millisecond)
 		raw, err := client.getBytes(callCtx, path, 8<<20, "application/json")
@@ -278,10 +377,17 @@ func (a *app) collectAcceptFocusInspectionAt(ctx context.Context, client *LCUCli
 		}
 		if err == nil {
 			if strings.HasPrefix(path, "/Help") {
-				event["shape"] = focusHelpShape(raw)
+				shape := focusHelpShape(raw)
+				event["shape"] = shape
+				// 仅缓存压缩后的解析摘要，不缓存原始 3MB /Help 响应体。
+				shapeJSON, _ := json.Marshal(shape)
+				storeCachedAcceptFocusHelp(client, cachedAcceptFocusHelp{ok: true, responseBytes: len(raw), shapeJSON: shapeJSON})
 			} else {
 				event["shape"] = focusJSONSettingsShape(raw)
 			}
+		} else if strings.HasPrefix(path, "/Help") && e != nil && (e.StatusCode == 404 || e.StatusCode == 405 || e.StatusCode == 501) {
+			// 明确的端点不支持状态（404/405/501）同样在同连接内缓存，临时超时/取消不缓存。
+			storeCachedAcceptFocusHelp(client, cachedAcceptFocusHelp{ok: false, statusCode: e.StatusCode, errorClass: focusErrorClass(err)})
 		}
 		record(event)
 	}
