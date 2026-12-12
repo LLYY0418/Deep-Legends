@@ -390,4 +390,20 @@ func TestR327T32CaptureBandCroppingAndProbeUpgrade(t *testing.T) {
 			}
 		}
 	}
+
+	// 验证极小窗口与未知槽数回退行为，以及空视图快速返回 false。
+	if _, ok := ComputeMayhemCaptureBandForCount(MayhemRecognizerRect{W: 160, H: 120}, 3, nil); ok {
+		t.Fatal("极小窗口不应返回有效 3 槽裁剪带")
+	}
+	if _, ok := ComputeMayhemCaptureProbeBand(MayhemRecognizerRect{W: 160, H: 120}, nil); ok {
+		t.Fatal("极小窗口不应返回有效 Idle 顶带")
+	}
+	if bFallback, ok := ComputeMayhemCaptureBandForCount(rc, 0, nil); !ok {
+		t.Fatal("槽数未知时应回退到完整并集带")
+	} else if u, _ := ComputeMayhemCaptureUnionBand(rc, nil); bFallback != u {
+		t.Fatalf("槽数未知回退带不等于并集带: got=%v want=%v", bFallback, u)
+	}
+	if mayhemProbeBandMayHaveCards(MayhemPixelView{}, rc, nil, nil) {
+		t.Fatal("空像素视图不应命中顶带快检")
+	}
 }
