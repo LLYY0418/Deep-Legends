@@ -16,6 +16,10 @@ function join(source){
   const bridge=extract(source,'ensureSpecialistRunes');
   source=source.replace(bridge,extract(specialist,'ensureSpecialistRunes'));
  }
+ if(source.includes('T30 deferred pro runes request')) {
+  const bridge=extract(source,'ensureProRunes');
+  source=source.replace(bridge,extract(specialist,'ensureProRunes'));
+ }
  for(const [text,group,label]of [[history,historyNames,'history'],[live,liveNames,'live']])for(const name of group){if(source.includes(`R309 deferred ${label} renderer: ${name}`)){const old=extract(source.replaceAll('R309 deferred','R309 bridge'),name).replaceAll('R309 bridge','R309 deferred');source=source.replace(old,extract(text,name));}}
  for(const name of names){const body=extract(rich,name);if(source.includes(`function ${name}(`)){const old=extract(source.replace('R277 deferred detail renderer: '+name,'R277 bridge'),name).replace('R277 bridge','R277 deferred detail renderer: '+name);if(old.includes('R277 deferred detail renderer:'))source=source.replace(old,body);}else if(/\}\)\(\);\s*$/.test(source))source=source.replace(/\}\)\(\);\s*$/,body+'\n})();');else source+='\n'+body;}
  if(cache.size>=8)cache.delete(cache.keys().next().value);cache.set(original,source);return source;

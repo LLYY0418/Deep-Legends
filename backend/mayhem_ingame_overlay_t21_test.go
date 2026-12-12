@@ -21,7 +21,7 @@ func t21InGameUpdate(augmentID int64) MayhemInGameStateUpdate {
 		State: MayhemRecognizerStateEvent{
 			Visible:   true,
 			Round:     2,
-			CardCount: 3,
+			CardCount: 1,
 			GameRect:  MayhemRecognizerRect{W: 1920, H: 1080},
 			Slots:     []MayhemRecognizerSlotState{{Slot: 0, Status: MayhemSlotStatusReady, AugmentID: augmentID}},
 		},
@@ -69,8 +69,14 @@ func t21WarmupProvider(t *testing.T) *championProvider {
 	}
 	var detail aramkitRawDetail
 	r325Fixture(t, "champion-145", &detail)
+	stat3086 := []aramkitStat{{ID: 3086, Rank: 1, SampleCount: 1000, WinRate: 0.61, PickRate: 0.1}}
 	detail.Augments = aramkitTable{
-		All: []aramkitStat{{ID: 3086, Rank: 1, SampleCount: 1000, WinRate: 0.61, PickRate: 0.1}},
+		All: stat3086,
+		Stages: map[string][]aramkitStat{
+			"1": stat3086,
+			"2": stat3086,
+			"3": stat3086,
+		},
 	}
 	raw, err := json.Marshal(detail)
 	if err != nil {
@@ -290,8 +296,10 @@ func TestT21InGameDataChangeRejectsLateWarmAndRepushesCurrentFrame(t *testing.T)
 	var nextDetail aramkitRawDetail
 	r325Fixture(t, "champion-145", &nextDetail)
 	nextDetail.AugmentCombinations = nil
+	nextStats := []aramkitStat{{ID: 3086, Rank: 1, SampleCount: 1000, WinRate: 0.71, PickRate: 0.1}}
 	nextDetail.Augments = aramkitTable{
-		All: []aramkitStat{{ID: 3086, Rank: 1, SampleCount: 1000, WinRate: 0.71, PickRate: 0.1}},
+		All:    nextStats,
+		Stages: map[string][]aramkitStat{"2": nextStats},
 	}
 	nextBytes, err := json.Marshal(nextDetail)
 	if err != nil {
@@ -453,9 +461,16 @@ func TestT21InGameWarmRetryCapPreservesStatsAndResets(t *testing.T) {
 		t.Fatalf("expected available stats retained and incomplete hero uncached, got stats=%+v, cache=%+v", keptStats, cachedComplete)
 	}
 
-	// 同一局再收到新识别帧时，继续使用保留统计且不重启超限预热。
+	// 同一局上一轮消失后再收到新一轮识别帧时，继续使用保留统计且不重启超限预热（D10：需经过消失并含新卡推进到第 3 轮）。
+	a.HideMayhemInGameOverlay(false)
+	_ = sub.drain()
 	nextUpdate := t21InGameUpdate(3086)
 	nextUpdate.State.Round = 3
+	nextUpdate.State.CardCount = 2
+	nextUpdate.State.Slots = []MayhemRecognizerSlotState{
+		{Slot: 0, Status: MayhemSlotStatusReady, AugmentID: 3086},
+		{Slot: 1, Status: MayhemSlotStatusReady, AugmentID: 1029},
+	}
 	a.HandleMayhemRecognizerInGameState(nextUpdate)
 	frame := t21WaitOverlayFrame(t, sub, func(msg MayhemOverlayInGameMessage) bool {
 		return msg.Round == 3 && msg.StatsReady && msg.Cards[0].WinRate != nil && msg.Cards[0].Recommended
@@ -1158,10 +1173,15 @@ func TestT21InGamePartialStatsWithoutSubscribersWarmsAfterSubscribe(t *testing.T
 	}
 	var detail aramkitRawDetail
 	r325Fixture(t, "champion-145", &detail)
+	augStats := []aramkitStat{
+		{ID: 3086, Rank: 1, Tier: "OP", SampleCount: 1200, WinRate: 0.62, PickRate: 0.12},
+		{ID: int(newAugmentID), Rank: 2, Tier: "S", SampleCount: 1000, WinRate: 0.58, PickRate: 0.09},
+	}
 	detail.Augments = aramkitTable{
-		All: []aramkitStat{
-			{ID: 3086, Rank: 1, Tier: "OP", SampleCount: 1200, WinRate: 0.62, PickRate: 0.12},
-			{ID: int(newAugmentID), Rank: 2, Tier: "S", SampleCount: 1000, WinRate: 0.58, PickRate: 0.09},
+		All: augStats,
+		Stages: map[string][]aramkitStat{
+			"2": augStats,
+			"3": augStats,
 		},
 	}
 	detailRaw, err := json.Marshal(detail)
@@ -1211,7 +1231,7 @@ func TestT21InGamePartialStatsWithoutSubscribersWarmsAfterSubscribe(t *testing.T
 		State: MayhemRecognizerStateEvent{
 			Visible:   true,
 			Round:     2,
-			CardCount: 3,
+			CardCount: 2,
 			GameRect:  MayhemRecognizerRect{W: 1920, H: 1080},
 			Slots: []MayhemRecognizerSlotState{
 				{Slot: 0, Status: MayhemSlotStatusReady, AugmentID: 3086},

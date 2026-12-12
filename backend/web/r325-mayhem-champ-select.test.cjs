@@ -388,15 +388,23 @@ test('R325 T6：champSelectRoster / champSelectPanel 与总开关独立显隐，
     assert.equal(h.d.querySelector('[data-mayhem-champ-select]').dataset.mayhemCsLayout, 'roster');
     assert.equal(h.fetchCalls.filter((c) => c.url.includes('/styles')).length, 0, '仅开 roster 不拉流派');
 
-    // 仅开启 champSelectPanel（关闭 roster 和 liveStyles）：隐藏标签，显示右侧卡且仍展示两个流派
+    // 仅开启 champSelectPanel（关闭 roster 和 liveStyles）：隐藏标签，显示右侧卡但隐藏海克斯流派且不拉流派
     h.setSwitches({ champSelectRoster: false, champSelectPanel: true, liveStyles: false });
     await flushMicrotasks();
     assert.equal(h.d.querySelector('[data-mayhem-cs-roster]'), null);
     assert.ok(h.d.querySelector('[data-mayhem-cs-panel]'));
     assert.equal(h.d.querySelector('[data-mayhem-champ-select]').dataset.mayhemCsLayout, 'panel');
-    assert.equal(h.d.querySelectorAll('[data-mayhem-cs-styles] .mayhem-style-card').length, 2,
-      'liveStyles 关闭但 champSelectPanel 开启时，右侧卡仍应展示两个流派');
+    assert.equal(h.d.querySelector('[data-mayhem-cs-styles]'), null,
+      'liveStyles 关闭时，右侧卡不展示海克斯流派');
+    assert.equal(h.fetchCalls.filter((c) => c.url.includes('/styles')).length, 0, 'liveStyles 关闭时不拉流派');
     assert.equal(h.d.querySelector('[data-mayhem-styles]'), null, 'liveStyles 关闭时下方独立流派区保持隐藏');
+
+    // 打开 liveStyles：实时拉取并展示右侧卡流派与下方独立流派区
+    h.setSwitches({ liveStyles: true });
+    await flushMicrotasks();
+    assert.equal(h.d.querySelectorAll('[data-mayhem-cs-styles] .mayhem-style-card').length, 2,
+      'liveStyles 与 champSelectPanel 同时开启时，右侧卡展示两个流派');
+    assert.ok(h.d.querySelector('[data-mayhem-styles]'), 'liveStyles 开启时下方独立流派区展示');
 
     // 两个同时开启
     h.setSwitches({ champSelectRoster: true, champSelectPanel: true });
@@ -1221,7 +1229,7 @@ test('R325 T56r1 #5：champselect-lite 后 loadLive 在 gameplay.js:6162 抬版�
   }
 });
 
-test('R325 T56r1 #6：liveStyles 在途期间被关闭，T6 复用 ensureStyles 在途请求完成仍刷新右侧卡', async () => {
+test('R325 T56r1 #6（R327-P3 口径）：liveStyles 在途期间被关闭后不显示流派，重开时直接复用缓存刷新', async () => {
   let resolveStyles;
   const h = createHarness({
     liveStyles: true,
@@ -1243,18 +1251,23 @@ test('R325 T56r1 #6：liveStyles 在途期间被关闭，T6 复用 ensureStyles 
     assert.equal(h.fetchCalls.filter((c) => c.url.includes('/styles')).length, 1);
 
     // 2. 请求仍在途时用户关闭 liveStyles，保持 champSelectPanel 开启
-    h.switches.liveStyles = false;
-    h.render();
+    h.setSwitches({ liveStyles: false });
     await flushMicrotasks();
-    // T6 调用 ensureStyles(145, true) 复用同一在途请求，不发第二次请求
     assert.equal(h.fetchCalls.filter((c) => c.url.includes('/styles')).length, 1);
-    assert.equal(h.d.querySelectorAll('[data-mayhem-cs-styles] .mayhem-style-card').length, 0);
+    assert.equal(h.d.querySelector('[data-mayhem-cs-styles]'), null);
 
-    // 3. 在途请求返回：回调按当前 is_champ_select_panel_enabled() 触发刷新，右侧卡展示流派
+    // 3. 在途请求返回：因为 liveStyles 已关闭，右侧卡与独立流派区均不得展示海克斯流派
     resolveStyles(createJsonResponse(sampleStylesPayload(), 200));
     await flushMicrotasks();
-    assert.equal(h.d.querySelectorAll('[data-mayhem-cs-styles] .mayhem-style-card').length, 2, '右侧卡必须刷新出两套流派');
+    assert.equal(h.d.querySelector('[data-mayhem-cs-styles]'), null, 'liveStyles 关闭时在途请求返回也不得在选人洞察展示流派');
     assert.equal(h.d.querySelector('[data-mayhem-styles]'), null, 'liveStyles 关闭时独立流派区仍隐藏');
+
+    // 4. 重新打开 liveStyles：直接复用已缓存结果实时刷新右侧卡与独立流派区，不重发第二次请求
+    h.setSwitches({ liveStyles: true });
+    await flushMicrotasks();
+    assert.equal(h.fetchCalls.filter((c) => c.url.includes('/styles')).length, 1, '重开应复用缓存，不得重复发请求');
+    assert.equal(h.d.querySelectorAll('[data-mayhem-cs-styles] .mayhem-style-card').length, 2, '重开后右侧卡立即展示两套流派');
+    assert.ok(h.d.querySelector('[data-mayhem-styles]'), '重开后独立流派区立即展示');
   } finally {
     h.close();
   }
@@ -2043,6 +2056,7 @@ test('R325 T456r2 #4：开关切换时 mayhem-live 与 mayhem-champ-select 合�
 
       expectSingleRedraw({ liveStyles: false }, '仅关闭 liveStyles');
       assert.equal(h.d.querySelector('[data-mayhem-styles]'), null);
+      assert.equal(h.d.querySelector('[data-mayhem-cs-styles]'), null);
       assert.ok(h.d.querySelector('[data-mayhem-champ-select]'));
     } finally {
       h.close();
@@ -2242,5 +2256,210 @@ test('R326 T22：洞察成功同样上报耗时与返回英雄数；无候选且
     assert.doesNotMatch(empty.mountEl.textContent, /…/);
   } finally {
     empty.close();
+  }
+});
+
+test('R327-P3：海斗流派开关关闭时对局页选人洞察不渲染海克斯流派及标题占位，切换开关实时生效', async () => {
+  // 1. 初始 liveStyles=false（即使 autoWriteItemSets=true）：选人洞察不显示海克斯流派且不拉取流派接口
+  {
+    const h = createHarness({
+      enabled: true,
+      champSelectRoster: true,
+      champSelectPanel: true,
+      liveStyles: false,
+      autoWriteItemSets: true,
+    });
+    try {
+      h.render();
+      await flushMicrotasks();
+
+      const section = h.d.querySelector('[data-mayhem-champ-select]');
+      assert.ok(section, '选人洞察主体应正常显示');
+      assert.ok(section.querySelector('[data-mayhem-cs-roster]'), '备选席与我方阵容应正常显示');
+      assert.ok(section.querySelector('[data-mayhem-cs-panel]'), '右侧当前英雄面板应正常显示');
+      assert.ok(section.querySelector('[data-mayhem-cs-current]'), '当前英雄块应正常显示');
+      assert.ok(section.querySelector('[data-mayhem-cs-team-strength]'), '团队强度块应正常显示');
+      assert.equal(section.querySelector('[data-mayhem-cs-styles]'), null, 'liveStyles 关闭时选人洞察不得渲染海克斯流派区块');
+      assert.equal(h.d.querySelector('[data-mayhem-styles]'), null, 'liveStyles 关闭时独立流派区保持隐藏');
+      assert.doesNotMatch(section.textContent, /海克斯流派/, 'liveStyles 关闭时选人洞察不得残留「海克斯流派」标题或占位');
+      assert.equal(h.fetchCalls.filter((c) => c.url.includes('/api/mayhem/styles')).length, 0, 'liveStyles 关闭时不得拉取 /api/mayhem/styles');
+
+      // 2. 实时打开 liveStyles：无需重启，立刻拉取并显示选人洞察流派与独立流派区
+      h.setSwitches({ liveStyles: true });
+      await flushMicrotasks();
+      assert.equal(h.fetchCalls.filter((c) => c.url.includes('/api/mayhem/styles')).length, 1, '打开 liveStyles 后应按需拉取流派');
+      assert.equal(h.d.querySelectorAll('[data-mayhem-cs-styles] .mayhem-style-card').length, 2, '打开 liveStyles 后选人洞察应显示 2 套海克斯流派');
+      assert.ok(h.d.querySelector('[data-mayhem-styles]'), '打开 liveStyles 后独立流派区应显示');
+
+      // 3. 实时再次关闭 liveStyles：立刻移除选人洞察海克斯流派与标题占位，其他洞察区块保持完好
+      h.setSwitches({ liveStyles: false });
+      assert.equal(h.d.querySelector('[data-mayhem-cs-styles]'), null, '再次关闭 liveStyles 后选人洞察海克斯流派应立即隐藏');
+      assert.equal(h.d.querySelector('[data-mayhem-styles]'), null, '再次关闭 liveStyles 后独立流派区应立即隐藏');
+      assert.doesNotMatch(h.d.querySelector('[data-mayhem-champ-select]').textContent, /海克斯流派/);
+      assert.ok(h.d.querySelector('[data-mayhem-cs-current]'), '关闭流派开关后当前英雄信息保持完好');
+      assert.ok(h.d.querySelector('[data-mayhem-cs-team-strength]'), '关闭流派开关后团队强度保持完好');
+    } finally {
+      h.close();
+    }
+  }
+
+  // 4. 独立模式（无 mayhem-live.js）：同样受 liveStyles 控制且实时生效
+  {
+    const h = createHarness({
+      withMayhemLive: false,
+      enabled: true,
+      champSelectRoster: true,
+      champSelectPanel: true,
+      liveStyles: false,
+    });
+    try {
+      h.render();
+      await flushMicrotasks();
+      assert.equal(h.d.querySelector('[data-mayhem-cs-styles]'), null, '独立模式 liveStyles 关闭时不得渲染海克斯流派');
+      assert.equal(h.fetchCalls.filter((c) => c.url.includes('/api/mayhem/styles')).length, 0);
+
+      h.setSwitches({ liveStyles: true });
+      await flushMicrotasks();
+      assert.equal(h.d.querySelectorAll('[data-mayhem-cs-styles] .mayhem-style-card').length, 2, '独立模式打开 liveStyles 后应实时展示流派');
+
+      h.setSwitches({ liveStyles: false });
+      assert.equal(h.d.querySelector('[data-mayhem-cs-styles]'), null, '独立模式关闭 liveStyles 后应立即隐藏流派');
+    } finally {
+      h.close();
+    }
+  }
+
+  // 5. 设置页（非 live 页）关闭 liveStyles 后清缓存，切回对局页不残留、重开后经真实 updateLivePanels 恢复
+  {
+    const dom = new JSDOM('<!doctype html><html><head></head><body><div id="live-content"></div></body></html>', {
+      url: 'http://fixture/',
+      runScripts: 'outside-only',
+    });
+    const w = dom.window;
+    const d = w.document;
+    try {
+      w.requestAnimationFrame = (fn) => setTimeout(fn, 0);
+      w.cancelAnimationFrame = (id) => clearTimeout(id);
+      w.eval(runtimeSource);
+
+      const switches = { enabled: true, champSelectRoster: true, champSelectPanel: true, liveStyles: true, autoWriteItemSets: false };
+      w.mayhemAssistEnabled = (key) => Boolean(switches.enabled && switches[key]);
+      w.fetch = async (url) => {
+        if (String(url).startsWith('/api/mayhem/champ-select-insight')) return createJsonResponse(sampleInsightPayload(), 200);
+        if (String(url).startsWith('/api/mayhem/styles')) return createJsonResponse(sampleStylesPayload(), 200);
+        throw new Error(`unexpected ${url}`);
+      };
+
+      const state = {
+        section: 'live',
+        recommendationTab: 'build',
+        recommendationTabTouched: true,
+        liveRecommendations: new Map(),
+        liveRecommendationFailures: new Map(),
+        live: sampleChampSelectLiveData(),
+        historyFilterCatalog: {
+          champions: [238, 89, 145, 63, 875, 103, 86, 99, 45].map((id) => ({ id, nameZh: `英雄名${id}` })),
+        },
+      };
+      const nodes = { liveContent: d.getElementById('live-content') };
+      const deps = {
+        window: w,
+        document: d,
+        state,
+        nodes,
+        escapeHTML: w.deepLegendsRuntime.escapeHTML,
+        liveRecommendationTarget: () => ({ key: '145:KIWI:12', championId: 145, gameId: 9001 }),
+        liveRecommendationsFor: () => ({ hero: { id: 145 }, build: { ok: true } }),
+        liveAugmentRecommendationSource: () => 'hextech',
+        recommendationCapabilities: () => ({ hasRunes: false, hasAugments: true, hasItemDepths: false }),
+        recommendationTabSpecs: () => [['build', '海克斯与出装'], ['insight', '详情']],
+        recommendationActiveTab: () => 'build',
+        recommendationPanelBusy: () => false,
+        liveRecommendationFlightActive: () => false,
+        selectedRuneRecommendation: () => null,
+        renderLiveInsights: () => '<div class="live-teams"></div>',
+        renderLaneMatchupCard: () => '',
+        renderRecommendationDataNotices: () => '',
+        renderLiveAugmentRecommendations: () => '<section class="live-augment-recommendations is-hextech"></section>',
+        renderBuildRecommendation: () => '<section class="build-recommendation is-mayhem-build"></section>',
+        renderChampionRecommendationHeader: () => '<header class="champion-recommendation-header"></header>',
+        recommendationEmptyPanel: (t) => `<strong>${t}</strong>`,
+        ensureLiveRecommendationForRender: () => {},
+        recordLiveRecommendationRender: () => {},
+        recordLiveRenderRebuild: () => {},
+        bindLiveContent: () => {},
+        bindLivePanelScope: () => {},
+        prepareImages: () => {},
+        captureLiveScroll: () => [],
+        restoreLiveScroll: () => {},
+        patchLiveRosterPanel: () => false,
+      };
+      const fns = compile(
+        gameplaySource,
+        ['renderRecommendationArea', 'liveBodyChrome', 'stampLiveRows', 'preserveLiveImages', 'updateLivePanels', 'applyRenderedMetricStyles'],
+        deps,
+      );
+      const renderLive = () => {
+        if (state.section !== 'live') return;
+        const markup = fns.renderRecommendationArea(state.live);
+        if (nodes.liveContent._recommendationMarkup === markup && nodes.liveContent.querySelector('[data-live-body]')) return;
+        if (fns.updateLivePanels(markup)) {
+          nodes.liveContent._recommendationMarkup = markup;
+          return;
+        }
+        nodes.liveContent._recommendationMarkup = markup;
+        nodes.liveContent.innerHTML = `<div data-live-body>${markup}</div>`;
+        fns.stampLiveRows(nodes.liveContent);
+        fns.applyRenderedMetricStyles(nodes.liveContent);
+      };
+      w.deepLegendsGameAutoConfig = {
+        state,
+        nodes,
+        escapeHTML: w.deepLegendsRuntime.escapeHTML,
+        iconFigure: (kind, id, label, size = '') => `<span class="game-icon is-${size}" data-icon="${kind}:${id}">${label}</span>`,
+        renderItemIcon: (id) => `<span class="item-option-button" data-item="${id}"></span>`,
+        renderLive,
+      };
+      w.deepLegendsSections = { register: () => {}, loadStyle: async () => {}, load: async () => {} };
+
+      w.eval(mayhemLiveSource);
+      w.eval(mayhemChampSelectSource);
+      renderLive();
+      await flushMicrotasks();
+
+      const build_panel = d.querySelector('#recommendation-panel-build');
+      assert.equal(d.querySelectorAll('[data-mayhem-cs-styles] .mayhem-style-card').length, 2);
+      assert.ok(d.querySelector('[data-mayhem-styles]'));
+
+      // 切到设置页关闭 liveStyles：DOM 兜底移除选人洞察流派与独立流派区，并清除宿主缓存
+      state.section = 'settings';
+      switches.liveStyles = false;
+      w.dispatchEvent(new w.CustomEvent('deep-legends:mayhem-assist-changed', { detail: { ...switches } }));
+      assert.equal(d.querySelector('[data-mayhem-cs-styles]'), null, '设置页关闭 liveStyles 后应立即移除选人洞察流派');
+      assert.equal(d.querySelector('[data-mayhem-styles]'), null, '设置页关闭 liveStyles 后应立即移除独立流派区');
+      assert.equal(build_panel._livePanelMarkup, undefined);
+      assert.equal(nodes.liveContent._recommendationMarkup, undefined);
+
+      // 切回对局页：选人洞察保持存在，且完全不含海克斯流派
+      state.section = 'live';
+      renderLive();
+      await flushMicrotasks();
+      assert.ok(d.querySelector('[data-mayhem-champ-select]'));
+      assert.equal(d.querySelector('[data-mayhem-cs-styles]'), null);
+      assert.equal(d.querySelector('[data-mayhem-styles]'), null);
+
+      // 再次切去设置页打开 liveStyles 并切回对局页：两处海克斯流派均恢复
+      state.section = 'settings';
+      switches.liveStyles = true;
+      w.dispatchEvent(new w.CustomEvent('deep-legends:mayhem-assist-changed', { detail: { ...switches } }));
+      state.section = 'live';
+      renderLive();
+      await flushMicrotasks();
+      assert.equal(d.querySelectorAll('[data-mayhem-cs-styles] .mayhem-style-card').length, 2, '重开 liveStyles 切回对局页后选人洞察流派应恢复');
+      assert.ok(d.querySelector('[data-mayhem-styles]'), '重开 liveStyles 切回对局页后独立流派区应恢复');
+    } finally {
+      w.dispatchEvent(new w.Event('deep-legends:dispose'));
+      dom.window.close();
+    }
   }
 });

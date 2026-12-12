@@ -188,7 +188,8 @@ func (a *app) recordGameflowClientObservations(request clientDiagnosticRequest) 
 			return false
 		}
 		switch observation.Reason {
-		case "received", "invalidate", "stale-response":
+		// 允许前端上报 poll-failed（轮询未就绪/失败），避免触发 400 并连带丢弃同批观测。
+		case "received", "invalidate", "stale-response", "poll-failed":
 		default:
 			return false
 		}

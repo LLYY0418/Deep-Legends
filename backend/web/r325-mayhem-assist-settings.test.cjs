@@ -241,3 +241,177 @@ test("R325-T2 旧配置回退默认值、SSE 推送同步与保存失败回滚",
     h.close();
   }
 });
+
+test("R327-P2 「推荐」标记与流派契合提示在双入口 HTML 中缩进为海克斯推荐卡片的下级，且具备缩进样式与零说明文案", () => {
+  const { JSDOM } = require("../../desktop/node_modules/jsdom");
+  const css = fs.readFileSync(path.join(__dirname, "settings-preferences.css"), "utf8");
+  assert.match(css, /\.mayhem-assist-subchildren\s*\{[^}]*margin:\s*0 0 4px 22px[^}]*padding-left:\s*14px[^}]*border-left:/s, "settings-preferences.css 必须提供下级开关缩进与引导竖线样式");
+
+  for (const rel of ["index.html", path.join("default", "index.html")]) {
+    const html = fs.readFileSync(path.join(__dirname, rel), "utf8");
+    const dom = new JSDOM(html);
+    try {
+      const d = dom.window.document;
+      const panel = d.getElementById("settings-mayhem-panel");
+      assert.ok(panel, `${rel}: 缺少 settings-mayhem-panel`);
+      assert.equal(panel.querySelectorAll("p").length, 0, `${rel}: 不得新增说明性段落`);
+
+      const cards_row = panel.querySelector('[data-mayhem-assist-row="augmentCards"]');
+      assert.ok(cards_row, `${rel}: 缺少 augmentCards 行`);
+      const sub_group = cards_row.nextElementSibling;
+      assert.ok(sub_group && sub_group.classList.contains("mayhem-assist-subchildren"), `${rel}: augmentCards 下方应紧跟 .mayhem-assist-subchildren 容器`);
+
+      const sub_rows = [...sub_group.querySelectorAll("[data-mayhem-assist-row]")];
+      assert.deepEqual(
+        sub_rows.map((row) => row.dataset.mayhemAssistRow),
+        ["recommendBadge", "styleFitHint"],
+        `${rel}: 下级容器内应依次包含 recommendBadge 与 styleFitHint`,
+      );
+      for (const row of sub_rows) {
+        assert.equal(row.dataset.mayhemAssistParent, "augmentCards", `${rel}: ${row.dataset.mayhemAssistRow} 必须声明上级 augmentCards`);
+      }
+    } finally {
+      dom.window.close();
+    }
+  }
+});
+
+test("R327-P2 关闭海克斯推荐卡片时禁用两个下级开关并保留原值，重开后恢复可操作，且兼容初始关闭、总开关嵌套、SSE 与失败回滚", async () => {
+  const h = setupSettingsHarness();
+  try {
+    await h.ready();
+    h.get("settings-tab-mayhem").click();
+    h.get("setting-mayhem-master-row").querySelector("h3").click();
+
+    const master_input = h.get("setting-mayhem-enabled");
+    const cards_input = h.get("setting-mayhem-augment-cards");
+    const badge_input = h.get("setting-mayhem-recommend-badge");
+    const fit_input = h.get("setting-mayhem-style-fit-hint");
+    const live_styles_input = h.get("setting-mayhem-live-styles");
+    const children = h.get("setting-mayhem-children");
+    const badge_row = children.querySelector('[data-mayhem-assist-row="recommendBadge"]');
+    const fit_row = children.querySelector('[data-mayhem-assist-row="styleFitHint"]');
+    const live_styles_row = children.querySelector('[data-mayhem-assist-row="liveStyles"]');
+
+    // 先把「推荐」标记改为关闭、保持「流派契合提示」为开启，形成不对称原值。
+    badge_input.click();
+    await tick();
+    await tick();
+    assert.equal(badge_input.checked, false);
+    assert.equal(fit_input.checked, true);
+    assert.equal(h.saved.mayhemAssist.recommendBadge, false);
+    assert.equal(h.saved.mayhemAssist.styleFitHint, true);
+
+    // 1. 关闭父开关「海克斯推荐卡片」：两下级开关禁用变灰且原值不丢，其他同级开关仍可用。
+    cards_input.click();
+    await tick();
+    await tick();
+    assert.equal(cards_input.checked, false);
+    assert.equal(badge_row.classList.contains("is-disabled"), true, "父开关关闭时 recommendBadge 应置灰");
+    assert.equal(fit_row.classList.contains("is-disabled"), true, "父开关关闭时 styleFitHint 应置灰");
+    assert.equal(badge_input.disabled, true, "父开关关闭时 recommendBadge 应禁用");
+    assert.equal(fit_input.disabled, true, "父开关关闭时 styleFitHint 应禁用");
+    assert.equal(badge_input.checked, false, "禁用时必须保留 recommendBadge 原值 false");
+    assert.equal(fit_input.checked, true, "禁用时必须保留 styleFitHint 原值 true");
+    assert.equal(h.saved.mayhemAssist.recommendBadge, false, "关闭父开关不得改写服务端 recommendBadge");
+    assert.equal(h.saved.mayhemAssist.styleFitHint, true, "关闭父开关不得改写服务端 styleFitHint");
+    assert.equal(live_styles_row.classList.contains("is-disabled"), false, "其他同级开关不应受影响");
+    assert.equal(live_styles_input.disabled, false, "其他同级开关应保持可操作");
+
+    // 禁用期间点击下级开关无效，不发保存请求也不改变值。
+    const post_count_before = h.posts.length;
+    badge_input.click();
+    fit_input.click();
+    await tick();
+    await tick();
+    assert.equal(h.posts.length, post_count_before, "禁用状态下点击下级开关不得触发保存");
+    assert.equal(badge_input.checked, false);
+    assert.equal(fit_input.checked, true);
+
+    // 2. 在父开关关闭状态下切换总开关关→开：两下级仍保持禁用且保留原值，父开关与其他同级恢复可操作。
+    master_input.click();
+    await tick();
+    await tick();
+    assert.equal(cards_input.disabled, true);
+    assert.equal(badge_input.disabled, true);
+    assert.equal(fit_input.disabled, true);
+    assert.equal(live_styles_input.disabled, true);
+
+    master_input.click();
+    await tick();
+    await tick();
+    assert.equal(cards_input.disabled, false);
+    assert.equal(cards_input.checked, false);
+    assert.equal(live_styles_input.disabled, false);
+    assert.equal(badge_row.classList.contains("is-disabled"), true, "总开关重开但父开关仍关时，recommendBadge 应继续禁用");
+    assert.equal(fit_row.classList.contains("is-disabled"), true, "总开关重开但父开关仍关时，styleFitHint 应继续禁用");
+    assert.equal(badge_input.disabled, true);
+    assert.equal(fit_input.disabled, true);
+    assert.equal(badge_input.checked, false);
+    assert.equal(fit_input.checked, true);
+
+    // 3. 重新打开父开关失败时回滚：两下级继续保持禁用。
+    h.setFailNextSave(true);
+    cards_input.click();
+    await tick();
+    await tick();
+    assert.equal(cards_input.checked, false);
+    assert.equal(badge_input.disabled, true);
+    assert.equal(fit_input.disabled, true);
+
+    // 4. 成功重新打开父开关：两下级解除禁用并保留原值，可继续切换。
+    cards_input.click();
+    await tick();
+    await tick();
+    assert.equal(cards_input.checked, true);
+    assert.equal(badge_row.classList.contains("is-disabled"), false);
+    assert.equal(fit_row.classList.contains("is-disabled"), false);
+    assert.equal(badge_input.disabled, false);
+    assert.equal(fit_input.disabled, false);
+    assert.equal(badge_input.checked, false, "重开父开关后 recommendBadge 原值应保留");
+    assert.equal(fit_input.checked, true, "重开父开关后 styleFitHint 原值应保留");
+
+    fit_input.click();
+    await tick();
+    await tick();
+    assert.equal(fit_input.checked, false, "重开父开关后应可继续切换下级开关");
+    assert.equal(h.saved.mayhemAssist.styleFitHint, false);
+
+    // 5. SSE 推送 augmentCards=false 时两下级实时进入禁用态且保留原值。
+    h.streams[0].onmessage({
+      data: JSON.stringify({
+        type: "mayhem-assist-changed",
+        mayhemAssist: { ...DEFAULT_MAYHEM, enabled: true, augmentCards: false, recommendBadge: false, styleFitHint: true },
+      }),
+    });
+    assert.equal(badge_row.classList.contains("is-disabled"), true);
+    assert.equal(fit_row.classList.contains("is-disabled"), true);
+    assert.equal(badge_input.disabled, true);
+    assert.equal(fit_input.disabled, true);
+    assert.equal(badge_input.checked, false);
+    assert.equal(fit_input.checked, true);
+  } finally {
+    h.close();
+  }
+
+  // 6. 初始配置即为 augmentCards=false 时，首次加载即禁用两下级且保留原值。
+  const h_init = setupSettingsHarness({
+    initialMayhem: { ...DEFAULT_MAYHEM, enabled: true, augmentCards: false, recommendBadge: false, styleFitHint: true },
+  });
+  try {
+    await h_init.ready();
+    const children = h_init.get("setting-mayhem-children");
+    const badge_row = children.querySelector('[data-mayhem-assist-row="recommendBadge"]');
+    const fit_row = children.querySelector('[data-mayhem-assist-row="styleFitHint"]');
+    assert.equal(h_init.get("setting-mayhem-augment-cards").checked, false);
+    assert.equal(h_init.get("setting-mayhem-augment-cards").disabled, false);
+    assert.equal(badge_row.classList.contains("is-disabled"), true);
+    assert.equal(fit_row.classList.contains("is-disabled"), true);
+    assert.equal(h_init.get("setting-mayhem-recommend-badge").disabled, true);
+    assert.equal(h_init.get("setting-mayhem-style-fit-hint").disabled, true);
+    assert.equal(h_init.get("setting-mayhem-recommend-badge").checked, false);
+    assert.equal(h_init.get("setting-mayhem-style-fit-hint").checked, true);
+  } finally {
+    h_init.close();
+  }
+});

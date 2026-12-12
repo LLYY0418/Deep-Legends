@@ -190,7 +190,9 @@
         mayhemMasterInput.checked=current.enabled;
         mayhemMasterInput.disabled=mayhemBusy;
         for(const row of mayhemChildRows){
-          const key=row.dataset.mayhemAssistRow,input=row.querySelector("input[data-mayhem-assist-key]"),disabled=!current.enabled;
+          const key=row.dataset.mayhemAssistRow,parent_key=row.dataset.mayhemAssistParent,input=row.querySelector("input[data-mayhem-assist-key]");
+          // 父开关（总开关或直属上级开关）关闭时禁用当前行，保留已存勾选态，重开后恢复可操作。
+          const disabled=!current.enabled || (parent_key ? !current[parent_key] : false);
           row.classList.toggle("is-disabled",disabled);
           if(input){input.checked=Boolean(current[key]);input.disabled=mayhemBusy||disabled;}
         }

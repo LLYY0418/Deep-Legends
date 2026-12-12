@@ -234,4 +234,7 @@ main.shell:has(> #settings-panel:not([hidden])) { padding-right: calc(46px - var
 .mayhem-assist-children .mayhem-assist-group { margin: 0; padding: 12px 0 2px; color: var(--muted); font-size: 11.5px; font-weight: 700; letter-spacing: .8px; }
 .mayhem-assist-children .setting-card { min-height: 54px; padding: 10px 0; }
 .mayhem-assist-children .mayhem-assist-group + .setting-card { border-top: 0; }
+.mayhem-assist-children .setting-card.is-disabled .toggle-control,
 .mayhem-assist-children .setting-card.is-disabled .toggle-control input { cursor: not-allowed; }
+.mayhem-assist-subchildren { display: grid; margin: 0 0 4px 22px; padding-left: 14px; border-left: 1px solid var(--line); }
+.mayhem-assist-subchildren .setting-card { min-height: 48px; }

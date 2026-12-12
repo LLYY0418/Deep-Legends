@@ -6100,7 +6100,7 @@
   async function ensureFastClientRecommendation(data) {
     if (data?.phase !== "ChampSelect") return;
     const target = liveRecommendationTarget(data);
-    if (!target) return;
+    if (!target || !target.clientPosition?.trim() || target.clientPosition.toLowerCase().trim() === "other") return;
     const cache = state.clientRuneCache ||= new Map(), flights = state.clientRuneFlights ||= new Map(), failures = state.clientRuneFailures ||= new Map();
     if (cache.has(target.key)) { if (liveRecommendationTarget(state.live)?.key === target.key) state.live.clientRecommendation = cache.get(target.key); noteChampSelectReady("client_ready", liveRecommendationTarget(state.live)?.key === target.key); return; }
     if (flights.has(target.key) || failures.has(target.key) && Date.now() - failures.get(target.key) < 60000) return;
@@ -6417,27 +6417,19 @@
         clearedRecommendations: state.liveRecommendations?.size || 0 }),
     }).catch(() => {});
     state.champSelectLite = null;
-    state.champSelectReadyVersions?.clear();
-    state.clientRuneCache?.clear();
-    state.clientRuneFlights?.clear();
-    state.clientRuneFailures?.clear();
     state.liveRecommendationScopeGameId = 0;
     state.liveRecommendationRenderPhase = "";
     const recommendationTab = state.recommendationTab;
     const recommendationTabTouched = state.recommendationTabTouched;
     const runeSourceTab = state.runeSourceTab;
     state.liveGameGeneration = Number(state.liveGameGeneration || 0) + 1;
-    for (const key of state.liveRecommendationFlights?.keys?.() || []) state.controllers?.get?.(`live-recommendations:${key}`)?.abort?.();
-    for (const key of state.specialistRuneFlights?.keys?.() || []) state.controllers?.get?.(`live-specialist-runes:${key}`)?.abort?.();
+    for (const [k, c] of state.controllers || []) if (k.startsWith("live-") || k.startsWith("lane-pair:")) c?.abort?.();
+    for (const e of state.liveRecommendationSupplementFlights?.values?.() || []) clearTimeout(e?.timer);
     clearRuneStarterRetries();
     state.laneMatchupUnavailableCount = 0;
-    for (const key of state.laneMatchupPairs?.keys?.() || []) state.controllers?.get?.(`lane-pair:${key}`)?.abort?.();
     for (const [key, entry] of state.laneMatchupLanes || []) if (entry.status === "pending") { state.controllers?.get?.(entry.controllerKey)?.abort?.(); state.laneMatchupLanes.delete(key); }
-    for (const key of state.runeStarterRequests?.keys?.() || []) state.controllers?.get?.(`live-rune-starters:${key}`)?.abort?.();
-    state.runeStarterRequests?.clear?.();
     clearTimeout(state.proRuneTimer);
-    for (const key of state.proRuneFlights?.keys?.() || []) state.controllers?.get?.(`live-pro-runes:${key}`)?.abort?.();
-    for (const collection of [state.liveRecommendationScopes, state.liveRecommendationSpells, state.proRunes, state.proRuneFlights, state.liveRecommendations, state.liveRecommendationTraces, state.specialistRunes, state.liveRecommendationFailures, state.liveRecommendationFlights, state.specialistRuneFailures, state.specialistRuneFlights, state.specialistRuneFlightTokens, state.livePositionOverride, state.liveRecommendationSkipDiagnostics, state.specialistRuneSkipDiagnostics, state.liveRosterRenderDiagnostics, state.specialistPlayerTabs, state.liveRecommendationRosters, state.laneMatchupCandidates, state.laneMatchupPairs, state.laneMatchupCardDiagnostics, state.laneMatchupDiagnosticSkips]) collection?.clear?.();
+    for (const collection of [state.champSelectReadyVersions, state.clientRuneCache, state.clientRuneFlights, state.clientRuneFailures, state.runeStarterRequests, state.liveRecommendationScopes, state.liveRecommendationSpells, state.proRunes, state.proRuneFlights, state.liveRecommendations, state.liveRecommendationTraces, state.specialistRunes, state.liveRecommendationFailures, state.liveRecommendationFlights, state.liveRecommendationSupplementFlights, state.specialistRuneFailures, state.specialistRuneFlights, state.specialistRuneFlightTokens, state.livePositionOverride, state.liveRecommendationSkipDiagnostics, state.specialistRuneSkipDiagnostics, state.liveRosterRenderDiagnostics, state.specialistPlayerTabs, state.liveRecommendationRosters, state.laneMatchupCandidates, state.laneMatchupPairs, state.laneMatchupCardDiagnostics, state.laneMatchupDiagnosticSkips]) collection?.clear?.();
     state.recommendationTab = "runes";
     state.recommendationTabTouched = false;
     state.runeSourceTab = "opgg";
@@ -6687,16 +6679,21 @@
     const targetKey = target.key;
     const roster = liveRecommendationRoster(data);
     const rosterSignature = String(roster?.signature || "");
-    if (data?.recommendations) { if (hasUsableLiveRecommendations(data.recommendations)) noteChampSelectReady("build_ready", liveRecommendationTarget(state.live)?.key === targetKey); recordLiveRecommendationSkip("has-payload", target, data); return; }
-    if (!refresh && state.liveRecommendations.has(targetKey) && (!rosterSignature || state.liveRecommendationRosters?.get?.(targetKey) === rosterSignature)) { noteChampSelectReady("build_ready", liveRecommendationTarget(state.live)?.key === targetKey); recordLiveRecommendationSkip("cached", target, data); return; }
+    const curGen = () => Number(state.liveGameGeneration || 0);
+    const isCurrent = () => liveRecommendationTarget(state.live)?.key === targetKey;
+    if (data?.recommendations) { if (hasUsableLiveRecommendations(data.recommendations)) noteChampSelectReady("build_ready", isCurrent()); recordLiveRecommendationSkip("has-payload", target, data); return; }
+    const kickSupp=(q,g)=>{const r=()=>globalThis.deepLegendsSpecialistRunes?.supplementRecommendation?.(target,q,g,{state,api,target:liveRecommendationTarget,render:renderLive});void(globalThis.deepLegendsSpecialistRunes?.supplementRecommendation?r():globalThis.deepLegendsSections?.load?.("live-specialist-runes")?.then(r)?.catch(()=>{const p=!state.destroyed&&g===curGen()&&state.liveRecommendations.get(targetKey);if(p?.detailsPending){p.detailsPending=false;if(p.build?.itemChainStatus==="pending")p.build.itemChainStatus="unavailable";if(isCurrent())renderLive("recommendation");}}));};
+    const cached=state.liveRecommendations.get(targetKey);
+    if (!refresh && cached && (!rosterSignature || state.liveRecommendationRosters?.get?.(targetKey) === rosterSignature)) { if (cached.detailsPending) kickSupp(null, curGen()); noteChampSelectReady("build_ready", isCurrent()); recordLiveRecommendationSkip("cached", target, data); return; }
     if (liveRecommendationFlightActive(targetKey)) { recordLiveRecommendationSkip("in-flight", target, data); return; }
     const failedAt = Number(state.liveRecommendationFailures.get(targetKey) || 0);
     if (failedAt > 0 && Date.now() - failedAt < 60_000) { recordLiveRecommendationSkip("backoff", target, data); return; }
-    const gameGeneration = Number(state.liveGameGeneration || 0);
+    if (refresh) globalThis.deepLegendsSpecialistRunes?.cancelAll?.(state, targetKey);
+    const gameGeneration = curGen();
     const traceId = newLiveRecommendationTraceId();
     state.liveRecommendationTraces.set(targetKey, traceId);
     state.liveRecommendationFlights.set(targetKey, Date.now());
-    if (liveRecommendationTarget(state.live)?.key === targetKey) renderLive("recommendation");
+    if (isCurrent()) renderLive("recommendation");
 		const query = new URLSearchParams({
 		  championId: String(target.championId), position: target.position,
 		  queueId: String(target.queueId), gameMode: target.gameMode, mapId: String(target.mapId), tier: target.tier,
@@ -6715,10 +6712,10 @@
       const request = api(`/api/gameplay/recommendations?${query}`, target.self?.championLocked ? {} : { priority: "low" }, `live-recommendations:${targetKey}`, 20000);
       void ensureSpecialistRunes(data);
       const response = await request;
-      if (gameGeneration !== Number(state.liveGameGeneration || 0)) return;
+      if (gameGeneration !== curGen()) return;
       if (!hasUsableLiveRecommendations(response?.recommendations)) throw new Error("推荐数据不完整");
       const recommendations = response.recommendations;
-      if(recommendations.arenaPending)setTimeout(()=>{if(gameGeneration===Number(state.liveGameGeneration||0)&&liveRecommendationTarget(state.live)?.key===targetKey)void ensureLiveRecommendations(state.live,true);},1000);
+      if(recommendations.arenaPending)setTimeout(()=>{if(gameGeneration===curGen()&&isCurrent())void ensureLiveRecommendations(state.live,true);},1000);
       recommendations.traceId = recommendations.traceId || traceId;
       recommendations.recommendationKey = recommendations.recommendationKey || targetKey;
       state.liveRecommendations.set(targetKey, recommendations);
@@ -6727,36 +6724,34 @@
         gameMode: target.gameMode, mapId: target.mapId, tier: target.tier, at: Date.now(),
       });
       if (rosterSignature) state.liveRecommendationRosters?.set?.(targetKey, rosterSignature);
-      noteChampSelectReady("build_ready", liveRecommendationTarget(state.live)?.key === targetKey);
+      noteChampSelectReady("build_ready", isCurrent());
       state.liveRecommendationFailures.delete(targetKey);
-      recordItemSetClientDiagnostic("live_recommendations_client", "received", {
+      const diagPayload = {
         ...target, traceId: recommendations.traceId, recommendationKey: recommendations.recommendationKey,
         requestedPosition: recommendations.requestedPosition || target.position, resolvedPosition: recommendations.resolvedPosition,
         positionSource: recommendations.positionSource, position: recommendations.build?.position || recommendations.resolvedPosition,
-      });
+      };
+      recordItemSetClientDiagnostic("live_recommendations_client", "received", diagPayload);
       ensurePerks();
       ensureItems();
       ensureSummonerSpells();
 	  ensureSpecialistRunes(state.live);
-      if (liveRecommendationTarget(state.live)?.key === targetKey) {
+      if (isCurrent()) {
         renderLive("recommendation");
         if(recommendations.arenaTiming)window.reportFlowDiagnostic?.("arena_recommendation_timing","rendered",{...recommendations.arenaTiming,rendered_at:recommendations.arenaTimingOriginMs?Math.max(0,Date.now()-recommendations.arenaTimingOriginMs):recommendations.arenaTiming.rendered_at});
-        recordItemSetClientDiagnostic("live_recommendations_client", "rendered", {
-          ...target, traceId: recommendations.traceId, recommendationKey: recommendations.recommendationKey,
-          requestedPosition: recommendations.requestedPosition || target.position, resolvedPosition: recommendations.resolvedPosition,
-          positionSource: recommendations.positionSource, position: recommendations.build?.position || recommendations.resolvedPosition,
-        });
+        recordItemSetClientDiagnostic("live_recommendations_client", "rendered", diagPayload);
       }
+      if (recommendations.detailsPending) kickSupp(query, gameGeneration);
     } catch (error) {
-      if (gameGeneration === Number(state.liveGameGeneration || 0) && error.name !== "RequestCancelled") {
+      if (gameGeneration === curGen() && error.name !== "RequestCancelled") {
         state.liveRecommendationFailures.set(targetKey, Date.now());
         recordItemSetClientDiagnostic("live_recommendations_client", "failed", {
           ...target, traceId, recommendationKey: targetKey, requestedPosition: target.position,
         });
       }
     } finally {
-      if (gameGeneration === Number(state.liveGameGeneration || 0)) state.liveRecommendationFlights.delete(targetKey);
-      if (liveRecommendationTarget(state.live)?.key === targetKey) renderLive("recommendation");
+      if (gameGeneration === curGen()) state.liveRecommendationFlights.delete(targetKey);
+      if (isCurrent()) renderLive("recommendation");
     }
   }
 
@@ -6817,36 +6812,25 @@
     return runes.filter((rune) => !rune.playedAt || Number(rune.playedAt) > cutoff);
   }
 
+  let requestProRunes;
   async function ensureProRunes(data, force = false) {
-    const target = proRequestTarget(data);
-    if (!target || state.proRuneFlights.has(target.key)) return;
-    const cached = state.proRunes.get(target.key);
-    if (!force && cached && Date.now() - cached.receivedAt < (cached.preparing || cached.outcomesLoading ? 3000 : cached.reason ? 60000 : 300000)) { if (!cached.preparing && !cached.outcomesLoading && !cached.stale && !cached.reason) noteChampSelectReady("pros_ready", proRequestTarget(state.live)?.key === target.key); return; }
-    const generation = Number(state.liveGameGeneration || 0);
-    state.proRuneFlights.set(target.key, true);
-    try {
-      const query = new URLSearchParams({ championId: String(target.championId), position: target.position || "", ...(force ? { refresh: "1" } : {}) });
-      const response = await api(`/api/gameplay/pro-runes?${query}`, {}, `live-pro-runes:${target.key}`, 28000);
-      if (generation !== Number(state.liveGameGeneration || 0)) return;
-      if (!Array.isArray(response?.pros)) throw new Error("职业符文数据不完整");
-      retainRuneStarterItems(response.pros, cached?.pros);
-      if (!response.preparing && !response.outcomesLoading && !response.stale && !response.reason) noteChampSelectReady("pros_ready", proRequestTarget(state.live)?.key === target.key);
-      state.proRunes.set(target.key, { ...response, receivedAt: Date.now() });
-      if (response.pros.length) { ensurePerks(); ensureItems(); }
-    } catch (error) {
-      if (generation !== Number(state.liveGameGeneration || 0) || error.name === "RequestCancelled") return;
-      state.proRunes.set(target.key, { ...cached, pros: cached?.pros || [], stale: true, reason: "network-unavailable", receivedAt: Date.now() });
-    } finally {
-      if (generation === Number(state.liveGameGeneration || 0)) {
-        state.proRuneFlights.delete(target.key);
-        if (proRequestTarget(state.live)?.key === target.key) {
-          renderLive("rune");
-          clearTimeout(state.proRuneTimer);
-          const entry = state.proRunes.get(target.key);
-          state.proRuneTimer = setTimeout(() => { if (state.section === "live") void ensureProRunes(state.live); }, entry?.preparing || entry?.outcomesLoading ? 3200 : 300000);
-        }
+    // T30 deferred pro runes request
+    if (!requestProRunes) {
+      const target = proRequestTarget(data), g = Number(state.liveGameGeneration || 0);
+      if (!target || state.proRuneFlights.has(target.key)) return;
+      try {
+        if (!window.deepLegendsSpecialistRunes?.createPro) await window.deepLegendsSections.load("live-specialist-runes");
+        if (g !== Number(state.liveGameGeneration || 0) || Number(proRequestTarget(state.live)?.championId) !== Number(target.championId)) return;
+        requestProRunes ||= window.deepLegendsSpecialistRunes.createPro({ state, proRequestTarget, noteChampSelectReady, api, retainRuneStarterItems, ensurePerks, ensureItems, renderLive });
+      } catch (_) {
+        if (g !== Number(state.liveGameGeneration || 0)) return;
+        const cached = state.proRunes.get(target.key);
+        state.proRunes.set(target.key, { ...cached, pros: cached?.pros || [], stale: true, reason: "network-unavailable", receivedAt: Date.now() });
+        if (proRequestTarget(state.live)?.key === target.key) renderLive("rune");
+        return;
       }
     }
+    return requestProRunes(data, force);
   }
 
   let requestSpecialistRunes;
@@ -8066,7 +8050,7 @@
 	}).sort((left, right) => right.displayRoleRate - left.displayRoleRate || (Number(right.play) || 0) - (Number(left.play) || 0));
     const resolvedPosition = livePositionValue(target?.positionOverride || payload.resolvedPosition || target?.position || self?.position);
     const positionCopy = positionLabel(livePositionDisplay(resolvedPosition));
-    const emptyMatchups = `<span class="muted matchups-empty" data-tooltip="${escapeHTML(`OP.GG 没有「${self?.championName || "该英雄"} · ${positionCopy}」的对线样本，通常是这个位置太冷门。换到常用位置就会有数据。`)}" data-tooltip-size="compact">该位置暂无对线样本</span>`;
+    const emptyMatchups = `<span class="muted matchups-empty"${payload.detailsPending ? ` role="status">正在补充对线数据…` : ` data-tooltip="${escapeHTML(`OP.GG 没有「${self?.championName || "该英雄"} · ${positionCopy}」的对线样本，通常是这个位置太冷门。换到常用位置就会有数据。`)}" data-tooltip-size="compact">该位置暂无对线样本`}</span>`;
     const matchups = (items, tone) => {
       const values = (items || []).slice(0, 3);
       if (!values.length) return emptyMatchups;
@@ -8461,12 +8445,12 @@
 	// 海斗/斗魂的海克斯局不支持写入客户端装备方案。
 	    const action = capabilities.hasAugments ? "" : `<footer class="recommendation-action item-set-action"><div><strong>游戏装备方案</strong><span>${itemSet.blocks.length ? `${itemSet.blocks.length} 个推荐分组` : "当前没有可应用的装备推荐"}</span></div><button class="button button-primary apply-item-set" type="button" data-apply-item-set ${canApply ? "" : "disabled"}>${data?.phase === "ChampSelect" ? "应用装备方案" : "仅英雄选择阶段可应用"}</button></footer>`;
     const chainStatus = String(build.itemChainStatus || "");
-    const hasChainStatus = chainStatus === "ready" || chainStatus === "unavailable";
+    const hasChainStatus = chainStatus === "ready" || chainStatus === "unavailable" || chainStatus === "pending";
     const depthGroups = capabilities.hasItemDepths ? [["第四件", fourthOptions, Number(build.fourthSample) || 0], ["第五件", fifthOptions, Number(build.fifthSample) || 0], ["第六件", sixthOptions, Number(build.sixthSample) || 0]]
       // 第六件无样本时隐藏；第四/第五件保留空态。
       .filter(([label, options]) => (label === "第六件" ? options.length > 0 : hasChainStatus || options.length))
       .map(([label, options, sample]) => {
-        const empty = chainStatus === "unavailable" ? `${label}推荐暂不可用，稍后重试` : "该阶段暂无可用样本";
+        const empty = chainStatus === "pending" ? `正在补充${label}推荐…` : chainStatus === "unavailable" ? `${label}推荐暂不可用，稍后重试` : "该阶段暂无可用样本";
         return `<section><h4><span>${label}</span></h4>${optionList(options, "item", empty, renderDepthStats)}</section>`;
       }) : [];
     const arenaOptionList = (options, kind, emptyCopy) => options.length
@@ -10049,6 +10033,7 @@
   });
   function disposeGameplay() {
     globalThis.deepLegendsHistoryRecovery?.cancelAll();
+    globalThis.deepLegendsSpecialistRunes?.cancelAll?.(state);
     state.destroyed = true;
     for (const tab of [...state.tabs, ...state.overlay]) {
       if(globalThis.deepLegendsHistoryFilters)cancelAdvancedMatchSearch(tab);

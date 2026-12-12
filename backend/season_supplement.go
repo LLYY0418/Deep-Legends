@@ -3,13 +3,122 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"sync"
 	"time"
+	"weak"
 )
 
-var seasonSupplementFlights sync.Map
+// isSeasonSupplementUnsupported 判断 LCU 错误是否明确表示当前端点不受支持（如国服无 career-stats 接口返回 404），
+// 这类确定性不支持不视为临时失败，避免清掉会话锁引发反复撞 404。
+func isSeasonSupplementUnsupported(err error) bool {
+	var httpErr *LCUHTTPError
+	if !errors.As(err, &httpErr) {
+		return false
+	}
+	return httpErr.StatusCode == http.StatusNotFound ||
+		httpErr.StatusCode == http.StatusMethodNotAllowed ||
+		httpErr.StatusCode == http.StatusNotImplemented
+}
+
+type seasonSupplementClientFlights struct {
+	client  weak.Pointer[LCUClient]
+	baseURL string
+	port    int
+	flights map[string]bool
+}
+
+// 按客户端连接弱引用保存赛季补充的进行中/已完成标记，随 *LCUClient 断开与 GC 自动释放，
+// 避免全局 %p 键在 GC 复用内存地址时触发 ABA 误跳过或永久驻留。
+var seasonSupplementFlights struct {
+	mu      sync.Mutex
+	entries []*seasonSupplementClientFlights
+}
+
+func seasonSupplementClientIdentity(client *LCUClient) (string, int) {
+	client.mu.RLock()
+	baseURL, port := client.baseURL, client.port
+	client.mu.RUnlock()
+	return baseURL, port
+}
+
+func pruneSeasonSupplementFlightsLocked() {
+	kept := seasonSupplementFlights.entries[:0]
+	for _, entry := range seasonSupplementFlights.entries {
+		if entry.client.Value() == nil || len(entry.flights) == 0 {
+			continue
+		}
+		kept = append(kept, entry)
+	}
+	seasonSupplementFlights.entries = kept
+}
+
+func acquireSeasonSupplementFlight(client *LCUClient, key string) bool {
+	if client == nil {
+		return false
+	}
+	baseURL, port := seasonSupplementClientIdentity(client)
+	seasonSupplementFlights.mu.Lock()
+	defer seasonSupplementFlights.mu.Unlock()
+	pruneSeasonSupplementFlightsLocked()
+	for _, entry := range seasonSupplementFlights.entries {
+		if entry.client.Value() == client {
+			if entry.baseURL != baseURL || entry.port != port {
+				// 同一客户端实例变更连接目标时重置旧标记。
+				entry.baseURL = baseURL
+				entry.port = port
+				entry.flights = map[string]bool{key: true}
+				return true
+			}
+			if entry.flights[key] {
+				return false
+			}
+			entry.flights[key] = true
+			return true
+		}
+	}
+	seasonSupplementFlights.entries = append(seasonSupplementFlights.entries, &seasonSupplementClientFlights{
+		client:  weak.Make(client),
+		baseURL: baseURL,
+		port:    port,
+		flights: map[string]bool{key: true},
+	})
+	return true
+}
+
+func releaseSeasonSupplementFlight(client *LCUClient, key string) {
+	if client == nil {
+		return
+	}
+	seasonSupplementFlights.mu.Lock()
+	defer seasonSupplementFlights.mu.Unlock()
+	for _, entry := range seasonSupplementFlights.entries {
+		if entry.client.Value() == client {
+			delete(entry.flights, key)
+			break
+		}
+	}
+	pruneSeasonSupplementFlightsLocked()
+}
+
+func hasSeasonSupplementFlight(client *LCUClient, key string) bool {
+	if client == nil {
+		return false
+	}
+	baseURL, port := seasonSupplementClientIdentity(client)
+	seasonSupplementFlights.mu.Lock()
+	defer seasonSupplementFlights.mu.Unlock()
+	pruneSeasonSupplementFlightsLocked()
+	for _, entry := range seasonSupplementFlights.entries {
+		if entry.client.Value() == client && entry.baseURL == baseURL && entry.port == port {
+			return entry.flights[key]
+		}
+	}
+	return false
+}
 
 // Career responses are accepted only as actual match-v5 games with a subject,
 // queue, game ID and timestamp. Aggregate career totals cannot invent games.
@@ -76,8 +185,8 @@ func (a *app) startSelfSeasonSupplement(client *LCUClient, reference gameplayRef
 	}
 	season, start := currentRankedSeason(time.Now())
 	hash := a.storage.accountHash(Summoner{PUUID: playerRef})
-	flightKey := fmt.Sprintf("%p|%s|%s", client, hash, season)
-	if _, loaded := seasonSupplementFlights.LoadOrStore(flightKey, true); loaded {
+	flightKey := hash + "|" + season
+	if !acquireSeasonSupplementFlight(client, flightKey) {
 		return
 	}
 	a.goSafe("season.selfSupplement", func() {
@@ -86,7 +195,7 @@ func (a *app) startSelfSeasonSupplement(client *LCUClient, reference gameplayRef
 		completed := false
 		defer func() {
 			if !completed {
-				seasonSupplementFlights.Delete(flightKey)
+				releaseSeasonSupplementFlight(client, flightKey)
 			}
 		}()
 		sameIdentity := func() bool {
@@ -97,7 +206,7 @@ func (a *app) startSelfSeasonSupplement(client *LCUClient, reference gameplayRef
 		failed := false
 		cache, err := a.storage.loadSeasonStats(seasonStatsSource, hash, season)
 		if err != nil || !cache.CappedByUpstream {
-			seasonSupplementFlights.Delete(flightKey)
+			releaseSeasonSupplementFlight(client, flightKey)
 			return
 		}
 		base := "/lol-career-stats/v1/summoner-games/" + url.PathEscape(playerRef)
@@ -120,7 +229,9 @@ func (a *app) startSelfSeasonSupplement(client *LCUClient, reference gameplayRef
 			if !sameIdentity() {
 				return
 			}
-			if err != nil {
+			// 404/405/501 仅豁免 career-stats（index < 3）；history-1000 遇到初期 404 仍视为失败以允许后续重试。
+			isCareer := index < 3
+			if err != nil && (!isCareer || !isSeasonSupplementUnsupported(err)) {
 				failed = true
 			}
 			infos := decodeSeasonSupplement(raw, playerRef)

@@ -429,7 +429,7 @@ func TestPrivacyListsEveryClientWrite(t *testing.T) {
 		}
 	}
 	writes := strings.Join(privacy.ExplicitWrites, "\n")
-	for _, expected := range []string{"头像", "旗帜", "不动表情", "符文", "装备方案", "英雄选择", "[DL] ", "页数已满", "复用或创建一页", "清理多余自建页", "不可编辑或不可删除页", "EndOfGame", "绝不删除其它符文页", "回放", "生涯背景", "个性签名", "头像框", "逐项领取", "客户端界面", "只读属性", "符号链接", "海斗流派装备方案", "切换为无边框", "General.WindowMode", "无边框"} {
+	for _, expected := range []string{"头像", "旗帜", "不动表情", "符文", "装备方案", "清空本应用写入的出装方案", "英雄选择", "[DL] ", "页数已满", "复用或创建一页", "清理多余自建页", "不可编辑或不可删除页", "EndOfGame", "绝不删除其它符文页", "回放", "生涯背景", "个性签名", "头像框", "逐项领取", "客户端界面", "只读属性", "符号链接", "海斗流派装备方案", "切换为无边框", "General.WindowMode", "无边框"} {
 		if !strings.Contains(writes, expected) {
 			t.Fatalf("privacy statement is missing %q: %s", expected, writes)
 		}

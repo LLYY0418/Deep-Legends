@@ -1,9 +1,11 @@
 "use strict";
-const TYPES=["Browser","Renderer","GPU","Utility"];
+// Electron 的渲染进程（主窗口与叠加窗）在 app.getAppMetrics() 中上报的 type 为 "Tab"，
+// 同时保留 "Renderer" 以兼容旧日志与历史测试夹具。
+const TYPES=["Browser","Renderer","Tab","GPU","Utility"];
 const bounded=n=>Number.isFinite(n)?Math.max(0,Math.min(1e9,n)):undefined;
 function normalizeProcessMetrics(raw={}) {
   const processes=[];
-  for(const row of (Array.isArray(raw.processes)?raw.processes:[]).slice(0,4)) {
+  for(const row of (Array.isArray(raw.processes)?raw.processes:[]).slice(0,TYPES.length)) {
     if(!TYPES.includes(row.type))continue;
     const cpu=bounded(row.cpu_percent),memory=bounded(row.working_set_mb);
     if(cpu===undefined||memory===undefined)continue;

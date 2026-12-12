@@ -176,8 +176,13 @@
     return `<img class="mayhem-ao-tb" src="/tier-icons/${icon}.svg" alt="${normalized}" decoding="async">`;
   }
 
-  // 根据视口或 DIP 回退矩形推算安全带可用 DIP 宽高，避免高 DPI 首帧隐藏态下误用物理像素导致放大溢出。
+  // 根据直传 DIP 安全带、视口尺寸或 DPI 比例推算安全带可用 DIP 宽高，避免预建隐藏窗或高 DPI 首帧再探测。
   function resolve_viewport_dip(root, payload, card_count) {
+    const direct_overlay_dip = normalize_rect(payload?.overlayRectDip);
+    if (direct_overlay_dip) {
+      return direct_overlay_dip;
+    }
+
     const win_w = Number(root.innerWidth) || 0;
     const win_h = Number(root.innerHeight) || 0;
     if (win_w > 0 && win_h > 0) {
@@ -188,14 +193,18 @@
     const game_phys = normalize_rect(payload?.gameRect);
     const client_dip = normalize_rect(payload?.clientRectDip);
 
-    // 若同时具备物理 gameRect 与 clientRectDip，优先使用其比值作为游戏窗所在显示器的真实 DPI 缩放。
-    let dpi_scale = Number(root.devicePixelRatio);
-    if (!Number.isFinite(dpi_scale) || dpi_scale <= 0) dpi_scale = 1;
-    if (game_phys && client_dip) {
+    // 优先使用直传 dpiScale，其次使用 gameRect/clientRectDip 比值，最后才回退 devicePixelRatio。
+    const direct_dpi = Number(payload?.dpiScale);
+    let dpi_scale = Number.isFinite(direct_dpi) && direct_dpi > 0 ? direct_dpi : 0;
+    if (!dpi_scale && game_phys && client_dip) {
       const derived = game_phys.w / client_dip.w;
       if (Number.isFinite(derived) && derived > 0) {
         dpi_scale = derived;
       }
+    }
+    if (!dpi_scale) {
+      const dpr = Number(root.devicePixelRatio);
+      dpi_scale = Number.isFinite(dpr) && dpr > 0 ? dpr : 1;
     }
 
     if (overlay_phys) {
@@ -247,16 +256,21 @@
     const games_num = Number(card.games) || 0;
     const has_enough_sample = Boolean(wr_num) && (games_num === 0 || games_num >= MIN_SAMPLE_GAMES);
     if (!has_enough_sample) {
-      return `<div class="mayhem-ao-slot" data-overlay-slot="${slot_index}" data-card-status="low-sample" data-augment-id="${Number(card.augmentId) || 0}"><div class="${base_cls} is-low-sample"><div class="mayhem-ao-main"><span class="mayhem-ao-tb mayhem-ao-tb-placeholder">—</span><div class="mayhem-ao-wr"><b class="mayhem-ao-wr-val">—</b><span class="mayhem-ao-wr-label">样本不足</span></div></div></div></div>`;
+      // R327 T32：醒目展示「!」+「样本不足」，仅当场次严格低于最低样本阈值时附加「仅 X 场」，严禁解释性文案。
+      const games_html = Number.isFinite(games_num) && games_num > 0 && games_num < MIN_SAMPLE_GAMES
+        ? `<span class="mayhem-ao-low-sample-games">仅 ${escape_html(format_games(games_num))} 场</span>`
+        : "";
+      return `<div class="mayhem-ao-slot" data-overlay-slot="${slot_index}" data-card-status="low-sample" data-augment-id="${Number(card.augmentId) || 0}"><div class="${base_cls} is-low-sample"><div class="mayhem-ao-main"><span class="mayhem-ao-tb mayhem-ao-tb-placeholder" aria-hidden="true">!</span><div class="mayhem-ao-wr"><b class="mayhem-ao-low-sample-title">样本不足</b>${games_html}</div></div></div></div>`;
     }
 
     const tier = normalize_tier(card.tier);
     const tier_cls = TIER_CLASS_MAP[tier] || "";
     const is_best = settings.recommendBadge && card.recommended === true;
     const rec_html = is_best ? `<span class="mayhem-ao-rec" data-overlay-recommended>${REC_STAR_SVG}<span>推荐</span></span>` : "";
-    const wr_label = Number.isInteger(round_num) && round_num >= 1 && round_num <= 4
-      ? `第 ${round_num} 轮胜率`
-      : "本轮胜率";
+    // 仅当后端下发有效分轮号 1..4 时显示分轮口径，否则（如退回全轮表 Round=0）显示总胜率与总排名。
+    const has_stage_round = Number.isInteger(round_num) && round_num >= 1 && round_num <= 4;
+    const wr_label = has_stage_round ? `第 ${round_num} 轮胜率` : "总胜率";
+    const rank_label = has_stage_round ? "本轮排名" : "总排名";
 
     const delta_info = format_delta_value(card.deltaWinRate);
     const delta_html = delta_info
@@ -290,7 +304,7 @@
     }
 
     const best_cls = is_best ? " is-best" : "";
-    return `<div class="mayhem-ao-slot" data-overlay-slot="${slot_index}" data-card-status="ready" data-augment-id="${Number(card.augmentId) || 0}"><div class="${base_cls}${best_cls}">${rec_html}<div class="mayhem-ao-main">${render_tier_badge(tier)}<div class="mayhem-ao-wr"><b class="mayhem-ao-wr-val ${tier_cls}">${escape_html(wr_num)}<small class="mayhem-ao-wr-unit">%</small></b><span class="mayhem-ao-wr-label">${wr_label}</span></div>${delta_html}</div><div class="mayhem-ao-stats"><div class="mayhem-ao-stat"><em class="mayhem-ao-stat-label">选取率</em><b class="mayhem-ao-stat-val mayhem-ao-stat-pick">${escape_html(pick_text)}</b></div><div class="mayhem-ao-stat"><em class="mayhem-ao-stat-label">本轮排名</em><b class="mayhem-ao-stat-val mayhem-ao-stat-rank">${rank_html}</b></div><div class="mayhem-ao-stat"><em class="mayhem-ao-stat-label">场次</em><b class="mayhem-ao-stat-val mayhem-ao-stat-games">${escape_html(games_text)}</b></div></div>${tag_html}</div></div>`;
+    return `<div class="mayhem-ao-slot" data-overlay-slot="${slot_index}" data-card-status="ready" data-augment-id="${Number(card.augmentId) || 0}"><div class="${base_cls}${best_cls}">${rec_html}<div class="mayhem-ao-main">${render_tier_badge(tier)}<div class="mayhem-ao-wr"><b class="mayhem-ao-wr-val ${tier_cls}">${escape_html(wr_num)}<small class="mayhem-ao-wr-unit">%</small></b><span class="mayhem-ao-wr-label">${wr_label}</span></div>${delta_html}</div><div class="mayhem-ao-stats"><div class="mayhem-ao-stat"><em class="mayhem-ao-stat-label">选取率</em><b class="mayhem-ao-stat-val mayhem-ao-stat-pick">${escape_html(pick_text)}</b></div><div class="mayhem-ao-stat"><em class="mayhem-ao-stat-label">${rank_label}</em><b class="mayhem-ao-stat-val mayhem-ao-stat-rank">${rank_html}</b></div><div class="mayhem-ao-stat"><em class="mayhem-ao-stat-label">场次</em><b class="mayhem-ao-stat-val mayhem-ao-stat-games">${escape_html(games_text)}</b></div></div>${tag_html}</div></div>`;
   }
 
   function create_instance(root) {

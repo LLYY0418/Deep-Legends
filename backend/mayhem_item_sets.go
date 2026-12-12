@@ -582,11 +582,12 @@ func validateMayhemInstallLocationReadOnly(location settingsLocation) (string, s
 }
 
 // locateMayhemGameSettingsReadOnly 通过 LCU 定位客户端安装位置并做纯只读校验（不创建任何目录）。
+// 所有调用方均用于后续向客户端目录写盘、清扫或清空出装方案，因此必须强制刷新安装目录，不复用缓存。
 func locateMayhemGameSettingsReadOnly(ctx context.Context, client *LCUClient) (settingsLocation, error) {
 	if client == nil {
 		return settingsLocation{}, &mayhemClientUnavailableError{err: errors.New("未连接英雄联盟客户端")}
 	}
-	location, err := locateGameSettings(ctx, client)
+	location, err := locateGameSettingsWithRefresh(ctx, client, true)
 	if err != nil {
 		return settingsLocation{}, &mayhemClientUnavailableError{err: err}
 	}

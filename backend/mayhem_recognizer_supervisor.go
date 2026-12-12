@@ -49,7 +49,7 @@ const (
 	defaultMayhemSupervisorRoundDiagMaxPerMin  = 60
 	defaultMayhemSupervisorProtocolErrInterval = 10 * time.Second
 	defaultMayhemSupervisorSessionCacheTTL     = 5 * time.Second
-	defaultMayhemSupervisorMaxLCUIconFetch     = 24
+	defaultMayhemSupervisorMaxLCUIconFetch     = 64
 	defaultMayhemSupervisorMaxDiagStringBytes  = 128
 )
 
@@ -60,6 +60,8 @@ type MayhemInGameStateUpdate struct {
 	ChampionID  int                        `json:"championId"`
 	Patch       string                     `json:"patch"`
 	WindowMode  string                     `json:"windowMode"`
+	DPIScale    float64                    `json:"dpiScale,omitempty"`
+	Foreground  *bool                      `json:"foreground,omitempty"`
 	OverlayEmit bool                       `json:"overlayEmit"`
 	Settings    MayhemRecognizerSettings   `json:"settings"`
 	State       MayhemRecognizerStateEvent `json:"state"`
@@ -99,15 +101,19 @@ type MayhemRecognizerProcess interface {
 
 // MayhemRecognizerMatchDecision 描述当前时刻是否应运行海斗识别子进程的判定结果。
 type MayhemRecognizerMatchDecision struct {
-	ShouldRun  bool
-	Reason     string
-	GameID     int64
-	GameIDHash string
-	ChampionID int
-	Patch      string
-	Settings   MayhemRecognizerSettings
-	WindowMode string
-	SessionKey string
+	ShouldRun     bool
+	Reason        string
+	GameID        int64
+	GameIDHash    string
+	ChampionID    int
+	Patch         string
+	Settings      MayhemRecognizerSettings
+	WindowMode    string
+	DPIScale      float64
+	Foreground    *bool
+	GameRect      *MayhemWindowRect
+	ClientRectDip *MayhemWindowRect
+	SessionKey    string
 }
 
 // MayhemRecognizerSupervisorConfig 集中配置监管器的退避、限频与可测试依赖。
@@ -650,6 +656,11 @@ func (s *MayhemRecognizerSupervisor) runLoop(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
+		// 判定前先采样局内会话代际号，若耗时判定/建词典/拉起子进程期间发生离局或关开关，立即拦截过时 prewarm。
+		startEpoch := uint64(0)
+		if s.app != nil {
+			startEpoch = s.app.mayhemInGameSessionEpoch()
+		}
 		decision := s.cfg.EvaluateMatch(ctx)
 
 		s.mu.Lock()
@@ -671,25 +682,40 @@ func (s *MayhemRecognizerSupervisor) runLoop(ctx context.Context) {
 			s.mu.Unlock()
 			if inst != nil {
 				s.stopActiveProcess(decision.Reason)
-			} else if wasRetrying && overlayEmit && s.app != nil {
-				// 子进程崩溃退避或失败期间离局或关闭开关时，同样触发一次局内叠加窗销毁与缓存清理。
+			} else if overlayEmit && s.app != nil && (wasRetrying || s.app.hasMayhemInGamePrewarm()) {
+				// 子进程崩溃退避/失败期间或仅发过进局 prewarm 后离局/关开关时，同样触发一次局内叠加窗销毁与缓存清理。
 				s.app.HideMayhemInGameOverlay(true)
 			}
+			// 离局清理完成后清空旧对局 SessionKey，避免下一局进局命中换局分支多发一条冗余 destroy:true。
+			s.mu.Lock()
+			if s.activeInst == nil {
+				s.activeDecision.SessionKey = ""
+			}
+			s.mu.Unlock()
 			s.setState(MayhemRecognizerStateOff)
 			return
 		}
 
-		// 若换了新对局，先停旧进程并清零旧对局的崩溃计数。
+		// 若换了新对局，先停旧进程（或清理退避期残留预建窗与缓存）并清零旧对局的崩溃计数。
 		if decision.SessionKey != "" && prevDecision.SessionKey != "" && decision.SessionKey != prevDecision.SessionKey {
 			clearBackoffTimer()
+			s.mu.RLock()
+			overlayEmit := s.overlayEmit
+			s.mu.RUnlock()
 			if inst != nil {
 				s.stopActiveProcess("new-game")
 				inst = nil
+			} else if overlayEmit && s.app != nil {
+				s.app.HideMayhemInGameOverlay(true)
 			}
 			s.mu.Lock()
 			s.restartCount = 0
 			s.exhaustedKey = ""
 			s.mu.Unlock()
+			// 换局清理本身会递增局内会话代际号，需为新局重新采样基准代际号。
+			if s.app != nil {
+				startEpoch = s.app.mayhemInGameSessionEpoch()
+			}
 		}
 
 		// 已运行中的子进程：如果局部子开关变化（recommendBadge / styleFitHint），热下发 settings 不重启。
@@ -713,6 +739,8 @@ func (s *MayhemRecognizerSupervisor) runLoop(ctx context.Context) {
 					s.markSubprocessStdinUnhealthy(inst, "stdin-queue-full")
 				}
 			}
+			// 幂等补发进局预热：本局已成功发过时 O(1) 返回；仅在进局时尚无订阅者或断线重连清缓存后补发恰好一次。
+			s.prewarmInGameOverlay(ctx, decision, startEpoch)
 			return
 		}
 
@@ -730,7 +758,10 @@ func (s *MayhemRecognizerSupervisor) runLoop(ctx context.Context) {
 		}
 
 		// 启动新的识别子进程。
-		if err := s.launchProcess(ctx, decision); err != nil {
+		if err := s.launchProcess(ctx, decision, startEpoch); err != nil {
+			if ctx.Err() != nil {
+				return
+			}
 			s.handleStartOrCrashFailure(decision, "start-failed", err, scheduleBackoff)
 		}
 	}
@@ -763,9 +794,12 @@ func (s *MayhemRecognizerSupervisor) runLoop(ctx context.Context) {
 	}
 }
 
-func (s *MayhemRecognizerSupervisor) launchProcess(ctx context.Context, decision MayhemRecognizerMatchDecision) error {
+func (s *MayhemRecognizerSupervisor) launchProcess(ctx context.Context, decision MayhemRecognizerMatchDecision, startEpoch uint64) error {
 	s.ensureTitleCacheLoaded()
 	catalog := s.cfg.BuildCatalog(ctx)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	cacheEntries := s.titleCache.ExportEntries()
 	initLines, err := EncodeMayhemInitCatalogCommands(catalog, cacheEntries)
 	if err != nil {
@@ -836,6 +870,11 @@ func (s *MayhemRecognizerSupervisor) launchProcess(ctx context.Context, decision
 		return abortLaunch("start-queue-full", err)
 	}
 
+	// 进入海斗对局且局内叠加开关开启时，复核 ctx、开关、阶段及会话代际号均有效才发 prewarm，防止快速离局拉起幽灵窗。
+	if overlayEmit && ctx.Err() == nil && len(s.syncCh) == 0 {
+		s.prewarmInGameOverlay(ctx, decision, startEpoch)
+	}
+
 	s.recordLifecycleDiag("start", "ok", decision.GameIDHash, decision.ChampionID, map[string]any{
 		"templates":           len(catalog),
 		"title_cache_len":     len(cacheEntries),
@@ -843,6 +882,45 @@ func (s *MayhemRecognizerSupervisor) launchProcess(ctx context.Context, decision
 		"overlay_emit_source": s.overlayEmitSource,
 	})
 	return nil
+}
+
+// prewarmInGameOverlay 将本局预热请求转发给叠加窗 Hub（按 SessionKey 去重，严格校验 ctx/开关/阶段/离局代际号）。
+func (s *MayhemRecognizerSupervisor) prewarmInGameOverlay(ctx context.Context, decision MayhemRecognizerMatchDecision, expectedEpoch uint64) {
+	if s == nil || s.app == nil {
+		return
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return
+	}
+	s.mu.RLock()
+	overlayEmit := s.overlayEmit
+	s.mu.RUnlock()
+	if !overlayEmit || !s.app.mayhemAssistEnabled("augmentCards") {
+		return
+	}
+	// 当真实 LCU 连接已存在且阶段已切离局内（非 InProgress/Reconnect）时，拒绝发出过时 prewarm。
+	s.app.gameplayFlow.mu.Lock()
+	flowClient := s.app.gameplayFlow.client
+	flowPhase := strings.TrimSpace(s.app.gameplayFlow.phase)
+	s.app.gameplayFlow.mu.Unlock()
+	if flowClient != nil && flowPhase != "InProgress" && flowPhase != "Reconnect" {
+		return
+	}
+	if s.app.mayhemInGameSessionEpoch() != expectedEpoch {
+		return
+	}
+	sessionKey := strings.TrimSpace(decision.SessionKey)
+	if sessionKey == "" {
+		sessionKey = strings.TrimSpace(decision.GameIDHash)
+	}
+	s.app.PrewarmMayhemInGameOverlay(MayhemInGamePrewarmRequest{
+		SessionKey:           sessionKey,
+		GameRect:             decision.GameRect,
+		ClientRectDip:        decision.ClientRectDip,
+		DPIScale:             sanitizeMayhemDPIScale(decision.DPIScale),
+		CheckSessionEpoch:    true,
+		ExpectedSessionEpoch: expectedEpoch,
+	})
 }
 
 // runStdinWriter 是单个子进程唯一的 stdin 写入协程，顺序消费有界队列并在写超时/失败时判失活走 Kill 路径。
@@ -1008,14 +1086,27 @@ func (s *MayhemRecognizerSupervisor) handleSubprocessMessage(inst *runningMayhem
 			}
 		}
 		if handler := currentMayhemInGameStateHandler(); handler != nil {
+			// 透传识别子进程已采集的 dpiScale 与 foreground，缺省或非法（超出 [0.5, 4]）一律回退监管器结果或归零（0）。
+			stateCopy := *msg.State
+			stateCopy.DPIScale = sanitizeMayhemDPIScale(stateCopy.DPIScale)
+			dpiScale := stateCopy.DPIScale
+			if dpiScale == 0 {
+				dpiScale = sanitizeMayhemDPIScale(decision.DPIScale)
+			}
+			foreground := cloneMayhemBoolPtr(msg.State.Foreground)
+			if foreground == nil {
+				foreground = cloneMayhemBoolPtr(decision.Foreground)
+			}
 			handler(MayhemInGameStateUpdate{
 				GameIDHash:  decision.GameIDHash,
 				ChampionID:  decision.ChampionID,
 				Patch:       decision.Patch,
 				WindowMode:  windowMode,
+				DPIScale:    dpiScale,
+				Foreground:  foreground,
 				OverlayEmit: true,
 				Settings:    settings,
-				State:       *msg.State,
+				State:       stateCopy,
 			})
 		}
 
@@ -1105,7 +1196,21 @@ func (s *MayhemRecognizerSupervisor) handleSubprocessTitleCache(ev MayhemRecogni
 	if !s.titleCacheLoaded {
 		s.loadTitleCacheLocked()
 	}
-	s.titleCache.ImportEntries(ev.Entries, ev.Replace)
+	// 过滤掉斗魂竞技场（ID < 1000）的脏条目，防止子进程异常数据写入持久化缓存。
+	filtered := make([]MayhemTitleCacheEntry, 0, len(ev.Entries))
+	for _, entry := range ev.Entries {
+		if entry.AugmentID >= mayhemMinAugmentID {
+			filtered = append(filtered, entry)
+		}
+	}
+	if !ev.Replace && len(filtered) == 0 {
+		return
+	}
+	s.titleCache.ImportEntries(filtered, ev.Replace)
+	s.persistTitleCacheLocked()
+}
+
+func (s *MayhemRecognizerSupervisor) persistTitleCacheLocked() {
 	if s.app == nil || s.app.storage == nil {
 		return
 	}
@@ -1139,7 +1244,25 @@ func (s *MayhemRecognizerSupervisor) loadTitleCacheLocked() {
 	if err != nil || len(raw) == 0 {
 		return
 	}
-	_ = s.titleCache.UnmarshalJSON(raw)
+	// 检测历史磁盘缓存中是否存在 ID < 1000 的斗魂竞技场脏条目；
+	// UnmarshalJSON -> ImportEntries 会自动过滤丢弃脏条目，发现脏条目时立即重写清洗磁盘文件。
+	hasLegacyDirty := false
+	if len(raw) <= MayhemTitleCacheMaxBytes {
+		var payload struct {
+			Entries []MayhemTitleCacheEntry `json:"entries"`
+		}
+		if json.Unmarshal(raw, &payload) == nil {
+			for _, e := range payload.Entries {
+				if e.AugmentID < mayhemMinAugmentID {
+					hasLegacyDirty = true
+					break
+				}
+			}
+		}
+	}
+	if err := s.titleCache.UnmarshalJSON(raw); err == nil && hasLegacyDirty {
+		s.persistTitleCacheLocked()
+	}
 }
 
 // marshalBoundedMayhemTitleCache 序列化标题指纹缓存并保证字节数严格 ≤ 128 KiB（超限时淘汰最旧条目）。
@@ -1541,8 +1664,29 @@ func (s *MayhemRecognizerSupervisor) evaluateMatchDefault(ctx context.Context) M
 	}
 
 	windowMode := MayhemWindowModeUnknown
-	if win, ok := ProbeLeagueGameWindow(); ok && win.Found && win.WindowMode != "" {
-		windowMode = win.WindowMode
+	var (
+		dpiScale      float64
+		foreground    *bool
+		gameRect      *MayhemWindowRect
+		clientRectDip *MayhemWindowRect
+	)
+	if win, ok := ProbeLeagueGameWindow(); ok && win.Found {
+		if win.WindowMode != "" {
+			windowMode = win.WindowMode
+		}
+		if validMayhemDPIScale(win.ScaleFactor) {
+			dpiScale = win.ScaleFactor
+		}
+		fg := win.Visible && !win.Minimized && win.Foreground
+		foreground = &fg
+		if win.ClientRect.Valid() {
+			r := win.ClientRect
+			gameRect = &r
+		}
+		if win.ClientRectDip.Valid() {
+			d := win.ClientRectDip
+			clientRectDip = &d
+		}
 	}
 
 	sessionKey := fmt.Sprintf("game:%d", gameID)
@@ -1550,15 +1694,19 @@ func (s *MayhemRecognizerSupervisor) evaluateMatchDefault(ctx context.Context) M
 		sessionKey = fmt.Sprintf("client:%p:phase:%s", client, phase)
 	}
 	return MayhemRecognizerMatchDecision{
-		ShouldRun:  true,
-		Reason:     "mayhem-in-progress",
-		GameID:     gameID,
-		GameIDHash: diagnosticGameIDHash(gameID),
-		ChampionID: champID,
-		Patch:      patch,
-		Settings:   recSettings,
-		WindowMode: windowMode,
-		SessionKey: sessionKey,
+		ShouldRun:     true,
+		Reason:        "mayhem-in-progress",
+		GameID:        gameID,
+		GameIDHash:    diagnosticGameIDHash(gameID),
+		ChampionID:    champID,
+		Patch:         patch,
+		Settings:      recSettings,
+		WindowMode:    windowMode,
+		DPIScale:      dpiScale,
+		Foreground:    foreground,
+		GameRect:      gameRect,
+		ClientRectDip: clientRectDip,
+		SessionKey:    sessionKey,
 	}
 }
 
@@ -1619,49 +1767,22 @@ func (s *MayhemRecognizerSupervisor) buildMemoryCatalog(ctx context.Context) []M
 	s.catalogMu.Unlock()
 
 	entries := BuildBundledMayhemCatalog()
-	indexByID := make(map[int64]int, len(entries))
-	for i, e := range entries {
-		indexByID[e.ID] = i
-	}
 
-	// 若 LCU 已连接，仅补充新版本新增或缺失图标向量的海克斯条目，限时防阻塞，失败静默沿用内置库。
+	// 若 LCU 已连接，仅补充海斗命名空间（ID >= 1000）的新增或缺失图标向量条目，过滤斗魂竞技场旧条目避免同名冲突与配额耗尽。
 	if client != nil {
 		if lcuAugs, err := loadGameplayAugmentsFromClient(client); err == nil && len(lcuAugs) > 0 {
-			fetchedIcons := 0
-			iconDeadline := time.Now().Add(1500 * time.Millisecond)
-			for _, aug := range lcuAugs {
-				if aug.ID <= 0 || strings.TrimSpace(aug.Name) == "" {
-					continue
-				}
-				idx, exists := indexByID[aug.ID]
-				if !exists {
-					entry := MayhemCatalogEntry{
-						ID:     aug.ID,
-						Name:   strings.TrimSpace(aug.Name),
-						Rarity: NormalizeMayhemRarity(aug.Rarity),
+			iconDeadline := time.Now().Add(2500 * time.Millisecond)
+			entries = mergeLCUMayhemCatalog(
+				entries,
+				lcuAugs,
+				defaultMayhemSupervisorMaxLCUIconFetch,
+				func(primary, fallback string) ([]byte, bool) {
+					if !time.Now().Before(iconDeadline) || ctx.Err() != nil {
+						return nil, false
 					}
-					if fetchedIcons < defaultMayhemSupervisorMaxLCUIconFetch && time.Now().Before(iconDeadline) && ctx.Err() == nil {
-						if vec, ok := fetchMayhemIconVecFromLCU(client, aug.IconPath, aug.FallbackIconPath); ok {
-							entry.IconVec = vec
-							fetchedIcons++
-						}
-					}
-					indexByID[aug.ID] = len(entries)
-					entries = append(entries, entry)
-					continue
-				}
-				if entries[idx].Rarity == MayhemRarityUnknown {
-					if norm := NormalizeMayhemRarity(aug.Rarity); norm != MayhemRarityUnknown {
-						entries[idx].Rarity = norm
-					}
-				}
-				if len(entries[idx].IconVec) == 0 && fetchedIcons < defaultMayhemSupervisorMaxLCUIconFetch && time.Now().Before(iconDeadline) && ctx.Err() == nil {
-					if vec, ok := fetchMayhemIconVecFromLCU(client, aug.IconPath, aug.FallbackIconPath); ok {
-						entries[idx].IconVec = vec
-						fetchedIcons++
-					}
-				}
-			}
+					return fetchMayhemIconVecFromLCU(client, primary, fallback)
+				},
+			)
 		}
 	}
 
@@ -1669,6 +1790,58 @@ func (s *MayhemRecognizerSupervisor) buildMemoryCatalog(ctx context.Context) []M
 	s.catalogClient = client
 	s.catalogEntries = cloneMayhemCatalogEntries(entries)
 	s.catalogMu.Unlock()
+	return entries
+}
+
+// mergeLCUMayhemCatalog 将 LCU cherry-augments 合并到内置海斗词典：
+// 1) 严格过滤 ID < 1000 的斗魂竞技场（Arena）旧海克斯，防止制造同名冲突及吃光图标配额；
+// 2) 在 maxIconFetch 配额内优先为缺图标的海斗条目（含 3000+ 新增海斗海克斯）拉取图标向量。
+func mergeLCUMayhemCatalog(
+	bundled []MayhemCatalogEntry,
+	lcuAugs []gameplayAugment,
+	maxIconFetch int,
+	fetchIcon func(primary, fallback string) ([]byte, bool),
+) []MayhemCatalogEntry {
+	entries := cloneMayhemCatalogEntries(bundled)
+	indexByID := make(map[int64]int, len(entries))
+	for i, e := range entries {
+		indexByID[e.ID] = i
+	}
+	fetchedIcons := 0
+	for _, aug := range lcuAugs {
+		// 海斗海克斯 ID 全部 >= 1000；ID < 1000 属于斗魂竞技场，存在大量同名同图双胞胎，严禁混入。
+		if aug.ID < mayhemMinAugmentID || strings.TrimSpace(aug.Name) == "" {
+			continue
+		}
+		idx, exists := indexByID[aug.ID]
+		if !exists {
+			entry := MayhemCatalogEntry{
+				ID:     aug.ID,
+				Name:   strings.TrimSpace(aug.Name),
+				Rarity: NormalizeMayhemRarity(aug.Rarity),
+			}
+			if fetchIcon != nil && fetchedIcons < maxIconFetch {
+				if vec, ok := fetchIcon(aug.IconPath, aug.FallbackIconPath); ok {
+					entry.IconVec = vec
+					fetchedIcons++
+				}
+			}
+			indexByID[aug.ID] = len(entries)
+			entries = append(entries, entry)
+			continue
+		}
+		if entries[idx].Rarity == MayhemRarityUnknown {
+			if norm := NormalizeMayhemRarity(aug.Rarity); norm != MayhemRarityUnknown {
+				entries[idx].Rarity = norm
+			}
+		}
+		if len(entries[idx].IconVec) == 0 && fetchIcon != nil && fetchedIcons < maxIconFetch {
+			if vec, ok := fetchIcon(aug.IconPath, aug.FallbackIconPath); ok {
+				entries[idx].IconVec = vec
+				fetchedIcons++
+			}
+		}
+	}
 	return entries
 }
 

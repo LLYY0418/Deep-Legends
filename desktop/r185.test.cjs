@@ -15,3 +15,26 @@ test("R185 unknown backend memory is omitted and disposing a pending sample prev
  assert(!Object.hasOwn(normalizeProcessMetrics({}),"backend_working_set_mb"));
  const main=fs.readFileSync(path.join(__dirname,"main.cjs"),"utf8");assert.match(main,/processMetrics\?\.dispose\(\)/);assert.match(main,/getBackendPid:\(\)=>backend\?\.pid/);
 });
+test("T31 desktop metrics collect and export Electron Tab renderer processes without truncating 5 types",async t=>{
+ const rows=[],root=fs.mkdtempSync(path.join(os.tmpdir(),"t31-desktop-"));t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+ const app={getAppMetrics:()=>[
+  {type:"Browser",cpu:{percentCPUUsage:1.5},memory:{workingSetSize:102400}},
+  {type:"Tab",cpu:{percentCPUUsage:3.2},memory:{workingSetSize:153600},name:"main-window-private"},
+  {type:"Tab",cpu:{percentCPUUsage:1.8},memory:{workingSetSize:51200},name:"overlay-private"},
+  {type:"GPU",cpu:{percentCPUUsage:2.0},memory:{workingSetSize:204800}},
+  {type:"Utility",cpu:{percentCPUUsage:0.5},memory:{workingSetSize:51200}},
+  {type:"Zygote",cpu:{percentCPUUsage:9.9},memory:{workingSetSize:9999}},
+ ]};
+ const m=startProcessMetrics({app,getBackendPid:()=>456,readBackend:async()=>128,report:r=>{rows.push(r);appendDesktopLogFile(root,"进程指标 "+JSON.stringify(r));},interval:()=>1,clear(){}});
+ await m.sample();m.dispose();
+ assert.equal(rows.length,1);
+ assert.deepEqual(rows[0].processes.map(p=>p.type),["Browser","Tab","GPU","Utility"]);
+ assert.deepEqual(rows[0].processes[1],{type:"Tab",cpu_percent:5,working_set_mb:200,count:2});
+ const exported=desktopLogForExport(root);
+ assert(!exported.includes("private"));
+ const event=JSON.parse(exported.trim());
+ assert.equal(event.event,"desktop_process_metrics");
+ assert.deepEqual(event.processes.find(p=>p.type==="Tab"),{type:"Tab",cpu_percent:5,working_set_mb:200,count:2});
+ const allFive=normalizeProcessMetrics({processes:["Browser","Renderer","Tab","GPU","Utility"].map(type=>({type,cpu_percent:1,working_set_mb:10,count:1}))});
+ assert.deepEqual(allFive.processes.map(p=>p.type),["Browser","Renderer","Tab","GPU","Utility"]);
+});

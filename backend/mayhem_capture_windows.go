@@ -4,6 +4,7 @@ package main
 
 import (
 	"image"
+	"strings"
 	"sync"
 	"time"
 	"unsafe"
@@ -11,10 +12,11 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// R325 W3 T11：Windows 游戏窗口客户区小区域内存截屏实现（BitBlt 主路径 + 连续黑屏时 PrintWindow 试探）。
+// R325 W3 T11 / R327 T32：Windows 游戏窗口客户区小区域内存截屏实现（BitBlt 主路径 + 连续黑屏时 PrintWindow 试探）。
 // 安全红线（W3-contracts.md M4/M5）：
-// 1. 仅使用只读 Toolhelp32 进程名快照与窗口只读 API 定位游戏客户区，严禁对游戏进程调用 OpenProcess、读内存或注入；
-// 2. 仅截取游戏客户区内卡片上半区小区域 ROI，像素严格留在内存 DIB 缓冲，绝不落盘、绝不进日志。
+// 1. 仅使用只读 Toolhelp32 进程名快照与窗口只读 API 定位游戏客户区，严禁对游戏进程打开句柄、读内存或注入；
+// 2. 仅截取游戏客户区内卡片上半区小区域 ROI，像素严格留在内存 DIB 缓冲，绝不落盘、绝不进日志；
+// 3. 缓存经校验的游戏窗口句柄与低频显示器/QUNS 元数据，并在 Idle 期使用顶部窄带快检、Active 3 槽期裁剪至 3 槽带。
 
 const (
 	mayhemSRCCOPY             = 0x00CC0020
@@ -22,9 +24,6 @@ const (
 	mayhemBIRGB               = 0
 	mayhemPWClientOnly        = 0x00000001
 	mayhemPWRenderFullContent = 0x00000002
-
-	// 连续黑屏达到阈值后低频试探 PrintWindow，避免每帧分配客户区临时缓冲。
-	mayhemPrintWindowProbeEvery = 5
 )
 
 var (
@@ -59,69 +58,56 @@ type mayhemBitmapInfo struct {
 	BmiColors [1]uint32
 }
 
-type windowsMayhemCapturer struct {
-	mu sync.Mutex
-
-	// 复用的 ROI 内存 DC 与 32bpp top-down DIBSection（仅在尺寸变化或关闭时重建，零每帧堆分配）。
-	memDC       uintptr
-	dibBitmap   uintptr
-	prevBitmap  uintptr
-	dibBits     unsafe.Pointer
-	dibW        int
-	dibH        int
-	pixelBuffer []byte
-
-	engineName        string
-	blackStreak       int
-	preferPrintWindow bool
-	printWindowProbed int
+// mayhemWindowsDIB 维护单个可复用的 32bpp top-down DIBSection 与像素拷贝缓冲，避免在顶带与完整带之间频繁重建 GDI 对象。
+type mayhemWindowsDIB struct {
+	memDC      uintptr
+	dibBitmap  uintptr
+	prevBitmap uintptr
+	dibBits    unsafe.Pointer
+	mayhemDIBPixelStore
 }
 
-func newNativeMayhemCapturer() MayhemFrameCapturer {
-	return &windowsMayhemCapturer{
-		engineName: "bitblt",
+func (d *mayhemWindowsDIB) release() {
+	if d.memDC != 0 && d.prevBitmap != 0 {
+		mayhemSelectObject.Call(d.memDC, d.prevBitmap)
+		d.prevBitmap = 0
 	}
-}
-
-func (c *windowsMayhemCapturer) EngineName() string {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.engineName
-}
-
-func (c *windowsMayhemCapturer) Close() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.releaseDIBLocked()
-	c.pixelBuffer = nil
-}
-
-func (c *windowsMayhemCapturer) releaseDIBLocked() {
-	if c.memDC != 0 && c.prevBitmap != 0 {
-		mayhemSelectObject.Call(c.memDC, c.prevBitmap)
-		c.prevBitmap = 0
+	if d.dibBitmap != 0 {
+		mayhemDeleteObject.Call(d.dibBitmap)
+		d.dibBitmap = 0
 	}
-	if c.dibBitmap != 0 {
-		mayhemDeleteObject.Call(c.dibBitmap)
-		c.dibBitmap = 0
+	if d.memDC != 0 {
+		mayhemDeleteDC.Call(d.memDC)
+		d.memDC = 0
 	}
-	if c.memDC != 0 {
-		mayhemDeleteDC.Call(c.memDC)
-		c.memDC = 0
-	}
-	c.dibBits = nil
-	c.dibW = 0
-	c.dibH = 0
+	d.dibBits = nil
+	d.mayhemDIBPixelStore.release()
 }
 
-func (c *windowsMayhemCapturer) ensureDIBLocked(screenDC uintptr, w, h int) bool {
+func (d *mayhemWindowsDIB) ensure(screenDC uintptr, w, h int) bool {
 	if w <= 0 || h <= 0 {
 		return false
 	}
-	if c.memDC != 0 && c.dibBitmap != 0 && c.dibBits != nil && c.dibW == w && c.dibH == h {
-		return true
+	if d.memDC != 0 && d.dibBitmap != 0 && d.dibBits != nil && d.dibW == w && d.dibH == h {
+		// 复用快速路径同样必须显式恢复 pixelBuffer 长度至 w*h*4，避免此前 PrintWindow 截窄带缩短切片后越界。
+		_, ok := d.ensurePixelBufferLen(w, h)
+		return ok
 	}
-	c.releaseDIBLocked()
+	// 仅释放旧 GDI 句柄，保留 pixelBuffer 容量按需复用以减少堆分配。
+	if d.memDC != 0 && d.prevBitmap != 0 {
+		mayhemSelectObject.Call(d.memDC, d.prevBitmap)
+		d.prevBitmap = 0
+	}
+	if d.dibBitmap != 0 {
+		mayhemDeleteObject.Call(d.dibBitmap)
+		d.dibBitmap = 0
+	}
+	if d.memDC != 0 {
+		mayhemDeleteDC.Call(d.memDC)
+		d.memDC = 0
+	}
+	d.dibBits = nil
+	d.resetDims()
 
 	memDC, _, _ := mayhemCreateCompatDC.Call(screenDC)
 	if memDC == 0 {
@@ -159,83 +145,241 @@ func (c *windowsMayhemCapturer) ensureDIBLocked(screenDC uintptr, w, h int) bool
 		mayhemDeleteDC.Call(memDC)
 		return false
 	}
-	c.memDC = memDC
-	c.dibBitmap = bmp
-	c.prevBitmap = prev
-	c.dibBits = bits
-	c.dibW = w
-	c.dibH = h
-	needBytes := w * h * 4
-	if cap(c.pixelBuffer) < needBytes {
-		c.pixelBuffer = make([]byte, needBytes)
-	} else {
-		c.pixelBuffer = c.pixelBuffer[:needBytes]
+	if _, ok := d.ensurePixelBufferLen(w, h); !ok {
+		mayhemSelectObject.Call(memDC, prev)
+		mayhemDeleteObject.Call(bmp)
+		mayhemDeleteDC.Call(memDC)
+		return false
 	}
+	d.memDC = memDC
+	d.dibBitmap = bmp
+	d.prevBitmap = prev
+	d.dibBits = bits
+	d.dibW = w
+	d.dibH = h
 	return true
 }
 
-// locateGameWindowForCapture 只读定位英雄联盟游戏窗口句柄与客户区物理矩形，绝不打开游戏进程句柄。
-func locateGameWindowForCapture() (hwnd uintptr, gameWin MayhemGameWindow, ok bool) {
-	pids, foundPID := mayhemProcessIDSet("League of Legends.exe")
-	if !foundPID {
+type windowsMayhemCapturer struct {
+	mu sync.Mutex
+
+	// 双槽复用 DIB：probeDIB 专供 Idle 顶带快检，fullDIB 专供完整/3槽截屏带，避免切换时反复重建 GDI 对象。
+	probeDIB mayhemWindowsDIB
+	fullDIB  mayhemWindowsDIB
+
+	hwndCache mayhemGameWindowCache
+	metaCache mayhemGameMetaCache
+	hint      mayhemCaptureHint
+	backend   mayhemCaptureBackendState
+}
+
+func newNativeMayhemCapturer() MayhemFrameCapturer {
+	return &windowsMayhemCapturer{
+		hint:    mayhemCaptureHint{Phase: MayhemPhaseIdle},
+		backend: mayhemCaptureBackendState{engineName: "bitblt"},
+	}
+}
+
+func (c *windowsMayhemCapturer) EngineName() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.backend.engineName == "" {
+		return "bitblt"
+	}
+	return c.backend.engineName
+}
+
+func (c *windowsMayhemCapturer) SetCaptureHint(hint mayhemCaptureHint) {
+	c.mu.Lock()
+	c.hint = hint
+	c.mu.Unlock()
+}
+
+func (c *windowsMayhemCapturer) currentHint() mayhemCaptureHint {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.hint
+}
+
+func (c *windowsMayhemCapturer) Close() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.probeDIB.release()
+	c.fullDIB.release()
+	c.hwndCache.reset()
+	c.metaCache.reset()
+}
+
+// mayhemInspectGameHWND 在调用方已切换的 DPI 上下文内，对单个游戏窗口句柄执行 O(1) 只读校验并读取客户区物理矩形。
+func mayhemInspectGameHWND(hwnd uintptr, expectedPID uint32, expectedPIDs map[uint32]bool, expectedClass string) (uint32, string, mayhemGameWindowCacheState, MayhemWindowRect) {
+	if hwnd == 0 {
+		return 0, "", mayhemGameWindowCacheState{}, MayhemWindowRect{}
+	}
+	alive, _, _ := mayhemIsWindow.Call(hwnd)
+	if alive == 0 {
+		return 0, "", mayhemGameWindowCacheState{Alive: false}, MayhemWindowRect{}
+	}
+	pid := mayhemWindowPID(hwnd)
+	pidMatch := false
+	if expectedPID != 0 {
+		pidMatch = pid == expectedPID
+	} else {
+		pidMatch = pid != 0 && expectedPIDs[pid]
+	}
+	if !pidMatch {
+		return pid, "", mayhemGameWindowCacheState{Alive: true, PIDMatch: false}, MayhemWindowRect{}
+	}
+	className := mayhemWindowClassName(hwnd)
+	classMatch := expectedClass == "" || strings.EqualFold(strings.TrimSpace(className), strings.TrimSpace(expectedClass))
+	if !classMatch {
+		return pid, className, mayhemGameWindowCacheState{Alive: true, PIDMatch: true, ClassMatch: false}, MayhemWindowRect{}
+	}
+	visible, _, _ := mayhemVisible.Call(hwnd)
+	iconic, _, _ := mayhemIconic.Call(hwnd)
+	var phys MayhemWindowRect
+	rectOK := false
+	if iconic == 0 {
+		phys, rectOK = mayhemQueryClientRect(hwnd)
+	}
+	hasValidClientArea := rectOK && phys.W >= mayhemGameWindowMinClientW && phys.H >= mayhemGameWindowMinClientH
+	return pid, className, mayhemGameWindowCacheState{
+		Alive:         true,
+		PIDMatch:      true,
+		ClassMatch:    true,
+		Visible:       visible != 0,
+		Minimized:     iconic != 0,
+		HasClientArea: hasValidClientArea,
+	}, phys
+}
+
+// mayhemBuildGameWindowForCapture 结合低频缓存的显示器 DPI 与 QUNS 状态组装游戏窗口元信息，减少每帧高开销系统调用。
+func mayhemBuildGameWindowForCapture(now time.Time, hwnd uintptr, state mayhemGameWindowCacheState, phys MayhemWindowRect, meta *mayhemGameMetaCache) MayhemGameWindow {
+	fg, _, _ := mayhemGetFG.Call()
+	isFG := fg == hwnd
+	var monRect MayhemWindowRect
+	var rawDPI uint32
+	if meta != nil {
+		monRect, rawDPI = meta.queryMonitor(now, hwnd, phys, func() (MayhemWindowRect, uint32, bool) {
+			return mayhemQueryMonitorInfo(hwnd)
+		})
+	} else {
+		monRect, rawDPI, _ = mayhemQueryMonitorInfo(hwnd)
+	}
+	dpi, scale := normalizeMayhemDPI(rawDPI)
+	styleRaw, _, _ := mayhemWinLong.Call(hwnd, mayhemGWLStyle)
+	exStyleRaw, _, _ := mayhemWinLong.Call(hwnd, mayhemGWLExStyle)
+
+	var d3dExclusive, qunsKnown bool
+	if meta != nil {
+		d3dExclusive, qunsKnown = meta.queryQUNS(now, hwnd, isFG, mayhemQueryD3DFullscreen)
+	} else {
+		d3dExclusive, qunsKnown = mayhemQueryD3DFullscreen()
+	}
+	mode, modeRaw, exclusive, heuristic := ClassifyMayhemGameWindowMode(
+		phys,
+		monRect,
+		uint32(styleRaw),
+		uint32(exStyleRaw),
+		state.Minimized,
+		isFG,
+		d3dExclusive,
+		qunsKnown,
+	)
+	return MayhemGameWindow{
+		Found:               true,
+		Visible:             state.Visible,
+		Minimized:           state.Minimized,
+		Foreground:          isFG,
+		DPI:                 dpi,
+		ScaleFactor:         scale,
+		ClientRect:          phys,
+		MonitorRect:         monRect,
+		WindowMode:          mode,
+		WindowModeRaw:       modeRaw,
+		ExclusiveFullscreen: exclusive,
+		QUNSKnown:           qunsKnown,
+		ExclusiveHeuristic:  heuristic,
+	}
+}
+
+// locateGameWindowCached 优先命中已校验游戏窗口句柄缓存（零 Toolhelp32 快照、零顶层窗口枚举），失效时自动重查。
+func locateGameWindowCached(now time.Time, cache *mayhemGameWindowCache, meta *mayhemGameMetaCache) (hwnd uintptr, gameWin MayhemGameWindow, ok bool) {
+	if cache == nil {
+		var tmp mayhemGameWindowCache
+		cache = &tmp
+	}
+	var resolvedWin MayhemGameWindow
+	var resolvedOK bool
+
+	resolvedHWND, _, _, found := cache.resolve(
+		func(cachedHWND uintptr, cachedPID uint32, _ string) (mayhemGameWindowCacheState, bool) {
+			var state mayhemGameWindowCacheState
+			withPerMonitorDPIContext(func() {
+				var phys MayhemWindowRect
+				// 缓存校验严格限定 RiotWindowClass 主窗类名，杜绝辅助窗留存缓存。
+				_, _, state, phys = mayhemInspectGameHWND(cachedHWND, cachedPID, nil, mayhemGameWindowMainClass)
+				if !shouldInvalidateMayhemGameHWNDCache(state) {
+					resolvedWin = mayhemBuildGameWindowForCapture(now, cachedHWND, state, phys, meta)
+					resolvedOK = true
+				}
+			})
+			return state, true
+		},
+		func() (uintptr, uint32, string, mayhemGameWindowCacheState, bool) {
+			pids, foundPID := mayhemProcessIDSet("League of Legends.exe")
+			if !foundPID {
+				return 0, 0, "", mayhemGameWindowCacheState{}, false
+			}
+			var locatedHWND uintptr
+			var locatedPID uint32
+			var locatedClass string
+			var state mayhemGameWindowCacheState
+			located := false
+			withPerMonitorDPIContext(func() {
+				h := mayhemLocateWindow(mayhemGameWindowMainClass, pids, false)
+				if h == 0 {
+					return
+				}
+				var phys MayhemWindowRect
+				locatedPID, locatedClass, state, phys = mayhemInspectGameHWND(h, 0, pids, "")
+				if !state.Alive || !state.PIDMatch {
+					return
+				}
+				// requireClass=false 兜底命中的非 RiotWindowClass 辅助窗仅作当帧使用，明确标为 ClassMatch=false 禁止入缓存。
+				state.ClassMatch = isMayhemGameMainWindowClass(locatedClass)
+				locatedHWND = h
+				resolvedWin = mayhemBuildGameWindowForCapture(now, h, state, phys, meta)
+				resolvedOK = true
+				located = true
+			})
+			return locatedHWND, locatedPID, locatedClass, state, located
+		},
+	)
+	if !found || !resolvedOK {
 		return 0, MayhemGameWindow{}, false
 	}
-	withPerMonitorDPIContext(func() {
-		h := mayhemLocateWindow("RiotWindowClass", pids, false)
-		if h == 0 {
-			return
-		}
-		visible, _, _ := mayhemVisible.Call(h)
-		iconic, _, _ := mayhemIconic.Call(h)
-		fg, _, _ := mayhemGetFG.Call()
-		monRect, rawDPI, _ := mayhemQueryMonitorInfo(h)
-		dpi, scale := normalizeMayhemDPI(rawDPI)
-		styleRaw, _, _ := mayhemWinLong.Call(h, mayhemGWLStyle)
-		exStyleRaw, _, _ := mayhemWinLong.Call(h, mayhemGWLExStyle)
+	return resolvedHWND, resolvedWin, true
+}
 
-		var phys MayhemWindowRect
-		if iconic == 0 {
-			if rect, rectOK := mayhemQueryClientRect(h); rectOK {
-				phys = rect
-			}
-		}
-		d3dExclusive, qunsKnown := mayhemQueryD3DFullscreen()
-		mode, modeRaw, exclusive, heuristic := ClassifyMayhemGameWindowMode(
-			phys,
-			monRect,
-			uint32(styleRaw),
-			uint32(exStyleRaw),
-			iconic != 0,
-			fg == h,
-			d3dExclusive,
-			qunsKnown,
-		)
-		hwnd = h
-		gameWin = MayhemGameWindow{
-			Found:               true,
-			Visible:             visible != 0,
-			Minimized:           iconic != 0,
-			Foreground:          fg == h,
-			DPI:                 dpi,
-			ScaleFactor:         scale,
-			ClientRect:          phys,
-			MonitorRect:         monRect,
-			WindowMode:          mode,
-			WindowModeRaw:       modeRaw,
-			ExclusiveFullscreen: exclusive,
-			QUNSKnown:           qunsKnown,
-			ExclusiveHeuristic:  heuristic,
-		}
-		ok = true
-	})
-	return hwnd, gameWin, ok
+var (
+	mayhemDefaultGameHWNDCache mayhemGameWindowCache
+	mayhemDefaultGameMetaCache mayhemGameMetaCache
+)
+
+// locateGameWindowForCapture 保留原有入口签名，内部复用包级只读句柄与元数据缓存。
+func locateGameWindowForCapture() (hwnd uintptr, gameWin MayhemGameWindow, ok bool) {
+	return locateGameWindowCached(time.Now(), &mayhemDefaultGameHWNDCache, &mayhemDefaultGameMetaCache)
 }
 
 func (c *windowsMayhemCapturer) Capture(geom *MayhemGeometryTable) (MayhemCapturedFrame, bool, error) {
 	start := time.Now()
-	hwnd, gameWin, ok := locateGameWindowForCapture()
+	elapsedMs := func() float64 {
+		return float64(time.Since(start).Microseconds()) / 1000.0
+	}
+
+	hwnd, gameWin, ok := locateGameWindowCached(start, &c.hwndCache, &c.metaCache)
 	if !ok || !gameWin.Found {
-		return MayhemCapturedFrame{}, false, nil
+		return MayhemCapturedFrame{CaptureEngine: c.EngineName(), CaptureMs: elapsedMs()}, false, nil
 	}
 	gameRect := MayhemRecognizerRect{
 		X: gameWin.ClientRect.X,
@@ -253,96 +397,62 @@ func (c *windowsMayhemCapturer) Capture(geom *MayhemGeometryTable) (MayhemCaptur
 		CaptureEngine: c.EngineName(),
 	}
 	if !gameWin.Visible || gameWin.Minimized || !gameWin.ClientRect.Valid() {
+		frameMeta.CaptureMs = elapsedMs()
 		return frameMeta, false, nil
 	}
-	band, bandOK := ComputeMayhemCaptureUnionBand(gameRect, geom)
-	if !bandOK {
-		return frameMeta, false, nil
-	}
+
+	hint := c.currentHint()
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	var capturedOK bool
-	usedEngine := "bitblt"
-	if c.preferPrintWindow {
-		if c.captureViaPrintWindowLocked(hwnd, gameRect, band) {
-			capturedOK = true
-			usedEngine = "printwindow"
-		} else {
-			c.preferPrintWindow = false
+	selectDIB := func(useProbeDIB bool) *mayhemWindowsDIB {
+		if useProbeDIB {
+			return &c.probeDIB
 		}
+		return &c.fullDIB
 	}
+
+	view, usedEngine, probeSkipped, capturedOK := c.backend.captureWithOps(
+		gameRect,
+		gameWin.ExclusiveFullscreen,
+		hint,
+		geom,
+		func(targetBand image.Rectangle, useProbeDIB bool) (MayhemPixelView, bool) {
+			return c.captureViaBitBltLocked(gameRect, targetBand, selectDIB(useProbeDIB))
+		},
+		func(targetBand image.Rectangle, useProbeDIB bool) (MayhemPixelView, bool) {
+			return c.captureViaPrintWindowLocked(hwnd, gameRect, targetBand, selectDIB(useProbeDIB))
+		},
+	)
 	if !capturedOK {
-		capturedOK = c.captureViaBitBltLocked(gameRect, band)
-		usedEngine = "bitblt"
-	}
-	if !capturedOK {
+		frameMeta.CaptureEngine = usedEngine
+		frameMeta.CaptureMs = elapsedMs()
 		return frameMeta, false, nil
 	}
 
-	view := MayhemPixelView{
-		Pix:    c.pixelBuffer,
-		Stride: band.Dx() * 4,
-		Format: MayhemPixelBGRA,
-		Bounds: band,
-	}
-
-	// BitBlt 连续黑屏时自动试探 PrintWindow(PW_CLIENTONLY|PW_RENDERFULLCONTENT)，仅在确实拿到非黑画面时切换。
-	if usedEngine == "bitblt" {
-		if mayhemViewIsMostlyBlack(view) {
-			c.blackStreak++
-			if c.blackStreak%mayhemPrintWindowProbeEvery == 0 && !gameWin.ExclusiveFullscreen {
-				c.printWindowProbed++
-				if c.captureViaPrintWindowLocked(hwnd, gameRect, band) {
-					altView := MayhemPixelView{
-						Pix:    c.pixelBuffer,
-						Stride: band.Dx() * 4,
-						Format: MayhemPixelBGRA,
-						Bounds: band,
-					}
-					if !mayhemViewIsMostlyBlack(altView) {
-						c.preferPrintWindow = true
-						c.blackStreak = 0
-						usedEngine = "printwindow"
-						view = altView
-					}
-				}
-			}
-		} else {
-			c.blackStreak = 0
-		}
-	} else if mayhemViewIsMostlyBlack(view) {
-		c.blackStreak++
-		if c.blackStreak >= mayhemPrintWindowProbeEvery {
-			c.preferPrintWindow = false
-		}
-	} else {
-		c.blackStreak = 0
-	}
-
-	c.engineName = usedEngine
 	frameMeta.View = view
+	frameMeta.ProbeSkipped = probeSkipped
 	frameMeta.CaptureEngine = usedEngine
-	frameMeta.CaptureMs = float64(time.Since(start).Microseconds()) / 1000.0
+	frameMeta.CaptureMs = elapsedMs()
 	return frameMeta, true, nil
 }
 
-func (c *windowsMayhemCapturer) captureViaBitBltLocked(gameRect MayhemRecognizerRect, band image.Rectangle) bool {
+func (c *windowsMayhemCapturer) captureViaBitBltLocked(gameRect MayhemRecognizerRect, band image.Rectangle, dib *mayhemWindowsDIB) (MayhemPixelView, bool) {
 	screenDC, _, _ := mayhemGetDC.Call(0)
 	if screenDC == 0 {
-		return false
+		return MayhemPixelView{}, false
 	}
 	defer mayhemReleaseDC.Call(0, screenDC)
 
 	w, h := band.Dx(), band.Dy()
-	if !c.ensureDIBLocked(screenDC, w, h) {
-		return false
+	if !dib.ensure(screenDC, w, h) {
+		return MayhemPixelView{}, false
 	}
 	srcX := gameRect.X + band.Min.X
 	srcY := gameRect.Y + band.Min.Y
 	ok, _, _ := mayhemBitBlt.Call(
-		c.memDC,
+		dib.memDC,
 		0,
 		0,
 		uintptr(w),
@@ -353,31 +463,33 @@ func (c *windowsMayhemCapturer) captureViaBitBltLocked(gameRect MayhemRecognizer
 		mayhemSRCCOPY,
 	)
 	if ok == 0 {
-		return false
+		return MayhemPixelView{}, false
 	}
-	n := w * h * 4
-	srcSlice := unsafe.Slice((*byte)(c.dibBits), n)
-	copy(c.pixelBuffer[:n], srcSlice)
-	return true
+	needBytes, lenOK := dib.ensurePixelBufferLen(w, h)
+	if !lenOK {
+		return MayhemPixelView{}, false
+	}
+	srcSlice := unsafe.Slice((*byte)(dib.dibBits), needBytes)
+	return dib.copyBitBltBytes(srcSlice, band)
 }
 
 // captureViaPrintWindowLocked 仅在 BitBlt 连续黑屏时按需调用，截取游戏客户区后立刻只保留 band ROI 并释放临时客户区 DIB。
-func (c *windowsMayhemCapturer) captureViaPrintWindowLocked(hwnd uintptr, gameRect MayhemRecognizerRect, band image.Rectangle) bool {
+func (c *windowsMayhemCapturer) captureViaPrintWindowLocked(hwnd uintptr, gameRect MayhemRecognizerRect, band image.Rectangle, dib *mayhemWindowsDIB) (MayhemPixelView, bool) {
 	if hwnd == 0 || gameRect.W <= 0 || gameRect.H <= 0 || gameRect.W > 8192 || gameRect.H > 4320 {
-		return false
+		return MayhemPixelView{}, false
 	}
 	if mayhemPrintWindow.Find() != nil {
-		return false
+		return MayhemPixelView{}, false
 	}
 	screenDC, _, _ := mayhemGetDC.Call(0)
 	if screenDC == 0 {
-		return false
+		return MayhemPixelView{}, false
 	}
 	defer mayhemReleaseDC.Call(0, screenDC)
 
 	fullDC, _, _ := mayhemCreateCompatDC.Call(screenDC)
 	if fullDC == 0 {
-		return false
+		return MayhemPixelView{}, false
 	}
 	defer mayhemDeleteDC.Call(fullDC)
 
@@ -404,36 +516,22 @@ func (c *windowsMayhemCapturer) captureViaPrintWindowLocked(hwnd uintptr, gameRe
 		if fullBmp != 0 {
 			mayhemDeleteObject.Call(fullBmp)
 		}
-		return false
+		return MayhemPixelView{}, false
 	}
 	defer mayhemDeleteObject.Call(fullBmp)
 
 	prev, _, _ := mayhemSelectObject.Call(fullDC, fullBmp)
 	if prev == 0 {
-		return false
+		return MayhemPixelView{}, false
 	}
 	defer mayhemSelectObject.Call(fullDC, prev)
 
 	ok, _, _ := mayhemPrintWindow.Call(hwnd, fullDC, mayhemPWClientOnly|mayhemPWRenderFullContent)
 	if ok == 0 {
-		return false
+		return MayhemPixelView{}, false
 	}
 
 	fullStride := gameRect.W * 4
-	roiW, roiH := band.Dx(), band.Dy()
-	roiStride := roiW * 4
-	needBytes := roiH * roiStride
-	if cap(c.pixelBuffer) < needBytes {
-		c.pixelBuffer = make([]byte, needBytes)
-	} else {
-		c.pixelBuffer = c.pixelBuffer[:needBytes]
-	}
-
 	fullSlice := unsafe.Slice((*byte)(fullBits), gameRect.H*fullStride)
-	for row := 0; row < roiH; row++ {
-		srcOff := (band.Min.Y+row)*fullStride + band.Min.X*4
-		dstOff := row * roiStride
-		copy(c.pixelBuffer[dstOff:dstOff+roiStride], fullSlice[srcOff:srcOff+roiStride])
-	}
-	return true
+	return dib.copyPrintWindowROI(fullSlice, gameRect.W, gameRect.H, band)
 }

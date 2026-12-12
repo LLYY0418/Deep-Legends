@@ -133,6 +133,7 @@ func (c *aramkitClient) request(ctx context.Context, requestPath string, conditi
 		return nil, nil, 0, ctx.Err()
 	}
 	var last error
+	lastStatus := 0
 	for _, host := range []string{aramkitDataCN, aramkitDataCOM} {
 		req, e := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+host+"/"+requestPath, nil)
 		if e != nil {
@@ -154,6 +155,15 @@ func (c *aramkitClient) request(ctx context.Context, requestPath string, conditi
 		resp, e := client.Do(req)
 		if e != nil {
 			last = e
+			lastStatus = 0
+			// 仅当调用方 ctx 确实被主动取消时立即结束，不回退另一域名也不记失败日志；
+			// 若 ctx 未取消但单次传输层返回 canceled，允许尝试第二域名，两域名均 canceled 时由末尾同样豁免失败日志与退避。
+			if isCancellation(ctx.Err()) {
+				if !isCancellation(e) {
+					return nil, nil, 0, ctx.Err()
+				}
+				return nil, nil, 0, last
+			}
 			continue
 		}
 		if resp.StatusCode == 304 {
@@ -162,6 +172,7 @@ func (c *aramkitClient) request(ctx context.Context, requestPath string, conditi
 		}
 		if resp.StatusCode != 200 {
 			resp.Body.Close()
+			lastStatus = resp.StatusCode
 			last = fmt.Errorf("ARAMKit HTTP %d", resp.StatusCode)
 			continue
 		}
@@ -174,16 +185,38 @@ func (c *aramkitClient) request(ctx context.Context, requestPath string, conditi
 		resp.Body.Close()
 		if e != nil {
 			last = e
+			lastStatus = 0
+			if isCancellation(ctx.Err()) {
+				if !isCancellation(e) {
+					return nil, nil, 0, ctx.Err()
+				}
+				return nil, nil, 0, last
+			}
 			continue
 		}
 		if !json.Valid(b) && !strings.HasPrefix(requestPath, "assets/") {
+			lastStatus = 0
 			last = errors.New("ARAMKit invalid JSON")
 			continue
 		}
 		return b, resp.Header, 200, nil
 	}
-	c.diagnostic("aramkit_read_failed", map[string]any{"path": requestPath, "count": 1})
+	// 仅真实读取失败（网络错误/超时/非 200/非法 JSON 等）记录 aramkit_read_failed，主动取消不记误报。
+	if !isCancellation(last) && !isCancellation(ctx.Err()) {
+		c.diagnostic("aramkit_read_failed", map[string]any{"path": requestPath, "count": 1, "error_kind": aramkitReadErrorKind(last, lastStatus)})
+	}
 	return nil, nil, 0, last
+}
+
+// aramkitReadErrorKind 将 ARAMKit 请求的最终失败归类为清晰的错误类型，避免 HTTP 状态码落入笼统的 other。
+func aramkitReadErrorKind(err error, status int) string {
+	if status > 0 {
+		return fmt.Sprintf("http-%d", status)
+	}
+	if err != nil && err.Error() == "ARAMKit invalid JSON" {
+		return "invalid-json"
+	}
+	return diagnosticErrorKind(err)
 }
 func safeARAMKitPath(p string) bool {
 	return p != "" && !strings.HasPrefix(p, "/") && !strings.ContainsAny(p, "\\?#") && path.Clean(p) == p && !strings.Contains(p, "..")
@@ -249,7 +282,7 @@ func (c *aramkitClient) immutableCached(ctx context.Context, p string, keepMemor
 			if keepMemory {
 				c.memory[p] = b
 			}
-		} else if !backoff && !isCancellation(e) && c.provider.featureGates.enabled(featureGateAramkit) {
+		} else if !backoff && !isCancellation(e) && !isCancellation(ctx.Err()) && c.provider.featureGates.enabled(featureGateAramkit) {
 			c.retry[p] = c.clockNow().Add(aramkitRetryBackoffDuration)
 		}
 		delete(c.flights, p)
@@ -309,7 +342,7 @@ func (c *aramkitClient) current(ctx context.Context) (aramkitVersion, error) {
 		if e == nil {
 			c.versions = next
 			c.checked = c.clockNow()
-		} else if !isCancellation(e) && c.provider.featureGates.enabled(featureGateAramkit) {
+		} else if !isCancellation(e) && !isCancellation(ctx.Err()) && c.provider.featureGates.enabled(featureGateAramkit) {
 			c.retry["versions"] = c.clockNow().Add(aramkitRetryBackoffDuration)
 		}
 		v := c.versions.Payload

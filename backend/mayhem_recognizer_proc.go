@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"os"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -26,7 +28,88 @@ var mayhemRecognizerFlag = flag.Bool("mayhem-recognizer", false, "run as isolate
 const (
 	defaultMayhemProcMetricsInterval  = 60 * time.Second
 	defaultMayhemProcErrorLogInterval = 10 * time.Second
+
+	// R327 T32：子进程默认有效采样节拍（Idle 约 180ms 兼顾弹出响应与低 CPU，Active 约 55ms 压低清旧与首现耗时）。
+	defaultMayhemProcIdlePollInterval   = 180 * time.Millisecond
+	defaultMayhemProcActivePollInterval = 55 * time.Millisecond
+	defaultMayhemProcMinPollDelay       = 10 * time.Millisecond
+	defaultMayhemProcNoWindowPollDelay  = 300 * time.Millisecond
+	defaultMayhemProcMaxIdleBackoff     = 400 * time.Millisecond
+	defaultMayhemProcSlowCaptureMs      = 25.0
+	defaultMayhemProcSlowCaptureStreak  = 3
+	defaultMayhemProcIdleDutyMultiplier = 8.0
 )
+
+// defaultMayhemProcEngineConfig 构造子进程默认状态机配置，在不改动引擎默认值的前提下启用 T32 节拍目标。
+func defaultMayhemProcEngineConfig() MayhemEngineConfig {
+	cfg := DefaultMayhemEngineConfig()
+	cfg.IdlePollInterval = defaultMayhemProcIdlePollInterval
+	cfg.ActivePollInterval = defaultMayhemProcActivePollInterval
+	return cfg
+}
+
+// mayhemPollPacer 根据目标节拍、本帧实际耗时与 Idle 期抓帧占空比计算下一帧等待时间：
+// - 扣除本帧截屏+识别耗时，使 Active 有效周期贴近目标值（约 55ms）；
+// - 无三选一时若窗口未就绪或连续慢抓帧，自动拉长 Idle 周期压低 CPU 占空比；
+// - 下限保底 10ms（或极小测试目标值）防止抓帧超预算时进入忙等打满 CPU。
+type mayhemPollPacer struct {
+	slowCaptureStreak int
+}
+
+func (p *mayhemPollPacer) nextDelay(
+	target time.Duration,
+	frameElapsed time.Duration,
+	phase MayhemRecognizerPhase,
+	captureMs float64,
+	captured bool,
+	windowFound bool,
+) time.Duration {
+	if frameElapsed < 0 {
+		frameElapsed = 0
+	}
+	minDelay := defaultMayhemProcMinPollDelay
+	if target > 0 && target < minDelay {
+		minDelay = target
+	}
+	if target < minDelay {
+		target = minDelay
+	}
+
+	effectiveTarget := target
+	if phase == MayhemPhaseIdle {
+		if !windowFound || !captured {
+			p.slowCaptureStreak = 0
+			// 仅对生产级 Idle 节拍拉长未找到窗口/最小化时的空转间隔，不拖慢单测的短间隔配置。
+			if target >= 50*time.Millisecond && effectiveTarget < defaultMayhemProcNoWindowPollDelay {
+				effectiveTarget = defaultMayhemProcNoWindowPollDelay
+			}
+		} else {
+			if captureMs >= defaultMayhemProcSlowCaptureMs {
+				p.slowCaptureStreak++
+			} else {
+				p.slowCaptureStreak = 0
+			}
+			if p.slowCaptureStreak >= defaultMayhemProcSlowCaptureStreak && target >= 50*time.Millisecond {
+				dutyTarget := time.Duration(captureMs * defaultMayhemProcIdleDutyMultiplier * float64(time.Millisecond))
+				if dutyTarget > defaultMayhemProcMaxIdleBackoff {
+					dutyTarget = defaultMayhemProcMaxIdleBackoff
+				}
+				if dutyTarget > effectiveTarget {
+					effectiveTarget = dutyTarget
+				}
+			}
+		}
+	} else {
+		// 选卡出现/活跃期立即退出 Idle 占空比退避，优先保障清旧与出新响应速度。
+		p.slowCaptureStreak = 0
+	}
+
+	delay := effectiveTarget - frameElapsed
+	if delay < minDelay {
+		delay = minDelay
+	}
+	return delay
+}
 
 // MayhemRecognizerProcConfig 允许测试注入假截屏器、假 OCR、时钟与指标窗口间隔。
 type MayhemRecognizerProcConfig struct {
@@ -38,15 +121,432 @@ type MayhemRecognizerProcConfig struct {
 	MetricsInterval time.Duration
 	Now             func() time.Time
 	PID             int
+
+	// 仅包内单测注入：观测每帧扣时后传给定时器的真实等待时长，避免依赖脆弱的 time.Sleep 墙钟区间断言。
+	onPollDelay func(phase MayhemRecognizerPhase, elapsed, delay time.Duration)
+}
+
+// MayhemWarmableTitleOCR 为支持进局异步预热的 OCR 可选扩展接口（仅 Windows WinRT OCR 实现）。
+// WinRT Windows.Media.Ocr 首次 RecognizeAsync 会触发语言模型冷加载；进局时异步预热一次空图可避免首帧等待冷启动。
+type MayhemWarmableTitleOCR interface {
+	Warmup(ctx context.Context) error
+}
+
+const (
+	mayhemOCRDefaultRecognizeTimeout = 220 * time.Millisecond
+	mayhemOCRDefaultWarmupTimeout    = 2 * time.Second
+)
+
+var (
+	errMayhemOCRClosed           = errors.New("winrt ocr closed")
+	errMayhemOCRQueueTimeout     = errors.New("winrt ocr queue timeout")
+	errMayhemOCRRecognizeTimeout = errors.New("winrt ocr recognize timeout")
+	errMayhemOCRWarmupPreempted  = errors.New("winrt ocr warmup preempted")
+	errMayhemOCRWarmupTimeout    = errors.New("winrt ocr warmup timeout")
+)
+
+type mayhemOCRWorkItem struct {
+	bgra    []byte
+	width   int
+	height  int
+	timeout time.Duration
+	ctx     context.Context
+	reply   chan mayhemOCRWorkResult
+}
+
+type mayhemOCRWorkResult struct {
+	text string
+	err  error
+}
+
+type mayhemOCRRunFunc func(ctx context.Context, stopCh <-chan struct{}, item mayhemOCRWorkItem) (string, error)
+
+// mayhemOCRWorker 为单线程 COM/OCR worker 提供跨平台可测的优先级调度、抢占取消与快速关停队列：
+// 1. 真实识别请求优先级严格高于预热：真实请求到来立即抢占取消正在执行的预热并丢弃队列中的预热；
+// 2. stopCh 优先级最高：任何 select 选中请求后立即复核 stopCh，确保 stopCh 与 reqCh 同时就绪时绝不多处理一条请求；
+// 3. Close() 关闭 stopCh 并取消当前在途任务的 ctx，确保在 StopGraceTimeout(800ms) 内快速退出；
+// 4. Warmup 受 warmupOnce 保护，每个 worker 生命周期至多预热一次，失败或被抢占后绝不重试。
+type mayhemOCRWorker struct {
+	recognizeCh chan mayhemOCRWorkItem
+	warmupCh    chan mayhemOCRWorkItem
+	stopCh      chan struct{}
+	doneCh      chan struct{}
+
+	closeOnce  sync.Once
+	finishOnce sync.Once
+	warmupOnce sync.Once
+	warmupErr  error
+
+	realSeen    atomic.Bool
+	realPending atomic.Int32
+
+	stateMu            sync.Mutex
+	closed             bool
+	activeCancel       context.CancelFunc
+	activeWarmupCancel context.CancelFunc
+}
+
+func newMayhemOCRWorker() *mayhemOCRWorker {
+	return &mayhemOCRWorker{
+		recognizeCh: make(chan mayhemOCRWorkItem, 2),
+		warmupCh:    make(chan mayhemOCRWorkItem, 1),
+		stopCh:      make(chan struct{}),
+		doneCh:      make(chan struct{}),
+	}
+}
+
+func (w *mayhemOCRWorker) isStopped() bool {
+	if w == nil {
+		return true
+	}
+	select {
+	case <-w.stopCh:
+		return true
+	default:
+		return false
+	}
+}
+
+func (w *mayhemOCRWorker) shouldDropWarmup() bool {
+	return w.realSeen.Load() || w.realPending.Load() > 0 || len(w.recognizeCh) > 0
+}
+
+func (w *mayhemOCRWorker) replyItem(item mayhemOCRWorkItem, res mayhemOCRWorkResult) {
+	if item.reply == nil {
+		return
+	}
+	select {
+	case item.reply <- res:
+	default:
+	}
+}
+
+func (w *mayhemOCRWorker) finish() {
+	if w == nil {
+		return
+	}
+	w.finishOnce.Do(func() {
+		close(w.doneCh)
+	})
+}
+
+func (w *mayhemOCRWorker) preemptWarmup() {
+	if w == nil {
+		return
+	}
+	w.stateMu.Lock()
+	cancel := w.activeWarmupCancel
+	w.stateMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	// 非阻塞排空尚未被 worker 取走的预热任务，立即解除 Warmup 调用方阻塞。
+	select {
+	case dropped := <-w.warmupCh:
+		w.replyItem(dropped, mayhemOCRWorkResult{err: errMayhemOCRWarmupPreempted})
+	default:
+	}
+}
+
+func (w *mayhemOCRWorker) runLoop(runFn mayhemOCRRunFunc) {
+	defer w.finish()
+	if w == nil || runFn == nil {
+		return
+	}
+	for {
+		// 优先级 0：循环顶部先非阻塞检查 stopCh。
+		if w.isStopped() {
+			return
+		}
+		// 优先级 1：先非阻塞检查真实识别队列，保证真实识别永远优先于预热。
+		select {
+		case <-w.stopCh:
+			return
+		case req := <-w.recognizeCh:
+			// stopCh 与 recognizeCh 同时就绪时复核 stopCh，绝不多处理一条请求。
+			if w.isStopped() {
+				w.replyItem(req, mayhemOCRWorkResult{err: errMayhemOCRClosed})
+				return
+			}
+			if !w.execRecognizeItem(req, runFn) {
+				return
+			}
+			continue
+		default:
+		}
+		// 阻塞等待：同时监听 stopCh、recognizeCh 与低优先级 warmupCh。
+		select {
+		case <-w.stopCh:
+			return
+		case req := <-w.recognizeCh:
+			if w.isStopped() {
+				w.replyItem(req, mayhemOCRWorkResult{err: errMayhemOCRClosed})
+				return
+			}
+			if !w.execRecognizeItem(req, runFn) {
+				return
+			}
+		case req := <-w.warmupCh:
+			if w.isStopped() {
+				w.replyItem(req, mayhemOCRWorkResult{err: errMayhemOCRClosed})
+				return
+			}
+			if w.shouldDropWarmup() {
+				w.replyItem(req, mayhemOCRWorkResult{err: errMayhemOCRWarmupPreempted})
+				continue
+			}
+			if !w.execWarmupItem(req, runFn) {
+				return
+			}
+		}
+	}
+}
+
+func (w *mayhemOCRWorker) execRecognizeItem(req mayhemOCRWorkItem, runFn mayhemOCRRunFunc) bool {
+	if w.isStopped() {
+		w.replyItem(req, mayhemOCRWorkResult{err: errMayhemOCRClosed})
+		return false
+	}
+	parentCtx := req.ctx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	if parentCtx.Err() != nil {
+		// 排队期间已超时的废请求直接丢弃，不占用单线程 COM worker。
+		w.replyItem(req, mayhemOCRWorkResult{err: parentCtx.Err()})
+		return true
+	}
+	execCtx, execCancel := context.WithCancel(parentCtx)
+	w.stateMu.Lock()
+	if w.closed {
+		w.stateMu.Unlock()
+		execCancel()
+		w.replyItem(req, mayhemOCRWorkResult{err: errMayhemOCRClosed})
+		return false
+	}
+	w.activeCancel = execCancel
+	w.stateMu.Unlock()
+
+	text, err := runFn(execCtx, w.stopCh, req)
+
+	w.stateMu.Lock()
+	w.activeCancel = nil
+	stopped := w.closed
+	w.stateMu.Unlock()
+	execCancel()
+
+	if stopped {
+		w.replyItem(req, mayhemOCRWorkResult{err: errMayhemOCRClosed})
+		return false
+	}
+	w.replyItem(req, mayhemOCRWorkResult{text: text, err: err})
+	return true
+}
+
+func (w *mayhemOCRWorker) execWarmupItem(req mayhemOCRWorkItem, runFn mayhemOCRRunFunc) bool {
+	if w.isStopped() {
+		w.replyItem(req, mayhemOCRWorkResult{err: errMayhemOCRClosed})
+		return false
+	}
+	if w.shouldDropWarmup() {
+		w.replyItem(req, mayhemOCRWorkResult{err: errMayhemOCRWarmupPreempted})
+		return true
+	}
+	parentCtx := req.ctx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	if parentCtx.Err() != nil {
+		w.replyItem(req, mayhemOCRWorkResult{err: parentCtx.Err()})
+		return true
+	}
+	execCtx, execCancel := context.WithCancel(parentCtx)
+	w.stateMu.Lock()
+	if w.closed {
+		w.stateMu.Unlock()
+		execCancel()
+		w.replyItem(req, mayhemOCRWorkResult{err: errMayhemOCRClosed})
+		return false
+	}
+	if w.shouldDropWarmup() {
+		w.stateMu.Unlock()
+		execCancel()
+		w.replyItem(req, mayhemOCRWorkResult{err: errMayhemOCRWarmupPreempted})
+		return true
+	}
+	w.activeCancel = execCancel
+	w.activeWarmupCancel = execCancel
+	w.stateMu.Unlock()
+
+	text, err := runFn(execCtx, w.stopCh, req)
+
+	w.stateMu.Lock()
+	w.activeCancel = nil
+	w.activeWarmupCancel = nil
+	stopped := w.closed
+	w.stateMu.Unlock()
+	execCancel()
+
+	if stopped {
+		w.replyItem(req, mayhemOCRWorkResult{err: errMayhemOCRClosed})
+		return false
+	}
+	if err != nil && w.shouldDropWarmup() && errors.Is(err, context.Canceled) {
+		err = errMayhemOCRWarmupPreempted
+	}
+	w.replyItem(req, mayhemOCRWorkResult{text: text, err: err})
+	return true
+}
+
+func (w *mayhemOCRWorker) Recognize(ctx context.Context, bgra []byte, width, height int, timeout time.Duration) (string, error) {
+	if w == nil || w.isStopped() {
+		return "", errMayhemOCRClosed
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if timeout <= 0 {
+		timeout = mayhemOCRDefaultRecognizeTimeout
+	}
+	// 标记真实识别到达并立即抢占取消在途或排队中的预热，保证绝不被预热阻塞。
+	w.realSeen.Store(true)
+	w.realPending.Add(1)
+	defer w.realPending.Add(-1)
+	w.preemptWarmup()
+
+	reqCtx, reqCancel := context.WithTimeout(ctx, timeout)
+	defer reqCancel()
+
+	item := mayhemOCRWorkItem{
+		bgra:    bgra,
+		width:   width,
+		height:  height,
+		timeout: timeout,
+		ctx:     reqCtx,
+		reply:   make(chan mayhemOCRWorkResult, 1),
+	}
+
+	if w.isStopped() {
+		return "", errMayhemOCRClosed
+	}
+	select {
+	case <-w.stopCh:
+		return "", errMayhemOCRClosed
+	case <-reqCtx.Done():
+		if errors.Is(reqCtx.Err(), context.DeadlineExceeded) {
+			return "", errMayhemOCRQueueTimeout
+		}
+		return "", reqCtx.Err()
+	case w.recognizeCh <- item:
+	}
+
+	select {
+	case resp := <-item.reply:
+		return resp.text, resp.err
+	case <-w.stopCh:
+		return "", errMayhemOCRClosed
+	case <-reqCtx.Done():
+		if errors.Is(reqCtx.Err(), context.DeadlineExceeded) {
+			return "", errMayhemOCRRecognizeTimeout
+		}
+		return "", reqCtx.Err()
+	}
+}
+
+func (w *mayhemOCRWorker) Warmup(ctx context.Context, bgra []byte, width, height int, timeout time.Duration) error {
+	if w == nil {
+		return errMayhemOCRClosed
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if timeout <= 0 {
+		timeout = mayhemOCRDefaultWarmupTimeout
+	}
+	w.warmupOnce.Do(func() {
+		if w.isStopped() {
+			w.warmupErr = errMayhemOCRClosed
+			return
+		}
+		if w.shouldDropWarmup() {
+			w.warmupErr = errMayhemOCRWarmupPreempted
+			return
+		}
+		warmCtx, warmCancel := context.WithTimeout(ctx, timeout)
+		defer warmCancel()
+
+		item := mayhemOCRWorkItem{
+			bgra:    bgra,
+			width:   width,
+			height:  height,
+			timeout: timeout,
+			ctx:     warmCtx,
+			reply:   make(chan mayhemOCRWorkResult, 1),
+		}
+		select {
+		case <-w.stopCh:
+			w.warmupErr = errMayhemOCRClosed
+			return
+		case <-warmCtx.Done():
+			if errors.Is(warmCtx.Err(), context.DeadlineExceeded) {
+				w.warmupErr = errMayhemOCRWarmupTimeout
+			} else {
+				w.warmupErr = warmCtx.Err()
+			}
+			return
+		case w.warmupCh <- item:
+		}
+		if w.shouldDropWarmup() {
+			w.preemptWarmup()
+		}
+
+		select {
+		case resp := <-item.reply:
+			w.warmupErr = resp.err
+		case <-w.stopCh:
+			w.warmupErr = errMayhemOCRClosed
+		case <-warmCtx.Done():
+			if errors.Is(warmCtx.Err(), context.DeadlineExceeded) {
+				w.warmupErr = errMayhemOCRWarmupTimeout
+			} else {
+				w.warmupErr = warmCtx.Err()
+			}
+		}
+	})
+	return w.warmupErr
+}
+
+func (w *mayhemOCRWorker) Close() {
+	if w == nil {
+		return
+	}
+	w.closeOnce.Do(func() {
+		w.stateMu.Lock()
+		w.closed = true
+		activeCancel := w.activeCancel
+		close(w.stopCh)
+		w.stateMu.Unlock()
+		if activeCancel != nil {
+			activeCancel()
+		}
+		<-w.doneCh
+	})
 }
 
 type mayhemJSONLWriter struct {
-	mu sync.Mutex
-	bw *bufio.Writer
+	mu     sync.Mutex
+	bw     *bufio.Writer
+	closed bool
 }
 
 func newMayhemJSONLWriter(w io.Writer) *mayhemJSONLWriter {
 	return &mayhemJSONLWriter{bw: bufio.NewWriterSize(w, 16*1024)}
+}
+
+func (w *mayhemJSONLWriter) close() {
+	w.mu.Lock()
+	w.closed = true
+	w.mu.Unlock()
 }
 
 func (w *mayhemJSONLWriter) writeObject(v any) error {
@@ -63,6 +563,9 @@ func (w *mayhemJSONLWriter) writeRawLine(line []byte) error {
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if w.closed {
+		return io.ErrClosedPipe
+	}
 	if _, err := w.bw.Write(line); err != nil {
 		return err
 	}
@@ -101,6 +604,14 @@ type mayhemRoundLogTracker struct {
 	lastWindowMode    string
 	lastDPIScale      float64
 	lastCaptureEngine string
+	lastCaptureMs     float64
+
+	// 记录最近发出的可见状态与窗口元数据，用于在选卡活跃期间窗口前后台切换或跨屏换 DPI 时及时补发增量 update。
+	lastEmittedState *MayhemRecognizerStateEvent
+	hasEmittedFG     bool
+	lastEmittedFG    bool
+	lastEmittedDPI   float64
+	lastEmittedRect  MayhemRecognizerRect
 }
 
 func (t *mayhemRoundLogTracker) resetSession(gameIDHash string, championID int) {
@@ -122,6 +633,11 @@ func (t *mayhemRoundLogTracker) resetRound() {
 	t.maxReadyMs = 0
 	t.disappearDiagSent = false
 	t.lastSlotCount = 0
+	t.lastEmittedState = nil
+	t.hasEmittedFG = false
+	t.lastEmittedFG = false
+	t.lastEmittedDPI = 0
+	t.lastEmittedRect = MayhemRecognizerRect{}
 }
 
 func (t *mayhemRoundLogTracker) updateFrameContext(frame MayhemCapturedFrame) {
@@ -133,11 +649,14 @@ func (t *mayhemRoundLogTracker) updateFrameContext(frame MayhemCapturedFrame) {
 	if frame.WindowMode != "" {
 		t.lastWindowMode = frame.WindowMode
 	}
-	if frame.DPIScale > 0 {
+	if validMayhemDPIScale(frame.DPIScale) {
 		t.lastDPIScale = math.Round(frame.DPIScale*100) / 100
 	}
 	if frame.CaptureEngine != "" {
 		t.lastCaptureEngine = frame.CaptureEngine
+	}
+	if frame.CaptureMs > 0 {
+		t.lastCaptureMs = roundMetric2(frame.CaptureMs)
 	}
 }
 
@@ -262,6 +781,85 @@ func (t *mayhemRoundLogTracker) observeState(ev MayhemRecognizerStateEvent, now 
 			t.saveSlotsFromState(ev.Slots)
 		}
 	}
+	if ev.Visible {
+		cp := ev
+		cp.Slots = append([]MayhemRecognizerSlotState(nil), ev.Slots...)
+		cp.Foreground = cloneMayhemBoolPtr(ev.Foreground)
+		cp.DPIScale = sanitizeMayhemDPIScale(ev.DPIScale)
+		t.lastEmittedState = &cp
+		if ev.Foreground != nil {
+			t.hasEmittedFG = true
+			t.lastEmittedFG = *ev.Foreground
+		}
+		if validMayhemDPIScale(ev.DPIScale) {
+			t.lastEmittedDPI = ev.DPIScale
+		}
+		if ev.GameRect.W > 0 && ev.GameRect.H > 0 {
+			t.lastEmittedRect = ev.GameRect
+		}
+	} else {
+		t.lastEmittedState = nil
+		t.hasEmittedFG = false
+	}
+}
+
+// attachFrameWindowMetaToStateEvents 将当帧截屏已获取的 DPI 缩放倍率与游戏窗前台状态附着到待发状态事件上。
+// 非法或超范围（非 [0.5, 4]）的 DPI 缩放倍率一律归一化为 0（未知）。
+func attachFrameWindowMetaToStateEvents(events []MayhemRecognizerStateEvent, frame MayhemCapturedFrame, fallbackDPI float64) {
+	if len(events) == 0 {
+		return
+	}
+	dpiScale := sanitizeMayhemDPIScale(frame.DPIScale)
+	if dpiScale == 0 {
+		dpiScale = sanitizeMayhemDPIScale(fallbackDPI)
+	}
+	for i := range events {
+		if !validMayhemDPIScale(events[i].DPIScale) {
+			events[i].DPIScale = dpiScale
+		}
+		if frame.WindowFound && events[i].Foreground == nil {
+			fg := frame.Foreground && !frame.Minimized
+			events[i].Foreground = &fg
+		}
+	}
+}
+
+// buildWindowMetaUpdateIfChanged 在选卡活跃期卡面未变但游戏窗口前后台、DPI 或客户区矩形变化时，
+// 构造一条轻量 update 事件同步至主后端与 Electron 叠加窗，避免 Alt+Tab 或拖屏后窗口残留/错位。
+func (t *mayhemRoundLogTracker) buildWindowMetaUpdateIfChanged(frame MayhemCapturedFrame) (MayhemRecognizerStateEvent, bool) {
+	if !t.active || t.lastEmittedState == nil || !frame.WindowFound {
+		return MayhemRecognizerStateEvent{}, false
+	}
+	curFG := frame.Foreground && !frame.Minimized
+	fgChanged := !t.hasEmittedFG || curFG != t.lastEmittedFG
+
+	curDPI := sanitizeMayhemDPIScale(frame.DPIScale)
+	if curDPI == 0 {
+		curDPI = sanitizeMayhemDPIScale(t.lastEmittedDPI)
+	}
+	dpiChanged := curDPI > 0 && math.Abs(curDPI-t.lastEmittedDPI) > 1e-3
+
+	curRect := t.lastEmittedRect
+	rectChanged := false
+	if frame.GameRect.W > 0 && frame.GameRect.H > 0 {
+		curRect = frame.GameRect
+		rectChanged = curRect != t.lastEmittedRect
+	}
+
+	if !fgChanged && !dpiChanged && !rectChanged {
+		return MayhemRecognizerStateEvent{}, false
+	}
+
+	ev := *t.lastEmittedState
+	ev.Trigger = MayhemTriggerUpdate
+	ev.ClearMs = 0
+	ev.ReadyMs = 0
+	ev.Slots = append([]MayhemRecognizerSlotState(nil), t.lastEmittedState.Slots...)
+	ev.GameRect = curRect
+	ev.DPIScale = curDPI
+	fgCopy := curFG
+	ev.Foreground = &fgCopy
+	return ev, true
 }
 
 func (t *mayhemRoundLogTracker) enrichRoundDiag(ev MayhemRecognizerDiagEvent, now time.Time) MayhemRecognizerDiagEvent {
@@ -311,11 +909,14 @@ func (t *mayhemRoundLogTracker) enrichRoundDiag(ev MayhemRecognizerDiagEvent, no
 	} else {
 		payload["window_mode"] = MayhemWindowModeUnknown
 	}
-	if t.lastDPIScale > 0 {
+	if validMayhemDPIScale(t.lastDPIScale) {
 		payload["dpi_scale"] = t.lastDPIScale
 	}
 	if t.lastCaptureEngine != "" {
 		payload["capture_engine"] = t.lastCaptureEngine
+	}
+	if t.lastCaptureMs > 0 {
+		payload["capture_ms"] = t.lastCaptureMs
 	}
 	ev.Payload = payload
 	return ev
@@ -366,11 +967,14 @@ func (t *mayhemRoundLogTracker) finishRoundOnDisappear(ev MayhemRecognizerStateE
 		payload["width"] = t.lastWidth
 		payload["height"] = t.lastHeight
 	}
-	if t.lastDPIScale > 0 {
+	if validMayhemDPIScale(t.lastDPIScale) {
 		payload["dpi_scale"] = t.lastDPIScale
 	}
 	if t.lastCaptureEngine != "" {
 		payload["capture_engine"] = t.lastCaptureEngine
+	}
+	if t.lastCaptureMs > 0 {
+		payload["capture_ms"] = t.lastCaptureMs
 	}
 	return &MayhemRecognizerDiagEvent{
 		Type:    MayhemMsgDiag,
@@ -422,12 +1026,40 @@ func runMayhemRecognizerProcess(stdin io.Reader, stdout io.Writer, cfg *MayhemRe
 	}
 	if closer, ok := ocr.(io.Closer); ok && closer != nil {
 		defer closer.Close()
+	} else if voidCloser, ok := ocr.(interface{ Close() }); ok && voidCloser != nil {
+		defer voidCloser.Close()
 	}
 
 	matcher := NewMayhemCatalogMatcher(nil, nil)
 	titleCache := NewMayhemTitleCache(MayhemTitleCacheMaxEntries)
-	engine := NewMayhemRecognizerEngine(matcher, titleCache, ocr, c.GeomCfg, c.GateCfg, c.EngineCfg)
+	engineCfg := c.EngineCfg
+	if engineCfg == nil {
+		defCfg := defaultMayhemProcEngineConfig()
+		engineCfg = &defCfg
+	}
+	engine := NewMayhemRecognizerEngine(matcher, titleCache, ocr, c.GeomCfg, c.GateCfg, engineCfg)
 	writer := newMayhemJSONLWriter(stdout)
+
+	procCtx, procCancel := context.WithCancel(context.Background())
+	var (
+		ocrWarmupStarted bool
+		warmupDone       chan struct{}
+	)
+	// 按 LIFO 顺序收尾：先取消预热上下文并封锁 stdout 写入（杜绝返回后并发写），再短等预热协程退出，最后释放 OCR/截屏资源。
+	defer func() {
+		if warmupDone != nil {
+			waitTimer := time.NewTimer(200 * time.Millisecond)
+			select {
+			case <-warmupDone:
+			case <-waitTimer.C:
+			}
+			waitTimer.Stop()
+		}
+	}()
+	defer func() {
+		procCancel()
+		writer.close()
+	}()
 
 	engineName := "stub"
 	if capturer != nil && capturer.EngineName() != "" {
@@ -482,10 +1114,13 @@ func runMayhemRecognizerProcess(stdin io.Reader, stdout io.Writer, cfg *MayhemRe
 
 	var tracker mayhemRoundLogTracker
 	tracker.lastCaptureEngine = engineName
+	var pacer mayhemPollPacer
+	hintedCapturer, _ := capturer.(mayhemHintedCapturer)
 
 	var (
 		started            bool
 		hasMetricsSample   bool
+		engineBlackPending bool
 		droppedStdinCount  int
 		lastErrorDiagAt    time.Time
 		metricsWindowStart = c.Now()
@@ -503,13 +1138,12 @@ func runMayhemRecognizerProcess(stdin io.Reader, stdout io.Writer, cfg *MayhemRe
 	defer pollTimer.Stop()
 	defer metricsTicker.Stop()
 
-	resetPollTimer := func() {
+	resetPollTimer := func(delay time.Duration) {
 		if !started {
 			return
 		}
-		interval := engine.SuggestedPollInterval()
-		if interval < 10*time.Millisecond {
-			interval = 10 * time.Millisecond
+		if delay <= 0 {
+			delay = defaultMayhemProcMinPollDelay
 		}
 		if !pollTimer.Stop() {
 			select {
@@ -517,7 +1151,7 @@ func runMayhemRecognizerProcess(stdin io.Reader, stdout io.Writer, cfg *MayhemRe
 			default:
 			}
 		}
-		pollTimer.Reset(interval)
+		pollTimer.Reset(delay)
 	}
 
 	emitStepOutput := func(out MayhemStepOutput, now time.Time) bool {
@@ -617,16 +1251,54 @@ func runMayhemRecognizerProcess(stdin io.Reader, stdout io.Writer, cfg *MayhemRe
 			switch cmd.Cmd {
 			case MayhemCmdStart:
 				started = true
+				engineBlackPending = false
 				tracker.resetSession(cmd.GameIDHash, cmd.ChampionID)
+				pacer = mayhemPollPacer{}
 				metricsWindowStart = now
-				resetPollTimer()
+				// 进局时异步预热一次 Windows WinRT OCR 引擎（仅实现 MayhemWarmableTitleOCR 时触发），消除首帧模型冷启动耗时。
+				// 预热失败不影响后续正式识别，仅写入一条脱敏诊断日志。
+				if !ocrWarmupStarted && ocr != nil && ocr.Available() {
+					if warmable, ok := ocr.(MayhemWarmableTitleOCR); ok && warmable != nil {
+						ocrWarmupStarted = true
+						gameHash := cmd.GameIDHash
+						doneCh := make(chan struct{})
+						warmupDone = doneCh
+						go func() {
+							defer recoverPanic("mayhem_recognizer_proc.ocr_warmup")
+							defer close(doneCh)
+							startAt := c.Now()
+							warmErr := warmable.Warmup(procCtx)
+							if procCtx.Err() != nil {
+								return
+							}
+							elapsedMs := c.Now().Sub(startAt).Milliseconds()
+							if elapsedMs < 0 {
+								elapsedMs = 0
+							}
+							payload := map[string]any{
+								"game_id_hash": gameHash,
+								"ok":           warmErr == nil,
+								"elapsed_ms":   elapsedMs,
+							}
+							if warmErr != nil {
+								payload["reason"] = safeDiagnosticReason(warmErr)
+							}
+							_ = writer.writeObject(MayhemRecognizerDiagEvent{
+								Type:    MayhemMsgDiag,
+								Event:   "mayhem_ocr_warmup",
+								Payload: payload,
+							})
+						}()
+					}
+				}
+				resetPollTimer(pacer.nextDelay(engine.SuggestedPollInterval(), 0, engine.Phase(), 0, true, true))
 			case MayhemCmdSettings:
 				if len(stateEvents) > 0 {
 					if !emitStepOutput(MayhemStepOutput{StateEvents: stateEvents}, now) {
 						return 1
 					}
 				}
-				resetPollTimer()
+				resetPollTimer(pacer.nextDelay(engine.SuggestedPollInterval(), 0, engine.Phase(), 0, true, true))
 			case MayhemCmdStop:
 				if len(stateEvents) > 0 {
 					_ = emitStepOutput(MayhemStepOutput{StateEvents: stateEvents}, now)
@@ -641,10 +1313,30 @@ func runMayhemRecognizerProcess(stdin io.Reader, stdout io.Writer, cfg *MayhemRe
 			if !started {
 				continue
 			}
-			now := c.Now()
+			frameStart := c.Now()
+			var (
+				frame    MayhemCapturedFrame
+				captured bool
+				capErr   error
+			)
 			if capturer != nil {
-				frame, captured, capErr := capturer.Capture(c.GeomCfg)
-				if frame.WindowFound || frame.CaptureEngine != "" {
+				if hintedCapturer != nil {
+					phase := engine.Phase()
+					activeCards := 0
+					if phase == MayhemPhaseActive && tracker.active {
+						activeCards = tracker.cardCount
+					}
+					// 当上一帧引擎仍判定黑屏，或 Idle 处于黑屏/慢帧降频保护态时，强制送完整带进引擎解锁，防止 ProbeSkipped 锁死低频节拍。
+					forceFullBand := engineBlackPending || (phase == MayhemPhaseIdle && engine.SuggestedPollInterval() > engineCfg.IdlePollInterval)
+					hintedCapturer.SetCaptureHint(mayhemCaptureHint{
+						Phase:           phase,
+						ActiveCardCount: activeCards,
+						GateCfg:         c.GateCfg,
+						ForceFullBand:   forceFullBand,
+					})
+				}
+				frame, captured, capErr = capturer.Capture(c.GeomCfg)
+				if frame.WindowFound || frame.CaptureEngine != "" || frame.CaptureMs > 0 {
 					tracker.updateFrameContext(frame)
 				}
 				if frame.CaptureEngine != "" && frame.CaptureEngine != lastReportedEngine {
@@ -661,30 +1353,59 @@ func runMayhemRecognizerProcess(stdin io.Reader, stdout io.Writer, cfg *MayhemRe
 				}
 				if capErr == nil && captured {
 					hasMetricsSample = true
-					out := engine.ProcessFrame(MayhemFrameInput{
-						View:      frame.View,
-						GameRect:  frame.GameRect,
-						DPIScale:  frame.DPIScale,
-						Timestamp: now,
-						CaptureMs: frame.CaptureMs,
-					})
-					if !emitStepOutput(out, now) {
-						return 1
+					if frame.ProbeSkipped {
+						// Idle 顶带快检已确认非黑无卡，跳过 EvaluateMayhemGate 重扫，仅登记截屏耗时指标。
+						if engine.metrics != nil && frame.CaptureMs >= 0 {
+							engine.metrics.RecordCapture(frame.CaptureMs)
+						}
+					} else {
+						out := engine.ProcessFrame(MayhemFrameInput{
+							View:      frame.View,
+							GameRect:  frame.GameRect,
+							DPIScale:  sanitizeMayhemDPIScale(frame.DPIScale),
+							Timestamp: frameStart,
+							CaptureMs: frame.CaptureMs,
+						})
+						engineBlackPending = out.Gate.BlackFrame
+						attachFrameWindowMetaToStateEvents(out.StateEvents, frame, tracker.lastDPIScale)
+						if len(out.StateEvents) == 0 && engine.Phase() == MayhemPhaseActive {
+							if metaEv, changed := tracker.buildWindowMetaUpdateIfChanged(frame); changed {
+								out.StateEvents = append(out.StateEvents, metaEv)
+							}
+						}
+						if !emitStepOutput(out, frameStart) {
+							return 1
+						}
 					}
 				} else if engine.Phase() != MayhemPhaseIdle {
 					// 选卡期间游戏窗最小化或不可见时推进一次空帧，及时发射 disappear 避免残留。
 					out := engine.ProcessFrame(MayhemFrameInput{
 						GameRect:  frame.GameRect,
-						DPIScale:  frame.DPIScale,
-						Timestamp: now,
+						DPIScale:  sanitizeMayhemDPIScale(frame.DPIScale),
+						Timestamp: frameStart,
 						CaptureMs: -1,
 					})
-					if !emitStepOutput(out, now) {
+					engineBlackPending = out.Gate.BlackFrame
+					attachFrameWindowMetaToStateEvents(out.StateEvents, frame, tracker.lastDPIScale)
+					if !emitStepOutput(out, frameStart) {
 						return 1
 					}
 				}
 			}
-			resetPollTimer()
+			frameElapsed := c.Now().Sub(frameStart)
+			phaseAfter := engine.Phase()
+			nextDelay := pacer.nextDelay(
+				engine.SuggestedPollInterval(),
+				frameElapsed,
+				phaseAfter,
+				frame.CaptureMs,
+				capErr == nil && captured,
+				frame.WindowFound,
+			)
+			if c.onPollDelay != nil {
+				c.onPollDelay(phaseAfter, frameElapsed, nextDelay)
+			}
+			resetPollTimer(nextDelay)
 
 		case <-metricsTicker.C:
 			if !started {
