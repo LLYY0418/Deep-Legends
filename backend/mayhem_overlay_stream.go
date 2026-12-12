@@ -558,9 +558,12 @@ func (a *app) PrewarmMayhemInGameOverlay(req MayhemInGamePrewarmRequest) bool {
 		return false
 	}
 	if hub.cache.inGameVisible {
-		// 局内卡片已处于可见态，无需再发迟到的 prewarm，标记本局已预热防止后续重复尝试。
-		hub.inGamePrewarmKey = sessionKey
-		hub.inGamePrewarmSent = true
+		// 局内卡片已处于可见态，无需再发迟到的 prewarm；只有已有订阅者实际收到可见帧时才标记本局已预热，
+		// 否则后连的订阅者在软隐藏后会退化为冷建窗。
+		if len(hub.subscribers) > 0 {
+			hub.inGamePrewarmKey = sessionKey
+			hub.inGamePrewarmSent = true
+		}
 		hub.mu.Unlock()
 		return false
 	}
