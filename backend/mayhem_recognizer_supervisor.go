@@ -60,6 +60,8 @@ type MayhemInGameStateUpdate struct {
 	ChampionID  int                        `json:"championId"`
 	Patch       string                     `json:"patch"`
 	WindowMode  string                     `json:"windowMode"`
+	DPIScale    float64                    `json:"dpiScale,omitempty"`
+	Foreground  *bool                      `json:"foreground,omitempty"`
 	OverlayEmit bool                       `json:"overlayEmit"`
 	Settings    MayhemRecognizerSettings   `json:"settings"`
 	State       MayhemRecognizerStateEvent `json:"state"`
@@ -99,15 +101,19 @@ type MayhemRecognizerProcess interface {
 
 // MayhemRecognizerMatchDecision 描述当前时刻是否应运行海斗识别子进程的判定结果。
 type MayhemRecognizerMatchDecision struct {
-	ShouldRun  bool
-	Reason     string
-	GameID     int64
-	GameIDHash string
-	ChampionID int
-	Patch      string
-	Settings   MayhemRecognizerSettings
-	WindowMode string
-	SessionKey string
+	ShouldRun     bool
+	Reason        string
+	GameID        int64
+	GameIDHash    string
+	ChampionID    int
+	Patch         string
+	Settings      MayhemRecognizerSettings
+	WindowMode    string
+	DPIScale      float64
+	Foreground    *bool
+	GameRect      *MayhemWindowRect
+	ClientRectDip *MayhemWindowRect
+	SessionKey    string
 }
 
 // MayhemRecognizerSupervisorConfig 集中配置监管器的退避、限频与可测试依赖。
@@ -671,20 +677,25 @@ func (s *MayhemRecognizerSupervisor) runLoop(ctx context.Context) {
 			s.mu.Unlock()
 			if inst != nil {
 				s.stopActiveProcess(decision.Reason)
-			} else if wasRetrying && overlayEmit && s.app != nil {
-				// 子进程崩溃退避或失败期间离局或关闭开关时，同样触发一次局内叠加窗销毁与缓存清理。
+			} else if overlayEmit && s.app != nil && (wasRetrying || s.app.hasMayhemInGamePrewarm()) {
+				// 子进程崩溃退避/失败期间或仅发过进局 prewarm 后离局/关开关时，同样触发一次局内叠加窗销毁与缓存清理。
 				s.app.HideMayhemInGameOverlay(true)
 			}
 			s.setState(MayhemRecognizerStateOff)
 			return
 		}
 
-		// 若换了新对局，先停旧进程并清零旧对局的崩溃计数。
+		// 若换了新对局，先停旧进程（或清理退避期残留预建窗与缓存）并清零旧对局的崩溃计数。
 		if decision.SessionKey != "" && prevDecision.SessionKey != "" && decision.SessionKey != prevDecision.SessionKey {
 			clearBackoffTimer()
+			s.mu.RLock()
+			overlayEmit := s.overlayEmit
+			s.mu.RUnlock()
 			if inst != nil {
 				s.stopActiveProcess("new-game")
 				inst = nil
+			} else if overlayEmit && s.app != nil {
+				s.app.HideMayhemInGameOverlay(true)
 			}
 			s.mu.Lock()
 			s.restartCount = 0
@@ -713,6 +724,8 @@ func (s *MayhemRecognizerSupervisor) runLoop(ctx context.Context) {
 					s.markSubprocessStdinUnhealthy(inst, "stdin-queue-full")
 				}
 			}
+			// 幂等补发进局预热：本局已成功发过时 O(1) 返回；仅在进局时尚无订阅者或断线重连清缓存后补发恰好一次。
+			s.prewarmInGameOverlay(decision)
 			return
 		}
 
@@ -836,6 +849,11 @@ func (s *MayhemRecognizerSupervisor) launchProcess(ctx context.Context, decision
 		return abortLaunch("start-queue-full", err)
 	}
 
+	// 进入海斗对局且局内叠加开关开启时，立即通过 SSE 发出一次 prewarm 指令预建隐藏叠加窗（按 SessionKey 去重）。
+	if overlayEmit {
+		s.prewarmInGameOverlay(decision)
+	}
+
 	s.recordLifecycleDiag("start", "ok", decision.GameIDHash, decision.ChampionID, map[string]any{
 		"templates":           len(catalog),
 		"title_cache_len":     len(cacheEntries),
@@ -843,6 +861,29 @@ func (s *MayhemRecognizerSupervisor) launchProcess(ctx context.Context, decision
 		"overlay_emit_source": s.overlayEmitSource,
 	})
 	return nil
+}
+
+// prewarmInGameOverlay 将本局预热请求转发给叠加窗 Hub（按 SessionKey 去重，非海斗/关闭开关零发帧）。
+func (s *MayhemRecognizerSupervisor) prewarmInGameOverlay(decision MayhemRecognizerMatchDecision) {
+	if s == nil || s.app == nil {
+		return
+	}
+	s.mu.RLock()
+	overlayEmit := s.overlayEmit
+	s.mu.RUnlock()
+	if !overlayEmit {
+		return
+	}
+	sessionKey := strings.TrimSpace(decision.SessionKey)
+	if sessionKey == "" {
+		sessionKey = strings.TrimSpace(decision.GameIDHash)
+	}
+	s.app.PrewarmMayhemInGameOverlay(MayhemInGamePrewarmRequest{
+		SessionKey:    sessionKey,
+		GameRect:      decision.GameRect,
+		ClientRectDip: decision.ClientRectDip,
+		DPIScale:      decision.DPIScale,
+	})
 }
 
 // runStdinWriter 是单个子进程唯一的 stdin 写入协程，顺序消费有界队列并在写超时/失败时判失活走 Kill 路径。
@@ -1008,11 +1049,22 @@ func (s *MayhemRecognizerSupervisor) handleSubprocessMessage(inst *runningMayhem
 			}
 		}
 		if handler := currentMayhemInGameStateHandler(); handler != nil {
+			// 透传识别子进程已采集的 dpiScale 与 foreground，缺省时回退监管器最近一次窗口探测结果。
+			dpiScale := msg.State.DPIScale
+			if !validMayhemDPIScale(dpiScale) && validMayhemDPIScale(decision.DPIScale) {
+				dpiScale = decision.DPIScale
+			}
+			foreground := cloneMayhemBoolPtr(msg.State.Foreground)
+			if foreground == nil {
+				foreground = cloneMayhemBoolPtr(decision.Foreground)
+			}
 			handler(MayhemInGameStateUpdate{
 				GameIDHash:  decision.GameIDHash,
 				ChampionID:  decision.ChampionID,
 				Patch:       decision.Patch,
 				WindowMode:  windowMode,
+				DPIScale:    dpiScale,
+				Foreground:  foreground,
 				OverlayEmit: true,
 				Settings:    settings,
 				State:       *msg.State,
@@ -1573,8 +1625,29 @@ func (s *MayhemRecognizerSupervisor) evaluateMatchDefault(ctx context.Context) M
 	}
 
 	windowMode := MayhemWindowModeUnknown
-	if win, ok := ProbeLeagueGameWindow(); ok && win.Found && win.WindowMode != "" {
-		windowMode = win.WindowMode
+	var (
+		dpiScale      float64
+		foreground    *bool
+		gameRect      *MayhemWindowRect
+		clientRectDip *MayhemWindowRect
+	)
+	if win, ok := ProbeLeagueGameWindow(); ok && win.Found {
+		if win.WindowMode != "" {
+			windowMode = win.WindowMode
+		}
+		if validMayhemDPIScale(win.ScaleFactor) {
+			dpiScale = win.ScaleFactor
+		}
+		fg := win.Visible && !win.Minimized && win.Foreground
+		foreground = &fg
+		if win.ClientRect.Valid() {
+			r := win.ClientRect
+			gameRect = &r
+		}
+		if win.ClientRectDip.Valid() {
+			d := win.ClientRectDip
+			clientRectDip = &d
+		}
 	}
 
 	sessionKey := fmt.Sprintf("game:%d", gameID)
@@ -1582,15 +1655,19 @@ func (s *MayhemRecognizerSupervisor) evaluateMatchDefault(ctx context.Context) M
 		sessionKey = fmt.Sprintf("client:%p:phase:%s", client, phase)
 	}
 	return MayhemRecognizerMatchDecision{
-		ShouldRun:  true,
-		Reason:     "mayhem-in-progress",
-		GameID:     gameID,
-		GameIDHash: diagnosticGameIDHash(gameID),
-		ChampionID: champID,
-		Patch:      patch,
-		Settings:   recSettings,
-		WindowMode: windowMode,
-		SessionKey: sessionKey,
+		ShouldRun:     true,
+		Reason:        "mayhem-in-progress",
+		GameID:        gameID,
+		GameIDHash:    diagnosticGameIDHash(gameID),
+		ChampionID:    champID,
+		Patch:         patch,
+		Settings:      recSettings,
+		WindowMode:    windowMode,
+		DPIScale:      dpiScale,
+		Foreground:    foreground,
+		GameRect:      gameRect,
+		ClientRectDip: clientRectDip,
+		SessionKey:    sessionKey,
 	}
 }
 

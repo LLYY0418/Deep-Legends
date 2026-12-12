@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -124,13 +125,26 @@ type MayhemRecognizerProcConfig struct {
 	onPollDelay func(phase MayhemRecognizerPhase, elapsed, delay time.Duration)
 }
 
+// MayhemWarmableTitleOCR 为支持进局异步预热的 OCR 可选扩展接口（仅 Windows WinRT OCR 实现）。
+// WinRT Windows.Media.Ocr 首次 RecognizeAsync 会触发语言模型冷加载；进局时异步预热一次空图可避免首帧等待冷启动。
+type MayhemWarmableTitleOCR interface {
+	Warmup(ctx context.Context) error
+}
+
 type mayhemJSONLWriter struct {
-	mu sync.Mutex
-	bw *bufio.Writer
+	mu     sync.Mutex
+	bw     *bufio.Writer
+	closed bool
 }
 
 func newMayhemJSONLWriter(w io.Writer) *mayhemJSONLWriter {
 	return &mayhemJSONLWriter{bw: bufio.NewWriterSize(w, 16*1024)}
+}
+
+func (w *mayhemJSONLWriter) close() {
+	w.mu.Lock()
+	w.closed = true
+	w.mu.Unlock()
 }
 
 func (w *mayhemJSONLWriter) writeObject(v any) error {
@@ -147,6 +161,9 @@ func (w *mayhemJSONLWriter) writeRawLine(line []byte) error {
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if w.closed {
+		return io.ErrClosedPipe
+	}
 	if _, err := w.bw.Write(line); err != nil {
 		return err
 	}
@@ -186,6 +203,13 @@ type mayhemRoundLogTracker struct {
 	lastDPIScale      float64
 	lastCaptureEngine string
 	lastCaptureMs     float64
+
+	// 记录最近发出的可见状态与窗口元数据，用于在选卡活跃期间窗口前后台切换或跨屏换 DPI 时及时补发增量 update。
+	lastEmittedState *MayhemRecognizerStateEvent
+	hasEmittedFG     bool
+	lastEmittedFG    bool
+	lastEmittedDPI   float64
+	lastEmittedRect  MayhemRecognizerRect
 }
 
 func (t *mayhemRoundLogTracker) resetSession(gameIDHash string, championID int) {
@@ -207,6 +231,11 @@ func (t *mayhemRoundLogTracker) resetRound() {
 	t.maxReadyMs = 0
 	t.disappearDiagSent = false
 	t.lastSlotCount = 0
+	t.lastEmittedState = nil
+	t.hasEmittedFG = false
+	t.lastEmittedFG = false
+	t.lastEmittedDPI = 0
+	t.lastEmittedRect = MayhemRecognizerRect{}
 }
 
 func (t *mayhemRoundLogTracker) updateFrameContext(frame MayhemCapturedFrame) {
@@ -350,6 +379,85 @@ func (t *mayhemRoundLogTracker) observeState(ev MayhemRecognizerStateEvent, now 
 			t.saveSlotsFromState(ev.Slots)
 		}
 	}
+	if ev.Visible {
+		cp := ev
+		cp.Slots = append([]MayhemRecognizerSlotState(nil), ev.Slots...)
+		cp.Foreground = cloneMayhemBoolPtr(ev.Foreground)
+		t.lastEmittedState = &cp
+		if ev.Foreground != nil {
+			t.hasEmittedFG = true
+			t.lastEmittedFG = *ev.Foreground
+		}
+		if validMayhemDPIScale(ev.DPIScale) {
+			t.lastEmittedDPI = ev.DPIScale
+		}
+		if ev.GameRect.W > 0 && ev.GameRect.H > 0 {
+			t.lastEmittedRect = ev.GameRect
+		}
+	} else {
+		t.lastEmittedState = nil
+		t.hasEmittedFG = false
+	}
+}
+
+// attachFrameWindowMetaToStateEvents 将当帧截屏已获取的 DPI 缩放倍率与游戏窗前台状态附着到待发状态事件上。
+func attachFrameWindowMetaToStateEvents(events []MayhemRecognizerStateEvent, frame MayhemCapturedFrame, fallbackDPI float64) {
+	if len(events) == 0 {
+		return
+	}
+	dpiScale := frame.DPIScale
+	if !validMayhemDPIScale(dpiScale) && validMayhemDPIScale(fallbackDPI) {
+		dpiScale = fallbackDPI
+	}
+	for i := range events {
+		if validMayhemDPIScale(dpiScale) && !validMayhemDPIScale(events[i].DPIScale) {
+			events[i].DPIScale = dpiScale
+		}
+		if frame.WindowFound && events[i].Foreground == nil {
+			fg := frame.Foreground && !frame.Minimized
+			events[i].Foreground = &fg
+		}
+	}
+}
+
+// buildWindowMetaUpdateIfChanged 在选卡活跃期卡面未变但游戏窗口前后台、DPI 或客户区矩形变化时，
+// 构造一条轻量 update 事件同步至主后端与 Electron 叠加窗，避免 Alt+Tab 或拖屏后窗口残留/错位。
+func (t *mayhemRoundLogTracker) buildWindowMetaUpdateIfChanged(frame MayhemCapturedFrame) (MayhemRecognizerStateEvent, bool) {
+	if !t.active || t.lastEmittedState == nil || !frame.WindowFound {
+		return MayhemRecognizerStateEvent{}, false
+	}
+	curFG := frame.Foreground && !frame.Minimized
+	fgChanged := !t.hasEmittedFG || curFG != t.lastEmittedFG
+
+	curDPI := frame.DPIScale
+	if !validMayhemDPIScale(curDPI) {
+		curDPI = t.lastEmittedDPI
+	}
+	dpiChanged := validMayhemDPIScale(curDPI) && math.Abs(curDPI-t.lastEmittedDPI) > 1e-3
+
+	curRect := t.lastEmittedRect
+	rectChanged := false
+	if frame.GameRect.W > 0 && frame.GameRect.H > 0 {
+		curRect = frame.GameRect
+		rectChanged = curRect != t.lastEmittedRect
+	}
+
+	if !fgChanged && !dpiChanged && !rectChanged {
+		return MayhemRecognizerStateEvent{}, false
+	}
+
+	ev := *t.lastEmittedState
+	ev.Trigger = MayhemTriggerUpdate
+	ev.ClearMs = 0
+	ev.ReadyMs = 0
+	ev.Slots = append([]MayhemRecognizerSlotState(nil), t.lastEmittedState.Slots...)
+	ev.GameRect = curRect
+	if validMayhemDPIScale(curDPI) {
+		ev.DPIScale = curDPI
+	}
+	fgCopy := curFG
+	ev.Foreground = &fgCopy
+	return ev, true
 }
 
 func (t *mayhemRoundLogTracker) enrichRoundDiag(ev MayhemRecognizerDiagEvent, now time.Time) MayhemRecognizerDiagEvent {
@@ -516,6 +624,8 @@ func runMayhemRecognizerProcess(stdin io.Reader, stdout io.Writer, cfg *MayhemRe
 	}
 	if closer, ok := ocr.(io.Closer); ok && closer != nil {
 		defer closer.Close()
+	} else if voidCloser, ok := ocr.(interface{ Close() }); ok && voidCloser != nil {
+		defer voidCloser.Close()
 	}
 
 	matcher := NewMayhemCatalogMatcher(nil, nil)
@@ -527,6 +637,27 @@ func runMayhemRecognizerProcess(stdin io.Reader, stdout io.Writer, cfg *MayhemRe
 	}
 	engine := NewMayhemRecognizerEngine(matcher, titleCache, ocr, c.GeomCfg, c.GateCfg, engineCfg)
 	writer := newMayhemJSONLWriter(stdout)
+
+	procCtx, procCancel := context.WithCancel(context.Background())
+	var (
+		ocrWarmupStarted bool
+		warmupDone       chan struct{}
+	)
+	// 按 LIFO 顺序收尾：先取消预热上下文并封锁 stdout 写入（杜绝返回后并发写），再短等预热协程退出，最后释放 OCR/截屏资源。
+	defer func() {
+		if warmupDone != nil {
+			waitTimer := time.NewTimer(200 * time.Millisecond)
+			select {
+			case <-warmupDone:
+			case <-waitTimer.C:
+			}
+			waitTimer.Stop()
+		}
+	}()
+	defer func() {
+		procCancel()
+		writer.close()
+	}()
 
 	engineName := "stub"
 	if capturer != nil && capturer.EngineName() != "" {
@@ -722,6 +853,42 @@ func runMayhemRecognizerProcess(stdin io.Reader, stdout io.Writer, cfg *MayhemRe
 				tracker.resetSession(cmd.GameIDHash, cmd.ChampionID)
 				pacer = mayhemPollPacer{}
 				metricsWindowStart = now
+				// 进局时异步预热一次 Windows WinRT OCR 引擎（仅实现 MayhemWarmableTitleOCR 时触发），消除首帧模型冷启动耗时。
+				// 预热失败不影响后续正式识别，仅写入一条脱敏诊断日志。
+				if !ocrWarmupStarted && ocr != nil && ocr.Available() {
+					if warmable, ok := ocr.(MayhemWarmableTitleOCR); ok && warmable != nil {
+						ocrWarmupStarted = true
+						gameHash := cmd.GameIDHash
+						doneCh := make(chan struct{})
+						warmupDone = doneCh
+						go func() {
+							defer recoverPanic("mayhem_recognizer_proc.ocr_warmup")
+							defer close(doneCh)
+							startAt := c.Now()
+							warmErr := warmable.Warmup(procCtx)
+							if procCtx.Err() != nil {
+								return
+							}
+							elapsedMs := c.Now().Sub(startAt).Milliseconds()
+							if elapsedMs < 0 {
+								elapsedMs = 0
+							}
+							payload := map[string]any{
+								"game_id_hash": gameHash,
+								"ok":           warmErr == nil,
+								"elapsed_ms":   elapsedMs,
+							}
+							if warmErr != nil {
+								payload["reason"] = safeDiagnosticReason(warmErr)
+							}
+							_ = writer.writeObject(MayhemRecognizerDiagEvent{
+								Type:    MayhemMsgDiag,
+								Event:   "mayhem_ocr_warmup",
+								Payload: payload,
+							})
+						}()
+					}
+				}
 				resetPollTimer(pacer.nextDelay(engine.SuggestedPollInterval(), 0, engine.Phase(), 0, true, true))
 			case MayhemCmdSettings:
 				if len(stateEvents) > 0 {
@@ -798,6 +965,12 @@ func runMayhemRecognizerProcess(stdin io.Reader, stdout io.Writer, cfg *MayhemRe
 							CaptureMs: frame.CaptureMs,
 						})
 						engineBlackPending = out.Gate.BlackFrame
+						attachFrameWindowMetaToStateEvents(out.StateEvents, frame, tracker.lastDPIScale)
+						if len(out.StateEvents) == 0 && engine.Phase() == MayhemPhaseActive {
+							if metaEv, changed := tracker.buildWindowMetaUpdateIfChanged(frame); changed {
+								out.StateEvents = append(out.StateEvents, metaEv)
+							}
+						}
 						if !emitStepOutput(out, frameStart) {
 							return 1
 						}
@@ -811,6 +984,7 @@ func runMayhemRecognizerProcess(stdin io.Reader, stdout io.Writer, cfg *MayhemRe
 						CaptureMs: -1,
 					})
 					engineBlackPending = out.Gate.BlackFrame
+					attachFrameWindowMetaToStateEvents(out.StateEvents, frame, tracker.lastDPIScale)
 					if !emitStepOutput(out, frameStart) {
 						return 1
 					}

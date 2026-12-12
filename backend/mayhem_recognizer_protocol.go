@@ -142,17 +142,19 @@ type MayhemRecognizerSlotState struct {
 
 // MayhemRecognizerStateEvent 子进程输出的选卡面板状态事件（§3.1 state）。
 type MayhemRecognizerStateEvent struct {
-	Type      string                      `json:"type"`
-	Seq       int64                       `json:"seq"`
-	Visible   bool                        `json:"visible"`
-	Trigger   string                      `json:"trigger"`
-	Round     int                         `json:"round"`
-	Rarity    string                      `json:"rarity"`
-	CardCount int                         `json:"cardCount"`
-	GameRect  MayhemRecognizerRect        `json:"gameRect"`
-	Slots     []MayhemRecognizerSlotState `json:"slots"`
-	ClearMs   int64                       `json:"clearMs"`
-	ReadyMs   int64                       `json:"readyMs"`
+	Type       string                      `json:"type"`
+	Seq        int64                       `json:"seq"`
+	Visible    bool                        `json:"visible"`
+	Trigger    string                      `json:"trigger"`
+	Round      int                         `json:"round"`
+	Rarity     string                      `json:"rarity"`
+	CardCount  int                         `json:"cardCount"`
+	GameRect   MayhemRecognizerRect        `json:"gameRect"`
+	DPIScale   float64                     `json:"dpiScale,omitempty"`
+	Foreground *bool                       `json:"foreground,omitempty"`
+	Slots      []MayhemRecognizerSlotState `json:"slots"`
+	ClearMs    int64                       `json:"clearMs"`
+	ReadyMs    int64                       `json:"readyMs"`
 }
 
 // MayhemRecognizerDiagSlot 诊断日志中的单槽脱敏摘要（严禁写入截屏像素或长文本）。

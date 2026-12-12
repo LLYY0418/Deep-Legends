@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"image"
 	"runtime"
@@ -21,15 +22,18 @@ import (
 // 严格不写磁盘、不调用 OpenProcess、不触碰游戏进程。
 
 const (
-	mayhemRoInitMultithreaded  = 1
-	mayhemBitmapFormatBgra8    = 87
-	mayhemBitmapAlphaIgnore    = 2
-	mayhemBitmapAccessWrite    = 2
-	mayhemAsyncStatusStarted   = 0
-	mayhemAsyncStatusCompleted = 1
-	mayhemWinRTOCRTimeout      = 220 * time.Millisecond
-	mayhemWinRTOCRCancelWait   = 20 * time.Millisecond
-	mayhemWinRTOCRPollInterval = 2 * time.Millisecond
+	mayhemRoInitMultithreaded   = 1
+	mayhemBitmapFormatBgra8     = 87
+	mayhemBitmapAlphaIgnore     = 2
+	mayhemBitmapAccessWrite     = 2
+	mayhemAsyncStatusStarted    = 0
+	mayhemAsyncStatusCompleted  = 1
+	mayhemWinRTOCRTimeout       = 220 * time.Millisecond
+	mayhemWinRTOCRWarmupTimeout = 2 * time.Second
+	mayhemWinRTOCRWarmupWidth   = 64
+	mayhemWinRTOCRWarmupHeight  = 32
+	mayhemWinRTOCRCancelWait    = 20 * time.Millisecond
+	mayhemWinRTOCRPollInterval  = 2 * time.Millisecond
 )
 
 var (
@@ -177,10 +181,11 @@ func winrtActivationFactory(className string, iid *windows.GUID) (*mayhemWinRTOb
 }
 
 type winrtOCRRequest struct {
-	bgra   []byte
-	width  int
-	height int
-	reply  chan winrtOCRResponse
+	bgra    []byte
+	width   int
+	height  int
+	timeout time.Duration
+	reply   chan winrtOCRResponse
 }
 
 type winrtOCRResponse struct {
@@ -190,10 +195,13 @@ type winrtOCRResponse struct {
 
 // winrtMayhemTitleOCR 在独立锁线程 COM MTA worker 内运行 Windows.Media.Ocr，避免跨线程单元冲突。
 type winrtMayhemTitleOCR struct {
-	available bool
-	reqCh     chan winrtOCRRequest
-	doneCh    chan struct{}
-	closeOnce sync.Once
+	available  bool
+	reqCh      chan winrtOCRRequest
+	stopCh     chan struct{}
+	doneCh     chan struct{}
+	closeOnce  sync.Once
+	warmupOnce sync.Once
+	warmupErr  error
 }
 
 func newNativeMayhemOCR() MayhemTitleOCR {
@@ -206,6 +214,7 @@ func newNativeMayhemOCR() MayhemTitleOCR {
 
 	ocr := &winrtMayhemTitleOCR{
 		reqCh:  make(chan winrtOCRRequest, 2),
+		stopCh: make(chan struct{}),
 		doneCh: make(chan struct{}),
 	}
 	initDone := make(chan bool, 1)
@@ -236,9 +245,18 @@ func newNativeMayhemOCR() MayhemTitleOCR {
 		defer sbFactory.release()
 
 		initDone <- true
-		for req := range ocr.reqCh {
-			text, err := recognizeBGRAWithWinRT(engine, sbFactory, req.bgra, req.width, req.height)
-			req.reply <- winrtOCRResponse{text: text, err: err}
+		for {
+			select {
+			case <-ocr.stopCh:
+				return
+			case req := <-ocr.reqCh:
+				timeout := req.timeout
+				if timeout <= 0 {
+					timeout = mayhemWinRTOCRTimeout
+				}
+				text, err := recognizeBGRAWithWinRT(engine, sbFactory, req.bgra, req.width, req.height, timeout)
+				req.reply <- winrtOCRResponse{text: text, err: err}
+			}
 		}
 	}()
 
@@ -309,13 +327,64 @@ func (o *winrtMayhemTitleOCR) Close() {
 		return
 	}
 	o.closeOnce.Do(func() {
-		if o.reqCh != nil {
-			close(o.reqCh)
+		if o.stopCh != nil {
+			close(o.stopCh)
 		}
 		if o.doneCh != nil {
 			<-o.doneCh
 		}
 	})
+}
+
+// Warmup 通过一张 64×32 纯黑内存空图触发一次 WinRT RecognizeAsync，提前加载中文 OCR 识别模型，消除首帧冷启动耗时。
+// 预热最多执行一次，失败时仅返回错误供记录诊断日志，绝不修改 available 状态或影响后续正式识别。
+func (o *winrtMayhemTitleOCR) Warmup(ctx context.Context) error {
+	if !o.Available() {
+		return errors.New("winrt ocr unavailable")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	o.warmupOnce.Do(func() {
+		bgra := make([]byte, mayhemWinRTOCRWarmupWidth*mayhemWinRTOCRWarmupHeight*4)
+		for i := 3; i < len(bgra); i += 4 {
+			bgra[i] = 255
+		}
+		reply := make(chan winrtOCRResponse, 1)
+		timer := time.NewTimer(mayhemWinRTOCRWarmupTimeout)
+		defer timer.Stop()
+
+		select {
+		case o.reqCh <- winrtOCRRequest{
+			bgra:    bgra,
+			width:   mayhemWinRTOCRWarmupWidth,
+			height:  mayhemWinRTOCRWarmupHeight,
+			timeout: mayhemWinRTOCRWarmupTimeout,
+			reply:   reply,
+		}:
+		case <-ctx.Done():
+			o.warmupErr = ctx.Err()
+			return
+		case <-o.stopCh:
+			o.warmupErr = errors.New("winrt ocr closed")
+			return
+		case <-timer.C:
+			o.warmupErr = errors.New("winrt ocr warmup queue timeout")
+			return
+		}
+
+		select {
+		case resp := <-reply:
+			o.warmupErr = resp.err
+		case <-ctx.Done():
+			o.warmupErr = ctx.Err()
+		case <-o.stopCh:
+			o.warmupErr = errors.New("winrt ocr closed")
+		case <-timer.C:
+			o.warmupErr = errors.New("winrt ocr warmup timeout")
+		}
+	})
+	return o.warmupErr
 }
 
 func (o *winrtMayhemTitleOCR) RecognizeTitle(view MayhemPixelView, rect image.Rectangle) (MayhemOCRResult, error) {
@@ -347,7 +416,9 @@ func (o *winrtMayhemTitleOCR) recognizePreparedBGRA(bgra []byte, w, h int) (Mayh
 	defer timer.Stop()
 
 	select {
-	case o.reqCh <- winrtOCRRequest{bgra: bgra, width: w, height: h, reply: reply}:
+	case o.reqCh <- winrtOCRRequest{bgra: bgra, width: w, height: h, timeout: mayhemWinRTOCRTimeout, reply: reply}:
+	case <-o.stopCh:
+		return MayhemOCRResult{}, errors.New("winrt ocr closed")
 	case <-timer.C:
 		return MayhemOCRResult{}, errors.New("winrt ocr queue timeout")
 	}
@@ -362,14 +433,19 @@ func (o *winrtMayhemTitleOCR) recognizePreparedBGRA(bgra []byte, w, h int) (Mayh
 			return MayhemOCRResult{}, nil
 		}
 		return MayhemOCRResult{Text: text, Confidence: 0.90}, nil
+	case <-o.stopCh:
+		return MayhemOCRResult{}, errors.New("winrt ocr closed")
 	case <-timer.C:
 		return MayhemOCRResult{}, errors.New("winrt ocr recognize timeout")
 	}
 }
 
-func recognizeBGRAWithWinRT(engine, sbFactory *mayhemWinRTObject, bgra []byte, w, h int) (string, error) {
+func recognizeBGRAWithWinRT(engine, sbFactory *mayhemWinRTObject, bgra []byte, w, h int, timeout time.Duration) (string, error) {
 	if engine == nil || sbFactory == nil || len(bgra) < w*h*4 || w <= 0 || h <= 0 {
 		return "", errors.New("invalid ocr bitmap input")
+	}
+	if timeout <= 0 {
+		timeout = mayhemWinRTOCRTimeout
 	}
 
 	var sb *mayhemWinRTObject
@@ -414,7 +490,7 @@ func recognizeBGRAWithWinRT(engine, sbFactory *mayhemWinRTObject, bgra []byte, w
 		asyncInfo.release()
 	}()
 
-	deadline := time.Now().Add(mayhemWinRTOCRTimeout)
+	deadline := time.Now().Add(timeout)
 	for {
 		var status uint32
 		hrStatus := asyncInfo.call(7, uintptr(unsafe.Pointer(&status))) // IAsyncInfo::get_Status
