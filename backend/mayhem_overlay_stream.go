@@ -728,6 +728,7 @@ func (a *app) adaptMayhemInGameStateUpdate(frame mayhemInGameFrame) MayhemOverla
 				championID,
 				effectiveCardCount,
 				ev.Round,
+				curSlotIDs,
 				curSortedIDs,
 			)
 			displayRound = effectiveRound

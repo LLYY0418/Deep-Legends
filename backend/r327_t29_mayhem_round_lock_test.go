@@ -1127,15 +1127,30 @@ func TestR327T29OverlayHubRoundLockUnidirectionalUpgradeRerollAndSettings(t *tes
 		t.Fatalf("soft hide + appear must re-probe game window (2 calls), got %d", probeCalls.Load())
 	}
 
-	// 6b. 误识别纠正更新：非 reroll 帧将 ready(1056) 纠正为有效新 ID ready(2018) 必须放行并重算推荐角标。
+	// 6b. 误识别纠正更新：非 reroll 帧将 ready(1056) 纠正为有效新 ID ready(2018) 必须放行并重算推荐角标，
+	// 同时同步更新追踪器 slotIDs/deckIDs，确保纠错后收起再展开仍保持第 1 轮、推荐与胜率逐字段不变。
 	a.HandleMayhemRecognizerInGameState(mkUpdate(MayhemTriggerUpdate, rect1080,
 		MayhemRecognizerSlotState{Slot: 0, Status: MayhemSlotStatusReady, AugmentID: 3055},
 		MayhemRecognizerSlotState{Slot: 1, Status: MayhemSlotStatusReady, AugmentID: 2018},
 		MayhemRecognizerSlotState{Slot: 2, Status: MayhemSlotStatusReady, AugmentID: 1028},
 	))
 	m6b, ok := r327DrainLastInGameMsg(t, sub)
-	if !ok || m6b.Cards[1].Status != MayhemSlotStatusReady || m6b.Cards[1].AugmentID != 2018 || !m6b.Cards[1].Recommended || m6b.Cards[2].Recommended {
-		t.Fatalf("misrecognition correction ready(1056)->ready(2018) must update card and recommendation, got %+v", m6b.Cards)
+	if !ok || m6b.Round != 1 || m6b.Cards[1].Status != MayhemSlotStatusReady || m6b.Cards[1].AugmentID != 2018 || !m6b.Cards[1].Recommended || m6b.Cards[2].Recommended {
+		t.Fatalf("misrecognition correction ready(1056)->ready(2018) must update card and recommendation, got round=%d cards=%+v", m6b.Round, m6b.Cards)
+	}
+	a.HideMayhemInGameOverlay(false)
+	_ = sub.drain()
+	a.HandleMayhemRecognizerInGameState(mkUpdate(MayhemTriggerAppear, rect1080,
+		MayhemRecognizerSlotState{Slot: 0, Status: MayhemSlotStatusReady, AugmentID: 3055},
+		MayhemRecognizerSlotState{Slot: 1, Status: MayhemSlotStatusReady, AugmentID: 2018},
+		MayhemRecognizerSlotState{Slot: 2, Status: MayhemSlotStatusReady, AugmentID: 1028},
+	))
+	m6bExpand, ok := r327DrainLastInGameMsg(t, sub)
+	if !ok || m6bExpand.Round != 1 || !reflect.DeepEqual(m6bExpand.Cards, m6b.Cards) {
+		t.Fatalf("collapse and expand after visible correction must keep round 1 and identical cards!\ngot:  round=%d cards=%+v\nwant: round=1 cards=%+v", m6bExpand.Round, m6bExpand.Cards, m6b.Cards)
+	}
+	if probeCalls.Load() != 3 {
+		t.Fatalf("expected re-probe on appear after 6b soft hide (3 calls), got %d", probeCalls.Load())
 	}
 
 	// 7. 真实重随 trigger="reroll"：槽 1 重随回 1056 -> 合法更新并切回槽 2 推荐，随后再重随成 2018。
@@ -1176,8 +1191,8 @@ func TestR327T29OverlayHubRoundLockUnidirectionalUpgradeRerollAndSettings(t *tes
 		MayhemRecognizerSlotState{Slot: 2, Status: MayhemSlotStatusReady, AugmentID: 1028},
 	))
 	_ = sub.drain()
-	if probeCalls.Load() != 3 {
-		t.Fatalf("expected window re-probe after TTL expiry (3 calls), got %d", probeCalls.Load())
+	if probeCalls.Load() != 4 {
+		t.Fatalf("expected window re-probe after TTL expiry (4 calls), got %d", probeCalls.Load())
 	}
 
 	// 10. 离局 destroy=true 清空当前轮次追踪、记忆化缓存与探窗缓存。

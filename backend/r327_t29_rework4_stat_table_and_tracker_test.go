@@ -586,7 +586,7 @@ func TestR327T29Rework4TrackerUpdateSoftHiddenAndMonotonicFloor(t *testing.T) {
 			{Slot: 2, Status: MayhemSlotStatusReady, AugmentID: 1103},
 		})
 
-		// D10 规则 1：卡组一直可见、中间没消失过，非 reroll 触发一律不改轮次（无论有效 ID 数量多少）。
+		// 卡组一直可见时：部分 loading/unknown 以及仅 1 个槽换新 ID 均保持当前轮次 1。
 		mPartial := push("rework4-update-01", 1, MayhemRarityGold, 3, MayhemTriggerUpdate, []MayhemRecognizerSlotState{
 			{Slot: 0, Status: MayhemSlotStatusReady, AugmentID: 1101},
 			{Slot: 1, Status: MayhemSlotStatusLoading},
@@ -596,25 +596,35 @@ func TestR327T29Rework4TrackerUpdateSoftHiddenAndMonotonicFloor(t *testing.T) {
 			t.Fatalf("visible update with partial IDs must keep round 1, got %d", mPartial.Round)
 		}
 
+		mSingleChange := push("rework4-update-01", 2, MayhemRarityGold, 3, MayhemTriggerUpdate, []MayhemRecognizerSlotState{
+			{Slot: 0, Status: MayhemSlotStatusReady, AugmentID: 1101},
+			{Slot: 1, Status: MayhemSlotStatusReady, AugmentID: 1102},
+			{Slot: 2, Status: MayhemSlotStatusReady, AugmentID: 2103},
+		})
+		if mSingleChange.Round != 1 {
+			t.Fatalf("visible update with only 1 changed slot must keep round 1, got %d", mSingleChange.Round)
+		}
+
+		// 卡组可见时同一事件里 >=2 个槽同时换成了不同的有效新 ID（无 Visible:false 的紧邻下一轮）：按新一轮推进到第 2 轮。
 		mVisibleNew := push("rework4-update-01", 2, MayhemRarityGold, 3, MayhemTriggerUpdate, []MayhemRecognizerSlotState{
 			{Slot: 0, Status: MayhemSlotStatusReady, AugmentID: 2101},
 			{Slot: 1, Status: MayhemSlotStatusReady, AugmentID: 2102},
 			{Slot: 2, Status: MayhemSlotStatusReady, AugmentID: 2103},
 		})
-		if mVisibleNew.Round != 1 {
-			t.Fatalf("D10: visible update without prior disappear must keep round 1, got %d", mVisibleNew.Round)
+		if mVisibleNew.Round != 2 || !mVisibleNew.Cards[0].Recommended || *mVisibleNew.Cards[0].WinRate != 0.590 {
+			t.Fatalf("visible update with >=2 slots changed to new valid IDs must advance to round 2, got round=%d cards=%+v", mVisibleNew.Round, mVisibleNew.Cards)
 		}
 
-		// 卡组消失后再出现全新卡组，按 D10 规则 2 立刻推进到第 2 轮。
+		// 卡组消失后再出现全新卡组，按 D10 规则 2 立刻推进到第 3 轮。
 		a.HideMayhemInGameOverlay(false)
 		_ = sub.drain()
 		mAfterDisappear := push("rework4-update-01", 1, MayhemRarityGold, 3, MayhemTriggerAppear, []MayhemRecognizerSlotState{
-			{Slot: 0, Status: MayhemSlotStatusReady, AugmentID: 2101},
-			{Slot: 1, Status: MayhemSlotStatusReady, AugmentID: 2102},
-			{Slot: 2, Status: MayhemSlotStatusReady, AugmentID: 2103},
+			{Slot: 0, Status: MayhemSlotStatusReady, AugmentID: 3101},
+			{Slot: 1, Status: MayhemSlotStatusReady, AugmentID: 3102},
+			{Slot: 2, Status: MayhemSlotStatusReady, AugmentID: 3103},
 		})
-		if mAfterDisappear.Round != 2 {
-			t.Fatalf("new cards after disappear must advance to round 2, got %d", mAfterDisappear.Round)
+		if mAfterDisappear.Round != 3 || !mAfterDisappear.Cards[0].Recommended || *mAfterDisappear.Cards[0].WinRate != 0.600 {
+			t.Fatalf("new cards after disappear must advance to round 3, got round=%d cards=%+v", mAfterDisappear.Round, mAfterDisappear.Cards)
 		}
 	})
 

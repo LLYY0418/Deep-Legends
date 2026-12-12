@@ -1082,14 +1082,21 @@ func TestR325RecognizerActiveCardCountJumpResetsTrackers(t *testing.T) {
 		t.Fatalf("expected 3-card active state and diag, got states=%+v diags=%+v", step3.StateEvents, step3.DiagEvents)
 	}
 
-	// 活跃期槽数从 3 跳变到 4：应先清理旧 3 槽追踪快照与 roundObserved，干净重入 4 槽并重新上报 diag。
+	// 活跃期槽数从 3 跳变到 4（此前 appearEmitted=true）：
+	// 必须先补发 disappear（Visible:false）通知下游收起旧卡组，再清理旧 3 槽追踪快照与 roundObserved，干净重入 4 槽并重新上报 diag。
 	step4 := eng.ProcessFrame(MayhemFrameInput{View: panel4, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(160 * time.Millisecond)})
-	if eng.Phase() != MayhemPhaseActive || len(step4.StateEvents) != 1 || step4.StateEvents[0].CardCount != 4 {
-		t.Fatalf("expected clean 4-card re-entry, phase=%v states=%+v", eng.Phase(), step4.StateEvents)
+	if eng.Phase() != MayhemPhaseActive || len(step4.StateEvents) != 2 {
+		t.Fatalf("expected disappear + clean 4-card re-entry, phase=%v states=%+v", eng.Phase(), step4.StateEvents)
 	}
-	for _, sl := range step4.StateEvents[0].Slots {
+	if step4.StateEvents[0].Visible || step4.StateEvents[0].Trigger != MayhemTriggerDisappear || step4.StateEvents[0].CardCount != 0 {
+		t.Fatalf("expected first event to be disappear on active cardCount jump, got %+v", step4.StateEvents[0])
+	}
+	if !step4.StateEvents[1].Visible || step4.StateEvents[1].Trigger != MayhemTriggerAppear || step4.StateEvents[1].CardCount != 4 || step4.StateEvents[1].Round != 2 {
+		t.Fatalf("expected second event to be 4-card appear round 2, got %+v", step4.StateEvents[1])
+	}
+	for _, sl := range step4.StateEvents[1].Slots {
 		if sl.Status == MayhemSlotStatusLoading {
-			t.Fatalf("stale 3-card snapshot polluted 4-card re-entry (slot %d stuck in loading): %+v", sl.Slot, step4.StateEvents[0].Slots)
+			t.Fatalf("stale 3-card snapshot polluted 4-card re-entry (slot %d stuck in loading): %+v", sl.Slot, step4.StateEvents[1].Slots)
 		}
 	}
 	if len(step4.DiagEvents) != 1 {

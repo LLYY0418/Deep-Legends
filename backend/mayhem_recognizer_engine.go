@@ -955,8 +955,16 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 		e.activeRarity = gate.Rarity
 	}
 
-	// 若活跃期间槽数发生变化（极罕见），先清空旧布局槽位追踪快照与观测标记，再以当前槽数重入。
+	// 若活跃期间槽数发生变化（如 3 卡与 4 卡之间直接切换），若此前已向下游推过 appear，
+	// 须先挂起旧轮并补发 emitDisappearState()，再清空旧布局槽位追踪快照并以新卡组重入。
 	if gate.CardCount != e.activeCardCount {
+		if e.appearEmitted {
+			if !e.roundObserved {
+				out.DiagEvents = append(out.DiagEvents, e.buildRoundDiagEvent(MayhemTriggerDisappear, 0, 0))
+			}
+			e.suspendActiveRound()
+			out.StateEvents = append(out.StateEvents, e.emitDisappearState())
+		}
 		e.resetRoundOnly()
 		e.appearFirstAt = ts
 		e.enterActive(in, gate, ts, out)

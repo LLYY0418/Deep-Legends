@@ -65,7 +65,9 @@ const (
 )
 
 // mayhemInGameRoundTracker 仅追踪单局「当前这一轮」的轮次号、按槽位记录的合法海克斯 ID 与排序去重集合（D10）：
-//   - 卡组一直可见时（!softHidden）：仅 MayhemTriggerReroll 更新对应槽位，其他触发一律不改轮次；
+//   - 卡数变化（3 <-> 4）：无论是否先经过消失事件或旧轮 deckIDs 是否为空，一律立刻判新一轮（round+1）；
+//   - 卡组一直可见时（!softHidden）：同一事件内 >=2 个原有效槽同时换为不同有效 ID（>=1000）按新一轮（round+1）处理；
+//     仅 1 槽重随或识别纠错保持轮次不变并同步更新槽位（0 不清零）；
 //   - 卡组消失后再出现（softHidden）：只要任一已识别 ID 不在 deckIDs 里立刻判新一轮（round+1）；
 //     全部在 deckIDs 里则暂定当前轮以命中缓存，待全部槽到齐且排序集合与 deckIDs 完全相等时确认是同一轮。
 type mayhemInGameRoundTracker struct {
@@ -1088,30 +1090,62 @@ func allSortedInt64InSet(ids, set []int64) bool {
 	return i == len(ids)
 }
 
-// resolveInGameEffectiveRoundLocked 按 D10 消失后集合比对规则决定本帧有效轮次（不采用引擎 evRound 漂移值）：
+// countMayhemSlotChanges 统计本帧各槽位相对当前轮已记录有效槽位（>= mayhemMinAugmentID）的变化数：
+//   - replacedValid：原槽已有有效 ID 且本帧换成了不同的有效 ID（>= mayhemMinAugmentID）的槽数；
+//   - clearedValid：原槽已有有效 ID 且本帧变为无效/未就绪（< mayhemMinAugmentID）的槽数。
+func countMayhemSlotChanges(prevSlots, curSlots []int64) (replacedValid int, clearedValid int) {
+	if len(prevSlots) == 0 || len(prevSlots) != len(curSlots) {
+		return 0, 0
+	}
+	for i, prevID := range prevSlots {
+		if prevID < mayhemMinAugmentID {
+			continue
+		}
+		curID := curSlots[i]
+		if curID >= mayhemMinAugmentID {
+			if curID != prevID {
+				replacedValid++
+			}
+		} else {
+			clearedValid++
+		}
+	}
+	return replacedValid, clearedValid
+}
+
+// resolveInGameEffectiveRoundLocked 按 D10 消失后集合比对与可见期兜底规则决定本帧有效轮次（不采用引擎 evRound 漂移值）：
 //  1. 本局首个卡组（或换局/换英雄重置后）：取引擎 evRound 并限制在 [1..4]，无值取 1；
-//  2. 卡组一直可见（!softHidden）：一律保持当前轮次不变；
-//  3. 卡组消失后再出现（softHidden）：若卡数变化，或已识别 ID（ready 且 >=1000）里只要有一个不在当前轮 deckIDs 中，
+//  2. 卡数发生变化（3 <-> 4）：不受是否先收到消失事件或旧轮 deckIDs 是否为空影响，立刻判新一轮（cur.round + 1）；
+//  3. 卡组一直可见（!softHidden）：若同一事件中有 >=2 个原有效槽同时换成了不同的有效 ID（>=1000），
+//     一次重随只会换一张卡，按「消失后又出现新卡组」判为新一轮（cur.round + 1）；否则保持当前轮次不变；
+//  4. 卡组消失后再出现（softHidden）：若已识别 ID（ready 且 >=1000）里只要有一个不在当前轮 deckIDs 中，
 //     立刻判为新一轮（cur.round + 1）；若全部在 deckIDs 中（含空集/全 unknown），暂定为当前轮以命中缓存。
 func (h *mayhemOverlayHub) resolveInGameEffectiveRoundLocked(
 	gameIDHash string,
 	championID int,
 	cardCount int,
 	evRound int,
+	curSlotIDs []int64,
 	curSortedIDs []int64,
 ) int {
 	cur := &h.inGameCurrentRound
 	if !cur.valid || cur.round <= 0 || cur.gameIDHash != gameIDHash || cur.championID != championID {
 		return clampMayhemInitialRound(evRound)
 	}
+	// 卡数变化优先于 !softHidden 与 len(deckIDs)==0，确保活跃期直接 3<->4 切换或全 unknown 后换卡数立刻推进新一轮。
+	if cur.cardCount > 0 && cardCount > 0 && cur.cardCount != cardCount {
+		return cur.round + 1
+	}
 	if !cur.softHidden {
-		return cur.round
+		// 可见态兜底：一次重随只会换一张卡；若同一事件里 >=2 个原有效槽同时换成了不同的有效 ID（>=1000），
+		// 不按 Reroll 处理，直接落入下方「消失后集合比对」分支判定是否为新一轮（同组卡打乱顺序仍留在当前轮）。
+		replacedValid, _ := countMayhemSlotChanges(cur.slotIDs, curSlotIDs)
+		if replacedValid < 2 {
+			return cur.round
+		}
 	}
 	if len(cur.deckIDs) == 0 {
 		return cur.round
-	}
-	if cur.cardCount > 0 && cardCount > 0 && cur.cardCount != cardCount {
-		return cur.round + 1
 	}
 	if !allSortedInt64InSet(curSortedIDs, cur.deckIDs) {
 		return cur.round + 1
@@ -1122,9 +1156,13 @@ func (h *mayhemOverlayHub) resolveInGameEffectiveRoundLocked(
 // upsertInGameCurrentRoundLocked 按 D10 规则维护当前轮次追踪器状态：
 //   - 本局首个卡组或已判定为新一轮（effectiveRound != cur.round）：写入新轮次记录并进入可见态；
 //   - 卡组消失后再出现且暂定为当前轮（softHidden == true）：仅当全部槽到齐且排序集合与 deckIDs 完全相等，
-//     或引擎发出 MayhemTriggerReroll（已识别 ID 全在 deckIDs 内），才结束暂定态；其余分批/unknown 帧保留 softHidden 与原 deckIDs；
-//   - 卡组一直可见（softHidden == false）：仅 MayhemTriggerReroll 直接更新对应槽位；非 reroll 帧仅补齐原本为空（0）的槽位，
-//     不覆写已有合法 ID 也不因瞬态 unknown 截短 deckIDs。
+//     或引擎发出单槽 MayhemTriggerReroll（已识别 ID 全在 deckIDs 内且原有效槽变化数 <= 1），才结束暂定态；
+//     其余分批/unknown/多槽清旧帧保留 softHidden 与原 deckIDs；
+//   - 卡组一直可见（softHidden == false）：
+//   - MayhemTriggerReroll 若同时改动/清零了 >=2 个原有效槽（如引擎 multiSlotSurge 放行无消失空窗的新一轮全槽清旧），
+//     不覆写旧轮槽位而是置 softHidden=true 保留原 deckIDs，待新卡到达时走消失后集合比对推进新一轮；单槽重随正常更新槽位；
+//   - 非 reroll 帧只要新槽位为有效 ID（>=1000）且与记录不同即同步更新 slotIDs 与 deckIDs（覆盖空槽补齐与误识别纠正），
+//     id 为 0（瞬态 unknown/loading）时不清零已有值。
 func (h *mayhemOverlayHub) upsertInGameCurrentRoundLocked(
 	gameIDHash string,
 	championID int,
@@ -1170,15 +1208,26 @@ func (h *mayhemOverlayHub) upsertInGameCurrentRoundLocked(
 			return
 		}
 		if trigger == MayhemTriggerReroll {
-			cur.softHidden = false
-			cur.slotIDs = append([]int64(nil), curSlotIDs...)
-			cur.deckIDs = canonicalizeMayhemAugmentIDs(cur.slotIDs)
+			// 仅放行单槽真重随；若 >=2 个原有效槽同时变化/清零，保持 softHidden 与原 deckIDs 等待新卡到达比对。
+			replacedValid, clearedValid := countMayhemSlotChanges(cur.slotIDs, curSlotIDs)
+			if replacedValid+clearedValid <= 1 {
+				cur.softHidden = false
+				cur.slotIDs = append([]int64(nil), curSlotIDs...)
+				cur.deckIDs = canonicalizeMayhemAugmentIDs(cur.slotIDs)
+			}
 			return
 		}
 		return
 	}
 
 	if trigger == MayhemTriggerReroll {
+		// 一次重随只会换一张卡：若同帧 Reroll 将 >=2 个原有效槽清零/替换（典型为引擎 multiSlotSurge 推送全槽清旧），
+		// 不得抹除旧轮 deckIDs，转为 softHidden=true 交由后续新卡帧触发新一轮判定。
+		replacedValid, clearedValid := countMayhemSlotChanges(cur.slotIDs, curSlotIDs)
+		if replacedValid+clearedValid >= 2 {
+			cur.softHidden = true
+			return
+		}
 		cur.slotIDs = append([]int64(nil), curSlotIDs...)
 		cur.deckIDs = canonicalizeMayhemAugmentIDs(cur.slotIDs)
 		return
@@ -1188,7 +1237,8 @@ func (h *mayhemOverlayHub) upsertInGameCurrentRoundLocked(
 	}
 	updated := false
 	for i, id := range curSlotIDs {
-		if cur.slotIDs[i] == 0 && id >= mayhemMinAugmentID {
+		// 有效 ID 变化（含空槽补齐与可见期误识别纠正）同步写入追踪器；id 为 0 时保留原值避免瞬态 unknown 清零。
+		if id >= mayhemMinAugmentID && cur.slotIDs[i] != id {
 			cur.slotIDs[i] = id
 			updated = true
 		}
