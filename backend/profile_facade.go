@@ -772,6 +772,9 @@ func (a *app) handleFacadeApply(w http.ResponseWriter, r *http.Request) {
 		if errors.As(err, &httpErr) {
 			diagnostic["status_code"] = httpErr.StatusCode
 		}
+		if request.Action == "clear-item-sets" {
+			diagnostic["reason"] = safeClearItemSetDiagnosticReason(err)
+		}
 		a.recordDiagnostic(diagnostic)
 		http.Error(w, err.Error(), status)
 		return
@@ -787,10 +790,6 @@ func (a *app) handleFacadeApply(w http.ResponseWriter, r *http.Request) {
 	if request.Action == "clear-item-sets" && applyResult.ClearedItemSets != nil {
 		cleared := *applyResult.ClearedItemSets
 		next.ClearedItemSets = &cleared
-		diagnostic["item_sets_removed"] = cleared.Removed
-		diagnostic["item_sets_disk_removed"] = cleared.DiskRemoved
-		diagnostic["item_sets_lcu_removed"] = cleared.LCURemoved
-		diagnostic["item_sets_manifest_cleared"] = cleared.ManifestCleared
 	}
 	a.recordDiagnostic(diagnostic)
 	respondJSON(w, next)
@@ -817,6 +816,14 @@ func facadeApplyDiagnostic(action, result string, applyResult facadeApplyResult)
 	}
 	if applyResult.TitleRestore != "" {
 		diagnostic["title_restore"] = facadeTitleRestoreDiagnostic(applyResult.TitleRestore)
+	}
+	// 清空出装方案在成功与失败路径均记录已删统计，便于排障时确认部分清理进度。
+	if action == "clear-item-sets" && applyResult.ClearedItemSets != nil {
+		cleared := *applyResult.ClearedItemSets
+		diagnostic["item_sets_removed"] = cleared.Removed
+		diagnostic["item_sets_disk_removed"] = cleared.DiskRemoved
+		diagnostic["item_sets_lcu_removed"] = cleared.LCURemoved
+		diagnostic["item_sets_manifest_cleared"] = cleared.ManifestCleared
 	}
 	return diagnostic
 }
