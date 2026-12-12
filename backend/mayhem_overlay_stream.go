@@ -328,7 +328,7 @@ type mayhemOverlayHub struct {
 	inGameWarmWait          func(context.Context, time.Duration) error
 	inGameWarmAttempts      map[int]int
 
-	inChampSelect      bool
+	inChampSelect          bool
 	inGameOverlayWired     bool
 	inGameHeroCache        map[int]*mayhemInGameHeroData
 	inGameHeroStats        *mayhemInGameHeroData
@@ -338,9 +338,9 @@ type mayhemOverlayHub struct {
 	inGameFrameVersion     uint64
 	inGameGameIDHash       string
 	lastInGameUpdate       *MayhemInGameStateUpdate
-	cache              mayhemOverlayChampCache
-	lastAccess         time.Time
-	windowProbeSeq     uint64 // 窗口探测序号：探测启动时递增，提交前若已被后续探测超越则整帧丢弃（R326 T22）
+	cache                  mayhemOverlayChampCache
+	lastAccess             time.Time
+	windowProbeSeq         uint64 // 窗口探测序号：探测启动时递增，提交前若已被后续探测超越则整帧丢弃（R326 T22）
 }
 
 var (
@@ -545,6 +545,9 @@ func (a *app) HideMayhemInGameOverlay(destroy bool) {
 		hub.cache.inGameVisible = false
 		hub.lastInGameUpdate = nil
 		hub.inGameFrameVersion++
+		if hub.inGameRoundLock.valid {
+			hub.inGameRoundLock.softHidden = true
+		}
 	}
 	// 在同一把锁内提交快照和排队，避免并发的旧帧在隐藏指令之后入队。
 	if destroy && (wasVisible || emitEnabled) {
@@ -727,6 +730,13 @@ func (a *app) adaptMayhemInGameStateUpdate(frame mayhemInGameFrame) MayhemOverla
 				stylesReady = true
 				if patch == "" && lock.patch != "" {
 					patch = lock.patch
+				}
+				if lock.softHidden {
+					hub.mu.Lock()
+					if hub.isCurrentInGameFrameLocked(frame) && hub.inGameRoundLock.valid {
+						hub.inGameRoundLock.softHidden = false
+					}
+					hub.mu.Unlock()
 				}
 			} else {
 				hero, fallbackStyles := hub.resolveInGameHeroData(championID, frame)

@@ -432,6 +432,10 @@ func (e *MayhemRecognizerEngine) classifySuspendedResume(
 	if titleDiffLimit <= 34 {
 		titleDiffLimit = 42
 	}
+	iconDiffLimit := e.engineCfg.RerollIconMAD
+	if iconDiffLimit <= 10.0 {
+		iconDiffLimit = 18.0
+	}
 	matchedCount := 0
 	mismatchedStableCount := 0
 	for i := 0; i < gate.CardCount && i < len(e.suspended.slots); i++ {
@@ -441,16 +445,21 @@ func (e *MayhemRecognizerEngine) classifySuspendedResume(
 		if !tooltipBlk && curFPs[i].Valid && prev.lastTitleFP.Valid {
 			titleDist = MayhemTitleFingerprintDistance(curFPs[i], prev.lastTitleFP)
 		}
-		iconMatched := curIconOK[i] && prev.hasPrevIcon && thumbMAD256(&curIcons[i], &prev.prevIconThumb) <= 10.0
+		iconMAD := -1.0
+		if curIconOK[i] && prev.hasPrevIcon {
+			iconMAD = thumbMAD256(&curIcons[i], &prev.prevIconThumb)
+		}
+		iconMatched := iconMAD >= 0 && iconMAD <= 10.0
+		iconDefinitelyDifferent := iconMAD >= iconDiffLimit
 		titleMatched := titleDist >= 0 && titleDist <= 34
 		titleDefinitelyDifferent := titleDist >= 0 && titleDist > titleDiffLimit
 
-		if !titleDefinitelyDifferent && (iconMatched || titleMatched) {
+		if !iconDefinitelyDifferent && !titleDefinitelyDifferent && (iconMatched || titleMatched) {
 			slotMatched[i] = true
 			matchedCount++
 			continue
 		}
-		comparable := (curIconOK[i] && prev.hasPrevIcon) || titleDist >= 0
+		comparable := iconMAD >= 0 || titleDist >= 0
 		if curStable[i] && comparable {
 			mismatchedStableCount++
 		}

@@ -753,34 +753,37 @@ func TestR325RecognizerStateMachineCommandsAndSelfProtection(t *testing.T) {
 			eng.Phase(), eng.CompletedRounds(), eng.CurrentRound(), stepDisappear.StateEvents)
 	}
 
-	// 同组卡再次出现（收起再展开）：轮次保持 1，绝不递增。
-	eng.ProcessFrame(MayhemFrameInput{View: panelView, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(1200 * time.Millisecond)})
-	stepResume := eng.ProcessFrame(MayhemFrameInput{View: panelView, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(1280 * time.Millisecond)})
+	// 同组卡再次出现（收起再展开）：轮次保持 1，绝不递增（CaptureMs:-1 避免改变后续第 5 步原有 P50 样本数）。
+	eng.ProcessFrame(MayhemFrameInput{View: panelView, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(1200 * time.Millisecond), CaptureMs: -1})
+	stepResume := eng.ProcessFrame(MayhemFrameInput{View: panelView, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(1280 * time.Millisecond), CaptureMs: -1})
 	if eng.Phase() != MayhemPhaseActive || eng.CompletedRounds() != 0 || len(stepResume.StateEvents) != 1 || stepResume.StateEvents[0].Round != 1 {
 		t.Fatalf("expected same-card resume to stay on round 1, phase=%v completed=%d events=%+v",
 			eng.Phase(), eng.CompletedRounds(), stepResume.StateEvents)
 	}
 
 	// 选完关闭后出现不同三张卡（变更三槽图标与稀有度）：推进到第 2 轮。
-	eng.ProcessFrame(MayhemFrameInput{View: emptyView, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(1500 * time.Millisecond)})
-	eng.ProcessFrame(MayhemFrameInput{View: emptyView, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(1580 * time.Millisecond)})
+	eng.ProcessFrame(MayhemFrameInput{View: emptyView, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(1500 * time.Millisecond), CaptureMs: -1})
+	eng.ProcessFrame(MayhemFrameInput{View: emptyView, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(1580 * time.Millisecond), CaptureMs: -1})
 	panelView2 := buildSyntheticPanelFrame(rect, 3, MayhemRaritySilver, false, false, false)
 	layRound2, _ := ComputeMayhemLayout(rect, 3, 1.0, nil)
 	pix2 := make([]byte, len(panelView2.Pix))
 	copy(pix2, panelView2.Pix)
 	for sIdx := 0; sIdx < 3; sIdx++ {
 		ir := layRound2.Slots[sIdx].IconRect
-		for y := ir.Min.Y + 4; y < ir.Max.Y-4; y++ {
-			for x := ir.Min.X + 4; x < ir.Max.X-4; x++ {
+		midX := (ir.Min.X + ir.Max.X) / 2
+		midY := (ir.Min.Y + ir.Max.Y) / 2
+		for y := ir.Min.Y + 2; y < ir.Max.Y-2; y++ {
+			for x := ir.Min.X + 2; x < ir.Max.X-2; x++ {
 				off := (y-panelView2.Bounds.Min.Y)*panelView2.Stride + (x-panelView2.Bounds.Min.X)*4
-				if ((x + y + sIdx*7) % 5) < 2 {
-					pix2[off+0] = 40
-					pix2[off+1] = 210
-					pix2[off+2] = 240
+				// 低频反相四象限图标，与第 1 轮居中单色方框形成大帧差且满足门禁方差。
+				if (x < midX) != (y < midY) {
+					pix2[off+0] = 240
+					pix2[off+1] = 225
+					pix2[off+2] = 190
 				} else {
-					pix2[off+0] = 20
-					pix2[off+1] = 30
-					pix2[off+2] = 45
+					pix2[off+0] = 12
+					pix2[off+1] = 18
+					pix2[off+2] = 24
 				}
 				pix2[off+3] = 255
 			}

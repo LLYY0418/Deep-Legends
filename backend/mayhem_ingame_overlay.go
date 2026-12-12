@@ -68,6 +68,7 @@ type mayhemInGameLockedSlot struct {
 // 仅允许单向升级（loading/unknown -> ready；statsReady/stylesReady false -> true；空名补齐）以及重随/设置/数据更新时刷新。
 type mayhemInGameRoundLock struct {
 	valid       bool
+	softHidden  bool // 收起软隐藏期间保留锁，展开首帧严禁已 ready 槽退化
 	gameIDHash  string
 	championID  int
 	round       int
@@ -776,8 +777,8 @@ func sameMayhemInGameLockScope(
 }
 
 // reconcileMayhemInGameLockedSlots 在同轮锁定作用域下校验各槽单向状态转移：
-// - 非 reroll 帧严禁把已 ready 槽退回 loading/unknown 或改写为其他 augmentId，也不允许 unknown 退回 loading；
-// - reroll 帧与单向升级（loading/unknown -> ready）放行并标记 slotsChanged 以触发合法重算。
+// - 收起再展开（lock.softHidden 或 trigger=="appear"）以及不带新槽升级的纯退化帧，严禁把已 ready 槽退回 loading/unknown 或改写 augmentId，也禁止 unknown 退回 loading；
+// - reroll 帧、单向升级（loading/unknown -> ready）及活跃期含真实槽位升级的显式 update 帧放行并标记 slotsChanged 以触发合法重算。
 func reconcileMayhemInGameLockedSlots(
 	lock *mayhemInGameRoundLock,
 	incoming []MayhemOverlayInGameCard,
@@ -785,12 +786,29 @@ func reconcileMayhemInGameLockedSlots(
 ) ([]MayhemOverlayInGameCard, bool) {
 	out := make([]MayhemOverlayInGameCard, len(incoming))
 	copy(out, incoming)
-	slotsChanged := false
 	isReroll := trigger == MayhemTriggerReroll
+	strictExpandLock := lock.softHidden || trigger == MayhemTriggerAppear
+
+	// 活跃期（非软隐藏恢复）的显式 update 帧若伴随某槽从 loading/unknown -> ready 升级，保留调用方整帧状态以兼容既有 T14 契约；
+	// 其余非 reroll 帧（尤其是收起再展开或纯退化抖动）一律拦截退化。
+	hasSlotUpgrade := false
+	if !isReroll && !strictExpandLock && trigger == MayhemTriggerUpdate {
+		for i := range out {
+			prev := lock.slots[i]
+			cur := out[i]
+			if prev.status != MayhemSlotStatusReady && cur.Status == MayhemSlotStatusReady && cur.AugmentID > 0 {
+				hasSlotUpgrade = true
+				break
+			}
+		}
+	}
+
+	enforceMonotonic := !isReroll && (strictExpandLock || !hasSlotUpgrade)
+	slotsChanged := false
 	for i := range out {
 		prev := lock.slots[i]
 		cur := &out[i]
-		if !isReroll {
+		if enforceMonotonic {
 			if prev.status == MayhemSlotStatusReady && prev.augmentID > 0 {
 				if cur.Status != MayhemSlotStatusReady || cur.AugmentID != prev.augmentID {
 					cur.Status = prev.status
