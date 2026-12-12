@@ -26,7 +26,88 @@ var mayhemRecognizerFlag = flag.Bool("mayhem-recognizer", false, "run as isolate
 const (
 	defaultMayhemProcMetricsInterval  = 60 * time.Second
 	defaultMayhemProcErrorLogInterval = 10 * time.Second
+
+	// R327 T32：子进程默认有效采样节拍（Idle 约 180ms 兼顾弹出响应与低 CPU，Active 约 55ms 压低清旧与首现耗时）。
+	defaultMayhemProcIdlePollInterval   = 180 * time.Millisecond
+	defaultMayhemProcActivePollInterval = 55 * time.Millisecond
+	defaultMayhemProcMinPollDelay       = 10 * time.Millisecond
+	defaultMayhemProcNoWindowPollDelay  = 300 * time.Millisecond
+	defaultMayhemProcMaxIdleBackoff     = 400 * time.Millisecond
+	defaultMayhemProcSlowCaptureMs      = 25.0
+	defaultMayhemProcSlowCaptureStreak  = 3
+	defaultMayhemProcIdleDutyMultiplier = 8.0
 )
+
+// defaultMayhemProcEngineConfig 构造子进程默认状态机配置，在不改动引擎默认值的前提下启用 T32 节拍目标。
+func defaultMayhemProcEngineConfig() MayhemEngineConfig {
+	cfg := DefaultMayhemEngineConfig()
+	cfg.IdlePollInterval = defaultMayhemProcIdlePollInterval
+	cfg.ActivePollInterval = defaultMayhemProcActivePollInterval
+	return cfg
+}
+
+// mayhemPollPacer 根据目标节拍、本帧实际耗时与 Idle 期抓帧占空比计算下一帧等待时间：
+// - 扣除本帧截屏+识别耗时，使 Active 有效周期贴近目标值（约 55ms）；
+// - 无三选一时若窗口未就绪或连续慢抓帧，自动拉长 Idle 周期压低 CPU 占空比；
+// - 下限保底 10ms（或极小测试目标值）防止抓帧超预算时进入忙等打满 CPU。
+type mayhemPollPacer struct {
+	slowCaptureStreak int
+}
+
+func (p *mayhemPollPacer) nextDelay(
+	target time.Duration,
+	frameElapsed time.Duration,
+	phase MayhemRecognizerPhase,
+	captureMs float64,
+	captured bool,
+	windowFound bool,
+) time.Duration {
+	if frameElapsed < 0 {
+		frameElapsed = 0
+	}
+	minDelay := defaultMayhemProcMinPollDelay
+	if target > 0 && target < minDelay {
+		minDelay = target
+	}
+	if target < minDelay {
+		target = minDelay
+	}
+
+	effectiveTarget := target
+	if phase == MayhemPhaseIdle {
+		if !windowFound || !captured {
+			p.slowCaptureStreak = 0
+			// 仅对生产级 Idle 节拍拉长未找到窗口/最小化时的空转间隔，不拖慢单测的短间隔配置。
+			if target >= 50*time.Millisecond && effectiveTarget < defaultMayhemProcNoWindowPollDelay {
+				effectiveTarget = defaultMayhemProcNoWindowPollDelay
+			}
+		} else {
+			if captureMs >= defaultMayhemProcSlowCaptureMs {
+				p.slowCaptureStreak++
+			} else {
+				p.slowCaptureStreak = 0
+			}
+			if p.slowCaptureStreak >= defaultMayhemProcSlowCaptureStreak && target >= 50*time.Millisecond {
+				dutyTarget := time.Duration(captureMs * defaultMayhemProcIdleDutyMultiplier * float64(time.Millisecond))
+				if dutyTarget > defaultMayhemProcMaxIdleBackoff {
+					dutyTarget = defaultMayhemProcMaxIdleBackoff
+				}
+				if dutyTarget > effectiveTarget {
+					effectiveTarget = dutyTarget
+				}
+			}
+		}
+	} else {
+		// 选卡出现/活跃期立即退出 Idle 占空比退避，优先保障清旧与出新响应速度。
+		p.slowCaptureStreak = 0
+	}
+
+	delay := effectiveTarget - frameElapsed
+	if delay < minDelay {
+		delay = minDelay
+	}
+	return delay
+}
 
 // MayhemRecognizerProcConfig 允许测试注入假截屏器、假 OCR、时钟与指标窗口间隔。
 type MayhemRecognizerProcConfig struct {
@@ -101,6 +182,7 @@ type mayhemRoundLogTracker struct {
 	lastWindowMode    string
 	lastDPIScale      float64
 	lastCaptureEngine string
+	lastCaptureMs     float64
 }
 
 func (t *mayhemRoundLogTracker) resetSession(gameIDHash string, championID int) {
@@ -138,6 +220,9 @@ func (t *mayhemRoundLogTracker) updateFrameContext(frame MayhemCapturedFrame) {
 	}
 	if frame.CaptureEngine != "" {
 		t.lastCaptureEngine = frame.CaptureEngine
+	}
+	if frame.CaptureMs > 0 {
+		t.lastCaptureMs = roundMetric2(frame.CaptureMs)
 	}
 }
 
@@ -317,6 +402,9 @@ func (t *mayhemRoundLogTracker) enrichRoundDiag(ev MayhemRecognizerDiagEvent, no
 	if t.lastCaptureEngine != "" {
 		payload["capture_engine"] = t.lastCaptureEngine
 	}
+	if t.lastCaptureMs > 0 {
+		payload["capture_ms"] = t.lastCaptureMs
+	}
 	ev.Payload = payload
 	return ev
 }
@@ -372,6 +460,9 @@ func (t *mayhemRoundLogTracker) finishRoundOnDisappear(ev MayhemRecognizerStateE
 	if t.lastCaptureEngine != "" {
 		payload["capture_engine"] = t.lastCaptureEngine
 	}
+	if t.lastCaptureMs > 0 {
+		payload["capture_ms"] = t.lastCaptureMs
+	}
 	return &MayhemRecognizerDiagEvent{
 		Type:    MayhemMsgDiag,
 		Event:   "mayhem_augment_round_observed",
@@ -426,7 +517,12 @@ func runMayhemRecognizerProcess(stdin io.Reader, stdout io.Writer, cfg *MayhemRe
 
 	matcher := NewMayhemCatalogMatcher(nil, nil)
 	titleCache := NewMayhemTitleCache(MayhemTitleCacheMaxEntries)
-	engine := NewMayhemRecognizerEngine(matcher, titleCache, ocr, c.GeomCfg, c.GateCfg, c.EngineCfg)
+	engineCfg := c.EngineCfg
+	if engineCfg == nil {
+		defCfg := defaultMayhemProcEngineConfig()
+		engineCfg = &defCfg
+	}
+	engine := NewMayhemRecognizerEngine(matcher, titleCache, ocr, c.GeomCfg, c.GateCfg, engineCfg)
 	writer := newMayhemJSONLWriter(stdout)
 
 	engineName := "stub"
@@ -482,6 +578,8 @@ func runMayhemRecognizerProcess(stdin io.Reader, stdout io.Writer, cfg *MayhemRe
 
 	var tracker mayhemRoundLogTracker
 	tracker.lastCaptureEngine = engineName
+	var pacer mayhemPollPacer
+	hintedCapturer, _ := capturer.(mayhemHintedCapturer)
 
 	var (
 		started            bool
@@ -503,13 +601,12 @@ func runMayhemRecognizerProcess(stdin io.Reader, stdout io.Writer, cfg *MayhemRe
 	defer pollTimer.Stop()
 	defer metricsTicker.Stop()
 
-	resetPollTimer := func() {
+	resetPollTimer := func(delay time.Duration) {
 		if !started {
 			return
 		}
-		interval := engine.SuggestedPollInterval()
-		if interval < 10*time.Millisecond {
-			interval = 10 * time.Millisecond
+		if delay <= 0 {
+			delay = defaultMayhemProcMinPollDelay
 		}
 		if !pollTimer.Stop() {
 			select {
@@ -517,7 +614,7 @@ func runMayhemRecognizerProcess(stdin io.Reader, stdout io.Writer, cfg *MayhemRe
 			default:
 			}
 		}
-		pollTimer.Reset(interval)
+		pollTimer.Reset(delay)
 	}
 
 	emitStepOutput := func(out MayhemStepOutput, now time.Time) bool {
@@ -618,15 +715,16 @@ func runMayhemRecognizerProcess(stdin io.Reader, stdout io.Writer, cfg *MayhemRe
 			case MayhemCmdStart:
 				started = true
 				tracker.resetSession(cmd.GameIDHash, cmd.ChampionID)
+				pacer = mayhemPollPacer{}
 				metricsWindowStart = now
-				resetPollTimer()
+				resetPollTimer(pacer.nextDelay(engine.SuggestedPollInterval(), 0, engine.Phase(), 0, true, true))
 			case MayhemCmdSettings:
 				if len(stateEvents) > 0 {
 					if !emitStepOutput(MayhemStepOutput{StateEvents: stateEvents}, now) {
 						return 1
 					}
 				}
-				resetPollTimer()
+				resetPollTimer(pacer.nextDelay(engine.SuggestedPollInterval(), 0, engine.Phase(), 0, true, true))
 			case MayhemCmdStop:
 				if len(stateEvents) > 0 {
 					_ = emitStepOutput(MayhemStepOutput{StateEvents: stateEvents}, now)
@@ -641,10 +739,27 @@ func runMayhemRecognizerProcess(stdin io.Reader, stdout io.Writer, cfg *MayhemRe
 			if !started {
 				continue
 			}
-			now := c.Now()
+			frameStart := c.Now()
+			var (
+				frame    MayhemCapturedFrame
+				captured bool
+				capErr   error
+			)
 			if capturer != nil {
-				frame, captured, capErr := capturer.Capture(c.GeomCfg)
-				if frame.WindowFound || frame.CaptureEngine != "" {
+				if hintedCapturer != nil {
+					phase := engine.Phase()
+					activeCards := 0
+					if phase == MayhemPhaseActive && tracker.active {
+						activeCards = tracker.cardCount
+					}
+					hintedCapturer.SetCaptureHint(mayhemCaptureHint{
+						Phase:           phase,
+						ActiveCardCount: activeCards,
+						GateCfg:         c.GateCfg,
+					})
+				}
+				frame, captured, capErr = capturer.Capture(c.GeomCfg)
+				if frame.WindowFound || frame.CaptureEngine != "" || frame.CaptureMs > 0 {
 					tracker.updateFrameContext(frame)
 				}
 				if frame.CaptureEngine != "" && frame.CaptureEngine != lastReportedEngine {
@@ -665,10 +780,10 @@ func runMayhemRecognizerProcess(stdin io.Reader, stdout io.Writer, cfg *MayhemRe
 						View:      frame.View,
 						GameRect:  frame.GameRect,
 						DPIScale:  frame.DPIScale,
-						Timestamp: now,
+						Timestamp: frameStart,
 						CaptureMs: frame.CaptureMs,
 					})
-					if !emitStepOutput(out, now) {
+					if !emitStepOutput(out, frameStart) {
 						return 1
 					}
 				} else if engine.Phase() != MayhemPhaseIdle {
@@ -676,15 +791,23 @@ func runMayhemRecognizerProcess(stdin io.Reader, stdout io.Writer, cfg *MayhemRe
 					out := engine.ProcessFrame(MayhemFrameInput{
 						GameRect:  frame.GameRect,
 						DPIScale:  frame.DPIScale,
-						Timestamp: now,
+						Timestamp: frameStart,
 						CaptureMs: -1,
 					})
-					if !emitStepOutput(out, now) {
+					if !emitStepOutput(out, frameStart) {
 						return 1
 					}
 				}
 			}
-			resetPollTimer()
+			frameElapsed := c.Now().Sub(frameStart)
+			resetPollTimer(pacer.nextDelay(
+				engine.SuggestedPollInterval(),
+				frameElapsed,
+				engine.Phase(),
+				frame.CaptureMs,
+				capErr == nil && captured,
+				frame.WindowFound,
+			))
 
 		case <-metricsTicker.C:
 			if !started {

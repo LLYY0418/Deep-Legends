@@ -369,6 +369,110 @@ test("R325 W3 T14：高 DPI 首帧隐藏态回退优先结合 clientRectDip 推�
     }));
     const dprScale = Number(h.stage.style.getPropertyValue("--ao-scale"));
     assert.ok(Math.abs(dprScale - (1 / 1.25)) < 0.01, `expected scale ~0.8 from dpr, got ${dprScale}`);
+
+    // R327 T32：直传 dpiScale 与 overlayRectDip 时优先直接缩放，避免首帧再探测
+    h.w.devicePixelRatio = 1;
+    h.push(sampleInGameOverlayPayload({
+      gameRect: { x: 0, y: 0, w: 1920, h: 1080 },
+      overlayRect: { x: 431, y: 70, w: 1058, h: 111 },
+      clientRectDip: null,
+      dpiScale: 1.5,
+    }));
+    const directDpiScale = Number(h.stage.style.getPropertyValue("--ao-scale"));
+    assert.ok(Math.abs(directDpiScale - (1 / 1.5)) < 0.01, `expected scale ~0.6667 from dpiScale, got ${directDpiScale}`);
+
+    // 即使预建窗 innerWidth 尚未 resize，直传 overlayRectDip 也能立刻算出精确缩放
+    h.w.innerWidth = 1058;
+    h.w.innerHeight = 111;
+    h.push(sampleInGameOverlayPayload({
+      overlayRectDip: { x: 287, y: 47, w: 705, h: 74 },
+    }));
+    const directDipRectScale = Number(h.stage.style.getPropertyValue("--ao-scale"));
+    assert.ok(Math.abs(directDipRectScale - (74 / 111)) < 0.01, `expected scale ~0.6667 from overlayRectDip, got ${directDipRectScale}`);
+  } finally {
+    h.close();
+  }
+});
+
+test("R327 T32：「样本不足」醒目样式、! 图标与「仅 X 场」文案（含无场次），且加载中绝不误显", () => {
+  // 1. CSS 静态约束：字号 ≥14px（16px）、粗体、琥珀高对比（仅 rgb/rgba、零动画）。
+  const titleRule = overlayCSS.match(/\.mayhem-ao-low-sample-title\s*\{([^}]+)\}/);
+  assert.ok(titleRule, "缺少 .mayhem-ao-low-sample-title 样式规则");
+  const titleFontSize = titleRule[1].match(/font-size\s*:\s*(\d+)px/);
+  assert.ok(titleFontSize && Number(titleFontSize[1]) >= 14, `样本不足标题字号应 ≥14px，实际：${titleRule[1]}`);
+  assert.match(titleRule[1], /font-weight\s*:\s*(700|800|bold)/, "样本不足标题必须粗体");
+  assert.match(titleRule[1], /color\s*:\s*rgba?\(/, "样本不足标题必须使用 rgb/rgba 琥珀色");
+
+  const chipRule = overlayCSS.match(/\.mayhem-ao-chip\.is-low-sample\s*\{([^}]+)\}/);
+  assert.ok(chipRule, "缺少 .mayhem-ao-chip.is-low-sample 样式规则");
+  assert.match(chipRule[1], /border-color\s*:\s*rgba?\(/, "样本不足卡片必须设置琥珀边框");
+  assert.match(chipRule[1], /background\s*:\s*linear-gradient\([^)]*rgba?\(/, "样本不足卡片必须设置高对比背景");
+
+  const badgeRule = overlayCSS.match(/\.mayhem-ao-chip\.is-low-sample\s+\.mayhem-ao-tb-placeholder\s*\{([^}]+)\}/);
+  assert.ok(badgeRule, "缺少样本不足 ! 徽章高对比样式规则");
+  assert.match(badgeRule[1], /background\s*:\s*rgba?\(/);
+
+  // 2. DOM 渲染：有场次显示「!」+「样本不足」+「仅 X 场」，无场次不显示数字；绝无解释性文案；加载中绝不误显。
+  const h = createAugmentOverlayHarness();
+  try {
+    h.push(sampleInGameOverlayPayload({
+      statsReady: true,
+      cards: [
+        { slot: 0, status: "ready", augmentId: 1056, games: 291 },
+        { slot: 1, status: "ready", augmentId: 1028, winRate: 0.52, games: 186 },
+        { slot: 2, status: "ready", augmentId: 1347, games: 0 },
+      ],
+    }));
+
+    const slots = [...h.stage.querySelectorAll("[data-overlay-slot]")];
+    assert.equal(slots.length, 3);
+
+    // 槽 0：真实 291 场（<500）
+    assert.equal(slots[0].dataset.cardStatus, "low-sample");
+    assert.equal(slots[0].querySelector(".mayhem-ao-tb-placeholder").textContent, "!");
+    assert.equal(slots[0].querySelector(".mayhem-ao-low-sample-title").textContent, "样本不足");
+    assert.equal(slots[0].querySelector(".mayhem-ao-low-sample-games").textContent, "仅 291 场");
+    assert.equal(slots[0].textContent, "!样本不足仅 291 场", "不得包含任何多余解释性文字");
+
+    // 槽 1：带 winRate 但 games=186 (<500) 同样判定为样本不足并显示「仅 186 场」
+    assert.equal(slots[1].dataset.cardStatus, "low-sample");
+    assert.equal(slots[1].querySelector(".mayhem-ao-tb-placeholder").textContent, "!");
+    assert.equal(slots[1].querySelector(".mayhem-ao-low-sample-title").textContent, "样本不足");
+    assert.equal(slots[1].querySelector(".mayhem-ao-low-sample-games").textContent, "仅 186 场");
+
+    // 槽 2：无有效场次（games: 0），仅显示「!」与「样本不足」，不显示数字与「场」
+    assert.equal(slots[2].dataset.cardStatus, "low-sample");
+    assert.equal(slots[2].querySelector(".mayhem-ao-tb-placeholder").textContent, "!");
+    assert.equal(slots[2].querySelector(".mayhem-ao-low-sample-title").textContent, "样本不足");
+    assert.equal(slots[2].querySelector(".mayhem-ao-low-sample-games"), null, "无场次时不得渲染场次数字");
+    assert.equal(slots[2].textContent, "!样本不足", "无场次时只显示 ! 与样本不足，不得加解释性文字");
+
+    // 槽缺失 games 字段（undefined）同样不显示数字
+    h.push(sampleInGameOverlayPayload({
+      statsReady: true,
+      cards: [{ slot: 0, status: "ready", augmentId: 1347 }],
+    }));
+    const missingGamesSlot = h.stage.querySelector('[data-overlay-slot="0"]');
+    assert.equal(missingGamesSlot.dataset.cardStatus, "low-sample");
+    assert.equal(missingGamesSlot.querySelector(".mayhem-ao-low-sample-games"), null);
+    assert.equal(missingGamesSlot.textContent, "!样本不足");
+
+    // 3. 数据未就绪 / 识别中（加载中状态）绝不能误显成「样本不足」
+    h.push(sampleInGameOverlayPayload({
+      statsReady: false,
+      stylesReady: false,
+      cards: [
+        { slot: 0, status: "loading", augmentId: 0 },
+        { slot: 1, status: "ready", augmentId: 1056, games: 0 },
+        { slot: 2, status: "ready", augmentId: 1028, games: 186 },
+      ],
+    }));
+    const loadingSlots = [...h.stage.querySelectorAll("[data-overlay-slot]")];
+    assert.equal(loadingSlots[0].dataset.cardStatus, "loading");
+    assert.equal(loadingSlots[1].dataset.cardStatus, "pending-stats");
+    assert.equal(loadingSlots[2].dataset.cardStatus, "pending-stats");
+    assert.doesNotMatch(h.stage.textContent, /样本不足|仅\s*\d+\s*场/, "加载中状态严禁误显样本不足");
+    assert.equal(h.stage.querySelector(".is-low-sample"), null);
   } finally {
     h.close();
   }

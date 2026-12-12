@@ -124,10 +124,31 @@
 
 .mayhem-ao-chip.is-low-sample {
   justify-content: center;
+  border-color: rgba(246 200 97 / 0.72);
+  background: linear-gradient(180deg, rgba(52 40 18 / 0.96), rgba(24 19 10 / 0.96));
+  box-shadow: 0 6px 18px rgba(0 0 0 / 0.55), inset 0 1px 0 rgba(255 230 160 / 0.18);
 }
 
-.mayhem-ao-chip.is-low-sample .mayhem-ao-wr-val {
-  color: rgb(111 119 138);
+.mayhem-ao-chip.is-low-sample .mayhem-ao-tb-placeholder {
+  color: rgb(26 20 8);
+  background: rgb(246 200 97);
+  font-size: 15px;
+  font-weight: 800;
+}
+
+.mayhem-ao-low-sample-title {
+  font-size: 16px;
+  font-weight: 800;
+  color: rgb(255 216 122);
+  letter-spacing: 0.4px;
+}
+
+.mayhem-ao-low-sample-games {
+  font-size: 12px;
+  font-weight: 700;
+  color: rgb(236 220 184);
+  margin-top: 4px;
+  font-variant-numeric: tabular-nums;
 }
 
 .mayhem-ao-rec {

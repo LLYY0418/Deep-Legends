@@ -1582,3 +1582,253 @@ test("R326 T22：冷加载期间快速最小化/还原只呈现最后一帧，�
   assert.equal(win.visible, false, "最后一条消息是隐藏时窗口必须处于隐藏");
   controller.dispose();
 });
+
+test("R327 T32：进入海斗对局预建隐藏局内叠加窗，首轮零冷创建直接显示，离局彻底销毁", async (t) => {
+  // 场景 1：通过 prewarm 提前预建 show:false 隐藏窗口并完成 loadURL，首轮 visible:true 到达时零新建、零重加载直接显示。
+  const { FakeBrowserWindow, instances } = create_fake_browser_window_factory();
+  const controller = createMayhemOverlayController({
+    BrowserWindow: FakeBrowserWindow,
+    screen: { screenToDipRect: (_w, rect) => ({ ...rect }) },
+    isPackaged: true,
+    getBackendReady: () => ({ baseUrl: "http://127.0.0.1:47391", token: VALID_TOKEN }),
+  });
+
+  // 进入海斗对局发送 prewarm：创建隐藏窗且加载局内叠加页，绝不显示、绝不抢焦点。
+  controller.handleMessage({
+    type: "prewarm",
+    target: TARGET_IN_GAME,
+    gameRect: { x: 0, y: 0, w: 1920, h: 1080 },
+    dpiScale: 1,
+  });
+  await flush_microtasks();
+  assert.equal(instances.length, 1, "进局 prewarm 应提前预建 1 个局内叠加窗");
+  const win = instances[0];
+  assert.equal(win.options.show, false);
+  assert.equal(win.options.transparent, true);
+  assert.equal(win.options.focusable, false);
+  assert.equal(win.options.skipTaskbar, true);
+  assert.equal(win.visible, false, "预建完成后必须保持隐藏");
+  assert.equal(win.actions.some(([name]) => name === "show" || name === "focus" || name === "showInactive"), false);
+  assert.deepEqual(
+    win.actions.find(([name]) => name === "setIgnoreMouseEvents"),
+    ["setIgnoreMouseEvents", true, undefined],
+  );
+  assert.equal(controller.getState().windows[TARGET_IN_GAME], true);
+  assert.equal(controller.getState().slotStates[TARGET_IN_GAME], "ready");
+
+  // 重复 prewarm 必须幂等，不得新建第二个窗口。
+  controller.prewarm(TARGET_IN_GAME, { gameRect: { x: 0, y: 0, w: 1920, h: 1080 }, dpiScale: 1 });
+  await flush_microtasks();
+  assert.equal(instances.length, 1);
+
+  // 首轮三选一到达：同步直接显示，不再创建新窗、不再调用 loadURL。
+  controller.handleMessage({
+    type: TARGET_IN_GAME,
+    visible: true,
+    foreground: true,
+    gameRect: { x: 0, y: 0, w: 1920, h: 1080 },
+    overlayRect: { x: 431, y: 70, w: 1058, h: 111 },
+    round: 1,
+    cardCount: 3,
+    cards: [{ slot: 0, status: "ready", augmentId: 1029 }],
+  });
+  assert.equal(instances.length, 1, "首轮可见必须直接复用预建窗口");
+  assert.equal(win.actions.filter(([name]) => name === "loadURL").length, 1, "首轮可见不得重新 loadURL");
+  assert.equal(win.visible, true, "首轮可见应同步立即 showInactive");
+  assert.equal(win.actions.filter(([name]) => name === "showInactive").length, 1);
+
+  // 活跃可见态下收到迟到的 prewarm，不得覆盖当前窗口位置或新建窗口。
+  controller.handleMessage({
+    type: "prewarm",
+    target: TARGET_IN_GAME,
+    gameRect: { x: 100, y: 100, w: 1280, h: 720 },
+    dpiScale: 2,
+  });
+  assert.equal(instances.length, 1);
+  assert.equal(win.visible, true);
+  assert.deepEqual(win.bounds, { x: 431, y: 70, width: 1058, height: 111 });
+
+  // 离局 destroy:true 彻底销毁。
+  controller.handleMessage({ type: "hide", target: TARGET_IN_GAME, destroy: true });
+  assert.equal(win.destroyed, true);
+  assert.equal(controller.getState().windows[TARGET_IN_GAME], false);
+
+  // 场景 2：支持 { type: "in-game", visible: false, prewarm: true } 无坐标占位预建；未曾显示直接离局也彻底销毁。
+  controller.handleMessage({ type: TARGET_IN_GAME, visible: false, prewarm: true });
+  await flush_microtasks();
+  assert.equal(instances.length, 2);
+  const placeholder_win = instances[1];
+  assert.equal(placeholder_win.visible, false);
+  assert.equal(controller.getState().slotStates[TARGET_IN_GAME], "ready");
+  // 未曾弹出任何三选一就离开对局，必须彻底销毁预建隐藏窗。
+  controller.handleMessage({ type: "hide", target: TARGET_IN_GAME, destroy: true });
+  assert.equal(placeholder_win.destroyed, true);
+  assert.equal(controller.getState().windows[TARGET_IN_GAME], false);
+
+  // 场景 3：预建 loadURL 尚未完成时离局 destroy:true，异步加载完成后绝不复活或显示。
+  let resolve_slow_prewarm;
+  const slow_factory = create_fake_browser_window_factory({
+    on_load_url(w, url) {
+      return new Promise((resolve) => {
+        resolve_slow_prewarm = () => {
+          w.webContents.emit("did-navigate", {}, url, 200, "OK");
+          resolve();
+        };
+      });
+    },
+  });
+  const slow_controller = createMayhemOverlayController({
+    BrowserWindow: slow_factory.FakeBrowserWindow,
+    screen: { screenToDipRect: (_w, rect) => ({ ...rect }) },
+    getBackendReady: () => ({ baseUrl: "http://127.0.0.1:47391", token: VALID_TOKEN }),
+  });
+  slow_controller.handleMessage({ type: "prewarm", target: TARGET_IN_GAME });
+  assert.equal(slow_factory.instances.length, 1);
+  assert.equal(slow_controller.getState().slotStates[TARGET_IN_GAME], "loading");
+  slow_controller.handleMessage({ type: "hide", target: TARGET_IN_GAME, destroy: true });
+  assert.equal(slow_factory.instances[0].destroyed, true);
+  resolve_slow_prewarm();
+  await flush_microtasks();
+  assert.equal(slow_factory.instances[0].visible, false);
+  assert.equal(slow_controller.getState().windows[TARGET_IN_GAME], false);
+  slow_controller.dispose();
+
+  // 场景 4：通过真实 SSE 流验证同 chunk 内 prewarm + hide(destroy:true) 折叠不误建窗，以及正常 prewarm -> visible:true 复用。
+  const sse_factory = create_fake_browser_window_factory();
+  let sse_res = null;
+  const sse_server = await start_fake_sse_server(t, (_req, res) => {
+    res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-store" });
+    res.write("data: ready\n\n");
+    sse_res = res;
+  });
+  const sse_controller = createMayhemOverlayController({
+    BrowserWindow: sse_factory.FakeBrowserWindow,
+    screen: { screenToDipRect: (_w, rect) => ({ ...rect }) },
+    getBackendReady: () => ({ baseUrl: sse_server.base_url, token: VALID_TOKEN }),
+  });
+  t.after(() => sse_controller.dispose());
+  sse_controller.start();
+  await waitFor(() => Boolean(sse_res), {
+    label: "等待 T32 预建 SSE 握手",
+    idleMs: 2000,
+    hardMs: 5000,
+    progress: () => ({ connected: Boolean(sse_res) }),
+  });
+
+  // 同批 prewarm + destroy:true 折叠后不得建窗。
+  sse_res.write(
+    `data: ${JSON.stringify({ type: "prewarm", target: TARGET_IN_GAME })}\n\n`
+    + `data: ${JSON.stringify({ type: "hide", target: TARGET_IN_GAME, destroy: true })}\n\n`,
+  );
+  await flush_microtasks();
+  assert.equal(sse_factory.instances.length, 0, "同批 prewarm 后紧跟 destroy:true 不得误建窗");
+
+  // 正常进局 prewarm -> 首轮 visible:true 复用同一窗口。
+  sse_res.write(`data: ${JSON.stringify({ type: "prewarm", target: TARGET_IN_GAME, dpiScale: 1 })}\n\n`);
+  await waitFor(() => sse_factory.instances.length === 1 && sse_controller.getState().slotStates[TARGET_IN_GAME] === "ready", {
+    label: "等待 SSE prewarm 预建就绪",
+    idleMs: 2000,
+    hardMs: 5000,
+    progress: () => ({ count: sse_factory.instances.length, state: sse_controller.getState().slotStates[TARGET_IN_GAME] }),
+  });
+  assert.equal(sse_factory.instances[0].visible, false);
+
+  sse_res.write(`data: ${JSON.stringify({ type: TARGET_IN_GAME, visible: true, overlayRect: { x: 431, y: 70, w: 1058, h: 111 }, round: 1 })}\n\n`);
+  await waitFor(() => sse_factory.instances[0].visible === true, {
+    label: "等待首轮复用预建窗立即显示",
+    idleMs: 2000,
+    hardMs: 5000,
+    progress: () => ({ visible: sse_factory.instances[0].visible }),
+  });
+  assert.equal(sse_factory.instances.length, 1);
+  assert.deepEqual(sse_factory.instances[0].bounds, { x: 431, y: 70, width: 1058, height: 111 });
+
+  controller.dispose();
+});
+
+test("R327 T32：DPI 信息直传（dpiScale / overlayRectDip）跳过首帧探测并透传给渲染页", async () => {
+  let display_matching_calls = 0;
+  let screen_to_dip_calls = 0;
+
+  // 1. 无 screenToDipRect 时直接消费 payload.dpiScale，绝不调用 getDisplayMatching 做探测。
+  const dip_from_scale = computeOverlayBounds(
+    TARGET_IN_GAME,
+    {
+      overlayRect: { x: 431, y: 70, w: 1058, h: 111 },
+      dpiScale: 1.5,
+      cardCount: 3,
+    },
+    {
+      getDisplayMatching() {
+        display_matching_calls += 1;
+        return { scaleFactor: 1 };
+      },
+    },
+  );
+  assert.deepEqual(dip_from_scale, { x: 287, y: 47, width: 705, height: 74 });
+  assert.equal(display_matching_calls, 0, "直传 dpiScale 时不得触发 getDisplayMatching 探测");
+
+  // 2. 直传 overlayRectDip 时直接采用，连 screenToDipRect 也不必调用。
+  const dip_direct = computeOverlayBounds(
+    TARGET_IN_GAME,
+    {
+      overlayRect: { x: 431, y: 70, w: 1058, h: 111 },
+      overlayRectDip: { x: 287, y: 47, w: 705, h: 74 },
+    },
+    {
+      screenToDipRect() {
+        screen_to_dip_calls += 1;
+        return { x: 0, y: 0, width: 1, height: 1 };
+      },
+    },
+  );
+  assert.deepEqual(dip_direct, { x: 287, y: 47, width: 705, height: 74 });
+  assert.equal(screen_to_dip_calls, 0, "直传 overlayRectDip 时不得重复调用 screenToDipRect");
+
+  // 3. prewarm 直传 dpiScale 后，首帧 visible:true 即使未重复带 dpiScale/clientRectDip 也能免探测并透传给渲染页。
+  const { FakeBrowserWindow, instances } = create_fake_browser_window_factory();
+  let controller_display_probes = 0;
+  const controller = createMayhemOverlayController({
+    BrowserWindow: FakeBrowserWindow,
+    screen: {
+      getDisplayMatching() {
+        controller_display_probes += 1;
+        return { scaleFactor: 1 };
+      },
+    },
+    getBackendReady: () => ({ baseUrl: "http://127.0.0.1:47391", token: VALID_TOKEN }),
+  });
+
+  controller.handleMessage({ type: "prewarm", target: TARGET_IN_GAME, dpiScale: 1.5 });
+  await flush_microtasks();
+  assert.equal(instances.length, 1);
+
+  controller.handleMessage({
+    type: TARGET_IN_GAME,
+    visible: true,
+    foreground: true,
+    overlayRect: { x: 431, y: 70, w: 1058, h: 111 },
+    round: 1,
+    cardCount: 3,
+    cards: [{ slot: 0, status: "ready", augmentId: 1029 }],
+  });
+  assert.equal(controller_display_probes, 0, "预热已传入 dpiScale，首帧不得再探测显示器缩放");
+  assert.deepEqual(instances[0].bounds, { x: 287, y: 47, width: 705, height: 74 });
+  assert.equal(instances[0].sent.length, 1);
+  assert.equal(instances[0].sent[0].payload.dpiScale, 1.5, "主进程应向渲染页直传 dpiScale");
+  assert.deepEqual(instances[0].sent[0].payload.overlayRectDip, { x: 287, y: 47, w: 705, h: 74 }, "主进程应向渲染页直传 overlayRectDip");
+
+  // 离局销毁后，缓存的 dpiScale 必须清空。
+  controller.handleMessage({ type: "hide", target: TARGET_IN_GAME, destroy: true });
+  controller.handleMessage({
+    type: TARGET_IN_GAME,
+    visible: true,
+    foreground: true,
+    overlayRect: { x: 431, y: 70, w: 1058, h: 111 },
+    round: 1,
+  });
+  await flush_microtasks();
+  assert.equal(controller_display_probes, 1, "离局销毁清空缓存后，无 dpiScale 才回退探测");
+
+  controller.dispose();
+});
