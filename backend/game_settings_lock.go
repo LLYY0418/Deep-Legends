@@ -96,6 +96,8 @@ type settingsLocation struct {
 
 var errUnsafeSettingsFile = errors.New("设置文件不可安全操作")
 
+// locateGameSettings 定位客户端设置目录，默认复用当前连接缓存（仅限只读路径使用）；
+// 任何往客户端目录写文件、删文件或改权限的路径必须调用 locateGameSettingsWithRefresh(ctx, client, true) 强制刷新。
 func locateGameSettings(ctx context.Context, client *LCUClient) (settingsLocation, error) {
 	return locateGameSettingsWithRefresh(ctx, client, false)
 }
