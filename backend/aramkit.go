@@ -19,6 +19,25 @@ import (
 const aramkitDataCN = "data.aramkit.cn"
 const aramkitDataCOM = "data.aramkit.com"
 
+// aramkitRetryBackoffDuration 是单个 ARAMKit 路径上游失败后的本地冷却时长。
+const aramkitRetryBackoffDuration = 2 * time.Minute
+
+// errARAMKitRetryBackoff 标识请求因命中 ARAMKit 本地冷却窗口被跳过，未实际访问上游。
+var errARAMKitRetryBackoff = errors.New("ARAMKit retry backoff")
+
+// aramkitRetryBackoffError 携带本次冷却窗口的截止时刻，供调用方按剩余冷却时长安排重试。
+type aramkitRetryBackoffError struct {
+	until time.Time
+}
+
+func (e *aramkitRetryBackoffError) Error() string {
+	return errARAMKitRetryBackoff.Error()
+}
+
+func (e *aramkitRetryBackoffError) Unwrap() error {
+	return errARAMKitRetryBackoff
+}
+
 type aramkitVersion struct {
 	Version      string `json:"version"`
 	DataPath     string `json:"dataPath"`
@@ -43,6 +62,7 @@ type aramkitClient struct {
 	singleAugments map[string]map[int]aramkitSingleAugmentBuild
 	teamDistCache  map[string]*mayhemTeamDistribution
 	retry          map[string]time.Time
+	now            func() time.Time
 	dir            string
 	readFile       func(string) ([]byte, error)
 	versions       aramkitVersionCache
@@ -67,6 +87,13 @@ func (p *championProvider) aramkitClient() *aramkitClient {
 	}
 	return p.aramkit
 }
+func (c *aramkitClient) clockNow() time.Time {
+	if c != nil && c.now != nil {
+		return c.now()
+	}
+	return time.Now()
+}
+
 func (c *aramkitClient) diagnostic(event string, fields map[string]any) {
 	if c.provider.diag != nil {
 		fields["event"] = event
@@ -188,7 +215,8 @@ func (c *aramkitClient) immutableCached(ctx context.Context, p string, keepMemor
 				return nil, ctx.Err()
 			}
 		}
-		backoff := time.Now().Before(c.retry[p])
+		retryUntil := c.retry[p]
+		backoff := c.clockNow().Before(retryUntil)
 		done := make(chan struct{})
 		c.flights[p] = done
 		c.mu.Unlock()
@@ -204,7 +232,7 @@ func (c *aramkitClient) immutableCached(ctx context.Context, p string, keepMemor
 		}
 		if e != nil || len(b) == 0 || strings.HasSuffix(p, ".json") && !json.Valid(b) {
 			if backoff {
-				e = errors.New("ARAMKit retry backoff")
+				e = &aramkitRetryBackoffError{until: retryUntil}
 			} else {
 				fresh = true
 				b, _, _, e = c.request(ctx, p, nil)
@@ -222,7 +250,7 @@ func (c *aramkitClient) immutableCached(ctx context.Context, p string, keepMemor
 				c.memory[p] = b
 			}
 		} else if !backoff && !isCancellation(e) && c.provider.featureGates.enabled(featureGateAramkit) {
-			c.retry[p] = time.Now().Add(2 * time.Minute)
+			c.retry[p] = c.clockNow().Add(aramkitRetryBackoffDuration)
 		}
 		delete(c.flights, p)
 		close(done)
@@ -234,7 +262,8 @@ func (c *aramkitClient) current(ctx context.Context) (aramkitVersion, error) {
 	// Versions are mutable; serialize refreshes independently of immutable file reads.
 	for {
 		c.mu.Lock()
-		if time.Since(c.checked) < 3*time.Hour && c.versions.Payload.Latest != "" {
+		now := c.clockNow()
+		if !c.checked.IsZero() && now.Sub(c.checked) < 3*time.Hour && c.versions.Payload.Latest != "" {
 			v := c.versions.Payload
 			c.mu.Unlock()
 			return selectARAMKitVersion(v)
@@ -248,10 +277,13 @@ func (c *aramkitClient) current(ctx context.Context) (aramkitVersion, error) {
 				return aramkitVersion{}, ctx.Err()
 			}
 		}
-		if time.Now().Before(c.retry["versions"]) {
+		if retryUntil := c.retry["versions"]; now.Before(retryUntil) {
 			v := c.versions.Payload
 			c.mu.Unlock()
-			return selectARAMKitVersion(v)
+			if selected, err := selectARAMKitVersion(v); err == nil {
+				return selected, nil
+			}
+			return aramkitVersion{}, &aramkitRetryBackoffError{until: retryUntil}
 		}
 		done := make(chan struct{})
 		c.flights["versions"] = done
@@ -276,9 +308,9 @@ func (c *aramkitClient) current(ctx context.Context) (aramkitVersion, error) {
 		c.mu.Lock()
 		if e == nil {
 			c.versions = next
-			c.checked = time.Now()
+			c.checked = c.clockNow()
 		} else if !isCancellation(e) && c.provider.featureGates.enabled(featureGateAramkit) {
-			c.retry["versions"] = time.Now().Add(2 * time.Minute)
+			c.retry["versions"] = c.clockNow().Add(aramkitRetryBackoffDuration)
 		}
 		v := c.versions.Payload
 		delete(c.flights, "versions")

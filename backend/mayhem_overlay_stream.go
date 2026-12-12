@@ -312,6 +312,9 @@ type mayhemOverlayHub struct {
 	inGameWarmChamp         int
 	inGameWarmRetryDelay    time.Duration
 	inGameWarmMaxRetryDelay time.Duration
+	inGameWarmTimeouts      mayhemInGameWarmTimeouts
+	inGameWarmNow           func() time.Time
+	inGameWarmWait          func(context.Context, time.Duration) error
 	inGameWarmAttempts      map[int]int
 
 	inChampSelect      bool
