@@ -1132,7 +1132,9 @@
       if (request.action === "chat") { suiteFacade.chat.availability = request.availability || suiteFacade.chat.availability; suiteFacade.chat.statusMessage = request.statusMessage ?? suiteFacade.chat.statusMessage; }
       if (request.action === "rank") suiteFacade.chat.lol = { rankedLeagueQueue: request.queue, rankedLeagueTier: request.tier, rankedLeagueDivision: request.division };
       if (request.action === "login-reset") { suiteFacade.loginReset = request.loginReset; suiteWatch.facade = request.loginReset; }
-      return Promise.resolve(new Response(JSON.stringify(structuredClone(suiteFacade)), { status: 200, headers: { "Content-Type": "application/json" } }));
+      const responseFacade = structuredClone(suiteFacade);
+      if (request.action === "clear-item-sets") responseFacade.clearedItemSets = { removed: 0 };
+      return Promise.resolve(new Response(JSON.stringify(responseFacade), { status: 200, headers: { "Content-Type": "application/json" } }));
     }
     if (pathname === "/api/claim/execute") {
       let request = {};
