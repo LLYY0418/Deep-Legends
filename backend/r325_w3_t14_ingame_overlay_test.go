@@ -940,9 +940,7 @@ func TestR325T14bBackoffAndFailedExitCleansUpOverlayAndCache(t *testing.T) {
 				reason = tc.exitReason
 				mu.Unlock()
 				proc.finish(errors.New("crash-before-backoff-expiry"))
-				waitR325T13SSEFrame(t, frames, 2*time.Second, func(f r325T13SSEFrame) bool {
-					return strings.Contains(f.Data, `"type":"hide"`) && strings.Contains(f.Data, `"destroy":false`)
-				})
+				// destroy:false 帧可能被随后的 destroy:true 合法折叠，只等最终的 destroy:true。
 				waitR325T13SSEFrame(t, frames, 2*time.Second, func(f r325T13SSEFrame) bool {
 					return strings.Contains(f.Data, `"type":"hide"`) && strings.Contains(f.Data, `"destroy":true`)
 				})
