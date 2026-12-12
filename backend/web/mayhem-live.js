@@ -428,11 +428,10 @@
       style_flights.set(champion_id, task);
       void task.then((entry) => {
         if (disposed || request_epoch !== style_cache_epoch) return;
+        // 海克斯流派开关关闭时，对局页独立流派区与选人洞察右侧卡均不展示流派，不再触发刷新。
+        if (!is_live_styles_enabled()) return;
         const active_data = last_context?.data || get_host().state?.live;
-        const need_live = is_live_styles_enabled();
-        // 直接按当前开关状态判定是否需要刷新选人右侧卡，避免 liveStyles 在途关闭时复用旧请求跳过刷新。
         const need_panel = is_champ_select_panel_enabled() && active_data?.phase === "ChampSelect";
-        if (!need_live && !need_panel) return;
         const active_champion_id = resolve_champion_id(active_data, last_context?.target);
         if (active_champion_id > 0 && active_champion_id !== champion_id) return;
         if (entry?.status === "ready" && (entry.styles.length > 0 || need_panel)) {
