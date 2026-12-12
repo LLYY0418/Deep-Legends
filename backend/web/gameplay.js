@@ -6437,7 +6437,7 @@
     state.runeStarterRequests?.clear?.();
     clearTimeout(state.proRuneTimer);
     for (const key of state.proRuneFlights?.keys?.() || []) state.controllers?.get?.(`live-pro-runes:${key}`)?.abort?.();
-    for (const collection of [state.liveRecommendationScopes, state.liveRecommendationSpells, state.proRunes, state.proRuneFlights, state.liveRecommendations, state.liveRecommendationTraces, state.specialistRunes, state.liveRecommendationFailures, state.liveRecommendationFlights, state.specialistRuneFailures, state.specialistRuneFlights, state.specialistRuneFlightTokens, state.livePositionOverride, state.liveRecommendationSkipDiagnostics, state.specialistRuneSkipDiagnostics, state.liveRosterRenderDiagnostics, state.specialistPlayerTabs, state.liveRecommendationRosters, state.laneMatchupCandidates, state.laneMatchupPairs, state.laneMatchupCardDiagnostics, state.laneMatchupDiagnosticSkips]) collection?.clear?.();
+    for (const collection of [state.liveRecommendationScopes, state.liveRecommendationSpells, state.proRunes, state.proRuneFlights, state.liveRecommendations, state.liveRecommendationTraces, state.specialistRunes, state.liveRecommendationFailures, state.liveRecommendationFlights, state.liveRecommendationSupplementFlights, state.specialistRuneFailures, state.specialistRuneFlights, state.specialistRuneFlightTokens, state.livePositionOverride, state.liveRecommendationSkipDiagnostics, state.specialistRuneSkipDiagnostics, state.liveRosterRenderDiagnostics, state.specialistPlayerTabs, state.liveRecommendationRosters, state.laneMatchupCandidates, state.laneMatchupPairs, state.laneMatchupCardDiagnostics, state.laneMatchupDiagnosticSkips]) collection?.clear?.();
     state.recommendationTab = "runes";
     state.recommendationTabTouched = false;
     state.runeSourceTab = "opgg";
@@ -6747,6 +6747,9 @@
           positionSource: recommendations.positionSource, position: recommendations.build?.position || recommendations.resolvedPosition,
         });
       }
+      if (recommendations.detailsPending && typeof ensureLiveRecommendationSupplement === "function") {
+        void ensureLiveRecommendationSupplement(data, target, query, gameGeneration, 0);
+      }
     } catch (error) {
       if (gameGeneration === Number(state.liveGameGeneration || 0) && error.name !== "RequestCancelled") {
         state.liveRecommendationFailures.set(targetKey, Date.now());
@@ -6757,6 +6760,116 @@
     } finally {
       if (gameGeneration === Number(state.liveGameGeneration || 0)) state.liveRecommendationFlights.delete(targetKey);
       if (liveRecommendationTarget(state.live)?.key === targetKey) renderLive("recommendation");
+    }
+  }
+
+  function mergeLiveRecommendationSupplement(previous, incoming) {
+    if (!previous || typeof previous !== "object") return incoming;
+    if (!incoming || typeof incoming !== "object") return previous;
+    const prevRunes = previous.runes || {};
+    const nextRunes = incoming.runes || {};
+    // 增量补齐绝不清掉已显示的符文；若补齐包未返回 opgg 符文则保留首帧结果。
+    const mergedRunes = {
+      ...prevRunes,
+      ...nextRunes,
+      opgg: Array.isArray(nextRunes.opgg) && nextRunes.opgg.length ? nextRunes.opgg : (prevRunes.opgg || []),
+      specialists: Array.isArray(nextRunes.specialists) && nextRunes.specialists.length ? nextRunes.specialists : (prevRunes.specialists || []),
+      pros: Array.isArray(nextRunes.pros) && nextRunes.pros.length ? nextRunes.pros : (prevRunes.pros || []),
+    };
+    const prevHero = previous.hero || {};
+    const nextHero = incoming.hero || {};
+    const mergedHero = {
+      ...prevHero,
+      ...nextHero,
+      strongAgainst: Array.isArray(nextHero.strongAgainst) && nextHero.strongAgainst.length ? nextHero.strongAgainst : (prevHero.strongAgainst || []),
+      weakAgainst: Array.isArray(nextHero.weakAgainst) && nextHero.weakAgainst.length ? nextHero.weakAgainst : (prevHero.weakAgainst || []),
+    };
+    const prevBuild = previous.build || {};
+    const nextBuild = incoming.build || {};
+    const preferList = (nextList, prevList) => (Array.isArray(nextList) && nextList.length ? nextList : (prevList || []));
+    const mergedBuild = {
+      ...prevBuild,
+      ...nextBuild,
+      spellOptions: preferList(nextBuild.spellOptions, prevBuild.spellOptions),
+      starterOptions: preferList(nextBuild.starterOptions, prevBuild.starterOptions),
+      bootOptions: preferList(nextBuild.bootOptions, prevBuild.bootOptions),
+      coreOptions: preferList(nextBuild.coreOptions, prevBuild.coreOptions),
+      fourthOptions: preferList(nextBuild.fourthOptions, prevBuild.fourthOptions),
+      fifthOptions: preferList(nextBuild.fifthOptions, prevBuild.fifthOptions),
+      sixthOptions: preferList(nextBuild.sixthOptions, prevBuild.sixthOptions),
+      prismOptions: preferList(nextBuild.prismOptions, prevBuild.prismOptions),
+    };
+    if (!nextBuild.fourthOptions?.length && prevBuild.fourthOptions?.length) {
+      mergedBuild.fourthSample = prevBuild.fourthSample;
+      mergedBuild.fifthSample = prevBuild.fifthSample;
+      mergedBuild.sixthSample = prevBuild.sixthSample;
+      if (prevBuild.itemSource) mergedBuild.itemSource = prevBuild.itemSource;
+      if (prevBuild.itemWindow) mergedBuild.itemWindow = prevBuild.itemWindow;
+      if (prevBuild.itemChainStatus === "ready") mergedBuild.itemChainStatus = "ready";
+    }
+    return {
+      ...previous,
+      ...incoming,
+      traceId: previous.traceId || incoming.traceId,
+      recommendationKey: previous.recommendationKey || incoming.recommendationKey,
+      positions: Array.isArray(incoming.positions) && incoming.positions.length ? incoming.positions : (previous.positions || []),
+      runes: mergedRunes,
+      hero: mergedHero,
+      build: mergedBuild,
+      detailsPending: Boolean(incoming.detailsPending),
+    };
+  }
+
+  async function ensureLiveRecommendationSupplement(data, target, baseQuery, gameGeneration, attempt = 0) {
+    const targetKey = target?.key;
+    if (!targetKey || attempt >= 2 || gameGeneration !== Number(state.liveGameGeneration || 0)) return;
+    const flights = (state.liveRecommendationSupplementFlights ||= new Map());
+    if (flights.has(targetKey)) return;
+    flights.set(targetKey, Date.now());
+    const query = new URLSearchParams(baseQuery);
+    query.set("supplement", "1");
+    const currentCached = state.liveRecommendations.get(targetKey);
+    if (currentCached?.resolvedPosition && (!query.get("position") || query.get("position") === "other")) {
+      query.set("position", currentCached.resolvedPosition);
+    }
+    let scheduleRetry = false;
+    try {
+      const response = await api(`/api/gameplay/recommendations?${query}`, { priority: "low" }, `live-recommendations-supplement:${targetKey}`, 12000);
+      if (gameGeneration !== Number(state.liveGameGeneration || 0)) return;
+      if (!hasUsableLiveRecommendations(response?.recommendations)) return;
+      const previous = state.liveRecommendations.get(targetKey);
+      const merged = mergeLiveRecommendationSupplement(previous, response.recommendations);
+      state.liveRecommendations.set(targetKey, merged);
+      if (liveRecommendationTarget(state.live)?.key === targetKey) {
+        renderLive("recommendation");
+      }
+      if (merged.detailsPending && attempt + 1 < 2) {
+        scheduleRetry = true;
+      }
+    } catch (error) {
+      // 增量补齐失败时绝不清除已显示的符文与核心出装，仅收敛 pending 占位文案。
+      if (gameGeneration === Number(state.liveGameGeneration || 0) && error?.name !== "RequestCancelled") {
+        const previous = state.liveRecommendations.get(targetKey);
+        if (previous?.detailsPending) {
+          const settled = { ...previous, detailsPending: false };
+          if (settled.build?.itemChainStatus === "pending") {
+            settled.build = { ...settled.build, itemChainStatus: "unavailable" };
+          }
+          state.liveRecommendations.set(targetKey, settled);
+          if (liveRecommendationTarget(state.live)?.key === targetKey) {
+            renderLive("recommendation");
+          }
+        }
+      }
+    } finally {
+      if (gameGeneration === Number(state.liveGameGeneration || 0)) flights.delete(targetKey);
+      if (scheduleRetry) {
+        setTimeout(() => {
+          if (gameGeneration === Number(state.liveGameGeneration || 0) && liveRecommendationTarget(state.live)?.key === targetKey) {
+            void ensureLiveRecommendationSupplement(state.live, target, baseQuery, gameGeneration, attempt + 1);
+          }
+        }, 600);
+      }
     }
   }
 
@@ -8066,7 +8179,9 @@
 	}).sort((left, right) => right.displayRoleRate - left.displayRoleRate || (Number(right.play) || 0) - (Number(left.play) || 0));
     const resolvedPosition = livePositionValue(target?.positionOverride || payload.resolvedPosition || target?.position || self?.position);
     const positionCopy = positionLabel(livePositionDisplay(resolvedPosition));
-    const emptyMatchups = `<span class="muted matchups-empty" data-tooltip="${escapeHTML(`OP.GG 没有「${self?.championName || "该英雄"} · ${positionCopy}」的对线样本，通常是这个位置太冷门。换到常用位置就会有数据。`)}" data-tooltip-size="compact">该位置暂无对线样本</span>`;
+    const emptyMatchups = payload.detailsPending
+      ? `<span class="muted matchups-empty" role="status">正在补充对线数据…</span>`
+      : `<span class="muted matchups-empty" data-tooltip="${escapeHTML(`OP.GG 没有「${self?.championName || "该英雄"} · ${positionCopy}」的对线样本，通常是这个位置太冷门。换到常用位置就会有数据。`)}" data-tooltip-size="compact">该位置暂无对线样本</span>`;
     const matchups = (items, tone) => {
       const values = (items || []).slice(0, 3);
       if (!values.length) return emptyMatchups;
@@ -8461,12 +8576,12 @@
 	// 海斗/斗魂的海克斯局不支持写入客户端装备方案。
 	    const action = capabilities.hasAugments ? "" : `<footer class="recommendation-action item-set-action"><div><strong>游戏装备方案</strong><span>${itemSet.blocks.length ? `${itemSet.blocks.length} 个推荐分组` : "当前没有可应用的装备推荐"}</span></div><button class="button button-primary apply-item-set" type="button" data-apply-item-set ${canApply ? "" : "disabled"}>${data?.phase === "ChampSelect" ? "应用装备方案" : "仅英雄选择阶段可应用"}</button></footer>`;
     const chainStatus = String(build.itemChainStatus || "");
-    const hasChainStatus = chainStatus === "ready" || chainStatus === "unavailable";
+    const hasChainStatus = chainStatus === "ready" || chainStatus === "unavailable" || chainStatus === "pending";
     const depthGroups = capabilities.hasItemDepths ? [["第四件", fourthOptions, Number(build.fourthSample) || 0], ["第五件", fifthOptions, Number(build.fifthSample) || 0], ["第六件", sixthOptions, Number(build.sixthSample) || 0]]
       // 第六件无样本时隐藏；第四/第五件保留空态。
       .filter(([label, options]) => (label === "第六件" ? options.length > 0 : hasChainStatus || options.length))
       .map(([label, options, sample]) => {
-        const empty = chainStatus === "unavailable" ? `${label}推荐暂不可用，稍后重试` : "该阶段暂无可用样本";
+        const empty = chainStatus === "pending" ? `正在补充${label}推荐…` : chainStatus === "unavailable" ? `${label}推荐暂不可用，稍后重试` : "该阶段暂无可用样本";
         return `<section><h4><span>${label}</span></h4>${optionList(options, "item", empty, renderDepthStats)}</section>`;
       }) : [];
     const arenaOptionList = (options, kind, emptyCopy) => options.length

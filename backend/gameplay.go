@@ -4668,6 +4668,7 @@ type gameplayRecommendationsResponse struct {
 type gameplayRecommendationBundle struct {
 	ArenaTimingOriginMS int64                      `json:"arenaTimingOriginMs,omitempty"`
 	ArenaPending        bool                       `json:"arenaPending,omitempty"`
+	DetailsPending      bool                       `json:"detailsPending,omitempty"`
 	ArenaTiming         *arenaRecommendationTiming `json:"arenaTiming,omitempty"`
 	AugmentCombinations []championMetricRow        `json:"augmentCombinations,omitempty"`
 	TraceID             string                     `json:"traceId,omitempty"`
@@ -5201,10 +5202,14 @@ func (a *app) handleGameplayRecommendations(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	diagnosticStage = "detail-load"
+	supplement := query.Get("supplement") == "1"
+	liveCtx := context.WithValue(ctx, liveRecommendationLoadKey{}, true)
+	if supplement {
+		liveCtx = context.WithValue(liveCtx, liveRecommendationSupplementKey{}, true)
+	}
 	var detail championDetailResponse
 	if spec.PositionMode == opggPositionRequired {
 		provider.warmRecommendationAssets(ctx, metadata.Slug)
-		liveCtx := context.WithValue(ctx, liveRecommendationLoadKey{}, true)
 		if requestedPosition != "" {
 			// 已知位置时直接进入 loadDetail 并行拉取构筑与榜单，避免被前置位置探测阻塞。
 			detail, err = provider.loadDetail(liveCtx, resolution.InternalMode, metadata.Slug, requestedPosition, tier)
@@ -5240,7 +5245,9 @@ func (a *app) handleGameplayRecommendations(w http.ResponseWriter, r *http.Reque
 		if resolution.InternalMode == "arena" {
 			detail, err = provider.loadLiveArenaDetail(ctx, int(championID), tier)
 		} else {
-			detail, err = provider.loadDetail(ctx, resolution.InternalMode, metadata.Slug, position, tier)
+			// ARAM/URF/极限闪击同样并行预热 Data Dragon 资源并启用对局快速路径，避免串行阻塞。
+			provider.warmRecommendationAssets(ctx, metadata.Slug)
+			detail, err = provider.loadDetail(liveCtx, resolution.InternalMode, metadata.Slug, position, tier)
 		}
 	}
 	if err != nil {
@@ -5259,6 +5266,7 @@ func (a *app) handleGameplayRecommendations(w http.ResponseWriter, r *http.Reque
 	}
 	bundle := gameplayRecommendationsFromResolvedDetail(championID, strings.ToLower(position), detail, resolution)
 	bundle.ArenaPending = detail.ArenaPending
+	bundle.DetailsPending = detail.DetailsPending
 	if resolution.InternalMode == "arena" {
 		applyArenaRankingToRecommendation(&bundle, detail.ArenaRanking)
 		bundle.ArenaTiming = a.arenaRecommendationTimingFor(championID, detail)
@@ -7553,12 +7561,22 @@ func filterArenaChampSelectPlayers(players []struct {
 	return visible, filtered
 }
 
+// warmRecommendationStartupOnce 在客户端连接后低优先级后台预热 /versions 与 Data Dragon 必要数据一次。
+// 仅在 app 已装配 championProvider 时触发，失败静默降级不影响功能。
+func (a *app) warmRecommendationStartupOnce() {
+	if a == nil || a.champions == nil {
+		return
+	}
+	a.champions.warmRecommendationStartupOnce()
+}
+
 func (a *app) handleGameplayPhase(w http.ResponseWriter, r *http.Request) {
 	client, _, err := a.gameplayClient()
 	if err != nil {
 		respondJSON(w, gameplayPhaseIdentity{Phase: "None", Connected: false})
 		return
 	}
+	a.warmRecommendationStartupOnce()
 	ctx, cancel := context.WithTimeout(r.Context(), 6*time.Second)
 	defer cancel()
 	revision := a.updates.updateGamePhaseRevision()
@@ -7582,6 +7600,7 @@ func (a *app) handleGameplayLive(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusConflict)
 		return
 	}
+	a.warmRecommendationStartupOnce()
 	manualRefresh := r.URL.Query().Get("refresh") == "1"
 	var phase string
 	if err := client.RequestJSON(r.Context(), http.MethodGet, "/lol-gameflow/v1/gameflow-phase", nil, &phase); err != nil {

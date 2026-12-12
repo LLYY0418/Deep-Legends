@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -220,13 +221,71 @@ func opggDetailRequest(mode string, championID int, position, tier string) (opgg
 	return spec, requestPath, query, nil
 }
 
+type opggVersionCacheEntry struct {
+	version string
+	at      time.Time
+}
+
+type topPlayersCacheEntry struct {
+	rows      []championTopPlayer
+	expiresAt time.Time
+}
+
+type topPlayersFlight struct {
+	done     chan struct{}
+	rows     []championTopPlayer
+	canceled bool
+}
+
+func cloneChampionTopPlayers(rows []championTopPlayer) []championTopPlayer {
+	if len(rows) == 0 {
+		return nil
+	}
+	return append([]championTopPlayer(nil), rows...)
+}
+
+func (p *championProvider) cachedOPGGVersion(mode string) string {
+	if p == nil {
+		return "default"
+	}
+	spec, ok := opggModeSpecs[normalizeInternalChampionMode(mode)]
+	if ok {
+		key := spec.Region + "|" + spec.APIMode
+		now := p.now()
+		p.mu.Lock()
+		if spec.APIMode == "arena" && p.arenaVersion != "" && now.Sub(p.arenaVersionAt) < opggVersionCacheTTL {
+			v := p.arenaVersion
+			p.mu.Unlock()
+			return v
+		}
+		if entry, exists := p.opggVersions[key]; exists && entry.version != "" && now.Sub(entry.at) < opggVersionCacheTTL {
+			p.mu.Unlock()
+			return entry.version
+		}
+		p.mu.Unlock()
+	}
+	if patch := strings.TrimSpace(p.currentPatch()); patch != "" {
+		return patch
+	}
+	return "default"
+}
+
 func (p *championProvider) loadOPGGLatestVersion(ctx context.Context, spec opggModeSpec) (string, error) {
+	versionKey := spec.Region + "|" + spec.APIMode
 	if spec.APIMode == "arena" {
 		p.mu.Lock()
 		version, at := p.arenaVersion, p.arenaVersionAt
 		p.mu.Unlock()
 		if version != "" && time.Since(at) < 20*time.Minute {
 			return version, nil
+		}
+	} else {
+		now := p.now()
+		p.mu.Lock()
+		entry, ok := p.opggVersions[versionKey]
+		p.mu.Unlock()
+		if ok && entry.version != "" && now.Sub(entry.at) < opggVersionCacheTTL {
+			return entry.version, nil
 		}
 	}
 	requestPath := "/api/" + spec.Region + "/champions/" + spec.APIMode + "/versions"
@@ -254,8 +313,58 @@ func (p *championProvider) loadOPGGLatestVersion(ctx context.Context, spec opggM
 		p.mu.Lock()
 		p.arenaVersion, p.arenaVersionAt = version, time.Now()
 		p.mu.Unlock()
+	} else {
+		now := p.now()
+		p.mu.Lock()
+		if p.opggVersions == nil {
+			p.opggVersions = make(map[string]opggVersionCacheEntry)
+		}
+		p.opggVersions[versionKey] = opggVersionCacheEntry{version: version, at: now}
+		p.mu.Unlock()
 	}
 	return version, nil
+}
+
+// warmRecommendationStartupData 低优先级预热 OP.GG /versions 与 Data Dragon 必要数据。
+// 任意子项失败均静默降级且不写负缓存，不影响后续正常推荐功能。
+func (p *championProvider) warmRecommendationStartupData(ctx context.Context) {
+	if p == nil {
+		return
+	}
+	warmCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() {
+		defer recoverPanic("champions_structured.warmStartup.rankedVersions")
+		defer wg.Done()
+		_, _ = p.loadOPGGLatestVersion(warmCtx, opggModeSpecs["ranked"])
+	}()
+	go func() {
+		defer recoverPanic("champions_structured.warmStartup.aramVersions")
+		defer wg.Done()
+		_, _ = p.loadOPGGLatestVersion(warmCtx, opggModeSpecs["aram"])
+	}()
+	go func() {
+		defer recoverPanic("champions_structured.warmStartup.ddragon")
+		defer wg.Done()
+		_, _ = p.loadCatalog(warmCtx)
+		_, _ = p.loadStaticDescriptions(warmCtx)
+	}()
+	wg.Wait()
+}
+
+// warmRecommendationStartupOnce 在应用启动或客户端连接后仅触发一次低优先级后台预热。
+func (p *championProvider) warmRecommendationStartupOnce() {
+	if p == nil {
+		return
+	}
+	p.startupWarmOnce.Do(func() {
+		go func() {
+			defer recoverPanic("champions_structured.warmStartupOnce")
+			p.warmRecommendationStartupData(context.Background())
+		}()
+	})
 }
 
 func (p *championProvider) applyOPGGRequestVersion(ctx context.Context, spec opggModeSpec, query url.Values) (url.Values, string, error) {
@@ -316,6 +425,19 @@ func opggPatchIsStale(currentVersion, dataVersion string) bool {
 const championCounterFallbackTier = "emerald_plus"
 
 func (p *championProvider) loadDetail(ctx context.Context, mode, champion, position, tier string) (championDetailResponse, error) {
+	isLive := ctx.Value(liveRecommendationLoadKey{}) != nil
+	isSupplement := isLive && ctx.Value(liveRecommendationSupplementKey{}) != nil
+	if isSupplement {
+		// 增量补齐请求：解析规范化 slug 后，若后台慢依赖仍在途，先有界等待其完成再组装最新结果。
+		slug := champion
+		if _, meta, resolveErr := p.resolveChampionID(ctx, champion); resolveErr == nil && strings.TrimSpace(meta.Slug) != "" {
+			slug = meta.Slug
+		}
+		enrichKey := liveRecommendationEnrichmentKey(mode, slug, position, tier)
+		if enrichment := p.getLiveEnrichment(enrichKey); enrichment != nil {
+			enrichment.waitDone(ctx, liveSupplementWait)
+		}
+	}
 	response, err := p.loadDetailOnce(ctx, mode, champion, position, tier)
 	if mode != "ranked" || tier == championCounterFallbackTier {
 		return response, err
@@ -331,7 +453,8 @@ func (p *championProvider) loadDetail(ctx context.Context, mode, champion, posit
 		fallback.SampleTier = championCounterFallbackTier
 		return fallback, nil
 	}
-	if championCountersNeedFallback(response.Counters) {
+	// 对局推荐模式下，高分段对抗回退已交由后台异步 counters 任务处理，不在此同步阻塞。
+	if !isLive && championCountersNeedFallback(response.Counters) {
 		// 高分段即使只返回一两条也属于样本不足；保留已有顺序，再用翡翠以上
 		// 的不同英雄补足，而不是把“非空”误判为已经完整。回退只读取 OP.GG
 		// 对抗字段，不能再次等待其它出装链和高场次玩家请求。
@@ -397,29 +520,7 @@ func (p *championProvider) loadStructuredCounterRows(ctx context.Context, mode, 
 	return p.structuredCounterRowsForChampion(payload.Data.Counters, id), nil
 }
 
-func (p *championProvider) loadOPGGPageCounters(ctx context.Context, champion, position, tier, patch string) (championCounterSections, error) {
-	ctx, cancel := context.WithTimeout(ctx, championCounterPageWait)
-	defer cancel()
-	slug := strings.ToLower(strings.TrimSpace(champion))
-	if !championSlugPattern.MatchString(slug) {
-		return championCounterSections{}, errors.New("invalid OP.GG counter champion")
-	}
-	pagePosition, err := normalizeOPGGPosition(position)
-	if err != nil || pagePosition == "" {
-		if err == nil {
-			err = errors.New("OP.GG counter position is required")
-		}
-		return championCounterSections{}, err
-	}
-	requestPath := "/zh-cn/lol/champions/" + slug + "/counters/" + pagePosition
-	query := url.Values{"region": {"kr"}, "tier": {tier}, "type": {"ranked"}}
-	if strings.TrimSpace(patch) != "" {
-		query.Set("patch", patch)
-	}
-	data, err := p.fetch(ctx, opggPageHost, requestPath, query, championHTMLMax, "text/html,application/xhtml+xml")
-	if err != nil {
-		return championCounterSections{}, err
-	}
+func (p *championProvider) parseOPGGPageCountersData(ctx context.Context, slug, pagePosition, tier string, data []byte) (championCounterSections, error) {
 	document, err := xhtml.Parse(strings.NewReader(string(data)))
 	if err != nil {
 		return championCounterSections{}, errors.New("OP.GG counter page changed")
@@ -481,6 +582,59 @@ func (p *championProvider) loadOPGGPageCounters(ctx context.Context, champion, p
 		p.diag(map[string]any{"event": "opgg_page_counters_resolved", "champion": slug, "position": pagePosition, "tier": tier, "weak": len(result.WeakAgainst), "strong": len(result.StrongAgainst)})
 	}
 	return result, nil
+}
+
+// lookupCachedOPGGPageCounters 零阻塞检查克制 HTML 页面是否已命中缓存；命中则同帧解析返回。
+func (p *championProvider) lookupCachedOPGGPageCounters(ctx context.Context, champion, position, tier, patch string) (championCounterSections, bool) {
+	if p == nil || p.cache == nil {
+		return championCounterSections{}, false
+	}
+	slug := strings.ToLower(strings.TrimSpace(champion))
+	pagePosition, err := normalizeOPGGPosition(position)
+	if err != nil || !championSlugPattern.MatchString(slug) || pagePosition == "" {
+		return championCounterSections{}, false
+	}
+	requestPath := "/zh-cn/lol/champions/" + slug + "/counters/" + pagePosition
+	query := url.Values{"region": {"kr"}, "tier": {tier}, "type": {"ranked"}}
+	if strings.TrimSpace(patch) != "" {
+		query.Set("patch", patch)
+	}
+	key := championCacheKey(opggPageHost, requestPath, query.Encode(), "text/html,application/xhtml+xml")
+	data, ok := p.cache.lookupReady(key)
+	if !ok || len(data) == 0 {
+		return championCounterSections{}, false
+	}
+	parsed, parseErr := p.parseOPGGPageCountersData(ctx, slug, pagePosition, tier, data)
+	if parseErr != nil {
+		return championCounterSections{}, false
+	}
+	return parsed, true
+}
+
+func (p *championProvider) loadOPGGPageCounters(ctx context.Context, champion, position, tier, patch string) (championCounterSections, error) {
+	ctx, cancel := context.WithTimeout(ctx, championCounterPageWait)
+	defer cancel()
+	slug := strings.ToLower(strings.TrimSpace(champion))
+	if !championSlugPattern.MatchString(slug) {
+		return championCounterSections{}, errors.New("invalid OP.GG counter champion")
+	}
+	pagePosition, err := normalizeOPGGPosition(position)
+	if err != nil || pagePosition == "" {
+		if err == nil {
+			err = errors.New("OP.GG counter position is required")
+		}
+		return championCounterSections{}, err
+	}
+	requestPath := "/zh-cn/lol/champions/" + slug + "/counters/" + pagePosition
+	query := url.Values{"region": {"kr"}, "tier": {tier}, "type": {"ranked"}}
+	if strings.TrimSpace(patch) != "" {
+		query.Set("patch", patch)
+	}
+	data, err := p.fetch(ctx, opggPageHost, requestPath, query, championHTMLMax, "text/html,application/xhtml+xml")
+	if err != nil {
+		return championCounterSections{}, err
+	}
+	return p.parseOPGGPageCountersData(ctx, slug, pagePosition, tier, data)
 }
 
 func expandedOPGGItemDepths(data []byte) string {
@@ -549,10 +703,341 @@ const (
 	opggItemDepthBreakerWindow      = 10 * time.Minute
 	opggItemDepthBreakerMinConsec   = 3
 	championCounterPageWait         = 1500 * time.Millisecond
-	liveRecommendationItemDepthWait = 1400 * time.Millisecond
+	liveRecommendationItemDepthWait = 200 * time.Millisecond
+	opggVersionCacheTTL             = 20 * time.Minute
+	topPlayersCacheTTL              = 30 * time.Minute
+	liveEnrichmentTTL               = 5 * time.Minute
+	liveEnrichmentBGTimeout         = 8 * time.Second
+	liveSupplementWait              = 4 * time.Second
 )
 
 type liveRecommendationLoadKey struct{}
+
+// liveRecommendationSupplementKey 标记前端发起的慢依赖增量补齐请求。
+type liveRecommendationSupplementKey struct{}
+
+// liveRecommendationEnrichment 协调对局推荐慢依赖（counters HTML、item_depths、慢 QQ101）的后台补齐状态，
+// 让首次符文推荐零阻塞返回，后续增量请求可直接拿到补齐结果或等待在途后台任务完成。
+type liveRecommendationEnrichment struct {
+	mu              sync.Mutex
+	done            chan struct{}
+	activeTasks     int
+	pending         bool
+	expiresAt       time.Time
+	countersStarted bool
+	countersDone    bool
+	counters        championCounterSections
+	countersTier    string
+	countersErr     error
+	depthsStarted   bool
+	depthsDone      bool
+	depthsWait      chan struct{}
+	depths          opggItemDepthResult
+	qq101Started    bool
+	qq101Done       bool
+	qq101Depths     map[int][]championMetricRow
+	qq101Patch      string
+	qq101Err        error
+}
+
+func liveRecommendationEnrichmentKey(mode, champion, position, tier string) string {
+	normPos := strings.ToLower(strings.TrimSpace(position))
+	if normalized, err := normalizeOPGGPosition(normPos); err == nil && normalized != "" {
+		normPos = normalized
+	}
+	return strings.Join([]string{
+		normalizeInternalChampionMode(mode),
+		strings.ToLower(strings.TrimSpace(champion)),
+		normPos,
+		strings.TrimSpace(tier),
+	}, "|")
+}
+
+func (p *championProvider) liveSoftWaitBudget() time.Duration {
+	if p != nil && p.liveSoftWait > 0 {
+		return p.liveSoftWait
+	}
+	return liveRecommendationItemDepthWait
+}
+
+func (p *championProvider) getLiveEnrichment(key string) *liveRecommendationEnrichment {
+	if p == nil || key == "" {
+		return nil
+	}
+	now := p.now()
+	p.liveEnrichMu.Lock()
+	defer p.liveEnrichMu.Unlock()
+	entry := p.liveEnrich[key]
+	if entry == nil {
+		return nil
+	}
+	entry.mu.Lock()
+	valid := entry.pending || now.Before(entry.expiresAt)
+	entry.mu.Unlock()
+	if !valid {
+		delete(p.liveEnrich, key)
+		return nil
+	}
+	return entry
+}
+
+func (p *championProvider) ensureLiveEnrichment(key string) *liveRecommendationEnrichment {
+	now := p.now()
+	p.liveEnrichMu.Lock()
+	defer p.liveEnrichMu.Unlock()
+	if p.liveEnrich == nil {
+		p.liveEnrich = make(map[string]*liveRecommendationEnrichment)
+	}
+	if entry := p.liveEnrich[key]; entry != nil {
+		entry.mu.Lock()
+		valid := entry.pending || now.Before(entry.expiresAt)
+		entry.mu.Unlock()
+		if valid {
+			return entry
+		}
+		delete(p.liveEnrich, key)
+	}
+	for oldKey, old := range p.liveEnrich {
+		old.mu.Lock()
+		expired := !old.pending && !now.Before(old.expiresAt)
+		old.mu.Unlock()
+		if expired {
+			delete(p.liveEnrich, oldKey)
+		}
+	}
+	if len(p.liveEnrich) >= 64 {
+		for oldKey, old := range p.liveEnrich {
+			old.mu.Lock()
+			removable := !old.pending
+			old.mu.Unlock()
+			if removable {
+				delete(p.liveEnrich, oldKey)
+				if len(p.liveEnrich) < 64 {
+					break
+				}
+			}
+		}
+	}
+	entry := &liveRecommendationEnrichment{done: make(chan struct{}), expiresAt: now.Add(liveEnrichmentTTL)}
+	p.liveEnrich[key] = entry
+	return entry
+}
+
+func (e *liveRecommendationEnrichment) beginTaskLocked() {
+	if e.activeTasks == 0 && !e.pending {
+		select {
+		case <-e.done:
+			e.done = make(chan struct{})
+		default:
+		}
+		e.pending = true
+	}
+	e.activeTasks++
+}
+
+func (e *liveRecommendationEnrichment) finishTaskLocked(now time.Time) {
+	e.activeTasks--
+	if e.activeTasks <= 0 {
+		e.activeTasks = 0
+		e.pending = false
+		e.expiresAt = now.Add(liveEnrichmentTTL)
+		select {
+		case <-e.done:
+		default:
+			close(e.done)
+		}
+	}
+}
+
+func (e *liveRecommendationEnrichment) waitDone(ctx context.Context, budget time.Duration) {
+	if e == nil {
+		return
+	}
+	e.mu.Lock()
+	pending, done := e.pending, e.done
+	e.mu.Unlock()
+	if !pending {
+		return
+	}
+	timer := time.NewTimer(budget)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+	case <-ctx.Done():
+	}
+}
+
+func (e *liveRecommendationEnrichment) isPending() bool {
+	if e == nil {
+		return false
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.pending
+}
+
+func (e *liveRecommendationEnrichment) completedCounters() (championCounterSections, string, error, bool) {
+	if e == nil {
+		return championCounterSections{}, "", nil, false
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if !e.countersDone {
+		return championCounterSections{}, "", nil, false
+	}
+	return e.counters, e.countersTier, e.countersErr, true
+}
+
+func (e *liveRecommendationEnrichment) completedDepths() (opggItemDepthResult, bool) {
+	if e == nil {
+		return opggItemDepthResult{}, false
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if !e.depthsDone {
+		return opggItemDepthResult{}, false
+	}
+	return e.depths, true
+}
+
+func (e *liveRecommendationEnrichment) inFlightDepthsChannel() (<-chan opggItemDepthResult, bool) {
+	if e == nil {
+		return nil, false
+	}
+	e.mu.Lock()
+	if !e.depthsStarted || e.depthsDone || e.depthsWait == nil {
+		e.mu.Unlock()
+		return nil, false
+	}
+	wait := e.depthsWait
+	e.mu.Unlock()
+	ready := make(chan opggItemDepthResult, 1)
+	go func() {
+		defer recoverPanic("champions_structured.enrichment.inFlightDepths")
+		defer close(ready)
+		<-wait
+		e.mu.Lock()
+		res := e.depths
+		e.mu.Unlock()
+		ready <- res
+	}()
+	return ready, true
+}
+
+func (e *liveRecommendationEnrichment) completedQQ101Build() (map[int][]championMetricRow, string, error, bool) {
+	if e == nil {
+		return nil, "", nil, false
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if !e.qq101Done {
+		return nil, "", nil, false
+	}
+	return e.qq101Depths, e.qq101Patch, e.qq101Err, true
+}
+
+func (e *liveRecommendationEnrichment) storeQQ101Build(depths map[int][]championMetricRow, patch string, err error) {
+	if e == nil {
+		return
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.qq101Done {
+		return
+	}
+	e.qq101Started = true
+	e.qq101Done = true
+	e.qq101Depths = depths
+	e.qq101Patch = patch
+	e.qq101Err = err
+}
+
+func (e *liveRecommendationEnrichment) storeDepths(result opggItemDepthResult) {
+	if e == nil {
+		return
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.depthsDone {
+		return
+	}
+	e.depthsStarted = true
+	e.depthsDone = true
+	e.depths = result
+}
+
+func (e *liveRecommendationEnrichment) trackDepths(ready <-chan opggItemDepthResult, cancel context.CancelFunc, nowFn func() time.Time) {
+	e.mu.Lock()
+	if e.depthsStarted {
+		e.mu.Unlock()
+		return
+	}
+	e.depthsStarted = true
+	wait := make(chan struct{})
+	e.depthsWait = wait
+	e.beginTaskLocked()
+	e.mu.Unlock()
+	go func() {
+		defer recoverPanic("champions_structured.enrichment.trackDepths")
+		if cancel != nil {
+			defer cancel()
+		}
+		res, ok := <-ready
+		if !ok {
+			res.err = errors.New("OP.GG item-depth load failed")
+		}
+		e.mu.Lock()
+		e.depths = res
+		e.depthsDone = true
+		close(wait)
+		e.finishTaskLocked(nowFn())
+		e.mu.Unlock()
+	}()
+}
+
+func (p *championProvider) startLiveCountersEnrichment(ctx context.Context, enrichment *liveRecommendationEnrichment, mode, champion, position, tier, patch string) {
+	enrichment.mu.Lock()
+	if enrichment.countersStarted {
+		enrichment.mu.Unlock()
+		return
+	}
+	enrichment.countersStarted = true
+	enrichment.beginTaskLocked()
+	enrichment.mu.Unlock()
+	go func() {
+		defer recoverPanic("champions_structured.enrichment.counters")
+		bgCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), championCounterPageWait*2)
+		defer cancel()
+		rows, err := p.loadOPGGPageCounters(bgCtx, champion, position, tier, patch)
+		resolvedTier := tier
+		if (err != nil || championCountersNeedFallback(rows)) && mode == "ranked" && tier != championCounterFallbackTier {
+			fallback, fallbackErr := p.loadOPGGPageCounters(bgCtx, champion, position, championCounterFallbackTier, patch)
+			if fallbackErr != nil {
+				fallback, fallbackErr = p.loadStructuredCounters(bgCtx, mode, champion, position, championCounterFallbackTier)
+			}
+			if fallbackErr == nil {
+				if err != nil {
+					rows = fallback
+					err = nil
+					resolvedTier = championCounterFallbackTier
+				} else if fillMissingChampionCounters(&rows, fallback) {
+					resolvedTier = championCounterFallbackTier
+				}
+			}
+		}
+		if err != nil && p.diag != nil {
+			p.diag(map[string]any{"event": "opgg_page_counters_fallback", "champion": champion, "position": position, "tier": tier, "errorKind": championProviderErrorKind(err)})
+		}
+		enrichment.mu.Lock()
+		enrichment.counters = rows
+		enrichment.countersTier = resolvedTier
+		enrichment.countersErr = err
+		enrichment.countersDone = true
+		enrichment.finishTaskLocked(p.now())
+		enrichment.mu.Unlock()
+	}()
+}
 
 type opggItemDepthBreakerState struct {
 	openUntil        time.Time
@@ -869,7 +1354,7 @@ func (p *championProvider) awaitOPGGItemDepths(ctx context.Context, ready <-chan
 		default:
 		}
 		if p.diag != nil {
-			p.diag(map[string]any{"event": "opgg_item_depths_deferred", "duration_ms": liveRecommendationItemDepthWait.Milliseconds(), "parallel": true})
+			p.diag(map[string]any{"event": "opgg_item_depths_deferred", "duration_ms": p.liveSoftWaitBudget().Milliseconds(), "parallel": true})
 		}
 		return opggItemDepthResult{err: errOPGGItemDepthDeferred}
 	}
@@ -1055,13 +1540,16 @@ func (p *championProvider) loadDetailOnce(ctx context.Context, mode, champion, p
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	isLive := ctx.Value(liveRecommendationLoadKey{}) != nil
 	started := time.Now()
 	type topPlayersResult struct {
 		rows []championTopPlayer
 		ms   int64
 	}
 	var topPlayers chan topPlayersResult
-	if spec.HasTopPlayers {
+	// 对局推荐主响应不消费 topPlayers（绝活哥符文独立按分路拉取），
+	// 跳过对局推荐中的无分路 791KB HTML 下载与阻塞等待。
+	if spec.HasTopPlayers && !isLive {
 		topPlayers = make(chan topPlayersResult, 1)
 		go func() {
 			defer recoverPanic("champions_structured.loadDetailOnce.topPlayers")
@@ -1078,20 +1566,24 @@ func (p *championProvider) loadDetailOnce(ctx context.Context, mode, champion, p
 	}
 	var counters chan counterResult
 	var counterDone <-chan struct{}
-	response, err := p.loadStructuredDetailWithCounters(ctx, mode, champion, position, tier, func(patch string) {
-		ready := make(chan counterResult, 1)
-		counters = ready
-		counterCtx, cancelCounters := context.WithTimeout(ctx, championCounterPageWait)
-		counterDone = counterCtx.Done()
-		go func() {
-			defer recoverPanic("champions_structured.loadDetailOnce.counters")
-			defer cancelCounters()
-			defer close(ready)
-			start := time.Now()
-			rows, err := p.loadOPGGPageCounters(counterCtx, champion, position, tier, patch)
-			ready <- counterResult{rows, err, time.Since(start).Milliseconds()}
-		}()
-	})
+	var onCounterPatch func(string)
+	if !isLive {
+		onCounterPatch = func(patch string) {
+			ready := make(chan counterResult, 1)
+			counters = ready
+			counterCtx, cancelCounters := context.WithTimeout(ctx, championCounterPageWait)
+			counterDone = counterCtx.Done()
+			go func() {
+				defer recoverPanic("champions_structured.loadDetailOnce.counters")
+				defer cancelCounters()
+				defer close(ready)
+				start := time.Now()
+				rows, err := p.loadOPGGPageCounters(counterCtx, champion, position, tier, patch)
+				ready <- counterResult{rows, err, time.Since(start).Milliseconds()}
+			}()
+		}
+	}
+	response, err := p.loadStructuredDetailWithCounters(ctx, mode, champion, position, tier, onCounterPatch)
 	structuredMS := time.Since(started).Milliseconds()
 	if err != nil {
 		p.reportStructuredDrift(mode, champion, err)
@@ -1328,24 +1820,83 @@ func (p *championProvider) loadTopPlayers(ctx context.Context, champion string) 
 }
 
 func (p *championProvider) loadTopPlayersForPosition(ctx context.Context, champion, position string) []championTopPlayer {
-	query := url.Values{"region": {"kr"}}
-	if position != "" {
-		query.Set("position", position)
+	slug := strings.ToLower(strings.TrimSpace(champion))
+	pos := strings.ToLower(strings.TrimSpace(position))
+	version := p.cachedOPGGVersion("ranked")
+	cacheKey := slug + "|" + pos + "|" + version
+	for {
+		now := p.now()
+		p.topPlayersMu.Lock()
+		if entry, ok := p.topPlayersCache[cacheKey]; ok && now.Before(entry.expiresAt) {
+			rows := cloneChampionTopPlayers(entry.rows)
+			p.topPlayersMu.Unlock()
+			return rows
+		}
+		if flight := p.topPlayersFlights[cacheKey]; flight != nil {
+			done := flight.done
+			p.topPlayersMu.Unlock()
+			select {
+			case <-done:
+				if flight.canceled && ctx.Err() == nil {
+					continue
+				}
+				return cloneChampionTopPlayers(flight.rows)
+			case <-ctx.Done():
+				return nil
+			}
+		}
+		if p.topPlayersFlights == nil {
+			p.topPlayersFlights = make(map[string]*topPlayersFlight)
+		}
+		flight := &topPlayersFlight{done: make(chan struct{})}
+		p.topPlayersFlights[cacheKey] = flight
+		p.topPlayersMu.Unlock()
+
+		var result []championTopPlayer
+		var fetchErr error
+		func() {
+			defer func() {
+				p.topPlayersMu.Lock()
+				flight.rows = cloneChampionTopPlayers(result)
+				flight.canceled = isCancellation(fetchErr)
+				if len(result) > 0 {
+					if p.topPlayersCache == nil {
+						p.topPlayersCache = make(map[string]topPlayersCacheEntry)
+					}
+					finishedAt := p.now()
+					p.topPlayersCache[cacheKey] = topPlayersCacheEntry{
+						rows:      cloneChampionTopPlayers(result),
+						expiresAt: finishedAt.Add(topPlayersCacheTTL),
+					}
+					pruneTTLCache(p.topPlayersCache, finishedAt, 128, func(v topPlayersCacheEntry) time.Time { return v.expiresAt })
+				}
+				if p.topPlayersFlights[cacheKey] == flight {
+					delete(p.topPlayersFlights, cacheKey)
+				}
+				close(flight.done)
+				p.topPlayersMu.Unlock()
+			}()
+			query := url.Values{"region": {"kr"}}
+			if position != "" {
+				query.Set("position", position)
+			}
+			var data []byte
+			data, fetchErr = p.fetch(ctx, opggPageHost, "/zh-cn/lol/leaderboards/champions/"+champion, query, championHTMLMax, "text/html,application/xhtml+xml")
+			if fetchErr != nil {
+				return
+			}
+			result = parseOPGGLeaderboardTable(data)
+			source := "html-table"
+			if len(result) == 0 {
+				result = parseOPGGLeaderboardFlight(data)
+				source = "next-flight"
+			}
+			if p.diag != nil {
+				p.diag(map[string]any{"event": "load_top_players_shape", "champion": champion, "parsed": len(result), "source": source})
+			}
+		}()
+		return cloneChampionTopPlayers(result)
 	}
-	data, err := p.fetch(ctx, opggPageHost, "/zh-cn/lol/leaderboards/champions/"+champion, query, championHTMLMax, "text/html,application/xhtml+xml")
-	if err != nil {
-		return nil
-	}
-	result := parseOPGGLeaderboardTable(data)
-	source := "html-table"
-	if len(result) == 0 {
-		result = parseOPGGLeaderboardFlight(data)
-		source = "next-flight"
-	}
-	if p.diag != nil {
-		p.diag(map[string]any{"event": "load_top_players_shape", "champion": champion, "parsed": len(result), "source": source})
-	}
-	return result
 }
 
 // reportStructuredDrift records structured-API failures in the local
@@ -1479,11 +2030,15 @@ func (p *championProvider) warmRecommendationAssets(ctx context.Context, champio
 	}
 	go func() {
 		defer recoverPanic("champions_structured.warmRecommendationAssets.static")
-		p.loadStaticDescriptions(ctx)
+		warmCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		_, _ = p.loadStaticDescriptions(warmCtx)
 	}()
 	go func() {
 		defer recoverPanic("champions_structured.warmRecommendationAssets.abilities")
-		p.loadChampionAbilityDescriptions(ctx, champion)
+		warmCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+		_, _ = p.loadChampionAbilityDescriptions(warmCtx, champion)
 	}()
 }
 
@@ -1557,6 +2112,13 @@ func (p *championProvider) loadStructuredDetailWithCounters(ctx context.Context,
 	if strings.TrimSpace(metadata.Slug) != "" {
 		champion = metadata.Slug
 	}
+	isLive := ctx.Value(liveRecommendationLoadKey{}) != nil
+	softWait := p.liveSoftWaitBudget()
+	enrichKey := liveRecommendationEnrichmentKey(mode, champion, position, tier)
+	var existingEnrich *liveRecommendationEnrichment
+	if isLive {
+		existingEnrich = p.getLiveEnrichment(enrichKey)
+	}
 	type arenaAggregateResult struct {
 		aggregate yourGGArenaAggregateResponse
 		items     []gameplayItem
@@ -1590,17 +2152,36 @@ func (p *championProvider) loadStructuredDetailWithCounters(ctx context.Context,
 	}
 	var qq101PositionsC chan qq101PositionsResult
 	var qq101BuildC chan qq101BuildResult
+	var qq101BuildRawCh chan qq101BuildResult
 	var cancelQQ101 context.CancelFunc
+	var qq101BGManaged bool
 	var qq101Deadline time.Time
+	var cachedQQ101Build *qq101BuildResult
 	if mode == "ranked" && p.featureGates.enabled(featureGateQQ101) {
 		waitBudget := p.qq101Wait
 		if waitBudget <= 0 {
 			waitBudget = qq101DetailWait
 		}
 		qq101Deadline = time.Now().Add(waitBudget)
-		qq101Ctx, cancel := context.WithDeadline(ctx, qq101Deadline)
-		cancelQQ101 = cancel
-		defer cancel()
+		var qq101Ctx context.Context
+		if isLive {
+			if depths, patch, buildErr, ok := existingEnrich.completedQQ101Build(); ok {
+				cachedQQ101Build = &qq101BuildResult{depths: depths, patch: patch, err: buildErr}
+			}
+			bgBudget := waitBudget
+			if liveEnrichmentBGTimeout > bgBudget {
+				bgBudget = liveEnrichmentBGTimeout
+			}
+			var cancel context.CancelFunc
+			qq101Ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), bgBudget)
+			cancelQQ101 = cancel
+			qq101BGManaged = true
+		} else {
+			var cancel context.CancelFunc
+			qq101Ctx, cancel = context.WithDeadline(ctx, qq101Deadline)
+			cancelQQ101 = cancel
+			defer cancel()
+		}
 		// P2-1（R120）：闭包必须捕获局部通道变量。原来两个 goroutine 直接引用外层的
 		// qq101PositionsC / qq101BuildC，而父协程收完结果或预算超时后会把这两个变量
 		// 置为 nil（见下面 select 的 timer.C 分支），后果有两层：① `-race` 报置空处与
@@ -1608,23 +2189,38 @@ func (p *championProvider) loadStructuredDetailWithCounters(ctx context.Context,
 		// 阻塞，goroutine 泄漏且结果丢失。这里先建好带缓冲（cap 1）的局部通道再启动，
 		// 发送永远不需要接收方在场；父侧的置空只作用于它自己的等待状态，两边不共享变量。
 		positionsCh := make(chan qq101PositionsResult, 1)
-		buildCh := make(chan qq101BuildResult, 1)
 		qq101PositionsC = positionsCh
-		qq101BuildC = buildCh
+		var bgWG sync.WaitGroup
+		bgWG.Add(1)
 		go func() {
 			defer recoverPanic("champions_structured.loadStructuredDetail.2")
+			defer bgWG.Done()
 			defer close(positionsCh)
 
 			positions, patch, loadErr := p.loadQQ101Positions(qq101Ctx, id, tier)
 			positionsCh <- qq101PositionsResult{positions: positions, patch: patch, err: loadErr}
 		}()
-		go func() {
-			defer recoverPanic("champions_structured.loadStructuredDetail.3")
-			defer close(buildCh)
+		if cachedQQ101Build == nil {
+			buildCh := make(chan qq101BuildResult, 1)
+			qq101BuildC = buildCh
+			qq101BuildRawCh = buildCh
+			bgWG.Add(1)
+			go func() {
+				defer recoverPanic("champions_structured.loadStructuredDetail.3")
+				defer bgWG.Done()
+				defer close(buildCh)
 
-			depths, patch, loadErr := p.loadQQ101BuildRows(qq101Ctx, id, tier, position)
-			buildCh <- qq101BuildResult{depths: depths, patch: patch, err: loadErr}
-		}()
+				depths, patch, loadErr := p.loadQQ101BuildRows(qq101Ctx, id, tier, position)
+				buildCh <- qq101BuildResult{depths: depths, patch: patch, err: loadErr}
+			}()
+		}
+		if qq101BGManaged {
+			go func() {
+				defer recoverPanic("champions_structured.loadStructuredDetail.qq101Cleanup")
+				bgWG.Wait()
+				cancelQQ101()
+			}()
+		}
 	}
 	spec, requestPath, query, err := opggDetailRequest(mode, id, position, tier)
 	if err != nil {
@@ -1634,15 +2230,41 @@ func (p *championProvider) loadStructuredDetailWithCounters(ctx context.Context,
 	if opggErr != nil && mode != "arena" {
 		return championDetailResponse{}, opggErr
 	}
-	if spec.HasCounters && onPatch != nil {
-		onPatch(payload.Meta.Version)
-	}
 	requestPosition := spec.requestPosition(position)
 	currentVersion := p.currentPatch()
 	response := championDetailResponse{
 		Mode: mode, Region: spec.Region, Tier: tier, Position: strings.ToLower(requestPosition), Patch: payload.Meta.Version,
 		CurrentPatch: currentVersion, IsStale: opggPatchIsStale(currentVersion, payload.Meta.Version),
 		Source: "OP.GG JSON", FetchedAt: fetchedAt, EntertainmentSample: spec.HasAugments,
+	}
+	if spec.HasCounters {
+		response.Counters = p.structuredCountersForChampion(payload.Data.Counters, id)
+		// 仅当 OP.GG 结构化 JSON 的对位数据不足时才触发 HTML 克制页抓取；
+		// JSON 充足时直接跳过，避免无意义的 1500ms HTML 等待。
+		if championCountersNeedFallback(response.Counters) {
+			if !isLive {
+				if onPatch != nil {
+					onPatch(payload.Meta.Version)
+				}
+			} else if rows, resolvedTier, counterErr, done := existingEnrich.completedCounters(); done {
+				if counterErr == nil && len(rows.WeakAgainst) > 0 {
+					if resolvedTier == tier {
+						response.Counters = rows
+						response.CountersTier = tier
+					} else if fillMissingChampionCounters(&response.Counters, rows) {
+						response.CountersTier = resolvedTier
+					}
+				}
+			} else if cachedCounters, ok := p.lookupCachedOPGGPageCounters(ctx, champion, position, tier, payload.Meta.Version); ok {
+				response.Counters = cachedCounters
+				response.CountersTier = tier
+			} else {
+				enrichment := p.ensureLiveEnrichment(enrichKey)
+				existingEnrich = enrichment
+				p.startLiveCountersEnrichment(ctx, enrichment, mode, champion, position, tier, payload.Meta.Version)
+				response.DetailsPending = true
+			}
+		}
 	}
 	stats := payload.Data.Summary.AverageStats
 	response.Stats = championDetailStats{
@@ -1661,24 +2283,63 @@ func (p *championProvider) loadStructuredDetailWithCounters(ctx context.Context,
 	}
 	var itemDepths <-chan opggItemDepthResult
 	var itemDepthDeadline time.Time
+	var cancelItemDepths context.CancelFunc
+	var itemDepthReusedInFlight bool
 	if spec.SupportsItemDepths {
 		itemDepthCtx := ctx
-		if ctx.Value(liveRecommendationLoadKey{}) != nil && p.cache != nil && qq101BuildC != nil {
-			itemDepthDeadline = time.Now().Add(liveRecommendationItemDepthWait)
-			// Let a late response validate the source and populate the existing
-			// cache, even if this recommendation has already returned QQ101.
-			itemDepthCtx = context.WithoutCancel(ctx)
+		var cachedDepths *opggItemDepthResult
+		var inFlightCh <-chan opggItemDepthResult
+		if isLive {
+			itemDepthDeadline = time.Now().Add(softWait)
+			if doneDepths, ok := existingEnrich.completedDepths(); ok {
+				cachedDepths = &doneDepths
+			} else if ch, ok := existingEnrich.inFlightDepthsChannel(); ok {
+				inFlightCh = ch
+				itemDepthReusedInFlight = true
+			}
 		}
-		itemDepths = p.startOPGGItemDepths(itemDepthCtx, metadata.Slug, position, tier, payload.Meta.Version, response.FetchedAt)
+		if cachedDepths != nil {
+			ready := make(chan opggItemDepthResult, 1)
+			ready <- *cachedDepths
+			close(ready)
+			itemDepths = ready
+		} else if inFlightCh != nil {
+			itemDepths = inFlightCh
+		} else {
+			if isLive {
+				// 对局推荐让 OP.GG 深度抓取在独立有界上下文中运行，
+				// 即使本次提前返回，后台仍可校验并写入缓存与增量表。
+				var cancel context.CancelFunc
+				itemDepthCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), liveEnrichmentBGTimeout)
+				cancelItemDepths = cancel
+				defer func() {
+					if cancelItemDepths != nil {
+						cancelItemDepths()
+					}
+				}()
+			}
+			itemDepths = p.startOPGGItemDepths(itemDepthCtx, metadata.Slug, position, tier, payload.Meta.Version, response.FetchedAt)
+		}
 	}
 	if spec.HasRunes {
 		response.Runes = p.structuredRunes(ctx, payload.Data.RunePages)
 	}
 	var qq101Positions *qq101PositionsResult
-	var qq101Build *qq101BuildResult
+	qq101Build := cachedQQ101Build
 	var positionsDeferred, buildDeferred bool
 	if qq101PositionsC != nil || qq101BuildC != nil {
-		remaining := time.Until(qq101Deadline)
+		effectiveDeadline := qq101Deadline
+		if isLive {
+			// 对局推荐收紧 QQ101 等待上限至短预算，防止慢 QQ101 阻塞符文首屏返回。
+			liveLimit := itemDepthDeadline
+			if liveLimit.IsZero() {
+				liveLimit = time.Now().Add(softWait)
+			}
+			if liveLimit.Before(effectiveDeadline) {
+				effectiveDeadline = liveLimit
+			}
+		}
+		remaining := time.Until(effectiveDeadline)
 		if remaining < 0 {
 			remaining = 0
 		}
@@ -1721,13 +2382,49 @@ func (p *championProvider) loadStructuredDetailWithCounters(ctx context.Context,
 				if !budgetExpired {
 					timer.Stop()
 				}
+				if cancelItemDepths != nil {
+					cancelItemDepths()
+				}
 				return championDetailResponse{}, ctx.Err()
 			}
 		}
 		if !budgetExpired {
 			timer.Stop()
 		}
-		cancelQQ101()
+		if !qq101BGManaged {
+			cancelQQ101()
+		}
+	}
+	if isLive && buildDeferred && qq101BuildRawCh != nil {
+		// QQ101 4-6 件未在短预算内返回：挂入后台增量协调器，完成后供前端补齐。
+		enrichment := p.ensureLiveEnrichment(enrichKey)
+		existingEnrich = enrichment
+		enrichment.mu.Lock()
+		needTrackQQ := !enrichment.qq101Started
+		if needTrackQQ {
+			enrichment.qq101Started = true
+			enrichment.beginTaskLocked()
+		}
+		enrichment.mu.Unlock()
+		if needTrackQQ {
+			rawCh := qq101BuildRawCh
+			go func() {
+				defer recoverPanic("champions_structured.enrichment.qq101Build")
+				res, ok := <-rawCh
+				enrichment.mu.Lock()
+				if ok {
+					enrichment.qq101Depths = res.depths
+					enrichment.qq101Patch = res.patch
+					enrichment.qq101Err = res.err
+				} else {
+					enrichment.qq101Err = errors.New("QQ101 build load failed")
+				}
+				enrichment.qq101Done = true
+				enrichment.finishTaskLocked(p.now())
+				enrichment.mu.Unlock()
+			}()
+		}
+		response.DetailsPending = true
 	}
 	if qq101Positions != nil {
 		if qq101Positions.err == nil {
@@ -1767,12 +2464,38 @@ func (p *championProvider) loadStructuredDetailWithCounters(ctx context.Context,
 			if qq101Build != nil {
 				qq101Depths, qq101Patch, qq101Err = qq101Build.depths, qq101Build.patch, qq101Build.err
 			}
-			depthResult := p.awaitOPGGItemDepths(ctx, itemDepths, itemDepthDeadline, itemDepthRowsReady(qq101Depths) && qq101Err == nil)
+			hasBoundedWait := isLive || (itemDepthRowsReady(qq101Depths) && qq101Err == nil)
+			depthResult := p.awaitOPGGItemDepths(ctx, itemDepths, itemDepthDeadline, hasBoundedWait)
+			if isLive && errors.Is(depthResult.err, errOPGGItemDepthDeferred) {
+				enrichment := p.ensureLiveEnrichment(enrichKey)
+				existingEnrich = enrichment
+				if qq101Build != nil {
+					enrichment.storeQQ101Build(qq101Depths, qq101Patch, qq101Err)
+				}
+				if !itemDepthReusedInFlight {
+					enrichment.trackDepths(itemDepths, cancelItemDepths, p.now)
+					cancelItemDepths = nil
+				}
+				response.DetailsPending = true
+			} else {
+				if isLive && existingEnrich != nil && !itemDepthReusedInFlight {
+					existingEnrich.storeDepths(depthResult)
+				}
+				if cancelItemDepths != nil {
+					cancelItemDepths()
+					cancelItemDepths = nil
+				}
+			}
 			p.applyRankedItemDepths(metadata.Slug, position, tier, depthResult, qq101Depths, qq101Patch, qq101Err, qq101Build != nil, buildDeferred, &response)
+			if isLive && response.DetailsPending && response.Build.ItemChainStatus == "unavailable" &&
+				len(response.Build.FourthItems)+len(response.Build.FifthItems)+len(response.Build.SixthItems) == 0 {
+				// 后台 item_depths / QQ101 仍在途，暂标为 pending，待增量完成后再决定 ready 或 unavailable。
+				response.Build.ItemChainStatus = "pending"
+			}
 		}
 	}
-	if spec.HasCounters {
-		response.Counters = p.structuredCountersForChampion(payload.Data.Counters, id)
+	if isLive && existingEnrich != nil && existingEnrich.isPending() {
+		response.DetailsPending = true
 	}
 	if spec.HasAugments {
 		response.TeamCompositions = p.structuredSynergies(id, payload.Data.Synergies)
