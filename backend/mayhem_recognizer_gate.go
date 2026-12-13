@@ -322,7 +322,7 @@ func evaluateSingleSlotGate(view MayhemPixelView, slot MayhemCardLayout, c *Mayh
 	return m
 }
 
-// ClassifyMayhemBorderRarity 采样通过门禁的卡片实体边框（排除悬停过曝高光点），按 HSV 中位数与多色相跨度判定白银/黄金/棱彩。
+// ClassifyMayhemBorderRarity 采样通过门禁的卡片实体边框（排除悬停过曝高光点），按 HSV 中位数、分位饱和度与多色相特征判定棱彩/黄金/白银。
 func ClassifyMayhemBorderRarity(
 	view MayhemPixelView,
 	layout MayhemPanelLayout,
@@ -336,13 +336,20 @@ func ClassifyMayhemBorderRarity(
 		c = DefaultMayhemGateConfig()
 	}
 
-	var hs [256]float64
-	var ss [256]float64
-	var vs [256]float64
+	// 栈上 512 点定长缓冲，确保 3/4 槽各卡边框均能完整采样（原 256 上限会在第 3 槽提前截断）。
+	// 单独收集有效彩色像素（s >= 0.055）色相，避免中性白银低饱和灰像素的随机 RGB 抖动色相撑大 hueSpan。
+	var hs [512]float64
+	var colorHs [512]float64
+	var ss [512]float64
+	var vs [512]float64
 	n := 0
+	colorN := 0
 	highSatCount := 0
 	warmHighSat := 0
 	coolHighSat := 0
+	prismaticRainbowPurpleCount := 0
+	prismaticTruePurpleCount := 0
+	prismaticVioletCount := 0
 
 	sampleRect := func(r image.Rectangle) {
 		r = r.Intersect(view.Bounds)
@@ -368,6 +375,23 @@ func ClassifyMayhemBorderRarity(
 				ss[n] = s
 				vs[n] = v
 				n++
+				if s >= 0.055 {
+					colorHs[colorN] = h
+					colorN++
+				}
+				// 区分三类蓝紫/紫粉特征：
+				// - prismaticRainbowPurpleCount（h∈[225,345], s>=0.060）：含淡入冷蓝紫过渡段（覆盖 v1-01200ms 淡入首帧）；
+				// - prismaticTruePurpleCount（h∈[245,345], s>=0.060）：真正的蓝紫/紫粉珠光段，避免微冷环境反光白银（H≈214°±4 抖过 225°）被误判为稳态彩虹棱彩；
+				// - prismaticVioletCount（h∈[260,345], s>=0.110）：加饱和度下限并收紧至真紫罗兰/粉紫区，彻底避开低饱和高噪纯灰与冷蓝银（H≈246°±3, S≈0.10）抖动误判。
+				if s >= 0.060 && h >= 225.0 && h <= 345.0 {
+					prismaticRainbowPurpleCount++
+					if h >= 245.0 {
+						prismaticTruePurpleCount++
+					}
+				}
+				if s >= 0.110 && h >= 260.0 && h <= 345.0 {
+					prismaticVioletCount++
+				}
 				if s >= c.PrismaticSatMin {
 					highSatCount++
 					if h <= 75 || h >= 335 {
@@ -406,31 +430,135 @@ func ClassifyMayhemBorderRarity(
 	medH = hs[n/2]
 	medS = ss[n/2]
 	medV = vs[n/2]
-	hueSpan := hs[(n*85)/100] - hs[(n*15)/100]
+	p85S := ss[(n*85)/100]
 
-	// 1. 棱彩判定：高饱和且偏紫/品红/蓝青色相，或同边框同时出现高饱和冷暖多色渐变。
-	if medS >= c.PrismaticSatMin && medH >= c.PrismaticHueMin && medH <= c.PrismaticHueMax {
+	// 仅对有效彩色像素（s >= 0.055）计算最短 70% 环形色相跨度与环形主色相，消除 0°/360° 回绕与无彩色灰像素抖动。
+	colorHueSpan := 0.0
+	domH := medH
+	if colorN > 0 {
+		insertionSortFloat64(colorHs[:colorN])
+		domH = circularMedianHueFloat64(colorHs[:colorN])
+		if colorN >= 4 {
+			colorHueSpan = circularHueSpan70Float64(colorHs[:colorN])
+		}
+	}
+	isStrongGoldDominant := domH >= c.GoldHueMin && domH <= c.GoldHueMax && medS >= 0.15 && prismaticRainbowPurpleCount*100 < n*5
+
+	// 0. 中性无彩色白银快通道：
+	// (a) 绝大多数采样为极低饱和中性灰（medS < 0.060 && colorN < 25%）；
+	// (b) 结合 p85S < 0.085 放宽（medS < 0.065），覆盖偏暗/高压缩噪点纯灰（如 165±8、195±10）与极低饱和环境微反光银，
+	//     避免噪声撑大 colorN 与随机色相跨度导致误拒为 unknown（17 张真机棱彩实测 medS>=0.069, p85S>=0.092）。
+	if medV >= c.SilverValMin && prismaticVioletCount*100 < n*6 &&
+		((medS < 0.060 && colorN*100 < n*25) || (medS < 0.065 && p85S < 0.085)) {
+		return MayhemRaritySilver, medH, medS, medV
+	}
+
+	// 1. 棱彩判定：
+	// (a) 高饱和紫/品红/蓝青单色主导；
+	if medS >= c.PrismaticSatMin && domH >= c.PrismaticHueMin && domH <= c.PrismaticHueMax {
 		return MayhemRarityPrismatic, medH, medS, medV
 	}
-	if highSatCount*3 >= n && hueSpan >= c.PrismaticSpanDeg && warmHighSat*5 >= highSatCount && coolHighSat*5 >= highSatCount {
+	// (b) 真机珠光彩虹渐变棱彩（含 720p 下采样与展开淡入首帧，排除纯暖金主导与高噪/冷暖反光金属白银）：
+	//     稳态彩虹：medS>=0.065, p85S>=0.088, colorHueSpan>=80° 且含真蓝紫/紫粉珠光(h>=245°)>=4%（实测 16 帧稳态真机棱彩全部 >=5%）；
+	//     淡入首帧（如 v1-01200ms）：medS>=0.095, p85S>=0.120, colorHueSpan>=55° 且蓝紫段(h>=225°)>=8%。
+	if !isStrongGoldDominant && medV >= 0.50 && p85S >= 0.088 && colorN*100 >= n*35 && prismaticRainbowPurpleCount*100 >= n*8 &&
+		((medS >= 0.065 && colorHueSpan >= 80.0 && prismaticTruePurpleCount*100 >= n*4) ||
+			(medS >= 0.095 && p85S >= 0.120 && colorHueSpan >= 55.0)) {
+		return MayhemRarityPrismatic, medH, medS, medV
+	}
+	// (c) 真机偏紫罗兰/粉紫单色珠光段（下界校准至 260° 并加饱和度下限，彻底避开冷蓝银 H≈246°±3）；
+	if medV >= 0.55 && domH >= 260.0 && domH <= 345.0 && medS >= 0.105 && p85S >= 0.115 && prismaticVioletCount*100 >= n*20 {
+		return MayhemRarityPrismatic, medH, medS, medV
+	}
+	// (d) 高饱和冷暖多色渐变（要求非纯暖金主导，避免黄金顶框+深青选项窗误判为棱彩）。
+	if !isStrongGoldDominant && highSatCount*3 >= n && colorHueSpan >= c.PrismaticSpanDeg && warmHighSat*5 >= highSatCount && coolHighSat*5 >= highSatCount {
 		return MayhemRarityPrismatic, medH, medS, medV
 	}
 
-	// 2. 黄金判定（实测 2878x1798 与 1280x800 稳态/悬停均稳定落在 H≈35°, S≈0.21~0.27）。
-	if medH >= c.GoldHueMin && medH <= c.GoldHueMax && medS >= c.GoldSatMin && medV >= c.GoldValMin {
+	// 2. 黄金判定（实测 2878x1798、3838x2158 与 1280x800 稳态/悬停均稳定落在 H≈35~43°, S≈0.20~0.27）。
+	if domH >= c.GoldHueMin && domH <= c.GoldHueMax && medS >= c.GoldSatMin && medV >= c.GoldValMin {
 		return MayhemRarityGold, medH, medS, medV
 	}
 
-	// 3. 白银判定：低饱和中性白/微冷银灰金属质感。
-	if medV >= c.SilverValMin && (medS < c.SilverSatMax || (medH >= 170 && medH <= 250 && medS < c.SilverCoolSatMax)) {
-		return MayhemRaritySilver, medH, medS, medV
+	// 3. 白银判定：低饱和中性白、窄色相冷银灰/冷蓝银（冷蓝上限 250° 兼容 H=246°±3 抖动）或无真紫粉珠光的低饱和冷暖环境反光白银。
+	if medV >= c.SilverValMin && prismaticVioletCount*100 < n*10 {
+		if colorHueSpan < 75.0 && (medS < c.SilverSatMax || (domH >= 170.0 && domH <= 250.0 && medS < c.SilverCoolSatMax)) {
+			return MayhemRaritySilver, medH, medS, medV
+		}
+		if medS < 0.085 && prismaticTruePurpleCount*100 < n*4 {
+			return MayhemRaritySilver, medH, medS, medV
+		}
 	}
 
 	return MayhemRarityUnknown, medH, medS, medV
 }
 
-// DetectMayhemTooltipOcclusion 逐槽判断标题区是否受到中央悬停 Tooltip 黑框/细金线侵入。
-// 若中央 Tooltip 横跨相邻两卡之间的间隙，相邻两侧卡片均标记为标题被遮挡（此时仍允许靠未受遮挡的图标锁定）。
+// circularHueSpan70Float64 计算已升序排列的色相切片（度，[0,360)）中覆盖至少 70% 样本的最短环形弧长，正确处理 0°/360° 回绕。
+func circularHueSpan70Float64(sorted []float64) float64 {
+	n := len(sorted)
+	if n < 2 {
+		return 0
+	}
+	k := int(math.Ceil(float64(n) * 0.70))
+	if k < 2 {
+		k = 2
+	}
+	if k > n {
+		k = n
+	}
+	best := 360.0
+	for i := 0; i < n; i++ {
+		j := i + k - 1
+		var span float64
+		if j < n {
+			span = sorted[j] - sorted[i]
+		} else {
+			span = (sorted[j-n] + 360.0) - sorted[i]
+		}
+		if span < best {
+			best = span
+		}
+	}
+	return best
+}
+
+// circularMedianHueFloat64 返回已升序排列色相切片的环形中位色相（取覆盖 70% 样本的最短弧中点对应的主色相）。
+func circularMedianHueFloat64(sorted []float64) float64 {
+	n := len(sorted)
+	if n == 0 {
+		return 0
+	}
+	if n < 4 {
+		return sorted[n/2]
+	}
+	k := int(math.Ceil(float64(n) * 0.70))
+	if k < 2 {
+		k = 2
+	}
+	if k > n {
+		k = n
+	}
+	best := 360.0
+	bestStart := 0
+	for i := 0; i < n; i++ {
+		j := i + k - 1
+		var span float64
+		if j < n {
+			span = sorted[j] - sorted[i]
+		} else {
+			span = (sorted[j-n] + 360.0) - sorted[i]
+		}
+		if span < best {
+			best = span
+			bestStart = i
+		}
+	}
+	midIdx := (bestStart + k/2) % n
+	return sorted[midIdx]
+}
+
+// DetectMayhemTooltipOcclusion 逐槽独立检查每张卡片自身的 TitleRect 与本槽侧框是否被 Tooltip 黑底、水平边框线或全包裹含字弹窗遮挡。
+// 不再依据卡片间缝隙（GapTitleRects）的亮度方差连坐相邻槽，彻底消除英雄血条、技能特效与悬停外发光导致的误报。
 func DetectMayhemTooltipOcclusion(view MayhemPixelView, layout MayhemPanelLayout, cfg *MayhemGateConfig) []bool {
 	var c MayhemGateConfig
 	if cfg != nil {
@@ -440,48 +568,152 @@ func DetectMayhemTooltipOcclusion(view MayhemPixelView, layout MayhemPanelLayout
 	}
 	blocked := make([]bool, layout.CardCount)
 
-	// 信号 1：检查相邻卡间在标题高度的间隙是否被横跨 Tooltip 破坏（正常为均匀暗遮罩，std < 18）。
-	for i, gapRect := range layout.GapTitleRects {
-		mean, std, ok := mayhemRectLumaStatsGrid(view, gapRect, 10, 14)
-		if !ok {
-			continue
-		}
-		hasHorizBorder := false
-		r := gapRect.Intersect(view.Bounds)
-		if !r.Empty() {
-			xStep := mayhemMaxInt(1, r.Dx()/10)
-			yStep := mayhemMaxInt(1, r.Dy()/16)
-			for y := r.Min.Y; y < r.Max.Y; y += yStep {
-				var rowSum float64
-				var cnt int
-				for x := r.Min.X; x < r.Max.X; x += xStep {
-					rowSum += view.pixelLumaInline(x, y)
-					cnt++
-				}
-				if cnt > 0 && math.Abs(rowSum/float64(cnt)-mean) >= c.TooltipGapLineContrast {
-					hasHorizBorder = true
-					break
-				}
-			}
-		}
-		if std >= c.TooltipGapStdThreshold || hasHorizBorder {
-			if i < len(blocked) {
-				blocked[i] = true
-			}
-			if i+1 < len(blocked) {
-				blocked[i+1] = true
-			}
-		}
-	}
-
-	// 信号 2：单槽标题区亮字占比归零（被纯黑 Tooltip 完整覆盖）。
 	for i, slot := range layout.Slots {
+		// 信号 1：单槽标题区亮字占比归零（被纯黑 Tooltip 或模态面板完全遮盖）。
 		br, ok := mayhemRectBrightFracGrid(view, slot.TitleRect, 130.0, 28, 10)
 		if ok && br < c.TooltipTitleMinBright {
+			blocked[i] = true
+			continue
+		}
+		// 信号 2：单槽标题区自身左右边缘切入同向水平阶跃边线（中央悬停 Tooltip 顶框横切标题区，容忍边缘 1-2px 抗锯齿与单点断口）。
+		if detectMayhemTitleHorizOcclusionLine(view, slot.TitleRect) {
+			blocked[i] = true
+			continue
+		}
+		// 信号 3：全包裹含字弹窗遮挡（弹窗上下边框位于 TitleRect 之外但内部含说明文字，覆盖了标题上方暗带横框或压灭了本槽侧边金属竖框）。
+		if detectMayhemTitleWrappedPopupOcclusion(view, slot, c.MinTopSegLuma) {
 			blocked[i] = true
 		}
 	}
 	return blocked
+}
+
+// detectMayhemTitleHorizOcclusionLine 检测单张卡片 TitleRect 内是否存在弹窗/Tooltip 从左右边缘切入的连续水平边框线：
+// 允许跳过边缘 0..2px 圆角/抗锯齿过渡，且行内扫描容忍最多 2px 连续噪点/笔画断口；
+// 只要从左边缘或右边缘切入的有效同向阶跃像素 >= 35% 宽度且段内密度 >= 80%，即判定本槽标题受遮挡。
+// 实测正常帧/血条帧/悬停流光帧/合成标题帧最大切入均 <=14%，而真实中央 Tooltip 达 35%~100%，且绝不连坐未受遮挡的邻槽。
+func detectMayhemTitleHorizOcclusionLine(view MayhemPixelView, titleRect image.Rectangle) bool {
+	return detectMayhemHorizEdgeStepLine(view, titleRect, 10.0, 0.35, 2, 2, 0.80, 0.0)
+}
+
+// detectMayhemHorizEdgeStepLine 在给定矩形内检测从左或右边缘切入的同向水平亮度阶跃线（支持边缘跳过、单点/双点断口容错与亮侧最低亮度约束）。
+func detectMayhemHorizEdgeStepLine(
+	view MayhemPixelView,
+	rect image.Rectangle,
+	stepThresh float64,
+	minEdgeRunFrac float64,
+	maxEdgeSkip int,
+	maxGapPx int,
+	minDensity float64,
+	minBrightSide float64,
+) bool {
+	const maxSampleRows = 96
+	tr := rect.Intersect(view.Bounds)
+	w, h := tr.Dx(), tr.Dy()
+	if w < 24 || h < 4 || view.Empty() {
+		return false
+	}
+	yStep := 1
+	if h > maxSampleRows {
+		yStep = h / maxSampleRows
+	}
+	minEdgePx := mayhemMaxInt(8, mayhemRoundInt(float64(w)*minEdgeRunFrac))
+
+	checkScan := func(y, py int, startX, dir int, sign float64) bool {
+		hits := 0
+		gaps := 0
+		span := 0
+		lastHitSpan := 0
+		for x := startX; x >= tr.Min.X && x < tr.Max.X; x += dir {
+			span++
+			ly := view.pixelLumaInline(x, y)
+			lpy := view.pixelLumaInline(x, py)
+			d := (ly - lpy) * sign
+			brightOK := minBrightSide <= 0 || ly >= minBrightSide || lpy >= minBrightSide
+			if d >= stepThresh && brightOK {
+				hits++
+				gaps = 0
+				lastHitSpan = span
+				if hits >= minEdgePx && float64(hits) >= float64(lastHitSpan)*minDensity {
+					return true
+				}
+			} else {
+				gaps++
+				if gaps > maxGapPx {
+					break
+				}
+			}
+		}
+		return false
+	}
+
+	for y := tr.Min.Y + yStep; y < tr.Max.Y; y += yStep {
+		py := y - yStep
+		for skip := 0; skip <= maxEdgeSkip; skip++ {
+			lx := tr.Min.X + skip
+			if lx < tr.Max.X {
+				if checkScan(y, py, lx, 1, 1.0) || checkScan(y, py, lx, 1, -1.0) {
+					return true
+				}
+			}
+			rx := tr.Max.X - 1 - skip
+			if rx >= tr.Min.X {
+				if checkScan(y, py, rx, -1, 1.0) || checkScan(y, py, rx, -1, -1.0) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// detectMayhemTitleWrappedPopupOcclusion 检测完全包裹 TitleRect 且内部含说明文字的较大弹窗/设置面板遮挡：
+//   - 信号 A：在图标底边与标题顶边之间的卡片暗底空白带内出现横贯 >=45% 宽度的水平弹窗边框线（要求亮侧亮度 >=40 排除纯暗底微变，正常/血条/悬停帧 <=9%）；
+//   - 信号 B：在本槽顶框正常明亮的前提下，本槽 TitleRect 高度处的左或右金属外竖框被遮挡面板完全压灭（最大列均亮度 <70 且较顶框低 >=55），
+//     实测全部正常/淡入/血条/悬停帧侧框 >=118，而选项面板遮挡侧框骤降至 23~51，且只检查本槽自身绝不连坐邻槽。
+func detectMayhemTitleWrappedPopupOcclusion(view MayhemPixelView, slot MayhemCardLayout, minTopSegLuma float64) bool {
+	if view.Empty() {
+		return false
+	}
+	// 信号 A：图标下方到标题顶边之间的空白暗带横切边框线（不跨进 TitleRect 内部，避免 TitleRect 整体轻微变暗产生伪边界）。
+	aboveRect := image.Rect(slot.TitleRect.Min.X, slot.IconRect.Max.Y+2, slot.TitleRect.Max.X, slot.TitleRect.Min.Y)
+	if detectMayhemHorizEdgeStepLine(view, aboveRect, 14.0, 0.45, 2, 2, 0.80, 40.0) {
+		return true
+	}
+
+	// 信号 B：本槽在 TitleRect 高度处的左右外金属竖框完整性校验（仅当完整处于 view.Bounds 内且顶框明亮时启用）。
+	topMean, _, topOK := mayhemRectLumaStatsGrid(view, slot.TopBorderRect, 12, 3)
+	if !topOK || topMean < minTopSegLuma {
+		return false
+	}
+	cw := slot.CardRect.Dx()
+	bw := mayhemMaxInt(3, cw/22)
+	leftStrip := image.Rect(slot.CardRect.Min.X, slot.TitleRect.Min.Y, slot.CardRect.Min.X+bw, slot.TitleRect.Max.Y)
+	rightStrip := image.Rect(slot.CardRect.Max.X-bw, slot.TitleRect.Min.Y, slot.CardRect.Max.X, slot.TitleRect.Max.Y)
+	maxColMean := func(r image.Rectangle) (float64, bool) {
+		if !r.In(view.Bounds) || r.Empty() {
+			return 0, false
+		}
+		best := 0.0
+		dy := float64(r.Dy())
+		for x := r.Min.X; x < r.Max.X; x++ {
+			sum := 0.0
+			for y := r.Min.Y; y < r.Max.Y; y++ {
+				sum += view.pixelLumaInline(x, y)
+			}
+			if m := sum / dy; m > best {
+				best = m
+			}
+		}
+		return best, true
+	}
+	if lm, ok := maxColMean(leftStrip); ok && lm < 70.0 && topMean-lm >= 55.0 {
+		return true
+	}
+	if rm, ok := maxColMean(rightStrip); ok && rm < 70.0 && topMean-rm >= 55.0 {
+		return true
+	}
+	return false
 }
 
 func mayhemRectLumaStatsGrid(view MayhemPixelView, r image.Rectangle, targetCols, targetRows int) (mean, std float64, ok bool) {

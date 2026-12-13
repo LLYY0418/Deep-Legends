@@ -86,10 +86,12 @@ type MayhemRecognizerSettings struct {
 
 // MayhemCatalogEntry 为通过 init_catalog 下发的海克斯词典与图标特征条目。
 // IconVec 为 16x16 灰度特征向量（256 字节），经 JSON 自动 base64 编码，零临时文件落盘。
+// IconKey 为规范化的图标资源键（可选），用于细化缺图混淆判定而非按整个稀有度粗暴禁用图标直锁。
 type MayhemCatalogEntry struct {
 	ID      int64  `json:"id"`
 	Name    string `json:"name"`
 	Rarity  string `json:"rarity"`
+	IconKey string `json:"iconKey,omitempty"`
 	IconVec []byte `json:"iconVec,omitempty"`
 }
 
@@ -423,7 +425,7 @@ func EncodeMayhemInitCatalogCommands(entries []MayhemCatalogEntry, titleCache []
 		chunk := make([]MayhemCatalogEntry, 0, 64)
 		est := 128
 		for i < len(entries) {
-			entryEst := 96 + len(entries[i].Name)*2 + (len(entries[i].IconVec)*4)/3
+			entryEst := 112 + len(entries[i].Name)*2 + len(entries[i].IconKey) + (len(entries[i].IconVec)*4)/3
 			if len(chunk) > 0 && est+entryEst > mayhemInitCatalogSoftLimit {
 				break
 			}

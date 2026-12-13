@@ -619,8 +619,8 @@ func TestR325W3T11SubprocessRoundD12DiagMetricsAndTitleCache(t *testing.T) {
 	if len(metricsEvs) == 0 {
 		t.Fatal("expected at least one stdout metrics event before exit")
 	}
-	if len(states) < 4 {
-		t.Fatalf("expected appear + reroll clear + reroll ready + disappear state events, got %d", len(states))
+	if len(states) < 3 {
+		t.Fatalf("D17: expected appear + atomic reroll ready + disappear state events, got %d", len(states))
 	}
 
 	var sawAppear, sawReroll, sawDisappear bool
@@ -642,9 +642,7 @@ func TestR325W3T11SubprocessRoundD12DiagMetricsAndTitleCache(t *testing.T) {
 			sawAppear = true
 		case MayhemTriggerReroll:
 			sawReroll = true
-			if int64FromAny(d.Payload["clear_ms"]) <= 0 {
-				t.Fatalf("reroll diag expected clear_ms > 0, got %+v", d.Payload)
-			}
+			// R328 D17：硬锁槽重随采用零 loading 原子切卡，不再发 clear_ms > 0，仅校验 ready_ms > 0 与 reroll_count >= 1。
 			if int64FromAny(d.Payload["ready_ms"]) <= 0 {
 				t.Fatalf("reroll diag expected ready_ms > 0, got %+v", d.Payload)
 			}
