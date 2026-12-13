@@ -236,13 +236,6 @@
   const MATCH_TIER_MAX_BACKOFF_MS = 60_000;
   const AUTO_PAGE_DELAY_MS = 400;
   const AUTO_PAGE_MAX_BACKOFF_MS = 8000;
-  const OVERVIEW_SHARE_STATUS = Object.freeze({
-    idle: ["生成分享图", "download"],
-    choosing: ["选择保存位置…", "loading"],
-    rendering: ["正在生成超清图片…", "loading"],
-    success: ["分享图已保存", "success"],
-    error: ["生成失败，请重试", "error"],
-  });
 
   const CN_SERVER_LABELS = Object.freeze({
     HN1: "艾欧尼亚", HN10: "黑色玫瑰", NJ100: "联盟一区", GZ100: "联盟二区", CQ100: "联盟三区",
@@ -574,13 +567,13 @@
     const wasReady = selfTabReady(previous);
     state.status = status;
     if (status.clientVersion && state.catalogVersion && state.catalogVersion !== status.clientVersion) {
-      state.perksRequestToken = Number(state.perksRequestToken || 0) + 1;
-      state.itemsRequestToken = Number(state.itemsRequestToken || 0) + 1;
-      state.summonerSpellsRequestToken = Number(state.summonerSpellsRequestToken || 0) + 1;
+      for (const name of ["perks", "items", "summonerSpells"]) {
+        state[`${name}RequestToken`] = Number(state[`${name}RequestToken`] || 0) + 1;
+        state[name] = null; state[`${name}Loading`] = false;
+      }
       for (const key of ["perks", "items", "summoner-spells"]) state.controllers.get(key)?.abort();
-      state.perks = null; state.items = null; state.summonerSpells = null;
-      state.perksLoading = false; state.itemsLoading = false; state.summonerSpellsLoading = false;
       state.itemsRetryAt = 0; state.summonerSpellsRetryAt = 0;
+      clearTimeout(state.catalogCoalesceTimer);state.catalogCoalesceTimer=0;state.catalogRenderDeferred=false;
     }
     if (status.clientVersion) state.catalogVersion = status.clientVersion;
 
@@ -593,9 +586,10 @@
         state[`${name}Loading`] = false;
       }
       for (const key of ["perks", "items", "summoner-spells"]) state.controllers.get(key)?.abort();
+      clearTimeout(state.catalogCoalesceTimer);state.catalogCoalesceTimer=0;state.catalogRenderDeferred=false;
       if(globalThis.deepLegendsHistoryFilters)for(const tab of [...state.tabs,...state.overlay])if(!riotTab(tab))cancelAdvancedMatchSearch(tab);
       resetTencentTabsAfterDisconnect();
-      state.overlay = state.overlay.filter(entry => riotTab(entry));
+      state.overlay = state.overlay.filter(e => riotTab(e) || (e.closed = true, cancelOverviewProgress(e), false));
       state.liveRequestToken = Number(state.liveRequestToken || 0) + 1;
       state.controllers.get("live")?.abort();
       state.liveLoading = false;
@@ -620,6 +614,7 @@
     const nextLabel = summonerLabel(status.summoner || {});
     const identityChanged = Boolean(current.identity?.playerRef && current.identity.playerRef !== status.summoner?.playerRef);
     if (platformChanged || identityChanged) {
+      cancelOverviewProgress(current);
       resetPlayerHistoryConditions(current);
       resetCareerState(current); current.playerRef = ""; current.playerRefs = new Set(); current.loadedAt = 0;
     }
@@ -681,7 +676,8 @@
     const current = state.tabs.find(tab => tab.current);
     if (current) {
       for (const [key, controller] of state.controllers || []) if (key.endsWith(`:${current.key}`) || key.includes(`:${current.key}:`)) controller.abort();
-      for (const timer of [current.quotaRetry?.timer, current.appendTimer, current.matchTierRetryTimer, current.selfOverviewTimer, current.historyServerRetryTimer, state.currentGameTimer]) clearTimeout(timer);
+      for (const timer of [current.quotaRetry?.timer, current.appendTimer, current.matchTierRetryTimer, current.selfOverviewTimer, current.historyServerRetryTimer, current._batchTimer, state.currentGameTimer]) clearTimeout(timer);
+      current._batchTimer = 0; current._batchKinds?.clear();
       current.quotaRetry = null;
       current.overviewRequestToken = Number(current.overviewRequestToken || 0) + 1;
       current.closed = true;
@@ -733,44 +729,28 @@
     if (tab.key === state.activeTabs[group]) renderOverview(group);
   }
 
-  function applyOverviewPlayerIdentity(summoner = state.status?.summoner) {
-	const tab = state.tabs.find((candidate) => candidate.current === true);
-	if (!tab?.data?.player || !summoner) return false;
-	const player = tab.data.player;
-	const identity = {
-	  gameName: String(summoner.gameName || ""),
-	  tagLine: String(summoner.tagLine || ""),
-	  displayName: String(summoner.displayName || ""),
-	  profileIconId: Number(summoner.profileIconId) || 0,
-	  summonerLevel: Number(summoner.summonerLevel) || 0,
-	};
-	const backgroundFields = ["backgroundSkinId", "backgroundSkinName", "backgroundSource", "backgroundPath", "backgroundPosterPath", "backgroundVideoPath"];
-    if (backgroundFields.some((field) => Object.prototype.hasOwnProperty.call(summoner, field)) &&
-        (summoner.backgroundPath || summoner.backgroundPosterPath)) {
-	  Object.assign(identity, {
-		backgroundSkinId: Number(summoner.backgroundSkinId) || 0,
-		backgroundSkinName: String(summoner.backgroundSkinName || ""),
-		backgroundSource: String(summoner.backgroundSource || ""),
-		backgroundPath: String(summoner.backgroundPath || ""),
-		backgroundPosterPath: String(summoner.backgroundPosterPath || ""),
-		backgroundVideoPath: String(summoner.backgroundVideoPath || ""),
-	  });
+  function applyOverviewPlayerIdentity(summoner = state.status?.summoner, batched = false) {
+    const tab = state.tabs.find(c => c.current === true);
+    if (!tab?.data?.player || !summoner) return false;
+    const player = tab.data.player;
+    const identity = { gameName: String(summoner.gameName || ""), tagLine: String(summoner.tagLine || ""), displayName: String(summoner.displayName || ""), profileIconId: Number(summoner.profileIconId) || 0, summonerLevel: Number(summoner.summonerLevel) || 0 };
+    const bgFields = ["backgroundSkinId", "backgroundSkinName", "backgroundSource", "backgroundPath", "backgroundPosterPath", "backgroundVideoPath"];
+    if (bgFields.some(f => Object.prototype.hasOwnProperty.call(summoner, f)) && (summoner.backgroundPath || summoner.backgroundPosterPath)) {
+      for (const f of bgFields) identity[f] = f === "backgroundSkinId" ? Number(summoner[f]) || 0 : String(summoner[f] || "");
       if (Number(summoner.backgroundSkinId) === Number(player.backgroundSkinId)) {
-        if(!summoner.backgroundPosterPath)identity.backgroundPosterPath = player.backgroundPosterPath || "";
-        if(!summoner.backgroundVideoPath)identity.backgroundVideoPath = player.backgroundVideoPath || "";
+        if (!summoner.backgroundPosterPath) identity.backgroundPosterPath = player.backgroundPosterPath || "";
+        if (!summoner.backgroundVideoPath) identity.backgroundVideoPath = player.backgroundVideoPath || "";
       }
-	}
-	const fields = Object.keys(identity);
-	const playerChanged = fields.some((field) => player[field] !== identity[field]);
-	const label = summonerLabel(summoner);
-	const headerChanged = tab.label !== label || Number(tab.icon || 0) !== identity.profileIconId;
-	if (!playerChanged && !headerChanged) return false;
-	if (playerChanged) tab.data = { ...tab.data, player: { ...player, ...identity } };
-	tab.label = label;
-	tab.icon = identity.profileIconId;
-	renderPlayerTabs();
-	rerenderTab(tab,"applyOverviewPlayerIdentity");
-	return true;
+    }
+    const playerChanged = Object.keys(identity).some(f => player[f] !== identity[f]);
+    const label = summonerLabel(summoner);
+    const headerChanged = tab.label !== label || Number(tab.icon || 0) !== identity.profileIconId;
+    if (!playerChanged && !headerChanged) return false;
+    if (playerChanged) tab.data = { ...tab.data, player: { ...player, ...identity } };
+    tab.label = label; tab.icon = identity.profileIconId;
+    if (!batched) { renderPlayerTabs(); rerenderTab(tab, "applyOverviewPlayerIdentity"); }
+    else { if (headerChanged) renderPlayerTabs(); scheduleOverviewBatch(tab, "identity", "applyOverviewPlayerIdentity"); }
+    return true;
   }
 
   function normalizedPagination(payload, requestedBegIndex) {
@@ -1018,7 +998,7 @@
     } else if (tab.advancedMenu?.open) {
       globalThis.deepLegendsHistoryFilters?.refresh(container,tab,advancedFilterContext(tab));
     }
-    if (list) list._matchData = new Map((tab.data?.matches || []).map(match => [String(match.gameId), match]));
+    if (list && (reconciled || !tab._batchKinds?.has("matches"))) list._matchData = new Map((tab.data?.matches || []).map(match => [String(match.gameId), match]));
     container._matchListMatches = tab.data?.matches;
     container._matchListFilter = tab.matchFilter;
     container._matchListViewRevision = Number(tab.matchViewRevision || 0);
@@ -1118,7 +1098,7 @@
     clearTimeout(tab.quotaRetry?.timer);
     tab.quotaRetry = null;
     const requestToken = Number(tab.overviewRequestToken || 0) + 1;
-    cancelOverviewProgress(tab);
+    if (!append) cancelOverviewProgress(tab);
     tab.overviewRequestToken = requestToken;
     tab.detailRetryRunning=retryDetails;
     tab.error = "";
@@ -1207,7 +1187,8 @@
       tab.matchesReceived=true;tab.recentStatsReceived=true;tab.careerStatsSource="complete";
       if (payload.proMismatch) markProMismatch(tab);
       if (append) {
-        const seen = new Set(baseMatches.map((match) => String(match.gameId)));
+        const currentMatches = tab.data?.matches || baseMatches;
+        const seen = new Set(currentMatches.map((match) => String(match.gameId)));
         const additions = (payload.matches || []).filter((match) => {
           const gameID = String(match.gameId);
           if (seen.has(gameID)) return false;
@@ -1223,7 +1204,7 @@
         }
         tab.nextBegIndex = pagination.nextBegIndex;
         delete pagination.nextBegIndex;
-        tab.data = { ...tab.data, matches: [...baseMatches, ...additions], pagination: { ...pagination, moreError: "" } };
+        tab.data = { ...tab.data, matches: [...currentMatches, ...additions], pagination: { ...pagination, moreError: "" } };
         appendAdditions = additions;
         tab.paginationBackoffMs = 0;
         tab.nextAutoAppendAt = Date.now() + AUTO_PAGE_DELAY_MS;
@@ -1296,7 +1277,7 @@
       }
       tab.serverId = payload.player?.serverId || tab.serverId || "";
       tab.serverName = payload.player?.serverName || tab.serverName || "";
-      const patches=state.riotMatchPatches?.get(resolvedPlayerRef);if(patches)handleOverviewMatches(patches);
+      const patches=state.riotMatchPatches?.get(resolvedPlayerRef);if(patches)handleOverviewMatches(patches,true);
       tab.label = playerLabel(payload.player || {});
       tab.icon = payload.player?.profileIconId || 0;
       tab.error = "";
@@ -1345,16 +1326,16 @@
 	} finally {
 	  const reloadAfterAppend = tab.overviewRequestToken === requestToken && append && tab.reloadAfterAppend;
       if (tab.overviewRequestToken === requestToken) {
+        const pb = append && tab._batchKinds?.size ? [...tab._batchKinds] : null, pr = tab._batchReason || "overview-batch";
         cancelOverviewProgress(tab);
         if (!append) {delete tab.overviewMatchSnapshot;clearTimeout(tab.historyWaitTimer);}
         tab.loading = false;
-
         tab.loadingMore = false;
         if (tab.pendingHistoricalRanks && !tab.closed && !state.destroyed) {
           const pending = tab.pendingHistoricalRanks; delete tab.pendingHistoricalRanks;
           setTimeout(() => { if (!tab.closed && !state.destroyed) void handleOverviewIncremental(pending); }, 0);
         }
-        if (append) appendOverviewMatches(tab, appendAdditions);
+        if (append) appendOverviewMatches(tab, appendAdditions, Boolean(pb && flushOverviewBatch(tab, pb, pr) && pb.includes("matches")));
         else rerenderTab(tab,"loadOverview");
         if(tab.seasonRecoveryPending && !tab.closed && !state.destroyed){delete tab.seasonRecoveryPending;void loadOverview(tab,true,false,true,true,0,false,!historyRecoveryActive(tab));}
         else if(tab.historyRecoveryPending && historyRecoveryActive(tab))void retryHistoryRegion(tab,'outage-recovery');
@@ -1540,7 +1521,7 @@
     if(container)delete container._stripHTML;
   }
 
-  function handleOverviewMatches(detail) {
+  function handleOverviewMatches(detail, batched = false) {
     if(!Array.isArray(detail?.matches))return;
     state.riotMatchPatches ||= new Map();
     const generation=Number(detail.historyGeneration || 0),previous=state.riotMatchPatches.get(detail.account);
@@ -1558,13 +1539,13 @@
         tab.data={...tab.data,historyGeneration:generation,matches,pagination:{...(detail.pagination || tab.data.pagination),count:matches.length,hasMore:hasTail ? Boolean(tab.data.pagination?.hasMore) : Boolean(detail.pagination?.hasMore)}};
         tab.overviewStreak=computeOverviewStreak(matches,tab.data.pagination.hasMore,tab.data.player?.playerRef);
         syncOverviewStreak(tab);
-        renderFilteredMatchView(tab);continue;
+        if(batched)scheduleOverviewBatch(tab,"matches","overview-matches");else renderFilteredMatchView(tab);continue;
       }
       tab.lpRenderSource="patch";
       const changed=new Map(detail.matches.map(match=>[String(match.gameId),match]));
       tab.data.matches=tab.data.matches.map(match=>changed.has(String(match.gameId))?mergeMatchLP(match,changed.get(String(match.gameId))):match);
-      renderFilteredMatchView(tab);
       if((tab.matchFilter || "all")==="all") {tab.overviewStreak=computeOverviewStreak(tab.data.matches,tab.data.pagination?.hasMore,tab.data.player?.playerRef);syncOverviewStreak(tab);}
+      if(batched)scheduleOverviewBatch(tab,"matches","patch");else renderFilteredMatchView(tab);
     }
   }
   function handleHistoryServiceRecovered(detail) {
@@ -1767,7 +1748,7 @@
 	  return true;
 	}
 
-  async function handleOverviewIncremental(detail) {
+  async function handleOverviewIncremental(detail, batched = false) {
     if (detail?.type === "overview-incremental") {
       if (!connected() || state.destroyed || !detail.account) return false;
       const tab = state.tabs.find(item => !item.closed && item.data && String(item.data.player?.playerRef || item.playerRef || "") === String(detail.account));
@@ -1779,7 +1760,7 @@
         if (detail.rankedQueues[key] && Number(detail.rankedQueues[key].recentRanked?.games || 0) >= Number(queues[key]?.recentRanked?.games || 0)) queues[key] = {...queues[key], ...detail.rankedQueues[key], seasonGames: queues[key]?.seasonGames};
       }
       tab.data = {...tab.data, rankedQueues: queues, recentRanked: Number(detail.recentRanked.games) >= Number(tab.data.recentRanked?.games || 0) ? detail.recentRanked : tab.data.recentRanked};
-      updateCareerCards(tab,"overview_incremental");
+      if (batched) scheduleOverviewBatch(tab, "career", "overview_incremental"); else updateCareerCards(tab, "overview_incremental");
       return true;
     }
 
@@ -1789,7 +1770,7 @@
     if (!tab.data || tab.loading || tab.loadingMore) { tab.pendingHistoricalRanks = detail; return false; }
     if (JSON.stringify(tab.data.historicalRanks) === JSON.stringify(detail.historicalRanks)) return false;
     tab.data = { ...tab.data, historicalRanks: detail.historicalRanks };
-    updateCareerCards(tab,"overview_incremental");
+    if (batched) scheduleOverviewBatch(tab, "career", "overview_incremental"); else updateCareerCards(tab, "overview_incremental");
     return true;
   }
 
@@ -2207,25 +2188,20 @@
   function overlayBack() {
     const closed = state.overlay.pop();
     if (closed) {
-      delete closed.overviewDialogReturn;
-      cancelHistoryRecovery(closed);
+      delete closed.overviewDialogReturn;cancelHistoryRecovery(closed);
       if(globalThis.deepLegendsHistoryFilters)cancelAdvancedMatchSearch(closed);
-      closed.closed = true;
-      clearTimeout(closed.quotaRetry?.timer);
-      state.controllers.get(`overview:${closed.key}`)?.abort();
+      closed.closed = true;cancelOverviewProgress(closed);
+      clearTimeout(closed.quotaRetry?.timer);state.controllers.get(`overview:${closed.key}`)?.abort();
     }
     renderOverlay();
   }
-
   function closeOverlay() {
     while (state.overlay.length) {
       const closed = state.overlay.pop();
-      delete closed.overviewDialogReturn;
-      cancelHistoryRecovery(closed);
+      delete closed.overviewDialogReturn;cancelHistoryRecovery(closed);
       if(globalThis.deepLegendsHistoryFilters)cancelAdvancedMatchSearch(closed);
-      closed.closed = true;
-      clearTimeout(closed.quotaRetry?.timer);
-      state.controllers.get(`overview:${closed.key}`)?.abort();
+      closed.closed = true;cancelOverviewProgress(closed);
+      clearTimeout(closed.quotaRetry?.timer);state.controllers.get(`overview:${closed.key}`)?.abort();
     }
     if (nodes.playerOverlay) renderOverlay();
   }
@@ -2309,6 +2285,7 @@
     cancelHistoryRecovery(state.tabs[index]);
     if(globalThis.deepLegendsHistoryFilters)cancelAdvancedMatchSearch(state.tabs[index]);
     state.tabs[index].closed = true;
+    cancelOverviewProgress(state.tabs[index]);
     clearTimeout(state.tabs[index].quotaRetry?.timer);
     for(const key of ["historyWaitTimer","historyCountdownTimer","historyServerRetryTimer"])clearTimeout(state.tabs[index][key]);
     state.controllers.get(`overview:${key}`)?.abort();
@@ -2611,6 +2588,24 @@
     if(tab.progressFrame)cancelAnimationFrame(tab.progressFrame);
     tab.progressFrame=0;
     tab.progressFrameGeneration=Number(tab.progressFrameGeneration || 0)+1;
+    clearTimeout(tab._batchTimer);tab._batchTimer=0;
+    tab._batchKinds?.clear();
+  }
+  function flushOverviewBatch(t, k, w) {
+    if(!k.length||t.closed||state.destroyed||!t.data)return false;
+    if(state.pageHidden){for(const x of k)(t._batchKinds||=new Set()).add(x);if(w)t._batchReason=w;return false;}
+    const c=overviewContainer(t);
+    if(!c||c._overviewViewTab!==t||t.overviewSubpage||!c.querySelector('.overview-layout')||!c.querySelector('.match-list')||c.querySelector('.match-pending')){rerenderTab(t,w);return true;}
+    if(k.includes("identity")){const s=renderSummonerStrip(t.data,t);if(c._stripHTML!==s){const el=document.createElement('template'),p=t.data.player||{};el.innerHTML=s;const f=el.content.firstElementChild;c.querySelector('.summoner-strip')?.replaceWith(f);c._stripHTML=s;c._backgroundArt=JSON.stringify([p.backgroundSource,p.backgroundPath,p.backgroundSkinId,p.backgroundPosterPath,p.backgroundVideoPath]);bindOverviewContent(f,t,c);prepareImages(f);if(typeof updateFriendPresenceChips==="function")updateFriendPresenceChips();}}
+    if(k.includes("career"))updateCareerCards(t,"overview_incremental");
+    if(k.includes("matches"))renderFilteredMatchView(t);
+    return true;
+  }
+  function scheduleOverviewBatch(t, k, r) {
+    if(!t||t.closed||state.destroyed)return;
+    (t._batchKinds||=new Set()).add(k);if(r)t._batchReason=r;
+    if(t._batchTimer||state.pageHidden)return;
+    t._batchTimer=setTimeout(()=>{t._batchTimer=0;if(state.pageHidden)return;const a=[...(t._batchKinds||[])];t._batchKinds?.clear();flushOverviewBatch(t,a,t._batchReason||"overview-batch");},32);
   }
 
   function patchOverviewProgress(tab, requestToken = tab.overviewRequestToken) {
@@ -2781,6 +2776,8 @@
     container._matchListMatches = rawMatches;
     container._matchListFilter = tab.matchFilter;
     container._matchListViewRevision = Number(tab.matchViewRevision || 0);
+    clearTimeout(tab._batchTimer);tab._batchTimer=0;
+    tab._batchKinds?.clear();
     reportOverviewCardReady(container,tab);
     updateFriendPresenceChips();
     if (tab.overviewCardLoad?.ready?.has("matches")) scheduleOverviewCurrentGame(tab);
@@ -3648,107 +3645,22 @@
     return `<section class="career-section activity-section"><header><h3>游戏时间分布</h3><span>本地时间</span></header><div class="activity-legend"><span>上午</span><span>下午</span></div><div class="activity-grid">${cells}</div></section>`;
   }
 
-  function overviewShareIcon(kind) {
-    if (kind === "loading") return '<span class="mini-loading" aria-hidden="true"></span>';
-    if (kind === "success") return '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 4 4L19 6"/></svg>';
-    if (kind === "error") return '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v6m0 4h.01"/></svg>';
-    return '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5M12 15V3"/></svg>';
-  }
-
   function renderOverviewShareButton() {
-    const status = OVERVIEW_SHARE_STATUS[state.overviewShareStatus] ? state.overviewShareStatus : "idle";
-    const [label, icon] = OVERVIEW_SHARE_STATUS[status];
-    return `<button class="overview-share-action is-${status}" type="button" data-generate-overview-share aria-live="polite"${["choosing", "rendering"].includes(status) ? " disabled" : ""}>${overviewShareIcon(icon)}<span>${label}</span></button>`;
-  }
-
-  function setOverviewShareStatus(status) {
-    state.overviewShareStatus = OVERVIEW_SHARE_STATUS[status] ? status : "idle";
-    const [label, icon] = OVERVIEW_SHARE_STATUS[state.overviewShareStatus];
-    for (const button of document.querySelectorAll("[data-generate-overview-share]")) {
-      button.className = `overview-share-action is-${state.overviewShareStatus}`;
-      button.disabled = ["choosing", "rendering"].includes(state.overviewShareStatus);
-      button.innerHTML = `${overviewShareIcon(icon)}<span>${label}</span>`;
-    }
-  }
-
-  function resetOverviewShareStatus(delay = 0) {
-    clearTimeout(state.overviewShareResetTimer);
-    state.overviewShareResetTimer = setTimeout(() => setOverviewShareStatus("idle"), delay);
-  }
-
-  function overviewShareFileName(tab) {
-    const player = tab?.data?.player || {};
-    const playerName = String(state.settings.maskNames ? privacyName(player,{context:"identity"}) : player.gameName || player.displayName || "overview")
-      .replace(/[<>:"/\\|?*\x00-\x1f]/g, "-")
-      .replace(/[. ]+$/g, "")
-      .trim()
-      .slice(0, 48) || "overview";
-    return `Deep-Legends-${playerName}-${new Date().toISOString().slice(0, 10)}.png`;
-  }
-
-  function createOverviewShareMarkup(container, matchLimit = state.settings.matchCount) {
-    if (!container?.querySelector(".summoner-strip") || !container.querySelector(".overview-layout")) throw new Error("当前总览还没有可分享的内容。");
-    const clone = container.cloneNode(true);
-    clone.removeAttribute("id");
-    clone.removeAttribute("aria-live");
-    clone.classList.add("overview-share-content");
-    for (const node of clone.querySelectorAll("[id]")) node.removeAttribute("id");
-    for (const node of clone.querySelectorAll("[style]")) node.removeAttribute("style");
-    for (const node of clone.querySelectorAll(".overview-share-action, .overview-career-entry, .overview-refreshing, .global-tooltip")) node.remove();
-    for (const node of clone.querySelectorAll("[data-tooltip]")) node.removeAttribute("data-tooltip");
-    const limit = normalizeMatchCount(matchLimit);
-    const matchEntries = [...clone.querySelectorAll(".match-list > .match-entry")];
-    for (const entry of matchEntries.slice(limit)) entry.remove();
-    clone.querySelector(".match-pagination")?.remove();
-
-    const surface = document.createElement("div");
-    surface.className = "overview-share-surface";
-    surface.append(clone);
-    const watermark = document.createElement("footer");
-    watermark.className = "overview-share-watermark";
-    watermark.textContent = "DEEP LEGENDS";
-    surface.append(watermark);
-    return surface.outerHTML;
+    if (window.deepLegendsOverviewShare?.renderButton) return window.deepLegendsOverviewShare.renderButton(state.overviewShareStatus);
+    return '<button class="overview-share-action is-idle" type="button" data-generate-overview-share aria-live="polite"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5M12 15V3"/></svg><span>生成分享图</span></button>';
   }
 
   async function generateOverviewShare(container, tab) {
-    if (["choosing", "rendering"].includes(state.overviewShareStatus)) return;
+    if(state.overviewShareLoading||["choosing","rendering"].includes(state.overviewShareStatus))return;
     clearTimeout(state.overviewShareResetTimer);
-    const bridge = window.desktopShare;
-    if (!bridge?.preparePngSave || !bridge?.captureAndSavePng) {
-      setOverviewShareStatus("error");
-      showToast("请在 Deep Legends 桌面客户端中生成分享图");
-      resetOverviewShareStatus(2600);
-      return;
-    }
-    setOverviewShareStatus("choosing");
     try {
-      // 首次生成先选择并记住目录；之后直接分配不重名的文件路径。
-      const destination = await bridge.preparePngSave(overviewShareFileName(tab));
-      if (destination?.canceled) {
-        setOverviewShareStatus("idle");
-        return;
-      }
-      if (destination?.directory) {
-        window.dispatchEvent(new CustomEvent("deep-legends:share-directory-changed", { detail: { directory: destination.directory } }));
-      }
-      setOverviewShareStatus("rendering");
-      const result = await bridge.captureAndSavePng({
-        token: destination?.token,
-        markup: createOverviewShareMarkup(container),
-        theme: document.documentElement.dataset.theme || "",
-        density: document.documentElement.dataset.density || "",
-      });
-      if (!result?.ok) throw new Error("桌面客户端未能保存分享图。");
-      setOverviewShareStatus("success");
-      const dimensions = result.pixelWidth && result.pixelHeight ? ` · ${result.pixelWidth} × ${result.pixelHeight}` : "";
-      showToast(`分享图已保存${dimensions}`);
-      resetOverviewShareStatus(3000);
-    } catch (error) {
-      setOverviewShareStatus("error");
-      showToast(error?.message || "分享图生成失败，请重试");
-      resetOverviewShareStatus(3000);
-    }
+      if(!window.deepLegendsOverviewShare){state.overviewShareLoading=true;await window.deepLegendsSections.load("overview-share");if(!window.deepLegendsOverviewShare)throw 0;}
+      return await window.deepLegendsOverviewShare.generate(container,tab,{state,privacyName,normalizeMatchCount,showToast});
+    } catch(e) {
+      const set=(s,t)=>{state.overviewShareStatus=s;for(const b of document.querySelectorAll("[data-generate-overview-share]")){b.className=`overview-share-action is-${s}`;b.disabled=false;if(b.lastElementChild)b.lastElementChild.textContent=t;}};
+      set("error","生成失败，请重试");state.overviewShareResetTimer=setTimeout(()=>set("idle","生成分享图"),3000);
+      showToast(e?.message||"分享图生成失败，请重试");
+    } finally {state.overviewShareLoading=false;}
   }
 
   function bindOverviewShareControls(root, container, tab) {
@@ -5204,8 +5116,15 @@
     }
   }
 
-  function scheduleCatalogViews() {
+  function scheduleCatalogViews(defer = false) {
     if (state.destroyed || state.catalogRenderPending) return;
+    if (state.pageHidden) { clearTimeout(state.catalogCoalesceTimer); state.catalogCoalesceTimer = 0; state.catalogRenderDeferred = true; return; }
+    if (defer && (state.perksLoading || state.itemsLoading || state.summonerSpellsLoading)) {
+      if (!state.catalogCoalesceTimer) state.catalogCoalesceTimer = setTimeout(() => { state.catalogCoalesceTimer = 0; scheduleCatalogViews(); }, 32);
+      return;
+    }
+    clearTimeout(state.catalogCoalesceTimer);state.catalogCoalesceTimer=0;
+    state.catalogRenderDeferred = false;
     state.catalogRenderPending = true;
     const flush = () => {
       state.catalogRenderPending = false;
@@ -5260,7 +5179,7 @@
     finally {
       if (state.perksRequestToken === requestToken) {
         state.perksLoading = false;
-        if (state.perks) scheduleCatalogViews();
+        if (state.perks) scheduleCatalogViews(true);
         clearTimeout(state.perksAugmentTimer);
         if (state.perks?.augmentsPending && !state.destroyed) state.perksAugmentTimer = setTimeout(() => { if (!state.destroyed) void ensurePerks(true); }, 1000);
       }
@@ -5294,7 +5213,7 @@
       state.itemsLoading = false;
       if (state.items) {
         state.itemsRetryAt = 0;
-        scheduleCatalogViews();
+        scheduleCatalogViews(true);
       } else {
         state.itemsRetryAt = Date.now() + 30_000;
         clearTimeout(state.itemsRetryTimer);
@@ -5319,7 +5238,7 @@
       state.summonerSpellsLoading = false;
       if (state.summonerSpells) {
         state.summonerSpellsRetryAt = 0;
-        scheduleCatalogViews();
+        scheduleCatalogViews(true);
       } else {
         state.summonerSpellsRetryAt = Date.now() + 30_000;
         setTimeout(() => {
@@ -5685,11 +5604,13 @@
     const playerRef=tab.data?.player?.playerRef || tab.playerRef || '';
     let revisionSkipped=0,imagesRecreated=0;
     const beforeLP=new Set([...previous].filter(([,m])=>m.lpDelta!=null).map(([id])=>id));
+    const metaKey=m=>[+!m.tagsAvailable,+!m.perkStatsStale,+!m.scorePartsLoaded,...(m.participants||[]).map(p=>[p.keyword,p.proPlayer?.playerName,p.proPlayer?.teamCode,+!p.proPlayer?.secondary,+!p.taggable,+!p.isCurrent,p.playerRef].join("\0"))].join("\x01");
     for(const match of visible) {
       const id=String(match.gameId),cached=cache.get(id);
       let entry=entries.get(id),old=previous.get(id);
       if(!entry && cached?.match===match){entry=cached.entry;old=cached.match;cache.delete(id);entries.set(id,entry);}
-      const changed=old!==match && (!old || matchContentVersion(old)!==matchContentVersion(match));
+      const sameRev=Boolean(old?.revision && old.revision===match.revision && metaKey(old)===metaKey(match) && (window.deepLegendsPlayerTags?.signature(old)||"")===(window.deepLegendsPlayerTags?.signature(match)||""));
+      const changed=old!==match && !sameRev && (!old || matchContentVersion(old)!==matchContentVersion(match));
       if(entry && !changed)patchLPChip(entry,match);
       const wasOpen=entry?.querySelector('[data-toggle-match][aria-expanded="true"]');
       if(entry && !changed && (!wasOpen || tab.openMatches.has(id))){if(old?.revision===match.revision)revisionSkipped++;continue;}
@@ -6445,6 +6366,7 @@
   function softResetGameplayState() {
     for (const tab of [...(state.tabs || []), ...(state.overlay || [])]) {
       clearTimeout(tab.quotaRetry?.timer); tab.quotaRetry = null;
+      clearTimeout(tab._batchTimer); tab._batchTimer = 0; tab._batchKinds?.clear();
       tab.overviewRequestToken = Number(tab.overviewRequestToken || 0) + 1;
       if(tab.mayhemRating?.status==="loading") {tab.mayhemRatingRequestToken=Number(tab.mayhemRatingRequestToken||0)+1;tab.mayhemRating={status:"idle",playerRef:tab.mayhemRating.playerRef};}
       if(tab.overviewSubpageState?.status==="loading") {tab.overviewSubpageRequestToken=Number(tab.overviewSubpageRequestToken||0)+1;tab.overviewSubpageState={status:"idle",page:tab.overviewSubpage};}
@@ -6464,6 +6386,7 @@
       }
     }
     state.liveLoading = false;
+    clearTimeout(state.catalogCoalesceTimer); state.catalogCoalesceTimer = 0; state.catalogRenderDeferred = false;
     clearTimeout(state.liveLoadingVisibleTimer);
     state.liveLoadingVisibleTimer = 0;
     state.liveLoadingVisible = false;
@@ -6736,6 +6659,7 @@
       ensureItems();
       ensureSummonerSpells();
 	  ensureSpecialistRunes(state.live);
+	  if (typeof ensureProRunes === "function") void ensureProRunes(state.live);
       if (isCurrent()) {
         renderLive("recommendation");
         if(recommendations.arenaTiming)window.reportFlowDiagnostic?.("arena_recommendation_timing","rendered",{...recommendations.arenaTiming,rendered_at:recommendations.arenaTimingOriginMs?Math.max(0,Date.now()-recommendations.arenaTimingOriginMs):recommendations.arenaTiming.rendered_at});
@@ -6799,17 +6723,13 @@
     const map = Number(data?.mapId || 0);
     if ((map && map !== 11) || (mode && mode !== "CLASSIC")) return null;
     if (map !== 11 && mode !== "CLASSIC" && ![400, 420, 430, 440, 490, 700, 720].includes(Number(data?.queueId))) return null;
-    const position = target.positionOverride || liveRecommendationsFor(data)?.resolvedPosition || target.position;
+    const position = livePositionValue(target.positionOverride || liveRecommendationsFor(data)?.resolvedPosition || target.position);
     return { ...target, position, key: `${target.championId}:${position}` };
   }
 
   function proRunesFor(data) {
     const target = proRequestTarget(data);
-    if (!target) return [];
-    const entry = state.proRunes?.get(target.key);
-    const runes = entry?.pros || liveRecommendationsFor(data)?.runes?.pros || [];
-    const cutoff = Date.now() - 30 * 86400000;
-    return runes.filter((rune) => !rune.playedAt || Number(rune.playedAt) > cutoff);
+    return target ? (state.proRunes?.get(target.key)?.pros || liveRecommendationsFor(data)?.runes?.pros || []) : [];
   }
 
   let requestProRunes;
@@ -6818,12 +6738,16 @@
     if (!requestProRunes) {
       const target = proRequestTarget(data), g = Number(state.liveGameGeneration || 0);
       if (!target || state.proRuneFlights.has(target.key)) return;
+      state.proRuneFlights.set(target.key, true);
       try {
         if (!window.deepLegendsSpecialistRunes?.createPro) await window.deepLegendsSections.load("live-specialist-runes");
-        if (g !== Number(state.liveGameGeneration || 0) || Number(proRequestTarget(state.live)?.championId) !== Number(target.championId)) return;
+        if (g !== Number(state.liveGameGeneration || 0)) return;
+        state.proRuneFlights.delete(target.key);
+        if (Number(proRequestTarget(state.live)?.championId) !== Number(target.championId)) return;
         requestProRunes ||= window.deepLegendsSpecialistRunes.createPro({ state, proRequestTarget, noteChampSelectReady, api, retainRuneStarterItems, ensurePerks, ensureItems, renderLive });
       } catch (_) {
         if (g !== Number(state.liveGameGeneration || 0)) return;
+        state.proRuneFlights.delete(target.key);
         const cached = state.proRunes.get(target.key);
         state.proRunes.set(target.key, { ...cached, pros: cached?.pros || [], stale: true, reason: "network-unavailable", receivedAt: Date.now() });
         if (proRequestTarget(state.live)?.key === target.key) renderLive("rune");
@@ -8139,17 +8063,14 @@
   function renderRuneSourceSection(section, championSelected) {
     if(section.key==="custom")return renderCustomConfiguration(section.items[0]);
     if (section.key === "pro") {
-      const status = section.proStatus || {};
-      const unavailableReason = { pro: status.reason === "upstream-timeout" ? "职业赛事上游超时，请稍后重试。" : status.reason === "network-unavailable" ? "无法连接职业赛事数据源，请检查网络或代理后重试。" : status.reason === "no-sample" ? "最新赛段暂无该英雄在当前所选位置的职业选手符文。" : status.reason === "cache-write-failed" ? "职业数据缓存写入失败，请检查本地存储。" : "职业赛事数据暂不可用，请重试。" };
-      const preparing = status.preparing || status.reason === "preparing" || section.loading;
-      const totalGames = Math.max(0, Number(status.totalGames) || 0);
-      const failedGames = Math.min(totalGames, Math.max(0, Number(status.failedGames) || 0));
-      const failureRate = totalGames ? failedGames / totalGames : 0;
-      const degraded = failureRate > 0.1;
-      const stale = status.stale || (status.readAt && Date.now() - Date.parse(status.readAt) > 300000);
-      const note = section.items.length && !stale && status.outcomesLoading ? "正在核对赛段战绩，未确认胜负不计入统计。" : "";
-      const content = section.items.length ? renderSpecialistPlayers(section.items, "pro") : `<div class="recommendation-empty"><strong>${!championSelected ? "请先选定英雄" : preparing ? "正在准备职业选手数据" : "暂无职业选手符文"}</strong><p>${preparing ? "正在后台索引最新赛段的官方比赛，不影响其它推荐。" : unavailableReason.pro}</p></div>`;
-      return `<section class="rune-source-section">${note ? `<p class="pro-rune-status" role="status">${escapeHTML(note)}</p>` : ""}${content}${!preparing && (stale || degraded || !section.items.length) ? `<button class="text-button" type="button" data-retry-pro-runes${stale && section.items.length ? ' data-tooltip="当前显示上次读取结果，点击重新获取"' : ''}>重试</button>` : ""}</section>`;
+      const s = section.proStatus || {}, noSample = s.reason === "no-sample", empty = !section.items.length;
+      const reason = s.reason === "upstream-timeout" ? "职业赛事上游超时，请稍后重试。" : s.reason === "network-unavailable" ? "无法连接职业赛事数据源，请检查网络或代理后重试。" : noSample ? "近期职业赛事暂无该英雄样本。" : s.reason === "cache-write-failed" ? "职业数据缓存写入失败，请检查本地存储。" : "职业赛事数据暂不可用，请重试。";
+      const preparing = s.preparing || s.reason === "preparing" || section.loading || (championSelected && empty && !section.proStatus);
+      const total = Math.max(0, Number(s.totalGames) || 0), degraded = total ? Math.min(total, Math.max(0, Number(s.failedGames) || 0)) / total > 0.1 : false;
+      const stale = s.stale || (s.readAt && Date.now() - Date.parse(s.readAt) > 300000);
+      const note = !empty && !stale && s.outcomesLoading ? "正在核对赛段战绩，未确认胜负不计入统计。" : "";
+      const content = empty ? `<div class="recommendation-empty"><strong>${!championSelected ? "请先选定英雄" : preparing ? "正在准备职业选手数据" : "暂无职业选手符文"}</strong><p>${preparing ? "正在后台索引最新赛段的官方比赛，不影响其它推荐。" : reason}</p></div>` : renderSpecialistPlayers(section.items, "pro");
+      return `<section class="rune-source-section">${note ? `<p class="pro-rune-status" role="status">${escapeHTML(note)}</p>` : ""}${content}${!preparing && ((noSample ? s.stale : stale) || degraded || (empty && !noSample)) ? `<button class="text-button" type="button" data-retry-pro-runes${stale && !empty ? ' data-tooltip="当前显示上次读取结果，点击重新获取"' : ''}>重试</button>` : ""}</section>`;
     }
     const target = specialistRequestTarget(state.live);
 	const specialistKeyMissing = section.key === "specialist" && Boolean(target && specialistRuneFailure(state.specialistRuneFailures.get(target.key))?.reason === "riot-key-missing");
@@ -8734,6 +8655,7 @@
       if (!["custom", "opgg", "specialist", "pro"].includes(source)) return;
       clearRuneStarterRetries();
       state.runeSourceTab = source;
+      if (source === "pro" && typeof ensureProRunes === "function") void ensureProRunes(state.live);
       refreshLiveRuneWorkspace(`[data-rune-source="${CSS.escape(source)}"]`);
     });
     for (const button of root?.querySelectorAll("[data-specialist-overview]") || []) bindLiveNode(button, "click", "specialist-overview", () => {
@@ -9554,16 +9476,16 @@
   });
   window.addEventListener("deep-legends:status", (event) => updateStatus(event.detail || {}));
   window.addEventListener("deep-legends:client-view", (event) => {
-    if (updateClientView(event.detail) && event.detail.state === "ready") applyOverviewPlayerIdentity(event.detail.summoner);
+    if (updateClientView(event.detail) && event.detail.state === "ready") applyOverviewPlayerIdentity(event.detail.summoner, true);
   });
-	window.addEventListener("deep-legends:overview-player", (event) => applyOverviewPlayerIdentity(event.detail?.summoner || state.status?.summoner));
+  window.addEventListener("deep-legends:overview-player", (event) => applyOverviewPlayerIdentity(event.detail?.summoner || state.status?.summoner, true));
   window.addEventListener("deep-legends:section", (event) => activateSection(event.detail?.name || "overview"));
-    window.addEventListener("deep-legends:history-service-recovered",event=>handleHistoryServiceRecovered(event.detail));
+  window.addEventListener("deep-legends:history-service-recovered",event=>handleHistoryServiceRecovered(event.detail));
   window.addEventListener("deep-legends:lp-recorded",event=>handleLPRecorded(event.detail));
- window.addEventListener("deep-legends:overview-matches", event => handleOverviewMatches(event.detail));
-	window.addEventListener("deep-legends:riot-relay-recovered", () => { void handleRelayRecovered(); });
-	window.addEventListener("deep-legends:season-progress", (event) => { void handleSeasonProgress(event.detail || {}); });
-	window.addEventListener("deep-legends:overview-incremental", (event) => { void handleOverviewIncremental(event.detail || {}); });
+  window.addEventListener("deep-legends:overview-matches", event => handleOverviewMatches(event.detail, true));
+  window.addEventListener("deep-legends:riot-relay-recovered", () => { void handleRelayRecovered(); });
+  window.addEventListener("deep-legends:season-progress", (event) => { void handleSeasonProgress(event.detail || {}); });
+  window.addEventListener("deep-legends:overview-incremental", (event) => { void handleOverviewIncremental(event.detail || {}, true); });
 
   window.addEventListener("deep-legends:live-disconnected", resetDisconnectedLive);
   window.addEventListener("deep-legends:open-player", (event) => {
@@ -9638,21 +9560,21 @@
   document.addEventListener("keydown", (event) => {
     if (event.key === "Escape" && state.overlay.length && !document.querySelector("dialog[open]")) { event.preventDefault(); overlayBack(); }
   });
-  document.addEventListener("visibilitychange", () => {
-    if (state.destroyed) return;
-    if (document.hidden) {
-    clearTimeout(state.perksAugmentTimer);
-    clearTimeout(state.currentGameTimer);
-      if (!liveGamePhase(state.beacon.phase)) {
-        clearTimeout(state.liveEventTimer);
-        state.liveEventTimer = 0;
-      }
+  document.addEventListener("visibilitychange", function handleVisibilityChange() {
+    if(state.destroyed)return;
+    state.pageHidden=Boolean(document.hidden);
+    const all=[...(state.tabs||[]),...(state.overlay||[])];
+    if(state.pageHidden){
+      clearTimeout(state.perksAugmentTimer);clearTimeout(state.currentGameTimer);
+      if(state.catalogCoalesceTimer){clearTimeout(state.catalogCoalesceTimer);state.catalogCoalesceTimer=0;state.catalogRenderDeferred=true;}
+      for(const t of all){clearTimeout(t._batchTimer);t._batchTimer=0;}
+      if(!liveGamePhase(state.beacon.phase)){clearTimeout(state.liveEventTimer);state.liveEventTimer=0;}
       scheduleLiveRefresh();
-    } else if (state.resyncPending) {
-      refreshAfterResync();
-    } else if (state.liveRefreshQueued) {
-      queueLiveEventRefresh();
-    } else { scheduleBeaconPoll(0); }
+    }else{
+      if(state.catalogRenderDeferred){state.catalogRenderDeferred=false;scheduleCatalogViews();}
+      for(const t of all)if(t._batchKinds?.size && !t.closed && !t._batchTimer){const k=[...t._batchKinds];t._batchKinds.clear();flushOverviewBatch(t,k,t._batchReason||"visibility");}
+      if(state.resyncPending)refreshAfterResync();else if(state.liveRefreshQueued)queueLiveEventRefresh();else scheduleBeaconPoll(0);
+    }
   });
 
   /* ---------- 新对局提示灯：客户端进入英雄选择/对局时点亮“对局”页签 ---------- */
@@ -10037,27 +9959,17 @@
     state.destroyed = true;
     for (const tab of [...state.tabs, ...state.overlay]) {
       if(globalThis.deepLegendsHistoryFilters)cancelAdvancedMatchSearch(tab);
-      clearTimeout(tab.quotaRetry?.timer);
-      clearTimeout(tab.matchTierRetryTimer);
-      clearTimeout(tab.historyServerRetryTimer);
-      clearTimeout(tab.historyWaitTimer);clearTimeout(tab.historyCountdownTimer);
+      for (const t of [tab.quotaRetry?.timer, tab.matchTierRetryTimer, tab.historyServerRetryTimer, tab.historyWaitTimer, tab.historyCountdownTimer, tab.dirtyTimer, tab.appendTimer, tab._batchTimer]) clearTimeout(t);
+      tab._batchTimer = 0; tab._batchKinds?.clear();
     }
-    for (const tab of state.tabs) clearTimeout(tab.dirtyTimer);
     clearInterval(playerDurationTimer);
-    clearTimeout(beaconPollTimer);
-    clearTimeout(state.liveTimer);
+    for (const t of [beaconPollTimer, state.liveTimer, state.perksAugmentTimer, state.catalogCoalesceTimer, state.currentGameTimer, state.overviewShareResetTimer, state.liveEventTimer, playerGroupOpenTimer, playerGroupCloseTimer]) clearTimeout(t);
+    state.catalogCoalesceTimer=0;state.catalogRenderDeferred=false;
     flushLiveRenderRebuild();
     state.liveRenderRebuild = null;
     flushLiveProgressApply();
     state.liveProgressSnapshot = null;
-    clearTimeout(state.perksAugmentTimer);
-    clearTimeout(state.currentGameTimer);
-    clearTimeout(state.overviewShareResetTimer);
-    clearTimeout(state.liveEventTimer);
-    clearTimeout(playerGroupOpenTimer);
-    clearTimeout(playerGroupCloseTimer);
     document.removeEventListener("pointerdown", closePlayerGroupOnOutsidePointer);
-    for (const tab of state.tabs) clearTimeout(tab.appendTimer);
     for (const entry of state.seasonProgressRefreshes.values()) clearTimeout(entry.timer);
     state.seasonProgressRefreshes.clear();
     for (const controller of state.controllers.values()) controller.abort();

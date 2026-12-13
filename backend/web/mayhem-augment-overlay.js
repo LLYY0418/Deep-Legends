@@ -18,7 +18,8 @@
   const BASE_CARD_WIDTH = 320;
   const BASE_CARD_GAP = 49;
   const BASE_BAND_HEIGHT = 111;
-  const MIN_SAMPLE_GAMES = 500;
+  // R328 T43：已有识别结果的槽位短暂跌入 loading/unknown 时最多抑制 300ms，避免悬停抖动闪烁。
+  const DEFAULT_TRANSIENT_HOLD_MS = 300;
   const MIN_CARDS = 2;
   const MAX_CARDS = 4;
   const DEFAULT_CARDS = 3;
@@ -240,29 +241,61 @@
     return slots;
   }
 
-  function render_card_html(card, slot_index, rarity_cls, round_num, settings, { statsReady, stylesReady }) {
+  // 判断槽位是否处于瞬时中间态（显式 loading 或 unknown；缺失槽位不纳入抑制）。
+  function is_transient_card(card) {
+    return Boolean(card) && (card.status === "loading" || card.status === "unknown");
+  }
+
+  // 判断槽位是否已有可展示的识别结果（非缺失/loading/unknown 且统计未处于整组加载态）。
+  function is_resolved_card(card, stats_ready) {
+    if (!card || stats_ready === false || is_transient_card(card)) return false;
+    const aug_id = Number(card.augmentId);
+    if (Number.isInteger(aug_id) && aug_id > 0) return true;
+    return Boolean(format_win_rate_number(card.winRate));
+  }
+
+  // 判断卡片是否具备有效统计（有效胜率且场次 > 0），用于抑制期严守 D20（任一槽无统计或 Games==0 整组不出★推荐）。
+  function has_valid_recommend_stats(card) {
+    if (!card || typeof card !== "object") return false;
+    if (!format_win_rate_number(card.winRate)) return false;
+    const games = Number(card.games);
+    return Number.isFinite(games) && games > 0;
+  }
+
+  // 构造同轮上下文键：英雄、轮次、品质或卡数任一变化时视为切换卡组，绝不跨轮保留旧槽抑制状态。
+  function build_context_key(payload, card_count, rarity, round_num) {
+    const champ_id = Number(payload?.championId) || 0;
+    return `${champ_id}|${round_num}|${rarity}|${card_count}`;
+  }
+
+  // 生成单个槽位的增量渲染描述（按 D16 有多少数据显示多少，忽略低样本标记字段，无统计以「—」占位）。
+  function build_slot_render(card, rarity_cls, round_num, settings, { statsReady, stylesReady }) {
     const base_cls = `mayhem-ao-chip${rarity_cls ? ` ${rarity_cls}` : ""}`;
     if (!card || card.status === "loading") {
-      return `<div class="mayhem-ao-slot" data-overlay-slot="${slot_index}" data-card-status="loading"><div class="${base_cls} is-loading"><div class="mayhem-ao-main"><span class="mayhem-ao-tb mayhem-ao-tb-placeholder"></span><div class="mayhem-ao-wr"><span class="mayhem-ao-sk mayhem-ao-sk-lg"></span><span class="mayhem-ao-sk mayhem-ao-sk-sm"></span></div><span class="mayhem-ao-loading-lbl">识别中</span></div><div class="mayhem-ao-stats"><div class="mayhem-ao-stat"><span class="mayhem-ao-sk mayhem-ao-sk-stat"></span></div><div class="mayhem-ao-stat"><span class="mayhem-ao-sk mayhem-ao-sk-stat"></span></div><div class="mayhem-ao-stat"><span class="mayhem-ao-sk mayhem-ao-sk-stat"></span></div></div></div></div>`;
+      return {
+        card_status: "loading",
+        augment_id: "",
+        chip_html: `<div class="${base_cls} is-loading"><div class="mayhem-ao-main"><span class="mayhem-ao-tb mayhem-ao-tb-placeholder"></span><div class="mayhem-ao-wr"><span class="mayhem-ao-sk mayhem-ao-sk-lg"></span><span class="mayhem-ao-sk mayhem-ao-sk-sm"></span></div><span class="mayhem-ao-loading-lbl">识别中</span></div><div class="mayhem-ao-stats"><div class="mayhem-ao-stat"><span class="mayhem-ao-sk mayhem-ao-sk-stat"></span></div><div class="mayhem-ao-stat"><span class="mayhem-ao-sk mayhem-ao-sk-stat"></span></div><div class="mayhem-ao-stat"><span class="mayhem-ao-sk mayhem-ao-sk-stat"></span></div></div></div>`,
+      };
     }
     if (card.status === "unknown") {
-      return `<div class="mayhem-ao-slot" data-overlay-slot="${slot_index}" data-card-status="unknown"><div class="${base_cls} is-unknown"><div class="mayhem-ao-main"><span class="mayhem-ao-tb mayhem-ao-tb-placeholder">?</span><div class="mayhem-ao-wr"><b class="mayhem-ao-state-title">未识别</b><span class="mayhem-ao-wr-label">等待下一帧重试</span></div></div></div></div>`;
+      return {
+        card_status: "unknown",
+        augment_id: "",
+        chip_html: `<div class="${base_cls} is-unknown"><div class="mayhem-ao-main"><span class="mayhem-ao-tb mayhem-ao-tb-placeholder">?</span><div class="mayhem-ao-wr"><b class="mayhem-ao-state-title">未识别</b><span class="mayhem-ao-wr-label">等待下一帧重试</span></div></div></div>`,
+      };
     }
+    const augment_id = String(Number(card.augmentId) || 0);
     if (statsReady === false) {
-      return `<div class="mayhem-ao-slot" data-overlay-slot="${slot_index}" data-card-status="pending-stats" data-augment-id="${Number(card.augmentId) || 0}"><div class="${base_cls} is-loading"><div class="mayhem-ao-main"><span class="mayhem-ao-tb mayhem-ao-tb-placeholder"></span><div class="mayhem-ao-wr"><span class="mayhem-ao-sk mayhem-ao-sk-lg"></span><span class="mayhem-ao-sk mayhem-ao-sk-sm"></span></div></div></div></div>`;
+      return {
+        card_status: "pending-stats",
+        augment_id,
+        chip_html: `<div class="${base_cls} is-loading"><div class="mayhem-ao-main"><span class="mayhem-ao-tb mayhem-ao-tb-placeholder"></span><div class="mayhem-ao-wr"><span class="mayhem-ao-sk mayhem-ao-sk-lg"></span><span class="mayhem-ao-sk mayhem-ao-sk-sm"></span></div></div></div>`,
+      };
     }
 
     const wr_num = format_win_rate_number(card.winRate);
-    const games_num = Number(card.games) || 0;
-    const has_enough_sample = Boolean(wr_num) && (games_num === 0 || games_num >= MIN_SAMPLE_GAMES);
-    if (!has_enough_sample) {
-      // R327 T32：醒目展示「!」+「样本不足」，仅当场次严格低于最低样本阈值时附加「仅 X 场」，严禁解释性文案。
-      const games_html = Number.isFinite(games_num) && games_num > 0 && games_num < MIN_SAMPLE_GAMES
-        ? `<span class="mayhem-ao-low-sample-games">仅 ${escape_html(format_games(games_num))} 场</span>`
-        : "";
-      return `<div class="mayhem-ao-slot" data-overlay-slot="${slot_index}" data-card-status="low-sample" data-augment-id="${Number(card.augmentId) || 0}"><div class="${base_cls} is-low-sample"><div class="mayhem-ao-main"><span class="mayhem-ao-tb mayhem-ao-tb-placeholder" aria-hidden="true">!</span><div class="mayhem-ao-wr"><b class="mayhem-ao-low-sample-title">样本不足</b>${games_html}</div></div></div></div>`;
-    }
-
+    const has_win_rate = Boolean(wr_num);
     const tier = normalize_tier(card.tier);
     const tier_cls = TIER_CLASS_MAP[tier] || "";
     const is_best = settings.recommendBadge && card.recommended === true;
@@ -271,6 +304,9 @@
     const has_stage_round = Number.isInteger(round_num) && round_num >= 1 && round_num <= 4;
     const wr_label = has_stage_round ? `第 ${round_num} 轮胜率` : "总胜率";
     const rank_label = has_stage_round ? "本轮排名" : "总排名";
+    const wr_val_html = has_win_rate
+      ? `<b class="mayhem-ao-wr-val ${tier_cls}">${escape_html(wr_num)}<small class="mayhem-ao-wr-unit">%</small></b>`
+      : '<b class="mayhem-ao-wr-val">—</b>';
 
     const delta_info = format_delta_value(card.deltaWinRate);
     const delta_html = delta_info
@@ -304,11 +340,40 @@
     }
 
     const best_cls = is_best ? " is-best" : "";
-    return `<div class="mayhem-ao-slot" data-overlay-slot="${slot_index}" data-card-status="ready" data-augment-id="${Number(card.augmentId) || 0}"><div class="${base_cls}${best_cls}">${rec_html}<div class="mayhem-ao-main">${render_tier_badge(tier)}<div class="mayhem-ao-wr"><b class="mayhem-ao-wr-val ${tier_cls}">${escape_html(wr_num)}<small class="mayhem-ao-wr-unit">%</small></b><span class="mayhem-ao-wr-label">${wr_label}</span></div>${delta_html}</div><div class="mayhem-ao-stats"><div class="mayhem-ao-stat"><em class="mayhem-ao-stat-label">选取率</em><b class="mayhem-ao-stat-val mayhem-ao-stat-pick">${escape_html(pick_text)}</b></div><div class="mayhem-ao-stat"><em class="mayhem-ao-stat-label">${rank_label}</em><b class="mayhem-ao-stat-val mayhem-ao-stat-rank">${rank_html}</b></div><div class="mayhem-ao-stat"><em class="mayhem-ao-stat-label">场次</em><b class="mayhem-ao-stat-val mayhem-ao-stat-games">${escape_html(games_text)}</b></div></div>${tag_html}</div></div>`;
+    return {
+      card_status: has_win_rate ? "ready" : "no-stats",
+      augment_id,
+      chip_html: `<div class="${base_cls}${best_cls}">${rec_html}<div class="mayhem-ao-main">${render_tier_badge(tier)}<div class="mayhem-ao-wr">${wr_val_html}<span class="mayhem-ao-wr-label">${wr_label}</span></div>${delta_html}</div><div class="mayhem-ao-stats"><div class="mayhem-ao-stat"><em class="mayhem-ao-stat-label">选取率</em><b class="mayhem-ao-stat-val mayhem-ao-stat-pick">${escape_html(pick_text)}</b></div><div class="mayhem-ao-stat"><em class="mayhem-ao-stat-label">${rank_label}</em><b class="mayhem-ao-stat-val mayhem-ao-stat-rank">${rank_html}</b></div><div class="mayhem-ao-stat"><em class="mayhem-ao-stat-label">场次</em><b class="mayhem-ao-stat-val mayhem-ao-stat-games">${escape_html(games_text)}</b></div></div>${tag_html}</div>`,
+    };
   }
 
-  function create_instance(root) {
+  function serialize_slot_markup(slot_index, render_info) {
+    const aug_attr = render_info.augment_id !== "" ? ` data-augment-id="${render_info.augment_id}"` : "";
+    return `<div class="mayhem-ao-slot" data-overlay-slot="${slot_index}" data-card-status="${render_info.card_status}"${aug_attr}>${render_info.chip_html}</div>`;
+  }
+
+  function create_instance(root, options = {}) {
+    const set_timeout_fn = typeof options.setTimeoutFn === "function"
+      ? options.setTimeoutFn
+      : (fn, delay) => (typeof root?.setTimeout === "function" ? root.setTimeout(fn, delay) : setTimeout(fn, delay));
+    const clear_timeout_fn = typeof options.clearTimeoutFn === "function"
+      ? options.clearTimeoutFn
+      : (id) => (typeof root?.clearTimeout === "function" ? root.clearTimeout(id) : clearTimeout(id));
+    const raw_hold_ms = options.transientHoldMs;
+    const transient_hold_ms = raw_hold_ms !== undefined && Number.isFinite(Number(raw_hold_ms)) && Number(raw_hold_ms) >= 0
+      ? Number(raw_hold_ms)
+      : DEFAULT_TRANSIENT_HOLD_MS;
+
     let stage_el = null;
+    let band_el = null;
+    let slot_els = [];
+    let rendered_slots = [];
+    const held_slots = new Map();
+    const expired_hold_slots = new Set();
+    let active_context_key = "";
+    let active_cols_cls = "";
+    let last_scale_str = "";
+    let last_markup = "";
     let unsubscribe = null;
     let latest_payload = null;
     let resize_bound = false;
@@ -320,28 +385,76 @@
       return stage_el;
     }
 
+    function cancel_slot_hold(slot_index) {
+      const entry = held_slots.get(slot_index);
+      if (!entry) return;
+      held_slots.delete(slot_index);
+      if (entry.timer !== null) {
+        clear_timeout_fn(entry.timer);
+      }
+    }
+
+    function clear_all_holds() {
+      for (const entry of held_slots.values()) {
+        if (entry.timer !== null) {
+          clear_timeout_fn(entry.timer);
+        }
+      }
+      held_slots.clear();
+      expired_hold_slots.clear();
+    }
+
+    function reset_dom_cache() {
+      band_el = null;
+      slot_els = [];
+      rendered_slots = [];
+      active_context_key = "";
+      active_cols_cls = "";
+      last_scale_str = "";
+      last_markup = "";
+    }
+
     function update_scale(stage, payload, card_count) {
       if (!stage?.style?.setProperty) return 1;
       const dip = resolve_viewport_dip(root, payload, card_count);
       const target_w = base_band_width(card_count);
       const raw_scale = Math.min(dip.w / target_w, dip.h / BASE_BAND_HEIGHT);
       const scale = Number.isFinite(raw_scale) && raw_scale > 0 ? raw_scale : 1;
-      stage.style.setProperty("--ao-scale", String(scale));
+      const scale_str = String(scale);
+      if (scale_str !== last_scale_str) {
+        stage.style.setProperty("--ao-scale", scale_str);
+        last_scale_str = scale_str;
+      }
       return scale;
     }
 
     function clear_stage() {
+      clear_all_holds();
+      reset_dom_cache();
       const stage = resolve_stage();
       if (!stage) return;
-      stage.innerHTML = "";
-      stage.hidden = true;
-      delete stage.dataset.round;
-      delete stage.dataset.rarity;
-      delete stage.dataset.cardCount;
+      if (stage.innerHTML !== "") stage.innerHTML = "";
+      if (stage.hidden !== true) stage.hidden = true;
+      if (stage.dataset.round !== undefined) delete stage.dataset.round;
+      if (stage.dataset.rarity !== undefined) delete stage.dataset.rarity;
+      if (stage.dataset.cardCount !== undefined) delete stage.dataset.cardCount;
     }
 
-    function render(payload) {
-      latest_payload = payload || null;
+    function apply_slot_patch(slot_el, next_render) {
+      if (slot_el.dataset.cardStatus !== next_render.card_status) {
+        slot_el.dataset.cardStatus = next_render.card_status;
+      }
+      if (next_render.augment_id !== "") {
+        if (slot_el.dataset.augmentId !== next_render.augment_id) {
+          slot_el.dataset.augmentId = next_render.augment_id;
+        }
+      } else if (slot_el.dataset.augmentId !== undefined) {
+        delete slot_el.dataset.augmentId;
+      }
+      slot_el.innerHTML = next_render.chip_html;
+    }
+
+    function apply_render(payload) {
       const stage = resolve_stage();
       if (!stage || disposed) return "";
       if (
@@ -368,20 +481,227 @@
       const rarity_cls = RARITY_CLASS_MAP[rarity] || "";
       const round_num = Number(payload.round) || 0;
       const cols_cls = COLS_CLASS_MAP[card_count] || COLS_CLASS_MAP[DEFAULT_CARDS];
+      const context_key = build_context_key(payload, card_count, rarity, round_num);
+      const context_changed = active_context_key !== "" && active_context_key !== context_key;
+
+      // 若外部意外移除了已挂载的带容器，重置缓存重新创建。
+      if (band_el && (!band_el.isConnected || band_el.parentNode !== stage)) {
+        reset_dom_cache();
+      }
+
+      // 全槽均跌入 loading/unknown（无任一槽保持已识别结果）时属于界面切走或全盘刷新，跳过 300ms 抑制直接提交。
+      const all_slots_transient = aligned.every((card) => !card || is_transient_card(card));
+
+      // 切轮/换卡数/换品质/整组统计未就绪/全槽同时跌入中间态时立刻解除所有中间态抑制，绝不跨轮或切走后滞留旧卡。
+      if (context_changed || payload.statsReady === false || all_slots_transient) {
+        clear_all_holds();
+      }
+
+      // 按槽解析有效展示卡：已有识别结果跌入 loading/unknown 时最多抑制 transient_hold_ms（默认 300ms）。
+      const can_hold = !context_changed && payload.statsReady !== false && !all_slots_transient && transient_hold_ms > 0;
+      const effective_cards = new Array(card_count);
+      for (let index = 0; index < card_count; index += 1) {
+        const incoming = aligned[index];
+        const prev_rendered = rendered_slots[index] || null;
+        const existing_hold = held_slots.get(index) || null;
+
+        if (is_transient_card(incoming)) {
+          if (can_hold && existing_hold) {
+            // 抑制期内继续收到中间态，沿用既有计时器而不顺延，保证超时必提交真实中间态。
+            effective_cards[index] = existing_hold.card;
+            continue;
+          }
+          if (
+            can_hold
+            && !expired_hold_slots.has(index)
+            && prev_rendered
+            && is_resolved_card(prev_rendered.card, prev_rendered.stats_ready)
+          ) {
+            const held_card = prev_rendered.card;
+            const entry = { card: held_card, timer: null };
+            entry.timer = set_timeout_fn(() => {
+              if (disposed || held_slots.get(index) !== entry) return;
+              held_slots.delete(index);
+              expired_hold_slots.add(index);
+              try {
+                if (latest_payload) apply_render(latest_payload);
+              } finally {
+                expired_hold_slots.delete(index);
+              }
+            }, transient_hold_ms);
+            held_slots.set(index, entry);
+            effective_cards[index] = held_card;
+            continue;
+          }
+          cancel_slot_hold(index);
+          effective_cards[index] = incoming;
+        } else {
+          // 有效结果到达（恢复原卡或重随出新卡）：立即解除该槽抑制并应用新状态。
+          cancel_slot_hold(index);
+          effective_cards[index] = incoming;
+        }
+      }
+
+      // D9 / D20 抑制期推荐角标保护：
+      // 仅当 recommendBadge 开启、所有非抑制槽保持原 augmentId 且整组每槽（含抑制槽）均具备有效胜率与 games > 0 时，
+      // 才在短暂抑制期内保留旧★推荐防闪烁；否则（开关关闭、任一非抑制槽换卡、进入非就绪态或任一槽无统计/games===0）
+      // 立刻清掉整组（含抑制槽缓存）的 recommended，严守 D9 与 D20。
+      if (held_slots.size > 0) {
+        let unheld_count = 0;
+        let all_unheld_unchanged = true;
+        for (let index = 0; index < card_count; index += 1) {
+          const cur = effective_cards[index];
+          if (held_slots.has(index)) {
+            if (!has_valid_recommend_stats(cur)) {
+              all_unheld_unchanged = false;
+              break;
+            }
+            continue;
+          }
+          unheld_count += 1;
+          const prev_card = rendered_slots[index]?.card || null;
+          const cur_id = Number(cur?.augmentId) || 0;
+          const prev_id = Number(prev_card?.augmentId) || 0;
+          if (
+            !is_resolved_card(cur, payload.statsReady !== false)
+            || !is_resolved_card(prev_card, rendered_slots[index]?.stats_ready)
+            || !has_valid_recommend_stats(cur)
+            || cur_id <= 0
+            || cur_id !== prev_id
+          ) {
+            all_unheld_unchanged = false;
+            break;
+          }
+        }
+
+        const can_preserve_old_recommended = settings.recommendBadge === true && unheld_count > 0 && all_unheld_unchanged;
+        if (can_preserve_old_recommended) {
+          if (effective_cards.every((card) => !card || card.recommended !== true)) {
+            for (let index = 0; index < card_count; index += 1) {
+              if (held_slots.has(index)) continue;
+              const cur = effective_cards[index];
+              const prev_card = rendered_slots[index]?.card || null;
+              if (cur && prev_card && prev_card.recommended === true && cur.recommended !== true) {
+                effective_cards[index] = { ...cur, recommended: true };
+              }
+            }
+          }
+        } else {
+          for (let index = 0; index < card_count; index += 1) {
+            const cur = effective_cards[index];
+            if (cur && cur.recommended === true) {
+              effective_cards[index] = { ...cur, recommended: false };
+            }
+          }
+          for (const entry of held_slots.values()) {
+            if (entry.card && entry.card.recommended === true) {
+              entry.card = { ...entry.card, recommended: false };
+            }
+          }
+        }
+      }
 
       update_scale(stage, payload, card_count);
-      const slots_html = aligned
-        .map((card, index) => render_card_html(card, index, rarity_cls, round_num, settings, payload))
-        .join("");
-      const markup = `<div class="mayhem-ao-band ${cols_cls}" data-overlay-band>${slots_html}</div>`;
-      stage.innerHTML = markup;
-      stage.hidden = false;
-      stage.dataset.cardCount = String(card_count);
-      if (round_num > 0) stage.dataset.round = String(round_num);
-      else delete stage.dataset.round;
-      if (rarity) stage.dataset.rarity = rarity;
-      else delete stage.dataset.rarity;
-      return markup;
+
+      const doc = stage.ownerDocument || root.document;
+      const band_was_mounted = Boolean(band_el);
+      let structure_changed = false;
+
+      if (!band_el) {
+        band_el = doc.createElement("div");
+        band_el.className = `mayhem-ao-band ${cols_cls}`;
+        band_el.setAttribute("data-overlay-band", "");
+        active_cols_cls = cols_cls;
+        structure_changed = true;
+      } else if (active_cols_cls !== cols_cls) {
+        band_el.className = `mayhem-ao-band ${cols_cls}`;
+        active_cols_cls = cols_cls;
+        structure_changed = true;
+      }
+
+      // 调整槽位数量：仅增删差异尾部槽，保留既有槽容器与未变节点引用。
+      while (slot_els.length > card_count) {
+        const removed_index = slot_els.length - 1;
+        cancel_slot_hold(removed_index);
+        const removed_el = slot_els.pop();
+        if (removed_el && removed_el.parentNode === band_el) {
+          band_el.removeChild(removed_el);
+        }
+        rendered_slots.pop();
+        structure_changed = true;
+      }
+      while (slot_els.length < card_count) {
+        const next_index = slot_els.length;
+        const slot_el = doc.createElement("div");
+        slot_el.className = "mayhem-ao-slot";
+        slot_el.dataset.overlaySlot = String(next_index);
+        band_el.appendChild(slot_el);
+        slot_els.push(slot_el);
+        rendered_slots.push(null);
+        structure_changed = true;
+      }
+
+      let any_slot_changed = structure_changed;
+      for (let index = 0; index < card_count; index += 1) {
+        const eff_card = effective_cards[index];
+        const next_render = build_slot_render(eff_card, rarity_cls, round_num, settings, payload);
+        const prev_render = rendered_slots[index];
+        const same = Boolean(prev_render)
+          && prev_render.card_status === next_render.card_status
+          && prev_render.augment_id === next_render.augment_id
+          && prev_render.chip_html === next_render.chip_html;
+        if (!same) {
+          any_slot_changed = true;
+          apply_slot_patch(slot_els[index], next_render);
+        }
+        rendered_slots[index] = {
+          card_status: next_render.card_status,
+          augment_id: next_render.augment_id,
+          chip_html: next_render.chip_html,
+          card: eff_card,
+          stats_ready: payload.statsReady !== false,
+        };
+      }
+
+      if (!band_was_mounted) {
+        stage.appendChild(band_el);
+      }
+      if (stage.hidden !== false) {
+        stage.hidden = false;
+      }
+      const card_count_str = String(card_count);
+      if (stage.dataset.cardCount !== card_count_str) {
+        stage.dataset.cardCount = card_count_str;
+      }
+      if (round_num > 0) {
+        const round_str = String(round_num);
+        if (stage.dataset.round !== round_str) {
+          stage.dataset.round = round_str;
+        }
+      } else if (stage.dataset.round !== undefined) {
+        delete stage.dataset.round;
+      }
+      if (rarity) {
+        if (stage.dataset.rarity !== rarity) {
+          stage.dataset.rarity = rarity;
+        }
+      } else if (stage.dataset.rarity !== undefined) {
+        delete stage.dataset.rarity;
+      }
+
+      active_context_key = context_key;
+      if (any_slot_changed || !last_markup) {
+        const slots_markup = rendered_slots
+          .map((item, index) => serialize_slot_markup(index, item))
+          .join("");
+        last_markup = `<div class="mayhem-ao-band ${cols_cls}" data-overlay-band>${slots_markup}</div>`;
+      }
+      return last_markup;
+    }
+
+    function render(payload) {
+      latest_payload = payload || null;
+      return apply_render(latest_payload);
     }
 
     function on_resize() {

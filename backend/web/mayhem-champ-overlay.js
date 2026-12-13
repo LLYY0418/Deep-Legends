@@ -18,8 +18,11 @@
   const BENCH_BASE_X = 439.75 + 30.75;
   const BENCH_STEP_X = 73.25;
   const BENCH_TOP_Y = 80;
-  const TEAM_LEFT_X = 290;
+  // 左侧己方英雄槽（1600x900 基准）：头像右缘约 144px，名称/玩家名左缘对齐 159px、玩家名底线约中心 +18.5px，
+  // 槽位底部分隔线位于中心 +50px；芯片以顶边锚定在中心 +22px（高 24px），独立成行且留在本槽内不遮挡名称。
+  const TEAM_LEFT_X = 159;
   const TEAM_CENTER_Y = 368.5;
+  const TEAM_CHIP_OFFSET_Y = 22;
   const TEAM_STEP_Y = 100;
   const MAX_BENCH_SLOTS = 10;
   const MAX_TEAM_SLOTS = 5;
@@ -148,7 +151,7 @@
   function compute_team_coords(index, count) {
     return {
       left: TEAM_LEFT_X,
-      top: TEAM_CENTER_Y + (index - (count - 1) / 2) * TEAM_STEP_Y,
+      top: TEAM_CENTER_Y + TEAM_CHIP_OFFSET_Y + (index - (count - 1) / 2) * TEAM_STEP_Y,
     };
   }
 

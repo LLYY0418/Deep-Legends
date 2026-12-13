@@ -115,6 +115,302 @@ func (c *championDataCache) loadWithStatus(ctx context.Context, key string, ttl,
 	return c.loadWithResultTTL(ctx, key, ttl, staleFor, persistDisk, nil, loader)
 }
 
+// lookupLocalFallback 只读检索内存或磁盘中仍在 StaleUntil 内的本地缓存（含未过期与 stale），
+// 供 Data Dragon 资源超时冷却期间立即走本地兜底，不触发任何网络请求。
+func (c *championDataCache) lookupLocalFallback(key string, persistDisk bool) (championCacheLoadResult, bool) {
+	if c == nil {
+		return championCacheLoadResult{}, false
+	}
+	now := c.cacheNow()
+	c.mu.Lock()
+	if entry, ok := c.entries[key]; ok && len(entry.Data) > 0 && c.freshForMayhemRelease(entry) && now.Before(entry.StaleUntil) {
+		c.touchLocked(key)
+		state := championCacheStateStale
+		if now.Before(entry.ExpiresAt) {
+			state = championCacheStateMemory
+		}
+		data := append([]byte(nil), entry.Data...)
+		c.mu.Unlock()
+		return championCacheLoadResult{data: data, fetchedAt: entry.FetchedAt, state: state}, true
+	}
+	c.mu.Unlock()
+	if !persistDisk || !championCacheDiskAllowed(key) {
+		return championCacheLoadResult{}, false
+	}
+	diskEntry, err := c.readDisk(key)
+	if err != nil || len(diskEntry.Data) == 0 {
+		return championCacheLoadResult{}, false
+	}
+	now = c.cacheNow()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	// 读盘期间可能有并发请求已写入更新的内存副本，二次检查避免旧磁盘数据倒退覆盖内存。
+	if entry, ok := c.entries[key]; ok && len(entry.Data) > 0 && c.freshForMayhemRelease(entry) && now.Before(entry.StaleUntil) {
+		c.touchLocked(key)
+		state := championCacheStateStale
+		if now.Before(entry.ExpiresAt) {
+			state = championCacheStateMemory
+		}
+		return championCacheLoadResult{data: append([]byte(nil), entry.Data...), fetchedAt: entry.FetchedAt, state: state}, true
+	}
+	if !c.freshForMayhemRelease(diskEntry) || !now.Before(diskEntry.StaleUntil) {
+		return championCacheLoadResult{}, false
+	}
+	c.storeMemoryLocked(key, diskEntry)
+	state := championCacheStateStale
+	if now.Before(diskEntry.ExpiresAt) {
+		state = championCacheStateDisk
+	}
+	return championCacheLoadResult{data: append([]byte(nil), diskEntry.Data...), fetchedAt: diskEntry.FetchedAt, state: state}, true
+}
+
+// loadWithStatusSWR 支持 stale-while-revalidate：命中未过期缓存直接返回；
+// 若命中已过期但仍在 StaleUntil 内的内存或磁盘缓存，立即返回旧数据并在后台单飞刷新，
+// 刷新失败时保留旧缓存且不写负缓存；仅在完全冷启动无缓存时同步加载。
+func (c *championDataCache) loadWithStatusSWR(ctx context.Context, key string, ttl, staleFor time.Duration, persistDisk bool, bgTimeout time.Duration, loader func(context.Context) ([]byte, error), onRefresh func([]byte, time.Time)) (championCacheLoadResult, error) {
+	now := c.cacheNow()
+	c.mu.Lock()
+	if entry, ok := c.entries[key]; ok && len(entry.Data) > 0 && c.freshForMayhemRelease(entry) {
+		if now.Before(entry.ExpiresAt) {
+			c.touchLocked(key)
+			data := append([]byte(nil), entry.Data...)
+			c.mu.Unlock()
+			return championCacheLoadResult{data: data, fetchedAt: entry.FetchedAt, state: championCacheStateMemory}, nil
+		}
+		if now.Before(entry.StaleUntil) {
+			c.touchLocked(key)
+			data := append([]byte(nil), entry.Data...)
+			fetchedAt := entry.FetchedAt
+			startRefresh := c.prepareBackgroundRefreshLocked(ctx, key, ttl, staleFor, persistDisk, bgTimeout, loader, onRefresh)
+			c.mu.Unlock()
+			c.launchBackgroundRefresh(startRefresh)
+			return championCacheLoadResult{data: data, fetchedAt: fetchedAt, state: championCacheStateStale}, nil
+		}
+	}
+	c.mu.Unlock()
+
+	var diskEntry championCacheEnvelope
+	if persistDisk && championCacheDiskAllowed(key) {
+		diskEntry, _ = c.readDisk(key)
+	}
+	if len(diskEntry.Data) > 0 {
+		now = c.cacheNow()
+		c.mu.Lock()
+		if entry, ok := c.entries[key]; ok && len(entry.Data) > 0 && c.freshForMayhemRelease(entry) {
+			if now.Before(entry.ExpiresAt) {
+				c.touchLocked(key)
+				data := append([]byte(nil), entry.Data...)
+				c.mu.Unlock()
+				return championCacheLoadResult{data: data, fetchedAt: entry.FetchedAt, state: championCacheStateMemory}, nil
+			}
+			if now.Before(entry.StaleUntil) {
+				c.touchLocked(key)
+				data := append([]byte(nil), entry.Data...)
+				fetchedAt := entry.FetchedAt
+				startRefresh := c.prepareBackgroundRefreshLocked(ctx, key, ttl, staleFor, persistDisk, bgTimeout, loader, onRefresh)
+				c.mu.Unlock()
+				c.launchBackgroundRefresh(startRefresh)
+				return championCacheLoadResult{data: data, fetchedAt: fetchedAt, state: championCacheStateStale}, nil
+			}
+		}
+		c.storeMemoryLocked(key, diskEntry)
+		if c.freshForMayhemRelease(diskEntry) {
+			if now.Before(diskEntry.ExpiresAt) {
+				data := append([]byte(nil), diskEntry.Data...)
+				c.mu.Unlock()
+				return championCacheLoadResult{data: data, fetchedAt: diskEntry.FetchedAt, state: championCacheStateDisk}, nil
+			}
+			if now.Before(diskEntry.StaleUntil) {
+				data := append([]byte(nil), diskEntry.Data...)
+				fetchedAt := diskEntry.FetchedAt
+				startRefresh := c.prepareBackgroundRefreshLocked(ctx, key, ttl, staleFor, persistDisk, bgTimeout, loader, onRefresh)
+				c.mu.Unlock()
+				c.launchBackgroundRefresh(startRefresh)
+				return championCacheLoadResult{data: data, fetchedAt: fetchedAt, state: championCacheStateStale}, nil
+			}
+		}
+		c.mu.Unlock()
+	}
+	return c.loadWithStatus(ctx, key, ttl, staleFor, persistDisk, loader)
+}
+
+// refreshNow 主动以 singleflight 方式从上游刷新指定缓存键并更新内存与磁盘；
+// 刷新失败时绝不覆盖已有缓存，也不写入负缓存。
+func (c *championDataCache) refreshNow(ctx context.Context, key string, ttl, staleFor time.Duration, persistDisk bool, loader func(context.Context) ([]byte, error)) ([]byte, time.Time, error) {
+	if c == nil {
+		data, err := loader(ctx)
+		if err != nil {
+			return nil, time.Time{}, err
+		}
+		return data, time.Now(), nil
+	}
+	c.mu.Lock()
+	if existing := c.flights[key]; existing != nil {
+		done := existing.done
+		c.mu.Unlock()
+		select {
+		case <-done:
+			return append([]byte(nil), existing.data...), existing.fetchedAt, existing.err
+		case <-ctx.Done():
+			return nil, time.Time{}, ctx.Err()
+		}
+	}
+	flight := &championCacheFlight{done: make(chan struct{})}
+	c.flights[key] = flight
+	c.mu.Unlock()
+	// 兜底防 panic 锁死单飞键：任何未正常结算的退出路径都会清理 flight 并唤醒等待者。
+	settled := false
+	defer func() {
+		if settled {
+			return
+		}
+		c.mu.Lock()
+		flight.state = championCacheStateError
+		if flight.err == nil {
+			flight.err = errors.New("champion cache refresh panicked")
+			flight.upstreamErr = flight.err
+		}
+		if c.flights[key] == flight {
+			delete(c.flights, key)
+		}
+		close(flight.done)
+		c.mu.Unlock()
+	}()
+
+	data, err := loader(ctx)
+	if err == nil && len(data) > 0 {
+		refreshedAt := c.cacheNow()
+		hash := sha256.Sum256(data)
+		entry := championCacheEnvelope{
+			Schema:     championCacheSchema,
+			Key:        key,
+			FetchedAt:  refreshedAt,
+			ExpiresAt:  refreshedAt.Add(ttl),
+			StaleUntil: refreshedAt.Add(ttl + staleFor),
+			Hash:       hex.EncodeToString(hash[:]),
+			Data:       append([]byte(nil), data...),
+		}
+		c.mu.Lock()
+		c.storeMemoryLocked(key, entry)
+		flight.data = append([]byte(nil), data...)
+		flight.fetchedAt = refreshedAt
+		flight.state = championCacheStateMiss
+		if c.flights[key] == flight {
+			delete(c.flights, key)
+		}
+		settled = true
+		close(flight.done)
+		c.mu.Unlock()
+		if persistDisk {
+			c.enqueueDiskWrite(entry)
+		}
+		return data, refreshedAt, nil
+	}
+	c.mu.Lock()
+	flight.state = championCacheStateError
+	flight.upstreamErr = err
+	flight.err = err
+	if c.flights[key] == flight {
+		delete(c.flights, key)
+	}
+	settled = true
+	close(flight.done)
+	c.mu.Unlock()
+	return nil, time.Time{}, err
+}
+
+// launchBackgroundRefresh 统一以带 recoverPanic 保护的匿名协程启动后台 SWR 刷新，
+// 避免裸具名 goroutine 逃逸 R175 崩溃防护护栏。
+func (c *championDataCache) launchBackgroundRefresh(startRefresh func()) {
+	if startRefresh == nil {
+		return
+	}
+	go func() {
+		defer recoverPanic("champion_cache.swrRefresh")
+		startRefresh()
+	}()
+}
+
+// prepareBackgroundRefreshLocked 须在持有 c.mu 时调用；若该 key 已有在途 flight 则返回 nil，
+// 否则登记单飞 flight 并返回解锁后启动的后台刷新闭包。
+func (c *championDataCache) prepareBackgroundRefreshLocked(ctx context.Context, key string, ttl, staleFor time.Duration, persistDisk bool, bgTimeout time.Duration, loader func(context.Context) ([]byte, error), onRefresh func([]byte, time.Time)) func() {
+	if c.flights[key] != nil {
+		return nil
+	}
+	flight := &championCacheFlight{done: make(chan struct{})}
+	c.flights[key] = flight
+	if bgTimeout <= 0 {
+		bgTimeout = 10 * time.Second
+	}
+	baseCtx := context.WithoutCancel(ctx)
+	return func() {
+		defer recoverPanic("champion_cache.swrRefresh")
+		// 先于 recoverPanic 注册内层 defer（LIFO 先执行），保证 loader panic 时必释放 flight 并唤醒等待者。
+		settled := false
+		defer func() {
+			if settled {
+				return
+			}
+			c.mu.Lock()
+			flight.state = championCacheStateError
+			if flight.err == nil {
+				flight.err = errors.New("champion cache background refresh panicked")
+				flight.upstreamErr = flight.err
+			}
+			if c.flights[key] == flight {
+				delete(c.flights, key)
+			}
+			close(flight.done)
+			c.mu.Unlock()
+		}()
+		bgCtx, cancel := context.WithTimeout(baseCtx, bgTimeout)
+		defer cancel()
+		data, err := loader(bgCtx)
+		if err == nil && len(data) > 0 {
+			refreshedAt := c.cacheNow()
+			hash := sha256.Sum256(data)
+			entry := championCacheEnvelope{
+				Schema:     championCacheSchema,
+				Key:        key,
+				FetchedAt:  refreshedAt,
+				ExpiresAt:  refreshedAt.Add(ttl),
+				StaleUntil: refreshedAt.Add(ttl + staleFor),
+				Hash:       hex.EncodeToString(hash[:]),
+				Data:       append([]byte(nil), data...),
+			}
+			c.mu.Lock()
+			c.storeMemoryLocked(key, entry)
+			flight.data = append([]byte(nil), data...)
+			flight.fetchedAt = refreshedAt
+			flight.state = championCacheStateMiss
+			if c.flights[key] == flight {
+				delete(c.flights, key)
+			}
+			settled = true
+			close(flight.done)
+			c.mu.Unlock()
+			if persistDisk {
+				c.enqueueDiskWrite(entry)
+			}
+			if onRefresh != nil {
+				onRefresh(append([]byte(nil), data...), refreshedAt)
+			}
+			return
+		}
+		// 后台刷新失败不覆盖已有旧缓存，也不写入负缓存。
+		c.mu.Lock()
+		flight.state = championCacheStateError
+		flight.upstreamErr = err
+		flight.err = err
+		if c.flights[key] == flight {
+			delete(c.flights, key)
+		}
+		settled = true
+		close(flight.done)
+		c.mu.Unlock()
+	}
+}
+
 func (c *championDataCache) loadWithResultTTL(ctx context.Context, key string, ttl, staleFor time.Duration, persistDisk bool, resultTTL func([]byte) time.Duration, loader func(context.Context) ([]byte, error)) (championCacheLoadResult, error) {
 	for {
 		result, err := c.loadCacheFlight(ctx, key, ttl, staleFor, persistDisk, resultTTL, loader)
@@ -541,6 +837,9 @@ func championCachePolicy(host, requestPath, accept string) (time.Duration, time.
 	if host != opggChampionHost {
 		return 0, 0, false
 	}
+	if strings.HasSuffix(requestPath, "/versions") {
+		return opggVersionCacheTTL, opggVersionStaleTTL, true
+	}
 	if len(requestPath) > len("/api/KR/champions/ranked/") && (containsChampionDetailPath(requestPath)) {
 		return 6 * time.Hour, 24 * time.Hour, true
 	}
@@ -569,6 +868,52 @@ func (c *championDataCache) cacheNow() time.Time {
 		return c.now()
 	}
 	return time.Now()
+}
+
+// lookupReadyOrStale 零阻塞读取新鲜或仍在 StaleUntil 内的缓存（内存优先，其次磁盘），
+// 不触发上游 loader 也不等待在途 flight，供 SWR 冷启动检测与软超时旧缓存兜底使用。
+func (c *championDataCache) lookupReadyOrStale(key string) ([]byte, time.Time, string, bool) {
+	if c == nil {
+		return nil, time.Time{}, "", false
+	}
+	now := c.cacheNow()
+	c.mu.Lock()
+	if entry, ok := c.entries[key]; ok && len(entry.Data) > 0 && c.freshForMayhemRelease(entry) {
+		if now.Before(entry.ExpiresAt) {
+			c.touchLocked(key)
+			data := append([]byte(nil), entry.Data...)
+			c.mu.Unlock()
+			return data, entry.FetchedAt, championCacheStateMemory, true
+		}
+		if now.Before(entry.StaleUntil) {
+			c.touchLocked(key)
+			data := append([]byte(nil), entry.Data...)
+			c.mu.Unlock()
+			return data, entry.FetchedAt, championCacheStateStale, true
+		}
+	}
+	c.mu.Unlock()
+	if !championCacheDiskAllowed(key) {
+		return nil, time.Time{}, "", false
+	}
+	entry, err := c.readDisk(key)
+	if err != nil || len(entry.Data) == 0 || !c.freshForMayhemRelease(entry) {
+		return nil, time.Time{}, "", false
+	}
+	now = c.cacheNow()
+	if now.Before(entry.ExpiresAt) {
+		c.mu.Lock()
+		c.storeMemoryLocked(key, entry)
+		c.mu.Unlock()
+		return append([]byte(nil), entry.Data...), entry.FetchedAt, championCacheStateDisk, true
+	}
+	if now.Before(entry.StaleUntil) {
+		c.mu.Lock()
+		c.storeMemoryLocked(key, entry)
+		c.mu.Unlock()
+		return append([]byte(nil), entry.Data...), entry.FetchedAt, championCacheStateStale, true
+	}
+	return nil, time.Time{}, "", false
 }
 
 // lookupReady reads finished cache entries only; it never waits on a flight or

@@ -375,6 +375,14 @@
     const customPaused = settings.customPaused === true;
     const enabled = watchDefinitions.filter((definition) => settings.rules[definition.key]?.enabled).length;
     metrics.watch.textContent = settings.masterEnabled ? `${enabled} / ${watchDefinitions.length}` : "已暂停";
+    // 离开工具页时只刷新顶部指标，不往已卸载容器写回 DOM，也不重启倒计时动画帧。
+    if (state.active === false) {
+      if (typeof cancelAnimationFrame === "function" && typeof countdownFrame === "number") {
+        cancelAnimationFrame(countdownFrame);
+        countdownFrame = 0;
+      }
+      return;
+    }
     const groups = ["排队与房间", "英雄选择与游戏中", "结算"];
     roots.watch.className = "";
     roots.watch.innerHTML = `
@@ -516,7 +524,7 @@
 		renderWatch();
 	  } catch (error) {
 		if (typeof watchDiagnostic === "function") watchDiagnostic("load-failed");
-		roots.watch.innerHTML = errorCard("自动规则读取失败", error.message, "watch");
+		if (state.active !== false) roots.watch.innerHTML = errorCard("自动规则读取失败", error.message, "watch");
 	  } finally {
 		state.watchPromise = null;
 	  }
@@ -878,6 +886,8 @@
 
   function renderChampSelect() {
     if (!roots.champselect || !state.watch?.champSelect || !state.champSelectGroups) return;
+    // 离开工具页时不重建已卸载的征召面板 DOM。
+    if (state.active === false) return;
     const settings = champSelectSettings();
     const definition = champSelectSelectedDefinition();
     const config = champSelectSelectedConfig();
@@ -928,7 +938,7 @@
       renderChampSelect();
     } catch (error) {
       if (state.destroyed) return;
-      champSelectPanelRoot().innerHTML = errorCard("征召设置读取失败", error.message, "champselect");
+      if (state.active !== false) champSelectPanelRoot().innerHTML = errorCard("征召设置读取失败", error.message, "champselect");
     }
   }
 
@@ -1259,7 +1269,10 @@
   let countdownFrame = 0;
   function updateCountdowns() {
     cancelAnimationFrame(countdownFrame);
+    countdownFrame = 0;
+    if (state.active === false) return;
     const tick = () => {
+      if (state.active === false) { countdownFrame = 0; return; }
       let pending = false;
       for (const element of roots.watch.querySelectorAll("[data-watch-countdown]")) {
         const event = state.watchEvents.get(element.dataset.watchCountdown);
@@ -1283,6 +1296,8 @@
     metrics.rig.textContent = !value.connected ? "未连接" : !value.settingsKnown ? "无法定位" : value.settingsLocked ? "已锁定" : "未锁定";
     metrics.rig.classList?.add("status-text");
     metrics.rig.classList?.toggle("is-warning",!value.connected || !value.settingsKnown);
+    // 离开工具页时只刷新顶部指标，避免往离屏面板写入 DOM。
+    if (state.active === false) return;
     roots.rig.className = "";
     roots.rig.innerHTML = `<div class="rig-layout"><div class="rig-main">
       <section class="suite-card"><div class="suite-card-head"><div><h3>安装与连接</h3><p>只读核对当前连接安装目录，不猜测缺失路径。</p></div><span class="suite-chip ${eventHealthy ? "is-success" : "is-warning"}">${!value.connected ? "未连接" : eventHealthy ? "连接正常" : "事件流异常"}</span></div><dl class="rig-kv"><dt>发行渠道</dt><dd>${escapeHTML(value.region || "无法定位")}${value.platform ? ` / ${escapeHTML(value.platform)}` : ""}</dd><dt>安装根目录</dt><dd>${escapeHTML(value.installRoot || "无法定位")}</dd><dt>配置目录</dt><dd>${escapeHTML(value.configRoot || "无法定位")}</dd><dt>设置文件</dt><dd>${escapeHTML(value.settingsFile || "无法定位")}${value.settingsKnown ? " · 已定位" : ""}</dd><dt>HTTP 连接</dt><dd class="status-text${value.connected ? "" : " is-warning"}">${value.connected ? "127.0.0.1 已连接（端口与令牌不展示、不落盘）" : escapeHTML(value.reason || "未连接")}</dd><dt>事件流</dt><dd class="status-text${eventHealthy ? "" : " is-warning"}">${!value.connected ? "未连接" : !streamKnown ? "状态读取中" : eventHealthy ? "已连接，自动规则可以接收客户端事件" : "已断开，自动规则暂时不会触发"}</dd><dt>客户端界面</dt><dd class="status-text">${escapeHTML(value.uxState || "状态未知")}</dd></dl>${value.connected && streamKnown && !eventHealthy ? '<div class="suite-note is-danger rig-event-warning"><span aria-hidden="true">!</span><span><strong>事件流已断开</strong><br>HTTP 读取仍可用，但自动规则暂时不会触发；助手会在后台退避重连。</span></div>' : ""}<div class="rig-lock"><span class="rig-lock-icon" aria-hidden="true">${rigLockIcon(value.settingsLocked)}</span><div><h2>${value.settingsLocked ? "游戏设置已锁定" : "游戏设置未锁定"}</h2><p>${value.settingsKnown ? (value.settingsLocked ? "设置文件为只读，游戏内改动不会写回文件。" : "设置文件可写，游戏内改动可以保存。") : escapeHTML(value.reason || "无法定位设置文件，不会猜路径或尝试修改。")}</p></div><div class="rig-lock-actions"><span class="suite-chip status-text">${value.settingsLocked ? "只读" : "可写入"}</span><button class="button ${value.settingsLocked ? "button-secondary" : "button-primary"}" type="button" data-rig-lock ${value.settingsKnown ? "" : "disabled"}>${value.settingsLocked ? "解除锁定" : "设为只读"}</button></div></div><div class="suite-note is-info rig-lock-note"><span aria-hidden="true">i</span><span>只影响当前连接的安装目录。写入前会再次校验路径位于安装目录内，且目标不是符号链接。</span></div></section>
@@ -1341,7 +1356,7 @@
     const staleDisconnectedCache = state.rig?.connected === false && state.connected === true;
     if (state.rig && !force && !staleDisconnectedCache) { renderRig(); return; }
     try { state.rig = await api("/api/rig/status"); renderRig(); }
-    catch (error) { roots.rig.innerHTML = errorCard("维护状态读取失败", error.message, "rig"); }
+    catch (error) { if (state.active !== false) roots.rig.innerHTML = errorCard("维护状态读取失败", error.message, "rig"); }
   }
 
   async function runFacadeProbe(button) {
@@ -1433,6 +1448,8 @@
   }
 
   function renderFacade() {
+    // 离开工具页时不往已卸载的离屏容器写入 DOM。
+    if (state.active === false) return;
     if (!state.facade) {
       roots.facade.innerHTML = `<div class="facade-layout" aria-busy="true"><section class="suite-card facade-preview"><div class="facade-preview-art"></div><p>正在同步当前生涯…</p></section><section class="suite-card"><h3>生涯背景与展示</h3><p>正在读取当前账号，资料就绪后即可编辑。</p></section></div>`;
       return;
@@ -1765,10 +1782,12 @@
 
   async function loadFacade(force = false, preserveDraft = false, trigger = "poll") {
     if (state.connected === false || state.destroyed || state.facadeApplying) return;
-    if (state.facadeController && !force) { if (state.facade) renderFacade(); return; }
-    if (!state.facade) renderFacade();
+    const facadeEmpty = Boolean(roots?.facade?.children && roots.facade.children.length === 0);
+    if (state.facadeController && !force) { if (state.facade || facadeEmpty) renderFacade(); return; }
+    // 切回工具页时若生涯容器已被离屏卸载清空，先用缓存或占位立即重绘，避免白屏等待。
+    if (!state.facade || facadeEmpty) renderFacade();
 	const fresh = state.facade && state.facadeLoadedAt > 0 && Date.now() - state.facadeLoadedAt < 30000;
-	if (!force && fresh) { renderFacade(); return; }
+	if (!force && fresh) { if (!facadeEmpty) renderFacade(); return; }
     const token = state.facadeRequestToken = Number(state.facadeRequestToken || 0) + 1;
     state.facadeController?.abort();
     const controller = new AbortController();
@@ -1783,7 +1802,10 @@
       if (omittedSkins) next.skins = previousSkins;
 	  const unchanged = Boolean(state.facade) && JSON.stringify(facadeRenderSignature(next, !omittedSkins)) === JSON.stringify(facadeRenderSignature(state.facade, !omittedSkins));
 	  if (!omittedSkins) state.facadeLoadedAt = next.skinsUnavailable ? 0 : Date.now();
+	  const stillEmpty = Boolean(roots?.facade?.children && roots.facade.children.length === 0);
 	  if (unchanged && (preserveDraft || loadTrigger !== "manual")) {
+		// 数据未变但容器为空（例如离开超 30s 或收到 facade-changed/重连后切回）时必须补绘，避免永久白屏。
+		if (stillEmpty) renderFacade();
 		scheduleFacadeChallengeRetry();
 		return;
 	  }
@@ -1803,7 +1825,7 @@
       if (token === state.facadeRequestToken && error.name !== "AbortError") {
         // A failed refresh must not tear down the last confirmed background,
         // loaded images, or an in-progress selection.
-        if (!state.facade) roots.facade.innerHTML = errorCard("生涯读取失败", error.message, "facade");
+        if (!state.facade && state.active !== false) roots.facade.innerHTML = errorCard("生涯读取失败", error.message, "facade");
         else if (trigger === "manual") toast(`生涯刷新失败，已保留当前内容：${error.message}`);
       }
     } finally {
@@ -1937,6 +1959,8 @@
       failed: itemsFor("failed").length,
     };
     metrics.claim.textContent = String(counts.all);
+    // 离开工具页时只刷新顶部待领取计数，不重建离屏 DOM。
+    if (state.active === false) return;
     const visible = itemsFor(state.claimFilter);
     const scannedAt = response.scannedAt ? relativeTime(response.scannedAt) : "尚未扫描";
     roots.sweep.className = "";
@@ -2070,7 +2094,7 @@
       for (const item of state.claims.items || []) if (item.failure && !state.claimFailures.has(item.key)) state.claimFailures.set(item.key, item.failure);
       for (const key of [...state.selectedClaims]) if (!state.claims.items?.some((item) => item.key === key)) state.selectedClaims.delete(key);
       renderClaims();
-    } catch (error) { roots.sweep.innerHTML = errorCard("未领取奖励扫描失败", error.message, "sweep"); }
+    } catch (error) { if (state.active !== false) roots.sweep.innerHTML = errorCard("未领取奖励扫描失败", error.message, "sweep"); }
   }
 
   function suiteDisplayPhase(phase) {
@@ -2102,8 +2126,28 @@
   function handleLazySection(event) {
     state.active = event.detail?.name === "suite";
     if (!state.active) {
+      // 离开取消挂起刷新或挑战重试时令缓存失效，避免 30s 新鲜期内切回丢更新或中断重试。
+      if (state.facadeChallengeRetryTimer || state.facadeRefreshTimer || state.facadeRefreshDeferred) {
+        state.facadeLoadedAt = 0;
+        state.facadeRefreshDeferred = false;
+      }
       clearTimeout(state.facadeChallengeRetryTimer);
       state.facadeChallengeRetryTimer = 0;
+      clearTimeout(state.facadeRefreshTimer);
+      state.facadeRefreshTimer = 0;
+      if (typeof cancelAnimationFrame === "function" && typeof countdownFrame === "number") {
+        cancelAnimationFrame(countdownFrame);
+        countdownFrame = 0;
+      }
+      // 离开工具页时卸载已挂载子面板的离屏 DOM 与图片，切回时直接用缓存状态重建。
+      if (typeof closeChampSelectDialog === "function") closeChampSelectDialog();
+      if (typeof roots === "object" && roots) {
+        for (const key of ["watch", "rig", "facade", "sweep", "champselect"]) {
+          roots[key]?.replaceChildren?.();
+          if (key === "facade" && roots[key]) roots[key]._facadeMarkup = "";
+        }
+      }
+      if (typeof window !== "undefined") window.deepLegendsAutoConfig?.unmount?.();
       return;
     }
     if (event.detail?.navigation?.section === "suite" && event.detail.navigation.tab) activateTab(event.detail.navigation.tab);
@@ -2112,7 +2156,7 @@
   }
   window.addEventListener("deep-legends:auto-config", event => {
  const auto = event.detail || {}; state.autoConfigRecords = Object.entries(auto.results || {}).filter(([kind,result])=>result === "applied" && !auto.yielded?.[kind]).map(([kind])=>({kind:"ok",message:"已应用"+({runes:"符文",spells:"召唤师技能",items:"装备"})[kind]}));
- if(state.tab === "champselect") renderChampSelect();
+ if(state.active && state.tab === "champselect") renderChampSelect();
  });
  window.addEventListener("deep-legends:section", handleLazySection);
   window.deepLegendsSections?.register("suite", handleLazySection);
@@ -2125,7 +2169,12 @@
     if (account && state.facadeAccount && account !== state.facadeAccount) { setConnected(false); state.facadeDraft = null; }
     if (account) state.facadeAccount = account;
     setConnected(Boolean(event.detail?.connected));
-	if (state.connected && !wasConnected) { state.facadeChallengeRetryUsed = false; void loadFacade(false, false, "poll"); }
+	if (state.connected && !wasConnected) {
+      state.facadeChallengeRetryUsed = false;
+      state.facadeLoadedAt = 0;
+      // 仅当用户当前在工具页内时才在重连时预加载生涯数据，避免在总览/对局/设置页产生无意义后台拉取。
+      if (state.active) void loadFacade(false, false, "poll");
+    }
     if (state.connected && state.active) loadAll(!wasConnected && state.tab !== "facade");
     else if (state.rig) renderRig();
   });
@@ -2135,10 +2184,10 @@
   });
   function handleSuiteGameflow(event) {
 	state.phase = event.detail?.phase || state.phase;
-	if (state.watch) renderWatch();
+	if (state.watch && state.active && (!state.tab || state.tab === "watch")) renderWatch();
 	if (event.detail?.changed || event.detail?.phase) {
 	  state.champSelectRuntime = null;
-	  if (state.active && state.connected) void loadChampSelect(false);
+	  if (state.active && state.connected && (!state.tab || state.tab === "champselect")) void loadChampSelect(false);
 	}
   }
   (window.deepLegendsSections?.listen || window.addEventListener.bind(window))("deep-legends:gameflow", handleSuiteGameflow);

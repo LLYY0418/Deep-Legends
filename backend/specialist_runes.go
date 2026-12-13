@@ -206,7 +206,8 @@ func (a *app) handleGameplaySpecialistRunes(w http.ResponseWriter, r *http.Reque
 				}
 			}
 		}
-		positions, positionErr := provider.loadRecommendationPositions(ctx, int(championID), position, tier, onOfficialPositions)
+		livePosCtx := context.WithValue(ctx, liveRecommendationLoadKey{}, true)
+		positions, positionErr := provider.loadRecommendationPositions(livePosCtx, int(championID), position, tier, onOfficialPositions)
 		if positionErr != nil {
 			recordHandler("failed", "position-source-unavailable")
 			// 与诊断事件及前端补拉条件保持一致，返回明确的分路源不可用原因。

@@ -712,16 +712,43 @@ func (api InventoryAPI) OwnedChampionIDs(summonerID int64) (map[int64]bool, Endp
 }
 
 func (api InventoryAPI) SkinAcquisitionDates(summonerID int64, ownedIDs map[int64]bool) (map[int64]string, EndpointCapability) {
+	skinDates, capability, _ := api.skinAndChromaAcquisitionDates(summonerID, ownedIDs, nil, false)
+	return skinDates, capability
+}
+
+// skinAndChromaAcquisitionDates 在同一次流式遍历中分表提取皮肤与炫彩的获取日期及冲突，
+// 避免并发双倍反序列化大体积库存 JSON，同时确保 skin-acquisition-time 能力计数与 Detail 仅反映皮肤状态。
+func (api InventoryAPI) skinAndChromaAcquisitionDates(summonerID int64, ownedSkinIDs, ownedChromaIDs map[int64]bool, includeChromas bool) (map[int64]string, EndpointCapability, map[int64]string) {
 	paths := []string{
 		fmt.Sprintf("/lol-champions/v1/inventories/%d/skins-minimal", summonerID),
 		fmt.Sprintf("/lol-champions/v1/inventories/%d/champions", summonerID),
 		"/lol-inventory/v2/inventory/CHAMPION_SKIN",
 	}
 	capability := EndpointCapability{Name: "skin-acquisition-time", Path: "3 个本机库存端点"}
-	merged := map[int64]string{}
-	conflicts := map[int64]bool{}
+	skinMerged := map[int64]string{}
+	skinConflicts := map[int64]bool{}
+	trackChromas := includeChromas && len(ownedChromaIDs) > 0
+	var chromaMerged map[int64]string
+	var chromaConflicts map[int64]bool
+	if trackChromas {
+		chromaMerged = map[int64]string{}
+		chromaConflicts = map[int64]bool{}
+	}
+	mergeSourceDates := func(source map[int64]string, merged map[int64]string, conflicts map[int64]bool) {
+		for id, value := range source {
+			if existing, ok := merged[id]; ok && existing != value {
+				conflicts[id] = true
+				delete(merged, id)
+				continue
+			}
+			if !conflicts[id] {
+				merged[id] = value
+			}
+		}
+	}
 	supported := 0
 	invalid := 0
+	now := time.Now()
 	for _, path := range paths {
 		var data []byte
 		var err error
@@ -733,41 +760,47 @@ func (api InventoryAPI) SkinAcquisitionDates(summonerID int64, ownedIDs map[int6
 		if err != nil {
 			continue
 		}
-		var root any
-		if err := json.Unmarshal(data, &root); err != nil {
+		skinSourceDates := map[int64]string{}
+		skinSourceConflicts := map[int64]bool{}
+		var chromaSourceDates map[int64]string
+		var chromaSourceConflicts map[int64]bool
+		if trackChromas {
+			chromaSourceDates = map[int64]string{}
+			chromaSourceConflicts = map[int64]bool{}
+		}
+		if err := streamJSONArrayOrRoot(data, func(elem any) {
+			extractSkinAcquisitionDatesInto(elem, now, ownedSkinIDs, skinSourceDates, skinSourceConflicts)
+			if trackChromas {
+				extractSkinAcquisitionDatesInto(elem, now, ownedChromaIDs, chromaSourceDates, chromaSourceConflicts)
+			}
+		}); err != nil {
 			invalid++
 			continue
 		}
 		supported++
-		for id, value := range extractSkinAcquisitionDatesForOwned(root, time.Now(), ownedIDs) {
-			if existing, ok := merged[id]; ok && existing != value {
-				conflicts[id] = true
-				delete(merged, id)
-				continue
-			}
-			if !conflicts[id] {
-				merged[id] = value
-			}
+		mergeSourceDates(skinSourceDates, skinMerged, skinConflicts)
+		if trackChromas {
+			mergeSourceDates(chromaSourceDates, chromaMerged, chromaConflicts)
 		}
 	}
-	capability.Count = len(merged)
+	capability.Count = len(skinMerged)
 	if supported == 0 {
 		capability.State = capabilityUnsupported
 		capability.Detail = "当前国服客户端未提供可读取的皮肤获取时间端点"
-		return merged, capability
+		return skinMerged, capability, chromaMerged
 	}
 	capability.State = capabilityAvailable
 	capability.Detail = fmt.Sprintf("已读取 %d/3 个本机端点", supported)
-	if len(merged) == 0 {
+	if len(skinMerged) == 0 {
 		capability.Detail += "，但没有返回可核验的获取日期；不会伪造时间顺序"
 	}
 	if invalid > 0 {
 		capability.Detail += fmt.Sprintf("；%d 个端点数据格式无效", invalid)
 	}
-	if len(conflicts) > 0 {
-		capability.Detail += fmt.Sprintf("；已排除 %d 个时间冲突项", len(conflicts))
+	if len(skinConflicts) > 0 {
+		capability.Detail += fmt.Sprintf("；已排除 %d 个时间冲突项", len(skinConflicts))
 	}
-	return merged, capability
+	return skinMerged, capability, chromaMerged
 }
 
 func (api ChampionMasteryAPI) All(puuid string) (map[int64]ChampionMastery, EndpointCapability) {
@@ -1230,6 +1263,11 @@ func extractOwnedChampionIDs(value any) map[int64]bool {
 func extractSkinAcquisitionDatesForOwned(value any, now time.Time, ownedIDs map[int64]bool) map[int64]string {
 	result := map[int64]string{}
 	conflicts := map[int64]bool{}
+	extractSkinAcquisitionDatesInto(value, now, ownedIDs, result, conflicts)
+	return result
+}
+
+func extractSkinAcquisitionDatesInto(value any, now time.Time, ownedIDs map[int64]bool, result map[int64]string, conflicts map[int64]bool) {
 	latestAllowed := now.Add(24 * time.Hour).UnixMilli()
 	const earliestAllowed int64 = 1230768000000 // 2009-01-01 UTC
 	var walk func(any)
@@ -1267,7 +1305,6 @@ func extractSkinAcquisitionDatesForOwned(value any, now time.Time, ownedIDs map[
 		}
 	}
 	walk(value)
-	return result
 }
 
 func skinPurchaseDateMillis(object map[string]any) int64 {

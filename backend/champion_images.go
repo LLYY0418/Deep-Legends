@@ -212,7 +212,8 @@ func rankedItemWarmPaths(descriptions map[string]championAssetDescription, score
 
 func (a *app) warmRankedItemIcons(ctx context.Context) error {
 	p := a.champions
-	descriptions, err := p.loadStaticDescriptions(ctx)
+	// 后台热门装备图标预热标记为 backgroundWarm，避免冷启动超时污染 Data Dragon 全局冷却表。
+	descriptions, err := p.loadStaticDescriptions(withDDragonBackgroundWarm(ctx))
 	if err != nil {
 		return err
 	}

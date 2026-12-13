@@ -216,6 +216,7 @@ type app struct {
 	clientInstallationsCache        []clientInstallation
 	clientInstallationsCacheScan    clientInstallationScan
 	clientInstallationsCacheAt      time.Time
+	clientInstallationsDiagSig      string
 	collectionProbe                 func(context.Context, *LCUClient, int64) (bool, int)
 	collectionRefresh               func(*LCUClient) bool
 	gameplayPrewarmHook             func()

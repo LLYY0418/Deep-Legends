@@ -23,8 +23,15 @@ const (
 	// mayhemInGameOverlayInternalEnv 可显式关闭生产环境默认接通的叠加输出。
 	mayhemInGameOverlayInternalEnv = "DEEP_LEGENDS_MAYHEM_INGAME_OVERLAY"
 
-	// mayhemInGameCardMinSample 与方案 §3/§7 一致：单轮样本少于 500 局视为样本不足，不展示胜率也不参与推荐角标竞选。
-	mayhemInGameCardMinSample = 500
+	// mayhemInGameCardMinSample 遵循 R328 D16：样本数 Games > 0 即下发统计，不再用 500 场隐藏胜率；
+	// 小样本防抢推荐由下方贝叶斯收缩胜率（m=200）承担。
+	mayhemInGameCardMinSample = 1
+
+	// mayhemInGameBayesPriorStrength 为 R328 D16 推荐排序贝叶斯收缩强度 m=200（向该统计表整体加权均值收缩）。
+	mayhemInGameBayesPriorStrength = 200.0
+
+	// mayhemInGameGuardMinConfidence 为 Hub 层拒绝低置信覆盖已知槽的最低置信度门槛。
+	mayhemInGameGuardMinConfidence = 0.70
 
 	// mayhemInGameHeroCacheLimit 限制内存中缓存的局内英雄查表条目数，避免长驻内存增长。
 	mayhemInGameHeroCacheLimit = 8
@@ -696,8 +703,42 @@ func quantizeMayhemRate(rate float64) int64 {
 	return int64(math.Round(rate * 1e6))
 }
 
+// computeMayhemStatTableMeanWinRate 确定性地计算统计表的场次加权平均胜率（按 ID 升序累加消除浮点抖动），
+// 作为 R328 D16 贝叶斯收缩胜率（m=200）的先验均值；表无有效样本时回退 fallback（英雄整体胜率）。
+func computeMayhemStatTableMeanWinRate(table map[int64]mayhemInGameAugmentStat, fallback float64) float64 {
+	if len(table) > 0 {
+		ids := make([]int64, 0, len(table))
+		for id, st := range table {
+			if st.Games > 0 && st.WinRate > 0 && st.WinRate <= 1 {
+				ids = append(ids, id)
+			}
+		}
+		if len(ids) > 0 {
+			sort.Slice(ids, func(i, j int) bool { return ids[i] < ids[j] })
+			var weightedSum float64
+			var totalGames float64
+			for _, id := range ids {
+				st := table[id]
+				g := float64(st.Games)
+				weightedSum += st.WinRate * g
+				totalGames += g
+			}
+			if totalGames > 0 {
+				mean := weightedSum / totalGames
+				if mean > 0 && mean < 1 {
+					return mean
+				}
+			}
+		}
+	}
+	if fallback > 0 && fallback < 1 {
+		return fallback
+	}
+	return 0.5
+}
+
 // isBetterMayhemRecommendCandidate 按确定性严格全序比较两张达标候选卡（完全不依赖槽位顺序）：
-// 量化胜率降序 -> 场次降序 -> StageRank 升序 -> 量化选取率降序 -> AugmentID 升序。
+// 贝叶斯收缩胜率（m=200）降序 -> 场次降序 -> StageRank 升序 -> 量化选取率降序 -> AugmentID 升序。
 func isBetterMayhemRecommendCandidate(a, b mayhemRecommendCandidate) bool {
 	if a.quantizedWinRate != b.quantizedWinRate {
 		return a.quantizedWinRate > b.quantizedWinRate
@@ -721,7 +762,7 @@ func isBetterMayhemRecommendCandidate(a, b mayhemRecommendCandidate) bool {
 
 // computeMayhemInGameRecommendation 为局内海克斯推荐纯函数：
 // 仅依赖英雄、本局冻结 Patch、轮次、卡数、设置、冻结的 hero 快照、排序去重后的 ID 集合与槽位完备标志；
-// 满足全组同口径统计表、严格全序打破并列以及 D9 完备门禁（任意槽未 ready 或统计未齐时整组不亮推荐角标）。
+// 满足全组同口径统计表、R328 D16 贝叶斯收缩胜率排序（m=200，界面仍展示原始胜率）以及 D9 完备门禁。
 func computeMayhemInGameRecommendation(in mayhemInGameRecommendInput) mayhemInGameRecommendationResult {
 	hero := in.Hero
 	if hero != nil && in.ChampionID > 0 && hero.ChampionID > 0 && hero.ChampionID != in.ChampionID {
@@ -751,9 +792,15 @@ func computeMayhemInGameRecommendation(in mayhemInGameRecommendInput) mayhemInGa
 	statTable, statRound := selectMayhemInGameStatTable(hero, in.Round)
 	res.StatRound = statRound
 	res.UsedAllTable = statRound == 0 && len(statTable) > 0
+	fallbackPrior := 0.5
+	if hero != nil && hero.ChampionWinRate > 0 && hero.ChampionWinRate < 1 {
+		fallbackPrior = hero.ChampionWinRate
+	}
+	tablePriorWinRate := computeMayhemStatTableMeanWinRate(statTable, fallbackPrior)
 
 	var best mayhemRecommendCandidate
 	hasBest := false
+	allHaveValidStat := len(sortedIDs) > 0
 
 	for _, id := range sortedIDs {
 		card := MayhemOverlayInGameCard{
@@ -768,6 +815,7 @@ func computeMayhemInGameRecommendation(in mayhemInGameRecommendInput) mayhemInGa
 			stat, hasStat = statTable[id]
 		}
 
+		// R328 D16：只要 Games > 0 且胜率合法即完整下发原始统计；推荐排序改用贝叶斯收缩胜率（m=200）。
 		if hasStat && stat.Games >= mayhemInGameCardMinSample && stat.WinRate > 0 && stat.WinRate <= 1 {
 			card.Tier = stat.Tier
 			card.WinRate = mayhemOverlayFloatPtr(stat.WinRate)
@@ -783,9 +831,10 @@ func computeMayhemInGameRecommendation(in mayhemInGameRecommendInput) mayhemInGa
 
 			// D9 完备门禁：仅当开启推荐、统计就绪且所有槽位均已 ready 时参与推荐角标竞选。
 			if in.Settings.RecommendBadge && res.StatsReady && in.AllSlotsReady {
+				shrunkWinRate := mayhemBayesianWinRate(stat.WinRate, stat.Games, tablePriorWinRate, mayhemInGameBayesPriorStrength)
 				cand := mayhemRecommendCandidate{
 					augmentID:        id,
-					quantizedWinRate: quantizeMayhemRate(stat.WinRate),
+					quantizedWinRate: quantizeMayhemRate(shrunkWinRate),
 					games:            stat.Games,
 					stageRank:        stat.StageRank,
 					quantizedPick:    quantizeMayhemRate(stat.PickRate),
@@ -795,9 +844,13 @@ func computeMayhemInGameRecommendation(in mayhemInGameRecommendInput) mayhemInGa
 					hasBest = true
 				}
 			}
-		} else if hasStat && stat.Games > 0 {
-			// 样本不足：不伪造胜率、不参与推荐竞选（前端降级显示「— / 样本不足」）。
-			card.Games = stat.Games
+		} else {
+			// R328 D20（D9 口径）：任一槽缺失统计（!hasStat 或 Games==0 或胜率非法）时标记整组统计不全。
+			allHaveValidStat = false
+			if hasStat && stat.Games > 0 {
+				// 无合法胜率时仅透传场次、不伪造胜率、不参与推荐竞选。
+				card.Games = stat.Games
+			}
 		}
 
 		if in.Settings.StyleFitHint {
@@ -805,6 +858,11 @@ func computeMayhemInGameRecommendation(in mayhemInGameRecommendInput) mayhemInGa
 		}
 
 		res.CardsByID[id] = card
+	}
+
+	// R328 D20（D9 完备口径）：任一槽 !hasStat 或 Games==0 时，其余卡照常显示原始胜率，整组不出 ★推荐。
+	if !allHaveValidStat {
+		hasBest = false
 	}
 
 	if hasBest {
@@ -1756,6 +1814,154 @@ func (h *mayhemOverlayHub) clearInGameRuntimeStateLocked() (context.CancelFunc, 
 	return h.invalidateInGameDataLocked()
 }
 
+// guardInGameUpdateSlots 为 R328 D17 Hub 层槽位保护防线：
+// 处于同一轮且同卡数时，拒绝用遮挡（TooltipBlocked）、unknown、极低置信（<0.70）或多槽同时清零覆盖已知槽位；
+// 若已判定新一轮（消失再现出现非本组有效 ID，或可见期 >=2 槽同时换成不同有效 ID）或卡数变化，则完全放行不干预。
+func (h *mayhemOverlayHub) guardInGameUpdateSlots(update MayhemInGameStateUpdate) MayhemInGameStateUpdate {
+	if h == nil || !update.State.Visible || len(update.State.Slots) == 0 {
+		return update
+	}
+	cardCount := update.State.CardCount
+	if cardCount <= 0 {
+		cardCount = len(update.State.Slots)
+	}
+	championID := update.ChampionID
+	if championID <= 0 && h.app != nil {
+		championID = h.app.mayhemOverlayFallbackChampionID(h)
+	}
+
+	h.mu.Lock()
+	cur := h.inGameCurrentRound
+	effectiveGameIDHash := strings.TrimSpace(update.GameIDHash)
+	if effectiveGameIDHash == "" {
+		effectiveGameIDHash = h.inGameGameIDHash
+	}
+	prevSlots := append([]int64(nil), cur.slotIDs...)
+	h.mu.Unlock()
+
+	if !cur.valid || cur.round <= 0 || cur.gameIDHash != effectiveGameIDHash || cur.championID != championID {
+		return update
+	}
+	// R328 返工 1：仅在同轮活跃可见态（!cur.softHidden 且非 MayhemTriggerAppear）下执行防退化回填；
+	// 面板曾消失进入 softHidden 恢复/新一轮确认期，或收到 MayhemTriggerAppear 时直接放行交由 D10 机制处理，
+	// 避免新一轮首帧 loading/unknown 被回填成上一轮旧卡并误清 softHidden 吞掉第 2 轮。
+	if cur.softHidden || update.State.Trigger == MayhemTriggerAppear {
+		return update
+	}
+	if len(prevSlots) == 0 || (cur.cardCount > 0 && cur.cardCount != cardCount) || len(prevSlots) != cardCount {
+		return update
+	}
+
+	// 先检查本次事件是否已明确为可见期新一轮（D11）：>=2 个原有效槽换成不同有效 ID 时直接放行不回填旧轮槽位。
+	curSlotIDs := make([]int64, cardCount)
+	loadingKnownCount := 0
+	unknownKnownCount := 0
+	for i, s := range update.State.Slots {
+		idx := s.Slot
+		if idx < 0 || idx >= cardCount {
+			idx = i
+		}
+		if idx < 0 || idx >= cardCount {
+			continue
+		}
+		prevID := prevSlots[idx]
+		lowConf := s.Confidence > 0 && s.Confidence < mayhemInGameGuardMinConfidence
+		if s.Status == MayhemSlotStatusReady && s.AugmentID >= mayhemMinAugmentID && !s.TooltipBlocked && !lowConf {
+			curSlotIDs[idx] = s.AugmentID
+		} else if prevID >= mayhemMinAugmentID {
+			if s.Status == MayhemSlotStatusLoading {
+				loadingKnownCount++
+			} else {
+				unknownKnownCount++
+			}
+		}
+	}
+	replacedValid, _ := countMayhemSlotChanges(prevSlots, curSlotIDs)
+	if replacedValid >= 2 {
+		return update
+	}
+
+	// 同轮保护：构造克隆切片，避免修改调用方入参。
+	guardedSlots := append([]MayhemRecognizerSlotState(nil), update.State.Slots...)
+	usedIDs := make(map[int64]bool, cardCount)
+	for i, s := range guardedSlots {
+		idx := s.Slot
+		if idx < 0 || idx >= cardCount {
+			idx = i
+		}
+		if idx < 0 || idx >= cardCount {
+			continue
+		}
+		lowConf := s.Confidence > 0 && s.Confidence < mayhemInGameGuardMinConfidence
+		if s.Status == MayhemSlotStatusReady && s.AugmentID >= mayhemMinAugmentID && !lowConf && !s.TooltipBlocked {
+			usedIDs[s.AugmentID] = true
+		}
+	}
+
+	allowSingleRerollLoading := update.State.Trigger == MayhemTriggerReroll && loadingKnownCount == 1 && unknownKnownCount == 0
+	modified := false
+	for i, s := range guardedSlots {
+		idx := s.Slot
+		if idx < 0 || idx >= cardCount {
+			idx = i
+		}
+		if idx < 0 || idx >= cardCount {
+			continue
+		}
+		prevID := prevSlots[idx]
+		if prevID < mayhemMinAugmentID {
+			continue
+		}
+		reject := false
+		switch {
+		case s.TooltipBlocked && (s.Status != MayhemSlotStatusReady || s.AugmentID < mayhemMinAugmentID):
+			reject = true
+		case s.Status == MayhemSlotStatusUnknown:
+			reject = true
+		case s.Status == MayhemSlotStatusReady && s.AugmentID < mayhemMinAugmentID:
+			reject = true
+		case s.Status == MayhemSlotStatusReady && s.AugmentID != prevID && s.Confidence > 0 && s.Confidence < mayhemInGameGuardMinConfidence:
+			reject = true
+		case s.Status == MayhemSlotStatusLoading && !allowSingleRerollLoading:
+			reject = true
+		}
+		if !reject {
+			continue
+		}
+		if usedIDs[prevID] {
+			// 若 prevID 已被本帧另一槽合法占用，则不强制回填以免造出同组重复 ID。
+			continue
+		}
+		guardedSlots[i] = MayhemRecognizerSlotState{
+			Slot:           idx,
+			Status:         MayhemSlotStatusReady,
+			AugmentID:      prevID,
+			Method:         s.Method,
+			Confidence:     s.Confidence,
+			TooltipBlocked: false,
+		}
+		usedIDs[prevID] = true
+		modified = true
+	}
+	if !modified {
+		return update
+	}
+	update.State.Slots = guardedSlots
+	return update
+}
+
+// handleMayhemRecognizerInGameStateWithSlotGuard 在主后端生产回调链路中串接 Hub 层槽位保护防线（D17），
+// 拒绝遮挡/低置信 unknown 覆盖已知槽后再转交 HandleMayhemRecognizerInGameState 渲染下发。
+func (a *app) handleMayhemRecognizerInGameStateWithSlotGuard(update MayhemInGameStateUpdate) {
+	if a == nil {
+		return
+	}
+	if hub := a.existingMayhemOverlayHub(); hub != nil {
+		update = hub.guardInGameUpdateSlots(update)
+	}
+	a.HandleMayhemRecognizerInGameState(update)
+}
+
 // configureMayhemInGameOverlay 统一按内部开关接通或断开 T11 监管器、T13 回调注册与 SSE in-game 输出。
 // 显式关闭时保持 overlayEmit=false、零请求和零窗口。
 func (a *app) configureMayhemInGameOverlay(enabled bool) {
@@ -1788,5 +1994,5 @@ func (a *app) configureMayhemInGameOverlay(enabled bool) {
 	hub.inGameOverlayWired = true
 	hub.mu.Unlock()
 	a.SetMayhemInGameOverlayEmit(true)
-	SetMayhemInGameStateHandler(a.HandleMayhemRecognizerInGameState)
+	SetMayhemInGameStateHandler(a.handleMayhemRecognizerInGameStateWithSlotGuard)
 }

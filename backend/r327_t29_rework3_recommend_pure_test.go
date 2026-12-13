@@ -211,8 +211,9 @@ func TestR327T29Rework3RecommendPureAllSixPermutationsAndStrictTotalOrder(t *tes
 		if got[0].StageTotal != 111 || got[2].StageTotal != 111 {
 			t.Fatalf("expected whole group to stay on Stages[1] (stageTotal=111), got %+v", got)
 		}
-		if got[0].WinRate == nil || *got[0].WinRate != 0.485 || !got[0].Recommended || got[1].Recommended || got[2].Recommended {
-			t.Fatalf("expected 3055(Stage1 48.5%%) recommended under fixed Stages[1] table, got %+v", got)
+		// R328 D20（D9 口径）：1056 在 Stages[1] 缺失统计（!hasStat），3055/1028 照常展示原始胜率，整组不出 ★推荐。
+		if got[0].WinRate == nil || *got[0].WinRate != 0.485 || got[0].Recommended || got[1].Recommended || got[2].Recommended {
+			t.Fatalf("D20: missing stat on slot 1 (1056) must suppress ★ recommend while keeping raw winRate on 3055, got %+v", got)
 		}
 		if got[1].WinRate != nil || got[1].Games != 0 || got[1].StageTotal != 0 {
 			t.Fatalf("missing card 1056 in Stages[1] must degrade to low-sample without falling back to All, got %+v", got[1])
@@ -1219,17 +1220,11 @@ func TestR327T29Rework3EndToEndEngineToHubReroll(t *testing.T) {
 		t.Fatalf("unexpected initial round 1: ok=%v msg=%+v", ok, m1)
 	}
 
-	// 单槽重随清旧帧：槽 2 立刻进入 loading，槽 0/1 保留胜率但按 D9 整组不亮推荐，轮次仍为 1。
+	// R328 D17：已硬锁槽 2 遇 1 帧烟雾不回退 loading/unknown、不闪屏，保持原锁定槽；
+	// 待新卡 1203 连续偏离并停稳后直接原子替换槽 2 为 1203，轮次仍为 1，推荐切至槽 2（57.8%）。
 	step(smokeView, t0.Add(160*time.Millisecond))
-	mClear, ok := r327DrainLastInGameMsg(t, sub)
-	if !ok || mClear.Round != 1 || mClear.Cards[2].Status != MayhemSlotStatusLoading {
-		t.Fatalf("expected slot 2 loading on reroll clear: ok=%v msg=%+v", ok, mClear)
-	}
-	if mClear.Cards[0].Recommended || mClear.Cards[1].Recommended || mClear.Cards[2].Recommended {
-		t.Fatalf("D9: reroll loading frame must suppress recommended badge: %+v", mClear.Cards)
-	}
-	if *mClear.Cards[0].WinRate != 0.490 || *mClear.Cards[1].WinRate != 0.525 {
-		t.Fatalf("unrerolled slots must keep stats during reroll: %+v", mClear.Cards)
+	if mClear, ok := r327DrainLastInGameMsg(t, sub); ok {
+		t.Fatalf("D17: hard-locked slot 2 must not emit loading fallback on single smoke frame: %+v", mClear)
 	}
 
 	// 新卡 1203 停稳 2 帧后出新：仅槽 2 更新为 1203，轮次仍为 1，全部 ready 后推荐切至槽 2（57.8%）。

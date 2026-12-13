@@ -235,9 +235,10 @@ func cloneMayhemBoolPtr(v *bool) *bool {
 
 // MayhemOverlayHideMessage 对应 W3 §3.2 隐藏或销毁指令（type="hide"）。
 type MayhemOverlayHideMessage struct {
-	Type    string `json:"type"`
-	Target  string `json:"target"`
-	Destroy bool   `json:"destroy"`
+	Type            string `json:"type"`
+	Target          string `json:"target"`
+	Destroy         bool   `json:"destroy"`
+	ForceNativeHide bool   `json:"forceNativeHide,omitempty"`
 }
 
 // mayhemInGameFrame 绑定一次富化到生成该帧时的识别状态与数据版本。
@@ -342,10 +343,15 @@ func (s *mayhemOverlaySubscriber) drain() [][]byte {
 }
 
 func marshalMayhemOverlayHide(target string, destroy bool) []byte {
+	return marshalMayhemOverlayHideWithForce(target, destroy, false)
+}
+
+func marshalMayhemOverlayHideWithForce(target string, destroy, forceNativeHide bool) []byte {
 	raw, _ := json.Marshal(MayhemOverlayHideMessage{
-		Type:    "hide",
-		Target:  target,
-		Destroy: destroy,
+		Type:            "hide",
+		Target:          target,
+		Destroy:         destroy,
+		ForceNativeHide: forceNativeHide,
 	})
 	return raw
 }
@@ -815,6 +821,16 @@ func (hub *mayhemOverlayHub) publishInGameFrame(msg MayhemOverlayInGameMessage, 
 // HideMayhemInGameOverlay 向所有叠加窗 SSE 订阅者发送局内叠加隐藏或销毁指令。
 // destroy=false 仅软隐藏（保留英雄查表缓存以便下轮秒出）；destroy=true 离局清理缓存、取消在途预热并销毁窗口。
 func (a *app) HideMayhemInGameOverlay(destroy bool) {
+	a.hideMayhemInGameOverlay(destroy, false)
+}
+
+// HideMayhemInGameOverlayForceNative 发送强制真隐藏指令（forceNativeHide=true，不销毁英雄查表缓存），
+// 用于属性锻造器页等非海克斯页面确保桌面端真正调用 win.hide() 而非仅透明软隐藏。
+func (a *app) HideMayhemInGameOverlayForceNative() {
+	a.hideMayhemInGameOverlay(false, true)
+}
+
+func (a *app) hideMayhemInGameOverlay(destroy bool, forceNativeHide bool) {
 	if a == nil {
 		return
 	}
@@ -834,13 +850,15 @@ func (a *app) HideMayhemInGameOverlay(destroy bool) {
 		hub.lastInGameUpdate = nil
 		hub.inGameFrameVersion++
 		hub.inGameWindowProbeCache = mayhemInGameWindowProbeCache{}
-		if hub.inGameCurrentRound.valid {
+		if hub.inGameCurrentRound.valid && (!forceNativeHide || wasVisible) {
 			hub.inGameCurrentRound.softHidden = true
 		}
 	}
 	// 在同一把锁内提交快照和排队，避免并发的旧帧在隐藏指令之后入队。
 	if destroy && (wasVisible || wasPrewarmed || emitEnabled) {
 		hub.enqueueInGameFrameLocked(true, nil)
+	} else if forceNativeHide && emitEnabled && (wasVisible || wasPrewarmed || len(hub.subscribers) > 0) {
+		hub.enqueueInGameFrameLocked(false, marshalMayhemOverlayHideWithForce(mayhemOverlayTargetInGame, false, true))
 	} else if wasVisible {
 		hub.enqueueInGameFrameLocked(false, marshalMayhemOverlayHide(mayhemOverlayTargetInGame, false))
 	}
@@ -1218,6 +1236,10 @@ func (a *app) HandleMayhemRecognizerInGameState(update MayhemInGameStateUpdate) 
 		return
 	}
 	if !update.State.Visible {
+		if update.State.Page == MayhemPageForge || update.State.ForceNativeHide {
+			a.HideMayhemInGameOverlayForceNative()
+			return
+		}
 		a.HideMayhemInGameOverlay(false)
 		return
 	}

@@ -60,6 +60,10 @@ const (
 	MayhemRarityGold      = "gold"
 	MayhemRarityPrismatic = "prismatic"
 	MayhemRarityUnknown   = "unknown"
+
+	// 选卡页面类型常量：用于区分真实海克斯选卡页与属性锻造器页（脱敏写入协议与诊断日志）。
+	MayhemPageAugment = "augment"
+	MayhemPageForge   = "forge"
 )
 
 var (
@@ -86,10 +90,12 @@ type MayhemRecognizerSettings struct {
 
 // MayhemCatalogEntry 为通过 init_catalog 下发的海克斯词典与图标特征条目。
 // IconVec 为 16x16 灰度特征向量（256 字节），经 JSON 自动 base64 编码，零临时文件落盘。
+// IconKey 为规范化的图标资源键（可选），用于细化缺图混淆判定而非按整个稀有度粗暴禁用图标直锁。
 type MayhemCatalogEntry struct {
 	ID      int64  `json:"id"`
 	Name    string `json:"name"`
 	Rarity  string `json:"rarity"`
+	IconKey string `json:"iconKey,omitempty"`
 	IconVec []byte `json:"iconVec,omitempty"`
 }
 
@@ -142,19 +148,21 @@ type MayhemRecognizerSlotState struct {
 
 // MayhemRecognizerStateEvent 子进程输出的选卡面板状态事件（§3.1 state）。
 type MayhemRecognizerStateEvent struct {
-	Type       string                      `json:"type"`
-	Seq        int64                       `json:"seq"`
-	Visible    bool                        `json:"visible"`
-	Trigger    string                      `json:"trigger"`
-	Round      int                         `json:"round"`
-	Rarity     string                      `json:"rarity"`
-	CardCount  int                         `json:"cardCount"`
-	GameRect   MayhemRecognizerRect        `json:"gameRect"`
-	DPIScale   float64                     `json:"dpiScale,omitempty"`
-	Foreground *bool                       `json:"foreground,omitempty"`
-	Slots      []MayhemRecognizerSlotState `json:"slots"`
-	ClearMs    int64                       `json:"clearMs"`
-	ReadyMs    int64                       `json:"readyMs"`
+	Type            string                      `json:"type"`
+	Seq             int64                       `json:"seq"`
+	Visible         bool                        `json:"visible"`
+	Trigger         string                      `json:"trigger"`
+	Page            string                      `json:"page,omitempty"`
+	ForceNativeHide bool                        `json:"forceNativeHide,omitempty"`
+	Round           int                         `json:"round"`
+	Rarity          string                      `json:"rarity"`
+	CardCount       int                         `json:"cardCount"`
+	GameRect        MayhemRecognizerRect        `json:"gameRect"`
+	DPIScale        float64                     `json:"dpiScale,omitempty"`
+	Foreground      *bool                       `json:"foreground,omitempty"`
+	Slots           []MayhemRecognizerSlotState `json:"slots"`
+	ClearMs         int64                       `json:"clearMs"`
+	ReadyMs         int64                       `json:"readyMs"`
 }
 
 // MayhemRecognizerDiagSlot 诊断日志中的单槽脱敏摘要（严禁写入截屏像素或长文本）。
@@ -423,7 +431,7 @@ func EncodeMayhemInitCatalogCommands(entries []MayhemCatalogEntry, titleCache []
 		chunk := make([]MayhemCatalogEntry, 0, 64)
 		est := 128
 		for i < len(entries) {
-			entryEst := 96 + len(entries[i].Name)*2 + (len(entries[i].IconVec)*4)/3
+			entryEst := 112 + len(entries[i].Name)*2 + len(entries[i].IconKey) + (len(entries[i].IconVec)*4)/3
 			if len(chunk) > 0 && est+entryEst > mayhemInitCatalogSoftLimit {
 				break
 			}

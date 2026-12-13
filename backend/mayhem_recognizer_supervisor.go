@@ -1136,7 +1136,7 @@ func (s *MayhemRecognizerSupervisor) handleSubprocessDiag(ev MayhemRecognizerDia
 	if eventName == "" {
 		return
 	}
-	if eventName == "mayhem_augment_round_observed" && !s.limiter.allowRoundDiag(now) {
+	if (eventName == "mayhem_augment_round_observed" || eventName == "mayhem_page_classified") && !s.limiter.allowRoundDiag(now) {
 		return
 	}
 	sanitized, ok := sanitizeMayhemDiagPayload(ev.Payload)
@@ -1794,8 +1794,9 @@ func (s *MayhemRecognizerSupervisor) buildMemoryCatalog(ctx context.Context) []M
 }
 
 // mergeLCUMayhemCatalog 将 LCU cherry-augments 合并到内置海斗词典：
-// 1) 严格过滤 ID < 1000 的斗魂竞技场（Arena）旧海克斯，防止制造同名冲突及吃光图标配额；
-// 2) 在 maxIconFetch 配额内优先为缺图标的海斗条目（含 3000+ 新增海斗海克斯）拉取图标向量。
+//  1. 严格过滤 ID < 1000 的斗魂竞技场（Arena）旧海克斯，防止制造同名冲突及吃光图标配额；
+//  2. 分两轮在 maxIconFetch 配额内拉取图标向量：第 1 轮优先补齐内置海斗词典已收录但缺图标的条目（如 3081 命运之武器），
+//     第 2 轮再为 LCU 新增海斗条目拉取图标，避免冷门/活动新条目抢光配额导致在池卡缺图。
 func mergeLCUMayhemCatalog(
 	bundled []MayhemCatalogEntry,
 	lcuAugs []gameplayAugment,
@@ -1808,31 +1809,30 @@ func mergeLCUMayhemCatalog(
 		indexByID[e.ID] = i
 	}
 	fetchedIcons := 0
+
+	// 第 1 轮：先更新内置已收录条目的缺失稀有度与缺失图标向量。
+	newAugs := make([]gameplayAugment, 0, len(lcuAugs))
 	for _, aug := range lcuAugs {
-		// 海斗海克斯 ID 全部 >= 1000；ID < 1000 属于斗魂竞技场，存在大量同名同图双胞胎，严禁混入。
-		if aug.ID < mayhemMinAugmentID || strings.TrimSpace(aug.Name) == "" {
+		// 海斗海克斯 ID 全部 >= 1000；ID < 1000 属于斗魂竞技场，存在大量同名同图双胞胎，严禁混入；
+		// 同时过滤名称命中属性锻造器/碎片的非海克斯条目，防止 LCU 资源更新污染词典。
+		if aug.ID < mayhemMinAugmentID || strings.TrimSpace(aug.Name) == "" || IsMayhemForgeTitleText(aug.Name) {
 			continue
 		}
 		idx, exists := indexByID[aug.ID]
 		if !exists {
-			entry := MayhemCatalogEntry{
-				ID:     aug.ID,
-				Name:   strings.TrimSpace(aug.Name),
-				Rarity: NormalizeMayhemRarity(aug.Rarity),
-			}
-			if fetchIcon != nil && fetchedIcons < maxIconFetch {
-				if vec, ok := fetchIcon(aug.IconPath, aug.FallbackIconPath); ok {
-					entry.IconVec = vec
-					fetchedIcons++
-				}
-			}
-			indexByID[aug.ID] = len(entries)
-			entries = append(entries, entry)
+			newAugs = append(newAugs, aug)
 			continue
 		}
 		if entries[idx].Rarity == MayhemRarityUnknown {
 			if norm := NormalizeMayhemRarity(aug.Rarity); norm != MayhemRarityUnknown {
 				entries[idx].Rarity = norm
+			}
+		}
+		if entries[idx].IconKey == "" {
+			if ik := normalizeMayhemIconKey(aug.IconPath); ik != "" {
+				entries[idx].IconKey = ik
+			} else if ik := normalizeMayhemIconKey(aug.FallbackIconPath); ik != "" {
+				entries[idx].IconKey = ik
 			}
 		}
 		if len(entries[idx].IconVec) == 0 && fetchIcon != nil && fetchedIcons < maxIconFetch {
@@ -1841,6 +1841,36 @@ func mergeLCUMayhemCatalog(
 				fetchedIcons++
 			}
 		}
+	}
+
+	// 第 2 轮：追加 LCU 新增海斗条目，并在剩余配额内拉取图标。
+	for _, aug := range newAugs {
+		if _, exists := indexByID[aug.ID]; exists {
+			continue
+		}
+		iconKey := normalizeMayhemIconKey(aug.IconPath)
+		if iconKey == "" {
+			iconKey = normalizeMayhemIconKey(aug.FallbackIconPath)
+		}
+		entry := MayhemCatalogEntry{
+			ID:      aug.ID,
+			Name:    strings.TrimSpace(aug.Name),
+			Rarity:  NormalizeMayhemRarity(aug.Rarity),
+			IconKey: iconKey,
+		}
+		if fetchIcon != nil && fetchedIcons < maxIconFetch {
+			if vec, ok := fetchIcon(aug.IconPath, aug.FallbackIconPath); ok {
+				entry.IconVec = vec
+				fetchedIcons++
+			}
+		}
+		// 若 LCU 新增条目有图标而内置海斗词典存在 16 位哈希键缺图条目（如 3081），
+		// 不应仅因 LCU 路径 basename 与 OPGG 哈希键文本不同就跳过复核；用 lcu: 前缀标记来源空间以供精确判断。
+		if len(entry.IconVec) > 0 && entry.IconKey != "" && !strings.HasPrefix(entry.IconKey, "bundled:") {
+			entry.IconKey = "lcu:" + entry.IconKey
+		}
+		indexByID[aug.ID] = len(entries)
+		entries = append(entries, entry)
 	}
 	return entries
 }

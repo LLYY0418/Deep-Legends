@@ -934,15 +934,13 @@ func TestR327T29Rework5D10EndToEndEngineToHubBatch(t *testing.T) {
 		t.Fatalf("e2e collapse+expand drifted: ok=%v round=%d cards=%+v", ok, mExpand.Round, mExpand.Cards)
 	}
 
-	// 3. 卡组可见时单槽重随槽 2（1103 -> 1203）：轮次不变 1，仅槽 2 变化并接管推荐。
+	// 3. 卡组可见时单槽重随槽 2（1103 -> 1203）：R328 D17 已硬锁槽遇单帧烟雾不回退 loading，新卡停稳后原子切换并接管推荐，轮次不变 1。
 	smokeView := r327BuildCardsPanelFrame(rect, MayhemRarityGold, []int64{1101, 1102, 91099}, iconMap, nil)
 	rerollView := r327BuildCardsPanelFrame(rect, MayhemRarityGold, []int64{1101, 1102, 1203}, iconMap, nil)
 	step(smokeView, t0.Add(1400*time.Millisecond))
-	mRRLoad, ok := r327DrainLastInGameMsg(t, sub)
-	if !ok || mRRLoad.Round != 1 || mRRLoad.Cards[2].Status != MayhemSlotStatusLoading {
-		t.Fatalf("e2e reroll loading mismatch: ok=%v msg=%+v", ok, mRRLoad)
+	if mRRLoad, ok := r327DrainLastInGameMsg(t, sub); ok {
+		t.Fatalf("D17: hard-locked slot 2 must not emit loading fallback on single smoke frame: %+v", mRRLoad)
 	}
-	assertNoCardRecommended(t, "e2e-reroll-load", mRRLoad.Cards)
 
 	ocr.setLayoutAndTexts(lay3, map[int]string{0: "旧卡甲", 1: "旧卡乙", 2: "重随丙"})
 	step(rerollView, t0.Add(1480*time.Millisecond))

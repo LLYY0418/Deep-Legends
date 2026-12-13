@@ -54,10 +54,11 @@ func TestProOPGGRealRecordsExactChampion(t *testing.T) {
 		return proOPGGReply(wireRows), nil
 	})}
 	scope := proRuneScope{proRuneLeague{"96", "Worlds", false}, "741", rows[0].Game.BeginAt}
+	var budgetHit bool
 	var err error
-	rows, err = p.opggLeagueBuilds(t.Context(), 103, scope, proRunePeriod{}, proOPGGNow())
-	if err != nil {
-		t.Fatal(err)
+	rows, budgetHit, err = p.opggLeagueBuilds(t.Context(), 103, scope, proRunePeriod{}, proOPGGNow())
+	if err != nil || budgetHit {
+		t.Fatal(err, budgetHit)
 	}
 	configs, games, failed := proOPGGRecommendations(rows, 103, "mid", "阿狸", proOPGGNow(), proOPGGNow(), false)
 	if len(configs) != 3 || games != 3 || failed != 0 {
@@ -98,9 +99,10 @@ func TestProOPGGAnonymousTransportAndBoundaries(t *testing.T) {
 	origin, _ := url.Parse("https://" + esportsOPGGHost)
 	jar.SetCookies(origin, []*http.Cookie{{Name: "private", Value: "forbidden"}})
 	mode := "ok"
-	calls := 0
+	// 使用 atomic.Int32 统计回调次数，满足并发捕获静态护栏。
+	var calls atomic.Int32
 	p.provider.client = &http.Client{Jar: jar, Transport: championRoundTripFunc(func(r *http.Request) (*http.Response, error) {
-		calls++
+		calls.Add(1)
 		if r.URL.String() != "https://esports.op.gg/matches/graphql/__query__ListBuilds" || r.Method != "POST" {
 			t.Fatal("wrong route", r.URL, r.Method)
 		}
@@ -129,17 +131,17 @@ func TestProOPGGAnonymousTransportAndBoundaries(t *testing.T) {
 	}
 	for _, m := range []string{"redirect", "oversized", "graphql"} {
 		mode = m
-		before := calls
+		before := calls.Load()
 		if _, err := p.fetchOPGGBuilds(t.Context(), 103, "96", 0, proOPGGPageSize); err == nil {
 			t.Fatal("unsafe response accepted", m)
 		}
-		if calls != before+1 {
+		if calls.Load() != before+1 {
 			t.Fatal("redirect followed")
 		}
 	}
 	p.provider.featureGates.apply(map[string]bool{featureGateOPGG: false})
-	before := calls
-	if _, err := p.fetchOPGGBuilds(t.Context(), 103, "96", 0, proOPGGPageSize); err == nil || calls != before {
+	before := calls.Load()
+	if _, err := p.fetchOPGGBuilds(t.Context(), 103, "96", 0, proOPGGPageSize); err == nil || calls.Load() != before {
 		t.Fatal("disabled source sent request")
 	}
 	if featureGateForChampionHost(esportsOPGGHost) != featureGateOPGG || !allowedChampionHost(esportsOPGGHost) || systemProxyTargets()[esportsOPGGHost] != "https://esports.op.gg/" {
@@ -257,17 +259,18 @@ func TestProOPGGEmptySuccessDoesNotStartOfficialFallback(t *testing.T) {
 func TestProOPGGPaginationStopsAtOlderSerieAndRejectsDisorder(t *testing.T) {
 	p := newProRuneProvider(proTestProvider(), nil, nil)
 	row := proOPGGFixture(t)[0]
-	calls := 0
+	// 使用 atomic.Int32 统计分页请求次数，满足并发捕获静态护栏。
+	var calls atomic.Int32
 	disorder := false
 	p.provider.client = &http.Client{Transport: championRoundTripFunc(func(*http.Request) (*http.Response, error) {
-		calls++
+		call := calls.Add(1)
 		if disorder {
 			a, b := row, row
 			a.Game.BeginAt = proOPGGNow().Add(-time.Hour)
 			b.Game.BeginAt = proOPGGNow()
 			return proOPGGReply([]proOPGGBuild{a, b}), nil
 		}
-		if calls == 1 {
+		if call == 1 {
 			rows := make([]proOPGGBuild, proOPGGPageSize)
 			for i := range rows {
 				rows[i] = row
@@ -280,12 +283,12 @@ func TestProOPGGPaginationStopsAtOlderSerieAndRejectsDisorder(t *testing.T) {
 		old.Game.Match.Tournament.Serie.ID = "700"
 		return proOPGGReply([]proOPGGBuild{old}), nil
 	})}
-	rows, err := p.opggLeagueBuilds(t.Context(), 103, proRuneScope{proRuneLeague{"96", "Worlds", false}, "741", row.Game.BeginAt}, proRunePeriod{}, proOPGGNow())
-	if err != nil || calls != 2 || len(rows) != 100 {
-		t.Fatal("pagination/serie", len(rows), calls, err)
+	rows, budgetHit, err := p.opggLeagueBuilds(t.Context(), 103, proRuneScope{proRuneLeague{"96", "Worlds", false}, "741", row.Game.BeginAt}, proRunePeriod{}, proOPGGNow())
+	if err != nil || budgetHit || calls.Load() != 2 || len(rows) != 100 {
+		t.Fatal("pagination/serie", len(rows), calls.Load(), budgetHit, err)
 	}
 	disorder = true
-	if _, err = p.opggLeagueBuilds(t.Context(), 103, proRuneScope{proRuneLeague{"96", "Worlds", false}, "741", row.Game.BeginAt}, proRunePeriod{}, proOPGGNow()); err == nil {
+	if _, _, err = p.opggLeagueBuilds(t.Context(), 103, proRuneScope{proRuneLeague{"96", "Worlds", false}, "741", row.Game.BeginAt}, proRunePeriod{}, proOPGGNow()); err == nil {
 		t.Fatal("unordered feed could silently truncate recent matches")
 	}
 }

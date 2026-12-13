@@ -129,6 +129,10 @@ type MayhemCardSubRegions struct {
 	TitleX1          float64
 	TitleY0          float64
 	TitleY1          float64
+	SubTagX0         float64 // 标题下方小标签区（如海克斯「功能/综合」或锻造器「属性锻造器」）
+	SubTagX1         float64
+	SubTagY0         float64
+	SubTagY1         float64
 	BorderBodyTopY0  float64 // 顶框金属实体主体（避开最上 1-2px 悬停过曝线）
 	BorderBodyTopY1  float64
 	BorderSideInset0 float64 // 侧框采样内缩起点
@@ -206,6 +210,10 @@ func DefaultMayhemGeometryTable() MayhemGeometryTable {
 			TitleX1:          0.9323,
 			TitleY0:          0.4424,
 			TitleY1:          0.5086,
+			SubTagX0:         0.12,
+			SubTagX1:         0.88,
+			SubTagY0:         0.508,
+			SubTagY1:         0.558,
 			BorderBodyTopY0:  0.018,
 			BorderBodyTopY1:  0.032,
 			BorderSideInset0: 0.018,
@@ -243,6 +251,7 @@ type MayhemCardLayout struct {
 	BorderSampleR   image.Rectangle
 	IconRect        image.Rectangle
 	TitleRect       image.Rectangle
+	SubTagRect      image.Rectangle // 标题下方小标签 ROI（用于区分属性锻造器标签与海克斯分类标签）
 }
 
 // MayhemPanelLayout 为某一槽数（3 或 4）下完整的选卡面板几何布局。
@@ -277,6 +286,13 @@ func ComputeMayhemLayout(gameRect MayhemRecognizerRect, cardCount int, dpiScale 
 	}
 	prof := cfg.SelectProfile(gameRect.W, gameRect.H)
 	sub := cfg.SubRegions
+	if sub.SubTagY1 <= sub.SubTagY0 || sub.SubTagX1 <= sub.SubTagX0 {
+		// 兼容外部构造的自定义 MayhemGeometryTable 未显式填写 SubTag 参数的场景。
+		sub.SubTagX0 = 0.12
+		sub.SubTagX1 = 0.88
+		sub.SubTagY0 = 0.508
+		sub.SubTagY1 = 0.558
+	}
 
 	wRef := float64(gameRect.H) * 16.0 / 9.0
 	cardW := prof.CardWidthRef * wRef
@@ -342,6 +358,7 @@ func ComputeMayhemLayout(gameRect MayhemRecognizerRect, cardCount int, dpiScale 
 			BorderSampleR:   relRect(1.0-sub.BorderSideInset1, sub.BorderSideY0, 1.0-sub.BorderSideInset0, sub.BorderSideY1),
 			IconRect:        relRect(sub.IconX0, sub.IconY0, sub.IconX1, sub.IconY1),
 			TitleRect:       relRect(sub.TitleX0, sub.TitleY0, sub.TitleX1, sub.TitleY1),
+			SubTagRect:      relRect(sub.SubTagX0, sub.SubTagY0, sub.SubTagX1, sub.SubTagY1),
 		}
 		for sIdx, seg := range sub.TopSegmentsX {
 			slot.TopSegmentRects[sIdx] = relRect(seg[0], sub.TopBorderY0, seg[1], sub.TopBorderY1)
@@ -355,9 +372,12 @@ func ComputeMayhemLayout(gameRect MayhemRecognizerRect, cardCount int, dpiScale 
 	groupBottom := layout.Slots[0].CardRect.Max.Y
 	layout.GroupRect = image.Rect(groupLeft, groupTop, groupRight, groupBottom).Intersect(clientBounds)
 
-	// 供小区域截屏的最小包围带（仅覆盖外部参照带、顶边框、图标、安全暗带与标题条，严切在描述区之上）。
+	// 供小区域截屏的最小包围带（覆盖外部参照带、顶边框、图标、安全暗带、标题条与下方小标签，严切在描述/属性区之上）。
 	capTop := layout.Slots[0].AboveBgRect.Min.Y
 	capBottom := layout.Slots[0].TitleRect.Max.Y
+	if layout.Slots[0].SubTagRect.Max.Y > capBottom {
+		capBottom = layout.Slots[0].SubTagRect.Max.Y
+	}
 	capPadX := mayhemMaxInt(4, mayhemRoundInt(0.01*float64(gameRect.W)))
 	layout.CaptureBand = image.Rect(groupLeft-capPadX, capTop, groupRight+capPadX, capBottom).Intersect(clientBounds)
 
