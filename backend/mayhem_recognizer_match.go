@@ -184,6 +184,44 @@ func ExtractMayhemIconVectorFromImage(img image.Image) [mayhemIconVecLen]uint8 {
 	return out
 }
 
+// normalizeMayhemIconKey 将内置 OPGG 图标 URL 或 LCU IconPath 规范化为统一的图标资源键（小写去扩展名与 _large/_small 后缀）。
+func normalizeMayhemIconKey(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if q := strings.IndexByte(s, '?'); q >= 0 {
+		s = s[:q]
+	}
+	if h := strings.IndexByte(s, '#'); h >= 0 {
+		s = s[:h]
+	}
+	s = strings.ReplaceAll(s, "\\", "/")
+	if idx := strings.LastIndexByte(s, '/'); idx >= 0 {
+		s = s[idx+1:]
+	}
+	s = strings.ToLower(strings.TrimSpace(s))
+	if dot := strings.LastIndexByte(s, '.'); dot > 0 {
+		s = s[:dot]
+	}
+	s = strings.TrimSuffix(s, "_large")
+	s = strings.TrimSuffix(s, "_small")
+	return strings.TrimSpace(s)
+}
+
+func isHex16IconKey(key string) bool {
+	if len(key) != 16 {
+		return false
+	}
+	for i := 0; i < 16; i++ {
+		c := key[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
 var cachedBundledMayhemCatalog = sync.OnceValue(func() []MayhemCatalogEntry {
 	mayhemSnap := readCurrentMayhem()
 	bundled := readBundledAugments()
@@ -208,9 +246,10 @@ var cachedBundledMayhemCatalog = sync.OnceValue(func() []MayhemCatalogEntry {
 			}
 		}
 		entry := MayhemCatalogEntry{
-			ID:     id,
-			Name:   strings.TrimSpace(item.Name),
-			Rarity: rarity,
+			ID:      id,
+			Name:    strings.TrimSpace(item.Name),
+			Rarity:  rarity,
+			IconKey: normalizeMayhemIconKey(item.LargeIcon),
 		}
 		if span, ok := bundled.icons[id]; ok && span.Offset >= 0 && span.Length > 0 && span.Offset+span.Length <= len(bundled.data) {
 			if img, _, err := image.Decode(bytes.NewReader(bundled.data[span.Offset : span.Offset+span.Length])); err == nil {
@@ -242,6 +281,8 @@ type mayhemPreparedTemplate struct {
 	normName      string
 	normRunes     []rune
 	rarity        string
+	iconKey       string
+	isLCUOrigin   bool
 	hasIcon       bool
 	intensityUnit [mayhemIconVecLen]float32
 	gradientUnit  [mayhemIconVecLen]float32
@@ -257,10 +298,14 @@ type MayhemMatchCandidate struct {
 
 // MayhemIconMatchResult 描述单槽图标特征比对的结果与碰撞候选集。
 type MayhemIconMatchResult struct {
-	Unique     bool
-	Best       MayhemMatchCandidate
-	Margin     float64
-	Candidates []MayhemMatchCandidate
+	Unique            bool
+	FullPoolUnique    bool    // 全池校验通过且不存在与该候选图标可能混淆的缺图条目，满足 D17 直接硬锁条件
+	FullPoolRawUnique bool    // 全池模板本身唯一高分（即使存在可能混淆的缺图条目，也允许先 SoftLock 即时出卡再异步复核）
+	FullPoolBestScore float64 // 全池最高图标匹配分（用于区分真实海克斯卡碰撞与设置面板/黑屏遮挡）
+	FullPoolMargin    float64 // 全池 Top1 与 Top2 的得分差
+	Best              MayhemMatchCandidate
+	Margin            float64
+	Candidates        []MayhemMatchCandidate
 }
 
 // MayhemMatchConfig 控制图标唯一性、标题缓存与 OCR 融合门槛。
@@ -300,10 +345,17 @@ func DefaultMayhemMatchConfig() MayhemMatchConfig {
 // MayhemCatalogMatcher 管理海克斯词典、预计算图标单位向量与三层融合比对。
 // 所有导出方法并发安全（由 mu 保护词典读写，cfg 构造后不可变），支持命令协程热重载与帧协程并发比对。
 type MayhemCatalogMatcher struct {
-	mu        sync.RWMutex
-	cfg       MayhemMatchConfig
-	templates []mayhemPreparedTemplate
-	byID      map[int64]int
+	mu                        sync.RWMutex
+	cfg                       MayhemMatchConfig
+	templates                 []mayhemPreparedTemplate
+	byID                      map[int64]int
+	missingIconByRarity       map[string]bool // 各稀有度下是否存在缺图标模板的海斗条目（ID >= 1000）
+	missingUnknownKeyByRarity map[string]bool // 各稀有度下是否存在无 iconKey 的缺图条目（无法按图标键排除混淆）
+	missingHexKeyByRarity     map[string]bool // 各稀有度下是否存在 16 位哈希 iconKey 的内置缺图条目（如 3081）
+	missingIconKeys           map[string]bool // 缺图标条目的规范化 iconKey 集合（用于精准识别同图混淆候选）
+	anyMissingIcon            bool
+	anyMissingUnknownKey      bool
+	anyMissingHexKey          bool
 }
 
 // NewMayhemCatalogMatcher 基于初始词典构造匹配器。
@@ -329,12 +381,20 @@ func (m *MayhemCatalogMatcher) LoadCatalog(entries []MayhemCatalogEntry, replace
 			continue
 		}
 		norm := NormalizeMayhemAugmentName(e.Name)
+		rawIconKey := strings.TrimSpace(e.IconKey)
+		isLCUOrigin := false
+		if strings.HasPrefix(rawIconKey, "lcu:") {
+			isLCUOrigin = true
+			rawIconKey = strings.TrimPrefix(rawIconKey, "lcu:")
+		}
 		tpl := mayhemPreparedTemplate{
-			id:        e.ID,
-			name:      strings.TrimSpace(e.Name),
-			normName:  norm,
-			normRunes: []rune(norm),
-			rarity:    NormalizeMayhemRarity(e.Rarity),
+			id:          e.ID,
+			name:        strings.TrimSpace(e.Name),
+			normName:    norm,
+			normRunes:   []rune(norm),
+			rarity:      NormalizeMayhemRarity(e.Rarity),
+			iconKey:     normalizeMayhemIconKey(rawIconKey),
+			isLCUOrigin: isLCUOrigin,
 		}
 		if len(e.IconVec) == mayhemIconVecLen {
 			var arr [mayhemIconVecLen]uint8
@@ -358,6 +418,102 @@ func (m *MayhemCatalogMatcher) LoadCatalog(entries []MayhemCatalogEntry, replace
 			m.templates = append(m.templates, tpl)
 		}
 	}
+	m.rebuildMissingIconFlagsLocked()
+}
+
+func (m *MayhemCatalogMatcher) rebuildMissingIconFlagsLocked() {
+	if m.missingIconByRarity == nil {
+		m.missingIconByRarity = make(map[string]bool, 4)
+	} else {
+		clear(m.missingIconByRarity)
+	}
+	if m.missingUnknownKeyByRarity == nil {
+		m.missingUnknownKeyByRarity = make(map[string]bool, 4)
+	} else {
+		clear(m.missingUnknownKeyByRarity)
+	}
+	if m.missingHexKeyByRarity == nil {
+		m.missingHexKeyByRarity = make(map[string]bool, 4)
+	} else {
+		clear(m.missingHexKeyByRarity)
+	}
+	if m.missingIconKeys == nil {
+		m.missingIconKeys = make(map[string]bool, 48)
+	} else {
+		clear(m.missingIconKeys)
+	}
+	m.anyMissingIcon = false
+	m.anyMissingUnknownKey = false
+	m.anyMissingHexKey = false
+	for i := range m.templates {
+		tpl := &m.templates[i]
+		if tpl.id < mayhemMinAugmentID || tpl.hasIcon {
+			continue
+		}
+		m.anyMissingIcon = true
+		m.missingIconByRarity[tpl.rarity] = true
+		if tpl.iconKey == "" {
+			m.anyMissingUnknownKey = true
+			m.missingUnknownKeyByRarity[tpl.rarity] = true
+		} else {
+			m.missingIconKeys[tpl.iconKey] = true
+			if isHex16IconKey(tpl.iconKey) {
+				m.anyMissingHexKey = true
+				m.missingHexKeyByRarity[tpl.rarity] = true
+			}
+		}
+	}
+}
+
+func (m *MayhemCatalogMatcher) hasMissingIconForRarityLocked(rarity string) bool {
+	if rarity == MayhemRarityUnknown {
+		return m.anyMissingIcon
+	}
+	return m.missingIconByRarity[rarity] || m.missingIconByRarity[MayhemRarityUnknown]
+}
+
+func (m *MayhemCatalogMatcher) hasMissingUnknownKeyForRarityLocked(rarity string) bool {
+	if rarity == MayhemRarityUnknown {
+		return m.anyMissingUnknownKey
+	}
+	return m.missingUnknownKeyByRarity[rarity] || m.missingUnknownKeyByRarity[MayhemRarityUnknown]
+}
+
+func (m *MayhemCatalogMatcher) hasMissingHexKeyForRarityLocked(rarity string) bool {
+	if rarity == MayhemRarityUnknown {
+		return m.anyMissingHexKey
+	}
+	return m.missingHexKeyByRarity[rarity] || m.missingHexKeyByRarity[MayhemRarityUnknown]
+}
+
+// mayCollideWithMissingIconLocked 判断候选有图模板是否可能与词典中某个缺图条目共享同一图标：
+//   - 若词典无缺图条目，直接返回 false；
+//   - 若目标稀有度存在无 iconKey 的未知缺图条目，保守返回 true；
+//   - 若候选条目自身无 iconKey（如手工注入或无路径 LCU 新增条目 1391），同稀有度存在任意缺图即返回 true；
+//   - 若候选条目来自 LCU 动态新增（lcu: 前缀），除精确同键外若同稀有度存在哈希键缺图条目（如 3081）亦返回 true；
+//   - 若候选条目为内置具名图标（如 1054/1048/1011/1326/2116），仅当其 iconKey 与某缺图条目同键（如 2009 与缺图 3055 同为 zealot）才返回 true。
+func (m *MayhemCatalogMatcher) mayCollideWithMissingIconLocked(candidateID int64, queryRarity string) bool {
+	if !m.anyMissingIcon {
+		return false
+	}
+	idx, ok := m.byID[candidateID]
+	if !ok {
+		return m.hasMissingIconForRarityLocked(queryRarity)
+	}
+	tpl := &m.templates[idx]
+	if m.hasMissingUnknownKeyForRarityLocked(queryRarity) || (tpl.rarity != queryRarity && m.hasMissingUnknownKeyForRarityLocked(tpl.rarity)) {
+		return true
+	}
+	if tpl.iconKey == "" {
+		return m.hasMissingIconForRarityLocked(queryRarity) || m.hasMissingIconForRarityLocked(tpl.rarity)
+	}
+	if m.missingIconKeys[tpl.iconKey] {
+		return true
+	}
+	if tpl.isLCUOrigin {
+		return m.hasMissingHexKeyForRarityLocked(queryRarity) || m.hasMissingHexKeyForRarityLocked(tpl.rarity)
+	}
+	return false
 }
 
 // TemplateCount 返回当前已加载带图标特征的模板数量。
@@ -456,7 +612,7 @@ func dot256Float32(a, b *[mayhemIconVecLen]float32) float64 {
 	return float64(sum)
 }
 
-// MatchIcon 按稀有度优先缩小范围，执行强度+梯度融合 ZNCC 比对，输出是否唯一锁定或碰撞候选集。
+// MatchIcon 对完整模板池校验图标唯一性并结合稀有度筛选，杜绝因边框稀有度误判或子池过滤制造假唯一。
 func (m *MayhemCatalogMatcher) MatchIcon(vec [mayhemIconVecLen]uint8, rarity string) MayhemIconMatchResult {
 	iUnit, gUnit, ok := prepareMayhemIconUnitVectors(vec)
 	if !ok {
@@ -469,16 +625,84 @@ func (m *MayhemCatalogMatcher) MatchIcon(vec [mayhemIconVecLen]uint8, rarity str
 	if len(m.templates) == 0 {
 		return MayhemIconMatchResult{}
 	}
-	res := m.matchIconPool(&iUnit, &gUnit, rarity)
-	// 若按稀有度过滤未能命中高分（例如边框稀有度误判或未知），退回全池搜索并标记非高置信唯一。
-	if rarity != MayhemRarityUnknown && res.Best.Score < m.cfg.IconCandidateMin {
-		fallback := m.matchIconPool(&iUnit, &gUnit, MayhemRarityUnknown)
-		if fallback.Best.Score > res.Best.Score+0.05 {
-			fallback.Unique = false // 跨稀有度回退不直接单凭图标锁死，需经指纹/OCR 复核
-			return fallback
-		}
+
+	// 始终先对完整模板池求最优与差值，确保任何子池结果都要接受全池校验。
+	fullRes := m.matchIconPool(&iUnit, &gUnit, MayhemRarityUnknown)
+	fullRes.FullPoolMargin = fullRes.Margin
+	fullRes.FullPoolBestScore = fullRes.Best.Score
+	if rarity == MayhemRarityUnknown {
+		fullRes.FullPoolRawUnique = fullRes.Unique
+		fullRes.FullPoolUnique = fullRes.Unique && !m.mayCollideWithMissingIconLocked(fullRes.Best.AugmentID, MayhemRarityUnknown)
+		return fullRes
 	}
-	return res
+
+	subRes := m.matchIconPool(&iUnit, &gUnit, rarity)
+	subRes.FullPoolMargin = fullRes.Margin
+	subRes.FullPoolBestScore = fullRes.Best.Score
+
+	// 1. 全池冲突拦截：若完整模板池中存在另一稀有度的模板得分高于当前稀有度子池最优项，
+	//    说明边框稀有度可能误判或图标跨稀有度强撞（如棱彩卡误判 silver 撞上白银 1204/1007/1069），
+	//    严禁在错池内锁死，直接清掉唯一标记并交由标题缓存/OCR 裁决。
+	if fullRes.Best.AugmentID > 0 &&
+		fullRes.Best.AugmentID != subRes.Best.AugmentID &&
+		fullRes.Best.Score > subRes.Best.Score+0.002 {
+		fullRes.Unique = false
+		fullRes.FullPoolRawUnique = false
+		fullRes.FullPoolUnique = false
+		fullRes.Candidates = mergeMayhemIconCandidates(fullRes.Candidates, subRes.Candidates)
+		return fullRes
+	}
+
+	// 2. 若按稀有度过滤整体得分偏低而全池更高，退回全池候选并取消唯一标记。
+	if subRes.Best.Score < m.cfg.IconCandidateMin && fullRes.Best.Score > subRes.Best.Score+0.05 {
+		fullRes.Unique = false
+		fullRes.FullPoolRawUnique = false
+		fullRes.FullPoolUnique = false
+		return fullRes
+	}
+
+	// 3. 若全池存在几乎同分（差值 < 0.002）的其他卡，认为图标高度碰撞，取消唯一标记转走 OCR。
+	if subRes.Unique && fullRes.Margin < 0.002 && fullRes.Best.Score >= m.cfg.IconUniqueMinScore {
+		subRes.Unique = false
+		subRes.FullPoolRawUnique = false
+		subRes.FullPoolUnique = false
+		subRes.Candidates = mergeMayhemIconCandidates(fullRes.Candidates, subRes.Candidates)
+		return subRes
+	}
+
+	// 4. 当本稀有度子池唯一达标（Score>=0.85, Margin>=0.032）、全池最优 ID 一致且全池仍清晰领先（Margin>=0.015 排除跨稀有度同图双胞胎），
+	//    且不存在与该候选图标可能混淆的缺图条目时，标记 FullPoolUnique=true 允许直接零 OCR 硬锁；
+	//    若仅 FullPoolRawUnique=true（存在可能混淆的缺图条目），允许按单帧预算先 SoftLock 即时出卡再单槽异步 OCR 复核。
+	const fullPoolClearMargin = 0.015
+	rawFullUnique := subRes.Unique &&
+		subRes.Best.AugmentID == fullRes.Best.AugmentID &&
+		(fullRes.Unique || fullRes.Margin >= fullPoolClearMargin)
+	subRes.FullPoolRawUnique = rawFullUnique
+	subRes.FullPoolUnique = rawFullUnique && !m.mayCollideWithMissingIconLocked(subRes.Best.AugmentID, rarity)
+	return subRes
+}
+
+func mergeMayhemIconCandidates(a, b []MayhemMatchCandidate) []MayhemMatchCandidate {
+	if len(b) == 0 {
+		return a
+	}
+	seen := make(map[int64]bool, len(a)+len(b))
+	out := make([]MayhemMatchCandidate, 0, len(a)+len(b))
+	for _, c := range a {
+		if c.AugmentID <= 0 || seen[c.AugmentID] {
+			continue
+		}
+		seen[c.AugmentID] = true
+		out = append(out, c)
+	}
+	for _, c := range b {
+		if c.AugmentID <= 0 || seen[c.AugmentID] {
+			continue
+		}
+		seen[c.AugmentID] = true
+		out = append(out, c)
+	}
+	return out
 }
 
 func (m *MayhemCatalogMatcher) matchIconPool(iUnit, gUnit *[mayhemIconVecLen]float32, rarity string) MayhemIconMatchResult {
@@ -1277,16 +1501,20 @@ func (m *MayhemCatalogMatcher) MatchOCRText(
 
 // MayhemSlotRecognitionResult 汇总单张卡片融合识别结果。
 type MayhemSlotRecognitionResult struct {
-	Status            string
-	AugmentID         int64
-	Method            string
-	Confidence        float64
-	TooltipBlocked    bool
-	TitleFP           MayhemTitleFingerprint
-	LearnedTitleCache *MayhemTitleCacheEntry // 本次 OCR 高置信命中新学到的标题指纹条目，供回传主后端落盘
-	OCRCalls          int                    // 本次识别实际触发的 OCR 调用次数（原图 + 二值化）
-	BinarizedCalled   bool                   // 本次识别是否实际调用了白底黑字二值化 OCR（用于单帧预算控制）
-	BinarizedTried    bool                   // 本次识别是否已完成一次无报错的二值化 OCR（超时或报错时保持 false）
+	Status                string
+	AugmentID             int64
+	Method                string
+	Confidence            float64
+	TooltipBlocked        bool
+	TitleFP               MayhemTitleFingerprint
+	LearnedTitleCache     *MayhemTitleCacheEntry // 本次 OCR 高置信命中新学到的标题指纹条目，供回传主后端落盘
+	OCRCalls              int                    // 本次识别实际触发的 OCR 调用次数（原图 + 二值化）
+	BinarizedCalled       bool                   // 本次识别是否实际调用了白底黑字二值化 OCR（用于单帧预算控制）
+	BinarizedTried        bool                   // 本次识别是否已完成一次无报错的二值化 OCR（超时或报错时保持 false）
+	IconFullPoolUnique    bool                   // 图标匹配满足全池唯一且无可能混淆的缺图条目（D17 直接硬锁判据）
+	IconFullPoolRawUnique bool                   // 图标匹配在全池有图模板中唯一达标（存在缺图混淆风险时先 SoftLock 再异步复核）
+	IconBestScore         float64                // 全池最高图标匹配分（用于判断偏离槽内是否为真实海克斯卡）
+	IconFullPoolMargin    float64                // 图标匹配的全池 Top1-Top2 差值
 }
 
 // mayhemOCRStrategy 控制 RecognizeSlot 在第 3 层 OCR 阶段的调用模式，避免静止帧重试与多槽并发失败时单帧叠加过多 OCR 耗时。
@@ -1331,11 +1559,15 @@ func (m *MayhemCatalogMatcher) recognizeSlotWithOCRStrategy(
 	var iconRes MayhemIconMatchResult
 	if vec, ok := ExtractMayhemIconVector(view, slot.IconRect); ok {
 		iconRes = m.MatchIcon(vec, rarity)
+		res.IconBestScore = iconRes.FullPoolBestScore
+		res.IconFullPoolMargin = iconRes.FullPoolMargin
 		if iconRes.Unique {
 			res.Status = MayhemSlotStatusReady
 			res.AugmentID = iconRes.Best.AugmentID
 			res.Method = MayhemMethodIcon
 			res.Confidence = roundConfidence(clamp01(iconRes.Best.Score))
+			res.IconFullPoolUnique = iconRes.FullPoolUnique
+			res.IconFullPoolRawUnique = iconRes.FullPoolRawUnique
 			if !tooltipBlocked {
 				res.TitleFP = ComputeMayhemTitleFingerprint(view, slot.TitleRect)
 			}
@@ -1485,6 +1717,149 @@ func (m *MayhemCatalogMatcher) recognizeSlotWithOCRStrategy(
 	}
 
 	// 所有层级均未达标：明确降级为 unknown，绝不猜测或沿用旧海克斯。
+	return res
+}
+
+// recognizeSlotByTitleOnly 跳过图标单锁路径，直接使用严格标题指纹缓存与全词典 OCR 复核卡片真实 ID。
+// 用于：1) D17 软锁（仅子池唯一或同稀有度存在缺图标条目如 3081）升级硬锁前的标题校验；
+// 2) 同组出现重复 ID 时强制走 OCR 破除碰撞；支持 excludeIDs 排除同组已硬锁占用的 ID。
+func (m *MayhemCatalogMatcher) recognizeSlotByTitleOnly(
+	view MayhemPixelView,
+	slot MayhemCardLayout,
+	rarity string,
+	tooltipBlocked bool,
+	cache *MayhemTitleCache,
+	ocr MayhemTitleOCR,
+	ocrStrategy mayhemOCRStrategy,
+	softCandidateID int64,
+	excludeIDs []int64,
+) MayhemSlotRecognitionResult {
+	var res MayhemSlotRecognitionResult
+	res.Status = MayhemSlotStatusUnknown
+	res.Method = MayhemMethodUnknown
+	res.TooltipBlocked = tooltipBlocked
+	if tooltipBlocked {
+		return res
+	}
+	isExcluded := func(id int64) bool {
+		for _, ex := range excludeIDs {
+			if ex == id {
+				return true
+			}
+		}
+		return false
+	}
+
+	fp := ComputeMayhemTitleFingerprint(view, slot.TitleRect)
+	res.TitleFP = fp
+
+	// 1. 优先查严格标题指纹缓存（<0.1ms，零 OCR 开销），确保已学过的卡零重复 OCR。
+	if cache != nil && fp.Valid {
+		strictHamming := mayhemMinInt(16, m.cfg.TitleCacheMaxHamming)
+		strictAspect := mayhemMinInt(2, m.cfg.TitleCacheMaxAspectD)
+		if id, conf, hit := cache.Lookup(fp, rarity, nil, strictHamming, strictAspect); hit && id >= mayhemMinAugmentID && !isExcluded(id) {
+			res.Status = MayhemSlotStatusReady
+			res.AugmentID = id
+			res.Method = MayhemMethodCache
+			res.Confidence = roundConfidence(conf)
+			return res
+		}
+	}
+
+	if ocr == nil || !ocr.Available() {
+		return res
+	}
+
+	tryOCR := func(ocrOut MayhemOCRResult, err error) bool {
+		if err != nil || strings.TrimSpace(ocrOut.Text) == "" {
+			return false
+		}
+		cand, margin, textSim := m.MatchOCRText(ocrOut.Text, rarity, nil)
+		if cand.AugmentID < mayhemMinAugmentID || isExcluded(cand.AugmentID) {
+			return false
+		}
+		ocrConf := ocrOut.Confidence
+		if ocrConf <= 0 || ocrConf > 1 {
+			ocrConf = 1.0
+		}
+		var qualified bool
+		if softCandidateID >= mayhemMinAugmentID && cand.AugmentID == softCandidateID {
+			// 与软锁候选一致时采用候选集门槛确认，即可安全转硬锁。
+			qualified = textSim >= m.cfg.OCRCandidateMinSim && (margin >= m.cfg.OCRMinMargin || textSim >= 0.85)
+		} else {
+			qualified = textSim >= m.cfg.OCRGlobalMinSim && (margin >= m.cfg.OCRMinMargin || textSim >= 0.92)
+		}
+		if !qualified {
+			return false
+		}
+		finalConf := clamp01(cand.Score * (0.75 + 0.25*ocrConf))
+		res.Status = MayhemSlotStatusReady
+		res.AugmentID = cand.AugmentID
+		res.Method = MayhemMethodOCR
+		res.Confidence = roundConfidence(finalConf)
+		if fp.Valid {
+			normRarity := NormalizeMayhemRarity(rarity)
+			if textSim >= m.cfg.TitleCacheWriteMin {
+				if cache != nil {
+					cache.Put(fp, cand.AugmentID, normRarity)
+				}
+				entry := MayhemTitleCacheEntry{
+					Fingerprint: fp.Hex(),
+					AspectQ:     fp.AspectQ,
+					AugmentID:   cand.AugmentID,
+					Rarity:      normRarity,
+				}
+				res.LearnedTitleCache = &entry
+			} else if cache != nil {
+				cache.PutSession(fp, cand.AugmentID, normRarity)
+			}
+		}
+		return true
+	}
+
+	switch ocrStrategy {
+	case mayhemOCRStrategyBinarizedOnly:
+		if binOCR, ok := ocr.(MayhemBinarizedTitleOCR); ok {
+			res.OCRCalls++
+			res.BinarizedCalled = true
+			binOut, binErr := binOCR.RecognizeTitleBinarized(view, slot.TitleRect)
+			if binErr == nil {
+				res.BinarizedTried = true
+			}
+			if tryOCR(binOut, binErr) {
+				return res
+			}
+			break
+		}
+		res.OCRCalls++
+		ocrOut, err := ocr.RecognizeTitle(view, slot.TitleRect)
+		if tryOCR(ocrOut, err) {
+			return res
+		}
+	case mayhemOCRStrategyRawOnly:
+		res.OCRCalls++
+		ocrOut, err := ocr.RecognizeTitle(view, slot.TitleRect)
+		if tryOCR(ocrOut, err) {
+			return res
+		}
+	default:
+		res.OCRCalls++
+		ocrOut, err := ocr.RecognizeTitle(view, slot.TitleRect)
+		if tryOCR(ocrOut, err) {
+			return res
+		}
+		if binOCR, ok := ocr.(MayhemBinarizedTitleOCR); ok {
+			res.OCRCalls++
+			res.BinarizedCalled = true
+			binOut, binErr := binOCR.RecognizeTitleBinarized(view, slot.TitleRect)
+			if binErr == nil {
+				res.BinarizedTried = true
+			}
+			if tryOCR(binOut, binErr) {
+				return res
+			}
+		}
+	}
 	return res
 }
 

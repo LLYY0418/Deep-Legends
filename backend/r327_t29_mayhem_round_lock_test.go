@@ -729,15 +729,16 @@ func TestR327T29ReplayLastMatchSixCollapseExpandRoundAndCardsLocked(t *testing.T
 				baselineMsg = msg
 				baselineCaptured = true
 				ocrCallsAtBaseline = ocr.snapshotTotalCalls()
-				// 校验第 1 轮真实口径：3055 有数据且 ★推荐；1056(291场) 和 1028(186场) 均为样本不足。
-				if baselineMsg.Cards[0].AugmentID != 3055 || !baselineMsg.Cards[0].Recommended || baselineMsg.Cards[0].WinRate == nil || *baselineMsg.Cards[0].WinRate != 0.485 {
+				// R328 D16：校验第 1 轮口径：Games>0 全部下发原始胜率（3055: 48.5%, 1056: 48.9%/291场, 1028: 46.2%/186场），
+				// 按贝叶斯收缩胜率（m=200）由 1056 获 ★推荐，且后续 6 次收起展开逐字段锁定不变。
+				if baselineMsg.Cards[0].AugmentID != 3055 || baselineMsg.Cards[0].Recommended || baselineMsg.Cards[0].WinRate == nil || *baselineMsg.Cards[0].WinRate != 0.485 {
 					t.Fatalf("unexpected round-1 baseline slot0: %+v", baselineMsg.Cards[0])
 				}
-				if baselineMsg.Cards[1].AugmentID != 1056 || baselineMsg.Cards[1].WinRate != nil || baselineMsg.Cards[1].Games != 291 || baselineMsg.Cards[1].Recommended {
-					t.Fatalf("expected round-1 slot1 (1056) low-sample 291 games, got %+v", baselineMsg.Cards[1])
+				if baselineMsg.Cards[1].AugmentID != 1056 || baselineMsg.Cards[1].WinRate == nil || *baselineMsg.Cards[1].WinRate != 0.489 || baselineMsg.Cards[1].Games != 291 || !baselineMsg.Cards[1].Recommended {
+					t.Fatalf("expected round-1 slot1 (1056) raw winRate 0.489 and D16 recommended, got %+v", baselineMsg.Cards[1])
 				}
-				if baselineMsg.Cards[2].AugmentID != 1028 || baselineMsg.Cards[2].WinRate != nil || baselineMsg.Cards[2].Games != 186 || baselineMsg.Cards[2].Recommended {
-					t.Fatalf("expected round-1 slot2 (1028) low-sample 186 games, got %+v", baselineMsg.Cards[2])
+				if baselineMsg.Cards[2].AugmentID != 1028 || baselineMsg.Cards[2].WinRate == nil || *baselineMsg.Cards[2].WinRate != 0.462 || baselineMsg.Cards[2].Games != 186 || baselineMsg.Cards[2].Recommended {
+					t.Fatalf("expected round-1 slot2 (1028) raw winRate 0.462 / 186 games, got %+v", baselineMsg.Cards[2])
 				}
 			}
 

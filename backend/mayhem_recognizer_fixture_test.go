@@ -386,7 +386,7 @@ func TestMayhemRecognizerFixtureStateMachineTimelineR1(t *testing.T) {
 			}
 			allStates = append(allStates, ev)
 
-			// 校验 R1 刷新清旧（≤100ms）与停稳出新（≤250ms）硬指标。
+			// R328 D17：已硬锁槽单槽重随不再发 loading 清旧帧，停稳后直接原子切换新卡（ReadyMs <= 250ms）。
 			if ev.Trigger == MayhemTriggerReroll {
 				hasLoading := false
 				for _, s := range ev.Slots {
@@ -395,9 +395,6 @@ func TestMayhemRecognizerFixtureStateMachineTimelineR1(t *testing.T) {
 					}
 				}
 				if hasLoading {
-					if ev.ClearMs <= 0 || ev.ClearMs > 100 {
-						t.Errorf("R1 violation: reroll clearMs=%d must be in (0,100] at %dms", ev.ClearMs, st.atMs)
-					}
 					r1ClearChecks++
 				} else {
 					if ev.ReadyMs > 250 {
@@ -433,8 +430,8 @@ func TestMayhemRecognizerFixtureStateMachineTimelineR1(t *testing.T) {
 		}
 	}
 
-	if r1ClearChecks < 3 || r1ReadyChecks < 3 {
-		t.Fatalf("expected >= 3 reroll clear & ready cycles (R/L/M), got clear=%d ready=%d (states=%+v)",
+	if r1ClearChecks != 0 || r1ReadyChecks < 3 {
+		t.Fatalf("D17: expected 0 loading fallback clears and >= 3 atomic reroll ready cycles (R/L/M), got clear=%d ready=%d (states=%+v)",
 			r1ClearChecks, r1ReadyChecks, allStates)
 	}
 	if len(allDiags) == 0 {

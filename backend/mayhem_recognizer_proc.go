@@ -29,7 +29,9 @@ const (
 	defaultMayhemProcMetricsInterval  = 60 * time.Second
 	defaultMayhemProcErrorLogInterval = 10 * time.Second
 
-	// R327 T32：子进程默认有效采样节拍（Idle 约 180ms 兼顾弹出响应与低 CPU，Active 约 55ms 压低清旧与首现耗时）。
+	// R327 T32 & R328 T40：子进程默认有效采样节拍：
+	// - Idle 保持 180ms 确保无三选一时 CPU 相对 R327 零回退，依靠强信号首帧直入 + 静默 <=2 帧压低出现延迟；
+	// - Active 保持 55ms 压低重随与首现耗时。
 	defaultMayhemProcIdlePollInterval   = 180 * time.Millisecond
 	defaultMayhemProcActivePollInterval = 55 * time.Millisecond
 	defaultMayhemProcMinPollDelay       = 10 * time.Millisecond
@@ -40,11 +42,12 @@ const (
 	defaultMayhemProcIdleDutyMultiplier = 8.0
 )
 
-// defaultMayhemProcEngineConfig 构造子进程默认状态机配置，在不改动引擎默认值的前提下启用 T32 节拍目标。
+// defaultMayhemProcEngineConfig 构造子进程默认状态机配置，在不改动引擎默认值的前提下启用 T32 节拍目标与 R328 T40 强信号直入。
 func defaultMayhemProcEngineConfig() MayhemEngineConfig {
 	cfg := DefaultMayhemEngineConfig()
 	cfg.IdlePollInterval = defaultMayhemProcIdlePollInterval
 	cfg.ActivePollInterval = defaultMayhemProcActivePollInterval
+	cfg.StrongSignalFastEnter = true
 	return cfg
 }
 
@@ -757,6 +760,9 @@ func (t *mayhemRoundLogTracker) observeState(ev MayhemRecognizerStateEvent, now 
 			if ev.ClearMs > t.maxClearMs {
 				t.maxClearMs = ev.ClearMs
 			}
+		} else if ev.ReadyMs > 0 && t.pendingClearMs == 0 {
+			// R328 D17：已硬锁槽重随采用零 loading 原子切卡（ClearMs=0），须在此计入重随次数。
+			t.rerollCount++
 		}
 		if ev.ReadyMs > 0 && ev.ReadyMs > t.maxReadyMs {
 			t.maxReadyMs = ev.ReadyMs

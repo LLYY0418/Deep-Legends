@@ -400,11 +400,11 @@ func TestR325W3T14InternalSwitchDefaultEndToEndCallbackToSSE(t *testing.T) {
 	if len(ig1.Cards) != 3 {
 		t.Fatalf("ig1 cards len = %d, want 3", len(ig1.Cards))
 	}
-	// 槽 0 尖端发明家：胜率 55.2%，较均值 +1.6%，推荐角标，契合流派含前 2 件核心装。
+	// 槽 0 尖端发明家：胜率 55.2%，较均值 +1.6%，契合流派含前 2 件核心装。
 	c0 := ig1.Cards[0]
 	if c0.Name != "尖端发明家" || c0.Tier != "S" || c0.WinRate == nil || math.Abs(*c0.WinRate-0.552) > 1e-6 ||
 		c0.DeltaWinRate == nil || math.Abs(*c0.DeltaWinRate-0.016) > 1e-6 ||
-		c0.StageRank != 2 || c0.StageTotal != 58 || c0.Games != 12000 || !c0.Recommended {
+		c0.StageRank != 2 || c0.StageTotal != 58 || c0.Games != 12000 {
 		t.Fatalf("card[0] unexpected: %+v", c0)
 	}
 	if c0.StyleFit == nil || c0.StyleFit.Name != "尖端发明家+火上浇油" || len(c0.StyleFit.CoreItems) != 2 || c0.StyleFit.CoreItems[0] != 6672 {
@@ -415,10 +415,10 @@ func TestR325W3T14InternalSwitchDefaultEndToEndCallbackToSSE(t *testing.T) {
 	if c1.Recommended || c1.WinRate == nil || math.Abs(*c1.WinRate-0.529) > 1e-6 || c1.DeltaWinRate == nil || *c1.DeltaWinRate >= 0 {
 		t.Fatalf("card[1] unexpected: %+v", c1)
 	}
-	// 槽 2 样本不足（320 < 500）：即使原始胜率 61%，也必须清空胜率且不得标推荐。
+	// R328 D16：槽 2（320 场 > 0，原始胜率 61.0%）不再隐藏胜率，界面下发原始胜率，按贝叶斯收缩（m=200）参与推荐排序。
 	c2 := ig1.Cards[2]
-	if c2.WinRate != nil || c2.Recommended || c2.Games != 320 {
-		t.Fatalf("card[2] low-sample must clear winRate and recommended: %+v", c2)
+	if c2.WinRate == nil || math.Abs(*c2.WinRate-0.610) > 1e-6 || c2.Games != 320 || !c2.Recommended || c0.Recommended {
+		t.Fatalf("D16: card[2] (320 games, 61.0%%) must emit raw winRate and win shrunk recommendation: c0=%+v c2=%+v", c0, c2)
 	}
 	if heroLoadCalls.Load() != 1 {
 		t.Fatalf("expected hero loader called once and cached, got %d", heroLoadCalls.Load())
@@ -462,7 +462,8 @@ func TestR325W3T14InternalSwitchDefaultEndToEndCallbackToSSE(t *testing.T) {
 		t.Fatalf("reroll must reuse cached hero data, got %d loads", heroLoadCalls.Load())
 	}
 
-	// 场景 3：刷新完成槽 0 识别为虚幻武器（OP 56.4%）、槽 2 模拟刷新未识别 → 按 D9 含 unknown 槽时整组不亮推荐，已识别槽 0 照常出 OP 胜率。
+	// 场景 3（R328 D17 Hub 槽位保护）：槽 0 刷新为虚幻武器（1088），槽 2 已知（1099）但收到异常 unknown →
+	// Hub 层拒绝用 unknown 覆盖已知槽 2，自动保留槽 2=1099，避免叠加层闪退成「未识别」。
 	writeEvent(MayhemRecognizerStateEvent{
 		Type:      MayhemMsgState,
 		Seq:       3,
@@ -485,11 +486,11 @@ func TestR325W3T14InternalSwitchDefaultEndToEndCallbackToSSE(t *testing.T) {
 	if err := json.Unmarshal([]byte(f3.Data), &ig3); err != nil {
 		t.Fatalf("unmarshal ig3 failed: %v", err)
 	}
-	if ig3.Cards[0].Recommended || ig3.Cards[0].Tier != "OP" || ig3.Cards[0].WinRate == nil || ig3.Cards[1].Recommended || ig3.Cards[2].Status != MayhemSlotStatusUnknown {
-		t.Fatalf("ig3 cards mismatch under D9 (unknown slot suppresses recommend badge): %+v", ig3.Cards)
+	if ig3.Cards[0].Tier != "OP" || ig3.Cards[0].WinRate == nil || ig3.Cards[2].Status != MayhemSlotStatusReady || ig3.Cards[2].AugmentID != 1099 {
+		t.Fatalf("D17: Hub slot guard must reject unknown overwrite on known slot 2 (1099): %+v", ig3.Cards)
 	}
 
-	// 场景 3b：槽 2 识别完成（全部槽 ready）→ 一次性点亮唯一推荐角标（槽 0 虚幻武器 OP 56.4%）。
+	// 场景 3b：槽 2 更新为 1029（全部槽大样本 ready）→ 唯一推荐角标落在槽 0 虚幻武器（OP 56.4%）。
 	writeEvent(MayhemRecognizerStateEvent{
 		Type:      MayhemMsgState,
 		Seq:       4,
@@ -506,7 +507,7 @@ func TestR325W3T14InternalSwitchDefaultEndToEndCallbackToSSE(t *testing.T) {
 		},
 	})
 	f3b := waitR325T13SSEFrame(t, frames, 2*time.Second, func(f r325T13SSEFrame) bool {
-		return strings.Contains(f.Data, `"augmentId":1088`) && strings.Contains(f.Data, `"recommended":true`)
+		return strings.Contains(f.Data, `"augmentId":1029`) && strings.Contains(f.Data, `"augmentId":1088`)
 	})
 	var ig3b MayhemOverlayInGameMessage
 	if err := json.Unmarshal([]byte(f3b.Data), &ig3b); err != nil {

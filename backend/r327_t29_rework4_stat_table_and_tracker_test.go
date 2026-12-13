@@ -133,12 +133,13 @@ func TestR327T29Rework4StatTableFixedByHeroAndRound(t *testing.T) {
 		if !reflect.DeepEqual(m2.Cards[0], m1.Cards[0]) {
 			t.Fatalf("batch 2 unchanged slot 0 drifted:\ngot:  %+v\nwant: %+v", m2.Cards[0], m1.Cards[0])
 		}
-		if m2.Cards[1].WinRate != nil || m2.Cards[1].Games != 320 {
-			t.Fatalf("batch 2 slot 1 (1099) must be low-sample from Stages[1] (games=320, winRate=nil), got %+v", m2.Cards[1])
+		if m2.Cards[1].WinRate == nil || *m2.Cards[1].WinRate != 0.610 || m2.Cards[1].Games != 320 || m2.Cards[1].StageTotal != 111 {
+			t.Fatalf("D16: batch 2 slot 1 (1099) must emit Stages[1] raw winRate 0.610 / games=320 (not All), got %+v", m2.Cards[1])
 		}
 
 		// 第 3 批：槽 2 (1056，缺失于 Stages[1] 但存在于 All) 识别完成。
-		// 整组仍必须固定查 Stages[1]：槽 0 (3055) 与槽 1 (1099 样本不足) 数字纹丝不动，槽 2 按样本不足处理，仅槽 0 点亮推荐。
+		// 整组仍必须固定查 Stages[1]：槽 0 (3055) 与槽 1 (1099) 照常显示 Stages[1] 原始胜率，缺失于 Stages[1] 的槽 2 绝不回退 All；
+		// 按 R328 D20（D9 口径），因槽 2 缺统计（!hasStat），整组不出 ★推荐。
 		m3 := push("rework4-batch-01", 1, MayhemRarityGold, 3, MayhemTriggerUpdate, []MayhemRecognizerSlotState{
 			{Slot: 0, Status: MayhemSlotStatusReady, AugmentID: 3055},
 			{Slot: 1, Status: MayhemSlotStatusReady, AugmentID: 1099},
@@ -147,14 +148,14 @@ func TestR327T29Rework4StatTableFixedByHeroAndRound(t *testing.T) {
 		if m3.Round != 1 {
 			t.Fatalf("batch 3 round=%d, want 1", m3.Round)
 		}
-		if m3.Cards[0].WinRate == nil || *m3.Cards[0].WinRate != 0.485 || m3.Cards[0].Games != 1271 || m3.Cards[0].StageTotal != 111 || !m3.Cards[0].Recommended {
-			t.Fatalf("batch 3 slot 0 must keep exact Stages[1] metrics and take recommended: %+v", m3.Cards[0])
+		if m3.Cards[0].WinRate == nil || *m3.Cards[0].WinRate != 0.485 || m3.Cards[0].Games != 1271 || m3.Cards[0].StageTotal != 111 || m3.Cards[0].Recommended {
+			t.Fatalf("batch 3 slot 0 must keep exact Stages[1] metrics without recommend under D20: %+v", m3.Cards[0])
 		}
-		if !reflect.DeepEqual(m3.Cards[1], m2.Cards[1]) {
-			t.Fatalf("batch 3 unchanged low-sample slot 1 drifted:\ngot:  %+v\nwant: %+v", m3.Cards[1], m2.Cards[1])
+		if m3.Cards[1].WinRate == nil || *m3.Cards[1].WinRate != 0.610 || m3.Cards[1].Games != 320 || m3.Cards[1].StageTotal != 111 || m3.Cards[1].Recommended {
+			t.Fatalf("D20: batch 3 slot 1 (1099) must keep Stages[1] raw metrics and suppress ★ recommend when slot 2 has no stat: %+v", m3.Cards[1])
 		}
 		if m3.Cards[2].WinRate != nil || m3.Cards[2].Games != 0 || m3.Cards[2].Recommended {
-			t.Fatalf("batch 3 missing card 1056 must be treated as low-sample (no All fallback), got %+v", m3.Cards[2])
+			t.Fatalf("batch 3 missing card 1056 must stay without stats (no All fallback), got %+v", m3.Cards[2])
 		}
 	})
 
@@ -167,11 +168,11 @@ func TestR327T29Rework4StatTableFixedByHeroAndRound(t *testing.T) {
 			{Slot: 1, Status: MayhemSlotStatusReady, AugmentID: 1099},
 			{Slot: 2, Status: MayhemSlotStatusReady, AugmentID: 1028},
 		})
-		if mInit.Round != 1 || mInit.Cards[0].WinRate == nil || *mInit.Cards[0].WinRate != 0.485 || !mInit.Cards[0].Recommended {
+		if mInit.Round != 1 || mInit.Cards[0].WinRate == nil || *mInit.Cards[0].WinRate != 0.485 || mInit.Cards[0].Recommended {
 			t.Fatalf("initial round 1 mismatch: %+v", mInit)
 		}
-		if mInit.Cards[1].WinRate != nil || mInit.Cards[1].Games != 320 {
-			t.Fatalf("initial slot 1 low-sample mismatch: %+v", mInit.Cards[1])
+		if mInit.Cards[1].WinRate == nil || *mInit.Cards[1].WinRate != 0.610 || mInit.Cards[1].Games != 320 || !mInit.Cards[1].Recommended {
+			t.Fatalf("D16: initial slot 1 (1099) must emit Stages[1] raw winRate and win shrunk recommendation: %+v", mInit.Cards[1])
 		}
 
 		// 单卡重随槽 2：先进入 loading，再落稳成缺失于 Stages[1] 的 1056。
@@ -183,8 +184,8 @@ func TestR327T29Rework4StatTableFixedByHeroAndRound(t *testing.T) {
 		if mLoading.Round != 1 || mLoading.Cards[0].WinRate == nil || *mLoading.Cards[0].WinRate != 0.485 || mLoading.Cards[0].StageTotal != 111 {
 			t.Fatalf("reroll loading slot 0 drifted: %+v", mLoading)
 		}
-		if !reflect.DeepEqual(mLoading.Cards[1], mInit.Cards[1]) {
-			t.Fatalf("reroll loading low-sample slot 1 drifted:\ngot:  %+v\nwant: %+v", mLoading.Cards[1], mInit.Cards[1])
+		if mLoading.Cards[1].WinRate == nil || *mLoading.Cards[1].WinRate != 0.610 || mLoading.Cards[1].Games != 320 || mLoading.Cards[1].StageTotal != 111 || mLoading.Cards[1].Recommended {
+			t.Fatalf("reroll loading slot 1 drifted or failed D9 suppression: %+v", mLoading.Cards[1])
 		}
 
 		mAfter := push("rework4-reroll-01", 1, MayhemRarityGold, 3, MayhemTriggerReroll, []MayhemRecognizerSlotState{
@@ -195,12 +196,15 @@ func TestR327T29Rework4StatTableFixedByHeroAndRound(t *testing.T) {
 		if mAfter.Round != 1 {
 			t.Fatalf("reroll after round=%d, want 1", mAfter.Round)
 		}
-		// 未重随的槽 0 (3055) 与槽 1 (1099 样本不足) 的所有指标与样本不足标记必须与重随前逐字段完全一致。
+		// 未重随的槽 0 (3055) 与槽 1 (1099) 的所有胜率/排名/场次指标必须与重随前逐字段一致；
+		// 按 R328 D20（D9 口径），重随后的槽 2 (1056) 在 Stages[1] 缺失统计，整组取消 ★推荐。
 		if !reflect.DeepEqual(mAfter.Cards[0], mInit.Cards[0]) {
 			t.Fatalf("unchanged slot 0 mutated after single-card reroll:\ngot:  %+v\nwant: %+v", mAfter.Cards[0], mInit.Cards[0])
 		}
-		if !reflect.DeepEqual(mAfter.Cards[1], mInit.Cards[1]) {
-			t.Fatalf("unchanged low-sample slot 1 mutated after single-card reroll:\ngot:  %+v\nwant: %+v", mAfter.Cards[1], mInit.Cards[1])
+		wantSlot1 := mInit.Cards[1]
+		wantSlot1.Recommended = false
+		if !reflect.DeepEqual(mAfter.Cards[1], wantSlot1) {
+			t.Fatalf("D20: unchanged slot 1 metrics must stay identical with Recommended=false when slot 2 lacks stat:\ngot:  %+v\nwant: %+v", mAfter.Cards[1], wantSlot1)
 		}
 		if mAfter.Cards[2].WinRate != nil || mAfter.Cards[2].Games != 0 || mAfter.Cards[2].Recommended {
 			t.Fatalf("rerolled missing card 1056 must stay low-sample under Stages[1], got %+v", mAfter.Cards[2])
