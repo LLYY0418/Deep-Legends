@@ -506,6 +506,16 @@ if(typeof ResizeObserver==='function')setupFavoritesSticky();
     else render();
   }
 
+  // 离开收藏页或切出头像/旗帜子页时卸载离屏网格与挂起的延迟图片，保留目录缓存以便切回秒绘。
+  function deactivate() {
+    state.renderGeneration += 1;
+    clearTimeout(state.searchTimer);
+    state.searchTimer = 0;
+    if (el.dialog?.open) el.dialog.close();
+    el.grid?.replaceChildren();
+    el.grid?.setAttribute("aria-busy", "false");
+  }
+
   // ---------- 事件绑定 ----------
   for (const tab of el.tabs) tab.addEventListener("click", () => setView(tab.dataset.view));
   el.search.addEventListener("compositionstart", () => { state.composing = true; clearTimeout(state.searchTimer); });
@@ -547,7 +557,12 @@ if(typeof ResizeObserver==='function')setupFavoritesSticky();
 
   if(window.deepLegendsSections)window.deepLegendsSections.listen('deep-legends:status',onStatus);
   else window.addEventListener('deep-legends:status',onStatus);
+  window.addEventListener('deep-legends:section', (event) => { if (event.detail?.name !== 'favorites') deactivate(); });
+  // 切离头像/旗帜子页（面板被设为 hidden）时自动卸载离屏卡片网格，不增加首屏脚本体积。
+  if (el.panel && typeof MutationObserver === "function") {
+    new MutationObserver(() => { if (el.panel.hidden) deactivate(); }).observe(el.panel, { attributes: true, attributeFilter: ["hidden"] });
+  }
   window.deepLegendsSections?.register('favorites-facade',()=>{if(panelVisible())activate();});
-  window.deepLegendsFavoritesFacade = Object.freeze({ activate, setView });
+  window.deepLegendsFavoritesFacade = Object.freeze({ activate, deactivate, setView });
   window.addEventListener("deep-legends:riot-relay-recovered",()=>{if(panelVisible() && state.connected && !state[state.view] && !state.flights[state.view])void load(state.view,true);});
 })();

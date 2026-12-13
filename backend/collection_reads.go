@@ -150,3 +150,13 @@ func (r *collectionReads) captured(path string) ([]byte, error) {
 	<-entry.done
 	return entry.data, entry.err
 }
+
+// clear 释放单次刷新期间缓存的大体量 LCU 原始字节，避免在后续排序拼装与 GC 周期前滞留堆内存。
+func (r *collectionReads) clear() {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.entries = nil
+	r.mu.Unlock()
+}

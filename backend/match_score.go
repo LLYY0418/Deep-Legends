@@ -259,7 +259,8 @@ func (a *app) recordMatchScores(source string, m gameplayMatch, contexts ...cont
 		batch.failedReasons[reason]++
 		batch.failed++
 		if batch.failed <= 3 {
-			a.recordDiagnostic(map[string]any{"event": "match_score_failed", "source": source, "reason": "missing_score", "version": matchScoreParamVersion})
+			// 使用实际计算出的失败原因（如 single_participant / unknown_result / missing_score），避免与汇总统计不一致。
+			a.recordDiagnostic(map[string]any{"event": "match_score_failed", "source": source, "reason": reason, "version": matchScoreParamVersion})
 		}
 	}
 }

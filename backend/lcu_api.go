@@ -722,6 +722,7 @@ func (api InventoryAPI) SkinAcquisitionDates(summonerID int64, ownedIDs map[int6
 	conflicts := map[int64]bool{}
 	supported := 0
 	invalid := 0
+	now := time.Now()
 	for _, path := range paths {
 		var data []byte
 		var err error
@@ -733,13 +734,16 @@ func (api InventoryAPI) SkinAcquisitionDates(summonerID int64, ownedIDs map[int6
 		if err != nil {
 			continue
 		}
-		var root any
-		if err := json.Unmarshal(data, &root); err != nil {
+		sourceDates := map[int64]string{}
+		sourceConflicts := map[int64]bool{}
+		if err := streamJSONArrayOrRoot(data, func(elem any) {
+			extractSkinAcquisitionDatesInto(elem, now, ownedIDs, sourceDates, sourceConflicts)
+		}); err != nil {
 			invalid++
 			continue
 		}
 		supported++
-		for id, value := range extractSkinAcquisitionDatesForOwned(root, time.Now(), ownedIDs) {
+		for id, value := range sourceDates {
 			if existing, ok := merged[id]; ok && existing != value {
 				conflicts[id] = true
 				delete(merged, id)
@@ -768,6 +772,43 @@ func (api InventoryAPI) SkinAcquisitionDates(summonerID int64, ownedIDs map[int6
 		capability.Detail += fmt.Sprintf("；已排除 %d 个时间冲突项", len(conflicts))
 	}
 	return merged, capability
+}
+
+// skinAndChromaAcquisitionDates 合并皮肤与炫彩的获取时间扫描，减少一次大体积库存 JSON 的并发重复反序列化。
+func (api InventoryAPI) skinAndChromaAcquisitionDates(summonerID int64, ownedSkinIDs, ownedChromaIDs map[int64]bool, includeChromas bool) (map[int64]string, EndpointCapability, map[int64]string) {
+	if !includeChromas || len(ownedChromaIDs) == 0 {
+		skinDates, capability := api.SkinAcquisitionDates(summonerID, ownedSkinIDs)
+		return skinDates, capability, nil
+	}
+	if len(ownedSkinIDs) == 0 {
+		skinDates, capability := api.SkinAcquisitionDates(summonerID, nil)
+		chromaDates, _ := api.SkinAcquisitionDates(summonerID, ownedChromaIDs)
+		return skinDates, capability, chromaDates
+	}
+	combined := make(map[int64]bool, len(ownedSkinIDs)+len(ownedChromaIDs))
+	for id, ok := range ownedSkinIDs {
+		if ok {
+			combined[id] = true
+		}
+	}
+	for id, ok := range ownedChromaIDs {
+		if ok {
+			combined[id] = true
+		}
+	}
+	allDates, capability := api.SkinAcquisitionDates(summonerID, combined)
+	skinDates := make(map[int64]string, len(ownedSkinIDs))
+	chromaDates := make(map[int64]string, len(ownedChromaIDs))
+	for id, value := range allDates {
+		if ownedSkinIDs[id] {
+			skinDates[id] = value
+		}
+		if ownedChromaIDs[id] {
+			chromaDates[id] = value
+		}
+	}
+	capability.Count = len(skinDates)
+	return skinDates, capability, chromaDates
 }
 
 func (api ChampionMasteryAPI) All(puuid string) (map[int64]ChampionMastery, EndpointCapability) {
@@ -1230,6 +1271,11 @@ func extractOwnedChampionIDs(value any) map[int64]bool {
 func extractSkinAcquisitionDatesForOwned(value any, now time.Time, ownedIDs map[int64]bool) map[int64]string {
 	result := map[int64]string{}
 	conflicts := map[int64]bool{}
+	extractSkinAcquisitionDatesInto(value, now, ownedIDs, result, conflicts)
+	return result
+}
+
+func extractSkinAcquisitionDatesInto(value any, now time.Time, ownedIDs map[int64]bool, result map[int64]string, conflicts map[int64]bool) {
 	latestAllowed := now.Add(24 * time.Hour).UnixMilli()
 	const earliestAllowed int64 = 1230768000000 // 2009-01-01 UTC
 	var walk func(any)
@@ -1267,7 +1313,6 @@ func extractSkinAcquisitionDatesForOwned(value any, now time.Time, ownedIDs map[
 		}
 	}
 	walk(value)
-	return result
 }
 
 func skinPurchaseDateMillis(object map[string]any) int64 {

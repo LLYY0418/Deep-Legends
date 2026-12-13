@@ -1283,6 +1283,8 @@
     metrics.rig.textContent = !value.connected ? "未连接" : !value.settingsKnown ? "无法定位" : value.settingsLocked ? "已锁定" : "未锁定";
     metrics.rig.classList?.add("status-text");
     metrics.rig.classList?.toggle("is-warning",!value.connected || !value.settingsKnown);
+    // 离开工具页时只刷新顶部指标，避免往离屏面板写入 DOM。
+    if (state.active === false) return;
     roots.rig.className = "";
     roots.rig.innerHTML = `<div class="rig-layout"><div class="rig-main">
       <section class="suite-card"><div class="suite-card-head"><div><h3>安装与连接</h3><p>只读核对当前连接安装目录，不猜测缺失路径。</p></div><span class="suite-chip ${eventHealthy ? "is-success" : "is-warning"}">${!value.connected ? "未连接" : eventHealthy ? "连接正常" : "事件流异常"}</span></div><dl class="rig-kv"><dt>发行渠道</dt><dd>${escapeHTML(value.region || "无法定位")}${value.platform ? ` / ${escapeHTML(value.platform)}` : ""}</dd><dt>安装根目录</dt><dd>${escapeHTML(value.installRoot || "无法定位")}</dd><dt>配置目录</dt><dd>${escapeHTML(value.configRoot || "无法定位")}</dd><dt>设置文件</dt><dd>${escapeHTML(value.settingsFile || "无法定位")}${value.settingsKnown ? " · 已定位" : ""}</dd><dt>HTTP 连接</dt><dd class="status-text${value.connected ? "" : " is-warning"}">${value.connected ? "127.0.0.1 已连接（端口与令牌不展示、不落盘）" : escapeHTML(value.reason || "未连接")}</dd><dt>事件流</dt><dd class="status-text${eventHealthy ? "" : " is-warning"}">${!value.connected ? "未连接" : !streamKnown ? "状态读取中" : eventHealthy ? "已连接，自动规则可以接收客户端事件" : "已断开，自动规则暂时不会触发"}</dd><dt>客户端界面</dt><dd class="status-text">${escapeHTML(value.uxState || "状态未知")}</dd></dl>${value.connected && streamKnown && !eventHealthy ? '<div class="suite-note is-danger rig-event-warning"><span aria-hidden="true">!</span><span><strong>事件流已断开</strong><br>HTTP 读取仍可用，但自动规则暂时不会触发；助手会在后台退避重连。</span></div>' : ""}<div class="rig-lock"><span class="rig-lock-icon" aria-hidden="true">${rigLockIcon(value.settingsLocked)}</span><div><h2>${value.settingsLocked ? "游戏设置已锁定" : "游戏设置未锁定"}</h2><p>${value.settingsKnown ? (value.settingsLocked ? "设置文件为只读，游戏内改动不会写回文件。" : "设置文件可写，游戏内改动可以保存。") : escapeHTML(value.reason || "无法定位设置文件，不会猜路径或尝试修改。")}</p></div><div class="rig-lock-actions"><span class="suite-chip status-text">${value.settingsLocked ? "只读" : "可写入"}</span><button class="button ${value.settingsLocked ? "button-secondary" : "button-primary"}" type="button" data-rig-lock ${value.settingsKnown ? "" : "disabled"}>${value.settingsLocked ? "解除锁定" : "设为只读"}</button></div></div><div class="suite-note is-info rig-lock-note"><span aria-hidden="true">i</span><span>只影响当前连接的安装目录。写入前会再次校验路径位于安装目录内，且目标不是符号链接。</span></div></section>
@@ -2104,6 +2106,15 @@
     if (!state.active) {
       clearTimeout(state.facadeChallengeRetryTimer);
       state.facadeChallengeRetryTimer = 0;
+      // 离开工具页时卸载已挂载子面板的离屏 DOM 与图片，切回时直接用缓存状态重建。
+      if (typeof closeChampSelectDialog === "function") closeChampSelectDialog();
+      if (typeof roots === "object" && roots) {
+        for (const key of ["watch", "rig", "facade", "sweep", "champselect"]) {
+          roots[key]?.replaceChildren?.();
+          if (key === "facade" && roots[key]) roots[key]._facadeMarkup = "";
+        }
+      }
+      if (typeof window !== "undefined") window.deepLegendsAutoConfig?.unmount?.();
       return;
     }
     if (event.detail?.navigation?.section === "suite" && event.detail.navigation.tab) activateTab(event.detail.navigation.tab);
@@ -2112,7 +2123,7 @@
   }
   window.addEventListener("deep-legends:auto-config", event => {
  const auto = event.detail || {}; state.autoConfigRecords = Object.entries(auto.results || {}).filter(([kind,result])=>result === "applied" && !auto.yielded?.[kind]).map(([kind])=>({kind:"ok",message:"已应用"+({runes:"符文",spells:"召唤师技能",items:"装备"})[kind]}));
- if(state.tab === "champselect") renderChampSelect();
+ if(state.active && state.tab === "champselect") renderChampSelect();
  });
  window.addEventListener("deep-legends:section", handleLazySection);
   window.deepLegendsSections?.register("suite", handleLazySection);
@@ -2125,7 +2136,12 @@
     if (account && state.facadeAccount && account !== state.facadeAccount) { setConnected(false); state.facadeDraft = null; }
     if (account) state.facadeAccount = account;
     setConnected(Boolean(event.detail?.connected));
-	if (state.connected && !wasConnected) { state.facadeChallengeRetryUsed = false; void loadFacade(false, false, "poll"); }
+	if (state.connected && !wasConnected) {
+      state.facadeChallengeRetryUsed = false;
+      state.facadeLoadedAt = 0;
+      // 仅当用户当前在工具页内时才在重连时预加载生涯数据，避免在总览/对局/设置页产生无意义后台拉取。
+      if (state.active) void loadFacade(false, false, "poll");
+    }
     if (state.connected && state.active) loadAll(!wasConnected && state.tab !== "facade");
     else if (state.rig) renderRig();
   });
@@ -2135,10 +2151,10 @@
   });
   function handleSuiteGameflow(event) {
 	state.phase = event.detail?.phase || state.phase;
-	if (state.watch) renderWatch();
+	if (state.watch && state.active && (!state.tab || state.tab === "watch")) renderWatch();
 	if (event.detail?.changed || event.detail?.phase) {
 	  state.champSelectRuntime = null;
-	  if (state.active && state.connected) void loadChampSelect(false);
+	  if (state.active && state.connected && (!state.tab || state.tab === "champselect")) void loadChampSelect(false);
 	}
   }
   (window.deepLegendsSections?.listen || window.addEventListener.bind(window))("deep-legends:gameflow", handleSuiteGameflow);

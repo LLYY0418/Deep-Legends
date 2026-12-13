@@ -6,3 +6,22 @@ test('R307 native resize trace caps each drag at sixty samples and always ends w
  for(let i=0;i<300;i++){w.emit('will-resize',{},w.getBounds());w.emit('resize');at+=40;}w.emit('resized');assert.equal(sent.length,61);assert.equal(sent.at(-1).reason,'summary');assert.equal(sent.at(-1).sample,60);assert.equal(sent.at(-1).nativeBackground,'#0e0c0d');assert.equal(sent.at(-1).theme,'crimson');assert.equal(sent[0].zoom,1.1);assert.deepEqual(sent[0].minimum,[780,600]);
  w.emit('resize');finish();assert.equal(sent.at(-1).sample,1);w.emit('closed');assert.equal(w.listenerCount('resize'),0);
 });
+test('R328 T44 native resize trace ignores <=2px DPI jitter during window move and keeps real resizes',()=>{
+ const w=new EventEmitter(),sent=[];
+ let bounds={x:218,y:145,width:2259,height:1200},content={x:219,y:145,width:2258,height:1199},at=1000,finish;
+ Object.assign(w,{isDestroyed:()=>false,getBounds:()=>bounds,getContentBounds:()=>content,getMinimumSize:()=>[780,600],getBackgroundColor:()=>"#0b0e14",webContents:{send:(channel,value)=>sent.push({channel,...value})}});
+ attachWindowResizeTrace(w,{scale:()=>1,theme:()=>"dark",now:()=>at,setTimer:fn=>(finish=fn,1),clearTimer(){}});
+ // 复现真机 L1927-L1964：平移窗口时 x/y 变化且 bounds 仅 1px 抖动，contentBounds 恒定。
+ for(let i=1;i<=26;i++){
+  bounds={x:218-i,y:145+(i%5),width:i%2?2260:2259,height:i%3?1199:1200};
+  content={x:218-i,y:145+(i%5),width:2258,height:1199};
+  w.emit('move');w.emit('resize');at+=40;
+ }
+ w.emit('resized');
+ assert.equal(sent.length,0,'1px move jitter should not emit resize trace');
+ // 真实缩放（宽度变化 >2px）必须正常发出 resize 与 summary。
+ bounds={x:192,y:149,width:2301,height:1200};content={x:192,y:149,width:2300,height:1199};
+ w.emit('resize');at+=40;finish();
+ assert.deepEqual(sent.map(item=>item.reason),['resize','summary']);
+ w.emit('closed');assert.equal(w.listenerCount('move'),0);
+});

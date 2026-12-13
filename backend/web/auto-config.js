@@ -71,9 +71,9 @@
   const champ=()=>S.champions.find(c=>c.id===S.champ)||{};
   const modeName=()=>MODES.find(m=>m[0]===S.mode)?.[1]+(S.mode==="ranked"?` · ${POS.find(p=>p[0]===S.pos)?.[1]}`:"");
   const style=id=>S.catalog?.styles.find(s=>s.id===id);
-  const icon=(p,name="")=>`<img src="${esc(p?.startsWith("ddragon:")?`/api/champion-asset?source=ddragon&path=${encodeURIComponent(p.slice(8))}`:p?`/api/image?path=${encodeURIComponent(p)}`:"/image-unavailable.svg")}" alt="${esc(name)}" decoding="async">`;
-  const styleIcon=s=>PATH[s?.id]?`<img src="/rune-styles/${PATH[s.id]}.svg" alt="${esc(s.name)}" decoding="async">`:icon(s?.iconPath,s?.name);
-  const portrait=c=>`<img src="${esc(championImageURL(c))}" alt="${esc(c.nameZh||c.nameZH||c.name||"")}" width="36" height="36" decoding="async">`;
+  const icon=(p,name="")=>`<img src="${esc(p?.startsWith("ddragon:")?`/api/champion-asset?source=ddragon&path=${encodeURIComponent(p.slice(8))}`:p?`/api/image?path=${encodeURIComponent(p)}`:"/image-unavailable.svg")}" alt="${esc(name)}" loading="lazy" decoding="async">`;
+  const styleIcon=s=>PATH[s?.id]?`<img src="/rune-styles/${PATH[s.id]}.svg" alt="${esc(s.name)}" loading="lazy" decoding="async">`:icon(s?.iconPath,s?.name);
+  const portrait=c=>`<img src="${esc(championImageURL(c))}" alt="${esc(c.nameZh||c.nameZH||c.name||"")}" width="36" height="36" loading="lazy" decoding="async">`;
   const title=c=>c.titleZh||c.titleZH||c.nameZh||c.nameZH||c.name||String(c.id||"");
   const subtitle=c=>c.nameZh||c.nameZH||"";
   const perk=id=>S.catalog?.perks.find(p=>p.id===id)||S.catalog?.styles.flatMap(s=>s.slots.flatMap(slot=>slot.perks)).find(p=>p.id===id)||S.catalog?.statModSlots.flatMap(s=>s.perks).find(p=>p.id===id);
@@ -266,9 +266,17 @@
     runeLayoutObserver?.disconnect();observedRuneTree=tree;
     if(tree){runeLayoutObserver?.observe(root);const scroll=root.closest(".app-scroll");if(scroll)runeLayoutObserver?.observe(scroll);runeLayoutObserver?.observe(tree);for(const n of [tree.closest(".ac-stage"),tree.closest(".ac-editor"),tree.closest(".ac-body")])if(n)runeLayoutObserver?.observe(n);tree.querySelectorAll(".ac-paths,.ac-group").forEach(node=>runeLayoutObserver?.observe(node));}
   }
+  function isHidden(){return Boolean(root.closest?.("#suite-panel[hidden]"));}
+  // 离开自动配置页时卸载大量英雄头像与符文/装备节点并停止 ResizeObserver，仅保留内存状态以便切回秒绘。
+  function unmount(){
+    flushDraft();hideTip();
+    if(layoutFrame){cancelAnimationFrame(layoutFrame);layoutFrame=0;}
+    runeLayoutObserver?.disconnect();observedRuneTree=null;
+    root.replaceChildren();renderedMaster=renderedChampions=renderedEditor="";
+  }
   function render(){
     layoutReason="render";
-    hideTip();if(!S.settings||!S.catalog)return;
+    hideTip();if(!S.settings||!S.catalog||isHidden())return;
     if(!root.querySelector(".ac-body")){root.className="ac-root";root.innerHTML='<div data-ac-master></div><div class="ac-body"><div data-ac-champs></div><div data-ac-editor></div></div>';renderedMaster=renderedChampions=renderedEditor="";}
     const focus=document.activeElement,field=focus?.hasAttribute("data-champ-search")?"data-champ-search":focus?.hasAttribute("data-item-search")?"data-item-search":null,pos=focus?.selectionStart;
     const masterHTML=master(),championsHTML=champList(),editorHTML=editor();
@@ -510,7 +518,7 @@
   root.addEventListener("drop",e=>{const b=e.target.closest("[data-build]");if(!b||!drag)return;e.preventDefault();clearDrop();const {id,source}=drag;drag=null;const [target,index]=b.dataset.build.split(":");addItem(id,target,+index,source);});
   root.addEventListener("dragend",()=>{drag=null;clearDrop();});
   root.addEventListener("keydown",e=>{if(e.target.matches("[data-item-group]")&&["Enter"," "].includes(e.key)){e.preventDefault();setItemGroup(e.target.dataset.itemGroup);render();return;}const n=e.target.closest("[data-build]");if(n&&["Delete","Backspace"].includes(e.key)){e.preventDefault();const [k,i]=n.dataset.build.split(":");S.draft.items?.[k]?.splice(+i,1);dirty();render();}});
-  async function load(force=false){await window.deepLegendsPreferenceStorage?.ready;if(S.settings&&!force){locatePending=true;await refreshCatalog();return;}try{const [settings,catalog,champions,runtime,keys,watch]=await Promise.all([api("/api/auto-config/settings"),api("/api/auto-config/catalog"),api("/api/champions/catalog"),api("/api/auto-config/state").catch(()=>({})),api("/api/settings/summoner-keys").catch(()=>({keys:["",""]})),api("/api/watch/rules").catch(()=>({}))]);S.settings=settings;S.catalog=normalizeCatalog(catalog);S.champions=champions.champions.sort((a,b)=>title(a).localeCompare(title(b),"zh-CN"));S.runtime=runtime;S.keys=keys;S.watch=watch;S.champ||=S.champions[0]?.id;loadDraft();render();metrics();void refreshMastery();}catch(error){root.innerHTML=`<p role="alert">${esc(error.message)} <button data-act="retry">重新读取</button></p>`;}}
+  async function load(force=false){await window.deepLegendsPreferenceStorage?.ready;if(S.settings&&!force){locatePending=true;if(S.catalog&&!root.querySelector(".ac-body"))render();await refreshCatalog();return;}try{const [settings,catalog,champions,runtime,keys,watch]=await Promise.all([api("/api/auto-config/settings"),api("/api/auto-config/catalog"),api("/api/champions/catalog"),api("/api/auto-config/state").catch(()=>({})),api("/api/settings/summoner-keys").catch(()=>({keys:["",""]})),api("/api/watch/rules").catch(()=>({}))]);S.settings=settings;S.catalog=normalizeCatalog(catalog);S.champions=champions.champions.sort((a,b)=>title(a).localeCompare(title(b),"zh-CN"));S.runtime=runtime;S.keys=keys;S.watch=watch;S.champ||=S.champions[0]?.id;loadDraft();render();metrics();void refreshMastery();}catch(error){root.innerHTML=`<p role="alert">${esc(error.message)} <button data-act="retry">重新读取</button></p>`;}}
   let masteryFlight=null,locateAfterMastery=true;
   async function refreshMastery(){if(masteryFlight)return masteryFlight;masteryFlight=(async()=>{let points={};try{const data=await api("/api/gameplay/masteries");if(data.available)points=Object.fromEntries((data.items||[]).map(row=>[row.championId,row.championPoints]));}catch(_){}if(!window.document)return;S.mastery=points;if(S.settings&&S.catalog){if(locateAfterMastery){locatePending=true;locateAfterMastery=false;}render();}})().finally(()=>masteryFlight=null);return masteryFlight;}
   function layoutOffset(node){let top=0;for(let n=node;n;n=n.offsetParent)top+=n.offsetTop;return top;}
@@ -530,16 +538,16 @@
   root.addEventListener("focusin",e=>showTip(e.target.closest("[data-ac-tooltip]")));
   root.addEventListener("focusout",hideTip);root.addEventListener("keydown",e=>{if(e.key==="Escape")hideTip();});
   window.addEventListener("scroll",hideTip,true);
-  window.deepLegendsAutoConfig={load,flushDraft};
+  window.deepLegendsAutoConfig={load,flushDraft,unmount};
   window.addEventListener("deep-legends:auto-config-settings",e=>{if(e.detail&&JSON.stringify(e.detail)!==JSON.stringify(S.settings)){syncSettings(e.detail);render();}});
-  window.addEventListener("deep-legends:auto-config",e=>{S.runtime=e.detail||{};metrics();if(S.settings&&S.catalog){const card=root.querySelector(".ac-master");if(card)card.outerHTML=master();}});
-  window.addEventListener("deep-legends:gameflow",e=>{if(e.detail?.phase&&S.catalog)void refreshCatalog().catch(reportError);});
-  window.addEventListener("deep-legends:live-disconnected",()=>{if(S.catalog)void refreshCatalog().catch(reportError);void refreshMastery();});
-  window.addEventListener("deep-legends:client-state-changed",()=>{locatePending=true;if(S.catalog)void refreshCatalog().catch(reportError);void refreshMastery();});
-  window.addEventListener("focus",()=>{if(S.catalog&&!root.closest("[hidden]"))void refreshCatalog().catch(reportError);});
+  window.addEventListener("deep-legends:auto-config",e=>{S.runtime=e.detail||{};metrics();if(S.settings&&S.catalog&&!isHidden()){const card=root.querySelector(".ac-master");if(card)card.outerHTML=master();}});
+  window.addEventListener("deep-legends:gameflow",e=>{if(e.detail?.phase&&S.catalog&&!isHidden())void refreshCatalog().catch(reportError);});
+  window.addEventListener("deep-legends:live-disconnected",()=>{if(!isHidden()){if(S.catalog)void refreshCatalog().catch(reportError);void refreshMastery();}});
+  window.addEventListener("deep-legends:client-state-changed",()=>{locatePending=true;if(!isHidden()){if(S.catalog)void refreshCatalog().catch(reportError);void refreshMastery();}});
+  window.addEventListener("focus",()=>{if(S.catalog&&!isHidden())void refreshCatalog().catch(reportError);});
   let lastLayoutHeight=innerHeight;
-  window.addEventListener("resize",()=>{lastLayoutHeight=innerHeight;scheduleLayout("resize");});
-  window.addEventListener("deep-legends:section",e=>{flushDraft();if(e.detail?.name==="suite"){locatePending=true;locateChampion();}fillBody();scheduleLayout("section");});
+  window.addEventListener("resize",()=>{lastLayoutHeight=innerHeight;if(!isHidden())scheduleLayout("resize");});
+  window.addEventListener("deep-legends:section",e=>{if(e.detail?.name!=="suite"){unmount();return;}flushDraft();locatePending=true;locateChampion();fillBody();scheduleLayout("section");});
   window.addEventListener("deep-legends:dispose",()=>{cancelAnimationFrame(layoutFrame);runeLayoutObserver?.disconnect();observedRuneTree=null;},{once:true});
   window.addEventListener("pagehide",()=>{flushDraft();void window.deepLegendsPreferenceStorage?.flush(true);});
   window.deepLegendsSections.register("auto-config",()=>{});
