@@ -136,7 +136,7 @@ function compile(names, dependencies = {}, script = source) {
   // R129 P1：历史状态判据抽成 liveHistoryStateOf / liveHistorySettled，编译
   // renderLivePlayer / renderInsightMatches 时按名字带上真实实现，不塞桩。
   for (const name of ["liveHistoryStateOf", "liveHistorySettled"]) if (!dependencies[name] && !names.includes(name) && names.some(n => functionSource(script, n).includes(name + "("))) names.push(name);
-  for (const name of ["renderMayhemHeroBadge", "recommendedRuneSpellIDs", "renderRuneSpellPair", "renderRuneEquipment", "renderRuneSpellIcons", "renderProSkillOrder", "retainRuneStarterItems", "specialistRuneTargetFlightActive"]) if (!dependencies[name] && !names.includes(name) && names.some(n => functionSource(script, n).includes(name + "("))) names.push(name);
+  for (const name of ["renderMayhemHeroBadge", "recommendedRuneSpellIDs", "renderRuneSpellPair", "renderRuneEquipment", "renderRuneSpellIcons", "renderProSkillOrder", "retainRuneStarterItems", "specialistRuneTargetFlightActive", "livePositionValue"]) if (!dependencies[name] && !names.includes(name) && names.some(n => functionSource(script, n).includes(name + "("))) names.push(name);
   for (let length = -1; length !== names.length;) {
     length = names.length;
     for (const name of ["bindLiveNode", "champSelectEnemyPlaceholder", "stampLiveRows", "preserveLiveImages", "patchLiveRosterPanel", "liveClientPositionsPending", "clearRuneStarterRetries", "runeStarterTargetActive", "laneMatchupEnemies", "laneMatchupTier", "laneMatchupInference", "laneMatchupAvailability", "ensureLaneMatchupPositions", "laneMatchupPairKey", "laneMatchupOwnLocked", "ensureLaneMatchupPair", "recordLaneMatchupCandidateSkip", "laneMatchupUnavailableReason", "recordLaneMatchupCardDiagnostic", "liveRecommendationTier"]) if (!dependencies[name] && !names.includes(name) && names.some(n => functionSource(script, n).includes(name + "("))) names.push(name);
@@ -510,8 +510,8 @@ test("R75 pro target is independent of specialist rankings and rejects non-SR mo
   assert.equal(proRequestTarget({ mapId: 12, gameMode: "ARAM" }), null);
   assert.equal(proRequestTarget({ mapId: 11, gameMode: "URF" }), null);
   assert.equal(proRequestTarget({ selected: false }), null);
-  state.proRunes.set("69:mid", { pros: [{ key: "old", playedAt: Date.now() - 31*86400000 }, { key: "new", playedAt: Date.now() - 1000 }] });
-  assert.deepEqual(proRunesFor({ mapId: 11 }).map(x => x.key), ["new"]);
+  state.proRunes.set("69:mid", { pros: [{ key: "old", playedAt: Date.now() - 34*86400000 }, { key: "new", playedAt: Date.now() - 1000 }] });
+  assert.deepEqual(proRunesFor({ mapId: 11 }).map(x => x.key), ["old", "new"]);
 });
 
 test("R75 pro rows use shared game renderer, neutral unknown, real event and sample threshold", () => {
@@ -669,7 +669,8 @@ test("R76 pro degradation uses game failure ratio, not a nonempty reason", () =>
   const empty=proStatus=>render({key:"pro",items:[],proStatus},true);
   assert.match(empty({reason:"preparing",preparing:true}),/正在准备职业选手数据/);
   assert.doesNotMatch(empty({reason:"preparing",preparing:true}),/data-retry-pro-runes/);
-  assert.match(empty({reason:"no-sample"}),/最新赛段暂无该英雄在当前所选位置/);
+  assert.match(empty({reason:"no-sample"}),/近期职业赛事暂无该英雄样本/);
+  assert.doesNotMatch(empty({reason:"no-sample"}),/data-retry-pro-runes/);
   assert.match(empty({reason:"network-unavailable",stale:true}),/无法连接职业赛事数据源/);
 });
 

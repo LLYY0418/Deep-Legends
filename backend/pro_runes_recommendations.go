@@ -352,6 +352,12 @@ type proRuneResponse struct {
 }
 
 func (p *proRuneProvider) recommend(ctx context.Context, championID int, position string) proRuneResponse {
+	response, _ := p.recommendWithMeta(ctx, championID, position)
+	return response
+}
+
+func (p *proRuneProvider) recommendWithMeta(ctx context.Context, championID int, position string) (proRuneResponse, proRunesResolvedMeta) {
+	var resolved proRunesResolvedMeta
 	p.mu.Lock()
 	snapshot := p.snapshot
 	failedGames := map[string]bool{}
@@ -368,10 +374,7 @@ func (p *proRuneProvider) recommend(ctx context.Context, championID int, positio
 		response.Reason = "cache-write-failed"
 	}
 	p.mu.Unlock()
-	now := time.Now()
-	if p.now != nil {
-		now = p.now()
-	}
+	now := p.nowTime()
 	response.Stale = sourceIncomplete || (response.Reason != "" && response.Failed == 0) || snapshot.ReadAt.IsZero() || now.Sub(snapshot.ReadAt) > proRuneTTL
 	if len(snapshot.Games) == 0 {
 		if response.Preparing {
@@ -379,13 +382,13 @@ func (p *proRuneProvider) recommend(ctx context.Context, championID int, positio
 		} else if response.Reason == "" {
 			response.Reason = "no-sample"
 		}
-		return response
+		return response, resolved
 	}
 	meta, err := p.provider.championMetadataByID(ctx, championID)
 	if err != nil {
 		response.Reason = proRuneErrorReason(err)
 		response.Stale = true
-		return response
+		return response, resolved
 	}
 	var current, previous []proRuneRow
 	for _, row := range p.rows(snapshot, now) {
@@ -400,12 +403,16 @@ func (p *proRuneProvider) recommend(ctx context.Context, championID int, positio
 	if len(selected) == 0 {
 		rows = previous
 		selected = proNewestRows(rows, meta.Key, position)
+		if len(selected) > 0 {
+			resolved.fellBackPrevious = true
+		}
 	}
+	resolved.rows = len(selected)
 	if len(selected) == 0 {
 		if response.Reason == "" {
 			response.Reason = "no-sample"
 		}
-		return response
+		return response, resolved
 	}
 	byGame := map[string]proDetails{}
 	var mu sync.Mutex
@@ -532,7 +539,7 @@ func (p *proRuneProvider) recommend(ctx context.Context, championID int, positio
 	if len(response.Pros) == 0 && response.Reason == "" {
 		response.Reason = "upstream-error"
 	}
-	return response
+	return response, resolved
 }
 
 // Process every selected game with bounded workers. Five is a per-player

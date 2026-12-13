@@ -6736,6 +6736,7 @@
       ensureItems();
       ensureSummonerSpells();
 	  ensureSpecialistRunes(state.live);
+	  if (typeof ensureProRunes === "function") void ensureProRunes(state.live);
       if (isCurrent()) {
         renderLive("recommendation");
         if(recommendations.arenaTiming)window.reportFlowDiagnostic?.("arena_recommendation_timing","rendered",{...recommendations.arenaTiming,rendered_at:recommendations.arenaTimingOriginMs?Math.max(0,Date.now()-recommendations.arenaTimingOriginMs):recommendations.arenaTiming.rendered_at});
@@ -6799,17 +6800,13 @@
     const map = Number(data?.mapId || 0);
     if ((map && map !== 11) || (mode && mode !== "CLASSIC")) return null;
     if (map !== 11 && mode !== "CLASSIC" && ![400, 420, 430, 440, 490, 700, 720].includes(Number(data?.queueId))) return null;
-    const position = target.positionOverride || liveRecommendationsFor(data)?.resolvedPosition || target.position;
+    const position = livePositionValue(target.positionOverride || liveRecommendationsFor(data)?.resolvedPosition || target.position);
     return { ...target, position, key: `${target.championId}:${position}` };
   }
 
   function proRunesFor(data) {
     const target = proRequestTarget(data);
-    if (!target) return [];
-    const entry = state.proRunes?.get(target.key);
-    const runes = entry?.pros || liveRecommendationsFor(data)?.runes?.pros || [];
-    const cutoff = Date.now() - 30 * 86400000;
-    return runes.filter((rune) => !rune.playedAt || Number(rune.playedAt) > cutoff);
+    return target ? (state.proRunes?.get(target.key)?.pros || liveRecommendationsFor(data)?.runes?.pros || []) : [];
   }
 
   let requestProRunes;
@@ -8139,17 +8136,14 @@
   function renderRuneSourceSection(section, championSelected) {
     if(section.key==="custom")return renderCustomConfiguration(section.items[0]);
     if (section.key === "pro") {
-      const status = section.proStatus || {};
-      const unavailableReason = { pro: status.reason === "upstream-timeout" ? "职业赛事上游超时，请稍后重试。" : status.reason === "network-unavailable" ? "无法连接职业赛事数据源，请检查网络或代理后重试。" : status.reason === "no-sample" ? "最新赛段暂无该英雄在当前所选位置的职业选手符文。" : status.reason === "cache-write-failed" ? "职业数据缓存写入失败，请检查本地存储。" : "职业赛事数据暂不可用，请重试。" };
-      const preparing = status.preparing || status.reason === "preparing" || section.loading;
-      const totalGames = Math.max(0, Number(status.totalGames) || 0);
-      const failedGames = Math.min(totalGames, Math.max(0, Number(status.failedGames) || 0));
-      const failureRate = totalGames ? failedGames / totalGames : 0;
-      const degraded = failureRate > 0.1;
-      const stale = status.stale || (status.readAt && Date.now() - Date.parse(status.readAt) > 300000);
-      const note = section.items.length && !stale && status.outcomesLoading ? "正在核对赛段战绩，未确认胜负不计入统计。" : "";
-      const content = section.items.length ? renderSpecialistPlayers(section.items, "pro") : `<div class="recommendation-empty"><strong>${!championSelected ? "请先选定英雄" : preparing ? "正在准备职业选手数据" : "暂无职业选手符文"}</strong><p>${preparing ? "正在后台索引最新赛段的官方比赛，不影响其它推荐。" : unavailableReason.pro}</p></div>`;
-      return `<section class="rune-source-section">${note ? `<p class="pro-rune-status" role="status">${escapeHTML(note)}</p>` : ""}${content}${!preparing && (stale || degraded || !section.items.length) ? `<button class="text-button" type="button" data-retry-pro-runes${stale && section.items.length ? ' data-tooltip="当前显示上次读取结果，点击重新获取"' : ''}>重试</button>` : ""}</section>`;
+      const s = section.proStatus || {}, noSample = s.reason === "no-sample", empty = !section.items.length;
+      const reason = s.reason === "upstream-timeout" ? "职业赛事上游超时，请稍后重试。" : s.reason === "network-unavailable" ? "无法连接职业赛事数据源，请检查网络或代理后重试。" : noSample ? "近期职业赛事暂无该英雄样本。" : s.reason === "cache-write-failed" ? "职业数据缓存写入失败，请检查本地存储。" : "职业赛事数据暂不可用，请重试。";
+      const preparing = s.preparing || s.reason === "preparing" || section.loading || (championSelected && empty && !section.proStatus);
+      const total = Math.max(0, Number(s.totalGames) || 0), degraded = total ? Math.min(total, Math.max(0, Number(s.failedGames) || 0)) / total > 0.1 : false;
+      const stale = s.stale || (s.readAt && Date.now() - Date.parse(s.readAt) > 300000);
+      const note = !empty && !stale && s.outcomesLoading ? "正在核对赛段战绩，未确认胜负不计入统计。" : "";
+      const content = empty ? `<div class="recommendation-empty"><strong>${!championSelected ? "请先选定英雄" : preparing ? "正在准备职业选手数据" : "暂无职业选手符文"}</strong><p>${preparing ? "正在后台索引最新赛段的官方比赛，不影响其它推荐。" : reason}</p></div>` : renderSpecialistPlayers(section.items, "pro");
+      return `<section class="rune-source-section">${note ? `<p class="pro-rune-status" role="status">${escapeHTML(note)}</p>` : ""}${content}${!preparing && ((noSample ? s.stale : stale) || degraded || (empty && !noSample)) ? `<button class="text-button" type="button" data-retry-pro-runes${stale && !empty ? ' data-tooltip="当前显示上次读取结果，点击重新获取"' : ''}>重试</button>` : ""}</section>`;
     }
     const target = specialistRequestTarget(state.live);
 	const specialistKeyMissing = section.key === "specialist" && Boolean(target && specialistRuneFailure(state.specialistRuneFailures.get(target.key))?.reason === "riot-key-missing");
@@ -8734,6 +8728,7 @@
       if (!["custom", "opgg", "specialist", "pro"].includes(source)) return;
       clearRuneStarterRetries();
       state.runeSourceTab = source;
+      if (source === "pro" && typeof ensureProRunes === "function") void ensureProRunes(state.live);
       refreshLiveRuneWorkspace(`[data-rune-source="${CSS.escape(source)}"]`);
     });
     for (const button of root?.querySelectorAll("[data-specialist-overview]") || []) bindLiveNode(button, "click", "specialist-overview", () => {
