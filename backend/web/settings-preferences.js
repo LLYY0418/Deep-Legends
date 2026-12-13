@@ -178,13 +178,7 @@
     if(mayhemPanel && mayhemMasterRow && mayhemMasterInput && mayhemChildren){
       const mayhemChildRows=[...mayhemChildren.querySelectorAll("[data-mayhem-assist-row]")];
       const mayhemInputs=[...mayhemPanel.querySelectorAll("input[data-mayhem-assist-key]")];
-      let mayhemExpanded=false,mayhemBusy=false;
-      const setMayhemExpanded=next=>{
-        mayhemExpanded=Boolean(next);
-        mayhemMasterRow.setAttribute("aria-expanded",String(mayhemExpanded));
-        mayhemMasterRow.classList.toggle("is-expanded",mayhemExpanded);
-        mayhemChildren.hidden=!mayhemExpanded;
-      };
+      let mayhemBusy=false;
       const syncMayhemAssist=value=>{
         const current=normalizeMayhemAssist(value,readMayhemAssist());
         mayhemMasterInput.checked=current.enabled;
@@ -197,12 +191,9 @@
           if(input){input.checked=Boolean(current[key]);input.disabled=mayhemBusy||disabled;}
         }
       };
-      setMayhemExpanded(false);
+      // 海斗助手设置始终展开，不提供收起交互，并忽略任何历史收起/隐藏残留状态。
+      mayhemChildren.hidden=false;
       syncMayhemAssist(readMayhemAssist());
-      // 点击右侧开关控件时阻止冒泡，避免触发展开/收起。
-      mayhemMasterInput.closest(".toggle-control")?.addEventListener("click",event=>{event.stopPropagation();});
-      mayhemMasterRow.addEventListener("click",event=>{if(event.target.closest?.(".toggle-control"))return;setMayhemExpanded(!mayhemExpanded);});
-      mayhemMasterRow.addEventListener("keydown",event=>{if(event.target!==mayhemMasterRow)return;if(event.key==="Enter"||event.key===" "){event.preventDefault();setMayhemExpanded(!mayhemExpanded);}});
       for(const input of mayhemInputs){
         input.addEventListener("change",async()=>{
           const key=input.dataset.mayhemAssistKey,previous=readMayhemAssist(),optimistic={...previous,[key]:input.checked};
