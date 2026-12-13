@@ -1,0 +1,38 @@
+{
+  "version": 1,
+  "description": "R328 T47 真机属性锻造器三选一离线夹具（源自 forge-select-1213-1743.png，仅裁剪三张卡片上半带原图 x∈[360,1766), y∈[183,616) 并等比缩放到 1280x720 标准 16:9 坐标 [274,108,1006,333)，严格不含玩家昵称、血条、头像、小地图与技能栏）",
+  "sourceCrop": {
+    "sourceSize": {"w": 2000, "h": 1214},
+    "cropRect": {"x": 360, "y": 183, "w": 1406, "h": 433}
+  },
+  "gameRect": {
+    "x": 0,
+    "y": 0,
+    "w": 1280,
+    "h": 720
+  },
+  "cropOrigin": {
+    "x": 274,
+    "y": 108
+  },
+  "frames": [
+    {
+      "file": "forge-cards-band.jpg",
+      "expectedPresent": true,
+      "expectedCardCount": 3,
+      "expectedRarity": "silver",
+      "expectedPage": "forge",
+      "mockOcrTitles": {
+        "0": "力量碎片",
+        "1": "法术强度碎片",
+        "2": "坚不可摧碎片"
+      },
+      "mockOcrSubTags": {
+        "0": "属性锻造器",
+        "1": "属性锻造器",
+        "2": "属性锻造器"
+      },
+      "note": "真机属性锻造器三选一：银白边框、深青黑卡底、单色浅青剪影、副标签均为属性锻造器，严禁显示海克斯叠加层或未识别"
+    }
+  ]
+}

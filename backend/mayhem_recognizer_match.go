@@ -1537,6 +1537,8 @@ type MayhemSlotRecognitionResult struct {
 	IconUnknownHexMissingRisk bool                   // 无内置 IconKey 或 LCU 动态新增模板遇同稀有度哈希缺图（高危未知映射）
 	IconBestScore             float64                // 全池最高图标匹配分（用于判断偏离槽内是否为真实海克斯卡）
 	IconFullPoolMargin        float64                // 图标匹配的全池 Top1-Top2 差值
+	OCRNonEmpty               bool                   // 本槽 OCR 是否读出非空标题文字（用于判断全槽出词典）
+	ForgeTitleHit             bool                   // 本槽 OCR 标题是否命中属性锻造器/碎片关键词
 }
 
 // mayhemOCRStrategy 控制 RecognizeSlot 在第 3 层 OCR 阶段的调用模式，避免静止帧重试与多槽并发失败时单帧叠加过多 OCR 耗时。
@@ -1646,6 +1648,12 @@ func (m *MayhemCatalogMatcher) recognizeSlotWithOCRStrategy(
 			if err != nil || strings.TrimSpace(ocrOut.Text) == "" {
 				return false
 			}
+			res.OCRNonEmpty = true
+			// 优先拦截属性锻造器/碎片卡名，防止「力量碎片」等文本模糊撞词典（如 3171 力量）或写入标题缓存。
+			if IsMayhemForgeTitleText(ocrOut.Text) {
+				res.ForgeTitleHit = true
+				return false
+			}
 			cand, margin, textSim := m.MatchOCRText(ocrOut.Text, rarity, iconRes.Candidates)
 			ocrConf := ocrOut.Confidence
 			if ocrConf <= 0 || ocrConf > 1 {
@@ -1725,6 +1733,10 @@ func (m *MayhemCatalogMatcher) recognizeSlotWithOCRStrategy(
 			if tryOCR(ocrOut, err) {
 				return res
 			}
+			// 原图已明确命中属性锻造器/碎片关键词时直接短路，避免再浪费一次二值化 OCR。
+			if res.ForgeTitleHit {
+				return res
+			}
 			if binOCR, ok := ocr.(MayhemBinarizedTitleOCR); ok {
 				res.OCRCalls++
 				res.BinarizedCalled = true
@@ -1795,6 +1807,11 @@ func (m *MayhemCatalogMatcher) recognizeSlotByTitleOnly(
 
 	tryOCR := func(ocrOut MayhemOCRResult, err error) bool {
 		if err != nil || strings.TrimSpace(ocrOut.Text) == "" {
+			return false
+		}
+		res.OCRNonEmpty = true
+		if IsMayhemForgeTitleText(ocrOut.Text) {
+			res.ForgeTitleHit = true
 			return false
 		}
 		cand, margin, textSim := m.MatchOCRText(ocrOut.Text, rarity, nil)
@@ -1869,6 +1886,9 @@ func (m *MayhemCatalogMatcher) recognizeSlotByTitleOnly(
 		res.OCRCalls++
 		ocrOut, err := ocr.RecognizeTitle(view, slot.TitleRect)
 		if tryOCR(ocrOut, err) {
+			return res
+		}
+		if res.ForgeTitleHit {
 			return res
 		}
 		if binOCR, ok := ocr.(MayhemBinarizedTitleOCR); ok {

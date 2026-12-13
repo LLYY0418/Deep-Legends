@@ -869,6 +869,28 @@ func (t *mayhemRoundLogTracker) buildWindowMetaUpdateIfChanged(frame MayhemCaptu
 }
 
 func (t *mayhemRoundLogTracker) enrichRoundDiag(ev MayhemRecognizerDiagEvent, now time.Time) MayhemRecognizerDiagEvent {
+	if ev.Event == "mayhem_page_classified" && ev.Payload != nil {
+		// 为脱敏页面分类诊断（如 page=forge）补充窗口分辨率与模式元数据，方便真机排查。
+		payload := make(map[string]any, len(ev.Payload)+6)
+		for k, v := range ev.Payload {
+			payload[k] = v
+		}
+		if t.lastResolution != "" {
+			payload["resolution"] = t.lastResolution
+			payload["width"] = t.lastWidth
+			payload["height"] = t.lastHeight
+		}
+		if t.lastWindowMode != "" {
+			payload["window_mode"] = t.lastWindowMode
+		} else {
+			payload["window_mode"] = MayhemWindowModeUnknown
+		}
+		if validMayhemDPIScale(t.lastDPIScale) {
+			payload["dpi_scale"] = t.lastDPIScale
+		}
+		ev.Payload = payload
+		return ev
+	}
 	if ev.Event != "mayhem_augment_round_observed" || ev.Payload == nil {
 		return ev
 	}
@@ -954,6 +976,7 @@ func (t *mayhemRoundLogTracker) finishRoundOnDisappear(ev MayhemRecognizerStateE
 	payload := map[string]any{
 		"game_id_hash":  t.gameIDHash,
 		"champion_id":   t.championID,
+		"page":          MayhemPageAugment,
 		"round":         t.round,
 		"trigger":       MayhemTriggerDisappear,
 		"card_count":    t.cardCount,
