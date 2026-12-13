@@ -421,7 +421,9 @@ func TestR328T44StreamCatalogObjectsOrderAndMalformedJSON(t *testing.T) {
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
 				var gotIDs []int64
-				if err := streamCatalogObjects([]byte(tc.payload), func(obj map[string]any) error {
+				if err := streamCatalogObjects([]byte(tc.payload), func() {
+					gotIDs = nil
+				}, func(obj map[string]any) error {
 					gotIDs = append(gotIDs, firstInt(obj, "id"))
 					return nil
 				}); err != nil {
@@ -471,11 +473,145 @@ func TestR328T44StreamCatalogObjectsOrderAndMalformedJSON(t *testing.T) {
 		}
 		for _, tc := range invalidInputs {
 			t.Run(tc.name, func(t *testing.T) {
-				err := streamCatalogObjects([]byte(tc.payload), func(map[string]any) error { return nil })
+				err := streamCatalogObjects([]byte(tc.payload), nil, func(map[string]any) error { return nil })
 				if err == nil {
 					t.Fatalf("payload %q expected error, got nil", tc.payload)
 				}
 			})
+		}
+	})
+
+	t.Run("single-pass reset discards prior conflict errors and supports duplicate skins", func(t *testing.T) {
+		conflictErr := fmt.Errorf("simulated conflict")
+		// 前置兄弟键数组内第 2 项触发业务冲突且后有第 3 项，随后遇到 "skins" 应丢弃冲突错误并仅保留 "skins"。
+		var gotIDs []int64
+		payloadWithSkins := `{"meta":[{"id":1001},{"id":1001},{"id":9999}],"other":{"id":8888},"skins":[{"id":2001},{"id":2002}]}`
+		seen := map[int64]bool{}
+		err := streamCatalogObjects([]byte(payloadWithSkins), func() {
+			gotIDs = nil
+			clear(seen)
+		}, func(obj map[string]any) error {
+			id := firstInt(obj, "id")
+			if seen[id] {
+				return conflictErr
+			}
+			seen[id] = true
+			gotIDs = append(gotIDs, id)
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("expected skins key to discard earlier sibling conflict error, got %v", err)
+		}
+		if len(gotIDs) != 2 || gotIDs[0] != 2001 || gotIDs[1] != 2002 {
+			t.Fatalf("gotIDs = %v, want [2001 2002]", gotIDs)
+		}
+
+		// 若不存在 "skins" 键，前置兄弟键的业务冲突错误仍必须返回。
+		payloadWithoutSkins := `{"meta":[{"id":1001},{"id":1001},{"id":9999}],"other":{"id":8888}}`
+		clear(seen)
+		err = streamCatalogObjects([]byte(payloadWithoutSkins), func() { clear(seen) }, func(obj map[string]any) error {
+			id := firstInt(obj, "id")
+			if seen[id] {
+				return conflictErr
+			}
+			seen[id] = true
+			return nil
+		})
+		if err != conflictErr {
+			t.Fatalf("err = %v, want %v", err, conflictErr)
+		}
+
+		// 重复 "skins" 键按后键覆盖前键语义仅保留最后一次结果。
+		gotIDs = nil
+		dupPayload := `{"skins":[{"id":1}],"skins":[{"id":2},{"id":3}]}`
+		if err := streamCatalogObjects([]byte(dupPayload), func() { gotIDs = nil }, func(obj map[string]any) error {
+			gotIDs = append(gotIDs, firstInt(obj, "id"))
+			return nil
+		}); err != nil {
+			t.Fatalf("duplicate skins unexpected error: %v", err)
+		}
+		if len(gotIDs) != 2 || gotIDs[0] != 2 || gotIDs[1] != 3 {
+			t.Fatalf("duplicate skins gotIDs = %v, want [2 3]", gotIDs)
+		}
+	})
+
+	t.Run("huge non-target values after or before skins do not buffer whole payload", func(t *testing.T) {
+		var sb strings.Builder
+		pad := strings.Repeat("x", 256)
+		// 构造约 3.5 MB 巨型非目标数组/对象，验证跳过与流式重置均不整包滞留存活堆。
+		sb.WriteString(`{"huge_before":[`)
+		for i := 0; i < 4000; i++ {
+			if i > 0 {
+				sb.WriteByte(',')
+			}
+			fmt.Fprintf(&sb, `{"id":%d,"pad":"%s"}`, 50000+i, pad)
+		}
+		sb.WriteString(`],"huge_nested":[[`)
+		for i := 0; i < 4000; i++ {
+			if i > 0 {
+				sb.WriteByte(',')
+			}
+			fmt.Fprintf(&sb, `"%s"`, pad)
+		}
+		sb.WriteString(`]],"skins":[{"id":3001,"name":"target-skin"}],"huge_after":{"items":[`)
+		for i := 0; i < 4000; i++ {
+			if i > 0 {
+				sb.WriteByte(',')
+			}
+			fmt.Fprintf(&sb, `{"k":%d,"v":"%s"}`, i, pad)
+		}
+		sb.WriteString(`]}}`)
+		raw := []byte(sb.String())
+
+		runtime.GC()
+		var before, after runtime.MemStats
+		runtime.ReadMemStats(&before)
+		var gotIDs []int64
+		if err := streamCatalogObjects(raw, func() { gotIDs = nil }, func(obj map[string]any) error {
+			gotIDs = append(gotIDs, firstInt(obj, "id"))
+			return nil
+		}); err != nil {
+			t.Fatalf("huge non-target payload failed: %v", err)
+		}
+		runtime.GC()
+		runtime.ReadMemStats(&after)
+		runtime.KeepAlive(gotIDs)
+		if len(gotIDs) != 1 || gotIDs[0] != 3001 {
+			t.Fatalf("gotIDs = %v, want [3001]", gotIDs)
+		}
+		liveDelta := int64(after.HeapAlloc) - int64(before.HeapAlloc)
+		if liveDelta > 512*1024 {
+			t.Fatalf("unexpectedly high live heap delta %d KB for skipped huge non-target (%d KB raw)", liveDelta/1024, len(raw)/1024)
+		}
+	})
+
+	t.Run("mixed scalars nested arrays and extra syntax edge cases", func(t *testing.T) {
+		var gotIDs []int64
+		mixed := `{"a": 123, "b": [1, "str", null, [99, {"id":888}], {"id": 101}, true, {"id": 102}], "c": {"id": 103}}`
+		if err := streamCatalogObjects([]byte(mixed), func() { gotIDs = nil }, func(obj map[string]any) error {
+			gotIDs = append(gotIDs, firstInt(obj, "id"))
+			return nil
+		}); err != nil {
+			t.Fatalf("mixed valid json failed: %v", err)
+		}
+		want := []int64{101, 102, 103}
+		if len(gotIDs) != len(want) || gotIDs[0] != 101 || gotIDs[1] != 102 || gotIDs[2] != 103 {
+			t.Fatalf("gotIDs = %v, want %v", gotIDs, want)
+		}
+
+		extraMalformed := []string{
+			`{"skins":[{"id":1},{"id":2}],"bad":{"a":[1,2,]}}`,
+			`{"skins":[{"id":1} {"id":2}]}`,
+			`{"skins":[,{"id":1}]}`,
+			`{"a" {"id":1}}`,
+			`{"a":{"id":1} "b":{"id":2}}`,
+			`{"skins":[],"bad":[1,2}`,
+			`{"skins":[],"bad":{"k":}}`,
+		}
+		for _, payload := range extraMalformed {
+			if err := streamCatalogObjects([]byte(payload), nil, func(map[string]any) error { return nil }); err == nil {
+				t.Fatalf("expected syntax error for %q, got nil", payload)
+			}
 		}
 	})
 }
@@ -612,5 +748,72 @@ func TestR328T44GameSettingsWatchRetainsCameraValuesOnFirstCreation(t *testing.T
 	secondSnap := r184Snapshot(t, secondRow, "Config/game.cfg")
 	if _, present := secondSnap["camera_values"]; present {
 		t.Fatalf("subsequent unchanged snapshot should omit repeated camera_values: %v", secondSnap)
+	}
+}
+
+func buildR328T44SkinsFixture1880KB(tb testing.TB) []byte {
+	tb.Helper()
+	type chromaJSON struct {
+		ID          int64    `json:"id"`
+		Name        string   `json:"name"`
+		ChromaPath  string   `json:"chromaPath"`
+		Colors      []string `json:"colors"`
+		Description string   `json:"description"`
+	}
+	type skinJSON struct {
+		ID             int64        `json:"id"`
+		Name           string       `json:"name"`
+		ChampionID     int64        `json:"championId"`
+		Rarity         string       `json:"rarity"`
+		Description    string       `json:"description"`
+		SplashPath     string       `json:"splashPath"`
+		TilePath       string       `json:"tilePath"`
+		LoadScreenPath string       `json:"loadScreenPath"`
+		ContentID      string       `json:"contentId"`
+		Chromas        []chromaJSON `json:"chromas,omitempty"`
+	}
+	skinsMap := make(map[string]skinJSON, 1200)
+	descPad := strings.Repeat("皮肤故事背景描述文本用于模拟真机大体积目录字段", 8)
+	for champID := int64(1); champID <= 120; champID++ {
+		for offset := int64(0); offset < 10; offset++ {
+			skinID := champID*1000 + offset
+			chromaID := skinID*10 + 1
+			skinsMap[fmt.Sprintf("%d", skinID)] = skinJSON{
+				ID:             skinID,
+				Name:           fmt.Sprintf("皮肤 %d", skinID),
+				ChampionID:     champID,
+				Rarity:         "kEpic",
+				Description:    descPad,
+				SplashPath:     fmt.Sprintf("/lol-game-data/assets/v1/champion-splashes/%d/%d.jpg", champID, skinID),
+				TilePath:       fmt.Sprintf("/lol-game-data/assets/v1/champion-tiles/%d/%d.jpg", champID, skinID),
+				LoadScreenPath: fmt.Sprintf("/lol-game-data/assets/v1/champion-load/%d/%d.jpg", champID, skinID),
+				ContentID:      fmt.Sprintf("cid-%d", skinID),
+				Chromas: []chromaJSON{{
+					ID:          chromaID,
+					Name:        fmt.Sprintf("炫彩 %d", chromaID),
+					ChromaPath:  fmt.Sprintf("/lol-game-data/assets/v1/champion-chroma-images/%d/%d.png", champID, chromaID),
+					Colors:      []string{"#112233", "#445566"},
+					Description: descPad,
+				}},
+			}
+		}
+	}
+	raw, err := json.Marshal(skinsMap)
+	if err != nil {
+		tb.Fatal(err)
+	}
+	return raw
+}
+
+func BenchmarkR328T44ParseSkinCatalog1880KB(b *testing.B) {
+	raw := buildR328T44SkinsFixture1880KB(b)
+	b.ReportAllocs()
+	b.SetBytes(int64(len(raw)))
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		skins, _, err := parseSkinCatalogBytes(raw)
+		if err != nil || len(skins) != 1200 {
+			b.Fatalf("parseSkinCatalogBytes failed: len=%d err=%v", len(skins), err)
+		}
 	}
 }

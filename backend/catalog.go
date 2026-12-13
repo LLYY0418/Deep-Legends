@@ -515,7 +515,10 @@ func loadSkinCatalogContext(ctx context.Context, client *LCUClient) ([]Skin, err
 func parseSkinCatalogBytes(data []byte) ([]Skin, map[string]Skin, error) {
 	byID := map[int64]Skin{}
 	contentIDToSkinID := map[string]int64{}
-	err := streamCatalogObjects(data, func(object map[string]any) error {
+	err := streamCatalogObjects(data, func() {
+		clear(byID)
+		clear(contentIDToSkinID)
+	}, func(object map[string]any) error {
 		id := firstInt(object, "id", "skinId", "itemId")
 		name := firstString(object, "name", "displayName")
 		if id <= 0 || name == "" {
@@ -629,7 +632,9 @@ func parseChromaCatalogBytes(data []byte, skins []Skin, precomputedContentToSkin
 	contentToSkin := precomputedContentToSkin
 	if contentToSkin == nil {
 		contentToSkin = map[string]Skin{}
-		if err := streamCatalogObjects(data, func(object map[string]any) error {
+		if err := streamCatalogObjects(data, func() {
+			clear(contentToSkin)
+		}, func(object map[string]any) error {
 			if skin, ok := skinByID[firstInt(object, "id", "skinId", "itemId")]; ok {
 				if contentID := strings.TrimSpace(firstString(object, "contentId", "contentID")); contentID != "" {
 					contentToSkin[strings.ToLower(contentID)] = skin
@@ -641,7 +646,9 @@ func parseChromaCatalogBytes(data []byte, skins []Skin, precomputedContentToSkin
 		}
 	}
 	byID := map[int64]Chroma{}
-	err := streamCatalogObjects(data, func(object map[string]any) error {
+	err := streamCatalogObjects(data, func() {
+		clear(byID)
+	}, func(object map[string]any) error {
 		if entry, ok := independentArtworkChroma(object, skinByID, contentToSkin); ok {
 			entry = enrichPrestigeChroma(entry)
 			if existing, exists := byID[entry.ID]; exists && (existing.ParentSkinID != entry.ParentSkinID || normalizeName(existing.Name) != normalizeName(entry.Name)) {
@@ -1455,48 +1462,106 @@ func idSetDifferenceCounts(reference, candidate map[int64]bool) (missing, extra 
 	return missing, extra
 }
 
-// scanTopLevelHasKey 在不构造整棵 map[string]any 树的前提下扫描顶层对象是否包含指定键，
-// 复用单一 json.RawMessage 缓冲区跳过非目标值，避免对大体积 skins.json 造成额外堆峰值。
-func scanTopLevelHasKey(trimmed []byte, want string) (bool, error) {
-	dec := json.NewDecoder(bytes.NewReader(trimmed))
-	tok, err := dec.Token()
-	if err != nil {
-		return false, err
-	}
-	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
-		return false, nil
-	}
-	var discard json.RawMessage
-	for dec.More() {
-		keyTok, err := dec.Token()
-		if err != nil {
-			return false, err
-		}
-		key, ok := keyTok.(string)
-		if !ok {
-			return false, errors.New("expected json object key")
-		}
-		if key == want {
-			return true, nil
-		}
-		if err := dec.Decode(&discard); err != nil {
-			return false, err
-		}
-	}
-	endTok, err := dec.Token()
-	if err != nil {
-		return false, err
-	}
-	if d, ok := endTok.(json.Delim); !ok || d != '}' {
-		return false, fmt.Errorf("unexpected json delimiter %v", endTok)
-	}
-	return false, nil
+func isJSONSpace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r'
 }
 
-// streamCatalogObjects 使用 json.Decoder 按顶层元素流式逐条反序列化皮肤/炫彩目录，
-// 零整包 map 展开，避免将整份 skins.json 一次性展开为巨型 map[string]any 树；
-// 若顶层对象包含 "skins" 键，则与键顺序无关地仅消费 "skins" 并严格校验整份 JSON 语法与 EOF。
-func streamCatalogObjects(data []byte, visit func(map[string]any) error) error {
+// peekJSONValueStart 基于 json.Decoder 当前已消费偏移量，只读窥探下一个 JSON 值的首字节；
+// 若缺少期望分隔符（':' 或 ','）或已到末尾则返回 0，交由标准库 json.Decoder 报精确语法错。
+func peekJSONValueStart(data []byte, offset int64, expectSep byte) byte {
+	i := int(offset)
+	if i < 0 || i >= len(data) {
+		return 0
+	}
+	for i < len(data) && isJSONSpace(data[i]) {
+		i++
+	}
+	if expectSep != 0 {
+		if i >= len(data) || data[i] != expectSep {
+			return 0
+		}
+		i++
+		for i < len(data) && isJSONSpace(data[i]) {
+			i++
+		}
+	}
+	if i >= len(data) {
+		return 0
+	}
+	return data[i]
+}
+
+// skipJSONValueFromDelim 在已读入起始定界符 '[' 或 '{' 后，逐 token 跳过整个复合 JSON 值，
+// 不把巨型非目标值整包缓冲进内存，同时保持严格的嵌套定界符与 JSON 语法校验。
+func skipJSONValueFromDelim(dec *json.Decoder, open json.Delim) error {
+	var wantClose json.Delim
+	switch open {
+	case '[':
+		wantClose = ']'
+	case '{':
+		wantClose = '}'
+	default:
+		return fmt.Errorf("unexpected json delimiter %q", open)
+	}
+	var stackBuf [16]json.Delim
+	stack := append(stackBuf[:0], wantClose)
+	for len(stack) > 0 {
+		top := stack[len(stack)-1]
+		if !dec.More() {
+			endTok, err := dec.Token()
+			if err != nil {
+				return err
+			}
+			if endDelim, ok := endTok.(json.Delim); !ok || endDelim != top {
+				return fmt.Errorf("unexpected json delimiter %v", endTok)
+			}
+			stack = stack[:len(stack)-1]
+			continue
+		}
+		if top == '}' {
+			keyTok, err := dec.Token()
+			if err != nil {
+				return err
+			}
+			if _, ok := keyTok.(string); !ok {
+				return errors.New("expected json object key")
+			}
+		}
+		valTok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		if valDelim, ok := valTok.(json.Delim); ok {
+			switch valDelim {
+			case '[':
+				stack = append(stack, ']')
+			case '{':
+				stack = append(stack, '}')
+			default:
+				return fmt.Errorf("unexpected json delimiter %q", valDelim)
+			}
+		}
+	}
+	return nil
+}
+
+// skipJSONValue 使用 dec.Token 逐词法单元跳过任意单个 JSON 值，零 RawMessage 整值拷贝。
+func skipJSONValue(dec *json.Decoder) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	if d, ok := tok.(json.Delim); ok {
+		return skipJSONValueFromDelim(dec, d)
+	}
+	return nil
+}
+
+// streamCatalogObjects 使用单遍 json.Decoder 按顶层元素流式逐条反序列化皮肤/炫彩目录：
+//  1. 全程仅扫描整包数据一遍，零整包 map/slice 展开且不缓冲巨型非目标值；
+//  2. 顶层对象在遇到 "skins" 键时调用 reset 丢弃此前结果并以 "skins" 为准（与键顺序无关），
+//     其余非 "skins" 键按 token 零缓冲跳过并严格校验整份 JSON 语法与 EOF。
+func streamCatalogObjects(data []byte, reset func(), visit func(map[string]any) error) error {
 	trimmed := bytes.TrimSpace(data)
 	if len(trimmed) == 0 {
 		return errors.New("empty json")
@@ -1512,60 +1577,70 @@ func streamCatalogObjects(data []byte, visit func(map[string]any) error) error {
 		}
 		return nil
 	}
-	visitArray := func() error {
+	var pendingVisitErr error
+	visitArray := func(deferVisitErr bool) error {
+		firstElem := true
 		for dec.More() {
+			var expectSep byte
+			if !firstElem {
+				expectSep = ','
+			}
+			firstElem = false
+			if deferVisitErr && pendingVisitErr != nil {
+				if err := skipJSONValue(dec); err != nil {
+					return err
+				}
+				continue
+			}
+			if peekJSONValueStart(trimmed, dec.InputOffset(), expectSep) == '{' {
+				// 使用 any 目标走 encoding/json 的 objectInterface 非反射快路径，避免每条记录触发 reflect 分配。
+				var value any
+				if err := dec.Decode(&value); err != nil {
+					return err
+				}
+				if obj, ok := value.(map[string]any); ok {
+					if err := visit(obj); err != nil {
+						if deferVisitErr {
+							pendingVisitErr = err
+							continue
+						}
+						return err
+					}
+				}
+				continue
+			}
+			// 标量与嵌套子数组在 catalogObjects 语义下均忽略，按 token 流式跳过并严格校验语法。
+			if err := skipJSONValue(dec); err != nil {
+				return err
+			}
+		}
+		return expectDelim(']')
+	}
+	visitTopLevelValue := func(deferVisitErr bool) error {
+		switch peekJSONValueStart(trimmed, dec.InputOffset(), ':') {
+		case '[':
+			if err := expectDelim('['); err != nil {
+				return err
+			}
+			return visitArray(deferVisitErr)
+		case '{':
 			var value any
 			if err := dec.Decode(&value); err != nil {
 				return err
 			}
 			if obj, ok := value.(map[string]any); ok {
 				if err := visit(obj); err != nil {
+					if deferVisitErr {
+						pendingVisitErr = err
+						return nil
+					}
 					return err
 				}
 			}
+			return nil
+		default:
+			return skipJSONValue(dec)
 		}
-		return expectDelim(']')
-	}
-	visitObjectAsSingle := func() error {
-		obj := map[string]any{}
-		for dec.More() {
-			kTok, err := dec.Token()
-			if err != nil {
-				return err
-			}
-			k, ok := kTok.(string)
-			if !ok {
-				return errors.New("expected json object key")
-			}
-			var v any
-			if err := dec.Decode(&v); err != nil {
-				return err
-			}
-			obj[k] = v
-		}
-		if err := expectDelim('}'); err != nil {
-			return err
-		}
-		return visit(obj)
-	}
-	visitValue := func() error {
-		var value any
-		if err := dec.Decode(&value); err != nil {
-			return err
-		}
-		switch typed := value.(type) {
-		case map[string]any:
-			return visit(typed)
-		case []any:
-			for _, child := range typed {
-				if obj, ok := child.(map[string]any); ok {
-					if err := visit(obj); err != nil {
-						return err
-					}
-				}
-			}
-		}
-		return nil
 	}
 	first, err := dec.Token()
 	if err != nil {
@@ -1573,15 +1648,11 @@ func streamCatalogObjects(data []byte, visit func(map[string]any) error) error {
 	}
 	delim, isDelim := first.(json.Delim)
 	if isDelim && delim == '[' {
-		if err := visitArray(); err != nil {
+		if err := visitArray(false); err != nil {
 			return err
 		}
 	} else if isDelim && delim == '{' {
-		hasSkins, err := scanTopLevelHasKey(trimmed, "skins")
-		if err != nil {
-			return err
-		}
-		var discard json.RawMessage
+		sawSkins := false
 		for dec.More() {
 			keyTok, err := dec.Token()
 			if err != nil {
@@ -1591,34 +1662,24 @@ func streamCatalogObjects(data []byte, visit func(map[string]any) error) error {
 			if !ok {
 				return errors.New("expected json object key")
 			}
-			if hasSkins {
-				if key != "skins" {
-					if err := dec.Decode(&discard); err != nil {
-						return err
-					}
-					continue
+			if key == "skins" {
+				sawSkins = true
+				pendingVisitErr = nil
+				if reset != nil {
+					reset()
 				}
-				tok, err := dec.Token()
-				if err != nil {
+				if err := visitTopLevelValue(false); err != nil {
 					return err
-				}
-				if d, ok := tok.(json.Delim); ok {
-					switch d {
-					case '[':
-						if err := visitArray(); err != nil {
-							return err
-						}
-					case '{':
-						if err := visitObjectAsSingle(); err != nil {
-							return err
-						}
-					default:
-						return fmt.Errorf("unexpected json delimiter %q", d)
-					}
 				}
 				continue
 			}
-			if err := visitValue(); err != nil {
+			if sawSkins || pendingVisitErr != nil {
+				if err := skipJSONValue(dec); err != nil {
+					return err
+				}
+				continue
+			}
+			if err := visitTopLevelValue(true); err != nil {
 				return err
 			}
 		}
@@ -1634,7 +1695,7 @@ func streamCatalogObjects(data []byte, visit func(map[string]any) error) error {
 		}
 		return errors.New("unexpected trailing json token")
 	}
-	return nil
+	return pendingVisitErr
 }
 
 // streamJSONArrayOrRoot 对顶层数组使用 json.Decoder 逐元素流式解码，零 RawMessage 拷贝并避免大库存 JSON 一次性展开造成堆峰值；非数组回退整包解析。

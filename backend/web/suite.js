@@ -1787,7 +1787,7 @@
     // 切回工具页时若生涯容器已被离屏卸载清空，先用缓存或占位立即重绘，避免白屏等待。
     if (!state.facade || facadeEmpty) renderFacade();
 	const fresh = state.facade && state.facadeLoadedAt > 0 && Date.now() - state.facadeLoadedAt < 30000;
-	if (!force && fresh) { renderFacade(); return; }
+	if (!force && fresh) { if (!facadeEmpty) renderFacade(); return; }
     const token = state.facadeRequestToken = Number(state.facadeRequestToken || 0) + 1;
     state.facadeController?.abort();
     const controller = new AbortController();
@@ -2126,6 +2126,11 @@
   function handleLazySection(event) {
     state.active = event.detail?.name === "suite";
     if (!state.active) {
+      // 离开取消挂起刷新或挑战重试时令缓存失效，避免 30s 新鲜期内切回丢更新或中断重试。
+      if (state.facadeChallengeRetryTimer || state.facadeRefreshTimer || state.facadeRefreshDeferred) {
+        state.facadeLoadedAt = 0;
+        state.facadeRefreshDeferred = false;
+      }
       clearTimeout(state.facadeChallengeRetryTimer);
       state.facadeChallengeRetryTimer = 0;
       clearTimeout(state.facadeRefreshTimer);

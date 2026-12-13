@@ -464,3 +464,256 @@ test("R328 T44 rework: favorites-facade syncs pending search input into query be
     w.close();
   }
 });
+
+test("R328 T44 rework2: leaving suite during pending facadeRefreshTimer or deferred refresh invalidates cache and refetches on return", async () => {
+  const dom = new JSDOM(readWeb("default/index.html"), {
+    url: "http://localhost",
+    runScripts: "outside-only",
+    pretendToBeVisual: true,
+  });
+  const w = dom.window;
+  try {
+    let statusMessage = "old-status";
+    let facadeFetches = 0;
+    w.deepLegendsRuntime = { escapeHTML: (v) => String(v ?? "") };
+    w.deepLegendsSections = { register() {}, listen(type, cb) { w.addEventListener(type, cb); } };
+    w.deepLegendsAutoConfig = { load: async () => {}, flushDraft() {}, unmount() {} };
+    w.requestAnimationFrame = () => 0;
+    w.cancelAnimationFrame = () => {};
+    w.document.querySelector("#app-scroll").scrollTo = () => {};
+    w.fetch = async (url) => {
+      if (url.startsWith("/api/facade/state")) {
+        facadeFetches += 1;
+        const payload = {
+          connected: true,
+          challengesReady: true,
+          summoner: { gameName: "Tester", tagLine: "001", summonerLevel: 100 },
+          profile: { backgroundSkinId: 37001 },
+          chat: { availability: "chat", statusMessage, lol: {} },
+          skins: [{ id: 37001, championId: 37, championName: "娑娜", name: "皮肤1", owned: true, tilePath: "/tiles/37001.jpg" }],
+        };
+        return { ok: true, json: async () => payload, text: async () => JSON.stringify(payload) };
+      }
+      const payload = url.startsWith("/api/watch/rules")
+        ? { masterEnabled: true, customPaused: false, rules: {} }
+        : url.startsWith("/api/rig/status")
+          ? { connected: true, settingsKnown: true, settingsLocked: true, cameraMode: "none" }
+          : {};
+      return { ok: true, json: async () => payload, text: async () => JSON.stringify(payload) };
+    };
+
+    w.eval(
+      readWeb("suite.js").replace(
+        "  setupTabs();",
+        "  window.__suiteRework2Refresh={state,roots,activateTab,handleLazySection,disposeSuite};setupTabs();",
+      ),
+    );
+    const { state, roots, activateTab, handleLazySection, disposeSuite } = w.__suiteRework2Refresh;
+
+    w.dispatchEvent(new w.CustomEvent("deep-legends:status", { detail: { connected: true, summoner: { gameName: "Tester", tagLine: "001" } } }));
+    handleLazySection({ detail: { name: "suite", navigation: { section: "suite", tab: "facade" } } });
+    activateTab("facade");
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(facadeFetches, 1);
+    assert.equal(roots.facade.querySelector("[data-facade-status]")?.value, "old-status");
+
+    // 场景 A：800ms 防抖窗内离开工具页，再在 30s 新鲜期内切回，必须重新拉取最新服务端状态。
+    statusMessage = "updated-after-debounce-leave";
+    w.dispatchEvent(new w.CustomEvent("deep-legends:facade-changed"));
+    assert.ok(state.facadeRefreshTimer, "facade-changed must arm debounce timer while active on facade");
+    handleLazySection({ detail: { name: "settings" } });
+    assert.equal(state.facadeRefreshTimer, 0);
+    assert.equal(state.facadeLoadedAt, 0, "canceling pending facadeRefreshTimer must invalidate facadeLoadedAt");
+    assert.equal(state.facadeRefreshDeferred, false);
+
+    handleLazySection({ detail: { name: "suite" } });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(facadeFetches, 2, "returning after canceled facadeRefreshTimer must refetch");
+    assert.equal(roots.facade.querySelector("[data-facade-status]")?.value, "updated-after-debounce-leave");
+
+    // 场景 B：存在交互挂起态 facadeRefreshDeferred 时离开，再切回也必须清标记并重新拉取。
+    statusMessage = "updated-after-deferred-leave";
+    state.facadeRefreshDeferred = true;
+    handleLazySection({ detail: { name: "settings" } });
+    assert.equal(state.facadeLoadedAt, 0, "leaving with facadeRefreshDeferred must invalidate facadeLoadedAt");
+    assert.equal(state.facadeRefreshDeferred, false, "leaving must clear facadeRefreshDeferred");
+
+    handleLazySection({ detail: { name: "suite" } });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(facadeFetches, 3, "returning after deferred refresh leave must refetch");
+    assert.equal(roots.facade.querySelector("[data-facade-status]")?.value, "updated-after-deferred-leave");
+    disposeSuite();
+  } finally {
+    w.close();
+  }
+});
+
+test("R328 T44 rework2: leaving suite during pending facadeChallengeRetryTimer invalidates cache and resumes challenge retry on return", async () => {
+  const dom = new JSDOM(readWeb("default/index.html"), {
+    url: "http://localhost",
+    runScripts: "outside-only",
+    pretendToBeVisual: true,
+  });
+  const w = dom.window;
+  try {
+    let challengesReady = false;
+    let challenges = [];
+    let facadeFetches = 0;
+    w.deepLegendsRuntime = { escapeHTML: (v) => String(v ?? "") };
+    w.deepLegendsSections = { register() {}, listen(type, cb) { w.addEventListener(type, cb); } };
+    w.deepLegendsAutoConfig = { load: async () => {}, flushDraft() {}, unmount() {} };
+    w.requestAnimationFrame = () => 0;
+    w.cancelAnimationFrame = () => {};
+    w.document.querySelector("#app-scroll").scrollTo = () => {};
+    w.fetch = async (url) => {
+      if (url.startsWith("/api/facade/state")) {
+        facadeFetches += 1;
+        const payload = {
+          connected: true,
+          challengesReady,
+          challenges,
+          summoner: { gameName: "Tester", tagLine: "001", summonerLevel: 100 },
+          profile: { backgroundSkinId: 37001 },
+          chat: { availability: "chat", statusMessage: "", lol: {} },
+          skins: [{ id: 37001, championId: 37, championName: "娑娜", name: "皮肤1", owned: true, tilePath: "/tiles/37001.jpg" }],
+        };
+        return { ok: true, json: async () => payload, text: async () => JSON.stringify(payload) };
+      }
+      const payload = url.startsWith("/api/watch/rules")
+        ? { masterEnabled: true, customPaused: false, rules: {} }
+        : url.startsWith("/api/rig/status")
+          ? { connected: true, settingsKnown: true, settingsLocked: true, cameraMode: "none" }
+          : {};
+      return { ok: true, json: async () => payload, text: async () => JSON.stringify(payload) };
+    };
+
+    w.eval(
+      readWeb("suite.js").replace(
+        "  setupTabs();",
+        "  window.__suiteRework2Retry={state,roots,activateTab,handleLazySection,disposeSuite};setupTabs();",
+      ),
+    );
+    const { state, roots, activateTab, handleLazySection, disposeSuite } = w.__suiteRework2Retry;
+
+    w.dispatchEvent(new w.CustomEvent("deep-legends:status", { detail: { connected: true, summoner: { gameName: "Tester", tagLine: "001" } } }));
+    handleLazySection({ detail: { name: "suite", navigation: { section: "suite", tab: "facade" } } });
+    activateTab("facade");
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(facadeFetches, 1);
+    assert.ok(state.facadeLoadedAt > 0);
+    assert.ok(state.facadeChallengeRetryTimer, "challengesReady=false must schedule 3s challenge retry timer");
+
+    // 在 3 秒挑战重试窗内离开工具页，定时器被取消且 facadeLoadedAt 必须归零。
+    handleLazySection({ detail: { name: "settings" } });
+    assert.equal(state.facadeChallengeRetryTimer, 0);
+    assert.equal(state.facadeLoadedAt, 0, "canceling pending facadeChallengeRetryTimer must invalidate facadeLoadedAt");
+
+    // 切回后服务端仍未就绪：必须重新拉取并重新排程挑战重试，不得永久中断。
+    handleLazySection({ detail: { name: "suite" } });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(facadeFetches, 2, "returning after canceled challenge retry timer must refetch");
+    assert.ok(state.facadeChallengeRetryTimer, "challenge retry timer must be rescheduled when still not ready");
+
+    // 再次在重试窗内离开，服务端随后就绪，再切回能拉到最新挑战勋章。
+    challengesReady = true;
+    challenges = [{ id: "101", name: "五杀勋章", iconPath: "/challenges/101.png" }];
+    handleLazySection({ detail: { name: "settings" } });
+    assert.equal(state.facadeLoadedAt, 0);
+    handleLazySection({ detail: { name: "suite" } });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(facadeFetches, 3);
+    assert.equal(state.facade.challengesReady, true);
+    assert.equal(state.facadeChallengeRetryTimer, 0);
+    assert.ok(roots.facade.innerHTML.includes("五杀勋章"));
+    disposeSuite();
+  } finally {
+    w.close();
+  }
+});
+
+test("R328 T44 rework2: fresh empty facade renders once and offscreen disconnect/reconnect remounts cleanly", async () => {
+  const dom = new JSDOM(readWeb("default/index.html"), {
+    url: "http://localhost",
+    runScripts: "outside-only",
+    pretendToBeVisual: true,
+  });
+  const w = dom.window;
+  try {
+    let facadeFetches = 0;
+    let renderFacadeCalls = 0;
+    w.deepLegendsRuntime = { escapeHTML: (v) => String(v ?? "") };
+    w.deepLegendsSections = { register() {}, listen(type, cb) { w.addEventListener(type, cb); } };
+    w.deepLegendsAutoConfig = { load: async () => {}, flushDraft() {}, unmount() {} };
+    w.requestAnimationFrame = () => 0;
+    w.cancelAnimationFrame = () => {};
+    w.document.querySelector("#app-scroll").scrollTo = () => {};
+    w.fetch = async (url) => {
+      if (url.startsWith("/api/facade/state")) {
+        facadeFetches += 1;
+        const payload = {
+          connected: true,
+          challengesReady: true,
+          summoner: { gameName: "Tester", tagLine: "001", summonerLevel: 100 },
+          profile: { backgroundSkinId: 37001 },
+          chat: { availability: "chat", statusMessage: "ready", lol: {} },
+          skins: [{ id: 37001, championId: 37, championName: "娑娜", name: "皮肤1", owned: true, tilePath: "/tiles/37001.jpg" }],
+        };
+        return { ok: true, json: async () => payload, text: async () => JSON.stringify(payload) };
+      }
+      const payload = url.startsWith("/api/watch/rules")
+        ? { masterEnabled: true, customPaused: false, rules: {} }
+        : url.startsWith("/api/rig/status")
+          ? { connected: true, settingsKnown: true, settingsLocked: true, cameraMode: "none" }
+          : {};
+      return { ok: true, json: async () => payload, text: async () => JSON.stringify(payload) };
+    };
+
+    const instrumented = readWeb("suite.js")
+      .replace("  function renderFacade() {", "  function renderFacade() { window.__renderFacadeCount = (window.__renderFacadeCount || 0) + 1;")
+      .replace("  setupTabs();", "  window.__suiteRework2Render={state,roots,activateTab,handleLazySection,disposeSuite};setupTabs();");
+    w.eval(instrumented);
+    const { state, roots, activateTab, handleLazySection, disposeSuite } = w.__suiteRework2Render;
+
+    w.dispatchEvent(new w.CustomEvent("deep-legends:status", { detail: { connected: true, summoner: { gameName: "Tester", tagLine: "001" } } }));
+    handleLazySection({ detail: { name: "suite", navigation: { section: "suite", tab: "facade" } } });
+    activateTab("facade");
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(facadeFetches, 1);
+    assert.ok(roots.facade.children.length > 0);
+
+    // 1. 30s 新鲜期内离屏卸载再切回（fresh && facadeEmpty），renderFacade 仅应调用 1 次且不发冗余请求。
+    handleLazySection({ detail: { name: "settings" } });
+    assert.equal(roots.facade.children.length, 0);
+    assert.ok(state.facadeLoadedAt > 0, "clean leave without pending timers should keep facadeLoadedAt fresh");
+    w.__renderFacadeCount = 0;
+    handleLazySection({ detail: { name: "suite" } });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    renderFacadeCalls = w.__renderFacadeCount;
+    assert.equal(facadeFetches, 1, "fresh return should reuse cached facade");
+    assert.equal(renderFacadeCalls, 1, "fresh && facadeEmpty must call renderFacade exactly once");
+    assert.ok(roots.facade.children.length > 0);
+    assert.ok(roots.facade.querySelector(".facade-controls"));
+
+    // 2. 离屏期间断连再重连，离屏期不得后台拉取；切回工具页后应拉取并完整显示。
+    handleLazySection({ detail: { name: "settings" } });
+    assert.equal(roots.facade.children.length, 0);
+    w.dispatchEvent(new w.CustomEvent("deep-legends:status", { detail: { connected: false } }));
+    assert.equal(state.facade, null);
+    assert.equal(state.facadeLoadedAt, 0);
+
+    const fetchesBeforeReconnect = facadeFetches;
+    w.dispatchEvent(new w.CustomEvent("deep-legends:status", { detail: { connected: true, summoner: { gameName: "Tester", tagLine: "001" } } }));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(facadeFetches, fetchesBeforeReconnect, "offscreen reconnect must not fetch facade in background");
+    assert.equal(roots.facade.children.length, 0);
+
+    handleLazySection({ detail: { name: "suite" } });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.equal(facadeFetches, fetchesBeforeReconnect + 1, "returning after offscreen reconnect must fetch facade once");
+    assert.ok(roots.facade.children.length > 0, "facade must render after offscreen reconnect");
+    assert.ok(roots.facade.querySelector(".facade-controls"), "facade controls must render after offscreen reconnect");
+    disposeSuite();
+  } finally {
+    w.close();
+  }
+});
