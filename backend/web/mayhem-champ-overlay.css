@@ -53,8 +53,8 @@
 }
 
 .mayhem-co-tier-icon.is-md {
-  width: 22px;
-  height: 25px;
+  width: 16px;
+  height: 18px;
 }
 
 .mayhem-co-tier-icon.is-lg {
@@ -115,22 +115,22 @@
   font-size: 10px;
 }
 
+/* 左侧英雄胜率面板位于英雄名称与玩家名下方独立一行，顶边直接锚定，不再居中压盖名称行。 */
 .mayhem-co-tchip {
   position: absolute;
   display: inline-flex;
   align-items: center;
-  gap: 8px;
-  height: 34px;
-  padding: 0 10px;
-  border-radius: 8px;
+  gap: 6px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 6px;
   background: linear-gradient(180deg, rgba(28 35 51 / 0.95), rgba(12 15 22 / 0.94));
   border: 1px solid var(--co-line);
   color: var(--co-ink);
-  font-size: 15px;
+  font-size: 13px;
   font-weight: 800;
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
-  transform: translateY(-50%);
 }
 
 .mayhem-co-tchip.is-self {

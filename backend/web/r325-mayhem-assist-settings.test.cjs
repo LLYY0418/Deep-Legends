@@ -18,8 +18,15 @@ const DEFAULT_MAYHEM = {
   autoWriteItemSets: false,
 };
 
-function setupSettingsHarness({ initialMayhem = DEFAULT_MAYHEM, omitMayhemOnGet = false, failNextSave = false } = {}) {
-  const saved = { schema: 1, values: {}, mayhemAssist: clone(initialMayhem) };
+function setupSettingsHarness({
+  initialMayhem = DEFAULT_MAYHEM,
+  initialValues = {},
+  localStorageSeeds = {},
+  forceChildrenHiddenBeforeInit = false,
+  omitMayhemOnGet = false,
+  failNextSave = false,
+} = {}) {
+  const saved = { schema: 1, values: clone(initialValues), mayhemAssist: clone(initialMayhem) };
   const posts = [];
   let shouldFail = failNextSave;
 
@@ -44,6 +51,13 @@ function setupSettingsHarness({ initialMayhem = DEFAULT_MAYHEM, omitMayhemOnGet 
     if (url === "/api/client-autostart") return Promise.resolve({ ok: true, json: async () => ({ block: true }) });
     return Promise.resolve({ ok: true, json: async () => ({}) });
   });
+
+  for (const [key, value] of Object.entries(localStorageSeeds)) {
+    h.w.localStorage.setItem(key, value);
+  }
+  if (forceChildrenHiddenBeforeInit) {
+    h.get("setting-mayhem-children").hidden = true;
+  }
 
   h.w.AbortSignal = AbortSignal;
   let initialize;
@@ -94,7 +108,7 @@ test("R325-T2 海斗助手分页位于战绩与对局之后，且双入口 HTML 
   }
 });
 
-test("R325-T2 点行展开收起、点开关不触发展开，且总开关关闭时子行禁用并保留原值", async () => {
+test("R325-T2/R328-T39 海斗助手默认展开且不可收起，总开关关闭时子行禁用并保留原值", async () => {
   const h = setupSettingsHarness();
   try {
     await h.ready();
@@ -108,35 +122,33 @@ test("R325-T2 点行展开收起、点开关不触发展开，且总开关关闭
     const events = [];
     h.w.addEventListener("deep-legends:mayhem-assist-changed", (event) => events.push(event.detail));
 
-    // 切到海斗助手分页，默认收起。
+    // 切到海斗助手分页，默认展开且无折叠状态属性。
     tab.click();
     assert.equal(panel.hidden, false);
-    assert.equal(masterRow.getAttribute("aria-expanded"), "false");
-    assert.equal(children.hidden, true);
+    assert.equal(masterRow.hasAttribute("aria-expanded"), false, "总开关行不应带 aria-expanded");
+    assert.equal(masterRow.hasAttribute("role"), false, "总开关行不应作为可收起按钮");
+    assert.equal(children.hidden, false, "海斗助手子开关应默认展开");
     assert.equal(childRows.length, 7);
 
-    // 1. 收起状态下点开关（label 或 input），只切换总开关，不触发展开。
+    // 1. 点总开关（input 或 toggle-control）正常切换总开关，不收起子分组。
     masterInput.click();
     await tick();
     await tick();
-    assert.equal(masterRow.getAttribute("aria-expanded"), "false", "点击总开关 input 不应触发展开");
-    assert.equal(children.hidden, true, "点击总开关 input 不应显示子开关");
+    assert.equal(children.hidden, false, "点击总开关 input 不应收起子开关");
     assert.equal(masterInput.checked, false);
     assert.equal(h.w.mayhemAssistEnabled("augmentCards"), false);
 
-    // 点击 toggle-control 容器也不触发展开。
     masterToggle.click();
     await tick();
     await tick();
-    assert.equal(masterRow.getAttribute("aria-expanded"), "false", "点击 toggle-control 不应触发展开");
-    assert.equal(children.hidden, true);
+    assert.equal(children.hidden, false, "点击 toggle-control 不应收起子开关");
     assert.equal(masterInput.checked, true);
     assert.equal(h.w.mayhemAssistEnabled("augmentCards"), true);
 
-    // 2. 点总开关行（标题/箭头区域）展开子开关。
+    // 2. 点总开关行标题区域不会收起子开关。
     masterRow.querySelector("h3").click();
-    assert.equal(masterRow.getAttribute("aria-expanded"), "true");
-    assert.equal(masterRow.classList.contains("is-expanded"), true);
+    assert.equal(masterRow.hasAttribute("aria-expanded"), false);
+    assert.equal(masterRow.classList.contains("is-expanded"), false);
     assert.equal(children.hidden, false);
 
     // 修改两个子项以验证关闭总开关后保留各自原值。
@@ -153,12 +165,12 @@ test("R325-T2 点行展开收起、点开关不触发展开，且总开关关闭
     assert.equal(h.w.mayhemAssistEnabled("recommendBadge"), false);
     assert.equal(h.w.mayhemAssistEnabled("autoWriteItemSets"), true);
 
-    // 3. 展开状态下点击总开关关闭：不收起，所有子行进入 is-disabled 且保留各自 checked 值。
+    // 3. 点击总开关关闭：保持展开，所有子行进入 is-disabled 且保留各自 checked 值。
     masterInput.click();
     await tick();
     await tick();
-    assert.equal(masterRow.getAttribute("aria-expanded"), "true", "展开状态下切换总开关不应收起子开关");
-    assert.equal(children.hidden, false);
+    assert.equal(masterRow.hasAttribute("aria-expanded"), false);
+    assert.equal(children.hidden, false, "切换总开关不应收起子开关");
     assert.equal(masterInput.checked, false);
     for (const row of childRows) {
       const input = row.querySelector("input[data-mayhem-assist-key]");
@@ -188,13 +200,13 @@ test("R325-T2 点行展开收起、点开关不触发展开，且总开关关闭
     assert.equal(h.w.mayhemAssistEnabled("recommendBadge"), false);
     assert.equal(h.w.mayhemAssistEnabled("autoWriteItemSets"), true);
 
-    // 5. 再次点击行收起，并用键盘 Enter 重新展开。
+    // 5. 再次点击总开关行及按键盘 Enter / Space 均不可收起。
     masterRow.click();
-    assert.equal(masterRow.getAttribute("aria-expanded"), "false");
-    assert.equal(children.hidden, true);
+    assert.equal(children.hidden, false, "点击总开关行不应收起");
     masterRow.dispatchEvent(new h.w.KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
-    assert.equal(masterRow.getAttribute("aria-expanded"), "true");
-    assert.equal(children.hidden, false);
+    assert.equal(children.hidden, false, "按 Enter 不应收起");
+    masterRow.dispatchEvent(new h.w.KeyboardEvent("keydown", { key: " ", bubbles: true }));
+    assert.equal(children.hidden, false, "按 Space 不应收起");
 
     // 验证已派发变更通知且持久化写入服务端。
     assert.ok(events.length >= 4, "设置变更后应通知前端");
@@ -413,5 +425,71 @@ test("R327-P2 关闭海克斯推荐卡片时禁用两个下级开关并保留原
     assert.equal(h_init.get("setting-mayhem-style-fit-hint").checked, true);
   } finally {
     h_init.close();
+  }
+});
+
+test("R328 T39 N8：双入口 HTML 与样式无海斗助手收起入口，且已存旧收起状态值完全忽略", async () => {
+  const { JSDOM } = require("../../desktop/node_modules/jsdom");
+  const css = fs.readFileSync(path.join(__dirname, "settings-preferences.css"), "utf8");
+  assert.doesNotMatch(css, /\.mayhem-assist-chevron\b/, "settings-preferences.css 不应保留收起箭头样式");
+  assert.doesNotMatch(css, /\.setting-card\.mayhem-assist-master\s*\{[^}]*cursor:\s*pointer/s, "总开关行不应呈现可点击收起手形光标");
+
+  for (const rel of ["index.html", path.join("default", "index.html")]) {
+    const html = fs.readFileSync(path.join(__dirname, rel), "utf8");
+    const dom = new JSDOM(html);
+    try {
+      const d = dom.window.document;
+      const panel = d.getElementById("settings-mayhem-panel");
+      const masterRow = d.getElementById("setting-mayhem-master-row");
+      const children = d.getElementById("setting-mayhem-children");
+      assert.ok(panel && masterRow && children, `${rel}: 缺少海斗助手设置节点`);
+      assert.equal(panel.querySelector(".mayhem-assist-chevron"), null, `${rel}: DOM 中不得存在收起箭头`);
+      assert.equal(panel.querySelector("button"), null, `${rel}: 海斗助手分组内不应存在收起按钮`);
+      assert.equal(panel.querySelector("[aria-expanded]"), null, `${rel}: 海斗助手分组内不应存在 aria-expanded 折叠入口`);
+      assert.equal(masterRow.hasAttribute("role"), false, `${rel}: 总开关行不应设置 role="button"`);
+      assert.equal(masterRow.hasAttribute("tabindex"), false, `${rel}: 总开关行不应设置 tabindex`);
+      assert.equal(masterRow.hasAttribute("aria-controls"), false, `${rel}: 总开关行不应设置 aria-controls`);
+      assert.equal(children.hasAttribute("hidden"), false, `${rel}: 子开关容器默认必须展开（不带 hidden）`);
+    } finally {
+      dom.window.close();
+    }
+  }
+
+  // 预置可能存在的历史收起存储值与残留 hidden 状态，初始化后必须忽略并保持展开。
+  const legacyCollapseSeeds = {
+    "lol-loot-mayhem-assist-expanded": "false",
+    "lol-loot-mayhem-assist-collapsed": "true",
+    "lol-loot-settings-mayhem-collapsed": "true",
+  };
+  const h = setupSettingsHarness({
+    initialMayhem: { ...DEFAULT_MAYHEM, expanded: false, collapsed: true },
+    initialValues: legacyCollapseSeeds,
+    localStorageSeeds: legacyCollapseSeeds,
+    forceChildrenHiddenBeforeInit: true,
+  });
+  try {
+    await h.ready();
+    h.get("settings-tab-mayhem").click();
+    const masterRow = h.get("setting-mayhem-master-row");
+    const children = h.get("setting-mayhem-children");
+
+    assert.equal(children.hidden, false, "历史收起存储值与残留 hidden 必须被忽略，保持展开");
+    assert.equal(masterRow.hasAttribute("aria-expanded"), false);
+    assert.equal(masterRow.querySelector(".mayhem-assist-chevron"), null);
+
+    // 点击标题行与按键不触发收起，也不向服务端或本地写入新的收起状态。
+    const postsBefore = h.posts.length;
+    masterRow.querySelector("h3").click();
+    masterRow.click();
+    masterRow.dispatchEvent(new h.w.KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    masterRow.dispatchEvent(new h.w.KeyboardEvent("keydown", { key: " ", bubbles: true }));
+    await tick();
+    assert.equal(children.hidden, false);
+    assert.equal(h.posts.length, postsBefore, "点击标题行不应产生任何保存请求");
+
+    // 侧边栏收起按钮等其他设置控件保持正常存在，不受影响。
+    assert.ok(h.get("settings-sidebar-toggle"), "其他设置项（如侧边栏收起）不应受影响");
+  } finally {
+    h.close();
   }
 });

@@ -210,14 +210,14 @@ test("R325 W3 T13：经真实 overlay-preload 通道渲染选人叠加（备选�
     assert.equal(benches[1].classList.contains("is-better"), true);
     assert.equal(benches[2].classList.contains("is-better"), false);
 
-    // 友方 5 人坐标、排名与自己高亮
+    // 友方 5 人坐标（位于英雄名称与玩家名下方独立一行）、排名与自己高亮
     const teamChips = [...h.stage.querySelectorAll("[data-overlay-team]")];
     assert.equal(teamChips.length, 5);
-    assert.equal(teamChips[0].style.left, "290px");
-    assert.equal(teamChips[0].style.top, "168.5px");
+    assert.equal(teamChips[0].style.left, "159px");
+    assert.equal(teamChips[0].style.top, "190.5px");
     assert.equal(teamChips[2].dataset.overlaySelf, "true");
     assert.equal(teamChips[2].classList.contains("is-self"), true);
-    assert.equal(teamChips[2].style.top, "368.5px");
+    assert.equal(teamChips[2].style.top, "390.5px");
     assert.match(teamChips[2].textContent, /48\.7%.*#103/);
 
     // 右侧面板：当前英雄、团队强度进度条、双人协同、备选更强、两套流派、已写入商店
@@ -571,5 +571,91 @@ test("R326 T22：failed_icon_urls 归属实例内部，实例间隔离且 dispos
     assert.match(overlayJS, /function dispose\(\)\s*\{[\s\S]*?failed_icon_urls\.clear\(\);/, "dispose() 必须清空 failed_icon_urls");
   } finally {
     h.close();
+  }
+});
+
+test("R328 T39 N7：选人左侧英雄胜率面板位于英雄名称与玩家名下方独立一行，多人数/长名称/多缩放均不遮挡", () => {
+  // 1. 样式定位契约：改为顶边锚定于名称下方独立一行（无 translateY(-50%)），紧凑高度留在本槽底线之内，保留原视觉风格。
+  const tchipBlockMatch = overlayCSS.match(/\.mayhem-co-tchip\s*\{([^}]*)\}/);
+  assert.ok(tchipBlockMatch, "缺少 .mayhem-co-tchip 样式规则");
+  const tchipBlock = tchipBlockMatch[1];
+  assert.doesNotMatch(tchipBlock, /translateY\(-50%\)/, ".mayhem-co-tchip 不得再使用 translateY(-50%) 居中压在名称行上");
+  const heightMatch = tchipBlock.match(/height\s*:\s*(\d+(?:\.\d+)?)px/);
+  assert.ok(heightMatch, ".mayhem-co-tchip 必须声明明确高度");
+  const chipHeight = Number(heightMatch[1]);
+  assert.ok(chipHeight >= 20 && chipHeight <= 26, `独立一行芯片高度应在 20..26px 内，实际为 ${chipHeight}px`);
+  assert.match(tchipBlock, /linear-gradient\(/, "保持现有渐变背景风格");
+  assert.match(overlayCSS, /\.mayhem-co-tchip\.is-self\s*\{[^}]*border-color:/, "保持自己高亮边框风格");
+
+  // 2. 1 人、3 人、5 人不同槽数与不同名称长度下，均在英雄/玩家名底线下方且不越出本槽底部分隔线。
+  const SLOT_CENTER_BASE_Y = 368.5;
+  const SLOT_STEP_Y = 100;
+  const AVATAR_RIGHT_X = 144;
+  const NAME_BOTTOM_OFFSET_Y = 18.5;
+  const SLOT_BOTTOM_OFFSET_Y = 50;
+
+  for (const count of [1, 3, 5]) {
+    const h = createOverlayHarness({ width: 1600, height: 900 });
+    try {
+      const team = Array.from({ length: count }, (_, idx) => ({
+        cellId: idx,
+        championId: 100 + idx,
+        name: idx === 0 ? "灰烬驱魔人超长英雄名称占位测试" : "烬",
+        isSelf: idx === Math.floor(count / 2),
+        tier: idx === 0 ? "C" : "A",
+        winRate: 0.459 + idx * 0.01,
+        rank: 153 - idx * 10,
+      }));
+      h.push(sampleChampSelectOverlayPayload({
+        team,
+        selfChampionId: team[Math.floor(count / 2)].championId,
+        insight: { ...sampleChampSelectOverlayPayload().insight, rankTotal: 173 },
+      }));
+      const chips = [...h.stage.querySelectorAll(".mayhem-co-tchip[data-overlay-team]")];
+      assert.equal(chips.length, count);
+      let prevBottom = -Infinity;
+      for (let i = 0; i < count; i += 1) {
+        const chip = chips[i];
+        const left = Number.parseFloat(chip.style.left);
+        const top = Number.parseFloat(chip.style.top);
+        const slotCenterY = SLOT_CENTER_BASE_Y + (i - (count - 1) / 2) * SLOT_STEP_Y;
+        const nameBottomY = slotCenterY + NAME_BOTTOM_OFFSET_Y;
+        const slotBottomY = slotCenterY + SLOT_BOTTOM_OFFSET_Y;
+
+        assert.equal(chip.dataset.posX, left.toFixed(2));
+        assert.equal(chip.dataset.posY, top.toFixed(2));
+        assert.ok(left >= AVATAR_RIGHT_X + 10 && left <= 170, `count=${count} slot=${i}: 应与头像右侧文字左缘对齐，实际 left=${left}`);
+        assert.ok(top >= nameBottomY + 2, `count=${count} slot=${i}: 芯片顶边 ${top} 必须位于玩家名底线 ${nameBottomY} 下方`);
+        assert.ok(top + chipHeight <= slotBottomY - 2, `count=${count} slot=${i}: 芯片底边 ${top + chipHeight} 不得越过槽位底线 ${slotBottomY}`);
+        assert.ok(top > prevBottom + 40, `count=${count} slot=${i}: 相邻槽芯片不得重叠`);
+        prevBottom = top + chipHeight;
+      }
+      assert.match(chips[0].textContent, /45\.9%.*#153\/173/);
+    } finally {
+      h.close();
+    }
+  }
+
+  // 3. 不同客户端尺寸与 DPI 缩放下，舞台整体等比缩放，芯片锚点保持相对槽位不变，且右侧面板/顶槽不受影响。
+  for (const [width, height, dpr, expectedScale] of [
+    [1280, 720, 1, "0.8"],
+    [1600, 900, 1, "1"],
+    [1920, 1080, 1, "1.2"],
+    [0, 0, 1.5, "0.8"],
+  ]) {
+    const h = createOverlayHarness({ width, height, devicePixelRatio: dpr });
+    try {
+      h.push(sampleChampSelectOverlayPayload({
+        clientRect: width === 0 ? { x: 0, y: 0, w: 1920, h: 1080 } : { x: 0, y: 0, w: width, h: height },
+      }));
+      assert.equal(h.stage.style.getPropertyValue("--co-scale"), expectedScale);
+      const firstChip = h.stage.querySelector(".mayhem-co-tchip[data-overlay-team]");
+      assert.equal(firstChip.style.left, "159px");
+      assert.equal(firstChip.style.top, "190.5px");
+      assert.ok(h.stage.querySelector("[data-overlay-panel]"), "右侧面板应正常保留");
+      assert.equal(h.stage.querySelectorAll("[data-overlay-bench]").length, 3, "顶部备选席应正常保留");
+    } finally {
+      h.close();
+    }
   }
 });
