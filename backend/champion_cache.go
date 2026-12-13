@@ -115,6 +115,46 @@ func (c *championDataCache) loadWithStatus(ctx context.Context, key string, ttl,
 	return c.loadWithResultTTL(ctx, key, ttl, staleFor, persistDisk, nil, loader)
 }
 
+// lookupLocalFallback 只读检索内存或磁盘中仍在 StaleUntil 内的本地缓存（含未过期与 stale），
+// 供 Data Dragon 资源超时冷却期间立即走本地兜底，不触发任何网络请求。
+func (c *championDataCache) lookupLocalFallback(key string, persistDisk bool) (championCacheLoadResult, bool) {
+	if c == nil {
+		return championCacheLoadResult{}, false
+	}
+	now := c.cacheNow()
+	c.mu.Lock()
+	if entry, ok := c.entries[key]; ok && len(entry.Data) > 0 && c.freshForMayhemRelease(entry) && now.Before(entry.StaleUntil) {
+		c.touchLocked(key)
+		state := championCacheStateStale
+		if now.Before(entry.ExpiresAt) {
+			state = championCacheStateMemory
+		}
+		data := append([]byte(nil), entry.Data...)
+		c.mu.Unlock()
+		return championCacheLoadResult{data: data, fetchedAt: entry.FetchedAt, state: state}, true
+	}
+	c.mu.Unlock()
+	if !persistDisk || !championCacheDiskAllowed(key) {
+		return championCacheLoadResult{}, false
+	}
+	diskEntry, err := c.readDisk(key)
+	if err != nil || len(diskEntry.Data) == 0 {
+		return championCacheLoadResult{}, false
+	}
+	now = c.cacheNow()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.freshForMayhemRelease(diskEntry) || !now.Before(diskEntry.StaleUntil) {
+		return championCacheLoadResult{}, false
+	}
+	c.storeMemoryLocked(key, diskEntry)
+	state := championCacheStateStale
+	if now.Before(diskEntry.ExpiresAt) {
+		state = championCacheStateDisk
+	}
+	return championCacheLoadResult{data: append([]byte(nil), diskEntry.Data...), fetchedAt: diskEntry.FetchedAt, state: state}, true
+}
+
 // loadWithStatusSWR 支持 stale-while-revalidate：命中未过期缓存直接返回；
 // 若命中已过期但仍在 StaleUntil 内的内存或磁盘缓存，立即返回旧数据并在后台单飞刷新，
 // 刷新失败时保留旧缓存且不写负缓存；仅在完全冷启动无缓存时同步加载。

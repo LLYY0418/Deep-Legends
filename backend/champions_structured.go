@@ -941,6 +941,7 @@ const (
 	opggItemDepthBreakerTTL         = 30 * time.Minute
 	opggItemDepthBreakerWindow      = 10 * time.Minute
 	opggItemDepthBreakerMinConsec   = 3
+	opggItemDepthLargePayloadBytes  = 50 << 10
 	championCounterPageWait         = 1500 * time.Millisecond
 	liveRecommendationItemDepthWait = 200 * time.Millisecond
 	liveRecommendationDetailWait    = 1600 * time.Millisecond
@@ -2000,6 +2001,42 @@ func (p *championProvider) clearOPGGItemDepthFailureWindow(tier, patch string) {
 	}
 }
 
+// isOPGGItemDepthEmptySamplePage 识别冷门英雄真实的无样本空页，避免误触发全局结构漂移熔断。
+func isOPGGItemDepthEmptySamplePage(data []byte, expanded string) bool {
+	hasMarker := func(text string) bool {
+		if text == "" {
+			return false
+		}
+		lower := strings.ToLower(text)
+		for _, marker := range []string{
+			"not enough data",
+			"insufficient data",
+			"no data available",
+			"not_enough_data",
+			"数据不足",
+			"样本不足",
+			"没有足够",
+			"暂无数据",
+		} {
+			if strings.Contains(lower, marker) {
+				return true
+			}
+		}
+		return false
+	}
+	return hasMarker(expanded) || hasMarker(string(data))
+}
+
+// isOPGGItemDepthStructuralDrift 判断 parse-zero 响应是否属于页面结构漂移：
+// 1. 响应包含 "depth_" 字段但解析出 0 行；
+// 2. HTTP 200 返回体较大（> 50 KiB）且非冷门无样本空页，却解析出 fields==0 && rows==0（如改版移除 depth_ 字段）。
+func isOPGGItemDepthStructuralDrift(data []byte, expanded string, failedDepths []int) bool {
+	if len(failedDepths) > 0 || strings.Contains(expanded, `"depth_`) || bytes.Contains(data, []byte(`"depth_`)) {
+		return true
+	}
+	return len(data) > opggItemDepthLargePayloadBytes && !isOPGGItemDepthEmptySamplePage(data, expanded)
+}
+
 func (p *championProvider) loadOPGGDepthRows(ctx context.Context, champion, position, tier, patch string, detailFetchedAt time.Time) (map[int][]championMetricRow, time.Time, error) {
 	started := time.Now()
 	slug := strings.ToLower(strings.TrimSpace(champion))
@@ -2033,14 +2070,15 @@ func (p *championProvider) loadOPGGDepthRows(ctx context.Context, champion, posi
 			}
 		}
 		zero := !itemDepthRowsAvailable(depths)
-		// 仅响应包含 "depth_" 字段但解析出 0 行说明页面结构发生变化，才会计入熔断；不含该字段的冷门无样本页面完全不计入熔断。
-		hasDepthField := len(failedDepths) > 0 || strings.Contains(expanded, `"depth_`) || bytes.Contains(data, []byte(`"depth_`))
+		// 包含 "depth_" 字段或 HTTP 200 大响应体（>50 KiB 且非冷门空页）却解析出 0 行均视为结构漂移并计入熔断；
+		// 小体积或带无样本标记的冷门英雄空页不计入熔断。
+		structuralDrift := isOPGGItemDepthStructuralDrift(data, expanded, failedDepths)
 		if !zero && fromNetwork {
 			p.clearOPGGItemDepthFailureWindow(tier, patch)
 		}
 		if zero || len(failedDepths) > 0 {
 			circuitOpen := false
-			if zero && fromNetwork && hasDepthField {
+			if zero && fromNetwork && structuralDrift {
 				circuitOpen = p.recordOPGGItemDepthParseZero(tier, patch, true)
 			}
 			if p.diag != nil {
@@ -2048,7 +2086,7 @@ func (p *championProvider) loadOPGGDepthRows(ctx context.Context, champion, posi
 					"event": "opgg_item_depths_parsed_zero", "champion": slug, "position": pagePosition, "tier": tier,
 					"fields": bytes.Count(data, []byte(`"depth_`)), "rows": len(depths[4]) + len(depths[5]) + len(depths[6]),
 					"fourth": len(depths[4]), "fifth": len(depths[5]), "sixth": len(depths[6]),
-					"failed_depths": failedDepths, "circuit_open": circuitOpen, "duration_ms": time.Since(started).Milliseconds(),
+					"bytes": len(data), "failed_depths": failedDepths, "circuit_open": circuitOpen, "duration_ms": time.Since(started).Milliseconds(),
 				})
 			}
 			return depths, &opggDepthParseError{depths: failedDepths}
@@ -2910,15 +2948,16 @@ func (p *championProvider) warmRecommendationAssets(ctx context.Context, champio
 	if p.cache == nil {
 		return
 	}
+	budget := p.ddragonWarmTimeout()
 	go func() {
 		defer recoverPanic("champions_structured.warmRecommendationAssets.static")
-		warmCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		warmCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), budget)
 		defer cancel()
 		_, _ = p.loadStaticDescriptions(warmCtx)
 	}()
 	go func() {
 		defer recoverPanic("champions_structured.warmRecommendationAssets.abilities")
-		warmCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		warmCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), budget)
 		defer cancel()
 		_, _ = p.loadChampionAbilityDescriptions(warmCtx, champion)
 	}()
@@ -3832,6 +3871,11 @@ func (p *championProvider) loadStructuredDetailWithCounters(ctx context.Context,
 					cachedDepths = &opggItemDepthResult{err: failedErr}
 				}
 			}
+		}
+		if cachedDepths == nil && inFlightCh == nil && p.opggItemDepthCircuitOpen(tier, payload.Meta.Version) {
+			// 熔断已打开时同步查内存成功缓存或立即短路，不启后台抓取、直接跳过 200ms 软等。
+			rows, depthFetchedAt, depthErr := p.loadOPGGDepthRows(ctx, metadata.Slug, position, tier, payload.Meta.Version, response.FetchedAt)
+			cachedDepths = &opggItemDepthResult{rows: rows, fetchedAt: depthFetchedAt, err: depthErr}
 		}
 		if cachedDepths != nil {
 			ready := make(chan opggItemDepthResult, 1)

@@ -38,6 +38,12 @@ const (
 	championImageMax                = 4 << 20
 	championCoreRecommendationLimit = 15
 
+	// Data Dragon 预热超时与资源级超时/技能描述短冷却窗口（负缓存）。
+	ddragonDefaultWarmTimeout = 4 * time.Second
+	ddragonTimeoutCooldown    = 2 * time.Minute
+	ddragonAbilityCooldown    = 3 * time.Minute
+	ddragonCooldownMaxEntries = 256
+
 	gtimgChampionIconPrefix = "/images/lol/act/img/champion/"
 	gtimgSkinArtworkPrefix  = "/images/lol/act/img/skin/big"
 )
@@ -112,6 +118,10 @@ type championProvider struct {
 	catalogNamesFailUntil time.Time
 	catalogNamesFlight    chan struct{}
 	abilities             map[string]map[string]championAssetDescription
+	ddragonFailCooldown   map[string]time.Time // guarded by mu，Data Dragon 资源超时/技能描述失败短冷却
+	ddragonCooldownTTL    time.Duration        // 测试可覆写，零值沿用 ddragonTimeoutCooldown
+	ddragonAbilityTTL     time.Duration        // 测试可覆写，零值沿用 ddragonAbilityCooldown
+	ddragonWarmBudget     time.Duration        // 测试可覆写，零值沿用 ddragonDefaultWarmTimeout
 	diagLast              map[string]time.Time
 	topPlayersMu          sync.Mutex
 	topPlayersCache       map[string]topPlayersCacheEntry
@@ -660,6 +670,90 @@ func (p *championProvider) fetchWithMetadataCacheKey(ctx context.Context, host, 
 	})
 }
 
+var errDDragonResourceCooldown = errors.New("Data Dragon resource in timeout cooldown")
+
+func isDDragonTimeoutError(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return false
+	}
+	return errors.Is(err, context.DeadlineExceeded) || championProviderErrorKind(err) == "timeout"
+}
+
+func (p *championProvider) ddragonWarmTimeout() time.Duration {
+	if p != nil && p.ddragonWarmBudget > 0 {
+		return p.ddragonWarmBudget
+	}
+	return ddragonDefaultWarmTimeout
+}
+
+func (p *championProvider) ddragonResourceCooldownTTL() time.Duration {
+	if p != nil && p.ddragonCooldownTTL > 0 {
+		return p.ddragonCooldownTTL
+	}
+	return ddragonTimeoutCooldown
+}
+
+func (p *championProvider) ddragonAbilityCooldownTTL() time.Duration {
+	if p != nil && p.ddragonAbilityTTL > 0 {
+		return p.ddragonAbilityTTL
+	}
+	return ddragonAbilityCooldown
+}
+
+// ddragonResourceInCooldown 判断指定 Data Dragon 资源是否仍在超时/失败短冷却窗口内。
+func (p *championProvider) ddragonResourceInCooldown(key string) bool {
+	if p == nil || key == "" {
+		return false
+	}
+	now := p.now()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	until, ok := p.ddragonFailCooldown[key]
+	if !ok {
+		return false
+	}
+	if !now.Before(until) {
+		delete(p.ddragonFailCooldown, key)
+		return false
+	}
+	return true
+}
+
+func (p *championProvider) recordDDragonResourceCooldown(key string, ttl time.Duration) {
+	if p == nil || key == "" || ttl <= 0 {
+		return
+	}
+	now := p.now()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.ddragonFailCooldown == nil {
+		p.ddragonFailCooldown = make(map[string]time.Time)
+	}
+	if len(p.ddragonFailCooldown) >= ddragonCooldownMaxEntries {
+		for existingKey, until := range p.ddragonFailCooldown {
+			if !now.Before(until) {
+				delete(p.ddragonFailCooldown, existingKey)
+			}
+		}
+		if len(p.ddragonFailCooldown) >= ddragonCooldownMaxEntries {
+			for existingKey := range p.ddragonFailCooldown {
+				delete(p.ddragonFailCooldown, existingKey)
+				break
+			}
+		}
+	}
+	p.ddragonFailCooldown[key] = now.Add(ttl)
+}
+
+func (p *championProvider) clearDDragonResourceCooldown(key string) {
+	if p == nil || key == "" {
+		return
+	}
+	p.mu.Lock()
+	delete(p.ddragonFailCooldown, key)
+	p.mu.Unlock()
+}
+
 func (p *championProvider) fetchWithMetadataCacheKeyLoader(ctx context.Context, host, requestPath string, query url.Values, maxBytes int64, accept, explicitKey string, loader func(context.Context) ([]byte, error)) ([]byte, time.Time, error) {
 	started := time.Now()
 	ttl, staleFor, persistDisk := championCachePolicy(host, requestPath, accept)
@@ -667,14 +761,39 @@ func (p *championProvider) fetchWithMetadataCacheKeyLoader(ctx context.Context, 
 	if strings.HasPrefix(accept, "image/") && p.imageCache != nil {
 		cache = p.imageCache
 	}
+	key := explicitKey
+	if key == "" {
+		key = championCacheKey(host, requestPath, query.Encode(), accept)
+	}
+	isDDragonData := host == dataDragonHost && !strings.HasPrefix(accept, "image/")
+	if isDDragonData && p.ddragonResourceInCooldown(key) {
+		// 冷却期内有本地/缓存兜底（含未过期与 stale）则立即返回兜底，否则快速短路不再等满 10 秒。
+		if cache != nil {
+			if fallback, ok := cache.lookupLocalFallback(key, persistDisk); ok {
+				recordAssetCacheState(ctx, fallback.state)
+				if ctx.Value(arenaRetryContextKey{}) == nil {
+					p.reportChampionUpstream(host, accept, fallback.data, nil, fallback.state, started)
+				}
+				return fallback.data, fallback.fetchedAt, nil
+			}
+		}
+		recordAssetCacheState(ctx, championCacheStateError)
+		return nil, time.Time{}, errDDragonResourceCooldown
+	}
 	if ttl <= 0 || cache == nil {
 		data, err := loader(ctx)
 		fetchedAt := time.Time{}
 		cacheState := championCacheStateMiss
 		if err != nil {
 			cacheState = championCacheStateError
+			if isDDragonData && isDDragonTimeoutError(err) {
+				p.recordDDragonResourceCooldown(key, p.ddragonResourceCooldownTTL())
+			}
 		} else {
 			fetchedAt = p.now()
+			if isDDragonData {
+				p.clearDDragonResourceCooldown(key)
+			}
 		}
 		recordAssetCacheState(ctx, cacheState)
 		if ctx.Value(arenaRetryContextKey{}) == nil {
@@ -682,11 +801,18 @@ func (p *championProvider) fetchWithMetadataCacheKeyLoader(ctx context.Context, 
 		}
 		return data, fetchedAt, err
 	}
-	key := explicitKey
-	if key == "" {
-		key = championCacheKey(host, requestPath, query.Encode(), accept)
-	}
 	result, err := cache.loadWithStatus(ctx, key, ttl, staleFor, persistDisk, loader)
+	if err == nil {
+		if isDDragonData {
+			p.clearDDragonResourceCooldown(key)
+		}
+	} else if isDDragonData && isDDragonTimeoutError(err) {
+		p.recordDDragonResourceCooldown(key, p.ddragonResourceCooldownTTL())
+		// 首次超时若本地已有可用旧缓存（stale/磁盘），立即走兜底返回。
+		if fallback, ok := cache.lookupLocalFallback(key, persistDisk); ok {
+			result, err = fallback, nil
+		}
+	}
 	recordAssetCacheState(ctx, result.state)
 	observedErr := err
 	if observedErr == nil && result.upstreamErr != nil {
@@ -742,7 +868,7 @@ func (p *championProvider) fetchWithMetadataCacheKeySWR(ctx context.Context, hos
 }
 
 func (p *championProvider) reportChampionUpstream(host, accept string, data []byte, err error, cacheState string, started time.Time) {
-	if p.diag == nil || isCancellation(err) || errors.Is(err, errCommunityDragonAugmentBackoff) || (accept != "application/json" && accept != "text/html,application/xhtml+xml") {
+	if p.diag == nil || isCancellation(err) || errors.Is(err, errCommunityDragonAugmentBackoff) || errors.Is(err, errDDragonResourceCooldown) || (accept != "application/json" && accept != "text/html,application/xhtml+xml") {
 		return
 	}
 	p.diag(map[string]any{
@@ -2041,16 +2167,37 @@ func (p *championProvider) loadChampionAbilityDescriptions(ctx context.Context, 
 	if key == "" || !validDDragonVersion(patch) {
 		return nil, errors.New("Data Dragon champion metadata unavailable")
 	}
-	// fetchDirect 会把整个 Path 转义一次，这里必须传原始 key，
-	// 预先 PathEscape 会造成双重编码。
-	data, err := p.fetch(ctx, dataDragonHost, "/cdn/"+patch+"/data/zh_CN/champion/"+key+".json", nil, championJSONMax, "application/json")
-	if err != nil {
-		return nil, err
+	requestPath := "/cdn/" + patch + "/data/zh_CN/champion/" + key + ".json"
+	abilityCooldownKey := "ability|" + patch + "/" + strings.ToLower(key)
+	var data []byte
+	var err error
+	if p.ddragonResourceInCooldown(abilityCooldownKey) {
+		if p.cache != nil {
+			resourceKey := championCacheKey(dataDragonHost, requestPath, "", "application/json")
+			if fallback, ok := p.cache.lookupLocalFallback(resourceKey, true); ok {
+				data = fallback.data
+			}
+		}
+		if len(data) == 0 {
+			return nil, errDDragonResourceCooldown
+		}
+	} else {
+		// fetchDirect 会把整个 Path 转义一次，这里必须传原始 key，
+		// 预先 PathEscape 会造成双重编码。
+		data, err = p.fetch(ctx, dataDragonHost, requestPath, nil, championJSONMax, "application/json")
+		if err != nil {
+			if !errors.Is(err, context.Canceled) {
+				p.recordDDragonResourceCooldown(abilityCooldownKey, p.ddragonAbilityCooldownTTL())
+			}
+			return nil, err
+		}
 	}
 	result, err := parseChampionAbilityDescriptions(data, key, patch)
 	if err != nil {
+		p.recordDDragonResourceCooldown(abilityCooldownKey, p.ddragonAbilityCooldownTTL())
 		return nil, err
 	}
+	p.clearDDragonResourceCooldown(abilityCooldownKey)
 	cacheKey = patch + "/" + strings.ToLower(key)
 	p.mu.Lock()
 	p.abilities[cacheKey] = cloneAssetDescriptions(result)

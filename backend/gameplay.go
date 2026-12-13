@@ -5248,8 +5248,8 @@ func (a *app) handleGameplayRecommendations(w http.ResponseWriter, r *http.Reque
 			detail, err = provider.loadLiveArenaDetail(ctx, int(championID), tier)
 		} else {
 			// ARAM/URF/极限闪击同样并行预热 Data Dragon 资源并启用对局快速路径，避免串行阻塞；
-			// supplement=1 增量补齐请求跳过预热，避免重复触发 Data Dragon 10s 超时。
-			if !supplement {
+			// supplement=1 增量补齐与海斗模式（构筑走 ARAMKit）跳过预热，避免重复触发 Data Dragon 超时。
+			if !supplement && resolution.InternalMode != "hextech-aram" {
 				provider.warmRecommendationAssets(ctx, metadata.Slug)
 			}
 			detail, err = provider.loadDetail(liveCtx, resolution.InternalMode, metadata.Slug, position, tier)
