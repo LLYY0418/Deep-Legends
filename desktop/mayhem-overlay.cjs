@@ -608,32 +608,26 @@ function is_gpu_compositing_confirmed(gpu_status) {
   return state === "enabled" || state === "enabled_on" || state === "enabled_force";
 }
 
-// 在 Electron 运行时获取 app 实例；允许单测显式注入 app 事件源。
-function resolve_electron_app(explicit_app) {
-  if (explicit_app && typeof explicit_app === "object") return explicit_app;
-  if (!process?.versions?.electron) return null;
-  try {
-    const electron_mod = require("electron");
-    return electron_mod?.app || null;
-  } catch (_) {
-    return null;
-  }
+// 规整 GPU 探测异常摘要（仅保留受限安全字符，排除本地路径/驱动等潜在隐私信息）。
+function format_gpu_probe_error(error) {
+  const raw = typeof error?.message === "string" ? error.message.trim() : "";
+  if (!raw) return "unknown";
+  return /^[A-Za-z0-9 _.-]{1,80}$/.test(raw) ? raw : "unknown";
 }
 
-// 在 Electron 运行时读取 app.getGPUFeatureStatus()；非 Electron 环境且未注入 app 时返回 { available: false }。
-function read_electron_gpu_feature_status(log, explicit_app) {
-  if (!explicit_app && !process?.versions?.electron) {
-    return { available: false, status: undefined, error_logged: false };
+// 在 Electron 运行时读取 app.getGPUFeatureStatus()；非 Electron 环境返回 { available: false } 表示不启用运行时探测。
+function read_electron_gpu_feature_status() {
+  if (!process?.versions?.electron) {
+    return { available: false, status: undefined, error: null };
   }
   try {
-    const target_app = resolve_electron_app(explicit_app);
-    if (typeof target_app?.getGPUFeatureStatus !== "function") {
-      return { available: true, status: null, error_logged: false };
+    const electron_mod = require("electron");
+    if (typeof electron_mod?.app?.getGPUFeatureStatus !== "function") {
+      return { available: true, status: null, error: null };
     }
-    return { available: true, status: target_app.getGPUFeatureStatus(), error_logged: false };
+    return { available: true, status: electron_mod.app.getGPUFeatureStatus(), error: null };
   } catch (error) {
-    log?.(`读取 Electron GPU 合成状态失败，局内叠加窗将回退 hide/showInactive（${error?.message || "unknown"}）。`);
-    return { available: true, status: null, error_logged: true };
+    return { available: true, status: null, error };
   }
 }
 
@@ -648,7 +642,6 @@ function measure_chunk_bytes(chunk) {
 function create_mayhem_overlay_controller({
   BrowserWindow,
   screen,
-  app: app_emitter,
   http: http_client = http,
   https: https_client = https,
   isPackaged = false,
@@ -698,9 +691,8 @@ function create_mayhem_overlay_controller({
   let consecutive_same_disconnects = 0;
   let suppressed_disconnect_logs = 0;
   let max_backoff_summary_logged = false;
-  // GPU 降级日志防重标记与 gpu-info-update 监听句柄。
+  // 首次建窗 GPU 降级日志防重标记（正常降级与探测抛错统一收口）。
   let gpu_fallback_logged = false;
-  let gpu_info_listener_target = null;
 
   function create_empty_slot(target) {
     return {
@@ -721,10 +713,10 @@ function create_mayhem_overlay_controller({
     };
   }
 
-  // 探测当前 GPU 合成特性状态，仅提取规整后的特性枚举值供判定与脱敏日志使用。
+  // 探测当前 GPU 合成特性状态，仅提取规整后的特性枚举值或脱敏错误摘要，供建窗判定与一次性降级日志使用。
   function probe_gpu_compositing_state() {
     if (hardwareAccelerationDisabled) {
-      return { confirmed: false, state_label: "hardware_acceleration_disabled", error_logged: false };
+      return { confirmed: false, state_label: "hardware_acceleration_disabled", error_detail: "" };
     }
     if (typeof getGpuFeatureStatus === "function") {
       try {
@@ -732,30 +724,40 @@ function create_mayhem_overlay_controller({
         return {
           confirmed: is_gpu_compositing_confirmed(status),
           state_label: format_gpu_compositing_state(status),
-          error_logged: false,
+          error_detail: "",
         };
       } catch (error) {
-        log?.(`读取 GPU 合成状态异常，局内叠加窗将回退 hide/showInactive（${error?.message || "unknown"}）。`);
-        return { confirmed: false, state_label: "probe_error", error_logged: true };
+        return {
+          confirmed: false,
+          state_label: "probe_error",
+          error_detail: format_gpu_probe_error(error),
+        };
       }
     }
-    const electron_probe = read_electron_gpu_feature_status(log, app_emitter);
+    const electron_probe = read_electron_gpu_feature_status();
     if (!electron_probe.available) {
-      return { confirmed: true, state_label: "unprobed", error_logged: false };
+      return { confirmed: true, state_label: "unprobed", error_detail: "" };
+    }
+    if (electron_probe.error) {
+      return {
+        confirmed: false,
+        state_label: "probe_error",
+        error_detail: format_gpu_probe_error(electron_probe.error),
+      };
     }
     return {
       confirmed: is_gpu_compositing_confirmed(electron_probe.status),
       state_label: format_gpu_compositing_state(electron_probe.status),
-      error_logged: electron_probe.error_logged,
+      error_detail: "",
     };
   }
 
-  // 首次检测到 GPU 合成降级时记录一次性日志，仅包含 GPU 特性状态字段，不含任何隐私或设备细节。
-  function log_gpu_fallback_once(state_label, error_logged = false) {
+  // 首次建窗检测到 GPU 合成降级或探测抛错时记录一次性脱敏日志，避免多次建窗重复刷屏。
+  function log_gpu_fallback_once(state_label, error_detail = "") {
     if (gpu_fallback_logged) return;
     gpu_fallback_logged = true;
-    if (error_logged) return;
-    log?.(`海斗叠加窗检测到 GPU 合成降级（gpu_compositing=${state_label}），局内叠加窗回退 hide/showInactive。`);
+    const detail_suffix = error_detail ? `，detail=${error_detail}` : "";
+    log?.(`海斗叠加窗检测到 GPU 合成降级（gpu_compositing=${state_label}${detail_suffix}），局内叠加窗回退 hide/showInactive。`);
   }
 
   // 判断当前运行环境是否明确启用 GPU 合成：禁用硬件加速或无法确认 GPU 合成时一律回退 hide/showInactive，
@@ -763,49 +765,10 @@ function create_mayhem_overlay_controller({
   function resolve_gpu_compositing_confirmed() {
     const probe = probe_gpu_compositing_state();
     if (!probe.confirmed) {
-      log_gpu_fallback_once(probe.state_label, probe.error_logged);
+      log_gpu_fallback_once(probe.state_label, probe.error_detail);
       return false;
     }
-    gpu_fallback_logged = false;
     return true;
-  }
-
-  // 监听 Electron app 的 gpu-info-update 事件，运行中若 GPU 进程崩溃回退软渲染则重评并淘汰已启 opacity 的旧局内窗。
-  function on_gpu_info_update() {
-    if (disposed || hardwareAccelerationDisabled) return;
-    const confirmed = resolve_gpu_compositing_confirmed();
-    if (confirmed) return;
-    const in_game_slot = slots[TARGET_IN_GAME];
-    if (!in_game_slot || !in_game_slot.opacity_mode) return;
-    const has_live_window = Boolean(in_game_slot.window && !in_game_slot.window.isDestroyed?.());
-    if (!has_live_window) {
-      in_game_slot.opacity_mode = false;
-      return;
-    }
-    const restore_payload = in_game_slot.visible_desired ? in_game_slot.latest_payload : null;
-    const restore_dpi_scale = in_game_slot.dpi_scale;
-    // Windows 下已调过 SetLayeredWindowAttributes 的旧 HWND 与软渲染 UpdateLayeredWindow 冲突，必须销毁旧窗再按降级模式重建。
-    destroy_slot(TARGET_IN_GAME);
-    if (restore_payload) {
-      if (restore_dpi_scale > 0) {
-        in_game_slot.dpi_scale = restore_dpi_scale;
-      }
-      handle_state_message(TARGET_IN_GAME, restore_payload);
-    }
-  }
-
-  function ensure_gpu_info_listener() {
-    if (disposed || hardwareAccelerationDisabled || gpu_info_listener_target) return;
-    const target_app = resolve_electron_app(app_emitter);
-    if (typeof target_app?.on !== "function") return;
-    target_app.on("gpu-info-update", on_gpu_info_update);
-    gpu_info_listener_target = target_app;
-  }
-
-  function detach_gpu_info_listener() {
-    if (!gpu_info_listener_target) return;
-    detach_stream_listener(gpu_info_listener_target, "gpu-info-update", on_gpu_info_update);
-    gpu_info_listener_target = null;
   }
 
   // opacity 软隐藏仅用于局内三选一叠加窗且确认启用 GPU 合成；选人阶段及软渲染环境一律走 hide/showInactive。
@@ -1097,9 +1060,6 @@ function create_mayhem_overlay_controller({
     if (!bounds) return;
 
     const load_token = ++slot.load_token;
-    if (slot.target === TARGET_IN_GAME) {
-      ensure_gpu_info_listener();
-    }
     const enable_opacity_mode = can_use_opacity_for_target(slot.target);
     slot.state = "loading";
     slot.presented = false;
@@ -1584,7 +1544,6 @@ function create_mayhem_overlay_controller({
   function start() {
     if (disposed || started) return;
     started = true;
-    ensure_gpu_info_listener();
     if (hardwareAccelerationDisabled) {
       log?.("海斗叠加窗已启动（注意：硬件加速已禁用，透明窗口可能存在渲染兼容性降级）。");
     }
@@ -1595,7 +1554,6 @@ function create_mayhem_overlay_controller({
     if (disposed) return;
     disposed = true;
     started = false;
-    detach_gpu_info_listener();
     clear_timers();
     abort_active_stream();
     destroy_all_windows();

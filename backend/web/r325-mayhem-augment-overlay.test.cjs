@@ -862,6 +862,14 @@ test("R328 T43 返工2：抑制窗内非抑制槽同 ID 变为无统计或 games
     h.advance(50);
     h.push(JSON.parse(JSON.stringify(slot0_hold_slot2_zero)));
     assert.equal(h.stage.querySelector("[data-overlay-recommended]"), null, "已清掉的抑制槽缓存推荐不得在后续帧幽灵复活");
+    // 抑制窗内三槽恢复有效统计且槽 0 重新 ready 并携带 recommended:true -> 取消抑制缓存并重新亮起★推荐。
+    h.advance(50);
+    h.push(JSON.parse(JSON.stringify(base_payload)));
+    assert.equal(h.pendingTimerCount(), 0, "槽 0 恢复有效帧后应取消剩余抑制定时器");
+    assert.ok(
+      h.stage.querySelectorAll("[data-overlay-slot]")[0].querySelector("[data-overlay-recommended]"),
+      "三槽恢复有效帧后 [data-overlay-recommended] 必须重新出现",
+    );
 
     // 场景 4（刚进入抑制窗的首帧即伴随非抑制槽同 ID 变为 games===0）：首帧就不得保留旧★推荐。
     h.advance(300);

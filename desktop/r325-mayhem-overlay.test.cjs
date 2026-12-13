@@ -2926,7 +2926,7 @@ test("R328 T43 返工2：全局 hide(all/空/缺省, destroy:false) 经 coalesce
   });
 });
 
-test("R328 T43 返工2：首次 GPU 降级记脱敏特性日志，并监听 gpu-info-update 运行中重评回退", async () => {
+test("R328 T43 返工2：首次建窗 GPU 降级记一次性脱敏特性日志", async () => {
   const frame_r1 = {
     type: TARGET_IN_GAME,
     visible: true,
@@ -2961,7 +2961,7 @@ test("R328 T43 返工2：首次 GPU 降级记脱敏特性日志，并监听 gpu-
   assert.doesNotMatch(initial_logs.join("\n"), /secret_user|driver\.dll/, "日志严禁包含驱动或用户隐私字段");
   initial_controller.dispose();
 
-  // 非法/含隐私路径的异常状态值应规整为 unknown，不把原文写入日志。
+  // 2. 非法/含隐私路径的异常状态值应规整为 unknown，不把原文写入日志。
   const sanitize_logs = [];
   const sanitize_factory = create_fake_browser_window_factory();
   const sanitize_controller = createMayhemOverlayController({
@@ -2976,99 +2976,74 @@ test("R328 T43 返工2：首次 GPU 降级记脱敏特性日志，并监听 gpu-
   assert.equal(sanitize_logs.some((line) => line.includes("gpu_compositing=unknown")), true);
   assert.doesNotMatch(sanitize_logs.join("\n"), /private/, "异常状态值不得原样落盘");
   sanitize_controller.dispose();
+});
 
-  // 2. 运行中监听 app 的 gpu-info-update：可见态下 GPU 进程回退软渲染时销毁旧 opacity 窗并按降级模式无缝重建。
-  const fake_app = new EventEmitter();
-  let current_gpu_status = { gpu_compositing: "enabled" };
-  fake_app.getGPUFeatureStatus = () => current_gpu_status;
+test("R328 T43 返工3：GPU 探测连续抛错纳入 log_gpu_fallback_once 统一防重只记 1 条脱敏日志", async () => {
+  const frame_r1 = {
+    type: TARGET_IN_GAME,
+    visible: true,
+    foreground: true,
+    overlayRect: { x: 431, y: 70, w: 1058, h: 111 },
+    round: 1,
+    cardCount: 3,
+    cards: [{ slot: 0, status: "ready", augmentId: 1029, winRate: 0.552, games: 120 }],
+  };
 
-  const runtime_logs = [];
-  const runtime_factory = create_fake_browser_window_factory();
-  const runtime_controller = createMayhemOverlayController({
-    BrowserWindow: runtime_factory.FakeBrowserWindow,
+  // 1. 跨局连续建窗均触发 getGpuFeatureStatus() 抛错时，统一经 log_gpu_fallback_once 防重只记 1 条日志。
+  const throw_logs = [];
+  let probe_calls = 0;
+  const throw_factory = create_fake_browser_window_factory();
+  const throw_controller = createMayhemOverlayController({
+    BrowserWindow: throw_factory.FakeBrowserWindow,
     screen: { screenToDipRect: (_w, rect) => ({ ...rect }) },
-    app: fake_app,
+    getGpuFeatureStatus: () => {
+      probe_calls += 1;
+      throw new Error("gpu info unavailable");
+    },
     getBackendReady: () => ({ baseUrl: "http://127.0.0.1:47391", token: VALID_TOKEN }),
-    log: (msg) => runtime_logs.push(msg),
+    log: (msg) => throw_logs.push(msg),
   });
-
-  runtime_controller.handleMessage(frame_r1);
+  throw_controller.handleMessage(frame_r1);
   await flush_microtasks();
-  assert.equal(runtime_factory.instances.length, 1);
-  const win_gpu = runtime_factory.instances[0];
-  assert.equal(win_gpu.options.opacity, 0, "初始硬件合成应启用 opacity 模式");
-  assert.equal(is_window_shown(win_gpu), true);
-  assert.equal(fake_app.listenerCount("gpu-info-update"), 1, "创建局内窗后应挂载 gpu-info-update 监听");
-
-  // 仍为 enabled 时触发 gpu-info-update -> 零日志、不销毁、不重建。
-  fake_app.emit("gpu-info-update");
+  throw_controller.handleMessage({ type: "hide", target: TARGET_IN_GAME, destroy: true });
+  throw_controller.handleMessage({ ...frame_r1, round: 2 });
   await flush_microtasks();
-  assert.equal(win_gpu.destroyed, false);
-  assert.equal(runtime_factory.instances.length, 1);
-  assert.equal(runtime_logs.length, 0);
-
-  // 运行中 GPU 崩溃回退为 disabled_software -> 记一条脱敏日志，销毁已污染的旧 opacity 窗，按降级模式无缝重建并展示。
-  current_gpu_status = { gpu_compositing: "disabled_software" };
-  fake_app.emit("gpu-info-update");
+  throw_controller.handleMessage({ type: "hide", target: TARGET_IN_GAME, destroy: true });
+  throw_controller.handleMessage({ ...frame_r1, round: 3 });
   await flush_microtasks();
-  assert.equal(win_gpu.destroyed, true, "运行中 GPU 降级必须销毁已启用 opacity 的旧局内窗");
-  assert.equal(runtime_factory.instances.length, 2, "可见态发生运行中 GPU 降级应自动重建非 opacity 局内窗");
-  const win_sw = runtime_factory.instances[1];
-  assert.equal(win_sw.options.thickFrame, false);
-  assert.equal(win_sw.options.opacity, undefined, "重建后的降级局内窗不得传入 opacity 构造项");
-  assert.equal(win_sw.visible, true);
-  assert.equal(win_sw.sent.at(-1)?.payload?.round, 1);
-  assert.equal(win_sw.actions.some(([name]) => name === "setOpacity"), false, "降级重建窗全程严禁调用 setOpacity");
-  assert.equal(runtime_logs.filter((line) => line.includes("gpu_compositing=disabled_software")).length, 1);
 
-  // 降级窗隐藏与复显走真正 hide/showInactive，且再次触发 gpu-info-update 幂等不重复重建或刷日志。
-  fake_app.emit("gpu-info-update");
-  await flush_microtasks();
-  assert.equal(runtime_factory.instances.length, 2, "已降级态再次收到 gpu-info-update 不得重复重建");
-  assert.equal(runtime_logs.filter((line) => line.includes("gpu_compositing=disabled_software")).length, 1);
+  assert.equal(probe_calls, 3, "三次独立建窗均应读取一次 GPU 特性状态");
+  assert.equal(throw_factory.instances.length, 3);
+  for (const win of throw_factory.instances) {
+    assert.equal(win.options.opacity, undefined, "探测抛错时建窗不得启用 opacity 模式");
+    assert.equal(win.actions.some(([name]) => name === "setOpacity"), false);
+  }
+  assert.equal(throw_logs.length, 1, "连续探测抛错必须经 log_gpu_fallback_once 统一防重只记 1 条日志");
+  assert.match(throw_logs[0], /gpu_compositing=probe_error/);
+  assert.match(throw_logs[0], /gpu info unavailable/);
+  throw_controller.dispose();
 
-  runtime_controller.handleMessage({ type: TARGET_IN_GAME, visible: false });
-  assert.equal(win_sw.visible, false);
-  assert.equal(win_sw.actions.filter(([name]) => name === "hide").length, 1);
-  runtime_controller.handleMessage({ ...frame_r1, round: 2 });
-  assert.equal(win_sw.visible, true);
-  assert.equal(win_sw.actions.some(([name]) => name === "setOpacity"), false);
-
-  runtime_controller.dispose();
-  assert.equal(fake_app.listenerCount("gpu-info-update"), 0, "dispose 后必须解绑 gpu-info-update 防止泄漏");
-
-  // 3. 软隐藏态下收到 gpu-info-update 降级：销毁旧 opacity 窗但不提前显示，下轮到达时再按降级模式建窗。
-  const hidden_app = new EventEmitter();
-  let hidden_gpu_status = { gpu_compositing: "enabled" };
-  hidden_app.getGPUFeatureStatus = () => hidden_gpu_status;
-  const hidden_factory = create_fake_browser_window_factory();
-  const hidden_controller = createMayhemOverlayController({
-    BrowserWindow: hidden_factory.FakeBrowserWindow,
+  // 2. 抛错消息含本地路径或隐私信息时应规整为 unknown，连续抛错仍只记 1 条日志。
+  const private_logs = [];
+  const private_factory = create_fake_browser_window_factory();
+  const private_controller = createMayhemOverlayController({
+    BrowserWindow: private_factory.FakeBrowserWindow,
     screen: { screenToDipRect: (_w, rect) => ({ ...rect }) },
-    app: hidden_app,
+    getGpuFeatureStatus: () => {
+      throw new Error("failed reading C:\\Users\\secret_user\\gpu.dll");
+    },
     getBackendReady: () => ({ baseUrl: "http://127.0.0.1:47391", token: VALID_TOKEN }),
+    log: (msg) => private_logs.push(msg),
   });
-  hidden_controller.handleMessage(frame_r1);
+  private_controller.handleMessage(frame_r1);
   await flush_microtasks();
-  const hidden_old_win = hidden_factory.instances[0];
-  hidden_controller.handleMessage({ type: TARGET_IN_GAME, visible: false });
-  assert.equal(hidden_old_win.visible, true);
-  assert.equal(hidden_old_win.opacity, 0);
-
-  hidden_gpu_status = { gpu_compositing: "unavailable_software" };
-  hidden_app.emit("gpu-info-update");
+  private_controller.handleMessage({ type: "hide", target: TARGET_IN_GAME, destroy: true });
+  private_controller.handleMessage({ ...frame_r1, round: 2 });
   await flush_microtasks();
-  assert.equal(hidden_old_win.destroyed, true, "软隐藏态发生 GPU 降级必须销毁旧 opacity 窗");
-  assert.equal(hidden_factory.instances.length, 1, "软隐藏态降级销毁后不应无故重建显示");
 
-  hidden_controller.handleMessage({ ...frame_r1, round: 3 });
-  await flush_microtasks();
-  assert.equal(hidden_factory.instances.length, 2);
-  const hidden_new_win = hidden_factory.instances[1];
-  assert.equal(hidden_new_win.options.opacity, undefined);
-  assert.equal(hidden_new_win.visible, true);
-  assert.equal(hidden_new_win.actions.some(([name]) => name === "setOpacity"), false);
-
-  hidden_controller.dispose();
-  assert.equal(hidden_app.listenerCount("gpu-info-update"), 0);
+  assert.equal(private_logs.length, 1, "含路径抛错连续触发仍应仅记 1 条日志");
+  assert.match(private_logs[0], /gpu_compositing=probe_error/);
+  assert.match(private_logs[0], /detail=unknown/);
+  assert.doesNotMatch(private_logs.join("\n"), /secret_user|gpu\.dll/, "抛错日志严禁泄漏本地路径或用户隐私");
+  private_controller.dispose();
 });
