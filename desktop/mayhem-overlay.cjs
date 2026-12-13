@@ -6,8 +6,10 @@
 // - 按消息 type 管理两个透明、无边框、置顶、不抢焦点、点击穿透、不进任务栏的叠加窗：
 //   champ-select（选人客户端叠加）与 in-game（局内海克斯卡片正上方安全带）；
 // - 首次收到合法 visible:true 时按需创建窗口，叠加页未就绪（加载中/4xx/5xx/失败）时不显示；
-// - 平时 hide() 释放 DWM 合成压力，destroy:true 或离局/关主窗/更新/退出时彻底 destroy()；
-// - SSE 断线指数退避重连，最新态覆盖，无任何常驻轮询。
+// - 全路径保留 thickFrame:false 与全透明背景；仅局内三选一叠加窗且硬件加速与 GPU 合成可用时采用
+//   opacity:0 ↔ 1 软隐藏与 moveTop 瞬显（绕过 Windows DWM 淡入动画）；选人阶段、切后台、SSE 断线、
+//   禁用硬件加速或无法确认 GPU 合成时维持真正 hide()/showInactive()；离局/退出时彻底 destroy()；
+// - SSE 断线指数退避重连，最新态覆盖，发送前 JSON diff 去重，无任何常驻轮询。
 
 const http = require("node:http");
 const https = require("node:https");
@@ -516,10 +518,14 @@ function coalesce_batch_messages(messages) {
         }
         result.push(message);
       } else {
+        // 全局 hide(all/空) 或已标记 forceNativeHide 的隐藏指令在拆成逐槽消息时必须保留强制真隐藏语义。
+        const force_native_hide = message.forceNativeHide === true || is_global_hide_target(message.target);
         for (const target of targets) {
           clear_pending_for(target);
           latest_index_by_target.set(target, result.length);
-          result.push({ type: "hide", target, destroy: false });
+          result.push(force_native_hide
+            ? { type: "hide", target, destroy: false, forceNativeHide: true }
+            : { type: "hide", target, destroy: false });
         }
       }
     }
@@ -527,10 +533,15 @@ function coalesce_batch_messages(messages) {
   return result.filter(Boolean);
 }
 
+// 判断 hide 目标是否表示全局广播隐藏（缺省/空串/"all"）。
+function is_global_hide_target(target) {
+  return target === undefined || target === null || target === "" || target === "all";
+}
+
 // 解析 hide 指令作用的目标槽位列表。
 function resolve_hide_targets(target) {
   if (target === TARGET_CHAMP_SELECT || target === TARGET_IN_GAME) return [target];
-  if (target === undefined || target === null || target === "" || target === "all") {
+  if (is_global_hide_target(target)) {
     return [...VALID_TARGETS];
   }
   return [];
@@ -566,6 +577,60 @@ function safely_destroy_stream(stream, owned_listeners = []) {
   stream.destroy?.();
 }
 
+// 将准备发送给渲染页的载荷序列化为去重键，失败时返回空串以退回保守发送。
+function serialize_payload_key(payload) {
+  if (!payload || typeof payload !== "object") return "";
+  try {
+    return JSON.stringify(payload);
+  } catch (_) {
+    return "";
+  }
+}
+
+// 判断窗口是否支持 setOpacity，以决定是否具备 opacity 软显隐能力。
+function supports_opacity_toggle(win) {
+  return typeof win?.setOpacity === "function";
+}
+
+// 规整 GPU 合成特性状态文本（仅保留受限特性枚举字符，绝不输出驱动/硬件等隐私信息）。
+function format_gpu_compositing_state(gpu_status) {
+  if (!gpu_status || typeof gpu_status !== "object") return "unavailable";
+  const raw = typeof gpu_status.gpu_compositing === "string"
+    ? gpu_status.gpu_compositing.trim().toLowerCase()
+    : "";
+  if (!raw) return "missing";
+  return /^[a-z0-9_-]{1,48}$/.test(raw) ? raw : "unknown";
+}
+
+// 判断 GPU 特性状态是否明确确认启用硬件合成；软渲染、禁用、缺字段或未知状态均按不可确认处理。
+function is_gpu_compositing_confirmed(gpu_status) {
+  const state = format_gpu_compositing_state(gpu_status);
+  return state === "enabled" || state === "enabled_on" || state === "enabled_force";
+}
+
+// 规整 GPU 探测异常摘要（仅保留受限安全字符，排除本地路径/驱动等潜在隐私信息）。
+function format_gpu_probe_error(error) {
+  const raw = typeof error?.message === "string" ? error.message.trim() : "";
+  if (!raw) return "unknown";
+  return /^[A-Za-z0-9 _.-]{1,80}$/.test(raw) ? raw : "unknown";
+}
+
+// 在 Electron 运行时读取 app.getGPUFeatureStatus()；非 Electron 环境返回 { available: false } 表示不启用运行时探测。
+function read_electron_gpu_feature_status() {
+  if (!process?.versions?.electron) {
+    return { available: false, status: undefined, error: null };
+  }
+  try {
+    const electron_mod = require("electron");
+    if (typeof electron_mod?.app?.getGPUFeatureStatus !== "function") {
+      return { available: true, status: null, error: null };
+    }
+    return { available: true, status: electron_mod.app.getGPUFeatureStatus(), error: null };
+  } catch (error) {
+    return { available: true, status: null, error };
+  }
+}
+
 // 统计流分片字节数，兼容 Buffer、字符串及测试桩对象。
 function measure_chunk_bytes(chunk) {
   if (typeof chunk === "string") return Buffer.byteLength(chunk, "utf8");
@@ -581,6 +646,7 @@ function create_mayhem_overlay_controller({
   https: https_client = https,
   isPackaged = false,
   hardwareAccelerationDisabled = false,
+  getGpuFeatureStatus,
   getBackendReady,
   pagePaths = OVERLAY_PAGE_PATHS,
   streamPath = OVERLAY_STREAM_PATH,
@@ -625,6 +691,8 @@ function create_mayhem_overlay_controller({
   let consecutive_same_disconnects = 0;
   let suppressed_disconnect_logs = 0;
   let max_backoff_summary_logged = false;
+  // 首次建窗 GPU 降级日志防重标记（正常降级与探测抛错统一收口）。
+  let gpu_fallback_logged = false;
 
   function create_empty_slot(target) {
     return {
@@ -632,13 +700,84 @@ function create_mayhem_overlay_controller({
       window: null,
       state: "idle", // idle | loading | ready | failed
       visible_desired: false,
+      presented: false,
+      opacity_mode: false,
+      opacity: 1,
       latest_payload: null,
       latest_bounds: null,
       last_applied_bounds: null,
+      last_sent_payload_key: "",
       dpi_scale: 0,
       load_token: 0,
       failed_at: 0,
     };
+  }
+
+  // 探测当前 GPU 合成特性状态，仅提取规整后的特性枚举值或脱敏错误摘要，供建窗判定与一次性降级日志使用。
+  function probe_gpu_compositing_state() {
+    if (hardwareAccelerationDisabled) {
+      return { confirmed: false, state_label: "hardware_acceleration_disabled", error_detail: "" };
+    }
+    if (typeof getGpuFeatureStatus === "function") {
+      try {
+        const status = getGpuFeatureStatus();
+        return {
+          confirmed: is_gpu_compositing_confirmed(status),
+          state_label: format_gpu_compositing_state(status),
+          error_detail: "",
+        };
+      } catch (error) {
+        return {
+          confirmed: false,
+          state_label: "probe_error",
+          error_detail: format_gpu_probe_error(error),
+        };
+      }
+    }
+    const electron_probe = read_electron_gpu_feature_status();
+    if (!electron_probe.available) {
+      return { confirmed: true, state_label: "unprobed", error_detail: "" };
+    }
+    if (electron_probe.error) {
+      return {
+        confirmed: false,
+        state_label: "probe_error",
+        error_detail: format_gpu_probe_error(electron_probe.error),
+      };
+    }
+    return {
+      confirmed: is_gpu_compositing_confirmed(electron_probe.status),
+      state_label: format_gpu_compositing_state(electron_probe.status),
+      error_detail: "",
+    };
+  }
+
+  // 首次建窗检测到 GPU 合成降级或探测抛错时记录一次性脱敏日志，避免多次建窗重复刷屏。
+  function log_gpu_fallback_once(state_label, error_detail = "") {
+    if (gpu_fallback_logged) return;
+    gpu_fallback_logged = true;
+    const detail_suffix = error_detail ? `，detail=${error_detail}` : "";
+    log?.(`海斗叠加窗检测到 GPU 合成降级（gpu_compositing=${state_label}${detail_suffix}），局内叠加窗回退 hide/showInactive。`);
+  }
+
+  // 判断当前运行环境是否明确启用 GPU 合成：禁用硬件加速或无法确认 GPU 合成时一律回退 hide/showInactive，
+  // 避免 Windows 软渲染透明窗（UpdateLayeredWindow）与 SetLayeredWindowAttributes 冲突导致不可见/黑框。
+  function resolve_gpu_compositing_confirmed() {
+    const probe = probe_gpu_compositing_state();
+    if (!probe.confirmed) {
+      log_gpu_fallback_once(probe.state_label, probe.error_detail);
+      return false;
+    }
+    return true;
+  }
+
+  // opacity 软隐藏仅用于局内三选一叠加窗且确认启用 GPU 合成；选人阶段及软渲染环境一律走 hide/showInactive。
+  function can_use_opacity_for_target(target) {
+    return target === TARGET_IN_GAME && resolve_gpu_compositing_confirmed();
+  }
+
+  function should_use_opacity_window(slot, win) {
+    return Boolean(slot?.opacity_mode) && supports_opacity_toggle(win);
   }
 
   function clear_timers() {
@@ -743,28 +882,43 @@ function create_mayhem_overlay_controller({
     destroy_draining_streams();
   }
 
-  function hide_slot(target) {
+  function hide_slot(target, { force_native_hide = false } = {}) {
     const slot = slots[target];
     if (!slot) return;
     slot.visible_desired = false;
-    // 无论窗口是否已就绪，软隐藏都先清空待发帧缓存，防止未就绪期残留旧帧。
+    const was_presented = slot.presented;
+    slot.presented = false;
+    // 无论窗口是否已就绪，隐藏都先清空待发帧缓存与去重键，防止未就绪期或再次出现时残留旧帧。
     const had_payload = slot.latest_payload !== null;
     slot.latest_payload = null;
+    slot.last_sent_payload_key = "";
     const win = slot.window;
     if (!win || win.isDestroyed?.()) {
       if (win) slot.window = null;
+      slot.opacity = slot.opacity_mode ? 0 : 1;
       return;
     }
-    // 软隐藏时同步通知已就绪渲染页清空旧卡片，避免下次 showInactive() 瞬间闪出上轮旧数据。
+    const use_opacity = should_use_opacity_window(slot, win);
+    // 仅局内三选一正常收起使用 opacity 软隐藏；选人阶段、切后台、SSE 断线、全局隐藏或降级模式必须真正调用 win.hide()。
+    const soft_hide_with_opacity = use_opacity && !force_native_hide;
+    if (use_opacity && (was_presented || slot.opacity !== 0)) {
+      // 先瞬时将透明度置 0（0ms 瞬隐，防旧卡残影与 DWM 过渡动画），再通知页面清空旧卡片。
+      win.setOpacity(0);
+      slot.opacity = 0;
+    }
+    // 隐藏时同步通知已就绪渲染页清空旧卡片，避免下次显示瞬间闪出上轮旧数据。
     if (slot.state === "ready" && had_payload) {
       win.webContents?.send?.(OVERLAY_UPDATE_CHANNEL, { type: "hide", target, destroy: false });
     }
-    win.hide?.();
+    if (!soft_hide_with_opacity && win.isVisible?.() !== false) {
+      win.hide?.();
+    }
   }
 
   function hide_all_windows() {
     for (const target of VALID_TARGETS) {
-      hide_slot(target);
+      // 后端断连期间强制真正隐藏全部叠加窗，避免透明顶层 HWND 残留在游戏或客户端上方。
+      hide_slot(target, { force_native_hide: true });
     }
   }
 
@@ -773,9 +927,13 @@ function create_mayhem_overlay_controller({
     if (!slot) return;
     slot.load_token += 1;
     slot.visible_desired = false;
+    slot.presented = false;
+    slot.opacity_mode = false;
+    slot.opacity = 1;
     slot.latest_payload = null;
     slot.latest_bounds = null;
     slot.last_applied_bounds = null;
+    slot.last_sent_payload_key = "";
     slot.dpi_scale = 0;
     const win = slot.window;
     slot.window = null;
@@ -843,19 +1001,56 @@ function create_mayhem_overlay_controller({
   function present_ready_slot(slot) {
     const win = slot.window;
     if (disposed || !win || win.isDestroyed?.() || slot.state !== "ready") return;
+    const use_opacity = should_use_opacity_window(slot, win);
     if (!slot.visible_desired || !slot.latest_bounds) {
-      if (win.isVisible?.()) win.hide?.();
+      const was_presented = slot.presented;
+      slot.presented = false;
+      slot.last_sent_payload_key = "";
+      if (use_opacity && (was_presented || slot.opacity !== 0)) {
+        win.setOpacity(0);
+        slot.opacity = 0;
+      }
+      if ((!use_opacity || !slot.latest_bounds) && win.isVisible?.()) {
+        win.hide?.();
+      }
       return;
     }
-    apply_window_bounds(slot, slot.latest_bounds);
-    if (slot.latest_payload !== null) {
-      win.webContents?.send?.(OVERLAY_UPDATE_CHANNEL, build_renderer_payload(slot));
+
+    const need_present = !slot.presented;
+    const already_native_visible = Boolean(win.isVisible?.());
+
+    // 从隐藏进入显示前先确保不透明度为 0，完成定位与内容推送后再瞬时置 1，避免闪烁旧内容或旧位置。
+    if (need_present && use_opacity && (!already_native_visible || slot.opacity !== 0)) {
+      win.setOpacity(0);
+      slot.opacity = 0;
     }
-    const already_visible = Boolean(win.isVisible?.());
-    if (!already_visible) {
+
+    apply_window_bounds(slot, slot.latest_bounds);
+
+    if (slot.latest_payload !== null) {
+      const renderer_payload = build_renderer_payload(slot);
+      const payload_key = serialize_payload_key(renderer_payload);
+      if (need_present || !payload_key || payload_key !== slot.last_sent_payload_key) {
+        win.webContents?.send?.(OVERLAY_UPDATE_CHANNEL, renderer_payload);
+        slot.last_sent_payload_key = payload_key;
+      }
+    }
+
+    if (need_present) {
       win.setAlwaysOnTop?.(true, "screen-saver");
       win.setIgnoreMouseEvents?.(true);
-      win.showInactive?.();
+      if (!already_native_visible) {
+        // 首次显示配合 thickFrame:false + opacity:0 调用 showInactive，不抢焦点且禁用 DWM 淡入过渡。
+        win.showInactive?.();
+      } else {
+        // 软隐藏后窗口句柄保持常驻，仅提层并 setOpacity(1) 瞬显，避免再次触发 Windows DWM ShowWindow 淡入。
+        win.moveTop?.();
+      }
+      if (use_opacity) {
+        win.setOpacity(1);
+        slot.opacity = 1;
+      }
+      slot.presented = true;
     }
   }
 
@@ -865,15 +1060,22 @@ function create_mayhem_overlay_controller({
     if (!bounds) return;
 
     const load_token = ++slot.load_token;
+    const enable_opacity_mode = can_use_opacity_for_target(slot.target);
     slot.state = "loading";
+    slot.presented = false;
+    slot.opacity_mode = enable_opacity_mode;
+    slot.opacity = enable_opacity_mode ? 0 : 1;
+    slot.last_sent_payload_key = "";
     slot.last_applied_bounds = is_placeholder ? null : { ...bounds };
 
-    const win = new BrowserWindow({
+    const window_options = {
       x: bounds.x,
       y: bounds.y,
       width: bounds.width,
       height: bounds.height,
       show: false,
+      thickFrame: false,
+      backgroundColor: "#00000000",
       frame: false,
       transparent: true,
       resizable: false,
@@ -895,7 +1097,13 @@ function create_mayhem_overlay_controller({
         spellcheck: false,
         preload: preloadPath,
       },
-    });
+    };
+    // 仅在启用 opacity 软隐藏（局内三选一且确认 GPU 合成）时传入 opacity:0；
+    // 软渲染/禁用硬件加速及选人阶段不传 opacity，防止 Windows 触发 SetLayeredWindowAttributes 与 UpdateLayeredWindow 冲突。
+    if (enable_opacity_mode) {
+      window_options.opacity = 0;
+    }
+    const win = new BrowserWindow(window_options);
     slot.window = win;
 
     win.setAlwaysOnTop?.(true, "screen-saver");
@@ -926,6 +1134,10 @@ function create_mayhem_overlay_controller({
     win.on?.("closed", () => {
       if (slot.window === win) {
         slot.window = null;
+        slot.presented = false;
+        slot.opacity_mode = false;
+        slot.opacity = 1;
+        slot.last_sent_payload_key = "";
         slot.last_applied_bounds = null;
         if (slot.state !== "failed") slot.state = "idle";
       }
@@ -1051,13 +1263,14 @@ function create_mayhem_overlay_controller({
     // 选人与局内叠加窗均兼容 foreground:false 隐藏语义（缺省 foreground 视为前台可见）。
     const should_show = payload.visible === true && payload.foreground !== false;
     if (!should_show) {
-      hide_slot(target);
+      // 游戏/客户端切后台（foreground:false）时强制真正隐藏原生窗口，避免后台常驻顶层窗口。
+      hide_slot(target, { force_native_hide: payload.foreground === false });
       return;
     }
 
     const bounds = compute_overlay_bounds(target, payload, screen, slot.dpi_scale);
     if (!bounds) {
-      hide_slot(target);
+      hide_slot(target, { force_native_hide: true });
       return;
     }
     remember_slot_dpi_scale(slot, payload, bounds);
@@ -1101,9 +1314,10 @@ function create_mayhem_overlay_controller({
     }
     if (message.type === "hide") {
       const targets = resolve_hide_targets(message.target);
+      const force_native_hide = message.forceNativeHide === true || is_global_hide_target(message.target);
       for (const target of targets) {
         if (message.destroy === true) destroy_slot(target);
-        else hide_slot(target);
+        else hide_slot(target, { force_native_hide });
       }
     }
   }
