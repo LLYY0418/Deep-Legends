@@ -69,7 +69,8 @@ func (p *championProvider) loadMayhemRSCWithPhases(ctx context.Context, slug str
 		defer close(descriptionsReady)
 
 		started := time.Now()
-		rows, err := p.loadStaticDescriptions(ctx)
+		// 海斗构筑硬依赖 Data Dragon 装备静态目录，标记前台必需（若上游为后台预热上下文则自动保持 backgroundWarm）。
+		rows, err := p.loadStaticDescriptions(withDDragonForegroundRequired(ctx))
 		descriptionsReady <- descriptionsResult{rows, err, time.Since(started).Milliseconds()}
 	}()
 	loader := func(loadCtx context.Context) ([]byte, error) { return p.fetchOPGGRSCDirect(loadCtx, requestPath) }

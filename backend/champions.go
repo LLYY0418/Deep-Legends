@@ -38,6 +38,13 @@ const (
 	championImageMax                = 4 << 20
 	championCoreRecommendationLimit = 15
 
+	// Data Dragon 预热超时与资源级超时/技能描述短冷却窗口（负缓存）。
+	ddragonDefaultWarmTimeout = 4 * time.Second
+	ddragonTimeoutCooldown    = 2 * time.Minute
+	ddragonForegroundBackoff  = 12 * time.Second
+	ddragonAbilityCooldown    = 3 * time.Minute
+	ddragonCooldownMaxEntries = 256
+
 	gtimgChampionIconPrefix = "/images/lol/act/img/champion/"
 	gtimgSkinArtworkPrefix  = "/images/lol/act/img/skin/big"
 )
@@ -81,63 +88,69 @@ type championProvider struct {
 	// Set before use; zero keeps the production translation budget.
 	lootTranslationTimeout time.Duration
 
-	lootTranslationsMu    sync.Mutex
-	lootTranslations      map[string]lootMetadata
-	imageCache            *championDataCache
-	communityImageCache   *championDataCache
-	assetStats            assetFetchStats
-	imageWarm             imageWarmState
-	clientMu              sync.RWMutex
-	client                *http.Client
-	network               championNetworkSettings
-	activeProxy           string
-	systemProxyRoutes     map[string]string // exact target hostname -> PAC-selected proxy (empty means DIRECT)
-	networkRecovered      func()
-	cache                 *championDataCache
-	diag                  func(event map[string]any)
-	mu                    sync.Mutex
-	patch                 string
-	arenaVersion          string
-	arenaVersionAt        time.Time
-	opggVersions          map[string]opggVersionCacheEntry
-	opggVersionRefreshing map[string]bool // guarded by mu，/versions SWR 后台单飞刷新去重标记
-	opggVersionColdWait   time.Duration   // 测试可覆写冷启动 /versions 软等待预算，零值沿用默认 opggVersionLiveColdWait
-	nowFunc               func() time.Time
-	patchFlight           chan struct{}
-	static                map[string]championAssetDescription
-	itemPurchasable       map[int64]bool
-	championKeys          map[string]string
-	championIDs           map[string]int
-	championMeta          map[int]championMetadata
-	catalogNamesFailUntil time.Time
-	catalogNamesFlight    chan struct{}
-	abilities             map[string]map[string]championAssetDescription
-	diagLast              map[string]time.Time
-	topPlayersMu          sync.Mutex
-	topPlayersCache       map[string]topPlayersCacheEntry
-	topPlayersFlights     map[string]*topPlayersFlight
-	liveEnrichMu          sync.Mutex
-	liveEnrich            map[string]*liveRecommendationEnrichment
-	liveSoftWait          time.Duration
-	liveDetailSoftWait    time.Duration // 测试可覆写对局主详情软超时预算，零值沿用默认 liveRecommendationDetailWait。
-	liveDetailBGTimeout   time.Duration // 测试可覆写对局主详情后台保活超时，零值沿用默认 liveRecommendationDetailBGTimeout。
-	livePositionSoftWait  time.Duration // 测试可覆写多分路 QQ101 先到时等待 OP.GG 分路的软预算。
-	liveSupplementWait    time.Duration // 测试可覆写 supplement 等待预算，零值沿用默认 liveSupplementWait。
-	startupWarmMu         sync.Mutex
-	startupWarmDone       bool
-	startupWarmInFlight   bool
-	startupWarmFailedAt   time.Time
-	startupWarmCooldown   time.Duration
-	yourGGMu              sync.Mutex
-	yourGGLast            time.Time
-	arenaItemsAt          time.Time
-	arenaItems            []gameplayItem
-	aramkit               *aramkitClient
-	featureGates          *featureGates
-	qq101ProbeMu          sync.Mutex
-	qq101ProbeRunning     map[string]bool
-	qq101ProbeAt          map[string]time.Time
-	qq101Wait             time.Duration
+	lootTranslationsMu        sync.Mutex
+	lootTranslations          map[string]lootMetadata
+	imageCache                *championDataCache
+	communityImageCache       *championDataCache
+	assetStats                assetFetchStats
+	imageWarm                 imageWarmState
+	clientMu                  sync.RWMutex
+	client                    *http.Client
+	network                   championNetworkSettings
+	activeProxy               string
+	systemProxyRoutes         map[string]string // exact target hostname -> PAC-selected proxy (empty means DIRECT)
+	networkRecovered          func()
+	cache                     *championDataCache
+	diag                      func(event map[string]any)
+	mu                        sync.Mutex
+	patch                     string
+	arenaVersion              string
+	arenaVersionAt            time.Time
+	opggVersions              map[string]opggVersionCacheEntry
+	opggVersionRefreshing     map[string]bool // guarded by mu，/versions SWR 后台单飞刷新去重标记
+	opggVersionColdWait       time.Duration   // 测试可覆写冷启动 /versions 软等待预算，零值沿用默认 opggVersionLiveColdWait
+	nowFunc                   func() time.Time
+	patchFlight               chan struct{}
+	static                    map[string]championAssetDescription
+	itemPurchasable           map[int64]bool
+	championKeys              map[string]string
+	championIDs               map[string]int
+	championMeta              map[int]championMetadata
+	catalogNamesFailUntil     time.Time
+	catalogNamesFlight        chan struct{}
+	abilities                 map[string]map[string]championAssetDescription
+	ddragonFailCooldown       map[string]time.Time // guarded by mu，Data Dragon 资源超时/技能描述失败短冷却
+	ddragonForegroundCooldown map[string]time.Time // guarded by mu，无缓存前台必需请求短退避（10–15s）防串行请求风暴
+	ddragonCooldownTTL        time.Duration        // 测试可覆写，零值沿用 ddragonTimeoutCooldown
+	ddragonForegroundTTL      time.Duration        // 测试可覆写，零值沿用 ddragonForegroundBackoff
+	ddragonAbilityTTL         time.Duration        // 测试可覆写，零值沿用 ddragonAbilityCooldown
+	ddragonWarmBudget         time.Duration        // 测试可覆写，零值沿用 ddragonDefaultWarmTimeout
+	diagLast                  map[string]time.Time
+	topPlayersMu              sync.Mutex
+	topPlayersCache           map[string]topPlayersCacheEntry
+	topPlayersFlights         map[string]*topPlayersFlight
+	liveEnrichMu              sync.Mutex
+	liveEnrich                map[string]*liveRecommendationEnrichment
+	liveSoftWait              time.Duration
+	liveDetailSoftWait        time.Duration // 测试可覆写对局主详情软超时预算，零值沿用默认 liveRecommendationDetailWait。
+	liveDetailBGTimeout       time.Duration // 测试可覆写对局主详情后台保活超时，零值沿用默认 liveRecommendationDetailBGTimeout。
+	livePositionSoftWait      time.Duration // 测试可覆写多分路 QQ101 先到时等待 OP.GG 分路的软预算。
+	liveSupplementWait        time.Duration // 测试可覆写 supplement 等待预算，零值沿用默认 liveSupplementWait。
+	startupWarmMu             sync.Mutex
+	startupWarmDone           bool
+	startupWarmInFlight       bool
+	startupWarmFailedAt       time.Time
+	startupWarmCooldown       time.Duration
+	yourGGMu                  sync.Mutex
+	yourGGLast                time.Time
+	arenaItemsAt              time.Time
+	arenaItems                []gameplayItem
+	aramkit                   *aramkitClient
+	featureGates              *featureGates
+	qq101ProbeMu              sync.Mutex
+	qq101ProbeRunning         map[string]bool
+	qq101ProbeAt              map[string]time.Time
+	qq101Wait                 time.Duration
 	// Keep the last valid augment catalog in memory so a transient empty
 	augmentCatalogMu    sync.Mutex
 	augmentCatalog      championAugmentResponse
@@ -660,6 +673,191 @@ func (p *championProvider) fetchWithMetadataCacheKey(ctx context.Context, host, 
 	})
 }
 
+var errDDragonResourceCooldown = errors.New("Data Dragon resource in timeout cooldown")
+
+type (
+	ddragonBackgroundWarmKey     struct{}
+	ddragonForegroundRequiredKey struct{}
+)
+
+// withDDragonBackgroundWarm 标记后台预热上下文：预热超时/失败不会把全局资源或单英雄技能打入冷却表，
+// 防止 4 秒后台预热锁死无缓存冷启动后的首次前台请求。
+func withDDragonBackgroundWarm(ctx context.Context) context.Context {
+	return context.WithValue(ctx, ddragonBackgroundWarmKey{}, true)
+}
+
+func isDDragonBackgroundWarm(ctx context.Context) bool {
+	return ctx != nil && ctx.Value(ddragonBackgroundWarmKey{}) != nil
+}
+
+// withDDragonForegroundRequired 标记前台必需请求：冷却期内有本地/磁盘缓存时优先 0ms 兜底，
+// 完全无缓存时照常按正常超时发起网络请求，避免目录/符文/详情页空白 2–3 分钟。
+func withDDragonForegroundRequired(ctx context.Context) context.Context {
+	if isDDragonBackgroundWarm(ctx) {
+		return ctx
+	}
+	return context.WithValue(ctx, ddragonForegroundRequiredKey{}, true)
+}
+
+func isDDragonForegroundRequired(ctx context.Context) bool {
+	return ctx != nil && !isDDragonBackgroundWarm(ctx) && ctx.Value(ddragonForegroundRequiredKey{}) != nil
+}
+
+func isDDragonTimeoutError(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return false
+	}
+	return errors.Is(err, context.DeadlineExceeded) || championProviderErrorKind(err) == "timeout"
+}
+
+// isDDragonStaticTablePath 判断是否为 loadStaticDescriptions 拉取的三类静态表之一。
+// 单一静态表长期故障时因 p.static 不固化，前台必需请求在 5xx/不可用时也需执行 12s 短退避防请求风暴；
+// 而 /api/versions.json 等目录接口的 5xx 负缓存仍由原有 catalogNamesFailUntil 独立控制。
+func isDDragonStaticTablePath(requestPath string) bool {
+	return strings.HasSuffix(requestPath, "/item.json") ||
+		strings.HasSuffix(requestPath, "/summoner.json") ||
+		strings.HasSuffix(requestPath, "/runesReforged.json")
+}
+
+// isDDragonForegroundBackoffError 判断是否属于应触发前台必需请求 10–15s 短退避的故障：
+// 任意 Data Dragon 数据资源超时，或三类静态表遭遇 5xx/429/网络不可用。
+func isDDragonForegroundBackoffError(requestPath string, err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return false
+	}
+	if isDDragonTimeoutError(err) {
+		return true
+	}
+	if !isDDragonStaticTablePath(requestPath) {
+		return false
+	}
+	if status := championUpstreamHTTPStatus(err); status > 0 {
+		return status >= http.StatusInternalServerError || status == http.StatusTooManyRequests
+	}
+	return championProviderErrorKind(err) == "unavailable"
+}
+
+func (p *championProvider) ddragonWarmTimeout() time.Duration {
+	if p != nil && p.ddragonWarmBudget > 0 {
+		return p.ddragonWarmBudget
+	}
+	return ddragonDefaultWarmTimeout
+}
+
+func (p *championProvider) ddragonResourceCooldownTTL() time.Duration {
+	if p != nil && p.ddragonCooldownTTL > 0 {
+		return p.ddragonCooldownTTL
+	}
+	return ddragonTimeoutCooldown
+}
+
+func (p *championProvider) ddragonForegroundBackoffTTL() time.Duration {
+	if p != nil && p.ddragonForegroundTTL > 0 {
+		return p.ddragonForegroundTTL
+	}
+	return ddragonForegroundBackoff
+}
+
+func (p *championProvider) ddragonAbilityCooldownTTL() time.Duration {
+	if p != nil && p.ddragonAbilityTTL > 0 {
+		return p.ddragonAbilityTTL
+	}
+	return ddragonAbilityCooldown
+}
+
+func ddragonCooldownActiveLocked(table map[string]time.Time, key string, now time.Time) bool {
+	until, ok := table[key]
+	if !ok {
+		return false
+	}
+	if !now.Before(until) {
+		delete(table, key)
+		return false
+	}
+	return true
+}
+
+func recordDDragonCooldownLocked(table *map[string]time.Time, key string, now time.Time, ttl time.Duration) {
+	if *table == nil {
+		*table = make(map[string]time.Time)
+	}
+	if _, exists := (*table)[key]; !exists && len(*table) >= ddragonCooldownMaxEntries {
+		for existingKey, until := range *table {
+			if !now.Before(until) {
+				delete(*table, existingKey)
+			}
+		}
+		if len(*table) >= ddragonCooldownMaxEntries {
+			for existingKey := range *table {
+				delete(*table, existingKey)
+				break
+			}
+		}
+	}
+	(*table)[key] = now.Add(ttl)
+}
+
+// ddragonResourceInCooldown 判断指定 Data Dragon 资源是否仍在超时/失败短冷却窗口内。
+func (p *championProvider) ddragonResourceInCooldown(key string) bool {
+	if p == nil || key == "" {
+		return false
+	}
+	now := p.now()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return ddragonCooldownActiveLocked(p.ddragonFailCooldown, key, now)
+}
+
+func (p *championProvider) recordDDragonResourceCooldown(key string, ttl time.Duration) {
+	if p == nil || key == "" || ttl <= 0 {
+		return
+	}
+	now := p.now()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	recordDDragonCooldownLocked(&p.ddragonFailCooldown, key, now, ttl)
+}
+
+func (p *championProvider) clearDDragonResourceCooldown(key string) {
+	if p == nil || key == "" {
+		return
+	}
+	p.mu.Lock()
+	delete(p.ddragonFailCooldown, key)
+	p.mu.Unlock()
+}
+
+// ddragonForegroundInBackoff 判断无缓存前台必需请求是否处于 10–15s 短退避期，
+// 防止单一静态表长期故障时连续前台请求形成请求风暴，同时避免锁死 2–3 分钟。
+func (p *championProvider) ddragonForegroundInBackoff(key string) bool {
+	if p == nil || key == "" {
+		return false
+	}
+	now := p.now()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return ddragonCooldownActiveLocked(p.ddragonForegroundCooldown, key, now)
+}
+
+func (p *championProvider) recordDDragonForegroundBackoff(key string, ttl time.Duration) {
+	if p == nil || key == "" || ttl <= 0 {
+		return
+	}
+	now := p.now()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	recordDDragonCooldownLocked(&p.ddragonForegroundCooldown, key, now, ttl)
+}
+
+func (p *championProvider) clearDDragonForegroundBackoff(key string) {
+	if p == nil || key == "" {
+		return
+	}
+	p.mu.Lock()
+	delete(p.ddragonForegroundCooldown, key)
+	p.mu.Unlock()
+}
+
 func (p *championProvider) fetchWithMetadataCacheKeyLoader(ctx context.Context, host, requestPath string, query url.Values, maxBytes int64, accept, explicitKey string, loader func(context.Context) ([]byte, error)) ([]byte, time.Time, error) {
 	started := time.Now()
 	ttl, staleFor, persistDisk := championCachePolicy(host, requestPath, accept)
@@ -667,14 +865,53 @@ func (p *championProvider) fetchWithMetadataCacheKeyLoader(ctx context.Context, 
 	if strings.HasPrefix(accept, "image/") && p.imageCache != nil {
 		cache = p.imageCache
 	}
+	key := explicitKey
+	if key == "" {
+		key = championCacheKey(host, requestPath, query.Encode(), accept)
+	}
+	isDDragonData := host == dataDragonHost && !strings.HasPrefix(accept, "image/")
+	if isDDragonData {
+		inResourceCooldown := p.ddragonResourceInCooldown(key)
+		inForegroundBackoff := isDDragonForegroundRequired(ctx) && p.ddragonForegroundInBackoff(key)
+		if inResourceCooldown || inForegroundBackoff {
+			// 冷却/退避期内有本地/缓存兜底（含未过期与 stale）则立即返回兜底；
+			// 完全无缓存时，非必需补拉/预热在 2 分钟冷却内快速短路；
+			// 前台必需请求不锁死 2 分钟，仅在前台自身刚失败时执行 12 秒短退避避免请求风暴。
+			if cache != nil {
+				if fallback, ok := cache.lookupLocalFallback(key, persistDisk); ok {
+					recordAssetCacheState(ctx, fallback.state)
+					if ctx.Value(arenaRetryContextKey{}) == nil {
+						p.reportChampionUpstream(host, accept, fallback.data, nil, fallback.state, started)
+					}
+					return fallback.data, fallback.fetchedAt, nil
+				}
+			}
+			if !isDDragonForegroundRequired(ctx) || inForegroundBackoff {
+				recordAssetCacheState(ctx, championCacheStateError)
+				return nil, time.Time{}, errDDragonResourceCooldown
+			}
+		}
+	}
 	if ttl <= 0 || cache == nil {
 		data, err := loader(ctx)
 		fetchedAt := time.Time{}
 		cacheState := championCacheStateMiss
 		if err != nil {
 			cacheState = championCacheStateError
+			if isDDragonData {
+				if isDDragonTimeoutError(err) && !isDDragonBackgroundWarm(ctx) {
+					p.recordDDragonResourceCooldown(key, p.ddragonResourceCooldownTTL())
+				}
+				if isDDragonForegroundRequired(ctx) && isDDragonForegroundBackoffError(requestPath, err) {
+					p.recordDDragonForegroundBackoff(key, p.ddragonForegroundBackoffTTL())
+				}
+			}
 		} else {
 			fetchedAt = p.now()
+			if isDDragonData {
+				p.clearDDragonResourceCooldown(key)
+				p.clearDDragonForegroundBackoff(key)
+			}
 		}
 		recordAssetCacheState(ctx, cacheState)
 		if ctx.Value(arenaRetryContextKey{}) == nil {
@@ -682,11 +919,28 @@ func (p *championProvider) fetchWithMetadataCacheKeyLoader(ctx context.Context, 
 		}
 		return data, fetchedAt, err
 	}
-	key := explicitKey
-	if key == "" {
-		key = championCacheKey(host, requestPath, query.Encode(), accept)
-	}
 	result, err := cache.loadWithStatus(ctx, key, ttl, staleFor, persistDisk, loader)
+	if err == nil {
+		if isDDragonData {
+			p.clearDDragonResourceCooldown(key)
+			p.clearDDragonForegroundBackoff(key)
+		}
+	} else if isDDragonData {
+		if isDDragonTimeoutError(err) {
+			if !isDDragonBackgroundWarm(ctx) {
+				p.recordDDragonResourceCooldown(key, p.ddragonResourceCooldownTTL())
+			}
+			if isDDragonForegroundRequired(ctx) {
+				p.recordDDragonForegroundBackoff(key, p.ddragonForegroundBackoffTTL())
+			}
+			// 首次超时若本地已有可用旧缓存（stale/磁盘），立即走兜底返回。
+			if fallback, ok := cache.lookupLocalFallback(key, persistDisk); ok {
+				result, err = fallback, nil
+			}
+		} else if isDDragonForegroundRequired(ctx) && isDDragonForegroundBackoffError(requestPath, err) {
+			p.recordDDragonForegroundBackoff(key, p.ddragonForegroundBackoffTTL())
+		}
+	}
 	recordAssetCacheState(ctx, result.state)
 	observedErr := err
 	if observedErr == nil && result.upstreamErr != nil {
@@ -742,7 +996,7 @@ func (p *championProvider) fetchWithMetadataCacheKeySWR(ctx context.Context, hos
 }
 
 func (p *championProvider) reportChampionUpstream(host, accept string, data []byte, err error, cacheState string, started time.Time) {
-	if p.diag == nil || isCancellation(err) || errors.Is(err, errCommunityDragonAugmentBackoff) || (accept != "application/json" && accept != "text/html,application/xhtml+xml") {
+	if p.diag == nil || isCancellation(err) || errors.Is(err, errCommunityDragonAugmentBackoff) || errors.Is(err, errDDragonResourceCooldown) || (accept != "application/json" && accept != "text/html,application/xhtml+xml") {
 		return
 	}
 	p.diag(map[string]any{
@@ -893,7 +1147,7 @@ func (a *app) handleChampionRankings(w http.ResponseWriter, r *http.Request) {
 			go func() {
 				defer a.recoverPanic("champions.handleChampionRankings.2")
 
-				warmCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				warmCtx, cancel := context.WithTimeout(withDDragonBackgroundWarm(context.Background()), 5*time.Second)
 				defer cancel()
 				_, _ = provider.loadStaticDescriptions(warmCtx)
 			}()
@@ -1619,7 +1873,8 @@ func (p *championProvider) now() time.Time {
 }
 
 func (p *championProvider) loadCatalog(ctx context.Context) (championCatalogResponse, error) {
-	versionData, err := p.fetch(ctx, dataDragonHost, "/api/versions.json", nil, 1<<20, "application/json")
+	reqCtx := withDDragonForegroundRequired(ctx)
+	versionData, err := p.fetch(reqCtx, dataDragonHost, "/api/versions.json", nil, 1<<20, "application/json")
 	if err != nil {
 		return championCatalogResponse{}, err
 	}
@@ -1639,12 +1894,12 @@ func (p *championProvider) loadCatalog(ctx context.Context) (championCatalogResp
 	go func() {
 		defer recoverPanic("champions.loadCatalog.zh")
 		defer wg.Done()
-		zhBytes, zhErr = p.fetch(ctx, dataDragonHost, "/cdn/"+patch+"/data/zh_CN/champion.json", nil, championJSONMax, "application/json")
+		zhBytes, zhErr = p.fetch(reqCtx, dataDragonHost, "/cdn/"+patch+"/data/zh_CN/champion.json", nil, championJSONMax, "application/json")
 	}()
 	go func() {
 		defer recoverPanic("champions.loadCatalog.en")
 		defer wg.Done()
-		enBytes, enErr = p.fetch(ctx, dataDragonHost, "/cdn/"+patch+"/data/en_US/champion.json", nil, championJSONMax, "application/json")
+		enBytes, enErr = p.fetch(reqCtx, dataDragonHost, "/cdn/"+patch+"/data/en_US/champion.json", nil, championJSONMax, "application/json")
 	}()
 	wg.Wait()
 	if zhErr != nil {
@@ -1729,7 +1984,11 @@ func (p *championProvider) applyStaticDescriptionsToDetail(response *championDet
 }
 
 func (p *championProvider) decorateDetailAssets(ctx context.Context, champion string, response *championDetailResponse) {
-	descriptions, err := p.loadStaticDescriptions(ctx)
+	reqCtx := ctx
+	if ctx.Value(liveRecommendationSupplementKey{}) == nil {
+		reqCtx = withDDragonForegroundRequired(ctx)
+	}
+	descriptions, err := p.loadStaticDescriptions(reqCtx)
 	if err == nil && len(descriptions) > 0 {
 		p.applyStaticDescriptionsToDetail(response, descriptions)
 	}
@@ -1741,7 +2000,7 @@ func (p *championProvider) decorateDetailAssets(ctx context.Context, champion st
 		}
 		return
 	}
-	abilities, abilityErr := p.loadChampionAbilityDescriptions(ctx, champion)
+	abilities, abilityErr := p.loadChampionAbilityDescriptions(reqCtx, champion)
 	if abilityErr == nil {
 		decorateChampionSkills(response.Build.Skills, abilities)
 	}
@@ -1837,6 +2096,7 @@ func (p *championProvider) loadStaticDescriptions(ctx context.Context) (map[stri
 		runeData, runeErr = p.fetch(ctx, dataDragonHost, "/cdn/"+patch+"/data/zh_CN/runesReforged.json", nil, championJSONMax, "application/json")
 	}()
 	wg.Wait()
+	var itemLoaded, spellLoaded, runeLoaded bool
 	for index, endpoint := range endpoints {
 		data, err := endpointPayloads[index], endpointErrs[index]
 		if err != nil {
@@ -1845,6 +2105,13 @@ func (p *championProvider) loadStaticDescriptions(ctx context.Context) (map[stri
 		var catalog ddragonAssetList
 		if json.Unmarshal(data, &catalog) != nil {
 			continue
+		}
+		if len(catalog.Data) > 0 {
+			if endpoint.kind == "item" {
+				itemLoaded = true
+			} else if endpoint.kind == "spell" {
+				spellLoaded = true
+			}
 		}
 		if endpoint.kind == "item" {
 			goldPurchasablePresent, inStorePresent, hideFromAllPresent := 0, 0, 0
@@ -1897,6 +2164,9 @@ func (p *championProvider) loadStaticDescriptions(ctx context.Context) (map[stri
 	if runeErr == nil {
 		var styles []ddragonRuneStyle
 		if json.Unmarshal(runeData, &styles) == nil {
+			if len(styles) > 0 {
+				runeLoaded = true
+			}
 			for _, style := range styles {
 				descriptions["perk-style/"+strconv.Itoa(style.ID)] = championAssetDescription{Name: style.Name, Source: "ddragon", Path: "/cdn/img/" + strings.TrimPrefix(style.Icon, "/")}
 				for _, slot := range style.Slots {
@@ -1913,9 +2183,17 @@ func (p *championProvider) loadStaticDescriptions(ctx context.Context) (map[stri
 		return nil, errors.New("Data Dragon static descriptions unavailable")
 	}
 	p.mu.Lock()
-	p.patch = patch
-	p.static = cloneAssetDescriptions(descriptions)
-	p.itemPurchasable = itemPurchasable
+	if validDDragonVersion(patch) {
+		p.patch = patch
+	}
+	if itemLoaded && len(itemPurchasable) > 0 {
+		p.itemPurchasable = itemPurchasable
+	}
+	// 仅在 item/summoner/runesReforged 三类静态表全部加载完整时才固化到 p.static，
+	// 防止部分超时或冷却将残缺表永久锁进内存，确保下次请求可继续补齐缺项。
+	if itemLoaded && spellLoaded && runeLoaded {
+		p.static = cloneAssetDescriptions(descriptions)
+	}
 	p.mu.Unlock()
 	return descriptions, nil
 }
@@ -2041,16 +2319,40 @@ func (p *championProvider) loadChampionAbilityDescriptions(ctx context.Context, 
 	if key == "" || !validDDragonVersion(patch) {
 		return nil, errors.New("Data Dragon champion metadata unavailable")
 	}
-	// fetchDirect 会把整个 Path 转义一次，这里必须传原始 key，
-	// 预先 PathEscape 会造成双重编码。
-	data, err := p.fetch(ctx, dataDragonHost, "/cdn/"+patch+"/data/zh_CN/champion/"+key+".json", nil, championJSONMax, "application/json")
-	if err != nil {
-		return nil, err
+	requestPath := "/cdn/" + patch + "/data/zh_CN/champion/" + key + ".json"
+	abilityCooldownKey := "ability|" + patch + "/" + strings.ToLower(key)
+	var data []byte
+	var err error
+	if p.ddragonResourceInCooldown(abilityCooldownKey) {
+		if p.cache != nil {
+			resourceKey := championCacheKey(dataDragonHost, requestPath, "", "application/json")
+			if fallback, ok := p.cache.lookupLocalFallback(resourceKey, true); ok {
+				data = fallback.data
+			}
+		}
+		if len(data) == 0 && !isDDragonForegroundRequired(ctx) {
+			return nil, errDDragonResourceCooldown
+		}
+	}
+	if len(data) == 0 {
+		// fetchDirect 会把整个 Path 转义一次，这里必须传原始 key，
+		// 预先 PathEscape 会造成双重编码。
+		data, err = p.fetch(ctx, dataDragonHost, requestPath, nil, championJSONMax, "application/json")
+		if err != nil {
+			if !errors.Is(err, context.Canceled) && !isDDragonBackgroundWarm(ctx) {
+				p.recordDDragonResourceCooldown(abilityCooldownKey, p.ddragonAbilityCooldownTTL())
+			}
+			return nil, err
+		}
 	}
 	result, err := parseChampionAbilityDescriptions(data, key, patch)
 	if err != nil {
+		if !isDDragonBackgroundWarm(ctx) {
+			p.recordDDragonResourceCooldown(abilityCooldownKey, p.ddragonAbilityCooldownTTL())
+		}
 		return nil, err
 	}
+	p.clearDDragonResourceCooldown(abilityCooldownKey)
 	cacheKey = patch + "/" + strings.ToLower(key)
 	p.mu.Lock()
 	p.abilities[cacheKey] = cloneAssetDescriptions(result)

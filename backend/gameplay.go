@@ -2391,7 +2391,7 @@ func (a *app) attachSeasonMayhemItemNames(ctx context.Context, groups []seasonAu
 // seasonMayhemItemNames 返回 装备 ID → 中文名。loadStaticDescriptions 自带缓存，
 // 这里只加一个短超时，避免目录冷启动时把一个纯本地查询拖成十几秒。
 func (a *app) seasonMayhemItemNames(ctx context.Context) map[int64]string {
-	loadCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	loadCtx, cancel := context.WithTimeout(withDDragonForegroundRequired(ctx), 6*time.Second)
 	defer cancel()
 	descriptions, err := a.champions.loadStaticDescriptions(loadCtx)
 	if err != nil {
@@ -3379,6 +3379,8 @@ func (a *app) publicizeMatchReferencesWithProIndex(match *gameplayMatch, index p
 		participant.PlayerRef = a.registerGameplayReferenceDetails(reference, "history")
 		_, participant.Taggable = a.visibleTagReference(participant.PlayerRef)
 	}
+	// 后置写入标签、职业选手标识与可见性字段后刷新 revision，避免同 revision 快速路径与流式去重漏更新。
+	updateMatchRevision(match)
 }
 
 func gameplayDisplayName(summoner Summoner) string {
@@ -5248,8 +5250,8 @@ func (a *app) handleGameplayRecommendations(w http.ResponseWriter, r *http.Reque
 			detail, err = provider.loadLiveArenaDetail(ctx, int(championID), tier)
 		} else {
 			// ARAM/URF/极限闪击同样并行预热 Data Dragon 资源并启用对局快速路径，避免串行阻塞；
-			// supplement=1 增量补齐请求跳过预热，避免重复触发 Data Dragon 10s 超时。
-			if !supplement {
+			// supplement=1 增量补齐与海斗模式（构筑走 ARAMKit）跳过预热，避免重复触发 Data Dragon 超时。
+			if !supplement && resolution.InternalMode != "hextech-aram" {
 				provider.warmRecommendationAssets(ctx, metadata.Slug)
 			}
 			detail, err = provider.loadDetail(liveCtx, resolution.InternalMode, metadata.Slug, position, tier)
@@ -8845,7 +8847,8 @@ func (a *app) loadChampionAbilitiesWithFallback(ctx context.Context, client *LCU
 	if metadataErr != nil {
 		return nil, errors.Join(clientErr, metadataErr)
 	}
-	descriptions, fallbackErr := provider.loadChampionAbilityDescriptions(ctx, metadata.Key)
+	// 对局页客户端技能读取失败后的前台兜底，避免无缓存时被 3 分钟技能冷却锁死。
+	descriptions, fallbackErr := provider.loadChampionAbilityDescriptions(withDDragonForegroundRequired(ctx), metadata.Key)
 	if fallbackErr != nil {
 		return nil, errors.Join(clientErr, fallbackErr)
 	}
@@ -10703,7 +10706,7 @@ func (a *app) handleGameplaySummonerSpells(w http.ResponseWriter, r *http.Reques
 func (a *app) fallbackGameplayItems(ctx context.Context) (result []gameplayItem, resultErr error) {
 	started := time.Now()
 	defer func() { a.reportCatalogLoad("items", "ddragon", len(result), started, resultErr) }()
-	loadCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	loadCtx, cancel := context.WithTimeout(withDDragonForegroundRequired(ctx), 12*time.Second)
 	defer cancel()
 	descriptions, err := a.champions.loadStaticDescriptions(loadCtx)
 	if err != nil {
@@ -10731,7 +10734,7 @@ func (a *app) fallbackGameplayItems(ctx context.Context) (result []gameplayItem,
 func (a *app) fallbackGameplaySummonerSpells(ctx context.Context) (result []gameplaySummonerSpell, resultErr error) {
 	started := time.Now()
 	defer func() { a.reportCatalogLoad("summoner-spells", "ddragon", len(result), started, resultErr) }()
-	loadCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	loadCtx, cancel := context.WithTimeout(withDDragonForegroundRequired(ctx), 12*time.Second)
 	defer cancel()
 	descriptions, err := a.champions.loadStaticDescriptions(loadCtx)
 	if err != nil {
@@ -10756,7 +10759,7 @@ func (a *app) fallbackGameplaySummonerSpells(ctx context.Context) (result []game
 }
 
 func (a *app) fallbackGameplayPerks(ctx context.Context) ([]gameplayPerkStyle, []gameplayPerk, error) {
-	loadCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	loadCtx, cancel := context.WithTimeout(withDDragonForegroundRequired(ctx), 12*time.Second)
 	defer cancel()
 	// loadStaticDescriptions 会顺带解析并缓存当前补丁号。
 	if _, err := a.champions.loadStaticDescriptions(loadCtx); err != nil {
