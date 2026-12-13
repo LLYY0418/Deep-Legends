@@ -100,6 +100,8 @@ type championProvider struct {
 	arenaVersion          string
 	arenaVersionAt        time.Time
 	opggVersions          map[string]opggVersionCacheEntry
+	opggVersionRefreshing map[string]bool // guarded by mu，/versions SWR 后台单飞刷新去重标记
+	opggVersionColdWait   time.Duration   // 测试可覆写冷启动 /versions 软等待预算，零值沿用默认 opggVersionLiveColdWait
 	nowFunc               func() time.Time
 	patchFlight           chan struct{}
 	static                map[string]championAssetDescription
@@ -117,6 +119,9 @@ type championProvider struct {
 	liveEnrichMu          sync.Mutex
 	liveEnrich            map[string]*liveRecommendationEnrichment
 	liveSoftWait          time.Duration
+	liveDetailSoftWait    time.Duration // 测试可覆写对局主详情软超时预算，零值沿用默认 liveRecommendationDetailWait。
+	liveDetailBGTimeout   time.Duration // 测试可覆写对局主详情后台保活超时，零值沿用默认 liveRecommendationDetailBGTimeout。
+	livePositionSoftWait  time.Duration // 测试可覆写多分路 QQ101 先到时等待 OP.GG 分路的软预算。
 	liveSupplementWait    time.Duration // 测试可覆写 supplement 等待预算，零值沿用默认 liveSupplementWait。
 	startupWarmMu         sync.Mutex
 	startupWarmDone       bool
@@ -691,6 +696,49 @@ func (p *championProvider) fetchWithMetadataCacheKeyLoader(ctx context.Context, 
 		p.reportChampionUpstream(host, accept, result.data, observedErr, result.state, started)
 	}
 	return result.data, result.fetchedAt, err
+}
+
+// fetchWithMetadataCacheKeySWR 与 fetchWithMetadataCacheKeyLoader 类似，但命中过期且在 StaleUntil
+// 内的缓存时立即返回旧数据并在后台单飞刷新，返回原始字节、抓取时间、缓存状态与错误。
+func (p *championProvider) fetchWithMetadataCacheKeySWR(ctx context.Context, host, requestPath string, query url.Values, maxBytes int64, accept, explicitKey string, bgTimeout time.Duration, onRefresh func([]byte, time.Time)) ([]byte, time.Time, string, error) {
+	started := time.Now()
+	ttl, staleFor, persistDisk := championCachePolicy(host, requestPath, accept)
+	loader := func(loadContext context.Context) ([]byte, error) {
+		return p.fetchDirect(loadContext, host, requestPath, query, maxBytes, accept)
+	}
+	cache := p.cache
+	if strings.HasPrefix(accept, "image/") && p.imageCache != nil {
+		cache = p.imageCache
+	}
+	if ttl <= 0 || cache == nil {
+		data, err := loader(ctx)
+		fetchedAt := time.Time{}
+		cacheState := championCacheStateMiss
+		if err != nil {
+			cacheState = championCacheStateError
+		} else {
+			fetchedAt = started
+		}
+		recordAssetCacheState(ctx, cacheState)
+		if ctx.Value(arenaRetryContextKey{}) == nil {
+			p.reportChampionUpstream(host, accept, data, err, cacheState, started)
+		}
+		return data, fetchedAt, cacheState, err
+	}
+	key := explicitKey
+	if key == "" {
+		key = championCacheKey(host, requestPath, query.Encode(), accept)
+	}
+	result, err := cache.loadWithStatusSWR(ctx, key, ttl, staleFor, persistDisk, bgTimeout, loader, onRefresh)
+	recordAssetCacheState(ctx, result.state)
+	observedErr := err
+	if observedErr == nil && result.upstreamErr != nil {
+		observedErr = result.upstreamErr
+	}
+	if ctx.Value(arenaRetryContextKey{}) == nil {
+		p.reportChampionUpstream(host, accept, result.data, observedErr, result.state, started)
+	}
+	return result.data, result.fetchedAt, result.state, err
 }
 
 func (p *championProvider) reportChampionUpstream(host, accept string, data []byte, err error, cacheState string, started time.Time) {

@@ -276,35 +276,9 @@ func (p *championProvider) cachedOPGGVersionWithKnown(mode string) (string, bool
 	return "default", false
 }
 
-func (p *championProvider) loadOPGGLatestVersion(ctx context.Context, spec opggModeSpec) (string, error) {
-	versionKey := spec.Region + "|" + spec.APIMode
-	if spec.APIMode == "arena" {
-		p.mu.Lock()
-		version, at := p.arenaVersion, p.arenaVersionAt
-		p.mu.Unlock()
-		if version != "" && time.Since(at) < 20*time.Minute {
-			return version, nil
-		}
-	} else {
-		now := p.now()
-		p.mu.Lock()
-		entry, ok := p.opggVersions[versionKey]
-		p.mu.Unlock()
-		if ok && entry.version != "" && now.Sub(entry.at) < opggVersionCacheTTL {
-			return entry.version, nil
-		}
-	}
-	requestPath := "/api/" + spec.Region + "/champions/" + spec.APIMode + "/versions"
-	var data []byte
-	var err error
-	if spec.APIMode == "arena" {
-		data, _, err = p.fetchArenaWithMetadata(ctx, opggChampionHost, requestPath, nil, "")
-	} else {
-		data, err = p.fetch(ctx, opggChampionHost, requestPath, nil, championJSONMax, "application/json")
-	}
-	if err != nil {
-		return "", err
-	}
+var errOPGGVersionDeferred = errors.New("OP.GG champion version cold-start wait expired")
+
+func parseOPGGLatestVersion(data []byte) (string, error) {
 	var payload struct {
 		Data []string `json:"data"`
 	}
@@ -315,19 +289,202 @@ func (p *championProvider) loadOPGGLatestVersion(ctx context.Context, spec opggM
 	if !validQQ101PatchName(version) {
 		return "", errors.New("OP.GG champion version is invalid")
 	}
+	return version, nil
+}
+
+func (p *championProvider) opggVersionColdWaitBudget() time.Duration {
+	if p != nil && p.opggVersionColdWait > 0 {
+		return p.opggVersionColdWait
+	}
+	return opggVersionLiveColdWait
+}
+
+func (p *championProvider) storeOPGGVersion(versionKey, version string, at time.Time) {
+	if p == nil || versionKey == "" || version == "" {
+		return
+	}
+	if at.IsZero() {
+		at = p.now()
+	}
+	p.mu.Lock()
+	if p.opggVersions == nil {
+		p.opggVersions = make(map[string]opggVersionCacheEntry)
+	}
+	// 不允许旧的 stale 回写覆盖已经刷新成功的更新时间戳。
+	if existing, ok := p.opggVersions[versionKey]; !ok || !at.Before(existing.at) {
+		p.opggVersions[versionKey] = opggVersionCacheEntry{version: version, at: at}
+	}
+	p.mu.Unlock()
+}
+
+// refreshOPGGLatestVersionAsync 在后台单飞刷新 OP.GG /versions，
+// 成功后同时更新底层缓存与内存版本表；失败时保留已有旧版本且不写入负缓存。
+func (p *championProvider) refreshOPGGLatestVersionAsync(ctx context.Context, spec opggModeSpec, versionKey, requestPath string) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	if p.opggVersionRefreshing == nil {
+		p.opggVersionRefreshing = make(map[string]bool)
+	}
+	if p.opggVersionRefreshing[versionKey] {
+		p.mu.Unlock()
+		return
+	}
+	p.opggVersionRefreshing[versionKey] = true
+	p.mu.Unlock()
+	baseCtx := context.WithoutCancel(ctx)
+	go func() {
+		defer recoverPanic("champions_structured.refreshOPGGLatestVersionAsync")
+		defer func() {
+			p.mu.Lock()
+			delete(p.opggVersionRefreshing, versionKey)
+			p.mu.Unlock()
+		}()
+		bgCtx, cancel := context.WithTimeout(baseCtx, opggVersionBGTimeout)
+		defer cancel()
+		started := time.Now()
+		ttl, staleFor, persistDisk := championCachePolicy(opggChampionHost, requestPath, "application/json")
+		key := championCacheKey(opggChampionHost, requestPath, "", "application/json")
+		loader := func(loadCtx context.Context) ([]byte, error) {
+			return p.fetchDirect(loadCtx, opggChampionHost, requestPath, nil, championJSONMax, "application/json")
+		}
+		var (
+			data []byte
+			err  error
+		)
+		if p.cache != nil && ttl > 0 {
+			data, _, err = p.cache.refreshNow(bgCtx, key, ttl, staleFor, persistDisk, loader)
+		} else {
+			data, err = loader(bgCtx)
+		}
+		cacheState := championCacheStateMiss
+		if err != nil {
+			cacheState = championCacheStateError
+		}
+		p.reportChampionUpstream(opggChampionHost, "application/json", data, err, cacheState, started)
+		if err != nil {
+			return
+		}
+		version, parseErr := parseOPGGLatestVersion(data)
+		if parseErr != nil {
+			return
+		}
+		p.storeOPGGVersion(versionKey, version, p.now())
+	}()
+}
+
+func (p *championProvider) loadOPGGLatestVersion(ctx context.Context, spec opggModeSpec) (string, error) {
+	versionKey := spec.Region + "|" + spec.APIMode
+	requestPath := "/api/" + spec.Region + "/champions/" + spec.APIMode + "/versions"
 	if spec.APIMode == "arena" {
+		p.mu.Lock()
+		version, at := p.arenaVersion, p.arenaVersionAt
+		p.mu.Unlock()
+		if version != "" && time.Since(at) < 20*time.Minute {
+			return version, nil
+		}
+		data, _, err := p.fetchArenaWithMetadata(ctx, opggChampionHost, requestPath, nil, "")
+		if err != nil {
+			return "", err
+		}
+		version, err = parseOPGGLatestVersion(data)
+		if err != nil {
+			return "", err
+		}
 		p.mu.Lock()
 		p.arenaVersion, p.arenaVersionAt = version, time.Now()
 		p.mu.Unlock()
-	} else {
-		now := p.now()
-		p.mu.Lock()
-		if p.opggVersions == nil {
-			p.opggVersions = make(map[string]opggVersionCacheEntry)
-		}
-		p.opggVersions[versionKey] = opggVersionCacheEntry{version: version, at: now}
-		p.mu.Unlock()
+		return version, nil
 	}
+
+	now := p.now()
+	p.mu.Lock()
+	entry, ok := p.opggVersions[versionKey]
+	p.mu.Unlock()
+	if ok && entry.version != "" {
+		age := now.Sub(entry.at)
+		if age < opggVersionCacheTTL {
+			return entry.version, nil
+		}
+		if age < opggVersionStaleTTL {
+			// 命中内存 SWR 窗口：立即返回已知版本并在后台单飞刷新，不阻塞对局首屏。
+			p.refreshOPGGLatestVersionAsync(ctx, spec, versionKey, requestPath)
+			return entry.version, nil
+		}
+	}
+
+	onRefresh := func(refreshedData []byte, _ time.Time) {
+		if version, parseErr := parseOPGGLatestVersion(refreshedData); parseErr == nil {
+			p.storeOPGGVersion(versionKey, version, p.now())
+		}
+	}
+	cacheKey := championCacheKey(opggChampionHost, requestPath, "", "application/json")
+	isLive := ctx.Value(liveRecommendationLoadKey{}) != nil
+	hasLocalCache := false
+	if p.cache != nil {
+		_, _, _, hasLocalCache = p.cache.lookupReadyOrStale(cacheKey)
+	}
+	if isLive && !hasLocalCache {
+		// 彻底冷启动且处于对局快显路径：给 /versions 设短软等待预算；超时后后台继续拉完缓存，
+		// 当前请求立即退回默认最新版本接口，避免 /versions 长尾卡死首屏。
+		type versionLoadResult struct {
+			version string
+			err     error
+		}
+		ready := make(chan versionLoadResult, 1)
+		baseCtx := context.WithoutCancel(ctx)
+		go func() {
+			defer recoverPanic("champions_structured.loadOPGGLatestVersion.cold")
+			bgCtx, cancel := context.WithTimeout(baseCtx, opggVersionBGTimeout)
+			defer cancel()
+			data, fetchedAt, state, loadErr := p.fetchWithMetadataCacheKeySWR(bgCtx, opggChampionHost, requestPath, nil, championJSONMax, "application/json", cacheKey, opggVersionBGTimeout, onRefresh)
+			if loadErr != nil {
+				ready <- versionLoadResult{err: loadErr}
+				return
+			}
+			version, parseErr := parseOPGGLatestVersion(data)
+			if parseErr != nil {
+				ready <- versionLoadResult{err: parseErr}
+				return
+			}
+			storedAt := p.now()
+			if state == championCacheStateStale && !fetchedAt.IsZero() {
+				storedAt = fetchedAt
+			}
+			p.storeOPGGVersion(versionKey, version, storedAt)
+			ready <- versionLoadResult{version: version}
+		}()
+		timer := time.NewTimer(p.opggVersionColdWaitBudget())
+		defer timer.Stop()
+		select {
+		case res := <-ready:
+			return res.version, res.err
+		case <-timer.C:
+			select {
+			case res := <-ready:
+				return res.version, res.err
+			default:
+				return "", errOPGGVersionDeferred
+			}
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+	}
+
+	data, fetchedAt, state, err := p.fetchWithMetadataCacheKeySWR(ctx, opggChampionHost, requestPath, nil, championJSONMax, "application/json", cacheKey, opggVersionBGTimeout, onRefresh)
+	if err != nil {
+		return "", err
+	}
+	version, err := parseOPGGLatestVersion(data)
+	if err != nil {
+		return "", err
+	}
+	storedAt := p.now()
+	if state == championCacheStateStale && !fetchedAt.IsZero() {
+		storedAt = fetchedAt
+	}
+	p.storeOPGGVersion(versionKey, version, storedAt)
 	return version, nil
 }
 
@@ -445,7 +602,11 @@ func (p *championProvider) applyOPGGRequestVersion(ctx context.Context, spec opg
 			return query, "", err
 		}
 		if p.diag != nil {
-			p.diag(map[string]any{"event": "opgg_version_failed", "region": spec.Region, "mode": spec.APIMode, "errorKind": championProviderErrorKind(err)})
+			event := "opgg_version_failed"
+			if errors.Is(err, errOPGGVersionDeferred) {
+				event = "opgg_version_deferred"
+			}
+			p.diag(map[string]any{"event": event, "region": spec.Region, "mode": spec.APIMode, "errorKind": championProviderErrorKind(err)})
 		}
 		fallbackVersion := strings.TrimSpace(p.currentPatch())
 		if fallbackVersion == "" {
@@ -775,7 +936,13 @@ const (
 	opggItemDepthBreakerMinConsec          = 3
 	championCounterPageWait                = 1500 * time.Millisecond
 	liveRecommendationItemDepthWait        = 200 * time.Millisecond
-	opggVersionCacheTTL                    = 20 * time.Minute
+	liveRecommendationDetailWait           = 1600 * time.Millisecond
+	liveRecommendationDetailBGTimeout      = 12 * time.Second
+	liveRecommendationPositionWait         = 1500 * time.Millisecond
+	opggVersionCacheTTL                    = 4 * time.Hour
+	opggVersionStaleTTL                    = 72 * time.Hour
+	opggVersionLiveColdWait                = 450 * time.Millisecond
+	opggVersionBGTimeout                   = 10 * time.Second
 	topPlayersCacheTTL                     = 30 * time.Minute
 	topPlayersUnknownVersionTTL            = 2 * time.Minute
 	liveEnrichmentTTL                      = 5 * time.Minute
@@ -797,9 +964,16 @@ type qq101PositionsResult struct {
 }
 
 type qq101BuildResult struct {
-	depths map[int][]championMetricRow
-	patch  string
-	err    error
+	depths   map[int][]championMetricRow
+	fallback qq101FallbackBuild
+	patch    string
+	err      error
+}
+
+type opggDetailResult struct {
+	payload   opggStructuredDetail
+	fetchedAt time.Time
+	err       error
 }
 
 type depthsWaitState struct {
@@ -807,8 +981,8 @@ type depthsWaitState struct {
 	result opggItemDepthResult
 }
 
-// liveRecommendationEnrichment 协调对局推荐慢依赖（counters HTML、item_depths、慢 QQ101）的后台补齐状态，
-// 让首次符文推荐零阻塞返回；成功结果缓存 liveEnrichmentTTL，失败状态仅在 liveEnrichmentFailTTL（15s）
+// liveRecommendationEnrichment 协调对局推荐慢依赖（OP.GG 慢详情、counters HTML、item_depths、慢 QQ101）的后台补齐状态，
+// 让首次符文推荐在预算内快速返回；成功结果缓存 liveEnrichmentTTL，失败状态仅在 liveEnrichmentFailTTL（15s）
 // 只读窗口内供并发或多轮 supplement 收敛使用，普通请求可随时重试，窗口到期后自动清除恢复。
 type liveRecommendationEnrichment struct {
 	mu                    sync.Mutex
@@ -816,6 +990,13 @@ type liveRecommendationEnrichment struct {
 	activeTasks           int
 	pending               bool
 	expiresAt             time.Time
+	detailStarted         bool
+	detailOK              bool
+	detailPayload         opggStructuredDetail
+	detailFetched         time.Time
+	detailFailed          bool
+	detailFailedErr       error
+	detailFailedAt        time.Time
 	countersStarted       bool
 	countersOK            bool
 	counters              championCounterSections
@@ -832,6 +1013,9 @@ type liveRecommendationEnrichment struct {
 	qq101Started          bool
 	qq101OK               bool
 	qq101Depths           map[int][]championMetricRow
+	qq101Fallback         qq101FallbackBuild
+	qq101Spells           []championMetricRow
+	qq101Runes            []championRunePage
 	qq101Patch            string
 	qq101Failed           bool
 	qq101FailedErr        error
@@ -860,6 +1044,27 @@ func (p *championProvider) liveSoftWaitBudget() time.Duration {
 		return p.liveSoftWait
 	}
 	return liveRecommendationItemDepthWait
+}
+
+func (p *championProvider) liveDetailSoftWaitBudget() time.Duration {
+	if p != nil && p.liveDetailSoftWait > 0 {
+		return p.liveDetailSoftWait
+	}
+	return liveRecommendationDetailWait
+}
+
+func (p *championProvider) liveDetailBGTimeoutBudget() time.Duration {
+	if p != nil && p.liveDetailBGTimeout > 0 {
+		return p.liveDetailBGTimeout
+	}
+	return liveRecommendationDetailBGTimeout
+}
+
+func (p *championProvider) livePositionSoftWaitBudget() time.Duration {
+	if p != nil && p.livePositionSoftWait > 0 {
+		return p.livePositionSoftWait
+	}
+	return liveRecommendationPositionWait
 }
 
 func (p *championProvider) liveSupplementWaitBudget() time.Duration {
@@ -933,11 +1138,14 @@ func (p *championProvider) ensureLiveEnrichment(key string) *liveRecommendationE
 }
 
 func (e *liveRecommendationEnrichment) hasValidSuccessLocked() bool {
-	return e.countersOK || e.depthsOK || e.qq101OK || e.qq101PositionsOK
+	return e.detailOK || e.countersOK || e.depthsOK || e.qq101OK || e.qq101PositionsOK ||
+		len(e.qq101Spells) > 0 || len(e.qq101Runes) > 0 || len(e.qq101Fallback.core) > 0 ||
+		len(e.qq101Fallback.boots) > 0 || len(e.qq101Fallback.starter) > 0
 }
 
 func (e *liveRecommendationEnrichment) hasRecentFailureLocked(now time.Time) bool {
-	return (e.countersFailed && now.Sub(e.countersFailedAt) < liveEnrichmentFailTTL) ||
+	return (e.detailFailed && now.Sub(e.detailFailedAt) < liveEnrichmentFailTTL) ||
+		(e.countersFailed && now.Sub(e.countersFailedAt) < liveEnrichmentFailTTL) ||
 		(e.depthsFailed && now.Sub(e.depthsFailedAt) < liveEnrichmentFailTTL) ||
 		(e.qq101Failed && now.Sub(e.qq101FailedAt) < liveEnrichmentFailTTL)
 }
@@ -1002,6 +1210,179 @@ func (e *liveRecommendationEnrichment) isPending() bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.pending
+}
+
+func (e *liveRecommendationEnrichment) isDetailPending() bool {
+	if e == nil {
+		return false
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.detailStarted && !e.detailOK
+}
+
+func (e *liveRecommendationEnrichment) completedDetail() (opggStructuredDetail, time.Time, bool) {
+	if e == nil {
+		return opggStructuredDetail{}, time.Time{}, false
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if !e.detailOK {
+		return opggStructuredDetail{}, time.Time{}, false
+	}
+	return e.detailPayload, e.detailFetched, true
+}
+
+// hasRecentFailedDetail 在失败收敛窗口（liveEnrichmentFailTTL=15s）内只读返回最近失败，
+// 防止多轮 supplement 重复打挂掉的上游；窗口到期后清除标记允许恢复，不做长期负缓存。
+func (e *liveRecommendationEnrichment) hasRecentFailedDetail(now time.Time) (error, bool) {
+	if e == nil {
+		return nil, false
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if !e.detailFailed {
+		return nil, false
+	}
+	if now.Sub(e.detailFailedAt) < liveEnrichmentFailTTL {
+		err := e.detailFailedErr
+		if err == nil {
+			err = errors.New("OP.GG structured detail load failed")
+		}
+		return err, true
+	}
+	e.detailFailed = false
+	e.detailFailedErr = nil
+	e.detailFailedAt = time.Time{}
+	return nil, false
+}
+
+func (e *liveRecommendationEnrichment) storeDetail(payload opggStructuredDetail, fetchedAt time.Time, now time.Time) {
+	if e == nil || payload.Data.Summary.ID <= 0 {
+		return
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.detailPayload = payload
+	e.detailFetched = fetchedAt
+	e.detailOK = true
+	e.detailFailed = false
+	e.detailFailedErr = nil
+	e.detailFailedAt = time.Time{}
+	if !e.pending {
+		e.expiresAt = now.Add(liveEnrichmentTTL)
+	}
+}
+
+func (e *liveRecommendationEnrichment) trackDetail(ready <-chan opggDetailResult, cancel context.CancelFunc, nowFn func() time.Time) bool {
+	if e == nil || ready == nil {
+		if cancel != nil {
+			cancel()
+		}
+		return false
+	}
+	e.mu.Lock()
+	if e.detailStarted || e.detailOK {
+		e.mu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+		return false
+	}
+	e.detailStarted = true
+	e.detailFailed = false
+	e.detailFailedErr = nil
+	e.detailFailedAt = time.Time{}
+	e.beginTaskLocked()
+	e.mu.Unlock()
+	go func() {
+		defer recoverPanic("champions_structured.enrichment.trackDetail")
+		if cancel != nil {
+			defer cancel()
+		}
+		res, ok := <-ready
+		if !ok {
+			res.err = errors.New("OP.GG structured detail load failed")
+		}
+		now := nowFn()
+		e.mu.Lock()
+		e.detailStarted = false
+		if res.err == nil && res.payload.Data.Summary.ID > 0 {
+			e.detailPayload = res.payload
+			e.detailFetched = res.fetchedAt
+			e.detailOK = true
+			e.detailFailed = false
+			e.detailFailedErr = nil
+			e.detailFailedAt = time.Time{}
+		} else {
+			err := res.err
+			if err == nil {
+				err = errors.New("OP.GG structured detail load incomplete")
+			}
+			e.detailFailed = true
+			e.detailFailedErr = err
+			e.detailFailedAt = now
+		}
+		e.finishTaskLocked(now)
+		e.mu.Unlock()
+	}()
+	return true
+}
+
+func (e *liveRecommendationEnrichment) storeQQ101Fallback(fallback qq101FallbackBuild, spells []championMetricRow, runes []championRunePage, patch string, now time.Time) {
+	if e == nil {
+		return
+	}
+	hasData := itemDepthRowsAvailable(fallback.depths) || len(fallback.core) > 0 || len(fallback.boots) > 0 || len(fallback.starter) > 0 || len(spells) > 0 || len(runes) > 0
+	if !hasData {
+		return
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if len(fallback.core) > 0 {
+		e.qq101Fallback.core = append([]championMetricRow(nil), fallback.core...)
+	}
+	if len(fallback.boots) > 0 {
+		e.qq101Fallback.boots = append([]championMetricRow(nil), fallback.boots...)
+	}
+	if len(fallback.starter) > 0 {
+		e.qq101Fallback.starter = append([]championMetricRow(nil), fallback.starter...)
+	}
+	if itemDepthRowsAvailable(fallback.depths) && !e.qq101OK {
+		e.qq101Depths = fallback.depths
+		e.qq101Fallback.depths = fallback.depths
+		e.qq101OK = true
+		e.qq101Failed = false
+		e.qq101FailedErr = nil
+		e.qq101FailedAt = time.Time{}
+	}
+	if len(spells) > 0 {
+		e.qq101Spells = append([]championMetricRow(nil), spells...)
+	}
+	if len(runes) > 0 {
+		e.qq101Runes = append([]championRunePage(nil), runes...)
+	}
+	if patch != "" && e.qq101Patch == "" {
+		e.qq101Patch = patch
+	}
+	if !e.pending {
+		e.expiresAt = now.Add(liveEnrichmentTTL)
+	}
+}
+
+func (e *liveRecommendationEnrichment) completedQQ101Fallback() (qq101FallbackBuild, []championMetricRow, []championRunePage, string) {
+	if e == nil {
+		return qq101FallbackBuild{}, nil, nil, ""
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	fallback := qq101FallbackBuild{
+		depths:  e.qq101Depths,
+		starter: append([]championMetricRow(nil), e.qq101Fallback.starter...),
+		boots:   append([]championMetricRow(nil), e.qq101Fallback.boots...),
+		core:    append([]championMetricRow(nil), e.qq101Fallback.core...),
+	}
+	return fallback, append([]championMetricRow(nil), e.qq101Spells...), append([]championRunePage(nil), e.qq101Runes...), e.qq101Patch
 }
 
 func (e *liveRecommendationEnrichment) isDepthsPending() bool {
@@ -2418,65 +2799,318 @@ func (p *championProvider) warmRecommendationAssets(ctx context.Context, champio
 	}()
 }
 
+// canFastReturnQQ101Positions 判断先到的 QQ101 分路是否足以直接用于对局首屏：
+// 1. 仅存在单一有效分路（如剑姬 top），不存在分路歧义，立即放行不等 OP.GG mid；
+// 2. 调用方已有明确请求分路且 QQ101 已确认该分路有效，同样直接放行。
+func canFastReturnQQ101Positions(requestedPosition string, rows []championPositionOption) bool {
+	validCount := 0
+	requestedMatched := false
+	reqNorm := strings.ToLower(strings.TrimSpace(requestedPosition))
+	for _, option := range rows {
+		candidate := strings.ToLower(strings.TrimSpace(option.Position))
+		if upstream, ok := championPositionNames[candidate]; !ok || upstream == "" {
+			continue
+		}
+		validCount++
+		if reqNorm != "" && candidate == reqNorm {
+			requestedMatched = true
+		}
+	}
+	return validCount == 1 || requestedMatched
+}
+
 func (p *championProvider) loadRecommendationPositions(ctx context.Context, championID int, requestedPosition, tier string, onOfficialPositions func([]championPositionOption)) ([]championPositionOption, error) {
 	started := time.Now()
 	position := firstNonEmpty(requestedPosition, "mid")
-	var official chan []championPositionOption
-	var officialDone <-chan struct{}
 	parallel := p.featureGates.enabled(featureGateQQ101)
+	resolvedSource := "opgg"
 	defer func() {
 		if p.diag != nil {
-			p.diag(map[string]any{"event": "recommendation_position_load", "champion_id": championID, "position": position, "tier": tier, "parallel": parallel, "duration_ms": time.Since(started).Milliseconds()})
+			p.diag(map[string]any{"event": "recommendation_position_load", "champion_id": championID, "position": position, "tier": tier, "parallel": parallel, "source": resolvedSource, "duration_ms": time.Since(started).Milliseconds()})
 		}
 	}()
-	if parallel {
-		budget := p.qq101Wait
-		if budget <= 0 {
-			budget = qq101DetailWait
-		}
-		officialCtx, cancel := context.WithTimeout(ctx, budget)
-		defer cancel()
-		officialDone = officialCtx.Done()
-		ready := make(chan []championPositionOption, 1)
-		official = ready
-		go func() {
-			defer recoverPanic("champions_structured.loadRecommendationPositions")
-			defer close(ready)
-			rows, _, err := p.loadQQ101Positions(officialCtx, championID, tier)
-			if err == nil {
-				if onOfficialPositions != nil && len(rows) > 0 && officialCtx.Err() == nil {
-					onOfficialPositions(rows)
-				}
-				ready <- rows
-			}
-		}()
-	}
 	spec, path, query, err := opggDetailRequest("ranked", championID, position, tier)
 	if err != nil {
 		return nil, err
 	}
-	payload, _, err := p.fetchStructuredDetail(ctx, "ranked", championID, spec, path, query, position, tier)
-	if err != nil && tier != championCounterFallbackTier && ctx.Err() == nil {
-		query.Set("tier", championCounterFallbackTier)
-		payload, _, err = p.fetchStructuredDetail(ctx, "ranked", championID, spec, path, query, position, championCounterFallbackTier)
+	if !parallel {
+		payload, _, fetchErr := p.fetchStructuredDetail(ctx, "ranked", championID, spec, path, query, position, tier)
+		if fetchErr != nil && tier != championCounterFallbackTier && ctx.Err() == nil {
+			query.Set("tier", championCounterFallbackTier)
+			payload, _, fetchErr = p.fetchStructuredDetail(ctx, "ranked", championID, spec, path, query, position, championCounterFallbackTier)
+		}
+		if fetchErr != nil {
+			return nil, fetchErr
+		}
+		return structuredChampionPositions(payload), ctx.Err()
 	}
-	if err != nil {
-		return nil, err
+
+	budget := p.qq101Wait
+	if budget <= 0 {
+		budget = qq101DetailWait
 	}
-	positions := structuredChampionPositions(payload)
-	if official != nil {
-		select {
-		case rows := <-official:
-			positions = mergeQQ101PositionShares(positions, rows)
-		case <-officialDone:
+	officialCtx, cancelOfficial := context.WithTimeout(ctx, budget)
+	defer cancelOfficial()
+	type qqPosResult struct {
+		rows []championPositionOption
+		err  error
+	}
+	qqCh := make(chan qqPosResult, 1)
+	go func() {
+		defer recoverPanic("champions_structured.loadRecommendationPositions.qq101")
+		rows, _, loadErr := p.loadQQ101Positions(officialCtx, championID, tier)
+		if loadErr == nil && len(rows) > 0 && onOfficialPositions != nil && officialCtx.Err() == nil {
+			onOfficialPositions(rows)
+		}
+		qqCh <- qqPosResult{rows: rows, err: loadErr}
+	}()
+
+	opggCtx, cancelOPGG := context.WithCancel(ctx)
+	defer cancelOPGG()
+	type opggPosResult struct {
+		positions []championPositionOption
+		err       error
+	}
+	opggCh := make(chan opggPosResult, 1)
+	go func() {
+		defer recoverPanic("champions_structured.loadRecommendationPositions.opgg")
+		q := make(url.Values, len(query))
+		for k, v := range query {
+			q[k] = append([]string(nil), v...)
+		}
+		payload, _, fetchErr := p.fetchStructuredDetail(opggCtx, "ranked", championID, spec, path, q, position, tier)
+		if fetchErr != nil && tier != championCounterFallbackTier && opggCtx.Err() == nil {
+			q.Set("tier", championCounterFallbackTier)
+			payload, _, fetchErr = p.fetchStructuredDetail(opggCtx, "ranked", championID, spec, path, q, position, championCounterFallbackTier)
+		}
+		if fetchErr != nil {
+			opggCh <- opggPosResult{err: fetchErr}
+			return
+		}
+		opggCh <- opggPosResult{positions: structuredChampionPositions(payload)}
+	}()
+
+	select {
+	case qqRes := <-qqCh:
+		if qqRes.err == nil && len(qqRes.rows) > 0 {
+			if canFastReturnQQ101Positions(requestedPosition, qqRes.rows) {
+				// QQ101 单分路（或请求分路已命中）先到：立即用于首屏，不等待 OP.GG mid 链路。
+				cancelOPGG()
+				resolvedSource = "qq101-fast"
+				return qqRes.rows, ctx.Err()
+			}
+			// 多分路先到时，给 OP.GG 留有界软等待窗口以合并主次分路；超时或 OP.GG 失败则直接采信 QQ101。
+			timer := time.NewTimer(p.livePositionSoftWaitBudget())
+			defer timer.Stop()
 			select {
-			case rows := <-official:
-				positions = mergeQQ101PositionShares(positions, rows)
+			case opggRes := <-opggCh:
+				if opggRes.err == nil && len(opggRes.positions) > 0 {
+					resolvedSource = "opgg+qq101"
+					return mergeQQ101PositionShares(opggRes.positions, qqRes.rows), ctx.Err()
+				}
+				resolvedSource = "qq101-fallback"
+				return qqRes.rows, ctx.Err()
+			case <-timer.C:
+				cancelOPGG()
+				resolvedSource = "qq101-soft-timeout"
+				return qqRes.rows, ctx.Err()
+			case <-ctx.Done():
+				cancelOPGG()
+				return nil, ctx.Err()
+			}
+		}
+		// QQ101 失败或无有效分路，回落等待 OP.GG。
+		select {
+		case opggRes := <-opggCh:
+			if opggRes.err != nil {
+				return nil, opggRes.err
+			}
+			return opggRes.positions, ctx.Err()
+		case <-ctx.Done():
+			cancelOPGG()
+			return nil, ctx.Err()
+		}
+
+	case opggRes := <-opggCh:
+		if opggRes.err != nil {
+			// OP.GG 先失败时，若 QQ101 在其预算内返回有效分路，仍可兜底放行。
+			select {
+			case qqRes := <-qqCh:
+				if qqRes.err == nil && len(qqRes.rows) > 0 {
+					resolvedSource = "qq101-fallback"
+					return qqRes.rows, ctx.Err()
+				}
+			case <-officialCtx.Done():
+				select {
+				case qqRes := <-qqCh:
+					if qqRes.err == nil && len(qqRes.rows) > 0 {
+						resolvedSource = "qq101-fallback"
+						return qqRes.rows, ctx.Err()
+					}
+				default:
+				}
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			return nil, opggRes.err
+		}
+		positions := opggRes.positions
+		select {
+		case qqRes := <-qqCh:
+			if qqRes.err == nil && len(qqRes.rows) > 0 {
+				positions = mergeQQ101PositionShares(positions, qqRes.rows)
+				resolvedSource = "opgg+qq101"
+			}
+		case <-officialCtx.Done():
+			select {
+			case qqRes := <-qqCh:
+				if qqRes.err == nil && len(qqRes.rows) > 0 {
+					positions = mergeQQ101PositionShares(positions, qqRes.rows)
+					resolvedSource = "opgg+qq101"
+				}
 			default:
 			}
 		}
+		return positions, ctx.Err()
+
+	case <-ctx.Done():
+		cancelOPGG()
+		return nil, ctx.Err()
 	}
-	return positions, ctx.Err()
+}
+
+// lookupStaleStructuredDetail 零阻塞检查底层缓存是否存在同英雄同分路的 OP.GG 详情（含过期但仍在 staleFor 内的旧数据），
+// 供对局详情软超时时优先兜底使用。
+func (p *championProvider) lookupStaleStructuredDetail(mode string, id int, spec opggModeSpec, position, tier string) (opggStructuredDetail, time.Time, bool) {
+	if p == nil || p.cache == nil {
+		return opggStructuredDetail{}, time.Time{}, false
+	}
+	requestPosition := spec.requestPosition(position)
+	candidates := make([]string, 0, 2)
+	if ver, known := p.cachedOPGGVersionWithKnown(mode); known && ver != "" {
+		candidates = append(candidates, ver)
+	}
+	if patch := strings.TrimSpace(p.currentPatch()); patch != "" {
+		candidates = append(candidates, "fallback-"+patch)
+	}
+	for _, ver := range candidates {
+		key := opggDetailCacheKey(mode, spec.Region, id, requestPosition, tier, ver)
+		data, fetchedAt, _, ok := p.cache.lookupReadyOrStale(key)
+		if !ok || len(data) == 0 {
+			continue
+		}
+		var payload opggStructuredDetail
+		if json.Unmarshal(data, &payload) == nil && payload.Data.Summary.ID == id {
+			return payload, fetchedAt, true
+		}
+	}
+	return opggStructuredDetail{}, time.Time{}, false
+}
+
+// buildQQ101LiveFallbackResponse 在 OP.GG 主详情超过软超时预算时，使用已就绪的 QQ101 数据
+// （分路统计、召唤师技能、4/5/6件套及可选核心装/鞋子/出门装/符文）组装对局首屏响应，
+// 后续 OP.GG 详情到达后由 supplement=1 增量升级覆盖。
+func (p *championProvider) buildQQ101LiveFallbackResponse(
+	ctx context.Context,
+	mode string,
+	spec opggModeSpec,
+	champion string,
+	position, tier string,
+	qqPositions *qq101PositionsResult,
+	qqBuild *qq101BuildResult,
+	qqSpells []championMetricRow,
+	qqRunes []championRunePage,
+	pending bool,
+) (championDetailResponse, bool) {
+	requestPosition := spec.requestPosition(position)
+	normPos := strings.ToLower(strings.TrimSpace(requestPosition))
+	currentVersion := p.currentPatch()
+	patch := ""
+	if qqBuild != nil && qqBuild.patch != "" {
+		patch = qqBuild.patch
+	} else if qqPositions != nil && qqPositions.patch != "" {
+		patch = qqPositions.patch
+	}
+	response := championDetailResponse{
+		Mode:                mode,
+		Region:              spec.Region,
+		Tier:                tier,
+		Position:            normPos,
+		Patch:               patch,
+		CurrentPatch:        currentVersion,
+		IsStale:             patch != "" && opggPatchIsStale(currentVersion, patch),
+		Source:              "QQ101 live fallback",
+		FetchedAt:           p.now(),
+		EntertainmentSample: spec.HasAugments,
+		DetailsPending:      pending,
+	}
+	if qqPositions != nil && qqPositions.err == nil && len(qqPositions.positions) > 0 {
+		response.Positions = append([]championPositionOption(nil), qqPositions.positions...)
+		response.PositionsSource = "QQ101"
+		for _, opt := range qqPositions.positions {
+			if strings.EqualFold(opt.Position, normPos) {
+				response.Stats = championDetailStats{
+					WinRate:  opt.WinRate,
+					PickRate: opt.PickRate,
+					BanRate:  opt.BanRate,
+				}
+				if opt.Tier > 0 {
+					tierVal := opt.Tier
+					response.Stats.Tier = &tierVal
+					response.Stats.Grade = normalizeChampionGrade("opgg", tierVal, "")
+				}
+				break
+			}
+		}
+	}
+	if len(qqRunes) > 0 {
+		response.Runes = append([]championRunePage(nil), qqRunes...)
+	}
+	if len(qqSpells) > 0 {
+		response.Build.SummonerSpells = append([]championMetricRow(nil), qqSpells...)
+	}
+	if qqBuild != nil && qqBuild.err == nil {
+		if len(qqBuild.fallback.starter) > 0 {
+			response.Build.StarterItems = append([]championMetricRow(nil), qqBuild.fallback.starter...)
+		}
+		if len(qqBuild.fallback.boots) > 0 {
+			response.Build.Boots = append([]championMetricRow(nil), qqBuild.fallback.boots...)
+		}
+		if len(qqBuild.fallback.core) > 0 {
+			response.Build.CoreItems = append([]championMetricRow(nil), qqBuild.fallback.core...)
+		}
+		depths := qqBuild.depths
+		if len(depths) == 0 {
+			depths = qqBuild.fallback.depths
+		}
+		if itemDepthRowsAvailable(depths) {
+			applyChampionItemDepths(&response.Build, depths)
+			response.Build.ItemSource = "QQ101"
+			response.Build.ItemWindow = strings.TrimSpace("国服 " + patch)
+			response.Build.ItemChainStatus = "ready"
+		}
+	}
+	if response.Build.ItemChainStatus == "" {
+		if pending {
+			response.Build.ItemChainStatus = "pending"
+		} else {
+			response.Build.ItemChainStatus = "unavailable"
+		}
+	}
+	usable := len(response.Runes) > 0 ||
+		len(response.Build.CoreItems) > 0 ||
+		len(response.Build.Boots) > 0 ||
+		len(response.Build.StarterItems) > 0 ||
+		len(response.Build.SummonerSpells) > 0 ||
+		len(response.Build.FourthItems) > 0 ||
+		len(response.Build.FifthItems) > 0 ||
+		len(response.Build.SixthItems) > 0 ||
+		response.Stats.WinRate > 0
+	if !usable {
+		return championDetailResponse{}, false
+	}
+	p.decorateDetailAssets(ctx, champion, &response)
+	return response, true
 }
 
 func (p *championProvider) loadStructuredDetailWithCounters(ctx context.Context, mode, champion, position, tier string, onPatch func(string)) (championDetailResponse, error) {
@@ -2514,7 +3148,7 @@ func (p *championProvider) loadStructuredDetailWithCounters(ctx context.Context,
 			ready <- arenaAggregateResult{aggregate, items, fetchedAt, loadErr}
 		}()
 	}
-	if mode == "ranked" {
+	if mode == "ranked" && !isSupplement {
 		p.startQQ101Probe(ctx, champion, id, tier, position)
 	}
 	var qq101PositionsC chan qq101PositionsResult
@@ -2544,7 +3178,8 @@ func (p *championProvider) loadStructuredDetailWithCounters(ctx context.Context,
 				qq101PositionsInFlight = true
 			}
 			if depths, patch, ok := existingEnrich.completedQQ101Build(); ok {
-				cachedQQ101Build = &qq101BuildResult{depths: depths, patch: patch}
+				fallback, _, _, _ := existingEnrich.completedQQ101Fallback()
+				cachedQQ101Build = &qq101BuildResult{depths: depths, fallback: fallback, patch: patch}
 			} else if existingEnrich.isQQ101BuildPending() {
 				qq101BuildInFlight = true
 			} else if isSupplement {
@@ -2632,8 +3267,12 @@ func (p *championProvider) loadStructuredDetailWithCounters(ctx context.Context,
 					}
 					defer close(buildCh)
 
-					depths, patch, loadErr := p.loadQQ101BuildRows(buildCtx, id, tier, position)
-					buildCh <- qq101BuildResult{depths: depths, patch: patch, err: loadErr}
+					fallbackBuild, patch, loadErr := p.loadQQ101FallbackBuild(buildCtx, id, tier, position)
+					depths := fallbackBuild.depths
+					if loadErr == nil && len(depths[4])+len(depths[5])+len(depths[6]) == 0 && len(fallbackBuild.core)+len(fallbackBuild.boots)+len(fallbackBuild.starter) == 0 {
+						loadErr = errors.New("QQ101 build response is empty")
+					}
+					buildCh <- qq101BuildResult{depths: depths, fallback: fallbackBuild, patch: patch, err: loadErr}
 				}()
 			}
 			if qq101BGManaged {
@@ -2649,7 +3288,322 @@ func (p *championProvider) loadStructuredDetailWithCounters(ctx context.Context,
 	if err != nil {
 		return championDetailResponse{}, err
 	}
-	payload, fetchedAt, opggErr := p.fetchStructuredDetail(ctx, mode, id, spec, requestPath, query, position, tier)
+	var payload opggStructuredDetail
+	var fetchedAt time.Time
+	var opggErr error
+	var detailStalePending bool
+	if isLive && mode == "ranked" {
+		// 对局快显路径（isLive && ranked）：给 OP.GG 主详情加有界软超时（约 1.6s）。
+		// 超时先用旧 OP.GG 缓存或已就绪的 QQ101 结果出首屏并后台保活 OP.GG 请求，
+		// 详情到达后由 supplement=1 平滑升级；失败态仅保留 15s 短只读收敛窗，不做长期负缓存。
+		tryQQ101Fallback := func(pending bool, preSpells []championMetricRow, preRunes []championRunePage, extraWait time.Duration) (championDetailResponse, *qq101PositionsResult, *qq101BuildResult, []championMetricRow, []championRunePage, bool) {
+			posRes := cachedQQ101Positions
+			buildRes := cachedQQ101Build
+			if posRes == nil && qq101PositionsC != nil {
+				select {
+				case v, ok := <-qq101PositionsC:
+					if ok {
+						posRes = &v
+					}
+					qq101PositionsC = nil
+				default:
+				}
+			}
+			if buildRes == nil && qq101BuildC != nil {
+				select {
+				case v, ok := <-qq101BuildC:
+					if ok {
+						buildRes = &v
+					}
+					qq101BuildC = nil
+				default:
+				}
+			}
+			if extraWait > 0 && ((posRes == nil && qq101PositionsC != nil) || (buildRes == nil && qq101BuildC != nil)) {
+				waitTimer := time.NewTimer(extraWait)
+				for (posRes == nil && qq101PositionsC != nil) || (buildRes == nil && qq101BuildC != nil) {
+					select {
+					case v, ok := <-qq101PositionsC:
+						if ok {
+							posRes = &v
+						}
+						qq101PositionsC = nil
+					case v, ok := <-qq101BuildC:
+						if ok {
+							buildRes = &v
+						}
+						qq101BuildC = nil
+					case <-waitTimer.C:
+						goto doneQQWait
+					case <-ctx.Done():
+						waitTimer.Stop()
+						return championDetailResponse{}, nil, nil, nil, nil, false
+					}
+				}
+			doneQQWait:
+				waitTimer.Stop()
+			}
+			spells, runes := preSpells, preRunes
+			if existingEnrich != nil {
+				savedFallback, savedSpells, savedRunes, savedPatch := existingEnrich.completedQQ101Fallback()
+				if buildRes == nil && (itemDepthRowsAvailable(savedFallback.depths) || len(savedFallback.core) > 0 || len(savedFallback.boots) > 0 || len(savedFallback.starter) > 0) {
+					buildRes = &qq101BuildResult{depths: savedFallback.depths, fallback: savedFallback, patch: savedPatch}
+				}
+				if len(spells) == 0 {
+					spells = savedSpells
+				}
+				if len(runes) == 0 {
+					runes = savedRunes
+				}
+			}
+			resp, ok := p.buildQQ101LiveFallbackResponse(ctx, mode, spec, champion, position, tier, posRes, buildRes, spells, runes, pending)
+			return resp, posRes, buildRes, spells, runes, ok
+		}
+		persistQQ101Fallback := func(target *liveRecommendationEnrichment, posRes *qq101PositionsResult, buildRes *qq101BuildResult, spells []championMetricRow, runes []championRunePage) {
+			if target == nil {
+				return
+			}
+			if posRes != nil && posRes.err == nil && len(posRes.positions) > 0 {
+				target.storeQQ101Positions(posRes.positions, posRes.patch, nil, p.now())
+			}
+			if buildRes != nil && buildRes.err == nil {
+				target.storeQQ101Fallback(buildRes.fallback, spells, runes, buildRes.patch, p.now())
+			} else if len(spells) > 0 || len(runes) > 0 {
+				patch := ""
+				if posRes != nil {
+					patch = posRes.patch
+				}
+				target.storeQQ101Fallback(qq101FallbackBuild{}, spells, runes, patch, p.now())
+			}
+		}
+
+		if cachedPayload, cachedFetchedAt, ok := existingEnrich.completedDetail(); ok {
+			payload, fetchedAt = cachedPayload, cachedFetchedAt
+		} else if existingEnrich.isDetailPending() {
+			// 上一轮首屏挂入后台的 OP.GG 主详情仍在途：绝不重发，优先复用旧 OP.GG 或 QQ101 返回 pending。
+			if stalePayload, staleFetchedAt, ok := p.lookupStaleStructuredDetail(mode, id, spec, position, tier); ok {
+				payload, fetchedAt, detailStalePending = stalePayload, staleFetchedAt, true
+			} else if fallbackResp, posRes, buildRes, spells, runes, ok := tryQQ101Fallback(true, nil, nil, 80*time.Millisecond); ok {
+				persistQQ101Fallback(existingEnrich, posRes, buildRes, spells, runes)
+				return fallbackResp, nil
+			} else {
+				// 既无旧 OP.GG 也无 QQ101 数据，退回普通等待路径。
+				payload, fetchedAt, opggErr = p.fetchStructuredDetail(ctx, mode, id, spec, requestPath, query, position, tier)
+			}
+		} else if isSupplement {
+			if failedErr, ok := existingEnrich.hasRecentFailedDetail(p.now()); ok {
+				// 15s 只读失败收敛窗口内：不重发失败的 OP.GG 请求，返回 QQ101 收敛态（DetailsPending=false）。
+				if fallbackResp, _, _, _, _, ok := tryQQ101Fallback(false, nil, nil, 0); ok {
+					return fallbackResp, nil
+				}
+				return championDetailResponse{}, failedErr
+			}
+			// 窗口到期或无失败记录：重新发起抓取。
+			payload, fetchedAt, opggErr = p.fetchStructuredDetail(ctx, mode, id, spec, requestPath, query, position, tier)
+			if opggErr == nil && existingEnrich != nil {
+				existingEnrich.storeDetail(payload, fetchedAt, p.now())
+			}
+		} else {
+			// 首次请求或普通请求：在有界后台上下文中启动 OP.GG 主详情抓取，前台仅等待软超时预算。
+			detailStarted := time.Now()
+			detailBGCtx, cancelDetailBG := context.WithTimeout(context.WithoutCancel(ctx), p.liveDetailBGTimeoutBudget())
+			detailKeepAlive := false
+			defer func() {
+				if !detailKeepAlive && cancelDetailBG != nil {
+					cancelDetailBG()
+				}
+			}()
+			detailCh := make(chan opggDetailResult, 1)
+			go func() {
+				defer recoverPanic("champions_structured.loadStructuredDetail.opggSoft")
+				pPayload, pFetched, pErr := p.fetchStructuredDetail(detailBGCtx, mode, id, spec, requestPath, query, position, tier)
+				detailCh <- opggDetailResult{payload: pPayload, fetchedAt: pFetched, err: pErr}
+			}()
+
+			detailSoftWait := p.liveDetailSoftWaitBudget()
+			// 仅当 OP.GG 详情明显变慢时才提前预拉 QQ101 召唤师技能与符文，避免正常快路径多发上游请求。
+			preloadDelay := detailSoftWait * 3 / 4
+			if detailSoftWait > 400*time.Millisecond && detailSoftWait-preloadDelay < 250*time.Millisecond {
+				preloadDelay = detailSoftWait - 250*time.Millisecond
+			}
+			if preloadDelay < 0 {
+				preloadDelay = 0
+			}
+			var qqSpellsCh chan []championMetricRow
+			var qqRunesCh chan []championRunePage
+			var cancelQQExtra context.CancelFunc
+			defer func() {
+				if cancelQQExtra != nil {
+					cancelQQExtra()
+				}
+			}()
+			startQQExtra := func() {
+				if !p.featureGates.enabled(featureGateQQ101) || qqSpellsCh != nil {
+					return
+				}
+				extraCtx, cancel := context.WithTimeout(ctx, max(350*time.Millisecond, detailSoftWait-preloadDelay+150*time.Millisecond))
+				cancelQQExtra = cancel
+				spellsReady := make(chan []championMetricRow, 1)
+				runesReady := make(chan []championRunePage, 1)
+				qqSpellsCh = spellsReady
+				qqRunesCh = runesReady
+				go func() {
+					defer recoverPanic("champions_structured.loadStructuredDetail.qqSpells")
+					rows, _, loadErr := p.loadQQ101SpellRows(extraCtx, id, tier, position)
+					if loadErr == nil {
+						spellsReady <- rows
+					} else {
+						spellsReady <- nil
+					}
+				}()
+				go func() {
+					defer recoverPanic("champions_structured.loadStructuredDetail.qqRunes")
+					pages, _, loadErr := p.loadQQ101RunePages(extraCtx, id, tier, position)
+					if loadErr == nil {
+						runesReady <- pages
+					} else {
+						runesReady <- nil
+					}
+				}()
+			}
+
+			preloadTimer := time.NewTimer(preloadDelay)
+			softTimer := time.NewTimer(detailSoftWait)
+			preloadFired := false
+			softExpired := false
+			detailResolved := false
+			for !detailResolved && !softExpired {
+				select {
+				case res := <-detailCh:
+					payload, fetchedAt, opggErr = res.payload, res.fetchedAt, res.err
+					detailResolved = true
+				case <-preloadTimer.C:
+					preloadFired = true
+					startQQExtra()
+				case <-softTimer.C:
+					// 优先消费已在临界点到达的 OP.GG 详情。
+					select {
+					case res := <-detailCh:
+						payload, fetchedAt, opggErr = res.payload, res.fetchedAt, res.err
+						detailResolved = true
+					default:
+						softExpired = true
+					}
+				case <-ctx.Done():
+					preloadTimer.Stop()
+					softTimer.Stop()
+					return championDetailResponse{}, ctx.Err()
+				}
+			}
+			if !preloadFired {
+				preloadTimer.Stop()
+			}
+			if !softExpired {
+				softTimer.Stop()
+			}
+
+			collectQQExtra := func(waitBudget time.Duration) ([]championMetricRow, []championRunePage) {
+				if qqSpellsCh == nil && qqRunesCh == nil {
+					return nil, nil
+				}
+				var spells []championMetricRow
+				var runes []championRunePage
+				sCh, rCh := qqSpellsCh, qqRunesCh
+				if waitBudget <= 0 {
+					if sCh != nil {
+						select {
+						case spells = <-sCh:
+						default:
+						}
+					}
+					if rCh != nil {
+						select {
+						case runes = <-rCh:
+						default:
+						}
+					}
+					return spells, runes
+				}
+				t := time.NewTimer(waitBudget)
+				defer t.Stop()
+				for sCh != nil || rCh != nil {
+					select {
+					case spells = <-sCh:
+						sCh = nil
+					case runes = <-rCh:
+						rCh = nil
+					case <-t.C:
+						return spells, runes
+					case <-ctx.Done():
+						return spells, runes
+					}
+				}
+				return spells, runes
+			}
+
+			if detailResolved {
+				if opggErr == nil && existingEnrich != nil {
+					existingEnrich.storeDetail(payload, fetchedAt, p.now())
+				} else if opggErr != nil && tier == championCounterFallbackTier {
+					// 已在基准段位且 OP.GG 直接失败：优先用旧 OP.GG 缓存或 QQ101 首屏兜底（不写长期负缓存）。
+					if stalePayload, staleFetchedAt, ok := p.lookupStaleStructuredDetail(mode, id, spec, position, tier); ok {
+						payload, fetchedAt, opggErr = stalePayload, staleFetchedAt, nil
+					} else {
+						spells, runes := collectQQExtra(50 * time.Millisecond)
+						if fallbackResp, _, _, _, _, ok := tryQQ101Fallback(false, spells, runes, 150*time.Millisecond); ok {
+							return fallbackResp, nil
+						}
+					}
+				}
+			} else {
+				// 软超时触发：优先使用底层旧 OP.GG 缓存，否则使用已就绪的 QQ101 结果出首屏，后台继续保活 OP.GG 详情。
+				if stalePayload, staleFetchedAt, ok := p.lookupStaleStructuredDetail(mode, id, spec, position, tier); ok {
+					enrichment := p.ensureLiveEnrichment(enrichKey)
+					existingEnrich = enrichment
+					if enrichment.trackDetail(detailCh, cancelDetailBG, p.now) {
+						detailKeepAlive = true
+					}
+					payload, fetchedAt, opggErr, detailStalePending = stalePayload, staleFetchedAt, nil, true
+					if p.diag != nil {
+						p.diag(map[string]any{"event": "opgg_detail_soft_timeout_fallback", "champion": champion, "position": position, "tier": tier, "fallback": "opgg-stale", "elapsed_ms": time.Since(detailStarted).Milliseconds()})
+					}
+				} else {
+					spells, runes := collectQQExtra(60 * time.Millisecond)
+					if fallbackResp, posRes, buildRes, finalSpells, finalRunes, ok := tryQQ101Fallback(true, spells, runes, 80*time.Millisecond); ok {
+						enrichment := p.ensureLiveEnrichment(enrichKey)
+						existingEnrich = enrichment
+						persistQQ101Fallback(enrichment, posRes, buildRes, finalSpells, finalRunes)
+						if enrichment.trackDetail(detailCh, cancelDetailBG, p.now) {
+							detailKeepAlive = true
+						}
+						if p.diag != nil {
+							p.diag(map[string]any{
+								"event": "opgg_detail_soft_timeout_fallback", "champion": champion, "position": position, "tier": tier,
+								"fallback": "qq101", "elapsed_ms": time.Since(detailStarted).Milliseconds(),
+								"has_runes": len(fallbackResp.Runes) > 0, "has_spells": len(fallbackResp.Build.SummonerSpells) > 0,
+								"has_depths":    len(fallbackResp.Build.FourthItems)+len(fallbackResp.Build.FifthItems)+len(fallbackResp.Build.SixthItems) > 0,
+								"has_positions": len(fallbackResp.Positions) > 0,
+							})
+						}
+						return fallbackResp, nil
+					}
+					// QQ101 同样未就绪或已关闭：继续等待 OP.GG 详情完成，不返回空白响应。
+					select {
+					case res := <-detailCh:
+						payload, fetchedAt, opggErr = res.payload, res.fetchedAt, res.err
+						if opggErr == nil && existingEnrich != nil {
+							existingEnrich.storeDetail(payload, fetchedAt, p.now())
+						}
+					case <-ctx.Done():
+						return championDetailResponse{}, ctx.Err()
+					}
+				}
+			}
+		}
+	} else {
+		// 非对局英雄详情页（!isLive）及其他模式保持原有同步加载口径（D5）。
+		payload, fetchedAt, opggErr = p.fetchStructuredDetail(ctx, mode, id, spec, requestPath, query, position, tier)
+	}
 	if opggErr != nil && mode != "arena" {
 		return championDetailResponse{}, opggErr
 	}
@@ -2659,6 +3613,7 @@ func (p *championProvider) loadStructuredDetailWithCounters(ctx context.Context,
 		Mode: mode, Region: spec.Region, Tier: tier, Position: strings.ToLower(requestPosition), Patch: payload.Meta.Version,
 		CurrentPatch: currentVersion, IsStale: opggPatchIsStale(currentVersion, payload.Meta.Version),
 		Source: "OP.GG JSON", FetchedAt: fetchedAt, EntertainmentSample: spec.HasAugments,
+		DetailsPending: detailStalePending,
 	}
 	if spec.HasCounters {
 		response.Counters = p.structuredCountersForChampion(payload.Data.Counters, id)

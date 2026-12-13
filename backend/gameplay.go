@@ -5209,7 +5209,9 @@ func (a *app) handleGameplayRecommendations(w http.ResponseWriter, r *http.Reque
 	}
 	var detail championDetailResponse
 	if spec.PositionMode == opggPositionRequired {
-		provider.warmRecommendationAssets(ctx, metadata.Slug)
+		if !supplement {
+			provider.warmRecommendationAssets(ctx, metadata.Slug)
+		}
 		if requestedPosition != "" {
 			// 已知位置时直接进入 loadDetail 并行拉取构筑与榜单，避免被前置位置探测阻塞。
 			detail, err = provider.loadDetail(liveCtx, resolution.InternalMode, metadata.Slug, requestedPosition, tier)
@@ -5226,7 +5228,7 @@ func (a *app) handleGameplayRecommendations(w http.ResponseWriter, r *http.Reque
 				}
 			}
 		} else {
-			positions, positionErr := provider.loadRecommendationPositions(ctx, int(championID), requestedPosition, tier, nil)
+			positions, positionErr := provider.loadRecommendationPositions(liveCtx, int(championID), requestedPosition, tier, nil)
 			if positionErr != nil {
 				http.Error(w, "推荐数据暂不可用", http.StatusBadGateway)
 				return
@@ -5245,8 +5247,11 @@ func (a *app) handleGameplayRecommendations(w http.ResponseWriter, r *http.Reque
 		if resolution.InternalMode == "arena" {
 			detail, err = provider.loadLiveArenaDetail(ctx, int(championID), tier)
 		} else {
-			// ARAM/URF/极限闪击同样并行预热 Data Dragon 资源并启用对局快速路径，避免串行阻塞。
-			provider.warmRecommendationAssets(ctx, metadata.Slug)
+			// ARAM/URF/极限闪击同样并行预热 Data Dragon 资源并启用对局快速路径，避免串行阻塞；
+			// supplement=1 增量补齐请求跳过预热，避免重复触发 Data Dragon 10s 超时。
+			if !supplement {
+				provider.warmRecommendationAssets(ctx, metadata.Slug)
+			}
 			detail, err = provider.loadDetail(liveCtx, resolution.InternalMode, metadata.Slug, position, tier)
 		}
 	}
