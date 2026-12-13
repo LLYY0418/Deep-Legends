@@ -712,14 +712,40 @@ func (api InventoryAPI) OwnedChampionIDs(summonerID int64) (map[int64]bool, Endp
 }
 
 func (api InventoryAPI) SkinAcquisitionDates(summonerID int64, ownedIDs map[int64]bool) (map[int64]string, EndpointCapability) {
+	skinDates, capability, _ := api.skinAndChromaAcquisitionDates(summonerID, ownedIDs, nil, false)
+	return skinDates, capability
+}
+
+// skinAndChromaAcquisitionDates 在同一次流式遍历中分表提取皮肤与炫彩的获取日期及冲突，
+// 避免并发双倍反序列化大体积库存 JSON，同时确保 skin-acquisition-time 能力计数与 Detail 仅反映皮肤状态。
+func (api InventoryAPI) skinAndChromaAcquisitionDates(summonerID int64, ownedSkinIDs, ownedChromaIDs map[int64]bool, includeChromas bool) (map[int64]string, EndpointCapability, map[int64]string) {
 	paths := []string{
 		fmt.Sprintf("/lol-champions/v1/inventories/%d/skins-minimal", summonerID),
 		fmt.Sprintf("/lol-champions/v1/inventories/%d/champions", summonerID),
 		"/lol-inventory/v2/inventory/CHAMPION_SKIN",
 	}
 	capability := EndpointCapability{Name: "skin-acquisition-time", Path: "3 个本机库存端点"}
-	merged := map[int64]string{}
-	conflicts := map[int64]bool{}
+	skinMerged := map[int64]string{}
+	skinConflicts := map[int64]bool{}
+	trackChromas := includeChromas && len(ownedChromaIDs) > 0
+	var chromaMerged map[int64]string
+	var chromaConflicts map[int64]bool
+	if trackChromas {
+		chromaMerged = map[int64]string{}
+		chromaConflicts = map[int64]bool{}
+	}
+	mergeSourceDates := func(source map[int64]string, merged map[int64]string, conflicts map[int64]bool) {
+		for id, value := range source {
+			if existing, ok := merged[id]; ok && existing != value {
+				conflicts[id] = true
+				delete(merged, id)
+				continue
+			}
+			if !conflicts[id] {
+				merged[id] = value
+			}
+		}
+	}
 	supported := 0
 	invalid := 0
 	now := time.Now()
@@ -734,81 +760,47 @@ func (api InventoryAPI) SkinAcquisitionDates(summonerID int64, ownedIDs map[int6
 		if err != nil {
 			continue
 		}
-		sourceDates := map[int64]string{}
-		sourceConflicts := map[int64]bool{}
+		skinSourceDates := map[int64]string{}
+		skinSourceConflicts := map[int64]bool{}
+		var chromaSourceDates map[int64]string
+		var chromaSourceConflicts map[int64]bool
+		if trackChromas {
+			chromaSourceDates = map[int64]string{}
+			chromaSourceConflicts = map[int64]bool{}
+		}
 		if err := streamJSONArrayOrRoot(data, func(elem any) {
-			extractSkinAcquisitionDatesInto(elem, now, ownedIDs, sourceDates, sourceConflicts)
+			extractSkinAcquisitionDatesInto(elem, now, ownedSkinIDs, skinSourceDates, skinSourceConflicts)
+			if trackChromas {
+				extractSkinAcquisitionDatesInto(elem, now, ownedChromaIDs, chromaSourceDates, chromaSourceConflicts)
+			}
 		}); err != nil {
 			invalid++
 			continue
 		}
 		supported++
-		for id, value := range sourceDates {
-			if existing, ok := merged[id]; ok && existing != value {
-				conflicts[id] = true
-				delete(merged, id)
-				continue
-			}
-			if !conflicts[id] {
-				merged[id] = value
-			}
+		mergeSourceDates(skinSourceDates, skinMerged, skinConflicts)
+		if trackChromas {
+			mergeSourceDates(chromaSourceDates, chromaMerged, chromaConflicts)
 		}
 	}
-	capability.Count = len(merged)
+	capability.Count = len(skinMerged)
 	if supported == 0 {
 		capability.State = capabilityUnsupported
 		capability.Detail = "当前国服客户端未提供可读取的皮肤获取时间端点"
-		return merged, capability
+		return skinMerged, capability, chromaMerged
 	}
 	capability.State = capabilityAvailable
 	capability.Detail = fmt.Sprintf("已读取 %d/3 个本机端点", supported)
-	if len(merged) == 0 {
+	if len(skinMerged) == 0 {
 		capability.Detail += "，但没有返回可核验的获取日期；不会伪造时间顺序"
 	}
 	if invalid > 0 {
 		capability.Detail += fmt.Sprintf("；%d 个端点数据格式无效", invalid)
 	}
-	if len(conflicts) > 0 {
-		capability.Detail += fmt.Sprintf("；已排除 %d 个时间冲突项", len(conflicts))
+	if len(skinConflicts) > 0 {
+		capability.Detail += fmt.Sprintf("；已排除 %d 个时间冲突项", len(skinConflicts))
 	}
-	return merged, capability
-}
-
-// skinAndChromaAcquisitionDates 合并皮肤与炫彩的获取时间扫描，减少一次大体积库存 JSON 的并发重复反序列化。
-func (api InventoryAPI) skinAndChromaAcquisitionDates(summonerID int64, ownedSkinIDs, ownedChromaIDs map[int64]bool, includeChromas bool) (map[int64]string, EndpointCapability, map[int64]string) {
-	if !includeChromas || len(ownedChromaIDs) == 0 {
-		skinDates, capability := api.SkinAcquisitionDates(summonerID, ownedSkinIDs)
-		return skinDates, capability, nil
-	}
-	if len(ownedSkinIDs) == 0 {
-		skinDates, capability := api.SkinAcquisitionDates(summonerID, nil)
-		chromaDates, _ := api.SkinAcquisitionDates(summonerID, ownedChromaIDs)
-		return skinDates, capability, chromaDates
-	}
-	combined := make(map[int64]bool, len(ownedSkinIDs)+len(ownedChromaIDs))
-	for id, ok := range ownedSkinIDs {
-		if ok {
-			combined[id] = true
-		}
-	}
-	for id, ok := range ownedChromaIDs {
-		if ok {
-			combined[id] = true
-		}
-	}
-	allDates, capability := api.SkinAcquisitionDates(summonerID, combined)
-	skinDates := make(map[int64]string, len(ownedSkinIDs))
-	chromaDates := make(map[int64]string, len(ownedChromaIDs))
-	for id, value := range allDates {
-		if ownedSkinIDs[id] {
-			skinDates[id] = value
-		}
-		if ownedChromaIDs[id] {
-			chromaDates[id] = value
-		}
-	}
-	capability.Count = len(skinDates)
-	return skinDates, capability, chromaDates
+	return skinMerged, capability, chromaMerged
 }
 
 func (api ChampionMasteryAPI) All(puuid string) (map[int64]ChampionMastery, EndpointCapability) {

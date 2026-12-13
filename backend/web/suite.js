@@ -375,6 +375,14 @@
     const customPaused = settings.customPaused === true;
     const enabled = watchDefinitions.filter((definition) => settings.rules[definition.key]?.enabled).length;
     metrics.watch.textContent = settings.masterEnabled ? `${enabled} / ${watchDefinitions.length}` : "已暂停";
+    // 离开工具页时只刷新顶部指标，不往已卸载容器写回 DOM，也不重启倒计时动画帧。
+    if (state.active === false) {
+      if (typeof cancelAnimationFrame === "function" && typeof countdownFrame === "number") {
+        cancelAnimationFrame(countdownFrame);
+        countdownFrame = 0;
+      }
+      return;
+    }
     const groups = ["排队与房间", "英雄选择与游戏中", "结算"];
     roots.watch.className = "";
     roots.watch.innerHTML = `
@@ -516,7 +524,7 @@
 		renderWatch();
 	  } catch (error) {
 		if (typeof watchDiagnostic === "function") watchDiagnostic("load-failed");
-		roots.watch.innerHTML = errorCard("自动规则读取失败", error.message, "watch");
+		if (state.active !== false) roots.watch.innerHTML = errorCard("自动规则读取失败", error.message, "watch");
 	  } finally {
 		state.watchPromise = null;
 	  }
@@ -878,6 +886,8 @@
 
   function renderChampSelect() {
     if (!roots.champselect || !state.watch?.champSelect || !state.champSelectGroups) return;
+    // 离开工具页时不重建已卸载的征召面板 DOM。
+    if (state.active === false) return;
     const settings = champSelectSettings();
     const definition = champSelectSelectedDefinition();
     const config = champSelectSelectedConfig();
@@ -928,7 +938,7 @@
       renderChampSelect();
     } catch (error) {
       if (state.destroyed) return;
-      champSelectPanelRoot().innerHTML = errorCard("征召设置读取失败", error.message, "champselect");
+      if (state.active !== false) champSelectPanelRoot().innerHTML = errorCard("征召设置读取失败", error.message, "champselect");
     }
   }
 
@@ -1259,7 +1269,10 @@
   let countdownFrame = 0;
   function updateCountdowns() {
     cancelAnimationFrame(countdownFrame);
+    countdownFrame = 0;
+    if (state.active === false) return;
     const tick = () => {
+      if (state.active === false) { countdownFrame = 0; return; }
       let pending = false;
       for (const element of roots.watch.querySelectorAll("[data-watch-countdown]")) {
         const event = state.watchEvents.get(element.dataset.watchCountdown);
@@ -1343,7 +1356,7 @@
     const staleDisconnectedCache = state.rig?.connected === false && state.connected === true;
     if (state.rig && !force && !staleDisconnectedCache) { renderRig(); return; }
     try { state.rig = await api("/api/rig/status"); renderRig(); }
-    catch (error) { roots.rig.innerHTML = errorCard("维护状态读取失败", error.message, "rig"); }
+    catch (error) { if (state.active !== false) roots.rig.innerHTML = errorCard("维护状态读取失败", error.message, "rig"); }
   }
 
   async function runFacadeProbe(button) {
@@ -1435,6 +1448,8 @@
   }
 
   function renderFacade() {
+    // 离开工具页时不往已卸载的离屏容器写入 DOM。
+    if (state.active === false) return;
     if (!state.facade) {
       roots.facade.innerHTML = `<div class="facade-layout" aria-busy="true"><section class="suite-card facade-preview"><div class="facade-preview-art"></div><p>正在同步当前生涯…</p></section><section class="suite-card"><h3>生涯背景与展示</h3><p>正在读取当前账号，资料就绪后即可编辑。</p></section></div>`;
       return;
@@ -1767,8 +1782,10 @@
 
   async function loadFacade(force = false, preserveDraft = false, trigger = "poll") {
     if (state.connected === false || state.destroyed || state.facadeApplying) return;
-    if (state.facadeController && !force) { if (state.facade) renderFacade(); return; }
-    if (!state.facade) renderFacade();
+    const facadeEmpty = Boolean(roots?.facade?.children && roots.facade.children.length === 0);
+    if (state.facadeController && !force) { if (state.facade || facadeEmpty) renderFacade(); return; }
+    // 切回工具页时若生涯容器已被离屏卸载清空，先用缓存或占位立即重绘，避免白屏等待。
+    if (!state.facade || facadeEmpty) renderFacade();
 	const fresh = state.facade && state.facadeLoadedAt > 0 && Date.now() - state.facadeLoadedAt < 30000;
 	if (!force && fresh) { renderFacade(); return; }
     const token = state.facadeRequestToken = Number(state.facadeRequestToken || 0) + 1;
@@ -1785,7 +1802,10 @@
       if (omittedSkins) next.skins = previousSkins;
 	  const unchanged = Boolean(state.facade) && JSON.stringify(facadeRenderSignature(next, !omittedSkins)) === JSON.stringify(facadeRenderSignature(state.facade, !omittedSkins));
 	  if (!omittedSkins) state.facadeLoadedAt = next.skinsUnavailable ? 0 : Date.now();
+	  const stillEmpty = Boolean(roots?.facade?.children && roots.facade.children.length === 0);
 	  if (unchanged && (preserveDraft || loadTrigger !== "manual")) {
+		// 数据未变但容器为空（例如离开超 30s 或收到 facade-changed/重连后切回）时必须补绘，避免永久白屏。
+		if (stillEmpty) renderFacade();
 		scheduleFacadeChallengeRetry();
 		return;
 	  }
@@ -1805,7 +1825,7 @@
       if (token === state.facadeRequestToken && error.name !== "AbortError") {
         // A failed refresh must not tear down the last confirmed background,
         // loaded images, or an in-progress selection.
-        if (!state.facade) roots.facade.innerHTML = errorCard("生涯读取失败", error.message, "facade");
+        if (!state.facade && state.active !== false) roots.facade.innerHTML = errorCard("生涯读取失败", error.message, "facade");
         else if (trigger === "manual") toast(`生涯刷新失败，已保留当前内容：${error.message}`);
       }
     } finally {
@@ -1939,6 +1959,8 @@
       failed: itemsFor("failed").length,
     };
     metrics.claim.textContent = String(counts.all);
+    // 离开工具页时只刷新顶部待领取计数，不重建离屏 DOM。
+    if (state.active === false) return;
     const visible = itemsFor(state.claimFilter);
     const scannedAt = response.scannedAt ? relativeTime(response.scannedAt) : "尚未扫描";
     roots.sweep.className = "";
@@ -2072,7 +2094,7 @@
       for (const item of state.claims.items || []) if (item.failure && !state.claimFailures.has(item.key)) state.claimFailures.set(item.key, item.failure);
       for (const key of [...state.selectedClaims]) if (!state.claims.items?.some((item) => item.key === key)) state.selectedClaims.delete(key);
       renderClaims();
-    } catch (error) { roots.sweep.innerHTML = errorCard("未领取奖励扫描失败", error.message, "sweep"); }
+    } catch (error) { if (state.active !== false) roots.sweep.innerHTML = errorCard("未领取奖励扫描失败", error.message, "sweep"); }
   }
 
   function suiteDisplayPhase(phase) {
@@ -2106,6 +2128,12 @@
     if (!state.active) {
       clearTimeout(state.facadeChallengeRetryTimer);
       state.facadeChallengeRetryTimer = 0;
+      clearTimeout(state.facadeRefreshTimer);
+      state.facadeRefreshTimer = 0;
+      if (typeof cancelAnimationFrame === "function" && typeof countdownFrame === "number") {
+        cancelAnimationFrame(countdownFrame);
+        countdownFrame = 0;
+      }
       // 离开工具页时卸载已挂载子面板的离屏 DOM 与图片，切回时直接用缓存状态重建。
       if (typeof closeChampSelectDialog === "function") closeChampSelectDialog();
       if (typeof roots === "object" && roots) {

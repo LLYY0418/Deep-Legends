@@ -1455,17 +1455,62 @@ func idSetDifferenceCounts(reference, candidate map[int64]bool) (missing, extra 
 	return missing, extra
 }
 
+// scanTopLevelHasKey 在不构造整棵 map[string]any 树的前提下扫描顶层对象是否包含指定键，
+// 复用单一 json.RawMessage 缓冲区跳过非目标值，避免对大体积 skins.json 造成额外堆峰值。
+func scanTopLevelHasKey(trimmed []byte, want string) (bool, error) {
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	tok, err := dec.Token()
+	if err != nil {
+		return false, err
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+		return false, nil
+	}
+	var discard json.RawMessage
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return false, err
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return false, errors.New("expected json object key")
+		}
+		if key == want {
+			return true, nil
+		}
+		if err := dec.Decode(&discard); err != nil {
+			return false, err
+		}
+	}
+	endTok, err := dec.Token()
+	if err != nil {
+		return false, err
+	}
+	if d, ok := endTok.(json.Delim); !ok || d != '}' {
+		return false, fmt.Errorf("unexpected json delimiter %v", endTok)
+	}
+	return false, nil
+}
+
 // streamCatalogObjects 使用 json.Decoder 按顶层元素流式逐条反序列化皮肤/炫彩目录，
-// 零 RawMessage 整包拷贝，避免将整份 skins.json 一次性展开为巨型 map[string]any 树。
+// 零整包 map 展开，避免将整份 skins.json 一次性展开为巨型 map[string]any 树；
+// 若顶层对象包含 "skins" 键，则与键顺序无关地仅消费 "skins" 并严格校验整份 JSON 语法与 EOF。
 func streamCatalogObjects(data []byte, visit func(map[string]any) error) error {
 	trimmed := bytes.TrimSpace(data)
 	if len(trimmed) == 0 {
 		return errors.New("empty json")
 	}
 	dec := json.NewDecoder(bytes.NewReader(trimmed))
-	first, err := dec.Token()
-	if err != nil {
-		return err
+	expectDelim := func(want json.Delim) error {
+		tok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		if d, ok := tok.(json.Delim); !ok || d != want {
+			return fmt.Errorf("unexpected json delimiter %v", tok)
+		}
+		return nil
 	}
 	visitArray := func() error {
 		for dec.More() {
@@ -1479,8 +1524,29 @@ func streamCatalogObjects(data []byte, visit func(map[string]any) error) error {
 				}
 			}
 		}
-		_, err := dec.Token()
-		return err
+		return expectDelim(']')
+	}
+	visitObjectAsSingle := func() error {
+		obj := map[string]any{}
+		for dec.More() {
+			kTok, err := dec.Token()
+			if err != nil {
+				return err
+			}
+			k, ok := kTok.(string)
+			if !ok {
+				return errors.New("expected json object key")
+			}
+			var v any
+			if err := dec.Decode(&v); err != nil {
+				return err
+			}
+			obj[k] = v
+		}
+		if err := expectDelim('}'); err != nil {
+			return err
+		}
+		return visit(obj)
 	}
 	visitValue := func() error {
 		var value any
@@ -1501,57 +1567,53 @@ func streamCatalogObjects(data []byte, visit func(map[string]any) error) error {
 		}
 		return nil
 	}
+	first, err := dec.Token()
+	if err != nil {
+		return err
+	}
 	delim, isDelim := first.(json.Delim)
 	if isDelim && delim == '[' {
 		if err := visitArray(); err != nil {
 			return err
 		}
 	} else if isDelim && delim == '{' {
-		consumedSkins := false
+		hasSkins, err := scanTopLevelHasKey(trimmed, "skins")
+		if err != nil {
+			return err
+		}
+		var discard json.RawMessage
 		for dec.More() {
 			keyTok, err := dec.Token()
 			if err != nil {
 				return err
 			}
-			key, _ := keyTok.(string)
-			if consumedSkins {
-				var discard json.RawMessage
-				if err := dec.Decode(&discard); err != nil {
-					return err
-				}
-				continue
+			key, ok := keyTok.(string)
+			if !ok {
+				return errors.New("expected json object key")
 			}
-			if key == "skins" {
-				consumedSkins = true
-				tok, err := dec.Token()
-				if err != nil {
-					return err
-				}
-				if d, ok := tok.(json.Delim); ok && d == '[' {
-					if err := visitArray(); err != nil {
+			if hasSkins {
+				if key != "skins" {
+					if err := dec.Decode(&discard); err != nil {
 						return err
 					}
 					continue
 				}
-				if d, ok := tok.(json.Delim); ok && d == '{' {
-					obj := map[string]any{}
-					for dec.More() {
-						kTok, err := dec.Token()
-						if err != nil {
+				tok, err := dec.Token()
+				if err != nil {
+					return err
+				}
+				if d, ok := tok.(json.Delim); ok {
+					switch d {
+					case '[':
+						if err := visitArray(); err != nil {
 							return err
 						}
-						k, _ := kTok.(string)
-						var v any
-						if err := dec.Decode(&v); err != nil {
+					case '{':
+						if err := visitObjectAsSingle(); err != nil {
 							return err
 						}
-						obj[k] = v
-					}
-					if _, err := dec.Token(); err != nil {
-						return err
-					}
-					if err := visit(obj); err != nil {
-						return err
+					default:
+						return fmt.Errorf("unexpected json delimiter %q", d)
 					}
 				}
 				continue
@@ -1560,13 +1622,16 @@ func streamCatalogObjects(data []byte, visit func(map[string]any) error) error {
 				return err
 			}
 		}
-		if _, err := dec.Token(); err != nil {
+		if err := expectDelim('}'); err != nil {
 			return err
 		}
-	} else {
-		return nil
+	} else if isDelim {
+		return fmt.Errorf("unexpected json delimiter %q", delim)
 	}
 	if _, err := dec.Token(); err != io.EOF {
+		if err != nil {
+			return err
+		}
 		return errors.New("unexpected trailing json token")
 	}
 	return nil

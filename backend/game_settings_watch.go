@@ -666,7 +666,7 @@ func (a *app) recordGameSettingsWatch(parent context.Context, client *LCUClient,
 		if len(logged.Changes) == 0 {
 			logged.Changes = nil
 		}
-		if known && !hashChanged && !permissionChanged && job.stage != "app_start" && job.stage != "lock_action" && logged.Hash != "" {
+		if known && previous.Hash != "" && !hashChanged && !permissionChanged && job.stage != "app_start" && job.stage != "lock_action" && logged.Hash != "" {
 			logged.Values = nil
 		}
 		loggedFiles = append(loggedFiles, logged)

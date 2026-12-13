@@ -220,3 +220,247 @@ test("R328 T44 favorites-facade unmounts icon grid when leaving favorites sectio
     w.close();
   }
 });
+
+test("R328 T44 rework: suite facade remounts with children>0 after unmount + stale/unchanged reload", async () => {
+  const dom = new JSDOM(readWeb("default/index.html"), {
+    url: "http://localhost",
+    runScripts: "outside-only",
+    pretendToBeVisual: true,
+  });
+  const w = dom.window;
+  try {
+    const facadePayload = {
+      connected: true,
+      summoner: { gameName: "Tester", tagLine: "001", summonerLevel: 100 },
+      profile: { backgroundSkinId: 37001 },
+      chat: { availability: "chat", statusMessage: "", lol: {} },
+      skins: Array.from({ length: 12 }, (_, i) => ({
+        id: 37000 + i,
+        championId: 37,
+        championName: "娑娜",
+        name: `皮肤${i}`,
+        owned: true,
+        tilePath: `/tiles/3700${i}.jpg`,
+      })),
+    };
+    w.deepLegendsRuntime = { escapeHTML: (v) => String(v ?? "") };
+    w.deepLegendsSections = { register() {}, listen(type, cb) { w.addEventListener(type, cb); } };
+    w.deepLegendsAutoConfig = { load: async () => {}, flushDraft() {}, unmount() {} };
+    w.requestAnimationFrame = () => 0;
+    w.cancelAnimationFrame = () => {};
+    w.document.querySelector("#app-scroll").scrollTo = () => {};
+    w.fetch = async (url) => {
+      const payload =
+        url.startsWith("/api/watch/rules")
+          ? { masterEnabled: true, customPaused: false, rules: {} }
+          : url.startsWith("/api/rig/status")
+            ? { connected: true, settingsKnown: true, settingsLocked: true, cameraMode: "none" }
+            : url.startsWith("/api/facade/state")
+              ? structuredClone(facadePayload)
+              : {};
+      return { ok: true, json: async () => payload, text: async () => JSON.stringify(payload) };
+    };
+
+    w.eval(
+      readWeb("suite.js").replace(
+        "  setupTabs();",
+        "  window.__suiteRework={state,roots,activateTab,handleLazySection,loadFacade};setupTabs();",
+      ),
+    );
+    const { state, roots, activateTab, handleLazySection, loadFacade } = w.__suiteRework;
+
+    w.dispatchEvent(new w.CustomEvent("deep-legends:status", { detail: { connected: true, summoner: { gameName: "Tester", tagLine: "001" } } }));
+    handleLazySection({ detail: { name: "suite", navigation: { section: "suite", tab: "facade" } } });
+    activateTab("facade");
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.ok(roots.facade.children.length > 0, "initial facade mount should render children");
+
+    // 场景 1：离开 suite 卸载 DOM 后，超过 30 秒再切回且服务端数据未变，容器不得白屏。
+    handleLazySection({ detail: { name: "settings" } });
+    assert.equal(roots.facade.children.length, 0);
+    state.facadeLoadedAt = Date.now() - 60000;
+    handleLazySection({ detail: { name: "suite" } });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.ok(roots.facade.children.length > 0, "facade must remount after >30s stale unchanged poll");
+    assert.ok(roots.facade.querySelector(".facade-controls"), "facade controls must be present after remount");
+
+    // 场景 2：离开 suite 期间收到 facade-changed 清零 facadeLoadedAt，再切回且数据未变，容器仍必须重绘。
+    handleLazySection({ detail: { name: "settings" } });
+    assert.equal(roots.facade.children.length, 0);
+    w.dispatchEvent(new w.CustomEvent("deep-legends:facade-changed"));
+    assert.equal(state.facadeLoadedAt, 0);
+    handleLazySection({ detail: { name: "suite" } });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.ok(roots.facade.children.length > 0, "facade must remount after facade-changed + unchanged poll");
+
+    // 场景 3：即使在请求返回走到 unchanged 分支时容器恰为空，也必须补绘恢复 children > 0。
+    roots.facade.replaceChildren();
+    roots.facade._facadeMarkup = "";
+    state.facadeLoadedAt = 0;
+    const pending = loadFacade(true, true, "poll");
+    roots.facade.replaceChildren();
+    roots.facade._facadeMarkup = "";
+    await pending;
+    assert.ok(roots.facade.children.length > 0, "unchanged branch must redraw when facade root is empty");
+  } finally {
+    w.close();
+  }
+});
+
+test("R328 T44 rework: inactive suite blocks background watch events, render* calls, and errorCard writes", async () => {
+  const dom = new JSDOM(readWeb("default/index.html"), {
+    url: "http://localhost",
+    runScripts: "outside-only",
+    pretendToBeVisual: true,
+  });
+  const w = dom.window;
+  try {
+    let failRequests = false;
+    let rafCalls = 0;
+    let cancelRafCalls = 0;
+    w.deepLegendsRuntime = { escapeHTML: (v) => String(v ?? "") };
+    w.deepLegendsSections = { register() {}, listen(type, cb) { w.addEventListener(type, cb); } };
+    w.deepLegendsAutoConfig = { load: async () => {}, flushDraft() {}, unmount() {} };
+    w.requestAnimationFrame = () => {
+      rafCalls += 1;
+      return rafCalls;
+    };
+    w.cancelAnimationFrame = () => {
+      cancelRafCalls += 1;
+    };
+    w.document.querySelector("#app-scroll").scrollTo = () => {};
+    w.fetch = async (url) => {
+      if (failRequests) {
+        return { ok: false, status: 500, text: async () => JSON.stringify({ message: "simulated error" }) };
+      }
+      const payload =
+        url.startsWith("/api/watch/rules")
+          ? { masterEnabled: true, customPaused: false, rules: {}, champSelect: { enabled: true, groups: { ranked: { ban: {}, pick: {}, bench: {} } } } }
+          : url.startsWith("/api/rig/status")
+            ? { connected: true, settingsKnown: true, settingsLocked: true, cameraMode: "none" }
+            : url.startsWith("/api/facade/state")
+              ? { connected: true, summoner: { gameName: "Tester", tagLine: "001" }, profile: {}, chat: { lol: {} }, skins: [] }
+              : url.startsWith("/api/claim/scan")
+                ? { items: [], sources: {} }
+                : url.startsWith("/api/champselect/groups")
+                  ? [{ groupId: "ranked", name: "排位", hasBan: true, banLimit: 5, pickLimit: 5, positions: ["middle"] }]
+                  : url.startsWith("/api/champions/catalog")
+                    ? { champions: [] }
+                    : url.startsWith("/api/champselect/state")
+                      ? { active: false }
+                      : {};
+      return { ok: true, json: async () => payload, text: async () => JSON.stringify(payload) };
+    };
+
+    w.eval(
+      readWeb("suite.js").replace(
+        "  setupTabs();",
+        "  window.__suiteGuard={state,roots,handleLazySection,renderWatch,renderRig,renderFacade,renderClaims,renderChampSelect,loadWatch,loadRig,loadFacade,loadClaims,loadChampSelect};setupTabs();",
+      ),
+    );
+    const h = w.__suiteGuard;
+
+    w.dispatchEvent(new w.CustomEvent("deep-legends:status", { detail: { connected: true, summoner: { gameName: "Tester", tagLine: "001" } } }));
+    h.handleLazySection({ detail: { name: "suite" } });
+    await Promise.all([h.loadWatch(true), h.loadRig(true), h.loadFacade(true, false, "manual"), h.loadClaims(true), h.loadChampSelect(true)]);
+    assert.ok(h.roots.watch.children.length > 0);
+
+    // 离开工具页，全部子容器卸载并取消倒计时动画帧。
+    h.handleLazySection({ detail: { name: "settings" } });
+    for (const key of ["watch", "rig", "facade", "sweep", "champselect"]) {
+      assert.equal(h.roots[key].children.length, 0, `${key} should be empty after leaving suite`);
+    }
+    assert.ok(cancelRafCalls >= 1, "leaving suite must cancel countdown rAF");
+
+    // 离屏收到各类 deep-legends:watch 后台事件不得重建 roots.watch 或重启 rAF。
+    const rafBeforeWatch = rafCalls;
+    w.dispatchEvent(new w.CustomEvent("deep-legends:watch", { detail: { event: "watch:armed:accept:3000" } }));
+    w.dispatchEvent(new w.CustomEvent("deep-legends:watch", { detail: { event: "watch:fired:accept" } }));
+    w.dispatchEvent(new w.CustomEvent("deep-legends:watch", { detail: { event: "watch:priority:honoring" } }));
+    w.dispatchEvent(new w.CustomEvent("deep-legends:watch", { detail: { event: "watch:session:paused_custom" } }));
+    assert.equal(h.roots.watch.children.length, 0, "background watch events must not remount roots.watch");
+    assert.equal(rafCalls, rafBeforeWatch, "background watch events must not start countdown rAF while inactive");
+    assert.equal(h.state.watchFired, 1, "watch state counters should still update while inactive");
+
+    // 离屏直接调用各 render* 均不得写入离屏 DOM。
+    h.renderWatch();
+    h.renderRig();
+    h.renderFacade();
+    h.renderClaims();
+    h.renderChampSelect();
+    for (const key of ["watch", "rig", "facade", "sweep", "champselect"]) {
+      assert.equal(h.roots[key].children.length, 0, `render for ${key} must be guarded when inactive`);
+    }
+
+    // 离屏期间请求失败走 errorCard 路径不得向已卸载容器写回错误卡片。
+    failRequests = true;
+    h.state.facade = null;
+    await Promise.all([
+      h.loadWatch(true),
+      h.loadRig(true),
+      h.loadFacade(true, false, "manual"),
+      h.loadClaims(true),
+      h.loadChampSelect(true),
+    ]);
+    for (const key of ["watch", "rig", "facade", "sweep", "champselect"]) {
+      assert.equal(h.roots[key].children.length, 0, `errorCard for ${key} must not mount while inactive`);
+    }
+  } finally {
+    w.close();
+  }
+});
+
+test("R328 T44 rework: favorites-facade syncs pending search input into query before deactivate clears debounce timer", async () => {
+  const dom = new JSDOM(readWeb("default/index.html"), {
+    url: "http://localhost",
+    runScripts: "outside-only",
+    pretendToBeVisual: true,
+  });
+  const w = dom.window;
+  try {
+    w.deepLegendsRuntime = { escapeHTML: (v) => String(v ?? "") };
+    w.deepLegendsSections = { register() {}, listen(type, cb) { w.addEventListener(type, cb); } };
+    w.requestAnimationFrame = (fn) => {
+      fn();
+      return 0;
+    };
+    w.fetch = async () => ({
+      ok: true,
+      json: async () => ({
+        icons: [
+          { id: 1, title: "星之守护者", year: 2026, owned: true, sets: [] },
+          { id: 2, title: "源计划", year: 2026, owned: true, sets: [] },
+          { id: 3, title: "暗星", year: 2026, owned: true, sets: [] },
+        ],
+      }),
+    });
+    const favoritesPanel = w.document.getElementById("favorites-panel");
+    const panel = w.document.getElementById("favorites-facade-panel");
+    favoritesPanel.hidden = false;
+    panel.hidden = false;
+    w.eval(readWeb("favorites-facade.js"));
+    w.dispatchEvent(new w.CustomEvent("deep-legends:status", { detail: { connected: true, lastSync: "1" } }));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    const search = w.document.getElementById("facade-search");
+    const grid = w.document.getElementById("facade-grid");
+    assert.equal(grid.querySelectorAll(".skin-card").length, 3);
+
+    // 在 150ms 防抖触发前立刻离开收藏页。
+    search.value = "源计划";
+    search.dispatchEvent(new w.Event("input", { bubbles: true }));
+    favoritesPanel.hidden = true;
+    panel.hidden = true;
+    w.dispatchEvent(new w.CustomEvent("deep-legends:section", { detail: { name: "settings" } }));
+    assert.equal(grid.children.length, 0);
+
+    // 切回后输入框和筛选结果必须同步为“源计划”（仅 1 张卡片）。
+    favoritesPanel.hidden = false;
+    panel.hidden = false;
+    w.deepLegendsFavoritesFacade.activate();
+    assert.equal(search.value, "源计划");
+    assert.equal(grid.querySelectorAll(".skin-card").length, 1);
+  } finally {
+    w.close();
+  }
+});

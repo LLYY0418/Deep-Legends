@@ -509,6 +509,10 @@ if(typeof ResizeObserver==='function')setupFavoritesSticky();
   // 离开收藏页或切出头像/旗帜子页时卸载离屏网格与挂起的延迟图片，保留目录缓存以便切回秒绘。
   function deactivate() {
     state.renderGeneration += 1;
+    // 清除防抖定时器前先把搜索框已输入的有效值同步进筛选条件，避免切回后搜索词与列表脱节。
+    if (state.searchTimer && !state.composing && el.search && state.filters[state.view]) {
+      state.filters[state.view].query = el.search.value;
+    }
     clearTimeout(state.searchTimer);
     state.searchTimer = 0;
     if (el.dialog?.open) el.dialog.close();
@@ -518,12 +522,12 @@ if(typeof ResizeObserver==='function')setupFavoritesSticky();
 
   // ---------- 事件绑定 ----------
   for (const tab of el.tabs) tab.addEventListener("click", () => setView(tab.dataset.view));
-  el.search.addEventListener("compositionstart", () => { state.composing = true; clearTimeout(state.searchTimer); });
+  el.search.addEventListener("compositionstart", () => { state.composing = true; clearTimeout(state.searchTimer); state.searchTimer = 0; });
   el.search.addEventListener("compositionend", () => { state.composing = false; queueSearch(); });
   el.search.addEventListener("input", () => { if (!state.composing) queueSearch(); });
   function queueSearch() {
     clearTimeout(state.searchTimer);
-    state.searchTimer = setTimeout(() => { state.filters[state.view].query = el.search.value; render(); }, 150);
+    state.searchTimer = setTimeout(() => { state.searchTimer = 0; state.filters[state.view].query = el.search.value; render(); }, 150);
   }
   el.set.addEventListener("change", () => { state.filters.icons.set = el.set.value; render(); });
   el.showUnowned.addEventListener("change", () => { state.filters[state.view].showUnowned = el.showUnowned.checked; render(); });

@@ -381,3 +381,236 @@ func TestR328T44GameSettingsWatchCompactsMissingAndUnchangedSnapshots(t *testing
 	}
 	t.Logf("game_settings_watch bytes: app_start=%dB, unchanged=%dB", len(startBytes), len(unchangedBytes))
 }
+
+// TestR328T44StreamCatalogObjectsOrderAndMalformedJSON 验证 streamCatalogObjects：
+// 1. 只要顶层对象存在 "skins" 键，就忽略其他键，不受键顺序影响；
+// 2. 非法孤立 ] / }、尾随垃圾与意外 EOF / 截断 JSON 均必须报错。
+func TestR328T44StreamCatalogObjectsOrderAndMalformedJSON(t *testing.T) {
+	t.Run("skins key wins regardless of key order", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			payload string
+			wantIDs []int64
+		}{
+			{
+				name:    "skins first",
+				payload: `{"skins":[{"id":1001,"name":"real-a"},{"id":1002,"name":"real-b"}],"meta":{"id":1001,"name":"conflict"}}`,
+				wantIDs: []int64{1001, 1002},
+			},
+			{
+				name:    "skins last after conflicting object and array",
+				payload: `{"meta":{"id":1001,"name":"conflict"},"extra":[{"id":9999,"name":"noise"}],"skins":[{"id":1001,"name":"real-a"},{"id":1002,"name":"real-b"}]}`,
+				wantIDs: []int64{1001, 1002},
+			},
+			{
+				name:    "skins in middle",
+				payload: `{"alpha":{"id":8888,"name":"noise-1"},"skins":[{"id":1001,"name":"real-a"}],"omega":{"id":7777,"name":"noise-2"}}`,
+				wantIDs: []int64{1001},
+			},
+			{
+				name:    "skins as single object not first",
+				payload: `{"meta":{"id":9999,"name":"noise"},"skins":{"id":2001,"name":"single-skin"}}`,
+				wantIDs: []int64{2001},
+			},
+			{
+				name:    "skins as scalar null ignores sibling objects",
+				payload: `{"meta":{"id":9999,"name":"noise"},"skins":null,"other":{"id":8888,"name":"noise2"}}`,
+				wantIDs: nil,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var gotIDs []int64
+				if err := streamCatalogObjects([]byte(tc.payload), func(obj map[string]any) error {
+					gotIDs = append(gotIDs, firstInt(obj, "id"))
+					return nil
+				}); err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				if len(gotIDs) != len(tc.wantIDs) {
+					t.Fatalf("ids = %v, want %v", gotIDs, tc.wantIDs)
+				}
+				for i := range tc.wantIDs {
+					if gotIDs[i] != tc.wantIDs[i] {
+						t.Fatalf("ids[%d] = %d, want %d (all=%v)", i, gotIDs[i], tc.wantIDs[i], gotIDs)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("malformed delimiters trailing tokens and unexpected EOF return errors", func(t *testing.T) {
+		invalidInputs := []struct {
+			name    string
+			payload string
+		}{
+			{"empty", ""},
+			{"whitespace", "   \n\t "},
+			{"stray closing bracket", `]`},
+			{"stray closing brace", `}`},
+			{"trailing closing bracket after array", `[] ]`},
+			{"trailing closing brace after object", `{} }`},
+			{"trailing garbage after scalar string", `"abc" {bad`},
+			{"trailing scalar after scalar", `123 456`},
+			{"unclosed array", `[`},
+			{"truncated array element", `[{"id":1}`},
+			{"mismatched array delimiter", `[{"id":1}}`},
+			{"trailing comma in array", `[{"id":1},]`},
+			{"unclosed object", `{`},
+			{"truncated object value", `{"a":`},
+			{"unclosed object after entry", `{"a":{"id":1}`},
+			{"trailing comma in object", `{"a":{"id":1},}`},
+			{"mismatched object delimiter", `{"a":1]`},
+			{"skins unclosed array", `{"skins":[`},
+			{"skins truncated value", `{"skins":`},
+			{"skins stray closing bracket", `{"skins":]}`},
+			{"skins stray closing brace", `{"skins":}}`},
+			{"skins unclosed wrapper object", `{"skins":[{"id":1}]`},
+			{"skins valid but trailing sibling malformed", `{"skins":[],"bad":[}`},
+			{"skins after malformed sibling", `{"bad":[},"skins":[]}`},
+		}
+		for _, tc := range invalidInputs {
+			t.Run(tc.name, func(t *testing.T) {
+				err := streamCatalogObjects([]byte(tc.payload), func(map[string]any) error { return nil })
+				if err == nil {
+					t.Fatalf("payload %q expected error, got nil", tc.payload)
+				}
+			})
+		}
+	})
+}
+
+// TestR328T44SkinAndChromaAcquisitionDatesIsolateCapabilityDetail 验证单次流式扫描同时提取皮肤和炫彩获取日期时：
+// 1. 皮肤无日期、炫彩有日期时，skin-acquisition-time 的 Detail 必须保留无日期提示；
+// 2. 炫彩跨端点存在日期冲突时，不得计入 skin-acquisition-time 的冲突项提示；
+// 3. 皮肤和炫彩各自冲突互不干扰，且每个端点只读取一次。
+func TestR328T44SkinAndChromaAcquisitionDatesIsolateCapabilityDetail(t *testing.T) {
+	tsA := time.Date(2026, 5, 1, 10, 0, 0, 0, time.UTC).UnixMilli()
+	tsB := time.Date(2026, 5, 2, 10, 0, 0, 0, time.UTC).UnixMilli()
+	tsSkin := time.Date(2026, 5, 3, 10, 0, 0, 0, time.UTC).UnixMilli()
+	wantA := time.UnixMilli(tsA).UTC().Format(time.RFC3339)
+	wantSkin := time.UnixMilli(tsSkin).UTC().Format(time.RFC3339)
+
+	t.Run("zero skin dates with chroma dates preserves empty-skin detail", func(t *testing.T) {
+		var hits atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			switch r.URL.Path {
+			case "/lol-champions/v1/inventories/1/skins-minimal":
+				_, _ = w.Write([]byte(`[{"id":1001,"ownership":{"owned":true}}]`))
+			case "/lol-champions/v1/inventories/1/champions":
+				_, _ = fmt.Fprintf(w, `[{"id":1,"skins":[{"id":1001,"ownership":{"owned":true},"chromas":[{"id":10011,"ownership":{"owned":true},"purchased":%d}]}]}]`, tsA)
+			case "/lol-inventory/v2/inventory/CHAMPION_SKIN":
+				_, _ = w.Write([]byte(`[]`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer server.Close()
+		client := &LCUClient{baseURL: server.URL, token: "t", http: server.Client()}
+		inv := InventoryAPI{client: client}
+		skinDates, capInfo, chromaDates := inv.skinAndChromaAcquisitionDates(1, map[int64]bool{1001: true}, map[int64]bool{10011: true}, true)
+		if len(skinDates) != 0 {
+			t.Fatalf("skinDates = %v, want empty", skinDates)
+		}
+		if chromaDates[10011] != wantA {
+			t.Fatalf("chromaDates[10011] = %q, want %q", chromaDates[10011], wantA)
+		}
+		if capInfo.Count != 0 {
+			t.Fatalf("capability.Count = %d, want 0", capInfo.Count)
+		}
+		if !strings.Contains(capInfo.Detail, "没有返回可核验的获取日期") {
+			t.Fatalf("capability.Detail = %q, must report missing skin acquisition dates even when chroma has dates", capInfo.Detail)
+		}
+		if hits.Load() != 3 {
+			t.Fatalf("endpoint hits = %d, want 3 (single pass)", hits.Load())
+		}
+	})
+
+	t.Run("chroma conflict does not pollute skin-acquisition-time capability detail", func(t *testing.T) {
+		var hits atomic.Int32
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			switch r.URL.Path {
+			case "/lol-champions/v1/inventories/1/skins-minimal":
+				_, _ = fmt.Fprintf(w, `[{"id":1001,"ownership":{"owned":true},"purchased":%d},{"id":10011,"ownership":{"owned":true},"purchased":%d}]`, tsSkin, tsA)
+			case "/lol-champions/v1/inventories/1/champions":
+				_, _ = fmt.Fprintf(w, `[{"id":1,"skins":[{"id":1001,"ownership":{"owned":true},"purchased":%d,"chromas":[{"id":10011,"ownership":{"owned":true},"purchased":%d},{"id":10012,"ownership":{"owned":true},"purchased":%d}]}]}]`, tsSkin, tsB, tsA)
+			case "/lol-inventory/v2/inventory/CHAMPION_SKIN":
+				_, _ = w.Write([]byte(`[]`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer server.Close()
+		client := &LCUClient{baseURL: server.URL, token: "t", http: server.Client()}
+		inv := InventoryAPI{client: client}
+		skinDates, capInfo, chromaDates := inv.skinAndChromaAcquisitionDates(1, map[int64]bool{1001: true}, map[int64]bool{10011: true, 10012: true}, true)
+		if skinDates[1001] != wantSkin {
+			t.Fatalf("skinDates[1001] = %q, want %q", skinDates[1001], wantSkin)
+		}
+		if _, exists := chromaDates[10011]; exists {
+			t.Fatalf("conflicting chroma 10011 must be excluded, got %v", chromaDates)
+		}
+		if chromaDates[10012] != wantA {
+			t.Fatalf("chromaDates[10012] = %q, want %q", chromaDates[10012], wantA)
+		}
+		if capInfo.Count != 1 {
+			t.Fatalf("capability.Count = %d, want 1", capInfo.Count)
+		}
+		if strings.Contains(capInfo.Detail, "时间冲突项") {
+			t.Fatalf("capability.Detail = %q, must not include chroma conflicts", capInfo.Detail)
+		}
+		if hits.Load() != 3 {
+			t.Fatalf("endpoint hits = %d, want 3 (single pass)", hits.Load())
+		}
+	})
+
+	t.Run("skin conflict counts only skin conflicts when both skin and chroma conflict", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/lol-champions/v1/inventories/1/skins-minimal":
+				_, _ = fmt.Fprintf(w, `[{"id":1001,"ownership":{"owned":true},"purchased":%d},{"id":10011,"ownership":{"owned":true},"purchased":%d}]`, tsA, tsA)
+			case "/lol-champions/v1/inventories/1/champions":
+				_, _ = fmt.Fprintf(w, `[{"id":1,"skins":[{"id":1001,"ownership":{"owned":true},"purchased":%d,"chromas":[{"id":10011,"ownership":{"owned":true},"purchased":%d}]}]}]`, tsB, tsB)
+			case "/lol-inventory/v2/inventory/CHAMPION_SKIN":
+				_, _ = w.Write([]byte(`[]`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer server.Close()
+		client := &LCUClient{baseURL: server.URL, token: "t", http: server.Client()}
+		inv := InventoryAPI{client: client}
+		skinDates, capInfo, chromaDates := inv.skinAndChromaAcquisitionDates(1, map[int64]bool{1001: true}, map[int64]bool{10011: true}, true)
+		if len(skinDates) != 0 || len(chromaDates) != 0 {
+			t.Fatalf("expected both conflicting ids excluded, got skin=%v chroma=%v", skinDates, chromaDates)
+		}
+		if !strings.Contains(capInfo.Detail, "已排除 1 个时间冲突项") {
+			t.Fatalf("capability.Detail = %q, want exactly 1 skin conflict", capInfo.Detail)
+		}
+	})
+}
+
+// TestR328T44GameSettingsWatchRetainsCameraValuesOnFirstCreation 验证启动时缺失、后续首次新建的配置文件保留 camera_values，再次未变化采样时再省略。
+func TestR328T44GameSettingsWatchRetainsCameraValuesOnFirstCreation(t *testing.T) {
+	f := newR184Fixture(t)
+	createdPath := filepath.Join(f.location.installRoot, "Config", "game.cfg")
+	if err := os.WriteFile(createdPath, []byte("[General]\nCameraLockMode=1\nSnapCameraOnRespawn=0\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	f.sample("champselect")
+	firstCreatedRow := r184WaitStage(t, f, "champselect", 1)[0]
+	firstSnap := r184Snapshot(t, firstCreatedRow, "Config/game.cfg")
+	if values, ok := firstSnap["camera_values"].(map[string]any); !ok || values["General.CameraLockMode"] != "1" {
+		t.Fatalf("first snapshot after file creation must retain camera_values: %v", firstSnap)
+	}
+
+	// 再次采样且文件内容与权限均未变化时，才允许省略重复 camera_values。
+	f.sample("game_start")
+	secondRow := r184WaitStage(t, f, "game_start", 1)[0]
+	secondSnap := r184Snapshot(t, secondRow, "Config/game.cfg")
+	if _, present := secondSnap["camera_values"]; present {
+		t.Fatalf("subsequent unchanged snapshot should omit repeated camera_values: %v", secondSnap)
+	}
+}
