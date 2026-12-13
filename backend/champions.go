@@ -100,6 +100,8 @@ type championProvider struct {
 	arenaVersion          string
 	arenaVersionAt        time.Time
 	opggVersions          map[string]opggVersionCacheEntry
+	opggVersionRefreshing map[string]bool // guarded by mu，/versions SWR 后台单飞刷新去重标记
+	opggVersionColdWait   time.Duration   // 测试可覆写冷启动 /versions 软等待预算，零值沿用默认 opggVersionLiveColdWait
 	nowFunc               func() time.Time
 	patchFlight           chan struct{}
 	static                map[string]championAssetDescription
@@ -117,6 +119,9 @@ type championProvider struct {
 	liveEnrichMu          sync.Mutex
 	liveEnrich            map[string]*liveRecommendationEnrichment
 	liveSoftWait          time.Duration
+	liveDetailSoftWait    time.Duration // 测试可覆写对局主详情软超时预算，零值沿用默认 liveRecommendationDetailWait。
+	liveDetailBGTimeout   time.Duration // 测试可覆写对局主详情后台保活超时，零值沿用默认 liveRecommendationDetailBGTimeout。
+	livePositionSoftWait  time.Duration // 测试可覆写多分路 QQ101 先到时等待 OP.GG 分路的软预算。
 	liveSupplementWait    time.Duration // 测试可覆写 supplement 等待预算，零值沿用默认 liveSupplementWait。
 	startupWarmMu         sync.Mutex
 	startupWarmDone       bool
@@ -669,7 +674,7 @@ func (p *championProvider) fetchWithMetadataCacheKeyLoader(ctx context.Context, 
 		if err != nil {
 			cacheState = championCacheStateError
 		} else {
-			fetchedAt = started
+			fetchedAt = p.now()
 		}
 		recordAssetCacheState(ctx, cacheState)
 		if ctx.Value(arenaRetryContextKey{}) == nil {
@@ -691,6 +696,49 @@ func (p *championProvider) fetchWithMetadataCacheKeyLoader(ctx context.Context, 
 		p.reportChampionUpstream(host, accept, result.data, observedErr, result.state, started)
 	}
 	return result.data, result.fetchedAt, err
+}
+
+// fetchWithMetadataCacheKeySWR 与 fetchWithMetadataCacheKeyLoader 类似，但命中过期且在 StaleUntil
+// 内的缓存时立即返回旧数据并在后台单飞刷新，返回原始字节、抓取时间、缓存状态与错误。
+func (p *championProvider) fetchWithMetadataCacheKeySWR(ctx context.Context, host, requestPath string, query url.Values, maxBytes int64, accept, explicitKey string, bgTimeout time.Duration, onRefresh func([]byte, time.Time)) ([]byte, time.Time, string, error) {
+	started := time.Now()
+	ttl, staleFor, persistDisk := championCachePolicy(host, requestPath, accept)
+	loader := func(loadContext context.Context) ([]byte, error) {
+		return p.fetchDirect(loadContext, host, requestPath, query, maxBytes, accept)
+	}
+	cache := p.cache
+	if strings.HasPrefix(accept, "image/") && p.imageCache != nil {
+		cache = p.imageCache
+	}
+	if ttl <= 0 || cache == nil {
+		data, err := loader(ctx)
+		fetchedAt := time.Time{}
+		cacheState := championCacheStateMiss
+		if err != nil {
+			cacheState = championCacheStateError
+		} else {
+			fetchedAt = p.now()
+		}
+		recordAssetCacheState(ctx, cacheState)
+		if ctx.Value(arenaRetryContextKey{}) == nil {
+			p.reportChampionUpstream(host, accept, data, err, cacheState, started)
+		}
+		return data, fetchedAt, cacheState, err
+	}
+	key := explicitKey
+	if key == "" {
+		key = championCacheKey(host, requestPath, query.Encode(), accept)
+	}
+	result, err := cache.loadWithStatusSWR(ctx, key, ttl, staleFor, persistDisk, bgTimeout, loader, onRefresh)
+	recordAssetCacheState(ctx, result.state)
+	observedErr := err
+	if observedErr == nil && result.upstreamErr != nil {
+		observedErr = result.upstreamErr
+	}
+	if ctx.Value(arenaRetryContextKey{}) == nil {
+		p.reportChampionUpstream(host, accept, result.data, observedErr, result.state, started)
+	}
+	return result.data, result.fetchedAt, result.state, err
 }
 
 func (p *championProvider) reportChampionUpstream(host, accept string, data []byte, err error, cacheState string, started time.Time) {
@@ -1645,38 +1693,45 @@ func (p *championProvider) loadCatalog(ctx context.Context) (championCatalogResp
 	return championCatalogResponse{Source: "Riot Data Dragon", Region: "KR", Patch: patch, FetchedAt: time.Now(), Tiers: championTierLabels, Champions: champions}, nil
 }
 
+func (p *championProvider) applyStaticDescriptionsToDetail(response *championDetailResponse, descriptions map[string]championAssetDescription) {
+	if response == nil || len(descriptions) == 0 {
+		return
+	}
+	sections := []*[]championMetricRow{
+		&response.Build.SummonerSpells, &response.Build.Skills, &response.Build.StarterItems,
+		&response.Build.Boots, &response.Build.CoreItems, &response.Build.FourthItems,
+		&response.Build.FifthItems, &response.Build.SixthItems, &response.Build.PrismItems,
+		&response.ArenaAugments,
+	}
+	for _, section := range sections {
+		for rowIndex := range *section {
+			for assetIndex := range (*section)[rowIndex].Assets {
+				decorateChampionAsset(&(*section)[rowIndex].Assets[assetIndex], descriptions)
+			}
+		}
+	}
+	response.Build.CoreItems = filterChampionItemComponents(response.Build.CoreItems, descriptions)
+	for pageIndex := range response.Runes {
+		page := &response.Runes[pageIndex]
+		decorateChampionAsset(&page.PrimaryStyle, descriptions)
+		decorateChampionAsset(&page.SubStyle, descriptions)
+		for assetIndex := range page.Selected {
+			decorateChampionAsset(&page.Selected[assetIndex], descriptions)
+		}
+		for _, slots := range [][][]championAsset{page.PrimarySlots, page.SubSlots, page.ShardSlots} {
+			for slotIndex := range slots {
+				for assetIndex := range slots[slotIndex] {
+					decorateChampionAsset(&slots[slotIndex][assetIndex], descriptions)
+				}
+			}
+		}
+	}
+}
+
 func (p *championProvider) decorateDetailAssets(ctx context.Context, champion string, response *championDetailResponse) {
 	descriptions, err := p.loadStaticDescriptions(ctx)
 	if err == nil && len(descriptions) > 0 {
-		sections := []*[]championMetricRow{
-			&response.Build.SummonerSpells, &response.Build.Skills, &response.Build.StarterItems,
-			&response.Build.Boots, &response.Build.CoreItems, &response.Build.FourthItems,
-			&response.Build.FifthItems, &response.Build.SixthItems, &response.Build.PrismItems,
-			&response.ArenaAugments,
-		}
-		for _, section := range sections {
-			for rowIndex := range *section {
-				for assetIndex := range (*section)[rowIndex].Assets {
-					decorateChampionAsset(&(*section)[rowIndex].Assets[assetIndex], descriptions)
-				}
-			}
-		}
-		response.Build.CoreItems = filterChampionItemComponents(response.Build.CoreItems, descriptions)
-		for pageIndex := range response.Runes {
-			page := &response.Runes[pageIndex]
-			decorateChampionAsset(&page.PrimaryStyle, descriptions)
-			decorateChampionAsset(&page.SubStyle, descriptions)
-			for assetIndex := range page.Selected {
-				decorateChampionAsset(&page.Selected[assetIndex], descriptions)
-			}
-			for _, slots := range [][][]championAsset{page.PrimarySlots, page.SubSlots, page.ShardSlots} {
-				for slotIndex := range slots {
-					for assetIndex := range slots[slotIndex] {
-						decorateChampionAsset(&slots[slotIndex][assetIndex], descriptions)
-					}
-				}
-			}
-		}
+		p.applyStaticDescriptionsToDetail(response, descriptions)
 	}
 	if ctx.Value(liveRecommendationLoadKey{}) != nil {
 		// 对局推荐主响应不消费技能文本详情，优先复用已缓存的技能描述；
@@ -1690,6 +1745,33 @@ func (p *championProvider) decorateDetailAssets(ctx context.Context, champion st
 	if abilityErr == nil {
 		decorateChampionSkills(response.Build.Skills, abilities)
 	}
+}
+
+// decorateDetailAssetsCachedOnly 仅使用内存已缓存的 Data Dragon 静态表与技能描述快照进行非阻塞装饰，
+// 供对局软超时 QQ101 首屏兜底使用：冷启动 static 为空时不等待网络拉取，避免被 ddragon 拖慢，
+// 后续 supplement=1 获取完整 OP.GG 详情时再补齐图标与文本装饰。
+func (p *championProvider) decorateDetailAssetsCachedOnly(champion string, response *championDetailResponse) {
+	if p == nil || response == nil {
+		return
+	}
+	if descriptions, ok := p.lookupCachedStaticDescriptions(); ok {
+		p.applyStaticDescriptionsToDetail(response, descriptions)
+	}
+	if abilities, ok := p.lookupCachedChampionAbilities(champion); ok {
+		decorateChampionSkills(response.Build.Skills, abilities)
+	}
+}
+
+func (p *championProvider) lookupCachedStaticDescriptions() (map[string]championAssetDescription, bool) {
+	if p == nil {
+		return nil, false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.static) == 0 {
+		return nil, false
+	}
+	return cloneAssetDescriptions(p.static), true
 }
 
 func (p *championProvider) lookupCachedChampionAbilities(champion string) (map[string]championAssetDescription, bool) {
