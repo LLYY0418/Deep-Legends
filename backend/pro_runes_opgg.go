@@ -90,6 +90,47 @@ type proOPGGCache struct {
 	OverallFailed     bool
 }
 
+// proOPGGBudgetCache 在独立内存中短暂保存命中翻页预算后的 30 秒冷却截止时间与部分截断兜底样本，不写入主缓存 p.opggBuilds 也不落盘。
+type proOPGGBudgetCache struct {
+	Segment          string
+	SegmentLabel     string
+	FellBackPrevious bool
+	ReadAt           time.Time
+	Rows             []proOPGGBuild
+	Until            time.Time
+}
+
+// pruneOPGGBudgetCacheLocked 清理所有已过期的预算冷却与部分截断内存条目（调用方须持 p.mu）。
+func (p *proRuneProvider) pruneOPGGBudgetCacheLocked(now time.Time) {
+	for id, entry := range p.opggBudgetCache {
+		if entry.Until.IsZero() || !now.Before(entry.Until) {
+			delete(p.opggBudgetCache, id)
+		}
+	}
+}
+
+// setOPGGBudgetCacheLocked 记录英雄预算短冷却与部分截断兜底样本，并在超容量上限时淘汰最早过期条目（调用方须持 p.mu）。
+func (p *proRuneProvider) setOPGGBudgetCacheLocked(championID int, entry proOPGGBudgetCache, now time.Time) {
+	if p.opggBudgetCache == nil {
+		p.opggBudgetCache = map[int]proOPGGBudgetCache{}
+	}
+	p.pruneOPGGBudgetCacheLocked(now)
+	if _, exists := p.opggBudgetCache[championID]; !exists && len(p.opggBudgetCache) >= proOPGGBudgetCacheLimit {
+		var oldestID int
+		var oldestUntil time.Time
+		first := true
+		for id, item := range p.opggBudgetCache {
+			if first || item.Until.Before(oldestUntil) {
+				oldestID, oldestUntil, first = id, item.Until, false
+			}
+		}
+		if !first {
+			delete(p.opggBudgetCache, oldestID)
+		}
+	}
+	p.opggBudgetCache[championID] = entry
+}
+
 func (p *proRuneProvider) fetchOPGGBuilds(ctx context.Context, championID int, league string, page, limit int) ([]proOPGGBuild, error) {
 	if !p.provider.featureGates.enabled(featureGateOPGG) {
 		return nil, errors.New("OP.GG source disabled")
@@ -246,8 +287,11 @@ func (p *proRuneProvider) opggRecommendWithMeta(ctx context.Context, championID 
 	walkBudgetHit := false
 	priorReason := ""
 	err = p.gameResource(ctx, key, func() error {
+		checkNow := p.nowTime()
 		p.mu.Lock()
 		old := p.opggBuilds[championID]
+		p.pruneOPGGBudgetCacheLocked(checkNow)
+		budgetEntry, hasBudgetEntry := p.opggBudgetCache[championID]
 		p.mu.Unlock()
 		exists := old.Segment == key
 		if !exists {
@@ -259,13 +303,36 @@ func (p *proRuneProvider) opggRecommendWithMeta(ctx context.Context, championID 
 		}
 		if force && exists && old.Revision != initialRevision || !force && !old.Attempted.IsZero() && now.Sub(old.Attempted) < proRuneTTL {
 			cached = old
+		} else if !force && hasBudgetEntry && budgetEntry.Segment == key && checkNow.Before(budgetEntry.Until) {
+			// 同一英雄与赛段处于 30 秒翻页预算短冷却期：不重新翻页；优先使用内存中短暂保留的部分截断样本兜底（切位置可直接复用），否则沿用旧有效缓存或保持冷启动空截断可重试态。
+			walkBudgetHit = true
+			if len(budgetEntry.Rows) > 0 {
+				cached = proOPGGCache{
+					ChampionID:       championID,
+					Segment:          key,
+					SegmentLabel:     budgetEntry.SegmentLabel,
+					FellBackPrevious: budgetEntry.FellBackPrevious,
+					ReadAt:           budgetEntry.ReadAt,
+					Rows:             append([]proOPGGBuild(nil), budgetEntry.Rows...),
+				}
+			} else if len(old.Rows) > 0 && !old.ReadAt.IsZero() {
+				cached = old
+			} else {
+				cached = proOPGGCache{
+					ChampionID:       championID,
+					Segment:          key,
+					SegmentLabel:     budgetEntry.SegmentLabel,
+					FellBackPrevious: budgetEntry.FellBackPrevious,
+					Rows:             []proOPGGBuild{},
+				}
+			}
 		} else {
 			cached = proOPGGCache{Revision: old.Revision + 1, ChampionID: championID, Segment: key, SegmentLabel: current.segmentLabel(), Attempted: now, ReadAt: now, Rows: []proOPGGBuild{}}
 			if p.loadOPGGPeriod(ctx, championID, current, now, old, &cached) {
 				walkBudgetHit = true
 			}
 			if !walkBudgetHit && len(current.Scopes) > 0 && len(cached.Rows) == 0 && cached.FailedLeagues == 0 {
-				previous, priorErr := p.previousOPGGPeriod(ctx, state, current, now)
+				previous, priorErr := p.previousOPGGPeriod(ctx, state, current, now, force)
 				if priorErr == nil && len(previous.Scopes) > 0 {
 					cached.FellBackPrevious = true
 					cached.SegmentLabel = previous.segmentLabel()
@@ -281,20 +348,45 @@ func (p *proRuneProvider) opggRecommendWithMeta(ctx context.Context, championID 
 					priorReason = proRuneErrorReason(priorErr)
 				}
 			}
-			if walkBudgetHit && len(cached.Rows) == 0 && len(old.Rows) > 0 && !old.ReadAt.IsZero() {
-				// 预算截断且未拿到新样本时，沿用旧有效结果而不覆盖原有缓存。
-				cached.Rows, cached.ReadAt = old.Rows, old.ReadAt
-				cached.FellBackPrevious, cached.SegmentLabel = old.FellBackPrevious, old.SegmentLabel
+			reusedOld := false
+			if walkBudgetHit && len(cached.Rows) == 0 {
+				if len(old.Rows) > 0 && !old.ReadAt.IsZero() {
+					// 预算截断且未拿到新样本时，沿用旧有效结果而不覆盖原有缓存。
+					cached.Rows, cached.ReadAt = old.Rows, old.ReadAt
+					cached.FellBackPrevious, cached.SegmentLabel = old.FellBackPrevious, old.SegmentLabel
+					reusedOld = true
+				} else {
+					// 冷启动预算截断且结果为空：将 ReadAt 置零使响应 Stale=true，让前端露出重试按钮。
+					cached.ReadAt = time.Time{}
+				}
 			}
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			// 命中翻页预算时禁止把空或被截断的结果写盘。
-			if !walkBudgetHit {
+			// 命中翻页预算时禁止写盘与污染 5 分钟主缓存；仅在独立结构记录 30 秒短冷却与部分截断兜底结果。
+			if walkBudgetHit {
+				cooldownNow := p.nowTime()
+				var partialRows []proOPGGBuild
+				if !reusedOld && len(cached.Rows) > 0 {
+					partialRows = append([]proOPGGBuild(nil), cached.Rows...)
+				}
+				p.mu.Lock()
+				if proCurrentPeriod(p.opggSegments.Heads).buildKey(championID) == key {
+					p.setOPGGBudgetCacheLocked(championID, proOPGGBudgetCache{
+						Segment:          key,
+						SegmentLabel:     cached.SegmentLabel,
+						FellBackPrevious: cached.FellBackPrevious,
+						ReadAt:           cached.ReadAt,
+						Rows:             partialRows,
+						Until:            cooldownNow.Add(proOPGGBudgetCooldown),
+					}, cooldownNow)
+				}
+				p.mu.Unlock()
+			} else {
 				p.writeDisk(key, cached)
 			}
 		}
-		// 仅在未命中翻页预算时写入内存缓存，避免把空或截断结果锁死在 TTL 内并挡住后续重试。
+		// 仅在未命中翻页预算时写入内存主缓存，并清除该英雄遗留的预算短冷却记录。
 		if !walkBudgetHit {
 			p.mu.Lock()
 			if proCurrentPeriod(p.opggSegments.Heads).buildKey(championID) == key {
@@ -302,6 +394,7 @@ func (p *proRuneProvider) opggRecommendWithMeta(ctx context.Context, championID 
 					p.opggBuilds = map[int]proOPGGCache{}
 				}
 				p.opggBuilds[championID] = cached
+				delete(p.opggBudgetCache, championID)
 			}
 			p.mu.Unlock()
 		}

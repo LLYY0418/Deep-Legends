@@ -115,39 +115,41 @@ type proRuneSnapshot struct {
 	ReadAt time.Time
 }
 type proRuneProvider struct {
-	now               func() time.Time
-	provider          *championProvider
-	root              string
-	notify            func()
-	mu                sync.Mutex
-	snapshot          proRuneSnapshot
-	identities        map[string]string
-	ends              map[string]proWindow
-	details           map[string]proDetails
-	startDetails      map[string]proDetails
-	startFailures     map[string]time.Time
-	backgroundSlots   chan struct{}
-	detailsShapes     map[string]bool
-	flights           map[string]chan struct{}
-	gate              chan struct{}
-	preparing         bool
-	outcomesLoading   bool
-	attempted         time.Time
-	reason            string
-	failed            int // Request failures for diagnostics, not the public game count.
-	failedGameIDs     map[string]bool
-	sourceIncomplete  bool
-	diskMu            sync.Mutex
-	cacheWriteFailed  bool
-	opggBuilds        map[int]proOPGGCache
-	opggSegments      proOPGGSegmentState
-	opggPreviousAt    time.Time
-	opggPreviousKey   string
-	opggPreviousHeads string
-	opggPrevious      proRunePeriod
-	walkBudget        time.Duration
-	starterLinks      map[string]proStarterLink
-	opggOpenings      map[string]proOPGGOpeningCache
+	now                   func() time.Time
+	provider              *championProvider
+	root                  string
+	notify                func()
+	mu                    sync.Mutex
+	snapshot              proRuneSnapshot
+	identities            map[string]string
+	ends                  map[string]proWindow
+	details               map[string]proDetails
+	startDetails          map[string]proDetails
+	startFailures         map[string]time.Time
+	backgroundSlots       chan struct{}
+	detailsShapes         map[string]bool
+	flights               map[string]chan struct{}
+	gate                  chan struct{}
+	preparing             bool
+	outcomesLoading       bool
+	attempted             time.Time
+	reason                string
+	failed                int // Request failures for diagnostics, not the public game count.
+	failedGameIDs         map[string]bool
+	sourceIncomplete      bool
+	diskMu                sync.Mutex
+	cacheWriteFailed      bool
+	opggBuilds            map[int]proOPGGCache
+	opggBudgetCache       map[int]proOPGGBudgetCache
+	opggSegments          proOPGGSegmentState
+	opggPreviousAt        time.Time
+	opggPreviousKey       string
+	opggPreviousHeads     string
+	opggPrevious          proRunePeriod
+	opggPreviousCooldowns map[string]time.Time
+	walkBudget            time.Duration
+	starterLinks          map[string]proStarterLink
+	opggOpenings          map[string]proOPGGOpeningCache
 }
 
 // proRunesResolvedMeta 记录单次职业符文解析的内部诊断元信息，不含任何个人数据。

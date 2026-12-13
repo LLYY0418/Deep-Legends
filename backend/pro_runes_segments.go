@@ -17,6 +17,12 @@ const proOPGGSegmentCacheKey = "opgg-segments-v1"
 // proOPGGWalkBudget 限制 OP.GG 历史赛段与英雄构建的顺序翻页总耗时，避免冷门英雄触发长翻页逼近 25s 接口超时。
 const proOPGGWalkBudget = 8 * time.Second
 
+// proOPGGBudgetCooldown 在命中翻页耗时预算后启用 30 秒短冷却，避免并发排队或短时重入连续打满 OP.GG 翻页。
+const proOPGGBudgetCooldown = 30 * time.Second
+
+// proOPGGBudgetCacheLimit 限制内存中预算短冷却与部分截断兜底结构的容量上限，配合过期清理避免内存持续增长。
+const proOPGGBudgetCacheLimit = 64
+
 // errOPGGWalkBudgetExceeded 表示顺序翻页已达到总耗时预算并主动停止，调用方应返回已拿到的结果或 no-sample。
 var errOPGGWalkBudgetExceeded = errors.New("OP.GG pagination time budget exceeded")
 
@@ -230,7 +236,37 @@ func (p *proRuneProvider) walkOPGGSeriesWithin(outerCtx context.Context, league 
 	return errors.New("OP.GG tournament history pagination limit")
 }
 
-func (p *proRuneProvider) previousOPGGPeriod(ctx context.Context, state proOPGGSegmentState, current proRunePeriod, now time.Time) (period proRunePeriod, err error) {
+// pruneOPGGPreviousCooldownsLocked 清理已过期的上一赛段翻页短冷却记录（调用方须持 p.mu）。
+func (p *proRuneProvider) pruneOPGGPreviousCooldownsLocked(now time.Time) {
+	for k, until := range p.opggPreviousCooldowns {
+		if until.IsZero() || !now.Before(until) {
+			delete(p.opggPreviousCooldowns, k)
+		}
+	}
+}
+
+// setOPGGPreviousCooldownLocked 写入上一赛段翻页 30 秒短冷却，并在超出容量上限时淘汰最早过期条目（调用方须持 p.mu）。
+func (p *proRuneProvider) setOPGGPreviousCooldownLocked(key string, now time.Time) {
+	if p.opggPreviousCooldowns == nil {
+		p.opggPreviousCooldowns = map[string]time.Time{}
+	}
+	p.pruneOPGGPreviousCooldownsLocked(now)
+	if _, exists := p.opggPreviousCooldowns[key]; !exists && len(p.opggPreviousCooldowns) >= proOPGGBudgetCacheLimit {
+		var oldestKey string
+		var oldestUntil time.Time
+		for k, until := range p.opggPreviousCooldowns {
+			if oldestKey == "" || until.Before(oldestUntil) {
+				oldestKey, oldestUntil = k, until
+			}
+		}
+		if oldestKey != "" {
+			delete(p.opggPreviousCooldowns, oldestKey)
+		}
+	}
+	p.opggPreviousCooldowns[key] = now.Add(proOPGGBudgetCooldown)
+}
+
+func (p *proRuneProvider) previousOPGGPeriod(ctx context.Context, state proOPGGSegmentState, current proRunePeriod, now time.Time, force bool) (period proRunePeriod, err error) {
 	international := proLatestInternational(state.Heads)
 	if international.Serie == "" {
 		return period, nil
@@ -241,6 +277,7 @@ func (p *proRuneProvider) previousOPGGPeriod(ctx context.Context, state proOPGGS
 
 	cacheKey := "opgg-previous-" + current.key()
 	headsKey := opggHeadsKey(state.Heads)
+	cooldownKey := cacheKey + "|" + headsKey
 	err = p.gameResource(ctx, cacheKey, func() error {
 		p.mu.Lock()
 		at, cachedKey, cachedHeads, cached := p.opggPreviousAt, p.opggPreviousKey, p.opggPreviousHeads, p.opggPrevious
@@ -255,8 +292,20 @@ func (p *proRuneProvider) previousOPGGPeriod(ctx context.Context, state proOPGGS
 			period = disk.Period
 			p.mu.Lock()
 			p.opggPreviousAt, p.opggPreviousKey, p.opggPreviousHeads, p.opggPrevious = state.At, cacheKey, headsKey, disk.Period
+			delete(p.opggPreviousCooldowns, cooldownKey)
 			p.mu.Unlock()
 			return nil
+		}
+		if !force {
+			checkNow := p.nowTime()
+			p.mu.Lock()
+			p.pruneOPGGPreviousCooldownsLocked(checkNow)
+			until := p.opggPreviousCooldowns[cooldownKey]
+			p.mu.Unlock()
+			// 同一赛段头命中翻页预算后的 30 秒短冷却期内不再重扫历史；显式 force=true 可穿透。
+			if !until.IsZero() && checkNow.Before(until) {
+				return errOPGGWalkBudgetExceeded
+			}
 		}
 		started := p.nowTime()
 		budget := p.opggWalkBudget()
@@ -271,6 +320,11 @@ func (p *proRuneProvider) previousOPGGPeriod(ctx context.Context, state proOPGGS
 			return false
 		})
 		if err != nil {
+			if errors.Is(err, errOPGGWalkBudgetExceeded) {
+				p.mu.Lock()
+				p.setOPGGPreviousCooldownLocked(cooldownKey, p.nowTime())
+				p.mu.Unlock()
+			}
 			return err
 		}
 		prior := make([]proRuneScope, len(state.Heads))
@@ -306,6 +360,11 @@ func (p *proRuneProvider) previousOPGGPeriod(ctx context.Context, state proOPGGS
 			}
 		})
 		if historyErr != nil {
+			if errors.Is(historyErr, errOPGGWalkBudgetExceeded) {
+				p.mu.Lock()
+				p.setOPGGPreviousCooldownLocked(cooldownKey, p.nowTime())
+				p.mu.Unlock()
+			}
 			return historyErr
 		}
 		if ctx.Err() != nil {
@@ -320,6 +379,7 @@ func (p *proRuneProvider) previousOPGGPeriod(ctx context.Context, state proOPGGS
 		}
 		p.mu.Lock()
 		p.opggPreviousAt, p.opggPreviousKey, p.opggPreviousHeads, p.opggPrevious = state.At, cacheKey, headsKey, period
+		delete(p.opggPreviousCooldowns, cooldownKey)
 		p.mu.Unlock()
 		// 仅在完整算出上一赛段边界后落盘，供重启后直接复用。
 		p.writeDisk(cacheKey, proOPGGPreviousCache{StateAt: state.At, HeadsKey: headsKey, Period: period})

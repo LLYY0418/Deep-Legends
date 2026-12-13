@@ -343,3 +343,194 @@ test("R328 T45 返工1：懒加载先占 proRuneFlights 且 RequestCancelled 后
   assert.deepEqual(state2.proRunes.get("145:adc")?.pros?.map((r) => r.key), ["pro-opgg-recovered"]);
   assert.equal(timers.at(-1).ms, 300000, "自愈成功后应恢复 300000ms 常规刷新周期");
 });
+
+// T45 返工2：冷启动预算截断为空（reason="no-sample", stale=true, 零 ReadAt）时，前端必须显示重试按钮且不加说明文案。
+test("R328 T45 返工2：冷启动预算截断为空时前端显示重试按钮，真实无样本仍隐藏重试按钮", () => {
+  const { renderRuneSourceSection } = compile(["renderRuneSourceSection"], {
+    escapeHTML,
+    renderSpecialistPlayers: () => "<div>rows</div>",
+  });
+
+  const budgetTruncatedHTML = renderRuneSourceSection({
+    key: "pro",
+    items: [],
+    proStatus: { reason: "no-sample", stale: true, readAt: "0001-01-01T00:00:00Z" },
+  }, true);
+  assert.match(budgetTruncatedHTML, /暂无职业选手符文/);
+  assert.match(budgetTruncatedHTML, /近期职业赛事暂无该英雄样本。/);
+  assert.match(budgetTruncatedHTML, /data-retry-pro-runes/, "冷启动预算截断为空（stale=true）时重试按钮必须可见");
+  assert.doesNotMatch(budgetTruncatedHTML, /当前显示上次读取结果|统计口径|方法论/);
+
+  const cleanNoSampleHTML = renderRuneSourceSection({
+    key: "pro",
+    items: [],
+    proStatus: { reason: "no-sample", stale: false, readAt: new Date().toISOString() },
+  }, true);
+  assert.doesNotMatch(cleanNoSampleHTML, /data-retry-pro-runes/, "非截断的真实无样本仍不应显示重试按钮");
+});
+
+// T45 返工2（D22）：disposeGameplay 后不再续订 proRuneTimer / 不再重试，且连续取消最多重试 3 次并按指数退避熔断。
+test("R328 T45 返工2：dispose 后不再重试，且 RequestCancelled 自愈最多 3 次退避并熔断", async () => {
+  const vm = require("node:vm");
+  const specialistSource = fs.readFileSync(path.join(__dirname, "live-specialist-runes.js"), "utf8");
+  const loadModule = (setTimeoutFn, clearTimeoutFn) => {
+    const sandbox = {
+      window: { deepLegendsSections: { register() {} } },
+      URLSearchParams,
+      Map,
+      Set,
+      Date,
+      Number,
+      Array,
+      Boolean,
+      String,
+      Object,
+      Error,
+      setTimeout: setTimeoutFn,
+      clearTimeout: clearTimeoutFn,
+    };
+    vm.runInNewContext(specialistSource, sandbox, { filename: "live-specialist-runes.js" });
+    return sandbox.window.deepLegendsSpecialistRunes;
+  };
+  const noop = () => {};
+
+  // 1. disposeGameplay 中止在途请求后，不再续订定时器也不再重试或渲染。
+  const disposeTimers = [];
+  const clearedTimers = [];
+  let disposeRenders = 0;
+  let disposeApiCalls = 0;
+  let rejectInFlight;
+  const mod1 = loadModule(
+    (cb, ms) => { const id = disposeTimers.length + 1; disposeTimers.push({ id, cb, ms }); return id; },
+    (id) => { if (id) clearedTimers.push(id); },
+  );
+  const state1 = {
+    live: { mapId: 11, gameMode: "CLASSIC" },
+    section: "live",
+    destroyed: false,
+    liveGameGeneration: 1,
+    proRunes: new Map(),
+    proRuneFlights: new Map(),
+    proRuneTimer: 0,
+    tabs: [],
+    overlay: [],
+    controllers: new Map(),
+    seasonProgressRefreshes: new Map(),
+  };
+  const ensurePro1 = mod1.createPro({
+    state: state1,
+    proRequestTarget: () => ({ championId: 145, position: "adc", key: "145:adc" }),
+    noteChampSelectReady: noop,
+    retainRuneStarterItems: noop,
+    ensurePerks: noop,
+    ensureItems: noop,
+    renderLive: () => { disposeRenders += 1; },
+    api: (_url, _opts, key) => new Promise((_resolve, reject) => {
+      disposeApiCalls += 1;
+      rejectInFlight = reject;
+      state1.controllers.set(key, {
+        abort: () => {
+          const err = new Error("请求已取消");
+          err.name = "RequestCancelled";
+          reject(err);
+        },
+      });
+    }),
+  });
+  const disposeEnv = compileFromSource(rawGameplaySource, ["disposeGameplay"], {
+    state: state1,
+    globalThis: { deepLegendsSpecialistRunes: mod1 },
+    document: { removeEventListener: noop },
+    clearTimeout: (id) => { if (id) clearedTimers.push(id); },
+    clearInterval: noop,
+    playerDurationTimer: 0,
+    beaconPollTimer: 0,
+    playerGroupOpenTimer: 0,
+    playerGroupCloseTimer: 0,
+    flushLiveRenderRebuild: noop,
+    flushLiveProgressApply: noop,
+    closePlayerGroupOnOutsidePointer: noop,
+  });
+
+  const pending = ensurePro1(state1.live);
+  assert.equal(disposeApiCalls, 1);
+  // 模拟页面销毁：disposeGameplay 设置 destroyed=true、调用 cancelAll 并 abort 在途请求（不递增 liveGameGeneration）。
+  disposeEnv.disposeGameplay();
+  await pending;
+  assert.equal(state1.destroyed, true);
+  assert.equal(state1.proRuneFlights.has("145:adc"), false, "销毁后应清理在途标记");
+  assert.equal(disposeTimers.length, 0, "dispose 后绝对不得再新建 proRuneTimer 重试定时器");
+  assert.equal(disposeRenders, 0, "dispose 后不得再回调 renderLive");
+  // dispose 后即使再次调用 ensureProRunes 也不得发起新请求。
+  await ensurePro1(state1.live);
+  assert.equal(disposeApiCalls, 1, "dispose 后再次调用 ensureProRunes 不得重发请求");
+  assert.equal(typeof rejectInFlight, "function");
+
+  // 2. 活跃期连续 RequestCancelled：最多自动重试 3 次，退避序列为 3200 → 6400 → 12800ms，第 4 次取消后熔断停止定时重试，手动 force=true 可恢复。
+  const backoffTimers = [];
+  let backoffApiCalls = 0;
+  let shouldCancel = true;
+  const mod2 = loadModule(
+    (cb, ms) => { const id = backoffTimers.length + 1; backoffTimers.push({ id, cb, ms }); return id; },
+    noop,
+  );
+  const state2 = {
+    live: { mapId: 11, gameMode: "CLASSIC" },
+    section: "live",
+    destroyed: false,
+    liveGameGeneration: 2,
+    proRunes: new Map(),
+    proRuneFlights: new Map(),
+    proRuneTimer: 0,
+  };
+  const ensurePro2 = mod2.createPro({
+    state: state2,
+    proRequestTarget: () => ({ championId: 145, position: "adc", key: "145:adc" }),
+    noteChampSelectReady: noop,
+    retainRuneStarterItems: noop,
+    ensurePerks: noop,
+    ensureItems: noop,
+    renderLive: noop,
+    api: async () => {
+      backoffApiCalls += 1;
+      if (shouldCancel) {
+        const err = new Error("请求已取消");
+        err.name = "RequestCancelled";
+        throw err;
+      }
+      return { pros: [{ key: "pro-opgg-manual-retry", title: "BLG Viper" }], reason: "", stale: false, readAt: new Date().toISOString() };
+    },
+  });
+
+  await ensurePro2(state2.live); // 初始取消 -> 排第 1 次重试 (3200ms)
+  assert.equal(backoffTimers.length, 1);
+  assert.equal(backoffTimers[0].ms, 3200);
+
+  backoffTimers[0].cb();
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(backoffTimers.length, 2);
+  assert.equal(backoffTimers[1].ms, 6400);
+
+  backoffTimers[1].cb();
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(backoffTimers.length, 3);
+  assert.equal(backoffTimers[2].ms, 12800);
+
+  // 第 3 次自动重试仍被取消 -> 达到 3 次上限，必须熔断停止自动定时重试，并落入可手动重试态。
+  backoffTimers[2].cb();
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(backoffApiCalls, 4, "初始 1 次 + 最多 3 次自动重试");
+  assert.equal(backoffTimers.length, 3, "超过 3 次取消自愈上限后不得再创建新定时器");
+  assert.equal(state2.proRunes.get("145:adc")?.stale, true);
+  assert.equal(state2.proRunes.get("145:adc")?.reason, "network-unavailable");
+
+  // 用户手动点重试（force=true）可重置计数并成功恢复常规 300000ms 周期。
+  shouldCancel = false;
+  await ensurePro2(state2.live, true);
+  assert.equal(backoffApiCalls, 5);
+  assert.deepEqual(state2.proRunes.get("145:adc")?.pros?.map((r) => r.key), ["pro-opgg-manual-retry"]);
+  assert.equal(backoffTimers.at(-1).ms, 300000);
+});

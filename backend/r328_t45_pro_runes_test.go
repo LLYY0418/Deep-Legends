@@ -200,8 +200,8 @@ func TestR328T45OPGGWalkBudgetStopsAndReturnsNoSampleOrPartial(t *testing.T) {
 		if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil {
 			t.Fatal(err)
 		}
-		if result.Reason != "no-sample" || len(result.Pros) != 0 || result.Stale {
-			t.Fatalf("expected clean no-sample on walk budget cap, got %+v", result)
+		if result.Reason != "no-sample" || len(result.Pros) != 0 || !result.Stale || !result.ReadAt.IsZero() {
+			t.Fatalf("expected stale zero-ReadAt no-sample on cold-start walk budget cap, got %+v", result)
 		}
 		if pages := walkPages.Load(); pages == 0 || pages > 3 {
 			t.Fatalf("walk budget did not stop pagination early: pages=%d", pages)
@@ -647,6 +647,7 @@ func TestR328T45OPGGWalkBudgetDoesNotPolluteMemoryCache(t *testing.T) {
 		}
 		var slowWalk atomic.Bool
 		slowWalk.Store(true)
+		var historyWalkCalls atomic.Int32
 
 		p.provider.client = &http.Client{Transport: championRoundTripFunc(func(r *http.Request) (*http.Response, error) {
 			var req struct{ Variables proSegmentRequest }
@@ -670,6 +671,7 @@ func TestR328T45OPGGWalkBudgetDoesNotPolluteMemoryCache(t *testing.T) {
 				}
 				return proOPGGReply([]proOPGGBuild{}), nil
 			}
+			historyWalkCalls.Add(1)
 			if slowWalk.Load() {
 				clockMu.Lock()
 				now = now.Add(3 * time.Second)
@@ -688,9 +690,9 @@ func TestR328T45OPGGWalkBudgetDoesNotPolluteMemoryCache(t *testing.T) {
 			}), nil
 		})}
 
-		// 1. 首次查询命中 8s 翻页预算，返回 no-sample，但不应写入内存缓存或磁盘缓存。
+		// 1. 首次查询命中 8s 翻页预算，返回可重试的 Stale/零 ReadAt no-sample，但不应写入主内存缓存或磁盘缓存。
 		res1, meta1, err := p.opggRecommendWithMeta(t.Context(), 69, "mid", false)
-		if err != nil || res1.Reason != "no-sample" || len(res1.Pros) != 0 || res1.Stale || !meta1.walkBudgetHit {
+		if err != nil || res1.Reason != "no-sample" || len(res1.Pros) != 0 || !res1.Stale || !res1.ReadAt.IsZero() || !meta1.walkBudgetHit {
 			t.Fatalf("unexpected first budget-hit response: res=%+v meta=%+v err=%v", res1, meta1, err)
 		}
 		p.mu.Lock()
@@ -703,14 +705,27 @@ func TestR328T45OPGGWalkBudgetDoesNotPolluteMemoryCache(t *testing.T) {
 			t.Fatalf("budget-hit empty result must not write disk cache: %v", files)
 		}
 
-		// 2. 仍在 5 分钟 TTL 内（仅过 10 秒），网络恢复后非强制重试必须立即可查回上一赛段符文。
+		// 2. 30 秒短冷却期内（仅过 10 秒），非强制请求应被冷却拦截且不再重扫历史，继续返回可重试空态。
 		slowWalk.Store(false)
+		walksBeforeCooldown := historyWalkCalls.Load()
 		clockMu.Lock()
 		now = now.Add(10 * time.Second)
 		clockMu.Unlock()
+		resCool, metaCool, err := p.opggRecommendWithMeta(t.Context(), 69, "mid", false)
+		if err != nil || resCool.Reason != "no-sample" || len(resCool.Pros) != 0 || !resCool.Stale || !resCool.ReadAt.IsZero() || !metaCool.walkBudgetHit {
+			t.Fatalf("request within 30s cooldown should stay on stale empty fallback: res=%+v meta=%+v err=%v", resCool, metaCool, err)
+		}
+		if got := historyWalkCalls.Load(); got != walksBeforeCooldown {
+			t.Fatalf("request within 30s cooldown must not re-walk OP.GG history: before=%d after=%d", walksBeforeCooldown, got)
+		}
+
+		// 3. 超过 30 秒短冷却期后（仍在 5 分钟 TTL 内），网络恢复后非强制请求必须自动查回上一赛段符文。
+		clockMu.Lock()
+		now = now.Add(25 * time.Second)
+		clockMu.Unlock()
 		res2, meta2, err := p.opggRecommendWithMeta(t.Context(), 69, "mid", false)
 		if err != nil || len(res2.Pros) != 1 || res2.Reason != "" || meta2.walkBudgetHit || !meta2.fellBackPrevious {
-			t.Fatalf("subsequent request within TTL must recover instead of being locked by empty cache: res=%+v meta=%+v err=%v", res2, meta2, err)
+			t.Fatalf("subsequent request within TTL after cooldown must recover instead of being locked by empty cache: res=%+v meta=%+v err=%v", res2, meta2, err)
 		}
 		p.mu.Lock()
 		cachedAfter, inMemAfter := p.opggBuilds[69]
@@ -732,6 +747,7 @@ func TestR328T45OPGGWalkBudgetDoesNotPolluteMemoryCache(t *testing.T) {
 			return now
 		}
 		var slowWalk atomic.Bool
+		var historyWalkCalls atomic.Int32
 
 		p.provider.client = &http.Client{Transport: championRoundTripFunc(func(r *http.Request) (*http.Response, error) {
 			var req struct{ Variables proSegmentRequest }
@@ -755,6 +771,7 @@ func TestR328T45OPGGWalkBudgetDoesNotPolluteMemoryCache(t *testing.T) {
 				}
 				return proOPGGReply([]proOPGGBuild{}), nil
 			}
+			historyWalkCalls.Add(1)
 			if slowWalk.Load() {
 				clockMu.Lock()
 				now = now.Add(3 * time.Second)
@@ -800,10 +817,23 @@ func TestR328T45OPGGWalkBudgetDoesNotPolluteMemoryCache(t *testing.T) {
 			t.Fatalf("budget hit must not overwrite old Attempted TTL: want=%v got=%v", initialAt, keptAttempted)
 		}
 
-		// 3. 10 秒后恢复，再次非强制请求应能立即刷新成功。
+		// 3. 30 秒短冷却期内（仅过 10 秒）非强制请求被冷却拦截且不重扫，继续沿用旧有效缓存。
 		slowWalk.Store(false)
+		walksBeforeCooldown := historyWalkCalls.Load()
 		clockMu.Lock()
 		now = now.Add(10 * time.Second)
+		clockMu.Unlock()
+		resCool, metaCool, err := p.opggRecommendWithMeta(t.Context(), 69, "mid", false)
+		if err != nil || len(resCool.Pros) != 1 || !resCool.Stale || !metaCool.walkBudgetHit {
+			t.Fatalf("request within 30s cooldown should keep stale old cache: res=%+v meta=%+v err=%v", resCool, metaCool, err)
+		}
+		if got := historyWalkCalls.Load(); got != walksBeforeCooldown {
+			t.Fatalf("request within 30s cooldown must not re-walk OP.GG history: before=%d after=%d", walksBeforeCooldown, got)
+		}
+
+		// 4. 超过 30 秒短冷却期后（仍在 5 分钟 TTL 内），非强制请求应自动恢复刷新成功。
+		clockMu.Lock()
+		now = now.Add(25 * time.Second)
 		clockMu.Unlock()
 		res3, meta3, err := p.opggRecommendWithMeta(t.Context(), 69, "mid", false)
 		if err != nil || len(res3.Pros) != 1 || res3.Stale || meta3.walkBudgetHit {
@@ -945,6 +975,7 @@ func TestR328T45OPGGLeagueBuildsBudgetHitDiagnosticAndNoCachePollution(t *testin
 		}
 		var slowBuilds atomic.Bool
 		slowBuilds.Store(true)
+		var buildCalls atomic.Int32
 
 		p.provider.client = &http.Client{Transport: championRoundTripFunc(func(r *http.Request) (*http.Response, error) {
 			var req struct{ Variables proSegmentRequest }
@@ -971,6 +1002,7 @@ func TestR328T45OPGGLeagueBuildsBudgetHitDiagnosticAndNoCachePollution(t *testin
 				return proOPGGReply([]proOPGGBuild{}), nil
 			}
 			if v.LeagueID == "98" && v.ChampionID == "69" {
+				buildCalls.Add(1)
 				if v.Page == 0 {
 					if slowBuilds.Load() {
 						clockMu.Lock()
@@ -1024,10 +1056,26 @@ func TestR328T45OPGGLeagueBuildsBudgetHitDiagnosticAndNoCachePollution(t *testin
 			t.Fatal("truncated empty builds must not be cached in memory")
 		}
 
-		// 取消慢延迟后 10 秒内再次非强制请求，可顺利翻到第 1 页拿到有效样本并落盘。
+		// 30 秒短冷却期内（仅过 10 秒）无 refresh=1 的请求应被冷却拦截、不得重扫，且维持 Stale 可重试态。
 		slowBuilds.Store(false)
+		callsBeforeCooldown := buildCalls.Load()
 		clockMu.Lock()
 		now = now.Add(10 * time.Second)
+		clockMu.Unlock()
+		wCool := httptest.NewRecorder()
+		a.handleGameplayProRunes(wCool, httptest.NewRequest("GET", "/api/gameplay/pro-runes?championId=69&position=mid", nil))
+		var resCool proRuneResponse
+		_ = json.Unmarshal(wCool.Body.Bytes(), &resCool)
+		if resCool.Reason != "no-sample" || len(resCool.Pros) != 0 || !resCool.Stale || !resCool.ReadAt.IsZero() {
+			t.Fatalf("expected stale empty cooldown response within 30s, got %+v", resCool)
+		}
+		if got := buildCalls.Load(); got != callsBeforeCooldown {
+			t.Fatalf("request within 30s cooldown must not re-walk league builds: before=%d after=%d", callsBeforeCooldown, got)
+		}
+
+		// 超过 30 秒短冷却期后（仍在 5 分钟 TTL 内）再次非强制请求，可顺利翻到第 1 页拿到有效样本并落盘。
+		clockMu.Lock()
+		now = now.Add(25 * time.Second)
 		clockMu.Unlock()
 		w2 := httptest.NewRecorder()
 		a.handleGameplayProRunes(w2, httptest.NewRequest("GET", "/api/gameplay/pro-runes?championId=69&position=mid", nil))
@@ -1104,6 +1152,325 @@ func TestR328T45OPGGLeagueBuildsBudgetHitDiagnosticAndNoCachePollution(t *testin
 		p.mu.Unlock()
 		if inMem {
 			t.Fatal("truncated partial builds must not be locked in memory cache")
+		}
+	})
+}
+
+// TestR328T45OPGGBudgetCooldownForcePenetrationAndPositionFallback 验证返工 2 的 30 秒短冷却、
+// force=true 穿透冷却、部分截断内存切位置兜底、previousOPGGPeriod 按 headsKey 冷却及独立结构容量上限与过期清理。
+func TestR328T45OPGGBudgetCooldownForcePenetrationAndPositionFallback(t *testing.T) {
+	base := proOPGGFixture(t)[0]
+	worldsEnd := proSegmentTime("2026-11-14T23:00:00Z")
+	worldsStart := proSegmentTime("2026-10-15T12:00:00Z")
+	lplAt := proSegmentTime("2026-09-19T12:00:00Z")
+	ewcAt := proSegmentTime("2026-07-19T12:00:00Z")
+
+	t.Run("cooldown blocks rescan within 30s and force=true penetrates both hero and previous cooldowns", func(t *testing.T) {
+		store := trackTestStore(t, &localStore{root: t.TempDir()})
+		p := newProRuneProvider(r328T45Provider(), store, nil)
+		p.walkBudget = 8 * time.Second
+
+		var clockMu sync.Mutex
+		now := proSegmentTime("2026-12-13T07:00:00Z")
+		p.now = func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return now
+		}
+		var slowWalk atomic.Bool
+		slowWalk.Store(true)
+		var totalOPGGCalls atomic.Int32
+		var historyWalkCalls atomic.Int32
+
+		p.provider.client = &http.Client{Transport: championRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+			totalOPGGCalls.Add(1)
+			var req struct{ Variables proSegmentRequest }
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			v := req.Variables
+			if v.Limit == 1 {
+				switch v.LeagueID {
+				case "96":
+					return proOPGGReply([]proOPGGBuild{proSegmentBuild(base, "960000", "741", worldsEnd.Format(time.RFC3339), 103)}), nil
+				case "98":
+					return proOPGGReply([]proOPGGBuild{proSegmentBuild(base, "980000", "736", lplAt.Format(time.RFC3339), 69)}), nil
+				case "166":
+					return proOPGGReply([]proOPGGBuild{proSegmentBuild(base, "166000", "732", ewcAt.Format(time.RFC3339), 103)}), nil
+				default:
+					return proOPGGReply([]proOPGGBuild{}), nil
+				}
+			}
+			if v.ChampionID != "" {
+				if v.LeagueID == "98" && (v.ChampionID == "69" || v.ChampionID == "70") {
+					id, _ := strconv.Atoi(v.ChampionID)
+					return proOPGGReply([]proOPGGBuild{proSegmentBuild(base, "9800"+v.ChampionID, "736", lplAt.Format(time.RFC3339), id)}), nil
+				}
+				return proOPGGReply([]proOPGGBuild{}), nil
+			}
+			historyWalkCalls.Add(1)
+			if slowWalk.Load() {
+				clockMu.Lock()
+				now = now.Add(3 * time.Second)
+				clockMu.Unlock()
+				rows := make([]proOPGGBuild, proOPGGPageSize)
+				for i := range rows {
+					idx := v.Page*proOPGGPageSize + i
+					rows[i] = proSegmentBuild(base, strconv.Itoa(200000+idx), "741", worldsEnd.Add(-time.Duration(idx)*time.Minute).Format(time.RFC3339), 103)
+				}
+				return proOPGGReply(rows), nil
+			}
+			return proOPGGReply([]proOPGGBuild{
+				proSegmentBuild(base, "11", "741", worldsEnd.Format(time.RFC3339), 103),
+				proSegmentBuild(base, "12", "741", worldsStart.Format(time.RFC3339), 103),
+				proSegmentBuild(base, "13", "600", proSegmentTime("2025-11-09T12:00:00Z").Format(time.RFC3339), 103),
+			}), nil
+		})}
+
+		// 1. 英雄 69 冷启动命中预算超时，进入 30s 短冷却并返回 Stale + 零 ReadAt。
+		res1, meta1, err := p.opggRecommendWithMeta(t.Context(), 69, "mid", false)
+		if err != nil || res1.Reason != "no-sample" || !res1.Stale || !res1.ReadAt.IsZero() || !meta1.walkBudgetHit {
+			t.Fatalf("unexpected initial budget-hit: res=%+v meta=%+v err=%v", res1, meta1, err)
+		}
+		callsAfterFirst := totalOPGGCalls.Load()
+		walksAfterFirst := historyWalkCalls.Load()
+
+		// 2. 10 秒内同英雄同位置非强制请求：0 次网络请求直接命中冷却。
+		slowWalk.Store(false)
+		clockMu.Lock()
+		now = now.Add(10 * time.Second)
+		clockMu.Unlock()
+		resCool, metaCool, err := p.opggRecommendWithMeta(t.Context(), 69, "mid", false)
+		if err != nil || resCool.Reason != "no-sample" || !resCool.Stale || !resCool.ReadAt.IsZero() || !metaCool.walkBudgetHit {
+			t.Fatalf("expected cooldown response: res=%+v meta=%+v err=%v", resCool, metaCool, err)
+		}
+		if got := totalOPGGCalls.Load(); got != callsAfterFirst {
+			t.Fatalf("same hero within 30s cooldown must not hit OP.GG: before=%d after=%d", callsAfterFirst, got)
+		}
+
+		// 3. 12 秒内切到另一个冷门英雄 70（非强制）：previousOPGGPeriod 命中 headsKey 30s 冷却，历史翻页次数不得增加。
+		clockMu.Lock()
+		now = now.Add(2 * time.Second)
+		clockMu.Unlock()
+		resOther, metaOther, err := p.opggRecommendWithMeta(t.Context(), 70, "mid", false)
+		if err != nil || resOther.Reason != "no-sample" || !resOther.Stale || !resOther.ReadAt.IsZero() || !metaOther.walkBudgetHit {
+			t.Fatalf("other cold champion during previous cooldown should return stale no-sample: res=%+v meta=%+v err=%v", resOther, metaOther, err)
+		}
+		if got := historyWalkCalls.Load(); got != walksAfterFirst {
+			t.Fatalf("previousOPGGPeriod within 30s cooldown must not re-walk history: before=%d after=%d", walksAfterFirst, got)
+		}
+
+		// 4. 仍在 30s 冷却期内，显式 force=true（refresh=1）必须同时穿透英雄冷却与 previousOPGGPeriod 冷却并恢复成功。
+		resForce, metaForce, err := p.opggRecommendWithMeta(t.Context(), 69, "mid", true)
+		if err != nil || len(resForce.Pros) != 1 || resForce.Reason != "" || resForce.Stale || metaForce.walkBudgetHit || !metaForce.fellBackPrevious {
+			t.Fatalf("force=true must penetrate cooldown and recover: res=%+v meta=%+v err=%v", resForce, metaForce, err)
+		}
+		if files, _ := filepath.Glob(filepath.Join(store.root, "pro-runes-v1", "opgg-builds-69-*.json")); len(files) != 1 {
+			t.Fatalf("recovered force refresh should persist builds to disk: %v", files)
+		}
+		p.mu.Lock()
+		_, hasBudget := p.opggBudgetCache[69]
+		p.mu.Unlock()
+		if hasBudget {
+			t.Fatal("successful recovery must clear hero budget cooldown entry")
+		}
+	})
+
+	t.Run("partial truncated builds stay in memory during 30s cooldown for position switch fallback without disk write", func(t *testing.T) {
+		store := trackTestStore(t, &localStore{root: t.TempDir()})
+		p := newProRuneProvider(r328T45Provider(), store, nil)
+		p.walkBudget = 8 * time.Second
+
+		var clockMu sync.Mutex
+		now := proSegmentTime("2026-12-13T07:00:00Z")
+		p.now = func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return now
+		}
+		var slowBuilds atomic.Bool
+		slowBuilds.Store(true)
+		var buildCalls atomic.Int32
+
+		p.provider.client = &http.Client{Transport: championRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+			var req struct{ Variables proSegmentRequest }
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			v := req.Variables
+			if v.Limit == 1 {
+				if v.LeagueID == "96" {
+					return proOPGGReply([]proOPGGBuild{proSegmentBuild(base, "11", "741", worldsEnd.Format(time.RFC3339), 103)}), nil
+				}
+				return proOPGGReply([]proOPGGBuild{}), nil
+			}
+			buildCalls.Add(1)
+			if slowBuilds.Load() {
+				clockMu.Lock()
+				now = now.Add(9 * time.Second)
+				clockMu.Unlock()
+				// 构造同时间戳的 mid 与 top 样本，验证切位置时用内存兜底结果按新位置重排。
+				rows := make([]proOPGGBuild, proOPGGPageSize)
+				for i := range rows {
+					row := proSegmentBuild(base, strconv.Itoa(9000+i), "741", worldsEnd.Add(-time.Duration(i)*time.Minute).Format(time.RFC3339), 103)
+					row.Position = "mid"
+					if i == 1 {
+						row.Game.BeginAt = worldsEnd
+						row.Position = "top"
+						row.Player.ID = "999901"
+						row.Player.NickName = "TopAce"
+					}
+					rows[i] = row
+				}
+				return proOPGGReply(rows), nil
+			}
+			row := proSegmentBuild(base, "9999", "741", worldsEnd.Format(time.RFC3339), 103)
+			row.Position = "top"
+			return proOPGGReply([]proOPGGBuild{row}), nil
+		})}
+
+		// 1. 首次查 mid 触发第 0 页后预算截断：拿到部分样本、不写 p.opggBuilds、不写盘。
+		resMid, metaMid, err := p.opggRecommendWithMeta(t.Context(), 103, "mid", false)
+		if err != nil || len(resMid.Pros) == 0 || !metaMid.walkBudgetHit {
+			t.Fatalf("expected truncated partial mid rows: res=%+v meta=%+v err=%v", resMid, metaMid, err)
+		}
+		if resMid.Pros[0].Position != "中路" {
+			t.Fatalf("expected mid row prioritized for mid request, got %q", resMid.Pros[0].Position)
+		}
+		p.mu.Lock()
+		_, inMainMem := p.opggBuilds[103]
+		p.mu.Unlock()
+		if inMainMem {
+			t.Fatal("partial truncated rows must not be written into p.opggBuilds")
+		}
+		if files, _ := filepath.Glob(filepath.Join(store.root, "pro-runes-v1", "opgg-builds-103-*.json")); len(files) != 0 {
+			t.Fatalf("partial truncated rows must not be persisted to disk: %v", files)
+		}
+		callsAfterMid := buildCalls.Load()
+
+		// 2. 10 秒内切到 top 位置（非强制）：0 次 OP.GG 请求，直接用内存截断兜底并把 top 排首位。
+		slowBuilds.Store(false)
+		clockMu.Lock()
+		now = now.Add(10 * time.Second)
+		clockMu.Unlock()
+		resTop, metaTop, err := p.opggRecommendWithMeta(t.Context(), 103, "top", false)
+		if err != nil || len(resTop.Pros) == 0 || !metaTop.walkBudgetHit {
+			t.Fatalf("expected position switch to use in-memory truncated fallback: res=%+v meta=%+v err=%v", resTop, metaTop, err)
+		}
+		if got := buildCalls.Load(); got != callsAfterMid {
+			t.Fatalf("position switch within 30s cooldown must not re-walk OP.GG: before=%d after=%d", callsAfterMid, got)
+		}
+		if resTop.Pros[0].Position != "上路" {
+			t.Fatalf("expected top row prioritized on position switch fallback, got %q", resTop.Pros[0].Position)
+		}
+
+		// 3. 15 秒内 force=true 穿透冷却并成功落盘与写入主缓存。
+		clockMu.Lock()
+		now = now.Add(5 * time.Second)
+		clockMu.Unlock()
+		resForce, metaForce, err := p.opggRecommendWithMeta(t.Context(), 103, "top", true)
+		if err != nil || len(resForce.Pros) != 1 || metaForce.walkBudgetHit {
+			t.Fatalf("force=true should penetrate partial cooldown and refresh: res=%+v meta=%+v err=%v", resForce, metaForce, err)
+		}
+		if files, _ := filepath.Glob(filepath.Join(store.root, "pro-runes-v1", "opgg-builds-103-*.json")); len(files) != 1 {
+			t.Fatalf("force-recovered full builds should persist to disk: %v", files)
+		}
+	})
+
+	t.Run("independent cooldown caches enforce capacity cap and prune expired entries", func(t *testing.T) {
+		p := newProRuneProvider(r328T45Provider(), nil, nil)
+		t0 := proSegmentTime("2026-12-13T07:00:00Z")
+
+		p.mu.Lock()
+		for i := 0; i < proOPGGBudgetCacheLimit+20; i++ {
+			at := t0.Add(time.Duration(i) * time.Millisecond)
+			p.setOPGGBudgetCacheLocked(1000+i, proOPGGBudgetCache{
+				Segment: "seg",
+				Until:   at.Add(proOPGGBudgetCooldown),
+			}, at)
+			p.setOPGGPreviousCooldownLocked("prev-"+strconv.Itoa(i), at)
+		}
+		if got := len(p.opggBudgetCache); got != proOPGGBudgetCacheLimit {
+			p.mu.Unlock()
+			t.Fatalf("opggBudgetCache exceeded cap: got=%d cap=%d", got, proOPGGBudgetCacheLimit)
+		}
+		if _, exists := p.opggBudgetCache[1000]; exists {
+			p.mu.Unlock()
+			t.Fatal("oldest hero cooldown entry should be evicted when cap is reached")
+		}
+		if got := len(p.opggPreviousCooldowns); got != proOPGGBudgetCacheLimit {
+			p.mu.Unlock()
+			t.Fatalf("opggPreviousCooldowns exceeded cap: got=%d cap=%d", got, proOPGGBudgetCacheLimit)
+		}
+		if _, exists := p.opggPreviousCooldowns["prev-0"]; exists {
+			p.mu.Unlock()
+			t.Fatal("oldest previous cooldown entry should be evicted when cap is reached")
+		}
+
+		expiredAt := t0.Add(proOPGGBudgetCooldown + time.Minute)
+		p.pruneOPGGBudgetCacheLocked(expiredAt)
+		p.pruneOPGGPreviousCooldownsLocked(expiredAt)
+		if len(p.opggBudgetCache) != 0 || len(p.opggPreviousCooldowns) != 0 {
+			p.mu.Unlock()
+			t.Fatalf("expired cooldown entries were not pruned: hero=%d prev=%d", len(p.opggBudgetCache), len(p.opggPreviousCooldowns))
+		}
+		p.mu.Unlock()
+	})
+
+	t.Run("concurrent position switches queued behind budget-hit hero reuse cooldown fallback without rescan", func(t *testing.T) {
+		p := newProRuneProvider(r328T45Provider(), nil, nil)
+		p.walkBudget = 8 * time.Second
+
+		var clockMu sync.Mutex
+		now := proSegmentTime("2026-12-13T07:00:00Z")
+		p.now = func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return now
+		}
+		var buildCalls atomic.Int32
+
+		p.provider.client = &http.Client{Transport: championRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+			var req struct{ Variables proSegmentRequest }
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			v := req.Variables
+			if v.Limit == 1 {
+				if v.LeagueID == "96" {
+					return proOPGGReply([]proOPGGBuild{proSegmentBuild(base, "11", "741", worldsEnd.Format(time.RFC3339), 103)}), nil
+				}
+				return proOPGGReply([]proOPGGBuild{}), nil
+			}
+			buildCalls.Add(1)
+			time.Sleep(25 * time.Millisecond)
+			clockMu.Lock()
+			now = now.Add(9 * time.Second)
+			clockMu.Unlock()
+			rows := make([]proOPGGBuild, proOPGGPageSize)
+			for i := range rows {
+				rows[i] = proSegmentBuild(base, strconv.Itoa(9500+i), "741", worldsEnd.Add(-time.Duration(i)*time.Minute).Format(time.RFC3339), 103)
+			}
+			return proOPGGReply(rows), nil
+		})}
+
+		positions := []string{"mid", "top", "adc", "support"}
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		errs := make(chan error, len(positions))
+		for _, pos := range positions {
+			wg.Add(1)
+			go func(pos string) {
+				defer wg.Done()
+				<-start
+				res, meta, err := p.opggRecommendWithMeta(t.Context(), 103, pos, false)
+				if err != nil || len(res.Pros) == 0 || !meta.walkBudgetHit {
+					errs <- errors.New("unexpected concurrent cooldown fallback for pos=" + pos)
+				}
+			}(pos)
+		}
+		close(start)
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			t.Fatal(err)
+		}
+		if got := buildCalls.Load(); got != 1 {
+			t.Fatalf("queued position switches behind budget-hit flight must not re-walk OP.GG: got %d calls", got)
 		}
 	})
 }
