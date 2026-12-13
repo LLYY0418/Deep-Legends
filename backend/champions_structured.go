@@ -436,9 +436,10 @@ func (p *championProvider) loadOPGGLatestVersion(ctx context.Context, spec opggM
 		baseCtx := context.WithoutCancel(ctx)
 		go func() {
 			defer recoverPanic("champions_structured.loadOPGGLatestVersion.cold")
+			defer close(ready)
 			bgCtx, cancel := context.WithTimeout(baseCtx, opggVersionBGTimeout)
 			defer cancel()
-			data, fetchedAt, state, loadErr := p.fetchWithMetadataCacheKeySWR(bgCtx, opggChampionHost, requestPath, nil, championJSONMax, "application/json", cacheKey, opggVersionBGTimeout, onRefresh)
+			data, fetchedAt, _, loadErr := p.fetchWithMetadataCacheKeySWR(bgCtx, opggChampionHost, requestPath, nil, championJSONMax, "application/json", cacheKey, opggVersionBGTimeout, onRefresh)
 			if loadErr != nil {
 				ready <- versionLoadResult{err: loadErr}
 				return
@@ -449,7 +450,7 @@ func (p *championProvider) loadOPGGLatestVersion(ctx context.Context, spec opggM
 				return
 			}
 			storedAt := p.now()
-			if state == championCacheStateStale && !fetchedAt.IsZero() {
+			if !fetchedAt.IsZero() {
 				storedAt = fetchedAt
 			}
 			p.storeOPGGVersion(versionKey, version, storedAt)
@@ -458,11 +459,17 @@ func (p *championProvider) loadOPGGLatestVersion(ctx context.Context, spec opggM
 		timer := time.NewTimer(p.opggVersionColdWaitBudget())
 		defer timer.Stop()
 		select {
-		case res := <-ready:
+		case res, ok := <-ready:
+			if !ok {
+				return "", errors.New("OP.GG version load panicked")
+			}
 			return res.version, res.err
 		case <-timer.C:
 			select {
-			case res := <-ready:
+			case res, ok := <-ready:
+				if !ok {
+					return "", errors.New("OP.GG version load panicked")
+				}
 				return res.version, res.err
 			default:
 				return "", errOPGGVersionDeferred
@@ -472,7 +479,7 @@ func (p *championProvider) loadOPGGLatestVersion(ctx context.Context, spec opggM
 		}
 	}
 
-	data, fetchedAt, state, err := p.fetchWithMetadataCacheKeySWR(ctx, opggChampionHost, requestPath, nil, championJSONMax, "application/json", cacheKey, opggVersionBGTimeout, onRefresh)
+	data, fetchedAt, _, err := p.fetchWithMetadataCacheKeySWR(ctx, opggChampionHost, requestPath, nil, championJSONMax, "application/json", cacheKey, opggVersionBGTimeout, onRefresh)
 	if err != nil {
 		return "", err
 	}
@@ -481,7 +488,7 @@ func (p *championProvider) loadOPGGLatestVersion(ctx context.Context, spec opggM
 		return "", err
 	}
 	storedAt := p.now()
-	if state == championCacheStateStale && !fetchedAt.IsZero() {
+	if !fetchedAt.IsZero() {
 		storedAt = fetchedAt
 	}
 	p.storeOPGGVersion(versionKey, version, storedAt)
@@ -931,13 +938,15 @@ const (
 	// 不含 "depth_" 的冷门无样本页面完全不计入熔断。
 	// 熔断关闭期间，任一次网络成功解析都会清空当前窗口内的连续失败计数；
 	// 熔断打开后会直接拦截该 tier|patch 的网络请求，仅在 30 分钟 TTL 到期后自动恢复。
-	opggItemDepthBreakerTTL                = 30 * time.Minute
-	opggItemDepthBreakerWindow             = 10 * time.Minute
-	opggItemDepthBreakerMinConsec          = 3
-	championCounterPageWait                = 1500 * time.Millisecond
-	liveRecommendationItemDepthWait        = 200 * time.Millisecond
-	liveRecommendationDetailWait           = 1600 * time.Millisecond
-	liveRecommendationDetailBGTimeout      = 12 * time.Second
+	opggItemDepthBreakerTTL         = 30 * time.Minute
+	opggItemDepthBreakerWindow      = 10 * time.Minute
+	opggItemDepthBreakerMinConsec   = 3
+	championCounterPageWait         = 1500 * time.Millisecond
+	liveRecommendationItemDepthWait = 200 * time.Millisecond
+	liveRecommendationDetailWait    = 1600 * time.Millisecond
+	// 后台保活上限与前端两轮 supplement=1 覆盖窗对齐（1.6s 软超时 + 4s + 0.6s + 4s ≈ 10.2s），
+	// 保持保活 <= 10.2s 且可覆盖诊断 9.15s 长尾，避免前端收敛后后台继续空等。
+	liveRecommendationDetailBGTimeout      = 10 * time.Second
 	liveRecommendationPositionWait         = 1500 * time.Millisecond
 	opggVersionCacheTTL                    = 4 * time.Hour
 	opggVersionStaleTTL                    = 72 * time.Hour
@@ -1329,6 +1338,118 @@ func (e *liveRecommendationEnrichment) trackDetail(ready <-chan opggDetailResult
 	return true
 }
 
+// 深拷贝工具组：隔离缓存/enrichment 与单次 HTTP 响应的内存，避免并发请求及 decorateDetailAssets 原地写入引发数据竞争。
+func cloneChampionAsset(asset championAsset) championAsset {
+	asset.Costs = cloneNumbers(asset.Costs)
+	asset.Cooldowns = cloneNumbers(asset.Cooldowns)
+	asset.Ranges = cloneNumbers(asset.Ranges)
+	return asset
+}
+
+func cloneChampionAssetSlice(assets []championAsset) []championAsset {
+	if len(assets) == 0 {
+		return nil
+	}
+	cloned := make([]championAsset, len(assets))
+	for i := range assets {
+		cloned[i] = cloneChampionAsset(assets[i])
+	}
+	return cloned
+}
+
+func cloneChampionAssetMatrix(matrix [][]championAsset) [][]championAsset {
+	if len(matrix) == 0 {
+		return nil
+	}
+	cloned := make([][]championAsset, len(matrix))
+	for i := range matrix {
+		cloned[i] = cloneChampionAssetSlice(matrix[i])
+	}
+	return cloned
+}
+
+func cloneChampionMetricRow(row championMetricRow) championMetricRow {
+	row.Assets = cloneChampionAssetSlice(row.Assets)
+	if row.Ultimate != nil {
+		ult := cloneChampionAsset(*row.Ultimate)
+		row.Ultimate = &ult
+	}
+	if len(row.SkillPriority) > 0 {
+		row.SkillPriority = append([]string(nil), row.SkillPriority...)
+	} else {
+		row.SkillPriority = nil
+	}
+	if len(row.SkillOrder) > 0 {
+		row.SkillOrder = append([]string(nil), row.SkillOrder...)
+	} else {
+		row.SkillOrder = nil
+	}
+	if len(row.Stages) > 0 {
+		row.Stages = append([]championMetricStageRow(nil), row.Stages...)
+	} else {
+		row.Stages = nil
+	}
+	return row
+}
+
+func cloneChampionMetricRows(rows []championMetricRow) []championMetricRow {
+	if len(rows) == 0 {
+		return nil
+	}
+	cloned := make([]championMetricRow, len(rows))
+	for i := range rows {
+		cloned[i] = cloneChampionMetricRow(rows[i])
+	}
+	return cloned
+}
+
+func cloneChampionItemDepths(depths map[int][]championMetricRow) map[int][]championMetricRow {
+	if len(depths) == 0 {
+		return nil
+	}
+	cloned := make(map[int][]championMetricRow, len(depths))
+	for depth, rows := range depths {
+		cloned[depth] = cloneChampionMetricRows(rows)
+	}
+	return cloned
+}
+
+func cloneChampionRunePage(page championRunePage) championRunePage {
+	page.PrimaryStyle = cloneChampionAsset(page.PrimaryStyle)
+	page.SubStyle = cloneChampionAsset(page.SubStyle)
+	page.Selected = cloneChampionAssetSlice(page.Selected)
+	page.PrimarySlots = cloneChampionAssetMatrix(page.PrimarySlots)
+	page.SubSlots = cloneChampionAssetMatrix(page.SubSlots)
+	page.ShardSlots = cloneChampionAssetMatrix(page.ShardSlots)
+	return page
+}
+
+func cloneChampionRunePages(pages []championRunePage) []championRunePage {
+	if len(pages) == 0 {
+		return nil
+	}
+	cloned := make([]championRunePage, len(pages))
+	for i := range pages {
+		cloned[i] = cloneChampionRunePage(pages[i])
+	}
+	return cloned
+}
+
+func cloneChampionCounters(counters championCounterSections) championCounterSections {
+	if len(counters.WeakAgainst) > 0 {
+		counters.WeakAgainst = append([]championCounterRow(nil), counters.WeakAgainst...)
+	}
+	if len(counters.StrongAgainst) > 0 {
+		counters.StrongAgainst = append([]championCounterRow(nil), counters.StrongAgainst...)
+	}
+	return counters
+}
+
+func cloneOPGGItemDepthResult(result opggItemDepthResult) opggItemDepthResult {
+	result.rows = cloneChampionItemDepths(result.rows)
+	return result
+}
+
 func (e *liveRecommendationEnrichment) storeQQ101Fallback(fallback qq101FallbackBuild, spells []championMetricRow, runes []championRunePage, patch string, now time.Time) {
 	if e == nil {
 		return
@@ -1340,27 +1461,27 @@ func (e *liveRecommendationEnrichment) storeQQ101Fallback(fallback qq101Fallback
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if len(fallback.core) > 0 {
-		e.qq101Fallback.core = append([]championMetricRow(nil), fallback.core...)
+		e.qq101Fallback.core = cloneChampionMetricRows(fallback.core)
 	}
 	if len(fallback.boots) > 0 {
-		e.qq101Fallback.boots = append([]championMetricRow(nil), fallback.boots...)
+		e.qq101Fallback.boots = cloneChampionMetricRows(fallback.boots)
 	}
 	if len(fallback.starter) > 0 {
-		e.qq101Fallback.starter = append([]championMetricRow(nil), fallback.starter...)
+		e.qq101Fallback.starter = cloneChampionMetricRows(fallback.starter)
 	}
 	if itemDepthRowsAvailable(fallback.depths) && !e.qq101OK {
-		e.qq101Depths = fallback.depths
-		e.qq101Fallback.depths = fallback.depths
+		e.qq101Depths = cloneChampionItemDepths(fallback.depths)
+		e.qq101Fallback.depths = cloneChampionItemDepths(fallback.depths)
 		e.qq101OK = true
 		e.qq101Failed = false
 		e.qq101FailedErr = nil
 		e.qq101FailedAt = time.Time{}
 	}
 	if len(spells) > 0 {
-		e.qq101Spells = append([]championMetricRow(nil), spells...)
+		e.qq101Spells = cloneChampionMetricRows(spells)
 	}
 	if len(runes) > 0 {
-		e.qq101Runes = append([]championRunePage(nil), runes...)
+		e.qq101Runes = cloneChampionRunePages(runes)
 	}
 	if patch != "" && e.qq101Patch == "" {
 		e.qq101Patch = patch
@@ -1377,12 +1498,12 @@ func (e *liveRecommendationEnrichment) completedQQ101Fallback() (qq101FallbackBu
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	fallback := qq101FallbackBuild{
-		depths:  e.qq101Depths,
-		starter: append([]championMetricRow(nil), e.qq101Fallback.starter...),
-		boots:   append([]championMetricRow(nil), e.qq101Fallback.boots...),
-		core:    append([]championMetricRow(nil), e.qq101Fallback.core...),
+		depths:  cloneChampionItemDepths(e.qq101Depths),
+		starter: cloneChampionMetricRows(e.qq101Fallback.starter),
+		boots:   cloneChampionMetricRows(e.qq101Fallback.boots),
+		core:    cloneChampionMetricRows(e.qq101Fallback.core),
 	}
-	return fallback, append([]championMetricRow(nil), e.qq101Spells...), append([]championRunePage(nil), e.qq101Runes...), e.qq101Patch
+	return fallback, cloneChampionMetricRows(e.qq101Spells), cloneChampionRunePages(e.qq101Runes), e.qq101Patch
 }
 
 func (e *liveRecommendationEnrichment) isDepthsPending() bool {
@@ -1421,7 +1542,7 @@ func (e *liveRecommendationEnrichment) completedCounters() (championCounterSecti
 	if !e.countersOK {
 		return championCounterSections{}, "", false
 	}
-	return e.counters, e.countersTier, true
+	return cloneChampionCounters(e.counters), e.countersTier, true
 }
 
 // hasRecentFailedCounters 在失败收敛窗口（liveEnrichmentFailTTL）内只读返回，
@@ -1452,7 +1573,7 @@ func (e *liveRecommendationEnrichment) completedDepths() (opggItemDepthResult, b
 	if !e.depthsOK {
 		return opggItemDepthResult{}, false
 	}
-	return e.depths, true
+	return cloneOPGGItemDepthResult(e.depths), true
 }
 
 // hasRecentFailedDepths 在失败收敛窗口内只读返回最近失败错误，窗口到期后清除。
@@ -1495,7 +1616,7 @@ func (e *liveRecommendationEnrichment) inFlightDepthsChannel() (<-chan opggItemD
 		defer close(ready)
 		<-wait.done
 		e.mu.Lock()
-		res := wait.result
+		res := cloneOPGGItemDepthResult(wait.result)
 		e.mu.Unlock()
 		ready <- res
 	}()
@@ -1511,7 +1632,7 @@ func (e *liveRecommendationEnrichment) completedQQ101Build() (map[int][]champion
 	if !e.qq101OK {
 		return nil, "", false
 	}
-	return e.qq101Depths, e.qq101Patch, true
+	return cloneChampionItemDepths(e.qq101Depths), e.qq101Patch, true
 }
 
 // hasRecentFailedQQ101Build 在失败收敛窗口内只读返回最近失败错误，窗口到期后清除。
@@ -1547,7 +1668,7 @@ func (e *liveRecommendationEnrichment) storeQQ101Build(depths map[int][]champion
 		return
 	}
 	e.qq101OK = true
-	e.qq101Depths = depths
+	e.qq101Depths = cloneChampionItemDepths(depths)
 	e.qq101Patch = patch
 	e.qq101Failed = false
 	e.qq101FailedErr = nil
@@ -1640,7 +1761,7 @@ func (e *liveRecommendationEnrichment) trackQQ101Build(ready <-chan qq101BuildRe
 		e.mu.Lock()
 		e.qq101Started = false
 		if ok && res.err == nil && itemDepthRowsAvailable(res.depths) {
-			e.qq101Depths = res.depths
+			e.qq101Depths = cloneChampionItemDepths(res.depths)
 			e.qq101Patch = res.patch
 			e.qq101OK = true
 			e.qq101Failed = false
@@ -1673,7 +1794,7 @@ func (e *liveRecommendationEnrichment) storeDepths(result opggItemDepthResult, n
 		return
 	}
 	e.depthsOK = true
-	e.depths = result
+	e.depths = cloneOPGGItemDepthResult(result)
 	e.depthsFailed = false
 	e.depthsFailedErr = nil
 	e.depthsFailedAt = time.Time{}
@@ -1711,13 +1832,14 @@ func (e *liveRecommendationEnrichment) trackDepths(ready <-chan opggItemDepthRes
 		}
 		now := nowFn()
 		e.mu.Lock()
-		wait.result = res
+		clonedRes := cloneOPGGItemDepthResult(res)
+		wait.result = clonedRes
 		e.depthsStarted = false
 		if e.depthsWait == wait {
 			e.depthsWait = nil
 		}
-		if res.err == nil {
-			e.depths = res
+		if clonedRes.err == nil {
+			e.depths = clonedRes
 			e.depthsOK = true
 			e.depthsFailed = false
 			e.depthsFailedErr = nil
@@ -2038,7 +2160,10 @@ func applyChampionItemDepths(build *championBuildSections, depths map[int][]cham
 	if build == nil {
 		return
 	}
-	build.FourthItems, build.FifthItems, build.SixthItems = depths[4], depths[5], depths[6]
+	// 深拷贝各深度行与内层 Assets，避免多路并发请求或 decorateDetailAssets 原地修改共享切片。
+	build.FourthItems = cloneChampionMetricRows(depths[4])
+	build.FifthItems = cloneChampionMetricRows(depths[5])
+	build.SixthItems = cloneChampionMetricRows(depths[6])
 	build.FourthSample, build.FifthSample, build.SixthSample = 0, 0, 0
 	for _, row := range build.FourthItems {
 		build.FourthSample += row.Games
@@ -3064,20 +3189,20 @@ func (p *championProvider) buildQQ101LiveFallbackResponse(
 		}
 	}
 	if len(qqRunes) > 0 {
-		response.Runes = append([]championRunePage(nil), qqRunes...)
+		response.Runes = cloneChampionRunePages(qqRunes)
 	}
 	if len(qqSpells) > 0 {
-		response.Build.SummonerSpells = append([]championMetricRow(nil), qqSpells...)
+		response.Build.SummonerSpells = cloneChampionMetricRows(qqSpells)
 	}
 	if qqBuild != nil && qqBuild.err == nil {
 		if len(qqBuild.fallback.starter) > 0 {
-			response.Build.StarterItems = append([]championMetricRow(nil), qqBuild.fallback.starter...)
+			response.Build.StarterItems = cloneChampionMetricRows(qqBuild.fallback.starter)
 		}
 		if len(qqBuild.fallback.boots) > 0 {
-			response.Build.Boots = append([]championMetricRow(nil), qqBuild.fallback.boots...)
+			response.Build.Boots = cloneChampionMetricRows(qqBuild.fallback.boots)
 		}
 		if len(qqBuild.fallback.core) > 0 {
-			response.Build.CoreItems = append([]championMetricRow(nil), qqBuild.fallback.core...)
+			response.Build.CoreItems = cloneChampionMetricRows(qqBuild.fallback.core)
 		}
 		depths := qqBuild.depths
 		if len(depths) == 0 {
@@ -3109,7 +3234,8 @@ func (p *championProvider) buildQQ101LiveFallbackResponse(
 	if !usable {
 		return championDetailResponse{}, false
 	}
-	p.decorateDetailAssets(ctx, champion, &response)
+	// 首屏兜底仅使用已缓存的 Data Dragon 静态表快照，绝不因冷启动 static 为空同步阻塞等待 ddragon。
+	p.decorateDetailAssetsCachedOnly(champion, &response)
 	return response, true
 }
 
@@ -3392,6 +3518,11 @@ func (p *championProvider) loadStructuredDetailWithCounters(ctx context.Context,
 			}
 		} else if isSupplement {
 			if failedErr, ok := existingEnrich.hasRecentFailedDetail(p.now()); ok {
+				// 非基准段位（如王者/宗师）后台详情失败时不吞错，交回 loadDetail 走既有 emerald_plus 回退；
+				// 仅在基准段位（emerald_plus）收敛为 QQ101 兜底态（DetailsPending=false）。
+				if tier != championCounterFallbackTier {
+					return championDetailResponse{}, failedErr
+				}
 				// 15s 只读失败收敛窗口内：不重发失败的 OP.GG 请求，返回 QQ101 收敛态（DetailsPending=false）。
 				if fallbackResp, _, _, _, _, ok := tryQQ101Fallback(false, nil, nil, 0); ok {
 					return fallbackResp, nil
@@ -3416,6 +3547,7 @@ func (p *championProvider) loadStructuredDetailWithCounters(ctx context.Context,
 			detailCh := make(chan opggDetailResult, 1)
 			go func() {
 				defer recoverPanic("champions_structured.loadStructuredDetail.opggSoft")
+				defer close(detailCh)
 				pPayload, pFetched, pErr := p.fetchStructuredDetail(detailBGCtx, mode, id, spec, requestPath, query, position, tier)
 				detailCh <- opggDetailResult{payload: pPayload, fetchedAt: pFetched, err: pErr}
 			}()
@@ -3449,6 +3581,7 @@ func (p *championProvider) loadStructuredDetailWithCounters(ctx context.Context,
 				qqRunesCh = runesReady
 				go func() {
 					defer recoverPanic("champions_structured.loadStructuredDetail.qqSpells")
+					defer close(spellsReady)
 					rows, _, loadErr := p.loadQQ101SpellRows(extraCtx, id, tier, position)
 					if loadErr == nil {
 						spellsReady <- rows
@@ -3458,6 +3591,7 @@ func (p *championProvider) loadStructuredDetailWithCounters(ctx context.Context,
 				}()
 				go func() {
 					defer recoverPanic("champions_structured.loadStructuredDetail.qqRunes")
+					defer close(runesReady)
 					pages, _, loadErr := p.loadQQ101RunePages(extraCtx, id, tier, position)
 					if loadErr == nil {
 						runesReady <- pages
@@ -3474,8 +3608,12 @@ func (p *championProvider) loadStructuredDetailWithCounters(ctx context.Context,
 			detailResolved := false
 			for !detailResolved && !softExpired {
 				select {
-				case res := <-detailCh:
-					payload, fetchedAt, opggErr = res.payload, res.fetchedAt, res.err
+				case res, ok := <-detailCh:
+					if !ok {
+						opggErr = errors.New("OP.GG structured detail load panicked")
+					} else {
+						payload, fetchedAt, opggErr = res.payload, res.fetchedAt, res.err
+					}
 					detailResolved = true
 				case <-preloadTimer.C:
 					preloadFired = true
@@ -3483,8 +3621,12 @@ func (p *championProvider) loadStructuredDetailWithCounters(ctx context.Context,
 				case <-softTimer.C:
 					// 优先消费已在临界点到达的 OP.GG 详情。
 					select {
-					case res := <-detailCh:
-						payload, fetchedAt, opggErr = res.payload, res.fetchedAt, res.err
+					case res, ok := <-detailCh:
+						if !ok {
+							opggErr = errors.New("OP.GG structured detail load panicked")
+						} else {
+							payload, fetchedAt, opggErr = res.payload, res.fetchedAt, res.err
+						}
 						detailResolved = true
 					default:
 						softExpired = true
@@ -3589,8 +3731,12 @@ func (p *championProvider) loadStructuredDetailWithCounters(ctx context.Context,
 					}
 					// QQ101 同样未就绪或已关闭：继续等待 OP.GG 详情完成，不返回空白响应。
 					select {
-					case res := <-detailCh:
-						payload, fetchedAt, opggErr = res.payload, res.fetchedAt, res.err
+					case res, ok := <-detailCh:
+						if !ok {
+							opggErr = errors.New("OP.GG structured detail load panicked")
+						} else {
+							payload, fetchedAt, opggErr = res.payload, res.fetchedAt, res.err
+						}
 						if opggErr == nil && existingEnrich != nil {
 							existingEnrich.storeDetail(payload, fetchedAt, p.now())
 						}

@@ -674,7 +674,7 @@ func (p *championProvider) fetchWithMetadataCacheKeyLoader(ctx context.Context, 
 		if err != nil {
 			cacheState = championCacheStateError
 		} else {
-			fetchedAt = started
+			fetchedAt = p.now()
 		}
 		recordAssetCacheState(ctx, cacheState)
 		if ctx.Value(arenaRetryContextKey{}) == nil {
@@ -717,7 +717,7 @@ func (p *championProvider) fetchWithMetadataCacheKeySWR(ctx context.Context, hos
 		if err != nil {
 			cacheState = championCacheStateError
 		} else {
-			fetchedAt = started
+			fetchedAt = p.now()
 		}
 		recordAssetCacheState(ctx, cacheState)
 		if ctx.Value(arenaRetryContextKey{}) == nil {
@@ -1693,38 +1693,45 @@ func (p *championProvider) loadCatalog(ctx context.Context) (championCatalogResp
 	return championCatalogResponse{Source: "Riot Data Dragon", Region: "KR", Patch: patch, FetchedAt: time.Now(), Tiers: championTierLabels, Champions: champions}, nil
 }
 
+func (p *championProvider) applyStaticDescriptionsToDetail(response *championDetailResponse, descriptions map[string]championAssetDescription) {
+	if response == nil || len(descriptions) == 0 {
+		return
+	}
+	sections := []*[]championMetricRow{
+		&response.Build.SummonerSpells, &response.Build.Skills, &response.Build.StarterItems,
+		&response.Build.Boots, &response.Build.CoreItems, &response.Build.FourthItems,
+		&response.Build.FifthItems, &response.Build.SixthItems, &response.Build.PrismItems,
+		&response.ArenaAugments,
+	}
+	for _, section := range sections {
+		for rowIndex := range *section {
+			for assetIndex := range (*section)[rowIndex].Assets {
+				decorateChampionAsset(&(*section)[rowIndex].Assets[assetIndex], descriptions)
+			}
+		}
+	}
+	response.Build.CoreItems = filterChampionItemComponents(response.Build.CoreItems, descriptions)
+	for pageIndex := range response.Runes {
+		page := &response.Runes[pageIndex]
+		decorateChampionAsset(&page.PrimaryStyle, descriptions)
+		decorateChampionAsset(&page.SubStyle, descriptions)
+		for assetIndex := range page.Selected {
+			decorateChampionAsset(&page.Selected[assetIndex], descriptions)
+		}
+		for _, slots := range [][][]championAsset{page.PrimarySlots, page.SubSlots, page.ShardSlots} {
+			for slotIndex := range slots {
+				for assetIndex := range slots[slotIndex] {
+					decorateChampionAsset(&slots[slotIndex][assetIndex], descriptions)
+				}
+			}
+		}
+	}
+}
+
 func (p *championProvider) decorateDetailAssets(ctx context.Context, champion string, response *championDetailResponse) {
 	descriptions, err := p.loadStaticDescriptions(ctx)
 	if err == nil && len(descriptions) > 0 {
-		sections := []*[]championMetricRow{
-			&response.Build.SummonerSpells, &response.Build.Skills, &response.Build.StarterItems,
-			&response.Build.Boots, &response.Build.CoreItems, &response.Build.FourthItems,
-			&response.Build.FifthItems, &response.Build.SixthItems, &response.Build.PrismItems,
-			&response.ArenaAugments,
-		}
-		for _, section := range sections {
-			for rowIndex := range *section {
-				for assetIndex := range (*section)[rowIndex].Assets {
-					decorateChampionAsset(&(*section)[rowIndex].Assets[assetIndex], descriptions)
-				}
-			}
-		}
-		response.Build.CoreItems = filterChampionItemComponents(response.Build.CoreItems, descriptions)
-		for pageIndex := range response.Runes {
-			page := &response.Runes[pageIndex]
-			decorateChampionAsset(&page.PrimaryStyle, descriptions)
-			decorateChampionAsset(&page.SubStyle, descriptions)
-			for assetIndex := range page.Selected {
-				decorateChampionAsset(&page.Selected[assetIndex], descriptions)
-			}
-			for _, slots := range [][][]championAsset{page.PrimarySlots, page.SubSlots, page.ShardSlots} {
-				for slotIndex := range slots {
-					for assetIndex := range slots[slotIndex] {
-						decorateChampionAsset(&slots[slotIndex][assetIndex], descriptions)
-					}
-				}
-			}
-		}
+		p.applyStaticDescriptionsToDetail(response, descriptions)
 	}
 	if ctx.Value(liveRecommendationLoadKey{}) != nil {
 		// 对局推荐主响应不消费技能文本详情，优先复用已缓存的技能描述；
@@ -1738,6 +1745,33 @@ func (p *championProvider) decorateDetailAssets(ctx context.Context, champion st
 	if abilityErr == nil {
 		decorateChampionSkills(response.Build.Skills, abilities)
 	}
+}
+
+// decorateDetailAssetsCachedOnly 仅使用内存已缓存的 Data Dragon 静态表与技能描述快照进行非阻塞装饰，
+// 供对局软超时 QQ101 首屏兜底使用：冷启动 static 为空时不等待网络拉取，避免被 ddragon 拖慢，
+// 后续 supplement=1 获取完整 OP.GG 详情时再补齐图标与文本装饰。
+func (p *championProvider) decorateDetailAssetsCachedOnly(champion string, response *championDetailResponse) {
+	if p == nil || response == nil {
+		return
+	}
+	if descriptions, ok := p.lookupCachedStaticDescriptions(); ok {
+		p.applyStaticDescriptionsToDetail(response, descriptions)
+	}
+	if abilities, ok := p.lookupCachedChampionAbilities(champion); ok {
+		decorateChampionSkills(response.Build.Skills, abilities)
+	}
+}
+
+func (p *championProvider) lookupCachedStaticDescriptions() (map[string]championAssetDescription, bool) {
+	if p == nil {
+		return nil, false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.static) == 0 {
+		return nil, false
+	}
+	return cloneAssetDescriptions(p.static), true
 }
 
 func (p *championProvider) lookupCachedChampionAbilities(champion string) (map[string]championAssetDescription, bool) {

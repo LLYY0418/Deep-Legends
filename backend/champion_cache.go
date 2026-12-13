@@ -215,6 +215,24 @@ func (c *championDataCache) refreshNow(ctx context.Context, key string, ttl, sta
 	flight := &championCacheFlight{done: make(chan struct{})}
 	c.flights[key] = flight
 	c.mu.Unlock()
+	// 兜底防 panic 锁死单飞键：任何未正常结算的退出路径都会清理 flight 并唤醒等待者。
+	settled := false
+	defer func() {
+		if settled {
+			return
+		}
+		c.mu.Lock()
+		flight.state = championCacheStateError
+		if flight.err == nil {
+			flight.err = errors.New("champion cache refresh panicked")
+			flight.upstreamErr = flight.err
+		}
+		if c.flights[key] == flight {
+			delete(c.flights, key)
+		}
+		close(flight.done)
+		c.mu.Unlock()
+	}()
 
 	data, err := loader(ctx)
 	if err == nil && len(data) > 0 {
@@ -237,6 +255,7 @@ func (c *championDataCache) refreshNow(ctx context.Context, key string, ttl, sta
 		if c.flights[key] == flight {
 			delete(c.flights, key)
 		}
+		settled = true
 		close(flight.done)
 		c.mu.Unlock()
 		if persistDisk {
@@ -251,6 +270,7 @@ func (c *championDataCache) refreshNow(ctx context.Context, key string, ttl, sta
 	if c.flights[key] == flight {
 		delete(c.flights, key)
 	}
+	settled = true
 	close(flight.done)
 	c.mu.Unlock()
 	return nil, time.Time{}, err
@@ -270,6 +290,24 @@ func (c *championDataCache) prepareBackgroundRefreshLocked(ctx context.Context, 
 	baseCtx := context.WithoutCancel(ctx)
 	return func() {
 		defer recoverPanic("champion_cache.swrRefresh")
+		// 先于 recoverPanic 注册内层 defer（LIFO 先执行），保证 loader panic 时必释放 flight 并唤醒等待者。
+		settled := false
+		defer func() {
+			if settled {
+				return
+			}
+			c.mu.Lock()
+			flight.state = championCacheStateError
+			if flight.err == nil {
+				flight.err = errors.New("champion cache background refresh panicked")
+				flight.upstreamErr = flight.err
+			}
+			if c.flights[key] == flight {
+				delete(c.flights, key)
+			}
+			close(flight.done)
+			c.mu.Unlock()
+		}()
 		bgCtx, cancel := context.WithTimeout(baseCtx, bgTimeout)
 		defer cancel()
 		data, err := loader(bgCtx)
@@ -293,6 +331,7 @@ func (c *championDataCache) prepareBackgroundRefreshLocked(ctx context.Context, 
 			if c.flights[key] == flight {
 				delete(c.flights, key)
 			}
+			settled = true
 			close(flight.done)
 			c.mu.Unlock()
 			if persistDisk {
@@ -311,6 +350,7 @@ func (c *championDataCache) prepareBackgroundRefreshLocked(ctx context.Context, 
 		if c.flights[key] == flight {
 			delete(c.flights, key)
 		}
+		settled = true
 		close(flight.done)
 		c.mu.Unlock()
 	}

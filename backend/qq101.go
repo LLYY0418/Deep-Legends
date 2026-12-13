@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -360,12 +361,14 @@ func parseQQ101FallbackBuild(data []byte) (qq101FallbackBuild, error) {
 		return qq101FallbackBuild{}, err
 	}
 	var body struct {
-		Fourth  string `json:"forth_details"`
-		Fifth   string `json:"fifth_details"`
-		Sixth   string `json:"sixth_details"`
-		Core    string `json:"core_details"`
-		Boots   string `json:"shoe_details"`
-		Starter string `json:"out_details"`
+		Fourth      string `json:"forth_details"`
+		Fifth       string `json:"fifth_details"`
+		Sixth       string `json:"sixth_details"`
+		Core        string `json:"core_details"`
+		Shoes       string `json:"shoes_details"`
+		BootsLegacy string `json:"shoe_details"`
+		Starting    string `json:"starting_details"`
+		OutLegacy   string `json:"out_details"`
 	}
 	if json.Unmarshal(payload, &body) != nil {
 		return qq101FallbackBuild{}, errors.New("QQ101 build payload changed")
@@ -377,8 +380,16 @@ func parseQQ101FallbackBuild(data []byte) (qq101FallbackBuild, error) {
 		}
 	}
 	core := parseQQ101ItemMetricSection(body.Core)
-	boots := parseQQ101ItemMetricSection(body.Boots)
-	starter := parseQQ101ItemMetricSection(body.Starter)
+	bootsRaw := body.Shoes
+	if strings.TrimSpace(bootsRaw) == "" {
+		bootsRaw = body.BootsLegacy
+	}
+	boots := parseQQ101ItemMetricSection(bootsRaw)
+	starterRaw := body.Starting
+	if strings.TrimSpace(starterRaw) == "" {
+		starterRaw = body.OutLegacy
+	}
+	starter := parseQQ101ItemMetricSection(starterRaw)
 	if len(depths[4])+len(depths[5])+len(depths[6])+len(core)+len(boots)+len(starter) == 0 {
 		return qq101FallbackBuild{}, errors.New("QQ101 build response is empty")
 	}
@@ -497,7 +508,8 @@ func parseQQ101SpellCount(data []byte) (int, error) {
 	return count, nil
 }
 
-// parseQQ101SpellRows 解析 QQ101 18029 召唤师技能组合（spell1_spell2_pickRate_winRate），
+// parseQQ101SpellRows 解析 QQ101 18029 召唤师技能组合（真实线上格式为 spell1_spell2_winRate_pickRate，
+// 且按技能 ID 字典序排列而非按出场率降序），按出场率降序取前 3 组；
 // 仅在 OP.GG 主详情超过软超时预算时作为对局首屏兜底，后续 OP.GG 到达后由增量补齐覆盖。
 func parseQQ101SpellRows(data []byte) ([]championMetricRow, error) {
 	payload, err := qq101InnerPayload(data, "18029")
@@ -510,7 +522,7 @@ func parseQQ101SpellRows(data []byte) ([]championMetricRow, error) {
 	if json.Unmarshal(payload, &body) != nil {
 		return nil, errors.New("QQ101 spell payload changed")
 	}
-	rows := make([]championMetricRow, 0, 3)
+	rows := make([]championMetricRow, 0, 5)
 	for _, record := range splitQQ101Records(body.Details) {
 		fields := strings.Split(record, "_")
 		if len(fields) != 4 {
@@ -518,8 +530,8 @@ func parseQQ101SpellRows(data []byte) ([]championMetricRow, error) {
 		}
 		spell1, err1 := strconv.Atoi(strings.TrimSpace(fields[0]))
 		spell2, err2 := strconv.Atoi(strings.TrimSpace(fields[1]))
-		pickRate, pickOK := parseQQ101Percent(fields[2])
-		winRate, winOK := parseQQ101Percent(fields[3])
+		winRate, winOK := parseQQ101Percent(fields[2])
+		pickRate, pickOK := parseQQ101Percent(fields[3])
 		if err1 != nil || err2 != nil || spell1 <= 0 || spell2 <= 0 || spell1 == spell2 || !pickOK || !winOK {
 			continue
 		}
@@ -530,12 +542,18 @@ func parseQQ101SpellRows(data []byte) ([]championMetricRow, error) {
 			},
 			PickRate: pickRate, WinRate: winRate, GamesUnavailable: true,
 		})
-		if len(rows) == 3 {
-			break
-		}
 	}
 	if len(rows) == 0 {
 		return nil, errors.New("QQ101 spell response is empty")
+	}
+	sort.SliceStable(rows, func(i, j int) bool {
+		if rows[i].PickRate != rows[j].PickRate {
+			return rows[i].PickRate > rows[j].PickRate
+		}
+		return rows[i].WinRate > rows[j].WinRate
+	})
+	if len(rows) > 3 {
+		rows = rows[:3]
 	}
 	return rows, nil
 }
@@ -560,9 +578,20 @@ func (p *championProvider) loadQQ101SpellRows(ctx context.Context, championID in
 	return rows, patch, err
 }
 
-// parseQQ101RunePages 严格对照 Data Dragon 符文树槽位验证 QQ101 18119 符文记录：
-// 仅当记录完整且无歧义地匹配 1 个主系（4 个不同行）+ 1 个副系（2 个不同非基石行）时才产出，
-// 任何格式漂移或不完整记录一律跳过，避免推测性拼凑错误符文。
+// qq101RuneSubStyleID 映射 QQ101 18119 rune_top_details 第 3 字段的副系拼音缩写到 Data Dragon 符文系 ID。
+var qq101RuneSubStyleID = map[string]int{
+	"jm": 8000, // 精密 Precision
+	"zz": 8100, // 主宰 Domination
+	"ws": 8200, // 巫术 Sorcery
+	"qd": 8300, // 启迪 Inspiration
+	"jj": 8400, // 坚决 Resolve
+}
+
+// parseQQ101RunePages 严格按真实 QQ101 18119 `rune_top_details` 结构解析并对照 Data Dragon 符文树校验：
+// 每条记录须严格为 7 段：rank_keystoneID_subStyleCode_9个逗号分隔ID_pickRate_winRate_games；
+// 前 6 个符文必须恰好归属主副 2 系、任意同槽冲突直接拒绝、主系覆盖 0..3 四槽且首枚等于 keystoneID、
+// 副系不含基石且与 subStyleCode 一致、后 3 个属性碎片完整逐行匹配；
+// 任意条件不满足直接拒绝（绝不编造或输出缺碎片残缺页），并按 rank 升序纠正上游字典序（10,11,12,1,2...）。
 func parseQQ101RunePages(data []byte, styles []ddragonRuneStyle) []championRunePage {
 	if len(styles) == 0 {
 		return nil
@@ -573,18 +602,11 @@ func parseQQ101RunePages(data []byte, styles []ddragonRuneStyle) []championRuneP
 	}
 	var body struct {
 		RuneTop string `json:"rune_top_details"`
-		Top     string `json:"top_details"`
-		Runes   string `json:"rune_details"`
 	}
 	if json.Unmarshal(payload, &body) != nil {
 		return nil
 	}
-	var records []string
-	for _, value := range []string{body.RuneTop, body.Top, body.Runes} {
-		if records = splitQQ101Records(value); len(records) > 0 {
-			break
-		}
-	}
+	records := splitQQ101Records(body.RuneTop)
 	if len(records) == 0 {
 		return nil
 	}
@@ -609,124 +631,180 @@ func parseQQ101RunePages(data []byte, styles []ddragonRuneStyle) []championRuneP
 		{5008: true, 5010: true, 5001: true},
 		{5011: true, 5013: true, 5001: true},
 	}
-	pages := make([]championRunePage, 0, 2)
-	seenSignature := make(map[string]bool, 2)
+	type parsedQQ101RuneRecord struct {
+		rank int
+		sig  string
+		page championRunePage
+	}
+	candidates := make([]parsedQQ101RuneRecord, 0, len(records))
 	for _, record := range records {
-		tokens := strings.FieldsFunc(record, func(r rune) bool {
-			return r == '_' || r == ',' || r == '|' || r == ';' || r == ':' || r == ' ' || r == '\t' || r == '"' || r == '[' || r == ']' || r == '{' || r == '}'
-		})
-		perStyleSlots := make(map[int]map[int]int)
-		var styleOrder []int
-		var rawShards []int
-		var rates []float64
-		for _, tok := range tokens {
-			if id, convErr := strconv.Atoi(tok); convErr == nil {
-				if pos, ok := runePos[id]; ok {
-					slots := perStyleSlots[pos.styleID]
-					if slots == nil {
-						slots = make(map[int]int)
-						perStyleSlots[pos.styleID] = slots
-						styleOrder = append(styleOrder, pos.styleID)
-					}
-					if _, exists := slots[pos.slotIdx]; !exists {
-						slots[pos.slotIdx] = id
-					}
-					continue
-				}
-				if id == 5001 || id == 5005 || id == 5007 || id == 5008 || id == 5010 || id == 5011 || id == 5013 {
-					if len(rawShards) < 3 {
-						rawShards = append(rawShards, id)
-					}
-					continue
-				}
-			}
-			if strings.Contains(tok, ".") {
-				if val, ok := parseQQ101Percent(tok); ok {
-					rates = append(rates, val)
-				}
-			}
-		}
-		primaryStyleID, subStyleID := 0, 0
-		for _, styleID := range styleOrder {
-			slots := perStyleSlots[styleID]
-			if primaryStyleID == 0 && len(slots) == 4 && slots[0] > 0 && slots[1] > 0 && slots[2] > 0 && slots[3] > 0 {
-				primaryStyleID = styleID
-				continue
-			}
-		}
-		if primaryStyleID == 0 {
+		fields := strings.Split(record, "_")
+		if len(fields) != 7 {
 			continue
 		}
-		for _, styleID := range styleOrder {
-			if styleID == primaryStyleID {
-				continue
+		rank, rankErr := strconv.Atoi(strings.TrimSpace(fields[0]))
+		keystoneID, keystoneErr := strconv.Atoi(strings.TrimSpace(fields[1]))
+		expectedSubStyleID, subCodeOK := qq101RuneSubStyleID[strings.ToLower(strings.TrimSpace(fields[2]))]
+		pickRate, pickOK := parseQQ101Percent(fields[4])
+		winRate, winOK := parseQQ101Percent(fields[5])
+		games, gamesErr := strconv.Atoi(strings.TrimSpace(fields[6]))
+		if rankErr != nil || rank <= 0 || keystoneErr != nil || keystoneID <= 0 || !subCodeOK || !pickOK || !winOK || gamesErr != nil || games < 0 {
+			continue
+		}
+		rawIDs := strings.Split(strings.TrimSpace(fields[3]), ",")
+		if len(rawIDs) != 9 {
+			continue
+		}
+		ids := make([]int, 9)
+		idsValid := true
+		for i, rawID := range rawIDs {
+			val, convErr := strconv.Atoi(strings.TrimSpace(rawID))
+			if convErr != nil || val <= 0 {
+				idsValid = false
+				break
 			}
-			slots := perStyleSlots[styleID]
-			nonKeystone := 0
-			for idx := range slots {
-				if idx > 0 {
-					nonKeystone++
-				}
+			ids[i] = val
+		}
+		if !idsValid || ids[0] != keystoneID {
+			continue
+		}
+		// 校验前 6 个主副系符文：必须全部已知、无同槽冲突、且恰好 2 个符文系。
+		perStyleSlots := make(map[int]map[int]int, 2)
+		conflictOrUnknown := false
+		for _, id := range ids[:6] {
+			pos, ok := runePos[id]
+			if !ok {
+				conflictOrUnknown = true
+				break
 			}
-			if nonKeystone == 2 {
-				subStyleID = styleID
+			slots := perStyleSlots[pos.styleID]
+			if slots == nil {
+				slots = make(map[int]int, 4)
+				perStyleSlots[pos.styleID] = slots
+			}
+			// 同槽冲突（同系同槽出现多个或重复符文）直接拒绝该条记录。
+			if _, exists := slots[pos.slotIdx]; exists {
+				conflictOrUnknown = true
+				break
+			}
+			slots[pos.slotIdx] = id
+		}
+		if conflictOrUnknown || len(perStyleSlots) != 2 {
+			continue
+		}
+		// 主系校验：前 4 个均属主系，首枚必为 slot 0 基石，覆盖 0/1/2/3 全部 4 槽。
+		keystonePos := runePos[ids[0]]
+		if keystonePos.slotIdx != 0 {
+			continue
+		}
+		primaryStyleID := keystonePos.styleID
+		primarySlots := perStyleSlots[primaryStyleID]
+		if len(primarySlots) != 4 || primarySlots[0] != keystoneID || primarySlots[1] == 0 || primarySlots[2] == 0 || primarySlots[3] == 0 {
+			continue
+		}
+		primaryOrderValid := true
+		for _, id := range ids[:4] {
+			if runePos[id].styleID != primaryStyleID {
+				primaryOrderValid = false
 				break
 			}
 		}
-		if subStyleID == 0 {
+		if !primaryOrderValid {
 			continue
 		}
-		primaryStyle := styleByID[primaryStyleID]
-		secondaryStyle := styleByID[subStyleID]
+		// 副系校验：必须与 subStyleCode 一致、不同于主系、不含基石（slot 0 为空）、恰好 2 个不同非基石槽位。
+		if expectedSubStyleID == primaryStyleID {
+			continue
+		}
+		subSlots := perStyleSlots[expectedSubStyleID]
+		if len(subSlots) != 2 || subSlots[0] != 0 {
+			continue
+		}
+		subOrderValid := true
+		for _, id := range ids[4:6] {
+			pos := runePos[id]
+			if pos.styleID != expectedSubStyleID || pos.slotIdx <= 0 {
+				subOrderValid = false
+				break
+			}
+		}
+		if !subOrderValid {
+			continue
+		}
+		// 属性碎片校验：必须 3 行完整逐一匹配，缺任意一枚直接拒绝。
+		statMods := ids[6:9]
+		if !shardRowSets[0][statMods[0]] || !shardRowSets[1][statMods[1]] || !shardRowSets[2][statMods[2]] {
+			continue
+		}
+		primaryStyle, hasPrimary := styleByID[primaryStyleID]
+		secondaryStyle, hasSecondary := styleByID[expectedSubStyleID]
+		if !hasPrimary || !hasSecondary {
+			continue
+		}
 		selected := make(map[int]bool, 9)
-		var sigParts []string
-		sigParts = append(sigParts, strconv.Itoa(primaryStyleID), strconv.Itoa(subStyleID))
+		sigParts := make([]string, 0, 11)
+		sigParts = append(sigParts, strconv.Itoa(primaryStyleID), strconv.Itoa(expectedSubStyleID))
 		for idx := 0; idx < 4; idx++ {
-			id := perStyleSlots[primaryStyleID][idx]
+			id := primarySlots[idx]
 			selected[id] = true
 			sigParts = append(sigParts, strconv.Itoa(id))
 		}
 		for idx := 1; idx < len(secondaryStyle.Slots); idx++ {
-			if id := perStyleSlots[subStyleID][idx]; id > 0 {
+			if id := subSlots[idx]; id > 0 {
 				selected[id] = true
 				sigParts = append(sigParts, strconv.Itoa(id))
 			}
 		}
-		var statMods []int
-		if len(rawShards) == 3 && shardRowSets[0][rawShards[0]] && shardRowSets[1][rawShards[1]] && shardRowSets[2][rawShards[2]] {
-			statMods = rawShards
-			for _, id := range statMods {
-				selected[id] = true
-				sigParts = append(sigParts, strconv.Itoa(id))
-			}
-		}
-		sig := strings.Join(sigParts, "-")
-		if seenSignature[sig] {
-			continue
-		}
-		seenSignature[sig] = true
-		var pickRate, winRate float64
-		if len(rates) >= 2 {
-			pickRate, winRate = rates[len(rates)-2], rates[len(rates)-1]
+		for _, id := range statMods {
+			selected[id] = true
+			sigParts = append(sigParts, strconv.Itoa(id))
 		}
 		page := championRunePage{
 			PrimaryStyle: runeStyleAsset(primaryStyle),
 			SubStyle:     runeStyleAsset(secondaryStyle),
 			PickRate:     pickRate,
 			WinRate:      winRate,
+			Games:        games,
 		}
 		page.PrimarySlots = runeStyleSlots(primaryStyle, selected, &page.Selected)
-		if subSlots := runeStyleSlots(secondaryStyle, selected, &page.Selected); len(subSlots) > 1 {
-			page.SubSlots = subSlots[1:]
+		if subSlotRows := runeStyleSlots(secondaryStyle, selected, &page.Selected); len(subSlotRows) > 1 {
+			page.SubSlots = subSlotRows[1:]
 		} else {
-			page.SubSlots = subSlots
+			page.SubSlots = subSlotRows
 		}
 		page.ShardSlots = runeShardSlots(statMods, &page.Selected)
-		if len(page.Selected) >= 6 {
-			pages = append(pages, page)
-			if len(pages) == 2 {
-				break
-			}
+		if len(page.Selected) != 9 {
+			continue
+		}
+		candidates = append(candidates, parsedQQ101RuneRecord{
+			rank: rank,
+			sig:  strings.Join(sigParts, "-"),
+			page: page,
+		})
+	}
+	if len(candidates) == 0 {
+		return nil
+	}
+	// 上游 rune_top_details 按字符串字典序排列（10, 11, 12, 1, 2...），须按数值 rank 升序还原真实排名。
+	sort.SliceStable(candidates, func(i, j int) bool {
+		if candidates[i].rank != candidates[j].rank {
+			return candidates[i].rank < candidates[j].rank
+		}
+		if candidates[i].page.PickRate != candidates[j].page.PickRate {
+			return candidates[i].page.PickRate > candidates[j].page.PickRate
+		}
+		return candidates[i].page.Games > candidates[j].page.Games
+	})
+	pages := make([]championRunePage, 0, 2)
+	seenSignature := make(map[string]bool, 2)
+	for _, cand := range candidates {
+		if seenSignature[cand.sig] {
+			continue
+		}
+		seenSignature[cand.sig] = true
+		pages = append(pages, cand.page)
+		if len(pages) == 2 {
+			break
 		}
 	}
 	return pages
@@ -767,8 +845,10 @@ func (p *championProvider) loadQQ101RunePages(ctx context.Context, championID in
 }
 
 func (p *championProvider) startQQ101Probe(ctx context.Context, champion string, championID int, tier, position string) {
-	// R60 cleanup marker: _runeinfo and _skill below are diagnostic-only probes;
-	// their row counts never enter the UI model.
+	// R60 cleanup marker: _runeinfo and _skill probes below remain diagnostic-only
+	// (their probe counts never enter the UI model); live soft-timeout fallback consumes
+	// structured 18029/18119 payloads separately via loadQQ101SpellRows / loadQQ101RunePages
+	// and is superseded once OP.GG settles via supplement=1.
 	if p.diag == nil || !p.featureGates.enabled(featureGateQQ101) || championID <= 0 {
 		return
 	}
