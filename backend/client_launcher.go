@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"path/filepath"
@@ -124,8 +125,9 @@ type clientInstallationScan struct {
 }
 
 func (a *app) handleClientInstallations(w http.ResponseWriter, r *http.Request) {
-	detected, scan := a.detectedClientInstallationsWithScanCached(r.URL.Query().Get("force") == "1")
-	a.recordClientInstallationScan(scan, detected)
+	force := r.URL.Query().Get("force") == "1"
+	detected, scan := a.detectedClientInstallationsWithScanCached(force)
+	a.recordClientInstallationScanIfChanged(scan, detected, force)
 	items := append([]clientInstallation(nil), detected...)
 	for index := range items {
 		items[index].Location = ""
@@ -419,6 +421,49 @@ func safeClientLaunchStage(stage string) string {
 	default:
 		return "unknown"
 	}
+}
+
+// clientInstallationScanSignature 计算本次安装扫描诊断内容的稳定指纹，仅含非敏感枚举/版本/布尔字段。
+func clientInstallationScanSignature(scan clientInstallationScan, items []clientInstallation) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "p=%t|rw=%t|rr=%t|rl=%t|rt=%t|rc=%t|sc=%d|",
+		scan.PlatformSupported,
+		scan.RegistryWeGameFound,
+		scan.RegistryRootFound,
+		scan.RegistryLauncherFound,
+		scan.RegistryTCLSFound,
+		scan.RegistryLeagueClientFound,
+		scan.ShortcutCandidates,
+	)
+	for _, observation := range scan.Candidates {
+		fmt.Fprintf(&b, "o:%s,%s,%t,%t;", observation.Source, observation.FileVersion, observation.Exists, observation.Chosen)
+	}
+	for _, item := range items {
+		fmt.Fprintf(&b, "i:%s,%t;", item.ID, item.Available)
+		if item.ID == "wegame" {
+			continue
+		}
+		for i, c := range item.candidates() {
+			fmt.Fprintf(&b, "c:%s,%t;", safeClientLaunchSource(c.Source), i == 0)
+		}
+	}
+	return b.String()
+}
+
+// recordClientInstallationScanIfChanged 仅在首次扫描、扫描结果变化或显式强制刷新时写入诊断，避免命中缓存时重复刷屏。
+func (a *app) recordClientInstallationScanIfChanged(scan clientInstallationScan, items []clientInstallation, force bool) {
+	if a == nil {
+		return
+	}
+	sig := clientInstallationScanSignature(scan, items)
+	a.clientInstallationsMu.Lock()
+	if !force && sig == a.clientInstallationsDiagSig {
+		a.clientInstallationsMu.Unlock()
+		return
+	}
+	a.clientInstallationsDiagSig = sig
+	a.clientInstallationsMu.Unlock()
+	a.recordClientInstallationScan(scan, items)
 }
 
 func (a *app) recordClientInstallationScan(scan clientInstallationScan, items []clientInstallation) {

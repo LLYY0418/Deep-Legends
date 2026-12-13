@@ -24,11 +24,11 @@ type gameSettingsFileSnapshot struct {
 	Located   bool                         `json:"is_located_target"`
 	ReadOnly  bool                         `json:"read_only"`
 	Size      int64                        `json:"size"`
-	Mtime     string                       `json:"mtime_utc"`
+	Mtime     string                       `json:"mtime_utc,omitempty"`
 	Hash      string                       `json:"content_hash8"`
-	Values    map[string]string            `json:"camera_values"`
+	Values    map[string]string            `json:"camera_values,omitempty"`
 	Changed   bool                         `json:"changed_since_prev"`
-	Changes   map[string]map[string]string `json:"camera_changed_keys"`
+	Changes   map[string]map[string]string `json:"camera_changed_keys,omitempty"`
 	Result    string                       `json:"result"`
 	AllValues map[string]string            `json:"-"`
 	stage     string
@@ -626,6 +626,7 @@ func (a *app) recordGameSettingsWatch(parent context.Context, client *LCUClient,
 		s.mu.Unlock()
 		return
 	}
+	loggedFiles := make([]gameSettingsFileSnapshot, 0, len(snapshots))
 	for i := range snapshots {
 		next := &snapshots[i]
 		previous, known := s.prev[next.PathKind]
@@ -657,6 +658,18 @@ func (a *app) recordGameSettingsWatch(parent context.Context, client *LCUClient,
 			}
 		}
 		s.prev[next.PathKind] = *next
+		// 仅记录存在、目标文件或出现异常状态的候选文件，并省略未变化非首帧快照中的重复 camera_values，减少诊断体积。
+		if !next.Exists && !next.Located && next.Result == "missing" {
+			continue
+		}
+		logged := *next
+		if len(logged.Changes) == 0 {
+			logged.Changes = nil
+		}
+		if known && previous.Hash != "" && !hashChanged && !permissionChanged && job.stage != "app_start" && job.stage != "lock_action" && logged.Hash != "" {
+			logged.Values = nil
+		}
+		loggedFiles = append(loggedFiles, logged)
 	}
 	if job.stage == "game_end" && s.generation == job.generation {
 		s.end = make(map[string]gameSettingsFileSnapshot)
@@ -675,7 +688,7 @@ func (a *app) recordGameSettingsWatch(parent context.Context, client *LCUClient,
 		}
 	}
 	event["lcu_matches_file"] = matchLCUSettingsFile(payload, s.start, s.end, snapshots)
-	event["files"] = snapshots
+	event["files"] = loggedFiles
 	if job.stage == "in_game_60s" {
 		if target, ok := gameCameraModeValues[a.cameraModePreference()]; ok {
 			// R202: the game starts from the located PersistedSettings.json.

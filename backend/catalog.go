@@ -1,11 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"sort"
 	"strconv"
 	"strings"
@@ -229,7 +231,16 @@ func loadCollectionSnapshotWithProvider(client *LCUClient, pool PoolManifest, id
 	var err error
 
 	var all []Skin
-	measure("skin_catalog", func() { all, err = NewSkinCatalogAPI(client).Load() })
+	var skinsData []byte
+	var contentToSkin map[string]Skin
+	measure("skin_catalog", func() {
+		skinsData, err = fetchSkinCatalogBytes(context.Background(), client)
+		if err != nil {
+			err = fmt.Errorf("skin catalog unavailable: %w", err)
+			return
+		}
+		all, contentToSkin, err = parseSkinCatalogBytes(skinsData)
+	})
 	if err != nil {
 		finishPhases()
 		return Snapshot{Summoner: summoner, Client: client, LoadPhases: loadPhases}, err
@@ -267,7 +278,8 @@ func loadCollectionSnapshotWithProvider(client *LCUClient, pool PoolManifest, id
 		defer recoverPanic("catalog.loadCollectionSnapshotWithProvider.1")
 
 		defer independent.Done()
-		measure("chroma_catalog", func() { chromas, chromaCatalogErr = loadChromaCatalog(client, all) })
+		// 复用同一次刷新已拉取的 skins.json 原始字节流式提取炫彩，避免第二次 LCU 读取与双倍堆分配。
+		measure("chroma_catalog", func() { chromas, chromaCatalogErr = parseChromaCatalogBytes(skinsData, all, contentToSkin) })
 	}()
 	go func() {
 		defer recoverPanic("catalog.loadCollectionSnapshotWithProvider.2")
@@ -314,8 +326,12 @@ func loadCollectionSnapshotWithProvider(client *LCUClient, pool PoolManifest, id
 		measure("rewards", func() { rewards, rewardsCapability = NewRewardsAPI(client).PendingGrants() })
 	}()
 	independent.Wait()
+	// 皮肤与炫彩目录均已解析完毕，立即解除原始大 JSON 引用以便 GC 回收。
+	skinsData = nil
+	contentToSkin = nil
 
 	if ownershipErr != nil {
+		reads.clear()
 		finishPhases()
 		return Snapshot{Summoner: summoner, All: all, Client: client, Ownership: ownershipSources, Catalog: buildCatalogStats(all), LoadPhases: loadPhases}, ownershipErr
 	}
@@ -331,15 +347,11 @@ func loadCollectionSnapshotWithProvider(client *LCUClient, pool PoolManifest, id
 	if chromaCatalogErr == nil {
 		measure("chroma_ownership", func() { chromaOwnedIDs, chromaState = loadOwnedChromaIDs(client, summoner.SummonerID, chromas, reads) })
 	}
-	runParallelLoaders(func() {
-		measure("skin_acquisition_dates", func() {
-			acquiredAt, acquisitionCapability = inventory.SkinAcquisitionDates(summoner.SummonerID, ownedIDs)
-		})
-	}, func() {
-		if chromaState.State == capabilityAvailable {
-			measure("chroma_acquisition_dates", func() { chromaDates, _ = inventory.SkinAcquisitionDates(summoner.SummonerID, chromaOwnedIDs) })
-		}
+	// 合并皮肤与炫彩的获取时间扫描，避免两个并发 goroutine 同时反序列化大体积库存 JSON 造成瞬时堆脉冲。
+	measure("skin_acquisition_dates", func() {
+		acquiredAt, acquisitionCapability, chromaDates = inventory.skinAndChromaAcquisitionDates(summoner.SummonerID, ownedIDs, chromaOwnedIDs, chromaState.State == capabilityAvailable)
 	})
+	reads.clear()
 
 	for i := range all {
 		if all[i].Owned {
@@ -477,40 +489,50 @@ func loadSkinCatalog(client *LCUClient) ([]Skin, error) {
 	return loadSkinCatalogContext(context.Background(), client)
 }
 
-func loadSkinCatalogContext(ctx context.Context, client *LCUClient) ([]Skin, error) {
+func fetchSkinCatalogBytes(ctx context.Context, client *LCUClient) ([]byte, error) {
 	paths := []string{"/lol-game-data/assets/v1/skins.json", "/lol-game-data/v1/skins.json"}
 	var data []byte
 	var err error
 	for _, path := range paths {
 		data, err = client.GetBytesContext(ctx, path)
 		if err == nil {
-			break
+			return data, nil
 		}
 	}
+	return nil, err
+}
+
+func loadSkinCatalogContext(ctx context.Context, client *LCUClient) ([]Skin, error) {
+	data, err := fetchSkinCatalogBytes(ctx, client)
 	if err != nil {
 		return nil, fmt.Errorf("skin catalog unavailable: %w", err)
 	}
-	var root any
-	if err := json.Unmarshal(data, &root); err != nil {
-		return nil, fmt.Errorf("skin catalog decode: %w", err)
-	}
-	objects := catalogObjects(root)
+	skins, _, err := parseSkinCatalogBytes(data)
+	return skins, err
+}
+
+// parseSkinCatalogBytes 流式逐条解码 skins.json，避免一次性展开巨型 map[string]any 树，同时返回 contentId 映射供炫彩解析复用。
+func parseSkinCatalogBytes(data []byte) ([]Skin, map[string]Skin, error) {
 	byID := map[int64]Skin{}
-	for _, object := range objects {
+	contentIDToSkinID := map[string]int64{}
+	err := streamCatalogObjects(data, func() {
+		clear(byID)
+		clear(contentIDToSkinID)
+	}, func(object map[string]any) error {
 		id := firstInt(object, "id", "skinId", "itemId")
 		name := firstString(object, "name", "displayName")
 		if id <= 0 || name == "" {
-			continue
+			return nil
 		}
 		if isChromaCatalogObject(object) {
-			continue
+			return nil
 		}
 		championID := firstInt(object, "championId", "championID")
 		if championID == 0 {
 			championID = id / 1000
 		}
 		if !validCatalogSkinIdentity(id, championID) {
-			continue
+			return nil
 		}
 		skin := Skin{
 			ID:                  id,
@@ -532,22 +554,32 @@ func loadSkinCatalogContext(ctx context.Context, client *LCUClient) ([]Skin, err
 		skin.RarityTier, skin.RaritySubtier = classifySkinRarity(object, skin)
 		if existing, ok := byID[id]; ok {
 			if normalizeName(existing.Name) != normalizeName(skin.Name) || existing.ChampionID != skin.ChampionID {
-				return nil, fmt.Errorf("skin catalog has conflicting records for ID %d: %q and %q", id, existing.Name, skin.Name)
+				return fmt.Errorf("skin catalog has conflicting records for ID %d: %q and %q", id, existing.Name, skin.Name)
 			}
 			byID[id] = mergeSkin(existing, skin)
 		} else {
 			byID[id] = skin
 		}
+		if contentID := strings.TrimSpace(firstString(object, "contentId", "contentID")); contentID != "" {
+			contentIDToSkinID[strings.ToLower(contentID)] = id
+		}
 		for _, variant := range questSkinVariants(object, skin) {
 			if existing, ok := byID[variant.ID]; ok {
 				if normalizeName(existing.Name) != normalizeName(variant.Name) {
-					return nil, fmt.Errorf("skin catalog has conflicting variant records for ID %d: %q and %q", variant.ID, existing.Name, variant.Name)
+					return fmt.Errorf("skin catalog has conflicting variant records for ID %d: %q and %q", variant.ID, existing.Name, variant.Name)
 				}
 				byID[variant.ID] = mergeSkin(existing, variant)
 			} else {
 				byID[variant.ID] = variant
 			}
 		}
+		return nil
+	})
+	if err != nil {
+		if strings.HasPrefix(err.Error(), "skin catalog has conflicting") {
+			return nil, nil, err
+		}
+		return nil, nil, fmt.Errorf("skin catalog decode: %w", err)
 	}
 	champions := map[int64]bool{}
 	bases := map[int64]bool{}
@@ -558,60 +590,69 @@ func loadSkinCatalogContext(ctx context.Context, client *LCUClient) ([]Skin, err
 		}
 	}
 	if len(byID) < 1000 || len(champions) < 100 {
-		return nil, fmt.Errorf("skin catalog is incomplete: %d skins across %d champions", len(byID), len(champions))
+		return nil, nil, fmt.Errorf("skin catalog is incomplete: %d skins across %d champions", len(byID), len(champions))
 	}
 	if len(bases) != len(champions) {
-		return nil, fmt.Errorf("skin catalog is incomplete: %d of %d champions have a base skin", len(bases), len(champions))
+		return nil, nil, fmt.Errorf("skin catalog is incomplete: %d of %d champions have a base skin", len(bases), len(champions))
 	}
 	out := make([]Skin, 0, len(byID))
+	finalByID := make(map[int64]Skin, len(byID))
 	for _, skin := range byID {
 		// A skin's last word is not a champion identity: e.g. "(2022)" or
 		// "仲达". Every validated champion has a base skin in this catalog.
 		base := byID[skin.ChampionID*1000]
 		skin.ChampionName = strings.TrimSpace(firstNonEmpty(base.ChampionName, base.Name))
+		finalByID[skin.ID] = skin
 		out = append(out, skin)
 	}
-	return out, nil
+	contentToSkin := make(map[string]Skin, len(contentIDToSkinID))
+	for contentID, skinID := range contentIDToSkinID {
+		if skin, ok := finalByID[skinID]; ok {
+			contentToSkin[contentID] = skin
+		}
+	}
+	return out, contentToSkin, nil
 }
 
 // loadChromaCatalog intentionally keeps chromas outside the ordinary Skin catalog.
 // Chroma IDs must never participate in the 554-item reroll pool calculation.
 func loadChromaCatalog(client *LCUClient, skins []Skin) ([]Chroma, error) {
-	paths := []string{"/lol-game-data/assets/v1/skins.json", "/lol-game-data/v1/skins.json"}
-	var data []byte
-	var err error
-	for _, endpoint := range paths {
-		data, err = client.GetBytes(endpoint)
-		if err == nil {
-			break
-		}
-	}
+	data, err := fetchSkinCatalogBytes(context.Background(), client)
 	if err != nil {
 		return nil, fmt.Errorf("chroma catalog unavailable: %w", err)
 	}
-	var root any
-	if err := json.Unmarshal(data, &root); err != nil {
-		return nil, fmt.Errorf("chroma catalog decode: %w", err)
-	}
-	objects := catalogObjects(root)
+	return parseChromaCatalogBytes(data, skins, nil)
+}
+
+func parseChromaCatalogBytes(data []byte, skins []Skin, precomputedContentToSkin map[string]Skin) ([]Chroma, error) {
 	skinByID := make(map[int64]Skin, len(skins))
 	for _, skin := range skins {
 		skinByID[skin.ID] = skin
 	}
-	contentToSkin := map[string]Skin{}
-	for _, object := range objects {
-		if skin, ok := skinByID[firstInt(object, "id", "skinId", "itemId")]; ok {
-			if contentID := strings.TrimSpace(firstString(object, "contentId", "contentID")); contentID != "" {
-				contentToSkin[strings.ToLower(contentID)] = skin
+	contentToSkin := precomputedContentToSkin
+	if contentToSkin == nil {
+		contentToSkin = map[string]Skin{}
+		if err := streamCatalogObjects(data, func() {
+			clear(contentToSkin)
+		}, func(object map[string]any) error {
+			if skin, ok := skinByID[firstInt(object, "id", "skinId", "itemId")]; ok {
+				if contentID := strings.TrimSpace(firstString(object, "contentId", "contentID")); contentID != "" {
+					contentToSkin[strings.ToLower(contentID)] = skin
+				}
 			}
+			return nil
+		}); err != nil {
+			return nil, fmt.Errorf("chroma catalog decode: %w", err)
 		}
 	}
 	byID := map[int64]Chroma{}
-	for _, object := range objects {
+	err := streamCatalogObjects(data, func() {
+		clear(byID)
+	}, func(object map[string]any) error {
 		if entry, ok := independentArtworkChroma(object, skinByID, contentToSkin); ok {
 			entry = enrichPrestigeChroma(entry)
 			if existing, exists := byID[entry.ID]; exists && (existing.ParentSkinID != entry.ParentSkinID || normalizeName(existing.Name) != normalizeName(entry.Name)) {
-				return nil, fmt.Errorf("chroma catalog has conflicting records for ID %d", entry.ID)
+				return fmt.Errorf("chroma catalog has conflicting records for ID %d", entry.ID)
 			}
 			byID[entry.ID] = entry
 		}
@@ -650,10 +691,17 @@ func loadChromaCatalog(client *LCUClient, skins []Skin) ([]Chroma, error) {
 			}
 			entry = enrichPrestigeChroma(entry)
 			if existing, exists := byID[id]; exists && (existing.ParentSkinID != entry.ParentSkinID || normalizeName(existing.Name) != normalizeName(entry.Name)) {
-				return nil, fmt.Errorf("chroma catalog has conflicting records for ID %d", id)
+				return fmt.Errorf("chroma catalog has conflicting records for ID %d", id)
 			}
 			byID[id] = entry
 		}
+		return nil
+	})
+	if err != nil {
+		if strings.HasPrefix(err.Error(), "chroma catalog has conflicting") {
+			return nil, err
+		}
+		return nil, fmt.Errorf("chroma catalog decode: %w", err)
 	}
 	if len(byID) < 1000 {
 		return nil, fmt.Errorf("chroma catalog is incomplete: %d entries", len(byID))
@@ -746,29 +794,38 @@ func loadOwnedChromaIDs(client *LCUClient, summonerID int64, catalog []Chroma, s
 		if err != nil {
 			continue
 		}
-		var root any
-		if err := json.Unmarshal(data, &root); err != nil {
-			invalid++
-			continue
+		var ids map[int64]bool
+		var evidence ownedEvidence
+		if candidate.presence {
+			ids = map[int64]bool{}
+			if err := streamJSONArrayOrRoot(data, func(elem any) {
+				extractChromaPresenceIDsInto(elem, ids)
+			}); err != nil {
+				invalid++
+				continue
+			}
+		} else {
+			evidence = newOwnedEvidence()
+			if err := streamJSONArrayOrRoot(data, func(elem any) {
+				extractOwnedEvidenceInto(elem, false, &evidence)
+			}); err != nil {
+				invalid++
+				continue
+			}
+			ids = evidence.OwnedIDs
 		}
 		supported++
-		var ids map[int64]bool
-		if candidate.presence {
-			ids = extractChromaPresenceIDs(root)
-		} else {
-			ids = extractOwnedEvidence(root, false).OwnedIDs
-		}
 		for id := range ids {
 			if valid[id] {
 				owned[id] = true
 			}
 		}
 		if fast && !candidate.presence {
-			evidence := extractOwnedEvidence(root, false)
 			complete := len(valid) > 0
 			for id := range valid {
 				if !evidence.DecidedIDs[id] {
 					complete = false
+					break
 				}
 			}
 			if complete {
@@ -792,6 +849,11 @@ func loadOwnedChromaIDs(client *LCUClient, summonerID int64, catalog []Chroma, s
 
 func extractChromaPresenceIDs(value any) map[int64]bool {
 	result := map[int64]bool{}
+	extractChromaPresenceIDsInto(value, result)
+	return result
+}
+
+func extractChromaPresenceIDsInto(value any, result map[int64]bool) {
 	var walk func(any)
 	walk = func(current any) {
 		switch typed := current.(type) {
@@ -823,7 +885,6 @@ func extractChromaPresenceIDs(value any) map[int64]bool {
 		}
 	}
 	walk(value)
-	return result
 }
 
 func sortChromas(chromas []Chroma) {
@@ -1012,12 +1073,13 @@ func loadOwnedSkinInventory(client *LCUClient, summonerID int64, catalog []Skin,
 		if strings.HasPrefix(source.path, "/lol-inventory/v1/") {
 			client.resetInventoryV1Failures()
 		}
-		var root any
-		if err := json.Unmarshal(data, &root); err != nil {
+		extraction := newOwnedEvidence()
+		if err := streamJSONArrayOrRoot(data, func(elem any) {
+			extractOwnedEvidenceInto(elem, source.presenceMeansOwned, &extraction)
+		}); err != nil {
 			statuses = append(statuses, OwnershipSourceStatus{Path: statusPath, State: "invalid", Detail: "invalid JSON"})
 			continue
 		}
-		extraction := extractOwnedEvidence(root, source.presenceMeansOwned)
 		validated := map[int64]bool{}
 		baseOwned := map[int64]bool{}
 		variantOwned := map[int64]bool{}
@@ -1238,8 +1300,17 @@ type ownedEvidence struct {
 	FreeToPlayIDs map[int64]bool
 }
 
+func newOwnedEvidence() ownedEvidence {
+	return ownedEvidence{OwnedIDs: map[int64]bool{}, DecidedIDs: map[int64]bool{}, RentalIDs: map[int64]bool{}, FreeToPlayIDs: map[int64]bool{}}
+}
+
 func extractOwnedEvidence(value any, presenceMeansOwned bool) ownedEvidence {
-	result := ownedEvidence{OwnedIDs: map[int64]bool{}, DecidedIDs: map[int64]bool{}, RentalIDs: map[int64]bool{}, FreeToPlayIDs: map[int64]bool{}}
+	result := newOwnedEvidence()
+	extractOwnedEvidenceInto(value, presenceMeansOwned, &result)
+	return result
+}
+
+func extractOwnedEvidenceInto(value any, presenceMeansOwned bool, result *ownedEvidence) {
 	var walk func(any)
 	walk = func(current any) {
 		switch typed := current.(type) {
@@ -1285,7 +1356,6 @@ func extractOwnedEvidence(value any, presenceMeansOwned bool) ownedEvidence {
 		}
 	}
 	walk(value)
-	return result
 }
 
 func ownershipSourceStatus(path, state string, validated map[int64]bool, extraction ownedEvidence, baseOwned, variantOwned, unknownOwned map[int64]bool, detail string, evidenceCount int) OwnershipSourceStatus {
@@ -1390,6 +1460,273 @@ func idSetDifferenceCounts(reference, candidate map[int64]bool) (missing, extra 
 		}
 	}
 	return missing, extra
+}
+
+func isJSONSpace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+// peekJSONValueStart 基于 json.Decoder 当前已消费偏移量，只读窥探下一个 JSON 值的首字节；
+// 若缺少期望分隔符（':' 或 ','）或已到末尾则返回 0，交由标准库 json.Decoder 报精确语法错。
+func peekJSONValueStart(data []byte, offset int64, expectSep byte) byte {
+	i := int(offset)
+	if i < 0 || i >= len(data) {
+		return 0
+	}
+	for i < len(data) && isJSONSpace(data[i]) {
+		i++
+	}
+	if expectSep != 0 {
+		if i >= len(data) || data[i] != expectSep {
+			return 0
+		}
+		i++
+		for i < len(data) && isJSONSpace(data[i]) {
+			i++
+		}
+	}
+	if i >= len(data) {
+		return 0
+	}
+	return data[i]
+}
+
+// skipJSONValueFromDelim 在已读入起始定界符 '[' 或 '{' 后，逐 token 跳过整个复合 JSON 值，
+// 不把巨型非目标值整包缓冲进内存，同时保持严格的嵌套定界符与 JSON 语法校验。
+func skipJSONValueFromDelim(dec *json.Decoder, open json.Delim) error {
+	var wantClose json.Delim
+	switch open {
+	case '[':
+		wantClose = ']'
+	case '{':
+		wantClose = '}'
+	default:
+		return fmt.Errorf("unexpected json delimiter %q", open)
+	}
+	var stackBuf [16]json.Delim
+	stack := append(stackBuf[:0], wantClose)
+	for len(stack) > 0 {
+		top := stack[len(stack)-1]
+		if !dec.More() {
+			endTok, err := dec.Token()
+			if err != nil {
+				return err
+			}
+			if endDelim, ok := endTok.(json.Delim); !ok || endDelim != top {
+				return fmt.Errorf("unexpected json delimiter %v", endTok)
+			}
+			stack = stack[:len(stack)-1]
+			continue
+		}
+		if top == '}' {
+			keyTok, err := dec.Token()
+			if err != nil {
+				return err
+			}
+			if _, ok := keyTok.(string); !ok {
+				return errors.New("expected json object key")
+			}
+		}
+		valTok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		if valDelim, ok := valTok.(json.Delim); ok {
+			switch valDelim {
+			case '[':
+				stack = append(stack, ']')
+			case '{':
+				stack = append(stack, '}')
+			default:
+				return fmt.Errorf("unexpected json delimiter %q", valDelim)
+			}
+		}
+	}
+	return nil
+}
+
+// skipJSONValue 使用 dec.Token 逐词法单元跳过任意单个 JSON 值，零 RawMessage 整值拷贝。
+func skipJSONValue(dec *json.Decoder) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	if d, ok := tok.(json.Delim); ok {
+		return skipJSONValueFromDelim(dec, d)
+	}
+	return nil
+}
+
+// streamCatalogObjects 使用单遍 json.Decoder 按顶层元素流式逐条反序列化皮肤/炫彩目录：
+//  1. 全程仅扫描整包数据一遍，零整包 map/slice 展开且不缓冲巨型非目标值；
+//  2. 顶层对象在遇到 "skins" 键时调用 reset 丢弃此前结果并以 "skins" 为准（与键顺序无关），
+//     其余非 "skins" 键按 token 零缓冲跳过并严格校验整份 JSON 语法与 EOF。
+func streamCatalogObjects(data []byte, reset func(), visit func(map[string]any) error) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 {
+		return errors.New("empty json")
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	expectDelim := func(want json.Delim) error {
+		tok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		if d, ok := tok.(json.Delim); !ok || d != want {
+			return fmt.Errorf("unexpected json delimiter %v", tok)
+		}
+		return nil
+	}
+	var pendingVisitErr error
+	visitArray := func(deferVisitErr bool) error {
+		firstElem := true
+		for dec.More() {
+			var expectSep byte
+			if !firstElem {
+				expectSep = ','
+			}
+			firstElem = false
+			if deferVisitErr && pendingVisitErr != nil {
+				if err := skipJSONValue(dec); err != nil {
+					return err
+				}
+				continue
+			}
+			if peekJSONValueStart(trimmed, dec.InputOffset(), expectSep) == '{' {
+				// 使用 any 目标走 encoding/json 的 objectInterface 非反射快路径，避免每条记录触发 reflect 分配。
+				var value any
+				if err := dec.Decode(&value); err != nil {
+					return err
+				}
+				if obj, ok := value.(map[string]any); ok {
+					if err := visit(obj); err != nil {
+						if deferVisitErr {
+							pendingVisitErr = err
+							continue
+						}
+						return err
+					}
+				}
+				continue
+			}
+			// 标量与嵌套子数组在 catalogObjects 语义下均忽略，按 token 流式跳过并严格校验语法。
+			if err := skipJSONValue(dec); err != nil {
+				return err
+			}
+		}
+		return expectDelim(']')
+	}
+	visitTopLevelValue := func(deferVisitErr bool) error {
+		switch peekJSONValueStart(trimmed, dec.InputOffset(), ':') {
+		case '[':
+			if err := expectDelim('['); err != nil {
+				return err
+			}
+			return visitArray(deferVisitErr)
+		case '{':
+			var value any
+			if err := dec.Decode(&value); err != nil {
+				return err
+			}
+			if obj, ok := value.(map[string]any); ok {
+				if err := visit(obj); err != nil {
+					if deferVisitErr {
+						pendingVisitErr = err
+						return nil
+					}
+					return err
+				}
+			}
+			return nil
+		default:
+			return skipJSONValue(dec)
+		}
+	}
+	first, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	delim, isDelim := first.(json.Delim)
+	if isDelim && delim == '[' {
+		if err := visitArray(false); err != nil {
+			return err
+		}
+	} else if isDelim && delim == '{' {
+		sawSkins := false
+		for dec.More() {
+			keyTok, err := dec.Token()
+			if err != nil {
+				return err
+			}
+			key, ok := keyTok.(string)
+			if !ok {
+				return errors.New("expected json object key")
+			}
+			if key == "skins" {
+				sawSkins = true
+				pendingVisitErr = nil
+				if reset != nil {
+					reset()
+				}
+				if err := visitTopLevelValue(false); err != nil {
+					return err
+				}
+				continue
+			}
+			if sawSkins || pendingVisitErr != nil {
+				if err := skipJSONValue(dec); err != nil {
+					return err
+				}
+				continue
+			}
+			if err := visitTopLevelValue(true); err != nil {
+				return err
+			}
+		}
+		if err := expectDelim('}'); err != nil {
+			return err
+		}
+	} else if isDelim {
+		return fmt.Errorf("unexpected json delimiter %q", delim)
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		if err != nil {
+			return err
+		}
+		return errors.New("unexpected trailing json token")
+	}
+	return pendingVisitErr
+}
+
+// streamJSONArrayOrRoot 对顶层数组使用 json.Decoder 逐元素流式解码，零 RawMessage 拷贝并避免大库存 JSON 一次性展开造成堆峰值；非数组回退整包解析。
+func streamJSONArrayOrRoot(data []byte, visit func(any)) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) > 0 && trimmed[0] == '[' {
+		dec := json.NewDecoder(bytes.NewReader(trimmed))
+		if _, err := dec.Token(); err != nil {
+			return err
+		}
+		for dec.More() {
+			var elem any
+			if err := dec.Decode(&elem); err != nil {
+				return err
+			}
+			visit(elem)
+		}
+		if _, err := dec.Token(); err != nil {
+			return err
+		}
+		if _, err := dec.Token(); err != io.EOF {
+			return errors.New("unexpected trailing json token")
+		}
+		return nil
+	}
+	var root any
+	if err := json.Unmarshal(data, &root); err != nil {
+		return err
+	}
+	visit(root)
+	return nil
 }
 
 func catalogObjects(root any) []map[string]any {
