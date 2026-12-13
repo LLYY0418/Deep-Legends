@@ -84,7 +84,7 @@ function sampleInGameOverlayPayload(overrides = {}) {
   };
 }
 
-function createAugmentOverlayHarness({ width = 1058, height = 111, devicePixelRatio = 1, useRealPreload = false } = {}) {
+function createAugmentOverlayHarness({ width = 1058, height = 111, devicePixelRatio = 1, useRealPreload = false, fakeClock = false } = {}) {
   const dom = new JSDOM(overlayHTML, {
     url: "http://127.0.0.1:41234/mayhem-augment-overlay.html",
     runScripts: "outside-only",
@@ -93,6 +93,21 @@ function createAugmentOverlayHarness({ width = 1058, height = 111, devicePixelRa
   Object.defineProperty(w, "innerWidth", { value: width, configurable: true, writable: true });
   Object.defineProperty(w, "innerHeight", { value: height, configurable: true, writable: true });
   Object.defineProperty(w, "devicePixelRatio", { value: devicePixelRatio, configurable: true, writable: true });
+
+  let clock_now = 0;
+  let next_timer_id = 1;
+  const scheduled_timers = new Map();
+  if (fakeClock) {
+    w.setTimeout = (fn, delay = 0) => {
+      const id = next_timer_id++;
+      const ms = Number.isFinite(Number(delay)) ? Math.max(0, Number(delay)) : 0;
+      scheduled_timers.set(id, { id, fn, due: clock_now + ms });
+      return id;
+    };
+    w.clearTimeout = (id) => {
+      scheduled_timers.delete(id);
+    };
+  }
 
   const fetchCalls = [];
   w.fetch = async (url) => {
@@ -148,6 +163,26 @@ function createAugmentOverlayHarness({ width = 1058, height = 111, devicePixelRa
         for (const cb of [...listeners]) cb(payload);
       }
     },
+    advance(ms) {
+      if (!fakeClock) throw new Error("advance() requires fakeClock: true");
+      const target = clock_now + Math.max(0, Number(ms) || 0);
+      while (true) {
+        let next_due = null;
+        for (const entry of scheduled_timers.values()) {
+          if (entry.due <= target && (!next_due || entry.due < next_due.due || (entry.due === next_due.due && entry.id < next_due.id))) {
+            next_due = entry;
+          }
+        }
+        if (!next_due) break;
+        scheduled_timers.delete(next_due.id);
+        clock_now = next_due.due;
+        next_due.fn();
+      }
+      clock_now = target;
+    },
+    pendingTimerCount() {
+      return scheduled_timers.size;
+    },
     close() {
       w.deepLegendsMayhemAugmentOverlay?.dispose?.();
       dom.window.close();
@@ -175,7 +210,7 @@ test("R325 W3 T14：局内叠加页独立静态资源、零首屏侵入、CSP �
 });
 
 test("R325 W3 T14：经真实 overlay-preload 渲染三选一、单卡刷新清旧、推荐切换与四选一降级", () => {
-  const h = createAugmentOverlayHarness({ width: 1058, height: 111, useRealPreload: true });
+  const h = createAugmentOverlayHarness({ width: 1058, height: 111, useRealPreload: true, fakeClock: true });
   try {
     assert.equal(h.stage.hidden, true, "未收到局内事件前默认隐藏");
 
@@ -201,7 +236,7 @@ test("R325 W3 T14：经真实 overlay-preload 渲染三选一、单卡刷新清�
     // 红线文案检查
     assert.doesNotMatch(h.stage.textContent, /统计口径|口径|免责|预估胜率|五人贡献|ARAMKit|仅供参考|强烈建议/i);
 
-    // 状态 B：第 3 张点刷新，旧数据立即清掉显示识别中骨架屏
+    // 状态 B：第 3 张点刷新，300ms 内先抑制短暂中间态，超过 300ms 仍未恢复则清掉旧数据显示识别中骨架屏
     h.push(sampleInGameOverlayPayload({
       cards: [
         sampleInGameOverlayPayload().cards[0],
@@ -209,6 +244,8 @@ test("R325 W3 T14：经真实 overlay-preload 渲染三选一、单卡刷新清�
         { slot: 2, status: "loading", augmentId: 0 },
       ],
     }));
+    assert.equal(h.stage.querySelectorAll("[data-overlay-slot]")[2].dataset.cardStatus, "ready", "300ms 内应抑制短暂 loading 闪烁");
+    h.advance(300);
     const slotsB = [...h.stage.querySelectorAll("[data-overlay-slot]")];
     assert.equal(slotsB[2].dataset.cardStatus, "loading");
     assert.match(slotsB[2].textContent, /识别中/);
@@ -240,7 +277,7 @@ test("R325 W3 T14：经真实 overlay-preload 渲染三选一、单卡刷新清�
     assert.ok(slotsC[2].querySelector("[data-overlay-recommended]"));
     assert.match(slotsC[2].textContent, /56\.4%.*较均值 \+2\.8.*#1\/58/);
 
-    // 状态 D：四选一 + 样本不足 + 未识别虚线框
+    // 状态 D：四选一 + 无胜率统计占位（不再显示样本不足）+ 未识别虚线框
     h.push(sampleInGameOverlayPayload({
       round: 3,
       rarity: "prismatic",
@@ -255,8 +292,10 @@ test("R325 W3 T14：经真实 overlay-preload 渲染三选一、单卡刷新清�
     const slotsD = [...h.stage.querySelectorAll("[data-overlay-slot]")];
     assert.equal(slotsD.length, 4);
     assert.equal(h.stage.querySelector(".mayhem-ao-band").classList.contains("is-cols-4"), true);
-    assert.equal(slotsD[2].dataset.cardStatus, "low-sample");
-    assert.match(slotsD[2].textContent, /样本不足/);
+    assert.equal(slotsD[2].dataset.cardStatus, "no-stats");
+    assert.equal(slotsD[2].querySelector(".mayhem-ao-wr-val").textContent, "—");
+    assert.equal(slotsD[2].querySelector(".mayhem-ao-stat-games").textContent, "120");
+    assert.doesNotMatch(slotsD[2].textContent, /样本不足|仅\s*\d+\s*场/);
     assert.equal(slotsD[3].dataset.cardStatus, "unknown");
     assert.match(slotsD[3].textContent, /未识别.*等待下一帧重试/);
     assert.equal(slotsD[3].querySelector(".mayhem-ao-chip").classList.contains("is-unknown"), true);
@@ -394,79 +433,68 @@ test("R325 W3 T14：高 DPI 首帧隐藏态回退优先结合 clientRectDip 推�
   }
 });
 
-test("R327 T32：「样本不足」醒目样式、! 图标与「仅 X 场」文案（含无场次），且加载中绝不误显", () => {
-  // 1. CSS 静态约束：字号 ≥14px（16px）、粗体、琥珀高对比（仅 rgb/rgba、零动画）。
-  const titleRule = overlayCSS.match(/\.mayhem-ao-low-sample-title\s*\{([^}]+)\}/);
-  assert.ok(titleRule, "缺少 .mayhem-ao-low-sample-title 样式规则");
-  const titleFontSize = titleRule[1].match(/font-size\s*:\s*(\d+)px/);
-  assert.ok(titleFontSize && Number(titleFontSize[1]) >= 14, `样本不足标题字号应 ≥14px，实际：${titleRule[1]}`);
-  assert.match(titleRule[1], /font-weight\s*:\s*(700|800|bold)/, "样本不足标题必须粗体");
-  assert.match(titleRule[1], /color\s*:\s*rgba?\(/, "样本不足标题必须使用 rgb/rgba 琥珀色");
+test("R328 T43：去掉 500 场门槛与「样本不足」文案/样式，有多少数据显示多少，无统计以「—」占位", () => {
+  // 1. 静态检查：CSS 与 JS 彻底删除样本不足规则、500 场门槛与相关文案。
+  assert.doesNotMatch(overlayCSS, /\.is-low-sample|\.mayhem-ao-low-sample-title|\.mayhem-ao-low-sample-games/, "CSS 不得残留样本不足样式规则");
+  assert.doesNotMatch(overlayJS, /MIN_SAMPLE_GAMES|样本不足|is-low-sample|mayhem-ao-low-sample/, "JS 不得残留 500 场门槛与样本不足文案");
 
-  const chipRule = overlayCSS.match(/\.mayhem-ao-chip\.is-low-sample\s*\{([^}]+)\}/);
-  assert.ok(chipRule, "缺少 .mayhem-ao-chip.is-low-sample 样式规则");
-  assert.match(chipRule[1], /border-color\s*:\s*rgba?\(/, "样本不足卡片必须设置琥珀边框");
-  assert.match(chipRule[1], /background\s*:\s*linear-gradient\([^)]*rgba?\(/, "样本不足卡片必须设置高对比背景");
-
-  const badgeRule = overlayCSS.match(/\.mayhem-ao-chip\.is-low-sample\s+\.mayhem-ao-tb-placeholder\s*\{([^}]+)\}/);
-  assert.ok(badgeRule, "缺少样本不足 ! 徽章高对比样式规则");
-  assert.match(badgeRule[1], /background\s*:\s*rgba?\(/);
-
-  // 2. DOM 渲染：有场次显示「!」+「样本不足」+「仅 X 场」，无场次不显示数字；绝无解释性文案；加载中绝不误显。
-  const h = createAugmentOverlayHarness();
+  // 2. DOM 渲染：有胜率哪怕场次 <500 且带样本不足字段也直接显示真实统计；无胜率以「—」占位且无说明文字。
+  const h = createAugmentOverlayHarness({ fakeClock: true });
   try {
     h.push(sampleInGameOverlayPayload({
       statsReady: true,
+      stylesReady: false,
       cards: [
-        { slot: 0, status: "ready", augmentId: 1056, games: 291 },
-        { slot: 1, status: "ready", augmentId: 1028, winRate: 0.52, games: 186 },
+        { slot: 0, status: "ready", augmentId: 1056, games: 291, lowSample: true },
+        { slot: 1, status: "ready", augmentId: 1028, tier: "A", winRate: 0.52, deltaWinRate: 0.014, pickRate: 0.045, stageRank: 12, stageTotal: 58, games: 186, lowSample: true, insufficientSample: true },
         { slot: 2, status: "ready", augmentId: 1347, games: 0 },
       ],
     }));
 
     const slots = [...h.stage.querySelectorAll("[data-overlay-slot]")];
     assert.equal(slots.length, 3);
+    assert.doesNotMatch(h.stage.textContent, /样本不足|仅\s*\d+\s*场|统计口径|免责|仅供参考/, "界面严禁出现样本不足与任何说明性文字");
+    assert.equal(h.stage.querySelector(".is-low-sample"), null);
 
-    // 槽 0：真实 291 场（<500）
-    assert.equal(slots[0].dataset.cardStatus, "low-sample");
-    assert.equal(slots[0].querySelector(".mayhem-ao-tb-placeholder").textContent, "!");
-    assert.equal(slots[0].querySelector(".mayhem-ao-low-sample-title").textContent, "样本不足");
-    assert.equal(slots[0].querySelector(".mayhem-ao-low-sample-games").textContent, "仅 291 场");
-    assert.equal(slots[0].textContent, "!样本不足仅 291 场", "不得包含任何多余解释性文字");
+    // 槽 0：无胜率但有 291 场，胜率以「—」占位、场次如实展示 291
+    assert.equal(slots[0].dataset.cardStatus, "no-stats");
+    assert.equal(slots[0].querySelector(".mayhem-ao-wr-val").textContent, "—");
+    assert.equal(slots[0].querySelector(".mayhem-ao-stat-pick").textContent, "—");
+    assert.equal(slots[0].querySelector(".mayhem-ao-stat-rank").textContent, "—");
+    assert.equal(slots[0].querySelector(".mayhem-ao-stat-games").textContent, "291");
 
-    // 槽 1：带 winRate 但 games=186 (<500) 同样判定为样本不足并显示「仅 186 场」
-    assert.equal(slots[1].dataset.cardStatus, "low-sample");
-    assert.equal(slots[1].querySelector(".mayhem-ao-tb-placeholder").textContent, "!");
-    assert.equal(slots[1].querySelector(".mayhem-ao-low-sample-title").textContent, "样本不足");
-    assert.equal(slots[1].querySelector(".mayhem-ao-low-sample-games").textContent, "仅 186 场");
+    // 槽 1：186 场（<500）但有胜率 52.0%，必须直接完整展示统计，且忽略 lowSample/insufficientSample 字段
+    assert.equal(slots[1].dataset.cardStatus, "ready");
+    assert.equal(slots[1].querySelector(".mayhem-ao-wr-val").textContent, "52.0%");
+    assert.match(slots[1].textContent, /52\.0%.*较均值 \+1\.4.*4\.5%.*#12\/58.*186/);
 
-    // 槽 2：无有效场次（games: 0），仅显示「!」与「样本不足」，不显示数字与「场」
-    assert.equal(slots[2].dataset.cardStatus, "low-sample");
-    assert.equal(slots[2].querySelector(".mayhem-ao-tb-placeholder").textContent, "!");
-    assert.equal(slots[2].querySelector(".mayhem-ao-low-sample-title").textContent, "样本不足");
-    assert.equal(slots[2].querySelector(".mayhem-ao-low-sample-games"), null, "无场次时不得渲染场次数字");
-    assert.equal(slots[2].textContent, "!样本不足", "无场次时只显示 ! 与样本不足，不得加解释性文字");
+    // 槽 2：彻底无统计数据（games: 0、无 winRate），各项指标统一以「—」占位
+    assert.equal(slots[2].dataset.cardStatus, "no-stats");
+    assert.equal(slots[2].querySelector(".mayhem-ao-wr-val").textContent, "—");
+    assert.equal(slots[2].querySelector(".mayhem-ao-stat-games").textContent, "—");
 
-    // 槽缺失 games 字段（undefined）同样不显示数字；异常脏数据（games >= 500 但缺 winRate）绝不误显「仅 800 场」
+    // 边界：极小样本（12 场、499 场）带胜率均正常显示；缺失 games 与无 winRate 时全为「—」
     h.push(sampleInGameOverlayPayload({
       statsReady: true,
       cards: [
         { slot: 0, status: "ready", augmentId: 1347 },
-        { slot: 1, status: "ready", augmentId: 1348, games: 499 },
-        { slot: 2, status: "ready", augmentId: 1349, games: 800 },
+        { slot: 1, status: "ready", augmentId: 1348, winRate: 0.612, games: 12 },
+        { slot: 2, status: "ready", augmentId: 1349, winRate: 0.495, games: 499 },
       ],
     }));
     const edgeSlots = [...h.stage.querySelectorAll("[data-overlay-slot]")];
-    assert.equal(edgeSlots[0].dataset.cardStatus, "low-sample");
-    assert.equal(edgeSlots[0].querySelector(".mayhem-ao-low-sample-games"), null);
-    assert.equal(edgeSlots[0].textContent, "!样本不足");
-    assert.equal(edgeSlots[1].dataset.cardStatus, "low-sample");
-    assert.equal(edgeSlots[1].querySelector(".mayhem-ao-low-sample-games").textContent, "仅 499 场");
-    assert.equal(edgeSlots[2].dataset.cardStatus, "low-sample");
-    assert.equal(edgeSlots[2].querySelector(".mayhem-ao-low-sample-games"), null, "games >= MIN_SAMPLE_GAMES 时不得显示「仅 X 场」");
-    assert.equal(edgeSlots[2].textContent, "!样本不足");
+    assert.equal(edgeSlots[0].dataset.cardStatus, "no-stats");
+    assert.equal(edgeSlots[0].querySelector(".mayhem-ao-wr-val").textContent, "—");
+    assert.equal(edgeSlots[0].querySelector(".mayhem-ao-stat-games").textContent, "—");
+    assert.equal(edgeSlots[1].dataset.cardStatus, "ready");
+    assert.equal(edgeSlots[1].querySelector(".mayhem-ao-wr-val").textContent, "61.2%");
+    assert.equal(edgeSlots[1].querySelector(".mayhem-ao-stat-games").textContent, "12");
+    assert.equal(edgeSlots[2].dataset.cardStatus, "ready");
+    assert.equal(edgeSlots[2].querySelector(".mayhem-ao-wr-val").textContent, "49.5%");
+    assert.equal(edgeSlots[2].querySelector(".mayhem-ao-stat-games").textContent, "499");
+    assert.doesNotMatch(h.stage.textContent, /样本不足|仅\s*\d+\s*场/);
 
-    // 3. 数据未就绪 / 识别中（加载中状态）绝不能误显成「样本不足」
+    // 3. 数据未就绪 / 识别中（加载中状态）仍显示骨架屏，不误显无数据占位
     h.push(sampleInGameOverlayPayload({
       statsReady: false,
       stylesReady: false,
@@ -480,8 +508,182 @@ test("R327 T32：「样本不足」醒目样式、! 图标与「仅 X 场」文�
     assert.equal(loadingSlots[0].dataset.cardStatus, "loading");
     assert.equal(loadingSlots[1].dataset.cardStatus, "pending-stats");
     assert.equal(loadingSlots[2].dataset.cardStatus, "pending-stats");
-    assert.doesNotMatch(h.stage.textContent, /样本不足|仅\s*\d+\s*场/, "加载中状态严禁误显样本不足");
-    assert.equal(h.stage.querySelector(".is-low-sample"), null);
+    assert.doesNotMatch(h.stage.textContent, /样本不足|仅\s*\d+\s*场/);
+  } finally {
+    h.close();
+  }
+});
+
+test("R328 T43：前端增量更新（相同 payload 不动 DOM、单槽变化只改该槽）", () => {
+  const h = createAugmentOverlayHarness({ fakeClock: true });
+  try {
+    const base_payload = sampleInGameOverlayPayload();
+    h.push(base_payload);
+
+    const band_before = h.stage.querySelector("[data-overlay-band]");
+    const slots_before = [...h.stage.querySelectorAll("[data-overlay-slot]")];
+    const chips_before = slots_before.map((el) => el.querySelector(".mayhem-ao-chip"));
+    const imgs_before = slots_before.map((el) => el.querySelector("img"));
+
+    const records = [];
+    const observer = new h.w.MutationObserver((list) => records.push(...list));
+    observer.observe(h.stage, { subtree: true, childList: true, attributes: true, characterData: true });
+
+    // 1. 推送完全相同的深拷贝 payload（含可忽略的样本不足标记字段）：零 DOM 变更、节点引用完全不变。
+    const dup_payload = JSON.parse(JSON.stringify(base_payload));
+    dup_payload.cards[0].lowSample = true;
+    h.push(dup_payload);
+    records.push(...observer.takeRecords());
+    assert.equal(records.length, 0, `相同 payload 不得触发任何 DOM 变更，实际变更数=${records.length}`);
+    assert.equal(h.stage.querySelector("[data-overlay-band]"), band_before, "band 容器节点必须复用");
+    const slots_after_dup = [...h.stage.querySelectorAll("[data-overlay-slot]")];
+    for (let i = 0; i < 3; i += 1) {
+      assert.equal(slots_after_dup[i], slots_before[i], `槽 ${i} 容器节点必须保持同一引用`);
+      assert.equal(slots_after_dup[i].querySelector(".mayhem-ao-chip"), chips_before[i], `槽 ${i} 卡片节点不得重建`);
+      assert.equal(slots_after_dup[i].querySelector("img"), imgs_before[i], `槽 ${i} 图标节点不得重建`);
+    }
+
+    // 2. 仅槽 1 发生变化：只更新槽 1，band、槽 0、槽 2 的 DOM 节点和子树纹丝不动。
+    const single_slot_payload = JSON.parse(JSON.stringify(base_payload));
+    single_slot_payload.cards[1] = {
+      ...single_slot_payload.cards[1],
+      augmentId: 1099,
+      tier: "S",
+      winRate: 0.541,
+      deltaWinRate: 0.005,
+      games: 7100,
+    };
+    h.push(single_slot_payload);
+    const single_mutations = observer.takeRecords();
+    assert.ok(single_mutations.length > 0, "变化的槽 1 必须执行 DOM 更新");
+    assert.equal(h.stage.querySelector("[data-overlay-band]"), band_before, "单槽更新不得重建 band");
+    const slots_after_patch = [...h.stage.querySelectorAll("[data-overlay-slot]")];
+    assert.equal(slots_after_patch[0], slots_before[0]);
+    assert.equal(slots_after_patch[0].querySelector(".mayhem-ao-chip"), chips_before[0], "未变槽 0 卡片不得重绘");
+    assert.equal(slots_after_patch[0].querySelector("img"), imgs_before[0], "未变槽 0 图标不得重绘");
+    assert.equal(slots_after_patch[2], slots_before[2]);
+    assert.equal(slots_after_patch[2].querySelector(".mayhem-ao-chip"), chips_before[2], "未变槽 2 卡片不得重绘");
+    assert.equal(slots_after_patch[2].querySelector("img"), imgs_before[2], "未变槽 2 图标不得重绘");
+    assert.equal(slots_after_patch[1].dataset.augmentId, "1099");
+    assert.match(slots_after_patch[1].textContent, /54\.1%/);
+    for (const mutation of single_mutations) {
+      assert.equal(
+        slots_before[1] === mutation.target || slots_before[1].contains(mutation.target),
+        true,
+        `单槽变更不得波及未变槽，意外变更目标=${mutation.target?.outerHTML || mutation.target?.nodeName}`,
+      );
+    }
+
+    observer.disconnect();
+  } finally {
+    h.close();
+  }
+});
+
+test("R328 T43：短暂中间态抑制（≤300ms 恢复零闪烁、>300ms 提交真实状态、新卡瞬切与跨轮/隐藏清理）", () => {
+  const h = createAugmentOverlayHarness({ fakeClock: true });
+  try {
+    const base_payload = sampleInGameOverlayPayload();
+    h.push(base_payload);
+
+    const observer = new h.w.MutationObserver(() => {});
+    observer.observe(h.stage, { subtree: true, childList: true, attributes: true, characterData: true });
+
+    // 场景 A：悬停抖动使槽 1 瞬变 loading -> unknown，并伴随 D9 将槽 0 推荐临时撤掉，但在 280ms 内恢复为同一结果。
+    const hover_loading = JSON.parse(JSON.stringify(base_payload));
+    hover_loading.cards[0].recommended = false;
+    hover_loading.cards[1] = { slot: 1, status: "loading", augmentId: 0 };
+    h.push(hover_loading);
+    assert.equal(observer.takeRecords().length, 0, "刚跌入 loading 时应抑制闪烁，零 DOM 变更");
+    assert.equal(h.stage.querySelectorAll("[data-overlay-slot]")[1].dataset.cardStatus, "ready");
+    assert.ok(h.stage.querySelectorAll("[data-overlay-slot]")[0].querySelector("[data-overlay-recommended]"), "抑制期连带保住推荐角标防闪烁");
+
+    // 180ms 时再推一次 unknown，不得顺延计时器且仍零变更。
+    h.advance(180);
+    const hover_unknown = JSON.parse(JSON.stringify(hover_loading));
+    hover_unknown.cards[1] = { slot: 1, status: "unknown", augmentId: 0 };
+    h.push(hover_unknown);
+    assert.equal(observer.takeRecords().length, 0, "280ms 内切换 unknown 仍应被抑制");
+
+    // 280ms 恢复为同一结果：取消定时器，全程零 DOM 变更，再推进 500ms 亦无回退。
+    h.advance(100);
+    h.push(JSON.parse(JSON.stringify(base_payload)));
+    assert.equal(observer.takeRecords().length, 0, "≤300ms 恢复原卡全程应零 DOM 变更");
+    assert.equal(h.pendingTimerCount(), 0, "恢复后必须取消抑制定时器");
+    h.advance(500);
+    assert.equal(observer.takeRecords().length, 0);
+    assert.equal(h.stage.querySelectorAll("[data-overlay-slot]")[1].dataset.cardStatus, "ready");
+
+    // 场景 B：持续超过 300ms 未恢复（真重随慢加载或真遮挡），且中途每 100ms 收到帧绝不无限顺延。
+    h.push(hover_loading);
+    h.advance(100);
+    h.push(hover_loading);
+    h.advance(199);
+    assert.equal(h.stage.querySelectorAll("[data-overlay-slot]")[1].dataset.cardStatus, "ready", "299ms 仍处于抑制窗内");
+    h.advance(1); // 满 300ms
+    const slots_expired = [...h.stage.querySelectorAll("[data-overlay-slot]")];
+    assert.equal(slots_expired[1].dataset.cardStatus, "loading", "满 300ms 后必须提交真实 loading 中间态");
+    assert.equal(slots_expired[0].querySelector("[data-overlay-recommended]"), null, "满 300ms 后同步应用最新 D9 推荐状态");
+    assert.equal(h.pendingTimerCount(), 0);
+    observer.takeRecords();
+
+    // 场景 C：在 ≤300ms 抑制期内快速重随出新卡（augmentId 变化），立刻切到新卡无需干等满 300ms。
+    h.push(JSON.parse(JSON.stringify(base_payload)));
+    observer.takeRecords();
+    h.push(hover_loading);
+    h.advance(120);
+    const rerolled_new = JSON.parse(JSON.stringify(base_payload));
+    rerolled_new.cards[1] = {
+      slot: 1,
+      status: "ready",
+      augmentId: 1999,
+      tier: "OP",
+      winRate: 0.588,
+      deltaWinRate: 0.052,
+      pickRate: 0.141,
+      stageRank: 1,
+      stageTotal: 58,
+      games: 4200,
+      recommended: true,
+    };
+    rerolled_new.cards[0].recommended = false;
+    h.push(rerolled_new);
+    assert.equal(h.pendingTimerCount(), 0, "新卡到达应立即取消抑制定时器");
+    const slots_rerolled = [...h.stage.querySelectorAll("[data-overlay-slot]")];
+    assert.equal(slots_rerolled[1].dataset.augmentId, "1999");
+    assert.match(slots_rerolled[1].textContent, /58\.8%/);
+    assert.ok(slots_rerolled[1].querySelector("[data-overlay-recommended]"));
+    assert.equal(slots_rerolled[0].querySelector("[data-overlay-recommended]"), null);
+
+    // 场景 D：抑制期内发生跨轮切换或 visible:false，立刻清理定时器且不跨轮残留旧卡。
+    const hold_again = JSON.parse(JSON.stringify(rerolled_new));
+    hold_again.cards[2] = { slot: 2, status: "unknown", augmentId: 0 };
+    h.push(hold_again);
+    assert.equal(h.pendingTimerCount(), 1);
+    h.push(sampleInGameOverlayPayload({
+      round: 3,
+      cards: [
+        { slot: 0, status: "loading", augmentId: 0 },
+        { slot: 1, status: "loading", augmentId: 0 },
+        { slot: 2, status: "loading", augmentId: 0 },
+      ],
+    }));
+    assert.equal(h.pendingTimerCount(), 0, "跨轮切换必须立即清空上一轮抑制定时器");
+    assert.equal(h.stage.querySelectorAll("[data-overlay-slot]")[2].dataset.cardStatus, "loading", "跨轮时不得沿用旧轮卡片");
+
+    // 抑制期内收到 visible:false 必须清掉定时器，推进 500ms 后绝不幽灵回显。
+    h.push(sampleInGameOverlayPayload({ round: 3 }));
+    const r3_drop = sampleInGameOverlayPayload({ round: 3 });
+    r3_drop.cards[0] = { slot: 0, status: "loading", augmentId: 0 };
+    h.push(r3_drop);
+    assert.equal(h.pendingTimerCount(), 1);
+    h.push({ type: "in-game", visible: false });
+    assert.equal(h.pendingTimerCount(), 0);
+    assert.equal(h.stage.hidden, true);
+    h.advance(500);
+    assert.equal(h.stage.hidden, true, "隐藏后定时器不得回显旧舞台");
+
+    observer.disconnect();
   } finally {
     h.close();
   }

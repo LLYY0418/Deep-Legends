@@ -6,8 +6,9 @@
 // - 按消息 type 管理两个透明、无边框、置顶、不抢焦点、点击穿透、不进任务栏的叠加窗：
 //   champ-select（选人客户端叠加）与 in-game（局内海克斯卡片正上方安全带）；
 // - 首次收到合法 visible:true 时按需创建窗口，叠加页未就绪（加载中/4xx/5xx/失败）时不显示；
-// - 平时 hide() 释放 DWM 合成压力，destroy:true 或离局/关主窗/更新/退出时彻底 destroy()；
-// - SSE 断线指数退避重连，最新态覆盖，无任何常驻轮询。
+// - 窗口以 thickFrame:false + opacity:0 + 全透明背景创建，首次 showInactive 后软隐藏改走 setOpacity(0)
+//   并清空渲染页旧数据，再次出现直接 setOpacity(1) 瞬显（绕过 Windows DWM 淡入动画）；离局/退出时彻底 destroy()；
+// - SSE 断线指数退避重连，最新态覆盖，发送前 JSON diff 去重，无任何常驻轮询。
 
 const http = require("node:http");
 const https = require("node:https");
@@ -566,6 +567,21 @@ function safely_destroy_stream(stream, owned_listeners = []) {
   stream.destroy?.();
 }
 
+// 将准备发送给渲染页的载荷序列化为去重键，失败时返回空串以退回保守发送。
+function serialize_payload_key(payload) {
+  if (!payload || typeof payload !== "object") return "";
+  try {
+    return JSON.stringify(payload);
+  } catch (_) {
+    return "";
+  }
+}
+
+// 判断窗口是否支持 setOpacity，以决定采用无 DWM 淡入的 opacity 显隐还是降级 hide/showInactive。
+function supports_opacity_toggle(win) {
+  return typeof win?.setOpacity === "function";
+}
+
 // 统计流分片字节数，兼容 Buffer、字符串及测试桩对象。
 function measure_chunk_bytes(chunk) {
   if (typeof chunk === "string") return Buffer.byteLength(chunk, "utf8");
@@ -632,9 +648,12 @@ function create_mayhem_overlay_controller({
       window: null,
       state: "idle", // idle | loading | ready | failed
       visible_desired: false,
+      presented: false,
+      opacity: 0,
       latest_payload: null,
       latest_bounds: null,
       last_applied_bounds: null,
+      last_sent_payload_key: "",
       dpi_scale: 0,
       load_token: 0,
       failed_at: 0,
@@ -747,19 +766,33 @@ function create_mayhem_overlay_controller({
     const slot = slots[target];
     if (!slot) return;
     slot.visible_desired = false;
-    // 无论窗口是否已就绪，软隐藏都先清空待发帧缓存，防止未就绪期残留旧帧。
+    const was_presented = slot.presented;
+    slot.presented = false;
+    // 无论窗口是否已就绪，软隐藏都先清空待发帧缓存与去重键，防止未就绪期或再次出现时残留旧帧。
     const had_payload = slot.latest_payload !== null;
     slot.latest_payload = null;
+    slot.last_sent_payload_key = "";
     const win = slot.window;
     if (!win || win.isDestroyed?.()) {
       if (win) slot.window = null;
+      slot.opacity = 0;
       return;
     }
-    // 软隐藏时同步通知已就绪渲染页清空旧卡片，避免下次 showInactive() 瞬间闪出上轮旧数据。
+    const use_opacity = supports_opacity_toggle(win);
+    if (use_opacity) {
+      // 先瞬时将透明度置 0（0ms 瞬隐，不触发 Windows DWM hide/showInactive 过渡淡入），再通知页面清空旧卡片。
+      if (was_presented || slot.opacity !== 0) {
+        win.setOpacity(0);
+        slot.opacity = 0;
+      }
+    }
+    // 软隐藏时同步通知已就绪渲染页清空旧卡片，避免下次显示瞬间闪出上轮旧数据。
     if (slot.state === "ready" && had_payload) {
       win.webContents?.send?.(OVERLAY_UPDATE_CHANNEL, { type: "hide", target, destroy: false });
     }
-    win.hide?.();
+    if (!use_opacity) {
+      win.hide?.();
+    }
   }
 
   function hide_all_windows() {
@@ -773,9 +806,12 @@ function create_mayhem_overlay_controller({
     if (!slot) return;
     slot.load_token += 1;
     slot.visible_desired = false;
+    slot.presented = false;
+    slot.opacity = 0;
     slot.latest_payload = null;
     slot.latest_bounds = null;
     slot.last_applied_bounds = null;
+    slot.last_sent_payload_key = "";
     slot.dpi_scale = 0;
     const win = slot.window;
     slot.window = null;
@@ -843,19 +879,57 @@ function create_mayhem_overlay_controller({
   function present_ready_slot(slot) {
     const win = slot.window;
     if (disposed || !win || win.isDestroyed?.() || slot.state !== "ready") return;
+    const use_opacity = supports_opacity_toggle(win);
     if (!slot.visible_desired || !slot.latest_bounds) {
-      if (win.isVisible?.()) win.hide?.();
+      const was_presented = slot.presented;
+      slot.presented = false;
+      slot.last_sent_payload_key = "";
+      if (use_opacity) {
+        if (was_presented || slot.opacity !== 0) {
+          win.setOpacity(0);
+          slot.opacity = 0;
+        }
+      } else if (win.isVisible?.()) {
+        win.hide?.();
+      }
       return;
     }
-    apply_window_bounds(slot, slot.latest_bounds);
-    if (slot.latest_payload !== null) {
-      win.webContents?.send?.(OVERLAY_UPDATE_CHANNEL, build_renderer_payload(slot));
+
+    const need_present = !slot.presented;
+    const already_native_visible = Boolean(win.isVisible?.());
+
+    // 从隐藏进入显示前先确保不透明度为 0，完成定位与内容推送后再瞬时置 1，避免闪烁旧内容或旧位置。
+    if (need_present && use_opacity && (!already_native_visible || slot.opacity !== 0)) {
+      win.setOpacity(0);
+      slot.opacity = 0;
     }
-    const already_visible = Boolean(win.isVisible?.());
-    if (!already_visible) {
+
+    apply_window_bounds(slot, slot.latest_bounds);
+
+    if (slot.latest_payload !== null) {
+      const renderer_payload = build_renderer_payload(slot);
+      const payload_key = serialize_payload_key(renderer_payload);
+      if (need_present || !payload_key || payload_key !== slot.last_sent_payload_key) {
+        win.webContents?.send?.(OVERLAY_UPDATE_CHANNEL, renderer_payload);
+        slot.last_sent_payload_key = payload_key;
+      }
+    }
+
+    if (need_present) {
       win.setAlwaysOnTop?.(true, "screen-saver");
       win.setIgnoreMouseEvents?.(true);
-      win.showInactive?.();
+      if (!already_native_visible) {
+        // 首次显示配合 thickFrame:false + opacity:0 调用 showInactive，不抢焦点且禁用 DWM 淡入过渡。
+        win.showInactive?.();
+      } else {
+        // 软隐藏后窗口句柄保持常驻，仅提层并 setOpacity(1) 瞬显，避免再次触发 Windows DWM ShowWindow 淡入。
+        win.moveTop?.();
+      }
+      if (use_opacity) {
+        win.setOpacity(1);
+        slot.opacity = 1;
+      }
+      slot.presented = true;
     }
   }
 
@@ -866,6 +940,9 @@ function create_mayhem_overlay_controller({
 
     const load_token = ++slot.load_token;
     slot.state = "loading";
+    slot.presented = false;
+    slot.opacity = 0;
+    slot.last_sent_payload_key = "";
     slot.last_applied_bounds = is_placeholder ? null : { ...bounds };
 
     const win = new BrowserWindow({
@@ -874,6 +951,9 @@ function create_mayhem_overlay_controller({
       width: bounds.width,
       height: bounds.height,
       show: false,
+      opacity: 0,
+      thickFrame: false,
+      backgroundColor: "#00000000",
       frame: false,
       transparent: true,
       resizable: false,
@@ -926,6 +1006,9 @@ function create_mayhem_overlay_controller({
     win.on?.("closed", () => {
       if (slot.window === win) {
         slot.window = null;
+        slot.presented = false;
+        slot.opacity = 0;
+        slot.last_sent_payload_key = "";
         slot.last_applied_bounds = null;
         if (slot.state !== "failed") slot.state = "idle";
       }
