@@ -6,8 +6,9 @@
 // - 按消息 type 管理两个透明、无边框、置顶、不抢焦点、点击穿透、不进任务栏的叠加窗：
 //   champ-select（选人客户端叠加）与 in-game（局内海克斯卡片正上方安全带）；
 // - 首次收到合法 visible:true 时按需创建窗口，叠加页未就绪（加载中/4xx/5xx/失败）时不显示；
-// - 窗口以 thickFrame:false + opacity:0 + 全透明背景创建，首次 showInactive 后软隐藏改走 setOpacity(0)
-//   并清空渲染页旧数据，再次出现直接 setOpacity(1) 瞬显（绕过 Windows DWM 淡入动画）；离局/退出时彻底 destroy()；
+// - 全路径保留 thickFrame:false 与全透明背景；仅局内三选一叠加窗且硬件加速与 GPU 合成可用时采用
+//   opacity:0 ↔ 1 软隐藏与 moveTop 瞬显（绕过 Windows DWM 淡入动画）；选人阶段、切后台、SSE 断线、
+//   禁用硬件加速或无法确认 GPU 合成时维持真正 hide()/showInactive()；离局/退出时彻底 destroy()；
 // - SSE 断线指数退避重连，最新态覆盖，发送前 JSON diff 去重，无任何常驻轮询。
 
 const http = require("node:http");
@@ -577,9 +578,31 @@ function serialize_payload_key(payload) {
   }
 }
 
-// 判断窗口是否支持 setOpacity，以决定采用无 DWM 淡入的 opacity 显隐还是降级 hide/showInactive。
+// 判断窗口是否支持 setOpacity，以决定是否具备 opacity 软显隐能力。
 function supports_opacity_toggle(win) {
   return typeof win?.setOpacity === "function";
+}
+
+// 判断 GPU 特性状态是否明确确认启用硬件合成；软渲染、禁用、缺字段或未知状态均按不可确认处理。
+function is_gpu_compositing_confirmed(gpu_status) {
+  if (!gpu_status || typeof gpu_status !== "object") return false;
+  const raw = typeof gpu_status.gpu_compositing === "string"
+    ? gpu_status.gpu_compositing.trim().toLowerCase()
+    : "";
+  return raw === "enabled" || raw === "enabled_on" || raw === "enabled_force";
+}
+
+// 在 Electron 运行时读取 app.getGPUFeatureStatus()；非 Electron 环境返回 undefined 表示未提供运行时探测源。
+function read_electron_gpu_feature_status(log) {
+  if (!process?.versions?.electron) return undefined;
+  try {
+    const electron_mod = require("electron");
+    if (typeof electron_mod?.app?.getGPUFeatureStatus !== "function") return null;
+    return electron_mod.app.getGPUFeatureStatus();
+  } catch (error) {
+    log?.(`读取 Electron GPU 合成状态失败，局内叠加窗将回退 hide/showInactive（${error?.message || "unknown"}）。`);
+    return null;
+  }
 }
 
 // 统计流分片字节数，兼容 Buffer、字符串及测试桩对象。
@@ -597,6 +620,7 @@ function create_mayhem_overlay_controller({
   https: https_client = https,
   isPackaged = false,
   hardwareAccelerationDisabled = false,
+  getGpuFeatureStatus,
   getBackendReady,
   pagePaths = OVERLAY_PAGE_PATHS,
   streamPath = OVERLAY_STREAM_PATH,
@@ -649,7 +673,8 @@ function create_mayhem_overlay_controller({
       state: "idle", // idle | loading | ready | failed
       visible_desired: false,
       presented: false,
-      opacity: 0,
+      opacity_mode: false,
+      opacity: 1,
       latest_payload: null,
       latest_bounds: null,
       last_applied_bounds: null,
@@ -658,6 +683,32 @@ function create_mayhem_overlay_controller({
       load_token: 0,
       failed_at: 0,
     };
+  }
+
+  // 判断当前运行环境是否明确启用 GPU 合成：禁用硬件加速或无法确认 GPU 合成时一律回退 hide/showInactive，
+  // 避免 Windows 软渲染透明窗（UpdateLayeredWindow）与 SetLayeredWindowAttributes 冲突导致不可见/黑框。
+  function resolve_gpu_compositing_confirmed() {
+    if (hardwareAccelerationDisabled) return false;
+    if (typeof getGpuFeatureStatus === "function") {
+      try {
+        return is_gpu_compositing_confirmed(getGpuFeatureStatus());
+      } catch (error) {
+        log?.(`读取 GPU 合成状态异常，局内叠加窗将回退 hide/showInactive（${error?.message || "unknown"}）。`);
+        return false;
+      }
+    }
+    const electron_status = read_electron_gpu_feature_status(log);
+    if (electron_status === undefined) return true;
+    return is_gpu_compositing_confirmed(electron_status);
+  }
+
+  // opacity 软隐藏仅用于局内三选一叠加窗且确认启用 GPU 合成；选人阶段及软渲染环境一律走 hide/showInactive。
+  function can_use_opacity_for_target(target) {
+    return target === TARGET_IN_GAME && resolve_gpu_compositing_confirmed();
+  }
+
+  function should_use_opacity_window(slot, win) {
+    return Boolean(slot?.opacity_mode) && supports_opacity_toggle(win);
   }
 
   function clear_timers() {
@@ -762,42 +813,43 @@ function create_mayhem_overlay_controller({
     destroy_draining_streams();
   }
 
-  function hide_slot(target) {
+  function hide_slot(target, { force_native_hide = false } = {}) {
     const slot = slots[target];
     if (!slot) return;
     slot.visible_desired = false;
     const was_presented = slot.presented;
     slot.presented = false;
-    // 无论窗口是否已就绪，软隐藏都先清空待发帧缓存与去重键，防止未就绪期或再次出现时残留旧帧。
+    // 无论窗口是否已就绪，隐藏都先清空待发帧缓存与去重键，防止未就绪期或再次出现时残留旧帧。
     const had_payload = slot.latest_payload !== null;
     slot.latest_payload = null;
     slot.last_sent_payload_key = "";
     const win = slot.window;
     if (!win || win.isDestroyed?.()) {
       if (win) slot.window = null;
-      slot.opacity = 0;
+      slot.opacity = slot.opacity_mode ? 0 : 1;
       return;
     }
-    const use_opacity = supports_opacity_toggle(win);
-    if (use_opacity) {
-      // 先瞬时将透明度置 0（0ms 瞬隐，不触发 Windows DWM hide/showInactive 过渡淡入），再通知页面清空旧卡片。
-      if (was_presented || slot.opacity !== 0) {
-        win.setOpacity(0);
-        slot.opacity = 0;
-      }
+    const use_opacity = should_use_opacity_window(slot, win);
+    // 仅局内三选一正常收起使用 opacity 软隐藏；选人阶段、切后台、SSE 断线、全局隐藏或降级模式必须真正调用 win.hide()。
+    const soft_hide_with_opacity = use_opacity && !force_native_hide;
+    if (use_opacity && (was_presented || slot.opacity !== 0)) {
+      // 先瞬时将透明度置 0（0ms 瞬隐，防旧卡残影与 DWM 过渡动画），再通知页面清空旧卡片。
+      win.setOpacity(0);
+      slot.opacity = 0;
     }
-    // 软隐藏时同步通知已就绪渲染页清空旧卡片，避免下次显示瞬间闪出上轮旧数据。
+    // 隐藏时同步通知已就绪渲染页清空旧卡片，避免下次显示瞬间闪出上轮旧数据。
     if (slot.state === "ready" && had_payload) {
       win.webContents?.send?.(OVERLAY_UPDATE_CHANNEL, { type: "hide", target, destroy: false });
     }
-    if (!use_opacity) {
+    if (!soft_hide_with_opacity && win.isVisible?.() !== false) {
       win.hide?.();
     }
   }
 
   function hide_all_windows() {
     for (const target of VALID_TARGETS) {
-      hide_slot(target);
+      // 后端断连期间强制真正隐藏全部叠加窗，避免透明顶层 HWND 残留在游戏或客户端上方。
+      hide_slot(target, { force_native_hide: true });
     }
   }
 
@@ -807,7 +859,8 @@ function create_mayhem_overlay_controller({
     slot.load_token += 1;
     slot.visible_desired = false;
     slot.presented = false;
-    slot.opacity = 0;
+    slot.opacity_mode = false;
+    slot.opacity = 1;
     slot.latest_payload = null;
     slot.latest_bounds = null;
     slot.last_applied_bounds = null;
@@ -879,17 +932,16 @@ function create_mayhem_overlay_controller({
   function present_ready_slot(slot) {
     const win = slot.window;
     if (disposed || !win || win.isDestroyed?.() || slot.state !== "ready") return;
-    const use_opacity = supports_opacity_toggle(win);
+    const use_opacity = should_use_opacity_window(slot, win);
     if (!slot.visible_desired || !slot.latest_bounds) {
       const was_presented = slot.presented;
       slot.presented = false;
       slot.last_sent_payload_key = "";
-      if (use_opacity) {
-        if (was_presented || slot.opacity !== 0) {
-          win.setOpacity(0);
-          slot.opacity = 0;
-        }
-      } else if (win.isVisible?.()) {
+      if (use_opacity && (was_presented || slot.opacity !== 0)) {
+        win.setOpacity(0);
+        slot.opacity = 0;
+      }
+      if ((!use_opacity || !slot.latest_bounds) && win.isVisible?.()) {
         win.hide?.();
       }
       return;
@@ -939,19 +991,20 @@ function create_mayhem_overlay_controller({
     if (!bounds) return;
 
     const load_token = ++slot.load_token;
+    const enable_opacity_mode = can_use_opacity_for_target(slot.target);
     slot.state = "loading";
     slot.presented = false;
-    slot.opacity = 0;
+    slot.opacity_mode = enable_opacity_mode;
+    slot.opacity = enable_opacity_mode ? 0 : 1;
     slot.last_sent_payload_key = "";
     slot.last_applied_bounds = is_placeholder ? null : { ...bounds };
 
-    const win = new BrowserWindow({
+    const window_options = {
       x: bounds.x,
       y: bounds.y,
       width: bounds.width,
       height: bounds.height,
       show: false,
-      opacity: 0,
       thickFrame: false,
       backgroundColor: "#00000000",
       frame: false,
@@ -975,7 +1028,13 @@ function create_mayhem_overlay_controller({
         spellcheck: false,
         preload: preloadPath,
       },
-    });
+    };
+    // 仅在启用 opacity 软隐藏（局内三选一且确认 GPU 合成）时传入 opacity:0；
+    // 软渲染/禁用硬件加速及选人阶段不传 opacity，防止 Windows 触发 SetLayeredWindowAttributes 与 UpdateLayeredWindow 冲突。
+    if (enable_opacity_mode) {
+      window_options.opacity = 0;
+    }
+    const win = new BrowserWindow(window_options);
     slot.window = win;
 
     win.setAlwaysOnTop?.(true, "screen-saver");
@@ -1007,7 +1066,8 @@ function create_mayhem_overlay_controller({
       if (slot.window === win) {
         slot.window = null;
         slot.presented = false;
-        slot.opacity = 0;
+        slot.opacity_mode = false;
+        slot.opacity = 1;
         slot.last_sent_payload_key = "";
         slot.last_applied_bounds = null;
         if (slot.state !== "failed") slot.state = "idle";
@@ -1134,13 +1194,14 @@ function create_mayhem_overlay_controller({
     // 选人与局内叠加窗均兼容 foreground:false 隐藏语义（缺省 foreground 视为前台可见）。
     const should_show = payload.visible === true && payload.foreground !== false;
     if (!should_show) {
-      hide_slot(target);
+      // 游戏/客户端切后台（foreground:false）时强制真正隐藏原生窗口，避免后台常驻顶层窗口。
+      hide_slot(target, { force_native_hide: payload.foreground === false });
       return;
     }
 
     const bounds = compute_overlay_bounds(target, payload, screen, slot.dpi_scale);
     if (!bounds) {
-      hide_slot(target);
+      hide_slot(target, { force_native_hide: true });
       return;
     }
     remember_slot_dpi_scale(slot, payload, bounds);
@@ -1184,9 +1245,10 @@ function create_mayhem_overlay_controller({
     }
     if (message.type === "hide") {
       const targets = resolve_hide_targets(message.target);
+      const is_global_hide = message.target === undefined || message.target === null || message.target === "" || message.target === "all";
       for (const target of targets) {
         if (message.destroy === true) destroy_slot(target);
-        else hide_slot(target);
+        else hide_slot(target, { force_native_hide: is_global_hide });
       }
     }
   }

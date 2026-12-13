@@ -49,7 +49,7 @@ function create_fake_browser_window_factory({ on_load_url, with_opacity = true }
         height: options.height,
       };
       this.visible = options.show !== false;
-      this.opacity = options.opacity !== undefined ? options.opacity : 1;
+      this.opacity = with_opacity && options.opacity !== undefined ? options.opacity : 1;
       this.destroyed = false;
       this.actions = [];
       this.sent = [];
@@ -631,18 +631,19 @@ test("假 SSE 端到端：鉴权头、跨分片解析、断线指数退避重连
   active_streams[0].end();
   sse_server.destroy_sockets();
 
-  await waitFor(() => !is_window_shown(instances[0]), {
+  await waitFor(() => instances[0].visible === false, {
     label: "等待断线后叠加窗立即隐藏",
     idleMs: 3000,
     hardMs: 10000,
     progress: () => ({ visible: instances[0]?.visible, opacity: instances[0]?.opacity, connections: connection_count }),
   });
-  await waitFor(() => connection_count === 4 && is_window_shown(instances[0]) && instances[0].sent.at(-1).payload.seq === 99, {
+  await waitFor(() => connection_count === 4 && instances[0].visible === true && instances[0].sent.at(-1).payload.seq === 99, {
     label: "等待指数退避重连成功并应用最新态覆盖",
     idleMs: 3000,
     hardMs: 10000,
     progress: () => ({ connections: connection_count, visible: instances[0]?.visible, opacity: instances[0]?.opacity, seq: instances[0]?.sent.at(-1)?.payload?.seq }),
   });
+  assert.equal(instances[0].actions.some(([name]) => name === "setOpacity"), false, "选人阶段窗口不得使用 setOpacity");
 
   assert.deepEqual(reconnect_delays.slice(0, 3), [25, 50, 100], `指数退避序列应递增封顶，实际：${JSON.stringify(reconnect_delays)}`);
   assert.equal(instances.length, 1, "重连恢复应复用窗口实例");
@@ -1146,8 +1147,10 @@ test("T12-6：重连日志对持续 404/403 去重降频且支持恢复汇报，
     foreground: false,
     gameRect: { x: 0, y: 0, w: 1920, h: 1080 },
   });
-  assert.equal(is_window_shown(instances[0]), false, "局内切后台 foreground:false 时应隐藏叠加窗");
+  assert.equal(instances[0].visible, false, "局内切后台 foreground:false 时必须真正 hide 叠加窗");
+  assert.equal(is_window_shown(instances[0]), false);
   assert.equal(instances[0].opacity, 0);
+  assert.equal(instances[0].actions.filter(([name]) => name === "hide").length, 1);
 
   controller.dispose();
 });
@@ -1586,25 +1589,26 @@ test("R326 T22：冷加载期间快速最小化/还原只呈现最后一帧，�
   assert.deepEqual(win.bounds, { x: 70, y: 20, width: 1600, height: 900 });
   assert.equal(win.actions.filter(([name]) => name === "showInactive").length, 1);
 
-  // 已就绪：隐藏后窗口瞬隐并清屏；再次可见只带新帧，不会重放隐藏前的旧 payload。
+  // 已就绪：选人阶段维持真正 hide/showInactive，不启用 opacity 常驻；隐藏后清屏，再次可见只带新帧。
+  assert.equal(win.options.opacity, undefined, "选人阶段窗口不得设置 opacity 构造项");
   controller.handleMessage({ type: "hide", target: TARGET_CHAMP_SELECT, destroy: false });
+  assert.equal(win.visible, false);
   assert.equal(is_window_shown(win), false);
-  assert.equal(win.opacity, 0);
   assert.equal(win.sent.at(-1).payload.type, "hide", "隐藏时应通知页面清空旧内容");
   controller.handleMessage(visible(5, 120));
+  assert.equal(win.visible, true);
   assert.equal(is_window_shown(win), true);
-  assert.equal(win.opacity, 1);
   assert.equal(win.sent.at(-1).payload.seq, 5);
   assert.equal(win.sent.filter((entry) => entry.payload.seq === 3).length, 1, "旧帧 seq=3 不得在还原时被重放");
   assert.deepEqual(win.bounds, { x: 120, y: 20, width: 1600, height: 900 });
 
-  // 连续快速显隐：最后一条是隐藏则最终必须隐藏。
+  // 连续快速显隐：最后一条是隐藏则最终必须真正隐藏，且全程不调用 setOpacity。
   controller.handleMessage(visible(6, 130));
   controller.handleMessage({ type: "hide", target: TARGET_CHAMP_SELECT, destroy: false });
   controller.handleMessage(visible(7, 140));
   controller.handleMessage({ type: "hide", target: TARGET_CHAMP_SELECT, destroy: false });
-  assert.equal(is_window_shown(win), false, "最后一条消息是隐藏时窗口必须处于隐藏");
-  assert.equal(win.opacity, 0);
+  assert.equal(win.visible, false, "最后一条消息是隐藏时窗口必须处于隐藏");
+  assert.equal(win.actions.some(([name]) => name === "setOpacity"), false, "选人阶段不得调用 setOpacity");
   controller.dispose();
 });
 
@@ -2218,11 +2222,13 @@ test("R327 T32 收尾：对齐后端 prewarm/dpiScale/foreground 契约的异 DP
     cardCount: 3,
     cards: [{ slot: 0, status: "ready", augmentId: 1029 }],
   });
-  assert.equal(is_window_shown(win), false, "foreground:false 必须立刻隐藏");
+  assert.equal(win.visible, false, "foreground:false 必须立刻真正隐藏原生窗口");
+  assert.equal(is_window_shown(win), false);
   assert.equal(win.opacity, 0);
+  assert.equal(win.actions.filter(([name]) => name === "hide").length, 1);
   assert.equal(win.destroyed, false, "切后台不得销毁叠加窗");
 
-  // 4. 切回前台（foreground:true）：立刻复用窗口恢复显示。
+  // 4. 切回前台（foreground:true）：立刻复用窗口通过 showInactive 恢复显示。
   controller.handleMessage({
     type: TARGET_IN_GAME,
     visible: true,
@@ -2234,8 +2240,10 @@ test("R327 T32 收尾：对齐后端 prewarm/dpiScale/foreground 契约的异 DP
     cardCount: 3,
     cards: [{ slot: 0, status: "ready", augmentId: 1029 }],
   });
-  assert.equal(is_window_shown(win), true, "切回前台必须立即恢复显示");
+  assert.equal(win.visible, true, "切回前台必须立即恢复显示");
+  assert.equal(is_window_shown(win), true);
   assert.equal(win.opacity, 1);
+  assert.equal(win.actions.filter(([name]) => name === "showInactive").length, 2, "后台真隐藏后回前台应重新 showInactive");
   assert.equal(instances.length, 1);
 
   // 5. 换局或离局发 hide(destroy:true) 彻底销毁，新局 prewarm 重新建窗。
@@ -2439,4 +2447,359 @@ test("R328 T43：叠加窗无 DWM 淡入显示路径（选项、调用顺序、�
   assert.equal(fb_win.visible, true);
   assert.equal(fb_win.actions.filter(([name]) => name === "showInactive").length, 2);
   fallback_controller.dispose();
+});
+
+test("R328 T43 返工1：硬件加速禁用或无法确认 GPU 合成时回退 hide/showInactive 并保留 thickFrame:false", async () => {
+  const frame_r1 = {
+    type: TARGET_IN_GAME,
+    visible: true,
+    foreground: true,
+    overlayRect: { x: 431, y: 70, w: 1058, h: 111 },
+    round: 1,
+    cardCount: 3,
+    cards: [{ slot: 0, status: "ready", augmentId: 1029, winRate: 0.552, games: 120 }],
+  };
+
+  // 分支 A：明确确认启用 GPU 合成且未禁用硬件加速 -> 局内三选一走 opacity:0 ↔ 1 + thickFrame:false。
+  const gpu_factory = create_fake_browser_window_factory();
+  const gpu_controller = createMayhemOverlayController({
+    BrowserWindow: gpu_factory.FakeBrowserWindow,
+    screen: { screenToDipRect: (_w, rect) => ({ ...rect }) },
+    hardwareAccelerationDisabled: false,
+    getGpuFeatureStatus: () => ({ gpu_compositing: "enabled" }),
+    getBackendReady: () => ({ baseUrl: "http://127.0.0.1:47391", token: VALID_TOKEN }),
+  });
+  gpu_controller.handleMessage(frame_r1);
+  await flush_microtasks();
+  const gpu_win = gpu_factory.instances[0];
+  assert.equal(gpu_win.options.thickFrame, false);
+  assert.equal(gpu_win.options.opacity, 0, "GPU 合成启用时局内窗应传 opacity:0");
+  assert.equal(is_window_shown(gpu_win), true);
+  gpu_controller.handleMessage({ type: TARGET_IN_GAME, visible: false });
+  assert.equal(gpu_win.visible, true, "GPU 合成启用时局内软隐藏保留原生句柄避免 DWM 淡入");
+  assert.equal(gpu_win.opacity, 0);
+  assert.equal(gpu_win.actions.filter(([name]) => name === "hide").length, 0);
+  gpu_controller.handleMessage({ ...frame_r1, round: 2 });
+  assert.equal(gpu_win.opacity, 1);
+  assert.equal(gpu_win.actions.filter(([name]) => name === "showInactive").length, 1);
+  assert.equal(gpu_win.actions.filter(([name]) => name === "moveTop").length, 1);
+  gpu_controller.dispose();
+
+  // 分支 B：hardwareAccelerationDisabled=true -> 不传 opacity 构造项、零 setOpacity、保留 thickFrame:false、回退 hide/showInactive。
+  const sw_factory = create_fake_browser_window_factory();
+  const sw_controller = createMayhemOverlayController({
+    BrowserWindow: sw_factory.FakeBrowserWindow,
+    screen: { screenToDipRect: (_w, rect) => ({ ...rect }) },
+    hardwareAccelerationDisabled: true,
+    getGpuFeatureStatus: () => ({ gpu_compositing: "enabled" }),
+    getBackendReady: () => ({ baseUrl: "http://127.0.0.1:47391", token: VALID_TOKEN }),
+  });
+  sw_controller.handleMessage(frame_r1);
+  await flush_microtasks();
+  const sw_win = sw_factory.instances[0];
+  assert.equal(sw_win.options.thickFrame, false, "禁用硬件加速时必须保留 thickFrame:false");
+  assert.equal(sw_win.options.opacity, undefined, "禁用硬件加速时严禁传 opacity 构造项避免触发 SetLayeredWindowAttributes");
+  assert.equal(sw_win.visible, true);
+  sw_controller.handleMessage({ type: TARGET_IN_GAME, visible: false });
+  assert.equal(sw_win.visible, false);
+  assert.equal(sw_win.actions.filter(([name]) => name === "hide").length, 1);
+  assert.equal(sw_win.sent.at(-1).payload.type, "hide");
+  sw_controller.handleMessage({ ...frame_r1, round: 2 });
+  assert.equal(sw_win.visible, true);
+  assert.equal(sw_win.actions.filter(([name]) => name === "showInactive").length, 2);
+  assert.equal(sw_win.actions.some(([name]) => name === "setOpacity"), false, "禁用硬件加速全程严禁调用 setOpacity");
+  sw_controller.dispose();
+
+  // 分支 C：未显式禁用硬件加速，但 GPU 合成处于软渲染、缺字段或探测抛错（无法确认 GPU 合成）-> 同样回退 hide/showInactive。
+  const unconfirmed_probes = [
+    { label: "disabled_software", fn: () => ({ gpu_compositing: "disabled_software" }) },
+    { label: "unavailable_software", fn: () => ({ gpu_compositing: "unavailable_software" }) },
+    { label: "empty_status", fn: () => ({}) },
+    {
+      label: "probe_throw",
+      fn: () => {
+        throw new Error("gpu info unavailable");
+      },
+    },
+  ];
+  for (const probe of unconfirmed_probes) {
+    const logs = [];
+    const probe_factory = create_fake_browser_window_factory();
+    const probe_controller = createMayhemOverlayController({
+      BrowserWindow: probe_factory.FakeBrowserWindow,
+      screen: { screenToDipRect: (_w, rect) => ({ ...rect }) },
+      hardwareAccelerationDisabled: false,
+      getGpuFeatureStatus: probe.fn,
+      getBackendReady: () => ({ baseUrl: "http://127.0.0.1:47391", token: VALID_TOKEN }),
+      log: (msg) => logs.push(msg),
+    });
+    probe_controller.handleMessage(frame_r1);
+    await flush_microtasks();
+    const pwin = probe_factory.instances[0];
+    assert.equal(pwin.options.thickFrame, false, `${probe.label} 必须保留 thickFrame:false`);
+    assert.equal(pwin.options.opacity, undefined, `${probe.label} 无法确认 GPU 合成时不得传 opacity 构造项`);
+    assert.equal(pwin.visible, true);
+    probe_controller.handleMessage({ type: TARGET_IN_GAME, visible: false });
+    assert.equal(pwin.visible, false, `${probe.label} 必须走真正 win.hide()`);
+    assert.equal(pwin.actions.filter(([name]) => name === "hide").length, 1);
+    probe_controller.handleMessage({ ...frame_r1, round: 2 });
+    assert.equal(pwin.visible, true);
+    assert.equal(pwin.actions.filter(([name]) => name === "showInactive").length, 2);
+    assert.equal(pwin.actions.some(([name]) => name === "setOpacity"), false, `${probe.label} 全程不得调用 setOpacity`);
+    if (probe.label === "probe_throw") {
+      assert.equal(logs.some((line) => line.includes("gpu info unavailable")), true, "GPU 状态读取抛错时应记录日志而非静默吞错");
+    }
+    probe_controller.dispose();
+  }
+});
+
+test("R328 T43 返工1：opacity 软隐藏仅限局内三选一，选人、后台、SSE 断线与对局结束均真正 hide 或 destroy", async (t) => {
+  // 1. 选人阶段（champ-select）：保留 thickFrame:false，但始终真正 hide/showInactive，全程零 setOpacity。
+  const { FakeBrowserWindow, instances } = create_fake_browser_window_factory();
+  const controller = createMayhemOverlayController({
+    BrowserWindow: FakeBrowserWindow,
+    screen: { screenToDipRect: (_w, rect) => ({ ...rect }) },
+    getBackendReady: () => ({ baseUrl: "http://127.0.0.1:47391", token: VALID_TOKEN }),
+  });
+
+  const champ_frame = {
+    type: TARGET_CHAMP_SELECT,
+    visible: true,
+    foreground: true,
+    clientRect: { x: 100, y: 60, w: 1600, h: 900 },
+    seq: 1,
+  };
+  controller.handleMessage(champ_frame);
+  await flush_microtasks();
+  const champ_win = instances[0];
+  assert.equal(champ_win.options.thickFrame, false);
+  assert.equal(champ_win.options.opacity, undefined, "选人阶段不得启用 opacity 构造项");
+  assert.equal(champ_win.visible, true);
+  controller.handleMessage({ type: TARGET_CHAMP_SELECT, visible: false });
+  assert.equal(champ_win.visible, false, "选人阶段隐藏必须调用真正 win.hide()");
+  assert.equal(champ_win.actions.filter(([name]) => name === "hide").length, 1);
+  controller.handleMessage({ ...champ_frame, seq: 2 });
+  assert.equal(champ_win.visible, true);
+  assert.equal(champ_win.actions.filter(([name]) => name === "showInactive").length, 2);
+  assert.equal(champ_win.actions.some(([name]) => name === "setOpacity"), false, "选人阶段全程严禁 setOpacity");
+
+  // 2. 局内三选一（in-game）：正常收起走 opacity 软隐藏；切后台（含可见态与已软隐藏态）真正 win.hide()；
+  //    全局 hide(all) 真正 win.hide()；对局结束 destroy:true 彻底销毁。
+  const ig_frame = {
+    type: TARGET_IN_GAME,
+    visible: true,
+    foreground: true,
+    overlayRect: { x: 431, y: 70, w: 1058, h: 111 },
+    round: 1,
+    cardCount: 3,
+    cards: [{ slot: 0, status: "ready", augmentId: 1029, winRate: 0.552, games: 120 }],
+  };
+  controller.handleMessage(ig_frame);
+  await flush_microtasks();
+  const ig_win = instances[1];
+  assert.equal(ig_win.options.opacity, 0);
+  assert.equal(is_window_shown(ig_win), true);
+
+  // 2a. 正常选卡收起 -> 仅 setOpacity(0)，不调 win.hide()。
+  controller.handleMessage({ type: TARGET_IN_GAME, visible: false });
+  assert.equal(ig_win.visible, true);
+  assert.equal(ig_win.opacity, 0);
+  assert.equal(ig_win.actions.filter(([name]) => name === "hide").length, 0);
+
+  // 2b. 已处于软隐藏态时游戏切后台（foreground:false）-> 必须把常驻窗真正 win.hide() 释放顶层状态。
+  controller.handleMessage({ type: TARGET_IN_GAME, visible: false, foreground: false });
+  assert.equal(ig_win.visible, false, "软隐藏态切后台也必须真正 win.hide()");
+  assert.equal(ig_win.actions.filter(([name]) => name === "hide").length, 1);
+
+  // 2c. 切回前台恢复 -> 经 showInactive + setOpacity(1) 恢复显示。
+  controller.handleMessage({ ...ig_frame, round: 2 });
+  assert.equal(ig_win.visible, true);
+  assert.equal(ig_win.opacity, 1);
+  assert.equal(ig_win.actions.filter(([name]) => name === "showInactive").length, 2);
+
+  // 2d. 全局 hide(target:"all", destroy:false) -> 两个窗口均真正 win.hide()。
+  controller.handleMessage({ type: "hide", target: "all", destroy: false });
+  assert.equal(champ_win.visible, false);
+  assert.equal(ig_win.visible, false, "全局 hide(all) 必须真正 win.hide()");
+  assert.equal(ig_win.actions.filter(([name]) => name === "hide").length, 2);
+
+  // 2e. 恢复后再收到对局结束（destroy:true）-> 彻底销毁。
+  controller.handleMessage({ ...ig_frame, round: 3 });
+  assert.equal(is_window_shown(ig_win), true);
+  controller.handleMessage({ type: "hide", target: TARGET_IN_GAME, destroy: true });
+  assert.equal(ig_win.destroyed, true, "对局结束 destroy:true 必须彻底销毁局内窗");
+  assert.equal(controller.getState().windows[TARGET_IN_GAME], false);
+  controller.dispose();
+
+  // 3. 局内 SSE 断线（可见态断线与软隐藏态断线）均必须真正 win.hide()，重连后经 showInactive + setOpacity(1) 恢复。
+  let stream_count = 0;
+  let active_res = null;
+  const sse_server = await start_fake_sse_server(t, (req, res) => {
+    if (req.url !== OVERLAY_STREAM_PATH) {
+      res.writeHead(404);
+      res.end();
+      return;
+    }
+    stream_count += 1;
+    res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-store" });
+    active_res = res;
+    if (stream_count === 1) {
+      res.write(`data: ${JSON.stringify(ig_frame)}\n\n`);
+    } else if (stream_count === 2) {
+      res.write(`data: ${JSON.stringify({ ...ig_frame, round: 2 })}\n\n`);
+    } else {
+      res.write(`data: ${JSON.stringify({ ...ig_frame, round: 3 })}\n\n`);
+    }
+  });
+  const sse_factory = create_fake_browser_window_factory();
+  const sse_controller = createMayhemOverlayController({
+    BrowserWindow: sse_factory.FakeBrowserWindow,
+    screen: { screenToDipRect: (_w, rect) => ({ ...rect }) },
+    getBackendReady: () => ({ baseUrl: sse_server.base_url, token: VALID_TOKEN }),
+    initialBackoffMs: 25,
+    maxBackoffMs: 50,
+  });
+  t.after(() => {
+    sse_controller.dispose();
+  });
+
+  sse_controller.start();
+  await waitFor(() => sse_factory.instances.length === 1 && is_window_shown(sse_factory.instances[0]), {
+    label: "等待局内 SSE 首帧显示",
+    idleMs: 2000,
+    hardMs: 5000,
+  });
+  const sse_win = sse_factory.instances[0];
+
+  // 可见态断线 -> 真正 win.hide()（visible:false, opacity:0）。
+  active_res.end();
+  sse_server.destroy_sockets();
+  await waitFor(() => sse_win.visible === false && sse_win.opacity === 0, {
+    label: "等待可见态 SSE 断线后真正 hide 局内窗",
+    idleMs: 2000,
+    hardMs: 5000,
+    progress: () => ({ visible: sse_win.visible, opacity: sse_win.opacity }),
+  });
+  assert.equal(sse_win.actions.filter(([name]) => name === "hide").length, 1);
+
+  // 重连恢复 round 2 -> showInactive + setOpacity(1)。
+  await waitFor(() => stream_count === 2 && sse_win.visible === true && sse_win.opacity === 1 && sse_win.sent.at(-1).payload.round === 2, {
+    label: "等待 SSE 重连恢复局内窗显示",
+    idleMs: 2000,
+    hardMs: 5000,
+  });
+  assert.equal(sse_win.actions.filter(([name]) => name === "showInactive").length, 2);
+
+  // 软隐藏态下再次断线 -> 同样必须把 opacity:0 常驻窗真正 win.hide()。
+  active_res.write(`data: ${JSON.stringify({ type: TARGET_IN_GAME, visible: false })}\n\n`);
+  await waitFor(() => sse_win.visible === true && sse_win.opacity === 0, {
+    label: "等待进入软隐藏态",
+    idleMs: 2000,
+    hardMs: 5000,
+  });
+  active_res.end();
+  sse_server.destroy_sockets();
+  await waitFor(() => sse_win.visible === false, {
+    label: "等待软隐藏态断线后真正 hide 局内窗",
+    idleMs: 2000,
+    hardMs: 5000,
+  });
+  assert.equal(sse_win.actions.filter(([name]) => name === "hide").length, 2);
+});
+
+test("R328 T43 返工1：IPC diff 去重不吞同内容复显与仅改 bounds 更新", async () => {
+  let dip_scale = 1;
+  const { FakeBrowserWindow, instances } = create_fake_browser_window_factory();
+  const controller = createMayhemOverlayController({
+    BrowserWindow: FakeBrowserWindow,
+    screen: {
+      screenToDipRect: (_w, rect) => ({
+        x: Math.round(rect.x / dip_scale),
+        y: Math.round(rect.y / dip_scale),
+        width: Math.round(rect.width / dip_scale),
+        height: Math.round(rect.height / dip_scale),
+      }),
+    },
+    getBackendReady: () => ({ baseUrl: "http://127.0.0.1:47391", token: VALID_TOKEN }),
+  });
+
+  const round1_frame = {
+    type: TARGET_IN_GAME,
+    visible: true,
+    foreground: true,
+    overlayRect: { x: 431, y: 70, w: 1058, h: 111 },
+    round: 1,
+    cardCount: 3,
+    cards: [{ slot: 0, status: "ready", augmentId: 1029, winRate: 0.552, games: 120 }],
+  };
+
+  controller.handleMessage(round1_frame);
+  await flush_microtasks();
+  const win = instances[0];
+  assert.equal(win.sent.length, 1);
+
+  // 1. 软隐藏后以完全相同内容复显：不得被 IPC diff 吞掉，必须重新发送给渲染页并恢复可见。
+  controller.handleMessage({ type: TARGET_IN_GAME, visible: false });
+  assert.equal(win.sent.at(-1).payload.type, "hide");
+  const sent_before_same_reshow = win.sent.length;
+  controller.handleMessage(JSON.parse(JSON.stringify(round1_frame)));
+  assert.equal(win.sent.length, sent_before_same_reshow + 1, "软隐藏后同内容复显绝不能被 IPC 去重吞掉");
+  assert.equal(win.sent.at(-1).payload.type, TARGET_IN_GAME);
+  assert.equal(win.sent.at(-1).payload.round, 1);
+  assert.equal(is_window_shown(win), true);
+
+  // 2. 切后台真隐藏后以完全相同内容恢复前台：同样不得被 IPC diff 吞掉。
+  controller.handleMessage({ ...round1_frame, foreground: false });
+  assert.equal(win.visible, false);
+  const sent_before_fg_restore = win.sent.length;
+  controller.handleMessage(JSON.parse(JSON.stringify(round1_frame)));
+  assert.equal(win.sent.length, sent_before_fg_restore + 1, "切后台真隐藏后同内容恢复前台不得被 IPC 去重吞掉");
+  assert.equal(win.visible, true);
+  assert.equal(win.opacity, 1);
+
+  // 3. 可见态卡片内容完全不变，仅改 overlayRect bounds：setBounds 与 webContents.send 均必须触发。
+  const sent_before_bounds_only = win.sent.length;
+  const bounds_calls_before = win.actions.filter(([name]) => name === "setBounds").length;
+  controller.handleMessage({
+    ...JSON.parse(JSON.stringify(round1_frame)),
+    overlayRect: { x: 500, y: 90, w: 1200, h: 126 },
+  });
+  assert.equal(win.actions.filter(([name]) => name === "setBounds").length, bounds_calls_before + 1, "仅改 overlayRect 必须触发 setBounds");
+  assert.deepEqual(win.bounds, { x: 500, y: 90, width: 1200, height: 126 });
+  assert.equal(win.sent.length, sent_before_bounds_only + 1, "仅改 overlayRect 必须向渲染页发送带新 overlayRectDip 的更新");
+  assert.deepEqual(win.sent.at(-1).payload.overlayRectDip, { x: 500, y: 90, w: 1200, h: 126 });
+
+  // 4. 可见态原始 payload 一字未改，仅显示器 screenToDipRect 缩放改变导致 DIP bounds 变更：同样不吞更新。
+  dip_scale = 1.5;
+  const sent_before_dpi_bounds = win.sent.length;
+  const bounds_calls_before_dpi = win.actions.filter(([name]) => name === "setBounds").length;
+  controller.handleMessage({
+    ...JSON.parse(JSON.stringify(round1_frame)),
+    overlayRect: { x: 500, y: 90, w: 1200, h: 126 },
+  });
+  assert.equal(win.actions.filter(([name]) => name === "setBounds").length, bounds_calls_before_dpi + 1, "仅 DIP 缩放变更必须触发 setBounds");
+  assert.deepEqual(win.bounds, { x: 333, y: 60, width: 800, height: 84 });
+  assert.equal(win.sent.length, sent_before_dpi_bounds + 1, "仅 DIP bounds 变更必须刷新渲染页 overlayRectDip");
+  assert.deepEqual(win.sent.at(-1).payload.overlayRectDip, { x: 333, y: 60, w: 800, h: 84 });
+
+  // 5. 选人窗可见态仅改 clientRect（其余字段不变）：setBounds 与 send 均不被去重吞掉。
+  dip_scale = 1;
+  const champ_base = {
+    type: TARGET_CHAMP_SELECT,
+    visible: true,
+    foreground: true,
+    clientRect: { x: 100, y: 50, w: 1600, h: 900 },
+    selfChampionId: 145,
+  };
+  controller.handleMessage(champ_base);
+  await flush_microtasks();
+  const champ_win = instances[1];
+  const champ_sent_before = champ_win.sent.length;
+  const champ_bounds_before = champ_win.actions.filter(([name]) => name === "setBounds").length;
+  controller.handleMessage({ ...champ_base, clientRect: { x: 180, y: 90, w: 1600, h: 900 } });
+  assert.equal(champ_win.actions.filter(([name]) => name === "setBounds").length, champ_bounds_before + 1);
+  assert.deepEqual(champ_win.bounds, { x: 180, y: 90, width: 1600, height: 900 });
+  assert.equal(champ_win.sent.length, champ_sent_before + 1);
+
+  controller.dispose();
 });

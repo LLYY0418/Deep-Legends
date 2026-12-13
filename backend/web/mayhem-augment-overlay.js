@@ -481,13 +481,16 @@
         reset_dom_cache();
       }
 
-      // 切轮/换卡数/换品质/整组统计未就绪时立刻解除所有中间态抑制，绝不跨轮沿用旧卡。
-      if (context_changed || payload.statsReady === false) {
+      // 全槽均跌入 loading/unknown（无任一槽保持已识别结果）时属于界面切走或全盘刷新，跳过 300ms 抑制直接提交。
+      const all_slots_transient = aligned.every((card) => !card || is_transient_card(card));
+
+      // 切轮/换卡数/换品质/整组统计未就绪/全槽同时跌入中间态时立刻解除所有中间态抑制，绝不跨轮或切走后滞留旧卡。
+      if (context_changed || payload.statsReady === false || all_slots_transient) {
         clear_all_holds();
       }
 
       // 按槽解析有效展示卡：已有识别结果跌入 loading/unknown 时最多抑制 transient_hold_ms（默认 300ms）。
-      const can_hold = !context_changed && payload.statsReady !== false && transient_hold_ms > 0;
+      const can_hold = !context_changed && payload.statsReady !== false && !all_slots_transient && transient_hold_ms > 0;
       const effective_cards = new Array(card_count);
       for (let index = 0; index < card_count; index += 1) {
         const incoming = aligned[index];
@@ -531,21 +534,53 @@
         }
       }
 
-      // 连带保护：当存在槽位处于短暂中间态抑制且新帧未选出新的推荐卡时，暂不因 D9 熄灭其余同卡的推荐角标。
-      if (held_slots.size > 0 && effective_cards.every((card) => !card || card.recommended !== true)) {
+      // D9 抑制期推荐角标保护：
+      // 仅当 recommendBadge 开启且所有非抑制槽均保持原 augmentId 未换卡时，才在短暂抑制期内保留旧★推荐防闪烁；
+      // 否则（开关关闭、任一非抑制槽换卡或进入非就绪态）立刻清掉整组（含抑制槽缓存）的 recommended，严守 D9。
+      if (held_slots.size > 0) {
+        let unheld_count = 0;
+        let all_unheld_unchanged = true;
         for (let index = 0; index < card_count; index += 1) {
           if (held_slots.has(index)) continue;
+          unheld_count += 1;
           const cur = effective_cards[index];
           const prev_card = rendered_slots[index]?.card || null;
+          const cur_id = Number(cur?.augmentId) || 0;
+          const prev_id = Number(prev_card?.augmentId) || 0;
           if (
-            cur
-            && prev_card
-            && prev_card.recommended === true
-            && cur.recommended !== true
-            && Number(cur.augmentId) > 0
-            && Number(cur.augmentId) === Number(prev_card.augmentId)
+            !is_resolved_card(cur, payload.statsReady !== false)
+            || !is_resolved_card(prev_card, rendered_slots[index]?.stats_ready)
+            || cur_id <= 0
+            || cur_id !== prev_id
           ) {
-            effective_cards[index] = { ...cur, recommended: true };
+            all_unheld_unchanged = false;
+            break;
+          }
+        }
+
+        const can_preserve_old_recommended = settings.recommendBadge === true && unheld_count > 0 && all_unheld_unchanged;
+        if (can_preserve_old_recommended) {
+          if (effective_cards.every((card) => !card || card.recommended !== true)) {
+            for (let index = 0; index < card_count; index += 1) {
+              if (held_slots.has(index)) continue;
+              const cur = effective_cards[index];
+              const prev_card = rendered_slots[index]?.card || null;
+              if (cur && prev_card && prev_card.recommended === true && cur.recommended !== true) {
+                effective_cards[index] = { ...cur, recommended: true };
+              }
+            }
+          }
+        } else {
+          for (let index = 0; index < card_count; index += 1) {
+            const cur = effective_cards[index];
+            if (cur && cur.recommended === true) {
+              effective_cards[index] = { ...cur, recommended: false };
+            }
+          }
+          for (const entry of held_slots.values()) {
+            if (entry.card && entry.card.recommended === true) {
+              entry.card = { ...entry.card, recommended: false };
+            }
           }
         }
       }

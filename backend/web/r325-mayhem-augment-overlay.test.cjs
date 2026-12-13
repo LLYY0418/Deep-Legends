@@ -689,6 +689,150 @@ test("R328 T43：短暂中间态抑制（≤300ms 恢复零闪烁、>300ms 提�
   }
 });
 
+test("R328 T43 返工1：抑制期 D9 严格一致（槽1抑制+槽2换卡、抑制槽自身旧推荐、recommendBadge 关闭与多槽交错到期）", () => {
+  const h = createAugmentOverlayHarness({ fakeClock: true });
+  try {
+    const base_payload = sampleInGameOverlayPayload();
+    h.push(base_payload);
+    assert.ok(h.stage.querySelectorAll("[data-overlay-slot]")[0].querySelector("[data-overlay-recommended]"));
+
+    // 场景 1（槽 1 抑制 + 槽 2 换新卡）：
+    // t=0 槽 1 跌入 loading（被抑制），槽 0/2 未换卡 -> 槽 0 暂保留旧★推荐。
+    const slot1_loading = JSON.parse(JSON.stringify(base_payload));
+    slot1_loading.cards[0].recommended = false;
+    slot1_loading.cards[1] = { slot: 1, status: "loading", augmentId: 0 };
+    h.push(slot1_loading);
+    assert.ok(h.stage.querySelectorAll("[data-overlay-slot]")[0].querySelector("[data-overlay-recommended]"), "非抑制槽均未换卡时允许暂保旧★推荐");
+
+    // t=100ms 槽 1 仍在抑制期，槽 2 重随出更高胜率新卡 1999（后端按 D9 全组 recommended:false）-> 必须立刻清掉整组★推荐。
+    h.advance(100);
+    const slot1_hold_slot2_swap = JSON.parse(JSON.stringify(slot1_loading));
+    slot1_hold_slot2_swap.cards[2] = {
+      slot: 2,
+      status: "ready",
+      augmentId: 1999,
+      tier: "OP",
+      winRate: 0.62,
+      deltaWinRate: 0.084,
+      pickRate: 0.16,
+      stageRank: 1,
+      stageTotal: 58,
+      games: 8400,
+      recommended: false,
+    };
+    h.push(slot1_hold_slot2_swap);
+    const slots_after_swap = [...h.stage.querySelectorAll("[data-overlay-slot]")];
+    assert.equal(slots_after_swap[1].dataset.cardStatus, "ready", "槽 1 仍处于 300ms 抑制窗内");
+    assert.equal(slots_after_swap[2].dataset.augmentId, "1999", "槽 2 必须立刻切到新卡");
+    assert.equal(h.stage.querySelector("[data-overlay-recommended]"), null, "槽 1 抑制 + 槽 2 换卡时整组严禁保留旧★推荐（违背 D9）");
+
+    // t=150ms 再次推同帧：确认旧★推荐绝不幽灵复活。
+    h.advance(50);
+    h.push(JSON.parse(JSON.stringify(slot1_hold_slot2_swap)));
+    assert.equal(h.stage.querySelector("[data-overlay-recommended]"), null, "连续帧不得让旧★推荐幽灵复活");
+
+    // 场景 2（原★推荐槽 0 自身进入抑制期 + 槽 2 换新卡）：抑制槽自身的 recommended 也必须一并清掉，且后续帧不复活。
+    h.advance(300);
+    h.push(JSON.parse(JSON.stringify(base_payload)));
+    assert.ok(h.stage.querySelectorAll("[data-overlay-slot]")[0].querySelector("[data-overlay-recommended]"));
+    const slot0_loading = JSON.parse(JSON.stringify(base_payload));
+    slot0_loading.cards[0] = { slot: 0, status: "loading", augmentId: 0 };
+    h.push(slot0_loading);
+    assert.ok(h.stage.querySelectorAll("[data-overlay-slot]")[0].querySelector("[data-overlay-recommended]"), "槽 0 单独短暂抖动、槽 1/2 未换卡时暂保旧★推荐");
+
+    h.advance(80);
+    const slot0_hold_slot2_swap = JSON.parse(JSON.stringify(slot0_loading));
+    slot0_hold_slot2_swap.cards[2] = { ...slot1_hold_slot2_swap.cards[2] };
+    h.push(slot0_hold_slot2_swap);
+    assert.equal(h.stage.querySelectorAll("[data-overlay-slot]")[0].dataset.cardStatus, "ready");
+    assert.equal(h.stage.querySelector("[data-overlay-recommended]"), null, "抑制槽自身为旧推荐且他槽换卡时，抑制槽也必须清掉★推荐");
+
+    h.advance(60);
+    h.push(JSON.parse(JSON.stringify(slot0_hold_slot2_swap)));
+    assert.equal(h.stage.querySelector("[data-overlay-recommended]"), null, "抑制槽缓存的 recommended 已清空，后续帧不得幽灵复活");
+
+    // 场景 3（recommendBadge === false）：关闭推荐标开关进入抑制期，整组清掉 recommended，不得写入残留推荐态。
+    h.advance(300);
+    h.push(JSON.parse(JSON.stringify(base_payload)));
+    const badge_off_loading = JSON.parse(JSON.stringify(base_payload));
+    badge_off_loading.settings.recommendBadge = false;
+    badge_off_loading.cards[0].recommended = false;
+    badge_off_loading.cards[1] = { slot: 1, status: "loading", augmentId: 0 };
+    h.push(badge_off_loading);
+    assert.equal(h.stage.querySelector("[data-overlay-recommended]"), null, "recommendBadge 关闭时不得保留旧★推荐");
+    // 在同一抑制期内重新开启 recommendBadge 但后端仍发 recommended:false：因前一步已清掉缓存推荐，不会错把脏推荐复活。
+    h.advance(50);
+    const badge_on_again = JSON.parse(JSON.stringify(badge_off_loading));
+    badge_on_again.settings.recommendBadge = true;
+    h.push(badge_on_again);
+    assert.equal(h.stage.querySelector("[data-overlay-recommended]"), null);
+
+    // 场景 4（多槽交错到期）：t=0 槽 1 进抑制，t=100ms 槽 2 进抑制；t=300ms 槽 1 先到期为真实 loading 时，槽 0 旧★推荐必须立刻清掉。
+    h.advance(300);
+    h.push(JSON.parse(JSON.stringify(base_payload)));
+    assert.ok(h.stage.querySelectorAll("[data-overlay-slot]")[0].querySelector("[data-overlay-recommended]"));
+    h.push(slot1_loading);
+    h.advance(100);
+    const slot1_and_slot2_loading = JSON.parse(JSON.stringify(slot1_loading));
+    slot1_and_slot2_loading.cards[2] = { slot: 2, status: "loading", augmentId: 0 };
+    h.push(slot1_and_slot2_loading);
+    assert.ok(h.stage.querySelectorAll("[data-overlay-slot]")[0].querySelector("[data-overlay-recommended]"), "槽 1/2 均在抑制窗且槽 0 未变时暂保推荐");
+    h.advance(200); // t=300ms：槽 1 到期为真实 loading，槽 2 仍余 100ms 抑制
+    const staggered_slots = [...h.stage.querySelectorAll("[data-overlay-slot]")];
+    assert.equal(staggered_slots[1].dataset.cardStatus, "loading");
+    assert.equal(staggered_slots[2].dataset.cardStatus, "ready");
+    assert.equal(h.stage.querySelector("[data-overlay-recommended]"), null, "槽 1 真实显露 loading 时，非抑制槽不再完整就绪，必须立刻清掉★推荐");
+  } finally {
+    h.close();
+  }
+});
+
+test("R328 T43 返工1：全槽同时跌为 loading/unknown 时跳过 300ms 抑制立即提交", () => {
+  const h = createAugmentOverlayHarness({ fakeClock: true });
+  try {
+    const base_payload = sampleInGameOverlayPayload();
+    h.push(base_payload);
+    assert.equal(h.stage.querySelectorAll("[data-overlay-slot]").length, 3);
+
+    // 场景 1：同上下文（round/rarity/championId/cardCount 均未变）下 3 槽同时跌入 loading/unknown（如界面切走或 ESC 遮挡）-> 0ms 立即提交。
+    const all_dropped = JSON.parse(JSON.stringify(base_payload));
+    all_dropped.cards = [
+      { slot: 0, status: "loading", augmentId: 0 },
+      { slot: 1, status: "unknown", augmentId: 0 },
+      { slot: 2, status: "loading", augmentId: 0 },
+    ];
+    h.push(all_dropped);
+    assert.equal(h.pendingTimerCount(), 0, "全槽同时跌为 loading/unknown 时不得启动 300ms 抑制定时器");
+    const slots_immediate = [...h.stage.querySelectorAll("[data-overlay-slot]")];
+    assert.equal(slots_immediate[0].dataset.cardStatus, "loading");
+    assert.equal(slots_immediate[1].dataset.cardStatus, "unknown");
+    assert.equal(slots_immediate[2].dataset.cardStatus, "loading");
+    assert.equal(h.stage.querySelector("[data-overlay-recommended]"), null);
+    assert.doesNotMatch(h.stage.textContent, /55\.2|52\.9|48\.1/, "全槽跌落时不得滞留旧卡数据");
+
+    // 场景 2：已有单槽处于 300ms 抑制期时，随后全槽同时跌为 loading/unknown -> 立即清理旧抑制定时器并整排 0ms 提交。
+    h.push(JSON.parse(JSON.stringify(base_payload)));
+    const single_drop = JSON.parse(JSON.stringify(base_payload));
+    single_drop.cards[0].recommended = false;
+    single_drop.cards[1] = { slot: 1, status: "loading", augmentId: 0 };
+    h.push(single_drop);
+    assert.equal(h.pendingTimerCount(), 1, "单槽抖动应正常进入 300ms 抑制");
+
+    h.advance(100);
+    h.push(JSON.parse(JSON.stringify(all_dropped)));
+    assert.equal(h.pendingTimerCount(), 0, "全槽同时跌落必须立即清空此前挂起的单槽抑制定时器");
+    const slots_after_all = [...h.stage.querySelectorAll("[data-overlay-slot]")];
+    assert.equal(slots_after_all[0].dataset.cardStatus, "loading");
+    assert.equal(slots_after_all[1].dataset.cardStatus, "unknown");
+    assert.equal(slots_after_all[2].dataset.cardStatus, "loading");
+    // 推进 500ms 确认无残留定时器副作用。
+    h.advance(500);
+    assert.equal(h.stage.querySelectorAll("[data-overlay-slot]")[1].dataset.cardStatus, "unknown");
+  } finally {
+    h.close();
+  }
+});
+
 test("R327 T29：round 不在 1..4（如退回全轮 All 表下发 0 或超界 5）时显示总胜率与总排名且无口径说明", () => {
   const h = createAugmentOverlayHarness();
   try {
