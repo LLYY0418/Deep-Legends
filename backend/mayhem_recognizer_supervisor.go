@@ -1136,7 +1136,7 @@ func (s *MayhemRecognizerSupervisor) handleSubprocessDiag(ev MayhemRecognizerDia
 	if eventName == "" {
 		return
 	}
-	if eventName == "mayhem_augment_round_observed" && !s.limiter.allowRoundDiag(now) {
+	if (eventName == "mayhem_augment_round_observed" || eventName == "mayhem_page_classified") && !s.limiter.allowRoundDiag(now) {
 		return
 	}
 	sanitized, ok := sanitizeMayhemDiagPayload(ev.Payload)

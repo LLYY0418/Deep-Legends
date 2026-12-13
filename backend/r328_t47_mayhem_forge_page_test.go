@@ -795,3 +795,810 @@ func TestR328T47OverlayStreamForgeForceNativeHideEndToEnd(t *testing.T) {
 		t.Fatal("expected hub.cache.inGameVisible=false after forge hide")
 	}
 }
+
+// r328T47BinarizedRectAwareOCR 同时实现 MayhemTitleOCR 与 MayhemBinarizedTitleOCR，
+// 用于精确复现单帧二值化限额（mayhemMaxBinarizedOCRPerFrame=1）与副标签探测节流行为。
+type r328T47BinarizedRectAwareOCR struct {
+	mu             sync.Mutex
+	available      bool
+	layout         MayhemPanelLayout
+	rawTitles      map[int]string
+	binTitles      map[int]string
+	subTags        map[int]string
+	rawTitleCalls  int
+	binTitleCalls  int
+	subTagCalls    int
+	totalCalls     int
+	frameCallDelta int
+}
+
+func (o *r328T47BinarizedRectAwareOCR) Available() bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.available
+}
+
+func (o *r328T47BinarizedRectAwareOCR) resetFrameDelta() int {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	d := o.frameCallDelta
+	o.frameCallDelta = 0
+	return d
+}
+
+func (o *r328T47BinarizedRectAwareOCR) RecognizeTitle(_ MayhemPixelView, rect image.Rectangle) (MayhemOCRResult, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.totalCalls++
+	o.frameCallDelta++
+	cx := (rect.Min.X + rect.Max.X) / 2
+	cy := (rect.Min.Y + rect.Max.Y) / 2
+	for i, s := range o.layout.Slots {
+		if cx < s.CardRect.Min.X || cx > s.CardRect.Max.X {
+			continue
+		}
+		if cy >= s.SubTagRect.Min.Y && cy <= s.SubTagRect.Max.Y {
+			o.subTagCalls++
+			if txt, ok := o.subTags[i]; ok && txt != "" {
+				return MayhemOCRResult{Text: txt, Confidence: 0.94}, nil
+			}
+			return MayhemOCRResult{}, nil
+		}
+		o.rawTitleCalls++
+		if txt, ok := o.rawTitles[i]; ok && txt != "" {
+			return MayhemOCRResult{Text: txt, Confidence: 0.92}, nil
+		}
+		return MayhemOCRResult{}, nil
+	}
+	return MayhemOCRResult{}, nil
+}
+
+func (o *r328T47BinarizedRectAwareOCR) RecognizeTitleBinarized(_ MayhemPixelView, rect image.Rectangle) (MayhemOCRResult, error) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.totalCalls++
+	o.frameCallDelta++
+	o.binTitleCalls++
+	cx := (rect.Min.X + rect.Max.X) / 2
+	for i, s := range o.layout.Slots {
+		if cx < s.CardRect.Min.X || cx > s.CardRect.Max.X {
+			continue
+		}
+		if txt, ok := o.binTitles[i]; ok && txt != "" {
+			return MayhemOCRResult{Text: txt, Confidence: 0.95}, nil
+		}
+		return MayhemOCRResult{}, nil
+	}
+	return MayhemOCRResult{}, nil
+}
+
+// r328T47ScaleViewLuma 按比例缩放图像 RGB 亮度，用于构造淡入爬升动画帧（如 75% 亮度 -> 100% 亮度）。
+func r328T47ScaleViewLuma(src MayhemPixelView, factor float64) MayhemPixelView {
+	pix := make([]byte, len(src.Pix))
+	copy(pix, src.Pix)
+	for i := 0; i+3 < len(pix); i += 4 {
+		for c := 0; c < 3; c++ {
+			v := int(float64(pix[i+c]) * factor)
+			if v < 0 {
+				v = 0
+			} else if v > 255 {
+				v = 255
+			}
+			pix[i+c] = uint8(v)
+		}
+	}
+	out := src
+	out.Pix = pix
+	return out
+}
+
+// TestR328T47Rework1Defense4aNoFalseKillRealAugments 回归验证审查缺陷 B1：
+// 1. 单帧二值化限额=1 下，3 张缺图标真实海克斯原图 OCR 均残缺时，不得因防线 4a 在首帧被误杀，且已确认非锻造副标签时严禁触发 4a；
+// 2. 即使副标签为空，未全部试过二值化前仍不得触发 4a，待 250ms 重试帧补齐二值化即可正确识出真实海克斯；
+// 3. 真正三格均不在词典且副标签为空的非海克斯页，在全部槽完成二值化后仍由防线 4a 准确拦截。
+func TestR328T47Rework1Defense4aNoFalseKillRealAugments(t *testing.T) {
+	rect := MayhemRecognizerRect{W: 1920, H: 1080}
+	lay3, _ := ComputeMayhemLayout(rect, 3, 1.0, nil)
+	t0 := time.Date(2026, 12, 13, 19, 0, 0, 0, time.UTC)
+
+	// 构造 3 张在词典内但无图标模板的真实黄金海克斯（3081/3082/3083），确保全部跌落 OCR。
+	catalog := []MayhemCatalogEntry{
+		{ID: 3081, Name: "命运之武器", Rarity: MayhemRarityGold},
+		{ID: 3082, Name: "虚空之祝福", Rarity: MayhemRarityGold},
+		{ID: 3083, Name: "星界赐福", Rarity: MayhemRarityGold},
+	}
+	frame := r327BuildCardsPanelFrame(rect, MayhemRarityGold, []int64{3081, 3082, 3083}, nil, nil)
+	frame = r328T47PaintSubTagCapsule(frame, lay3, 0.095)
+
+	t.Run("RealAugmentsWithNonForgeSubTagAndBinarizedRecovery", func(t *testing.T) {
+		ocr := &r328T47BinarizedRectAwareOCR{
+			available: true,
+			layout:    lay3,
+			rawTitles: map[int]string{0: "命之", 1: "虚之", 2: "星赐"},
+			binTitles: map[int]string{0: "命之", 1: "虚空之祝福", 2: "星界赐福"},
+			subTags:   map[int]string{0: "综合", 1: "伤害", 2: "功能"},
+		}
+		engCfg := defaultMayhemProcEngineConfig()
+		engCfg.Now = newDeterministicRecognizerClock(t0, time.Millisecond)
+		eng := NewMayhemRecognizerEngine(NewMayhemCatalogMatcher(catalog, nil), NewMayhemTitleCache(32), ocr, nil, nil, &engCfg)
+		eng.HandleCommand(MayhemRecognizerCommand{Cmd: MayhemCmdStart, Seq: 1, Settings: &MayhemRecognizerSettings{AugmentCards: true}})
+
+		// 首帧入场（第 1 帧 Appearing，第 2 帧 enterActive）：槽 0 试过二值化仍残缺，槽 1/2 仅原图残缺，副标签读出真实标签。
+		eng.ProcessFrame(MayhemFrameInput{View: frame, GameRect: rect, DPIScale: 1.0, Timestamp: t0})
+		outEnter := eng.ProcessFrame(MayhemFrameInput{View: frame, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(55 * time.Millisecond)})
+		if eng.Phase() != MayhemPhaseActive || len(outEnter.StateEvents) != 1 || !outEnter.StateEvents[0].Visible || outEnter.StateEvents[0].Page != MayhemPageAugment {
+			t.Fatalf("B1 regression: real gold augments falsely killed on enter frame: phase=%v states=%+v diags=%+v", eng.Phase(), outEnter.StateEvents, outEnter.DiagEvents)
+		}
+		for _, dg := range outEnter.DiagEvents {
+			if dg.Event == "mayhem_page_classified" && dg.Payload["page"] == MayhemPageForge {
+				t.Fatalf("B1 regression: must not classify real augments as forge, got %+v", dg)
+			}
+		}
+
+		// 250ms 后 unknown 自动重试触发槽 1/2 二值化补识 -> 准确识别出 3082 与 3083。
+		outRetry := eng.ProcessFrame(MayhemFrameInput{View: frame, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(320 * time.Millisecond)})
+		if eng.Phase() != MayhemPhaseActive {
+			t.Fatalf("expected Active phase after binarized retry, got %v", eng.Phase())
+		}
+		var got1, got2 int64
+		for _, ev := range outRetry.StateEvents {
+			if ev.Visible && len(ev.Slots) == 3 {
+				got1 = ev.Slots[1].AugmentID
+				got2 = ev.Slots[2].AugmentID
+			}
+		}
+		if got1 != 3082 || got2 != 3083 {
+			t.Fatalf("expected binarized retry to recover slots 1/2 = 3082/3083, got %d/%d (events=%+v)", got1, got2, outRetry.StateEvents)
+		}
+	})
+
+	t.Run("RealAugmentsNonForgeSubTagBlocks4aEvenAfterAllBinarizedTried", func(t *testing.T) {
+		// 即使三格原图和二值化均未匹配词典（例如新赛季刚上线未入词典的新海克斯），只要副标签确认非锻造器，绝不得由 4a 误杀。
+		ocr := &r328T47BinarizedRectAwareOCR{
+			available: true,
+			layout:    lay3,
+			rawTitles: map[int]string{0: "命之", 1: "虚之", 2: "星赐"},
+			binTitles: map[int]string{0: "命之", 1: "虚之", 2: "星赐"},
+			subTags:   map[int]string{0: "综合", 1: "伤害", 2: "功能"},
+		}
+		engCfg := defaultMayhemProcEngineConfig()
+		engCfg.Now = newDeterministicRecognizerClock(t0, time.Millisecond)
+		eng := NewMayhemRecognizerEngine(NewMayhemCatalogMatcher(catalog, nil), NewMayhemTitleCache(32), ocr, nil, nil, &engCfg)
+		eng.HandleCommand(MayhemRecognizerCommand{Cmd: MayhemCmdStart, Seq: 1, Settings: &MayhemRecognizerSettings{AugmentCards: true}})
+
+		eng.ProcessFrame(MayhemFrameInput{View: frame, GameRect: rect, DPIScale: 1.0, Timestamp: t0})
+		eng.ProcessFrame(MayhemFrameInput{View: frame, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(55 * time.Millisecond)})
+		outRetry := eng.ProcessFrame(MayhemFrameInput{View: frame, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(320 * time.Millisecond)})
+		if eng.Phase() != MayhemPhaseActive {
+			t.Fatalf("verified non-forge subtag must prevent defense 4a false kill even after all binarized tried, phase=%v states=%+v", eng.Phase(), outRetry.StateEvents)
+		}
+		for _, ev := range outRetry.StateEvents {
+			if ev.Page == MayhemPageForge {
+				t.Fatalf("unexpected forge hide when subtag verified non-forge: %+v", ev)
+			}
+		}
+	})
+
+	t.Run("RealAugmentsEmptySubTagWaitsForAllBinarizedBefore4a", func(t *testing.T) {
+		// 副标签读空时，首帧因槽 1/2 尚未尝试二值化不得触发 4a；250ms 重试帧二值化读出 3082/3083 救回真海克斯。
+		ocr := &r328T47BinarizedRectAwareOCR{
+			available: true,
+			layout:    lay3,
+			rawTitles: map[int]string{0: "命之", 1: "虚之", 2: "星赐"},
+			binTitles: map[int]string{0: "命之", 1: "虚空之祝福", 2: "星界赐福"},
+			subTags:   map[int]string{},
+		}
+		engCfg := defaultMayhemProcEngineConfig()
+		engCfg.Now = newDeterministicRecognizerClock(t0, time.Millisecond)
+		eng := NewMayhemRecognizerEngine(NewMayhemCatalogMatcher(catalog, nil), NewMayhemTitleCache(32), ocr, nil, nil, &engCfg)
+		eng.HandleCommand(MayhemRecognizerCommand{Cmd: MayhemCmdStart, Seq: 1, Settings: &MayhemRecognizerSettings{AugmentCards: true}})
+
+		eng.ProcessFrame(MayhemFrameInput{View: frame, GameRect: rect, DPIScale: 1.0, Timestamp: t0})
+		outEnter := eng.ProcessFrame(MayhemFrameInput{View: frame, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(55 * time.Millisecond)})
+		if eng.Phase() != MayhemPhaseActive || len(outEnter.StateEvents) != 1 || !outEnter.StateEvents[0].Visible {
+			t.Fatalf("must not fire defense 4a before slots 1/2 tried binarized OCR: phase=%v states=%+v", eng.Phase(), outEnter.StateEvents)
+		}
+		outRetry := eng.ProcessFrame(MayhemFrameInput{View: frame, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(320 * time.Millisecond)})
+		if eng.Phase() != MayhemPhaseActive || len(outRetry.StateEvents) != 1 || outRetry.StateEvents[0].Slots[1].AugmentID != 3082 || outRetry.StateEvents[0].Slots[2].AugmentID != 3083 {
+			t.Fatalf("expected binarized retry recovery with empty subtag, phase=%v states=%+v", eng.Phase(), outRetry.StateEvents)
+		}
+	})
+
+	t.Run("TrueOutOfCatalogPageTriggers4aAfterAllSlotsBinarized", func(t *testing.T) {
+		// 真正全部不在词典且副标签读空的页面，待全部 3 槽都试过二值化后仍全未知，防线 4a 正常拦截。
+		ocr := &r328T47BinarizedRectAwareOCR{
+			available: true,
+			layout:    lay3,
+			rawTitles: map[int]string{0: "阿尔法增幅", 1: "贝塔核心", 2: "伽马矩阵"},
+			binTitles: map[int]string{0: "阿尔法增幅", 1: "贝塔核心", 2: "伽马矩阵"},
+			subTags:   map[int]string{},
+		}
+		engCfg := defaultMayhemProcEngineConfig()
+		engCfg.Now = newDeterministicRecognizerClock(t0, time.Millisecond)
+		eng := NewMayhemRecognizerEngine(NewMayhemCatalogMatcher(catalog, nil), NewMayhemTitleCache(32), ocr, nil, nil, &engCfg)
+		eng.HandleCommand(MayhemRecognizerCommand{Cmd: MayhemCmdStart, Seq: 1, Settings: &MayhemRecognizerSettings{AugmentCards: true}})
+
+		eng.ProcessFrame(MayhemFrameInput{View: frame, GameRect: rect, DPIScale: 1.0, Timestamp: t0})
+		eng.ProcessFrame(MayhemFrameInput{View: frame, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(55 * time.Millisecond)})
+		outRetry := eng.ProcessFrame(MayhemFrameInput{View: frame, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(320 * time.Millisecond)})
+		if eng.Phase() != MayhemPhaseIdle || len(outRetry.StateEvents) != 1 || outRetry.StateEvents[0].Visible || outRetry.StateEvents[0].Page != MayhemPageForge || !outRetry.StateEvents[0].ForceNativeHide {
+			t.Fatalf("expected defense 4a after all 3 slots tried binarized OCR, phase=%v states=%+v", eng.Phase(), outRetry.StateEvents)
+		}
+		if len(outRetry.DiagEvents) != 1 || outRetry.DiagEvents[0].Payload["reason"] != "all_slots_out_of_catalog" {
+			t.Fatalf("expected reason=all_slots_out_of_catalog, got %+v", outRetry.DiagEvents)
+		}
+	})
+}
+
+// TestR328T47Rework1FadeInNoFlashAndPendingRoundRollback 回归验证审查缺陷 B2：
+// 1. 锻造器页淡入未停稳时（全槽 loading），首帧不发射 Visible:true 骨架屏，停稳分类后直接隐藏（0 次闪现）；
+// 2. 第 1 轮海克斯挂起后弹淡入锻造器（无论走 pendingRoundCheck 落定还是卡数跳变 advance），均无损回滚 completedRounds 与 suspended；
+// 3. 真海克斯页淡入与稳态均不晚于改前（N6 零退化，淡入有效 Ready 卡反而提前 1 帧）。
+func TestR328T47Rework1FadeInNoFlashAndPendingRoundRollback(t *testing.T) {
+	manifest, forgeView := loadR328T47ForgeFixture(t)
+	rect := manifest.GameRect // 1280x720
+	lay3, _ := ComputeMayhemLayout(rect, 3, 1.0, nil)
+	t0 := time.Date(2026, 12, 13, 19, 10, 0, 0, time.UTC)
+
+	bundled := BuildBundledMayhemCatalog()
+	forgeFade75 := r328T47ScaleViewLuma(forgeView, 0.75)
+	forgeFade88 := r328T47ScaleViewLuma(forgeView, 0.88)
+
+	emptyImg := image.NewRGBA(image.Rect(0, 0, rect.W, rect.H))
+	for i := 0; i < len(emptyImg.Pix); i += 4 {
+		emptyImg.Pix[i], emptyImg.Pix[i+1], emptyImg.Pix[i+2], emptyImg.Pix[i+3] = 32, 42, 48, 255
+	}
+	emptyView := NewMayhemPixelViewFromImage(emptyImg, image.Point{})
+
+	_, r328Fixtures := loadR328T40Fixtures(t)
+	var v1Pris, v3Gold r328T40LoadedFrame
+	for _, fx := range r328Fixtures {
+		switch filepath.Base(fx.meta.File) {
+		case "v1-00000ms.jpg":
+			v1Pris = fx
+		case "v3-01500ms.jpg":
+			v3Gold = fx
+		}
+	}
+
+	t.Run("IdleFadeInForgeNeverFlashesVisibleSkeleton", func(t *testing.T) {
+		ocr := &r328T47RectAwareOCR{available: true}
+		ocr.setLayoutAndTexts(lay3,
+			map[int]string{0: "力量碎片", 1: "法术强度碎片", 2: "坚不可摧碎片"},
+			map[int]string{0: "属性锻造器", 1: "属性锻造器", 2: "属性锻造器"},
+		)
+		engCfg := defaultMayhemProcEngineConfig()
+		engCfg.Now = newDeterministicRecognizerClock(t0, time.Millisecond)
+		eng := NewMayhemRecognizerEngine(NewMayhemCatalogMatcher(bundled, nil), NewMayhemTitleCache(64), ocr, nil, nil, &engCfg)
+		eng.HandleCommand(MayhemRecognizerCommand{Cmd: MayhemCmdStart, Seq: 1, Settings: &MayhemRecognizerSettings{AugmentCards: true}})
+
+		// 多帧亮度爬升（75% -> 88% -> 100% -> 100% -> 100%）。
+		seq := []MayhemPixelView{forgeFade75, forgeFade88, forgeView, forgeView, forgeView}
+		var allStates []MayhemRecognizerStateEvent
+		var allDiags []MayhemRecognizerDiagEvent
+		for idx, vw := range seq {
+			out := eng.ProcessFrame(MayhemFrameInput{View: vw, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(time.Duration(idx) * 55 * time.Millisecond)})
+			allStates = append(allStates, out.StateEvents...)
+			allDiags = append(allDiags, out.DiagEvents...)
+		}
+		for _, st := range allStates {
+			if st.Visible {
+				t.Fatalf("B2(b) regression: fade-in forge page flashed Visible=true skeleton: %+v", allStates)
+			}
+		}
+		if len(allStates) != 1 || allStates[0].Page != MayhemPageForge || !allStates[0].ForceNativeHide {
+			t.Fatalf("expected single forceNativeHide forge event after fade-in stabilizes, got %+v", allStates)
+		}
+		if len(allDiags) != 1 || allDiags[0].Event != "mayhem_page_classified" {
+			t.Fatalf("expected single mayhem_page_classified diag, got %+v", allDiags)
+		}
+		if eng.Phase() != MayhemPhaseIdle || eng.CompletedRounds() != 0 {
+			t.Fatalf("expected Idle and completedRounds=0, got phase=%v completed=%d", eng.Phase(), eng.CompletedRounds())
+		}
+	})
+
+	t.Run("SuspendedRound1ThenFadeInForgeRollsBackPendingPreCleanly", func(t *testing.T) {
+		ocr := &r328T47RectAwareOCR{available: true}
+		engCfg := defaultMayhemProcEngineConfig()
+		engCfg.Now = newDeterministicRecognizerClock(t0, time.Millisecond)
+		eng := NewMayhemRecognizerEngine(NewMayhemCatalogMatcher(bundled, nil), NewMayhemTitleCache(64), ocr, nil, nil, &engCfg)
+		eng.HandleCommand(MayhemRecognizerCommand{Cmd: MayhemCmdStart, Seq: 1, Settings: &MayhemRecognizerSettings{AugmentCards: true}})
+
+		// 1. 第 1 轮棱彩海克斯识别锁定 -> 收起挂起。
+		ocr.setLayoutAndTexts(lay3,
+			map[int]string{0: "物法皆修", 1: "珠光护手", 2: "你摸不到"},
+			map[int]string{0: "伤害", 1: "伤害", 2: "防御"},
+		)
+		eng.ProcessFrame(MayhemFrameInput{View: v1Pris.view, GameRect: rect, DPIScale: 1.0, Timestamp: t0})
+		eng.ProcessFrame(MayhemFrameInput{View: v1Pris.view, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(55 * time.Millisecond)})
+		eng.ProcessFrame(MayhemFrameInput{View: emptyView, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(110 * time.Millisecond)})
+		eng.ProcessFrame(MayhemFrameInput{View: emptyView, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(165 * time.Millisecond)})
+		if eng.CompletedRounds() != 0 || eng.CurrentRound() != 1 {
+			t.Fatalf("expected suspended round 1, got completed=%d current=%d", eng.CompletedRounds(), eng.CurrentRound())
+		}
+
+		// 2. 弹出淡入锻造器（75% -> 100% -> 100% -> 100%），触发 pendingRoundCheck -> advance -> forge 回滚。
+		ocr.setLayoutAndTexts(lay3,
+			map[int]string{0: "力量碎片", 1: "法术强度碎片", 2: "坚不可摧碎片"},
+			map[int]string{0: "属性锻造器", 1: "属性锻造器", 2: "属性锻造器"},
+		)
+		var forgeStates []MayhemRecognizerStateEvent
+		for idx, vw := range []MayhemPixelView{forgeFade75, forgeView, forgeView, forgeView} {
+			out := eng.ProcessFrame(MayhemFrameInput{View: vw, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(time.Duration(250+idx*55) * time.Millisecond)})
+			forgeStates = append(forgeStates, out.StateEvents...)
+		}
+		for _, st := range forgeStates {
+			if st.Visible {
+				t.Fatalf("B2 regression: fade-in forge after suspended round flashed Visible=true: %+v", forgeStates)
+			}
+		}
+		if len(forgeStates) != 1 || forgeStates[0].Page != MayhemPageForge || !forgeStates[0].ForceNativeHide {
+			t.Fatalf("expected single forceNativeHide forge event, got %+v", forgeStates)
+		}
+		// 关键校验：completedRounds 未被污染、上轮挂起快照完好无损！
+		if eng.CompletedRounds() != 0 || eng.CurrentRound() != 1 {
+			t.Fatalf("B2(a) regression: completedRounds/currentRound polluted after fade-in forge: completed=%d current=%d",
+				eng.CompletedRounds(), eng.CurrentRound())
+		}
+		eng.mu.Lock()
+		suspValid := eng.suspended.valid
+		suspRound := eng.suspended.round
+		suspIDs := [3]int64{eng.suspended.slots[0].state.AugmentID, eng.suspended.slots[1].state.AugmentID, eng.suspended.slots[2].state.AugmentID}
+		eng.mu.Unlock()
+		if !suspValid || suspRound != 1 || suspIDs != [3]int64{1054, 1048, 1011} {
+			t.Fatalf("B2(a) regression: suspended round 1 snapshot corrupted: valid=%v round=%d ids=%v", suspValid, suspRound, suspIDs)
+		}
+
+		// 3. 离开锻造器后重新展开第 1 轮原卡 -> 无损恢复 Round=1；随后切第 2 轮黄金卡 -> 准确推进 Round=2。
+		eng.ProcessFrame(MayhemFrameInput{View: emptyView, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(520 * time.Millisecond)})
+		ocr.setLayoutAndTexts(lay3,
+			map[int]string{0: "物法皆修", 1: "珠光护手", 2: "你摸不到"},
+			map[int]string{0: "伤害", 1: "伤害", 2: "防御"},
+		)
+		outResume := eng.ProcessFrame(MayhemFrameInput{View: v1Pris.view, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(580 * time.Millisecond)})
+		if len(outResume.StateEvents) != 1 || !outResume.StateEvents[0].Visible || outResume.StateEvents[0].Round != 1 || eng.CompletedRounds() != 0 {
+			t.Fatalf("expected clean Round 1 resume after fade-in forge, completed=%d events=%+v", eng.CompletedRounds(), outResume.StateEvents)
+		}
+		eng.ProcessFrame(MayhemFrameInput{View: emptyView, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(640 * time.Millisecond)})
+		eng.ProcessFrame(MayhemFrameInput{View: emptyView, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(700 * time.Millisecond)})
+		ocr.setLayoutAndTexts(lay3,
+			map[int]string{0: "夜狩", 1: "命运之武器", 2: "威能之追求"},
+			map[int]string{0: "功能", 1: "综合", 2: "伤害"},
+		)
+		eng.ProcessFrame(MayhemFrameInput{View: v3Gold.view, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(760 * time.Millisecond)})
+		outR2 := eng.ProcessFrame(MayhemFrameInput{View: v3Gold.view, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(820 * time.Millisecond)})
+		if len(outR2.StateEvents) != 1 || !outR2.StateEvents[0].Visible || outR2.StateEvents[0].Round != 2 || eng.CompletedRounds() != 1 {
+			t.Fatalf("expected clean Round 2 after Round 1 resume, completed=%d events=%+v", eng.CompletedRounds(), outR2.StateEvents)
+		}
+	})
+
+	t.Run("FourCardSuspendedThenThreeCardFadeInForgeRollsBackAdvance", func(t *testing.T) {
+		// 覆盖 enterActive 因卡数变化（4 卡 -> 3 卡）直接走 mayhemSuspendAdvance，
+		// 但因淡入全 loading 暂缓 appear，待停稳判锻造器后无损回滚 completedRounds 与 4 卡挂起快照。
+		fourRect := MayhemRecognizerRect{W: 1920, H: 1080}
+		fourCat := []MayhemCatalogEntry{
+			{ID: 1101, Name: "四卡甲", Rarity: MayhemRarityGold, IconVec: r327SynthIconVec(1101)},
+			{ID: 1102, Name: "四卡乙", Rarity: MayhemRarityGold, IconVec: r327SynthIconVec(1102)},
+			{ID: 1103, Name: "四卡丙", Rarity: MayhemRarityGold, IconVec: r327SynthIconVec(1103)},
+			{ID: 1104, Name: "四卡丁", Rarity: MayhemRarityGold, IconVec: r327SynthIconVec(1104)},
+		}
+		fourView := r327BuildCardsPanelFrame(fourRect, MayhemRarityGold, []int64{1101, 1102, 1103, 1104}, nil, nil)
+		fourEmpty := r327CachedBasePanelFrame(fourRect, 4, MayhemRarityGold, false, true)
+
+		ocr := &r328T47RectAwareOCR{available: true}
+		ocr.setLayoutAndTexts(lay3,
+			map[int]string{0: "力量碎片", 1: "法术强度碎片", 2: "坚不可摧碎片"},
+			map[int]string{0: "属性锻造器", 1: "属性锻造器", 2: "属性锻造器"},
+		)
+		engCfg := defaultMayhemProcEngineConfig()
+		engCfg.Now = newDeterministicRecognizerClock(t0, time.Millisecond)
+		eng := NewMayhemRecognizerEngine(NewMayhemCatalogMatcher(fourCat, nil), NewMayhemTitleCache(32), ocr, nil, nil, &engCfg)
+		eng.HandleCommand(MayhemRecognizerCommand{Cmd: MayhemCmdStart, Seq: 1, Settings: &MayhemRecognizerSettings{AugmentCards: true}})
+
+		// 1. 4 卡第 1 轮出现并收起挂起。
+		eng.ProcessFrame(MayhemFrameInput{View: fourView, GameRect: fourRect, DPIScale: 1.0, Timestamp: t0})
+		eng.ProcessFrame(MayhemFrameInput{View: fourView, GameRect: fourRect, DPIScale: 1.0, Timestamp: t0.Add(55 * time.Millisecond)})
+		eng.ProcessFrame(MayhemFrameInput{View: fourEmpty, GameRect: fourRect, DPIScale: 1.0, Timestamp: t0.Add(110 * time.Millisecond)})
+		eng.ProcessFrame(MayhemFrameInput{View: fourEmpty, GameRect: fourRect, DPIScale: 1.0, Timestamp: t0.Add(165 * time.Millisecond)})
+		if eng.CompletedRounds() != 0 || eng.CurrentRound() != 1 {
+			t.Fatalf("expected 4-card suspended round 1, got completed=%d current=%d", eng.CompletedRounds(), eng.CurrentRound())
+		}
+
+		// 2. 弹出 3 卡淡入锻造器（enterActive 直接 advance 但全槽 loading 暂缓）-> 停稳后判 forge 并无损回滚。
+		var states []MayhemRecognizerStateEvent
+		for idx, vw := range []MayhemPixelView{forgeFade75, forgeView, forgeView} {
+			out := eng.ProcessFrame(MayhemFrameInput{View: vw, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(time.Duration(250+idx*55) * time.Millisecond)})
+			states = append(states, out.StateEvents...)
+		}
+		for _, st := range states {
+			if st.Visible {
+				t.Fatalf("4->3 fade-in forge must not flash Visible=true: %+v", states)
+			}
+		}
+		if len(states) != 1 || states[0].Page != MayhemPageForge || !states[0].ForceNativeHide {
+			t.Fatalf("expected single forceNativeHide forge event, got %+v", states)
+		}
+		if eng.CompletedRounds() != 0 || eng.CurrentRound() != 1 {
+			t.Fatalf("expected rollback of completedRounds=0 currentRound=1, got completed=%d current=%d", eng.CompletedRounds(), eng.CurrentRound())
+		}
+		eng.mu.Lock()
+		valid := eng.suspended.valid && eng.suspended.cardCount == 4 && eng.suspended.slots[3].state.AugmentID == 1104
+		eng.mu.Unlock()
+		if !valid {
+			t.Fatal("expected 4-card suspended round 1 snapshot fully preserved after 3-card fade-in forge rollback")
+		}
+	})
+
+	t.Run("RealAugmentFadeInOverlayLatencyNotDelayed", func(t *testing.T) {
+		// 验证真海克斯页淡入（75% -> 100% -> 100%）零空 loading 骨架屏，且第 3 帧停稳即刻出完整 Ready 叠加层（比改前第 4 帧快 1 帧）。
+		v3Fade75 := r328T47ScaleViewLuma(v3Gold.view, 0.75)
+		ocr := &r328T47RectAwareOCR{available: true}
+		ocr.setLayoutAndTexts(lay3,
+			map[int]string{0: "夜狩", 1: "命运之武器", 2: "威能之追求"},
+			map[int]string{0: "功能", 1: "综合", 2: "伤害"},
+		)
+		engCfg := defaultMayhemProcEngineConfig()
+		engCfg.Now = newDeterministicRecognizerClock(t0, time.Millisecond)
+		eng := NewMayhemRecognizerEngine(NewMayhemCatalogMatcher(bundled, nil), NewMayhemTitleCache(64), ocr, nil, nil, &engCfg)
+		eng.HandleCommand(MayhemRecognizerCommand{Cmd: MayhemCmdStart, Seq: 1, Settings: &MayhemRecognizerSettings{AugmentCards: true}})
+
+		firstVisFrame, firstReadyFrame := -1, -1
+		for idx, vw := range []MayhemPixelView{v3Fade75, v3Gold.view, v3Gold.view, v3Gold.view} {
+			out := eng.ProcessFrame(MayhemFrameInput{View: vw, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(time.Duration(idx) * 55 * time.Millisecond)})
+			for _, ev := range out.StateEvents {
+				if ev.Visible {
+					readyCnt, loadCnt := 0, 0
+					for _, s := range ev.Slots {
+						if s.Status == MayhemSlotStatusReady {
+							readyCnt++
+						} else if s.Status == MayhemSlotStatusLoading {
+							loadCnt++
+						}
+					}
+					if loadCnt == len(ev.Slots) {
+						t.Fatalf("frame %d should not flash all-loading skeleton: %+v", idx+1, ev)
+					}
+					if firstVisFrame < 0 {
+						firstVisFrame = idx + 1
+					}
+					if firstReadyFrame < 0 && readyCnt == 3 {
+						firstReadyFrame = idx + 1
+					}
+				}
+			}
+		}
+		if firstVisFrame != 3 || firstReadyFrame != 3 {
+			t.Fatalf("expected fade-in real augment ready overlay at frame 3 (faster than pre-fix frame 4), got vis=%d ready=%d",
+				firstVisFrame, firstReadyFrame)
+		}
+	})
+}
+
+// TestR328T47Rework1ActiveAugmentDirectSwitchToForgeNoPollution 回归验证审查缺陷 B3：
+// 活跃棱彩海克斯无空屏直切白银锻造器（且槽 2 图标与白银海克斯全池唯一撞图），再切回海克斯页：
+// 1. 提交 D17 记忆前完成锻造器裁决，绝不推送假卡给前端，绝不污染 D17 与挂起快照；
+// 2. enterForgeSuppressed 优先采用有效 gate.Rarity（silver），停留 12 帧不二次触发 hide/diag/OCR；
+// 3. 切回海克斯页后无损恢复原轮次与纯净槽位 ID。
+func TestR328T47Rework1ActiveAugmentDirectSwitchToForgeNoPollution(t *testing.T) {
+	manifest, forgeView := loadR328T47ForgeFixture(t)
+	rect := manifest.GameRect // 1280x720
+	lay3, _ := ComputeMayhemLayout(rect, 3, 1.0, nil)
+	t0 := time.Date(2026, 12, 13, 19, 20, 0, 0, time.UTC)
+
+	bundled := BuildBundledMayhemCatalog()
+	// 在词典中注入一张图标与锻造器槽 2（坚不可摧碎片）完全一致的白银假海克斯（2999），复现单槽图标撞图绕过风险。
+	forgeSlot2Vec, ok := ExtractMayhemIconVector(forgeView, lay3.Slots[2].IconRect)
+	if !ok {
+		t.Fatal("extract forge slot 2 icon failed")
+	}
+	catalogWithCollision := append([]MayhemCatalogEntry{}, bundled...)
+	catalogWithCollision = append(catalogWithCollision, MayhemCatalogEntry{
+		ID:      2999,
+		Name:    "伪撞图白银盾",
+		Rarity:  MayhemRaritySilver,
+		IconKey: "fake_silver_collide_2999",
+		IconVec: append([]byte(nil), forgeSlot2Vec[:]...),
+	})
+
+	_, r328Fixtures := loadR328T40Fixtures(t)
+	var v1Pris, v3Gold r328T40LoadedFrame
+	for _, fx := range r328Fixtures {
+		switch filepath.Base(fx.meta.File) {
+		case "v1-00000ms.jpg":
+			v1Pris = fx
+		case "v3-01500ms.jpg":
+			v3Gold = fx
+		}
+	}
+
+	ocr := &r328T47RectAwareOCR{available: true}
+	engCfg := defaultMayhemProcEngineConfig()
+	engCfg.Now = newDeterministicRecognizerClock(t0, time.Millisecond)
+	eng := NewMayhemRecognizerEngine(NewMayhemCatalogMatcher(catalogWithCollision, nil), NewMayhemTitleCache(64), ocr, nil, nil, &engCfg)
+	eng.HandleCommand(MayhemRecognizerCommand{Cmd: MayhemCmdStart, Seq: 1, Settings: &MayhemRecognizerSettings{AugmentCards: true}})
+
+	// 1. 第 1 轮棱彩海克斯 [1054, 1048, 1011] 活跃并硬锁。
+	ocr.setLayoutAndTexts(lay3,
+		map[int]string{0: "物法皆修", 1: "珠光护手", 2: "你摸不到"},
+		map[int]string{0: "伤害", 1: "伤害", 2: "防御"},
+	)
+	outInit := eng.ProcessFrame(MayhemFrameInput{View: v1Pris.view, GameRect: rect, DPIScale: 1.0, Timestamp: t0})
+	if len(outInit.StateEvents) == 0 {
+		outInit = eng.ProcessFrame(MayhemFrameInput{View: v1Pris.view, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(55 * time.Millisecond)})
+	}
+	if eng.Phase() != MayhemPhaseActive || len(outInit.StateEvents) != 1 || !outInit.StateEvents[0].Visible {
+		t.Fatalf("expected Round 1 active prismatic augments, phase=%v states=%+v", eng.Phase(), outInit.StateEvents)
+	}
+
+	// 2. 无空屏直接切入白银锻造器页（槽 0/1 为碎片词、槽 2 图标全池唯一撞图 2999）并停留 12 帧。
+	ocr.setLayoutAndTexts(lay3,
+		map[int]string{0: "力量碎片", 1: "法术强度碎片", 2: "坚不可摧碎片"},
+		map[int]string{0: "属性锻造器", 1: "属性锻造器", 2: "属性锻造器"},
+	)
+	ocr.mu.Lock()
+	ocrBeforeForge := ocr.totalCalls
+	ocr.mu.Unlock()
+
+	hideCount := 0
+	diagCount := 0
+	for k := 1; k <= 12; k++ {
+		out := eng.ProcessFrame(MayhemFrameInput{View: forgeView, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(time.Duration(100+k*55) * time.Millisecond)})
+		for _, ev := range out.StateEvents {
+			if ev.Visible {
+				t.Fatalf("B3(a) regression: fake card pushed during active->forge switch at frame %d: %+v", k, ev)
+			}
+			if ev.Page == MayhemPageForge && ev.ForceNativeHide {
+				hideCount++
+				if ev.Rarity != MayhemRaritySilver {
+					t.Fatalf("B3(b) regression: expected forge hide rarity=silver, got %q", ev.Rarity)
+				}
+			}
+		}
+		for _, dg := range out.DiagEvents {
+			if dg.Event == "mayhem_page_classified" {
+				diagCount++
+				if dg.Payload["rarity"] != MayhemRaritySilver {
+					t.Fatalf("B3(b) regression: expected forge diag rarity=silver, got %+v", dg.Payload)
+				}
+			}
+		}
+	}
+	ocr.mu.Lock()
+	ocrDuringForge := ocr.totalCalls - ocrBeforeForge
+	ocr.mu.Unlock()
+
+	if hideCount != 1 || diagCount != 1 {
+		t.Fatalf("B3(b) regression: expected exactly 1 hide & 1 diag during 12 forge frames, got hide=%d diag=%d ocrDelta=%d",
+			hideCount, diagCount, ocrDuringForge)
+	}
+	if ocrDuringForge > 3 {
+		t.Fatalf("B3(b) regression: forge suppression re-ran OCR after storing wrong rarity, ocrDuringForge=%d", ocrDuringForge)
+	}
+	if eng.Phase() != MayhemPhaseIdle || eng.CompletedRounds() != 0 {
+		t.Fatalf("expected Idle + completedRounds=0 on forge page, got phase=%v completed=%d", eng.Phase(), eng.CompletedRounds())
+	}
+
+	// 核验 D17 记忆零残留、挂起快照纯净无 2999 假卡且 forgeRarity=="silver"。
+	eng.mu.Lock()
+	forgeRarity := eng.forgeRarity
+	suspValid := eng.suspended.valid
+	suspIDs := [3]int64{eng.suspended.slots[0].state.AugmentID, eng.suspended.slots[1].state.AugmentID, eng.suspended.slots[2].state.AugmentID}
+	for i := 0; i < 4; i++ {
+		if eng.slots[i].lockLevel != mayhemSlotLockNone {
+			eng.mu.Unlock()
+			t.Fatalf("slot %d D17 lock not cleared on forge page: %v", i, eng.slots[i].lockLevel)
+		}
+	}
+	eng.mu.Unlock()
+	if forgeRarity != MayhemRaritySilver {
+		t.Fatalf("expected eng.forgeRarity=silver, got %q", forgeRarity)
+	}
+	if !suspValid || suspIDs != [3]int64{1054, 1048, 1011} {
+		t.Fatalf("B3(a) regression: suspended round 1 polluted by fake card: valid=%v ids=%v", suspValid, suspIDs)
+	}
+
+	// 3. 无空屏切回原棱彩海克斯页 -> 立即恢复第 1 轮原卡组 [1054, 1048, 1011]，绝无假卡。
+	ocr.setLayoutAndTexts(lay3,
+		map[int]string{0: "物法皆修", 1: "珠光护手", 2: "你摸不到"},
+		map[int]string{0: "伤害", 1: "伤害", 2: "防御"},
+	)
+	outBack := eng.ProcessFrame(MayhemFrameInput{View: v1Pris.view, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(900 * time.Millisecond)})
+	if len(outBack.StateEvents) == 0 {
+		outBack = eng.ProcessFrame(MayhemFrameInput{View: v1Pris.view, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(955 * time.Millisecond)})
+	}
+	if eng.Phase() != MayhemPhaseActive || len(outBack.StateEvents) != 1 || !outBack.StateEvents[0].Visible || outBack.StateEvents[0].Round != 1 || eng.CompletedRounds() != 0 {
+		t.Fatalf("expected clean Round 1 restore after returning from forge, phase=%v completed=%d events=%+v",
+			eng.Phase(), eng.CompletedRounds(), outBack.StateEvents)
+	}
+	gotBack := [3]int64{outBack.StateEvents[0].Slots[0].AugmentID, outBack.StateEvents[0].Slots[1].AugmentID, outBack.StateEvents[0].Slots[2].AugmentID}
+	if gotBack != [3]int64{1054, 1048, 1011} {
+		t.Fatalf("expected clean restored IDs [1054 1048 1011], got %v", gotBack)
+	}
+
+	// 4. 再次直切白银锻造器 -> 再直切第 2 轮黄金海克斯 [1326, 3081, 2116] -> 准确推进 Round=2。
+	ocr.setLayoutAndTexts(lay3,
+		map[int]string{0: "力量碎片", 1: "法术强度碎片", 2: "坚不可摧碎片"},
+		map[int]string{0: "属性锻造器", 1: "属性锻造器", 2: "属性锻造器"},
+	)
+	for k := 1; k <= 3; k++ {
+		out := eng.ProcessFrame(MayhemFrameInput{View: forgeView, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(time.Duration(1050+k*55) * time.Millisecond)})
+		for _, ev := range out.StateEvents {
+			if ev.Visible {
+				t.Fatalf("unexpected visible fake card on 2nd forge switch: %+v", ev)
+			}
+		}
+	}
+	ocr.setLayoutAndTexts(lay3,
+		map[int]string{0: "夜狩", 1: "命运之武器", 2: "威能之追求"},
+		map[int]string{0: "功能", 1: "综合", 2: "伤害"},
+	)
+	outR2 := eng.ProcessFrame(MayhemFrameInput{View: v3Gold.view, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(1300 * time.Millisecond)})
+	if len(outR2.StateEvents) == 0 {
+		outR2 = eng.ProcessFrame(MayhemFrameInput{View: v3Gold.view, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(1355 * time.Millisecond)})
+	}
+	if eng.Phase() != MayhemPhaseActive || len(outR2.StateEvents) != 1 || !outR2.StateEvents[0].Visible || outR2.StateEvents[0].Round != 2 || eng.CompletedRounds() != 1 {
+		t.Fatalf("expected clean Round 2 after second forge switch, phase=%v completed=%d events=%+v",
+			eng.Phase(), eng.CompletedRounds(), outR2.StateEvents)
+	}
+}
+
+// TestR328T47Rework1AllUnknownSubTagOCRThrottledAndCapped 回归验证审查缺陷 B4：
+// 全槽 unknown 稳态页（副标签读空）在 55ms 高频轮询下：
+// 1. 副标签 OCR 受 UnknownRetryInterval 节流，冷却窗口内增量为 0；
+// 2. 计入单帧 OCR 预算，不与 3 槽标题重试挤在同一帧；
+// 3. 单轮副标签 OCR 次数有硬上限（<= 4 次），12 帧与 24 帧完全一致、永不线性增长。
+func TestR328T47Rework1AllUnknownSubTagOCRThrottledAndCapped(t *testing.T) {
+	rect := MayhemRecognizerRect{W: 1920, H: 1080}
+	lay3, _ := ComputeMayhemLayout(rect, 3, 1.0, nil)
+	t0 := time.Date(2026, 12, 13, 19, 30, 0, 0, time.UTC)
+
+	catalog := []MayhemCatalogEntry{
+		{ID: 3081, Name: "命运之武器", Rarity: MayhemRarityGold},
+		{ID: 3082, Name: "虚空之祝福", Rarity: MayhemRarityGold},
+		{ID: 3083, Name: "星界赐福", Rarity: MayhemRarityGold},
+	}
+	unkFrame := r327BuildCardsPanelFrame(rect, MayhemRarityGold, []int64{3081, 3082, 3083}, nil, nil)
+	unkFrame = r328T47PaintSubTagCapsule(unkFrame, lay3, 0.095)
+
+	ocr := &r328T47BinarizedRectAwareOCR{
+		available: true,
+		layout:    lay3,
+		rawTitles: map[int]string{},
+		binTitles: map[int]string{},
+		subTags:   map[int]string{},
+	}
+	engCfg := defaultMayhemProcEngineConfig()
+	engCfg.Now = newDeterministicRecognizerClock(t0, time.Millisecond)
+	eng := NewMayhemRecognizerEngine(NewMayhemCatalogMatcher(catalog, nil), NewMayhemTitleCache(32), ocr, nil, nil, &engCfg)
+	eng.HandleCommand(MayhemRecognizerCommand{Cmd: MayhemCmdStart, Seq: 1, Settings: &MayhemRecognizerSettings{AugmentCards: true}})
+
+	var subAtEnter, subAtFrame5, subAtFrame12, subAtFrame24 int
+	for k := 0; k < 24; k++ {
+		ocr.resetFrameDelta()
+		ocr.mu.Lock()
+		prevTitle := ocr.rawTitleCalls + ocr.binTitleCalls
+		prevSub := ocr.subTagCalls
+		ocr.mu.Unlock()
+
+		eng.ProcessFrame(MayhemFrameInput{View: unkFrame, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(time.Duration(k) * 55 * time.Millisecond)})
+
+		ocr.mu.Lock()
+		curTitleDelta := (ocr.rawTitleCalls + ocr.binTitleCalls) - prevTitle
+		curSubDelta := ocr.subTagCalls - prevSub
+		curSub := ocr.subTagCalls
+		ocr.mu.Unlock()
+
+		// 已发 appear 后的稳态帧：若本帧已执行多槽标题重试 OCR，不得再叠加副标签 OCR 击穿单帧预算。
+		if k >= 2 && curTitleDelta >= mayhemMaxSteadyFrameOCRCalls && curSubDelta > 0 {
+			t.Fatalf("B4 regression: frame %d stacked title OCR (%d) and subtag OCR (%d) in same steady frame", k, curTitleDelta, curSubDelta)
+		}
+		switch k {
+		case 1:
+			subAtEnter = curSub
+		case 4:
+			subAtFrame5 = curSub
+		case 11:
+			subAtFrame12 = curSub
+		case 23:
+			subAtFrame24 = curSub
+		}
+	}
+
+	if subAtEnter != 2 {
+		t.Fatalf("expected first active enter frame to run 2 subtag probes, got %d", subAtEnter)
+	}
+	if subAtFrame5 != subAtEnter {
+		t.Fatalf("B4 regression: UnknownRetryInterval (250ms) throttle failed within frames 2..5: enter=%d frame5=%d", subAtEnter, subAtFrame5)
+	}
+	if subAtFrame12 > mayhemMaxSubTagProbeTriesPerRound*2 {
+		t.Fatalf("B4 regression: 12-frame subtag OCR exceeded per-round cap (%d), got %d", mayhemMaxSubTagProbeTriesPerRound*2, subAtFrame12)
+	}
+	if subAtFrame24 != subAtFrame12 {
+		t.Fatalf("B4 regression: subtag OCR kept growing after hitting per-round cap: frame12=%d frame24=%d", subAtFrame12, subAtFrame24)
+	}
+}
+
+// TestR328T47Rework1All58RealFramesZeroFalsePositiveAndSupervisorRateLimit 核验：
+// 1. 仓库全部 58 帧真机海克斯夹具（r325 28 帧 + mayhem-r328 30 帧，含全部非稳/Tooltip/重随/设置遮挡帧）在有 OCR 与 nil OCR 双模式下零误判为 forge；
+// 2. supervisor.handleSubprocessDiag 将 mayhem_page_classified 纳入 allowRoundDiag 限流。
+func TestR328T47Rework1All58RealFramesZeroFalsePositiveAndSupervisorRateLimit(t *testing.T) {
+	bundled := BuildBundledMayhemCatalog()
+	matcher := NewMayhemCatalogMatcher(bundled, nil)
+	t0 := time.Date(2026, 12, 13, 19, 40, 0, 0, time.UTC)
+
+	_, r325Fixtures := loadR325RecognizerFixtures(t)
+	r328Manifest, r328Fixtures := loadR328T40Fixtures(t)
+	totalFrames := len(r325Fixtures) + len(r328Fixtures)
+	if totalFrames != 58 {
+		t.Fatalf("expected 58 real fixtures (28 r325 + 30 mayhem-r328), got %d", totalFrames)
+	}
+
+	checkFrameZeroForge := func(name string, view MayhemPixelView, rect MayhemRecognizerRect, mockTitles map[string]string, withOCR bool) {
+		t.Helper()
+		gate := EvaluateMayhemGate(view, rect, 1.0, nil, nil)
+		var ocr MayhemTitleOCR
+		if withOCR {
+			ocr = &fixtureSlotOCR{available: true, layout: gate.Layout, titles: mockTitles}
+		}
+		engCfg := defaultMayhemProcEngineConfig()
+		engCfg.Now = newDeterministicRecognizerClock(t0, time.Millisecond)
+		eng := NewMayhemRecognizerEngine(matcher, NewMayhemTitleCache(32), ocr, nil, nil, &engCfg)
+		eng.HandleCommand(MayhemRecognizerCommand{Cmd: MayhemCmdStart, Seq: 1, Settings: &MayhemRecognizerSettings{AugmentCards: true}})
+		for k := 0; k < 3; k++ {
+			out := eng.ProcessFrame(MayhemFrameInput{View: view, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(time.Duration(k) * 80 * time.Millisecond)})
+			for _, ev := range out.StateEvents {
+				if ev.Page == MayhemPageForge {
+					t.Fatalf("real fixture %s (withOCR=%v) falsely classified as forge at step %d: %+v", name, withOCR, k, ev)
+				}
+			}
+			for _, dg := range out.DiagEvents {
+				if dg.Event == "mayhem_page_classified" && dg.Payload["page"] == MayhemPageForge {
+					t.Fatalf("real fixture %s (withOCR=%v) emitted forge diag at step %d: %+v", name, withOCR, k, dg)
+				}
+			}
+		}
+	}
+
+	for _, fx := range r325Fixtures {
+		checkFrameZeroForge(fx.item.File, fx.view, fx.item.GameRect, fx.item.MockOCRTitles, true)
+		checkFrameZeroForge(fx.item.File, fx.view, fx.item.GameRect, nil, false)
+	}
+	for _, fx := range r328Fixtures {
+		checkFrameZeroForge(fx.meta.File, fx.view, r328Manifest.GameRect, fx.meta.MockOCRTitles, true)
+		checkFrameZeroForge(fx.meta.File, fx.view, r328Manifest.GameRect, nil, false)
+	}
+
+	// 验证 supervisor 将 mayhem_page_classified 纳入 allowRoundDiag 限流。
+	a, store := r325T11NewTestApp(t)
+	sup := NewMayhemRecognizerSupervisor(a, &MayhemRecognizerSupervisorConfig{
+		RoundDiagMaxPerMin: 2,
+		Now:                func() time.Time { return t0 },
+	})
+	decision := MayhemRecognizerMatchDecision{GameIDHash: "hash-limit", ChampionID: 145}
+	for i := 0; i < 5; i++ {
+		sup.handleSubprocessDiag(MayhemRecognizerDiagEvent{
+			Type:  MayhemMsgDiag,
+			Event: "mayhem_page_classified",
+			Payload: map[string]any{
+				"page":       MayhemPageForge,
+				"reason":     "title_keyword",
+				"card_count": 3,
+				"rarity":     MayhemRaritySilver,
+			},
+		}, decision)
+	}
+	diags := r325T11ReadDiagnostics(t, store)
+	recorded := 0
+	for _, d := range diags {
+		if d["event"] == "mayhem_page_classified" {
+			recorded++
+		}
+	}
+	if recorded != 2 {
+		t.Fatalf("expected mayhem_page_classified rate-limited to 2/min, got %d recorded", recorded)
+	}
+	diagDrops, _ := sup.limiter.snapshotDrops()
+	if diagDrops != 3 {
+		t.Fatalf("expected 3 dropped mayhem_page_classified diag events, got %d", diagDrops)
+	}
+}

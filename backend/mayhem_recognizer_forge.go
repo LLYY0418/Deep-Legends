@@ -109,6 +109,7 @@ type mayhemSlotPageSignal struct {
 	TitleVerified    bool    // 经 OCR 或标题指纹缓存确认的真实海克斯
 	ForgeTitleHit    bool    // 标题 OCR 命中碎片/锻造器关键词
 	OCRNonEmpty      bool    // 标题 OCR 读出非空文字
+	BinarizedTried   bool    // 本槽是否已无报错完成过二值化 OCR（用于防线 4a 防单帧二值化限额误杀）
 	IconBestScore    float64 // 全池最高图标 ZNCC 得分
 	HasIconBestScore bool
 }
@@ -123,17 +124,20 @@ type MayhemPageClassification struct {
 	OCRNonEmptyCount      int
 	ReadyCount            int
 	ExtraOCRCalls         int
+	SubTagProbe3aCalls    int // 防线 3a 主动副标签探测本次实际发起的 OCR 调用数
 }
 
 type mayhemPageClassifyInput struct {
-	View               MayhemPixelView
-	Gate               MayhemGateResult
-	Rarity             string
-	CatalogLoaded      bool
-	AlreadyVerifiedAug bool // 当前活跃轮此前已通过白银副标签非锻造核验，避免后续帧重复 OCR
-	OCR                MayhemTitleOCR
-	Matcher            *MayhemCatalogMatcher
-	Slots              [4]mayhemSlotPageSignal
+	View                 MayhemPixelView
+	Gate                 MayhemGateResult
+	Rarity               string
+	CatalogLoaded        bool
+	AlreadyVerifiedAug   bool // 当前活跃轮此前已通过副标签非锻造核验，避免后续帧重复 OCR 与防线 4a 误杀
+	DisableSubTagProbe3a bool // 达到本轮副标签探测上限、处于节流冷却或超出单帧 OCR 预算时跳过防线 3a
+	SubTagProbe3aLimit   int  // 若 > 0，限制本帧防线 3a 最多探测的槽数（默认最多 2 槽）
+	OCR                  MayhemTitleOCR
+	Matcher              *MayhemCatalogMatcher
+	Slots                [4]mayhemSlotPageSignal
 }
 
 // mayhemSubTagVisibleAndBright 判断槽位副标签区域是否完整落在截屏视图内且存在亮色胶囊标签（排除旧裁剪夹具与暗底合成帧）。
@@ -261,6 +265,7 @@ func classifyMayhemPage(in mayhemPageClassifyInput) MayhemPageClassification {
 		forgeTitleHits      int
 		ocrNonEmptyCount    int
 		ocrNonEmptyUnknowns int
+		binarizedTriedCount int
 		evaluatedStable     int
 		tooltipBlockedCount int
 		minIconBestScore    = 2.0
@@ -288,6 +293,9 @@ func classifyMayhemPage(in mayhemPageClassifyInput) MayhemPageClassification {
 			if !s.Ready {
 				ocrNonEmptyUnknowns++
 			}
+		}
+		if s.BinarizedTried {
+			binarizedTriedCount++
 		}
 		if s.HasIconBestScore {
 			hasAnyIconScore = true
@@ -371,16 +379,21 @@ func classifyMayhemPage(in mayhemPageClassifyInput) MayhemPageClassification {
 	}
 
 	// 防线 3：副标签「属性锻造器」OCR 主动探测。
-	// - 3a：当前无任何槽匹配海克斯且 >=2 槽已停稳（覆盖不带「碎片」字样的新锻造器或标题 OCR 错字）；
+	// - 3a：当前无任何槽匹配海克斯且 >=2 槽已停稳（覆盖不带「碎片」字样的新锻造器或标题 OCR 错字），受轮次上限、节流间隔与单帧预算约束；
 	// - 3b：白银边框且全靠纯图标命中（尚无任何标题确认且本轮未做过副标签核验），单槽 1 次轻探防止白银锻造器全图标撞图。
 	if ocrAvailable && titleVerifiedCount == 0 {
 		needSubTagProbe := false
 		probeReason := "subtag_ocr"
 		maxProbes := 1
 		if readyCount == 0 && evaluatedStable >= 2 {
-			needSubTagProbe = true
-			probeReason = "subtag_ocr"
-			maxProbes = 2
+			if !in.AlreadyVerifiedAug && !in.DisableSubTagProbe3a {
+				needSubTagProbe = true
+				probeReason = "subtag_ocr"
+				maxProbes = 2
+				if in.SubTagProbe3aLimit > 0 && in.SubTagProbe3aLimit < maxProbes {
+					maxProbes = in.SubTagProbe3aLimit
+				}
+			}
 		} else if in.Rarity == MayhemRaritySilver && readyCount > 0 && !in.AlreadyVerifiedAug {
 			needSubTagProbe = true
 			probeReason = "silver_subtag_ocr"
@@ -402,6 +415,9 @@ func classifyMayhemPage(in mayhemPageClassifyInput) MayhemPageClassification {
 				}
 				probed++
 				res.ExtraOCRCalls += calls
+				if probeReason == "subtag_ocr" {
+					res.SubTagProbe3aCalls += calls
+				}
 				if hit {
 					res.Page = MayhemPageForge
 					res.SubTagHit = true
@@ -420,8 +436,12 @@ func classifyMayhemPage(in mayhemPageClassifyInput) MayhemPageClassification {
 		}
 	}
 
-	// 防线 4a：有词典且全部槽停稳无遮挡、OCR 均读出有效非空文字但三格均不在海克斯词典中 -> 整页判为非海克斯/锻造器页不出叠加层。
-	if in.CatalogLoaded && readyCount == 0 && evaluatedStable == n && tooltipBlockedCount == 0 && ocrNonEmptyUnknowns == n {
+	// 防线 4a：有词典且全部槽停稳无遮挡、未通过副标签确认非锻造器、在支持二值化 OCR 环境下全部槽均已无报错尝试过二值化，
+	// 且 OCR 均读出有效非空文字但三格均不在海克斯词典中 -> 整页判为非海克斯/锻造器页不出叠加层。
+	_, ocrSupportsBinarized := in.OCR.(MayhemBinarizedTitleOCR)
+	allBinarizedReadyFor4a := !ocrSupportsBinarized || binarizedTriedCount == n
+	if in.CatalogLoaded && readyCount == 0 && evaluatedStable == n && tooltipBlockedCount == 0 && ocrNonEmptyUnknowns == n &&
+		!res.SubTagCheckedNonForge && !in.AlreadyVerifiedAug && allBinarizedReadyFor4a {
 		res.Page = MayhemPageForge
 		res.Reason = "all_slots_out_of_catalog"
 		return res
