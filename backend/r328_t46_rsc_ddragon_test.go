@@ -194,7 +194,7 @@ func TestR328T46OPGGRSCColdChampionEmptyPageDoesNotTripCircuit(t *testing.T) {
 		t.Fatalf("popular champion blocked after cold empty pages: rows=%#v err=%v", rows, err)
 	}
 
-	// 4. 大体积响应即使含全局 i18n 噪声（"数据不足" / "not enough data"），只要出现构筑主体正向锚点（如 core_items），
+	// 4. 大体积响应即使含全局 i18n 噪声（"数据不足" / "not enough data"），只要出现非空构筑主体正向锚点（如含实际 ID 的 core_items），
 	// 就不得误判为空页，必须识别为结构漂移并计入熔断。
 	buildBodyWithI18nNoise := []byte(`1:["$","main",null,{"i18n":{"empty":"not enough data / 数据不足"},"core_items":[{"ids":[3074,3078]}],"pad":"` + strings.Repeat("B", 55<<10) + `"}]`)
 	if isOPGGItemDepthEmptySamplePage(buildBodyWithI18nNoise, string(buildBodyWithI18nNoise)) {
@@ -202,6 +202,40 @@ func TestR328T46OPGGRSCColdChampionEmptyPageDoesNotTripCircuit(t *testing.T) {
 	}
 	if !isOPGGItemDepthStructuralDrift(buildBodyWithI18nNoise, string(buildBodyWithI18nNoise), nil) {
 		t.Fatal("large page with build-body anchor but no depth_ must be classified as structural drift")
+	}
+
+	// 5. 冷门空页含空数组（"core_items":[] 等）或无实际 ID 的占位结构时，不得误判为构筑主体锚点，仍识别为空样本页。
+	for _, sample := range []struct {
+		name string
+		body string
+	}{
+		{"空数组props", `1:["$","main",null,{"notice":"数据不足","core_items":[],"starter_items":[],"item_builds":[],"rune_pages":[],"skill_masteries":[],"pad":"` + strings.Repeat("C", 55<<10) + `"}]`},
+		{"空对象无ID", `1:["$","main",null,{"notice":"not enough data","core_items":[{"ids":[]}],"rune_pages":[{}],"metaType":"item","pad":"` + strings.Repeat("D", 55<<10) + `"}]`},
+		{"metaId为零", `1:["$","main",null,{"notice":"暂无数据","node":{"metaType":"item","metaId":0},"pad":"` + strings.Repeat("E", 55<<10) + `"}]`},
+	} {
+		raw := []byte(sample.body)
+		if hasOPGGBuildBodyAnchor(raw, sample.body) {
+			t.Fatalf("%s must not match build-body anchor", sample.name)
+		}
+		if !isOPGGItemDepthEmptySamplePage(raw, sample.body) {
+			t.Fatalf("%s must remain empty-sample page", sample.name)
+		}
+		if isOPGGItemDepthStructuralDrift(raw, sample.body, nil) {
+			t.Fatalf("%s must not be classified as structural drift", sample.name)
+		}
+	}
+	for _, sample := range []struct {
+		name string
+		body string
+	}{
+		{"RSC装备metaId", `1:["$","tr","core_items_0",{"metaType":"item","metaId":3157}]`},
+		{"RSC倒序符文metaId", `1:["$","tr","rune_0",{"metaId":8010,"metaType":"rune"}]`},
+		{"非空rune_pages", `{"rune_pages":[{"builds":[{"primary_page_id":8000,"primary_rune_ids":[8010]}]}]}`},
+		{"非空skill_masteries", `{"skill_masteries":[{"ids":["Q","W","E"]}]}`},
+	} {
+		if !hasOPGGBuildBodyAnchor([]byte(sample.body), sample.body) {
+			t.Fatalf("%s must match build-body anchor", sample.name)
+		}
 	}
 }
 
@@ -668,6 +702,74 @@ func TestR328T46DDragonWarmupTimeoutDoesNotLockForegroundAndPartialStaticNotPinn
 			t.Fatalf("complete static descriptions should be pinned to p.static: pinned=%v", pinned)
 		}
 	})
+
+	t.Run("单一静态表长期故障无缓存时前台必需请求短退避12秒且不锁死2分钟", func(t *testing.T) {
+		epoch := time.Unix(1_800_000_000, 0)
+		var timeShift atomic.Int64
+		nowFn := func() time.Time { return epoch.Add(time.Duration(timeShift.Load())) }
+		var itemHealthy atomic.Bool
+		var itemCalls, spellCalls, runeCalls atomic.Int64
+
+		provider := newChampionProvider()
+		provider.cache = newChampionDataCache(nil)
+		provider.cache.now = nowFn
+		provider.nowFunc = nowFn
+		provider.patch = "16.24.1"
+		provider.ddragonCooldownTTL = 2 * time.Minute
+		provider.client = &http.Client{Transport: championRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			path := req.URL.Path
+			switch {
+			case strings.HasSuffix(path, "/item.json"):
+				itemCalls.Add(1)
+				if !itemHealthy.Load() {
+					return specialistTestResponse(req, http.StatusServiceUnavailable, `{}`)
+				}
+				return specialistTestResponse(req, http.StatusOK, `{"data":{"3074":{"name":"贪欲九头蛇","image":{"full":"3074.png"},"gold":{"total":3300,"purchasable":true}}}}`)
+			case strings.HasSuffix(path, "/summoner.json"):
+				spellCalls.Add(1)
+				return specialistTestResponse(req, http.StatusOK, `{"data":{"SummonerFlash":{"key":"4","name":"闪现","image":{"full":"SummonerFlash.png"}}}}`)
+			case strings.HasSuffix(path, "/runesReforged.json"):
+				runeCalls.Add(1)
+				return specialistTestResponse(req, http.StatusOK, r328FioraRunesReforgedFixture)
+			default:
+				return specialistTestResponse(req, http.StatusNotFound, `{}`)
+			}
+		})}
+
+		fgCtx := withDDragonForegroundRequired(t.Context())
+		// 第 1 次前台必需请求：item.json 503 失败 -> 写入 12 秒前台短退避。
+		first, err := provider.loadStaticDescriptions(fgCtx)
+		if err != nil || first["spell-id/4"].Name != "闪现" {
+			t.Fatalf("first foreground loadStaticDescriptions unexpected: err=%v spell=%+v", err, first["spell-id/4"])
+		}
+		if itemCalls.Load() != 1 {
+			t.Fatalf("expected 1 item attempt, got %d", itemCalls.Load())
+		}
+
+		// 3 秒后第 2 次前台必需请求：在 12 秒短退避内，0 次新增 item.json 网络请求，防止请求风暴。
+		timeShift.Add(int64(3 * time.Second))
+		second, err := provider.loadStaticDescriptions(fgCtx)
+		if err != nil || second["spell-id/4"].Name != "闪现" {
+			t.Fatalf("second foreground loadStaticDescriptions unexpected: err=%v", err)
+		}
+		if itemCalls.Load() != 1 {
+			t.Fatalf("foreground short backoff must suppress repeated item.json requests within 12s, got calls=%d", itemCalls.Load())
+		}
+
+		// 推进至 13 秒（短退避到期，但仍远小于 2 分钟主冷却）：item.json 恢复后立即可拉通并固化 p.static。
+		timeShift.Add(int64(10 * time.Second))
+		itemHealthy.Store(true)
+		third, err := provider.loadStaticDescriptions(fgCtx)
+		if err != nil || third["item/3074.png"].Name != "贪欲九头蛇" {
+			t.Fatalf("foreground request must recover after 12s short backoff (not locked for 2m): err=%v item=%+v", err, third["item/3074.png"])
+		}
+		if itemCalls.Load() != 2 || spellCalls.Load() != 1 || runeCalls.Load() != 1 {
+			t.Fatalf("unexpected upstream call counts after recovery: item=%d spell=%d rune=%d", itemCalls.Load(), spellCalls.Load(), runeCalls.Load())
+		}
+		if _, pinned := provider.lookupCachedStaticDescriptions(); !pinned {
+			t.Fatal("complete static descriptions should be pinned after foreground recovery")
+		}
+	})
 }
 
 // TestR328T46PublicizeMatchReferencesUpdatesRevision 验证后端在 publicizeMatchReferencesWithProIndex
@@ -783,5 +885,67 @@ func TestR328T46CooldownEvictionAndReadOnlyCircuitLookup(t *testing.T) {
 	}
 	if netCalls.Load() != 0 {
 		t.Fatalf("lookupCachedOPGGDepthRows must never hit network, calls=%d", netCalls.Load())
+	}
+
+	// 缓存命中路径：同样 0 网络请求，且必须补齐 4/5/6 件套装备图标路径，确保下游中文名装饰与散件过滤全部生效。
+	provider.patch = "16.24.1"
+	cachedDepthBody := []byte(strings.Join([]string{
+		`1:["$","tr",null,{"children":["depth_4_item_0",{"metaType":"item","metaId":3070},{"children":["51.00","%"]},{"children":"120 场"}]}]`,
+		`2:["$","tr",null,{"children":["depth_4_item_1",{"metaType":"item","metaId":3157},{"children":["61.19","%"]},{"children":"572 场"}]}]`,
+		`3:["$","tr",null,{"children":["depth_5_item_0",{"metaType":"item","metaId":3089},{"children":["63.35","%"]},{"children":"211 场"}]}]`,
+		`4:["$","tr",null,{"children":["depth_6_item_0",{"metaType":"item","metaId":3135},{"children":["66.67","%"]},{"children":"42 场"}]}]`,
+	}, "\n"))
+	cacheKey := opggDepthCacheKey("fiora", "top", "emerald_plus", "16.24", epoch)
+	if _, err := provider.cache.load(t.Context(), cacheKey, 6*time.Hour, 24*time.Hour, true, func(context.Context) ([]byte, error) {
+		return cachedDepthBody, nil
+	}); err != nil {
+		t.Fatalf("seed opgg depth cache failed: %v", err)
+	}
+
+	rows, fetchedAt, err := provider.lookupCachedOPGGDepthRows("fiora", "top", "emerald_plus", "16.24", epoch)
+	if err != nil {
+		t.Fatalf("lookupCachedOPGGDepthRows cache hit err=%v", err)
+	}
+	if fetchedAt.IsZero() || netCalls.Load() != 0 {
+		t.Fatalf("cache hit must return fetchedAt without hitting network: fetchedAt=%v calls=%d", fetchedAt, netCalls.Load())
+	}
+	wantPaths := map[int][]string{
+		4: {"/cdn/16.24.1/img/item/3070.png", "/cdn/16.24.1/img/item/3157.png"},
+		5: {"/cdn/16.24.1/img/item/3089.png"},
+		6: {"/cdn/16.24.1/img/item/3135.png"},
+	}
+	for depth, expected := range wantPaths {
+		if len(rows[depth]) != len(expected) {
+			t.Fatalf("depth %d rows len=%d, want %d", depth, len(rows[depth]), len(expected))
+		}
+		for i, wantPath := range expected {
+			if got := rows[depth][i].Assets[0].Path; got != wantPath {
+				t.Fatalf("depth %d row %d Asset.Path=%q, want %q", depth, i, got, wantPath)
+			}
+		}
+	}
+
+	// 验证经 applyChampionItemDepths + decorateDetailAssets 后中文名与图标路径均正确，且散件过滤生效。
+	descriptions := map[string]championAssetDescription{
+		"item/3070.png": {Name: "女神之泪", Description: "散件", Source: "ddragon", Path: "/cdn/16.24.1/img/item/3070.png", BuildsInto: true},
+		"item/3157.png": {Name: "中娅沙漏", Description: "凝滞", Source: "ddragon", Path: "/cdn/16.24.1/img/item/3157.png", BuildsInto: false},
+		"item/3089.png": {Name: "灭世者的死亡之帽", Description: "法强", Source: "ddragon", Path: "/cdn/16.24.1/img/item/3089.png", BuildsInto: false},
+		"item/3135.png": {Name: "虚空之杖", Description: "法穿", Source: "ddragon", Path: "/cdn/16.24.1/img/item/3135.png", BuildsInto: false},
+	}
+	provider.mu.Lock()
+	provider.static = descriptions
+	provider.mu.Unlock()
+	var detail championDetailResponse
+	applyChampionItemDepths(&detail.Build, rows)
+	provider.decorateDetailAssets(t.Context(), "fiora", &detail)
+	if detail.Build.FourthItems[1].Assets[0].Name != "中娅沙漏" || detail.Build.FourthItems[1].Assets[0].Path != "/cdn/16.24.1/img/item/3157.png" {
+		t.Fatalf("4th item decoration failed on cached circuit hit: %+v", detail.Build.FourthItems[1].Assets[0])
+	}
+	if detail.Build.FifthItems[0].Assets[0].Name != "灭世者的死亡之帽" || detail.Build.SixthItems[0].Assets[0].Name != "虚空之杖" {
+		t.Fatalf("5th/6th item decoration failed on cached circuit hit: fifth=%+v sixth=%+v", detail.Build.FifthItems[0].Assets[0], detail.Build.SixthItems[0].Assets[0])
+	}
+	filteredFourth := filterChampionItemComponents(rows[4], descriptions)
+	if len(filteredFourth) != 1 || filteredFourth[0].Assets[0].ID != 3157 {
+		t.Fatalf("component item 3070 must be filtered when Asset.Path is populated, got %+v", filteredFourth)
 	}
 }

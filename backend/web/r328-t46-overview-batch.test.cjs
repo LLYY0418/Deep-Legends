@@ -368,7 +368,7 @@ test('R328 T46 同 match revision 但后置字段变化时必须重绘卡片不�
       boundMatchDOM: () => {},
       renderMatch: m => {
         const p = m.participants[0];
-        return `<article class="match-entry" data-match-id="${m.gameId}" data-tags="${m.tagsAvailable}" data-kw="${p.keyword}" data-pro="${p.proPlayer?.playerName || ''}" data-taggable="${p.taggable}" data-cur="${p.isCurrent}"></article>`;
+        return `<article class="match-entry" data-match-id="${m.gameId}" data-tags="${m.tagsAvailable}" data-kw="${p.keyword}" data-pro="${p.proPlayer?.playerName || ''}" data-sec="${Boolean(p.proPlayer?.secondary)}" data-taggable="${p.taggable}" data-cur="${p.isCurrent}"></article>`;
       },
     });
 
@@ -377,8 +377,9 @@ test('R328 T46 同 match revision 但后置字段变化时必须重绘卡片不�
       ['tagsAvailable', { tagsAvailable: true }, {}, node => assert.equal(node.dataset.tags, 'true')],
       ['keyword', { tagsAvailable: true }, { keyword: 'carry' }, node => assert.equal(node.dataset.kw, 'carry')],
       ['proPlayer', { tagsAvailable: true }, { keyword: 'carry', proPlayer: { teamCode: 'T1', playerName: 'Faker' } }, node => assert.equal(node.dataset.pro, 'Faker')],
-      ['taggable', { tagsAvailable: true }, { keyword: 'carry', proPlayer: { teamCode: 'T1', playerName: 'Faker' }, taggable: true }, node => assert.equal(node.dataset.taggable, 'true')],
-      ['isCurrent', { tagsAvailable: true }, { keyword: 'carry', proPlayer: { teamCode: 'T1', playerName: 'Faker' }, taggable: true, isCurrent: true }, node => assert.equal(node.dataset.cur, 'true')],
+      ['proPlayer.secondary', { tagsAvailable: true }, { keyword: 'carry', proPlayer: { teamCode: 'T1', playerName: 'Faker', secondary: true } }, node => assert.equal(node.dataset.sec, 'true')],
+      ['taggable', { tagsAvailable: true }, { keyword: 'carry', proPlayer: { teamCode: 'T1', playerName: 'Faker', secondary: true }, taggable: true }, node => assert.equal(node.dataset.taggable, 'true')],
+      ['isCurrent', { tagsAvailable: true }, { keyword: 'carry', proPlayer: { teamCode: 'T1', playerName: 'Faker', secondary: true }, taggable: true, isCurrent: true }, node => assert.equal(node.dataset.cur, 'true')],
     ];
     for (const [label, mOver, pOver, check] of cases) {
       const beforeNode = list.children[0];
@@ -534,14 +535,14 @@ test('R328 T46 切号、换版本、断线、关页签与页面隐藏均正确�
       status: { connected: true, clientView: { state: 'ready', generation: 1 }, serverId: 'HN1', summoner: { playerRef: 'p1' } },
     };
 
-    const f = compile(gameplaySource, ['applyClientViewStatus', 'closePlayerTab', 'overlayBack', 'scheduleOverviewBatch', 'scheduleCatalogViews', 'handleVisibilityChange'], {
+    const f = compile(gameplaySource, ['applyClientViewStatus', 'closePlayerTab', 'overlayBack', 'scheduleOverviewBatch', 'scheduleCatalogViews', 'handleVisibilityChange', 'softResetGameplayState'], {
       state,
       document,
       window: dom.window,
       nodes: { overviewContent: container, playerOverlay: null },
       connected: () => state.status?.clientView?.state === 'ready',
       clientRegion: () => '',
-      riotTab: () => false,
+      riotTab: t => Boolean(t?.region === 'kr'),
       tabGroup: t => t.group || 'players',
       activeTab: () => selfTab,
       summonerLabel: s => s.gameName || '',
@@ -635,7 +636,15 @@ test('R328 T46 切号、换版本、断线、关页签与页面隐藏均正确�
     assert.equal(catBeforeVersion.cleared, true, '换版本必须清 catalogCoalesceTimer');
     assert.equal(state.catalogCoalesceTimer, 0);
 
-    // 4. 断线清 catalogCoalesceTimer
+    // 4. 断线清 catalogCoalesceTimer，并清理被移除国服 overlay 的 _batchTimer/_batchKinds 且置 closed=true（保留外服 overlay）
+    const cnOverlay = { key: 'ov-cn', overlay: true, region: '', data: { player: { gameName: '国服弹窗' }, matches: [] } };
+    const krOverlay = { key: 'ov-kr', overlay: true, region: 'kr', data: { player: { gameName: '韩服弹窗' }, matches: [] } };
+    state.overlay = [cnOverlay, krOverlay];
+    f.scheduleOverviewBatch(cnOverlay, 'matches', 'disc-cn');
+    f.scheduleOverviewBatch(krOverlay, 'matches', 'disc-kr');
+    const cnOvTimer = cnOverlay._batchTimer;
+    const krOvTimer = krOverlay._batchTimer;
+    assert.ok(cnOvTimer && krOvTimer);
     state.perksLoading = true;
     f.scheduleCatalogViews(true);
     const catBeforeDisconnect = state.catalogCoalesceTimer;
@@ -643,6 +652,177 @@ test('R328 T46 切号、换版本、断线、关页签与页面隐藏均正确�
     f.applyClientViewStatus({ connected: false, clientView: { state: 'no-client', generation: 3 } });
     assert.equal(catBeforeDisconnect.cleared, true, '断线必须清 catalogCoalesceTimer');
     assert.equal(state.catalogCoalesceTimer, 0);
+    assert.equal(cnOverlay.closed, true, '断线移除国服 overlay 必须置 closed=true');
+    assert.equal(cnOvTimer.cleared, true, '断线移除国服 overlay 必须清 _batchTimer');
+    assert.equal(cnOverlay._batchTimer, 0);
+    assert.equal(cnOverlay._batchKinds.size, 0, '断线移除国服 overlay 必须清空 _batchKinds');
+    assert.deepEqual(state.overlay, [krOverlay], '断线仅保留外服 overlay');
+    assert.notEqual(krOverlay.closed, true, '外服 overlay 不得被误关闭');
+    assert.equal(krOvTimer.cleared, false, '外服 overlay 定时器不得被误清');
+
+    // 5. softResetGameplayState 清理所有页签/overlay 的 _batchTimer/_batchKinds 与 catalogCoalesceTimer
+    f.scheduleOverviewBatch(selfTab, 'matches', 'soft');
+    state.perksLoading = true;
+    f.scheduleCatalogViews(true);
+    const softSelfTimer = selfTab._batchTimer;
+    const softCatTimer = state.catalogCoalesceTimer;
+    assert.ok(softSelfTimer && softCatTimer);
+    f.softResetGameplayState();
+    assert.equal(softSelfTimer.cleared, true, 'softResetGameplayState 必须清 tab._batchTimer');
+    assert.equal(selfTab._batchTimer, 0);
+    assert.equal(selfTab._batchKinds.size, 0);
+    assert.equal(krOvTimer.cleared, true, 'softResetGameplayState 必须清 overlay._batchTimer');
+    assert.equal(krOverlay._batchTimer, 0);
+    assert.equal(softCatTimer.cleared, true, 'softResetGameplayState 必须清 catalogCoalesceTimer');
+    assert.equal(state.catalogCoalesceTimer, 0);
+    assert.equal(state.catalogRenderDeferred, false);
+  } finally {
+    dom.window.close();
+  }
+});
+
+test('R328 T46 页面隐藏态空页翻页不提前覆写 list._matchData，恢复可见后非 LP 卡片更新必须重绘', async () => {
+  const dom = new JSDOM('<main id="overview"><section class="summoner-strip">初始</section><div class="overview-layout"><div class="match-list"></div><div class="match-pagination" data-match-sentinel></div></div></main>', { url: 'http://localhost/' });
+  try {
+    const document = dom.window.document;
+    const container = document.getElementById('overview');
+    const list = container.querySelector('.match-list');
+    let hidden = false;
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => hidden });
+
+    const timers = [];
+    let resolvePage;
+    const makeMatch = (overrides = {}, pOverrides = {}) => ({
+      gameId: 100,
+      queueId: 420,
+      revision: 'rev-1',
+      tagsAvailable: false,
+      participants: [{
+        participantId: 1,
+        playerRef: 'self_ref',
+        keyword: '',
+        proPlayer: null,
+        taggable: false,
+        isCurrent: true,
+        ...pOverrides,
+      }],
+      ...overrides,
+    });
+    const initialMatch = makeMatch();
+    const tab = {
+      key: 'self',
+      current: true,
+      playerRef: 'self_ref',
+      label: '玩家#CN1',
+      icon: 1,
+      matchFilter: 'all',
+      openMatches: new Set(),
+      data: {
+        player: { playerRef: 'self_ref', gameName: '玩家', tagLine: 'CN1', displayName: '玩家' },
+        matches: [initialMatch],
+        pagination: { begIndex: 0, count: 1, hasMore: true },
+      },
+    };
+    container._overviewViewTab = tab;
+    const state = {
+      destroyed: false,
+      pageHidden: false,
+      beacon: { phase: 'None' },
+      status: { connected: true, clientView: { state: 'ready', generation: 1 } },
+      tabs: [tab],
+      overlay: [],
+      settings: { matchCount: 20 },
+      controllers: new Map(),
+    };
+
+    const f = compile(gameplaySource, ['loadOverview', 'handleOverviewMatches', 'reconcileFilteredMatchList', 'renderFilteredMatchView', 'appendOverviewMatches', 'handleVisibilityChange'], {
+      state,
+      document,
+      window: dom.window,
+      connected: () => true,
+      tabReady: () => true,
+      riotTab: () => false,
+      tabGroup: () => 'players',
+      tabServerID: () => '',
+      historyServiceState: () => null,
+      historyRecoveryActive: () => false,
+      playerLabel: p => `${p.gameName || ''}#${p.tagLine || ''}`,
+      overviewContainer: () => container,
+      computeOverviewStreak: () => null,
+      syncOverviewStreak: () => {},
+      syncOverviewSupplementRefs: () => {},
+      rememberTabPlayerRef: () => {},
+      showLoadingMoreState: () => {},
+      renderPlayerTabs: () => {},
+      rerenderTab: () => {},
+      updateCareerCards: () => {},
+      renderSummonerStrip: d => `<section class="summoner-strip">${d.player.gameName}</section>`,
+      bindOverviewContent: () => {},
+      bindMatchFilterControls: () => {},
+      renderMatchFilters: () => '',
+      applyRenderedMetricStyles: () => {},
+      prepareImages: () => {},
+      boundMatchDOM: () => {},
+      observeMatchTierVisibility: () => {},
+      matchTierScope: () => 'cn:current:self_ref',
+      fitMatchTags: () => {},
+      bindMatchSentinel: () => {},
+      paginationCopyFor: () => '',
+      matchSentinelShouldHide: () => true,
+      normalizedPagination: p => ({ begIndex: 1, count: (p.matches || []).length, hasMore: false, nextBegIndex: 2 }),
+      filteredMatches: rows => rows,
+      renderMatch: m => {
+        const p = m.participants[0];
+        return `<article class="match-entry" data-match-id="${m.gameId}" data-tags="${m.tagsAvailable}" data-kw="${p.keyword}" data-pro="${p.proPlayer?.playerName || ''}"></article>`;
+      },
+      liveGamePhase: () => false,
+      scheduleLiveRefresh: () => {},
+      refreshAfterResync: () => {},
+      queueLiveEventRefresh: () => {},
+      scheduleBeaconPoll: () => {},
+      showToast: msg => { throw new Error(`unexpected toast: ${msg}`); },
+      AUTO_PAGE_DELAY_MS: 400,
+      AUTO_PAGE_MAX_BACKOFF_MS: 8000,
+      MAX_BROWSE_MATCHES: 1000,
+      api: () => new Promise(resolve => { resolvePage = resolve; }),
+      setTimeout: (fn, delay) => { const job = { fn, delay, cleared: false }; timers.push(job); return job; },
+      clearTimeout: job => { if (job) job.cleared = true; },
+    });
+
+    // 1. 初始渲染卡片（keyword=""、tagsAvailable=false）
+    f.reconcileFilteredMatchList(list, tab);
+    const oldNode = list.children[0];
+    assert.equal(oldNode.dataset.kw, '');
+    assert.equal(oldNode.dataset.tags, 'false');
+    assert.equal(list._matchData.get('100'), initialMatch);
+
+    // 2. 切入页面隐藏态并发起翻页
+    hidden = true;
+    f.handleVisibilityChange();
+    assert.equal(state.pageHidden, true);
+    const paging = f.loadOverview(tab, false, true, true);
+
+    // 3. 翻页期间抵达含非 LP 变更的 overview-matches（挂起微批被隐藏态延后）
+    const updatedMatch = makeMatch(
+      { revision: 'rev-2', tagsAvailable: true },
+      { keyword: 'carry', proPlayer: { teamCode: 'T1', playerName: 'Faker' } },
+    );
+    f.handleOverviewMatches({ account: 'self_ref', replace: false, matches: [updatedMatch] }, true);
+
+    // 4. 翻页返回空新增页：不得提前把 list._matchData 覆写成 updatedMatch
+    resolvePage({ player: tab.data.player, matches: [], pagination: { begIndex: 1, count: 0, hasMore: false } });
+    await paging;
+    assert.equal(tab._batchKinds?.has('matches'), true, '隐藏态翻页结束后 matches 微批必须保留待恢复补刷');
+    assert.equal(list._matchData.get('100'), initialMatch, '隐藏态空页翻页不得提前覆写 list._matchData');
+    assert.equal(list.children[0], oldNode, '隐藏态期间卡片 DOM 尚未重绘');
+
+    // 5. 页面恢复可见：补刷 reconcileFilteredMatchList 必须重绘卡片并落到最新非 LP 字段
+    hidden = false;
+    f.handleVisibilityChange();
+    assert.notEqual(list.children[0], oldNode, '恢复可见后必须重绘被延后的卡片更新');
+    assert.equal(list.children[0].dataset.tags, 'true');
+    assert.equal(list.children[0].dataset.kw, 'carry');
+    assert.equal(list.children[0].dataset.pro, 'Faker');
   } finally {
     dom.window.close();
   }

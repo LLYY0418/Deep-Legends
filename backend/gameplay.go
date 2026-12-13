@@ -8847,7 +8847,8 @@ func (a *app) loadChampionAbilitiesWithFallback(ctx context.Context, client *LCU
 	if metadataErr != nil {
 		return nil, errors.Join(clientErr, metadataErr)
 	}
-	descriptions, fallbackErr := provider.loadChampionAbilityDescriptions(ctx, metadata.Key)
+	// 对局页客户端技能读取失败后的前台兜底，避免无缓存时被 3 分钟技能冷却锁死。
+	descriptions, fallbackErr := provider.loadChampionAbilityDescriptions(withDDragonForegroundRequired(ctx), metadata.Key)
 	if fallbackErr != nil {
 		return nil, errors.Join(clientErr, fallbackErr)
 	}

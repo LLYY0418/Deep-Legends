@@ -567,12 +567,11 @@
     const wasReady = selfTabReady(previous);
     state.status = status;
     if (status.clientVersion && state.catalogVersion && state.catalogVersion !== status.clientVersion) {
-      state.perksRequestToken = Number(state.perksRequestToken || 0) + 1;
-      state.itemsRequestToken = Number(state.itemsRequestToken || 0) + 1;
-      state.summonerSpellsRequestToken = Number(state.summonerSpellsRequestToken || 0) + 1;
+      for (const name of ["perks", "items", "summonerSpells"]) {
+        state[`${name}RequestToken`] = Number(state[`${name}RequestToken`] || 0) + 1;
+        state[name] = null; state[`${name}Loading`] = false;
+      }
       for (const key of ["perks", "items", "summoner-spells"]) state.controllers.get(key)?.abort();
-      state.perks = null; state.items = null; state.summonerSpells = null;
-      state.perksLoading = false; state.itemsLoading = false; state.summonerSpellsLoading = false;
       state.itemsRetryAt = 0; state.summonerSpellsRetryAt = 0;
       clearTimeout(state.catalogCoalesceTimer);state.catalogCoalesceTimer=0;state.catalogRenderDeferred=false;
     }
@@ -590,7 +589,7 @@
       clearTimeout(state.catalogCoalesceTimer);state.catalogCoalesceTimer=0;state.catalogRenderDeferred=false;
       if(globalThis.deepLegendsHistoryFilters)for(const tab of [...state.tabs,...state.overlay])if(!riotTab(tab))cancelAdvancedMatchSearch(tab);
       resetTencentTabsAfterDisconnect();
-      state.overlay = state.overlay.filter(entry => riotTab(entry));
+      state.overlay = state.overlay.filter(e => riotTab(e) || (e.closed = true, cancelOverviewProgress(e), false));
       state.liveRequestToken = Number(state.liveRequestToken || 0) + 1;
       state.controllers.get("live")?.abort();
       state.liveLoading = false;
@@ -999,7 +998,7 @@
     } else if (tab.advancedMenu?.open) {
       globalThis.deepLegendsHistoryFilters?.refresh(container,tab,advancedFilterContext(tab));
     }
-    if (list) list._matchData = new Map((tab.data?.matches || []).map(match => [String(match.gameId), match]));
+    if (list && (reconciled || !tab._batchKinds?.has("matches"))) list._matchData = new Map((tab.data?.matches || []).map(match => [String(match.gameId), match]));
     container._matchListMatches = tab.data?.matches;
     container._matchListFilter = tab.matchFilter;
     container._matchListViewRevision = Number(tab.matchViewRevision || 0);
@@ -2191,7 +2190,7 @@
     if (closed) {
       delete closed.overviewDialogReturn;cancelHistoryRecovery(closed);
       if(globalThis.deepLegendsHistoryFilters)cancelAdvancedMatchSearch(closed);
-      closed.closed = true;if(closed._batchTimer){clearTimeout(closed._batchTimer);closed._batchTimer=0;}closed._batchKinds?.clear();
+      closed.closed = true;cancelOverviewProgress(closed);
       clearTimeout(closed.quotaRetry?.timer);state.controllers.get(`overview:${closed.key}`)?.abort();
     }
     renderOverlay();
@@ -2201,7 +2200,7 @@
       const closed = state.overlay.pop();
       delete closed.overviewDialogReturn;cancelHistoryRecovery(closed);
       if(globalThis.deepLegendsHistoryFilters)cancelAdvancedMatchSearch(closed);
-      closed.closed = true;if(closed._batchTimer){clearTimeout(closed._batchTimer);closed._batchTimer=0;}closed._batchKinds?.clear();
+      closed.closed = true;cancelOverviewProgress(closed);
       clearTimeout(closed.quotaRetry?.timer);state.controllers.get(`overview:${closed.key}`)?.abort();
     }
     if (nodes.playerOverlay) renderOverlay();
@@ -2589,7 +2588,7 @@
     if(tab.progressFrame)cancelAnimationFrame(tab.progressFrame);
     tab.progressFrame=0;
     tab.progressFrameGeneration=Number(tab.progressFrameGeneration || 0)+1;
-    if(tab._batchTimer){clearTimeout(tab._batchTimer);tab._batchTimer=0;}
+    clearTimeout(tab._batchTimer);tab._batchTimer=0;
     tab._batchKinds?.clear();
   }
   function flushOverviewBatch(t, k, w) {
@@ -2777,7 +2776,7 @@
     container._matchListMatches = rawMatches;
     container._matchListFilter = tab.matchFilter;
     container._matchListViewRevision = Number(tab.matchViewRevision || 0);
-    if (tab._batchTimer) { clearTimeout(tab._batchTimer); tab._batchTimer = 0; }
+    clearTimeout(tab._batchTimer);tab._batchTimer=0;
     tab._batchKinds?.clear();
     reportOverviewCardReady(container,tab);
     updateFriendPresenceChips();
@@ -5124,7 +5123,7 @@
       if (!state.catalogCoalesceTimer) state.catalogCoalesceTimer = setTimeout(() => { state.catalogCoalesceTimer = 0; scheduleCatalogViews(); }, 32);
       return;
     }
-    if (state.catalogCoalesceTimer) { clearTimeout(state.catalogCoalesceTimer); state.catalogCoalesceTimer = 0; }
+    clearTimeout(state.catalogCoalesceTimer);state.catalogCoalesceTimer=0;
     state.catalogRenderDeferred = false;
     state.catalogRenderPending = true;
     const flush = () => {
@@ -5605,7 +5604,7 @@
     const playerRef=tab.data?.player?.playerRef || tab.playerRef || '';
     let revisionSkipped=0,imagesRecreated=0;
     const beforeLP=new Set([...previous].filter(([,m])=>m.lpDelta!=null).map(([id])=>id));
-    const metaKey=m=>[+!m.tagsAvailable,+!m.perkStatsStale,+!m.scorePartsLoaded,...(m.participants||[]).map(p=>[p.keyword,p.proPlayer?.playerName,p.proPlayer?.teamCode,+!p.taggable,+!p.isCurrent,p.playerRef].join("\0"))].join("\x01");
+    const metaKey=m=>[+!m.tagsAvailable,+!m.perkStatsStale,+!m.scorePartsLoaded,...(m.participants||[]).map(p=>[p.keyword,p.proPlayer?.playerName,p.proPlayer?.teamCode,+!p.proPlayer?.secondary,+!p.taggable,+!p.isCurrent,p.playerRef].join("\0"))].join("\x01");
     for(const match of visible) {
       const id=String(match.gameId),cached=cache.get(id);
       let entry=entries.get(id),old=previous.get(id);
@@ -6367,6 +6366,7 @@
   function softResetGameplayState() {
     for (const tab of [...(state.tabs || []), ...(state.overlay || [])]) {
       clearTimeout(tab.quotaRetry?.timer); tab.quotaRetry = null;
+      clearTimeout(tab._batchTimer); tab._batchTimer = 0; tab._batchKinds?.clear();
       tab.overviewRequestToken = Number(tab.overviewRequestToken || 0) + 1;
       if(tab.mayhemRating?.status==="loading") {tab.mayhemRatingRequestToken=Number(tab.mayhemRatingRequestToken||0)+1;tab.mayhemRating={status:"idle",playerRef:tab.mayhemRating.playerRef};}
       if(tab.overviewSubpageState?.status==="loading") {tab.overviewSubpageRequestToken=Number(tab.overviewSubpageRequestToken||0)+1;tab.overviewSubpageState={status:"idle",page:tab.overviewSubpage};}
@@ -6386,6 +6386,7 @@
       }
     }
     state.liveLoading = false;
+    clearTimeout(state.catalogCoalesceTimer); state.catalogCoalesceTimer = 0; state.catalogRenderDeferred = false;
     clearTimeout(state.liveLoadingVisibleTimer);
     state.liveLoadingVisibleTimer = 0;
     state.liveLoadingVisible = false;
@@ -9559,14 +9560,14 @@
   document.addEventListener("keydown", (event) => {
     if (event.key === "Escape" && state.overlay.length && !document.querySelector("dialog[open]")) { event.preventDefault(); overlayBack(); }
   });
-  function handleVisibilityChange() {
+  document.addEventListener("visibilitychange", function handleVisibilityChange() {
     if(state.destroyed)return;
     state.pageHidden=Boolean(document.hidden);
-    const all=[...state.tabs,...state.overlay];
+    const all=[...(state.tabs||[]),...(state.overlay||[])];
     if(state.pageHidden){
       clearTimeout(state.perksAugmentTimer);clearTimeout(state.currentGameTimer);
       if(state.catalogCoalesceTimer){clearTimeout(state.catalogCoalesceTimer);state.catalogCoalesceTimer=0;state.catalogRenderDeferred=true;}
-      for(const t of all)if(t._batchTimer){clearTimeout(t._batchTimer);t._batchTimer=0;}
+      for(const t of all){clearTimeout(t._batchTimer);t._batchTimer=0;}
       if(!liveGamePhase(state.beacon.phase)){clearTimeout(state.liveEventTimer);state.liveEventTimer=0;}
       scheduleLiveRefresh();
     }else{
@@ -9574,8 +9575,7 @@
       for(const t of all)if(t._batchKinds?.size && !t.closed && !t._batchTimer){const k=[...t._batchKinds];t._batchKinds.clear();flushOverviewBatch(t,k,t._batchReason||"visibility");}
       if(state.resyncPending)refreshAfterResync();else if(state.liveRefreshQueued)queueLiveEventRefresh();else scheduleBeaconPoll(0);
     }
-  }
-  document.addEventListener("visibilitychange", handleVisibilityChange);
+  });
 
   /* ---------- 新对局提示灯：客户端进入英雄选择/对局时点亮“对局”页签 ---------- */
   const beaconPhases = new Set(["ChampSelect", "GameStart", "InProgress", "Reconnect"]);

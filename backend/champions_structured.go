@@ -2001,23 +2001,83 @@ func (p *championProvider) clearOPGGItemDepthFailureWindow(tier, patch string) {
 	}
 }
 
+var (
+	opggBuildBodyMetaAnchorPatterns = []*regexp.Regexp{
+		regexp.MustCompile(`(?i)"metatype"\s*:\s*"(?:item|rune)"\s*,\s*"metaid"\s*:\s*[1-9][0-9]*`),
+		regexp.MustCompile(`(?i)"metaid"\s*:\s*[1-9][0-9]*\s*,\s*"metatype"\s*:\s*"(?:item|rune)"`),
+	}
+	opggBuildBodyArrayKeyPattern  = regexp.MustCompile(`(?i)"(core_items|starter_items|item_builds|rune_pages|skill_masteries)"\s*:\s*\[`)
+	opggBuildBodyNumericIDPattern = regexp.MustCompile(`(?i)"(?:ids|id|metaid|item_id|primary_page_id|primary_rune_ids|secondary_page_id)"\s*:\s*(?:\[\s*)?[1-9][0-9]*`)
+	opggBuildBodySkillIDPattern   = regexp.MustCompile(`(?i)"(?:ids|order)"\s*:\s*\[\s*"[qwer]"`)
+)
+
+// extractJSONArraySnippet 从首个 '[' 起提取当前 JSON 数组切片（按括号深度截断并限制最大扫描长度），
+// 供构筑锚点检测判断数组是否非空且包含实际 ID，避免空数组（如 "core_items":[]）串匹配到后续无关字段。
+func extractJSONArraySnippet(text string, openBracket int, maxLen int) string {
+	if openBracket < 0 || openBracket >= len(text) || text[openBracket] != '[' {
+		return ""
+	}
+	limit := len(text)
+	if maxLen > 0 && openBracket+maxLen < limit {
+		limit = openBracket + maxLen
+	}
+	depth := 0
+	inString := false
+	escaped := false
+	for i := openBracket; i < limit; i++ {
+		c := text[i]
+		if inString {
+			if escaped {
+				escaped = false
+			} else if c == '\\' {
+				escaped = true
+			} else if c == '"' {
+				inString = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inString = true
+		case '[':
+			depth++
+		case ']':
+			depth--
+			if depth == 0 {
+				return text[openBracket : i+1]
+			}
+		}
+	}
+	return text[openBracket:limit]
+}
+
 // hasOPGGBuildBodyAnchor 检查响应是否已经渲染出构筑主体数据（如核心装/起始装/符文/技能/装备元节点）。
-// 若构筑主体已在页面中，说明并非冷门无样本空页，避免被全局 i18n 字典中携带的“数据不足”字样干扰。
+// 仅当数组非空且包含实际 ID（或 RSC 元节点含正整数 metaId）时才算构筑锚点，
+// 避免冷门无样本空页的空数组（如 "core_items":[]）误触发熔断，也避免全局 i18n 字典中“数据不足”字样误杀真实构筑页。
 func hasOPGGBuildBodyAnchor(data []byte, expanded string) bool {
 	hasAnchor := func(text string) bool {
 		if text == "" {
 			return false
 		}
-		lower := strings.ToLower(text)
-		for _, anchor := range []string{
-			`"core_items"`,
-			`"starter_items"`,
-			`"item_builds"`,
-			`"rune_pages"`,
-			`"skill_masteries"`,
-			`"metatype":"item"`,
-		} {
-			if strings.Contains(lower, anchor) {
+		for _, pattern := range opggBuildBodyMetaAnchorPatterns {
+			if pattern.MatchString(text) {
+				return true
+			}
+		}
+		for _, loc := range opggBuildBodyArrayKeyPattern.FindAllStringSubmatchIndex(text, -1) {
+			key := strings.ToLower(text[loc[2]:loc[3]])
+			openBracket := loc[1] - 1
+			snippet := extractJSONArraySnippet(text, openBracket, 8192)
+			if len(snippet) <= 2 || strings.TrimSpace(snippet[1:len(snippet)-1]) == "" {
+				continue
+			}
+			if key == "skill_masteries" {
+				if opggBuildBodySkillIDPattern.MatchString(snippet) || opggBuildBodyNumericIDPattern.MatchString(snippet) {
+					return true
+				}
+				continue
+			}
+			if opggBuildBodyNumericIDPattern.MatchString(snippet) {
 				return true
 			}
 		}
@@ -2080,6 +2140,19 @@ func opggDepthCacheKey(slug, pagePosition, tier, patch string, detailFetchedAt t
 	return strings.Join([]string{"v3", "opgg-depth", slug, pagePosition, tier, patch, freshnessMarker}, "|")
 }
 
+// populateOPGGDepthAssetPaths 为 OP.GG 4/5/6 件套解析结果的装备补齐 Data Dragon 图标路径，
+// 供网络加载与熔断只读缓存命中两条路径共用，避免下游名称装饰与散件过滤因空路径失配。
+func (p *championProvider) populateOPGGDepthAssetPaths(depths map[int][]championMetricRow) {
+	for _, depth := range []int{4, 5, 6} {
+		for rowIndex := range depths[depth] {
+			for assetIndex := range depths[depth][rowIndex].Assets {
+				asset := &depths[depth][rowIndex].Assets[assetIndex]
+				asset.Path = p.ddragonAssetPath(asset.Kind, asset.ID)
+			}
+		}
+	}
+}
+
 // lookupCachedOPGGDepthRows 在熔断已打开时仅同步读取本地缓存，绝不触发网络 loader，
 // 消除 opggItemDepthCircuitOpen 与 loadOPGGDepthRows 之间跨越 30 分钟 TTL 边界的 TOCTOU 窗口。
 func (p *championProvider) lookupCachedOPGGDepthRows(champion, position, tier, patch string, detailFetchedAt time.Time) (map[int][]championMetricRow, time.Time, error) {
@@ -2097,6 +2170,7 @@ func (p *championProvider) lookupCachedOPGGDepthRows(champion, position, tier, p
 		if cached, ok := p.cache.lookupLocalFallback(cacheKey, true); ok {
 			depths := parseExpandedOPGGDepthRows(expandedOPGGItemDepths(cached.data))
 			if itemDepthRowsAvailable(depths) {
+				p.populateOPGGDepthAssetPaths(depths)
 				return depths, cached.fetchedAt, nil
 			}
 		}
@@ -2202,14 +2276,7 @@ func (p *championProvider) loadOPGGDepthRows(ctx context.Context, champion, posi
 	if !itemDepthRowsAvailable(depths) && p.cache != nil {
 		p.cache.invalidate(cacheKey)
 	}
-	for _, depth := range []int{4, 5, 6} {
-		for rowIndex := range depths[depth] {
-			for assetIndex := range depths[depth][rowIndex].Assets {
-				asset := &depths[depth][rowIndex].Assets[assetIndex]
-				asset.Path = p.ddragonAssetPath(asset.Kind, asset.ID)
-			}
-		}
-	}
+	p.populateOPGGDepthAssetPaths(depths)
 	if p.diag != nil && parseErr == nil {
 		p.diag(map[string]any{"event": "opgg_item_depths_resolved", "duration_ms": time.Since(started).Milliseconds(), "champion": slug, "position": pagePosition, "tier": tier, "fourth": len(depths[4]), "fifth": len(depths[5]), "sixth": len(depths[6])})
 	}
