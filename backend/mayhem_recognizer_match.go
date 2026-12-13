@@ -298,14 +298,15 @@ type MayhemMatchCandidate struct {
 
 // MayhemIconMatchResult 描述单槽图标特征比对的结果与碰撞候选集。
 type MayhemIconMatchResult struct {
-	Unique            bool
-	FullPoolUnique    bool    // 全池校验通过且不存在与该候选图标可能混淆的缺图条目，满足 D17 直接硬锁条件
-	FullPoolRawUnique bool    // 全池模板本身唯一高分（即使存在可能混淆的缺图条目，也允许先 SoftLock 即时出卡再异步复核）
-	FullPoolBestScore float64 // 全池最高图标匹配分（用于区分真实海克斯卡碰撞与设置面板/黑屏遮挡）
-	FullPoolMargin    float64 // 全池 Top1 与 Top2 的得分差
-	Best              MayhemMatchCandidate
-	Margin            float64
-	Candidates        []MayhemMatchCandidate
+	Unique                bool
+	FullPoolUnique        bool    // 全池校验通过且不存在与该候选图标可能混淆的缺图条目，满足 D17 直接硬锁条件
+	FullPoolRawUnique     bool    // 全池模板本身唯一高分（即使存在可能混淆的缺图条目，也允许先 SoftLock 即时出卡再异步复核）
+	UnknownHexMissingRisk bool    // 候选为无内置 IconKey 或 LCU 动态来源且同稀有度存在 16 位哈希缺图（如 3081），无法核验图标键归属
+	FullPoolBestScore     float64 // 全池最高图标匹配分（用于区分真实海克斯卡碰撞与设置面板/黑屏遮挡）
+	FullPoolMargin        float64 // 全池 Top1 与 Top2 的得分差
+	Best                  MayhemMatchCandidate
+	Margin                float64
+	Candidates            []MayhemMatchCandidate
 }
 
 // MayhemMatchConfig 控制图标唯一性、标题缓存与 OCR 融合门槛。
@@ -516,6 +517,24 @@ func (m *MayhemCatalogMatcher) mayCollideWithMissingIconLocked(candidateID int64
 	return false
 }
 
+// mayCollideWithUnknownHexMissingIconLocked 判断候选条目是否属于无内置 IconKey 或 LCU 动态新增来源，
+// 且同稀有度存在 16 位哈希键缺图条目（如 3081）：此类命中无法通过图标键排除真撞图（如 1391 冒充 3081），
+// 当 OCR 可用时应在首帧直接标题确认，避免软锁推迟造成首帧错卡闪现。
+func (m *MayhemCatalogMatcher) mayCollideWithUnknownHexMissingIconLocked(candidateID int64, queryRarity string) bool {
+	if !m.anyMissingHexKey {
+		return false
+	}
+	idx, ok := m.byID[candidateID]
+	if !ok {
+		return false
+	}
+	tpl := &m.templates[idx]
+	if tpl.iconKey != "" && !tpl.isLCUOrigin {
+		return false
+	}
+	return m.hasMissingHexKeyForRarityLocked(queryRarity) || m.hasMissingHexKeyForRarityLocked(tpl.rarity)
+}
+
 // TemplateCount 返回当前已加载带图标特征的模板数量。
 func (m *MayhemCatalogMatcher) TemplateCount() int {
 	m.mu.RLock()
@@ -633,6 +652,7 @@ func (m *MayhemCatalogMatcher) MatchIcon(vec [mayhemIconVecLen]uint8, rarity str
 	if rarity == MayhemRarityUnknown {
 		fullRes.FullPoolRawUnique = fullRes.Unique
 		fullRes.FullPoolUnique = fullRes.Unique && !m.mayCollideWithMissingIconLocked(fullRes.Best.AugmentID, MayhemRarityUnknown)
+		fullRes.UnknownHexMissingRisk = fullRes.Unique && !fullRes.FullPoolUnique && m.mayCollideWithUnknownHexMissingIconLocked(fullRes.Best.AugmentID, MayhemRarityUnknown)
 		return fullRes
 	}
 
@@ -679,6 +699,7 @@ func (m *MayhemCatalogMatcher) MatchIcon(vec [mayhemIconVecLen]uint8, rarity str
 		(fullRes.Unique || fullRes.Margin >= fullPoolClearMargin)
 	subRes.FullPoolRawUnique = rawFullUnique
 	subRes.FullPoolUnique = rawFullUnique && !m.mayCollideWithMissingIconLocked(subRes.Best.AugmentID, rarity)
+	subRes.UnknownHexMissingRisk = rawFullUnique && !subRes.FullPoolUnique && m.mayCollideWithUnknownHexMissingIconLocked(subRes.Best.AugmentID, rarity)
 	return subRes
 }
 
@@ -1501,20 +1522,21 @@ func (m *MayhemCatalogMatcher) MatchOCRText(
 
 // MayhemSlotRecognitionResult 汇总单张卡片融合识别结果。
 type MayhemSlotRecognitionResult struct {
-	Status                string
-	AugmentID             int64
-	Method                string
-	Confidence            float64
-	TooltipBlocked        bool
-	TitleFP               MayhemTitleFingerprint
-	LearnedTitleCache     *MayhemTitleCacheEntry // 本次 OCR 高置信命中新学到的标题指纹条目，供回传主后端落盘
-	OCRCalls              int                    // 本次识别实际触发的 OCR 调用次数（原图 + 二值化）
-	BinarizedCalled       bool                   // 本次识别是否实际调用了白底黑字二值化 OCR（用于单帧预算控制）
-	BinarizedTried        bool                   // 本次识别是否已完成一次无报错的二值化 OCR（超时或报错时保持 false）
-	IconFullPoolUnique    bool                   // 图标匹配满足全池唯一且无可能混淆的缺图条目（D17 直接硬锁判据）
-	IconFullPoolRawUnique bool                   // 图标匹配在全池有图模板中唯一达标（存在缺图混淆风险时先 SoftLock 再异步复核）
-	IconBestScore         float64                // 全池最高图标匹配分（用于判断偏离槽内是否为真实海克斯卡）
-	IconFullPoolMargin    float64                // 图标匹配的全池 Top1-Top2 差值
+	Status                    string
+	AugmentID                 int64
+	Method                    string
+	Confidence                float64
+	TooltipBlocked            bool
+	TitleFP                   MayhemTitleFingerprint
+	LearnedTitleCache         *MayhemTitleCacheEntry // 本次 OCR 高置信命中新学到的标题指纹条目，供回传主后端落盘
+	OCRCalls                  int                    // 本次识别实际触发的 OCR 调用次数（原图 + 二值化）
+	BinarizedCalled           bool                   // 本次识别是否实际调用了白底黑字二值化 OCR（用于单帧预算控制）
+	BinarizedTried            bool                   // 本次识别是否已完成一次无报错的二值化 OCR（超时或报错时保持 false）
+	IconFullPoolUnique        bool                   // 图标匹配满足全池唯一且无可能混淆的缺图条目（D17 直接硬锁判据）
+	IconFullPoolRawUnique     bool                   // 图标匹配在全池有图模板中唯一达标（存在缺图混淆风险时先 SoftLock 再异步复核）
+	IconUnknownHexMissingRisk bool                   // 无内置 IconKey 或 LCU 动态新增模板遇同稀有度哈希缺图（高危未知映射）
+	IconBestScore             float64                // 全池最高图标匹配分（用于判断偏离槽内是否为真实海克斯卡）
+	IconFullPoolMargin        float64                // 图标匹配的全池 Top1-Top2 差值
 }
 
 // mayhemOCRStrategy 控制 RecognizeSlot 在第 3 层 OCR 阶段的调用模式，避免静止帧重试与多槽并发失败时单帧叠加过多 OCR 耗时。
@@ -1568,6 +1590,7 @@ func (m *MayhemCatalogMatcher) recognizeSlotWithOCRStrategy(
 			res.Confidence = roundConfidence(clamp01(iconRes.Best.Score))
 			res.IconFullPoolUnique = iconRes.FullPoolUnique
 			res.IconFullPoolRawUnique = iconRes.FullPoolRawUnique
+			res.IconUnknownHexMissingRisk = iconRes.UnknownHexMissingRisk
 			if !tooltipBlocked {
 				res.TitleFP = ComputeMayhemTitleFingerprint(view, slot.TitleRect)
 			}

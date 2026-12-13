@@ -348,6 +348,7 @@ func ClassifyMayhemBorderRarity(
 	warmHighSat := 0
 	coolHighSat := 0
 	prismaticRainbowPurpleCount := 0
+	prismaticTruePurpleCount := 0
 	prismaticVioletCount := 0
 
 	sampleRect := func(r image.Rectangle) {
@@ -378,13 +379,17 @@ func ClassifyMayhemBorderRarity(
 					colorHs[colorN] = h
 					colorN++
 				}
-				// 区分两类紫粉特征：
-				// - prismaticRainbowPurpleCount（h∈[225,345], s>=0.060）：仅配合宽彩虹环形色相跨度（>=55°）识别真机珠光彩虹棱彩（含淡入首帧）；
-				// - prismaticVioletCount（h∈[255,345], s>=0.065）：严格限定在真紫罗兰/粉紫区，彻底避开冷蓝银（H≈215°~245°）。
+				// 区分三类蓝紫/紫粉特征：
+				// - prismaticRainbowPurpleCount（h∈[225,345], s>=0.060）：含淡入冷蓝紫过渡段（覆盖 v1-01200ms 淡入首帧）；
+				// - prismaticTruePurpleCount（h∈[245,345], s>=0.060）：真正的蓝紫/紫粉珠光段，避免微冷环境反光白银（H≈214°±4 抖过 225°）被误判为稳态彩虹棱彩；
+				// - prismaticVioletCount（h∈[260,345], s>=0.110）：加饱和度下限并收紧至真紫罗兰/粉紫区，彻底避开低饱和高噪纯灰与冷蓝银（H≈246°±3, S≈0.10）抖动误判。
 				if s >= 0.060 && h >= 225.0 && h <= 345.0 {
 					prismaticRainbowPurpleCount++
+					if h >= 245.0 {
+						prismaticTruePurpleCount++
+					}
 				}
-				if s >= 0.065 && h >= 255.0 && h <= 345.0 {
+				if s >= 0.110 && h >= 260.0 && h <= 345.0 {
 					prismaticVioletCount++
 				}
 				if s >= c.PrismaticSatMin {
@@ -439,8 +444,12 @@ func ClassifyMayhemBorderRarity(
 	}
 	isStrongGoldDominant := domH >= c.GoldHueMin && domH <= c.GoldHueMax && medS >= 0.15 && prismaticRainbowPurpleCount*100 < n*5
 
-	// 0. 中性无彩色白银快通道：有效彩色像素占比低且中位饱和度极低，直接归白银，绝不受低饱和灰噪声的随机色相干扰。
-	if medV >= c.SilverValMin && medS < 0.060 && colorN*100 < n*25 && prismaticVioletCount*100 < n*6 {
+	// 0. 中性无彩色白银快通道：
+	// (a) 绝大多数采样为极低饱和中性灰（medS < 0.060 && colorN < 25%）；
+	// (b) 结合 p85S < 0.085 放宽（medS < 0.065），覆盖偏暗/高压缩噪点纯灰（如 165±8、195±10）与极低饱和环境微反光银，
+	//     避免噪声撑大 colorN 与随机色相跨度导致误拒为 unknown（17 张真机棱彩实测 medS>=0.069, p85S>=0.092）。
+	if medV >= c.SilverValMin && prismaticVioletCount*100 < n*6 &&
+		((medS < 0.060 && colorN*100 < n*25) || (medS < 0.065 && p85S < 0.085)) {
 		return MayhemRaritySilver, medH, medS, medV
 	}
 
@@ -449,12 +458,16 @@ func ClassifyMayhemBorderRarity(
 	if medS >= c.PrismaticSatMin && domH >= c.PrismaticHueMin && domH <= c.PrismaticHueMax {
 		return MayhemRarityPrismatic, medH, medS, medV
 	}
-	// (b) 真机珠光彩虹渐变棱彩（含 720p 下采样与展开淡入首帧：有效彩色像素 >=35%、环形色相跨度 >=55° 且含蓝紫/粉紫珠光 >=8%，排除纯暖金主导）；
-	if !isStrongGoldDominant && medV >= 0.50 && p85S >= 0.080 && colorN*100 >= n*35 && colorHueSpan >= 55.0 && prismaticRainbowPurpleCount*100 >= n*8 {
+	// (b) 真机珠光彩虹渐变棱彩（含 720p 下采样与展开淡入首帧，排除纯暖金主导与高噪/冷暖反光金属白银）：
+	//     稳态彩虹：medS>=0.065, p85S>=0.088, colorHueSpan>=80° 且含真蓝紫/紫粉珠光(h>=245°)>=4%（实测 16 帧稳态真机棱彩全部 >=5%）；
+	//     淡入首帧（如 v1-01200ms）：medS>=0.095, p85S>=0.120, colorHueSpan>=55° 且蓝紫段(h>=225°)>=8%。
+	if !isStrongGoldDominant && medV >= 0.50 && p85S >= 0.088 && colorN*100 >= n*35 && prismaticRainbowPurpleCount*100 >= n*8 &&
+		((medS >= 0.065 && colorHueSpan >= 80.0 && prismaticTruePurpleCount*100 >= n*4) ||
+			(medS >= 0.095 && p85S >= 0.120 && colorHueSpan >= 55.0)) {
 		return MayhemRarityPrismatic, medH, medS, medV
 	}
-	// (c) 真机偏紫罗兰/粉紫单色珠光段（下界校准至 255° 彻底避开冷蓝银 H≈215°~248°）；
-	if medV >= 0.55 && domH >= 255.0 && domH <= 345.0 && medS >= 0.075 && p85S >= 0.095 && prismaticVioletCount*100 >= n*20 {
+	// (c) 真机偏紫罗兰/粉紫单色珠光段（下界校准至 260° 并加饱和度下限，彻底避开冷蓝银 H≈246°±3）；
+	if medV >= 0.55 && domH >= 260.0 && domH <= 345.0 && medS >= 0.105 && p85S >= 0.115 && prismaticVioletCount*100 >= n*20 {
 		return MayhemRarityPrismatic, medH, medS, medV
 	}
 	// (d) 高饱和冷暖多色渐变（要求非纯暖金主导，避免黄金顶框+深青选项窗误判为棱彩）。
@@ -467,10 +480,14 @@ func ClassifyMayhemBorderRarity(
 		return MayhemRarityGold, medH, medS, medV
 	}
 
-	// 3. 白银判定：低饱和中性白或窄色相微冷银灰/冷蓝银金属质感（恢复冷蓝上限 248° 兼容冷蓝银，同时严禁宽跨度彩虹或真粉紫棱彩落入白银）。
-	if medV >= c.SilverValMin && colorHueSpan < 55.0 && prismaticVioletCount*100 < n*10 &&
-		(medS < c.SilverSatMax || (domH >= 170.0 && domH <= 248.0 && medS < c.SilverCoolSatMax)) {
-		return MayhemRaritySilver, medH, medS, medV
+	// 3. 白银判定：低饱和中性白、窄色相冷银灰/冷蓝银（冷蓝上限 250° 兼容 H=246°±3 抖动）或无真紫粉珠光的低饱和冷暖环境反光白银。
+	if medV >= c.SilverValMin && prismaticVioletCount*100 < n*10 {
+		if colorHueSpan < 75.0 && (medS < c.SilverSatMax || (domH >= 170.0 && domH <= 250.0 && medS < c.SilverCoolSatMax)) {
+			return MayhemRaritySilver, medH, medS, medV
+		}
+		if medS < 0.085 && prismaticTruePurpleCount*100 < n*4 {
+			return MayhemRaritySilver, medH, medS, medV
+		}
 	}
 
 	return MayhemRarityUnknown, medH, medS, medV

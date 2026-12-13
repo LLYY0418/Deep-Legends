@@ -152,6 +152,7 @@ type mayhemSlotTracker struct {
 	shadowStaticTries     int
 	lastSoftVerifyAt      time.Time
 	softVerifyTries       int
+	skipIconOnce          bool // 同图标仅标题偏离重随因 OCR 失败退锁后，后续稳态/重试跳过第 1 层图标匹配防止短暂回锁旧卡
 	hasPrevIcon           bool
 	prevIconThumb         [mayhemIconVecLen]uint8 // 256B
 	hasPrevTitle          bool
@@ -189,6 +190,7 @@ func (tr *mayhemSlotTracker) applySlotLock(
 		return
 	}
 	tr.lockLevel = level
+	tr.skipIconOnce = false
 	tr.rerollDivergeStreak = 0
 	tr.lastShadowRetryAt = time.Time{}
 	tr.hasShadowThumb = false
@@ -238,6 +240,7 @@ func (tr *mayhemSlotTracker) restoreLockFromSuspended(
 		level = mayhemSlotLockHard
 	}
 	tr.lockLevel = level
+	tr.skipIconOnce = false
 	tr.rerollDivergeStreak = 0
 	tr.lastShadowRetryAt = time.Time{}
 	tr.hasShadowThumb = false
@@ -1074,11 +1077,20 @@ func (e *MayhemRecognizerEngine) enterActive(in MayhemFrameInput, gate MayhemGat
 
 	anyReady := false
 	frameBinarizedCalls := 0
-	frameSoftVerifyOCRCalls := 0
+	frameOCRCalls := 0
+	type enterEvalSlot struct {
+		evaluated           bool
+		rec                 MayhemSlotRecognitionResult
+		lockLevel           mayhemSlotLockLevel
+		softVerifyOCRCalled bool
+		elapsedMs           int64
+	}
+	var enterEvals [4]enterEvalSlot
 	var learnedCacheEntries []MayhemTitleCacheEntry
 	for i := 0; i < gate.CardCount; i++ {
 		tr := &e.slots[i]
 		tr.clearSlotLock()
+		tr.skipIconOnce = false
 		tr.steadySnapStreak = 0
 		tr.unknownRetries = 0
 		tr.unknownMicroBurstUsed = false
@@ -1133,24 +1145,35 @@ func (e *MayhemRecognizerEngine) enterActive(in MayhemFrameInput, gate MayhemGat
 			tr.state.TooltipBlocked = tooltipBlk
 			tr.stableStreak = 0
 		} else if curStable[i] {
+			// 阶段 1：先执行基础识别（唯一硬锁、零 OCR 标题缓存与普通碰撞槽 OCR），暂缓软锁同步 OCR，
+			// 使本帧所有普通碰撞槽先统计出实际消耗的 frameOCRCalls，再与软锁复核共享全局单帧 OCR 预算。
 			ocrStrategy := mayhemOCRStrategyRawOnly
 			if frameBinarizedCalls < mayhemMaxBinarizedOCRPerFrame {
 				ocrStrategy = mayhemOCRStrategyRawThenBinarized
 			}
-			learned, binCalled, softVerifyOCRCalled := e.recognizeAndUpdateSlotWithStrategy(i, in.View, gate.Layout.Slots[i], tooltipBlk, curIcons[i], curIconOK[i], ts, ocrStrategy, !e.pendingRoundCheck, frameSoftVerifyOCRCalls < mayhemMaxSoftVerifyOCRPerFrame)
+			t0 := e.now()
+			rec, lockLevel, binCalled, softVerifyOCRCalled := e.evaluateSlotCandidate(in.View, gate.Layout.Slots[i], mayhemSlotEvalOpts{
+				rarity:                   e.activeRarity,
+				tooltipBlk:               tooltipBlk,
+				ocrStrategy:              ocrStrategy,
+				allowSyncSoftVerifyOCR:   false,
+				allowUnknownHexForceSync: false,
+			})
+			slotDur := e.now().Sub(t0)
+			if slotDur < 0 {
+				slotDur = 0
+			}
 			if binCalled {
 				frameBinarizedCalls++
 			}
-			if softVerifyOCRCalled {
-				frameSoftVerifyOCRCalls++
+			frameOCRCalls += rec.OCRCalls
+			enterEvals[i] = enterEvalSlot{
+				evaluated:           true,
+				rec:                 rec,
+				lockLevel:           lockLevel,
+				softVerifyOCRCalled: softVerifyOCRCalled,
+				elapsedMs:           slotDur.Milliseconds(),
 			}
-			if learned != nil {
-				learnedCacheEntries = append(learnedCacheEntries, *learned)
-			}
-			if tr.state.Status == MayhemSlotStatusReady {
-				anyReady = true
-			}
-			tr.captureSettledSnapshot(curIcons[i], curIconOK[i], curTitles[i], curTitleOK[i])
 		} else {
 			tr.state.TooltipBlocked = tooltipBlk
 			tr.stableStreak = 0
@@ -1164,6 +1187,77 @@ func (e *MayhemRecognizerEngine) enterActive(in MayhemFrameInput, gate MayhemGat
 			tr.hasPrevTitle = true
 		}
 		tr.prevTooltipBlk = tooltipBlk
+	}
+
+	// 阶段 2：在同帧普通碰撞槽统计完 frameOCRCalls 后，按共享全局单帧预算对未遮挡软锁槽做同步复核；
+	// 优先处理高危未知映射（无内置 IconKey / LCU 动态条目遇同稀有度 16 位哈希缺图，防首帧错卡闪现），
+	// 标准软锁槽仅在 frameOCRCalls < mayhemMaxSoftVerifyOCRPerFrame 时同步复核（RawOnly 最多 1 次 OCR），否则推迟到下一帧异步复核。
+	if !e.pendingRoundCheck && e.ocr != nil && e.ocr.Available() {
+		runEnterSoftVerify := func(i int, forceUnknownHex bool) {
+			ev := &enterEvals[i]
+			if !ev.evaluated || ev.lockLevel != mayhemSlotLockSoft || curTooltipBlk[i] {
+				return
+			}
+			if forceUnknownHex {
+				if !ev.rec.IconUnknownHexMissingRisk {
+					return
+				}
+			} else if ev.rec.IconUnknownHexMissingRisk || frameOCRCalls >= mayhemMaxSoftVerifyOCRPerFrame {
+				return
+			}
+			verifyStrategy := mayhemOCRStrategyRawOnly
+			if forceUnknownHex && frameBinarizedCalls < mayhemMaxBinarizedOCRPerFrame {
+				verifyStrategy = mayhemOCRStrategyRawThenBinarized
+			}
+			t0 := e.now()
+			titleRec := e.matcher.recognizeSlotByTitleOnly(in.View, gate.Layout.Slots[i], e.activeRarity, false, e.titleCache, e.ocr, verifyStrategy, ev.rec.AugmentID, nil)
+			verifyDur := e.now().Sub(t0)
+			if verifyDur > 0 {
+				ev.elapsedMs += verifyDur.Milliseconds()
+			}
+			if titleRec.BinarizedCalled {
+				frameBinarizedCalls++
+			}
+			ev.rec.OCRCalls += titleRec.OCRCalls
+			frameOCRCalls += titleRec.OCRCalls
+			if titleRec.OCRCalls > 0 {
+				ev.softVerifyOCRCalled = true
+			}
+			if titleRec.Status == MayhemSlotStatusReady && titleRec.AugmentID >= mayhemMinAugmentID {
+				ev.rec.AugmentID = titleRec.AugmentID
+				ev.rec.Method = titleRec.Method
+				ev.rec.Confidence = titleRec.Confidence
+				if titleRec.TitleFP.Valid {
+					ev.rec.TitleFP = titleRec.TitleFP
+				}
+				if titleRec.LearnedTitleCache != nil {
+					ev.rec.LearnedTitleCache = titleRec.LearnedTitleCache
+				}
+				ev.lockLevel = mayhemSlotLockHard
+			}
+		}
+		for i := 0; i < gate.CardCount; i++ {
+			runEnterSoftVerify(i, true)
+		}
+		for i := 0; i < gate.CardCount; i++ {
+			runEnterSoftVerify(i, false)
+		}
+	}
+
+	for i := 0; i < gate.CardCount; i++ {
+		if !enterEvals[i].evaluated {
+			continue
+		}
+		ev := enterEvals[i]
+		tr := &e.slots[i]
+		learned := e.applySlotRecognitionResult(i, ev.rec, ev.lockLevel, ev.softVerifyOCRCalled, ev.elapsedMs, curIcons[i], curIconOK[i], ts, !e.pendingRoundCheck)
+		if learned != nil {
+			learnedCacheEntries = append(learnedCacheEntries, *learned)
+		}
+		if tr.state.Status == MayhemSlotStatusReady {
+			anyReady = true
+		}
+		tr.captureSettledSnapshot(curIcons[i], curIconOK[i], curTitles[i], curTitleOK[i])
 	}
 
 	if !e.pendingRoundCheck {
@@ -1591,10 +1685,11 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 	}
 
 	type shadowSwapCandidate struct {
-		valid     bool
-		rec       MayhemSlotRecognitionResult
-		lockLevel mayhemSlotLockLevel
-		elapsedMs int64
+		valid               bool
+		rec                 MayhemSlotRecognitionResult
+		lockLevel           mayhemSlotLockLevel
+		softVerifyOCRCalled bool
+		elapsedMs           int64
 	}
 	var shadowSwaps [4]shadowSwapCandidate
 	shadowSwappedCount := 0
@@ -1641,7 +1736,7 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 	}
 
 	frameBinarizedCalls := 0
-	frameSoftVerifyOCRCalls := 0
+	frameOCRCalls := 0
 	for i := 0; i < e.activeCardCount; i++ {
 		tr := &e.slots[i]
 		slotLayout := gate.Layout.Slots[i]
@@ -1753,7 +1848,14 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 									candLock = mayhemSlotLockHard
 								}
 							} else {
-								candRec, candLock, binCalled, softVerifyOCRCalled = e.evaluateSlotCandidate(in.View, slotLayout, shadowRarity, tBlk, ocrStrategy, excludeIDs, frameSoftVerifyOCRCalls < mayhemMaxSoftVerifyOCRPerFrame)
+								candRec, candLock, binCalled, softVerifyOCRCalled = e.evaluateSlotCandidate(in.View, slotLayout, mayhemSlotEvalOpts{
+									rarity:                   shadowRarity,
+									tooltipBlk:               tBlk,
+									ocrStrategy:              ocrStrategy,
+									excludeIDs:               excludeIDs,
+									allowSyncSoftVerifyOCR:   frameOCRCalls < mayhemMaxSoftVerifyOCRPerFrame,
+									allowUnknownHexForceSync: true,
+								})
 							}
 							candDur := e.now().Sub(t0)
 							if candDur < 0 {
@@ -1762,9 +1864,7 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 							if binCalled {
 								frameBinarizedCalls++
 							}
-							if softVerifyOCRCalled {
-								frameSoftVerifyOCRCalls++
-							}
+							frameOCRCalls += candRec.OCRCalls
 							if candRec.LearnedTitleCache != nil {
 								learnedCacheEntries = append(learnedCacheEntries, *candRec.LearnedTitleCache)
 							}
@@ -1783,10 +1883,11 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 								(candRec.Method == MayhemMethodOCR || candRec.Method == MayhemMethodCache || highConfIconSwap)
 							if qualifiedSwap {
 								shadowSwaps[i] = shadowSwapCandidate{
-									valid:     true,
-									rec:       candRec,
-									lockLevel: candLock,
-									elapsedMs: candDur.Milliseconds(),
+									valid:               true,
+									rec:                 candRec,
+									lockLevel:           candLock,
+									softVerifyOCRCalled: softVerifyOCRCalled,
+									elapsedMs:           candDur.Milliseconds(),
 								}
 								shadowSwappedCount++
 							} else if candRec.Status == MayhemSlotStatusReady && candRec.AugmentID == tr.state.AugmentID {
@@ -1796,7 +1897,9 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 							} else if divergedCount == 1 && !multiSlotSurge && passed && (!tBlk || candRec.IconBestScore >= 0.70) {
 								// 单槽真重随（其余槽仍紧锁原卡、本槽门禁通过且已连续偏离停稳），但因 OCR 失败/共享图标碰撞或临时标题遮挡未能产出新 ID：
 								// 退出旧卡锁定转为单槽 loading 并交由未锁槽重试/遮挡解除自动补识链路接管，绝不继续用旧卡冒充新卡。
+								// 若是由同图标仅标题偏离触发的退锁，置 skipIconOnce 防止未锁稳态路径经图标层短暂回锁旧卡。
 								tr.clearSlotLock()
+								tr.skipIconOnce = slotTitleDiverged[i] && !slotIconDiverged[i]
 								tr.rerolling = true
 								tr.rerollStartedAt = ts
 								tr.stabilizedAt = time.Time{}
@@ -1892,15 +1995,13 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 						}
 						if titleRec.Status == MayhemSlotStatusReady && titleRec.AugmentID >= mayhemMinAugmentID {
 							didVerifyAttempt = true
-						} else if e.ocr != nil && e.ocr.Available() && frameSoftVerifyOCRCalls < mayhemMaxSoftVerifyOCRPerFrame {
+						} else if e.ocr != nil && e.ocr.Available() && frameOCRCalls < mayhemMaxSoftVerifyOCRPerFrame {
 							ocrStrategy := mayhemOCRStrategyRawOnly
 							if frameBinarizedCalls < mayhemMaxBinarizedOCRPerFrame {
 								ocrStrategy = mayhemOCRStrategyRawThenBinarized
 							}
 							titleRec = e.matcher.recognizeSlotByTitleOnly(in.View, slotLayout, e.activeRarity, false, e.titleCache, e.ocr, ocrStrategy, tr.state.AugmentID, excludeIDs)
-							if titleRec.OCRCalls > 0 {
-								frameSoftVerifyOCRCalls++
-							}
+							frameOCRCalls += titleRec.OCRCalls
 							if titleRec.BinarizedCalled {
 								frameBinarizedCalls++
 							}
@@ -1946,6 +2047,7 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 			// 1. 未锁稳定槽位：检测单槽刷新（浓烟爆发或标题突变），同一帧立刻清旧（≤0.1s 硬指标）。
 			if !multiSlotSurge && slotWillReroll[i] {
 				tr.clearSlotLock()
+				tr.skipIconOnce = false
 				tr.rerolling = true
 				tr.rerollStartedAt = ts
 				tr.stabilizedAt = time.Time{}
@@ -1998,13 +2100,14 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 				if frameBinarizedCalls < mayhemMaxBinarizedOCRPerFrame {
 					ocrStrategy = mayhemOCRStrategyRawThenBinarized
 				}
-				learned, binCalled, softVerifyOCRCalled := e.recognizeAndUpdateSlotWithStrategy(i, in.View, slotLayout, false, iconThumb, iconOK, ts, ocrStrategy, !e.pendingRoundCheck, frameSoftVerifyOCRCalls < mayhemMaxSoftVerifyOCRPerFrame)
+				if tr.skipIconOnce && iconMAD > e.engineCfg.StableIconMAD {
+					tr.skipIconOnce = false
+				}
+				learned, binCalled, ocrCalls := e.recognizeAndUpdateSlotWithStrategy(i, in.View, slotLayout, false, iconThumb, iconOK, ts, ocrStrategy, !e.pendingRoundCheck, frameOCRCalls < mayhemMaxSoftVerifyOCRPerFrame, tr.skipIconOnce)
 				if binCalled {
 					frameBinarizedCalls++
 				}
-				if softVerifyOCRCalled {
-					frameSoftVerifyOCRCalls++
-				}
+				frameOCRCalls += ocrCalls
 				if learned != nil {
 					learnedCacheEntries = append(learnedCacheEntries, *learned)
 				}
@@ -2047,13 +2150,14 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 							retryStrategy = mayhemOCRStrategyRawOnly
 						}
 					}
-					learned, binCalled, softVerifyOCRCalled := e.recognizeAndUpdateSlotWithStrategy(i, in.View, slotLayout, false, iconThumb, iconOK, ts, retryStrategy, !e.pendingRoundCheck, frameSoftVerifyOCRCalls < mayhemMaxSoftVerifyOCRPerFrame)
+					if tr.skipIconOnce && iconMAD > e.engineCfg.StableIconMAD {
+						tr.skipIconOnce = false
+					}
+					learned, binCalled, ocrCalls := e.recognizeAndUpdateSlotWithStrategy(i, in.View, slotLayout, false, iconThumb, iconOK, ts, retryStrategy, !e.pendingRoundCheck, frameOCRCalls < mayhemMaxSoftVerifyOCRPerFrame, tr.skipIconOnce)
 					if binCalled {
 						frameBinarizedCalls++
 					}
-					if softVerifyOCRCalled {
-						frameSoftVerifyOCRCalls++
-					}
+					frameOCRCalls += ocrCalls
 					if learned != nil {
 						learnedCacheEntries = append(learnedCacheEntries, *learned)
 					}
@@ -2092,13 +2196,14 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 					if frameBinarizedCalls < mayhemMaxBinarizedOCRPerFrame {
 						ocrStrategy = mayhemOCRStrategyRawThenBinarized
 					}
-					learned, binCalled, softVerifyOCRCalled := e.recognizeAndUpdateSlotWithStrategy(i, in.View, slotLayout, tBlk, iconThumb, iconOK, ts, ocrStrategy, !e.pendingRoundCheck, frameSoftVerifyOCRCalls < mayhemMaxSoftVerifyOCRPerFrame)
+					if tr.skipIconOnce && iconMAD > e.engineCfg.StableIconMAD {
+						tr.skipIconOnce = false
+					}
+					learned, binCalled, ocrCalls := e.recognizeAndUpdateSlotWithStrategy(i, in.View, slotLayout, tBlk, iconThumb, iconOK, ts, ocrStrategy, !e.pendingRoundCheck, frameOCRCalls < mayhemMaxSoftVerifyOCRPerFrame, tr.skipIconOnce)
 					if binCalled {
 						frameBinarizedCalls++
 					}
-					if softVerifyOCRCalled {
-						frameSoftVerifyOCRCalls++
-					}
+					frameOCRCalls += ocrCalls
 					if learned != nil {
 						learnedCacheEntries = append(learnedCacheEntries, *learned)
 					}
@@ -2170,7 +2275,7 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 				tr.applySlotLock(sw.lockLevel, curIcons[i], curIconOK[i], tr.lastTitleFP)
 				if sw.lockLevel == mayhemSlotLockSoft {
 					tr.softVerifyTries = 0
-					if sw.rec.OCRCalls > 0 {
+					if sw.softVerifyOCRCalled || sw.rec.OCRCalls > 0 {
 						tr.lastSoftVerifyAt = ts
 					} else {
 						tr.lastSoftVerifyAt = time.Time{}
@@ -2198,6 +2303,7 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 			} else if shadowSwappedCount >= 2 && slotDiverged[i] {
 				// 新一轮中本帧尚未产出新有效 ID 但明显偏离的槽，清旧锁让下帧按新轮重新识别。
 				tr.clearSlotLock()
+				tr.skipIconOnce = false
 				tr.state = MayhemRecognizerSlotState{
 					Slot:           i,
 					Status:         MayhemSlotStatusLoading,
@@ -2292,26 +2398,49 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 	}
 }
 
+type mayhemSlotEvalOpts struct {
+	rarity                   string
+	tooltipBlk               bool
+	ocrStrategy              mayhemOCRStrategy
+	excludeIDs               []int64
+	allowSyncSoftVerifyOCR   bool
+	allowUnknownHexForceSync bool
+	skipIconMatch            bool
+}
+
 // evaluateSlotCandidate 对单张卡片执行三层识别，并在无缺图风险全池唯一时直接硬锁；
-// 若存在缺图混淆风险（FullPoolUnique=false），先做零 OCR 严格标题缓存查表，未命中时仅在单帧软锁复核预算允许（allowSyncSoftVerifyOCR）
-// 下同步复核 1 次，超预算或受遮挡时直接以 SoftLock 即时出卡并交由后续无遮挡帧按单槽异步复核。
-// 若 excludeIDs 非空且首次命中在排除列表中，自动改走标题复核破除碰撞。
+// 若存在缺图混淆风险（FullPoolUnique=false），先做零 OCR 严格标题缓存查表，未命中时仅在单帧全局 OCR 预算允许（allowSyncSoftVerifyOCR）
+// 下同步复核 1 次（标准软锁默认 RawOnly 避免双次 OCR 阻塞首帧），超预算或受遮挡时直接以 SoftLock 即时出卡并交由后续无遮挡帧按单槽异步复核。
+// 返回的 rec.OCRCalls 始终准确累加本槽所有阶段触发的实际 OCR 调用次数（含失败的软锁复核与排除碰撞复核）。
+// 若 excludeIDs 非空且首次命中在排除列表中，自动改走标题复核破除碰撞；若 skipIconMatch 为 true，跳过第 1 层图标直走标题识别。
 func (e *MayhemRecognizerEngine) evaluateSlotCandidate(
 	view MayhemPixelView,
 	slotLayout MayhemCardLayout,
-	rarity string,
-	tooltipBlk bool,
-	ocrStrategy mayhemOCRStrategy,
-	excludeIDs []int64,
-	allowSyncSoftVerifyOCR bool,
+	opts mayhemSlotEvalOpts,
 ) (MayhemSlotRecognitionResult, mayhemSlotLockLevel, bool, bool) {
-	rec := e.matcher.recognizeSlotWithOCRStrategy(view, slotLayout, rarity, tooltipBlk, e.titleCache, e.ocr, ocrStrategy)
+	if opts.skipIconMatch {
+		if opts.tooltipBlk {
+			return MayhemSlotRecognitionResult{
+				Status:         MayhemSlotStatusUnknown,
+				Method:         MayhemMethodUnknown,
+				TooltipBlocked: true,
+			}, mayhemSlotLockNone, false, false
+		}
+		titleRec := e.matcher.recognizeSlotByTitleOnly(view, slotLayout, opts.rarity, false, e.titleCache, e.ocr, opts.ocrStrategy, 0, opts.excludeIDs)
+		lockLevel := mayhemSlotLockNone
+		if titleRec.Status == MayhemSlotStatusReady && titleRec.AugmentID >= mayhemMinAugmentID {
+			lockLevel = mayhemSlotLockHard
+		}
+		return titleRec, lockLevel, titleRec.BinarizedCalled, false
+	}
+
+	rec := e.matcher.recognizeSlotWithOCRStrategy(view, slotLayout, opts.rarity, opts.tooltipBlk, e.titleCache, e.ocr, opts.ocrStrategy)
 	binCalled := rec.BinarizedCalled
 	softVerifyOCRCalled := false
 	lockLevel := mayhemSlotLockNone
 
 	isExcluded := func(id int64) bool {
-		for _, ex := range excludeIDs {
+		for _, ex := range opts.excludeIDs {
 			if ex == id {
 				return true
 			}
@@ -2321,12 +2450,15 @@ func (e *MayhemRecognizerEngine) evaluateSlotCandidate(
 
 	if rec.Status == MayhemSlotStatusReady && rec.AugmentID >= mayhemMinAugmentID {
 		if isExcluded(rec.AugmentID) {
-			if !tooltipBlk {
-				titleRec := e.matcher.recognizeSlotByTitleOnly(view, slotLayout, rarity, false, e.titleCache, e.ocr, ocrStrategy, 0, excludeIDs)
+			if !opts.tooltipBlk {
+				prevOCRCalls := rec.OCRCalls
+				titleRec := e.matcher.recognizeSlotByTitleOnly(view, slotLayout, opts.rarity, false, e.titleCache, e.ocr, opts.ocrStrategy, 0, opts.excludeIDs)
 				binCalled = binCalled || titleRec.BinarizedCalled
 				if titleRec.Status == MayhemSlotStatusReady && titleRec.AugmentID >= mayhemMinAugmentID && !isExcluded(titleRec.AugmentID) {
+					titleRec.OCRCalls += prevOCRCalls
 					return titleRec, mayhemSlotLockHard, binCalled, softVerifyOCRCalled
 				}
+				rec.OCRCalls += titleRec.OCRCalls
 			}
 			// 与同组既有槽冲突且标题无法破除碰撞：降级 unknown，绝不产出重复 ID。
 			rec.Status = MayhemSlotStatusUnknown
@@ -2341,12 +2473,12 @@ func (e *MayhemRecognizerEngine) evaluateSlotCandidate(
 		} else {
 			// D17 软锁：存在可能混淆的缺图条目或仅子池唯一。
 			// 1) 先查严格标题缓存（<0.1ms，零 OCR），已学过的卡直接零开销升级硬锁；
-			// 2) 未命中缓存时，仅当本帧软锁复核预算未耗尽（<=1 槽/帧）才同步 OCR 复核；超预算则直接 SoftLock 即时出卡，下一帧再单槽异步复核。
+			// 2) 未命中缓存时，仅当本帧全局 OCR 预算未耗尽（或属高危未知哈希缺图映射）才同步 OCR 复核；超预算则直接 SoftLock 即时出卡，下一帧再异步复核。
 			lockLevel = mayhemSlotLockSoft
-			if !tooltipBlk {
+			if !opts.tooltipBlk {
 				cacheHit := false
 				if e.titleCache != nil {
-					cacheRec := e.matcher.recognizeSlotByTitleOnly(view, slotLayout, rarity, false, e.titleCache, nil, mayhemOCRStrategyRawOnly, rec.AugmentID, excludeIDs)
+					cacheRec := e.matcher.recognizeSlotByTitleOnly(view, slotLayout, opts.rarity, false, e.titleCache, nil, mayhemOCRStrategyRawOnly, rec.AugmentID, opts.excludeIDs)
 					if cacheRec.Status == MayhemSlotStatusReady && cacheRec.AugmentID >= mayhemMinAugmentID && !isExcluded(cacheRec.AugmentID) {
 						rec.AugmentID = cacheRec.AugmentID
 						rec.Method = cacheRec.Method
@@ -2358,9 +2490,15 @@ func (e *MayhemRecognizerEngine) evaluateSlotCandidate(
 						cacheHit = true
 					}
 				}
-				if !cacheHit && allowSyncSoftVerifyOCR && e.ocr != nil && e.ocr.Available() {
-					titleRec := e.matcher.recognizeSlotByTitleOnly(view, slotLayout, rarity, false, e.titleCache, e.ocr, ocrStrategy, rec.AugmentID, excludeIDs)
+				forceUnknownHex := opts.allowUnknownHexForceSync && rec.IconUnknownHexMissingRisk
+				if !cacheHit && (opts.allowSyncSoftVerifyOCR || forceUnknownHex) && e.ocr != nil && e.ocr.Available() {
+					verifyStrategy := mayhemOCRStrategyRawOnly
+					if forceUnknownHex {
+						verifyStrategy = opts.ocrStrategy
+					}
+					titleRec := e.matcher.recognizeSlotByTitleOnly(view, slotLayout, opts.rarity, false, e.titleCache, e.ocr, verifyStrategy, rec.AugmentID, opts.excludeIDs)
 					binCalled = binCalled || titleRec.BinarizedCalled
+					rec.OCRCalls += titleRec.OCRCalls
 					if titleRec.OCRCalls > 0 {
 						softVerifyOCRCalled = true
 					}
@@ -2383,26 +2521,17 @@ func (e *MayhemRecognizerEngine) evaluateSlotCandidate(
 	return rec, lockLevel, binCalled, softVerifyOCRCalled
 }
 
-func (e *MayhemRecognizerEngine) recognizeAndUpdateSlotWithStrategy(
+func (e *MayhemRecognizerEngine) applySlotRecognitionResult(
 	slotIdx int,
-	view MayhemPixelView,
-	slotLayout MayhemCardLayout,
-	tooltipBlk bool,
+	rec MayhemSlotRecognitionResult,
+	lockLevel mayhemSlotLockLevel,
+	softVerifyOCRCalled bool,
+	elapsedMs int64,
 	iconThumb [mayhemIconVecLen]uint8,
 	iconOK bool,
 	ts time.Time,
-	ocrStrategy mayhemOCRStrategy,
 	allowLock bool,
-	allowSyncSoftVerifyOCR bool,
-) (*MayhemTitleCacheEntry, bool, bool) {
-	t0 := e.now()
-	rec, lockLevel, binCalled, softVerifyOCRCalled := e.evaluateSlotCandidate(view, slotLayout, e.activeRarity, tooltipBlk, ocrStrategy, nil, allowSyncSoftVerifyOCR)
-	slotDur := e.now().Sub(t0)
-	if slotDur < 0 {
-		slotDur = 0
-	}
-	elapsedMs := slotDur.Milliseconds()
-
+) *MayhemTitleCacheEntry {
 	tr := &e.slots[slotIdx]
 	tr.state = MayhemRecognizerSlotState{
 		Slot:           slotIdx,
@@ -2417,6 +2546,7 @@ func (e *MayhemRecognizerEngine) recognizeAndUpdateSlotWithStrategy(
 		tr.lastTitleFP = rec.TitleFP
 	}
 	if rec.Status == MayhemSlotStatusReady && rec.AugmentID >= mayhemMinAugmentID {
+		tr.skipIconOnce = false
 		tr.unknownRetries = 0
 		tr.unknownMicroBurstUsed = false
 		tr.lastRetryAt = time.Time{}
@@ -2427,7 +2557,7 @@ func (e *MayhemRecognizerEngine) recognizeAndUpdateSlotWithStrategy(
 			tr.state.TooltipBlocked = false
 			tr.applySlotLock(lockLevel, iconThumb, iconOK, tr.lastTitleFP)
 			if lockLevel == mayhemSlotLockSoft {
-				if softVerifyOCRCalled {
+				if softVerifyOCRCalled || rec.OCRCalls > 0 {
 					// 本帧已实际尝试过 OCR 复核但未确认，进入间隔退避；若因预算延后则保持零值，下一无遮挡稳态帧即刻异步复核。
 					tr.lastSoftVerifyAt = ts
 				} else {
@@ -2450,7 +2580,37 @@ func (e *MayhemRecognizerEngine) recognizeAndUpdateSlotWithStrategy(
 		tr.clearSlotLock()
 	}
 	e.metrics.RecordHit(rec.Method)
-	return rec.LearnedTitleCache, binCalled, softVerifyOCRCalled
+	return rec.LearnedTitleCache
+}
+
+func (e *MayhemRecognizerEngine) recognizeAndUpdateSlotWithStrategy(
+	slotIdx int,
+	view MayhemPixelView,
+	slotLayout MayhemCardLayout,
+	tooltipBlk bool,
+	iconThumb [mayhemIconVecLen]uint8,
+	iconOK bool,
+	ts time.Time,
+	ocrStrategy mayhemOCRStrategy,
+	allowLock bool,
+	allowSyncSoftVerifyOCR bool,
+	skipIconMatch bool,
+) (*MayhemTitleCacheEntry, bool, int) {
+	t0 := e.now()
+	rec, lockLevel, binCalled, softVerifyOCRCalled := e.evaluateSlotCandidate(view, slotLayout, mayhemSlotEvalOpts{
+		rarity:                   e.activeRarity,
+		tooltipBlk:               tooltipBlk,
+		ocrStrategy:              ocrStrategy,
+		allowSyncSoftVerifyOCR:   allowSyncSoftVerifyOCR,
+		allowUnknownHexForceSync: true,
+		skipIconMatch:            skipIconMatch,
+	})
+	slotDur := e.now().Sub(t0)
+	if slotDur < 0 {
+		slotDur = 0
+	}
+	learned := e.applySlotRecognitionResult(slotIdx, rec, lockLevel, softVerifyOCRCalled, slotDur.Milliseconds(), iconThumb, iconOK, ts, allowLock)
+	return learned, binCalled, rec.OCRCalls
 }
 
 // resolveDuplicateSlotIDs 校验同组槽位绝不出现重复 AugmentID（D17 & 需求 2）：

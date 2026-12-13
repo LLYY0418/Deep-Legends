@@ -1686,3 +1686,614 @@ func TestR328T40Rework1ResolveDuplicateSlotIDsZeroAlloc(t *testing.T) {
 		t.Fatalf("resolveDuplicateSlotIDs fast path expected 0 allocs/op, got %.2f", allocs)
 	}
 }
+
+// ---------- R328 T40 返工 2 专项回归测试（覆盖复审 1 问题 1–3 及 skipIconOnce） ----------
+
+// TestR328T40Rework2RerollSoftLockSyncOCRFailureBackoff250ms 验证返工 2 问题 1：
+// 重随影子换卡进入 SoftLock 且当帧同步 OCR 复核失败后，rec.OCRCalls 与 softVerifyOCRCalled 必须正确回传到提交阶段，
+// 使 tr.lastSoftVerifyAt 落为换卡时间戳并进入 250ms 退避（250ms 内多帧稳态不再重跑 OCR，满 250ms 后正常异步复核升级硬锁）。
+func TestR328T40Rework2RerollSoftLockSyncOCRFailureBackoff250ms(t *testing.T) {
+	cat := BuildBundledMayhemCatalog()
+	matcher := NewMayhemCatalogMatcher(cat, nil)
+
+	rect := MayhemRecognizerRect{W: 1920, H: 1080}
+	lay3, _ := ComputeMayhemLayout(rect, 3, 1.0, nil)
+	// 从内置 261 词典中挑选 3 张在画布渲染重采样后仍满足黄金全池无缺图风险唯一（FullPoolUnique=true）的卡作初始手牌，
+	// 并取出 1390（同 IconKey 缺图 3036，FullPoolRawUnique=true, FullPoolUnique=false）。
+	var initIDs []int64
+	iconByID := map[int64][]byte{}
+	for _, e := range cat {
+		if e.ID == 1390 && len(e.IconVec) == mayhemIconVecLen {
+			iconByID[e.ID] = append([]byte(nil), e.IconVec...)
+			break
+		}
+	}
+	for _, e := range cat {
+		if e.ID == 1390 || e.Rarity != MayhemRarityGold || len(e.IconVec) != mayhemIconVecLen {
+			continue
+		}
+		probe := r327BuildCardsPanelFrame(rect, MayhemRarityGold, []int64{e.ID, e.ID, e.ID}, map[int64][]byte{e.ID: e.IconVec}, nil)
+		vec, ok := ExtractMayhemIconVector(probe, lay3.Slots[0].IconRect)
+		if !ok {
+			continue
+		}
+		res := matcher.MatchIcon(vec, MayhemRarityGold)
+		if res.Unique && res.FullPoolUnique && res.Best.AugmentID == e.ID {
+			initIDs = append(initIDs, e.ID)
+			iconByID[e.ID] = append([]byte(nil), e.IconVec...)
+			if len(initIDs) == 3 {
+				break
+			}
+		}
+	}
+	if len(initIDs) != 3 || len(iconByID[1390]) != mayhemIconVecLen {
+		t.Fatalf("expected 3 unique gold icons + 1390 in bundled 261 catalog, got init=%v has1390=%v", initIDs, len(iconByID[1390]) == mayhemIconVecLen)
+	}
+
+	vInit := r327BuildCardsPanelFrame(rect, MayhemRarityGold, initIDs, iconByID, nil)
+	vReroll := r327BuildCardsPanelFrame(rect, MayhemRarityGold, []int64{initIDs[0], 1390, initIDs[2]}, iconByID, nil)
+
+	t0 := time.Date(2026, 12, 13, 15, 0, 0, 0, time.UTC)
+	ocr := &r327ScriptedSlotOCR{available: true} // 空文本模拟同步 OCR 复核失败
+	ocr.setLayoutAndTexts(lay3, map[int]string{})
+	engCfg := defaultMayhemProcEngineConfig()
+	engCfg.Now = newDeterministicRecognizerClock(t0, time.Millisecond)
+	eng := NewMayhemRecognizerEngine(matcher, NewMayhemTitleCache(64), ocr, nil, nil, &engCfg)
+	eng.HandleCommand(MayhemRecognizerCommand{Cmd: MayhemCmdStart, Seq: 1, Settings: &MayhemRecognizerSettings{AugmentCards: true}})
+
+	// 1. 首帧 3 张全池唯一黄金卡零 OCR 直接硬锁。
+	outInit := eng.ProcessFrame(MayhemFrameInput{View: vInit, GameRect: rect, DPIScale: 1.0, Timestamp: t0})
+	if len(outInit.StateEvents) != 1 || ocr.snapshotTotalCalls() != 0 {
+		t.Fatalf("initial unique gold cards should lock with 0 OCR, got events=%d ocr=%d", len(outInit.StateEvents), ocr.snapshotTotalCalls())
+	}
+
+	// 2. 槽 1 重随为 1390（缺图同键 3036）：偏离第 2 帧触发影子换卡为 SoftLock(1390) 并尝试 1 次同步 OCR（失败）。
+	eng.ProcessFrame(MayhemFrameInput{View: vReroll, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(55 * time.Millisecond)})
+	tSwap := t0.Add(110 * time.Millisecond)
+	outSwap := eng.ProcessFrame(MayhemFrameInput{View: vReroll, GameRect: rect, DPIScale: 1.0, Timestamp: tSwap})
+	if len(outSwap.StateEvents) != 1 || outSwap.StateEvents[0].Trigger != MayhemTriggerReroll || outSwap.StateEvents[0].Slots[1].AugmentID != 1390 {
+		t.Fatalf("expected atomic reroll to SoftLock(1390), got %+v", outSwap.StateEvents)
+	}
+	if callsAfterSwap := ocr.snapshotTotalCalls(); callsAfterSwap != 1 {
+		t.Fatalf("expected exactly 1 RawOnly sync soft-verify OCR call on reroll swap, got %d", callsAfterSwap)
+	}
+	ocr.mu.Lock()
+	binCallsAfterSwap := ocr.binCalls
+	ocr.mu.Unlock()
+	if binCallsAfterSwap != 0 {
+		t.Fatalf("sync soft-verify on reroll swap should default to RawOnly (0 binarized calls), got %d", binCallsAfterSwap)
+	}
+	eng.mu.Lock()
+	lvlAfterSwap := eng.slots[1].lockLevel
+	lastVerifyAt := eng.slots[1].lastSoftVerifyAt
+	eng.mu.Unlock()
+	if lvlAfterSwap != mayhemSlotLockSoft || !lastVerifyAt.Equal(tSwap) {
+		t.Fatalf("after failed sync soft-verify on reroll, expected SoftLock with lastSoftVerifyAt=%v, got lvl=%v lastVerifyAt=%v",
+			tSwap, lvlAfterSwap, lastVerifyAt)
+	}
+
+	// 3. 250ms 退避窗口内连续 4 帧稳态（+55/+110/+165/+220ms）：严禁再次触发 OCR。
+	for _, delta := range []time.Duration{55 * time.Millisecond, 110 * time.Millisecond, 165 * time.Millisecond, 220 * time.Millisecond} {
+		eng.ProcessFrame(MayhemFrameInput{View: vReroll, GameRect: rect, DPIScale: 1.0, Timestamp: tSwap.Add(delta)})
+		if got := ocr.snapshotTotalCalls(); got != 1 {
+			t.Fatalf("backoff violated at +%v (< 250ms): OCR re-ran early, total calls=%d (want 1)", delta, got)
+		}
+	}
+
+	// 4. 满 250ms 后（+260ms）恢复 OCR 返回真实标题「翻倍时间」(3036) -> 正常触发异步复核并纠偏升级 HardLock。
+	ocr.setLayoutAndTexts(lay3, map[int]string{1: "翻倍时间"})
+	outVerify := eng.ProcessFrame(MayhemFrameInput{View: vReroll, GameRect: rect, DPIScale: 1.0, Timestamp: tSwap.Add(260 * time.Millisecond)})
+	if got := ocr.snapshotTotalCalls(); got != 2 {
+		t.Fatalf("expected async soft-verify OCR after 250ms backoff, got total calls=%d (want 2)", got)
+	}
+	eng.mu.Lock()
+	finalLvl := eng.slots[1].lockLevel
+	finalState := eng.slots[1].state
+	eng.mu.Unlock()
+	if finalLvl != mayhemSlotLockHard || finalState.AugmentID != 3036 || len(outVerify.StateEvents) != 1 {
+		t.Fatalf("expected slot 1 upgraded to HardLock(3036) after 250ms backoff, got lvl=%v state=%+v events=%+v",
+			finalLvl, finalState, outVerify.StateEvents)
+	}
+}
+
+// TestR328T40Rework2SharedFrameOCRBudgetCollisionDefersSoftLock 验证返工 2 问题 2：
+// 软锁复核与同帧普通碰撞槽共享全局单帧 OCR 预算；冷启动多槽碰撞时无论碰撞槽在软锁槽之前还是之后，
+// 本帧只要已触发普通碰撞 OCR，软锁槽一律以 SoftLock 即时出卡并推迟到下一帧异步复核，单帧 OCR 不超预算。
+func TestR328T40Rework2SharedFrameOCRBudgetCollisionDefersSoftLock(t *testing.T) {
+	cat := BuildBundledMayhemCatalog()
+	iconByID := map[int64][]byte{}
+	for _, e := range cat {
+		switch e.ID {
+		case 1326, 1400, 1390, 2119, 2077:
+			if len(e.IconVec) == mayhemIconVecLen {
+				iconByID[e.ID] = append([]byte(nil), e.IconVec...)
+			}
+		}
+	}
+	if len(iconByID) < 4 {
+		t.Fatalf("expected bundled icons for 1326/1400/1390/2119, got %d", len(iconByID))
+	}
+
+	rect := MayhemRecognizerRect{W: 1920, H: 1080}
+	lay3, _ := ComputeMayhemLayout(rect, 3, 1.0, nil)
+
+	// 子用例 1：碰撞槽(1326, 与 1400 同图) 在前，软锁槽(1390->3036, 2119) 在后。
+	t.Run("CollisionBeforeSoftLock_DefersSoftLockToNextFrame", func(t *testing.T) {
+		t0 := time.Date(2026, 12, 13, 15, 10, 0, 0, time.UTC)
+		frame := r327BuildCardsPanelFrame(rect, MayhemRarityGold, []int64{1326, 1390, 2119}, iconByID, nil)
+		ocr := &r327ScriptedSlotOCR{available: true}
+		ocr.setLayoutAndTexts(lay3, map[int]string{0: "夜狩", 1: "翻倍时间", 2: "过量延伸者"})
+		engCfg := defaultMayhemProcEngineConfig()
+		engCfg.Now = newDeterministicRecognizerClock(t0, time.Millisecond)
+		eng := NewMayhemRecognizerEngine(NewMayhemCatalogMatcher(cat, nil), NewMayhemTitleCache(64), ocr, nil, nil, &engCfg)
+		eng.HandleCommand(MayhemRecognizerCommand{Cmd: MayhemCmdStart, Seq: 1, Settings: &MayhemRecognizerSettings{AugmentCards: true}})
+
+		out1 := eng.ProcessFrame(MayhemFrameInput{View: frame, GameRect: rect, DPIScale: 1.0, Timestamp: t0})
+		if len(out1.StateEvents) != 1 {
+			t.Fatalf("expected first-frame appear, got %+v", out1.StateEvents)
+		}
+		if got := ocr.snapshotTotalCalls(); got != 1 {
+			t.Fatalf("first frame (1 collision + 2 soft-lock) must share budget and run exactly 1 OCR, got %d", got)
+		}
+		sl1 := out1.StateEvents[0].Slots
+		if sl1[0].AugmentID != 1326 || sl1[0].Method != MayhemMethodOCR ||
+			sl1[1].AugmentID != 1390 || sl1[1].Method != MayhemMethodIcon ||
+			sl1[2].AugmentID != 2119 || sl1[2].Method != MayhemMethodIcon {
+			t.Fatalf("expected slot 0 OCR=1326 and slots 1/2 deferred SoftLock(Icon), got %+v", sl1)
+		}
+
+		// 第 2 帧异步复核槽 1（1390->3036），单帧增量 1 次 OCR。
+		eng.ProcessFrame(MayhemFrameInput{View: frame, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(55 * time.Millisecond)})
+		if got := ocr.snapshotTotalCalls(); got != 2 {
+			t.Fatalf("frame 2 must verify at most 1 deferred soft-lock slot, total OCR=%d (want 2)", got)
+		}
+		// 第 3 帧异步复核槽 2（2119），全员硬锁。
+		eng.ProcessFrame(MayhemFrameInput{View: frame, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(110 * time.Millisecond)})
+		if got := ocr.snapshotTotalCalls(); got != 3 {
+			t.Fatalf("frame 3 expected total OCR=3, got %d", got)
+		}
+		eng.mu.Lock()
+		for i, wantID := range []int64{1326, 3036, 2119} {
+			if eng.slots[i].lockLevel != mayhemSlotLockHard || eng.slots[i].state.AugmentID != wantID {
+				st, lvl := eng.slots[i].state, eng.slots[i].lockLevel
+				eng.mu.Unlock()
+				t.Fatalf("slot %d expected HardLock(%d), got lvl=%v state=%+v", i, wantID, lvl, st)
+			}
+		}
+		eng.mu.Unlock()
+	})
+
+	// 子用例 2：软锁槽(1390) 排在碰撞槽(1326) 前面，两阶段预算仍必须让碰撞槽优先消耗预算、推迟软锁槽到下一帧。
+	t.Run("SoftLockBeforeCollision_StillDefersSoftLockToNextFrame", func(t *testing.T) {
+		t0 := time.Date(2026, 12, 13, 15, 15, 0, 0, time.UTC)
+		frame := r327BuildCardsPanelFrame(rect, MayhemRarityGold, []int64{1390, 1326, 2119}, iconByID, nil)
+		ocr := &r327ScriptedSlotOCR{available: true}
+		ocr.setLayoutAndTexts(lay3, map[int]string{0: "翻倍时间", 1: "夜狩", 2: "过量延伸者"})
+		engCfg := defaultMayhemProcEngineConfig()
+		engCfg.Now = newDeterministicRecognizerClock(t0, time.Millisecond)
+		eng := NewMayhemRecognizerEngine(NewMayhemCatalogMatcher(cat, nil), NewMayhemTitleCache(64), ocr, nil, nil, &engCfg)
+		eng.HandleCommand(MayhemRecognizerCommand{Cmd: MayhemCmdStart, Seq: 1, Settings: &MayhemRecognizerSettings{AugmentCards: true}})
+
+		out1 := eng.ProcessFrame(MayhemFrameInput{View: frame, GameRect: rect, DPIScale: 1.0, Timestamp: t0})
+		if len(out1.StateEvents) != 1 {
+			t.Fatalf("expected first-frame appear, got %+v", out1.StateEvents)
+		}
+		if got := ocr.snapshotTotalCalls(); got != 1 {
+			t.Fatalf("first frame (soft-lock slot 0 + collision slot 1) must still cap OCR at 1, got %d", got)
+		}
+		sl1 := out1.StateEvents[0].Slots
+		if sl1[0].AugmentID != 1390 || sl1[0].Method != MayhemMethodIcon || sl1[1].AugmentID != 1326 || sl1[1].Method != MayhemMethodOCR {
+			t.Fatalf("expected slot 0 deferred SoftLock(1390) and slot 1 OCR=1326, got %+v", sl1)
+		}
+
+		eng.ProcessFrame(MayhemFrameInput{View: frame, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(55 * time.Millisecond)})
+		eng.ProcessFrame(MayhemFrameInput{View: frame, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(110 * time.Millisecond)})
+		eng.mu.Lock()
+		for i, wantID := range []int64{3036, 1326, 2119} {
+			if eng.slots[i].lockLevel != mayhemSlotLockHard || eng.slots[i].state.AugmentID != wantID {
+				st, lvl := eng.slots[i].state, eng.slots[i].lockLevel
+				eng.mu.Unlock()
+				t.Fatalf("slot %d expected HardLock(%d), got lvl=%v state=%+v", i, wantID, lvl, st)
+			}
+		}
+		eng.mu.Unlock()
+	})
+
+	// 子用例 3：2 张普通碰撞槽(1326, 1400) + 1 张软锁槽(1390) -> 首帧仅跑 2 次碰撞 OCR，软锁槽推迟到第 2 帧。
+	t.Run("TwoCollisionsPlusSoftLock_NeverAddsSyncSoftVerifyOCR", func(t *testing.T) {
+		t0 := time.Date(2026, 12, 13, 15, 20, 0, 0, time.UTC)
+		frame := r327BuildCardsPanelFrame(rect, MayhemRarityGold, []int64{1326, 1390, 1400}, iconByID, nil)
+		ocr := &r327ScriptedSlotOCR{available: true}
+		ocr.setLayoutAndTexts(lay3, map[int]string{0: "夜狩", 1: "超凡邪恶", 2: "最终都市列车"})
+		engCfg := defaultMayhemProcEngineConfig()
+		engCfg.Now = newDeterministicRecognizerClock(t0, time.Millisecond)
+		eng := NewMayhemRecognizerEngine(NewMayhemCatalogMatcher(cat, nil), NewMayhemTitleCache(64), ocr, nil, nil, &engCfg)
+		eng.HandleCommand(MayhemRecognizerCommand{Cmd: MayhemCmdStart, Seq: 1, Settings: &MayhemRecognizerSettings{AugmentCards: true}})
+
+		// 仅 1 张唯一图标 (1390) 不满足强信号 >=2 槽，需按常规 2 帧确认进入 enterActive。
+		eng.ProcessFrame(MayhemFrameInput{View: frame, GameRect: rect, DPIScale: 1.0, Timestamp: t0})
+		outAppear := eng.ProcessFrame(MayhemFrameInput{View: frame, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(55 * time.Millisecond)})
+		if len(outAppear.StateEvents) != 1 || outAppear.StateEvents[0].Trigger != MayhemTriggerAppear {
+			t.Fatalf("expected appear on 2nd confirm frame, got %+v", outAppear.StateEvents)
+		}
+		if got := ocr.snapshotTotalCalls(); got != 2 {
+			t.Fatalf("2 collision slots + 1 soft-lock slot must run 2 enterActive OCR (not 3), got %d", got)
+		}
+		eng.ProcessFrame(MayhemFrameInput{View: frame, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(110 * time.Millisecond)})
+		if got := ocr.snapshotTotalCalls(); got != 3 {
+			t.Fatalf("deferred soft-lock slot must verify on next frame (total OCR=3), got %d", got)
+		}
+		eng.mu.Lock()
+		lvl1 := eng.slots[1].lockLevel
+		id1 := eng.slots[1].state.AugmentID
+		eng.mu.Unlock()
+		if lvl1 != mayhemSlotLockHard || id1 != 1390 {
+			t.Fatalf("slot 1 expected HardLock(1390) on frame 2, got lvl=%v id=%d", lvl1, id1)
+		}
+	})
+
+	// 子用例 4：stepActive 帧内共享预算——槽 0 发生重随碰撞触发 1 次 OCR 时，同帧槽 1 待复核软锁必须推迟到下一帧。
+	t.Run("StepActiveCollisionRerollDefersSiblingSoftVerifyToNextFrame", func(t *testing.T) {
+		t0 := time.Date(2026, 12, 13, 15, 25, 0, 0, time.UTC)
+		// 首帧：[1326(碰撞), 1390(软锁推迟), 2119(软锁推迟)] -> 首帧 OCR=1，槽 1/2 均为 SoftLock。
+		fInit := r327BuildCardsPanelFrame(rect, MayhemRarityGold, []int64{1326, 1390, 2119}, iconByID, nil)
+		// 接着槽 0 重随成 1400（仍与 1326 碰撞但标题不同，需在 stepActive 走 1 次 OCR）；先在偏离第 1 帧把槽 1/2 保持遮挡，
+		// 到偏离第 2 帧同时解除槽 1/2 遮挡 -> 本帧槽 0 触发 1 次碰撞 OCR 后，槽 1/2 软锁异步复核必须推迟到下一帧！
+		fReroll := r327BuildCardsPanelFrame(rect, MayhemRarityGold, []int64{1400, 1390, 2119}, iconByID, map[int64]int64{1400: 77777})
+		fRerollBlocked12 := cloneMayhemPixelViewWithRectFill(
+			cloneMayhemPixelViewWithRectFill(fReroll, lay3.Slots[1].TitleRect, color.NRGBA{R: 5, G: 8, B: 12, A: 255}),
+			lay3.Slots[2].TitleRect, color.NRGBA{R: 5, G: 8, B: 12, A: 255},
+		)
+
+		ocr := &r327ScriptedSlotOCR{available: true}
+		ocr.setLayoutAndTexts(lay3, map[int]string{0: "夜狩", 1: "超凡邪恶", 2: "过量延伸者"})
+		engCfg := defaultMayhemProcEngineConfig()
+		engCfg.Now = newDeterministicRecognizerClock(t0, time.Millisecond)
+		eng := NewMayhemRecognizerEngine(NewMayhemCatalogMatcher(cat, nil), NewMayhemTitleCache(64), ocr, nil, nil, &engCfg)
+		eng.HandleCommand(MayhemRecognizerCommand{Cmd: MayhemCmdStart, Seq: 1, Settings: &MayhemRecognizerSettings{AugmentCards: true}})
+
+		eng.ProcessFrame(MayhemFrameInput{View: fInit, GameRect: rect, DPIScale: 1.0, Timestamp: t0})
+		if got := ocr.snapshotTotalCalls(); got != 1 {
+			t.Fatalf("init frame expected 1 OCR, got %d", got)
+		}
+		// 仅标题变化首帧 titleMAD>StableTitleMAD 不计偏离，随后连续 2 帧稳态偏离触发换卡：
+		// 前 2 帧把槽 1/2 暂遮挡保留 SoftLock，到第 3 帧（偏离 streak=2 换卡当帧）解除遮挡 -> 本帧槽 0 触发 1 次 OCR 后，槽 1/2 必须推迟到下一帧！
+		ocr.setLayoutAndTexts(lay3, map[int]string{0: "最终都市列车", 1: "超凡邪恶", 2: "过量延伸者"})
+		eng.ProcessFrame(MayhemFrameInput{View: fRerollBlocked12, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(55 * time.Millisecond)})
+		eng.ProcessFrame(MayhemFrameInput{View: fRerollBlocked12, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(110 * time.Millisecond)})
+		beforeSwap := ocr.snapshotTotalCalls()
+		// 偏离 streak=2 换卡帧（槽 1/2 遮挡解除，但槽 0 本帧已触发 1 次标题 OCR 换卡 1326->1400）：本帧总增量严格 <= 1！
+		eng.ProcessFrame(MayhemFrameInput{View: fReroll, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(165 * time.Millisecond)})
+		afterSwap := ocr.snapshotTotalCalls()
+		if afterSwap-beforeSwap > 1 {
+			t.Fatalf("stepActive must share frame OCR budget between reroll collision and sibling soft-verify: delta=%d (want <= 1)", afterSwap-beforeSwap)
+		}
+		eng.mu.Lock()
+		id0 := eng.slots[0].state.AugmentID
+		lvl1 := eng.slots[1].lockLevel
+		eng.mu.Unlock()
+		if id0 != 1400 || lvl1 != mayhemSlotLockSoft {
+			t.Fatalf("expected slot 0 swapped to 1400 and slot 1 soft-verify deferred, got id0=%d lvl1=%v", id0, lvl1)
+		}
+		// 下一帧：槽 1 立即补做异步复核升级 HardLock。
+		eng.ProcessFrame(MayhemFrameInput{View: fReroll, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(220 * time.Millisecond)})
+		eng.mu.Lock()
+		lvl1Next := eng.slots[1].lockLevel
+		eng.mu.Unlock()
+		if lvl1Next != mayhemSlotLockHard {
+			t.Fatalf("deferred soft-lock slot 1 must upgrade to HardLock on next frame, got %v", lvl1Next)
+		}
+	})
+}
+
+// TestR328T40Rework2DiverseSilverAndRealFramesZeroRegression 验证返工 2 问题 3：
+//  1. 仓库全部 17 张真实棱彩帧 + 全部 11 张真实黄金帧（含 5 张遮挡帧）零退化；
+//  2. 多样化合成白银样本（偏暗高噪纯灰 165±8 / 195±10、冷蓝银 H=246°±3、金属亮度梯度、局部镜面反光、冷暖环境色偏）
+//     在多随机种子下稳定判为 silver，同时真紫罗兰单色珠光、低饱和彩虹棱彩与标准黄金绝不误判。
+//
+// 注：本仓库没有真实白银边框帧，合成样本用于防边界退化，最终阈值仍需真机白银帧校准。
+func TestR328T40Rework2DiverseSilverAndRealFramesZeroRegression(t *testing.T) {
+	t.Run("All17PrismaticAndAll11GoldRealFramesZeroRegression", func(t *testing.T) {
+		mf, frames := loadR328T40Fixtures(t)
+		prismaticCount := 0
+		goldCount := 0
+		for _, fr := range frames {
+			if !fr.meta.ExpectedPresent {
+				continue
+			}
+			g := EvaluateMayhemGate(fr.view, mf.GameRect, 1.0, nil, nil)
+			if !g.Present {
+				t.Fatalf("%s expected Present=true, got false", fr.meta.File)
+			}
+			switch fr.meta.ExpectedRarity {
+			case MayhemRarityPrismatic:
+				prismaticCount++
+				if g.Rarity != MayhemRarityPrismatic {
+					t.Fatalf("real prismatic frame %s (occluded=%v) regressed to %q (medH=%.1f medS=%.3f medV=%.3f)",
+						fr.meta.File, fr.meta.Occluded, g.Rarity, g.BorderMedH, g.BorderMedS, g.BorderMedV)
+				}
+			case MayhemRarityGold:
+				goldCount++
+				if g.Rarity != MayhemRarityGold {
+					t.Fatalf("real gold frame %s (occluded=%v) regressed to %q (medH=%.1f medS=%.3f medV=%.3f)",
+						fr.meta.File, fr.meta.Occluded, g.Rarity, g.BorderMedH, g.BorderMedS, g.BorderMedV)
+				}
+			}
+		}
+		if prismaticCount != 17 || goldCount != 11 {
+			t.Fatalf("expected exact real frame coverage 17 prismatic + 11 gold, got prismatic=%d gold=%d", prismaticCount, goldCount)
+		}
+	})
+
+	t.Run("DiverseSilverBordersAndCoolBlue246NoOverfit", func(t *testing.T) {
+		rect := MayhemRecognizerRect{W: 1920, H: 1080}
+		lay3, _ := ComputeMayhemLayout(rect, 3, 1.0, nil)
+		base := r327BuildCardsPanelFrame(rect, MayhemRaritySilver, []int64{1101, 1102, 1103}, nil, nil)
+
+		clampU8 := func(v int) uint8 {
+			if v < 0 {
+				return 0
+			}
+			if v > 255 {
+				return 255
+			}
+			return uint8(v)
+		}
+
+		// paintBorder 按边框区域位置 (side: 0=Top, 1=Left, 2=Right) 与归一化坐标 (u, v ∈ [0,1]) 生成多样化真实感合成边框。
+		paintBorder := func(seed int64, pixelFn func(rng *rand.Rand, side int, u, v float64) (int, int, int)) MayhemPixelView {
+			pix := make([]byte, len(base.Pix))
+			copy(pix, base.Pix)
+			view := MayhemPixelView{Pix: pix, Stride: base.Stride, Bounds: base.Bounds}
+			rng := rand.New(rand.NewSource(seed))
+			fill := func(rc image.Rectangle, side int) {
+				rc = rc.Intersect(view.Bounds)
+				dx := mayhemMaxInt(1, rc.Dx()-1)
+				dy := mayhemMaxInt(1, rc.Dy()-1)
+				for y := rc.Min.Y; y < rc.Max.Y; y++ {
+					rowOff := (y - view.Bounds.Min.Y) * view.Stride
+					vf := float64(y-rc.Min.Y) / float64(dy)
+					for x := rc.Min.X; x < rc.Max.X; x++ {
+						uf := float64(x-rc.Min.X) / float64(dx)
+						r, g, b := pixelFn(rng, side, uf, vf)
+						off := rowOff + (x-view.Bounds.Min.X)*4
+						pix[off+0] = clampU8(r)
+						pix[off+1] = clampU8(g)
+						pix[off+2] = clampU8(b)
+						pix[off+3] = 255
+					}
+				}
+			}
+			for _, sl := range lay3.Slots {
+				fill(sl.BorderSampleTop, 0)
+				fill(sl.BorderSampleL, 1)
+				fill(sl.BorderSampleR, 2)
+			}
+			return view
+		}
+
+		jitter := func(rng *rand.Rand, n int) int {
+			if n <= 0 {
+				return 0
+			}
+			return rng.Intn(2*n+1) - n
+		}
+
+		cases := []struct {
+			name    string
+			want    string
+			pixelFn func(rng *rand.Rand, side int, u, v float64) (int, int, int)
+		}{
+			{
+				name: "dark_gray_165_noise8",
+				want: MayhemRaritySilver,
+				pixelFn: func(rng *rand.Rand, _ int, _, _ float64) (int, int, int) {
+					return 165 + jitter(rng, 8), 165 + jitter(rng, 8), 165 + jitter(rng, 8)
+				},
+			},
+			{
+				name: "pure_gray_195_noise10",
+				want: MayhemRaritySilver,
+				pixelFn: func(rng *rand.Rand, _ int, _, _ float64) (int, int, int) {
+					return 195 + jitter(rng, 10), 195 + jitter(rng, 10), 195 + jitter(rng, 10)
+				},
+			},
+			{
+				name: "cool_blue_silver_h246_182_180_200_noise3",
+				want: MayhemRaritySilver,
+				pixelFn: func(rng *rand.Rand, _ int, _, _ float64) (int, int, int) {
+					return 182 + jitter(rng, 3), 180 + jitter(rng, 3), 200 + jitter(rng, 3)
+				},
+			},
+			{
+				name: "cool_blue_silver_h246_darker_166_164_186_noise4",
+				want: MayhemRaritySilver,
+				pixelFn: func(rng *rand.Rand, _ int, _, _ float64) (int, int, int) {
+					return 166 + jitter(rng, 4), 164 + jitter(rng, 4), 186 + jitter(rng, 4)
+				},
+			},
+			{
+				// 金属亮度梯度白银：顶框高光亮银 -> 侧框由上至下渐暗，叠加轻微冷色金属感与空间压缩噪点。
+				name: "metallic_luma_gradient_silver",
+				want: MayhemRaritySilver,
+				pixelFn: func(rng *rand.Rand, side int, u, v float64) (int, int, int) {
+					var baseL float64
+					if side == 0 {
+						baseL = 218.0 + 18.0*(1.0-math.Abs(2.0*u-1.0))
+					} else {
+						baseL = 220.0 - 80.0*v
+					}
+					return int(baseL) - 4 + jitter(rng, 6), int(baseL) - 1 + jitter(rng, 6), int(baseL) + 6 + jitter(rng, 6)
+				},
+			},
+			{
+				// 局部反光白银：主体暗银 + 局部高光反光带 + 极窄纯白镜面高光点。
+				name: "localized_specular_reflection_silver",
+				want: MayhemRaritySilver,
+				pixelFn: func(rng *rand.Rand, side int, u, v float64) (int, int, int) {
+					if side == 0 && u >= 0.38 && u <= 0.62 {
+						return 248 + jitter(rng, 4), 250 + jitter(rng, 4), 254 + jitter(rng, 3)
+					}
+					if side != 0 && v >= 0.25 && v <= 0.45 {
+						return 226 + jitter(rng, 6), 230 + jitter(rng, 6), 236 + jitter(rng, 6)
+					}
+					return 154 + jitter(rng, 7), 157 + jitter(rng, 7), 165 + jitter(rng, 7)
+				},
+			},
+			{
+				// 环境色偏白银：左框带微暖色偏、右框与顶框带微冷色偏，模拟嚎哭深渊/召唤师峡谷不同侧环境光反射。
+				name: "warm_cool_environmental_color_cast_silver",
+				want: MayhemRaritySilver,
+				pixelFn: func(rng *rand.Rand, side int, _, _ float64) (int, int, int) {
+					if side == 1 {
+						return 203 + jitter(rng, 4), 197 + jitter(rng, 4), 190 + jitter(rng, 4)
+					}
+					return 187 + jitter(rng, 4), 194 + jitter(rng, 4), 203 + jitter(rng, 4)
+				},
+			},
+			{
+				// 冷蓝银金属梯度（H≈246° 沿边框由暗到亮变化）。
+				name: "cool_blue_h246_metallic_gradient",
+				want: MayhemRaritySilver,
+				pixelFn: func(rng *rand.Rand, side int, u, v float64) (int, int, int) {
+					t := v
+					if side == 0 {
+						t = u
+					}
+					r := int(144.0+68.0*t) + jitter(rng, 3)
+					g := int(142.0+68.0*t) + jitter(rng, 3)
+					b := int(160.0+74.0*t) + jitter(rng, 3)
+					return r, g, b
+				},
+			},
+			{
+				// 负例 1：真紫罗兰单色珠光仍必须判 prismatic（不可因冷蓝银放宽而误降为 silver）。
+				name: "negative_violet_prismatic_205_188_212_noise3",
+				want: MayhemRarityPrismatic,
+				pixelFn: func(rng *rand.Rand, _ int, _, _ float64) (int, int, int) {
+					return 205 + jitter(rng, 3), 188 + jitter(rng, 3), 212 + jitter(rng, 3)
+				},
+			},
+			{
+				// 负例 2：低饱和多色彩虹珠光边框仍必须判 prismatic。
+				name: "negative_low_sat_rainbow_prismatic",
+				want: MayhemRarityPrismatic,
+				pixelFn: func(rng *rand.Rand, side int, u, _ float64) (int, int, int) {
+					switch side {
+					case 0:
+						if u < 0.5 {
+							return 212 + jitter(rng, 3), 192 + jitter(rng, 3), 220 + jitter(rng, 3)
+						}
+						return 192 + jitter(rng, 3), 218 + jitter(rng, 3), 215 + jitter(rng, 3)
+					case 1:
+						return 222 + jitter(rng, 3), 212 + jitter(rng, 3), 192 + jitter(rng, 3)
+					default:
+						return 204 + jitter(rng, 3), 192 + jitter(rng, 3), 222 + jitter(rng, 3)
+					}
+				},
+			},
+		}
+
+		for idx, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				// 每个场景跨 5 组独立随机种子验证，杜绝单一种子偶发通过。
+				for s := 0; s < 5; s++ {
+					view := paintBorder(int64(5000+idx*31+s), tc.pixelFn)
+					g := EvaluateMayhemGate(view, rect, 1.0, nil, nil)
+					if !g.Present || g.Rarity != tc.want {
+						t.Fatalf("%s seed=%d: got present=%v rarity=%q (want %q, medH=%.1f medS=%.3f medV=%.3f)",
+							tc.name, s, g.Present, g.Rarity, tc.want, g.BorderMedH, g.BorderMedS, g.BorderMedV)
+					}
+				}
+			})
+		}
+	})
+}
+
+// TestR328T40Rework2SkipIconOncePreventsOldCardFlashAfterTitleOnlyRerollOCRFail 验证返工 2 建议项 4：
+// 同图标仅标题偏离单槽重随（离线缺图新卡与旧卡共享图标）时若 OCR 暂时失败退锁，
+// skipIconOnce 必须保证后续未锁稳态路径与 250ms unknown 重试跳过第 1 层图标匹配，绝不短暂回锁旧卡，
+// 待 OCR 恢复后准确识别新卡并清零 skipIconOnce。
+func TestR328T40Rework2SkipIconOncePreventsOldCardFlashAfterTitleOnlyRerollOCRFail(t *testing.T) {
+	rect := MayhemRecognizerRect{W: 1920, H: 1080}
+	lay3, _ := ComputeMayhemLayout(rect, 3, 1.0, nil)
+	t0 := time.Date(2026, 12, 13, 15, 30, 0, 0, time.UTC)
+
+	icon1102 := r327SynthIconVec(1102)
+	// 1202 缺图且在画面上与 1102 完全同图标，不同 IconKey 使 1102 初始可全池唯一直接硬锁。
+	catalog := []MayhemCatalogEntry{
+		{ID: 1101, Name: "甲卡", Rarity: MayhemRarityGold, IconKey: "k1101", IconVec: r327SynthIconVec(1101)},
+		{ID: 1102, Name: "乙卡", Rarity: MayhemRarityGold, IconKey: "k1102", IconVec: icon1102},
+		{ID: 1103, Name: "丙卡", Rarity: MayhemRarityGold, IconKey: "k1103", IconVec: r327SynthIconVec(1103)},
+		{ID: 1202, Name: "新乙卡", Rarity: MayhemRarityGold, IconKey: "k1202"},
+	}
+	vInit := r327BuildCardsPanelFrame(rect, MayhemRarityGold, []int64{1101, 1102, 1103}, nil, map[int64]int64{1102: 111})
+	// 重随槽 1：完全沿用 icon1102，仅标题纹样换成完全不同的 seed 88888。
+	vRerollSameIcon := r327BuildCardsPanelFrame(rect, MayhemRarityGold, []int64{1101, 1202, 1103}, map[int64][]byte{1202: icon1102}, map[int64]int64{1202: 88888})
+
+	ocr := &r327ScriptedSlotOCR{available: true}
+	ocr.setLayoutAndTexts(lay3, map[int]string{}) // OCR 持续失败
+	engCfg := defaultMayhemProcEngineConfig()
+	engCfg.Now = newDeterministicRecognizerClock(t0, time.Millisecond)
+	eng := NewMayhemRecognizerEngine(NewMayhemCatalogMatcher(catalog, nil), NewMayhemTitleCache(64), ocr, nil, nil, &engCfg)
+	eng.HandleCommand(MayhemRecognizerCommand{Cmd: MayhemCmdStart, Seq: 1, Settings: &MayhemRecognizerSettings{AugmentCards: true}})
+
+	// 1. 首帧硬锁 [1101, 1102, 1103] 且记录 lockedTitleFP。
+	outInit := eng.ProcessFrame(MayhemFrameInput{View: vInit, GameRect: rect, DPIScale: 1.0, Timestamp: t0})
+	if len(outInit.StateEvents) != 1 || outInit.StateEvents[0].Slots[1].AugmentID != 1102 {
+		t.Fatalf("expected initial lock 1102, got %+v", outInit.StateEvents)
+	}
+
+	// 2. 槽 1 重随为同图标不同标题的新卡 1202，OCR 失败 -> 过渡 1 帧后连续 2 帧稳态标题偏离退锁为 loading 并置 skipIconOnce=true。
+	eng.ProcessFrame(MayhemFrameInput{View: vRerollSameIcon, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(55 * time.Millisecond)})
+	eng.ProcessFrame(MayhemFrameInput{View: vRerollSameIcon, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(110 * time.Millisecond)})
+	outClear := eng.ProcessFrame(MayhemFrameInput{View: vRerollSameIcon, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(165 * time.Millisecond)})
+	if len(outClear.StateEvents) != 1 || outClear.StateEvents[0].Slots[1].Status != MayhemSlotStatusLoading {
+		t.Fatalf("expected slot 1 cleared to loading on title-only reroll OCR failure, got %+v", outClear.StateEvents)
+	}
+
+	// 3. 连续多帧稳态及 250ms unknown 重试期间（OCR 仍失败）：槽 1 绝不可经第 1 层图标短暂回锁旧卡 1102！
+	for step, offset := range []time.Duration{
+		220 * time.Millisecond,
+		275 * time.Millisecond,
+		330 * time.Millisecond,
+		600 * time.Millisecond,
+	} {
+		out := eng.ProcessFrame(MayhemFrameInput{View: vRerollSameIcon, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(offset)})
+		eng.mu.Lock()
+		st1 := eng.slots[1].state
+		eng.mu.Unlock()
+		if st1.AugmentID == 1102 {
+			t.Fatalf("step %d (+%v): skipIconOnce failed — slot 1 flashed back to old card 1102: state=%+v events=%+v",
+				step, offset, st1, out.StateEvents)
+		}
+		for _, ev := range out.StateEvents {
+			if ev.Slots[1].AugmentID == 1102 {
+				t.Fatalf("step %d (+%v): state event flashed old card 1102: %+v", step, offset, ev.Slots)
+			}
+		}
+	}
+	eng.mu.Lock()
+	midState := eng.slots[1].state
+	midSkip := eng.slots[1].skipIconOnce
+	eng.mu.Unlock()
+	if midState.Status != MayhemSlotStatusUnknown || !midSkip {
+		t.Fatalf("expected slot 1 staying unknown with skipIconOnce=true while OCR fails, got state=%+v skip=%v", midState, midSkip)
+	}
+
+	// 4. OCR 恢复返回「新乙卡」（原图与二值化通道同步恢复）-> 下一次 250ms 重试直接识别为 1202 并硬锁，同时清零 skipIconOnce。
+	ocr.setLayoutAndTexts(lay3, map[int]string{1: "新乙卡"})
+	ocr.mu.Lock()
+	ocr.binTexts = map[int]string{1: "新乙卡"}
+	ocr.mu.Unlock()
+	eng.ProcessFrame(MayhemFrameInput{View: vRerollSameIcon, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(900 * time.Millisecond)})
+	eng.mu.Lock()
+	finalState := eng.slots[1].state
+	finalLvl := eng.slots[1].lockLevel
+	finalSkip := eng.slots[1].skipIconOnce
+	eng.mu.Unlock()
+	if finalState.Status != MayhemSlotStatusReady || finalState.AugmentID != 1202 || finalLvl != mayhemSlotLockHard || finalSkip {
+		t.Fatalf("expected slot 1 recovered to HardLock(1202) with skipIconOnce=false, got state=%+v lvl=%v skip=%v",
+			finalState, finalLvl, finalSkip)
+	}
+}
