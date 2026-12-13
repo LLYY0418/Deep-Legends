@@ -1136,7 +1136,7 @@ func (s *MayhemRecognizerSupervisor) handleSubprocessDiag(ev MayhemRecognizerDia
 	if eventName == "" {
 		return
 	}
-	if eventName == "mayhem_augment_round_observed" && !s.limiter.allowRoundDiag(now) {
+	if (eventName == "mayhem_augment_round_observed" || eventName == "mayhem_page_classified") && !s.limiter.allowRoundDiag(now) {
 		return
 	}
 	sanitized, ok := sanitizeMayhemDiagPayload(ev.Payload)
@@ -1813,8 +1813,9 @@ func mergeLCUMayhemCatalog(
 	// 第 1 轮：先更新内置已收录条目的缺失稀有度与缺失图标向量。
 	newAugs := make([]gameplayAugment, 0, len(lcuAugs))
 	for _, aug := range lcuAugs {
-		// 海斗海克斯 ID 全部 >= 1000；ID < 1000 属于斗魂竞技场，存在大量同名同图双胞胎，严禁混入。
-		if aug.ID < mayhemMinAugmentID || strings.TrimSpace(aug.Name) == "" {
+		// 海斗海克斯 ID 全部 >= 1000；ID < 1000 属于斗魂竞技场，存在大量同名同图双胞胎，严禁混入；
+		// 同时过滤名称命中属性锻造器/碎片的非海克斯条目，防止 LCU 资源更新污染词典。
+		if aug.ID < mayhemMinAugmentID || strings.TrimSpace(aug.Name) == "" || IsMayhemForgeTitleText(aug.Name) {
 			continue
 		}
 		idx, exists := indexByID[aug.ID]

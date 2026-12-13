@@ -108,7 +108,11 @@ const (
 	// mayhemMaxSoftVerifyOCRPerFrame 限制单帧最多对 1 个缺图混淆风险软锁槽触发标题复核 OCR，
 	// 避免多槽同时触发同步 OCR 击穿 50ms 预算，其余软锁槽先即时出卡并在后续帧逐槽异步复核。
 	mayhemMaxSoftVerifyOCRPerFrame = 1
-	mayhemSuspendedFastIdleWindow  = 20 * time.Second
+	// R328 T47 返工：防线 3a 副标签主动探测每轮次上限与活跃稳态单帧 OCR 预算，
+	// 防止全槽 unknown 且副标签读空时每帧无节流重复调用副标签 OCR 击穿 50ms 慢帧预算。
+	mayhemMaxSubTagProbeTriesPerRound = 2
+	mayhemMaxSteadyFrameOCRCalls      = 2
+	mayhemSuspendedFastIdleWindow     = 20 * time.Second
 )
 
 // mayhemHardLockShadowRetryBackoff 计算已锁槽静态偏离影子重试的指数退避间隔（220ms -> 440ms -> 880ms -> 1500ms）。
@@ -177,6 +181,10 @@ type mayhemSlotTracker struct {
 	binarizedTried        bool
 	binarizedTriedFP      MayhemTitleFingerprint
 	lastOCRBinarized      bool
+	lastForgeTitleHit     bool    // 最近一次识别 OCR 标题是否命中属性锻造器/碎片关键词
+	lastOCRNonEmpty       bool    // 最近一次识别 OCR 是否读出非空标题文字
+	lastIconBestScore     float64 // 最近一次全池图标最高匹配分
+	hasLastIconBestScore  bool
 }
 
 func (tr *mayhemSlotTracker) applySlotLock(
@@ -409,6 +417,22 @@ type MayhemRecognizerEngine struct {
 	appearEmitted              bool
 	multiSlotSurgeStreak       int
 	slots                      [4]mayhemSlotTracker
+	activeSubTagVerified       bool      // 本轮活跃页已通过副标签非锻造核验，避免后续帧重复 OCR 与防线 4a 误杀
+	activeSubTagProbeTries     int       // 本轮活跃期防线 3a 副标签主动探测已消耗轮次
+	lastSubTagProbeAt          time.Time // 本轮活跃期最近一次防线 3a 副标签探测时间
+	pendingPreSuspendedValid   bool
+	pendingPreSuspended        mayhemSuspendedRound
+	pendingPreCompleted        int
+	pendingPreCurrent          int
+
+	// 属性锻造器页静默状态（不进入 Active、不污染 D17 按格位记忆与轮次挂起，离开或换页即刻恢复海克斯识别）。
+	forgeSuppressed  bool
+	forgeCardCount   int
+	forgeRarity      string
+	forgeSlotIcons   [4][mayhemIconVecLen]uint8
+	forgeSlotIconOK  [4]bool
+	forgeSlotTitles  [4][128]uint8
+	forgeSlotTitleOK [4]bool
 
 	// 自我保护降频状态。
 	slowStreak  int
@@ -568,6 +592,7 @@ func (e *MayhemRecognizerEngine) HandleCommand(cmd MayhemRecognizerCommand) []Ma
 
 func (e *MayhemRecognizerEngine) resetSession() {
 	e.resetRoundOnly()
+	e.clearForgeSuppressed()
 	e.suspended = mayhemSuspendedRound{}
 	e.completedRounds = 0
 	e.currentRound = 0
@@ -580,12 +605,26 @@ func (e *MayhemRecognizerEngine) resetSession() {
 	e.throttled = false
 }
 
+func (e *MayhemRecognizerEngine) clearForgeSuppressed() {
+	e.forgeSuppressed = false
+	e.forgeCardCount = 0
+	e.forgeRarity = ""
+	for i := range e.forgeSlotIconOK {
+		e.forgeSlotIconOK[i] = false
+		e.forgeSlotTitleOK[i] = false
+	}
+}
+
 func (e *MayhemRecognizerEngine) clearPendingRoundCheck() {
 	e.pendingRoundCheck = false
 	e.pendingRoundFrames = 0
 	e.pendingRoundStartedAt = time.Time{}
 	e.pendingStableGrayFrames = 0
 	e.pendingStableGrayStartedAt = time.Time{}
+	e.pendingPreSuspendedValid = false
+	e.pendingPreSuspended = mayhemSuspendedRound{}
+	e.pendingPreCompleted = 0
+	e.pendingPreCurrent = 0
 }
 
 func (e *MayhemRecognizerEngine) resetRoundOnly() {
@@ -598,10 +637,147 @@ func (e *MayhemRecognizerEngine) resetRoundOnly() {
 	e.absentStreak = 0
 	e.roundObserved = false
 	e.appearEmitted = false
+	e.activeSubTagVerified = false
+	e.activeSubTagProbeTries = 0
+	e.lastSubTagProbeAt = time.Time{}
 	e.clearPendingRoundCheck()
 	e.multiSlotSurgeStreak = 0
 	for i := range e.slots {
 		e.slots[i] = mayhemSlotTracker{}
+	}
+}
+
+// enterForgeSuppressed 在判定当前面板为属性锻造器页时彻底清空本轮槽位追踪与 D17 锁定状态、
+// 进入静默态防重复 OCR/日志，并发射强制真隐藏事件与脱敏页面类型诊断日志（page=forge）。
+func (e *MayhemRecognizerEngine) enterForgeSuppressed(
+	view MayhemPixelView,
+	gate MayhemGateResult,
+	cls MayhemPageClassification,
+	out *MayhemStepOutput,
+) {
+	forgeRect := e.activeGameRect
+	if gate.Layout.GameRect.W > 0 && gate.Layout.GameRect.H > 0 {
+		forgeRect = gate.Layout.GameRect
+	}
+	// 优先采用当前帧门禁给出的有效新稀有度，避免活跃海克斯无空屏直切锻造器时误存旧稀有度致下帧静默失效。
+	forgeRarity := gate.Rarity
+	if forgeRarity == "" || forgeRarity == MayhemRarityUnknown {
+		forgeRarity = e.activeRarity
+	}
+	e.resetRoundOnly()
+	e.forgeSuppressed = true
+	e.forgeCardCount = gate.CardCount
+	e.forgeRarity = forgeRarity
+	for i := 0; i < gate.CardCount && i < len(e.forgeSlotIcons); i++ {
+		if v, ok := ExtractMayhemIconVector(view, gate.Layout.Slots[i].IconRect); ok {
+			e.forgeSlotIcons[i] = v
+			e.forgeSlotIconOK[i] = true
+		} else {
+			e.forgeSlotIconOK[i] = false
+		}
+		if t, ok := extractMayhemTitleThumb16x8(view, gate.Layout.Slots[i].TitleRect); ok {
+			e.forgeSlotTitles[i] = t
+			e.forgeSlotTitleOK[i] = true
+		} else {
+			e.forgeSlotTitleOK[i] = false
+		}
+	}
+	out.StateEvents = append(out.StateEvents, e.emitForgeHideState(forgeRect, forgeRarity))
+	out.DiagEvents = append(out.DiagEvents, e.buildForgePageDiagEvent(gate.CardCount, forgeRarity, cls))
+}
+
+// isSameForgePageFrame 判断当前帧是否仍停留在同一属性锻造器页（槽数、稀有度一致且未发生 >=2 槽大帧差切页）。
+func (e *MayhemRecognizerEngine) isSameForgePageFrame(view MayhemPixelView, gate MayhemGateResult) bool {
+	if !e.forgeSuppressed || !gate.Present || gate.CardCount != e.forgeCardCount {
+		return false
+	}
+	if gate.Rarity != MayhemRarityUnknown && e.forgeRarity != "" && e.forgeRarity != MayhemRarityUnknown && gate.Rarity != e.forgeRarity {
+		return false
+	}
+	changedSlots := 0
+	for i := 0; i < gate.CardCount && i < len(e.forgeSlotIcons); i++ {
+		slotChanged := false
+		if e.forgeSlotIconOK[i] {
+			if v, ok := ExtractMayhemIconVector(view, gate.Layout.Slots[i].IconRect); ok {
+				if thumbMAD256(&e.forgeSlotIcons[i], &v) >= e.engineCfg.RerollIconMAD {
+					slotChanged = true
+				}
+			}
+		}
+		if !slotChanged && e.forgeSlotTitleOK[i] {
+			if t, ok := extractMayhemTitleThumb16x8(view, gate.Layout.Slots[i].TitleRect); ok {
+				if thumbMAD128(&e.forgeSlotTitles[i], &t) >= e.engineCfg.RerollTitleMAD {
+					slotChanged = true
+				}
+			}
+		}
+		if slotChanged {
+			changedSlots++
+		}
+	}
+	return changedSlots < 2
+}
+
+// buildPageSignalsFromSlots 从当前引擎各槽追踪状态提取脱敏的页面分类信号。
+func (e *MayhemRecognizerEngine) buildPageSignalsFromSlots(cardCount int, tooltipBlk []bool) [4]mayhemSlotPageSignal {
+	var sigs [4]mayhemSlotPageSignal
+	for i := 0; i < cardCount && i < len(e.slots); i++ {
+		tr := &e.slots[i]
+		tBlk := tr.state.TooltipBlocked
+		if i < len(tooltipBlk) {
+			tBlk = tooltipBlk[i]
+		}
+		evaluated := tr.state.Status != MayhemSlotStatusLoading
+		ready := tr.state.Status == MayhemSlotStatusReady && tr.state.AugmentID >= mayhemMinAugmentID
+		titleVerified := ready && (tr.state.Method == MayhemMethodOCR || tr.state.Method == MayhemMethodCache)
+		sigs[i] = mayhemSlotPageSignal{
+			Evaluated:        evaluated,
+			TooltipBlocked:   tBlk,
+			Ready:            ready,
+			TitleVerified:    titleVerified,
+			ForgeTitleHit:    tr.lastForgeTitleHit,
+			OCRNonEmpty:      tr.lastOCRNonEmpty,
+			BinarizedTried:   tr.binarizedTried,
+			IconBestScore:    tr.lastIconBestScore,
+			HasIconBestScore: tr.hasLastIconBestScore,
+		}
+	}
+	return sigs
+}
+
+// subTagProbe3aControl 综合每轮次数上限、UnknownRetryInterval 节流与单帧 OCR 预算，决定本帧是否允许执行防线 3a 副标签探测。
+func (e *MayhemRecognizerEngine) subTagProbe3aControl(ts time.Time, frameOCRCalls int, allowExceedFrameBudget bool, ignoreVerified bool) (disable bool, limit int) {
+	if (!ignoreVerified && e.activeSubTagVerified) || e.activeSubTagProbeTries >= mayhemMaxSubTagProbeTriesPerRound {
+		return true, 0
+	}
+	retryInterval := e.engineCfg.UnknownRetryInterval
+	if retryInterval <= 0 {
+		retryInterval = 250 * time.Millisecond
+	}
+	if !e.lastSubTagProbeAt.IsZero() && ts.Sub(e.lastSubTagProbeAt) < retryInterval {
+		return true, 0
+	}
+	if allowExceedFrameBudget {
+		return false, 2
+	}
+	rem := mayhemMaxSteadyFrameOCRCalls - frameOCRCalls
+	if rem <= 0 {
+		return true, 0
+	}
+	if rem > 2 {
+		rem = 2
+	}
+	return false, rem
+}
+
+// recordSubTagProbe3a 将整页分类额外消耗的 OCR 计入当帧预算，并在防线 3a 实际调用副标签 OCR 时递增本轮计数与时间戳。
+func (e *MayhemRecognizerEngine) recordSubTagProbe3a(cls MayhemPageClassification, ts time.Time, frameOCRCalls *int) {
+	if frameOCRCalls != nil {
+		*frameOCRCalls += cls.ExtraOCRCalls
+	}
+	if cls.SubTagProbe3aCalls > 0 {
+		e.activeSubTagProbeTries++
+		e.lastSubTagProbeAt = ts
 	}
 }
 
@@ -807,6 +983,7 @@ func (e *MayhemRecognizerEngine) ProcessFrame(in MayhemFrameInput) MayhemStepOut
 	out.Gate = gate
 
 	if gate.BlackFrame {
+		e.clearForgeSuppressed()
 		e.metrics.RecordBlackFrame()
 		e.blackStreak++
 		if e.blackStreak == e.engineCfg.BlackFramePauseCount {
@@ -827,6 +1004,11 @@ func (e *MayhemRecognizerEngine) ProcessFrame(in MayhemFrameInput) MayhemStepOut
 					}
 					e.suspendActiveRound()
 					out.StateEvents = append(out.StateEvents, e.emitDisappearState())
+				} else if e.pendingPreSuspendedValid {
+					// 淡入暂缓或入场复核尚未发射 appear 即黑屏消失：无损回滚至入场前状态，避免全 loading 污染挂起快照。
+					e.suspended = e.pendingPreSuspended
+					e.completedRounds = e.pendingPreCompleted
+					e.currentRound = e.pendingPreCurrent
 				} else {
 					e.suspendActiveRound()
 				}
@@ -840,6 +1022,19 @@ func (e *MayhemRecognizerEngine) ProcessFrame(in MayhemFrameInput) MayhemStepOut
 
 	switch e.phase {
 	case MayhemPhaseIdle:
+		if e.forgeSuppressed {
+			if !gate.Present {
+				// 离开属性锻造器页：立即清空静默状态，保证紧接着弹出海克斯页时毫秒级正常识别。
+				e.clearForgeSuppressed()
+				break
+			}
+			if e.isSameForgePageFrame(in.View, gate) {
+				// 仍停留在同一锻造器页：保持完全静默、零 OCR 开销且绝不弹出叠加层。
+				break
+			}
+			// 画面已切变至新卡组（如无空屏直接切回海克斯或连续弹第二张锻造器）：解除静默重新判定。
+			e.clearForgeSuppressed()
+		}
 		if gate.Present {
 			e.phase = MayhemPhaseAppearing
 			e.appearStreak = 1
@@ -993,6 +1188,9 @@ func (e *MayhemRecognizerEngine) enterActive(in MayhemFrameInput, gate MayhemGat
 	}
 	e.activeGameRect = in.GameRect
 	e.absentStreak = 0
+	e.activeSubTagVerified = false
+	e.activeSubTagProbeTries = 0
+	e.lastSubTagProbeAt = time.Time{}
 	e.clearPendingRoundCheck()
 	e.multiSlotSurgeStreak = 0
 
@@ -1037,6 +1235,10 @@ func (e *MayhemRecognizerEngine) enterActive(in MayhemFrameInput, gate MayhemGat
 	var slotMatched [4]bool
 	var slotDefinitelyChanged [4]bool
 	resuming := false
+	// 备份进入 Active 前的挂起快照与轮次计数：若本帧被判定为属性锻造器页，须无损回滚以免污染轮次与挂起态。
+	savedSuspended := e.suspended
+	savedCompleted := e.completedRounds
+	savedCurrent := e.currentRound
 
 	if e.suspended.valid {
 		decision, matched, defChanged := e.classifySuspendedResume(gate, &curIcons, &curIconOK, &curFPs, &curStable)
@@ -1058,6 +1260,10 @@ func (e *MayhemRecognizerEngine) enterActive(in MayhemFrameInput, gate MayhemGat
 			e.pendingRoundCheck = true
 			e.pendingRoundFrames = 0
 			e.pendingRoundStartedAt = ts
+			e.pendingPreSuspendedValid = true
+			e.pendingPreSuspended = savedSuspended
+			e.pendingPreCompleted = savedCompleted
+			e.pendingPreCurrent = savedCurrent
 			allStableAtEnter := gate.CardCount > 0
 			for i := 0; i < gate.CardCount; i++ {
 				if !curStable[i] {
@@ -1098,6 +1304,10 @@ func (e *MayhemRecognizerEngine) enterActive(in MayhemFrameInput, gate MayhemGat
 		tr.binarizedTried = false
 		tr.binarizedTriedFP = MayhemTitleFingerprint{}
 		tr.lastOCRBinarized = false
+		tr.lastForgeTitleHit = false
+		tr.lastOCRNonEmpty = false
+		tr.lastIconBestScore = 0
+		tr.hasLastIconBestScore = false
 		tr.hasSettledSnap = false
 		tr.settledHasIcon = false
 		tr.settledHasTitle = false
@@ -1220,10 +1430,21 @@ func (e *MayhemRecognizerEngine) enterActive(in MayhemFrameInput, gate MayhemGat
 			}
 			ev.rec.OCRCalls += titleRec.OCRCalls
 			frameOCRCalls += titleRec.OCRCalls
+			if titleRec.OCRNonEmpty {
+				ev.rec.OCRNonEmpty = true
+			}
+			if titleRec.ForgeTitleHit {
+				ev.rec.ForgeTitleHit = true
+				ev.rec.Status = MayhemSlotStatusUnknown
+				ev.rec.AugmentID = 0
+				ev.rec.Method = MayhemMethodUnknown
+				ev.rec.Confidence = 0
+				ev.lockLevel = mayhemSlotLockNone
+			}
 			if titleRec.OCRCalls > 0 {
 				ev.softVerifyOCRCalled = true
 			}
-			if titleRec.Status == MayhemSlotStatusReady && titleRec.AugmentID >= mayhemMinAugmentID {
+			if !titleRec.ForgeTitleHit && titleRec.Status == MayhemSlotStatusReady && titleRec.AugmentID >= mayhemMinAugmentID {
 				ev.rec.AugmentID = titleRec.AugmentID
 				ev.rec.Method = titleRec.Method
 				ev.rec.Confidence = titleRec.Confidence
@@ -1267,14 +1488,64 @@ func (e *MayhemRecognizerEngine) enterActive(in MayhemFrameInput, gate MayhemGat
 		anyReady = e.anySlotReady()
 	}
 
-	e.lastFrameAt = ts
-	e.appendLearnedTitleCache(learnedCacheEntries, out)
-
 	if e.pendingRoundCheck {
+		e.lastFrameAt = ts
+		e.appendLearnedTitleCache(learnedCacheEntries, out)
 		// uncertain 复核期间不向 Hub 推送旧轮 loading，避免新一轮淡入期间闪现上一轮旧卡。
 		e.appearEmitted = false
 		return
 	}
+
+	// 发射 appear 前执行整页分类：
+	// - 若所有槽位在入场首帧仍处于 loading（如淡入动画未停稳），暂缓发射 appear 骨架屏并保存回滚快照，
+	//   待画面停稳完成首次识别与页面分类后再决定发射 appear 或无损回滚进 forgeSuppressed，杜绝锻造器页淡入闪现。
+	// - 若判定为属性锻造器页，回滚轮次与挂起快照、丢弃学习缓存与按格位锁定，直接走真隐藏并记录 page=forge。
+	if !resuming {
+		evaluatedCount := 0
+		for i := 0; i < gate.CardCount; i++ {
+			if e.slots[i].state.Status != MayhemSlotStatusLoading {
+				evaluatedCount++
+			}
+		}
+		if evaluatedCount == 0 {
+			e.pendingPreSuspendedValid = true
+			e.pendingPreSuspended = savedSuspended
+			e.pendingPreCompleted = savedCompleted
+			e.pendingPreCurrent = savedCurrent
+			e.appearEmitted = false
+			e.lastFrameAt = ts
+			e.appendLearnedTitleCache(learnedCacheEntries, out)
+			return
+		}
+		disable3a, limit3a := e.subTagProbe3aControl(ts, frameOCRCalls, true, false)
+		pageCls := classifyMayhemPage(mayhemPageClassifyInput{
+			View:                 in.View,
+			Gate:                 gate,
+			Rarity:               e.activeRarity,
+			CatalogLoaded:        e.matcher != nil && e.matcher.CatalogSize() > 0,
+			AlreadyVerifiedAug:   e.activeSubTagVerified,
+			DisableSubTagProbe3a: disable3a,
+			SubTagProbe3aLimit:   limit3a,
+			OCR:                  e.ocr,
+			Matcher:              e.matcher,
+			Slots:                e.buildPageSignalsFromSlots(gate.CardCount, gate.TooltipBlocked),
+		})
+		e.recordSubTagProbe3a(pageCls, ts, &frameOCRCalls)
+		if pageCls.Page == MayhemPageForge {
+			e.suspended = savedSuspended
+			e.completedRounds = savedCompleted
+			e.currentRound = savedCurrent
+			e.enterForgeSuppressed(in.View, gate, pageCls, out)
+			e.lastFrameAt = ts
+			return
+		}
+		if pageCls.SubTagCheckedNonForge {
+			e.activeSubTagVerified = true
+		}
+	}
+
+	e.lastFrameAt = ts
+	e.appendLearnedTitleCache(learnedCacheEntries, out)
 
 	readyMs := int64(0)
 	if anyReady && !e.appearFirstAt.IsZero() && ts.After(e.appearFirstAt) {
@@ -1301,6 +1572,11 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 				// 卡片消失但尚未确认已选择时仅挂起当前轮，严禁在此递增 completedRounds。
 				e.suspendActiveRound()
 				out.StateEvents = append(out.StateEvents, e.emitDisappearState())
+			} else if e.pendingPreSuspendedValid {
+				// 淡入暂缓或入场复核尚未发射 appear 即消失：无损恢复入场前挂起快照与轮次。
+				e.suspended = e.pendingPreSuspended
+				e.completedRounds = e.pendingPreCompleted
+				e.currentRound = e.pendingPreCurrent
 			} else {
 				e.suspendActiveRound()
 			}
@@ -1323,6 +1599,10 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 			}
 			e.suspendActiveRound()
 			out.StateEvents = append(out.StateEvents, e.emitDisappearState())
+		} else if e.pendingPreSuspendedValid {
+			e.suspended = e.pendingPreSuspended
+			e.completedRounds = e.pendingPreCompleted
+			e.currentRound = e.pendingPreCurrent
 		}
 		e.resetRoundOnly()
 		e.appearFirstAt = ts
@@ -1352,6 +1632,12 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 	changedStableSlots := 0
 	darkeningSlots := 0
 	wasPendingThisFrame := e.pendingRoundCheck
+	// 必须在 pendingRoundCheck 分支（可能调用 clearPendingRoundCheck）之前采样入场前回滚快照，
+	// 确保复核落定当帧或首帧淡入停稳当帧若判为属性锻造器页，能无损回滚 completedRounds 与 suspended。
+	savedPendingPreValid := e.pendingPreSuspendedValid
+	savedPendingPreSuspended := e.pendingPreSuspended
+	savedPendingPreCompleted := e.pendingPreCompleted
+	savedPendingPreCurrent := e.pendingPreCurrent
 
 	// 预扫描各槽缩略图、帧差、整体变暗与稳态标记，以便识别多槽同步淡出过渡帧并在识别前完成挂起轮次复核。
 	for i := 0; i < e.activeCardCount; i++ {
@@ -1556,6 +1842,10 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 					tr.binarizedTried = false
 					tr.binarizedTriedFP = MayhemTitleFingerprint{}
 					tr.lastOCRBinarized = false
+					tr.lastForgeTitleHit = false
+					tr.lastOCRNonEmpty = false
+					tr.lastIconBestScore = 0
+					tr.hasLastIconBestScore = false
 					tr.hasSettledSnap = false
 					tr.settledHasIcon = false
 					tr.settledHasTitle = false
@@ -1692,7 +1982,11 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 		elapsedMs           int64
 	}
 	var shadowSwaps [4]shadowSwapCandidate
+	var shadowSignals [4]mayhemSlotPageSignal
 	shadowSwappedCount := 0
+	shadowEvalCount := 0
+	hadReadyBeforeStep := e.anySlotReady()
+	anyForgeHitThisFrame := false
 	var slotIconDiverged [4]bool
 	var slotTitleDiverged [4]bool
 	var slotDiverged [4]bool
@@ -1865,6 +2159,10 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 								frameBinarizedCalls++
 							}
 							frameOCRCalls += candRec.OCRCalls
+							shadowEvalCount++
+							if candRec.ForgeTitleHit {
+								anyForgeHitThisFrame = true
+							}
 							if candRec.LearnedTitleCache != nil {
 								learnedCacheEntries = append(learnedCacheEntries, *candRec.LearnedTitleCache)
 							}
@@ -1881,6 +2179,18 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 								candRec.AugmentID >= mayhemMinAugmentID &&
 								candRec.AugmentID != tr.state.AugmentID &&
 								(candRec.Method == MayhemMethodOCR || candRec.Method == MayhemMethodCache || highConfIconSwap)
+							shadowReady := qualifiedSwap || (candRec.Status == MayhemSlotStatusReady && candRec.AugmentID >= mayhemMinAugmentID && candRec.AugmentID == tr.state.AugmentID)
+							shadowSignals[i] = mayhemSlotPageSignal{
+								Evaluated:        true,
+								TooltipBlocked:   tBlk,
+								Ready:            shadowReady,
+								TitleVerified:    shadowReady && (candRec.Method == MayhemMethodOCR || candRec.Method == MayhemMethodCache),
+								ForgeTitleHit:    candRec.ForgeTitleHit,
+								OCRNonEmpty:      candRec.OCRNonEmpty,
+								BinarizedTried:   candRec.BinarizedTried,
+								IconBestScore:    candRec.IconBestScore,
+								HasIconBestScore: candRec.IconBestScore > 0,
+							}
 							if qualifiedSwap {
 								shadowSwaps[i] = shadowSwapCandidate{
 									valid:               true,
@@ -1911,6 +2221,10 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 								tr.binarizedTried = false
 								tr.binarizedTriedFP = MayhemTitleFingerprint{}
 								tr.lastOCRBinarized = false
+								tr.lastForgeTitleHit = false
+								tr.lastOCRNonEmpty = false
+								tr.lastIconBestScore = 0
+								tr.hasLastIconBestScore = false
 								tr.lastTitleFP = MayhemTitleFingerprint{}
 								tr.state = MayhemRecognizerSlotState{
 									Slot:           i,
@@ -2010,10 +2324,23 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 						if didVerifyAttempt {
 							tr.lastSoftVerifyAt = ts
 							tr.softVerifyTries++
+							if titleRec.OCRNonEmpty {
+								tr.lastOCRNonEmpty = true
+							}
+							if titleRec.ForgeTitleHit {
+								tr.lastForgeTitleHit = true
+								anyForgeHitThisFrame = true
+								// 软锁异步复核读出锻造器/碎片卡名：立刻清掉错误软锁以便整页分类拦截。
+								tr.clearSlotLock()
+								tr.state.Status = MayhemSlotStatusUnknown
+								tr.state.AugmentID = 0
+								tr.state.Method = MayhemMethodUnknown
+								tr.state.Confidence = 0
+							}
 							if titleRec.LearnedTitleCache != nil {
 								learnedCacheEntries = append(learnedCacheEntries, *titleRec.LearnedTitleCache)
 							}
-							if titleRec.Status == MayhemSlotStatusReady && titleRec.AugmentID >= mayhemMinAugmentID {
+							if !titleRec.ForgeTitleHit && titleRec.Status == MayhemSlotStatusReady && titleRec.AugmentID >= mayhemMinAugmentID {
 								changedID := titleRec.AugmentID != tr.state.AugmentID
 								tr.state.AugmentID = titleRec.AugmentID
 								tr.state.Method = titleRec.Method
@@ -2059,6 +2386,10 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 				tr.binarizedTried = false
 				tr.binarizedTriedFP = MayhemTitleFingerprint{}
 				tr.lastOCRBinarized = false
+				tr.lastForgeTitleHit = false
+				tr.lastOCRNonEmpty = false
+				tr.lastIconBestScore = 0
+				tr.hasLastIconBestScore = false
 				tr.lastTitleFP = MayhemTitleFingerprint{}
 				tr.state = MayhemRecognizerSlotState{
 					Slot:           i,
@@ -2191,7 +2522,13 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 					tr.stabilizedAt = ts
 				}
 				tr.stableStreak++
-				if tr.stableStreak >= e.engineCfg.RerollStableFrames {
+				needStableFrames := e.engineCfg.RerollStableFrames
+				if !tr.rerolling && !e.appearEmitted && !e.pendingRoundCheck {
+					// 入场首帧淡入全 loading 暂缓期：isSteady 表明当前帧与上一帧已连续 2 帧一致停稳，
+					// 无需套用单槽重随烟雾的 2 次稳态计数（3 帧），停稳当帧立即识别并分类，确保真海克斯出现不晚于改前。
+					needStableFrames = 1
+				}
+				if tr.stableStreak >= needStableFrames {
 					ocrStrategy := mayhemOCRStrategyRawOnly
 					if frameBinarizedCalls < mayhemMaxBinarizedOCRPerFrame {
 						ocrStrategy = mayhemOCRStrategyRawThenBinarized
@@ -2242,6 +2579,36 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 		}
 	}
 
+	// 活跃海克斯页无空屏直接切入属性锻造器页检测：
+	// 当 >=2 个已锁槽偏离且影子识别已产出评估时，必须在提交 shadowSwaps 写入 D17 记忆前完成整页锻造器裁决，
+	// 防止单槽图标撞图绕过拦截污染 D17 按格位记忆、挂起快照并向前端推送假卡。
+	shadowSubTagVerified := false
+	if !e.pendingRoundCheck && divergedCount >= 2 && shadowEvalCount > 0 {
+		shadowDisable3a, shadowLimit3a := e.subTagProbe3aControl(ts, frameOCRCalls, true, true)
+		shadowCls := classifyMayhemPage(mayhemPageClassifyInput{
+			View:                 in.View,
+			Gate:                 gate,
+			Rarity:               shadowRarity,
+			CatalogLoaded:        e.matcher != nil && e.matcher.CatalogSize() > 0,
+			AlreadyVerifiedAug:   false,
+			DisableSubTagProbe3a: shadowDisable3a,
+			SubTagProbe3aLimit:   shadowLimit3a,
+			OCR:                  e.ocr,
+			Matcher:              e.matcher,
+			Slots:                shadowSignals,
+		})
+		e.recordSubTagProbe3a(shadowCls, ts, &frameOCRCalls)
+		if shadowCls.Page == MayhemPageForge {
+			if hadReadyBeforeStep {
+				e.suspendActiveRound()
+			}
+			e.enterForgeSuppressed(in.View, gate, shadowCls, out)
+			e.lastFrameAt = ts
+			return
+		}
+		shadowSubTagVerified = shadowCls.SubTagCheckedNonForge
+	}
+
 	// 原子提交已锁定槽的影子重识别换卡结果：
 	// - 1 槽换新：单槽重随，只更新该槽，不经过 loading/unknown 回退；
 	// - >=2 槽同帧换新：可见期直接进入新一轮（按 D11 递增轮次并清挂起），其他偏离未换新槽清锁待补识。
@@ -2255,6 +2622,9 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 			e.suspended = mayhemSuspendedRound{}
 			e.clearPendingRoundCheck()
 			e.roundObserved = false
+			e.activeSubTagVerified = shadowSubTagVerified
+			e.activeSubTagProbeTries = 0
+			e.lastSubTagProbeAt = time.Time{}
 		}
 		for i := 0; i < e.activeCardCount; i++ {
 			tr := &e.slots[i]
@@ -2329,17 +2699,89 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 		}
 	}
 
-	e.lastFrameAt = ts
-	e.appendLearnedTitleCache(learnedCacheEntries, out)
-
 	if e.pendingRoundCheck {
+		e.lastFrameAt = ts
+		e.appendLearnedTitleCache(learnedCacheEntries, out)
 		// uncertain 复核尚未落定前不向 Hub 推旧轮的 loading 或灰区中间态，避免闪现上一轮旧卡。
 		return
 	}
 
+	// 若尚未发射 appear 且全部槽仍处于 loading（持续淡入动画尚未停稳），在有限窗口内继续暂缓 appear，
+	// 待至少 1 槽停稳评估后完成页面分类再发射 appear 或无损回滚进 forgeSuppressed。
 	if !e.appearEmitted {
-		// pendingRoundCheck 在本帧刚落定：单槽真重随走 reroll，其余（resume/advance/timeout）补发真正的 appear 首帧。
+		allSlotsLoading := e.activeCardCount > 0
+		for i := 0; i < e.activeCardCount; i++ {
+			if e.slots[i].state.Status != MayhemSlotStatusLoading {
+				allSlotsLoading = false
+				break
+			}
+		}
+		if allSlotsLoading {
+			fadeWaitElapsed := time.Duration(0)
+			if !e.appearFirstAt.IsZero() && ts.After(e.appearFirstAt) {
+				fadeWaitElapsed = ts.Sub(e.appearFirstAt)
+			}
+			if fadeWaitElapsed < mayhemPendingRoundCheckMaxWindow {
+				e.lastFrameAt = ts
+				e.appendLearnedTitleCache(learnedCacheEntries, out)
+				return
+			}
+		}
+	}
+
+	// 活跃期整页锻造器复核：覆盖首帧淡入 loading 后停稳、pendingRoundCheck 落定或软锁异步复核发现锻造器的场景。
+	// 防线 3a 副标签探测严格受每轮上限、UnknownRetryInterval 节流与单帧 OCR 预算约束，避免全槽 unknown 稳态页每帧高频 OCR。
+	if !e.appearEmitted || updatedAny || anyForgeHitThisFrame || (!hadReadyBeforeStep && !e.anySlotReady()) {
+		for i := 0; i < e.activeCardCount; i++ {
+			if e.slots[i].lastForgeTitleHit {
+				anyForgeHitThisFrame = true
+				break
+			}
+		}
+		if !e.appearEmitted || anyForgeHitThisFrame || !e.anySlotReady() || (e.activeRarity == MayhemRaritySilver && !e.activeSubTagVerified) {
+			disable3a, limit3a := e.subTagProbe3aControl(ts, frameOCRCalls, !e.appearEmitted, false)
+			pageCls := classifyMayhemPage(mayhemPageClassifyInput{
+				View:                 in.View,
+				Gate:                 gate,
+				Rarity:               e.activeRarity,
+				CatalogLoaded:        e.matcher != nil && e.matcher.CatalogSize() > 0,
+				AlreadyVerifiedAug:   e.activeSubTagVerified,
+				DisableSubTagProbe3a: disable3a,
+				SubTagProbe3aLimit:   limit3a,
+				OCR:                  e.ocr,
+				Matcher:              e.matcher,
+				Slots:                e.buildPageSignalsFromSlots(e.activeCardCount, gate.TooltipBlocked),
+			})
+			e.recordSubTagProbe3a(pageCls, ts, &frameOCRCalls)
+			if pageCls.Page == MayhemPageForge {
+				if !e.appearEmitted && savedPendingPreValid {
+					// pendingRoundCheck 刚解除或淡入暂缓停稳即判锻造器：无损恢复进入复核前的挂起快照与轮次。
+					e.suspended = savedPendingPreSuspended
+					e.completedRounds = savedPendingPreCompleted
+					e.currentRound = savedPendingPreCurrent
+				} else if hadReadyBeforeStep && e.appearEmitted {
+					// 此前已确认展示过真实海克斯：仅保留原挂起状态，不把锻造器槽写入挂起快照。
+				}
+				e.enterForgeSuppressed(in.View, gate, pageCls, out)
+				e.lastFrameAt = ts
+				return
+			}
+			if pageCls.SubTagCheckedNonForge {
+				e.activeSubTagVerified = true
+			}
+		}
+	}
+
+	e.lastFrameAt = ts
+	e.appendLearnedTitleCache(learnedCacheEntries, out)
+
+	if !e.appearEmitted {
+		// pendingRoundCheck 或淡入暂缓在本帧刚落定：单槽真重随走 reroll，其余（resume/advance/timeout/稳态分类通过）补发真正的 appear 首帧。
 		e.appearEmitted = true
+		e.pendingPreSuspendedValid = false
+		e.pendingPreSuspended = mayhemSuspendedRound{}
+		e.pendingPreCompleted = 0
+		e.pendingPreCurrent = 0
 		if clearedAny {
 			out.StateEvents = append(out.StateEvents, e.buildStateEvent(true, MayhemTriggerReroll, clearMs, rerollReadyMs))
 			if rerollReadyAny {
@@ -2499,10 +2941,21 @@ func (e *MayhemRecognizerEngine) evaluateSlotCandidate(
 					titleRec := e.matcher.recognizeSlotByTitleOnly(view, slotLayout, opts.rarity, false, e.titleCache, e.ocr, verifyStrategy, rec.AugmentID, opts.excludeIDs)
 					binCalled = binCalled || titleRec.BinarizedCalled
 					rec.OCRCalls += titleRec.OCRCalls
+					if titleRec.OCRNonEmpty {
+						rec.OCRNonEmpty = true
+					}
+					if titleRec.ForgeTitleHit {
+						rec.ForgeTitleHit = true
+						rec.Status = MayhemSlotStatusUnknown
+						rec.AugmentID = 0
+						rec.Method = MayhemMethodUnknown
+						rec.Confidence = 0
+						lockLevel = mayhemSlotLockNone
+					}
 					if titleRec.OCRCalls > 0 {
 						softVerifyOCRCalled = true
 					}
-					if titleRec.Status == MayhemSlotStatusReady && titleRec.AugmentID >= mayhemMinAugmentID && !isExcluded(titleRec.AugmentID) {
+					if !titleRec.ForgeTitleHit && titleRec.Status == MayhemSlotStatusReady && titleRec.AugmentID >= mayhemMinAugmentID && !isExcluded(titleRec.AugmentID) {
 						rec.AugmentID = titleRec.AugmentID
 						rec.Method = titleRec.Method
 						rec.Confidence = titleRec.Confidence
@@ -2533,6 +2986,18 @@ func (e *MayhemRecognizerEngine) applySlotRecognitionResult(
 	allowLock bool,
 ) *MayhemTitleCacheEntry {
 	tr := &e.slots[slotIdx]
+	tr.lastForgeTitleHit = rec.ForgeTitleHit
+	if rec.Status == MayhemSlotStatusReady && rec.AugmentID >= mayhemMinAugmentID {
+		tr.lastOCRNonEmpty = rec.OCRNonEmpty
+	} else if rec.OCRNonEmpty {
+		tr.lastOCRNonEmpty = true
+	} else if rec.TooltipBlocked {
+		tr.lastOCRNonEmpty = false
+	}
+	if rec.IconBestScore > 0 {
+		tr.lastIconBestScore = rec.IconBestScore
+		tr.hasLastIconBestScore = true
+	}
 	tr.state = MayhemRecognizerSlotState{
 		Slot:           slotIdx,
 		Status:         rec.Status,
@@ -2887,6 +3352,7 @@ func (e *MayhemRecognizerEngine) buildStateEvent(visible bool, trigger string, c
 		Seq:       e.seq,
 		Visible:   visible,
 		Trigger:   trigger,
+		Page:      MayhemPageAugment,
 		Round:     e.currentRound,
 		Rarity:    e.activeRarity,
 		CardCount: e.activeCardCount,
@@ -2904,6 +3370,7 @@ func (e *MayhemRecognizerEngine) emitDisappearState() MayhemRecognizerStateEvent
 		Seq:       e.seq,
 		Visible:   false,
 		Trigger:   MayhemTriggerDisappear,
+		Page:      MayhemPageAugment,
 		Round:     e.currentRound,
 		Rarity:    e.activeRarity,
 		CardCount: 0,
@@ -2911,6 +3378,50 @@ func (e *MayhemRecognizerEngine) emitDisappearState() MayhemRecognizerStateEvent
 		Slots:     []MayhemRecognizerSlotState{},
 		ClearMs:   0,
 		ReadyMs:   0,
+	}
+}
+
+// emitForgeHideState 在识别到属性锻造器页时发出强制真隐藏状态事件，通知主后端与桌面端走真正 hide 而非软隐藏或未识别。
+func (e *MayhemRecognizerEngine) emitForgeHideState(gameRect MayhemRecognizerRect, rarity string) MayhemRecognizerStateEvent {
+	e.seq++
+	return MayhemRecognizerStateEvent{
+		Type:            MayhemMsgState,
+		Seq:             e.seq,
+		Visible:         false,
+		Trigger:         MayhemTriggerDisappear,
+		Page:            MayhemPageForge,
+		ForceNativeHide: true,
+		Round:           e.currentRound,
+		Rarity:          rarity,
+		CardCount:       0,
+		GameRect:        gameRect,
+		Slots:           []MayhemRecognizerSlotState{},
+		ClearMs:         0,
+		ReadyMs:         0,
+	}
+}
+
+// buildForgePageDiagEvent 构造完全脱敏的页面分类诊断事件（page=forge），便于真机诊断文件核对且不含像素或文本原文。
+func (e *MayhemRecognizerEngine) buildForgePageDiagEvent(cardCount int, rarity string, cls MayhemPageClassification) MayhemRecognizerDiagEvent {
+	reason := cls.Reason
+	if reason == "" {
+		reason = "forge_detected"
+	}
+	return MayhemRecognizerDiagEvent{
+		Type:  MayhemMsgDiag,
+		Event: "mayhem_page_classified",
+		Payload: map[string]any{
+			"game_id_hash":     e.gameIDHash,
+			"champion_id":      e.championID,
+			"page":             MayhemPageForge,
+			"reason":           reason,
+			"card_count":       cardCount,
+			"rarity":           rarity,
+			"forge_title_hits": cls.ForgeTitleHits,
+			"subtag_hit":       cls.SubTagHit,
+			"ocr_non_empty":    cls.OCRNonEmptyCount,
+			"ready_count":      cls.ReadyCount,
+		},
 	}
 }
 
@@ -2934,6 +3445,7 @@ func (e *MayhemRecognizerEngine) buildRoundDiagEvent(trigger string, clearMs, re
 		Payload: map[string]any{
 			"game_id_hash": e.gameIDHash,
 			"champion_id":  e.championID,
+			"page":         MayhemPageAugment,
 			"round":        e.currentRound,
 			"trigger":      trigger,
 			"card_count":   e.activeCardCount,
