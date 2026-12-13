@@ -672,6 +672,34 @@ func (p *championProvider) fetchWithMetadataCacheKey(ctx context.Context, host, 
 
 var errDDragonResourceCooldown = errors.New("Data Dragon resource in timeout cooldown")
 
+type (
+	ddragonBackgroundWarmKey     struct{}
+	ddragonForegroundRequiredKey struct{}
+)
+
+// withDDragonBackgroundWarm 标记后台预热上下文：预热超时/失败不会把全局资源或单英雄技能打入冷却表，
+// 防止 4 秒后台预热锁死无缓存冷启动后的首次前台请求。
+func withDDragonBackgroundWarm(ctx context.Context) context.Context {
+	return context.WithValue(ctx, ddragonBackgroundWarmKey{}, true)
+}
+
+func isDDragonBackgroundWarm(ctx context.Context) bool {
+	return ctx != nil && ctx.Value(ddragonBackgroundWarmKey{}) != nil
+}
+
+// withDDragonForegroundRequired 标记前台必需请求：冷却期内有本地/磁盘缓存时优先 0ms 兜底，
+// 完全无缓存时照常按正常超时发起网络请求，避免目录/符文/详情页空白 2–3 分钟。
+func withDDragonForegroundRequired(ctx context.Context) context.Context {
+	if isDDragonBackgroundWarm(ctx) {
+		return ctx
+	}
+	return context.WithValue(ctx, ddragonForegroundRequiredKey{}, true)
+}
+
+func isDDragonForegroundRequired(ctx context.Context) bool {
+	return ctx != nil && !isDDragonBackgroundWarm(ctx) && ctx.Value(ddragonForegroundRequiredKey{}) != nil
+}
+
 func isDDragonTimeoutError(err error) bool {
 	if err == nil || errors.Is(err, context.Canceled) {
 		return false
@@ -729,7 +757,7 @@ func (p *championProvider) recordDDragonResourceCooldown(key string, ttl time.Du
 	if p.ddragonFailCooldown == nil {
 		p.ddragonFailCooldown = make(map[string]time.Time)
 	}
-	if len(p.ddragonFailCooldown) >= ddragonCooldownMaxEntries {
+	if _, exists := p.ddragonFailCooldown[key]; !exists && len(p.ddragonFailCooldown) >= ddragonCooldownMaxEntries {
 		for existingKey, until := range p.ddragonFailCooldown {
 			if !now.Before(until) {
 				delete(p.ddragonFailCooldown, existingKey)
@@ -767,7 +795,8 @@ func (p *championProvider) fetchWithMetadataCacheKeyLoader(ctx context.Context, 
 	}
 	isDDragonData := host == dataDragonHost && !strings.HasPrefix(accept, "image/")
 	if isDDragonData && p.ddragonResourceInCooldown(key) {
-		// 冷却期内有本地/缓存兜底（含未过期与 stale）则立即返回兜底，否则快速短路不再等满 10 秒。
+		// 冷却期内有本地/缓存兜底（含未过期与 stale）则立即返回兜底；
+		// 完全无缓存时，前台必需请求照常发起网络请求（不锁死冷启动），非必需补拉/预热则快速短路。
 		if cache != nil {
 			if fallback, ok := cache.lookupLocalFallback(key, persistDisk); ok {
 				recordAssetCacheState(ctx, fallback.state)
@@ -777,8 +806,10 @@ func (p *championProvider) fetchWithMetadataCacheKeyLoader(ctx context.Context, 
 				return fallback.data, fallback.fetchedAt, nil
 			}
 		}
-		recordAssetCacheState(ctx, championCacheStateError)
-		return nil, time.Time{}, errDDragonResourceCooldown
+		if !isDDragonForegroundRequired(ctx) {
+			recordAssetCacheState(ctx, championCacheStateError)
+			return nil, time.Time{}, errDDragonResourceCooldown
+		}
 	}
 	if ttl <= 0 || cache == nil {
 		data, err := loader(ctx)
@@ -786,7 +817,7 @@ func (p *championProvider) fetchWithMetadataCacheKeyLoader(ctx context.Context, 
 		cacheState := championCacheStateMiss
 		if err != nil {
 			cacheState = championCacheStateError
-			if isDDragonData && isDDragonTimeoutError(err) {
+			if isDDragonData && isDDragonTimeoutError(err) && !isDDragonBackgroundWarm(ctx) {
 				p.recordDDragonResourceCooldown(key, p.ddragonResourceCooldownTTL())
 			}
 		} else {
@@ -807,7 +838,9 @@ func (p *championProvider) fetchWithMetadataCacheKeyLoader(ctx context.Context, 
 			p.clearDDragonResourceCooldown(key)
 		}
 	} else if isDDragonData && isDDragonTimeoutError(err) {
-		p.recordDDragonResourceCooldown(key, p.ddragonResourceCooldownTTL())
+		if !isDDragonBackgroundWarm(ctx) {
+			p.recordDDragonResourceCooldown(key, p.ddragonResourceCooldownTTL())
+		}
 		// 首次超时若本地已有可用旧缓存（stale/磁盘），立即走兜底返回。
 		if fallback, ok := cache.lookupLocalFallback(key, persistDisk); ok {
 			result, err = fallback, nil
@@ -1019,7 +1052,7 @@ func (a *app) handleChampionRankings(w http.ResponseWriter, r *http.Request) {
 			go func() {
 				defer a.recoverPanic("champions.handleChampionRankings.2")
 
-				warmCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				warmCtx, cancel := context.WithTimeout(withDDragonBackgroundWarm(context.Background()), 5*time.Second)
 				defer cancel()
 				_, _ = provider.loadStaticDescriptions(warmCtx)
 			}()
@@ -1745,7 +1778,8 @@ func (p *championProvider) now() time.Time {
 }
 
 func (p *championProvider) loadCatalog(ctx context.Context) (championCatalogResponse, error) {
-	versionData, err := p.fetch(ctx, dataDragonHost, "/api/versions.json", nil, 1<<20, "application/json")
+	reqCtx := withDDragonForegroundRequired(ctx)
+	versionData, err := p.fetch(reqCtx, dataDragonHost, "/api/versions.json", nil, 1<<20, "application/json")
 	if err != nil {
 		return championCatalogResponse{}, err
 	}
@@ -1765,12 +1799,12 @@ func (p *championProvider) loadCatalog(ctx context.Context) (championCatalogResp
 	go func() {
 		defer recoverPanic("champions.loadCatalog.zh")
 		defer wg.Done()
-		zhBytes, zhErr = p.fetch(ctx, dataDragonHost, "/cdn/"+patch+"/data/zh_CN/champion.json", nil, championJSONMax, "application/json")
+		zhBytes, zhErr = p.fetch(reqCtx, dataDragonHost, "/cdn/"+patch+"/data/zh_CN/champion.json", nil, championJSONMax, "application/json")
 	}()
 	go func() {
 		defer recoverPanic("champions.loadCatalog.en")
 		defer wg.Done()
-		enBytes, enErr = p.fetch(ctx, dataDragonHost, "/cdn/"+patch+"/data/en_US/champion.json", nil, championJSONMax, "application/json")
+		enBytes, enErr = p.fetch(reqCtx, dataDragonHost, "/cdn/"+patch+"/data/en_US/champion.json", nil, championJSONMax, "application/json")
 	}()
 	wg.Wait()
 	if zhErr != nil {
@@ -1855,7 +1889,11 @@ func (p *championProvider) applyStaticDescriptionsToDetail(response *championDet
 }
 
 func (p *championProvider) decorateDetailAssets(ctx context.Context, champion string, response *championDetailResponse) {
-	descriptions, err := p.loadStaticDescriptions(ctx)
+	reqCtx := ctx
+	if ctx.Value(liveRecommendationSupplementKey{}) == nil {
+		reqCtx = withDDragonForegroundRequired(ctx)
+	}
+	descriptions, err := p.loadStaticDescriptions(reqCtx)
 	if err == nil && len(descriptions) > 0 {
 		p.applyStaticDescriptionsToDetail(response, descriptions)
 	}
@@ -1867,7 +1905,7 @@ func (p *championProvider) decorateDetailAssets(ctx context.Context, champion st
 		}
 		return
 	}
-	abilities, abilityErr := p.loadChampionAbilityDescriptions(ctx, champion)
+	abilities, abilityErr := p.loadChampionAbilityDescriptions(reqCtx, champion)
 	if abilityErr == nil {
 		decorateChampionSkills(response.Build.Skills, abilities)
 	}
@@ -1963,6 +2001,7 @@ func (p *championProvider) loadStaticDescriptions(ctx context.Context) (map[stri
 		runeData, runeErr = p.fetch(ctx, dataDragonHost, "/cdn/"+patch+"/data/zh_CN/runesReforged.json", nil, championJSONMax, "application/json")
 	}()
 	wg.Wait()
+	var itemLoaded, spellLoaded, runeLoaded bool
 	for index, endpoint := range endpoints {
 		data, err := endpointPayloads[index], endpointErrs[index]
 		if err != nil {
@@ -1971,6 +2010,13 @@ func (p *championProvider) loadStaticDescriptions(ctx context.Context) (map[stri
 		var catalog ddragonAssetList
 		if json.Unmarshal(data, &catalog) != nil {
 			continue
+		}
+		if len(catalog.Data) > 0 {
+			if endpoint.kind == "item" {
+				itemLoaded = true
+			} else if endpoint.kind == "spell" {
+				spellLoaded = true
+			}
 		}
 		if endpoint.kind == "item" {
 			goldPurchasablePresent, inStorePresent, hideFromAllPresent := 0, 0, 0
@@ -2023,6 +2069,9 @@ func (p *championProvider) loadStaticDescriptions(ctx context.Context) (map[stri
 	if runeErr == nil {
 		var styles []ddragonRuneStyle
 		if json.Unmarshal(runeData, &styles) == nil {
+			if len(styles) > 0 {
+				runeLoaded = true
+			}
 			for _, style := range styles {
 				descriptions["perk-style/"+strconv.Itoa(style.ID)] = championAssetDescription{Name: style.Name, Source: "ddragon", Path: "/cdn/img/" + strings.TrimPrefix(style.Icon, "/")}
 				for _, slot := range style.Slots {
@@ -2039,9 +2088,17 @@ func (p *championProvider) loadStaticDescriptions(ctx context.Context) (map[stri
 		return nil, errors.New("Data Dragon static descriptions unavailable")
 	}
 	p.mu.Lock()
-	p.patch = patch
-	p.static = cloneAssetDescriptions(descriptions)
-	p.itemPurchasable = itemPurchasable
+	if validDDragonVersion(patch) {
+		p.patch = patch
+	}
+	if itemLoaded && len(itemPurchasable) > 0 {
+		p.itemPurchasable = itemPurchasable
+	}
+	// 仅在 item/summoner/runesReforged 三类静态表全部加载完整时才固化到 p.static，
+	// 防止部分超时或冷却将残缺表永久锁进内存，确保下次请求可继续补齐缺项。
+	if itemLoaded && spellLoaded && runeLoaded {
+		p.static = cloneAssetDescriptions(descriptions)
+	}
 	p.mu.Unlock()
 	return descriptions, nil
 }
@@ -2178,15 +2235,16 @@ func (p *championProvider) loadChampionAbilityDescriptions(ctx context.Context, 
 				data = fallback.data
 			}
 		}
-		if len(data) == 0 {
+		if len(data) == 0 && !isDDragonForegroundRequired(ctx) {
 			return nil, errDDragonResourceCooldown
 		}
-	} else {
+	}
+	if len(data) == 0 {
 		// fetchDirect 会把整个 Path 转义一次，这里必须传原始 key，
 		// 预先 PathEscape 会造成双重编码。
 		data, err = p.fetch(ctx, dataDragonHost, requestPath, nil, championJSONMax, "application/json")
 		if err != nil {
-			if !errors.Is(err, context.Canceled) {
+			if !errors.Is(err, context.Canceled) && !isDDragonBackgroundWarm(ctx) {
 				p.recordDDragonResourceCooldown(abilityCooldownKey, p.ddragonAbilityCooldownTTL())
 			}
 			return nil, err
@@ -2194,7 +2252,9 @@ func (p *championProvider) loadChampionAbilityDescriptions(ctx context.Context, 
 	}
 	result, err := parseChampionAbilityDescriptions(data, key, patch)
 	if err != nil {
-		p.recordDDragonResourceCooldown(abilityCooldownKey, p.ddragonAbilityCooldownTTL())
+		if !isDDragonBackgroundWarm(ctx) {
+			p.recordDDragonResourceCooldown(abilityCooldownKey, p.ddragonAbilityCooldownTTL())
+		}
 		return nil, err
 	}
 	p.clearDDragonResourceCooldown(abilityCooldownKey)

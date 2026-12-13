@@ -128,6 +128,8 @@ func (a *app) startOverviewRankedSupplement(client *LCUClient, ref gameplayRefer
 	if _, loaded := overviewRankedSupplementFlights.LoadOrStore(key, struct{}{}); loaded {
 		return
 	}
+	// 隔离后台补齐协程与主请求响应的 matches 切片，避免与 publicizeOverviewReferences 并发读写产生数据竞争。
+	matches = cloneClientHistoryMatches(matches)
 	a.goSafe("overview-ranked-supplement", func() {
 		defer overviewRankedSupplementFlights.Delete(key)
 		parent := a.overviewSupplementContext(client)

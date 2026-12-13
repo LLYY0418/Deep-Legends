@@ -36,8 +36,46 @@
     return surface.outerHTML;
   }
 
+  const STATUS = Object.freeze({
+    idle: ["生成分享图", "download"],
+    choosing: ["选择保存位置…", "loading"],
+    rendering: ["正在生成超清图片…", "loading"],
+    success: ["分享图已保存", "success"],
+    error: ["生成失败，请重试", "error"],
+  });
+
+  function shareIcon(kind) {
+    if (kind === "loading") return '<span class="mini-loading" aria-hidden="true"></span>';
+    if (kind === "success") return '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 4 4L19 6"/></svg>';
+    if (kind === "error") return '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v6m0 4h.01"/></svg>';
+    return '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5M12 15V3"/></svg>';
+  }
+
+  function renderButton(rawStatus) {
+    const status = STATUS[rawStatus] ? rawStatus : "idle";
+    const [label, icon] = STATUS[status];
+    return `<button class="overview-share-action is-${status}" type="button" data-generate-overview-share aria-live="polite"${["choosing", "rendering"].includes(status) ? " disabled" : ""}>${shareIcon(icon)}<span>${label}</span></button>`;
+  }
+
+  function setStatus(state, status) {
+    state.overviewShareStatus = STATUS[status] ? status : "idle";
+    const [label, icon] = STATUS[state.overviewShareStatus];
+    for (const button of document.querySelectorAll("[data-generate-overview-share]")) {
+      button.className = `overview-share-action is-${state.overviewShareStatus}`;
+      button.disabled = ["choosing", "rendering"].includes(state.overviewShareStatus);
+      button.innerHTML = `${shareIcon(icon)}<span>${label}</span>`;
+    }
+  }
+
+  function resetStatus(state, delay = 0) {
+    clearTimeout(state.overviewShareResetTimer);
+    state.overviewShareResetTimer = setTimeout(() => setStatus(state, "idle"), delay);
+  }
+
   async function generate(container, tab, deps) {
-    const { state, privacyName, normalizeMatchCount, setOverviewShareStatus, resetOverviewShareStatus, showToast } = deps;
+    const { state, privacyName, normalizeMatchCount, showToast } = deps;
+    const setOverviewShareStatus = deps.setOverviewShareStatus || (status => setStatus(state, status));
+    const resetOverviewShareStatus = deps.resetOverviewShareStatus || (delay => resetStatus(state, delay));
     if (["choosing", "rendering"].includes(state.overviewShareStatus)) return;
     clearTimeout(state.overviewShareResetTimer);
     const bridge = window.desktopShare;
@@ -77,6 +115,6 @@
     }
   }
 
-  window.deepLegendsOverviewShare = Object.freeze({ generate, overviewShareFileName, createOverviewShareMarkup });
+  window.deepLegendsOverviewShare = Object.freeze({ generate, overviewShareFileName, createOverviewShareMarkup, renderButton, setStatus, resetStatus });
   window.deepLegendsSections?.register("overview-share", () => {});
 })();

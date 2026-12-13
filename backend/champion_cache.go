@@ -144,6 +144,15 @@ func (c *championDataCache) lookupLocalFallback(key string, persistDisk bool) (c
 	now = c.cacheNow()
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	// 读盘期间可能有并发请求已写入更新的内存副本，二次检查避免旧磁盘数据倒退覆盖内存。
+	if entry, ok := c.entries[key]; ok && len(entry.Data) > 0 && c.freshForMayhemRelease(entry) && now.Before(entry.StaleUntil) {
+		c.touchLocked(key)
+		state := championCacheStateStale
+		if now.Before(entry.ExpiresAt) {
+			state = championCacheStateMemory
+		}
+		return championCacheLoadResult{data: append([]byte(nil), entry.Data...), fetchedAt: entry.FetchedAt, state: state}, true
+	}
 	if !c.freshForMayhemRelease(diskEntry) || !now.Before(diskEntry.StaleUntil) {
 		return championCacheLoadResult{}, false
 	}

@@ -129,6 +129,8 @@ test('R328 T46 同 match revision 仅局部更新 LP chip，跳过深序列化�
       filteredMatches: rows => rows,
       matchContentVersion: () => { matchVersionCalls += 1; return 'same'; },
       bindOverviewContent: () => {},
+      bindMatchFilterControls: () => {},
+      renderMatchFilters: () => '',
       applyRenderedMetricStyles: () => {},
       prepareImages: () => {},
       boundMatchDOM: () => {},
@@ -242,4 +244,406 @@ test('R328 T46 overview-share 按需懒加载模块工作完整且已登记 embe
 test('R328 T46 gameplay.js 首屏 gzip 净增 <= 0B 且满足 4 KiB 预算余量', () => {
   const gpBytes = zlib.gzipSync(gameplaySource, { level: 1 }).length;
   assert.ok(gpBytes <= 221059, `gameplay.js gzip=${gpBytes} exceeded pre-change baseline 221059`);
+});
+
+test('R328 T46 分享图懒加载防重入且失败后下次点击可重试', async () => {
+  const dom = new JSDOM('<div id="overview"><button class="overview-share-action is-idle" data-generate-overview-share><span>生成分享图</span></button></div>');
+  try {
+    const w = dom.window;
+    const toasts = [];
+    let loadCalls = 0;
+    let generateCalls = 0;
+    let resolveLoad;
+    let rejectLoad;
+    let mode = 'hang-then-succeed';
+    const state = { overviewShareStatus: 'idle', overviewShareLoading: false, overviewShareResetTimer: 0, settings: { matchCount: 20, maskNames: false } };
+    w.deepLegendsSections = {
+      load(name) {
+        assert.equal(name, 'overview-share');
+        loadCalls += 1;
+        return new Promise((resolve, reject) => {
+          resolveLoad = () => {
+            w.deepLegendsOverviewShare = {
+              setStatus: (st, s) => { st.overviewShareStatus = s; },
+              resetStatus: () => {},
+              async generate(_c, _t, deps) {
+                generateCalls += 1;
+                deps.state.overviewShareStatus = 'success';
+                deps.showToast('分享图已保存');
+              },
+            };
+            resolve();
+          };
+          rejectLoad = err => reject(err);
+          if (mode === 'fail-once') reject(new Error('脚本加载失败'));
+        });
+      },
+    };
+    const f = compile(gameplaySource, ['generateOverviewShare'], {
+      state,
+      window: w,
+      document: w.document,
+      privacyName: () => 'masked',
+      normalizeMatchCount: n => Number(n) || 20,
+      showToast: msg => toasts.push(msg),
+      setTimeout,
+      clearTimeout,
+    });
+
+    // 1. 懒加载挂起期间双击重入：只触发 1 次 load 与 1 次 generate，不重复弹 toast
+    const p1 = f.generateOverviewShare(w.document.getElementById('overview'), { data: {} });
+    const p2 = f.generateOverviewShare(w.document.getElementById('overview'), { data: {} });
+    assert.equal(state.overviewShareLoading, true, '加载期间应立起防重入守卫');
+    assert.equal(loadCalls, 1, '重复点击只允许发起一次模块加载');
+    resolveLoad();
+    await Promise.all([p1, p2]);
+    assert.equal(state.overviewShareLoading, false, '完成后必须释放防重入守卫');
+    assert.equal(generateCalls, 1, '重复点击只允许执行一次分享生成');
+    assert.deepEqual(toasts, ['分享图已保存']);
+
+    // 2. 首次加载失败 -> 状态落到 error 并弹 toast；再次点击 -> 可重新加载并成功恢复
+    delete w.deepLegendsOverviewShare;
+    state.overviewShareStatus = 'idle';
+    toasts.length = 0;
+    loadCalls = 0;
+    generateCalls = 0;
+    mode = 'fail-once';
+    await f.generateOverviewShare(w.document.getElementById('overview'), { data: {} });
+    assert.equal(loadCalls, 1);
+    assert.equal(state.overviewShareLoading, false, '失败后必须释放防重入守卫');
+    assert.equal(state.overviewShareStatus, 'error');
+    assert.match(toasts[0], /脚本加载失败/);
+    assert.match(w.document.querySelector('[data-generate-overview-share]').textContent, /生成失败/);
+
+    mode = 'hang-then-succeed';
+    const retry = f.generateOverviewShare(w.document.getElementById('overview'), { data: {} });
+    assert.equal(loadCalls, 2, '加载失败后再次点击必须允许重试');
+    resolveLoad();
+    await retry;
+    assert.equal(generateCalls, 1);
+    assert.equal(state.overviewShareStatus, 'success');
+    assert.equal(toasts.at(-1), '分享图已保存');
+  } finally {
+    dom.window.close();
+  }
+});
+
+test('R328 T46 同 match revision 但后置字段变化时必须重绘卡片不走跳过', () => {
+  const dom = new JSDOM('<main><div class="match-list"></div></main>');
+  try {
+    const document = dom.window.document;
+    const list = document.querySelector('.match-list');
+    const makeMatch = (overrides = {}, pOverrides = {}) => ({
+      gameId: 10,
+      queueId: 420,
+      revision: 'rev-fixed',
+      tagsAvailable: false,
+      perkStatsStale: false,
+      participants: [{
+        participantId: 1,
+        playerRef: 'ref-1',
+        keyword: '',
+        proPlayer: null,
+        taggable: false,
+        isCurrent: false,
+        ...pOverrides,
+      }],
+      ...overrides,
+    });
+    const tab = {
+      current: true,
+      matchFilter: 'all',
+      openMatches: new Set(),
+      data: { player: { playerRef: 'ref-1' }, matches: [makeMatch()], pagination: {} },
+    };
+    const f = compile(gameplaySource, ['reconcileFilteredMatchList'], {
+      document,
+      window: { reportFlowDiagnostic: () => {} },
+      filteredMatches: rows => rows,
+      bindOverviewContent: () => {},
+      bindMatchFilterControls: () => {},
+      renderMatchFilters: () => '',
+      applyRenderedMetricStyles: () => {},
+      prepareImages: () => {},
+      boundMatchDOM: () => {},
+      renderMatch: m => {
+        const p = m.participants[0];
+        return `<article class="match-entry" data-match-id="${m.gameId}" data-tags="${m.tagsAvailable}" data-kw="${p.keyword}" data-pro="${p.proPlayer?.playerName || ''}" data-taggable="${p.taggable}" data-cur="${p.isCurrent}"></article>`;
+      },
+    });
+
+    f.reconcileFilteredMatchList(list, tab);
+    const cases = [
+      ['tagsAvailable', { tagsAvailable: true }, {}, node => assert.equal(node.dataset.tags, 'true')],
+      ['keyword', { tagsAvailable: true }, { keyword: 'carry' }, node => assert.equal(node.dataset.kw, 'carry')],
+      ['proPlayer', { tagsAvailable: true }, { keyword: 'carry', proPlayer: { teamCode: 'T1', playerName: 'Faker' } }, node => assert.equal(node.dataset.pro, 'Faker')],
+      ['taggable', { tagsAvailable: true }, { keyword: 'carry', proPlayer: { teamCode: 'T1', playerName: 'Faker' }, taggable: true }, node => assert.equal(node.dataset.taggable, 'true')],
+      ['isCurrent', { tagsAvailable: true }, { keyword: 'carry', proPlayer: { teamCode: 'T1', playerName: 'Faker' }, taggable: true, isCurrent: true }, node => assert.equal(node.dataset.cur, 'true')],
+    ];
+    for (const [label, mOver, pOver, check] of cases) {
+      const beforeNode = list.children[0];
+      tab.data.matches = [makeMatch(mOver, pOver)];
+      f.reconcileFilteredMatchList(list, tab);
+      assert.notEqual(list.children[0], beforeNode, `${label} 变化即使 revision 相同也必须重绘卡片`);
+      check(list.children[0]);
+    }
+  } finally {
+    dom.window.close();
+  }
+});
+
+test('R328 T46 翻页不吞微批，且局部更新 summoner-strip 同步 _backgroundArt 与好友在局状态', async () => {
+  const dom = new JSDOM('<main id="overview"><section class="summoner-strip">旧名字</section><div class="overview-layout"><div class="match-list"></div><div class="match-pagination" data-match-sentinel></div></div></main>', { url: 'http://localhost/' });
+  try {
+    const document = dom.window.document;
+    const container = document.getElementById('overview');
+    const list = container.querySelector('.match-list');
+    const timers = [];
+    let presenceCalls = 0;
+    let resolvePage;
+    const tab = {
+      key: 'self',
+      current: true,
+      playerRef: 'self_ref',
+      label: '旧名字#CN1',
+      icon: 1,
+      matchFilter: 'all',
+      openMatches: new Set(),
+      data: {
+        player: { playerRef: 'self_ref', gameName: '旧名字', tagLine: 'CN1', displayName: '旧名字', backgroundSource: 'ddragon', backgroundPath: '/old.jpg' },
+        matches: [{ gameId: 100, queueId: 420, revision: 'r1', lpPending: true }],
+        pagination: { begIndex: 0, count: 1, hasMore: true },
+      },
+    };
+    container._overviewViewTab = tab;
+    const state = { status: { connected: true, clientView: { state: 'ready', generation: 1 } }, tabs: [tab], overlay: [], destroyed: false, settings: { matchCount: 20 }, controllers: new Map() };
+
+    const f = compile(gameplaySource, ['loadOverview', 'applyOverviewPlayerIdentity', 'handleOverviewMatches', 'reconcileFilteredMatchList', 'renderFilteredMatchView', 'appendOverviewMatches'], {
+      state,
+      document,
+      window: dom.window,
+      connected: () => true,
+      tabReady: () => true,
+      riotTab: () => false,
+      tabGroup: () => 'players',
+      tabServerID: () => '',
+      historyServiceState: () => null,
+      historyRecoveryActive: () => false,
+      summonerLabel: s => `${s.gameName || ''}#${s.tagLine || ''}`,
+      playerLabel: p => `${p.gameName || ''}#${p.tagLine || ''}`,
+      overviewContainer: () => container,
+      computeOverviewStreak: () => null,
+      syncOverviewStreak: () => {},
+      syncOverviewSupplementRefs: () => {},
+      rememberTabPlayerRef: () => {},
+      showLoadingMoreState: () => {},
+      renderPlayerTabs: () => {},
+      rerenderTab: () => {},
+      updateCareerCards: () => {},
+      renderSummonerStrip: data => `<section class="summoner-strip">${data.player.gameName}</section>`,
+      bindOverviewContent: () => {},
+      bindMatchFilterControls: () => {},
+      renderMatchFilters: () => '',
+      applyRenderedMetricStyles: () => {},
+      prepareImages: () => {},
+      boundMatchDOM: () => {},
+      observeMatchTierVisibility: () => {},
+      matchTierScope: () => 'cn:current:self_ref',
+      fitMatchTags: () => {},
+      bindMatchSentinel: () => {},
+      paginationCopyFor: () => '',
+      matchSentinelShouldHide: () => true,
+      normalizedPagination: p => ({ begIndex: 1, count: (p.matches || []).length, hasMore: false, nextBegIndex: 2 }),
+      filteredMatches: rows => rows,
+      renderMatch: m => `<article class="match-entry" data-match-id="${m.gameId}"><span class="result-word">${m.lpDelta != null ? `<b class="lp-delta">+${m.lpDelta} LP</b>` : '<b class="lp-delta is-pending"></b>'}</span></article>`,
+      updateFriendPresenceChips: () => { presenceCalls += 1; },
+      showToast: msg => { throw new Error(`unexpected toast during append: ${msg}`); },
+      AUTO_PAGE_DELAY_MS: 400,
+      AUTO_PAGE_MAX_BACKOFF_MS: 8000,
+      MAX_BROWSE_MATCHES: 1000,
+      api: () => new Promise(resolve => { resolvePage = resolve; }),
+      setTimeout: (fn, delay) => { const job = { fn, delay, cleared: false }; timers.push(job); return job; },
+      clearTimeout: job => { if (job) job.cleared = true; },
+    });
+
+    // 先渲染初始列表（含待补齐 LP）
+    f.reconcileFilteredMatchList(list, tab);
+    assert.equal(list.querySelector('.lp-delta').textContent, '');
+
+    // 启动翻页 append=true（返回空新增页以覆盖最严苛边界）
+    const paging = f.loadOverview(tab, false, true, true);
+    // 翻页进行中抵达身份变更与旧对局 LP patch（挂起微批尚未到期）
+    f.applyOverviewPlayerIdentity({ gameName: '新名字', tagLine: 'CN1', displayName: '新名字', backgroundSource: 'ddragon', backgroundPath: '/new.jpg' }, true);
+    f.handleOverviewMatches({ account: 'self_ref', replace: false, matches: [{ gameId: 100, queueId: 420, revision: 'r1', lpDelta: 25, lpPending: false }] }, true);
+    assert.ok(tab._batchTimer, '翻页期间事件应挂起微批');
+
+    // 翻页返回（空页）：不能吞掉挂起的微批，必须刷落新名字、_backgroundArt、presence 与 LP
+    resolvePage({ player: tab.data.player, matches: [], pagination: { begIndex: 1, count: 0, hasMore: false } });
+    await paging;
+
+    assert.equal(container.querySelector('.summoner-strip').textContent, '新名字', '翻页后必须保留并刷落身份微批');
+    assert.match(container._backgroundArt, /\/new\.jpg/, '局部替换 summoner-strip 必须同步更新 _backgroundArt');
+    assert.equal(presenceCalls, 1, '局部替换 summoner-strip 必须补调 updateFriendPresenceChips');
+    assert.equal(list.querySelector('.lp-delta').textContent, '+25 LP', '翻页后必须保留并刷落 LP patch 微批');
+  } finally {
+    dom.window.close();
+  }
+});
+
+test('R328 T46 切号、换版本、断线、关页签与页面隐藏均正确清理定时并在恢复可见时补刷', () => {
+  const dom = new JSDOM('<main id="overview"><section class="summoner-strip">初始</section><div class="overview-layout"><div class="match-list"><article class="match-entry" data-match-id="1"></article></div></div></main>', { url: 'http://localhost/' });
+  try {
+    const document = dom.window.document;
+    const container = document.getElementById('overview');
+    let hidden = false;
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => hidden });
+
+    const timers = [];
+    const frames = [];
+    let catalogRenders = 0;
+    let filteredRenders = 0;
+    let presenceCalls = 0;
+    const selfTab = {
+      key: 'current',
+      current: true,
+      region: '',
+      serverId: 'HN1',
+      group: 'players',
+      identity: { playerRef: 'p1', gameName: '旧号', tagLine: '1' },
+      data: { player: { playerRef: 'p1', gameName: '旧号', backgroundPath: '/a.jpg' }, matches: [{ gameId: 1 }] },
+    };
+    const otherTab = { key: 'other', current: false, group: 'players', data: { player: { gameName: '好友' }, matches: [] } };
+    const overlayTab = { key: 'ov', overlay: true, data: { player: { gameName: '弹窗' }, matches: [] } };
+    container._overviewViewTab = selfTab;
+
+    const state = {
+      destroyed: false,
+      section: 'overview',
+      activeGroup: 'players',
+      activeTabs: { players: 'current' },
+      tabHistories: { players: [] },
+      playerTabOrder: [],
+      tabs: [selfTab, otherTab],
+      overlay: [overlayTab],
+      controllers: new Map(),
+      catalogVersion: '16.23.1',
+      perksLoading: true,
+      itemsLoading: false,
+      summonerSpellsLoading: false,
+      beacon: { phase: 'None' },
+      status: { connected: true, clientView: { state: 'ready', generation: 1 }, serverId: 'HN1', summoner: { playerRef: 'p1' } },
+    };
+
+    const f = compile(gameplaySource, ['applyClientViewStatus', 'closePlayerTab', 'overlayBack', 'scheduleOverviewBatch', 'scheduleCatalogViews', 'handleVisibilityChange'], {
+      state,
+      document,
+      window: dom.window,
+      nodes: { overviewContent: container, playerOverlay: null },
+      connected: () => state.status?.clientView?.state === 'ready',
+      clientRegion: () => '',
+      riotTab: () => false,
+      tabGroup: t => t.group || 'players',
+      activeTab: () => selfTab,
+      summonerLabel: s => s.gameName || '',
+      overviewContainer: () => container,
+      renderSummonerStrip: d => `<section class="summoner-strip">${d.player.gameName}</section>`,
+      bindOverviewContent: () => {},
+      prepareImages: () => {},
+      renderPlayerTabs: () => {},
+      renderOverlay: () => {},
+      rerenderTab: () => {},
+      updateCareerCards: () => {},
+      renderFilteredMatchView: () => { filteredRenders += 1; },
+      rerenderCatalogViews: () => { catalogRenders += 1; },
+      updateFriendPresenceChips: () => { presenceCalls += 1; },
+      activateOverviewTabPanel: () => {},
+      activateOverviewView: () => {},
+      loadOverview: () => {},
+      resetTencentTabsAfterDisconnect: () => {},
+      resetLiveGameScopedState: () => {},
+      updateBeacon: () => {},
+      updateDisconnectedPlayerDOM: () => {},
+      savePlayerScroll: () => {},
+      playerTabOrderIdentity: () => '',
+      writeSetting: () => {},
+      liveGamePhase: () => false,
+      scheduleLiveRefresh: () => {},
+      refreshAfterResync: () => {},
+      queueLiveEventRefresh: () => {},
+      scheduleBeaconPoll: () => {},
+      setTimeout: (fn, delay) => { const job = { fn, delay, cleared: false }; timers.push(job); return job; },
+      clearTimeout: job => { if (job) job.cleared = true; },
+      requestAnimationFrame: fn => { frames.push(fn); return frames.length; },
+      cancelAnimationFrame: () => {},
+    });
+
+    // 1. 关页签 & 关覆盖层清 _batchTimer
+    f.scheduleOverviewBatch(otherTab, 'matches', 't1');
+    const otherTimer = otherTab._batchTimer;
+    f.closePlayerTab('other');
+    assert.equal(otherTimer.cleared, true, '关页签必须清 _batchTimer');
+    assert.equal(otherTab._batchTimer, 0);
+
+    f.scheduleOverviewBatch(overlayTab, 'matches', 't2');
+    const ovTimer = overlayTab._batchTimer;
+    f.overlayBack();
+    assert.equal(ovTimer.cleared, true, '关闭覆盖层必须清 _batchTimer');
+    assert.equal(overlayTab._batchTimer, 0);
+
+    // 2. 页面隐藏：清 _batchTimer（保留 _batchKinds）与 catalogCoalesceTimer（记待刷）；恢复可见时补刷
+    selfTab.data.player.gameName = '隐藏前改名';
+    f.scheduleOverviewBatch(selfTab, 'identity', 'vis');
+    f.scheduleOverviewBatch(selfTab, 'matches', 'vis');
+    f.scheduleCatalogViews(true);
+    const batchBeforeHide = selfTab._batchTimer;
+    const catBeforeHide = state.catalogCoalesceTimer;
+    assert.ok(batchBeforeHide && catBeforeHide);
+
+    hidden = true;
+    f.handleVisibilityChange();
+    assert.equal(batchBeforeHide.cleared, true, '页面隐藏必须清 _batchTimer');
+    assert.equal(selfTab._batchTimer, 0);
+    assert.equal(catBeforeHide.cleared, true, '页面隐藏必须清 catalogCoalesceTimer');
+    assert.equal(state.catalogCoalesceTimer, 0);
+    assert.equal(filteredRenders, 0, '隐藏态不得渲染');
+    assert.equal(catalogRenders, 0, '隐藏态不得触发 catalog 重绘');
+
+    hidden = false;
+    state.perksLoading = false;
+    f.handleVisibilityChange();
+    assert.equal(container.querySelector('.summoner-strip').textContent, '隐藏前改名', '恢复可见后必须补刷挂起的 identity');
+    assert.equal(filteredRenders, 1, '恢复可见后必须补刷挂起的 matches');
+    assert.equal(presenceCalls, 1, '恢复可见补刷 strip 同步更新好友在局状态');
+    while (frames.length) frames.shift()();
+    assert.equal(catalogRenders, 1, '恢复可见后必须补刷挂起的 catalog 重绘');
+
+    // 3. 切号清 _batchTimer，换版本清 catalogCoalesceTimer
+    state.perksLoading = true;
+    f.scheduleOverviewBatch(selfTab, 'matches', 'switch');
+    f.scheduleCatalogViews(true);
+    const batchBeforeSwitch = selfTab._batchTimer;
+    const catBeforeVersion = state.catalogCoalesceTimer;
+    f.applyClientViewStatus({
+      connected: true,
+      clientView: { state: 'ready', generation: 2 },
+      clientVersion: '16.24.1',
+      serverId: 'HN1',
+      summoner: { playerRef: 'p2', gameName: '新号', tagLine: '2' },
+    });
+    assert.equal(batchBeforeSwitch.cleared, true, '切号必须清 _batchTimer');
+    assert.equal(selfTab._batchTimer, 0);
+    assert.equal(catBeforeVersion.cleared, true, '换版本必须清 catalogCoalesceTimer');
+    assert.equal(state.catalogCoalesceTimer, 0);
+
+    // 4. 断线清 catalogCoalesceTimer
+    state.perksLoading = true;
+    f.scheduleCatalogViews(true);
+    const catBeforeDisconnect = state.catalogCoalesceTimer;
+    assert.ok(catBeforeDisconnect);
+    f.applyClientViewStatus({ connected: false, clientView: { state: 'no-client', generation: 3 } });
+    assert.equal(catBeforeDisconnect.cleared, true, '断线必须清 catalogCoalesceTimer');
+    assert.equal(state.catalogCoalesceTimer, 0);
+  } finally {
+    dom.window.close();
+  }
 });

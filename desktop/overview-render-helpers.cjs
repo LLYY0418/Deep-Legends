@@ -4,7 +4,7 @@ const fs = require("node:fs"), path = require("node:path");
 const { JSDOM } = require("jsdom");
 const { runRendererScript } = require("./renderer-script-cache.cjs");
 const WEB = path.join(__dirname, "..", "backend", "web");
-const SCRIPTS = ["privacy.js", "runtime.js", "demo-data.js", "license-ui.js", "app.js", "favorites-facade.js", "section-loader.js", "live-specialist-runes.js", "match-details.js", "gameplay.js", "champions.js", "friends.js", "auto-config.js", "suite.js"];
+const SCRIPTS = ["privacy.js", "runtime.js", "demo-data.js", "license-ui.js", "app.js", "favorites-facade.js", "section-loader.js", "live-specialist-runes.js", "match-details.js", "overview-share.js", "gameplay.js", "champions.js", "friends.js", "auto-config.js", "suite.js"];
 const gameplaySource = require("../backend/web/r277-deferred-fixture.cjs").join(fs.readFileSync(process.env.R104_GAMEPLAY_SOURCE || path.join(WEB, "gameplay.js"), "utf8"));
 const suiteSource = fs.readFileSync(path.join(WEB, "suite.js"), "utf8");
 const appStyles = fs.readFileSync(path.join(WEB, "app.css"), "utf8");
@@ -134,6 +134,7 @@ function bootDemoApp(options = {}) {
     // Legacy synchronous markup assertions use a warmed real factory; dedicated
     // deferred tests opt into the actual cold-loading state machine instead.
     if (file === "match-details.js" && options.deferredMatchDetails) continue;
+    if (file === "overview-share.js" && options.deferredOverviewShare) continue;
     let source = fs.readFileSync(path.join(WEB, file), "utf8");
     if (file === "runtime.js" && options.runtimeSourceTransform) source = options.runtimeSourceTransform(source);
     if (file === "app.js" && options.appSourceTransform) source = options.appSourceTransform(source);

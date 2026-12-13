@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -191,6 +192,16 @@ func TestR328T46OPGGRSCColdChampionEmptyPageDoesNotTripCircuit(t *testing.T) {
 	rows, _, err := provider.loadOPGGDepthRows(t.Context(), "fiora", "top", "emerald_plus", "16.24", epoch)
 	if err != nil || len(rows[4]) == 0 {
 		t.Fatalf("popular champion blocked after cold empty pages: rows=%#v err=%v", rows, err)
+	}
+
+	// 4. 大体积响应即使含全局 i18n 噪声（"数据不足" / "not enough data"），只要出现构筑主体正向锚点（如 core_items），
+	// 就不得误判为空页，必须识别为结构漂移并计入熔断。
+	buildBodyWithI18nNoise := []byte(`1:["$","main",null,{"i18n":{"empty":"not enough data / 数据不足"},"core_items":[{"ids":[3074,3078]}],"pad":"` + strings.Repeat("B", 55<<10) + `"}]`)
+	if isOPGGItemDepthEmptySamplePage(buildBodyWithI18nNoise, string(buildBodyWithI18nNoise)) {
+		t.Fatal("page with build-body anchor must not be classified as empty-sample page")
+	}
+	if !isOPGGItemDepthStructuralDrift(buildBodyWithI18nNoise, string(buildBodyWithI18nNoise), nil) {
+		t.Fatal("large page with build-body anchor but no depth_ must be classified as structural drift")
 	}
 }
 
@@ -391,36 +402,68 @@ func TestR328T46DDragonWarmupBudgetAbilityCooldownAndHextechSkip(t *testing.T) {
 
 	t.Run("海斗模式跳过warmRecommendationAssets不触发ddragon预热", func(t *testing.T) {
 		var abilityCalls atomic.Int64
-		hexPayload := strings.Replace(r328FioraOPGGStructuredFixture, `"id": 114,`, `"id": 145,`, 1)
+		var versions aramkitVersions
+		r307Fixture(t, "versions", &versions)
+		v, _ := selectARAMKitVersion(versions)
+		aramkitFiles := map[string][]byte{"/data/versions.json": r307Fixture(t, "versions", nil)}
+		for _, item := range []struct{ remote, fixture string }{
+			{"champions", "champion-identities"},
+			{"augments", "augment-resources"},
+			{"items", "item-resources"},
+			{"summoner-spells", "spell-resources"},
+			{"archetypes", "archetypes"},
+		} {
+			aramkitFiles["/"+v.ResourcePath+"/zh-CN/resources/"+item.remote+".json"] = r307Fixture(t, item.fixture, nil)
+		}
+		for _, item := range []struct{ remote, fixture string }{
+			{"champion-rankings", "champion-rankings"},
+			{"augment-rankings", "augment-rankings"},
+			{"augment-rarity", "augment-rarity"},
+			{"champion-details/157", "champion-157"},
+		} {
+			aramkitFiles["/"+v.DataPath+"/stats/all/"+item.remote+".json"] = r307Fixture(t, item.fixture, nil)
+		}
+
 		app := r328TestApp(t, gameplayRoundTripFunc(func(req *http.Request) (*http.Response, error) {
 			path := req.URL.Path
 			switch {
-			case req.URL.Host == opggChampionHost && strings.HasSuffix(path, "/versions"):
-				return specialistTestResponse(req, http.StatusOK, `{"data":["16.24"]}`)
-			case req.URL.Host == opggChampionHost && strings.Contains(path, "/champions/"):
-				return specialistTestResponse(req, http.StatusOK, hexPayload)
+			case req.URL.Host == aramkitDataCN:
+				if body, ok := aramkitFiles[path]; ok {
+					return specialistTestResponse(req, http.StatusOK, string(body))
+				}
+				return specialistTestResponse(req, http.StatusNotFound, `{}`)
 			case req.URL.Host == dataDragonHost && strings.Contains(path, "/champion/"):
 				abilityCalls.Add(1)
 				return specialistTestResponse(req, http.StatusGatewayTimeout, `{}`)
-			case req.URL.Host == dataDragonHost && strings.HasSuffix(path, "/runesReforged.json"):
-				return specialistTestResponse(req, http.StatusOK, r328FioraRunesReforgedFixture)
 			default:
 				return specialistTestResponse(req, http.StatusNotFound, `{}`)
 			}
 		}))
+		r := r307Resources(t)
+		app.champions.championMeta = r.Metadata
+		app.champions.championIDs["yasuo"] = 157
+		app.champions.championKeys["yasuo"] = "Yasuo"
+		app.champions.aramkitClient().dir = t.TempDir()
 
 		rec := httptest.NewRecorder()
-		app.handleGameplayRecommendations(rec, httptest.NewRequest(http.MethodGet, "/api/gameplay/recommendations?championId=145&position=other&queueId=2400&gameMode=KIWI&mapId=12", nil))
+		app.handleGameplayRecommendations(rec, httptest.NewRequest(http.MethodGet, "/api/gameplay/recommendations?championId=157&position=other&queueId=2400&gameMode=KIWI&mapId=12", nil))
 		// 给任何意外后台 goroutine 极短调度机会
 		time.Sleep(30 * time.Millisecond)
 		if abilityCalls.Load() != 0 {
 			t.Fatalf("hextech-aram must skip warmRecommendationAssets, got ability calls=%d", abilityCalls.Load())
 		}
-		if rec.Code == http.StatusOK {
-			var resp gameplayRecommendationsResponse
-			if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
-				t.Fatal(err)
-			}
+		if rec.Code != http.StatusOK {
+			t.Fatalf("expected HTTP 200 for hextech-aram with ARAMKit mock, got %d body=%s", rec.Code, rec.Body.String())
+		}
+		var resp gameplayRecommendationsResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatal(err)
+		}
+		if resp.Recommendations.Source != "hextech-aram" || len(resp.Recommendations.Augments) == 0 || len(resp.Recommendations.Build.CoreOptions) == 0 || len(resp.Recommendations.ItemRanking) == 0 {
+			t.Fatalf("incomplete ARAMKit recommendations: source=%q augments=%d core=%d items=%d", resp.Recommendations.Source, len(resp.Recommendations.Augments), len(resp.Recommendations.Build.CoreOptions), len(resp.Recommendations.ItemRanking))
+		}
+		if len(resp.Recommendations.Augments[0].Assets) == 0 || resp.Recommendations.Augments[0].Assets[0].Path == "" || len(resp.Recommendations.ItemRanking[0].Assets) == 0 || resp.Recommendations.ItemRanking[0].Assets[0].Path == "" {
+			t.Fatalf("expected non-empty augment and item icon paths: augment=%+v item=%+v", resp.Recommendations.Augments[0].Assets, resp.Recommendations.ItemRanking[0].Assets)
 		}
 	})
 
@@ -450,4 +493,295 @@ func TestR328T46DDragonWarmupBudgetAbilityCooldownAndHextechSkip(t *testing.T) {
 		}
 		wg.Wait()
 	})
+}
+
+// TestR328T46DDragonWarmupTimeoutDoesNotLockForegroundAndPartialStaticNotPinned 验证：
+// 1. 无本地缓存冷启动时，后台预热超时绝不把全局或技能资源打入冷却表，随后前台首次请求照常拉取成功；
+// 2. 即使资源已进入冷却表且无本地缓存，前台必需请求仍照常发起并清冷却，而 supplement=1 仍快速短路；
+// 3. loadStaticDescriptions 任一静态表（item/summoner/runesReforged）缺失时不固化 p.static，下次可补齐。
+func TestR328T46DDragonWarmupTimeoutDoesNotLockForegroundAndPartialStaticNotPinned(t *testing.T) {
+	t.Run("无缓存预热超时后前台首次请求仍能拿到数据", func(t *testing.T) {
+		epoch := time.Unix(1_800_000_000, 0)
+		provider := newChampionProvider()
+		provider.cache = newChampionDataCache(nil)
+		provider.cache.now = func() time.Time { return epoch }
+		provider.nowFunc = func() time.Time { return epoch }
+		provider.ddragonWarmBudget = 35 * time.Millisecond
+		provider.patch = "16.24.1"
+		provider.championKeys["fiora"] = "Fiora"
+
+		// 生成 >= 100 英雄的最小目录 fixture 满足 loadCatalog 校验
+		var champEntries []string
+		for i := 1; i <= 105; i++ {
+			id := "Champ" + strconv.Itoa(i)
+			if i == 1 {
+				id = "Fiora"
+			}
+			champEntries = append(champEntries, `"`+id+`":{"id":"`+id+`","key":"`+strconv.Itoa(i)+`","name":"英雄`+strconv.Itoa(i)+`","title":"称号","image":{"full":"`+id+`.png"}}`)
+		}
+		champCatalogJSON := `{"data":{` + strings.Join(champEntries, ",") + `}}`
+		itemJSON := `{"data":{"3074":{"name":"贪欲九头蛇","image":{"full":"3074.png"},"gold":{"total":3300,"purchasable":true}}}}`
+		spellJSON := `{"data":{"SummonerFlash":{"key":"4","name":"闪现","image":{"full":"SummonerFlash.png"}}}}`
+		abilityJSON := `{"data":{"Fiora":{"partype":"法力","spells":[
+			{"id":"FioraQ","name":"破空斩","description":"突刺","image":{"full":"FioraQ.png"}},
+			{"id":"FioraW","name":"劳伦特心眼刀","description":"格挡","image":{"full":"FioraW.png"}},
+			{"id":"FioraE","name":"夺命连刺","description":"连击","image":{"full":"FioraE.png"}},
+			{"id":"FioraR","name":"无双挑战","description":"破绽","image":{"full":"FioraR.png"}}
+		]}}}`
+
+		provider.client = &http.Client{Transport: championRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if err := r328SleepCtx(req.Context(), 80*time.Millisecond); err != nil {
+				return nil, err
+			}
+			path := req.URL.Path
+			switch {
+			case path == "/api/versions.json":
+				return specialistTestResponse(req, http.StatusOK, `["16.24.1"]`)
+			case strings.HasSuffix(path, "/champion.json"):
+				return specialistTestResponse(req, http.StatusOK, champCatalogJSON)
+			case strings.HasSuffix(path, "/item.json"):
+				return specialistTestResponse(req, http.StatusOK, itemJSON)
+			case strings.HasSuffix(path, "/summoner.json"):
+				return specialistTestResponse(req, http.StatusOK, spellJSON)
+			case strings.HasSuffix(path, "/runesReforged.json"):
+				return specialistTestResponse(req, http.StatusOK, r328FioraRunesReforgedFixture)
+			case strings.HasSuffix(path, "/champion/Fiora.json"):
+				return specialistTestResponse(req, http.StatusOK, abilityJSON)
+			default:
+				return specialistTestResponse(req, http.StatusNotFound, `{}`)
+			}
+		})}
+
+		// 1. 触发 35ms 后台预热，80ms 上游会导致预热全部超时。
+		provider.warmRecommendationAssets(t.Context(), "fiora")
+		time.Sleep(100 * time.Millisecond)
+
+		provider.mu.Lock()
+		cooldownLen := len(provider.ddragonFailCooldown)
+		provider.mu.Unlock()
+		if cooldownLen != 0 {
+			t.Fatalf("background warmup timeout must not populate ddragonFailCooldown, got %d entries", cooldownLen)
+		}
+
+		// 2. 前台首次请求（正常超时 2s）必须全部成功拿到数据，不会被 2-3 分钟冷却锁死。
+		fgCtx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		catalog, err := provider.loadCatalog(fgCtx)
+		if err != nil || len(catalog.Champions) < 100 {
+			t.Fatalf("foreground loadCatalog failed after warmup timeout: len=%d err=%v", len(catalog.Champions), err)
+		}
+		var detail championDetailResponse
+		detail.Build.CoreItems = []championMetricRow{{Assets: []championAsset{{ID: 3074, Kind: "item", Name: "3074", Source: "ddragon", Path: "/cdn/16.24.1/img/item/3074.png"}}}}
+		detail.Build.Skills = []championMetricRow{{SkillPriority: []string{"Q"}, Assets: []championAsset{{Kind: "skill", Name: "Q"}}}}
+		provider.decorateDetailAssets(fgCtx, "fiora", &detail)
+		if detail.Build.CoreItems[0].Assets[0].Name != "贪欲九头蛇" {
+			t.Fatalf("foreground decorateDetailAssets failed after warmup timeout: got %+v", detail.Build.CoreItems[0].Assets[0])
+		}
+		if detail.Build.Skills[0].Assets[0].Name != "破空斩" {
+			t.Fatalf("foreground ability decoration failed after warmup timeout: got %+v", detail.Build.Skills[0].Assets[0])
+		}
+
+		// 3. 即使手动让 runesReforged.json 处于冷却且无本地缓存，前台 structuredRunes 仍照常拉取不空白；
+		// 而 supplement=1 补拉无缓存时依然快速短路。
+		provider.cache = newChampionDataCache(nil)
+		provider.mu.Lock()
+		provider.static = map[string]championAssetDescription{}
+		provider.mu.Unlock()
+		runeKey := championCacheKey(dataDragonHost, "/cdn/16.24.1/data/zh_CN/runesReforged.json", "", "application/json")
+		itemKey := championCacheKey(dataDragonHost, "/cdn/16.24.1/data/zh_CN/item.json", "", "application/json")
+		provider.recordDDragonResourceCooldown(runeKey, 2*time.Minute)
+		provider.recordDDragonResourceCooldown(itemKey, 2*time.Minute)
+
+		runes := provider.structuredRunes(fgCtx, []opggRunePage{{Builds: []opggRuneBuild{{PrimaryPageID: 8000, SecondaryPageID: 8400, PrimaryRuneIDs: []int{8010, 9111, 9104, 8014}, SecondaryRuneIDs: []int{8444, 8451}}}}})
+		if len(runes) == 0 {
+			t.Fatal("foreground structuredRunes must not be blocked by empty-cache cooldown")
+		}
+		if provider.ddragonResourceInCooldown(runeKey) {
+			t.Fatal("successful foreground fetch must clear cooldown")
+		}
+		suppCtx := context.WithValue(fgCtx, liveRecommendationSupplementKey{}, true)
+		started := time.Now()
+		_, suppErr := provider.fetch(suppCtx, dataDragonHost, "/cdn/16.24.1/data/zh_CN/item.json", nil, championJSONMax, "application/json")
+		if !errors.Is(suppErr, errDDragonResourceCooldown) || time.Since(started) >= 50*time.Millisecond {
+			t.Fatalf("supplement without cache should stay short-circuited during cooldown: err=%v elapsed=%v", suppErr, time.Since(started))
+		}
+	})
+
+	t.Run("残缺静态数据不固化到p.static下次可补齐", func(t *testing.T) {
+		epoch := time.Unix(1_800_000_000, 0)
+		var itemHealthy atomic.Bool
+		var itemCalls, spellCalls, runeCalls atomic.Int64
+
+		provider := newChampionProvider()
+		provider.cache = newChampionDataCache(nil)
+		provider.cache.now = func() time.Time { return epoch }
+		provider.nowFunc = func() time.Time { return epoch }
+		provider.patch = "16.24.1"
+		provider.client = &http.Client{Transport: championRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			path := req.URL.Path
+			switch {
+			case strings.HasSuffix(path, "/item.json"):
+				itemCalls.Add(1)
+				if !itemHealthy.Load() {
+					return specialistTestResponse(req, http.StatusServiceUnavailable, `{}`)
+				}
+				return specialistTestResponse(req, http.StatusOK, `{"data":{"3074":{"name":"贪欲九头蛇","image":{"full":"3074.png"},"gold":{"total":3300,"purchasable":true}}}}`)
+			case strings.HasSuffix(path, "/summoner.json"):
+				spellCalls.Add(1)
+				return specialistTestResponse(req, http.StatusOK, `{"data":{"SummonerFlash":{"key":"4","name":"闪现","image":{"full":"SummonerFlash.png"}}}}`)
+			case strings.HasSuffix(path, "/runesReforged.json"):
+				runeCalls.Add(1)
+				return specialistTestResponse(req, http.StatusOK, r328FioraRunesReforgedFixture)
+			default:
+				return specialistTestResponse(req, http.StatusNotFound, `{}`)
+			}
+		})}
+
+		// 第 1 次：item.json 失败，summoner 与 runesReforged 成功 -> 返回已有部分，但绝不固化 p.static。
+		first, err := provider.loadStaticDescriptions(t.Context())
+		if err != nil {
+			t.Fatalf("partial loadStaticDescriptions unexpected err=%v", err)
+		}
+		if _, hasItem := first["item/3074.png"]; hasItem {
+			t.Fatal("failed item.json should not produce item entry")
+		}
+		if _, hasSpell := first["spell-id/4"]; !hasSpell {
+			t.Fatal("expected spell entry in partial response")
+		}
+		if _, pinned := provider.lookupCachedStaticDescriptions(); pinned {
+			t.Fatal("incomplete static descriptions must not be pinned to p.static")
+		}
+
+		// 第 2 次：item.json 恢复 -> 补齐装备并固化 p.static，且已缓存的 summoner/runesReforged 不重发网络请求。
+		itemHealthy.Store(true)
+		second, err := provider.loadStaticDescriptions(t.Context())
+		if err != nil {
+			t.Fatalf("second loadStaticDescriptions err=%v", err)
+		}
+		if second["item/3074.png"].Name != "贪欲九头蛇" || second["spell-id/4"].Name != "闪现" || second["perk/8010"].Name == "" {
+			t.Fatalf("expected complete static descriptions after recovery: item=%+v spell=%+v perk=%+v", second["item/3074.png"], second["spell-id/4"], second["perk/8010"])
+		}
+		if spellCalls.Load() != 1 || runeCalls.Load() != 1 || itemCalls.Load() != 2 {
+			t.Fatalf("expected cached spell/rune reuse and single item retry, got item=%d spell=%d rune=%d", itemCalls.Load(), spellCalls.Load(), runeCalls.Load())
+		}
+		if cached, pinned := provider.lookupCachedStaticDescriptions(); !pinned || cached["item/3074.png"].Name != "贪欲九头蛇" {
+			t.Fatalf("complete static descriptions should be pinned to p.static: pinned=%v", pinned)
+		}
+	})
+}
+
+// TestR328T46PublicizeMatchReferencesUpdatesRevision 验证后端在 publicizeMatchReferencesWithProIndex
+// 写入 TagsAvailable/Keyword、ProPlayer、IsCurrent 后推进 match.Revision，避免同 revision 漏更新。
+func TestR328T46PublicizeMatchReferencesUpdatesRevision(t *testing.T) {
+	store := trackTestStore(t, &localStore{root: t.TempDir()})
+	a := &app{storage: store}
+	fakerPUUID := "11111111-2222-3333-4444-555555555555"
+	baseMatch := func(tagBlocked bool) gameplayMatch {
+		m := gameplayMatch{
+			GameID:  99001,
+			QueueID: 420,
+			Participants: []gameplayParticipant{{
+				ParticipantID: 1,
+				GameName:      "Faker",
+				TagLine:       "KR1",
+				reference:     gameplayReference{PlayerRef: fakerPUUID, GameName: "Faker", TagLine: "KR1", Region: "kr", TagBlocked: tagBlocked, TagVisibilityKnown: true},
+			}},
+		}
+		applyMatchScores(&m)
+		return m
+	}
+
+	m1 := baseMatch(true)
+	a.publicizeMatchReferencesWithProIndex(&m1, proIdentityIndex{})
+	if m1.Revision == "" {
+		t.Fatal("expected non-empty revision after publicizeMatchReferencesWithProIndex")
+	}
+
+	// 1. 写入 stored match tags（TagsAvailable + Keyword）-> Revision 必须变化。
+	tagPayload, _ := json.Marshal(matchTagDisk{Version: matchTagModelVersion(), Participants: []participantMatchTags{{ParticipantID: 1, Keyword: "carry"}}})
+	if err := writeLocalStoreFile(store, matchTagsFile(dataSourceRiot, "kr", 99001), tagPayload); err != nil {
+		t.Fatal(err)
+	}
+	m2 := baseMatch(true)
+	a.publicizeMatchReferencesWithProIndex(&m2, proIdentityIndex{})
+	if !m2.TagsAvailable || m2.Participants[0].Keyword != "carry" {
+		t.Fatalf("expected stored tags attached: tagsAvailable=%v keyword=%q", m2.TagsAvailable, m2.Participants[0].Keyword)
+	}
+	if m2.Revision == m1.Revision {
+		t.Fatalf("TagsAvailable/Keyword update must advance Revision: both=%q", m2.Revision)
+	}
+
+	// 2. 写入 ProPlayer -> Revision 必须变化。
+	proIndex := proIdentityIndex{
+		byKey: map[string]*proIdentityBadge{"name:faker#kr1": {PlayerName: "Faker", TeamCode: "T1", TeamName: "T1"}},
+	}
+	m3 := baseMatch(true)
+	a.publicizeMatchReferencesWithProIndex(&m3, proIndex)
+	if m3.Participants[0].ProPlayer == nil || m3.Participants[0].ProPlayer.PlayerName != "Faker" {
+		t.Fatalf("expected ProPlayer attached: %+v", m3.Participants[0].ProPlayer)
+	}
+	if m3.Revision == m2.Revision {
+		t.Fatalf("ProPlayer update must advance Revision: both=%q", m3.Revision)
+	}
+
+	// 3. Taggable 变化 -> Revision 必须变化。
+	m4 := baseMatch(false)
+	a.publicizeMatchReferencesWithProIndex(&m4, proIndex)
+	if !m4.Participants[0].Taggable {
+		t.Fatal("expected Taggable=true when TagBlocked is false")
+	}
+	if m4.Revision == m3.Revision {
+		t.Fatalf("Taggable update must advance Revision: both=%q", m4.Revision)
+	}
+
+	// 4. IsCurrent 变化 -> Revision 必须变化。
+	a.summoner.PUUID = fakerPUUID
+	m5 := baseMatch(false)
+	a.publicizeMatchReferencesWithProIndex(&m5, proIndex)
+	if !m5.Participants[0].IsCurrent {
+		t.Fatal("expected IsCurrent=true when summoner PUUID matches")
+	}
+	if m5.Revision == m4.Revision {
+		t.Fatalf("IsCurrent update must advance Revision: both=%q", m5.Revision)
+	}
+}
+
+// TestR328T46CooldownEvictionAndReadOnlyCircuitLookup 验证：
+// 1. recordDDragonResourceCooldown 满容更新已有键时不误删其他未过期键；
+// 2. lookupCachedOPGGDepthRows 仅同步查只读缓存，不触发网络请求。
+func TestR328T46CooldownEvictionAndReadOnlyCircuitLookup(t *testing.T) {
+	epoch := time.Unix(1_800_000_000, 0)
+	provider := newChampionProvider()
+	provider.cache = newChampionDataCache(nil)
+	provider.cache.now = func() time.Time { return epoch }
+	provider.nowFunc = func() time.Time { return epoch }
+
+	for i := 0; i < ddragonCooldownMaxEntries; i++ {
+		provider.recordDDragonResourceCooldown("k-"+strconv.Itoa(i), 2*time.Minute)
+	}
+	// 更新已有键 k-0 时，表容量仍是 256 且所有既有键仍保留。
+	provider.recordDDragonResourceCooldown("k-0", 3*time.Minute)
+	provider.mu.Lock()
+	gotLen := len(provider.ddragonFailCooldown)
+	provider.mu.Unlock()
+	if gotLen != ddragonCooldownMaxEntries {
+		t.Fatalf("updating existing key at max capacity changed len to %d, want %d", gotLen, ddragonCooldownMaxEntries)
+	}
+	for i := 0; i < ddragonCooldownMaxEntries; i++ {
+		if !provider.ddragonResourceInCooldown("k-" + strconv.Itoa(i)) {
+			t.Fatalf("existing unexpired key k-%d was evicted when updating k-0", i)
+		}
+	}
+
+	var netCalls atomic.Int64
+	provider.client = &http.Client{Transport: championRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		netCalls.Add(1)
+		return specialistTestResponse(req, http.StatusOK, string(opggItemDepthFixture()))
+	})}
+	if _, _, err := provider.lookupCachedOPGGDepthRows("fiora", "top", "emerald_plus", "16.24", epoch); !errors.Is(err, errOPGGItemDepthCircuitOpen) {
+		t.Fatalf("expected errOPGGItemDepthCircuitOpen on cache miss, got %v", err)
+	}
+	if netCalls.Load() != 0 {
+		t.Fatalf("lookupCachedOPGGDepthRows must never hit network, calls=%d", netCalls.Load())
+	}
 }

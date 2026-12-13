@@ -2391,7 +2391,7 @@ func (a *app) attachSeasonMayhemItemNames(ctx context.Context, groups []seasonAu
 // seasonMayhemItemNames 返回 装备 ID → 中文名。loadStaticDescriptions 自带缓存，
 // 这里只加一个短超时，避免目录冷启动时把一个纯本地查询拖成十几秒。
 func (a *app) seasonMayhemItemNames(ctx context.Context) map[int64]string {
-	loadCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	loadCtx, cancel := context.WithTimeout(withDDragonForegroundRequired(ctx), 6*time.Second)
 	defer cancel()
 	descriptions, err := a.champions.loadStaticDescriptions(loadCtx)
 	if err != nil {
@@ -3379,6 +3379,8 @@ func (a *app) publicizeMatchReferencesWithProIndex(match *gameplayMatch, index p
 		participant.PlayerRef = a.registerGameplayReferenceDetails(reference, "history")
 		_, participant.Taggable = a.visibleTagReference(participant.PlayerRef)
 	}
+	// 后置写入标签、职业选手标识与可见性字段后刷新 revision，避免同 revision 快速路径与流式去重漏更新。
+	updateMatchRevision(match)
 }
 
 func gameplayDisplayName(summoner Summoner) string {
@@ -10703,7 +10705,7 @@ func (a *app) handleGameplaySummonerSpells(w http.ResponseWriter, r *http.Reques
 func (a *app) fallbackGameplayItems(ctx context.Context) (result []gameplayItem, resultErr error) {
 	started := time.Now()
 	defer func() { a.reportCatalogLoad("items", "ddragon", len(result), started, resultErr) }()
-	loadCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	loadCtx, cancel := context.WithTimeout(withDDragonForegroundRequired(ctx), 12*time.Second)
 	defer cancel()
 	descriptions, err := a.champions.loadStaticDescriptions(loadCtx)
 	if err != nil {
@@ -10731,7 +10733,7 @@ func (a *app) fallbackGameplayItems(ctx context.Context) (result []gameplayItem,
 func (a *app) fallbackGameplaySummonerSpells(ctx context.Context) (result []gameplaySummonerSpell, resultErr error) {
 	started := time.Now()
 	defer func() { a.reportCatalogLoad("summoner-spells", "ddragon", len(result), started, resultErr) }()
-	loadCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	loadCtx, cancel := context.WithTimeout(withDDragonForegroundRequired(ctx), 12*time.Second)
 	defer cancel()
 	descriptions, err := a.champions.loadStaticDescriptions(loadCtx)
 	if err != nil {
@@ -10756,7 +10758,7 @@ func (a *app) fallbackGameplaySummonerSpells(ctx context.Context) (result []game
 }
 
 func (a *app) fallbackGameplayPerks(ctx context.Context) ([]gameplayPerkStyle, []gameplayPerk, error) {
-	loadCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	loadCtx, cancel := context.WithTimeout(withDDragonForegroundRequired(ctx), 12*time.Second)
 	defer cancel()
 	// loadStaticDescriptions 会顺带解析并缓存当前补丁号。
 	if _, err := a.champions.loadStaticDescriptions(loadCtx); err != nil {

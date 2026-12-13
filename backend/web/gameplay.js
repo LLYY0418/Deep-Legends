@@ -236,13 +236,6 @@
   const MATCH_TIER_MAX_BACKOFF_MS = 60_000;
   const AUTO_PAGE_DELAY_MS = 400;
   const AUTO_PAGE_MAX_BACKOFF_MS = 8000;
-  const OVERVIEW_SHARE_STATUS = Object.freeze({
-    idle: ["生成分享图", "download"],
-    choosing: ["选择保存位置…", "loading"],
-    rendering: ["正在生成超清图片…", "loading"],
-    success: ["分享图已保存", "success"],
-    error: ["生成失败，请重试", "error"],
-  });
 
   const CN_SERVER_LABELS = Object.freeze({
     HN1: "艾欧尼亚", HN10: "黑色玫瑰", NJ100: "联盟一区", GZ100: "联盟二区", CQ100: "联盟三区",
@@ -581,6 +574,7 @@
       state.perks = null; state.items = null; state.summonerSpells = null;
       state.perksLoading = false; state.itemsLoading = false; state.summonerSpellsLoading = false;
       state.itemsRetryAt = 0; state.summonerSpellsRetryAt = 0;
+      clearTimeout(state.catalogCoalesceTimer);state.catalogCoalesceTimer=0;state.catalogRenderDeferred=false;
     }
     if (status.clientVersion) state.catalogVersion = status.clientVersion;
 
@@ -593,6 +587,7 @@
         state[`${name}Loading`] = false;
       }
       for (const key of ["perks", "items", "summoner-spells"]) state.controllers.get(key)?.abort();
+      clearTimeout(state.catalogCoalesceTimer);state.catalogCoalesceTimer=0;state.catalogRenderDeferred=false;
       if(globalThis.deepLegendsHistoryFilters)for(const tab of [...state.tabs,...state.overlay])if(!riotTab(tab))cancelAdvancedMatchSearch(tab);
       resetTencentTabsAfterDisconnect();
       state.overlay = state.overlay.filter(entry => riotTab(entry));
@@ -620,6 +615,7 @@
     const nextLabel = summonerLabel(status.summoner || {});
     const identityChanged = Boolean(current.identity?.playerRef && current.identity.playerRef !== status.summoner?.playerRef);
     if (platformChanged || identityChanged) {
+      cancelOverviewProgress(current);
       resetPlayerHistoryConditions(current);
       resetCareerState(current); current.playerRef = ""; current.playerRefs = new Set(); current.loadedAt = 0;
     }
@@ -1103,7 +1099,7 @@
     clearTimeout(tab.quotaRetry?.timer);
     tab.quotaRetry = null;
     const requestToken = Number(tab.overviewRequestToken || 0) + 1;
-    cancelOverviewProgress(tab);
+    if (!append) cancelOverviewProgress(tab);
     tab.overviewRequestToken = requestToken;
     tab.detailRetryRunning=retryDetails;
     tab.error = "";
@@ -1192,7 +1188,8 @@
       tab.matchesReceived=true;tab.recentStatsReceived=true;tab.careerStatsSource="complete";
       if (payload.proMismatch) markProMismatch(tab);
       if (append) {
-        const seen = new Set(baseMatches.map((match) => String(match.gameId)));
+        const currentMatches = tab.data?.matches || baseMatches;
+        const seen = new Set(currentMatches.map((match) => String(match.gameId)));
         const additions = (payload.matches || []).filter((match) => {
           const gameID = String(match.gameId);
           if (seen.has(gameID)) return false;
@@ -1208,7 +1205,7 @@
         }
         tab.nextBegIndex = pagination.nextBegIndex;
         delete pagination.nextBegIndex;
-        tab.data = { ...tab.data, matches: [...baseMatches, ...additions], pagination: { ...pagination, moreError: "" } };
+        tab.data = { ...tab.data, matches: [...currentMatches, ...additions], pagination: { ...pagination, moreError: "" } };
         appendAdditions = additions;
         tab.paginationBackoffMs = 0;
         tab.nextAutoAppendAt = Date.now() + AUTO_PAGE_DELAY_MS;
@@ -1330,16 +1327,16 @@
 	} finally {
 	  const reloadAfterAppend = tab.overviewRequestToken === requestToken && append && tab.reloadAfterAppend;
       if (tab.overviewRequestToken === requestToken) {
+        const pb = append && tab._batchKinds?.size ? [...tab._batchKinds] : null, pr = tab._batchReason || "overview-batch";
         cancelOverviewProgress(tab);
         if (!append) {delete tab.overviewMatchSnapshot;clearTimeout(tab.historyWaitTimer);}
         tab.loading = false;
-
         tab.loadingMore = false;
         if (tab.pendingHistoricalRanks && !tab.closed && !state.destroyed) {
           const pending = tab.pendingHistoricalRanks; delete tab.pendingHistoricalRanks;
           setTimeout(() => { if (!tab.closed && !state.destroyed) void handleOverviewIncremental(pending); }, 0);
         }
-        if (append) appendOverviewMatches(tab, appendAdditions);
+        if (append) appendOverviewMatches(tab, appendAdditions, Boolean(pb && flushOverviewBatch(tab, pb, pr) && pb.includes("matches")));
         else rerenderTab(tab,"loadOverview");
         if(tab.seasonRecoveryPending && !tab.closed && !state.destroyed){delete tab.seasonRecoveryPending;void loadOverview(tab,true,false,true,true,0,false,!historyRecoveryActive(tab));}
         else if(tab.historyRecoveryPending && historyRecoveryActive(tab))void retryHistoryRegion(tab,'outage-recovery');
@@ -2192,25 +2189,20 @@
   function overlayBack() {
     const closed = state.overlay.pop();
     if (closed) {
-      delete closed.overviewDialogReturn;
-      cancelHistoryRecovery(closed);
+      delete closed.overviewDialogReturn;cancelHistoryRecovery(closed);
       if(globalThis.deepLegendsHistoryFilters)cancelAdvancedMatchSearch(closed);
-      closed.closed = true;
-      clearTimeout(closed.quotaRetry?.timer);
-      state.controllers.get(`overview:${closed.key}`)?.abort();
+      closed.closed = true;if(closed._batchTimer){clearTimeout(closed._batchTimer);closed._batchTimer=0;}closed._batchKinds?.clear();
+      clearTimeout(closed.quotaRetry?.timer);state.controllers.get(`overview:${closed.key}`)?.abort();
     }
     renderOverlay();
   }
-
   function closeOverlay() {
     while (state.overlay.length) {
       const closed = state.overlay.pop();
-      delete closed.overviewDialogReturn;
-      cancelHistoryRecovery(closed);
+      delete closed.overviewDialogReturn;cancelHistoryRecovery(closed);
       if(globalThis.deepLegendsHistoryFilters)cancelAdvancedMatchSearch(closed);
-      closed.closed = true;
-      clearTimeout(closed.quotaRetry?.timer);
-      state.controllers.get(`overview:${closed.key}`)?.abort();
+      closed.closed = true;if(closed._batchTimer){clearTimeout(closed._batchTimer);closed._batchTimer=0;}closed._batchKinds?.clear();
+      clearTimeout(closed.quotaRetry?.timer);state.controllers.get(`overview:${closed.key}`)?.abort();
     }
     if (nodes.playerOverlay) renderOverlay();
   }
@@ -2294,6 +2286,7 @@
     cancelHistoryRecovery(state.tabs[index]);
     if(globalThis.deepLegendsHistoryFilters)cancelAdvancedMatchSearch(state.tabs[index]);
     state.tabs[index].closed = true;
+    cancelOverviewProgress(state.tabs[index]);
     clearTimeout(state.tabs[index].quotaRetry?.timer);
     for(const key of ["historyWaitTimer","historyCountdownTimer","historyServerRetryTimer"])clearTimeout(state.tabs[index][key]);
     state.controllers.get(`overview:${key}`)?.abort();
@@ -2599,23 +2592,21 @@
     if(tab._batchTimer){clearTimeout(tab._batchTimer);tab._batchTimer=0;}
     tab._batchKinds?.clear();
   }
-  // 微批合并连接初期连续到达的身份、战绩与补齐事件（32ms），避免短时间内反复全量重建。
-  function scheduleOverviewBatch(tab, kind, reason) {
-    if(!tab || tab.closed || state.destroyed)return;
-    (tab._batchKinds ||= new Set()).add(kind);
-    if(reason)tab._batchReason=reason;
-    if(tab._batchTimer)return;
-    tab._batchTimer=setTimeout(()=>{
-      tab._batchTimer=0;
-      const kinds=tab._batchKinds?[...tab._batchKinds]:[],why=tab._batchReason||"overview-batch";
-      tab._batchKinds?.clear();
-      if(!kinds.length || tab.closed || state.destroyed || !tab.data)return;
-      const c=overviewContainer(tab);
-      if(!c || c._overviewViewTab!==tab || tab.overviewSubpage || !c.querySelector('.overview-layout') || !c.querySelector('.match-list') || c.querySelector('.match-pending')){rerenderTab(tab,why);return;}
-      if(kinds.includes("identity")){const strip=renderSummonerStrip(tab.data,tab);if(c._stripHTML!==strip){const t=document.createElement('template');t.innerHTML=strip;const fresh=t.content.firstElementChild;c.querySelector('.summoner-strip')?.replaceWith(fresh);c._stripHTML=strip;bindOverviewContent(fresh,tab,c);prepareImages(fresh);}}
-      if(kinds.includes("career"))updateCareerCards(tab,"overview_incremental");
-      if(kinds.includes("matches"))renderFilteredMatchView(tab);
-    },32);
+  function flushOverviewBatch(t, k, w) {
+    if(!k.length||t.closed||state.destroyed||!t.data)return false;
+    if(state.pageHidden){for(const x of k)(t._batchKinds||=new Set()).add(x);if(w)t._batchReason=w;return false;}
+    const c=overviewContainer(t);
+    if(!c||c._overviewViewTab!==t||t.overviewSubpage||!c.querySelector('.overview-layout')||!c.querySelector('.match-list')||c.querySelector('.match-pending')){rerenderTab(t,w);return true;}
+    if(k.includes("identity")){const s=renderSummonerStrip(t.data,t);if(c._stripHTML!==s){const el=document.createElement('template'),p=t.data.player||{};el.innerHTML=s;const f=el.content.firstElementChild;c.querySelector('.summoner-strip')?.replaceWith(f);c._stripHTML=s;c._backgroundArt=JSON.stringify([p.backgroundSource,p.backgroundPath,p.backgroundSkinId,p.backgroundPosterPath,p.backgroundVideoPath]);bindOverviewContent(f,t,c);prepareImages(f);if(typeof updateFriendPresenceChips==="function")updateFriendPresenceChips();}}
+    if(k.includes("career"))updateCareerCards(t,"overview_incremental");
+    if(k.includes("matches"))renderFilteredMatchView(t);
+    return true;
+  }
+  function scheduleOverviewBatch(t, k, r) {
+    if(!t||t.closed||state.destroyed)return;
+    (t._batchKinds||=new Set()).add(k);if(r)t._batchReason=r;
+    if(t._batchTimer||state.pageHidden)return;
+    t._batchTimer=setTimeout(()=>{t._batchTimer=0;if(state.pageHidden)return;const a=[...(t._batchKinds||[])];t._batchKinds?.clear();flushOverviewBatch(t,a,t._batchReason||"overview-batch");},32);
   }
 
   function patchOverviewProgress(tab, requestToken = tab.overviewRequestToken) {
@@ -3655,42 +3646,22 @@
     return `<section class="career-section activity-section"><header><h3>游戏时间分布</h3><span>本地时间</span></header><div class="activity-legend"><span>上午</span><span>下午</span></div><div class="activity-grid">${cells}</div></section>`;
   }
 
-  function overviewShareIcon(kind) {
-    if (kind === "loading") return '<span class="mini-loading" aria-hidden="true"></span>';
-    if (kind === "success") return '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12 4 4L19 6"/></svg>';
-    if (kind === "error") return '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v6m0 4h.01"/></svg>';
-    return '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5M12 15V3"/></svg>';
-  }
-
   function renderOverviewShareButton() {
-    const status = OVERVIEW_SHARE_STATUS[state.overviewShareStatus] ? state.overviewShareStatus : "idle";
-    const [label, icon] = OVERVIEW_SHARE_STATUS[status];
-    return `<button class="overview-share-action is-${status}" type="button" data-generate-overview-share aria-live="polite"${["choosing", "rendering"].includes(status) ? " disabled" : ""}>${overviewShareIcon(icon)}<span>${label}</span></button>`;
-  }
-
-  function setOverviewShareStatus(status) {
-    state.overviewShareStatus = OVERVIEW_SHARE_STATUS[status] ? status : "idle";
-    const [label, icon] = OVERVIEW_SHARE_STATUS[state.overviewShareStatus];
-    for (const button of document.querySelectorAll("[data-generate-overview-share]")) {
-      button.className = `overview-share-action is-${state.overviewShareStatus}`;
-      button.disabled = ["choosing", "rendering"].includes(state.overviewShareStatus);
-      button.innerHTML = `${overviewShareIcon(icon)}<span>${label}</span>`;
-    }
-  }
-
-  function resetOverviewShareStatus(delay = 0) {
-    clearTimeout(state.overviewShareResetTimer);
-    state.overviewShareResetTimer = setTimeout(() => setOverviewShareStatus("idle"), delay);
+    if (window.deepLegendsOverviewShare?.renderButton) return window.deepLegendsOverviewShare.renderButton(state.overviewShareStatus);
+    return '<button class="overview-share-action is-idle" type="button" data-generate-overview-share aria-live="polite"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5M12 15V3"/></svg><span>生成分享图</span></button>';
   }
 
   async function generateOverviewShare(container, tab) {
-    if (["choosing", "rendering"].includes(state.overviewShareStatus)) return;
+    if(state.overviewShareLoading||["choosing","rendering"].includes(state.overviewShareStatus))return;
+    clearTimeout(state.overviewShareResetTimer);
     try {
-      if (!window.deepLegendsOverviewShare) await window.deepLegendsSections.load("overview-share");
-      return await window.deepLegendsOverviewShare.generate(container, tab, { state, privacyName, normalizeMatchCount, setOverviewShareStatus, resetOverviewShareStatus, showToast });
-    } catch (error) {
-      setOverviewShareStatus("error"); showToast(error?.message || "分享图生成失败，请重试"); resetOverviewShareStatus(3000);
-    }
+      if(!window.deepLegendsOverviewShare){state.overviewShareLoading=true;await window.deepLegendsSections.load("overview-share");if(!window.deepLegendsOverviewShare)throw 0;}
+      return await window.deepLegendsOverviewShare.generate(container,tab,{state,privacyName,normalizeMatchCount,showToast});
+    } catch(e) {
+      const set=(s,t)=>{state.overviewShareStatus=s;for(const b of document.querySelectorAll("[data-generate-overview-share]")){b.className=`overview-share-action is-${s}`;b.disabled=false;if(b.lastElementChild)b.lastElementChild.textContent=t;}};
+      set("error","生成失败，请重试");state.overviewShareResetTimer=setTimeout(()=>set("idle","生成分享图"),3000);
+      showToast(e?.message||"分享图生成失败，请重试");
+    } finally {state.overviewShareLoading=false;}
   }
 
   function bindOverviewShareControls(root, container, tab) {
@@ -5148,11 +5119,13 @@
 
   function scheduleCatalogViews(defer = false) {
     if (state.destroyed || state.catalogRenderPending) return;
+    if (state.pageHidden) { clearTimeout(state.catalogCoalesceTimer); state.catalogCoalesceTimer = 0; state.catalogRenderDeferred = true; return; }
     if (defer && (state.perksLoading || state.itemsLoading || state.summonerSpellsLoading)) {
       if (!state.catalogCoalesceTimer) state.catalogCoalesceTimer = setTimeout(() => { state.catalogCoalesceTimer = 0; scheduleCatalogViews(); }, 32);
       return;
     }
     if (state.catalogCoalesceTimer) { clearTimeout(state.catalogCoalesceTimer); state.catalogCoalesceTimer = 0; }
+    state.catalogRenderDeferred = false;
     state.catalogRenderPending = true;
     const flush = () => {
       state.catalogRenderPending = false;
@@ -5632,11 +5605,12 @@
     const playerRef=tab.data?.player?.playerRef || tab.playerRef || '';
     let revisionSkipped=0,imagesRecreated=0;
     const beforeLP=new Set([...previous].filter(([,m])=>m.lpDelta!=null).map(([id])=>id));
+    const metaKey=m=>[+!m.tagsAvailable,+!m.perkStatsStale,+!m.scorePartsLoaded,...(m.participants||[]).map(p=>[p.keyword,p.proPlayer?.playerName,p.proPlayer?.teamCode,+!p.taggable,+!p.isCurrent,p.playerRef].join("\0"))].join("\x01");
     for(const match of visible) {
       const id=String(match.gameId),cached=cache.get(id);
       let entry=entries.get(id),old=previous.get(id);
       if(!entry && cached?.match===match){entry=cached.entry;old=cached.match;cache.delete(id);entries.set(id,entry);}
-      const sameRev=Boolean(old?.revision && old.revision===match.revision && (window.deepLegendsPlayerTags?.signature(old)||"")===(window.deepLegendsPlayerTags?.signature(match)||""));
+      const sameRev=Boolean(old?.revision && old.revision===match.revision && metaKey(old)===metaKey(match) && (window.deepLegendsPlayerTags?.signature(old)||"")===(window.deepLegendsPlayerTags?.signature(match)||""));
       const changed=old!==match && !sameRev && (!old || matchContentVersion(old)!==matchContentVersion(match));
       if(entry && !changed)patchLPChip(entry,match);
       const wasOpen=entry?.querySelector('[data-toggle-match][aria-expanded="true"]');
@@ -9585,22 +9559,23 @@
   document.addEventListener("keydown", (event) => {
     if (event.key === "Escape" && state.overlay.length && !document.querySelector("dialog[open]")) { event.preventDefault(); overlayBack(); }
   });
-  document.addEventListener("visibilitychange", () => {
-    if (state.destroyed) return;
-    if (document.hidden) {
-    clearTimeout(state.perksAugmentTimer);
-    clearTimeout(state.currentGameTimer);
-      if (!liveGamePhase(state.beacon.phase)) {
-        clearTimeout(state.liveEventTimer);
-        state.liveEventTimer = 0;
-      }
+  function handleVisibilityChange() {
+    if(state.destroyed)return;
+    state.pageHidden=Boolean(document.hidden);
+    const all=[...state.tabs,...state.overlay];
+    if(state.pageHidden){
+      clearTimeout(state.perksAugmentTimer);clearTimeout(state.currentGameTimer);
+      if(state.catalogCoalesceTimer){clearTimeout(state.catalogCoalesceTimer);state.catalogCoalesceTimer=0;state.catalogRenderDeferred=true;}
+      for(const t of all)if(t._batchTimer){clearTimeout(t._batchTimer);t._batchTimer=0;}
+      if(!liveGamePhase(state.beacon.phase)){clearTimeout(state.liveEventTimer);state.liveEventTimer=0;}
       scheduleLiveRefresh();
-    } else if (state.resyncPending) {
-      refreshAfterResync();
-    } else if (state.liveRefreshQueued) {
-      queueLiveEventRefresh();
-    } else { scheduleBeaconPoll(0); }
-  });
+    }else{
+      if(state.catalogRenderDeferred){state.catalogRenderDeferred=false;scheduleCatalogViews();}
+      for(const t of all)if(t._batchKinds?.size && !t.closed && !t._batchTimer){const k=[...t._batchKinds];t._batchKinds.clear();flushOverviewBatch(t,k,t._batchReason||"visibility");}
+      if(state.resyncPending)refreshAfterResync();else if(state.liveRefreshQueued)queueLiveEventRefresh();else scheduleBeaconPoll(0);
+    }
+  }
+  document.addEventListener("visibilitychange", handleVisibilityChange);
 
   /* ---------- 新对局提示灯：客户端进入英雄选择/对局时点亮“对局”页签 ---------- */
   const beaconPhases = new Set(["ChampSelect", "GameStart", "InProgress", "Reconnect"]);
@@ -9989,6 +9964,7 @@
     }
     clearInterval(playerDurationTimer);
     for (const t of [beaconPollTimer, state.liveTimer, state.perksAugmentTimer, state.catalogCoalesceTimer, state.currentGameTimer, state.overviewShareResetTimer, state.liveEventTimer, playerGroupOpenTimer, playerGroupCloseTimer]) clearTimeout(t);
+    state.catalogCoalesceTimer=0;state.catalogRenderDeferred=false;
     flushLiveRenderRebuild();
     state.liveRenderRebuild = null;
     flushLiveProgressApply();
