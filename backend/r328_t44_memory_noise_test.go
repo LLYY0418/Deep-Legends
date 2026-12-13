@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -420,10 +421,16 @@ func TestR328T44StreamCatalogObjectsOrderAndMalformedJSON(t *testing.T) {
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
+				// 使用互斥锁保护流式解析回调对 gotIDs 的写入，满足测试捕获静态护栏。
+				var mu sync.Mutex
 				var gotIDs []int64
 				if err := streamCatalogObjects([]byte(tc.payload), func() {
+					mu.Lock()
+					defer mu.Unlock()
 					gotIDs = nil
 				}, func(obj map[string]any) error {
+					mu.Lock()
+					defer mu.Unlock()
 					gotIDs = append(gotIDs, firstInt(obj, "id"))
 					return nil
 				}); err != nil {
@@ -484,13 +491,18 @@ func TestR328T44StreamCatalogObjectsOrderAndMalformedJSON(t *testing.T) {
 	t.Run("single-pass reset discards prior conflict errors and supports duplicate skins", func(t *testing.T) {
 		conflictErr := fmt.Errorf("simulated conflict")
 		// 前置兄弟键数组内第 2 项触发业务冲突且后有第 3 项，随后遇到 "skins" 应丢弃冲突错误并仅保留 "skins"。
+		var mu sync.Mutex
 		var gotIDs []int64
 		payloadWithSkins := `{"meta":[{"id":1001},{"id":1001},{"id":9999}],"other":{"id":8888},"skins":[{"id":2001},{"id":2002}]}`
 		seen := map[int64]bool{}
 		err := streamCatalogObjects([]byte(payloadWithSkins), func() {
+			mu.Lock()
+			defer mu.Unlock()
 			gotIDs = nil
 			clear(seen)
 		}, func(obj map[string]any) error {
+			mu.Lock()
+			defer mu.Unlock()
 			id := firstInt(obj, "id")
 			if seen[id] {
 				return conflictErr
@@ -509,7 +521,13 @@ func TestR328T44StreamCatalogObjectsOrderAndMalformedJSON(t *testing.T) {
 		// 若不存在 "skins" 键，前置兄弟键的业务冲突错误仍必须返回。
 		payloadWithoutSkins := `{"meta":[{"id":1001},{"id":1001},{"id":9999}],"other":{"id":8888}}`
 		clear(seen)
-		err = streamCatalogObjects([]byte(payloadWithoutSkins), func() { clear(seen) }, func(obj map[string]any) error {
+		err = streamCatalogObjects([]byte(payloadWithoutSkins), func() {
+			mu.Lock()
+			defer mu.Unlock()
+			clear(seen)
+		}, func(obj map[string]any) error {
+			mu.Lock()
+			defer mu.Unlock()
 			id := firstInt(obj, "id")
 			if seen[id] {
 				return conflictErr
@@ -524,7 +542,13 @@ func TestR328T44StreamCatalogObjectsOrderAndMalformedJSON(t *testing.T) {
 		// 重复 "skins" 键按后键覆盖前键语义仅保留最后一次结果。
 		gotIDs = nil
 		dupPayload := `{"skins":[{"id":1}],"skins":[{"id":2},{"id":3}]}`
-		if err := streamCatalogObjects([]byte(dupPayload), func() { gotIDs = nil }, func(obj map[string]any) error {
+		if err := streamCatalogObjects([]byte(dupPayload), func() {
+			mu.Lock()
+			defer mu.Unlock()
+			gotIDs = nil
+		}, func(obj map[string]any) error {
+			mu.Lock()
+			defer mu.Unlock()
 			gotIDs = append(gotIDs, firstInt(obj, "id"))
 			return nil
 		}); err != nil {
@@ -566,8 +590,15 @@ func TestR328T44StreamCatalogObjectsOrderAndMalformedJSON(t *testing.T) {
 		runtime.GC()
 		var before, after runtime.MemStats
 		runtime.ReadMemStats(&before)
+		var mu sync.Mutex
 		var gotIDs []int64
-		if err := streamCatalogObjects(raw, func() { gotIDs = nil }, func(obj map[string]any) error {
+		if err := streamCatalogObjects(raw, func() {
+			mu.Lock()
+			defer mu.Unlock()
+			gotIDs = nil
+		}, func(obj map[string]any) error {
+			mu.Lock()
+			defer mu.Unlock()
 			gotIDs = append(gotIDs, firstInt(obj, "id"))
 			return nil
 		}); err != nil {
@@ -586,9 +617,16 @@ func TestR328T44StreamCatalogObjectsOrderAndMalformedJSON(t *testing.T) {
 	})
 
 	t.Run("mixed scalars nested arrays and extra syntax edge cases", func(t *testing.T) {
+		var mu sync.Mutex
 		var gotIDs []int64
 		mixed := `{"a": 123, "b": [1, "str", null, [99, {"id":888}], {"id": 101}, true, {"id": 102}], "c": {"id": 103}}`
-		if err := streamCatalogObjects([]byte(mixed), func() { gotIDs = nil }, func(obj map[string]any) error {
+		if err := streamCatalogObjects([]byte(mixed), func() {
+			mu.Lock()
+			defer mu.Unlock()
+			gotIDs = nil
+		}, func(obj map[string]any) error {
+			mu.Lock()
+			defer mu.Unlock()
 			gotIDs = append(gotIDs, firstInt(obj, "id"))
 			return nil
 		}); err != nil {

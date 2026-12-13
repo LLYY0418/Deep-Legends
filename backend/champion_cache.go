@@ -183,9 +183,7 @@ func (c *championDataCache) loadWithStatusSWR(ctx context.Context, key string, t
 			fetchedAt := entry.FetchedAt
 			startRefresh := c.prepareBackgroundRefreshLocked(ctx, key, ttl, staleFor, persistDisk, bgTimeout, loader, onRefresh)
 			c.mu.Unlock()
-			if startRefresh != nil {
-				go startRefresh()
-			}
+			c.launchBackgroundRefresh(startRefresh)
 			return championCacheLoadResult{data: data, fetchedAt: fetchedAt, state: championCacheStateStale}, nil
 		}
 	}
@@ -211,9 +209,7 @@ func (c *championDataCache) loadWithStatusSWR(ctx context.Context, key string, t
 				fetchedAt := entry.FetchedAt
 				startRefresh := c.prepareBackgroundRefreshLocked(ctx, key, ttl, staleFor, persistDisk, bgTimeout, loader, onRefresh)
 				c.mu.Unlock()
-				if startRefresh != nil {
-					go startRefresh()
-				}
+				c.launchBackgroundRefresh(startRefresh)
 				return championCacheLoadResult{data: data, fetchedAt: fetchedAt, state: championCacheStateStale}, nil
 			}
 		}
@@ -229,9 +225,7 @@ func (c *championDataCache) loadWithStatusSWR(ctx context.Context, key string, t
 				fetchedAt := diskEntry.FetchedAt
 				startRefresh := c.prepareBackgroundRefreshLocked(ctx, key, ttl, staleFor, persistDisk, bgTimeout, loader, onRefresh)
 				c.mu.Unlock()
-				if startRefresh != nil {
-					go startRefresh()
-				}
+				c.launchBackgroundRefresh(startRefresh)
 				return championCacheLoadResult{data: data, fetchedAt: fetchedAt, state: championCacheStateStale}, nil
 			}
 		}
@@ -323,6 +317,18 @@ func (c *championDataCache) refreshNow(ctx context.Context, key string, ttl, sta
 	close(flight.done)
 	c.mu.Unlock()
 	return nil, time.Time{}, err
+}
+
+// launchBackgroundRefresh 统一以带 recoverPanic 保护的匿名协程启动后台 SWR 刷新，
+// 避免裸具名 goroutine 逃逸 R175 崩溃防护护栏。
+func (c *championDataCache) launchBackgroundRefresh(startRefresh func()) {
+	if startRefresh == nil {
+		return
+	}
+	go func() {
+		defer recoverPanic("champion_cache.swrRefresh")
+		startRefresh()
+	}()
 }
 
 // prepareBackgroundRefreshLocked 须在持有 c.mu 时调用；若该 key 已有在途 flight 则返回 nil，

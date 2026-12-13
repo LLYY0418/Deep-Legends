@@ -2302,7 +2302,9 @@ test("damage analysis sorts by a real metric and shows full colored values", () 
   assert.match(gameplayStyles, /\.match-list\s*\{[^}]*overflow-anchor:\s*none/s);
 	assert.match(gameplayScript, /tab\.paginationStalls = upstreamAdditions > 0 \|\| pagination\.historyServiceDown \? 0/);
   assert.match(gameplayScript, /function appendOverviewMatches\(tab, additions, reconciled = false\)/);
-  assert.match(gameplayScript, /if \(append\) appendOverviewMatches\(tab, appendAdditions\);/);
+  // T46 引入微批合并后，append 结束仍必须经由 appendOverviewMatches(tab, appendAdditions, ...) 增量追加，
+  // 并在微批含 matches 且已冲刷协调时显式传递 reconciled=true 避免重复追加。
+  assert.match(gameplayScript, /if \(append\) appendOverviewMatches\(tab, appendAdditions, Boolean\(pb && flushOverviewBatch\(tab, pb, pr\) && pb\.includes\("matches"\)\)\);/);
 });
 
 test("team analysis compares both sides across every requested metric", () => {
@@ -6177,8 +6179,12 @@ test("R63 mandatory contracts reject every documented production regression", ()
 	const assertContracts = (sources) => {
 		const ordering = goFunctionSource(sources.structured, "orderStructuredRecommendationCandidates");
 		assert.match(ordering, /leftPick := candidates\[i\]\.row\.PickRate[\s\S]*rightPick := candidates\[j\]\.row\.PickRate[\s\S]*return leftPick > rightPick/); // A-1
+		const depthKeyBuilder = goFunctionSource(sources.structured, "opggDepthCacheKey");
+		assert.match(depthKeyBuilder, /patch, freshnessMarker/); // A-3 shared version + snapshot marker
 		const depthLoader = goFunctionSource(sources.structured, "loadOPGGDepthRows");
-		assert.match(depthLoader, /patch, freshnessMarker/); // A-3 shared version + snapshot marker
+		assert.match(depthLoader, /cacheKey := opggDepthCacheKey\(slug, pagePosition, tier, patch, detailFetchedAt\)/); // A-3 正常加载复用共享缓存键
+		const depthCachedLookup = goFunctionSource(sources.structured, "lookupCachedOPGGDepthRows");
+		assert.match(depthCachedLookup, /cacheKey := opggDepthCacheKey\(slug, pagePosition, tier, patch, detailFetchedAt\)/); // A-3 熔断只读缓存复用共享缓存键
 		assert.match(goFunctionSource(sources.structured, "applyRankedItemDepths"), /depthFetchedAt\.Before\(response\.FetchedAt\)/);
 		// Both cached and freshly fetched depths must preserve the oldest time.
 		// Matching one Before() alone lets a mutant in the other branch survive.
