@@ -145,7 +145,7 @@ func (p *proRuneProvider) fetchOPGGBuilds(ctx context.Context, championID int, l
 	return payload.Data.Builds, nil
 }
 
-func (p *proRuneProvider) opggLeagueBuilds(ctx context.Context, championID int, scope proRuneScope, period proRunePeriod, now time.Time) ([]proOPGGBuild, error) {
+func (p *proRuneProvider) opggLeagueBuilds(ctx context.Context, championID int, scope proRuneScope, period proRunePeriod, now time.Time) ([]proOPGGBuild, bool, error) {
 	rows := []proOPGGBuild{}
 	seen := map[string]bool{}
 	previous := now.Add(24 * time.Hour)
@@ -157,33 +157,35 @@ func (p *proRuneProvider) opggLeagueBuilds(ctx context.Context, championID int, 
 		if budget > 0 {
 			remaining := budget - p.nowTime().Sub(started)
 			if remaining <= 0 {
-				// 首屏第 0 页已拉完后触达翻页预算，立即停止并返回已拿到的最新对局，不继续阻塞。
+				// 首屏第 0 页已拉完后触达翻页预算，立即停止并返回已拿到的最新对局，同时上报 budgetHit。
 				if page > 0 {
-					return rows, nil
+					return rows, true, nil
 				}
-				return nil, context.DeadlineExceeded
+				return nil, false, context.DeadlineExceeded
 			}
 			pageCtx, cancel = context.WithTimeout(ctx, remaining)
 		}
 		batch, err := p.fetchOPGGBuilds(pageCtx, championID, scope.ID, page, proOPGGPageSize)
+		// 必须在 cancel() 前记录 pageCtx 是否因总预算超时，以区分单页 HTTP 自身超时。
+		budgetExceeded := cancel != nil && pageCtx.Err() == context.DeadlineExceeded
 		if cancel != nil {
 			cancel()
 		}
 		if err != nil {
-			if page > 0 && budget > 0 && ctx.Err() == nil && (errors.Is(err, context.DeadlineExceeded) || p.nowTime().Sub(started) >= budget) {
-				return rows, nil
+			if page > 0 && budget > 0 && ctx.Err() == nil && (budgetExceeded || p.nowTime().Sub(started) >= budget) {
+				return rows, true, nil
 			}
-			return nil, err
+			return nil, false, err
 		}
 		past := false
 		for _, row := range batch {
 			if row.Game.BeginAt.IsZero() || row.Game.BeginAt.After(previous) {
-				return nil, errors.New("unordered OP.GG build dates")
+				return nil, false, errors.New("unordered OP.GG build dates")
 			}
 			previous = row.Game.BeginAt
 			at, serie := row.Game.BeginAt, row.Game.Match.Tournament.Serie.ID
 			if !proNumericID(serie) {
-				return nil, errors.New("missing OP.GG serie")
+				return nil, false, errors.New("missing OP.GG serie")
 			}
 			if !period.After.IsZero() && !at.After(period.After) ||
 				serie != scope.Serie && at.Before(scope.Last) {
@@ -199,13 +201,13 @@ func (p *proRuneProvider) opggLeagueBuilds(ctx context.Context, championID int, 
 			rows = append(rows, row)
 		}
 		if past || len(batch) < proOPGGPageSize {
-			return rows, nil
+			return rows, false, nil
 		}
 		if budget > 0 && p.nowTime().Sub(started) >= budget {
-			return rows, nil
+			return rows, true, nil
 		}
 	}
-	return nil, errors.New("OP.GG builds pagination limit")
+	return nil, false, errors.New("OP.GG builds pagination limit")
 }
 
 func (p *proRuneProvider) opggRecommend(ctx context.Context, championID int, position string, force bool) (proRuneResponse, error) {
@@ -242,6 +244,7 @@ func (p *proRuneProvider) opggRecommendWithMeta(ctx context.Context, championID 
 	p.mu.Unlock()
 	var cached proOPGGCache
 	walkBudgetHit := false
+	priorReason := ""
 	err = p.gameResource(ctx, key, func() error {
 		p.mu.Lock()
 		old := p.opggBuilds[championID]
@@ -258,40 +261,50 @@ func (p *proRuneProvider) opggRecommendWithMeta(ctx context.Context, championID 
 			cached = old
 		} else {
 			cached = proOPGGCache{Revision: old.Revision + 1, ChampionID: championID, Segment: key, SegmentLabel: current.segmentLabel(), Attempted: now, ReadAt: now, Rows: []proOPGGBuild{}}
-			p.loadOPGGPeriod(ctx, championID, current, now, old, &cached)
-			if len(current.Scopes) > 0 && len(cached.Rows) == 0 && cached.FailedLeagues == 0 {
+			if p.loadOPGGPeriod(ctx, championID, current, now, old, &cached) {
+				walkBudgetHit = true
+			}
+			if !walkBudgetHit && len(current.Scopes) > 0 && len(cached.Rows) == 0 && cached.FailedLeagues == 0 {
 				previous, priorErr := p.previousOPGGPeriod(ctx, state, current, now)
 				if priorErr == nil && len(previous.Scopes) > 0 {
 					cached.FellBackPrevious = true
 					cached.SegmentLabel = previous.segmentLabel()
-					p.loadOPGGPeriod(ctx, championID, previous, now, old, &cached)
+					if p.loadOPGGPeriod(ctx, championID, previous, now, old, &cached) {
+						walkBudgetHit = true
+					}
 				} else if errors.Is(priorErr, errOPGGWalkBudgetExceeded) {
 					// 翻页总耗时超出预算时立即停止，不误判整体故障；有旧样本则返回已拿到结果，否则归为 no-sample。
 					walkBudgetHit = true
-					if len(old.Rows) > 0 && !old.ReadAt.IsZero() {
-						cached.Rows, cached.ReadAt = old.Rows, old.ReadAt
-						cached.FellBackPrevious, cached.SegmentLabel = old.FellBackPrevious, old.SegmentLabel
-					}
 				} else if priorErr != nil {
 					cached.FailedLeagues, cached.OverallFailed = 1, true
 					cached.ReadAt, cached.Rows = old.ReadAt, old.Rows
+					priorReason = proRuneErrorReason(priorErr)
 				}
+			}
+			if walkBudgetHit && len(cached.Rows) == 0 && len(old.Rows) > 0 && !old.ReadAt.IsZero() {
+				// 预算截断且未拿到新样本时，沿用旧有效结果而不覆盖原有缓存。
+				cached.Rows, cached.ReadAt = old.Rows, old.ReadAt
+				cached.FellBackPrevious, cached.SegmentLabel = old.FellBackPrevious, old.SegmentLabel
 			}
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
+			// 命中翻页预算时禁止把空或被截断的结果写盘。
 			if !walkBudgetHit {
 				p.writeDisk(key, cached)
 			}
 		}
-		p.mu.Lock()
-		if proCurrentPeriod(p.opggSegments.Heads).buildKey(championID) == key {
-			if p.opggBuilds == nil {
-				p.opggBuilds = map[int]proOPGGCache{}
+		// 仅在未命中翻页预算时写入内存缓存，避免把空或截断结果锁死在 TTL 内并挡住后续重试。
+		if !walkBudgetHit {
+			p.mu.Lock()
+			if proCurrentPeriod(p.opggSegments.Heads).buildKey(championID) == key {
+				if p.opggBuilds == nil {
+					p.opggBuilds = map[int]proOPGGCache{}
+				}
+				p.opggBuilds[championID] = cached
 			}
-			p.opggBuilds[championID] = cached
+			p.mu.Unlock()
 		}
-		p.mu.Unlock()
 		return nil
 	})
 	p.mu.Lock()
@@ -300,7 +313,11 @@ func (p *proRuneProvider) opggRecommendWithMeta(ctx context.Context, championID 
 	response.ReadAt = cached.ReadAt
 	response.Stale = state.Attempted.After(state.At) || cached.FailedLeagues > 0 || writeFailed || cached.ReadAt.IsZero() || now.Sub(cached.ReadAt) > proRuneTTL
 	if state.Attempted.After(state.At) || cached.FailedLeagues > 0 || err != nil {
-		response.Reason = "network-unavailable"
+		if priorReason != "" {
+			response.Reason = priorReason
+		} else {
+			response.Reason = "network-unavailable"
+		}
 	} else if writeFailed {
 		response.Reason = "cache-write-failed"
 	}
@@ -346,13 +363,17 @@ func (p *proRuneProvider) opggRecommendWithMeta(ctx context.Context, championID 
 	return response, resolved, nil
 }
 
-func (p *proRuneProvider) loadOPGGPeriod(ctx context.Context, championID int, period proRunePeriod, now time.Time, old proOPGGCache, next *proOPGGCache) {
+func (p *proRuneProvider) loadOPGGPeriod(ctx context.Context, championID int, period proRunePeriod, now time.Time, old proOPGGCache, next *proOPGGCache) bool {
 	var mu sync.Mutex
 	failed := map[string]bool{}
+	budgetHit := false
 	proParallelLimit(ctx, period.Scopes, 3, func(scope proRuneScope) {
-		rows, err := p.opggLeagueBuilds(ctx, championID, scope, period, now)
+		rows, hit, err := p.opggLeagueBuilds(ctx, championID, scope, period, now)
 		mu.Lock()
 		defer mu.Unlock()
+		if hit {
+			budgetHit = true
+		}
 		if err != nil {
 			failed[scope.Name] = true
 		} else {
@@ -369,6 +390,7 @@ func (p *proRuneProvider) loadOPGGPeriod(ctx context.Context, championID int, pe
 			}
 		}
 	}
+	return budgetHit
 }
 
 func (period proRunePeriod) includes(row proOPGGBuild) bool {

@@ -6815,12 +6815,16 @@
     if (!requestProRunes) {
       const target = proRequestTarget(data), g = Number(state.liveGameGeneration || 0);
       if (!target || state.proRuneFlights.has(target.key)) return;
+      state.proRuneFlights.set(target.key, true);
       try {
         if (!window.deepLegendsSpecialistRunes?.createPro) await window.deepLegendsSections.load("live-specialist-runes");
-        if (g !== Number(state.liveGameGeneration || 0) || Number(proRequestTarget(state.live)?.championId) !== Number(target.championId)) return;
+        if (g !== Number(state.liveGameGeneration || 0)) return;
+        state.proRuneFlights.delete(target.key);
+        if (Number(proRequestTarget(state.live)?.championId) !== Number(target.championId)) return;
         requestProRunes ||= window.deepLegendsSpecialistRunes.createPro({ state, proRequestTarget, noteChampSelectReady, api, retainRuneStarterItems, ensurePerks, ensureItems, renderLive });
       } catch (_) {
         if (g !== Number(state.liveGameGeneration || 0)) return;
+        state.proRuneFlights.delete(target.key);
         const cached = state.proRunes.get(target.key);
         state.proRunes.set(target.key, { ...cached, pros: cached?.pros || [], stale: true, reason: "network-unavailable", receivedAt: Date.now() });
         if (proRequestTarget(state.live)?.key === target.key) renderLive("rune");

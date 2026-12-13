@@ -1,7 +1,9 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -285,9 +287,12 @@ func TestR328T45OPGGWalkBudgetStopsAndReturnsNoSampleOrPartial(t *testing.T) {
 		})}
 
 		scope := proRuneScope{proRuneLeague{"96", "Worlds", false}, "741", startAt}
-		rows, err := p.opggLeagueBuilds(t.Context(), 103, scope, proRunePeriod{}, now)
+		rows, budgetHit, err := p.opggLeagueBuilds(t.Context(), 103, scope, proRunePeriod{}, now)
 		if err != nil {
 			t.Fatalf("expected partial rows without error, got err=%v", err)
+		}
+		if !budgetHit {
+			t.Fatalf("expected budgetHit=true when pagination stops at budget")
 		}
 		if calls.Load() != 1 || len(rows) != proOPGGPageSize {
 			t.Fatalf("expected stop after page 0 with %d rows, got calls=%d rows=%d", proOPGGPageSize, calls.Load(), len(rows))
@@ -409,6 +414,698 @@ func TestR328T45ProRunesResolvedDiagnostic(t *testing.T) {
 			t.Fatalf("diagnostic leaked sensitive/personal token %q: %s", forbidden, text)
 		}
 	}
+}
+
+// TestR328T45OPGGPreviousCorruptedDiskRecovery 验证损坏的 opgg-previous-*.json（非法 JSON、截断、未来 StateAt）
+// 在重启后会被安全忽略、重新扫描恢复并覆盖写回合法磁盘缓存。
+func TestR328T45OPGGPreviousCorruptedDiskRecovery(t *testing.T) {
+	base := proOPGGFixture(t)[0]
+	build := func(id, serie, day string, championID int) proOPGGBuild {
+		return proSegmentBuild(base, id, serie, day+"T12:00:00Z", championID)
+	}
+	worlds := []proOPGGBuild{
+		build("11", "741", "2026-11-14", 103),
+		build("12", "741", "2026-10-15", 103),
+		build("13", "600", "2025-11-09", 103),
+	}
+	lpl := []proOPGGBuild{
+		build("21", "736", "2026-09-19", 69),
+		build("22", "736", "2026-09-18", 70),
+	}
+	lck := []proOPGGBuild{
+		build("31", "716", "2026-09-13", 69),
+		build("32", "716", "2026-09-12", 70),
+	}
+	ewc := []proOPGGBuild{build("51", "732", "2026-07-19", 103)}
+	feed := map[string][]proOPGGBuild{"96": worlds, "98": lpl, "99": lck, "166": ewc}
+	now := proSegmentTime("2026-12-13T07:00:00Z")
+
+	cases := []struct {
+		name    string
+		corrupt func(path string)
+	}{
+		{
+			name: "invalid JSON",
+			corrupt: func(path string) {
+				if err := os.WriteFile(path, []byte("{broken json"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "truncated file",
+			corrupt: func(path string) {
+				if err := os.WriteFile(path, []byte(`{"StateAt":"2026-12-13T07:00:00Z","HeadsKey":"`), 0600); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "future StateAt",
+			corrupt: func(path string) {
+				bad := proOPGGPreviousCache{StateAt: now.Add(2 * time.Hour), HeadsKey: "stale-future"}
+				data, err := json.Marshal(bad)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, data, 0600); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := trackTestStore(t, &localStore{root: t.TempDir()})
+			var mu sync.Mutex
+			var requests []proSegmentRequest
+			var failHead string
+			transport := proSegmentFixtureTransport(t, feed, &mu, &requests, &failHead)
+			countHistoryWalks := func() int {
+				mu.Lock()
+				defer mu.Unlock()
+				n := 0
+				for _, req := range requests {
+					if req.ChampionID == "" && req.Limit == proOPGGPageSize {
+						n++
+					}
+				}
+				return n
+			}
+
+			// 先正常生成一次磁盘缓存以确定精确文件名，再删除英雄构建缓存并破坏 opgg-previous 文件。
+			seed := newProRuneProvider(r328T45Provider(), store, nil)
+			seed.now = func() time.Time { return now }
+			seed.provider.client = &http.Client{Transport: transport}
+			if _, err := seed.opggRecommend(t.Context(), 69, "mid", false); err != nil {
+				t.Fatalf("seed failed: %v", err)
+			}
+			matches, err := filepath.Glob(filepath.Join(store.root, "pro-runes-v1", "opgg-previous-*.json"))
+			if err != nil || len(matches) != 1 {
+				t.Fatalf("expected 1 opgg-previous file, got %v (err=%v)", matches, err)
+			}
+			prevFile := matches[0]
+			if buildFiles, _ := filepath.Glob(filepath.Join(store.root, "pro-runes-v1", "opgg-builds-*.json")); len(buildFiles) > 0 {
+				for _, f := range buildFiles {
+					_ = os.Remove(f)
+				}
+			}
+			tc.corrupt(prevFile)
+
+			walksBefore := countHistoryWalks()
+			restarted := newProRuneProvider(r328T45Provider(), store, nil)
+			restarted.now = func() time.Time { return now.Add(time.Minute) }
+			restarted.provider.client = &http.Client{Transport: transport}
+			res, err := restarted.opggRecommend(t.Context(), 69, "mid", false)
+			if err != nil || len(res.Pros) != 2 {
+				t.Fatalf("recovery from corrupted %s failed: pros=%d err=%v reason=%s", tc.name, len(res.Pros), err, res.Reason)
+			}
+			walksAfterRecovery := countHistoryWalks()
+			if walksAfterRecovery <= walksBefore {
+				t.Fatalf("expected re-walk after corrupted %s: before=%d after=%d", tc.name, walksBefore, walksAfterRecovery)
+			}
+
+			// 磁盘文件应已被合法结果覆盖修复，再次重启查询另一冷门英雄无需再扫历史。
+			restarted2 := newProRuneProvider(r328T45Provider(), store, nil)
+			restarted2.now = func() time.Time { return now.Add(2 * time.Minute) }
+			restarted2.provider.client = &http.Client{Transport: transport}
+			res2, err := restarted2.opggRecommend(t.Context(), 70, "mid", false)
+			if err != nil || len(res2.Pros) != 2 {
+				t.Fatalf("second restart after repair failed: pros=%d err=%v", len(res2.Pros), err)
+			}
+			if got := countHistoryWalks(); got != walksAfterRecovery {
+				t.Fatalf("repaired opgg-previous cache was not reused: expected=%d got=%d", walksAfterRecovery, got)
+			}
+		})
+	}
+}
+
+// TestR328T45OPGGPreviousConcurrentSingleFlight 验证多 goroutine 并发触发 previousOPGGPeriod 时
+// 仅发出一次历史翻页扫描，且在 -race 下无数据竞争。
+func TestR328T45OPGGPreviousConcurrentSingleFlight(t *testing.T) {
+	base := proOPGGFixture(t)[0]
+	build := func(id, serie, day string, championID int) proOPGGBuild {
+		return proSegmentBuild(base, id, serie, day+"T12:00:00Z", championID)
+	}
+	worlds := []proOPGGBuild{
+		build("11", "741", "2026-11-14", 103),
+		build("12", "741", "2026-10-15", 103),
+		build("13", "600", "2025-11-09", 103),
+	}
+	lpl := []proOPGGBuild{
+		build("21", "736", "2026-09-19", 69),
+		build("22", "736", "2026-09-18", 70),
+	}
+	lck := []proOPGGBuild{
+		build("31", "716", "2026-09-13", 69),
+		build("32", "716", "2026-09-12", 70),
+	}
+	ewc := []proOPGGBuild{build("51", "732", "2026-07-19", 103)}
+	feed := map[string][]proOPGGBuild{"96": worlds, "98": lpl, "99": lck, "166": ewc}
+
+	store := trackTestStore(t, &localStore{root: t.TempDir()})
+	var mu sync.Mutex
+	var requests []proSegmentRequest
+	var failHead string
+	baseTransport := proSegmentFixtureTransport(t, feed, &mu, &requests, &failHead)
+
+	var historyWalks atomic.Int32
+	p := newProRuneProvider(r328T45Provider(), store, nil)
+	now := proSegmentTime("2026-12-13T07:00:00Z")
+	p.now = func() time.Time { return now }
+	p.provider.client = &http.Client{Transport: championRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			return nil, err
+		}
+		var req struct{ Variables proSegmentRequest }
+		_ = json.Unmarshal(body, &req)
+		if req.Variables.ChampionID == "" && req.Variables.Limit == proOPGGPageSize {
+			historyWalks.Add(1)
+			// 注入短延迟确保其它并发 goroutine 真正撞上同一个 previousOPGGPeriod 单飞槽位。
+			time.Sleep(30 * time.Millisecond)
+		}
+		r.Body = io.NopCloser(strings.NewReader(string(body)))
+		return baseTransport.RoundTrip(r)
+	})}
+
+	const workers = 8
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	errs := make(chan error, workers)
+	for i := 0; i < workers; i++ {
+		champID := 69
+		if i%2 == 1 {
+			champID = 70
+		}
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			<-start
+			res, err := p.opggRecommend(t.Context(), id, "mid", false)
+			if err != nil || len(res.Pros) != 2 {
+				errs <- errors.New("unexpected concurrent result: champion=" + strconv.Itoa(id) + " pros=" + strconv.Itoa(len(res.Pros)) + " err=" + func() string {
+					if err == nil {
+						return "<nil>"
+					}
+					return err.Error()
+				}())
+			}
+		}(champID)
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+	if got := historyWalks.Load(); got != 1 {
+		t.Fatalf("concurrent previousOPGGPeriod must walk history exactly once, got %d", got)
+	}
+}
+
+// TestR328T45OPGGWalkBudgetDoesNotPolluteMemoryCache 验证命中翻页预算时不写入内存缓存，
+// 冷启动空结果不会锁死 5 分钟且恢复后立即可重试；有旧有效结果时沿用旧结果且不覆写 Attempted。
+func TestR328T45OPGGWalkBudgetDoesNotPolluteMemoryCache(t *testing.T) {
+	base := proOPGGFixture(t)[0]
+	startAt := proSegmentTime("2026-11-14T23:00:00Z")
+	lplAt := proSegmentTime("2026-09-19T12:00:00Z")
+	ewcAt := proSegmentTime("2026-07-19T12:00:00Z")
+
+	t.Run("cold start budget hit does not lock empty result in memory for 5 minutes", func(t *testing.T) {
+		store := trackTestStore(t, &localStore{root: t.TempDir()})
+		p := newProRuneProvider(r328T45Provider(), store, nil)
+		p.walkBudget = 8 * time.Second
+
+		var clockMu sync.Mutex
+		now := proSegmentTime("2026-12-13T07:00:00Z")
+		p.now = func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return now
+		}
+		var slowWalk atomic.Bool
+		slowWalk.Store(true)
+
+		p.provider.client = &http.Client{Transport: championRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+			var req struct{ Variables proSegmentRequest }
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			v := req.Variables
+			if v.Limit == 1 {
+				switch v.LeagueID {
+				case "96":
+					return proOPGGReply([]proOPGGBuild{proSegmentBuild(base, "960000", "741", startAt.Format(time.RFC3339), 103)}), nil
+				case "98":
+					return proOPGGReply([]proOPGGBuild{proSegmentBuild(base, "980000", "736", lplAt.Format(time.RFC3339), 69)}), nil
+				case "166":
+					return proOPGGReply([]proOPGGBuild{proSegmentBuild(base, "166000", "732", ewcAt.Format(time.RFC3339), 103)}), nil
+				default:
+					return proOPGGReply([]proOPGGBuild{}), nil
+				}
+			}
+			if v.ChampionID != "" {
+				if v.LeagueID == "98" && v.ChampionID == "69" {
+					return proOPGGReply([]proOPGGBuild{proSegmentBuild(base, "980001", "736", lplAt.Format(time.RFC3339), 69)}), nil
+				}
+				return proOPGGReply([]proOPGGBuild{}), nil
+			}
+			if slowWalk.Load() {
+				clockMu.Lock()
+				now = now.Add(3 * time.Second)
+				clockMu.Unlock()
+				rows := make([]proOPGGBuild, proOPGGPageSize)
+				for i := range rows {
+					idx := v.Page*proOPGGPageSize + i
+					rows[i] = proSegmentBuild(base, strconv.Itoa(100000+idx), "741", startAt.Add(-time.Duration(idx)*time.Minute).Format(time.RFC3339), 103)
+				}
+				return proOPGGReply(rows), nil
+			}
+			return proOPGGReply([]proOPGGBuild{
+				proSegmentBuild(base, "11", "741", startAt.Format(time.RFC3339), 103),
+				proSegmentBuild(base, "12", "741", proSegmentTime("2026-10-15T12:00:00Z").Format(time.RFC3339), 103),
+				proSegmentBuild(base, "13", "600", proSegmentTime("2025-11-09T12:00:00Z").Format(time.RFC3339), 103),
+			}), nil
+		})}
+
+		// 1. 首次查询命中 8s 翻页预算，返回 no-sample，但不应写入内存缓存或磁盘缓存。
+		res1, meta1, err := p.opggRecommendWithMeta(t.Context(), 69, "mid", false)
+		if err != nil || res1.Reason != "no-sample" || len(res1.Pros) != 0 || res1.Stale || !meta1.walkBudgetHit {
+			t.Fatalf("unexpected first budget-hit response: res=%+v meta=%+v err=%v", res1, meta1, err)
+		}
+		p.mu.Lock()
+		_, inMem := p.opggBuilds[69]
+		p.mu.Unlock()
+		if inMem {
+			t.Fatal("budget-hit empty result must not pollute p.opggBuilds memory cache")
+		}
+		if files, _ := filepath.Glob(filepath.Join(store.root, "pro-runes-v1", "opgg-builds-69-*.json")); len(files) != 0 {
+			t.Fatalf("budget-hit empty result must not write disk cache: %v", files)
+		}
+
+		// 2. 仍在 5 分钟 TTL 内（仅过 10 秒），网络恢复后非强制重试必须立即可查回上一赛段符文。
+		slowWalk.Store(false)
+		clockMu.Lock()
+		now = now.Add(10 * time.Second)
+		clockMu.Unlock()
+		res2, meta2, err := p.opggRecommendWithMeta(t.Context(), 69, "mid", false)
+		if err != nil || len(res2.Pros) != 1 || res2.Reason != "" || meta2.walkBudgetHit || !meta2.fellBackPrevious {
+			t.Fatalf("subsequent request within TTL must recover instead of being locked by empty cache: res=%+v meta=%+v err=%v", res2, meta2, err)
+		}
+		p.mu.Lock()
+		cachedAfter, inMemAfter := p.opggBuilds[69]
+		p.mu.Unlock()
+		if !inMemAfter || len(cachedAfter.Rows) != 1 {
+			t.Fatalf("recovered result should be cached in memory, got inMem=%v rows=%d", inMemAfter, len(cachedAfter.Rows))
+		}
+	})
+
+	t.Run("budget hit keeps old valid memory cache without extending Attempted TTL", func(t *testing.T) {
+		p := newProRuneProvider(r328T45Provider(), nil, nil)
+		p.walkBudget = 8 * time.Second
+
+		var clockMu sync.Mutex
+		now := proSegmentTime("2026-12-13T07:00:00Z")
+		p.now = func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return now
+		}
+		var slowWalk atomic.Bool
+
+		p.provider.client = &http.Client{Transport: championRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+			var req struct{ Variables proSegmentRequest }
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			v := req.Variables
+			if v.Limit == 1 {
+				switch v.LeagueID {
+				case "96":
+					return proOPGGReply([]proOPGGBuild{proSegmentBuild(base, "960000", "741", startAt.Format(time.RFC3339), 103)}), nil
+				case "98":
+					return proOPGGReply([]proOPGGBuild{proSegmentBuild(base, "980000", "736", lplAt.Format(time.RFC3339), 69)}), nil
+				case "166":
+					return proOPGGReply([]proOPGGBuild{proSegmentBuild(base, "166000", "732", ewcAt.Format(time.RFC3339), 103)}), nil
+				default:
+					return proOPGGReply([]proOPGGBuild{}), nil
+				}
+			}
+			if v.ChampionID != "" {
+				if v.LeagueID == "98" && v.ChampionID == "69" {
+					return proOPGGReply([]proOPGGBuild{proSegmentBuild(base, "980001", "736", lplAt.Format(time.RFC3339), 69)}), nil
+				}
+				return proOPGGReply([]proOPGGBuild{}), nil
+			}
+			if slowWalk.Load() {
+				clockMu.Lock()
+				now = now.Add(3 * time.Second)
+				clockMu.Unlock()
+				rows := make([]proOPGGBuild, proOPGGPageSize)
+				for i := range rows {
+					idx := v.Page*proOPGGPageSize + i
+					rows[i] = proSegmentBuild(base, strconv.Itoa(100000+idx), "741", startAt.Add(-time.Duration(idx)*time.Minute).Format(time.RFC3339), 103)
+				}
+				return proOPGGReply(rows), nil
+			}
+			return proOPGGReply([]proOPGGBuild{
+				proSegmentBuild(base, "11", "741", startAt.Format(time.RFC3339), 103),
+				proSegmentBuild(base, "12", "741", proSegmentTime("2026-10-15T12:00:00Z").Format(time.RFC3339), 103),
+				proSegmentBuild(base, "13", "600", proSegmentTime("2025-11-09T12:00:00Z").Format(time.RFC3339), 103),
+			}), nil
+		})}
+
+		// 1. 先成功建立有效旧内存缓存。
+		initialAt := now
+		res1, err := p.opggRecommend(t.Context(), 69, "mid", false)
+		if err != nil || len(res1.Pros) != 1 {
+			t.Fatalf("seed failed: res=%+v err=%v", res1, err)
+		}
+
+		// 2. 过 5 分钟 TTL 后刷新，且清掉内存 previous 触发慢翻页超预算。
+		clockMu.Lock()
+		now = now.Add(proRuneTTL + time.Minute)
+		clockMu.Unlock()
+		p.mu.Lock()
+		p.opggPreviousKey = ""
+		p.mu.Unlock()
+		slowWalk.Store(true)
+
+		res2, meta2, err := p.opggRecommendWithMeta(t.Context(), 69, "mid", false)
+		if err != nil || len(res2.Pros) != 1 || !res2.Stale || !meta2.walkBudgetHit {
+			t.Fatalf("budget hit with old valid cache should return stale old rows: res=%+v meta=%+v err=%v", res2, meta2, err)
+		}
+		p.mu.Lock()
+		keptAttempted := p.opggBuilds[69].Attempted
+		p.mu.Unlock()
+		if !keptAttempted.Equal(initialAt) {
+			t.Fatalf("budget hit must not overwrite old Attempted TTL: want=%v got=%v", initialAt, keptAttempted)
+		}
+
+		// 3. 10 秒后恢复，再次非强制请求应能立即刷新成功。
+		slowWalk.Store(false)
+		clockMu.Lock()
+		now = now.Add(10 * time.Second)
+		clockMu.Unlock()
+		res3, meta3, err := p.opggRecommendWithMeta(t.Context(), 69, "mid", false)
+		if err != nil || len(res3.Pros) != 1 || res3.Stale || meta3.walkBudgetHit {
+			t.Fatalf("recovery refresh failed: res=%+v meta=%+v err=%v", res3, meta3, err)
+		}
+	})
+}
+
+// TestR328T45OPGGWalkPageZeroTimeoutTriggersUpstreamErrorAndFallback 验证首个国际赛 page==0 超时
+// 返回真实上游错误并触发官方源回退/可重试，且 cancel() 前判定能区分单页超时与总预算超限。
+func TestR328T45OPGGWalkPageZeroTimeoutTriggersUpstreamErrorAndFallback(t *testing.T) {
+	base := proOPGGFixture(t)[0]
+
+	t.Run("first international page 0 timeout falls back to official source instead of no-sample", func(t *testing.T) {
+		p := newProRuneProvider(r328T45Provider(), nil, nil)
+		p.walkBudget = 80 * time.Millisecond
+		startAt := time.Now().UTC().Add(-24 * time.Hour).Truncate(time.Second)
+
+		p.provider.client = &http.Client{Transport: championRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+			var req struct{ Variables proSegmentRequest }
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			v := req.Variables
+			if v.ChampionID != "" {
+				return proOPGGReply([]proOPGGBuild{}), nil
+			}
+			if v.Limit == 1 {
+				if v.LeagueID == "96" {
+					return proOPGGReply([]proOPGGBuild{proSegmentBuild(base, "1", "741", startAt.Format(time.RFC3339), 103)}), nil
+				}
+				return proOPGGReply([]proOPGGBuild{}), nil
+			}
+			// 第 0 页直接黑洞阻塞直至超时。
+			<-r.Context().Done()
+			return nil, r.Context().Err()
+		})}
+
+		res, meta, err := p.opggRecommendWithMeta(t.Context(), 69, "mid", false)
+		if err == nil {
+			t.Fatalf("expected upstream error when page 0 times out, got nil (res=%+v meta=%+v)", res, meta)
+		}
+		if res.Reason == "no-sample" || !res.Stale || meta.walkBudgetHit {
+			t.Fatalf("page 0 timeout must not be masked as no-sample/budgetHit: res=%+v meta=%+v", res, meta)
+		}
+		if res.Reason != "upstream-timeout" {
+			t.Fatalf("expected upstream-timeout reason on page 0 deadline, got %q", res.Reason)
+		}
+
+		// 通过 HTTP handler 验证：第 0 页真超时会回退到官方源并产出 official 诊断事件。
+		var diagMu sync.Mutex
+		var events []map[string]any
+		p.provider.diag = func(e map[string]any) {
+			diagMu.Lock()
+			events = append(events, e)
+			diagMu.Unlock()
+		}
+		p.mu.Lock()
+		p.preparing = true
+		p.mu.Unlock()
+		a := &app{proRunes: p}
+		w := httptest.NewRecorder()
+		a.handleGameplayProRunes(w, httptest.NewRequest("GET", "/api/gameplay/pro-runes?championId=69&position=mid&refresh=1", nil))
+		if w.Code != http.StatusOK {
+			t.Fatalf("unexpected status=%d body=%s", w.Code, w.Body.String())
+		}
+		var httpRes proRuneResponse
+		if err := json.Unmarshal(w.Body.Bytes(), &httpRes); err != nil {
+			t.Fatal(err)
+		}
+		if httpRes.Reason == "no-sample" || !httpRes.Preparing {
+			t.Fatalf("page 0 timeout must fall back to official source, got %+v", httpRes)
+		}
+		diagMu.Lock()
+		defer diagMu.Unlock()
+		if len(events) != 1 || events[0]["source"] != "official" || events[0]["walk_budget_exceeded"] != false {
+			t.Fatalf("expected official fallback diagnostic without walk_budget_exceeded, got %+v", events)
+		}
+	})
+
+	t.Run("single-page deadline error within larger total budget returns original error", func(t *testing.T) {
+		p := newProRuneProvider(r328T45Provider(), nil, nil)
+		now := proSegmentTime("2026-12-13T07:00:00Z")
+		startAt := proSegmentTime("2026-11-14T23:00:00Z")
+		var clockMu sync.Mutex
+		p.now = func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return now
+		}
+
+		var calls atomic.Int32
+		p.provider.client = &http.Client{Transport: championRoundTripFunc(func(*http.Request) (*http.Response, error) {
+			n := calls.Add(1)
+			if n == 1 {
+				clockMu.Lock()
+				now = now.Add(time.Second)
+				clockMu.Unlock()
+				rows := make([]proOPGGBuild, proOPGGPageSize)
+				for i := range rows {
+					rows[i] = proSegmentBuild(base, strconv.Itoa(100+i), "741", startAt.Add(-time.Duration(i)*time.Minute).Format(time.RFC3339), 103)
+				}
+				return proOPGGReply(rows), nil
+			}
+			// 模拟单页 HTTP 自身超时，但总预算 15s 仍远未耗尽且 pageCtx 未超时。
+			clockMu.Lock()
+			now = now.Add(8 * time.Second)
+			clockMu.Unlock()
+			return nil, context.DeadlineExceeded
+		})}
+
+		err := p.walkOPGGSeriesWithin(t.Context(), proRuneLeague{"96", "Worlds", false}, now, now, 15*time.Second, true, func(proRuneScope, string) bool {
+			return true
+		})
+		if err == nil || errors.Is(err, errOPGGWalkBudgetExceeded) || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected original DeadlineExceeded (not walk budget exceeded), got %v", err)
+		}
+	})
+}
+
+// TestR328T45OPGGLeagueBuildsBudgetHitDiagnosticAndNoCachePollution 验证 opggLeagueBuilds 超预算时
+// 把 budgetHit 透传至诊断字段 walk_budget_exceeded，且禁止把空的或被截断的结果写盘或写内存。
+func TestR328T45OPGGLeagueBuildsBudgetHitDiagnosticAndNoCachePollution(t *testing.T) {
+	base := proOPGGFixture(t)[0]
+	worldsEnd := proSegmentTime("2026-11-14T12:00:00Z")
+	worldsStart := proSegmentTime("2026-10-15T12:00:00Z")
+	lplOld := proSegmentTime("2026-09-19T12:00:00Z")
+	lplNew := proSegmentTime("2026-11-10T12:00:00Z")
+
+	t.Run("truncated empty fallback builds reports diagnostic and skips disk and memory cache", func(t *testing.T) {
+		store := trackTestStore(t, &localStore{root: t.TempDir()})
+		p := newProRuneProvider(r328T45Provider(), store, nil)
+		p.walkBudget = 8 * time.Second
+
+		var clockMu sync.Mutex
+		now := proSegmentTime("2026-12-13T07:00:00Z")
+		p.now = func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return now
+		}
+		var slowBuilds atomic.Bool
+		slowBuilds.Store(true)
+
+		p.provider.client = &http.Client{Transport: championRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+			var req struct{ Variables proSegmentRequest }
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			v := req.Variables
+			if v.Limit == 1 {
+				switch v.LeagueID {
+				case "96":
+					return proOPGGReply([]proOPGGBuild{proSegmentBuild(base, "11", "741", worldsEnd.Format(time.RFC3339), 103)}), nil
+				case "98":
+					return proOPGGReply([]proOPGGBuild{proSegmentBuild(base, "21", "736", lplOld.Format(time.RFC3339), 69)}), nil
+				default:
+					return proOPGGReply([]proOPGGBuild{}), nil
+				}
+			}
+			if v.ChampionID == "" {
+				return proOPGGReply([]proOPGGBuild{
+					proSegmentBuild(base, "11", "741", worldsEnd.Format(time.RFC3339), 103),
+					proSegmentBuild(base, "12", "741", worldsStart.Format(time.RFC3339), 103),
+					proSegmentBuild(base, "13", "600", proSegmentTime("2025-11-09T12:00:00Z").Format(time.RFC3339), 103),
+				}), nil
+			}
+			if v.LeagueID == "96" {
+				return proOPGGReply([]proOPGGBuild{}), nil
+			}
+			if v.LeagueID == "98" && v.ChampionID == "69" {
+				if v.Page == 0 {
+					if slowBuilds.Load() {
+						clockMu.Lock()
+						now = now.Add(9 * time.Second)
+						clockMu.Unlock()
+					}
+					// 第 0 页满 100 场都在 period.Before（worldsStart）之后，过滤后为空。
+					rows := make([]proOPGGBuild, proOPGGPageSize)
+					for i := range rows {
+						rows[i] = proSegmentBuild(base, strconv.Itoa(7000+i), "736", lplNew.Add(-time.Duration(i)*time.Minute).Format(time.RFC3339), 69)
+					}
+					return proOPGGReply(rows), nil
+				}
+				return proOPGGReply([]proOPGGBuild{proSegmentBuild(base, "7999", "736", lplOld.Format(time.RFC3339), 69)}), nil
+			}
+			return proOPGGReply([]proOPGGBuild{}), nil
+		})}
+
+		var diagMu sync.Mutex
+		var events []map[string]any
+		p.provider.diag = func(e map[string]any) {
+			diagMu.Lock()
+			events = append(events, e)
+			diagMu.Unlock()
+		}
+
+		a := &app{proRunes: p}
+		w := httptest.NewRecorder()
+		a.handleGameplayProRunes(w, httptest.NewRequest("GET", "/api/gameplay/pro-runes?championId=69&position=mid", nil))
+		if w.Code != http.StatusOK {
+			t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+		}
+		var res1 proRuneResponse
+		_ = json.Unmarshal(w.Body.Bytes(), &res1)
+		if res1.Reason != "no-sample" || len(res1.Pros) != 0 {
+			t.Fatalf("expected empty no-sample on truncated fallback builds, got %+v", res1)
+		}
+		diagMu.Lock()
+		if len(events) != 1 || events[0]["walk_budget_exceeded"] != true {
+			diagMu.Unlock()
+			t.Fatalf("expected walk_budget_exceeded=true in diagnostic, got %+v", events)
+		}
+		diagMu.Unlock()
+		if files, _ := filepath.Glob(filepath.Join(store.root, "pro-runes-v1", "opgg-builds-69-*.json")); len(files) != 0 {
+			t.Fatalf("truncated empty builds must not be written to disk: %v", files)
+		}
+		p.mu.Lock()
+		_, inMem := p.opggBuilds[69]
+		p.mu.Unlock()
+		if inMem {
+			t.Fatal("truncated empty builds must not be cached in memory")
+		}
+
+		// 取消慢延迟后 10 秒内再次非强制请求，可顺利翻到第 1 页拿到有效样本并落盘。
+		slowBuilds.Store(false)
+		clockMu.Lock()
+		now = now.Add(10 * time.Second)
+		clockMu.Unlock()
+		w2 := httptest.NewRecorder()
+		a.handleGameplayProRunes(w2, httptest.NewRequest("GET", "/api/gameplay/pro-runes?championId=69&position=mid", nil))
+		var res2 proRuneResponse
+		_ = json.Unmarshal(w2.Body.Bytes(), &res2)
+		if len(res2.Pros) != 1 || res2.Reason != "" {
+			t.Fatalf("expected recovery after slowBuilds cleared, got %+v", res2)
+		}
+		if files, _ := filepath.Glob(filepath.Join(store.root, "pro-runes-v1", "opgg-builds-69-*.json")); len(files) != 1 {
+			t.Fatalf("recovered builds should persist to disk, got %v", files)
+		}
+	})
+
+	t.Run("truncated partial builds returns rows and reports diagnostic without disk or memory persistence", func(t *testing.T) {
+		store := trackTestStore(t, &localStore{root: t.TempDir()})
+		p := newProRuneProvider(r328T45Provider(), store, nil)
+		p.walkBudget = 8 * time.Second
+
+		var clockMu sync.Mutex
+		now := proSegmentTime("2026-12-13T07:00:00Z")
+		p.now = func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return now
+		}
+
+		p.provider.client = &http.Client{Transport: championRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+			var req struct{ Variables proSegmentRequest }
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			v := req.Variables
+			if v.Limit == 1 {
+				if v.LeagueID == "96" {
+					return proOPGGReply([]proOPGGBuild{proSegmentBuild(base, "11", "741", worldsEnd.Format(time.RFC3339), 103)}), nil
+				}
+				return proOPGGReply([]proOPGGBuild{}), nil
+			}
+			clockMu.Lock()
+			now = now.Add(9 * time.Second)
+			clockMu.Unlock()
+			rows := make([]proOPGGBuild, proOPGGPageSize)
+			for i := range rows {
+				rows[i] = proSegmentBuild(base, strconv.Itoa(8000+i), "741", worldsEnd.Add(-time.Duration(i)*time.Minute).Format(time.RFC3339), 103)
+			}
+			return proOPGGReply(rows), nil
+		})}
+
+		var diagMu sync.Mutex
+		var events []map[string]any
+		p.provider.diag = func(e map[string]any) {
+			diagMu.Lock()
+			events = append(events, e)
+			diagMu.Unlock()
+		}
+
+		a := &app{proRunes: p}
+		w := httptest.NewRecorder()
+		a.handleGameplayProRunes(w, httptest.NewRequest("GET", "/api/gameplay/pro-runes?championId=103&position=mid", nil))
+		var res proRuneResponse
+		_ = json.Unmarshal(w.Body.Bytes(), &res)
+		if len(res.Pros) == 0 || res.Reason != "" {
+			t.Fatalf("expected already fetched partial rows to be served, got %+v", res)
+		}
+		diagMu.Lock()
+		if len(events) != 1 || events[0]["walk_budget_exceeded"] != true {
+			diagMu.Unlock()
+			t.Fatalf("expected walk_budget_exceeded=true for partial builds, got %+v", events)
+		}
+		diagMu.Unlock()
+		if files, _ := filepath.Glob(filepath.Join(store.root, "pro-runes-v1", "opgg-builds-103-*.json")); len(files) != 0 {
+			t.Fatalf("truncated partial builds must not be written to disk: %v", files)
+		}
+		p.mu.Lock()
+		_, inMem := p.opggBuilds[103]
+		p.mu.Unlock()
+		if inMem {
+			t.Fatal("truncated partial builds must not be locked in memory cache")
+		}
+	})
 }
 
 // 确保新增临时目录/环境变量不会依赖 docs/。

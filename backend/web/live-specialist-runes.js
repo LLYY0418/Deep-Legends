@@ -232,7 +232,8 @@
             renderLive("rune");
             clearTimeout(state.proRuneTimer);
             const entry = state.proRunes.get(target.key);
-            state.proRuneTimer = setTimeout(() => { if (state.section === "live") void ensureProRunes(state.live); }, entry?.preparing || entry?.outcomesLoading ? 3200 : 300000);
+            // 若请求因 RequestCancelled 中断且尚无结果，短间隔自动补拉自愈，避免停在准备态。
+            state.proRuneTimer = setTimeout(() => { if (state.section === "live") void ensureProRunes(state.live); }, !entry || entry.preparing || entry.outcomesLoading ? 3200 : 300000);
           }
         }
       }

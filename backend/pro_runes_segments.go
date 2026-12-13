@@ -174,11 +174,12 @@ func (p *proRuneProvider) opggHeads(ctx context.Context, now time.Time) ([]proRu
 // Historical reads are only needed for a champion with no rows in the active
 // international segment. Visit the global, date-ordered feed without a champion.
 func (p *proRuneProvider) walkOPGGSeries(ctx context.Context, league proRuneLeague, now time.Time, visit func(proRuneScope, string) bool) error {
-	return p.walkOPGGSeriesWithin(ctx, league, now, p.nowTime(), p.opggWalkBudget(), visit)
+	return p.walkOPGGSeriesWithin(ctx, league, now, p.nowTime(), p.opggWalkBudget(), true, visit)
 }
 
 // walkOPGGSeriesWithin 在共享总耗时预算内顺序翻页，超出预算即立刻停止，不改成并行狂扫上游。
-func (p *proRuneProvider) walkOPGGSeriesWithin(outerCtx context.Context, league proRuneLeague, now, started time.Time, budget time.Duration, visit func(proRuneScope, string) bool) error {
+// requireFirstPage 为 true 时，第 0 页尚未拿到任何历史页就超时会返回原错误，避免掩盖真实上游故障。
+func (p *proRuneProvider) walkOPGGSeriesWithin(outerCtx context.Context, league proRuneLeague, now, started time.Time, budget time.Duration, requireFirstPage bool, visit func(proRuneScope, string) bool) error {
 	previous := now
 	for page := 0; page < proOPGGMaxPages; page++ {
 		pageCtx := outerCtx
@@ -186,16 +187,24 @@ func (p *proRuneProvider) walkOPGGSeriesWithin(outerCtx context.Context, league 
 		if budget > 0 {
 			remaining := budget - p.nowTime().Sub(started)
 			if remaining <= 0 {
+				if requireFirstPage && page == 0 {
+					return context.DeadlineExceeded
+				}
 				return errOPGGWalkBudgetExceeded
 			}
 			pageCtx, cancel = context.WithTimeout(outerCtx, remaining)
 		}
 		rows, err := p.fetchOPGGBuilds(pageCtx, 0, league.ID, page, proOPGGPageSize)
+		// 必须在 cancel() 前记录 pageCtx 是否因总预算超时，以区分单页 HTTP 自身超时。
+		budgetExceeded := cancel != nil && pageCtx.Err() == context.DeadlineExceeded
 		if cancel != nil {
 			cancel()
 		}
 		if err != nil {
-			if budget > 0 && outerCtx.Err() == nil && (errors.Is(err, context.DeadlineExceeded) || p.nowTime().Sub(started) >= budget) {
+			if requireFirstPage && page == 0 {
+				return err
+			}
+			if budget > 0 && outerCtx.Err() == nil && (budgetExceeded || p.nowTime().Sub(started) >= budget) {
 				return errOPGGWalkBudgetExceeded
 			}
 			return err
@@ -253,7 +262,7 @@ func (p *proRuneProvider) previousOPGGPeriod(ctx context.Context, state proOPGGS
 		budget := p.opggWalkBudget()
 		first := international.Last
 		var earlier proRuneScope
-		err := p.walkOPGGSeriesWithin(ctx, international.proRuneLeague, now, started, budget, func(scope proRuneScope, _ string) bool {
+		err := p.walkOPGGSeriesWithin(ctx, international.proRuneLeague, now, started, budget, true, func(scope proRuneScope, _ string) bool {
 			if scope.Serie == international.Serie {
 				first = scope.Last
 				return true
@@ -279,7 +288,7 @@ func (p *proRuneProvider) previousOPGGPeriod(ctx context.Context, state proOPGGS
 			case head.Serie == "" || head.Last.Before(first):
 				prior[i] = head
 			default:
-				err := p.walkOPGGSeriesWithin(ctx, head.proRuneLeague, now, started, budget, func(scope proRuneScope, _ string) bool {
+				err := p.walkOPGGSeriesWithin(ctx, head.proRuneLeague, now, started, budget, false, func(scope proRuneScope, _ string) bool {
 					if scope.Last.Before(first) {
 						prior[i] = scope
 						return false

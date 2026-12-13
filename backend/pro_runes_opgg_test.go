@@ -54,10 +54,11 @@ func TestProOPGGRealRecordsExactChampion(t *testing.T) {
 		return proOPGGReply(wireRows), nil
 	})}
 	scope := proRuneScope{proRuneLeague{"96", "Worlds", false}, "741", rows[0].Game.BeginAt}
+	var budgetHit bool
 	var err error
-	rows, err = p.opggLeagueBuilds(t.Context(), 103, scope, proRunePeriod{}, proOPGGNow())
-	if err != nil {
-		t.Fatal(err)
+	rows, budgetHit, err = p.opggLeagueBuilds(t.Context(), 103, scope, proRunePeriod{}, proOPGGNow())
+	if err != nil || budgetHit {
+		t.Fatal(err, budgetHit)
 	}
 	configs, games, failed := proOPGGRecommendations(rows, 103, "mid", "阿狸", proOPGGNow(), proOPGGNow(), false)
 	if len(configs) != 3 || games != 3 || failed != 0 {
@@ -280,12 +281,12 @@ func TestProOPGGPaginationStopsAtOlderSerieAndRejectsDisorder(t *testing.T) {
 		old.Game.Match.Tournament.Serie.ID = "700"
 		return proOPGGReply([]proOPGGBuild{old}), nil
 	})}
-	rows, err := p.opggLeagueBuilds(t.Context(), 103, proRuneScope{proRuneLeague{"96", "Worlds", false}, "741", row.Game.BeginAt}, proRunePeriod{}, proOPGGNow())
-	if err != nil || calls != 2 || len(rows) != 100 {
-		t.Fatal("pagination/serie", len(rows), calls, err)
+	rows, budgetHit, err := p.opggLeagueBuilds(t.Context(), 103, proRuneScope{proRuneLeague{"96", "Worlds", false}, "741", row.Game.BeginAt}, proRunePeriod{}, proOPGGNow())
+	if err != nil || budgetHit || calls != 2 || len(rows) != 100 {
+		t.Fatal("pagination/serie", len(rows), calls, budgetHit, err)
 	}
 	disorder = true
-	if _, err = p.opggLeagueBuilds(t.Context(), 103, proRuneScope{proRuneLeague{"96", "Worlds", false}, "741", row.Game.BeginAt}, proRunePeriod{}, proOPGGNow()); err == nil {
+	if _, _, err = p.opggLeagueBuilds(t.Context(), 103, proRuneScope{proRuneLeague{"96", "Worlds", false}, "741", row.Game.BeginAt}, proRunePeriod{}, proOPGGNow()); err == nil {
 		t.Fatal("unordered feed could silently truncate recent matches")
 	}
 }

@@ -2,10 +2,13 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
 const { JSDOM } = require("../../desktop/node_modules/jsdom");
 const { read, compile: compileFromSource, escapeHTML } = require("./r188-harness.cjs");
 
 const source = read("gameplay.js");
+const rawGameplaySource = fs.readFileSync(path.join(__dirname, "gameplay.js"), "utf8");
 const compile = (names, deps) => compileFromSource(source, names, deps);
 
 // T45 AC1-1：删除前端 30 天过滤，34 天前的最新赛段（Worlds 2026）样本仍完整保留并展示。
@@ -243,4 +246,100 @@ test("R328 T45 no-sample 无重试按钮，upstream-error 与网络失败才有�
   }, true);
   assert.match(pendingHTML, /正在准备职业选手数据/);
   assert.doesNotMatch(pendingHTML, /职业赛事数据暂不可用|data-retry-pro-runes/);
+});
+
+// T45 返工1：懒加载脚本前先占用 proRuneFlights，且 RequestCancelled 后会短间隔自动补拉自愈，不停死在准备中。
+test("R328 T45 返工1：懒加载先占 proRuneFlights 且 RequestCancelled 后自动自愈", async () => {
+  // 1. 真实 gameplay.js 桥接：懒加载 live-specialist-runes 期间先占住 proRuneFlights 并阻止重复加载，失败时先清在飞再渲染。
+  let loadCalls = 0;
+  let resolveLoad;
+  let renderLoadingState = null;
+  const state1 = {
+    live: { mapId: 11, gameMode: "CLASSIC" },
+    liveGameGeneration: 1,
+    proRunes: new Map(),
+    proRuneFlights: new Map(),
+  };
+  const win1 = {
+    deepLegendsSpecialistRunes: {},
+    deepLegendsSections: {
+      load: () => {
+        loadCalls += 1;
+        return new Promise((resolve, reject) => { resolveLoad = { resolve, reject }; });
+      },
+    },
+  };
+  const noop = () => {};
+  const bridge = compileFromSource(rawGameplaySource, ["ensureProRunes"], {
+    state: state1,
+    requestProRunes: null,
+    window: win1,
+    proRequestTarget: () => ({ championId: 145, position: "adc", key: "145:adc" }),
+    noteChampSelectReady: noop,
+    api: noop,
+    retainRuneStarterItems: noop,
+    ensurePerks: noop,
+    ensureItems: noop,
+    renderLive: () => { renderLoadingState = state1.proRuneFlights.has("145:adc"); },
+  });
+
+  const p1 = bridge.ensureProRunes(state1.live);
+  assert.equal(state1.proRuneFlights.has("145:adc"), true, "懒加载开始前必须先占住 proRuneFlights");
+  // 并发第二次调用必须被 proRuneFlights 拦住，不重复触发脚本加载。
+  await bridge.ensureProRunes(state1.live);
+  assert.equal(loadCalls, 1, "懒加载期间并发调用不应重复加载脚本");
+  resolveLoad.reject(new Error("chunk load failed"));
+  await p1;
+  assert.equal(state1.proRuneFlights.has("145:adc"), false, "加载失败后必须释放 proRuneFlights");
+  assert.equal(renderLoadingState, false, "加载失败回调 renderLive 时 proRuneFlights 应已清除");
+  assert.equal(state1.proRunes.get("145:adc")?.reason, "network-unavailable");
+
+  // 2. RequestCancelled 取消且无缓存时，finally 清理在飞并注册 3200ms 短周期定时器，触发后自动补拉自愈。
+  const timers = [];
+  let apiCalls = 0;
+  const state2 = {
+    live: { mapId: 11, gameMode: "CLASSIC" },
+    section: "live",
+    liveGameGeneration: 1,
+    proRunes: new Map(),
+    proRuneFlights: new Map(),
+    proRuneTimer: 0,
+  };
+  const fn2 = compile(["livePositionValue", "proRequestTarget", "ensureProRunes"], {
+    state: state2,
+    URLSearchParams,
+    liveRecommendationTarget: () => ({ championId: 145, position: "bottom" }),
+    liveRecommendationsFor: () => null,
+    noteChampSelectReady: noop,
+    retainRuneStarterItems: noop,
+    ensurePerks: noop,
+    ensureItems: noop,
+    renderLive: noop,
+    clearTimeout: noop,
+    setTimeout: (cb, ms) => { timers.push({ cb, ms }); return timers.length; },
+    api: async () => {
+      apiCalls += 1;
+      if (apiCalls === 1) {
+        const err = new Error("请求已取消");
+        err.name = "RequestCancelled";
+        throw err;
+      }
+      return { pros: [{ key: "pro-opgg-recovered", title: "BLG Viper" }], reason: "", stale: false, readAt: new Date().toISOString() };
+    },
+  });
+
+  await fn2.ensureProRunes(state2.live);
+  assert.equal(apiCalls, 1);
+  assert.equal(state2.proRuneFlights.has("145:adc"), false);
+  assert.equal(state2.proRunes.has("145:adc"), false);
+  assert.equal(timers.length, 1);
+  assert.equal(timers[0].ms, 3200, "RequestCancelled 无结果后必须安排 3200ms 短间隔自愈重试，而非 5 分钟");
+
+  // 触发自愈定时器，验证自动重新拉取并恢复数据。
+  timers[0].cb();
+  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(apiCalls, 2);
+  assert.deepEqual(state2.proRunes.get("145:adc")?.pros?.map((r) => r.key), ["pro-opgg-recovered"]);
+  assert.equal(timers.at(-1).ms, 300000, "自愈成功后应恢复 300000ms 常规刷新周期");
 });
