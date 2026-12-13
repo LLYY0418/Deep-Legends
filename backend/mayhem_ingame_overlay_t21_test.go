@@ -69,13 +69,18 @@ func t21WarmupProvider(t *testing.T) *championProvider {
 	}
 	var detail aramkitRawDetail
 	r325Fixture(t, "champion-145", &detail)
-	stat3086 := []aramkitStat{{ID: 3086, Rank: 1, SampleCount: 1000, WinRate: 0.61, PickRate: 0.1}}
+	// R328 D20 完备口径要求同组所有就绪槽位均有合法统计才会点亮推荐角标；
+	// 除 3086 外一并为第 3 轮切轮用例使用的 1029 提供低胜率对照统计，确保 3086 仍按既有断言获推荐。
+	warmupStats := []aramkitStat{
+		{ID: 3086, Rank: 1, SampleCount: 1000, WinRate: 0.61, PickRate: 0.1},
+		{ID: 1029, Rank: 2, SampleCount: 1000, WinRate: 0.52, PickRate: 0.08},
+	}
 	detail.Augments = aramkitTable{
-		All: stat3086,
+		All: warmupStats,
 		Stages: map[string][]aramkitStat{
-			"1": stat3086,
-			"2": stat3086,
-			"3": stat3086,
+			"1": warmupStats,
+			"2": warmupStats,
+			"3": warmupStats,
 		},
 	}
 	raw, err := json.Marshal(detail)

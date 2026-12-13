@@ -76,7 +76,9 @@ test("R90 inactive tabs and repeated in-game SSE do not reload the roster; phase
 test("R90 stopped UI has an operable manual refresh and foreground wake checks phase",()=>{
  const h=harness(full());assert.equal(h.renderLiveRefreshStatus(h.state.live), "");assert.match(h.liveAutoRefreshStopped(h.state.live),/对局中数据不再变化，已停止自动刷新/);
  assert.match(source, /nodes\.liveRefresh\.addEventListener\("click", \(\) => loadLive\(true, "manual"\)\)/);
- const visibility=source.slice(source.indexOf('document.addEventListener("visibilitychange", () => {\n    if (state.destroyed)'),source.indexOf('/* ---------- 新对局提示灯'));
+ // T46 将 visibilitychange 回调提取为具名函数 handleVisibilityChange，先校验事件绑定再精确提取函数体断言前台唤醒只触发 scheduleBeaconPoll(0)。
+ assert.match(source,/document\.addEventListener\("visibilitychange", function handleVisibilityChange\(\)/);
+ const visibility=functionSource(source,"handleVisibilityChange");
  assert.doesNotMatch(visibility,/loadLive\(true/);assert.match(visibility,/scheduleBeaconPoll\(0\)/);
  assert.match(source,/const BEACON_FAST_POLL_MS = 1_000/);assert.match(source,/const BEACON_IDLE_POLL_MS = 12_000/);
 });

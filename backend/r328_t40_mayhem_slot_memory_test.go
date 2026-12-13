@@ -11,6 +11,7 @@ import (
 	"math/rand"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 )
@@ -952,9 +953,13 @@ func TestR328T40MergeLCUMayhemCatalogPrioritizesMissingBundledIcons(t *testing.T
 		{ID: 1391, Name: "恭喜发财", Rarity: "kGold", IconPath: "/lol-game-data/assets/1391.png"},
 		{ID: 3081, Name: "命运之武器", Rarity: "kGold", IconPath: "/lol-game-data/assets/3081.png"},
 	}
+	var fetchedMu sync.Mutex
 	fetchedPaths := []string{}
 	// 故意将 maxIconFetch 设为 1：第 1 轮必须优先为内置缺图标的 3081 补图，而非被 LCU 新增的 1391 挤占配额！
 	merged := mergeLCUMayhemCatalog(bundled, lcu, 1, func(primary, _ string) ([]byte, bool) {
+		// 使用互斥锁保护回调写入的切片，满足测试捕获静态护栏。
+		fetchedMu.Lock()
+		defer fetchedMu.Unlock()
 		fetchedPaths = append(fetchedPaths, primary)
 		return r327SynthIconVec(3081), true
 	})
