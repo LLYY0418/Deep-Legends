@@ -787,6 +787,96 @@ test("R328 T43 返工1：抑制期 D9 严格一致（槽1抑制+槽2换卡、抑
   }
 });
 
+test("R328 T43 返工2：抑制窗内非抑制槽同 ID 变为无统计或 games===0 时立刻撤除★推荐（严守 D20）", () => {
+  const h = createAugmentOverlayHarness({ fakeClock: true });
+  try {
+    const base_payload = sampleInGameOverlayPayload();
+    h.push(base_payload);
+    assert.ok(h.stage.querySelectorAll("[data-overlay-slot]")[0].querySelector("[data-overlay-recommended]"));
+
+    // 场景 1（抑制窗内非抑制槽同 ID 变为无统计：缺 winRate）：
+    // t=0 槽 1 跌入 loading 进入 300ms 抑制，槽 0/2 有效统计且未换卡 -> 槽 0 暂保留★推荐。
+    const slot1_loading = JSON.parse(JSON.stringify(base_payload));
+    slot1_loading.cards[0].recommended = false;
+    slot1_loading.cards[1] = { slot: 1, status: "loading", augmentId: 0 };
+    h.push(slot1_loading);
+    assert.ok(h.stage.querySelectorAll("[data-overlay-slot]")[0].querySelector("[data-overlay-recommended]"));
+
+    // t=80ms 槽 1 仍在抑制窗内，槽 2 保持同 augmentId=1077 但统计突变为无 winRate（后端按 D20 撤除整组 recommended）。
+    h.advance(80);
+    const slot2_no_stats = JSON.parse(JSON.stringify(slot1_loading));
+    slot2_no_stats.cards[2] = {
+      slot: 2,
+      status: "ready",
+      augmentId: 1077,
+      games: 120,
+      recommended: false,
+    };
+    h.push(slot2_no_stats);
+    const slots_no_stats = [...h.stage.querySelectorAll("[data-overlay-slot]")];
+    assert.equal(slots_no_stats[1].dataset.cardStatus, "ready", "槽 1 仍处于 300ms 抑制窗内");
+    assert.equal(slots_no_stats[2].dataset.cardStatus, "no-stats", "槽 2 应立即刷新为无统计占位");
+    assert.equal(h.stage.querySelector("[data-overlay-recommended]"), null, "非抑制槽同 ID 变为无统计时必须立刻撤除★推荐（D20）");
+
+    // 后续同帧不幽灵复活★推荐。
+    h.advance(50);
+    h.push(JSON.parse(JSON.stringify(slot2_no_stats)));
+    assert.equal(h.stage.querySelector("[data-overlay-recommended]"), null);
+
+    // 场景 2（抑制窗内非抑制槽同 ID 变为 games === 0，即使仍携带 winRate）：
+    h.advance(300);
+    h.push(JSON.parse(JSON.stringify(base_payload)));
+    assert.ok(h.stage.querySelectorAll("[data-overlay-slot]")[0].querySelector("[data-overlay-recommended]"));
+    h.push(JSON.parse(JSON.stringify(slot1_loading)));
+    assert.ok(h.stage.querySelectorAll("[data-overlay-slot]")[0].querySelector("[data-overlay-recommended]"));
+
+    h.advance(80);
+    const slot2_zero_games = JSON.parse(JSON.stringify(slot1_loading));
+    slot2_zero_games.cards[2] = {
+      ...slot2_zero_games.cards[2],
+      games: 0,
+      recommended: false,
+    };
+    h.push(slot2_zero_games);
+    assert.equal(h.stage.querySelectorAll("[data-overlay-slot]")[1].dataset.cardStatus, "ready");
+    assert.equal(h.stage.querySelector("[data-overlay-recommended]"), null, "非抑制槽同 ID 变为 games===0 时必须立刻撤除★推荐（D20）");
+
+    // 场景 3（原★推荐槽 0 自身在抑制窗内 + 非抑制槽 2 同 ID 变为 games === 0）：抑制槽缓存的 recommended 也必须清掉且不复活。
+    h.advance(300);
+    h.push(JSON.parse(JSON.stringify(base_payload)));
+    const slot0_loading = JSON.parse(JSON.stringify(base_payload));
+    slot0_loading.cards[0] = { slot: 0, status: "loading", augmentId: 0 };
+    h.push(slot0_loading);
+    assert.ok(h.stage.querySelectorAll("[data-overlay-slot]")[0].querySelector("[data-overlay-recommended]"));
+
+    h.advance(80);
+    const slot0_hold_slot2_zero = JSON.parse(JSON.stringify(slot0_loading));
+    slot0_hold_slot2_zero.cards[2] = {
+      ...slot0_hold_slot2_zero.cards[2],
+      games: 0,
+      recommended: false,
+    };
+    h.push(slot0_hold_slot2_zero);
+    assert.equal(h.stage.querySelectorAll("[data-overlay-slot]")[0].dataset.cardStatus, "ready");
+    assert.equal(h.stage.querySelector("[data-overlay-recommended]"), null, "抑制槽自身为旧推荐且他槽 games===0 时必须清掉★推荐");
+    h.advance(50);
+    h.push(JSON.parse(JSON.stringify(slot0_hold_slot2_zero)));
+    assert.equal(h.stage.querySelector("[data-overlay-recommended]"), null, "已清掉的抑制槽缓存推荐不得在后续帧幽灵复活");
+
+    // 场景 4（刚进入抑制窗的首帧即伴随非抑制槽同 ID 变为 games===0）：首帧就不得保留旧★推荐。
+    h.advance(300);
+    h.push(JSON.parse(JSON.stringify(base_payload)));
+    const first_frame_zero_games = JSON.parse(JSON.stringify(base_payload));
+    first_frame_zero_games.cards[0].recommended = false;
+    first_frame_zero_games.cards[1] = { slot: 1, status: "loading", augmentId: 0 };
+    first_frame_zero_games.cards[2] = { ...first_frame_zero_games.cards[2], games: 0 };
+    h.push(first_frame_zero_games);
+    assert.equal(h.stage.querySelector("[data-overlay-recommended]"), null, "进入抑制窗首帧即存在 games===0 槽时不得暂留★推荐");
+  } finally {
+    h.close();
+  }
+});
+
 test("R328 T43 返工1：全槽同时跌为 loading/unknown 时跳过 300ms 抑制立即提交", () => {
   const h = createAugmentOverlayHarness({ fakeClock: true });
   try {

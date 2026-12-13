@@ -254,6 +254,14 @@
     return Boolean(format_win_rate_number(card.winRate));
   }
 
+  // 判断卡片是否具备有效统计（有效胜率且场次 > 0），用于抑制期严守 D20（任一槽无统计或 Games==0 整组不出★推荐）。
+  function has_valid_recommend_stats(card) {
+    if (!card || typeof card !== "object") return false;
+    if (!format_win_rate_number(card.winRate)) return false;
+    const games = Number(card.games);
+    return Number.isFinite(games) && games > 0;
+  }
+
   // 构造同轮上下文键：英雄、轮次、品质或卡数任一变化时视为切换卡组，绝不跨轮保留旧槽抑制状态。
   function build_context_key(payload, card_count, rarity, round_num) {
     const champ_id = Number(payload?.championId) || 0;
@@ -534,22 +542,30 @@
         }
       }
 
-      // D9 抑制期推荐角标保护：
-      // 仅当 recommendBadge 开启且所有非抑制槽均保持原 augmentId 未换卡时，才在短暂抑制期内保留旧★推荐防闪烁；
-      // 否则（开关关闭、任一非抑制槽换卡或进入非就绪态）立刻清掉整组（含抑制槽缓存）的 recommended，严守 D9。
+      // D9 / D20 抑制期推荐角标保护：
+      // 仅当 recommendBadge 开启、所有非抑制槽保持原 augmentId 且整组每槽（含抑制槽）均具备有效胜率与 games > 0 时，
+      // 才在短暂抑制期内保留旧★推荐防闪烁；否则（开关关闭、任一非抑制槽换卡、进入非就绪态或任一槽无统计/games===0）
+      // 立刻清掉整组（含抑制槽缓存）的 recommended，严守 D9 与 D20。
       if (held_slots.size > 0) {
         let unheld_count = 0;
         let all_unheld_unchanged = true;
         for (let index = 0; index < card_count; index += 1) {
-          if (held_slots.has(index)) continue;
-          unheld_count += 1;
           const cur = effective_cards[index];
+          if (held_slots.has(index)) {
+            if (!has_valid_recommend_stats(cur)) {
+              all_unheld_unchanged = false;
+              break;
+            }
+            continue;
+          }
+          unheld_count += 1;
           const prev_card = rendered_slots[index]?.card || null;
           const cur_id = Number(cur?.augmentId) || 0;
           const prev_id = Number(prev_card?.augmentId) || 0;
           if (
             !is_resolved_card(cur, payload.statsReady !== false)
             || !is_resolved_card(prev_card, rendered_slots[index]?.stats_ready)
+            || !has_valid_recommend_stats(cur)
             || cur_id <= 0
             || cur_id !== prev_id
           ) {

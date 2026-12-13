@@ -2803,3 +2803,272 @@ test("R328 T43 返工1：IPC diff 去重不吞同内容复显与仅改 bounds �
 
   controller.dispose();
 });
+
+test("R328 T43 返工2：全局 hide(all/空/缺省, destroy:false) 经 coalesceBatchMessages 与真实 SSE 路径均真正 win.hide()", async (t) => {
+  const ig_frame = {
+    type: TARGET_IN_GAME,
+    visible: true,
+    foreground: true,
+    overlayRect: { x: 431, y: 70, w: 1058, h: 111 },
+    round: 1,
+    cardCount: 3,
+    cards: [{ slot: 0, status: "ready", augmentId: 1029, winRate: 0.552, games: 120 }],
+  };
+
+  // 1. 纯函数级核验 coalesceBatchMessages 拆槽时保留全局强制真隐藏标记，且不影响单槽软隐藏。
+  for (const global_hide of [
+    { type: "hide", target: "all", destroy: false },
+    { type: "hide", target: "", destroy: false },
+    { type: "hide", destroy: false },
+  ]) {
+    assert.deepEqual(
+      coalesceBatchMessages([global_hide]),
+      [
+        { type: "hide", target: TARGET_CHAMP_SELECT, destroy: false, forceNativeHide: true },
+        { type: "hide", target: TARGET_IN_GAME, destroy: false, forceNativeHide: true },
+      ],
+      `全局 hide(${JSON.stringify(global_hide)}) 拆槽后必须透传 forceNativeHide:true`,
+    );
+  }
+  assert.deepEqual(
+    coalesceBatchMessages([{ type: "hide", target: TARGET_IN_GAME, destroy: false }]),
+    [{ type: "hide", target: TARGET_IN_GAME, destroy: false }],
+    "单槽 hide(in-game, destroy:false) 必须保持软隐藏语义，不得附加 forceNativeHide:true",
+  );
+  assert.deepEqual(
+    coalesceBatchMessages([{ type: "hide", target: "all", destroy: false }, ig_frame]),
+    [
+      { type: "hide", target: TARGET_CHAMP_SELECT, destroy: false, forceNativeHide: true },
+      ig_frame,
+    ],
+    "同批 [全局 hide(all), 局内可见帧] 应折叠局内待隐藏并保留选人槽 forceNativeHide:true",
+  );
+
+  // 2. 完整真实 SSE 链路端到端验证：response data -> SSE parser -> coalesce_batch_messages -> handle_message -> hide_slot。
+  let active_res = null;
+  const sse_server = await start_fake_sse_server(t, (req, res) => {
+    if (req.url !== OVERLAY_STREAM_PATH) {
+      res.writeHead(404);
+      res.end();
+      return;
+    }
+    res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-store" });
+    active_res = res;
+    res.write(`data: ${JSON.stringify(ig_frame)}\n\n`);
+  });
+
+  const { FakeBrowserWindow, instances } = create_fake_browser_window_factory();
+  const controller = createMayhemOverlayController({
+    BrowserWindow: FakeBrowserWindow,
+    screen: { screenToDipRect: (_w, rect) => ({ ...rect }) },
+    getGpuFeatureStatus: () => ({ gpu_compositing: "enabled" }),
+    getBackendReady: () => ({ baseUrl: sse_server.base_url, token: VALID_TOKEN }),
+  });
+  t.after(() => {
+    controller.dispose();
+  });
+
+  controller.start();
+  await waitFor(() => instances.length === 1 && is_window_shown(instances[0]), {
+    label: "等待 SSE 首帧展示局内窗",
+    idleMs: 2000,
+    hardMs: 5000,
+  });
+  const win = instances[0];
+  assert.equal(win.options.opacity, 0);
+  assert.equal(win.visible, true);
+  assert.equal(win.opacity, 1);
+
+  // 2a. 经真实 SSE 发送单槽 hide(in-game, destroy:false) -> 维持 opacity:0 软隐藏，不调用 win.hide()。
+  active_res.write(`data: ${JSON.stringify({ type: "hide", target: TARGET_IN_GAME, destroy: false })}\n\n`);
+  await waitFor(() => win.opacity === 0 && win.sent.at(-1)?.payload?.type === "hide", {
+    label: "等待单槽 hide 软隐藏生效",
+    idleMs: 2000,
+    hardMs: 5000,
+  });
+  assert.equal(win.visible, true, "单槽 hide(in-game, destroy:false) 仍应维持 opacity 软隐藏");
+  assert.equal(win.actions.filter(([name]) => name === "hide").length, 0);
+
+  // 2b. 经真实 SSE 发送全局 hide(target:"all", destroy:false) -> 即使处于软隐藏态也必须真正 win.hide()。
+  active_res.write(`data: ${JSON.stringify({ type: "hide", target: "all", destroy: false })}\n\n`);
+  await waitFor(() => win.visible === false && win.actions.filter(([name]) => name === "hide").length === 1, {
+    label: "等待真实 SSE 全局 hide(all) 触发 win.hide()",
+    idleMs: 2000,
+    hardMs: 5000,
+  });
+
+  // 2c. 经真实 SSE 恢复显示后，发送全局 hide(target:"", destroy:false) -> 可见态同样先归零再真正 win.hide()。
+  active_res.write(`data: ${JSON.stringify({ ...ig_frame, round: 2 })}\n\n`);
+  await waitFor(() => is_window_shown(win) && win.sent.at(-1)?.payload?.round === 2, {
+    label: "等待局内窗恢复显示 round 2",
+    idleMs: 2000,
+    hardMs: 5000,
+  });
+  active_res.write(`data: ${JSON.stringify({ type: "hide", target: "", destroy: false })}\n\n`);
+  await waitFor(() => win.visible === false && win.opacity === 0 && win.actions.filter(([name]) => name === "hide").length === 2, {
+    label: "等待真实 SSE 全局 hide(空 target) 触发 win.hide()",
+    idleMs: 2000,
+    hardMs: 5000,
+  });
+
+  // 2d. 经真实 SSE 恢复显示后，发送缺省 target 的全局 hide(destroy:false) -> 同样真正 win.hide()。
+  active_res.write(`data: ${JSON.stringify({ ...ig_frame, round: 3 })}\n\n`);
+  await waitFor(() => is_window_shown(win) && win.sent.at(-1)?.payload?.round === 3, {
+    label: "等待局内窗恢复显示 round 3",
+    idleMs: 2000,
+    hardMs: 5000,
+  });
+  active_res.write(`data: ${JSON.stringify({ type: "hide", destroy: false })}\n\n`);
+  await waitFor(() => win.visible === false && win.opacity === 0 && win.actions.filter(([name]) => name === "hide").length === 3, {
+    label: "等待真实 SSE 全局 hide(缺省 target) 触发 win.hide()",
+    idleMs: 2000,
+    hardMs: 5000,
+  });
+});
+
+test("R328 T43 返工2：首次 GPU 降级记脱敏特性日志，并监听 gpu-info-update 运行中重评回退", async () => {
+  const frame_r1 = {
+    type: TARGET_IN_GAME,
+    visible: true,
+    foreground: true,
+    overlayRect: { x: 431, y: 70, w: 1058, h: 111 },
+    round: 1,
+    cardCount: 3,
+    cards: [{ slot: 0, status: "ready", augmentId: 1029, winRate: 0.552, games: 120 }],
+  };
+
+  // 1. 首次检测到 GPU 降级记一次性日志，只记 GPU 特性状态且绝不泄漏其他字段或隐私路径。
+  const initial_logs = [];
+  const initial_factory = create_fake_browser_window_factory();
+  const initial_controller = createMayhemOverlayController({
+    BrowserWindow: initial_factory.FakeBrowserWindow,
+    screen: { screenToDipRect: (_w, rect) => ({ ...rect }) },
+    getGpuFeatureStatus: () => ({
+      gpu_compositing: "disabled_software",
+      gpu_driver: "C:\\Users\\secret_user\\driver.dll",
+    }),
+    getBackendReady: () => ({ baseUrl: "http://127.0.0.1:47391", token: VALID_TOKEN }),
+    log: (msg) => initial_logs.push(msg),
+  });
+  initial_controller.handleMessage(frame_r1);
+  await flush_microtasks();
+  initial_controller.handleMessage({ type: "hide", target: TARGET_IN_GAME, destroy: true });
+  initial_controller.handleMessage({ ...frame_r1, round: 2 });
+  await flush_microtasks();
+  const fallback_logs = initial_logs.filter((line) => line.includes("GPU 合成降级"));
+  assert.equal(fallback_logs.length, 1, "首次 GPU 降级应仅记录一条日志避免刷屏");
+  assert.match(fallback_logs[0], /gpu_compositing=disabled_software/);
+  assert.doesNotMatch(initial_logs.join("\n"), /secret_user|driver\.dll/, "日志严禁包含驱动或用户隐私字段");
+  initial_controller.dispose();
+
+  // 非法/含隐私路径的异常状态值应规整为 unknown，不把原文写入日志。
+  const sanitize_logs = [];
+  const sanitize_factory = create_fake_browser_window_factory();
+  const sanitize_controller = createMayhemOverlayController({
+    BrowserWindow: sanitize_factory.FakeBrowserWindow,
+    screen: { screenToDipRect: (_w, rect) => ({ ...rect }) },
+    getGpuFeatureStatus: () => ({ gpu_compositing: "bad /Users/private/info" }),
+    getBackendReady: () => ({ baseUrl: "http://127.0.0.1:47391", token: VALID_TOKEN }),
+    log: (msg) => sanitize_logs.push(msg),
+  });
+  sanitize_controller.handleMessage(frame_r1);
+  await flush_microtasks();
+  assert.equal(sanitize_logs.some((line) => line.includes("gpu_compositing=unknown")), true);
+  assert.doesNotMatch(sanitize_logs.join("\n"), /private/, "异常状态值不得原样落盘");
+  sanitize_controller.dispose();
+
+  // 2. 运行中监听 app 的 gpu-info-update：可见态下 GPU 进程回退软渲染时销毁旧 opacity 窗并按降级模式无缝重建。
+  const fake_app = new EventEmitter();
+  let current_gpu_status = { gpu_compositing: "enabled" };
+  fake_app.getGPUFeatureStatus = () => current_gpu_status;
+
+  const runtime_logs = [];
+  const runtime_factory = create_fake_browser_window_factory();
+  const runtime_controller = createMayhemOverlayController({
+    BrowserWindow: runtime_factory.FakeBrowserWindow,
+    screen: { screenToDipRect: (_w, rect) => ({ ...rect }) },
+    app: fake_app,
+    getBackendReady: () => ({ baseUrl: "http://127.0.0.1:47391", token: VALID_TOKEN }),
+    log: (msg) => runtime_logs.push(msg),
+  });
+
+  runtime_controller.handleMessage(frame_r1);
+  await flush_microtasks();
+  assert.equal(runtime_factory.instances.length, 1);
+  const win_gpu = runtime_factory.instances[0];
+  assert.equal(win_gpu.options.opacity, 0, "初始硬件合成应启用 opacity 模式");
+  assert.equal(is_window_shown(win_gpu), true);
+  assert.equal(fake_app.listenerCount("gpu-info-update"), 1, "创建局内窗后应挂载 gpu-info-update 监听");
+
+  // 仍为 enabled 时触发 gpu-info-update -> 零日志、不销毁、不重建。
+  fake_app.emit("gpu-info-update");
+  await flush_microtasks();
+  assert.equal(win_gpu.destroyed, false);
+  assert.equal(runtime_factory.instances.length, 1);
+  assert.equal(runtime_logs.length, 0);
+
+  // 运行中 GPU 崩溃回退为 disabled_software -> 记一条脱敏日志，销毁已污染的旧 opacity 窗，按降级模式无缝重建并展示。
+  current_gpu_status = { gpu_compositing: "disabled_software" };
+  fake_app.emit("gpu-info-update");
+  await flush_microtasks();
+  assert.equal(win_gpu.destroyed, true, "运行中 GPU 降级必须销毁已启用 opacity 的旧局内窗");
+  assert.equal(runtime_factory.instances.length, 2, "可见态发生运行中 GPU 降级应自动重建非 opacity 局内窗");
+  const win_sw = runtime_factory.instances[1];
+  assert.equal(win_sw.options.thickFrame, false);
+  assert.equal(win_sw.options.opacity, undefined, "重建后的降级局内窗不得传入 opacity 构造项");
+  assert.equal(win_sw.visible, true);
+  assert.equal(win_sw.sent.at(-1)?.payload?.round, 1);
+  assert.equal(win_sw.actions.some(([name]) => name === "setOpacity"), false, "降级重建窗全程严禁调用 setOpacity");
+  assert.equal(runtime_logs.filter((line) => line.includes("gpu_compositing=disabled_software")).length, 1);
+
+  // 降级窗隐藏与复显走真正 hide/showInactive，且再次触发 gpu-info-update 幂等不重复重建或刷日志。
+  fake_app.emit("gpu-info-update");
+  await flush_microtasks();
+  assert.equal(runtime_factory.instances.length, 2, "已降级态再次收到 gpu-info-update 不得重复重建");
+  assert.equal(runtime_logs.filter((line) => line.includes("gpu_compositing=disabled_software")).length, 1);
+
+  runtime_controller.handleMessage({ type: TARGET_IN_GAME, visible: false });
+  assert.equal(win_sw.visible, false);
+  assert.equal(win_sw.actions.filter(([name]) => name === "hide").length, 1);
+  runtime_controller.handleMessage({ ...frame_r1, round: 2 });
+  assert.equal(win_sw.visible, true);
+  assert.equal(win_sw.actions.some(([name]) => name === "setOpacity"), false);
+
+  runtime_controller.dispose();
+  assert.equal(fake_app.listenerCount("gpu-info-update"), 0, "dispose 后必须解绑 gpu-info-update 防止泄漏");
+
+  // 3. 软隐藏态下收到 gpu-info-update 降级：销毁旧 opacity 窗但不提前显示，下轮到达时再按降级模式建窗。
+  const hidden_app = new EventEmitter();
+  let hidden_gpu_status = { gpu_compositing: "enabled" };
+  hidden_app.getGPUFeatureStatus = () => hidden_gpu_status;
+  const hidden_factory = create_fake_browser_window_factory();
+  const hidden_controller = createMayhemOverlayController({
+    BrowserWindow: hidden_factory.FakeBrowserWindow,
+    screen: { screenToDipRect: (_w, rect) => ({ ...rect }) },
+    app: hidden_app,
+    getBackendReady: () => ({ baseUrl: "http://127.0.0.1:47391", token: VALID_TOKEN }),
+  });
+  hidden_controller.handleMessage(frame_r1);
+  await flush_microtasks();
+  const hidden_old_win = hidden_factory.instances[0];
+  hidden_controller.handleMessage({ type: TARGET_IN_GAME, visible: false });
+  assert.equal(hidden_old_win.visible, true);
+  assert.equal(hidden_old_win.opacity, 0);
+
+  hidden_gpu_status = { gpu_compositing: "unavailable_software" };
+  hidden_app.emit("gpu-info-update");
+  await flush_microtasks();
+  assert.equal(hidden_old_win.destroyed, true, "软隐藏态发生 GPU 降级必须销毁旧 opacity 窗");
+  assert.equal(hidden_factory.instances.length, 1, "软隐藏态降级销毁后不应无故重建显示");
+
+  hidden_controller.handleMessage({ ...frame_r1, round: 3 });
+  await flush_microtasks();
+  assert.equal(hidden_factory.instances.length, 2);
+  const hidden_new_win = hidden_factory.instances[1];
+  assert.equal(hidden_new_win.options.opacity, undefined);
+  assert.equal(hidden_new_win.visible, true);
+  assert.equal(hidden_new_win.actions.some(([name]) => name === "setOpacity"), false);
+
+  hidden_controller.dispose();
+  assert.equal(hidden_app.listenerCount("gpu-info-update"), 0);
+});
