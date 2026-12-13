@@ -115,36 +115,88 @@ type proRuneSnapshot struct {
 	ReadAt time.Time
 }
 type proRuneProvider struct {
-	now              func() time.Time
-	provider         *championProvider
-	root             string
-	notify           func()
-	mu               sync.Mutex
-	snapshot         proRuneSnapshot
-	identities       map[string]string
-	ends             map[string]proWindow
-	details          map[string]proDetails
-	startDetails     map[string]proDetails
-	startFailures    map[string]time.Time
-	backgroundSlots  chan struct{}
-	detailsShapes    map[string]bool
-	flights          map[string]chan struct{}
-	gate             chan struct{}
-	preparing        bool
-	outcomesLoading  bool
-	attempted        time.Time
-	reason           string
-	failed           int // Request failures for diagnostics, not the public game count.
-	failedGameIDs    map[string]bool
-	sourceIncomplete bool
-	diskMu           sync.Mutex
-	cacheWriteFailed bool
-	opggBuilds       map[int]proOPGGCache
-	opggSegments     proOPGGSegmentState
-	opggPreviousAt   time.Time
-	opggPrevious     proRunePeriod
-	starterLinks     map[string]proStarterLink
-	opggOpenings     map[string]proOPGGOpeningCache
+	now                   func() time.Time
+	provider              *championProvider
+	root                  string
+	notify                func()
+	mu                    sync.Mutex
+	snapshot              proRuneSnapshot
+	identities            map[string]string
+	ends                  map[string]proWindow
+	details               map[string]proDetails
+	startDetails          map[string]proDetails
+	startFailures         map[string]time.Time
+	backgroundSlots       chan struct{}
+	detailsShapes         map[string]bool
+	flights               map[string]chan struct{}
+	gate                  chan struct{}
+	preparing             bool
+	outcomesLoading       bool
+	attempted             time.Time
+	reason                string
+	failed                int // Request failures for diagnostics, not the public game count.
+	failedGameIDs         map[string]bool
+	sourceIncomplete      bool
+	diskMu                sync.Mutex
+	cacheWriteFailed      bool
+	opggBuilds            map[int]proOPGGCache
+	opggBudgetCache       map[int]proOPGGBudgetCache
+	opggSegments          proOPGGSegmentState
+	opggPreviousAt        time.Time
+	opggPreviousKey       string
+	opggPreviousHeads     string
+	opggPrevious          proRunePeriod
+	opggPreviousCooldowns map[string]time.Time
+	walkBudget            time.Duration
+	starterLinks          map[string]proStarterLink
+	opggOpenings          map[string]proOPGGOpeningCache
+}
+
+// proRunesResolvedMeta 记录单次职业符文解析的内部诊断元信息，不含任何个人数据。
+type proRunesResolvedMeta struct {
+	periodKey        string
+	segment          string
+	fellBackPrevious bool
+	rows             int
+	walkBudgetHit    bool
+}
+
+func (p *proRuneProvider) nowTime() time.Time {
+	if p != nil && p.now != nil {
+		return p.now()
+	}
+	return time.Now()
+}
+
+func (p *proRuneProvider) opggWalkBudget() time.Duration {
+	if p != nil && p.walkBudget > 0 {
+		return p.walkBudget
+	}
+	return proOPGGWalkBudget
+}
+
+// recordProRunesResolved 记录精简的职业符文解析诊断事件，用于排障赛段回退与翻页耗时，严禁写入个人账号信息。
+func (p *proRuneProvider) recordProRunesResolved(championID int, source string, meta proRunesResolvedMeta, response proRuneResponse, duration time.Duration) {
+	if p == nil || p.provider == nil || p.provider.diag == nil {
+		return
+	}
+	if duration < 0 {
+		duration = 0
+	}
+	p.provider.diag(map[string]any{
+		"event":                "pro_runes_resolved",
+		"champion_id":          championID,
+		"source":               source,
+		"period_key":           meta.periodKey,
+		"segment":              meta.segment,
+		"fell_back_previous":   meta.fellBackPrevious,
+		"rows":                 meta.rows,
+		"pros":                 len(response.Pros),
+		"reason":               response.Reason,
+		"stale":                response.Stale,
+		"walk_budget_exceeded": meta.walkBudgetHit,
+		"duration_ms":          duration.Milliseconds(),
+	})
 }
 
 func newProRuneProvider(provider *championProvider, store *localStore, notify func()) *proRuneProvider {
@@ -667,15 +719,21 @@ func (a *app) handleGameplayProRunes(w http.ResponseWriter, r *http.Request) {
 	p := a.proRuneSource()
 	ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
 	defer cancel()
-	response, err := p.opggRecommend(ctx, id, position, r.URL.Query().Get("refresh") == "1")
+	started := p.nowTime()
+	refresh := r.URL.Query().Get("refresh") == "1"
+	response, resolved, err := p.opggRecommendWithMeta(ctx, id, position, refresh)
+	source := "opgg"
 	if err != nil {
 		// Successful empty or partial OP.GG results never mix in another source.
-		p.kick(r.URL.Query().Get("refresh") == "1")
-		fallback := p.recommend(ctx, id, position)
+		p.kick(refresh)
+		fallback, officialMeta := p.recommendWithMeta(ctx, id, position)
 		if len(fallback.Pros) > 0 || len(response.Pros) == 0 {
 			response = fallback
+			resolved = officialMeta
+			source = "official"
 		}
 	}
+	p.recordProRunesResolved(id, source, resolved, response, p.nowTime().Sub(started))
 	respondJSON(w, response)
 }
 

@@ -207,32 +207,67 @@
     ensurePerks, ensureItems, renderLive,
   }) {
     async function ensureProRunes(data, force = false) {
+      if (state.destroyed) return;
       const target = proRequestTarget(data);
       if (!target || state.proRuneFlights.has(target.key)) return;
       const cached = state.proRunes.get(target.key);
       if (!force && cached && Date.now() - cached.receivedAt < (cached.preparing || cached.outcomesLoading ? 3000 : cached.reason ? 60000 : 300000)) { if (!cached.preparing && !cached.outcomesLoading && !cached.stale && !cached.reason) noteChampSelectReady("pros_ready", proRequestTarget(state.live)?.key === target.key); return; }
       const generation = Number(state.liveGameGeneration || 0);
+      const cancelRetries = (state.proRuneCancelRetries ||= new Map());
+      const retryPrefix = `${generation}:`;
+      const retryKey = `${retryPrefix}${target.key}`;
+      if (force) cancelRetries.delete(retryKey);
       state.proRuneFlights.set(target.key, true);
+      let cancelled = false;
       try {
         const query = new URLSearchParams({ championId: String(target.championId), position: target.position || "", ...(force ? { refresh: "1" } : {}) });
         const response = await api(`/api/gameplay/pro-runes?${query}`, {}, `live-pro-runes:${target.key}`, 28000);
-        if (generation !== Number(state.liveGameGeneration || 0)) return;
+        if (state.destroyed || generation !== Number(state.liveGameGeneration || 0)) return;
         if (!Array.isArray(response?.pros)) throw new Error("职业符文数据不完整");
         retainRuneStarterItems(response.pros, cached?.pros);
         if (!response.preparing && !response.outcomesLoading && !response.stale && !response.reason) noteChampSelectReady("pros_ready", proRequestTarget(state.live)?.key === target.key);
+        cancelRetries.delete(retryKey);
         state.proRunes.set(target.key, { ...response, receivedAt: Date.now() });
         if (response.pros.length) { ensurePerks(); ensureItems(); }
       } catch (error) {
-        if (generation !== Number(state.liveGameGeneration || 0) || error.name === "RequestCancelled") return;
+        if (state.destroyed || generation !== Number(state.liveGameGeneration || 0)) return;
+        if (error?.name === "RequestCancelled") { cancelled = true; return; }
+        cancelRetries.delete(retryKey);
         state.proRunes.set(target.key, { ...cached, pros: cached?.pros || [], stale: true, reason: "network-unavailable", receivedAt: Date.now() });
       } finally {
         if (generation === Number(state.liveGameGeneration || 0)) {
           state.proRuneFlights.delete(target.key);
-          if (proRequestTarget(state.live)?.key === target.key) {
-            renderLive("rune");
+          if (!state.destroyed && proRequestTarget(state.live)?.key === target.key) {
             clearTimeout(state.proRuneTimer);
-            const entry = state.proRunes.get(target.key);
-            state.proRuneTimer = setTimeout(() => { if (state.section === "live") void ensureProRunes(state.live); }, entry?.preparing || entry?.outcomesLoading ? 3200 : 300000);
+            state.proRuneTimer = 0;
+            let entry = state.proRunes.get(target.key);
+            if (!entry && cancelled) {
+              // 清理跨局遗留计数，防止 map 长期累积。
+              for (const k of [...cancelRetries.keys()]) if (!k.startsWith(retryPrefix)) cancelRetries.delete(k);
+              // 同局 RequestCancelled 且尚无结果时，最多退避自愈重试 3 次（3.2s → 6.4s → 12.8s），超限后落入可手动重试态，避免死循环。
+              const attempt = Number(cancelRetries.get(retryKey) || 0) + 1;
+              if (attempt <= 3) {
+                cancelRetries.set(retryKey, attempt);
+                const delay = 3200 * (2 ** (attempt - 1));
+                renderLive("rune");
+                state.proRuneTimer = setTimeout(() => {
+                  if (!state.destroyed && state.section === "live" && generation === Number(state.liveGameGeneration || 0)) void ensureProRunes(state.live);
+                }, delay);
+              } else {
+                cancelRetries.delete(retryKey);
+                entry = { pros: [], stale: true, reason: "network-unavailable", receivedAt: Date.now() };
+                state.proRunes.set(target.key, entry);
+                renderLive("rune");
+              }
+            } else {
+              if (entry) cancelRetries.delete(retryKey);
+              renderLive("rune");
+              if (entry) {
+                state.proRuneTimer = setTimeout(() => {
+                  if (!state.destroyed && state.section === "live" && generation === Number(state.liveGameGeneration || 0)) void ensureProRunes(state.live);
+                }, entry.preparing || entry.outcomesLoading ? 3200 : 300000);
+              }
+            }
           }
         }
       }
@@ -320,6 +355,11 @@
 
   // 清理挂起的 supplement 重试定时器与 flight 记账；传入 targetKey 时仅清该目标并中止其在途请求。
   function cancelAll(state, targetKey) {
+    if (!targetKey && state) {
+      clearTimeout(state.proRuneTimer);
+      state.proRuneTimer = 0;
+      state.proRuneCancelRetries?.clear?.();
+    }
     const flights = state?.liveRecommendationSupplementFlights;
     if (flights?.entries) {
       for (const [key, entry] of [...flights.entries()]) {
