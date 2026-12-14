@@ -154,6 +154,139 @@
       const node=get("setting-block-autostart");node.disabled=true;
       try{await api("/api/client-autostart",{block:node.checked});}catch(error){node.checked=!node.checked;toast(error.message);}finally{node.disabled=false;}
     });
+    // 国服快捷登录设置卡片（动态挂载在设置页应用分栏，不进入首屏，凭据不纳入设置导入导出备份）。
+    const autostart_card=get("setting-block-autostart")?.closest(".setting-card");
+    if(autostart_card && !get("setting_quick_login_card")){
+      const ql_card=document.createElement("section");
+      ql_card.id="setting_quick_login_card";
+      ql_card.className="setting-card";
+      const ql_copy=document.createElement("div");
+      const ql_heading=document.createElement("h3");
+      ql_heading.textContent="国服快捷登录";
+      const ql_state=document.createElement("span");
+      ql_state.id="setting_quick_login_state";
+      ql_state.className="inline-status quick_login_settings_meta";
+      ql_state.setAttribute("role","status");
+      ql_state.setAttribute("aria-live","polite");
+      ql_state.textContent="未配置";
+      ql_copy.append(ql_heading,ql_state);
+      const ql_actions=document.createElement("div");
+      ql_actions.className="setting-actions";
+      const ql_toggle_label=document.createElement("label");
+      ql_toggle_label.className="toggle-control";
+      const ql_toggle=document.createElement("input");
+      ql_toggle.id="setting_quick_login_enabled";
+      ql_toggle.type="checkbox";
+      const ql_toggle_text=document.createElement("span");
+      ql_toggle_text.textContent="开启";
+      ql_toggle_label.append(ql_toggle,ql_toggle_text);
+      const ql_edit_btn=document.createElement("button");
+      ql_edit_btn.id="setting_quick_login_edit";
+      ql_edit_btn.className="text-button";
+      ql_edit_btn.type="button";
+      ql_edit_btn.textContent="修改账号/大区";
+      const ql_clear_btn=document.createElement("button");
+      ql_clear_btn.id="setting_quick_login_clear";
+      ql_clear_btn.className="text-button";
+      ql_clear_btn.type="button";
+      ql_clear_btn.textContent="清除凭据";
+      ql_clear_btn.disabled=true;
+      ql_actions.append(ql_toggle_label,ql_edit_btn,ql_clear_btn);
+      ql_card.append(ql_copy,ql_actions);
+      autostart_card.after(ql_card);
+
+      let ql_config={mode:"unset",enabled:false,has_credential:false,account_masked:"",target_server_id:"",target_server_name:""};
+      let ql_busy=false;
+      const sync_quick_login_ui=(cfg)=>{
+        if(cfg && typeof cfg==="object")ql_config={...ql_config,...cfg};
+        ql_toggle.checked=Boolean(ql_config.enabled);
+        ql_toggle.disabled=ql_busy;
+        ql_edit_btn.disabled=ql_busy;
+        ql_clear_btn.disabled=ql_busy || !ql_config.has_credential;
+        if(ql_config.enabled){
+          const parts=["已开启"];
+          if(ql_config.account_masked)parts.push(`账号 ${ql_config.account_masked}`);
+          if(ql_config.target_server_name)parts.push(ql_config.target_server_name);
+          ql_state.textContent=parts.join(" · ");
+        }else if(ql_config.mode==="manual"){
+          ql_state.textContent=ql_config.has_credential ? "已关闭（自己登录，已保留凭据）" : "已关闭（自己登录）";
+        }else{
+          ql_state.textContent="未配置";
+        }
+      };
+      const load_quick_login_module=async()=>{
+        if(!window.deepLegendsQuickLogin){
+          await window.deepLegendsSections?.load?.("quick-login");
+        }
+        if(!window.deepLegendsQuickLogin)throw new Error("快捷登录模块加载失败");
+        return window.deepLegendsQuickLogin;
+      };
+      const refresh_quick_login_cfg=async()=>{
+        try{
+          const resp=await fetch("/api/quick-login/config",{headers:{Accept:"application/json"}});
+          if(!resp?.ok)return;
+          const data=await resp.json();
+          sync_quick_login_ui(data);
+        }catch(_){}
+      };
+      ql_toggle.addEventListener("change",async()=>{
+        const want_on=ql_toggle.checked;
+        ql_busy=true;sync_quick_login_ui();
+        try{
+          if(!want_on){
+            const saved=await api("/api/quick-login/config",{mode:"manual"});
+            ql_busy=false;sync_quick_login_ui(saved);
+            return;
+          }
+          if(ql_config.has_credential && ql_config.target_server_id){
+            const saved=await api("/api/quick-login/config",{mode:"auto",keep_password:true,target_server_id:ql_config.target_server_id});
+            ql_busy=false;sync_quick_login_ui(saved);
+            return;
+          }
+          ql_busy=false;sync_quick_login_ui();
+          const mod=await load_quick_login_module();
+          const result=await mod.open_config_dialog({config:ql_config,is_settings:true});
+          if(result?.action==="saved" && result.config){
+            sync_quick_login_ui(result.config);
+            toast("已开启国服快捷登录");
+          }else{
+            sync_quick_login_ui();
+          }
+        }catch(error){
+          ql_busy=false;sync_quick_login_ui();toast(error.message);
+        }
+      });
+      ql_edit_btn.addEventListener("click",async()=>{
+        ql_busy=true;sync_quick_login_ui();
+        try{
+          const mod=await load_quick_login_module();
+          ql_busy=false;sync_quick_login_ui();
+          const result=await mod.open_config_dialog({config:ql_config,is_settings:true});
+          if(result?.action==="saved" && result.config){
+            sync_quick_login_ui(result.config);
+            toast("快捷登录配置已保存");
+          }
+        }catch(error){
+          ql_busy=false;sync_quick_login_ui();toast(error.message);
+        }
+      });
+      ql_clear_btn.addEventListener("click",async()=>{
+        ql_busy=true;sync_quick_login_ui();
+        try{
+          const resp=await fetch("/api/quick-login/credentials",{method:"DELETE",headers:{Accept:"application/json"}});
+          if(!resp.ok)throw new Error("清除凭据失败");
+          const saved=await resp.json();
+          ql_busy=false;sync_quick_login_ui(saved);
+          toast("已清除快捷登录凭据");
+        }catch(error){
+          ql_busy=false;sync_quick_login_ui();toast(error.message);
+        }
+      });
+      const on_ql_changed=(event)=>{if(event?.detail)sync_quick_login_ui(event.detail);};
+      window.addEventListener("deep-legends:quick-login-config-changed",on_ql_changed);
+      window.addEventListener("deep-legends:dispose",()=>window.removeEventListener("deep-legends:quick-login-config-changed",on_ql_changed),{once:true});
+      void refresh_quick_login_cfg();
+    }
     void api("/api/update/settings").then(syncUpdate).catch(()=>{get("setting-auto-update").disabled=true;get("setting-auto-download").disabled=true;});
     void api("/api/client-autostart").then(value=>{get("setting-block-autostart").checked=value.block!==false;}).catch(()=>{get("setting-block-autostart").disabled=true;});
     const defaultMayhemAssist = {enabled:true,augmentCards:true,recommendBadge:true,styleFitHint:true,champSelectRoster:true,champSelectPanel:true,liveStyles:true,autoWriteItemSets:false};
