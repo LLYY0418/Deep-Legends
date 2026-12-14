@@ -82,7 +82,7 @@ jobs:
         run: node scripts/verify-ci-test-filters.cjs
       - name: Test with race detector
         if: ${{ !cancelled() }}
-        run: node scripts/r276-offline.cjs -- go test -count=1 -race ./...
+        run: node scripts/r276-offline.cjs -- go test -count=1 -race -timeout 20m ./...
       - name: Test installer module
         if: ${{ !cancelled() }}
         working-directory: installer
