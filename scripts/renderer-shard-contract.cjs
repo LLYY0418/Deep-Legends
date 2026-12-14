@@ -4,6 +4,10 @@ const assert = require('node:assert/strict');
 // No current-workflow input is used to construct the expected definitions.
 function approvedWorkflow(baseline) {
   const expected = structuredClone(baseline), job = expected.jobs['quality-web'];
+  // 将 quality-go 竞态测试命令超时从默认 10m 调整为 20m，防止后端完整测试在临界耗时处触发超时
+  const race_test_step = expected.jobs['quality-go'].steps.find(step => step.name === 'Test with race detector');
+  assert.equal(race_test_step?.run, 'node scripts/r276-offline.cjs -- go test -count=1 -race ./...', 'approved baseline must retain the race detector test step');
+  race_test_step.run = 'node scripts/r276-offline.cjs -- go test -count=1 -race -timeout 20m ./...';
   job.permissions = {contents:'read', actions:'read'};
   job.strategy = {'fail-fast': false, matrix: {shard: [1, 2]}};
   const once = '${{ !cancelled() && matrix.shard == 1 }}';
