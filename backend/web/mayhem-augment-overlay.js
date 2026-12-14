@@ -321,6 +321,7 @@
       : "—";
     const games_text = format_games(card.games);
 
+    // 仅命中推荐流派时渲染正向流派契合提示；未命中时不渲染否定提示也不留占位。
     let tag_html = "";
     if (settings.styleFitHint && stylesReady !== false) {
       const style_fit = card.styleFit && typeof card.styleFit === "object" ? card.styleFit : null;
@@ -334,8 +335,6 @@
         }).filter(Boolean).join("");
         const items_wrap = items_html ? `<span class="mayhem-ao-items">${items_html}</span>` : "";
         tag_html = `<div class="mayhem-ao-tag" data-overlay-style-fit><span class="mayhem-ao-tag-dot"></span><span class="mayhem-ao-tag-text">契合 <b class="mayhem-ao-tag-name">${escape_html(style_name)}</b> 流派</span>${items_wrap}</div>`;
-      } else if (stylesReady === true) {
-        tag_html = '<div class="mayhem-ao-tag is-none" data-overlay-style-fit-none><span class="mayhem-ao-tag-dot"></span><span class="mayhem-ao-tag-text">不在推荐流派里</span></div>';
       }
     }
 
