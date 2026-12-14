@@ -1,0 +1,1033 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// 测试用虚构凭据常量（严禁使用任何真实 QQ 号或昵称）。
+const (
+	test_fake_qq_account  = "100008899"
+	test_fake_qq_password = "FakeTestPassword#2026"
+)
+
+// make_solid_frame 生成纯色 BGRA 内存测试帧。
+func make_solid_frame(w, h int, b, g, r byte) quick_login_frame {
+	buf := make([]byte, w*h*4)
+	for i := 0; i < len(buf); i += 4 {
+		buf[i] = b
+		buf[i+1] = g
+		buf[i+2] = r
+		buf[i+3] = 255
+	}
+	return quick_login_frame{width: w, height: h, bgra: buf, capture_engine: "fake"}
+}
+
+// paint_rect_frame 在帧指定区域内涂色，供测试白卡弹窗与密码掩码圆点使用。
+func paint_rect_frame(frame *quick_login_frame, rect quick_login_rect, b, g, r byte) {
+	clamped := rect.clamp_to_bounds(frame.width, frame.height)
+	stride := frame.width * 4
+	for y := clamped.y; y < clamped.y+clamped.h; y++ {
+		for x := clamped.x; x < clamped.x+clamped.w; x++ {
+			off := y*stride + x*4
+			frame.bgra[off] = b
+			frame.bgra[off+1] = g
+			frame.bgra[off+2] = r
+			frame.bgra[off+3] = 255
+		}
+	}
+}
+
+// paint_password_dots 在密码框内绘制模拟掩码圆点（亮白像素）。
+func paint_password_dots(frame *quick_login_frame, box quick_login_rect, count int) {
+	cy := box.y + box.h/2
+	for i := 0; i < count; i++ {
+		dx := box.x + 14 + i*10
+		paint_rect_frame(frame, quick_login_rect{x: dx, y: cy - 3, w: 5, h: 5}, 240, 240, 240)
+	}
+}
+
+// fast_test_timeouts 返回单测专用超时配置：短轮询间隔加速执行，同时保留充足步骤余量避免高负载宿主机假超时。
+func fast_test_timeouts() quick_login_timeouts {
+	return quick_login_timeouts{
+		poll_interval:         5 * time.Millisecond,
+		action_settle:         5 * time.Millisecond,
+		password_verify_wait:  5 * time.Millisecond,
+		launch_window_timeout: 2 * time.Second,
+		step_timeout:          3 * time.Second,
+		pc_qq_timeout:         80 * time.Millisecond,
+		pause_timeout:         5 * time.Second,
+		league_wait_timeout:   3 * time.Second,
+	}
+}
+
+// fake_quick_login_platform 注入假屏幕、假 OCR 与假输入，完整验证状态机全部路径。
+type fake_quick_login_platform struct {
+	mu sync.Mutex
+
+	supported          bool
+	ocr_ok             bool
+	league_running     bool
+	pc_qq_running      bool
+	launch_source      string
+	launch_cancelled   bool
+	launch_err         error
+	launch_calls       int
+	focus_calls        int
+	refresh_calls      int
+	password_type_cnt  int
+	account_type_cnt   int
+	clicks             [][2]int
+	typed_secrets_len  []int
+	window             quick_login_window_info
+	frame              quick_login_frame
+	ocr_handler        func(region quick_login_rect) (string, []quick_login_ocr_word, error)
+	on_click           func(p *fake_quick_login_platform, x, y int)
+	on_type            func(p *fake_quick_login_platform, text []byte, is_secret bool)
+	on_launch          func(p *fake_quick_login_platform)
+}
+
+func new_fake_quick_login_platform() *fake_quick_login_platform {
+	f := make_solid_frame(1280, 800, 24, 20, 16)
+	// 默认协议勾选框已打勾
+	paint_rect_frame(&f, tcls_roi_agree_box.to_client_rect(1280, 800), 210, 210, 220)
+	return &fake_quick_login_platform{
+		supported:     true,
+		ocr_ok:        true,
+		launch_source: "tcls",
+		window: quick_login_window_info{
+			found:                true,
+			visible:              true,
+			foreground:           true,
+			hwnd:                 0x1234,
+			pid:                  4321,
+			client_rect:          quick_login_rect{x: 100, y: 100, w: 1280, h: 800},
+			dpi:                  96,
+			scale_factor:         1.0,
+			self_elevated:        false,
+			target_elevated:      false,
+			elevation_known:      true,
+			elevation_probe_code: "token_elevation",
+		},
+		frame: f,
+	}
+}
+
+func (p *fake_quick_login_platform) platform_supported() bool { return p.supported }
+func (p *fake_quick_login_platform) ocr_available() bool      { return p.ocr_ok }
+
+func (p *fake_quick_login_platform) launch_tcls(_ context.Context) (string, bool, error) {
+	p.mu.Lock()
+	p.launch_calls++
+	cb := p.on_launch
+	src, cancelled, err := p.launch_source, p.launch_cancelled, p.launch_err
+	p.mu.Unlock()
+	if cb != nil {
+		cb(p)
+	}
+	return src, cancelled, err
+}
+
+func (p *fake_quick_login_platform) is_league_running() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.league_running
+}
+
+func (p *fake_quick_login_platform) is_pc_qq_running() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.pc_qq_running
+}
+
+func (p *fake_quick_login_platform) probe_tcls_window() quick_login_window_info {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.window
+}
+
+func (p *fake_quick_login_platform) focus_tcls_window(_ uintptr) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.focus_calls++
+	p.window.foreground = true
+	p.window.minimized = false
+	return true
+}
+
+func (p *fake_quick_login_platform) capture_tcls_client(_ quick_login_window_info) (quick_login_frame, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.frame.valid() {
+		return quick_login_frame{}, false
+	}
+	cp := make([]byte, len(p.frame.bgra))
+	copy(cp, p.frame.bgra)
+	return quick_login_frame{
+		width:          p.frame.width,
+		height:         p.frame.height,
+		bgra:           cp,
+		capture_engine: p.frame.capture_engine,
+	}, true
+}
+
+func (p *fake_quick_login_platform) ocr_region(_ context.Context, _ quick_login_frame, region quick_login_rect) (string, []quick_login_ocr_word, error) {
+	p.mu.Lock()
+	fn := p.ocr_handler
+	p.mu.Unlock()
+	if fn == nil {
+		return "", nil, nil
+	}
+	return fn(region)
+}
+
+func (p *fake_quick_login_platform) click_client(_ quick_login_window_info, x, y int) error {
+	p.mu.Lock()
+	p.clicks = append(p.clicks, [2]int{x, y})
+	cb := p.on_click
+	p.mu.Unlock()
+	if cb != nil {
+		cb(p, x, y)
+	}
+	return nil
+}
+
+func (p *fake_quick_login_platform) clear_focused_input(_ quick_login_window_info) error { return nil }
+
+func (p *fake_quick_login_platform) type_text_bytes(_ quick_login_window_info, text []byte, is_secret bool) error {
+	p.mu.Lock()
+	if is_secret {
+		p.password_type_cnt++
+		p.typed_secrets_len = append(p.typed_secrets_len, len(text))
+	} else {
+		p.account_type_cnt++
+	}
+	cb := p.on_type
+	p.mu.Unlock()
+	if cb != nil {
+		cb(p, text, is_secret)
+	}
+	return nil
+}
+
+func (p *fake_quick_login_platform) send_key(_ quick_login_window_info, _ string) error { return nil }
+
+func (p *fake_quick_login_platform) notify_refresh() {
+	p.mu.Lock()
+	p.refresh_calls++
+	p.mu.Unlock()
+}
+
+func Test_quick_login_servers_catalog_and_fuzzy_match(t *testing.T) {
+	servers := all_quick_login_servers()
+	if len(servers) != 29 {
+		t.Fatalf("内置物理大区数量 = %d, 期望 29", len(servers))
+	}
+	seen := map[string]bool{}
+	for _, srv := range servers {
+		if srv.ID == "" || srv.Name == "" || srv.Group == "" {
+			t.Fatalf("大区定义不完整: %+v", srv)
+		}
+		if seen[srv.ID] {
+			t.Fatalf("大区 ID 重复: %s", srv.ID)
+		}
+		seen[srv.ID] = true
+	}
+	// 精确、别名与单字 OCR 噪声容错
+	for _, tc := range []struct {
+		raw  string
+		want string
+	}{
+		{"黑色玫瑰", "hn10"},
+		{"网速良好 黑色玫瑰 (46ms)", "hn10"},
+		{"教育网", "edu1"},
+		{"黑色玫魂", "hn10"}, // 单字 OCR 容错
+		{"峡谷之巅", "bg2"},
+	} {
+		got, ok := match_quick_login_server_text(tc.raw)
+		if !ok || got.ID != tc.want {
+			t.Fatalf("match(%q) = (%v, %v), want %s", tc.raw, got.ID, ok, tc.want)
+		}
+	}
+}
+
+func Test_quick_login_store_encrypt_decrypt_clear_and_manual_mode(t *testing.T) {
+	store := &localStore{root: t.TempDir()}
+	ql := load_quick_login_store(store)
+
+	// 1. 首次默认 unset，不创建凭据文件
+	pub := ql.public_config()
+	if pub.Mode != quick_login_mode_unset || pub.Enabled || pub.HasCredential {
+		t.Fatalf("初始配置异常: %+v", pub)
+	}
+
+	// 2. 用户点「自己登录」：只落盘偏好，绝不创建凭据文件
+	pub, err := ql.save_config(quick_login_save_request{Mode: quick_login_mode_manual})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pub.Mode != quick_login_mode_manual || pub.Enabled || pub.HasCredential {
+		t.Fatalf("自己登录模式状态异常: %+v", pub)
+	}
+	if _, stat_err := os.Stat(filepath.Join(store.root, quick_login_cred_file)); !os.IsNotExist(stat_err) {
+		t.Fatalf("选择自己登录不应创建凭据文件: %v", stat_err)
+	}
+
+	// 3. 保存凭据与大区
+	pub, err = ql.save_config(quick_login_save_request{
+		Mode:           quick_login_mode_auto,
+		Account:        test_fake_qq_account,
+		Password:       test_fake_qq_password,
+		TargetServerID: "hn10",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !pub.Enabled || !pub.HasCredential || pub.TargetServerID != "hn10" || pub.TargetServerName != "黑色玫瑰" {
+		t.Fatalf("保存后脱敏配置异常: %+v", pub)
+	}
+	// 脱敏视图严禁包含明文账号或密码
+	pub_json, _ := json.Marshal(pub)
+	if strings.Contains(string(pub_json), test_fake_qq_account) || strings.Contains(string(pub_json), test_fake_qq_password) {
+		t.Fatalf("脱敏配置接口泄露明文凭据: %s", pub_json)
+	}
+	if !strings.HasPrefix(pub.AccountMasked, "10") || !strings.HasSuffix(pub.AccountMasked, "99") || !strings.Contains(pub.AccountMasked, "*") {
+		t.Fatalf("账号掩码格式异常: %q", pub.AccountMasked)
+	}
+
+	// 4. 磁盘文件必须为 0600 且不含明文密码/账号
+	cred_path := filepath.Join(store.root, quick_login_cred_file)
+	raw_cred, err := os.ReadFile(cred_path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(raw_cred, []byte(test_fake_qq_password)) || bytes.Contains(raw_cred, []byte(test_fake_qq_account)) {
+		t.Fatal("磁盘凭据文件包含明文账号或密码")
+	}
+	if runtime.GOOS != "windows" {
+		info, _ := os.Stat(cred_path)
+		if info.Mode().Perm() != 0o600 {
+			t.Fatalf("凭据文件权限 = %o, 期望 0600", info.Mode().Perm())
+		}
+	}
+
+	// 5. 执行期一次性解密并校验内存清零
+	secret, srv, err := ql.load_secret_for_run()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if srv.ID != "hn10" || string(secret.account) != test_fake_qq_account || string(secret.password) != test_fake_qq_password {
+		t.Fatalf("解密结果不匹配: srv=%+v", srv)
+	}
+	acct_ref := secret.account
+	pwd_ref := secret.password
+	secret.clear_all()
+	for i, b := range acct_ref {
+		if b != 0 {
+			t.Fatalf("账号字节切片下标 %d 未清零", i)
+		}
+	}
+	for i, b := range pwd_ref {
+		if b != 0 {
+			t.Fatalf("密码字节切片下标 %d 未清零", i)
+		}
+	}
+
+	// 6. 修改目标大区且 keep_password=true 时保留原加密凭据
+	pub, err = ql.save_config(quick_login_save_request{
+		Mode:           quick_login_mode_auto,
+		KeepPassword:   true,
+		TargetServerID: "wt2",
+	})
+	if err != nil || pub.TargetServerID != "wt2" || !pub.Enabled {
+		t.Fatalf("仅改大区失败: pub=%+v err=%v", pub, err)
+	}
+
+	// 7. 清除凭据后磁盘删除且不可再解密
+	pub, err = ql.clear_credentials()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pub.HasCredential || pub.Enabled || pub.AccountMasked != "" {
+		t.Fatalf("清除凭据后状态未复位: %+v", pub)
+	}
+	if _, stat_err := os.Stat(cred_path); !os.IsNotExist(stat_err) {
+		t.Fatalf("清除凭据后文件仍存在: %v", stat_err)
+	}
+	if _, _, err := ql.load_secret_for_run(); err == nil {
+		t.Fatal("清除凭据后不应还能解密")
+	}
+
+	// 8. 损坏或符号链接凭据文件必须被拒绝
+	if err := os.WriteFile(cred_path, []byte("corrupted-bytes"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ql_reloaded := load_quick_login_store(store)
+	ql_reloaded.config.Mode = quick_login_mode_auto
+	ql_reloaded.config.TargetServerID = "hn10"
+	if _, _, err := ql_reloaded.load_secret_for_run(); err == nil {
+		t.Fatal("损坏的凭据文件应拒绝解密")
+	}
+	if runtime.GOOS != "windows" {
+		_ = os.Remove(cred_path)
+		dummy := filepath.Join(store.root, "dummy.txt")
+		_ = os.WriteFile(dummy, []byte("abc"), 0o600)
+		if err := os.Symlink(dummy, cred_path); err == nil {
+			if quick_login_cred_file_valid(store) {
+				t.Fatal("符号链接凭据文件必须被拒绝")
+			}
+		}
+	}
+}
+
+func Test_quick_login_vision_detectors_and_phrase_merge(t *testing.T) {
+	// 1. 暗色画面不应误判白卡
+	dark := make_solid_frame(1280, 800, 20, 18, 15)
+	if detect_white_modal(dark).detected {
+		t.Fatal("纯暗画面误判为白卡")
+	}
+	// 2. 完整居中白卡（手 Q 认证）应命中
+	modal_frame := make_solid_frame(1280, 800, 20, 18, 15)
+	paint_rect_frame(&modal_frame, tcls_roi_white_modal_full.to_client_rect(1280, 800), 255, 255, 255)
+	if !detect_white_modal(modal_frame).detected {
+		t.Fatal("居中白卡未检出")
+	}
+	// 3. 六图选一验证码：仅顶部标题带纯白、下方彩色图片偏暗，也应检出
+	captcha_frame := make_solid_frame(1280, 800, 20, 18, 15)
+	paint_rect_frame(&captcha_frame, tcls_roi_white_modal_header.to_client_rect(1280, 800), 250, 250, 250)
+	if !detect_white_modal(captcha_frame).detected {
+		t.Fatal("六图选一顶部白带未检出")
+	}
+	// 4. 密码框掩码点非空验证：有掩码点返回 true，无变化返回 false
+	pwd_box := tcls_roi_password_box.to_client_rect(1280, 800)
+	before_ink := measure_password_box_ink(dark, pwd_box)
+	if verify_password_box_non_empty(before_ink, before_ink) {
+		t.Fatal("空密码框不应通过非空验证")
+	}
+	filled := make_solid_frame(1280, 800, 20, 18, 15)
+	paint_password_dots(&filled, pwd_box, 8)
+	after_ink := measure_password_box_ink(filled, pwd_box)
+	if !verify_password_box_non_empty(before_ink, after_ink) {
+		t.Fatalf("已填掩码点未通过验证: before=%+v after=%+v", before_ink, after_ink)
+	}
+	// 5. WinRT 中文单字词框合并定位
+	words := []quick_login_ocr_word{
+		{text: "黑", rect: quick_login_rect{x: 300, y: 200, w: 20, h: 24}},
+		{text: "色", rect: quick_login_rect{x: 322, y: 201, w: 20, h: 24}},
+		{text: "玫", rect: quick_login_rect{x: 344, y: 199, w: 20, h: 24}},
+		{text: "瑰", rect: quick_login_rect{x: 366, y: 200, w: 20, h: 24}},
+	}
+	merged, ok := find_ocr_phrase_rect(words, "黑色玫瑰")
+	if !ok || merged.x != 300 || merged.w != 86 {
+		t.Fatalf("单字词框合并失败: merged=%+v ok=%v", merged, ok)
+	}
+}
+
+// Test_quick_login_fsm_full_flow_same_server 覆盖：正常全流程（当前大区已是目标大区，直接点确认选择进入游戏）。
+func Test_quick_login_fsm_full_flow_same_server(t *testing.T) {
+	p := new_fake_quick_login_platform()
+	p.window.found = false // 先未打开，测试启动流程
+	stage_screen := "none"
+
+	p.on_launch = func(fp *fake_quick_login_platform) {
+		fp.mu.Lock()
+		fp.window.found = true
+		stage_screen = "home"
+		fp.mu.Unlock()
+	}
+	p.ocr_handler = func(region quick_login_rect) (string, []quick_login_ocr_word, error) {
+		p.mu.Lock()
+		cur := stage_screen
+		p.mu.Unlock()
+		switch cur {
+		case "home":
+			if region.x > 900 {
+				return "QQ登录 微信登录", []quick_login_ocr_word{
+					{text: "QQ", rect: quick_login_rect{x: 1110, y: 320, w: 28, h: 24}},
+					{text: "登录", rect: quick_login_rect{x: 1140, y: 320, w: 40, h: 24}},
+					{text: "微信登录", rect: quick_login_rect{x: 1110, y: 400, w: 70, h: 24}},
+				}, nil
+			}
+		case "credentials":
+			if region.x > 900 {
+				return "QQ登录 QQ帐号 QQ密码 记住账号 进入游戏", []quick_login_ocr_word{
+					{text: "QQ帐号", rect: quick_login_rect{x: 1045, y: 300, w: 60, h: 18}},
+					{text: "QQ密码", rect: quick_login_rect{x: 1045, y: 365, w: 60, h: 18}},
+					{text: "进入游戏", rect: quick_login_rect{x: 1100, y: 585, w: 80, h: 30}},
+				}, nil
+			}
+		case "server":
+			if region.y >= 440 {
+				return "黑色玫瑰 确认选择 服务器列表", []quick_login_ocr_word{
+					{text: "黑色玫瑰", rect: quick_login_rect{x: 820, y: 500, w: 120, h: 36}},
+					{text: "确认选择", rect: quick_login_rect{x: 860, y: 635, w: 100, h: 32}},
+					{text: "服务器列表", rect: quick_login_rect{x: 1120, y: 705, w: 96, h: 26}},
+				}, nil
+			}
+		}
+		return "", nil, nil
+	}
+	p.on_type = func(fp *fake_quick_login_platform, _ []byte, is_secret bool) {
+		if is_secret {
+			fp.mu.Lock()
+			// 模拟密码框真实收到输入并绘制掩码圆点
+			paint_password_dots(&fp.frame, quick_login_rect{x: 1043, y: 387, w: 201, h: 32}, 8)
+			fp.mu.Unlock()
+		}
+	}
+	p.on_click = func(fp *fake_quick_login_platform, x, y int) {
+		fp.mu.Lock()
+		defer fp.mu.Unlock()
+		switch stage_screen {
+		case "home":
+			if x > 1050 && y >= 300 && y <= 360 {
+				stage_screen = "credentials"
+			}
+		case "credentials":
+			if x > 1050 && y >= 570 && y <= 630 {
+				stage_screen = "server"
+			}
+		case "server":
+			// 确认选择按钮附近点击后拉起游戏大厅
+			if x >= 840 && x <= 980 && y >= 620 && y <= 680 {
+				fp.league_running = true
+			}
+		}
+	}
+
+	target, _ := find_quick_login_server("hn10")
+	var diags []map[string]any
+	fsm := new_quick_login_fsm(1, p, target, fast_test_timeouts(), nil, func(ev map[string]any) {
+		diags = append(diags, ev)
+	})
+	secret := &quick_login_secret_bytes{account: []byte(test_fake_qq_account), password: []byte(test_fake_qq_password)}
+	st := fsm.run(context.Background(), secret)
+	if !st.Success || st.Stage != ql_stage_done {
+		t.Fatalf("正常同大区全流程失败: %+v", st)
+	}
+	if p.launch_calls != 1 || p.account_type_cnt != 1 || p.password_type_cnt != 1 || p.refresh_calls == 0 {
+		t.Fatalf("交互计数异常: launch=%d acct=%d pwd=%d refresh=%d", p.launch_calls, p.account_type_cnt, p.password_type_cnt, p.refresh_calls)
+	}
+	// 确认诊断日志完整且绝不泄露任何账号或密码
+	diag_raw, _ := json.Marshal(diags)
+	if strings.Contains(string(diag_raw), test_fake_qq_account) || strings.Contains(string(diag_raw), test_fake_qq_password) {
+		t.Fatalf("诊断日志泄露敏感信息: %s", diag_raw)
+	}
+	if !strings.Contains(string(diag_raw), `"window_w":1280`) || !strings.Contains(string(diag_raw), `"dpi":96`) || !strings.Contains(string(diag_raw), `"elevated_mismatch":false`) {
+		t.Fatalf("诊断日志缺少窗口/DPI/权限字段: %s", diag_raw)
+	}
+}
+
+// Test_quick_login_fsm_switch_server_with_tab 覆盖：当前大区不是目标 → 点服务器列表 → 切网通 Tab → 选目标大区 → 确认选择。
+func Test_quick_login_fsm_switch_server_with_tab(t *testing.T) {
+	p := new_fake_quick_login_platform()
+	screen := "server_wheel"
+	list_tab := "电信"
+
+	p.ocr_handler = func(region quick_login_rect) (string, []quick_login_ocr_word, error) {
+		p.mu.Lock()
+		cur, tab := screen, list_tab
+		p.mu.Unlock()
+		switch cur {
+		case "server_wheel":
+			return "艾欧尼亚 确认选择 服务器列表", []quick_login_ocr_word{
+				{text: "艾欧尼亚", rect: quick_login_rect{x: 820, y: 500, w: 120, h: 36}},
+				{text: "确认选择", rect: quick_login_rect{x: 860, y: 635, w: 100, h: 32}},
+				{text: "服务器列表", rect: quick_login_rect{x: 1120, y: 705, w: 96, h: 26}},
+			}, nil
+		case "server_list":
+			if tab == "电信" {
+				return "电信 网通 艾欧尼亚 黑色玫瑰", []quick_login_ocr_word{
+					{text: "电信", rect: quick_login_rect{x: 180, y: 140, w: 50, h: 24}},
+					{text: "网通", rect: quick_login_rect{x: 260, y: 140, w: 50, h: 24}},
+					{text: "艾欧尼亚", rect: quick_login_rect{x: 200, y: 260, w: 90, h: 26}},
+					{text: "黑色玫瑰", rect: quick_login_rect{x: 340, y: 260, w: 90, h: 26}},
+				}, nil
+			}
+			return "电信 网通 比尔吉沃特 德玛西亚", []quick_login_ocr_word{
+				{text: "电信", rect: quick_login_rect{x: 180, y: 140, w: 50, h: 24}},
+				{text: "网通", rect: quick_login_rect{x: 260, y: 140, w: 50, h: 24}},
+				{text: "德", rect: quick_login_rect{x: 340, y: 260, w: 20, h: 24}},
+				{text: "玛", rect: quick_login_rect{x: 362, y: 260, w: 20, h: 24}},
+				{text: "西", rect: quick_login_rect{x: 384, y: 260, w: 20, h: 24}},
+				{text: "亚", rect: quick_login_rect{x: 406, y: 260, w: 20, h: 24}},
+			}, nil
+		case "picked_confirm":
+			return "德玛西亚 确认选择", []quick_login_ocr_word{
+				{text: "德玛西亚", rect: quick_login_rect{x: 820, y: 500, w: 120, h: 36}},
+				{text: "确认选择", rect: quick_login_rect{x: 860, y: 635, w: 100, h: 32}},
+			}, nil
+		}
+		return "", nil, nil
+	}
+	p.on_click = func(fp *fake_quick_login_platform, x, y int) {
+		fp.mu.Lock()
+		defer fp.mu.Unlock()
+		switch screen {
+		case "server_wheel":
+			if x >= 1100 && y >= 690 {
+				screen = "server_list"
+			}
+		case "server_list":
+			if list_tab == "电信" && x >= 250 && x <= 320 && y >= 130 && y <= 170 {
+				list_tab = "网通"
+				return
+			}
+			if list_tab == "网通" && x >= 330 && x <= 440 && y >= 250 && y <= 290 {
+				screen = "picked_confirm"
+			}
+		case "picked_confirm":
+			if x >= 850 && x <= 970 && y >= 625 && y <= 675 {
+				fp.league_running = true
+			}
+		}
+	}
+
+	target, _ := find_quick_login_server("wt2") // 德玛西亚（网通）
+	fsm := new_quick_login_fsm(2, p, target, fast_test_timeouts(), nil, nil)
+	secret := &quick_login_secret_bytes{account: []byte(test_fake_qq_account), password: []byte(test_fake_qq_password)}
+	st := fsm.run(context.Background(), secret)
+	if !st.Success || st.Stage != ql_stage_done {
+		t.Fatalf("跨网通切大区流程失败: %+v", st)
+	}
+}
+
+// Test_quick_login_fsm_captcha_and_mobile_auth_pause_then_resume 覆盖：
+// 先图形验证码暂停（不自动作答）→ 再手机 QQ 一键认证暂停 → 用户完成后自动继续选大区。
+func Test_quick_login_fsm_captcha_and_mobile_auth_pause_then_resume(t *testing.T) {
+	p := new_fake_quick_login_platform()
+	screen := "credentials"
+	captcha_clicks_before := 0
+	mobile_clicks_before := 0
+	var seen_stages []string
+	var stage_mu sync.Mutex
+
+	p.on_type = func(fp *fake_quick_login_platform, _ []byte, is_secret bool) {
+		if is_secret {
+			fp.mu.Lock()
+			paint_password_dots(&fp.frame, quick_login_rect{x: 1043, y: 387, w: 201, h: 32}, 8)
+			fp.mu.Unlock()
+		}
+	}
+	p.ocr_handler = func(region quick_login_rect) (string, []quick_login_ocr_word, error) {
+		p.mu.Lock()
+		cur := screen
+		p.mu.Unlock()
+		switch cur {
+		case "credentials":
+			if region.x > 900 {
+				return "QQ帐号 QQ密码 进入游戏", []quick_login_ocr_word{
+					{text: "QQ帐号", rect: quick_login_rect{x: 1045, y: 300, w: 60, h: 18}},
+					{text: "QQ密码", rect: quick_login_rect{x: 1045, y: 365, w: 60, h: 18}},
+					{text: "进入游戏", rect: quick_login_rect{x: 1100, y: 585, w: 80, h: 30}},
+				}, nil
+			}
+		case "captcha":
+			return "安全验证 请选出图片中的内容", nil, nil
+		case "mobile_auth":
+			return "手机QQ一键认证 当前登录存在安全风险，请在手机QQ确认登录", nil, nil
+		case "server":
+			return "黑色玫瑰 确认选择 服务器列表", []quick_login_ocr_word{
+				{text: "黑色玫瑰", rect: quick_login_rect{x: 820, y: 500, w: 120, h: 36}},
+				{text: "确认选择", rect: quick_login_rect{x: 860, y: 635, w: 100, h: 32}},
+				{text: "服务器列表", rect: quick_login_rect{x: 1120, y: 705, w: 96, h: 26}},
+			}, nil
+		}
+		return "", nil, nil
+	}
+	p.on_click = func(fp *fake_quick_login_platform, x, y int) {
+		fp.mu.Lock()
+		defer fp.mu.Unlock()
+		if screen == "credentials" && x > 1050 && y >= 570 {
+			screen = "captcha"
+			paint_rect_frame(&fp.frame, tcls_roi_white_modal_header.to_client_rect(1280, 800), 255, 255, 255)
+			return
+		}
+		if screen == "server" && x >= 850 && y >= 625 {
+			fp.league_running = true
+		}
+	}
+
+	target, _ := find_quick_login_server("hn10")
+	fsm := new_quick_login_fsm(3, p, target, fast_test_timeouts(), func(st quick_login_status) {
+		stage_mu.Lock()
+		seen_stages = append(seen_stages, st.Stage)
+		stage_mu.Unlock()
+
+		if st.Stage == ql_stage_paused_captcha {
+			p.mu.Lock()
+			captcha_clicks_before = len(p.clicks)
+			p.mu.Unlock()
+			// 模拟用户 25ms 后手动完成图形验证码并进入手机 QQ 一键认证
+			time.AfterFunc(25*time.Millisecond, func() {
+				p.mu.Lock()
+				if len(p.clicks) != captcha_clicks_before {
+					p.mu.Unlock()
+					return
+				}
+				screen = "mobile_auth"
+				paint_rect_frame(&p.frame, tcls_roi_white_modal_full.to_client_rect(1280, 800), 255, 255, 255)
+				p.mu.Unlock()
+			})
+		}
+		if st.Stage == ql_stage_paused_mobile_auth {
+			p.mu.Lock()
+			mobile_clicks_before = len(p.clicks)
+			p.mu.Unlock()
+			// 模拟用户 25ms 后在手机 QQ 点确认，白卡消失进入大区页
+			time.AfterFunc(25*time.Millisecond, func() {
+				p.mu.Lock()
+				if len(p.clicks) != mobile_clicks_before {
+					p.mu.Unlock()
+					return
+				}
+				screen = "server"
+				p.frame = make_solid_frame(1280, 800, 24, 20, 16)
+				p.mu.Unlock()
+			})
+		}
+	}, nil)
+
+	secret := &quick_login_secret_bytes{account: []byte(test_fake_qq_account), password: []byte(test_fake_qq_password)}
+	st := fsm.run(context.Background(), secret)
+	if !st.Success || st.Stage != ql_stage_done {
+		t.Fatalf("验证码+手机认证暂停恢复失败: st=%+v stages=%v", st, seen_stages)
+	}
+	joined := strings.Join(seen_stages, ",")
+	if !strings.Contains(joined, ql_stage_paused_captcha) || !strings.Contains(joined, ql_stage_paused_mobile_auth) {
+		t.Fatalf("未经历双暂停阶段: %v", seen_stages)
+	}
+	if captcha_clicks_before != mobile_clicks_before {
+		t.Fatalf("暂停等待验证期间违规发送了点击: before=%d after=%d", captcha_clicks_before, mobile_clicks_before)
+	}
+}
+
+// Test_quick_login_fsm_uipi_degradation 覆盖：目标提权而本软件未提权 → 不发任何输入、记录诊断并降级等待。
+func Test_quick_login_fsm_uipi_degradation(t *testing.T) {
+	p := new_fake_quick_login_platform()
+	p.window.self_elevated = false
+	p.window.target_elevated = true
+	p.window.elevation_known = true
+	p.window.elevation_probe_code = "open_token_denied"
+
+	var diags []map[string]any
+	saw_uipi := false
+	target, _ := find_quick_login_server("hn10")
+	fsm := new_quick_login_fsm(4, p, target, fast_test_timeouts(), func(st quick_login_status) {
+		if st.Stage == ql_stage_degraded_uipi {
+			saw_uipi = true
+			// 模拟用户手动完成登录后游戏大厅拉起
+			time.AfterFunc(20*time.Millisecond, func() {
+				p.mu.Lock()
+				p.league_running = true
+				p.mu.Unlock()
+			})
+		}
+	}, func(ev map[string]any) {
+		diags = append(diags, ev)
+	})
+
+	secret := &quick_login_secret_bytes{account: []byte(test_fake_qq_account), password: []byte(test_fake_qq_password)}
+	st := fsm.run(context.Background(), secret)
+	if !saw_uipi {
+		t.Fatal("未进入 UIPI 降级状态")
+	}
+	if len(p.clicks) != 0 || p.account_type_cnt != 0 || p.password_type_cnt != 0 {
+		t.Fatalf("UIPI 不匹配时严禁发送任何键鼠输入: clicks=%d acct=%d pwd=%d", len(p.clicks), p.account_type_cnt, p.password_type_cnt)
+	}
+	if !st.Success || st.Stage != ql_stage_done {
+		t.Fatalf("用户手动登录后未正常退场: %+v", st)
+	}
+	raw, _ := json.Marshal(diags)
+	if !strings.Contains(string(raw), `"elevated_mismatch":true`) || !strings.Contains(string(raw), ql_degrade_uipi_mismatch) {
+		t.Fatalf("UIPI 诊断记录缺失: %s", raw)
+	}
+}
+
+// Test_quick_login_fsm_password_blocked_degrades_without_retry_then_picks_server 覆盖：
+// 密码框 SendInput 被拦截（截图验证仍空）→ 不重试、置顶提示手动输密 → 用户登录后自动接管选大区！
+func Test_quick_login_fsm_password_blocked_degrades_without_retry_then_picks_server(t *testing.T) {
+	p := new_fake_quick_login_platform()
+	screen := "credentials"
+	// on_type 故意不绘制任何掩码圆点，模拟腾讯安全控件拦截 SendInput
+	p.ocr_handler = func(region quick_login_rect) (string, []quick_login_ocr_word, error) {
+		p.mu.Lock()
+		cur := screen
+		p.mu.Unlock()
+		switch cur {
+		case "credentials":
+			if region.x > 900 {
+				return "QQ帐号 QQ密码 进入游戏", []quick_login_ocr_word{
+					{text: "QQ帐号", rect: quick_login_rect{x: 1045, y: 300, w: 60, h: 18}},
+					{text: "QQ密码", rect: quick_login_rect{x: 1045, y: 365, w: 60, h: 18}},
+					{text: "进入游戏", rect: quick_login_rect{x: 1100, y: 585, w: 80, h: 30}},
+				}, nil
+			}
+		case "server":
+			return "黑色玫瑰 确认选择 服务器列表", []quick_login_ocr_word{
+				{text: "黑色玫瑰", rect: quick_login_rect{x: 820, y: 500, w: 120, h: 36}},
+				{text: "确认选择", rect: quick_login_rect{x: 860, y: 635, w: 100, h: 32}},
+				{text: "服务器列表", rect: quick_login_rect{x: 1120, y: 705, w: 96, h: 26}},
+			}, nil
+		}
+		return "", nil, nil
+	}
+	p.on_click = func(fp *fake_quick_login_platform, x, y int) {
+		fp.mu.Lock()
+		defer fp.mu.Unlock()
+		if screen == "server" && x >= 850 && y >= 625 {
+			fp.league_running = true
+		}
+	}
+
+	saw_manual_pwd := false
+	target, _ := find_quick_login_server("hn10")
+	fsm := new_quick_login_fsm(5, p, target, fast_test_timeouts(), func(st quick_login_status) {
+		if st.Stage == ql_stage_paused_manual_pwd {
+			saw_manual_pwd = true
+			if st.DegradedReason != ql_degrade_password_blocked {
+				t.Errorf("降级原因错误: %q", st.DegradedReason)
+			}
+			// 模拟用户手动输入密码并登录后进入大区页
+			time.AfterFunc(20*time.Millisecond, func() {
+				p.mu.Lock()
+				screen = "server"
+				p.mu.Unlock()
+			})
+		}
+	}, nil)
+
+	secret := &quick_login_secret_bytes{account: []byte(test_fake_qq_account), password: []byte(test_fake_qq_password)}
+	st := fsm.run(context.Background(), secret)
+	if !saw_manual_pwd {
+		t.Fatal("密码框为空时未降级到手动输入密码态")
+	}
+	if p.password_type_cnt != 1 {
+		t.Fatalf("密码输入失败后严禁重试，实际尝试次数 = %d", p.password_type_cnt)
+	}
+	if !st.Success || st.Stage != ql_stage_done {
+		t.Fatalf("用户手动输密登录后未自动接管选区完成: %+v", st)
+	}
+}
+
+// Test_quick_login_fsm_pc_qq_fast_path 覆盖：本机 PC QQ 在线且列表命中目标账号时免密一键登录。
+func Test_quick_login_fsm_pc_qq_fast_path(t *testing.T) {
+	p := new_fake_quick_login_platform()
+	p.pc_qq_running = true
+	screen := "credentials"
+
+	p.ocr_handler = func(region quick_login_rect) (string, []quick_login_ocr_word, error) {
+		p.mu.Lock()
+		cur := screen
+		p.mu.Unlock()
+		switch cur {
+		case "credentials":
+			if region.x > 900 {
+				return "QQ帐号 QQ密码 进入游戏 切换至快速登录", []quick_login_ocr_word{
+					{text: "切换至快速登录", rect: quick_login_rect{x: 1090, y: 640, w: 110, h: 24}},
+				}, nil
+			}
+		case "pc_qq_list":
+			if region.x > 900 {
+				return "快速登录 切换至帐号密码登录 " + test_fake_qq_account, []quick_login_ocr_word{
+					{text: test_fake_qq_account, rect: quick_login_rect{x: 1100, y: 460, w: 96, h: 24}},
+					{text: "切换至帐号密码登录", rect: quick_login_rect{x: 1090, y: 640, w: 120, h: 24}},
+				}, nil
+			}
+		case "server":
+			return "黑色玫瑰 确认选择 服务器列表", []quick_login_ocr_word{
+				{text: "黑色玫瑰", rect: quick_login_rect{x: 820, y: 500, w: 120, h: 36}},
+				{text: "确认选择", rect: quick_login_rect{x: 860, y: 635, w: 100, h: 32}},
+				{text: "服务器列表", rect: quick_login_rect{x: 1120, y: 705, w: 96, h: 26}},
+			}, nil
+		}
+		return "", nil, nil
+	}
+	p.on_click = func(fp *fake_quick_login_platform, x, y int) {
+		fp.mu.Lock()
+		defer fp.mu.Unlock()
+		switch screen {
+		case "credentials":
+			if y >= 630 && y <= 670 {
+				screen = "pc_qq_list"
+			}
+		case "pc_qq_list":
+			if y >= 450 && y <= 490 {
+				screen = "server"
+			}
+		case "server":
+			if x >= 850 && y >= 625 {
+				fp.league_running = true
+			}
+		}
+	}
+
+	target, _ := find_quick_login_server("hn10")
+	fsm := new_quick_login_fsm(6, p, target, fast_test_timeouts(), nil, nil)
+	secret := &quick_login_secret_bytes{account: []byte(test_fake_qq_account), password: []byte(test_fake_qq_password)}
+	st := fsm.run(context.Background(), secret)
+	if !st.Success || st.Stage != ql_stage_done {
+		t.Fatalf("PC QQ 快速登录路径失败: %+v", st)
+	}
+	if p.password_type_cnt != 0 {
+		t.Fatalf("PC QQ 免密命中后不应再输入密码: %d", p.password_type_cnt)
+	}
+}
+
+// Test_quick_login_fsm_timeout_and_cancel 覆盖：窗口/步骤超时降级与用户主动取消。
+func Test_quick_login_fsm_timeout_and_cancel(t *testing.T) {
+	// 1. 窗口等待超时降级（显式收紧窗口等待超时至 80ms 以快速触发）
+	p1 := new_fake_quick_login_platform()
+	p1.window.found = false
+	target, _ := find_quick_login_server("hn10")
+	short_timeouts := fast_test_timeouts()
+	short_timeouts.launch_window_timeout = 80 * time.Millisecond
+	short_timeouts.step_timeout = 150 * time.Millisecond
+	fsm1 := new_quick_login_fsm(7, p1, target, short_timeouts, nil, nil)
+	st1 := fsm1.run(context.Background(), &quick_login_secret_bytes{account: []byte(test_fake_qq_account), password: []byte(test_fake_qq_password)})
+	if st1.Stage != ql_stage_degraded_manual || st1.DegradedReason != ql_degrade_window_timeout || len(p1.clicks) != 0 {
+		t.Fatalf("窗口超时降级异常: st=%+v clicks=%d", st1, len(p1.clicks))
+	}
+
+	// 2. 暂停中用户取消
+	p2 := new_fake_quick_login_platform()
+	paint_rect_frame(&p2.frame, tcls_roi_white_modal_full.to_client_rect(1280, 800), 255, 255, 255)
+	p2.ocr_handler = func(_ quick_login_rect) (string, []quick_login_ocr_word, error) {
+		return "手机QQ一键认证", nil, nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	fsm2 := new_quick_login_fsm(8, p2, target, fast_test_timeouts(), func(st quick_login_status) {
+		if st.Stage == ql_stage_paused_mobile_auth {
+			cancel()
+		}
+	}, nil)
+	st2 := fsm2.run(ctx, &quick_login_secret_bytes{account: []byte(test_fake_qq_account), password: []byte(test_fake_qq_password)})
+	if st2.Stage != ql_stage_cancelled || st2.Active || !st2.Finished {
+		t.Fatalf("用户取消状态异常: %+v", st2)
+	}
+
+	// 3. 认证错误（密码错误）立刻停止，绝不重试
+	p3 := new_fake_quick_login_platform()
+	p3.ocr_handler = func(_ quick_login_rect) (string, []quick_login_ocr_word, error) {
+		return "您输入的帐号或密码不正确", nil, nil
+	}
+	fsm3 := new_quick_login_fsm(9, p3, target, fast_test_timeouts(), nil, nil)
+	st3 := fsm3.run(context.Background(), &quick_login_secret_bytes{account: []byte(test_fake_qq_account), password: []byte(test_fake_qq_password)})
+	if st3.Stage != ql_stage_failed_auth || st3.DegradedReason != ql_degrade_auth_rejected || p3.password_type_cnt != 0 {
+		t.Fatalf("认证错误未立即停止: st=%+v pwd_cnt=%d", st3, p3.password_type_cnt)
+	}
+
+	// 4. 服务器列表里找不到目标大区时停在当前步并降级提示，不乱点
+	p4 := new_fake_quick_login_platform()
+	screen4 := "wheel"
+	p4.ocr_handler = func(_ quick_login_rect) (string, []quick_login_ocr_word, error) {
+		p4.mu.Lock()
+		cur := screen4
+		p4.mu.Unlock()
+		if cur == "wheel" {
+			return "艾欧尼亚 确认选择 服务器列表", []quick_login_ocr_word{
+				{text: "艾欧尼亚", rect: quick_login_rect{x: 820, y: 500, w: 120, h: 36}},
+				{text: "服务器列表", rect: quick_login_rect{x: 1120, y: 705, w: 96, h: 26}},
+			}, nil
+		}
+		return "电信 艾欧尼亚 祖安", []quick_login_ocr_word{
+			{text: "艾欧尼亚", rect: quick_login_rect{x: 200, y: 260, w: 90, h: 26}},
+		}, nil
+	}
+	p4.on_click = func(fp *fake_quick_login_platform, x, y int) {
+		fp.mu.Lock()
+		if screen4 == "wheel" && x >= 1100 && y >= 690 {
+			screen4 = "list"
+		}
+		fp.mu.Unlock()
+	}
+	target4, _ := find_quick_login_server("bg2") // 峡谷之巅
+	fsm4 := new_quick_login_fsm(10, p4, target4, short_timeouts, nil, nil)
+	st4 := fsm4.run(context.Background(), &quick_login_secret_bytes{account: []byte(test_fake_qq_account), password: []byte(test_fake_qq_password)})
+	if st4.Stage != ql_stage_degraded_manual || st4.DegradedReason != ql_degrade_server_not_found {
+		t.Fatalf("大区未找到未正确降级: %+v", st4)
+	}
+
+	// 5. OCR 组件不可用时降级提示手动登录，不盲点
+	p5 := new_fake_quick_login_platform()
+	p5.ocr_ok = false
+	fsm5 := new_quick_login_fsm(11, p5, target, fast_test_timeouts(), nil, nil)
+	st5 := fsm5.run(context.Background(), &quick_login_secret_bytes{account: []byte(test_fake_qq_account), password: []byte(test_fake_qq_password)})
+	if st5.Stage != ql_stage_degraded_manual || st5.DegradedReason != ql_degrade_ocr_unavailable || len(p5.clicks) != 0 {
+		t.Fatalf("OCR 不可用未安全降级: st=%+v clicks=%d", st5, len(p5.clicks))
+	}
+}
+
+// Test_quick_login_http_api_and_manual_optout_and_privacy 覆盖：HTTP 接口鉴权、脱敏、自己登录不干预与隐私声明一致性。
+func Test_quick_login_http_api_and_manual_optout_and_privacy(t *testing.T) {
+	store := &localStore{root: t.TempDir()}
+	a := &app{storage: store, token: "test-token"}
+
+	// 1. 选择「自己登录」后调用 /api/quick-login/start 必须被拒绝（不干预）
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/quick-login/config", strings.NewReader(`{"mode":"manual"}`))
+	a.handle_quick_login_config(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("save manual status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	rec = httptest.NewRecorder()
+	a.handle_quick_login_start(rec, httptest.NewRequest(http.MethodPost, "/api/quick-login/start", strings.NewReader(`{}`)))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("自己登录模式下 start 应返回 400，实际 %d", rec.Code)
+	}
+
+	// 2. /api/quick-login/start 严禁接收密码等未知字段
+	rec = httptest.NewRecorder()
+	a.handle_quick_login_start(rec, httptest.NewRequest(http.MethodPost, "/api/quick-login/start", strings.NewReader(`{"password":"leak"}`)))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("start 未知字段应返回 400，实际 %d", rec.Code)
+	}
+
+	// 3. 保存配置后 GET /api/quick-login/config 只返回脱敏信息，DELETE 彻底清除
+	save_body := `{"mode":"auto","account":"` + test_fake_qq_account + `","password":"` + test_fake_qq_password + `","target_server_id":"hn10"}`
+	rec = httptest.NewRecorder()
+	a.handle_quick_login_config(rec, httptest.NewRequest(http.MethodPost, "/api/quick-login/config", strings.NewReader(save_body)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("save auto status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), test_fake_qq_account) || strings.Contains(rec.Body.String(), test_fake_qq_password) {
+		t.Fatalf("POST config 响应泄露明文: %s", rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	a.handle_quick_login_config(rec, httptest.NewRequest(http.MethodGet, "/api/quick-login/config", nil))
+	if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), test_fake_qq_account) || strings.Contains(rec.Body.String(), test_fake_qq_password) {
+		t.Fatalf("GET config 异常或泄露明文: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 4. DELETE 清除凭据
+	rec = httptest.NewRecorder()
+	a.handle_quick_login_credentials(rec, httptest.NewRequest(http.MethodDelete, "/api/quick-login/credentials", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("DELETE credentials status=%d", rec.Code)
+	}
+	var after_del quick_login_public_config
+	if err := json.Unmarshal(rec.Body.Bytes(), &after_del); err != nil || after_del.HasCredential || after_del.Enabled {
+		t.Fatalf("清除后响应异常: %+v err=%v", after_del, err)
+	}
+
+	// 5. /api/privacy 必须同步声明快捷登录本地 DPAPI 加密与「自己登录」不落盘边界
+	rec = httptest.NewRecorder()
+	a.handlePrivacy(rec, httptest.NewRequest(http.MethodGet, "/api/privacy", nil))
+	privacy_body := rec.Body.String()
+	for _, want := range []string{"quick-login-cred.dat", "DPAPI", "自己登录", "清零内存"} {
+		if !strings.Contains(privacy_body, want) {
+			t.Fatalf("/api/privacy 缺少快捷登录声明关键词 %q", want)
+		}
+	}
+}
