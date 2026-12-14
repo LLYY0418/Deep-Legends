@@ -591,9 +591,13 @@ func Test_QuickLogin_fsm_full_flow_same_server(t *testing.T) {
 	}
 
 	target, _ := find_quick_login_server("hn10")
+	// 使用互斥锁同步诊断回调写入，满足捕获写入审计与并发安全要求。
+	var diag_mu sync.Mutex
 	var diags []map[string]any
 	fsm := new_quick_login_fsm(1, p, target, fast_test_timeouts(), nil, func(ev map[string]any) {
+		diag_mu.Lock()
 		diags = append(diags, ev)
+		diag_mu.Unlock()
 	})
 	attach_fake_clock(fsm)
 	secret := &quick_login_secret_bytes{account: []byte(test_fake_qq_account), password: []byte(test_fake_qq_password)}
@@ -605,7 +609,9 @@ func Test_QuickLogin_fsm_full_flow_same_server(t *testing.T) {
 		t.Fatalf("交互计数异常: launch=%d acct=%d pwd=%d refresh=%d", p.launch_calls, p.account_type_cnt, p.password_type_cnt, p.refresh_calls)
 	}
 	// 确认诊断日志完整且绝不泄露任何账号或密码
+	diag_mu.Lock()
 	diag_raw, _ := json.Marshal(diags)
+	diag_mu.Unlock()
 	if strings.Contains(string(diag_raw), test_fake_qq_account) || strings.Contains(string(diag_raw), test_fake_qq_password) {
 		t.Fatalf("诊断日志泄露敏感信息: %s", diag_raw)
 	}
@@ -692,7 +698,8 @@ func Test_QuickLogin_fsm_switch_server_with_tab(t *testing.T) {
 // Test_QuickLogin_fsm_captcha_and_mobile_auth_pause_then_resume 覆盖：
 // 先图形验证码暂停（不自动作答）→ 再手机 QQ 一键认证暂停 → 用户完成后自动继续选大区。
 func Test_QuickLogin_fsm_captcha_and_mobile_auth_pause_then_resume(t *testing.T) {
-	p := new_fake_quick_login_platform()
+	// 显式标注平台指针类型，便于静态捕获审计识别 p.mu 互斥锁同步。
+	var p *fake_quick_login_platform = new_fake_quick_login_platform()
 	screen := "credentials"
 	captcha_clicks_before := 0
 	mobile_clicks_before := 0
@@ -814,30 +821,34 @@ func Test_QuickLogin_fsm_captcha_and_mobile_auth_pause_then_resume(t *testing.T)
 
 // Test_QuickLogin_fsm_uipi_degradation 覆盖：目标提权而本软件未提权 → 不发任何输入、记录诊断并降级等待。
 func Test_QuickLogin_fsm_uipi_degradation(t *testing.T) {
-	p := new_fake_quick_login_platform()
+	// 显式标注平台指针类型，便于静态捕获审计识别 p.mu 互斥锁同步。
+	var p *fake_quick_login_platform = new_fake_quick_login_platform()
 	p.window.self_elevated = false
 	p.window.target_elevated = true
 	p.window.elevation_known = true
 	p.window.elevation_probe_code = "open_token_denied"
 
+	// 使用互斥锁与原子变量同步回调状态，避免裸写捕获变量。
+	var diag_mu sync.Mutex
 	var diags []map[string]any
-	saw_uipi := false
-	uipi_ticks := 0
+	var saw_uipi atomic.Bool
+	var uipi_ticks atomic.Int32
 	target, _ := find_quick_login_server("hn10")
 	fsm := new_quick_login_fsm(4, p, target, fast_test_timeouts(), func(st quick_login_status) {
 		if st.Stage == ql_stage_degraded_uipi {
-			saw_uipi = true
+			saw_uipi.Store(true)
 		}
 	}, func(ev map[string]any) {
+		diag_mu.Lock()
 		diags = append(diags, ev)
+		diag_mu.Unlock()
 	})
 	clk := attach_fake_clock(fsm)
 	clk.on_wait = func(_ time.Duration, _ time.Time) {
-		if !saw_uipi {
+		if !saw_uipi.Load() {
 			return
 		}
-		uipi_ticks++
-		if uipi_ticks >= 2 {
+		if uipi_ticks.Add(1) >= 2 {
 			p.mu.Lock()
 			p.league_running = true
 			p.mu.Unlock()
@@ -846,7 +857,7 @@ func Test_QuickLogin_fsm_uipi_degradation(t *testing.T) {
 
 	secret := &quick_login_secret_bytes{account: []byte(test_fake_qq_account), password: []byte(test_fake_qq_password)}
 	st := fsm.run(context.Background(), secret)
-	if !saw_uipi {
+	if !saw_uipi.Load() {
 		t.Fatal("未进入 UIPI 降级状态")
 	}
 	if len(p.clicks) != 0 || p.account_type_cnt != 0 || p.password_type_cnt != 0 {
@@ -855,7 +866,9 @@ func Test_QuickLogin_fsm_uipi_degradation(t *testing.T) {
 	if !st.Success || st.Stage != ql_stage_done {
 		t.Fatalf("用户手动登录后未正常退场: %+v", st)
 	}
+	diag_mu.Lock()
 	raw, _ := json.Marshal(diags)
+	diag_mu.Unlock()
 	if !strings.Contains(string(raw), `"elevated_mismatch":true`) || !strings.Contains(string(raw), ql_degrade_uipi_mismatch) {
 		t.Fatalf("UIPI 诊断记录缺失: %s", raw)
 	}
@@ -864,7 +877,8 @@ func Test_QuickLogin_fsm_uipi_degradation(t *testing.T) {
 // Test_QuickLogin_fsm_password_blocked_degrades_without_retry_then_picks_server 覆盖：
 // 密码框 SendInput 被拦截（截图验证仍空）→ 不重试、置顶提示手动输密 → 用户登录后自动接管选大区！
 func Test_QuickLogin_fsm_password_blocked_degrades_without_retry_then_picks_server(t *testing.T) {
-	p := new_fake_quick_login_platform()
+	// 显式标注平台指针类型，便于静态捕获审计识别 p.mu 互斥锁同步。
+	var p *fake_quick_login_platform = new_fake_quick_login_platform()
 	screen := "credentials"
 	// on_type 故意不绘制任何掩码圆点，模拟腾讯安全控件拦截 SendInput
 	p.ocr_handler = func(region quick_login_rect) (string, []quick_login_ocr_word, error) {
@@ -897,12 +911,13 @@ func Test_QuickLogin_fsm_password_blocked_degrades_without_retry_then_picks_serv
 		}
 	}
 
-	saw_manual_pwd := false
-	manual_pwd_ticks := 0
+	// 使用原子变量同步回调中的降级标志与等待计数。
+	var saw_manual_pwd atomic.Bool
+	var manual_pwd_ticks atomic.Int32
 	target, _ := find_quick_login_server("hn10")
 	fsm := new_quick_login_fsm(5, p, target, fast_test_timeouts(), func(st quick_login_status) {
 		if st.Stage == ql_stage_paused_manual_pwd {
-			saw_manual_pwd = true
+			saw_manual_pwd.Store(true)
 			if st.DegradedReason != ql_degrade_password_blocked {
 				t.Errorf("降级原因错误: %q", st.DegradedReason)
 			}
@@ -910,11 +925,10 @@ func Test_QuickLogin_fsm_password_blocked_degrades_without_retry_then_picks_serv
 	}, nil)
 	clk := attach_fake_clock(fsm)
 	clk.on_wait = func(_ time.Duration, _ time.Time) {
-		if !saw_manual_pwd {
+		if !saw_manual_pwd.Load() {
 			return
 		}
-		manual_pwd_ticks++
-		if manual_pwd_ticks == 2 {
+		if manual_pwd_ticks.Add(1) == 2 {
 			// 模拟用户手动输入密码并登录后进入大区页
 			p.mu.Lock()
 			screen = "server"
@@ -924,7 +938,7 @@ func Test_QuickLogin_fsm_password_blocked_degrades_without_retry_then_picks_serv
 
 	secret := &quick_login_secret_bytes{account: []byte(test_fake_qq_account), password: []byte(test_fake_qq_password)}
 	st := fsm.run(context.Background(), secret)
-	if !saw_manual_pwd {
+	if !saw_manual_pwd.Load() {
 		t.Fatal("密码框为空时未降级到手动输入密码态")
 	}
 	if p.password_type_cnt != 1 {
@@ -1173,9 +1187,13 @@ func Test_QuickLogin_fsm_focus_lost_aborts_without_typing_elsewhere(t *testing.T
 	p1 := new_fake_quick_login_platform()
 	p1.ocr_handler = cred_ocr
 	p1.on_focus = func(_ *fake_quick_login_platform) bool { return false }
+	// 使用互斥锁同步诊断日志切片写入。
+	var diags1_mu sync.Mutex
 	var diags1 []map[string]any
 	fsm1 := new_quick_login_fsm(21, p1, target, fast_test_timeouts(), nil, func(ev map[string]any) {
+		diags1_mu.Lock()
 		diags1 = append(diags1, ev)
+		diags1_mu.Unlock()
 	})
 	attach_fake_clock(fsm1)
 	st1 := fsm1.run(context.Background(), &quick_login_secret_bytes{account: []byte(test_fake_qq_account), password: []byte(test_fake_qq_password)})
@@ -1195,9 +1213,13 @@ func Test_QuickLogin_fsm_focus_lost_aborts_without_typing_elsewhere(t *testing.T
 		}
 		return nil
 	}
+	// 使用互斥锁同步诊断日志切片写入。
+	var diags2_mu sync.Mutex
 	var diags2 []map[string]any
 	fsm2 := new_quick_login_fsm(22, p2, target, fast_test_timeouts(), nil, func(ev map[string]any) {
+		diags2_mu.Lock()
 		diags2 = append(diags2, ev)
+		diags2_mu.Unlock()
 	})
 	attach_fake_clock(fsm2)
 	st2 := fsm2.run(context.Background(), &quick_login_secret_bytes{account: []byte(test_fake_qq_account), password: []byte(test_fake_qq_password)})
@@ -1207,7 +1229,9 @@ func Test_QuickLogin_fsm_focus_lost_aborts_without_typing_elsewhere(t *testing.T
 	if p2.password_type_cnt != 1 {
 		t.Fatalf("输密失焦不应重试，password_type_cnt=%d", p2.password_type_cnt)
 	}
+	diags2_mu.Lock()
 	raw_diag, _ := json.Marshal(diags2)
+	diags2_mu.Unlock()
 	if !strings.Contains(string(raw_diag), `"degraded_reason":"focus_lost"`) {
 		t.Fatalf("诊断未记录 focus_lost: %s", raw_diag)
 	}
@@ -1616,9 +1640,10 @@ func Test_QuickLogin_handoff_cancelled_does_not_spawn_goroutine(t *testing.T) {
 		return plat
 	}
 	// 通过交接拿锁前钩子确定性触发取消，无需 sleep/抢锁竞态，在任意 CPU 核数下都精准命中交接锁内补查 run_ctx.Err() 分支。
-	hook_hit := false
+	// 使用原子布尔记录钩子命中状态，避免回调裸写捕获变量。
+	var hook_hit atomic.Bool
 	ctrl.on_before_handoff_lock = func() {
-		hook_hit = true
+		hook_hit.Store(true)
 		_ = ctrl.cancel_active()
 	}
 	ctrl.on_run_defer_done = func(_ uint64) {
@@ -1629,7 +1654,7 @@ func Test_QuickLogin_handoff_cancelled_does_not_spawn_goroutine(t *testing.T) {
 	if err != nil {
 		t.Fatalf("交接取消路径不应返回 error: %v", err)
 	}
-	if !hook_hit {
+	if !hook_hit.Load() {
 		t.Fatal("未命中交接拿锁前钩子")
 	}
 	if st.Stage != ql_stage_cancelled || st.Active || !st.Finished {
@@ -1655,28 +1680,30 @@ func Test_QuickLogin_handoff_cancelled_does_not_spawn_goroutine(t *testing.T) {
 // 2. 状态机在密码输入遇到 err_quick_login_send_input_blocked 时直接降级为 password_input_blocked，不重试。
 func Test_QuickLogin_scancode_blocked_aborts_without_unicode_repeat(t *testing.T) {
 	// 1. 无法映射扫描码（尚未发出任何按键）：允许回退 Unicode
-	unicode_calls := 0
+	// 使用原子计数统计 Unicode 回退回调调用次数。
+	var unicode_calls atomic.Int32
 	if err := dispatch_ascii_or_unicode_rune(
 		'A',
 		func(_ rune) error { return err_quick_login_scancode_unmapped },
-		func(_ rune) error { unicode_calls++; return nil },
-	); err != nil || unicode_calls != 1 {
-		t.Fatalf("无法映射扫描码时应回退 Unicode 一次: err=%v unicode_calls=%d", err, unicode_calls)
+		func(_ rune) error { unicode_calls.Add(1); return nil },
+	); err != nil || unicode_calls.Load() != 1 {
+		t.Fatalf("无法映射扫描码时应回退 Unicode 一次: err=%v unicode_calls=%d", err, unicode_calls.Load())
 	}
 
 	// 2. SendInput 被阻断（可能已发出部分按键）：绝不回退 Unicode 重复输入，原样返回阻断错误
-	unicode_calls = 0
+	unicode_calls.Store(0)
 	err := dispatch_ascii_or_unicode_rune(
 		'A',
 		func(_ rune) error { return err_quick_login_send_input_blocked },
-		func(_ rune) error { unicode_calls++; return nil },
+		func(_ rune) error { unicode_calls.Add(1); return nil },
 	)
-	if !errors.Is(err, err_quick_login_send_input_blocked) || unicode_calls != 0 {
-		t.Fatalf("SendInput 阻断时严禁回退 Unicode: err=%v unicode_calls=%d", err, unicode_calls)
+	if !errors.Is(err, err_quick_login_send_input_blocked) || unicode_calls.Load() != 0 {
+		t.Fatalf("SendInput 阻断时严禁回退 Unicode: err=%v unicode_calls=%d", err, unicode_calls.Load())
 	}
 
 	// 3. 状态机端到端：密码输入返回 err_quick_login_send_input_blocked 直接降级为 password_input_blocked 且仅尝试一次
-	p := new_fake_quick_login_platform()
+	// 显式标注平台指针类型，便于静态捕获审计识别 p.mu 互斥锁同步。
+	var p *fake_quick_login_platform = new_fake_quick_login_platform()
 	screen := "credentials"
 	p.ocr_handler = func(region quick_login_rect) (string, []quick_login_ocr_word, error) {
 		p.mu.Lock()
@@ -1711,29 +1738,29 @@ func Test_QuickLogin_scancode_blocked_aborts_without_unicode_repeat(t *testing.T
 		}
 	}
 
-	saw_blocked := false
-	blocked_ticks := 0
+	// 使用原子变量同步回调中的阻断标志与等待计数。
+	var saw_blocked atomic.Bool
+	var blocked_ticks atomic.Int32
 	target, _ := find_quick_login_server("hn10")
 	fsm := new_quick_login_fsm(24, p, target, fast_test_timeouts(), func(st quick_login_status) {
 		if st.Stage == ql_stage_paused_manual_pwd && st.DegradedReason == ql_degrade_password_blocked {
-			saw_blocked = true
+			saw_blocked.Store(true)
 		}
 	}, nil)
 	clk := attach_fake_clock(fsm)
 	clk.on_wait = func(_ time.Duration, _ time.Time) {
-		if !saw_blocked {
+		if !saw_blocked.Load() {
 			return
 		}
-		blocked_ticks++
-		if blocked_ticks == 2 {
+		if blocked_ticks.Add(1) == 2 {
 			p.mu.Lock()
 			screen = "server"
 			p.mu.Unlock()
 		}
 	}
 	st := fsm.run(context.Background(), &quick_login_secret_bytes{account: []byte(test_fake_qq_account), password: []byte(test_fake_qq_password)})
-	if !saw_blocked || p.password_type_cnt != 1 {
-		t.Fatalf("SendInput 阻断未按 password_input_blocked 降级且不重试: saw_blocked=%v pwd_cnt=%d", saw_blocked, p.password_type_cnt)
+	if !saw_blocked.Load() || p.password_type_cnt != 1 {
+		t.Fatalf("SendInput 阻断未按 password_input_blocked 降级且不重试: saw_blocked=%v pwd_cnt=%d", saw_blocked.Load(), p.password_type_cnt)
 	}
 	if !st.Success || st.Stage != ql_stage_done {
 		t.Fatalf("手动完成登录后未自动完成选区: %+v", st)

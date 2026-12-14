@@ -103,6 +103,8 @@ func (c *r329T59ScriptedCapturer) Capture(geom *MayhemGeometryTable) (MayhemCapt
 		onStep(stepIdx, step)
 	}
 
+	// 使用局部互斥锁同步截屏回调中的区域与耗时记录，避免在已持有 c.mu 时重入。
+	var capture_mu sync.Mutex
 	var seenBands []image.Rectangle
 	var totalCapMs float64
 	res := c.backend.captureWithOpsResult(
@@ -111,32 +113,40 @@ func (c *r329T59ScriptedCapturer) Capture(geom *MayhemGeometryTable) (MayhemCapt
 		hint,
 		geom,
 		func(band image.Rectangle, useProbeDIB bool) (MayhemPixelView, bool) {
+			capture_mu.Lock()
 			seenBands = append(seenBands, band)
 			if useProbeDIB {
 				totalCapMs += step.probeCapMs
 			} else {
 				totalCapMs += step.fullCapMs
 			}
+			capture_mu.Unlock()
 			return r329CropViewToBand(step.view, band)
 		},
 		func(band image.Rectangle, _ bool) (MayhemPixelView, bool) {
+			capture_mu.Lock()
 			seenBands = append(seenBands, band)
 			totalCapMs += step.fullCapMs
+			capture_mu.Unlock()
 			return r329CropViewToBand(step.view, band)
 		},
 	)
+	capture_mu.Lock()
+	bands_copy := append([]image.Rectangle(nil), seenBands...)
+	cap_ms := totalCapMs
+	capture_mu.Unlock()
 	c.logs = append(c.logs, r329T59CaptureLog{
 		hint:           hint,
-		bands:          append([]image.Rectangle(nil), seenBands...),
+		bands:          bands_copy,
 		probeSkipped:   res.probeSkipped,
 		probeHit:       res.probeHit,
 		probeCardCount: res.probeCardCount,
-		captureMs:      totalCapMs,
+		captureMs:      cap_ms,
 	})
 	c.mu.Unlock()
 
-	if adv != nil && totalCapMs > 0 {
-		adv(time.Duration(totalCapMs * float64(time.Millisecond)))
+	if adv != nil && cap_ms > 0 {
+		adv(time.Duration(cap_ms * float64(time.Millisecond)))
 	}
 
 	return MayhemCapturedFrame{
@@ -144,7 +154,7 @@ func (c *r329T59ScriptedCapturer) Capture(geom *MayhemGeometryTable) (MayhemCapt
 		GameRect:       rect,
 		DPIScale:       1.75,
 		WindowMode:     MayhemWindowModeBorderless,
-		CaptureMs:      totalCapMs,
+		CaptureMs:      cap_ms,
 		CaptureEngine:  res.usedEngine,
 		WindowFound:    true,
 		Foreground:     true,
@@ -470,11 +480,15 @@ func TestR329T59Probe3CardVs4CardBandWidthAndSingleBitBlt(t *testing.T) {
 			t.Fatalf("3-card %s probe candidate=%d, want 3", rarity, got)
 		}
 		var state mayhemCaptureBackendState
+		// 使用互斥锁同步截屏回调中记录的 band 切片。
+		var bands_mu sync.Mutex
 		var bands []image.Rectangle
 		res := state.captureWithOpsResult(
 			rc, false, mayhemCaptureHint{Phase: MayhemPhaseIdle}, nil,
 			func(band image.Rectangle, _ bool) (MayhemPixelView, bool) {
+				bands_mu.Lock()
 				bands = append(bands, band)
+				bands_mu.Unlock()
 				return r329CropViewToBand(full3, band)
 			},
 			func(image.Rectangle, bool) (MayhemPixelView, bool) { return MayhemPixelView{}, false },
@@ -482,8 +496,11 @@ func TestR329T59Probe3CardVs4CardBandWidthAndSingleBitBlt(t *testing.T) {
 		if !res.captured || res.probeSkipped || !res.probeHit || res.probeCardCount != 3 {
 			t.Fatalf("3-card %s upgrade result mismatch: %+v", rarity, res)
 		}
-		if len(bands) != 2 || bands[0] != probeBand || bands[1] != band3 || res.view.Bounds != band3 {
-			t.Fatalf("3-card %s upgrade should capture band3 (area reduction), got bands=%v bounds=%v", rarity, bands, res.view.Bounds)
+		bands_mu.Lock()
+		got_bands := append([]image.Rectangle(nil), bands...)
+		bands_mu.Unlock()
+		if len(got_bands) != 2 || got_bands[0] != probeBand || got_bands[1] != band3 || res.view.Bounds != band3 {
+			t.Fatalf("3-card %s upgrade should capture band3 (area reduction), got bands=%v bounds=%v", rarity, got_bands, res.view.Bounds)
 		}
 	}
 
@@ -511,17 +528,24 @@ func TestR329T59Probe3CardVs4CardBandWidthAndSingleBitBlt(t *testing.T) {
 		t.Fatalf("4-card 3/4-hit probe candidate=%d, want 4 (no 4-card miss)", got)
 	}
 	var state4 mayhemCaptureBackendState
+	// 使用互斥锁同步 4 卡升级截屏回调记录。
+	var bands4_mu sync.Mutex
 	var bands4 []image.Rectangle
 	res4 := state4.captureWithOpsResult(
 		rc, false, mayhemCaptureHint{Phase: MayhemPhaseIdle}, nil,
 		func(band image.Rectangle, _ bool) (MayhemPixelView, bool) {
+			bands4_mu.Lock()
 			bands4 = append(bands4, band)
+			bands4_mu.Unlock()
 			return r329CropViewToBand(full4, band)
 		},
 		func(image.Rectangle, bool) (MayhemPixelView, bool) { return MayhemPixelView{}, false },
 	)
-	if !res4.captured || !res4.probeHit || res4.probeCardCount != 4 || len(bands4) != 2 || bands4[1] != unionBand {
-		t.Fatalf("4-card upgrade should capture unionBand, got res=%+v bands=%v", res4, bands4)
+	bands4_mu.Lock()
+	got_bands4 := append([]image.Rectangle(nil), bands4...)
+	bands4_mu.Unlock()
+	if !res4.captured || !res4.probeHit || res4.probeCardCount != 4 || len(got_bands4) != 2 || got_bands4[1] != unionBand {
+		t.Fatalf("4-card upgrade should capture unionBand, got res=%+v bands=%v", res4, got_bands4)
 	}
 
 	// 3. 热跟拍单次 BitBlt：ForceFullBand=true + CandidateCardCount=3 仅调用 1 次 BitBlt(band3)，同时准确回报顶带命中与消失。
@@ -532,29 +556,41 @@ func TestR329T59Probe3CardVs4CardBandWidthAndSingleBitBlt(t *testing.T) {
 	}
 	emptyBattle := NewMayhemPixelViewFromImage(emptyBattleImg, image.Point{})
 	var stateHot mayhemCaptureBackendState
+	// 使用互斥锁同步热跟拍截屏回调记录。
+	var hot_bands_mu sync.Mutex
 	var hotBands []image.Rectangle
 	resHotHit := stateHot.captureWithOpsResult(
 		rc, false, mayhemCaptureHint{Phase: MayhemPhaseIdle, ForceFullBand: true, CandidateCardCount: 3}, nil,
 		func(band image.Rectangle, _ bool) (MayhemPixelView, bool) {
+			hot_bands_mu.Lock()
 			hotBands = append(hotBands, band)
+			hot_bands_mu.Unlock()
 			return r329CropViewToBand(full3Gold, band)
 		},
 		func(image.Rectangle, bool) (MayhemPixelView, bool) { return MayhemPixelView{}, false },
 	)
-	if len(hotBands) != 1 || hotBands[0] != band3 || !resHotHit.probeHit || resHotHit.probeCardCount != 3 {
-		t.Fatalf("hot-follow card frame expected single band3 BitBlt + probeHit=true(3), got bands=%v hit=%v count=%d", hotBands, resHotHit.probeHit, resHotHit.probeCardCount)
-	}
+	hot_bands_mu.Lock()
+	got_hot_hit := append([]image.Rectangle(nil), hotBands...)
 	hotBands = nil
+	hot_bands_mu.Unlock()
+	if len(got_hot_hit) != 1 || got_hot_hit[0] != band3 || !resHotHit.probeHit || resHotHit.probeCardCount != 3 {
+		t.Fatalf("hot-follow card frame expected single band3 BitBlt + probeHit=true(3), got bands=%v hit=%v count=%d", got_hot_hit, resHotHit.probeHit, resHotHit.probeCardCount)
+	}
 	resHotMiss := stateHot.captureWithOpsResult(
 		rc, false, mayhemCaptureHint{Phase: MayhemPhaseIdle, ForceFullBand: true, CandidateCardCount: 3}, nil,
 		func(band image.Rectangle, _ bool) (MayhemPixelView, bool) {
+			hot_bands_mu.Lock()
 			hotBands = append(hotBands, band)
+			hot_bands_mu.Unlock()
 			return r329CropViewToBand(emptyBattle, band)
 		},
 		func(image.Rectangle, bool) (MayhemPixelView, bool) { return MayhemPixelView{}, false },
 	)
-	if len(hotBands) != 1 || hotBands[0] != band3 || resHotMiss.probeHit || resHotMiss.probeCardCount != 0 {
-		t.Fatalf("hot-follow empty frame expected single band3 BitBlt + probeHit=false, got bands=%v hit=%v count=%d", hotBands, resHotMiss.probeHit, resHotMiss.probeCardCount)
+	hot_bands_mu.Lock()
+	got_hot_miss := append([]image.Rectangle(nil), hotBands...)
+	hot_bands_mu.Unlock()
+	if len(got_hot_miss) != 1 || got_hot_miss[0] != band3 || resHotMiss.probeHit || resHotMiss.probeCardCount != 0 {
+		t.Fatalf("hot-follow empty frame expected single band3 BitBlt + probeHit=false, got bands=%v hit=%v count=%d", got_hot_miss, resHotMiss.probeHit, resHotMiss.probeCardCount)
 	}
 }
 
