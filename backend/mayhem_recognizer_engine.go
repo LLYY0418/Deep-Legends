@@ -160,6 +160,8 @@ type mayhemSlotTracker struct {
 	lockedIconIntUnit     [mayhemIconVecLen]float32
 	lockedIconGradUnit    [mayhemIconVecLen]float32
 	lockedTitleFP         MayhemTitleFingerprint
+	hasVerifiedTitleThumb bool // 稳态帧标题缩略图快筛缓存：已校验与 lockedTitleFP 一致的 16x8 标题缩略图
+	verifiedTitleThumb    [128]uint8
 	rerollDivergeStreak   int
 	lastShadowRetryAt     time.Time
 	hasShadowThumb        bool
@@ -228,8 +230,10 @@ func (tr *mayhemSlotTracker) applySlotLock(
 	}
 	if titleFP.Valid {
 		tr.lockedTitleFP = titleFP
+		tr.hasVerifiedTitleThumb = false
 	} else if tr.lastTitleFP.Valid && !tr.lockedTitleFP.Valid {
 		tr.lockedTitleFP = tr.lastTitleFP
+		tr.hasVerifiedTitleThumb = false
 	}
 }
 
@@ -237,6 +241,7 @@ func (tr *mayhemSlotTracker) clearSlotLock() {
 	tr.lockLevel = mayhemSlotLockNone
 	tr.lockedHasIcon = false
 	tr.lockedTitleFP = MayhemTitleFingerprint{}
+	tr.hasVerifiedTitleThumb = false
 	tr.rerollDivergeStreak = 0
 	tr.lastShadowRetryAt = time.Time{}
 	tr.hasShadowThumb = false
@@ -285,6 +290,7 @@ func (tr *mayhemSlotTracker) restoreLockFromSuspended(
 	} else if tr.lastTitleFP.Valid {
 		tr.lockedTitleFP = tr.lastTitleFP
 	}
+	tr.hasVerifiedTitleThumb = false
 }
 
 // iconZNCCAgainstLocked 计算当前帧图标与该槽锁定时外观的强度+梯度融合 ZNCC 相似度。
@@ -2209,13 +2215,21 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 				slotIconDiverged[i] = true
 			}
 			if !slotIconDiverged[i] && !tooltipBlk[i] && slotPassed[i] && curStable[i] && tr.lockedTitleFP.Valid {
-				fp := curFPs[i]
-				if !fp.Valid {
-					fp = ComputeMayhemTitleFingerprint(in.View, gate.Layout.Slots[i].TitleRect)
-					curFPs[i] = fp
-				}
-				if fp.Valid && MayhemTitleFingerprintDistance(tr.lockedTitleFP, fp) >= e.engineCfg.RerollTitleHamming {
-					slotTitleDiverged[i] = true
+				// 稳态帧快筛：若当前标题 16x8 缩略图与已校验一致的锁定标题缩略图均差 <= 1.0，跳过冗余全像素 dHash 计算。
+				if !(tr.hasVerifiedTitleThumb && curTitleOK[i] && thumbMAD128(&tr.verifiedTitleThumb, &curTitles[i]) <= 1.0) {
+					fp := curFPs[i]
+					if !fp.Valid {
+						fp = ComputeMayhemTitleFingerprint(in.View, gate.Layout.Slots[i].TitleRect)
+						curFPs[i] = fp
+					}
+					if fp.Valid {
+						if MayhemTitleFingerprintDistance(tr.lockedTitleFP, fp) >= e.engineCfg.RerollTitleHamming {
+							slotTitleDiverged[i] = true
+						} else if curTitleOK[i] {
+							tr.verifiedTitleThumb = curTitles[i]
+							tr.hasVerifiedTitleThumb = true
+						}
+					}
 				}
 			}
 			if slotIconDiverged[i] || slotTitleDiverged[i] {
@@ -2478,6 +2492,10 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 					if fp.Valid {
 						tr.lockedTitleFP = fp
 						tr.lastTitleFP = fp
+						if titleOK {
+							tr.verifiedTitleThumb = titleThumb
+							tr.hasVerifiedTitleThumb = true
+						}
 					}
 				}
 
@@ -2736,7 +2754,10 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 					if tr.skipIconOnce && iconMAD > e.engineCfg.StableIconMAD {
 						tr.skipIconOnce = false
 					}
-					tSlot := e.now()
+					var tSlot time.Time
+					if !e.appearEmitted {
+						tSlot = e.now()
+					}
 					learned, binCalled, ocrCalls := e.recognizeAndUpdateSlotWithStrategy(i, in.View, slotLayout, tBlk, iconThumb, iconOK, ts, ocrStrategy, !e.pendingRoundCheck, frameOCRCalls < mayhemMaxSoftVerifyOCRPerFrame, tr.skipIconOnce)
 					if !e.appearEmitted && ocrCalls > 0 {
 						if slotDur := e.now().Sub(tSlot); slotDur > 0 {
@@ -2946,7 +2967,10 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 		}
 		if !e.appearEmitted || anyForgeHitThisFrame || !e.anySlotReady() || (e.activeRarity == MayhemRaritySilver && !e.activeSubTagVerified) {
 			disable3a, limit3a := e.subTagProbe3aControl(ts, frameOCRCalls, !e.appearEmitted, false)
-			clsStart := e.now()
+			var clsStart time.Time
+			if !e.appearEmitted {
+				clsStart = e.now()
+			}
 			pageCls := classifyMayhemPage(mayhemPageClassifyInput{
 				View:                 in.View,
 				Gate:                 gate,
@@ -3702,8 +3726,31 @@ func extractMayhemTitleThumb16x8(view MayhemPixelView, rect image.Rectangle) ([1
 	const cols, rows = 16, 8
 	bw := float64(r.Dx()) / float64(cols)
 	bh := float64(r.Dy()) / float64(rows)
+	pix := view.Pix
+	stride := view.Stride
+	minX, minY := view.Bounds.Min.X, view.Bounds.Min.Y
+	need := (r.Max.Y-1-minY)*stride + (r.Max.X-minX)*4
+	if need <= 0 || need > len(pix) {
+		return out, false
+	}
+	rOff, bOff := mayhemPixelChannelOffsets(view.Format)
 	cellStepX := mayhemMaxInt(1, int(bw)/3)
 	cellStepY := mayhemMaxInt(1, int(bh)/2)
+	var xs0, xs1 [cols]int
+	for gx := 0; gx < cols; gx++ {
+		x0 := r.Min.X + int(math.Floor(float64(gx)*bw))
+		x1 := r.Min.X + int(math.Ceil(float64(gx+1)*bw))
+		if x1 <= x0 {
+			x1 = x0 + 1
+		}
+		if x1 > r.Max.X {
+			x1 = r.Max.X
+		}
+		xs0[gx] = (x0 - minX) * 4
+		xs1[gx] = (x1 - minX) * 4
+	}
+	stepBytesX := cellStepX * 4
+	rowEnd := (r.Max.X - minX) * 4
 	for gy := 0; gy < rows; gy++ {
 		y0 := r.Min.Y + int(math.Floor(float64(gy)*bh))
 		y1 := r.Min.Y + int(math.Ceil(float64(gy+1)*bh))
@@ -3713,25 +3760,21 @@ func extractMayhemTitleThumb16x8(view MayhemPixelView, rect image.Rectangle) ([1
 		if y1 > r.Max.Y {
 			y1 = r.Max.Y
 		}
+		rowIdxBase := gy * cols
 		for gx := 0; gx < cols; gx++ {
-			x0 := r.Min.X + int(math.Floor(float64(gx)*bw))
-			x1 := r.Min.X + int(math.Ceil(float64(gx+1)*bw))
-			if x1 <= x0 {
-				x1 = x0 + 1
-			}
-			if x1 > r.Max.X {
-				x1 = r.Max.X
-			}
-			var sum float64
-			var cnt int
+			ox0, ox1 := xs0[gx], xs1[gx]
+			sum := 0
+			cnt := 0
 			for y := y0; y < y1; y += cellStepY {
-				for x := x0; x < x1; x += cellStepX {
-					sum += view.pixelLumaInline(x, y)
+				rowBase := (y - minY) * stride
+				row := pix[rowBase : rowBase+rowEnd]
+				for ox := ox0; ox < ox1; ox += stepBytesX {
+					sum += 299*int(row[ox+rOff]) + 587*int(row[ox+1]) + 114*int(row[ox+bOff])
 					cnt++
 				}
 			}
 			if cnt > 0 {
-				out[gy*cols+gx] = uint8(mayhemMinInt(255, mayhemMaxInt(0, mayhemRoundInt(sum/float64(cnt)))))
+				out[rowIdxBase+gx] = uint8(mayhemMinInt(255, mayhemMaxInt(0, mayhemRoundInt(float64(sum)/float64(cnt*1000)))))
 			}
 		}
 	}
