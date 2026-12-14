@@ -1085,61 +1085,38 @@ window.deepLegendsFloatingLayers=createFloatingLayerLifecycle();
 
   async function launchOfficialLogin(button) {
     if (state.clientLaunchPending?.tcls || state.clientLaunchInFlight === "tcls" || button?.disabled) return;
-    state.clientLaunchPending ||= {}; state.clientLaunchPending.tcls = true;
-    state.clientLaunchInFlight = "tcls";
-    state.clientLaunched = null;
-    state.officialLoginMessage = "正在打开国服纯净入口。";
-    renderLaunchpad();
+    const set = (inFlight = "", launched = null, msg = "") => { state.clientLaunchInFlight = inFlight; state.clientLaunched = launched; state.officialLoginMessage = msg; renderLaunchpad(); };
+    (state.clientLaunchPending ||= {}).tcls = true;
+    if (globalThis.deepLegendsSections && await deepLegendsSections.load("quick-login").then(() => deepLegendsQuickLogin.run(button)).catch(() => 0)) return void delete state.clientLaunchPending.tcls;
+    set("tcls", null, "正在打开国服纯净入口。");
     try {
       const result = await api("/api/client-launch", { method: "POST", body: JSON.stringify({ id: "tcls" }) }, "official-login-launch", 120_000);
       delete state.clientLaunchPending.tcls;
-      if (result?.cancelled) { state.clientLaunchInFlight = ""; state.clientLaunched = null; state.officialLoginMessage = ""; renderLaunchpad(); return; }
-      state.clientLaunchInFlight = "";
-      state.clientLaunched = { id: "tcls", at: Date.now() };
-      state.lastClientLaunchAt = Date.now();
-      state.clientLaunchWaiting ||= {}; state.clientLaunchWaiting.tcls = state.clientLaunched;
-      monitorClientLaunch();
-      state.officialLoginMessage = "";
-      renderLaunchpad();
-      showToast("国服客户端已打开");
-      setTimeout(() => refreshStatus(false), 1200);
+      if (result?.cancelled) return set();
+      const launched = { id: "tcls", at: state.lastClientLaunchAt = Date.now() };
+      (state.clientLaunchWaiting ||= {}).tcls = launched;
+      monitorClientLaunch(); set("", launched);
+      showToast("国服客户端已打开"); setTimeout(() => refreshStatus(false), 1200);
     } catch (error) {
-      delete state.clientLaunchPending.tcls;
-      state.clientLaunchInFlight = "";
-      state.clientLaunched = null;
-      state.officialLoginMessage = error.message;
-      renderLaunchpad();
-      showToast(error.message);
+      delete state.clientLaunchPending.tcls; set("", null, error.message); showToast(error.message);
     }
   }
 
   async function launchDetectedClient(button) {
     const id = button?.dataset.clientId || "";
     if (!id || state.clientLaunchPending?.[id] || state.clientLaunchInFlight === id || button.disabled) return;
-    state.clientLaunchPending ||= {}; state.clientLaunchPending[id] = true;
-    state.clientLaunchInFlight = id;
-    state.clientLaunched = null;
-    state.officialLoginMessage = "";
-    renderLaunchpad();
+    const set = (inFlight = "", launched = null, msg = "") => { state.clientLaunchInFlight = inFlight; state.clientLaunched = launched; state.officialLoginMessage = msg; renderLaunchpad(); };
+    (state.clientLaunchPending ||= {})[id] = true; set(id);
     try {
       const result = await api("/api/client-launch", { method: "POST", body: JSON.stringify({ id }) }, "client-launch", 120_000);
       delete state.clientLaunchPending[id];
-      if (result?.cancelled || result?.alreadyOpen) { if (result?.cancelled) { } state.clientLaunchInFlight = ""; state.clientLaunched = null; state.officialLoginMessage = result?.alreadyOpen ? "Riot 客户端已经打开" : ""; renderLaunchpad(); return; }
-      state.clientLaunchInFlight = "";
-      state.clientLaunched = { id, at: Date.now() };
-      state.lastClientLaunchAt = Date.now();
-      state.clientLaunchWaiting ||= {}; state.clientLaunchWaiting[id] = state.clientLaunched;
-      monitorClientLaunch();
-      renderLaunchpad();
-      showToast("客户端已启动，登录并进入大厅后会自动连接");
-      setTimeout(() => refreshStatus(false), 3000);
+      if (result?.cancelled || result?.alreadyOpen) return set("", null, result?.alreadyOpen ? "Riot 客户端已经打开" : "");
+      const launched = { id, at: state.lastClientLaunchAt = Date.now() };
+      (state.clientLaunchWaiting ||= {})[id] = launched;
+      monitorClientLaunch(); set("", launched);
+      showToast("客户端已启动，登录并进入大厅后会自动连接"); setTimeout(() => refreshStatus(false), 3000);
     } catch (error) {
-      delete state.clientLaunchPending[id];
-      state.clientLaunchInFlight = "";
-      state.clientLaunched = null;
-      state.officialLoginMessage = error.message;
-      renderLaunchpad();
-      showToast(error.message);
+      delete state.clientLaunchPending[id]; set("", null, error.message); showToast(error.message);
     }
   }
 

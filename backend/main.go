@@ -227,6 +227,8 @@ type app struct {
 	clientLaunch                    clientLaunchState
 	clientAutostart                 clientAutostartState
 	clientLaunchTiming              clientLaunchTimingState
+	quick_login_once                sync.Once
+	quick_login                     *quick_login_controller
 	coldLaunch                      coldLaunchTimeline
 	coldDiscovery                   coldLCUDiscovery
 	clientRiotIdentities            clientRiotIdentityState
@@ -897,6 +899,12 @@ func (a *app) newLocalUIMux(webFS fs.FS) *http.ServeMux {
 	mux.HandleFunc("GET /api/privacy", a.authorized(a.handlePrivacy))
 	mux.HandleFunc("GET /api/client-installations", a.authorized(a.handleClientInstallations))
 	mux.HandleFunc("POST /api/client-launch", a.authorized(a.handleClientLaunch))
+	mux.HandleFunc("GET /api/quick-login/config", a.authorized(a.handle_quick_login_config))
+	mux.HandleFunc("POST /api/quick-login/config", a.authorized(a.handle_quick_login_config))
+	mux.HandleFunc("DELETE /api/quick-login/credentials", a.authorized(a.handle_quick_login_credentials))
+	mux.HandleFunc("POST /api/quick-login/start", a.authorized(a.handle_quick_login_start))
+	mux.HandleFunc("POST /api/quick-login/cancel", a.authorized(a.handle_quick_login_cancel))
+	mux.HandleFunc("GET /api/quick-login/status", a.authorized(a.handle_quick_login_status))
 	mux.HandleFunc("POST /api/quit", a.authorized(a.handleQuit))
 	a.registerUpdateRoutes(mux)
 	return mux

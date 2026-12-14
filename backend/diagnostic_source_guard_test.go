@@ -55,7 +55,8 @@ func forbiddenDiagnosticKeys(source string) ([]string, error) {
 				}
 				key := strings.ToLower(strings.ReplaceAll(stringValue(pair.Key), "_", ""))
 				switch key {
-				case "puuid", "accounthash", "accountid", "summonerid", "requestedparticipantid", "eventparticipantids":
+				case "puuid", "accounthash", "accountid", "summonerid", "requestedparticipantid", "eventparticipantids",
+					"qq", "uin", "account", "password", "credential", "secret", "clipboard", "nickname", "qqaccount", "qqpassword":
 					forbidden = append(forbidden, key)
 				}
 				return true
@@ -89,11 +90,11 @@ func TestR86DiagnosticEmittersAreDiscoveredAcrossSourceFiles(t *testing.T) {
 	}
 	// A new file was outside the old four-file guard. Keeping the old sources
 	// unchanged cannot conceal either a direct or independently concatenated key.
-	for _, key := range []string{`"puuid"`, `"pu"+"uid"`} {
+	for _, key := range []string{`"puuid"`, `"pu"+"uid"`, `"password"`, `"pass"+"word"`, `"qq"`, `"credential"`, `"clipboard"`} {
 		fixture := `package main; func newEmitter(a *app) { a.recordDiagnostic(map[string]any{` + key + `: "private"}) }`
 		fields, err := forbiddenDiagnosticKeys(fixture)
 		if err != nil || len(fields) != 1 {
-			t.Fatalf("new-file bypass survived: %v %v", fields, err)
+			t.Fatalf("new-file bypass survived for %s: %v %v", key, fields, err)
 		}
 	}
 }
