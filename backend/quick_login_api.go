@@ -10,16 +10,18 @@ import (
 
 // quick_login_controller 管理全局快捷登录配置存储与当前运行中的状态机实例（同时仅允许一个任务）。
 type quick_login_controller struct {
-	mu                   sync.Mutex
-	store                *quick_login_store
-	next_run_id          uint64
-	starting             bool
-	active_cancel        context.CancelFunc
-	active_cancel_run_id uint64
-	active_fsm           *quick_login_fsm
-	last_status          quick_login_status
-	platform_factory     func(*app) quick_login_platform
-	timeouts             quick_login_timeouts
+	mu                     sync.Mutex
+	store                  *quick_login_store
+	next_run_id            uint64
+	starting               bool
+	active_cancel          context.CancelFunc
+	active_cancel_run_id   uint64
+	active_fsm             *quick_login_fsm
+	last_status            quick_login_status
+	platform_factory       func(*app) quick_login_platform
+	timeouts               quick_login_timeouts
+	on_before_handoff_lock func()
+	on_run_defer_done      func(run_id uint64)
 }
 
 func new_quick_login_controller(storage *localStore) *quick_login_controller {
@@ -212,6 +214,7 @@ func (c *quick_login_controller) start(a *app) (quick_login_status, error) {
 	}
 	factory := c.platform_factory
 	timeouts := c.timeouts
+	before_handoff_lock := c.on_before_handoff_lock
 	c.mu.Unlock()
 
 	handed_off := false
@@ -310,6 +313,9 @@ func (c *quick_login_controller) start(a *app) (quick_login_status, error) {
 		},
 	)
 
+	if before_handoff_lock != nil {
+		before_handoff_lock()
+	}
 	c.mu.Lock()
 	// 交接拿锁后再次核查取消信号：若在拿锁窗口内已被取消，直接返回已取消且绝不拉起后台协程。
 	if run_ctx.Err() != nil {
@@ -335,6 +341,7 @@ func (c *quick_login_controller) start(a *app) (quick_login_status, error) {
 	c.active_cancel_run_id = run_id
 	initial := fsm.snapshot()
 	c.last_status = initial
+	defer_done_cb := c.on_run_defer_done
 	handed_off = true
 	c.mu.Unlock()
 
@@ -369,6 +376,9 @@ func (c *quick_login_controller) start(a *app) (quick_login_status, error) {
 				c.active_cancel_run_id = 0
 			}
 			c.mu.Unlock()
+			if defer_done_cb != nil {
+				defer_done_cb(run_id)
+			}
 		}()
 		defer recoverPanic("quick_login.run")
 		final_status = fsm.run(run_ctx, secret)

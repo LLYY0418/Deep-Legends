@@ -9,47 +9,47 @@ import (
 
 // 状态机阶段常量（所有值均为脱敏枚举，安全写入诊断与前端状态）。
 const (
-	ql_stage_idle                  = "idle"
-	ql_stage_launching             = "launching"
-	ql_stage_waiting_window        = "waiting_window"
-	ql_stage_selecting_qq          = "selecting_qq"
-	ql_stage_trying_pc_qq          = "trying_pc_qq"
-	ql_stage_filling_account       = "filling_account"
-	ql_stage_filling_password      = "filling_password"
-	ql_stage_submitting_login      = "submitting_login"
-	ql_stage_paused_manual_pwd     = "paused_manual_password"
-	ql_stage_paused_mobile_auth    = "paused_mobile_auth"
-	ql_stage_paused_captcha        = "paused_captcha"
-	ql_stage_degraded_uipi         = "degraded_uipi"
-	ql_stage_checking_server       = "checking_server"
-	ql_stage_opening_server_list   = "opening_server_list"
-	ql_stage_picking_server        = "picking_server"
-	ql_stage_confirming_server     = "confirming_server"
-	ql_stage_waiting_league        = "waiting_league"
-	ql_stage_done                  = "done"
-	ql_stage_cancelled             = "cancelled"
-	ql_stage_failed_auth           = "failed_auth"
-	ql_stage_degraded_manual       = "degraded_manual"
-	ql_stage_failed                = "failed"
+	ql_stage_idle                = "idle"
+	ql_stage_launching           = "launching"
+	ql_stage_waiting_window      = "waiting_window"
+	ql_stage_selecting_qq        = "selecting_qq"
+	ql_stage_trying_pc_qq        = "trying_pc_qq"
+	ql_stage_filling_account     = "filling_account"
+	ql_stage_filling_password    = "filling_password"
+	ql_stage_submitting_login    = "submitting_login"
+	ql_stage_paused_manual_pwd   = "paused_manual_password"
+	ql_stage_paused_mobile_auth  = "paused_mobile_auth"
+	ql_stage_paused_captcha      = "paused_captcha"
+	ql_stage_degraded_uipi       = "degraded_uipi"
+	ql_stage_checking_server     = "checking_server"
+	ql_stage_opening_server_list = "opening_server_list"
+	ql_stage_picking_server      = "picking_server"
+	ql_stage_confirming_server   = "confirming_server"
+	ql_stage_waiting_league      = "waiting_league"
+	ql_stage_done                = "done"
+	ql_stage_cancelled           = "cancelled"
+	ql_stage_failed_auth         = "failed_auth"
+	ql_stage_degraded_manual     = "degraded_manual"
+	ql_stage_failed              = "failed"
 )
 
 // 降级原因常量（用于诊断排障，便于下一轮真机按诊断定向修）。
 const (
-	ql_degrade_none               = ""
-	ql_degrade_uipi_mismatch      = "uipi_elevated_mismatch"
-	ql_degrade_password_blocked   = "password_input_blocked"
-	ql_degrade_ocr_unavailable    = "ocr_unavailable"
-	ql_degrade_window_timeout     = "window_timeout"
-	ql_degrade_window_closed      = "window_closed"
-	ql_degrade_step_timeout       = "step_timeout"
-	ql_degrade_server_not_found   = "server_not_found"
-	ql_degrade_auth_rejected      = "auth_rejected"
-	ql_degrade_input_failed       = "input_failed"
-	ql_degrade_focus_lost         = "focus_lost"
-	ql_degrade_capture_failed     = "capture_failed"
-	ql_degrade_pause_timeout      = "pause_timeout"
-	ql_degrade_league_timeout     = "league_timeout"
-	ql_degrade_unsupported_os     = "unsupported_platform"
+	ql_degrade_none             = ""
+	ql_degrade_uipi_mismatch    = "uipi_elevated_mismatch"
+	ql_degrade_password_blocked = "password_input_blocked"
+	ql_degrade_ocr_unavailable  = "ocr_unavailable"
+	ql_degrade_window_timeout   = "window_timeout"
+	ql_degrade_window_closed    = "window_closed"
+	ql_degrade_step_timeout     = "step_timeout"
+	ql_degrade_server_not_found = "server_not_found"
+	ql_degrade_auth_rejected    = "auth_rejected"
+	ql_degrade_input_failed     = "input_failed"
+	ql_degrade_focus_lost       = "focus_lost"
+	ql_degrade_capture_failed   = "capture_failed"
+	ql_degrade_pause_timeout    = "pause_timeout"
+	ql_degrade_league_timeout   = "league_timeout"
+	ql_degrade_unsupported_os   = "unsupported_platform"
 )
 
 // quick_login_window_info 描述 TCLS 登录器窗口的实时状态与 UIPI 权限探针结果。
@@ -135,6 +135,7 @@ type quick_login_fsm struct {
 	target_server quick_login_server
 	timeouts      quick_login_timeouts
 	now           func() time.Time
+	wait_fn       func(context.Context, time.Duration) bool
 	on_status     func(quick_login_status)
 	on_diag       func(map[string]any)
 
@@ -183,6 +184,19 @@ func new_quick_login_fsm(
 	}
 }
 
+// set_clock 注入自定义时钟与等待函数（供单测使用虚拟时钟实现零墙钟依赖，生产路径保持真实时钟）。
+func (f *quick_login_fsm) set_clock(now_fn func() time.Time, wait_fn func(context.Context, time.Duration) bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if now_fn != nil {
+		f.now = now_fn
+		t0 := now_fn()
+		f.started_at = t0
+		f.stage_started = t0
+	}
+	f.wait_fn = wait_fn
+}
+
 func (f *quick_login_fsm) current_time() time.Time {
 	if f.now != nil {
 		return f.now()
@@ -193,6 +207,9 @@ func (f *quick_login_fsm) current_time() time.Time {
 func (f *quick_login_fsm) wait_step(ctx context.Context, d time.Duration) bool {
 	if d <= 0 {
 		return ctx.Err() == nil
+	}
+	if f.wait_fn != nil {
+		return f.wait_fn(ctx, d)
 	}
 	timer := time.NewTimer(d)
 	defer timer.Stop()
