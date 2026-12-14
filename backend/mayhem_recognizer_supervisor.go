@@ -870,8 +870,9 @@ func (s *MayhemRecognizerSupervisor) launchProcess(ctx context.Context, decision
 		return abortLaunch("start-queue-full", err)
 	}
 
-	// 进入海斗对局且局内叠加开关开启时，复核 ctx、开关、阶段及会话代际号均有效才发 prewarm，防止快速离局拉起幽灵窗。
-	if overlayEmit && ctx.Err() == nil && len(s.syncCh) == 0 {
+	// R329 T59：去除 len(s.syncCh) == 0 阻断，避免无关同步信号拖延首轮 prewarm；
+	// prewarmInGameOverlay 内部仍完整保留 ctx、开关、flowPhase 与 expectedEpoch 四重防幽灵窗守卫。
+	if overlayEmit && ctx.Err() == nil {
 		s.prewarmInGameOverlay(ctx, decision, startEpoch)
 	}
 

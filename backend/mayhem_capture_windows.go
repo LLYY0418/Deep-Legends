@@ -413,7 +413,7 @@ func (c *windowsMayhemCapturer) Capture(geom *MayhemGeometryTable) (MayhemCaptur
 		return &c.fullDIB
 	}
 
-	view, usedEngine, probeSkipped, capturedOK := c.backend.captureWithOps(
+	capRes := c.backend.captureWithOpsResult(
 		gameRect,
 		gameWin.ExclusiveFullscreen,
 		hint,
@@ -425,15 +425,17 @@ func (c *windowsMayhemCapturer) Capture(geom *MayhemGeometryTable) (MayhemCaptur
 			return c.captureViaPrintWindowLocked(hwnd, gameRect, targetBand, selectDIB(useProbeDIB))
 		},
 	)
-	if !capturedOK {
-		frameMeta.CaptureEngine = usedEngine
+	if !capRes.captured {
+		frameMeta.CaptureEngine = capRes.usedEngine
 		frameMeta.CaptureMs = elapsedMs()
 		return frameMeta, false, nil
 	}
 
-	frameMeta.View = view
-	frameMeta.ProbeSkipped = probeSkipped
-	frameMeta.CaptureEngine = usedEngine
+	frameMeta.View = capRes.view
+	frameMeta.ProbeSkipped = capRes.probeSkipped
+	frameMeta.ProbeHit = capRes.probeHit
+	frameMeta.ProbeCardCount = capRes.probeCardCount
+	frameMeta.CaptureEngine = capRes.usedEngine
 	frameMeta.CaptureMs = elapsedMs()
 	return frameMeta, true, nil
 }

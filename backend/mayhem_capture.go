@@ -32,16 +32,18 @@ const (
 
 // MayhemCapturedFrame 描述单帧仅存于内存的游戏窗口客户区小区域截屏结果。
 type MayhemCapturedFrame struct {
-	View          MayhemPixelView
-	GameRect      MayhemRecognizerRect
-	DPIScale      float64
-	WindowMode    string
-	CaptureMs     float64
-	CaptureEngine string
-	WindowFound   bool
-	Minimized     bool
-	Foreground    bool
-	ProbeSkipped  bool // Idle 顶带快检确认非黑无卡时置 true，通知调用方跳过完整门禁重扫
+	View           MayhemPixelView
+	GameRect       MayhemRecognizerRect
+	DPIScale       float64
+	WindowMode     string
+	CaptureMs      float64
+	CaptureEngine  string
+	WindowFound    bool
+	Minimized      bool
+	Foreground     bool
+	ProbeSkipped   bool // Idle 顶带快检确认非黑无卡时置 true，通知调用方跳过完整门禁重扫
+	ProbeHit       bool // R329 T59：顶带预检（或热跟拍完整带顶带复核）命中疑似卡框，供 pacer 切换短间隔热跟拍并追踪 probe_to_emit_ms
+	ProbeCardCount int  // R329 T59：顶带预检命中的候选槽数（3 或 4），用于 3 卡命中按 3 卡宽截屏
 }
 
 // MayhemFrameCapturer 抽象按需截取游戏窗口客户区卡片小区域的帧捕获器。
@@ -53,10 +55,11 @@ type MayhemFrameCapturer interface {
 
 // mayhemCaptureHint 向截屏器传递当前识别状态机阶段、已确认槽数与引擎降频恢复需求，按需裁剪截屏区域以降低 GDI 开销。
 type mayhemCaptureHint struct {
-	Phase           MayhemRecognizerPhase
-	ActiveCardCount int
-	GateCfg         *MayhemGateConfig
-	ForceFullBand   bool // 上一帧引擎判黑或 Idle 处于降频态时置 true，强制截完整带以清零引擎降频状态
+	Phase              MayhemRecognizerPhase
+	ActiveCardCount    int
+	CandidateCardCount int // R329 T59：热跟拍/Appearing 期候选槽数（3 或 4），仅 3 槽命中时按 3 卡宽截屏减少约 26% 截屏面积
+	GateCfg            *MayhemGateConfig
+	ForceFullBand      bool // 上一帧引擎判黑、Idle 处于降频态或热跟拍窗口内时置 true，跳过二次 BitBlt 直接单次截完整带
 }
 
 // mayhemHintedCapturer 为截屏器的可选扩展接口，保持对旧测试桩与跨平台桩的完全兼容。
@@ -156,6 +159,11 @@ func ComputeMayhemCaptureProbeBand(gameRect MayhemRecognizerRect, table *MayhemG
 // selectMayhemCaptureBand 根据识别阶段、槽数与强制完整带标记选择本次截屏的目标区域与是否处于 Idle 顶带快检模式。
 func selectMayhemCaptureBand(gameRect MayhemRecognizerRect, hint mayhemCaptureHint, table *MayhemGeometryTable) (band image.Rectangle, isProbe bool, ok bool) {
 	if hint.ForceFullBand {
+		if hint.CandidateCardCount == 3 || hint.CandidateCardCount == 4 {
+			if narrow, narrowOK := ComputeMayhemCaptureBandForCount(gameRect, hint.CandidateCardCount, table); narrowOK {
+				return narrow, false, true
+			}
+		}
 		full, fullOK := ComputeMayhemCaptureUnionBand(gameRect, table)
 		return full, false, fullOK
 	}
@@ -163,6 +171,12 @@ func selectMayhemCaptureBand(gameRect MayhemRecognizerRect, hint mayhemCaptureHi
 	case MayhemPhaseIdle:
 		if probe, probeOK := ComputeMayhemCaptureProbeBand(gameRect, table); probeOK {
 			return probe, true, true
+		}
+	case MayhemPhaseAppearing:
+		if hint.CandidateCardCount == 3 || hint.CandidateCardCount == 4 {
+			if narrow, narrowOK := ComputeMayhemCaptureBandForCount(gameRect, hint.CandidateCardCount, table); narrowOK {
+				return narrow, false, true
+			}
 		}
 	case MayhemPhaseActive:
 		if hint.ActiveCardCount == 3 || hint.ActiveCardCount == 4 {
@@ -176,9 +190,14 @@ func selectMayhemCaptureBand(gameRect MayhemRecognizerRect, hint mayhemCaptureHi
 }
 
 // selectMayhemCaptureBandForMode 在 selectMayhemCaptureBand 基础上支持按当前引擎/恢复态跳过 Idle 顶带快检：
-// 当处于 preferPrintWindow、黑屏恢复探测态或 ForceFullBand 降频解锁态时，Idle 直接截取完整并集带，避免 PrintWindow 同帧二次整窗渲染或漏清引擎降频状态。
+// 当处于 preferPrintWindow、黑屏恢复探测态或 ForceFullBand（降频解锁/热跟拍）态时，Idle 直接单次截取目标完整带，避免同帧二次渲染或漏清引擎降频状态。
 func selectMayhemCaptureBandForMode(gameRect MayhemRecognizerRect, hint mayhemCaptureHint, table *MayhemGeometryTable, skipProbe bool) (band image.Rectangle, isProbe bool, ok bool) {
 	if (skipProbe || hint.ForceFullBand) && hint.Phase == MayhemPhaseIdle {
+		if hint.CandidateCardCount == 3 || hint.CandidateCardCount == 4 {
+			if narrow, narrowOK := ComputeMayhemCaptureBandForCount(gameRect, hint.CandidateCardCount, table); narrowOK {
+				return narrow, false, true
+			}
+		}
 		full, fullOK := ComputeMayhemCaptureUnionBand(gameRect, table)
 		return full, false, fullOK
 	}
@@ -297,6 +316,16 @@ type mayhemCaptureBackendState struct {
 	printWindowProbed int
 }
 
+// mayhemCaptureOpResult 封装单次后端截屏操作结果（含顶带命中状态与候选槽数，供热跟拍与 3 卡宽裁剪使用）。
+type mayhemCaptureOpResult struct {
+	view           MayhemPixelView
+	usedEngine     string
+	probeSkipped   bool
+	probeHit       bool
+	probeCardCount int
+	captured       bool
+}
+
 func (s *mayhemCaptureBackendState) captureWithOps(
 	gameRect MayhemRecognizerRect,
 	exclusiveFullscreen bool,
@@ -305,14 +334,26 @@ func (s *mayhemCaptureBackendState) captureWithOps(
 	captureBitBlt func(band image.Rectangle, useProbeDIB bool) (MayhemPixelView, bool),
 	capturePrintWindow func(band image.Rectangle, useProbeDIB bool) (MayhemPixelView, bool),
 ) (view MayhemPixelView, usedEngine string, probeSkipped bool, captured bool) {
+	res := s.captureWithOpsResult(gameRect, exclusiveFullscreen, hint, geom, captureBitBlt, capturePrintWindow)
+	return res.view, res.usedEngine, res.probeSkipped, res.captured
+}
+
+func (s *mayhemCaptureBackendState) captureWithOpsResult(
+	gameRect MayhemRecognizerRect,
+	exclusiveFullscreen bool,
+	hint mayhemCaptureHint,
+	geom *MayhemGeometryTable,
+	captureBitBlt func(band image.Rectangle, useProbeDIB bool) (MayhemPixelView, bool),
+	capturePrintWindow func(band image.Rectangle, useProbeDIB bool) (MayhemPixelView, bool),
+) mayhemCaptureOpResult {
 	if s.engineName == "" {
 		s.engineName = "bitblt"
 	}
-	// preferPrintWindow 下整窗渲染无裁剪收益，且黑屏连击或引擎待解锁降频期间需直接用完整带复核与清除引擎状态，均跳过顶带快检。
+	// preferPrintWindow 下整窗渲染无裁剪收益，且黑屏连击、引擎待解锁降频或热跟拍期间需直接单次截完整带，均跳过顶带快检。
 	skipProbe := s.preferPrintWindow || s.blackStreak > 0 || hint.ForceFullBand
 	band, isProbe, bandOK := selectMayhemCaptureBandForMode(gameRect, hint, geom, skipProbe)
 	if !bandOK {
-		return MayhemPixelView{}, s.engineName, false, false
+		return mayhemCaptureOpResult{usedEngine: s.engineName}
 	}
 
 	captureBand := func(targetBand image.Rectangle, useProbeDIB bool) (MayhemPixelView, string, bool) {
@@ -330,31 +371,52 @@ func (s *mayhemCaptureBackendState) captureWithOps(
 
 	view, usedEngine, ok := captureBand(band, isProbe)
 	if !ok {
-		return MayhemPixelView{}, s.engineName, false, false
+		return mayhemCaptureOpResult{usedEngine: s.engineName}
 	}
 
+	resProbeHit := false
+	resProbeCardCount := 0
 	if isProbe {
 		probeBlack := mayhemViewIsMostlyBlack(view)
-		probeHit := !probeBlack && mayhemProbeBandMayHaveCards(view, gameRect, geom, hint.GateCfg)
-		if !probeBlack && !probeHit {
+		if !probeBlack {
+			resProbeCardCount = mayhemProbeBandCandidateCardCount(view, gameRect, geom, hint.GateCfg)
+			resProbeHit = resProbeCardCount > 0
+		}
+		if !probeBlack && !resProbeHit {
 			// Idle 顶带确认非黑且无疑似卡框：直接跳过完整门禁，避免把残缺 probeBand 喂给 EvaluateMayhemGate 重扫。
 			s.blackStreak = 0
 			s.engineName = usedEngine
-			return MayhemPixelView{}, usedEngine, true, true
+			return mayhemCaptureOpResult{
+				usedEngine:   usedEngine,
+				probeSkipped: true,
+				captured:     true,
+			}
 		}
-		// 无论顶带命中卡框还是顶带局部发黑，均先升级完整带复核/识别，绝不拿顶部约 4% 窄带判黑屏或延迟升级。
-		fullBand, fullOK := ComputeMayhemCaptureUnionBand(gameRect, geom)
+		// 无论顶带命中卡框还是顶带局部发黑，均先升级完整带复核/识别；
+		// 仅 3 槽命中时按 3 卡宽度截屏（面积较 4 卡并集减少 ~26%），4 槽命中或顶带发黑复核沿用 3/4 并集带防漏检。
+		var fullBand image.Rectangle
+		var fullOK bool
+		if resProbeCardCount == 3 {
+			fullBand, fullOK = ComputeMayhemCaptureBandForCount(gameRect, 3, geom)
+		} else {
+			fullBand, fullOK = ComputeMayhemCaptureUnionBand(gameRect, geom)
+		}
 		if !fullOK {
-			return MayhemPixelView{}, usedEngine, false, false
+			return mayhemCaptureOpResult{usedEngine: usedEngine}
 		}
 		fullView, fullEngine, fullCapOK := captureBand(fullBand, false)
 		if !fullCapOK {
-			return MayhemPixelView{}, fullEngine, false, false
+			return mayhemCaptureOpResult{usedEngine: fullEngine}
 		}
 		band = fullBand
 		view = fullView
 		usedEngine = fullEngine
 		isProbe = false
+	} else if hint.Phase == MayhemPhaseIdle && !mayhemViewIsMostlyBlack(view) {
+		// 热跟拍/强制完整带单次截屏时，直接复用已截像素执行零额外 BitBlt 的顶带命中复核，
+		// 使 pacer 能在流光期维持短间隔跟拍并在连续 2 帧顶带未命中时立即退出。
+		resProbeCardCount = mayhemProbeBandCandidateCardCount(view, gameRect, geom, hint.GateCfg)
+		resProbeHit = resProbeCardCount > 0
 	}
 
 	// 仅在完整带（或 Active 槽带）上推进黑屏计数；BitBlt 连续黑屏时试探 PrintWindow 并直接截取当前完整带。
@@ -384,14 +446,28 @@ func (s *mayhemCaptureBackendState) captureWithOps(
 	}
 
 	s.engineName = usedEngine
-	return view, usedEngine, false, true
+	return mayhemCaptureOpResult{
+		view:           view,
+		usedEngine:     usedEngine,
+		probeSkipped:   false,
+		probeHit:       resProbeHit,
+		probeCardCount: resProbeCardCount,
+		captured:       true,
+	}
 }
 
 // mayhemProbeBandMayHaveCards 对 Idle 顶带截屏执行宽松预检：
 // 若 3 槽或 4 槽布局下至少 2 张卡同时出现明显高亮顶框与较暗上方背景，返回 true 触发同帧升级完整带截屏。
 func mayhemProbeBandMayHaveCards(view MayhemPixelView, gameRect MayhemRecognizerRect, table *MayhemGeometryTable, gateCfg *MayhemGateConfig) bool {
+	return mayhemProbeBandCandidateCardCount(view, gameRect, table, gateCfg) > 0
+}
+
+// mayhemProbeBandCandidateCardCount 对顶带（或完整带上部）执行宽松预检并返回命中的候选槽数（3、4 或 0）：
+// 只要 4 卡布局顶框命中 ≥3 槽即优先返回 4（保证四选一零漏检）；否则 3 卡布局命中 ≥2 槽返回 3（按 3 卡宽截屏）；
+// 若 3 卡未达标但 4 卡命中 ≥2 槽仍返回 4 兜底升级。
+func mayhemProbeBandCandidateCardCount(view MayhemPixelView, gameRect MayhemRecognizerRect, table *MayhemGeometryTable, gateCfg *MayhemGateConfig) int {
 	if view.Empty() || gameRect.W < 320 || gameRect.H < 240 {
-		return false
+		return 0
 	}
 	minTopLuma := mayhemProbeMinTopSegLuma
 	minBgDelta := mayhemProbeMinTopBgDelta
@@ -409,10 +485,10 @@ func mayhemProbeBandMayHaveCards(view MayhemPixelView, gameRect MayhemRecognizer
 			}
 		}
 	}
-	for _, count := range []int{3, 4} {
+	countHits := func(count int) int {
 		layout, ok := ComputeMayhemLayout(gameRect, count, 1.0, table)
 		if !ok {
-			continue
+			return 0
 		}
 		hits := 0
 		for _, slot := range layout.Slots {
@@ -449,13 +525,22 @@ func mayhemProbeBandMayHaveCards(view MayhemPixelView, gameRect MayhemRecognizer
 			}
 			if bestMin >= minTopLuma && (bestMin-bgL) >= minBgDelta {
 				hits++
-				if hits >= 2 {
-					return true
-				}
 			}
 		}
+		return hits
 	}
-	return false
+	hits3 := countHits(3)
+	hits4 := countHits(4)
+	if hits4 >= 3 {
+		return 4
+	}
+	if hits3 >= 2 {
+		return 3
+	}
+	if hits4 >= 2 {
+		return 4
+	}
+	return 0
 }
 
 // mayhemGameWindowCacheState 描述游戏主窗口（League of Legends.exe）的只读句柄状态快照，

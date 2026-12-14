@@ -623,6 +623,24 @@ function disposeMayhemOverlay() {
   mayhemOverlay = null;
 }
 
+// R329 T59：异步上报局内叠加窗从主后端 SSE 到 Electron 呈现的脱敏耗时，失败静默不干扰对局。
+function reportMayhemOverlayPresentTiming(timing) {
+  if (!backendReady || !timing || typeof timing !== "object") return;
+  const body = Buffer.from(JSON.stringify(timing), "utf8");
+  const request = http.request(`${backendReady.baseUrl}/api/diagnostics/client`, {
+    method: "POST",
+    headers: {
+      "X-Local-Token": backendReady.token,
+      "Content-Type": "application/json",
+      "Content-Length": body.length,
+    },
+    timeout: 2000,
+  }, (response) => response.resume());
+  request.once("error", () => {});
+  request.once("timeout", () => request.destroy());
+  request.end(body);
+}
+
 function startMayhemOverlay() {
   if (quitting || shutdownStarted || !backendReady) return;
   loadDeferredModules();
@@ -637,6 +655,7 @@ function startMayhemOverlay() {
     hardwareAccelerationDisabled: hardwareAccelerationDisabledAtStartup,
     getBackendReady: () => backendReady,
     log: appendDesktopLog,
+    reportPresentTiming: reportMayhemOverlayPresentTiming,
   });
   mayhemOverlay.start();
 }

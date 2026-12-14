@@ -335,6 +335,11 @@ type clientDiagnosticRequest struct {
 	Consecutive             int                         `json:"consecutive,omitempty"`
 	Suppressed              int                         `json:"suppressed,omitempty"`
 	ErrorDeferred           int                         `json:"errorDeferred,omitempty"`
+	StateToSSEMs            int64                       `json:"state_to_sse_ms,omitempty"`
+	SSEToPresentMs          int64                       `json:"sse_to_present_ms,omitempty"`
+	PrewarmHit              bool                        `json:"prewarm_hit,omitempty"`
+	OpacityMode             bool                        `json:"opacity_mode,omitempty"`
+	HeroCacheHit            bool                        `json:"hero_cache_hit,omitempty"`
 }
 
 // 绝活哥符文前端跳过/失败上报白名单，与前端 recordSpecialistRuneClientSkip 枚举保持一致。
@@ -348,6 +353,7 @@ var specialistRuneClientReasons = map[string]bool{
 var clientDiagnosticEvents = map[string]map[string]bool{
 	"filter_action_client":           {"clear": true, "remove": true, "stop": true, "change": true},
 	"mayhem_augment_detail_client":   {"read": true},
+	"mayhem_overlay_present_timing":  {"presented": true},
 	"champion_detail_restore":        {"open": true},
 	"rune_fit_layout":                {"render": true, "resize": true, "observer": true, "section": true},
 	"arena_recommendation_timing":    {"rendered": true},
@@ -519,6 +525,22 @@ func (a *app) handleClientDiagnostic(w http.ResponseWriter, r *http.Request) {
 	}
 	if request.Event == "window_resize_trace" {
 		a.recordWindowResizeTrace(w, request)
+		return
+	}
+	if request.Event == "mayhem_overlay_present_timing" {
+		// R329 T59：记录海斗局内叠加窗从主后端 SSE 到 Electron 呈现的脱敏耗时，严禁携带任何账号或文本字段。
+		stateToSSEMs := min(int64(60000), max(int64(0), request.StateToSSEMs))
+		sseToPresentMs := min(int64(60000), max(int64(0), request.SSEToPresentMs))
+		a.recordDiagnostic(map[string]any{
+			"event":             request.Event,
+			"reason":            request.Reason,
+			"state_to_sse_ms":   stateToSSEMs,
+			"sse_to_present_ms": sseToPresentMs,
+			"prewarm_hit":       request.PrewarmHit,
+			"opacity_mode":      request.OpacityMode,
+			"hero_cache_hit":    request.HeroCacheHit,
+		})
+		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 	if request.Event == "mayhem_augment_detail_client" || request.Event == "filter_action_client" {
