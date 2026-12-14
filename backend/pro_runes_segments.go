@@ -183,36 +183,49 @@ func (p *proRuneProvider) walkOPGGSeries(ctx context.Context, league proRuneLeag
 	return p.walkOPGGSeriesWithin(ctx, league, now, p.nowTime(), p.opggWalkBudget(), true, visit)
 }
 
+// fetchOPGGSeriesPageWithin 在共享总耗时预算内拉取单页赛段历史，并区分总预算超限与单页上游超时。
+func (p *proRuneProvider) fetchOPGGSeriesPageWithin(outerCtx context.Context, league proRuneLeague, page int, started time.Time, budget time.Duration, requirePage bool) ([]proOPGGBuild, error) {
+	// 优先响应调用方外部取消，避免总预算恰好耗尽时误判为 errOPGGWalkBudgetExceeded 并触发 30s 短冷却。
+	if err := outerCtx.Err(); err != nil {
+		return nil, err
+	}
+	pageCtx := outerCtx
+	var cancel context.CancelFunc
+	if budget > 0 {
+		remaining := budget - p.nowTime().Sub(started)
+		if remaining <= 0 {
+			if requirePage {
+				return nil, context.DeadlineExceeded
+			}
+			return nil, errOPGGWalkBudgetExceeded
+		}
+		pageCtx, cancel = context.WithTimeout(outerCtx, remaining)
+	}
+	rows, err := p.fetchOPGGBuilds(pageCtx, 0, league.ID, page, proOPGGPageSize)
+	// 必须在 cancel() 前记录 pageCtx 是否因总预算超时，以区分单页 HTTP 自身超时。
+	budgetExceeded := cancel != nil && pageCtx.Err() == context.DeadlineExceeded
+	if cancel != nil {
+		cancel()
+	}
+	if err != nil {
+		if requirePage {
+			return nil, err
+		}
+		if budget > 0 && outerCtx.Err() == nil && (budgetExceeded || p.nowTime().Sub(started) >= budget) {
+			return nil, errOPGGWalkBudgetExceeded
+		}
+		return nil, err
+	}
+	return rows, nil
+}
+
 // walkOPGGSeriesWithin 在共享总耗时预算内顺序翻页，超出预算即立刻停止，不改成并行狂扫上游。
 // requireFirstPage 为 true 时，第 0 页尚未拿到任何历史页就超时会返回原错误，避免掩盖真实上游故障。
 func (p *proRuneProvider) walkOPGGSeriesWithin(outerCtx context.Context, league proRuneLeague, now, started time.Time, budget time.Duration, requireFirstPage bool, visit func(proRuneScope, string) bool) error {
 	previous := now
 	for page := 0; page < proOPGGMaxPages; page++ {
-		pageCtx := outerCtx
-		var cancel context.CancelFunc
-		if budget > 0 {
-			remaining := budget - p.nowTime().Sub(started)
-			if remaining <= 0 {
-				if requireFirstPage && page == 0 {
-					return context.DeadlineExceeded
-				}
-				return errOPGGWalkBudgetExceeded
-			}
-			pageCtx, cancel = context.WithTimeout(outerCtx, remaining)
-		}
-		rows, err := p.fetchOPGGBuilds(pageCtx, 0, league.ID, page, proOPGGPageSize)
-		// 必须在 cancel() 前记录 pageCtx 是否因总预算超时，以区分单页 HTTP 自身超时。
-		budgetExceeded := cancel != nil && pageCtx.Err() == context.DeadlineExceeded
-		if cancel != nil {
-			cancel()
-		}
+		rows, err := p.fetchOPGGSeriesPageWithin(outerCtx, league, page, started, budget, requireFirstPage && page == 0)
 		if err != nil {
-			if requireFirstPage && page == 0 {
-				return err
-			}
-			if budget > 0 && outerCtx.Err() == nil && (budgetExceeded || p.nowTime().Sub(started) >= budget) {
-				return errOPGGWalkBudgetExceeded
-			}
 			return err
 		}
 		stopped := false
@@ -234,6 +247,93 @@ func (p *proRuneProvider) walkOPGGSeriesWithin(outerCtx context.Context, league 
 		}
 	}
 	return errors.New("OP.GG tournament history pagination limit")
+}
+
+// opggSeriesPageResult 描述单页赛段历史扫描后的前缀落点，用于二分定位赛段边界。
+type opggSeriesPageResult struct {
+	allInPrefix bool
+	hasLastIn   bool
+	lastIn      proRuneScope
+	hasAfter    bool
+	firstAfter  proRuneScope
+}
+
+// inspectOPGGSeriesPage 校验单页赛段记录的元数据与时间倒序单调性，并返回该页的前缀切换信息。
+func inspectOPGGSeriesPage(league proRuneLeague, rows []proOPGGBuild, maxTime, minTime time.Time, inPrefix func(proRuneScope) bool) (opggSeriesPageResult, error) {
+	var res opggSeriesPageResult
+	if len(rows) == 0 {
+		return res, nil
+	}
+	previous := maxTime
+	for _, row := range rows {
+		scope, err := opggScope(league, row, previous)
+		if err != nil {
+			return opggSeriesPageResult{}, err
+		}
+		previous = scope.Last
+		if !res.hasAfter {
+			if inPrefix(scope) {
+				res.hasLastIn = true
+				res.lastIn = scope
+			} else {
+				res.hasAfter = true
+				res.firstAfter = scope
+			}
+		}
+	}
+	if !minTime.IsZero() && minTime.After(previous) {
+		return opggSeriesPageResult{}, errors.New("invalid OP.GG tournament metadata")
+	}
+	res.allInPrefix = res.hasLastIn && !res.hasAfter && len(rows) == proOPGGPageSize
+	return res, nil
+}
+
+// locateOPGGSeriesBoundary 先探测第 0 页，若满页仍在前缀内则在 (0, proOPGGMaxPages) 区间内执行有界二分翻页定位切换点。
+// 当前上限 proOPGGMaxPages=20 时，单页赛段仅需 1 次请求，多页赛段最多 1+ceil(log2(20))=6 次请求，避免线性翻页耗尽 8s 预算。
+func (p *proRuneProvider) locateOPGGSeriesBoundary(outerCtx context.Context, league proRuneLeague, now, started time.Time, budget time.Duration, requireFirstPage bool, inPrefix func(proRuneScope) bool) (lastIn proRuneScope, hasLastIn bool, firstAfter proRuneScope, err error) {
+	rows0, err := p.fetchOPGGSeriesPageWithin(outerCtx, league, 0, started, budget, requireFirstPage)
+	if err != nil {
+		return proRuneScope{}, false, proRuneScope{}, err
+	}
+	res0, err := inspectOPGGSeriesPage(league, rows0, now, time.Time{}, inPrefix)
+	if err != nil {
+		return proRuneScope{}, false, proRuneScope{}, err
+	}
+	if !res0.allInPrefix {
+		return res0.lastIn, res0.hasLastIn, res0.firstAfter, nil
+	}
+
+	lo := 0
+	loLast := res0.lastIn
+	hi := proOPGGMaxPages
+	var hiFirst proRuneScope
+
+	for lo+1 < hi {
+		mid := lo + (hi-lo)/2
+		rows, err := p.fetchOPGGSeriesPageWithin(outerCtx, league, mid, started, budget, false)
+		if err != nil {
+			return proRuneScope{}, false, proRuneScope{}, err
+		}
+		res, err := inspectOPGGSeriesPage(league, rows, loLast.Last, hiFirst.Last, inPrefix)
+		if err != nil {
+			return proRuneScope{}, false, proRuneScope{}, err
+		}
+		switch {
+		case res.allInPrefix:
+			lo = mid
+			loLast = res.lastIn
+		case res.hasLastIn:
+			return res.lastIn, true, res.firstAfter, nil
+		default:
+			hi = mid
+			hiFirst = res.firstAfter
+		}
+	}
+
+	if hi == proOPGGMaxPages {
+		return proRuneScope{}, false, proRuneScope{}, errors.New("OP.GG tournament history pagination limit")
+	}
+	return loLast, true, hiFirst, nil
 }
 
 // pruneOPGGPreviousCooldownsLocked 清理已过期的上一赛段翻页短冷却记录（调用方须持 p.mu）。
@@ -310,14 +410,8 @@ func (p *proRuneProvider) previousOPGGPeriod(ctx context.Context, state proOPGGS
 		started := p.nowTime()
 		budget := p.opggWalkBudget()
 		first := international.Last
-		var earlier proRuneScope
-		err := p.walkOPGGSeriesWithin(ctx, international.proRuneLeague, now, started, budget, true, func(scope proRuneScope, _ string) bool {
-			if scope.Serie == international.Serie {
-				first = scope.Last
-				return true
-			}
-			earlier = scope
-			return false
+		lastIn, hasLastIn, earlier, err := p.locateOPGGSeriesBoundary(ctx, international.proRuneLeague, now, started, budget, true, func(scope proRuneScope) bool {
+			return scope.Serie == international.Serie
 		})
 		if err != nil {
 			if errors.Is(err, errOPGGWalkBudgetExceeded) {
@@ -326,6 +420,9 @@ func (p *proRuneProvider) previousOPGGPeriod(ctx context.Context, state proOPGGS
 				p.mu.Unlock()
 			}
 			return err
+		}
+		if hasLastIn {
+			first = lastIn.Last
 		}
 		prior := make([]proRuneScope, len(state.Heads))
 		var historyErr error
@@ -342,14 +439,12 @@ func (p *proRuneProvider) previousOPGGPeriod(ctx context.Context, state proOPGGS
 			case head.Serie == "" || head.Last.Before(first):
 				prior[i] = head
 			default:
-				err := p.walkOPGGSeriesWithin(ctx, head.proRuneLeague, now, started, budget, false, func(scope proRuneScope, _ string) bool {
-					if scope.Last.Before(first) {
-						prior[i] = scope
-						return false
-					}
-					return true
+				_, _, priorScope, err := p.locateOPGGSeriesBoundary(ctx, head.proRuneLeague, now, started, budget, false, func(scope proRuneScope) bool {
+					return !scope.Last.Before(first)
 				})
-				if err != nil {
+				if err == nil {
+					prior[i] = priorScope
+				} else {
 					mu.Lock()
 					// 真实上游失败优先于预算截断，避免掩盖上游故障。
 					if historyErr == nil || errors.Is(historyErr, errOPGGWalkBudgetExceeded) {

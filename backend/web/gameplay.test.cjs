@@ -499,16 +499,20 @@ test('current-game queries are single-flight, account scoped, and reject late id
  tab.region="cn";await loadOverviewCurrentGame(tab,true);assert.equal(calls,2,"CN requests are removed");
 });
 
-test("R75 pro target is independent of specialist rankings and rejects non-SR modes", () => {
+test("R75/R329 pro target is independent of specialist rankings and allows all rune modes while excluding augment modes", () => {
   const state = { proRunes: new Map() };
   const { proRequestTarget, proRunesFor } = compile(["proRequestTarget", "proRunesFor"], {
-    state, liveRecommendationTarget: data => data.selected === false ? null : ({ championId: 69, position: "mid" }),
+    state, liveRecommendationTarget: data => data.selected === false ? null : ({ championId: 69, position: "mid", augmentSource: data.augmentSource || "" }),
     liveRecommendationsFor: () => ({ runes: { pros: [] } }),
   });
   assert.ok(proRequestTarget({ queueId: 430, hasTopPlayers: false }));
   assert.ok(proRequestTarget({ mapId: 11, gameMode: "CLASSIC", queueId: 0 }));
-  assert.equal(proRequestTarget({ mapId: 12, gameMode: "ARAM" }), null);
-  assert.equal(proRequestTarget({ mapId: 11, gameMode: "URF" }), null);
+  assert.ok(proRequestTarget({ mapId: 11, gameMode: "PRACTICETOOL", queueId: 3140 }));
+  assert.ok(proRequestTarget({ mapId: 11, gameMode: "SWIFTPLAY", queueId: 480 }));
+  assert.ok(proRequestTarget({ mapId: 12, gameMode: "ARAM", queueId: 450 }));
+  assert.ok(proRequestTarget({ mapId: 11, gameMode: "URF", queueId: 900 }));
+  assert.equal(proRequestTarget({ mapId: 12, gameMode: "KIWI", queueId: 3270, augmentSource: "hextech" }), null);
+  assert.equal(proRequestTarget({ mapId: 30, gameMode: "CHERRY", queueId: 1700, augmentSource: "arena" }), null);
   assert.equal(proRequestTarget({ selected: false }), null);
   state.proRunes.set("69:mid", { pros: [{ key: "old", playedAt: Date.now() - 34*86400000 }, { key: "new", playedAt: Date.now() - 1000 }] });
   assert.deepEqual(proRunesFor({ mapId: 11 }).map(x => x.key), ["old", "new"]);
