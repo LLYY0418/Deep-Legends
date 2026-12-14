@@ -639,10 +639,10 @@ func detectMayhemHorizEdgeStepLine(
 		return false
 	}
 	rOff, bOff := mayhemPixelChannelOffsets(view.Format)
-	stepThresh1000 := int(math.Ceil(stepThresh * 1000.0))
+	stepThresh1000 := int(math.Ceil(stepThresh*1000.0 - 1e-9))
 	minBright1000 := 0
 	if minBrightSide > 0 {
-		minBright1000 = int(math.Ceil(minBrightSide * 1000.0))
+		minBright1000 = int(math.Ceil(minBrightSide*1000.0 - 1e-9))
 	}
 
 	// 边缘像素前缀缓存 + 相邻行复用：避免对每行同一边缘像素做 (maxEdgeSkip+1)*2(方向)*2(符号) 次重复访存。
@@ -896,7 +896,7 @@ func mayhemRectBrightFracGrid(view MayhemPixelView, r image.Rectangle, threshold
 		return 0, false
 	}
 	rOff, bOff := mayhemPixelChannelOffsets(view.Format)
-	thr1000 := int(math.Ceil(threshold * 1000.0))
+	thr1000 := int(math.Ceil(threshold*1000.0 - 1e-9))
 	stepX := mayhemMaxInt(1, r.Dx()/mayhemMaxInt(1, targetCols))
 	stepY := mayhemMaxInt(1, r.Dy()/mayhemMaxInt(1, targetRows))
 	rowEnd := (r.Max.X - minX) * 4
