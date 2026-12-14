@@ -13,6 +13,7 @@ type quick_login_controller struct {
 	mu               sync.Mutex
 	store            *quick_login_store
 	next_run_id      uint64
+	starting         bool
 	active_cancel    context.CancelFunc
 	active_fsm       *quick_login_fsm
 	last_status      quick_login_status
@@ -157,8 +158,32 @@ func (a *app) handle_quick_login_status(w http.ResponseWriter, r *http.Request) 
 	respondJSON(w, ctrl.current_status())
 }
 
+// start_quick_login_init_worker 启动需同步等待初始化结果的后台工作协程；
+// 通过 defer close(init_done) 与 defer recoverPanic 保证初始化阶段发生 panic 时调用方绝不永久死锁。
+func start_quick_login_init_worker(panic_site string, worker func(signal_ready func(bool))) bool {
+	init_done := make(chan bool, 1)
+	var ready_once sync.Once
+	signal_ready := func(ok bool) {
+		ready_once.Do(func() {
+			init_done <- ok
+		})
+	}
+	go func() {
+		defer close(init_done)
+		defer recoverPanic(panic_site)
+		worker(signal_ready)
+	}()
+	ok, received := <-init_done
+	return received && ok
+}
+
 func (c *quick_login_controller) start(a *app) (quick_login_status, error) {
 	c.mu.Lock()
+	if c.starting {
+		st := c.last_status
+		c.mu.Unlock()
+		return st, err_quick_login_busy
+	}
 	if c.active_fsm != nil {
 		st := c.active_fsm.snapshot()
 		if st.Active {
@@ -166,40 +191,90 @@ func (c *quick_login_controller) start(a *app) (quick_login_status, error) {
 			return st, err_quick_login_busy
 		}
 	}
+	// 先在锁内预占启动槽并建立可取消上下文，把耗时的凭据解密与平台/OCR 初始化完全移出 c.mu。
+	c.starting = true
+	c.next_run_id++
+	run_id := c.next_run_id
+	run_ctx, cancel := context.WithCancel(context.Background())
+	c.active_cancel = cancel
+	factory := c.platform_factory
+	timeouts := c.timeouts
 	c.mu.Unlock()
 
-	secret, target_server, err := c.store.load_secret_for_run()
+	handed_off := false
+	var secret *quick_login_secret_bytes
+	var platform quick_login_platform
+	defer func() {
+		if handed_off {
+			return
+		}
+		cancel()
+		if secret != nil {
+			secret.clear_all()
+		}
+		if closer, ok := platform.(interface{ close() }); ok {
+			closer.close()
+		}
+		c.mu.Lock()
+		c.starting = false
+		if c.active_fsm == nil {
+			c.active_cancel = nil
+		}
+		c.mu.Unlock()
+	}()
+
+	loaded_secret, target_server, err := c.store.load_secret_for_run()
 	if err != nil {
 		return quick_login_status{}, err
 	}
+	secret = loaded_secret
 
-	c.mu.Lock()
-	// 双重检查避免并发 start 竞态
-	if c.active_fsm != nil && c.active_fsm.snapshot().Active {
-		st := c.active_fsm.snapshot()
+	if run_ctx.Err() != nil {
+		st := quick_login_status{
+			RunID:     run_id,
+			Stage:     ql_stage_cancelled,
+			Message:   "已取消快捷登录",
+			Finished:  true,
+			Active:    false,
+			CanCancel: false,
+		}
+		c.mu.Lock()
+		c.last_status = st
 		c.mu.Unlock()
-		secret.clear_all()
-		return st, err_quick_login_busy
+		return st, nil
 	}
-	c.next_run_id++
-	run_id := c.next_run_id
-	var platform quick_login_platform
-	if c.platform_factory != nil {
-		platform = c.platform_factory(a)
+
+	if factory != nil {
+		platform = factory(a)
 	} else {
 		platform = new_native_quick_login_platform(a)
 	}
-	timeouts := c.timeouts
-	run_ctx, cancel := context.WithCancel(context.Background())
 
-	fsm := new_quick_login_fsm(
+	if run_ctx.Err() != nil {
+		st := quick_login_status{
+			RunID:     run_id,
+			Stage:     ql_stage_cancelled,
+			Message:   "已取消快捷登录",
+			Finished:  true,
+			Active:    false,
+			CanCancel: false,
+		}
+		c.mu.Lock()
+		c.last_status = st
+		c.mu.Unlock()
+		return st, nil
+	}
+
+	var fsm *quick_login_fsm
+	fsm = new_quick_login_fsm(
 		run_id,
 		platform,
 		target_server,
 		timeouts,
 		func(st quick_login_status) {
 			c.mu.Lock()
-			if c.active_fsm == nil || c.active_fsm.run_id == st.RunID {
+			// 仅当该实例仍是当前活跃实例时才回写 last_status，防止过期协程覆盖新任务状态。
+			if c.active_fsm == fsm {
 				c.last_status = st
 			}
 			c.mu.Unlock()
@@ -208,29 +283,48 @@ func (c *quick_login_controller) start(a *app) (quick_login_status, error) {
 			a.recordDiagnostic(ev)
 		},
 	)
+
+	c.mu.Lock()
+	c.starting = false
 	c.active_fsm = fsm
 	c.active_cancel = cancel
 	initial := fsm.snapshot()
 	c.last_status = initial
+	handed_off = true
 	c.mu.Unlock()
 
-	// 严格使用带 recoverPanic 的后台协程（满足 R175 协程保护护栏），并在结束时关闭平台资源与清零凭据。
+	// 严格使用带 recoverPanic 的后台协程（满足 R175 协程保护护栏）；
+	// 终态回写、active_fsm 清理、凭据清零与平台释放全部置于 defer，确保 panic 后不留 busy 死态。
 	go func() {
-		defer recoverPanic("quick_login.run")
-		defer cancel()
+		completed := false
+		var final_status quick_login_status
 		defer func() {
+			cancel()
+			secret.clear_all()
 			if closer, ok := platform.(interface{ close() }); ok {
 				closer.close()
 			}
+			c.mu.Lock()
+			if c.active_fsm == fsm {
+				if !completed {
+					st := fsm.snapshot()
+					st.Active = false
+					st.CanCancel = false
+					st.Finished = true
+					st.Success = false
+					st.Stage = ql_stage_failed
+					st.Message = "快捷登录运行异常，请手动完成登录"
+					final_status = st
+				}
+				c.last_status = final_status
+				c.active_fsm = nil
+				c.active_cancel = nil
+			}
+			c.mu.Unlock()
 		}()
-		final_status := fsm.run(run_ctx, secret)
-		c.mu.Lock()
-		if c.active_fsm == fsm {
-			c.active_fsm = nil
-			c.active_cancel = nil
-		}
-		c.last_status = final_status
-		c.mu.Unlock()
+		defer recoverPanic("quick_login.run")
+		final_status = fsm.run(run_ctx, secret)
+		completed = true
 	}()
 
 	return initial, nil

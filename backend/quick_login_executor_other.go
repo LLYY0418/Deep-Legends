@@ -35,7 +35,7 @@ func (s *stub_quick_login_platform) click_client(_ quick_login_window_info, _, _
 func (s *stub_quick_login_platform) clear_focused_input(_ quick_login_window_info) error {
 	return errors.New("当前系统不支持窗口交互")
 }
-func (s *stub_quick_login_platform) type_text_bytes(_ quick_login_window_info, _ []byte, _ bool) error {
+func (s *stub_quick_login_platform) type_text_bytes(_ context.Context, _ quick_login_window_info, _ []byte, _ bool) error {
 	return errors.New("当前系统不支持窗口交互")
 }
 func (s *stub_quick_login_platform) send_key(_ quick_login_window_info, _ string) error {

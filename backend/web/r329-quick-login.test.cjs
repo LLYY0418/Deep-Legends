@@ -223,3 +223,43 @@ test("R329 T58 设置页可开关、重新开启、清除凭据，且设置导�
     dom.window.close();
   }
 });
+
+test("R329 T58 run() 防重入且重复打开或直接 close() 时旧弹窗 Promise 必定 settle", async () => {
+  let config_gets = 0;
+  const h = create_quick_login_dom(async (url, opts = {}) => {
+    if (url === "/api/quick-login/config" && (opts.method || "GET") === "GET") {
+      config_gets += 1;
+      await new Promise((r) => setTimeout(r, 25));
+      return { ok: true, status: 200, json: async () => ({ mode: "unset", enabled: false, has_credential: false }) };
+    }
+    return { ok: true, status: 200, json: async () => ({}) };
+  });
+  try {
+    // 1. 连续两次并发调用 run()：第二次必须直接短路防重入，不重复请求配置或叠弹窗
+    const first_run = h.w.deepLegendsQuickLogin.run(null);
+    const second_run = await h.w.deepLegendsQuickLogin.run(null);
+    assert.equal(second_run, true, "重入调用应立即短路返回 true");
+    await new Promise((r) => setTimeout(r, 40));
+    assert.equal(config_gets, 1, "并发重入不得发出第二次 config 请求");
+
+    // 通过直接调用 dialog.close() 验证 close 事件兜底 settle 旧 Promise
+    const first_dialog = h.d.getElementById("quick_login_dialog");
+    assert.ok(first_dialog && first_dialog.open);
+    first_dialog.close();
+    assert.equal(await first_run, true, "直接 close() 必须让 run() Promise 正常 settle");
+
+    // 2. 连续两次 open_config_dialog()：第一次弹窗的 Promise 必须被自动 cancel settle
+    const p1 = h.w.deepLegendsQuickLogin.open_config_dialog({ config: { mode: "unset", has_credential: false }, is_settings: true });
+    await new Promise((r) => setTimeout(r, 15));
+    const p2 = h.w.deepLegendsQuickLogin.open_config_dialog({ config: { mode: "unset", has_credential: false }, is_settings: true });
+    const res1 = await p1;
+    assert.equal(res1.action, "cancel", "重新打开弹窗时旧 Promise 必须自动 settle 为 cancel");
+    await new Promise((r) => setTimeout(r, 15));
+    h.d.getElementById("quick_login_dialog").close();
+    const res2 = await p2;
+    assert.equal(res2.action, "cancel");
+  } finally {
+    h.w.deepLegendsQuickLogin.stop_status_polling();
+    h.dom.window.close();
+  }
+});

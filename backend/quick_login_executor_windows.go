@@ -6,11 +6,13 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
 	"unicode/utf16"
+	"unicode/utf8"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -46,15 +48,19 @@ const (
 )
 
 var (
-	ql_user32            = windows.NewLazySystemDLL("user32.dll")
-	ql_proc_send_input   = ql_user32.NewProc("SendInput")
-	ql_proc_show_window  = ql_user32.NewProc("ShowWindow")
-	ql_proc_set_fg       = ql_user32.NewProc("SetForegroundWindow")
-	ql_proc_bring_top    = ql_user32.NewProc("BringWindowToTop")
-	ql_proc_sys_metrics  = ql_user32.NewProc("GetSystemMetrics")
-	ql_proc_vk_key_scan  = ql_user32.NewProc("VkKeyScanW")
-	ql_proc_map_vk       = ql_user32.NewProc("MapVirtualKeyW")
-	ql_proc_get_keystate = ql_user32.NewProc("GetKeyState")
+	ql_user32              = windows.NewLazySystemDLL("user32.dll")
+	ql_kernel32            = windows.NewLazySystemDLL("kernel32.dll")
+	ql_proc_send_input     = ql_user32.NewProc("SendInput")
+	ql_proc_show_window    = ql_user32.NewProc("ShowWindow")
+	ql_proc_set_fg         = ql_user32.NewProc("SetForegroundWindow")
+	ql_proc_bring_top      = ql_user32.NewProc("BringWindowToTop")
+	ql_proc_sys_metrics    = ql_user32.NewProc("GetSystemMetrics")
+	ql_proc_vk_key_scan    = ql_user32.NewProc("VkKeyScanW")
+	ql_proc_map_vk         = ql_user32.NewProc("MapVirtualKeyW")
+	ql_proc_get_keystate   = ql_user32.NewProc("GetKeyState")
+	ql_proc_get_kbd_state  = ql_user32.NewProc("GetKeyboardState")
+	ql_proc_attach_input   = ql_user32.NewProc("AttachThreadInput")
+	ql_proc_get_cur_tid    = ql_kernel32.NewProc("GetCurrentThreadId")
 )
 
 // win_mouse_input 对齐 Win32 MOUSEINPUT 结构布局。
@@ -224,13 +230,20 @@ func (p *windows_quick_login_platform) collect_tcls_process_ids() (main_pids map
 	if syscall.Process32First(snapshot, &entry) != nil {
 		return main_pids, popup_pids
 	}
+	unresolved_pids := map[uint32]bool{}
 	for {
 		exe_name := strings.ToLower(syscall.UTF16ToString(entry.ExeFile[:]))
 		switch exe_name {
 		case "client.exe":
-			img := strings.ToLower(filepath.Clean(windowsProcessImagePath(entry.ProcessID)))
-			if is_tcls_client_image(img, known_paths) {
+			raw_img := windowsProcessImagePath(entry.ProcessID)
+			clean_img := ""
+			if strings.TrimSpace(raw_img) != "" {
+				clean_img = strings.ToLower(filepath.Clean(raw_img))
+			}
+			if is_tcls_client_image(clean_img, known_paths) {
 				main_pids[entry.ProcessID] = true
+			} else if clean_img == "" {
+				unresolved_pids[entry.ProcessID] = true
 			}
 		case "taslogin.exe":
 			popup_pids[entry.ProcessID] = true
@@ -239,13 +252,20 @@ func (p *windows_quick_login_platform) collect_tcls_process_ids() (main_pids map
 			break
 		}
 	}
+	// 精确路径命中优先；仅当零精确命中且存在因高权限无法读取镜像路径的 Client.exe 时，
+	// 才作为二级兜底纳入（仅用于后续 UIPI 提权自检并安全降级，避免误选其他软件的 Client.exe）。
+	if len(main_pids) == 0 && len(unresolved_pids) > 0 {
+		for pid := range unresolved_pids {
+			main_pids[pid] = true
+		}
+	}
 	return main_pids, popup_pids
 }
 
+// is_tcls_client_image 仅对明确匹配已知候选或 TCLS/Launcher 路径的 Client.exe 返回 true，空路径一律返回 false。
 func is_tcls_client_image(clean_lower_path string, known_paths map[string]bool) bool {
 	if clean_lower_path == "" || clean_lower_path == "." {
-		// 若因更高完整性无法读取镜像路径（Access Denied），仍允许通过后续窗口尺寸与 UIPI 探针确认
-		return true
+		return false
 	}
 	if known_paths[clean_lower_path] {
 		return true
@@ -386,17 +406,53 @@ func (p *windows_quick_login_platform) probe_tcls_window() quick_login_window_in
 	return result
 }
 
+// verify_tcls_foreground 校验当前系统前台窗口确实属于 TCLS 目标 hwnd 或同 PID 子窗，且目标窗口仍存活未最小化。
+func verify_tcls_foreground(win quick_login_window_info) bool {
+	if !win.found || win.hwnd == 0 {
+		return false
+	}
+	alive, _, _ := mayhemIsWindow.Call(win.hwnd)
+	if alive == 0 {
+		return false
+	}
+	iconic, _, _ := mayhemIconic.Call(win.hwnd)
+	if iconic != 0 {
+		return false
+	}
+	fg, _, _ := mayhemGetFG.Call()
+	if fg == 0 {
+		return false
+	}
+	if fg == win.hwnd {
+		return true
+	}
+	target_pid := win.pid
+	if target_pid == 0 {
+		target_pid = mayhemWindowPID(win.hwnd)
+	}
+	return target_pid != 0 && mayhemWindowPID(fg) == target_pid
+}
+
 func (p *windows_quick_login_platform) focus_tcls_window(hwnd uintptr) bool {
 	if hwnd == 0 {
 		return false
+	}
+	alive, _, _ := mayhemIsWindow.Call(hwnd)
+	if alive == 0 {
+		return false
+	}
+	pid := mayhemWindowPID(hwnd)
+	target_info := quick_login_window_info{found: true, hwnd: hwnd, pid: pid}
+	if verify_tcls_foreground(target_info) {
+		return true
 	}
 	iconic, _, _ := mayhemIconic.Call(hwnd)
 	if iconic != 0 {
 		ql_proc_show_window.Call(hwnd, ql_sw_restore)
 	}
 	ql_proc_bring_top.Call(hwnd)
-	ok, _, _ := ql_proc_set_fg.Call(hwnd)
-	return ok != 0
+	ql_proc_set_fg.Call(hwnd)
+	return verify_tcls_foreground(target_info)
 }
 
 // capture_tcls_client 纯内存截取 TCLS 客户区：BitBlt 为主路径，若遇全黑帧则自动走 PrintWindow 回退。
@@ -489,11 +545,13 @@ func (p *windows_quick_login_platform) click_client(win quick_login_window_info,
 	if !win.found || win.hwnd == 0 {
 		return errors.New("target window unavailable")
 	}
+	if !verify_tcls_foreground(win) {
+		return err_quick_login_focus_lost
+	}
 	var err error
 	withPerMonitorDPIContext(func() {
-		alive, _, _ := mayhemIsWindow.Call(win.hwnd)
-		if alive == 0 {
-			err = errors.New("target window closed")
+		if !verify_tcls_foreground(win) {
+			err = err_quick_login_focus_lost
 			return
 		}
 		rect, ok := mayhemQueryClientRect(win.hwnd)
@@ -529,6 +587,10 @@ func (p *windows_quick_login_platform) click_client(win quick_login_window_info,
 			return
 		}
 		time.Sleep(25 * time.Millisecond)
+		if !verify_tcls_foreground(win) {
+			err = err_quick_login_focus_lost
+			return
+		}
 
 		down_ev := win_input_mouse{
 			input_type: ql_input_mouse,
@@ -559,7 +621,10 @@ func (p *windows_quick_login_platform) click_client(win quick_login_window_info,
 	return err
 }
 
-func (p *windows_quick_login_platform) clear_focused_input(_ quick_login_window_info) error {
+func (p *windows_quick_login_platform) clear_focused_input(win quick_login_window_info) error {
+	if !verify_tcls_foreground(win) {
+		return err_quick_login_focus_lost
+	}
 	ctrl_sc := map_vk_to_scancode(ql_vk_control)
 	a_sc := map_vk_to_scancode(ql_vk_a)
 	back_sc := map_vk_to_scancode(ql_vk_back)
@@ -570,10 +635,14 @@ func (p *windows_quick_login_platform) clear_focused_input(_ quick_login_window_
 		return errors.New("send ctrl+a down blocked")
 	}
 	time.Sleep(20 * time.Millisecond)
+	// 先成对抬起修饰键，避免目标失焦时遗留卡住的 Ctrl 键状态。
 	if send_keybd_inputs(make_scancode_key(a_sc, true), make_scancode_key(ctrl_sc, true)) != 2 {
 		return errors.New("send ctrl+a up blocked")
 	}
 	time.Sleep(25 * time.Millisecond)
+	if !verify_tcls_foreground(win) {
+		return err_quick_login_focus_lost
+	}
 	if send_keybd_inputs(make_scancode_key(back_sc, false), make_scancode_key(back_sc, true)) != 2 {
 		return errors.New("send backspace blocked")
 	}
@@ -581,35 +650,105 @@ func (p *windows_quick_login_platform) clear_focused_input(_ quick_login_window_
 	return nil
 }
 
-// type_text_bytes 通过纯用户态 SendInput（ASCII 优先硬件扫描码 + Shift，非 ASCII 回退 Unicode）输入字符，
-// 自动补偿本机 CapsLock 状态，绝不使用剪贴板、驱动或进程注入。
-func (p *windows_quick_login_platform) type_text_bytes(_ quick_login_window_info, text []byte, _ bool) error {
+// read_live_capslock_state 读取目标前台线程真实的 CapsLock 切换态。
+// 选型说明：
+// 1. 保留硬件扫描码 KEYEVENTF_SCANCODE（不退化为纯 KEYEVENTF_UNICODE），因腾讯 SafeEdit 控件对扫描码兼容性显著高于 Unicode 事件；
+// 2. 无消息循环的后台 Go 线程直接调用 GetKeyState(VK_CAPITAL) 会读到陈旧线程队列缓存，因此锁线程短暂 AttachThreadInput 到前台窗口线程后
+//    调用 GetKeyboardState 读取实时 VK_CAPITAL 切换位，读完立即解绑，绝不在 SendInput 期间保持附着。
+func read_live_capslock_state(target_hwnd uintptr) bool {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	attached := false
+	cur_tid, _, _ := ql_proc_get_cur_tid.Call()
+	var target_tid uintptr
+	if target_hwnd != 0 {
+		var pid uint32
+		target_tid, _, _ = mayhemGetPID.Call(target_hwnd, uintptr(unsafe.Pointer(&pid)))
+	}
+	if cur_tid != 0 && target_tid != 0 && cur_tid != target_tid {
+		ok, _, _ := ql_proc_attach_input.Call(cur_tid, target_tid, 1)
+		if ok != 0 {
+			attached = true
+			defer ql_proc_attach_input.Call(cur_tid, target_tid, 0)
+		}
+	}
+	if attached {
+		var kbd_state [256]byte
+		if ok, _, _ := ql_proc_get_kbd_state.Call(uintptr(unsafe.Pointer(&kbd_state[0]))); ok != 0 {
+			return (kbd_state[ql_vk_capital] & 1) != 0
+		}
+	}
+	caps_state, _, _ := ql_proc_get_keystate.Call(uintptr(ql_vk_capital))
+	return (uint16(caps_state) & 1) != 0
+}
+
+func wait_quick_login_ctx_delay(ctx context.Context, d time.Duration) error {
+	if ctx == nil || d <= 0 {
+		if ctx != nil {
+			return ctx.Err()
+		}
+		return nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+// type_text_bytes 通过纯用户态 SendInput（ASCII 优先硬件扫描码 + Shift，非 ASCII 回退 Unicode）逐字输入；
+// 直接用 utf8.DecodeRune 遍历 []byte（零 string 堆副本），每字前校验 ctx 取消与 TCLS 前台焦点，绝不把密码键入他窗。
+func (p *windows_quick_login_platform) type_text_bytes(ctx context.Context, win quick_login_window_info, text []byte, _ bool) error {
 	if len(text) == 0 {
 		return nil
 	}
-	caps_state, _, _ := ql_proc_get_keystate.Call(uintptr(ql_vk_capital))
-	caps_on := (uint16(caps_state) & 1) != 0
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if !verify_tcls_foreground(win) {
+		return err_quick_login_focus_lost
+	}
+	caps_on := read_live_capslock_state(win.hwnd)
 	shift_sc := map_vk_to_scancode(ql_vk_shift)
 
-	runes := []rune(string(text))
-	defer clear(runes)
-
-	for _, r := range runes {
+	for offset := 0; offset < len(text); {
+		if ctx != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if !verify_tcls_foreground(win) {
+			return err_quick_login_focus_lost
+		}
+		r, size := utf8.DecodeRune(text[offset:])
+		if size <= 0 {
+			break
+		}
+		offset += size
 		if r >= 0x20 && r <= 0x7E {
 			if err := send_ascii_rune_scancode(r, caps_on, shift_sc); err == nil {
-				time.Sleep(20 * time.Millisecond)
+				if err := wait_quick_login_ctx_delay(ctx, 20*time.Millisecond); err != nil {
+					return err
+				}
 				continue
 			}
 		}
 		if err := send_unicode_rune(r); err != nil {
 			return err
 		}
-		time.Sleep(20 * time.Millisecond)
+		if err := wait_quick_login_ctx_delay(ctx, 20*time.Millisecond); err != nil {
+			return err
+		}
 	}
 	return nil
 }
 
-func (p *windows_quick_login_platform) send_key(_ quick_login_window_info, key_name string) error {
+func (p *windows_quick_login_platform) send_key(win quick_login_window_info, key_name string) error {
+	if !verify_tcls_foreground(win) {
+		return err_quick_login_focus_lost
+	}
 	var vk uint16
 	switch strings.ToLower(strings.TrimSpace(key_name)) {
 	case "tab":

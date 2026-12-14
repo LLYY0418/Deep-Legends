@@ -1083,11 +1083,12 @@ window.deepLegendsFloatingLayers=createFloatingLayerLifecycle();
     },1000);
   }
 
-  async function launchOfficialLogin(button, plain) {
-    if (!plain && globalThis.deepLegendsSections && await deepLegendsSections.load("quick-login").then(() => deepLegendsQuickLogin.run(button, () => launchOfficialLogin(button, 1)), () => 0)) return;
+  async function launchOfficialLogin(button) {
     if (state.clientLaunchPending?.tcls || state.clientLaunchInFlight === "tcls" || button?.disabled) return;
     const set = (inFlight = "", launched = null, msg = "") => { state.clientLaunchInFlight = inFlight; state.clientLaunched = launched; state.officialLoginMessage = msg; renderLaunchpad(); };
-    (state.clientLaunchPending ||= {}).tcls = true; set("tcls", null, "正在打开国服纯净入口。");
+    (state.clientLaunchPending ||= {}).tcls = true;
+    if (globalThis.deepLegendsSections && await deepLegendsSections.load("quick-login").then(() => deepLegendsQuickLogin.run(button)).catch(() => 0)) return void delete state.clientLaunchPending.tcls;
+    set("tcls", null, "正在打开国服纯净入口。");
     try {
       const result = await api("/api/client-launch", { method: "POST", body: JSON.stringify({ id: "tcls" }) }, "official-login-launch", 120_000);
       delete state.clientLaunchPending.tcls;

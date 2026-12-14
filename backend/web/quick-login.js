@@ -13,6 +13,8 @@
   const poll_interval_ms = 500;
   let poll_timer = 0;
   let active_dialog = null;
+  let active_dialog_finish = null;
+  let run_in_flight = false;
   let style_loaded = false;
   let status_listener_bound = false;
 
@@ -268,7 +270,10 @@
     await ensure_style();
     const doc = root.document;
     if (!doc?.body) return { action: "cancel" };
-    if (active_dialog) {
+    // 若已有未关闭的旧弹窗，先通过旧 finish 回调确保其 Promise 必定 settle 再移除旧节点。
+    if (typeof active_dialog_finish === "function") {
+      active_dialog_finish({ action: "cancel" });
+    } else if (active_dialog) {
       try { active_dialog.close(); } catch (_) {}
       active_dialog.remove();
       active_dialog = null;
@@ -284,6 +289,7 @@
       const finish = (result) => {
         if (settled) return;
         settled = true;
+        if (active_dialog_finish === finish) active_dialog_finish = null;
         // 无论提交、取消或关闭，立刻清空 DOM 中的明文账号与密码输入框内容
         account_input.value = "";
         password_input.value = "";
@@ -294,6 +300,7 @@
         if (active_dialog === dialog) active_dialog = null;
         resolve(result);
       };
+      active_dialog_finish = finish;
 
       const dialog = doc.createElement("dialog");
       dialog.id = "quick_login_dialog";
@@ -491,6 +498,8 @@
         event.preventDefault();
         finish({ action: "cancel" });
       });
+      // 兜底监听原生 close 事件，保证任何路径关闭弹窗时 Promise 必定 settle 且明文被清空。
+      dialog.addEventListener("close", () => finish({ action: "cancel" }), { once: true });
 
       doc.body.append(dialog);
       active_dialog = dialog;
@@ -502,48 +511,57 @@
     });
   }
 
-  // run 为点击「国服纯净入口」时的总入口：
-  // 返回 true 表示本次点击已由快捷登录流程接管；返回 false 表示用户选择了「自己登录」，继续走原纯净登录。
+  // run 为点击「国服纯净入口」时的总入口（带 in_flight 防重入保护）：
+  // 返回 true 表示本次点击已由快捷登录流程接管；返回 false 表示继续走原纯净登录。
   async function run(_button, launch_plain) {
-    bind_status_listener();
-    let cfg;
+    if (run_in_flight) return true;
+    run_in_flight = true;
     try {
-      cfg = await request_json("/api/quick-login/config");
-    } catch (_) {
-      return false;
-    }
-
-    // 用户曾选「自己登录」：本软件完全不干预，直接走原纯净启动
-    if (cfg.mode === "manual") {
-      return false;
-    }
-
-    // 首次点击或尚未完成配置：弹出快捷登录配置窗
-    if (cfg.mode === "unset" || !cfg.enabled) {
-      const outcome = await open_config_dialog({ config: cfg, is_settings: false });
-      if (outcome.action === "manual") {
-        if (typeof launch_plain === "function") await launch_plain();
-        return true;
+      bind_status_listener();
+      let cfg;
+      try {
+        cfg = await request_json("/api/quick-login/config");
+      } catch (_) {
+        return false;
       }
-      if (outcome.action === "saved") {
-        try {
-          await start_quick_login();
-        } catch (err) {
-          show_toast(err.message);
+
+      // 用户曾选「自己登录」：本软件完全不干预，直接走原纯净启动
+      if (cfg.mode === "manual") {
+        return false;
+      }
+
+      // 首次点击或尚未完成配置：弹出快捷登录配置窗
+      if (cfg.mode === "unset" || !cfg.enabled) {
+        const outcome = await open_config_dialog({ config: cfg, is_settings: false });
+        if (outcome.action === "manual") {
+          if (typeof launch_plain === "function") {
+            await launch_plain();
+            return true;
+          }
+          return false;
         }
+        if (outcome.action === "saved") {
+          try {
+            await start_quick_login();
+          } catch (err) {
+            show_toast(err.message);
+          }
+          return true;
+        }
+        // 用户直接关闭弹窗：不启动登录器
         return true;
       }
-      // 用户直接关闭弹窗：不启动登录器
-      return true;
-    }
 
-    // 已保存并开启快捷登录：直接启动自动登录状态机
-    try {
-      await start_quick_login();
-    } catch (err) {
-      show_toast(err.message);
+      // 已保存并开启快捷登录：直接启动自动登录状态机
+      try {
+        await start_quick_login();
+      } catch (err) {
+        show_toast(err.message);
+      }
+      return true;
+    } finally {
+      run_in_flight = false;
     }
-    return true;
   }
 
   return Object.freeze({

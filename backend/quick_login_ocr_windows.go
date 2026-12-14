@@ -57,17 +57,17 @@ func new_quick_login_winrt_ocr() *quick_login_winrt_ocr {
 		req_ch:  make(chan quick_login_ocr_req, 1),
 		stop_ch: make(chan struct{}),
 	}
-	init_done := make(chan bool, 1)
 
-	go func() {
-		defer recoverPanic("quick_login_ocr_windows.worker")
+	// 通过带 defer close(init_done) 与 recoverPanic 的统一启动器拉起 COM MTA 工作协程，
+	// 即使初始化阶段发生 panic 也会立即关闭 init_done 返回 false，绝不永久死锁。
+	ocr.available = start_quick_login_init_worker("quick_login_ocr_windows.worker", func(signal_ready func(bool)) {
 		runtime.LockOSThread()
 		defer runtime.UnlockOSThread()
 
 		hr, _, _ := mayhemRoInitialize.Call(mayhemRoInitMultithreaded)
 		need_uninit := hr == 0 || hr == 1
 		if winrtFailed(hr) && uint32(hr) != 0x80010106 {
-			init_done <- false
+			signal_ready(false)
 			return
 		}
 		if need_uninit {
@@ -76,13 +76,13 @@ func new_quick_login_winrt_ocr() *quick_login_winrt_ocr {
 
 		engine, sb_factory, ok := createWinRTChineseOcrEngine()
 		if !ok {
-			init_done <- false
+			signal_ready(false)
 			return
 		}
 		defer engine.release()
 		defer sb_factory.release()
 
-		init_done <- true
+		signal_ready(true)
 		for {
 			select {
 			case <-ocr.stop_ch:
@@ -95,9 +95,7 @@ func new_quick_login_winrt_ocr() *quick_login_winrt_ocr {
 				}
 			}
 		}
-	}()
-
-	ocr.available = <-init_done
+	})
 	if !ocr.available {
 		ocr.close()
 	}
