@@ -3,6 +3,7 @@ package main
 import (
 	"image"
 	"math"
+	"slices"
 )
 
 // R325 W3 T10：海克斯选卡面板出现/消失门禁（抗 Tooltip 遮挡）、3/4 槽正交判别、稀有度判定与黑屏检测。
@@ -351,19 +352,28 @@ func ClassifyMayhemBorderRarity(
 	prismaticTruePurpleCount := 0
 	prismaticVioletCount := 0
 
+	pix := view.Pix
+	stride := view.Stride
+	minX, minY := view.Bounds.Min.X, view.Bounds.Min.Y
+	rOff, bOff := mayhemPixelChannelOffsets(view.Format)
+
 	sampleRect := func(r image.Rectangle) {
 		r = r.Intersect(view.Bounds)
 		if r.Empty() {
 			return
 		}
+		need := (r.Max.Y-1-minY)*stride + (r.Max.X-minX)*4
+		if need <= 0 || need > len(pix) {
+			return
+		}
 		stepX := mayhemMaxInt(1, r.Dx()/8)
 		stepY := mayhemMaxInt(1, r.Dy()/4)
 		for y := r.Min.Y; y < r.Max.Y && n < len(hs); y += stepY {
+			rowBase := (y - minY) * stride
+			row := pix[rowBase : rowBase+(r.Max.X-minX)*4]
 			for x := r.Min.X; x < r.Max.X && n < len(hs); x += stepX {
-				rv, gv, bv, ok := view.PixelRGB(x, y)
-				if !ok {
-					continue
-				}
+				o := (x - minX) * 4
+				rv, gv, bv := row[o+rOff], row[o+1], row[o+bOff]
 				h, s, v := mayhemRGBToHSV(rv, gv, bv)
 				if v > c.HighlightValSkip && s < c.HighlightSatSkip {
 					continue // 跳过鼠标悬停导致的纯白过曝高光点
@@ -424,19 +434,22 @@ func ClassifyMayhemBorderRarity(
 		return MayhemRarityUnknown, 0, 0, 0
 	}
 
-	insertionSortFloat64(hs[:n])
-	insertionSortFloat64(ss[:n])
-	insertionSortFloat64(vs[:n])
-	medH = hs[n/2]
-	medS = ss[n/2]
-	medV = vs[n/2]
-	p85S := ss[(n*85)/100]
+	// 使用线性均摊选择替代 512 点 O(N^2) 插入排序，结果与全排序取中位数/p85 严格一致。
+	midIdx := n / 2
+	p85Idx := (n * 85) / 100
+	medH = quickSelectFloat64(hs[:n], midIdx)
+	medS = quickSelectFloat64(ss[:n], midIdx)
+	p85S := medS
+	if p85Idx > midIdx {
+		p85S = quickSelectFloat64(ss[midIdx+1:n], p85Idx-midIdx-1)
+	}
+	medV = quickSelectFloat64(vs[:n], midIdx)
 
 	// 仅对有效彩色像素（s >= 0.055）计算最短 70% 环形色相跨度与环形主色相，消除 0°/360° 回绕与无彩色灰像素抖动。
 	colorHueSpan := 0.0
 	domH := medH
 	if colorN > 0 {
-		insertionSortFloat64(colorHs[:colorN])
+		slices.Sort(colorHs[:colorN])
 		domH = circularMedianHueFloat64(colorHs[:colorN])
 		if colorN >= 4 {
 			colorHueSpan = circularHueSpan70Float64(colorHs[:colorN])
@@ -618,19 +631,70 @@ func detectMayhemHorizEdgeStepLine(
 		yStep = h / maxSampleRows
 	}
 	minEdgePx := mayhemMaxInt(8, mayhemRoundInt(float64(w)*minEdgeRunFrac))
+	pix := view.Pix
+	stride := view.Stride
+	minX, minY := view.Bounds.Min.X, view.Bounds.Min.Y
+	need := (tr.Max.Y-1-minY)*stride + (tr.Max.X-minX)*4
+	if need <= 0 || need > len(pix) {
+		return false
+	}
+	rOff, bOff := mayhemPixelChannelOffsets(view.Format)
+	stepThresh1000 := int(math.Ceil(stepThresh*1000.0 - 1e-9))
+	minBright1000 := 0
+	if minBrightSide > 0 {
+		minBright1000 = int(math.Ceil(minBrightSide*1000.0 - 1e-9))
+	}
 
-	checkScan := func(y, py int, startX, dir int, sign float64) bool {
+	// 边缘像素前缀缓存 + 相邻行复用：避免对每行同一边缘像素做 (maxEdgeSkip+1)*2(方向)*2(符号) 次重复访存。
+	const maxEdgeCache = 16
+	prefixN := maxEdgeSkip + maxGapPx + 1
+	if prefixN > w {
+		prefixN = w
+	}
+	if prefixN > maxEdgeCache {
+		prefixN = maxEdgeCache
+	}
+	var prevLeft, curLeft [maxEdgeCache]int
+	var prevRight, curRight [maxEdgeCache]int
+	leftBaseOff := (tr.Min.X - minX) * 4
+	rightBaseOff := (tr.Max.X - 1 - minX) * 4
+
+	loadRowEdges := func(rowOff int, leftOut, rightOut *[maxEdgeCache]int) {
+		row := pix[rowOff : rowOff+(tr.Max.X-minX)*4]
+		for k := 0; k < prefixN; k++ {
+			lo := leftBaseOff + k*4
+			leftOut[k] = 299*int(row[lo+rOff]) + 587*int(row[lo+1]) + 114*int(row[lo+bOff])
+			ro := rightBaseOff - k*4
+			rightOut[k] = 299*int(row[ro+rOff]) + 587*int(row[ro+1]) + 114*int(row[ro+bOff])
+		}
+	}
+
+	checkScan := func(rowY, rowPY []byte, curEdge, prevEdge *[maxEdgeCache]int, startOffset, dir, sign int) bool {
 		hits := 0
 		gaps := 0
 		span := 0
 		lastHitSpan := 0
-		for x := startX; x >= tr.Min.X && x < tr.Max.X; x += dir {
+		maxSteps := w - startOffset
+		for step := 0; step < maxSteps; step++ {
 			span++
-			ly := view.pixelLumaInline(x, y)
-			lpy := view.pixelLumaInline(x, py)
+			idx := startOffset + step
+			var ly, lpy int
+			if idx < prefixN {
+				ly = curEdge[idx]
+				lpy = prevEdge[idx]
+			} else {
+				var o int
+				if dir > 0 {
+					o = leftBaseOff + idx*4
+				} else {
+					o = rightBaseOff - idx*4
+				}
+				ly = 299*int(rowY[o+rOff]) + 587*int(rowY[o+1]) + 114*int(rowY[o+bOff])
+				lpy = 299*int(rowPY[o+rOff]) + 587*int(rowPY[o+1]) + 114*int(rowPY[o+bOff])
+			}
 			d := (ly - lpy) * sign
-			brightOK := minBrightSide <= 0 || ly >= minBrightSide || lpy >= minBrightSide
-			if d >= stepThresh && brightOK {
+			brightOK := minBright1000 <= 0 || ly >= minBright1000 || lpy >= minBright1000
+			if d >= stepThresh1000 && brightOK {
 				hits++
 				gaps = 0
 				lastHitSpan = span
@@ -647,22 +711,27 @@ func detectMayhemHorizEdgeStepLine(
 		return false
 	}
 
+	prevRowOff := (tr.Min.Y - minY) * stride
+	loadRowEdges(prevRowOff, &prevLeft, &prevRight)
+	rowEndOff := (tr.Max.X - minX) * 4
 	for y := tr.Min.Y + yStep; y < tr.Max.Y; y += yStep {
-		py := y - yStep
+		curRowOff := (y - minY) * stride
+		loadRowEdges(curRowOff, &curLeft, &curRight)
+		rowY := pix[curRowOff : curRowOff+rowEndOff]
+		rowPY := pix[prevRowOff : prevRowOff+rowEndOff]
 		for skip := 0; skip <= maxEdgeSkip; skip++ {
-			lx := tr.Min.X + skip
-			if lx < tr.Max.X {
-				if checkScan(y, py, lx, 1, 1.0) || checkScan(y, py, lx, 1, -1.0) {
-					return true
-				}
-			}
-			rx := tr.Max.X - 1 - skip
-			if rx >= tr.Min.X {
-				if checkScan(y, py, rx, -1, 1.0) || checkScan(y, py, rx, -1, -1.0) {
+			if skip < w {
+				if checkScan(rowY, rowPY, &curLeft, &prevLeft, skip, 1, 1) ||
+					checkScan(rowY, rowPY, &curLeft, &prevLeft, skip, 1, -1) ||
+					checkScan(rowY, rowPY, &curRight, &prevRight, skip, -1, 1) ||
+					checkScan(rowY, rowPY, &curRight, &prevRight, skip, -1, -1) {
 					return true
 				}
 			}
 		}
+		prevRowOff = curRowOff
+		prevLeft = curLeft
+		prevRight = curRight
 	}
 	return false
 }
@@ -690,18 +759,28 @@ func detectMayhemTitleWrappedPopupOcclusion(view MayhemPixelView, slot MayhemCar
 	bw := mayhemMaxInt(3, cw/22)
 	leftStrip := image.Rect(slot.CardRect.Min.X, slot.TitleRect.Min.Y, slot.CardRect.Min.X+bw, slot.TitleRect.Max.Y)
 	rightStrip := image.Rect(slot.CardRect.Max.X-bw, slot.TitleRect.Min.Y, slot.CardRect.Max.X, slot.TitleRect.Max.Y)
+	pix := view.Pix
+	stride := view.Stride
+	minX, minY := view.Bounds.Min.X, view.Bounds.Min.Y
+	rOff, bOff := mayhemPixelChannelOffsets(view.Format)
 	maxColMean := func(r image.Rectangle) (float64, bool) {
 		if !r.In(view.Bounds) || r.Empty() {
 			return 0, false
 		}
+		need := (r.Max.Y-1-minY)*stride + (r.Max.X-minX)*4
+		if need <= 0 || need > len(pix) {
+			return 0, false
+		}
 		best := 0.0
-		dy := float64(r.Dy())
+		dy1000 := float64(r.Dy() * 1000)
 		for x := r.Min.X; x < r.Max.X; x++ {
-			sum := 0.0
+			xOff := (x - minX) * 4
+			sum := 0
 			for y := r.Min.Y; y < r.Max.Y; y++ {
-				sum += view.pixelLumaInline(x, y)
+				o := (y-minY)*stride + xOff
+				sum += 299*int(pix[o+rOff]) + 587*int(pix[o+1]) + 114*int(pix[o+bOff])
 			}
-			if m := sum / dy; m > best {
+			if m := float64(sum) / dy1000; m > best {
 				best = m
 			}
 		}
@@ -721,13 +800,25 @@ func mayhemRectLumaStatsGrid(view MayhemPixelView, r image.Rectangle, targetCols
 	if r.Empty() {
 		return 0, 0, false
 	}
+	pix := view.Pix
+	stride := view.Stride
+	minX, minY := view.Bounds.Min.X, view.Bounds.Min.Y
+	need := (r.Max.Y-1-minY)*stride + (r.Max.X-minX)*4
+	if need <= 0 || need > len(pix) {
+		return 0, 0, false
+	}
+	rOff, bOff := mayhemPixelChannelOffsets(view.Format)
 	stepX := mayhemMaxInt(1, r.Dx()/mayhemMaxInt(1, targetCols))
 	stepY := mayhemMaxInt(1, r.Dy()/mayhemMaxInt(1, targetRows))
+	rowEnd := (r.Max.X - minX) * 4
 	var sum, sum2 float64
 	var cnt int
 	for y := r.Min.Y; y < r.Max.Y; y += stepY {
+		rowBase := (y - minY) * stride
+		row := pix[rowBase : rowBase+rowEnd]
 		for x := r.Min.X; x < r.Max.X; x += stepX {
-			l := view.pixelLumaInline(x, y)
+			o := (x - minX) * 4
+			l := float64(299*int(row[o+rOff])+587*int(row[o+1])+114*int(row[o+bOff])) * 0.001
 			sum += l
 			sum2 += l * l
 			cnt++
@@ -749,15 +840,27 @@ func mayhemRectDynamicRangeGrid(view MayhemPixelView, r image.Rectangle, targetC
 	if r.Empty() {
 		return 0, 0, false
 	}
+	pix := view.Pix
+	stride := view.Stride
+	minX, minY := view.Bounds.Min.X, view.Bounds.Min.Y
+	need := (r.Max.Y-1-minY)*stride + (r.Max.X-minX)*4
+	if need <= 0 || need > len(pix) {
+		return 0, 0, false
+	}
+	rOff, bOff := mayhemPixelChannelOffsets(view.Format)
 	stepX := mayhemMaxInt(1, r.Dx()/mayhemMaxInt(1, targetCols))
 	stepY := mayhemMaxInt(1, r.Dy()/mayhemMaxInt(1, targetRows))
+	rowEnd := (r.Max.X - minX) * 4
 	minL := 255.0
 	maxL := 0.0
 	var sum, sum2 float64
 	var cnt int
 	for y := r.Min.Y; y < r.Max.Y; y += stepY {
+		rowBase := (y - minY) * stride
+		row := pix[rowBase : rowBase+rowEnd]
 		for x := r.Min.X; x < r.Max.X; x += stepX {
-			l := view.pixelLumaInline(x, y)
+			o := (x - minX) * 4
+			l := float64(299*int(row[o+rOff])+587*int(row[o+1])+114*int(row[o+bOff])) * 0.001
 			if l < minL {
 				minL = l
 			}
@@ -785,13 +888,26 @@ func mayhemRectBrightFracGrid(view MayhemPixelView, r image.Rectangle, threshold
 	if r.Empty() {
 		return 0, false
 	}
+	pix := view.Pix
+	stride := view.Stride
+	minX, minY := view.Bounds.Min.X, view.Bounds.Min.Y
+	need := (r.Max.Y-1-minY)*stride + (r.Max.X-minX)*4
+	if need <= 0 || need > len(pix) {
+		return 0, false
+	}
+	rOff, bOff := mayhemPixelChannelOffsets(view.Format)
+	thr1000 := int(math.Ceil(threshold*1000.0 - 1e-9))
 	stepX := mayhemMaxInt(1, r.Dx()/mayhemMaxInt(1, targetCols))
 	stepY := mayhemMaxInt(1, r.Dy()/mayhemMaxInt(1, targetRows))
+	rowEnd := (r.Max.X - minX) * 4
 	bright := 0
 	cnt := 0
 	for y := r.Min.Y; y < r.Max.Y; y += stepY {
+		rowBase := (y - minY) * stride
+		row := pix[rowBase : rowBase+rowEnd]
 		for x := r.Min.X; x < r.Max.X; x += stepX {
-			if view.pixelLumaInline(x, y) >= threshold {
+			o := (x - minX) * 4
+			if 299*int(row[o+rOff])+587*int(row[o+1])+114*int(row[o+bOff]) >= thr1000 {
 				bright++
 			}
 			cnt++
@@ -843,14 +959,75 @@ func sort3Float64(a *[3]float64) {
 	}
 }
 
-func insertionSortFloat64(s []float64) {
-	for i := 1; i < len(s); i++ {
+// mayhemPixelChannelOffsets 返回 BGRA/RGBA 像素缓冲内 R、B 通道相对单像素起点的字节偏移（G 恒为 1）。
+func mayhemPixelChannelOffsets(f MayhemPixelFormat) (rOff, bOff int) {
+	if f == MayhemPixelBGRA {
+		return 2, 0
+	}
+	return 0, 2
+}
+
+// quickSelectFloat64 原地线性均摊选择第 k 小元素（调用后 s[:k] <= s[k] <= s[k+1:]），
+// 替代对 256~512 点采样数组做 O(N^2) 全排序，显著压低单帧与 -race 下的切片访存开销。
+func quickSelectFloat64(s []float64, k int) float64 {
+	lo, hi := 0, len(s)-1
+	for hi-lo > 12 {
+		mid := lo + (hi-lo)/2
+		if s[mid] < s[lo] {
+			s[lo], s[mid] = s[mid], s[lo]
+		}
+		if s[hi] < s[lo] {
+			s[lo], s[hi] = s[hi], s[lo]
+		}
+		if s[hi] < s[mid] {
+			s[mid], s[hi] = s[hi], s[mid]
+		}
+		pivot := s[mid]
+		s[mid], s[hi-1] = s[hi-1], s[mid]
+		i, j := lo, hi-1
+		for {
+			for i++; s[i] < pivot; i++ {
+			}
+			for j--; s[j] > pivot; j-- {
+			}
+			if i >= j {
+				break
+			}
+			s[i], s[j] = s[j], s[i]
+		}
+		s[i], s[hi-1] = s[hi-1], s[i]
+		if k < i {
+			hi = i - 1
+		} else if k > i {
+			lo = i + 1
+		} else {
+			return s[k]
+		}
+	}
+	for i := lo + 1; i <= hi; i++ {
 		v := s[i]
 		j := i - 1
-		for j >= 0 && s[j] > v {
+		for j >= lo && s[j] > v {
 			s[j+1] = s[j]
 			j--
 		}
 		s[j+1] = v
 	}
+	return s[k]
+}
+
+func insertionSortFloat64(s []float64) {
+	if len(s) <= 16 {
+		for i := 1; i < len(s); i++ {
+			v := s[i]
+			j := i - 1
+			for j >= 0 && s[j] > v {
+				s[j+1] = s[j]
+				j--
+			}
+			s[j+1] = v
+		}
+		return
+	}
+	slices.Sort(s)
 }

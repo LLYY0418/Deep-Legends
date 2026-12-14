@@ -229,9 +229,14 @@ test("R325 W3 T14：经真实 overlay-preload 渲染三选一、单卡刷新清�
     assert.ok(slotsA[0].querySelector("[data-overlay-recommended]"), "槽 0 应显示推荐角标");
     assert.match(slotsA[0].textContent, /55\.2%.*第 2 轮胜率.*较均值 \+1\.6.*12\.4%.*#2\/58.*1\.2万.*契合 攻速暴击 流派/);
     assert.equal(slotsA[0].querySelectorAll(".mayhem-ao-item img").length, 2);
+    assert.ok(slotsA[0].querySelector("[data-overlay-style-fit]"), "命中推荐流派应保留正向流派契合提示");
     assert.equal(slotsA[1].querySelector("[data-overlay-recommended]"), null);
-    assert.match(slotsA[1].textContent, /52\.9%.*较均值 -0\.7.*6,840/);
-    assert.ok(slotsA[2].querySelector("[data-overlay-style-fit-none]"), "未命中推荐流派应提示不在推荐流派里");
+    assert.match(slotsA[1].textContent, /52\.9%.*较均值 -0\.7.*6,840.*契合 法强 流派/);
+    assert.ok(slotsA[1].querySelector("[data-overlay-style-fit]"), "槽 1 命中推荐流派应保留正向提示");
+    assert.equal(slotsA[2].querySelector("[data-overlay-style-fit]"), null, "未命中推荐流派不应渲染正向流派提示");
+    assert.equal(slotsA[2].querySelector("[data-overlay-style-fit-none]"), null, "未命中推荐流派不得渲染否定提示");
+    assert.equal(slotsA[2].querySelector(".mayhem-ao-tag"), null, "未命中推荐流派不得保留底部空标签占位");
+    assert.doesNotMatch(slotsA[2].textContent, /不在.*流派/);
 
     // 红线文案检查
     assert.doesNotMatch(h.stage.textContent, /统计口径|口径|免责|预估胜率|五人贡献|ARAMKit|仅供参考|强烈建议/i);
@@ -304,7 +309,7 @@ test("R325 W3 T14：经真实 overlay-preload 渲染三选一、单卡刷新清�
   }
 });
 
-test("T21：统计先展示，流派未就绪时省略契合结论", () => {
+test("T21：统计先展示，流派未就绪时省略契合结论，就绪后仅展示命中流派的正向提示", () => {
   const h = createAugmentOverlayHarness();
   try {
     const { cards } = sampleInGameOverlayPayload();
@@ -314,14 +319,27 @@ test("T21：统计先展示，流派未就绪时省略契合结论", () => {
     ] }));
     assert.doesNotMatch(h.stage.textContent, /样本不足/);
 
-    h.push(sampleInGameOverlayPayload({ stylesReady: false, cards: readyCards }));
+    // 流派未就绪时，即使卡片带 styleFit 也不渲染底行，先展示统计。
+    h.push(sampleInGameOverlayPayload({ stylesReady: false, cards }));
     assert.ok(h.stage.querySelector("[data-overlay-recommended]"));
     assert.match(h.stage.textContent, /55\.2/);
     assert.equal(h.stage.querySelector("[data-overlay-style-fit-none]"), null);
     assert.equal(h.stage.querySelector("[data-overlay-style-fit]"), null);
+    assert.equal(h.stage.querySelector(".mayhem-ao-tag"), null);
 
-    h.push(sampleInGameOverlayPayload({ cards: readyCards }));
-    assert.equal(h.stage.querySelectorAll("[data-overlay-style-fit-none]").length, 3);
+    // 流派就绪但三张卡均不在推荐流派里：不渲染任何否定提示或底行占位。
+    h.push(sampleInGameOverlayPayload({ stylesReady: true, cards: readyCards }));
+    assert.equal(h.stage.querySelector("[data-overlay-style-fit-none]"), null);
+    assert.equal(h.stage.querySelector(".mayhem-ao-tag"), null);
+    assert.doesNotMatch(h.stage.textContent, /不在.*流派/);
+
+    // 流派就绪且前两张卡命中推荐流派、第三张未命中：仅前两张渲染正向流派契合提示。
+    h.push(sampleInGameOverlayPayload({ stylesReady: true, cards }));
+    const slots = [...h.stage.querySelectorAll("[data-overlay-slot]")];
+    assert.ok(slots[0].querySelector("[data-overlay-style-fit]"));
+    assert.ok(slots[1].querySelector("[data-overlay-style-fit]"));
+    assert.equal(slots[2].querySelector(".mayhem-ao-tag"), null);
+    assert.doesNotMatch(h.stage.textContent, /不在.*流派/);
   } finally {
     h.close();
   }
@@ -967,6 +985,80 @@ test("R327 T29：round 不在 1..4（如退回全轮 All 表下发 0 或超界 5
         assert.doesNotMatch(slot.textContent, /总胜率|总排名/);
       }
     }
+  } finally {
+    h.close();
+  }
+});
+
+test("R329 T56：不在推荐流派时不渲染否定提示且卡片自然收紧，命中流派保留正向提示", () => {
+  // 1. 静态守卫：源码彻底移除「不在推荐流派里」文案、属性与死样式，卡片布局贴底收紧不留空白条。
+  assert.doesNotMatch(overlayJS, /不在推荐流派里|data-overlay-style-fit-none|mayhem-ao-tag\s+is-none/, "JS 不得残留不在流派里的否定提示渲染");
+  assert.doesNotMatch(overlayCSS, /\.mayhem-ao-tag\.is-none/, "CSS 不得残留 is-none 死样式");
+  const slot_rule = overlayCSS.match(/\.mayhem-ao-slot\s*\{[^}]*\}/)?.[0] || "";
+  const chip_rule = overlayCSS.match(/\.mayhem-ao-chip\s*\{[^}]*\}/)?.[0] || "";
+  assert.match(slot_rule, /justify-content:\s*flex-end/, "槽位容器应底对齐，确保无流派提示卡片收紧后仍贴齐安全带底边");
+  assert.doesNotMatch(chip_rule, /\bflex:\s*1\b|justify-content:\s*space-between/, "卡片不得强行拉伸撑满或两端分散导致空白条");
+  assert.match(chip_rule, /max-height:\s*100%/, "卡片自然收紧同时须限制在安全带高度内");
+
+  // 2. DOM 行为：命中流派保留正向提示，未命中或空白流派名均不渲染标签且不留空子元素。
+  const h = createAugmentOverlayHarness();
+  try {
+    const base_cards = sampleInGameOverlayPayload().cards;
+    h.push(sampleInGameOverlayPayload({
+      stylesReady: true,
+      settings: { recommendBadge: true, styleFitHint: true },
+      cards: [
+        base_cards[0],
+        { ...base_cards[1], styleFit: { name: "   ", coreItems: [3115] } },
+        base_cards[2],
+      ],
+    }));
+
+    const slots = [...h.stage.querySelectorAll("[data-overlay-slot]")];
+    assert.equal(slots.length, 3);
+    // 槽 0：正向提示（含流派名与核心装图标）完整保留
+    assert.ok(slots[0].querySelector("[data-overlay-style-fit]"));
+    assert.match(slots[0].querySelector("[data-overlay-style-fit]").textContent, /契合 攻速暴击 流派/);
+    assert.equal(slots[0].querySelectorAll(".mayhem-ao-item img").length, 2);
+    assert.deepEqual(
+      [...slots[0].querySelector(".mayhem-ao-chip").children].map((el) => el.classList[0]),
+      ["mayhem-ao-rec", "mayhem-ao-main", "mayhem-ao-stats", "mayhem-ao-tag"],
+    );
+
+    // 槽 1（空白流派名）与槽 2（无 styleFit）：不渲染任何流派标签或空占位
+    for (const idx of [1, 2]) {
+      const chip = slots[idx].querySelector(".mayhem-ao-chip");
+      assert.equal(slots[idx].querySelector("[data-overlay-style-fit]"), null);
+      assert.equal(slots[idx].querySelector("[data-overlay-style-fit-none]"), null);
+      assert.equal(slots[idx].querySelector(".mayhem-ao-tag"), null);
+      assert.deepEqual(
+        [...chip.children].map((el) => el.classList[0]),
+        ["mayhem-ao-main", "mayhem-ao-stats"],
+        `槽 ${idx} 未命中流派时卡片子块应自然收紧为两段，不得残留空占位`,
+      );
+    }
+    assert.doesNotMatch(h.stage.textContent, /不在推荐流派里|不在.*流派/);
+
+    // 3. 增量切换：槽 0 换为不在流派的卡后正向提示消失且不出现否定提示；切回后正向提示恢复。
+    h.push(sampleInGameOverlayPayload({
+      stylesReady: true,
+      settings: { recommendBadge: true, styleFitHint: true },
+      cards: [
+        { ...base_cards[0], styleFit: null },
+        { ...base_cards[1], styleFit: null },
+        base_cards[2],
+      ],
+    }));
+    assert.equal(h.stage.querySelector(".mayhem-ao-tag"), null);
+    assert.doesNotMatch(h.stage.textContent, /不在.*流派/);
+
+    h.push(sampleInGameOverlayPayload({
+      stylesReady: true,
+      settings: { recommendBadge: true, styleFitHint: true },
+      cards: base_cards,
+    }));
+    assert.equal(h.stage.querySelectorAll("[data-overlay-style-fit]").length, 2);
+    assert.equal(h.stage.querySelector("[data-overlay-style-fit-none]"), null);
   } finally {
     h.close();
   }

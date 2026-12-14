@@ -714,6 +714,7 @@ var privacyStoreWriteCallPins = map[string]int{
 	"update.go":                       3, // 根级 update-settings.json ×1、update-manifest.json ×2
 	"update_sources.go":               1, // 根级 update-settings.json 的成功线路偏好；既有 stores 自动更新设置，不含账号数据。
 	"mayhem_recognizer_supervisor.go": 1, // R325 W3 T11：根级 mayhem-title-fingerprints.json（256-bit 标题指纹缓存，上限 512 条 / 128 KiB；stores 明确声明，不含像素、账号或凭据）。
+	"quick_login_store.go":            2, // R329 T58：根级 quick-login-config.json（非敏感模式与大区偏好）与 quick-login-cred.dat（可选 DPAPI 独立附加熵加密凭据，选「自己登录」不创建）；stores 明确声明，不含明文日志或外发。
 }
 
 func TestPrivacyStoreDirectoryCreationCallSitesArePinned(t *testing.T) {

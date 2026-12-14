@@ -48,15 +48,16 @@ func TestR327T32PollPacerSubtractsFrameElapsedAndMeetsActiveTarget(t *testing.T)
 		t.Fatalf("窗口最小化时 Idle 应保持 300ms 低频(扣10ms=290ms), got %v", got)
 	}
 
-	// 5. Idle 连续慢抓帧占空比自保护：连超 3 帧 40ms 抓帧自动放宽至 320ms（≤12.5% 占空比），保证整体 CPU 不升反降。
-	d1 := pacer.nextDelay(180*time.Millisecond, 40*time.Millisecond, MayhemPhaseIdle, 40.0, true, true)
-	d2 := pacer.nextDelay(180*time.Millisecond, 40*time.Millisecond, MayhemPhaseIdle, 40.0, true, true)
-	d3 := pacer.nextDelay(180*time.Millisecond, 40*time.Millisecond, MayhemPhaseIdle, 40.0, true, true)
-	if d1 != 140*time.Millisecond || d2 != 140*time.Millisecond {
+	// 5. Idle 连续慢抓帧占空比自保护（R329 T59 校准：乘数 4.5、上限 220ms）：
+	// 35–40ms 2.8K 常规顶带抓帧保持 180ms 原设计，连超 3 帧 50ms 慢抓帧自动放宽至 220ms（扣50ms=170ms），保证整体 CPU 不升反降。
+	d1 := pacer.nextDelay(180*time.Millisecond, 50*time.Millisecond, MayhemPhaseIdle, 50.0, true, true)
+	d2 := pacer.nextDelay(180*time.Millisecond, 50*time.Millisecond, MayhemPhaseIdle, 50.0, true, true)
+	d3 := pacer.nextDelay(180*time.Millisecond, 50*time.Millisecond, MayhemPhaseIdle, 50.0, true, true)
+	if d1 != 130*time.Millisecond || d2 != 130*time.Millisecond {
 		t.Fatalf("前两帧慢抓帧不应提前退避: d1=%v d2=%v", d1, d2)
 	}
-	if d3 != 280*time.Millisecond {
-		t.Fatalf("第 3 帧连续慢抓帧应触发占空比退避至有效 320ms(扣40ms=280ms), got %v", d3)
+	if d3 != 170*time.Millisecond {
+		t.Fatalf("第 3 帧连续慢抓帧应触发占空比退避至有效 220ms(扣50ms=170ms), got %v", d3)
 	}
 
 	// 6. 一旦检测到面板出现（Appearing/Active），立即退出 Idle 占空比退避并全速恢复 55ms 目标。
@@ -673,9 +674,13 @@ func TestR327T32ForceFullBandUnlocksIdleThrottlingBackTo180ms(t *testing.T) {
 
 	t.Run("黑屏淡入阈值差(4<luma<=8)触发ForceFullBand解锁1000ms回到180ms", func(t *testing.T) {
 		engCfg := defaultMayhemProcEngineConfig()
-		if engCfg.IdlePollInterval != 180*time.Millisecond || engCfg.BlackFramePauseCount != 10 {
-			t.Fatalf("前置默认配置不符预期: idle=%v blackPause=%d", engCfg.IdlePollInterval, engCfg.BlackFramePauseCount)
+		if engCfg.IdlePollInterval != 180*time.Millisecond || engCfg.BlackFramePauseCount != 15 || engCfg.BlackFrameHeavyPauseCount != 30 {
+			t.Fatalf("前置默认配置不符预期: idle=%v blackPause=%d heavy=%d", engCfg.IdlePollInterval, engCfg.BlackFramePauseCount, engCfg.BlackFrameHeavyPauseCount)
 		}
+		// 保留该子测试聚焦 1000ms 黑屏降频解锁链路（R329 T59 分级阈值本身由 TestR329T59* 单独全量验证）。
+		engCfg.BlackFramePauseCount = 10
+		engCfg.BlackFrameHeavyPauseCount = 10
+		engCfg.BlackFrameMildPauseInterval = 0
 
 		var steps []backendCaptureScriptStep
 		// 帧 0..9：连续 10 帧全黑（exclusiveFullscreen=true 避免 PrintWindow 切换），引擎进入 1000ms 降频态。
@@ -751,6 +756,8 @@ func TestR327T32ForceFullBandUnlocksIdleThrottlingBackTo180ms(t *testing.T) {
 		engCfg := defaultMayhemProcEngineConfig()
 		// 将引擎黑屏降频门槛对齐到 PrintWindow 连黑退出阈值(5)，纯正隔离 PrintWindow 归零路径（零阈值差依赖）。
 		engCfg.BlackFramePauseCount = mayhemPrintWindowProbeEvery
+		engCfg.BlackFrameHeavyPauseCount = mayhemPrintWindowProbeEvery
+		engCfg.BlackFrameMildPauseInterval = 0
 
 		var steps []backendCaptureScriptStep
 		// 帧 0..4：处于 preferPrintWindow=true 下连续 5 帧全黑，第 5 帧同时把 s.preferPrintWindow/s.blackStreak 清零并让引擎进入 1000ms。
@@ -851,25 +858,30 @@ func TestR327T32ForceFullBandUnlocksIdleThrottlingBackTo180ms(t *testing.T) {
 		if got := delays[6].delay + delays[6].elapsed; got != 360*time.Millisecond {
 			t.Fatalf("带着 engine.throttled 回到 Idle 时应处于 360ms 降频: got effective=%v (%+v)", got, delays[6])
 		}
-		// 关键验证：帧 7 尽管非黑且截屏器 blackStreak=0，仍必须靠 SuggestedPollInterval>IdlePollInterval 触发 ForceFullBand=true 并解锁回 180ms。
+		// 关键验证：帧 7 尽管非黑且截屏器 blackStreak=0，仍必须靠 SuggestedPollInterval>IdlePollInterval 触发 ForceFullBand=true 并解除 360ms 慢帧降频。
+		// R329 T59 启用 SuspendedIdlePollInterval=100ms 后，刚收起 20s 窗内解锁立即进入 100ms 顶带快检（不再卡死在 360ms）。
+		wantUnlocked := engCfg.IdlePollInterval
+		if engCfg.SuspendedIdlePollInterval > 0 && engCfg.SuspendedIdlePollInterval < wantUnlocked {
+			wantUnlocked = engCfg.SuspendedIdlePollInterval
+		}
 		if !records[7].hint.ForceFullBand || records[7].probeSkipped {
 			t.Fatalf("Idle 360ms 降频恢复首帧必须 ForceFullBand=true 且不跳过门禁: %+v", records[7])
 		}
 		if len(records[7].bands) != 1 || records[7].bands[0] != fullBand {
 			t.Fatalf("慢帧降频解锁帧应直接单次截取完整并集带: bands=%v want=%v", records[7].bands, fullBand)
 		}
-		if got := delays[7].delay + delays[7].elapsed; got != 180*time.Millisecond {
-			t.Fatalf("快帧消费后应立即解除 throttled 并回到 180ms 节拍: got effective=%v (%+v)", got, delays[7])
+		if got := delays[7].delay + delays[7].elapsed; got != wantUnlocked {
+			t.Fatalf("快帧消费后应立即解除 throttled 并回到 %v 节拍: got effective=%v (%+v)", wantUnlocked, got, delays[7])
 		}
-		// 稳态验证：帧 8 自动关闭 ForceFullBand 并恢复轻量 ProbeSkipped，节拍维持 180ms。
+		// 稳态验证：帧 8 自动关闭 ForceFullBand 并恢复轻量 ProbeSkipped，节拍维持解锁后的预期间隔。
 		if records[8].hint.ForceFullBand || !records[8].probeSkipped {
 			t.Fatalf("解锁后的稳态 Idle 帧应关闭 ForceFullBand 并恢复 ProbeSkipped: %+v", records[8])
 		}
 		if len(records[8].bands) != 1 || records[8].bands[0] != probeBand {
 			t.Fatalf("稳态 Idle 帧应恢复顶带快检: bands=%v want=%v", records[8].bands, probeBand)
 		}
-		if got := delays[8].delay + delays[8].elapsed; got != 180*time.Millisecond {
-			t.Fatalf("恢复 ProbeSkipped 后应维持 180ms 节拍: got effective=%v (%+v)", got, delays[8])
+		if got := delays[8].delay + delays[8].elapsed; got != wantUnlocked {
+			t.Fatalf("恢复 ProbeSkipped 后应维持 %v 节拍: got effective=%v (%+v)", wantUnlocked, got, delays[8])
 		}
 	})
 }

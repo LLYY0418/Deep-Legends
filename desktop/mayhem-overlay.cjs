@@ -660,6 +660,7 @@ function create_mayhem_overlay_controller({
   clearTimeoutFn = clearTimeout,
   now = Date.now,
   log,
+  reportPresentTiming,
 } = {}) {
   const effective_page_paths = Object.freeze({
     [TARGET_CHAMP_SELECT]: typeof pagePaths?.[TARGET_CHAMP_SELECT] === "string"
@@ -693,6 +694,10 @@ function create_mayhem_overlay_controller({
   let max_backoff_summary_logged = false;
   // 首次建窗 GPU 降级日志防重标记（正常降级与探测抛错统一收口）。
   let gpu_fallback_logged = false;
+  // R329 T59：首显呈现耗时诊断限流状态（仅在隐藏→显示边沿上报，至少间隔 150ms 且每分钟不超过 30 条）。
+  let last_present_timing_at = 0;
+  let present_timing_window_start = 0;
+  let present_timing_window_count = 0;
 
   function create_empty_slot(target) {
     return {
@@ -710,7 +715,52 @@ function create_mayhem_overlay_controller({
       dpi_scale: 0,
       load_token: 0,
       failed_at: 0,
+      present_started_at: 0,
+      present_prewarm_hit: false,
+      present_state_to_sse_ms: 0,
+      present_hero_cache_hit: false,
     };
+  }
+
+  // R329 T59：上报局内叠加窗从 SSE 到达至呈现的限流脱敏耗时事件（绝不阻塞或抛错干扰渲染）。
+  function emit_present_timing(slot, use_opacity) {
+    if (typeof reportPresentTiming !== "function" || slot.target !== TARGET_IN_GAME) return;
+    const ts = now();
+    if (last_present_timing_at > 0 && ts - last_present_timing_at < 150) return;
+    if (present_timing_window_start <= 0 || ts - present_timing_window_start >= 60000) {
+      present_timing_window_start = ts;
+      present_timing_window_count = 0;
+    }
+    if (present_timing_window_count >= 30) return;
+    last_present_timing_at = ts;
+    present_timing_window_count += 1;
+
+    const payload = slot.latest_payload || {};
+    const raw_state_to_sse = Number.isFinite(payload.stateToSseMs)
+      ? payload.stateToSseMs
+      : slot.present_state_to_sse_ms;
+    const state_to_sse_ms = Number.isFinite(raw_state_to_sse)
+      ? Math.max(0, Math.min(60000, Math.round(raw_state_to_sse)))
+      : 0;
+    const hero_cache_hit = typeof payload.heroCacheHit === "boolean"
+      ? payload.heroCacheHit
+      : Boolean(slot.present_hero_cache_hit);
+    const sse_to_present_ms = slot.present_started_at > 0
+      ? Math.max(0, Math.min(60000, Math.round(ts - slot.present_started_at)))
+      : 0;
+    try {
+      reportPresentTiming({
+        event: "mayhem_overlay_present_timing",
+        reason: "presented",
+        state_to_sse_ms,
+        sse_to_present_ms,
+        prewarm_hit: Boolean(slot.present_prewarm_hit),
+        opacity_mode: Boolean(use_opacity),
+        hero_cache_hit,
+      });
+    } catch {
+      // 诊断上报异常绝不影响叠加窗正常呈现。
+    }
   }
 
   // 探测当前 GPU 合成特性状态，仅提取规整后的特性枚举值或脱敏错误摘要，供建窗判定与一次性降级日志使用。
@@ -886,6 +936,10 @@ function create_mayhem_overlay_controller({
     const slot = slots[target];
     if (!slot) return;
     slot.visible_desired = false;
+    slot.present_started_at = 0;
+    slot.present_prewarm_hit = false;
+    slot.present_state_to_sse_ms = 0;
+    slot.present_hero_cache_hit = false;
     const was_presented = slot.presented;
     slot.presented = false;
     // 无论窗口是否已就绪，隐藏都先清空待发帧缓存与去重键，防止未就绪期或再次出现时残留旧帧。
@@ -928,6 +982,10 @@ function create_mayhem_overlay_controller({
     slot.load_token += 1;
     slot.visible_desired = false;
     slot.presented = false;
+    slot.present_started_at = 0;
+    slot.present_prewarm_hit = false;
+    slot.present_state_to_sse_ms = 0;
+    slot.present_hero_cache_hit = false;
     slot.opacity_mode = false;
     slot.opacity = 1;
     slot.latest_payload = null;
@@ -1051,6 +1109,8 @@ function create_mayhem_overlay_controller({
         slot.opacity = 1;
       }
       slot.presented = true;
+      emit_present_timing(slot, use_opacity);
+      slot.present_started_at = 0;
     }
   }
 
@@ -1275,6 +1335,12 @@ function create_mayhem_overlay_controller({
     }
     remember_slot_dpi_scale(slot, payload, bounds);
 
+    if (target === TARGET_IN_GAME && !slot.visible_desired) {
+      slot.present_started_at = now();
+      slot.present_prewarm_hit = Boolean(slot.window && !slot.window.isDestroyed?.() && slot.state === "ready");
+      slot.present_state_to_sse_ms = Number.isFinite(payload.stateToSseMs) ? payload.stateToSseMs : 0;
+      slot.present_hero_cache_hit = Boolean(payload.heroCacheHit);
+    }
     slot.visible_desired = true;
     slot.latest_payload = payload;
     slot.latest_bounds = bounds;

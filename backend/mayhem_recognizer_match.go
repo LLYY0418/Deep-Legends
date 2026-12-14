@@ -82,10 +82,33 @@ func ExtractMayhemIconVector(view MayhemPixelView, rect image.Rectangle) ([mayhe
 	if r.Dx() < 8 || r.Dy() < 8 || view.Empty() {
 		return out, false
 	}
+	pix := view.Pix
+	stride := view.Stride
+	minX, minY := view.Bounds.Min.X, view.Bounds.Min.Y
+	need := (r.Max.Y-1-minY)*stride + (r.Max.X-minX)*4
+	if need <= 0 || need > len(pix) {
+		return out, false
+	}
+	rOff, bOff := mayhemPixelChannelOffsets(view.Format)
 	bw := float64(r.Dx()) / float64(mayhemIconVecSide)
 	bh := float64(r.Dy()) / float64(mayhemIconVecSide)
 	cellStepX := mayhemMaxInt(1, int(bw)/3)
 	cellStepY := mayhemMaxInt(1, int(bh)/3)
+	var xs0, xs1 [mayhemIconVecSide]int
+	for gx := 0; gx < mayhemIconVecSide; gx++ {
+		x0 := r.Min.X + int(math.Floor(float64(gx)*bw))
+		x1 := r.Min.X + int(math.Ceil(float64(gx+1)*bw))
+		if x1 <= x0 {
+			x1 = x0 + 1
+		}
+		if x1 > r.Max.X {
+			x1 = r.Max.X
+		}
+		xs0[gx] = (x0 - minX) * 4
+		xs1[gx] = (x1 - minX) * 4
+	}
+	stepBytesX := cellStepX * 4
+	rowEnd := (r.Max.X - minX) * 4
 	for gy := 0; gy < mayhemIconVecSide; gy++ {
 		y0 := r.Min.Y + int(math.Floor(float64(gy)*bh))
 		y1 := r.Min.Y + int(math.Ceil(float64(gy+1)*bh))
@@ -95,31 +118,27 @@ func ExtractMayhemIconVector(view MayhemPixelView, rect image.Rectangle) ([mayhe
 		if y1 > r.Max.Y {
 			y1 = r.Max.Y
 		}
+		rowIdxBase := gy * mayhemIconVecSide
 		for gx := 0; gx < mayhemIconVecSide; gx++ {
-			x0 := r.Min.X + int(math.Floor(float64(gx)*bw))
-			x1 := r.Min.X + int(math.Ceil(float64(gx+1)*bw))
-			if x1 <= x0 {
-				x1 = x0 + 1
-			}
-			if x1 > r.Max.X {
-				x1 = r.Max.X
-			}
-			var sum float64
-			var cnt int
+			ox0, ox1 := xs0[gx], xs1[gx]
+			sum := 0
+			cnt := 0
 			for y := y0; y < y1; y += cellStepY {
-				for x := x0; x < x1; x += cellStepX {
-					sum += view.pixelLumaInline(x, y)
+				rowBase := (y - minY) * stride
+				row := pix[rowBase : rowBase+rowEnd]
+				for ox := ox0; ox < ox1; ox += stepBytesX {
+					sum += 299*int(row[ox+rOff]) + 587*int(row[ox+1]) + 114*int(row[ox+bOff])
 					cnt++
 				}
 			}
 			if cnt > 0 {
-				v := int(math.Round(sum / float64(cnt)))
+				v := int(math.Round(float64(sum) / float64(cnt*1000)))
 				if v < 0 {
 					v = 0
 				} else if v > 255 {
 					v = 255
 				}
-				out[gy*mayhemIconVecSide+gx] = uint8(v)
+				out[rowIdxBase+gx] = uint8(v)
 			}
 		}
 	}
@@ -847,6 +866,16 @@ func ComputeMayhemTitleFingerprint(view MayhemPixelView, rect image.Rectangle) M
 	if w < 16 || h < 8 || view.Empty() {
 		return MayhemTitleFingerprint{}
 	}
+	pix := view.Pix
+	stride := view.Stride
+	minX, minY := view.Bounds.Min.X, view.Bounds.Min.Y
+	need := (r.Max.Y-1-minY)*stride + (r.Max.X-minX)*4
+	if need <= 0 || need > len(pix) {
+		return MayhemTitleFingerprint{}
+	}
+	rOff, bOff := mayhemPixelChannelOffsets(view.Format)
+	rowEnd := (r.Max.X - minX) * 4
+
 	// 内缩垂直带避开顶部/底部悬停发光与边线残留。
 	yLo := r.Min.Y + mayhemRoundInt(0.14*float64(h))
 	yHi := r.Min.Y + mayhemRoundInt(0.86*float64(h))
@@ -861,8 +890,11 @@ func ComputeMayhemTitleFingerprint(view MayhemPixelView, rect image.Rectangle) M
 	stepX := mayhemMaxInt(1, w/32)
 	stepY := mayhemMaxInt(1, (yHi-yLo)/8)
 	for y := yLo; y < yHi && sCount < len(samples); y += stepY {
+		rowBase := (y - minY) * stride
+		row := pix[rowBase : rowBase+rowEnd]
 		for x := r.Min.X; x < r.Max.X && sCount < len(samples); x += stepX {
-			l := view.pixelLumaInline(x, y)
+			o := (x - minX) * 4
+			l := float64(299*int(row[o+rOff])+587*int(row[o+1])+114*int(row[o+bOff])) * 0.001
 			samples[sCount] = l
 			sCount++
 			if l > maxL {
@@ -873,31 +905,51 @@ func ComputeMayhemTitleFingerprint(view MayhemPixelView, rect image.Rectangle) M
 	if sCount < 8 {
 		return MayhemTitleFingerprint{}
 	}
-	insertionSortFloat64(samples[:sCount])
-	bg := samples[sCount/7]
+	bg := quickSelectFloat64(samples[:sCount], sCount/7)
 	if maxL-bg < 65.0 {
 		return MayhemTitleFingerprint{} // 无有效亮色文字（空框或烟雾/黑框遮蔽）
 	}
 	thr := bg + math.Max(48.0, 0.42*(maxL-bg))
+	thr1000 := int(math.Ceil(thr*1000.0 - 1e-9))
 
 	// 列投影（栈上固定数组，支持最高 1024px 宽标题 ROI，超大宽步进降采样）。
+	// 当 colStep==1 且高度 <=64 时同步填充栈定位图，直接免除第 2 遍全区域像素扫描计算紧包围盒。
 	var colCnt [1024]uint16
 	colStep := 1
 	if w > len(colCnt) {
 		colStep = (w + len(colCnt) - 1) / len(colCnt)
 	}
 	numCols := (w + colStep - 1) / colStep
+	bandH := yHi - yLo
+	useBrightBits := colStep == 1 && bandH <= 64
+	var brightBits [64][16]uint64
+	startByteX := (r.Min.X - minX) * 4
+	colStepBytes := colStep * 4
 	for y := yLo; y < yHi; y++ {
-		for cx := 0; cx < numCols; cx++ {
-			x := r.Min.X + cx*colStep
-			if view.pixelLumaInline(x, y) >= thr {
-				colCnt[cx]++
+		rowBase := (y - minY) * stride
+		row := pix[rowBase : rowBase+rowEnd]
+		ry := y - yLo
+		if useBrightBits {
+			o := startByteX
+			for cx := 0; cx < numCols; cx++ {
+				if 299*int(row[o+rOff])+587*int(row[o+1])+114*int(row[o+bOff]) >= thr1000 {
+					colCnt[cx]++
+					brightBits[ry][cx>>6] |= 1 << uint(cx&63)
+				}
+				o += 4
+			}
+		} else {
+			o := startByteX
+			for cx := 0; cx < numCols; cx++ {
+				if 299*int(row[o+rOff])+587*int(row[o+1])+114*int(row[o+bOff]) >= thr1000 {
+					colCnt[cx]++
+				}
+				o += colStepBytes
 			}
 		}
 	}
 
 	// 标题严格水平居中：从中心点向左右扩展，遇到超过 0.75 倍字高的空白即截断（切掉偏离文字的鼠标光标）。
-	bandH := yHi - yLo
 	minColPixels := uint16(2)
 	if bandH < 14 {
 		minColPixels = 1
@@ -944,27 +996,64 @@ func ComputeMayhemTitleFingerprint(view MayhemPixelView, rect image.Rectangle) M
 		}
 	}
 
-	minX := r.Min.X + minC*colStep
-	maxX := mayhemMinInt(r.Max.X-1, r.Min.X+(maxC+1)*colStep-1)
-	minY, maxY := yHi, yLo
-	for y := yLo; y < yHi; y++ {
-		cnt := 0
-		for x := minX; x <= maxX; x++ {
-			if view.pixelLumaInline(x, y) >= thr {
-				cnt++
+	tightMinX := r.Min.X + minC*colStep
+	tightMaxX := mayhemMinInt(r.Max.X-1, r.Min.X+(maxC+1)*colStep-1)
+	tightMinY, tightMaxY := yHi, yLo
+	if useBrightBits {
+		wLo, wHi := minC>>6, maxC>>6
+		loMask := ^uint64(0) << uint(minC&63)
+		hiMask := ^uint64(0) >> uint(63-(maxC&63))
+		needCnt := int(minColPixels)
+		for ry := 0; ry < bandH; ry++ {
+			cnt := 0
+			if wLo == wHi {
+				cnt = bits.OnesCount64(brightBits[ry][wLo] & loMask & hiMask)
+			} else {
+				cnt = bits.OnesCount64(brightBits[ry][wLo] & loMask)
+				for wi := wLo + 1; wi < wHi && cnt < needCnt; wi++ {
+					cnt += bits.OnesCount64(brightBits[ry][wi])
+				}
+				if cnt < needCnt {
+					cnt += bits.OnesCount64(brightBits[ry][wHi] & hiMask)
+				}
+			}
+			if cnt >= needCnt {
+				y := yLo + ry
+				if y < tightMinY {
+					tightMinY = y
+				}
+				if y > tightMaxY {
+					tightMaxY = y
+				}
 			}
 		}
-		if cnt >= int(minColPixels) {
-			if y < minY {
-				minY = y
+	} else {
+		needCnt := int(minColPixels)
+		for y := yLo; y < yHi; y++ {
+			rowBase := (y - minY) * stride
+			row := pix[rowBase : rowBase+rowEnd]
+			cnt := 0
+			for x := tightMinX; x <= tightMaxX; x++ {
+				o := (x - minX) * 4
+				if 299*int(row[o+rOff])+587*int(row[o+1])+114*int(row[o+bOff]) >= thr1000 {
+					cnt++
+					if cnt >= needCnt {
+						break
+					}
+				}
 			}
-			if y > maxY {
-				maxY = y
+			if cnt >= needCnt {
+				if y < tightMinY {
+					tightMinY = y
+				}
+				if y > tightMaxY {
+					tightMaxY = y
+				}
 			}
 		}
 	}
-	tightW := maxX - minX + 1
-	tightH := maxY - minY + 1
+	tightW := tightMaxX - tightMinX + 1
+	tightH := tightMaxY - tightMinY + 1
 	if tightW < 8 || tightH < 5 {
 		return MayhemTitleFingerprint{}
 	}
@@ -973,29 +1062,38 @@ func ComputeMayhemTitleFingerprint(view MayhemPixelView, rect image.Rectangle) M
 	var grid [rows][cols]float64
 	bw := float64(tightW) / float64(cols)
 	bh := float64(tightH) / float64(rows)
+	var xs0, xs1 [cols]int
+	for gx := 0; gx < cols; gx++ {
+		sx0 := tightMinX + int(math.Floor(float64(gx)*bw))
+		sx1 := tightMinX + int(math.Ceil(float64(gx+1)*bw))
+		if sx1 <= sx0 {
+			sx1 = sx0 + 1
+		}
+		if sx1 > tightMaxX+1 {
+			sx1 = tightMaxX + 1
+		}
+		xs0[gx] = (sx0 - minX) * 4
+		xs1[gx] = (sx1 - minX) * 4
+	}
+	bg1000 := int(math.Round(bg * 1000.0))
 	for gy := 0; gy < rows; gy++ {
-		sy0 := minY + int(math.Floor(float64(gy)*bh))
-		sy1 := minY + int(math.Ceil(float64(gy+1)*bh))
+		sy0 := tightMinY + int(math.Floor(float64(gy)*bh))
+		sy1 := tightMinY + int(math.Ceil(float64(gy+1)*bh))
 		if sy1 <= sy0 {
 			sy1 = sy0 + 1
 		}
-		if sy1 > maxY+1 {
-			sy1 = maxY + 1
+		if sy1 > tightMaxY+1 {
+			sy1 = tightMaxY + 1
 		}
 		for gx := 0; gx < cols; gx++ {
-			sx0 := minX + int(math.Floor(float64(gx)*bw))
-			sx1 := minX + int(math.Ceil(float64(gx+1)*bw))
-			if sx1 <= sx0 {
-				sx1 = sx0 + 1
-			}
-			if sx1 > maxX+1 {
-				sx1 = maxX + 1
-			}
-			var sum float64
-			var cnt int
+			ox0, ox1 := xs0[gx], xs1[gx]
+			sum := 0
+			cnt := 0
 			for y := sy0; y < sy1; y++ {
-				for x := sx0; x < sx1; x++ {
-					l := view.pixelLumaInline(x, y) - bg
+				rowBase := (y - minY) * stride
+				row := pix[rowBase : rowBase+rowEnd]
+				for ox := ox0; ox < ox1; ox += 4 {
+					l := 299*int(row[ox+rOff]) + 587*int(row[ox+1]) + 114*int(row[ox+bOff]) - bg1000
 					if l > 0 {
 						sum += l
 					}
@@ -1003,7 +1101,7 @@ func ComputeMayhemTitleFingerprint(view MayhemPixelView, rect image.Rectangle) M
 				}
 			}
 			if cnt > 0 {
-				grid[gy][gx] = sum / float64(cnt)
+				grid[gy][gx] = float64(sum) / float64(cnt)
 			}
 		}
 	}
@@ -1942,8 +2040,7 @@ func analyzeMayhemOCRTitleStats(view MayhemPixelView, r image.Rectangle) mayhemO
 	if sCount < 8 {
 		return st
 	}
-	insertionSortFloat64(samples[:sCount])
-	bg := samples[sCount/7]
+	bg := quickSelectFloat64(samples[:sCount], sCount/7)
 	st.bg = bg
 	st.maxL = maxL
 	if maxL-bg < 45.0 {

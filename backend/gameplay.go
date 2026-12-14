@@ -10862,6 +10862,9 @@ func queueLabel(queueID int64, mode string, labels map[int64]string) string {
 	if definition, ok := supportedQueueDefinition(queueID); ok && containsChineseQueueLabel(definition.Name) {
 		return definition.Name
 	}
+	if label := extraQueueLabelsZH[queueID]; label != "" {
+		return label
+	}
 	if label := gameModeLabelsZH[strings.ToUpper(strings.TrimSpace(mode))]; label != "" {
 		return label
 	}
@@ -10880,11 +10883,32 @@ func containsChineseQueueLabel(label string) bool {
 	return false
 }
 
+// extraQueueLabelsZH 补齐未进入 SGP 筛选矩阵（supportedQueueDefinitions）的官方中文队列名，
+// 避免训练模式（3140）、自定义与部分娱乐队列在缺少 LCU 队列目录时退化为「其他模式」。
+var extraQueueLabelsZH = map[int64]string{
+	1020: "克隆大作战",
+	1400: "终极魔典",
+	2000: "新手教程",
+	2010: "新手教程",
+	2020: "新手教程",
+	3110: "召唤师峡谷征召自定义",
+	3120: "召唤师峡谷全随机自定义",
+	3130: "召唤师峡谷比赛征召自定义",
+	3140: "训练模式",
+	3200: "嚎哭深渊自选自定义",
+	3210: "嚎哭深渊征召自定义",
+	3230: "嚎哭深渊比赛征召自定义",
+}
+
 var gameModeLabelsZH = map[string]string{
 	"CHERRY": "斗魂竞技场", "ARENA": "斗魂竞技场", "CLASSIC": "召唤师峡谷", "ARAM": "极地大乱斗",
 	"KIWI": "海克斯大乱斗", "ARAM_MAYHEM": "海克斯大乱斗", "ARAM_MAYHEM_CLASSIC": "海克斯大乱斗（经典模式版）",
+	"SWIFTPLAY": "快速模式", "PRACTICETOOL": "训练模式", "练习工具": "训练模式",
 	"STRAWBERRY": "无尽狂潮", "ONEFORALL": "克隆大作战", "ULTBOOK": "终极魔典", "NEXUSBLITZ": "极限闪击",
-	"KINGPORO": "魄罗大乱斗", "TUTORIAL": "新手教程", "TFT": "云顶之弈", "URF": "无限火力", "DOOMBOTSTEEMO": "末日人工智能",
+	"KINGPORO": "魄罗大乱斗", "TUTORIAL": "新手教程", "TUTORIAL_MODULE_1": "新手教程",
+	"TUTORIAL_MODULE_2": "新手教程", "TUTORIAL_MODULE_3": "新手教程",
+	"TFT": "云顶之弈", "URF": "无限火力", "ARURF": "无限乱斗", "DOOMBOTSTEEMO": "末日人工智能",
+	"CUSTOM": "自定义对局", "CUSTOM_GAME": "自定义对局",
 }
 
 func queueModeGroupFor(queueID int64, gameMode string, mapID int64) string {

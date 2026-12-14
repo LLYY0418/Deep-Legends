@@ -3047,3 +3047,140 @@ test("R328 T43 返工3：GPU 探测连续抛错纳入 log_gpu_fallback_once 统�
   assert.doesNotMatch(private_logs.join("\n"), /secret_user|gpu\.dll/, "抛错日志严禁泄漏本地路径或用户隐私");
   private_controller.dispose();
 });
+
+test("R329 T59：局内叠加窗首次呈现上报脱敏 mayhem_overlay_present_timing（含 prewarm_hit/opacity_mode/限流与异常隔离）", async () => {
+  let clock = 10000;
+  const reported = [];
+  const factory = create_fake_browser_window_factory();
+  const controller = createMayhemOverlayController({
+    BrowserWindow: factory.FakeBrowserWindow,
+    screen: { screenToDipRect: (_w, rect) => ({ ...rect }) },
+    getGpuFeatureStatus: () => ({ gpu_compositing: "enabled" }),
+    getBackendReady: () => ({ baseUrl: "http://127.0.0.1:47391", token: VALID_TOKEN }),
+    now: () => clock,
+    reportPresentTiming: (ev) => reported.push(ev),
+  });
+
+  // 1. 预建就绪后收到 appear 首帧：prewarm_hit=true、opacity_mode=true、精确透传 state_to_sse_ms 与 hero_cache_hit。
+  controller.handleMessage({
+    type: "prewarm",
+    target: TARGET_IN_GAME,
+    gameRect: { x: 0, y: 0, w: 1920, h: 1080 },
+    dpiScale: 1.5,
+  });
+  await flush_microtasks();
+  assert.equal(reported.length, 0, "prewarm 阶段不得上报 present_timing");
+
+  clock += 500;
+  controller.handleMessage({
+    type: TARGET_IN_GAME,
+    visible: true,
+    foreground: true,
+    overlayRect: { x: 431, y: 70, w: 1058, h: 111 },
+    round: 1,
+    cardCount: 3,
+    stateToSseMs: 12,
+    heroCacheHit: true,
+    cards: [{ slot: 0, status: "ready", augmentId: 1029 }],
+  });
+  assert.equal(reported.length, 1);
+  assert.deepEqual(reported[0], {
+    event: "mayhem_overlay_present_timing",
+    reason: "presented",
+    state_to_sse_ms: 12,
+    sse_to_present_ms: 0,
+    prewarm_hit: true,
+    opacity_mode: true,
+    hero_cache_hit: true,
+  });
+
+  // 2. 可见态后续 update 不重复上报；150ms 限流窗内快速收起再展开被限流；超过 150ms 后再次呈现正常上报。
+  clock += 20;
+  controller.handleMessage({
+    type: TARGET_IN_GAME,
+    visible: true,
+    foreground: true,
+    overlayRect: { x: 431, y: 70, w: 1058, h: 111 },
+    round: 1,
+    cardCount: 3,
+    stateToSseMs: 8,
+    heroCacheHit: true,
+    cards: [{ slot: 0, status: "ready", augmentId: 1030 }],
+  });
+  assert.equal(reported.length, 1, "已呈现后的增量 update 不应重复上报 present_timing");
+
+  controller.handleMessage({ type: "hide", target: TARGET_IN_GAME, destroy: false });
+  clock += 50;
+  controller.handleMessage({
+    type: TARGET_IN_GAME,
+    visible: true,
+    foreground: true,
+    overlayRect: { x: 431, y: 70, w: 1058, h: 111 },
+    round: 1,
+    cardCount: 3,
+    stateToSseMs: 5,
+    heroCacheHit: true,
+    cards: [{ slot: 0, status: "ready", augmentId: 1030 }],
+  });
+  assert.equal(reported.length, 1, "150ms 限流窗内不应重复上报");
+
+  // 3. 销毁后冷建窗（加载耗 28ms）且禁用硬件加速（opacity_mode=false）：prewarm_hit=false、sse_to_present_ms=28。
+  controller.dispose();
+  let cold_clock = 50000;
+  const cold_reported = [];
+  let resolve_cold_load;
+  const cold_factory = create_fake_browser_window_factory({
+    on_load_url(win, url) {
+      return new Promise((resolve) => {
+        resolve_cold_load = () => {
+          win.webContents.emit("did-navigate", {}, url, 200, "OK");
+          resolve();
+        };
+      });
+    },
+  });
+  const cold_controller = createMayhemOverlayController({
+    BrowserWindow: cold_factory.FakeBrowserWindow,
+    screen: { screenToDipRect: (_w, rect) => ({ ...rect }) },
+    hardwareAccelerationDisabled: true,
+    getBackendReady: () => ({ baseUrl: "http://127.0.0.1:47391", token: VALID_TOKEN }),
+    now: () => cold_clock,
+    reportPresentTiming: (ev) => cold_reported.push(ev),
+  });
+  cold_controller.handleMessage({
+    type: TARGET_IN_GAME,
+    visible: true,
+    foreground: true,
+    overlayRect: { x: 431, y: 70, w: 1058, h: 111 },
+    round: 1,
+    cardCount: 3,
+    stateToSseMs: 7,
+    heroCacheHit: true,
+    cards: [{ slot: 0, status: "ready", augmentId: 1029 }],
+  });
+  // 冷建窗加载期间到达不含 appear 字段的 update 帧，仍须保留首帧 stateToSseMs 与 heroCacheHit。
+  cold_clock += 10;
+  cold_controller.handleMessage({
+    type: TARGET_IN_GAME,
+    visible: true,
+    foreground: true,
+    overlayRect: { x: 431, y: 70, w: 1058, h: 111 },
+    round: 1,
+    cardCount: 3,
+    cards: [{ slot: 0, status: "ready", augmentId: 1029 }],
+  });
+  cold_clock += 18;
+  resolve_cold_load();
+  await flush_microtasks();
+  assert.equal(cold_reported.length, 1);
+  assert.deepEqual(cold_reported[0], {
+    event: "mayhem_overlay_present_timing",
+    reason: "presented",
+    state_to_sse_ms: 7,
+    sse_to_present_ms: 28,
+    prewarm_hit: false,
+    opacity_mode: false,
+    hero_cache_hit: true,
+  });
+  cold_controller.dispose();
+});
