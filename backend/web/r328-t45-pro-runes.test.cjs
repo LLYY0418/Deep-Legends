@@ -344,7 +344,7 @@ test("R328 T45 返工1：懒加载先占 proRuneFlights 且 RequestCancelled 后
   assert.equal(timers.at(-1).ms, 300000, "自愈成功后应恢复 300000ms 常规刷新周期");
 });
 
-// T45 返工2：冷启动预算截断为空（reason="no-sample", stale=true, 零 ReadAt）时，前端必须显示重试按钮且不加说明文案。
+// T45 返工2 / R329 T60：冷启动预算截断为空（reason="no-sample", stale=true, 零 ReadAt）时，前端必须显示未加载完成提示与重试按钮。
 test("R328 T45 返工2：冷启动预算截断为空时前端显示重试按钮，真实无样本仍隐藏重试按钮", () => {
   const { renderRuneSourceSection } = compile(["renderRuneSourceSection"], {
     escapeHTML,
@@ -357,7 +357,7 @@ test("R328 T45 返工2：冷启动预算截断为空时前端显示重试按钮�
     proStatus: { reason: "no-sample", stale: true, readAt: "0001-01-01T00:00:00Z" },
   }, true);
   assert.match(budgetTruncatedHTML, /暂无职业选手符文/);
-  assert.match(budgetTruncatedHTML, /近期职业赛事暂无该英雄样本。/);
+  assert.match(budgetTruncatedHTML, /职业赛事数据暂未加载完成，请重试。/);
   assert.match(budgetTruncatedHTML, /data-retry-pro-runes/, "冷启动预算截断为空（stale=true）时重试按钮必须可见");
   assert.doesNotMatch(budgetTruncatedHTML, /当前显示上次读取结果|统计口径|方法论/);
 
@@ -366,6 +366,7 @@ test("R328 T45 返工2：冷启动预算截断为空时前端显示重试按钮�
     items: [],
     proStatus: { reason: "no-sample", stale: false, readAt: new Date().toISOString() },
   }, true);
+  assert.match(cleanNoSampleHTML, /近期职业赛事暂无该英雄样本。/);
   assert.doesNotMatch(cleanNoSampleHTML, /data-retry-pro-runes/, "非截断的真实无样本仍不应显示重试按钮");
 });
 
