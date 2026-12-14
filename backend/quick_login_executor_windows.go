@@ -727,15 +727,11 @@ func (p *windows_quick_login_platform) type_text_bytes(ctx context.Context, win 
 			break
 		}
 		offset += size
-		if r >= 0x20 && r <= 0x7E {
-			if err := send_ascii_rune_scancode(r, caps_on, shift_sc); err == nil {
-				if err := wait_quick_login_ctx_delay(ctx, 20*time.Millisecond); err != nil {
-					return err
-				}
-				continue
-			}
-		}
-		if err := send_unicode_rune(r); err != nil {
+		if err := dispatch_ascii_or_unicode_rune(
+			r,
+			func(ch rune) error { return send_ascii_rune_scancode(ch, caps_on, shift_sc) },
+			send_unicode_rune,
+		); err != nil {
 			return err
 		}
 		if err := wait_quick_login_ctx_delay(ctx, 20*time.Millisecond); err != nil {
@@ -794,36 +790,37 @@ func send_ascii_rune_scancode(r rune, caps_on bool, shift_sc uint16) error {
 	res, _, _ := ql_proc_vk_key_scan.Call(uintptr(uint16(r)))
 	packed := int16(res)
 	if packed == -1 {
-		return errors.New("vk scan unavailable")
+		return err_quick_login_scancode_unmapped
 	}
 	vk := uint16(packed & 0xFF)
 	shift_state := byte((packed >> 8) & 0xFF)
-	// 若包含 Ctrl/Alt 修饰则交由 Unicode 路径，避免误发快捷键
+	// 若包含 Ctrl/Alt 修饰则尚未发键，返回 unmapped 交由 Unicode 路径避免误发快捷键
 	if shift_state&0x06 != 0 {
-		return errors.New("complex modifier")
+		return err_quick_login_scancode_unmapped
 	}
 	need_shift := (shift_state & 0x01) != 0
 	if caps_on && ((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z')) {
 		need_shift = !need_shift
 	}
 	sc := map_vk_to_scancode(vk)
-	if sc == 0 {
-		return errors.New("scancode unavailable")
+	if sc == 0 || (need_shift && shift_sc == 0) {
+		return err_quick_login_scancode_unmapped
 	}
-	if need_shift && shift_sc != 0 {
+	// 一旦开始发送 SendInput，任何阻断均返回 err_quick_login_send_input_blocked，严禁回退 Unicode 重复输入。
+	if need_shift {
 		if send_keybd_inputs(make_scancode_key(shift_sc, false)) != 1 {
-			return errors.New("shift down blocked")
+			return err_quick_login_send_input_blocked
 		}
 		defer func() {
 			_ = send_keybd_inputs(make_scancode_key(shift_sc, true))
 		}()
 	}
 	if send_keybd_inputs(make_scancode_key(sc, false)) != 1 {
-		return errors.New("key down blocked")
+		return err_quick_login_send_input_blocked
 	}
 	time.Sleep(12 * time.Millisecond)
 	if send_keybd_inputs(make_scancode_key(sc, true)) != 1 {
-		return errors.New("key up blocked")
+		return err_quick_login_send_input_blocked
 	}
 	return nil
 }
@@ -848,7 +845,7 @@ func send_unicode_rune(r rune) error {
 			},
 		}
 		if send_keybd_inputs(down, up) != 2 {
-			return errors.New("unicode send blocked")
+			return err_quick_login_send_input_blocked
 		}
 	}
 	return nil

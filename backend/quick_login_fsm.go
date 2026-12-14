@@ -1236,3 +1236,25 @@ var err_quick_login_busy = errors.New("快捷登录正在进行中")
 
 // err_quick_login_focus_lost 表示键鼠操作前/过程中检测到 TCLS 登录器已失去前台焦点。
 var err_quick_login_focus_lost = errors.New("登录器已失去前台焦点")
+
+// err_quick_login_scancode_unmapped 表示字符尚未发出任何按键即无法映射为硬件扫描码，可安全回退 Unicode。
+var err_quick_login_scancode_unmapped = errors.New("字符无法映射为硬件扫描码")
+
+// err_quick_login_send_input_blocked 表示 SendInput 调用被系统或安全控件阻断，绝不再回退 Unicode 重发。
+var err_quick_login_send_input_blocked = errors.New("SendInput 被系统或安全控件阻断")
+
+// dispatch_ascii_or_unicode_rune 对可打印 ASCII 优先走硬件扫描码；
+// 仅当返回 err_quick_login_scancode_unmapped（尚未发出任何按键）时才回退 Unicode；
+// 若返回 err_quick_login_send_input_blocked 或其他错误，立即中止返回，避免已发出部分按键后重复输入。
+func dispatch_ascii_or_unicode_rune(r rune, try_scancode func(rune) error, try_unicode func(rune) error) error {
+	if r >= 0x20 && r <= 0x7E {
+		err := try_scancode(r)
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, err_quick_login_scancode_unmapped) {
+			return err
+		}
+	}
+	return try_unicode(r)
+}

@@ -10,15 +10,16 @@ import (
 
 // quick_login_controller 管理全局快捷登录配置存储与当前运行中的状态机实例（同时仅允许一个任务）。
 type quick_login_controller struct {
-	mu               sync.Mutex
-	store            *quick_login_store
-	next_run_id      uint64
-	starting         bool
-	active_cancel    context.CancelFunc
-	active_fsm       *quick_login_fsm
-	last_status      quick_login_status
-	platform_factory func(*app) quick_login_platform
-	timeouts         quick_login_timeouts
+	mu                   sync.Mutex
+	store                *quick_login_store
+	next_run_id          uint64
+	starting             bool
+	active_cancel        context.CancelFunc
+	active_cancel_run_id uint64
+	active_fsm           *quick_login_fsm
+	last_status          quick_login_status
+	platform_factory     func(*app) quick_login_platform
+	timeouts             quick_login_timeouts
 }
 
 func new_quick_login_controller(storage *localStore) *quick_login_controller {
@@ -184,24 +185,37 @@ func (c *quick_login_controller) start(a *app) (quick_login_status, error) {
 		c.mu.Unlock()
 		return st, err_quick_login_busy
 	}
+	prev_status := c.last_status
 	if c.active_fsm != nil {
 		st := c.active_fsm.snapshot()
 		if st.Active {
 			c.mu.Unlock()
 			return st, err_quick_login_busy
 		}
+		// 清理尚未由旧协程 defer 摘除的非活跃旧实例，避免并发查询误读旧终态，并以旧终态作为失败回滚快照。
+		prev_status = st
+		c.active_fsm = nil
 	}
-	// 先在锁内预占启动槽并建立可取消上下文，把耗时的凭据解密与平台/OCR 初始化完全移出 c.mu。
+	// 先在锁内预占启动槽并写入 launching/Active:true 快照，把耗时的凭据解密与平台/OCR 初始化完全移出 c.mu。
 	c.starting = true
 	c.next_run_id++
 	run_id := c.next_run_id
 	run_ctx, cancel := context.WithCancel(context.Background())
 	c.active_cancel = cancel
+	c.active_cancel_run_id = run_id
+	c.last_status = quick_login_status{
+		RunID:     run_id,
+		Active:    true,
+		Stage:     ql_stage_launching,
+		Message:   "正在启动国服客户端…",
+		CanCancel: true,
+	}
 	factory := c.platform_factory
 	timeouts := c.timeouts
 	c.mu.Unlock()
 
 	handed_off := false
+	cancelled_before_handoff := false
 	var secret *quick_login_secret_bytes
 	var platform quick_login_platform
 	defer func() {
@@ -216,9 +230,13 @@ func (c *quick_login_controller) start(a *app) (quick_login_status, error) {
 			closer.close()
 		}
 		c.mu.Lock()
-		c.starting = false
-		if c.active_fsm == nil {
+		if c.active_cancel_run_id == run_id {
+			c.starting = false
 			c.active_cancel = nil
+			c.active_cancel_run_id = 0
+			if !cancelled_before_handoff && c.active_fsm == nil {
+				c.last_status = prev_status
+			}
 		}
 		c.mu.Unlock()
 	}()
@@ -230,16 +248,20 @@ func (c *quick_login_controller) start(a *app) (quick_login_status, error) {
 	secret = loaded_secret
 
 	if run_ctx.Err() != nil {
+		cancelled_before_handoff = true
 		st := quick_login_status{
-			RunID:     run_id,
-			Stage:     ql_stage_cancelled,
-			Message:   "已取消快捷登录",
-			Finished:  true,
-			Active:    false,
-			CanCancel: false,
+			RunID:          run_id,
+			Stage:          ql_stage_cancelled,
+			Message:        "已取消快捷登录",
+			Finished:       true,
+			Active:         false,
+			CanCancel:      false,
+			TargetServerID: target_server.ID,
 		}
 		c.mu.Lock()
-		c.last_status = st
+		if c.active_cancel_run_id == run_id {
+			c.last_status = st
+		}
 		c.mu.Unlock()
 		return st, nil
 	}
@@ -251,16 +273,20 @@ func (c *quick_login_controller) start(a *app) (quick_login_status, error) {
 	}
 
 	if run_ctx.Err() != nil {
+		cancelled_before_handoff = true
 		st := quick_login_status{
-			RunID:     run_id,
-			Stage:     ql_stage_cancelled,
-			Message:   "已取消快捷登录",
-			Finished:  true,
-			Active:    false,
-			CanCancel: false,
+			RunID:          run_id,
+			Stage:          ql_stage_cancelled,
+			Message:        "已取消快捷登录",
+			Finished:       true,
+			Active:         false,
+			CanCancel:      false,
+			TargetServerID: target_server.ID,
 		}
 		c.mu.Lock()
-		c.last_status = st
+		if c.active_cancel_run_id == run_id {
+			c.last_status = st
+		}
 		c.mu.Unlock()
 		return st, nil
 	}
@@ -285,16 +311,35 @@ func (c *quick_login_controller) start(a *app) (quick_login_status, error) {
 	)
 
 	c.mu.Lock()
+	// 交接拿锁后再次核查取消信号：若在拿锁窗口内已被取消，直接返回已取消且绝不拉起后台协程。
+	if run_ctx.Err() != nil {
+		cancelled_before_handoff = true
+		st := quick_login_status{
+			RunID:          run_id,
+			Stage:          ql_stage_cancelled,
+			Message:        "已取消快捷登录",
+			Finished:       true,
+			Active:         false,
+			CanCancel:      false,
+			TargetServerID: target_server.ID,
+		}
+		if c.active_cancel_run_id == run_id {
+			c.last_status = st
+		}
+		c.mu.Unlock()
+		return st, nil
+	}
 	c.starting = false
 	c.active_fsm = fsm
 	c.active_cancel = cancel
+	c.active_cancel_run_id = run_id
 	initial := fsm.snapshot()
 	c.last_status = initial
 	handed_off = true
 	c.mu.Unlock()
 
 	// 严格使用带 recoverPanic 的后台协程（满足 R175 协程保护护栏）；
-	// 终态回写、active_fsm 清理、凭据清零与平台释放全部置于 defer，确保 panic 后不留 busy 死态。
+	// 终态回写、active_fsm 清理、凭据清零与平台释放全部置于 defer，且只清属于本 run_id 的 cancel。
 	go func() {
 		completed := false
 		var final_status quick_login_status
@@ -318,7 +363,10 @@ func (c *quick_login_controller) start(a *app) (quick_login_status, error) {
 				}
 				c.last_status = final_status
 				c.active_fsm = nil
+			}
+			if c.active_cancel_run_id == run_id {
 				c.active_cancel = nil
+				c.active_cancel_run_id = 0
 			}
 			c.mu.Unlock()
 		}()
@@ -334,6 +382,8 @@ func (c *quick_login_controller) cancel_active() quick_login_status {
 	c.mu.Lock()
 	cancel := c.active_cancel
 	fsm := c.active_fsm
+	starting := c.starting
+	last := c.last_status
 	c.mu.Unlock()
 	if cancel != nil {
 		cancel()
@@ -349,6 +399,15 @@ func (c *quick_login_controller) cancel_active() quick_login_status {
 			st.Message = "已取消快捷登录"
 		}
 		return st
+	}
+	if starting && cancel != nil && last.Active {
+		last.Active = false
+		last.CanCancel = false
+		last.Finished = true
+		last.Success = false
+		last.Stage = ql_stage_cancelled
+		last.Message = "已取消快捷登录"
+		return last
 	}
 	return c.current_status()
 }

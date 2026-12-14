@@ -263,3 +263,54 @@ test("R329 T58 run() 防重入且重复打开或直接 close() 时旧弹窗 Prom
     h.dom.window.close();
   }
 });
+
+test("R329 T58 并发 open_config_dialog() 在异步请求乱序/重叠返回时绝不叠出双弹窗", async () => {
+  const pending_configs = [];
+  const h = create_quick_login_dom((url, opts = {}) => {
+    if (url === "/api/quick-login/config" && (opts.method || "GET") === "GET") {
+      return new Promise((resolve) => {
+        pending_configs.push(() => resolve({
+          ok: true,
+          status: 200,
+          json: async () => ({ mode: "unset", enabled: false, has_credential: false }),
+        }));
+      });
+    }
+    return Promise.resolve({ ok: true, status: 200, json: async () => ({}) });
+  });
+  try {
+    // 场景 A：并发发起两次未传 config 的打开请求，且后发请求先返回、先发请求后返回
+    const first_p = h.w.deepLegendsQuickLogin.open_config_dialog({ is_settings: true });
+    const second_p = h.w.deepLegendsQuickLogin.open_config_dialog({ is_settings: true });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(pending_configs.length, 2, "两次并发调用均应进入异步拉取配置");
+
+    // 第二次请求先返回并挂载弹窗
+    pending_configs[1]();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(h.d.querySelectorAll("dialog.quick_login_dialog").length, 1, "此时 DOM 中仅允许存在 1 个弹窗");
+
+    // 第一次过期请求后返回：必须识别序号落后直接 cancel，不得叠出第二个弹窗
+    pending_configs[0]();
+    const first_res = await first_p;
+    assert.equal(first_res.action, "cancel", "被抢占的旧请求必须返回 cancel");
+    assert.equal(h.d.querySelectorAll("dialog.quick_login_dialog").length, 1, "乱序返回后仍只能有 1 个弹窗");
+
+    // 场景 B：已有弹窗打开时，再发起第三次异步打开，返回后应先清掉第二个再挂载第三个（仍不叠双弹窗）
+    const third_p = h.w.deepLegendsQuickLogin.open_config_dialog({ is_settings: true });
+    await new Promise((r) => setTimeout(r, 10));
+    pending_configs[2]();
+    const second_res = await second_p;
+    assert.equal(second_res.action, "cancel", "被新请求替换的旧弹窗必须自动 settle 为 cancel");
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(h.d.querySelectorAll("dialog.quick_login_dialog").length, 1, "顺序替换后仍只能有 1 个弹窗");
+
+    h.d.getElementById("quick_login_dialog").close();
+    const third_res = await third_p;
+    assert.equal(third_res.action, "cancel");
+    assert.equal(h.d.querySelectorAll("dialog.quick_login_dialog").length, 0);
+  } finally {
+    h.w.deepLegendsQuickLogin.stop_status_polling();
+    h.dom.window.close();
+  }
+});

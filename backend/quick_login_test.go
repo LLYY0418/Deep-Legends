@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -97,6 +99,7 @@ type fake_quick_login_platform struct {
 	on_launch          func(p *fake_quick_login_platform)
 	on_focus           func(p *fake_quick_login_platform) bool
 	on_probe           func(p *fake_quick_login_platform) quick_login_window_info
+	on_close           func(p *fake_quick_login_platform)
 	close_calls        int
 }
 
@@ -240,7 +243,11 @@ func (p *fake_quick_login_platform) type_text_bytes(ctx context.Context, _ quick
 func (p *fake_quick_login_platform) close() {
 	p.mu.Lock()
 	p.close_calls++
+	cb := p.on_close
 	p.mu.Unlock()
+	if cb != nil {
+		cb(p)
+	}
 }
 
 func (p *fake_quick_login_platform) send_key(_ quick_login_window_info, _ string) error { return nil }
@@ -1381,5 +1388,259 @@ func Test_QuickLogin_concurrent_start_and_cancel_reentrancy(t *testing.T) {
 	}
 	if _, err := ctrl.start(a); err != nil {
 		t.Fatalf("取消后再次 start 失败: %v", err)
+	}
+}
+
+// Test_QuickLogin_starting_reservation_status_and_old_defer_isolation 返工 2 回归测试 #1：
+// 1. 预占 c.starting 期间立即清理非活跃旧 active_fsm 并写入 launching/Active:true 快照，并发 start()/current_status() 绝不返回旧终态；
+// 2. 旧 fsm 的 defer 晚到时绝不覆盖新状态，也绝不误清属于新 run_id 的 active_cancel；
+// 3. 预占后在交接前失败（如切换手动/读密失败），defer 必须回滚恢复旧快照并释放 starting 槽位。
+func Test_QuickLogin_starting_reservation_status_and_old_defer_isolation(t *testing.T) {
+	store := &localStore{root: t.TempDir()}
+	a := &app{storage: store, token: "test-token"}
+	ctrl := a.ensure_quick_login()
+	ctrl.timeouts = fast_test_timeouts()
+	if _, err := ctrl.store.save_config(quick_login_save_request{
+		Mode:           quick_login_mode_auto,
+		Account:        test_fake_qq_account,
+		Password:       test_fake_qq_password,
+		TargetServerID: "hn10",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Run 1：迅速进入 done 终态，但在 defer 的 platform.close() 处挂起，复现「旧 fsm 已非活跃但 defer 尚未拿锁清理」窗口。
+	run1_in_defer := make(chan struct{})
+	release_run1_defer := make(chan struct{})
+	plat1 := new_fake_quick_login_platform()
+	plat1.league_running = true
+	plat1.on_close = func(_ *fake_quick_login_platform) {
+		close(run1_in_defer)
+		<-release_run1_defer
+	}
+
+	// Run 2：在 platform_factory 阻塞，保持 c.starting=true 预占窗口。
+	run2_in_factory := make(chan struct{})
+	release_run2_factory := make(chan struct{})
+	var factory_calls int32
+	ctrl.platform_factory = func(_ *app) quick_login_platform {
+		if atomic.AddInt32(&factory_calls, 1) == 1 {
+			return plat1
+		}
+		close(run2_in_factory)
+		<-release_run2_factory
+		p := new_fake_quick_login_platform()
+		p.league_running = true
+		return p
+	}
+
+	if _, err := ctrl.start(a); err != nil {
+		t.Fatalf("Run 1 start 失败: %v", err)
+	}
+	<-run1_in_defer
+
+	// 启动 Run 2，等待其进入 platform_factory 预占区间
+	run2_done := make(chan error, 1)
+	go func() {
+		defer recoverPanic("test.rework2_run2")
+		_, err := ctrl.start(a)
+		run2_done <- err
+	}()
+	<-run2_in_factory
+
+	// 断言 A：预占期间 current_status 与并发 start(Run 3) 均返回 Run 2 的 launching/Active:true，而非 Run 1 的 done 终态。
+	cur := ctrl.current_status()
+	if !cur.Active || cur.Stage != ql_stage_launching || cur.RunID != 2 {
+		t.Fatalf("预占期间 current_status 误读旧终态: %+v", cur)
+	}
+	busy_st, busy_err := ctrl.start(a)
+	if !errors.Is(busy_err, err_quick_login_busy) {
+		t.Fatalf("并发 Run 3 期望 err_quick_login_busy，实际 %v", busy_err)
+	}
+	if !busy_st.Active || busy_st.Stage != ql_stage_launching || busy_st.RunID != 2 {
+		t.Fatalf("并发 Run 3 返回了旧终态而非新 launching 快照: %+v", busy_st)
+	}
+
+	// 断言 B：放行旧 Run 1 的 defer，确认其既不篡改 Run 2 状态也不误清 Run 2 的 active_cancel。
+	close(release_run1_defer)
+	time.Sleep(30 * time.Millisecond)
+	ctrl.mu.Lock()
+	cancel_owner := ctrl.active_cancel_run_id
+	has_cancel := ctrl.active_cancel != nil
+	snap_after_old_defer := ctrl.last_status
+	ctrl.mu.Unlock()
+	if !has_cancel || cancel_owner != 2 {
+		t.Fatalf("旧 fsm defer 误清了新 run 的 active_cancel: has_cancel=%v owner=%d", has_cancel, cancel_owner)
+	}
+	if !snap_after_old_defer.Active || snap_after_old_defer.Stage != ql_stage_launching || snap_after_old_defer.RunID != 2 {
+		t.Fatalf("旧 fsm defer 污染了新 run 快照: %+v", snap_after_old_defer)
+	}
+
+	// 取消 Run 2 并放行工厂，确认 cancel 仍有效且 Run 2 干净落入 cancelled 终态
+	_ = ctrl.cancel_active()
+	close(release_run2_factory)
+	if err := <-run2_done; err != nil {
+		t.Fatalf("Run 2 取消收尾异常: %v", err)
+	}
+	prev_terminal := ctrl.current_status()
+	if prev_terminal.Active || prev_terminal.Stage != ql_stage_cancelled {
+		t.Fatalf("Run 2 取消后终态异常: %+v", prev_terminal)
+	}
+
+	// 断言 C：切为 manual 导致 load_secret_for_run 失败时，失败 defer 必须回滚恢复 prev_status 且释放 starting
+	if _, err := ctrl.store.save_config(quick_login_save_request{Mode: quick_login_mode_manual}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ctrl.start(a); err == nil {
+		t.Fatal("manual 模式下 start 应当返回错误")
+	}
+	restored := ctrl.current_status()
+	if restored != prev_terminal {
+		t.Fatalf("预占失败未还原旧状态快照: got=%+v want=%+v", restored, prev_terminal)
+	}
+}
+
+// Test_QuickLogin_handoff_cancelled_does_not_spawn_goroutine 返工 2 回归测试 #2：
+// 若取消信号恰好在交接拿锁窗口内到达，start() 拿到 c.mu 后补查 run_ctx.Err() 必须立刻退出，绝不拉起后台协程。
+func Test_QuickLogin_handoff_cancelled_does_not_spawn_goroutine(t *testing.T) {
+	store := &localStore{root: t.TempDir()}
+	a := &app{storage: store, token: "test-token"}
+	ctrl := a.ensure_quick_login()
+	ctrl.timeouts = fast_test_timeouts()
+	if _, err := ctrl.store.save_config(quick_login_save_request{
+		Mode:           quick_login_mode_auto,
+		Account:        test_fake_qq_account,
+		Password:       test_fake_qq_password,
+		TargetServerID: "hn10",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var fsm_ran int32
+	plat := new_fake_quick_login_platform()
+	plat.on_launch = func(_ *fake_quick_login_platform) { atomic.AddInt32(&fsm_ran, 1) }
+	plat.on_probe = func(fp *fake_quick_login_platform) quick_login_window_info {
+		atomic.AddInt32(&fsm_ran, 1)
+		return fp.window
+	}
+
+	ctrl.platform_factory = func(_ *app) quick_login_platform {
+		// 先占住 c.mu 再返回，使 start() 顺利通过无锁检查并卡在交接 c.mu.Lock() 门前；
+		// 随后在锁内触发 cancel 并释放锁，精准命中「交接拿锁后补查 run_ctx.Err()」分支。
+		ctrl.mu.Lock()
+		cancel_fn := ctrl.active_cancel
+		go func() {
+			defer recoverPanic("test.handoff_cancel")
+			time.Sleep(25 * time.Millisecond)
+			if cancel_fn != nil {
+				cancel_fn()
+			}
+			ctrl.mu.Unlock()
+		}()
+		return plat
+	}
+
+	st, err := ctrl.start(a)
+	if err != nil {
+		t.Fatalf("交接取消路径不应返回 error: %v", err)
+	}
+	if st.Stage != ql_stage_cancelled || st.Active || !st.Finished {
+		t.Fatalf("交接取消后状态异常: %+v", st)
+	}
+	// 短暂等待确认后台协程确实从未被拉起，且平台已被预占 defer 释放
+	time.Sleep(40 * time.Millisecond)
+	if atomic.LoadInt32(&fsm_ran) != 0 {
+		t.Fatalf("已取消任务仍在交接后拉起了后台协程，fsm_ran=%d", atomic.LoadInt32(&fsm_ran))
+	}
+	plat.mu.Lock()
+	closed := plat.close_calls
+	plat.mu.Unlock()
+	if closed != 1 {
+		t.Fatalf("交接取消后未释放平台资源: close_calls=%d", closed)
+	}
+	if cur := ctrl.current_status(); cur.Active || cur.Stage != ql_stage_cancelled {
+		t.Fatalf("交接取消后控制器状态未收敛为 cancelled: %+v", cur)
+	}
+}
+
+// Test_QuickLogin_scancode_blocked_aborts_without_unicode_repeat 返工 2 回归测试 #4：
+// 1. dispatch_ascii_or_unicode_rune 仅在无法映射扫描码时回退 Unicode；遇到 SendInput 被阻断时绝不回退 Unicode 重复输入；
+// 2. 状态机在密码输入遇到 err_quick_login_send_input_blocked 时直接降级为 password_input_blocked，不重试。
+func Test_QuickLogin_scancode_blocked_aborts_without_unicode_repeat(t *testing.T) {
+	// 1. 无法映射扫描码（尚未发出任何按键）：允许回退 Unicode
+	unicode_calls := 0
+	if err := dispatch_ascii_or_unicode_rune(
+		'A',
+		func(_ rune) error { return err_quick_login_scancode_unmapped },
+		func(_ rune) error { unicode_calls++; return nil },
+	); err != nil || unicode_calls != 1 {
+		t.Fatalf("无法映射扫描码时应回退 Unicode 一次: err=%v unicode_calls=%d", err, unicode_calls)
+	}
+
+	// 2. SendInput 被阻断（可能已发出部分按键）：绝不回退 Unicode 重复输入，原样返回阻断错误
+	unicode_calls = 0
+	err := dispatch_ascii_or_unicode_rune(
+		'A',
+		func(_ rune) error { return err_quick_login_send_input_blocked },
+		func(_ rune) error { unicode_calls++; return nil },
+	)
+	if !errors.Is(err, err_quick_login_send_input_blocked) || unicode_calls != 0 {
+		t.Fatalf("SendInput 阻断时严禁回退 Unicode: err=%v unicode_calls=%d", err, unicode_calls)
+	}
+
+	// 3. 状态机端到端：密码输入返回 err_quick_login_send_input_blocked 直接降级为 password_input_blocked 且仅尝试一次
+	p := new_fake_quick_login_platform()
+	screen := "credentials"
+	p.ocr_handler = func(region quick_login_rect) (string, []quick_login_ocr_word, error) {
+		p.mu.Lock()
+		cur := screen
+		p.mu.Unlock()
+		if cur == "credentials" && region.x > 900 {
+			return "QQ帐号 QQ密码 进入游戏", []quick_login_ocr_word{
+				{text: "QQ帐号", rect: quick_login_rect{x: 1045, y: 300, w: 60, h: 18}},
+				{text: "QQ密码", rect: quick_login_rect{x: 1045, y: 365, w: 60, h: 18}},
+				{text: "进入游戏", rect: quick_login_rect{x: 1100, y: 585, w: 80, h: 30}},
+			}, nil
+		}
+		if cur == "server" {
+			return "黑色玫瑰 确认选择 服务器列表", []quick_login_ocr_word{
+				{text: "黑色玫瑰", rect: quick_login_rect{x: 820, y: 500, w: 120, h: 36}},
+				{text: "确认选择", rect: quick_login_rect{x: 860, y: 635, w: 100, h: 32}},
+			}, nil
+		}
+		return "", nil, nil
+	}
+	p.on_type = func(_ context.Context, _ *fake_quick_login_platform, _ []byte, is_secret bool) error {
+		if is_secret {
+			return err_quick_login_send_input_blocked
+		}
+		return nil
+	}
+	p.on_click = func(fp *fake_quick_login_platform, x, y int) {
+		fp.mu.Lock()
+		defer fp.mu.Unlock()
+		if screen == "server" && x >= 850 && y >= 625 {
+			fp.league_running = true
+		}
+	}
+
+	saw_blocked := false
+	target, _ := find_quick_login_server("hn10")
+	fsm := new_quick_login_fsm(24, p, target, fast_test_timeouts(), func(st quick_login_status) {
+		if st.Stage == ql_stage_paused_manual_pwd && st.DegradedReason == ql_degrade_password_blocked {
+			saw_blocked = true
+			time.AfterFunc(15*time.Millisecond, func() {
+				p.mu.Lock()
+				screen = "server"
+				p.mu.Unlock()
+			})
+		}
+	}, nil)
+	st := fsm.run(context.Background(), &quick_login_secret_bytes{account: []byte(test_fake_qq_account), password: []byte(test_fake_qq_password)})
+	if !saw_blocked || p.password_type_cnt != 1 {
+		t.Fatalf("SendInput 阻断未按 password_input_blocked 降级且不重试: saw_blocked=%v pwd_cnt=%d", saw_blocked, p.password_type_cnt)
+	}
+	if !st.Success || st.Stage != ql_stage_done {
+		t.Fatalf("手动完成登录后未自动完成选区: %+v", st)
 	}
 }

@@ -14,8 +14,9 @@
   let poll_timer = 0;
   let active_dialog = null;
   let active_dialog_finish = null;
+  let dialog_open_seq = 0;
   let run_in_flight = false;
-  let style_loaded = false;
+  let style_promise = null;
   let status_listener_bound = false;
 
   // 内置 29 大区兜底列表，仅在接口暂未返回列表时使用（与后端 quick_login_servers.go 保持一致）。
@@ -51,14 +52,12 @@
     { id: "bg2", name: "峡谷之巅", group: "全网络", alliance: "独立大区", pinyin: "xiaguzhidian xgzd" },
   ];
 
-  async function ensure_style() {
-    if (style_loaded) return;
-    style_loaded = true;
-    try {
-      await root.deepLegendsSections?.loadStyle?.("quick-login");
-    } catch (_) {
-      style_loaded = false;
-    }
+  function ensure_style() {
+    if (style_promise) return style_promise;
+    style_promise = Promise.resolve()
+      .then(() => root.deepLegendsSections?.loadStyle?.("quick-login"))
+      .catch(() => { style_promise = null; });
+    return style_promise;
   }
 
   async function request_json(url, options = {}) {
@@ -267,10 +266,17 @@
 
   // open_config_dialog 弹出快捷登录配置框（支持首次弹窗「保存并登录 / 自己登录」以及设置页编辑模式）。
   async function open_config_dialog(options = {}) {
+    const my_seq = ++dialog_open_seq;
     await ensure_style();
     const doc = root.document;
     if (!doc?.body) return { action: "cancel" };
-    // 若已有未关闭的旧弹窗，先通过旧 finish 回调确保其 Promise 必定 settle 再移除旧节点。
+
+    const cfg = options.config || await request_json("/api/quick-login/config");
+    // 若在异步请求期间已有更新的弹窗打开请求抢占，直接取消本次旧请求，杜绝并发叠出双弹窗。
+    if (my_seq !== dialog_open_seq) {
+      return { action: "cancel" };
+    }
+    // 将清理旧弹窗延后到 await request_json 之后、new Promise 之前，避免并发请求交替创建双弹窗。
     if (typeof active_dialog_finish === "function") {
       active_dialog_finish({ action: "cancel" });
     } else if (active_dialog) {
@@ -279,7 +285,6 @@
       active_dialog = null;
     }
 
-    const cfg = options.config || await request_json("/api/quick-login/config");
     const servers = Array.isArray(cfg?.servers) && cfg.servers.length ? cfg.servers : fallback_servers;
     const is_settings = Boolean(options.is_settings);
     const has_existing = Boolean(cfg?.has_credential);
