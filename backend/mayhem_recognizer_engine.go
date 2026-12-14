@@ -2216,7 +2216,7 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 			}
 			if !slotIconDiverged[i] && !tooltipBlk[i] && slotPassed[i] && curStable[i] && tr.lockedTitleFP.Valid {
 				// 稳态帧快筛：若当前标题 16x8 缩略图与已校验一致的锁定标题缩略图均差 <= 1.0，跳过冗余全像素 dHash 计算。
-				if !(tr.hasVerifiedTitleThumb && curTitleOK[i] && thumbMAD128(&tr.verifiedTitleThumb, &curTitles[i]) <= 1.0) {
+				if !(tr.hasVerifiedTitleThumb && curTitleOK[i] && thumbNearIdentical128(&tr.verifiedTitleThumb, &curTitles[i])) {
 					fp := curFPs[i]
 					if !fp.Valid {
 						fp = ComputeMayhemTitleFingerprint(in.View, gate.Layout.Slots[i].TitleRect)
@@ -3811,6 +3811,23 @@ func thumbMAD128(a, b *[128]uint8) float64 {
 		sum += d
 	}
 	return float64(sum) / 128.0
+}
+
+// thumbNearIdentical128 判定两张 16x8 标题缩略图几乎一致：均差 <= 1.0 且任一格差 <= 10，
+// 防止「同图标、仅个别笔画不同」的新标题被均值稀释后误判为未变。
+func thumbNearIdentical128(a, b *[128]uint8) bool {
+	sum := 0
+	for i := 0; i < 128; i++ {
+		d := int(a[i]) - int(b[i])
+		if d < 0 {
+			d = -d
+		}
+		if d > 10 {
+			return false
+		}
+		sum += d
+	}
+	return sum <= 128
 }
 
 const mayhemMetricsRingSize = 512

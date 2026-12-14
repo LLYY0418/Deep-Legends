@@ -910,7 +910,7 @@ func ComputeMayhemTitleFingerprint(view MayhemPixelView, rect image.Rectangle) M
 		return MayhemTitleFingerprint{} // 无有效亮色文字（空框或烟雾/黑框遮蔽）
 	}
 	thr := bg + math.Max(48.0, 0.42*(maxL-bg))
-	thr1000 := int(math.Ceil(thr * 1000.0))
+	thr1000 := int(math.Ceil(thr*1000.0 - 1e-9))
 
 	// 列投影（栈上固定数组，支持最高 1024px 宽标题 ROI，超大宽步进降采样）。
 	// 当 colStep==1 且高度 <=64 时同步填充栈定位图，直接免除第 2 遍全区域像素扫描计算紧包围盒。
