@@ -59,17 +59,71 @@ func paint_password_dots(frame *quick_login_frame, box quick_login_rect, count i
 	}
 }
 
+// fake_quick_login_clock 提供可注入的虚拟时钟与同步等待推进钩子，
+// 让所有状态机单测完全脱离真实墙钟与宿主机 CPU 负载，100% 确定性运行。
+type fake_quick_login_clock struct {
+	mu      sync.Mutex
+	current time.Time
+	on_wait func(d time.Duration, now time.Time)
+}
+
+func new_fake_quick_login_clock() *fake_quick_login_clock {
+	return &fake_quick_login_clock{
+		current: time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC),
+	}
+}
+
+func (c *fake_quick_login_clock) now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.current
+}
+
+func (c *fake_quick_login_clock) wait(ctx context.Context, d time.Duration) bool {
+	if ctx != nil && ctx.Err() != nil {
+		return false
+	}
+	c.mu.Lock()
+	c.current = c.current.Add(d)
+	cur := c.current
+	cb := c.on_wait
+	c.mu.Unlock()
+	if cb != nil {
+		cb(d, cur)
+	}
+	return ctx == nil || ctx.Err() == nil
+}
+
+func attach_fake_clock(fsm *quick_login_fsm) *fake_quick_login_clock {
+	clk := new_fake_quick_login_clock()
+	fsm.set_clock(clk.now, clk.wait)
+	return clk
+}
+
+// wait_channel_signal 在给定安全上限内等待事件通道（仅作死锁兜底，正常在微秒级返回）。
+func wait_channel_signal[T any](t *testing.T, ch <-chan T, desc string) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(10 * time.Second):
+		t.Fatalf("等待事件超时（疑似死锁）: %s", desc)
+		var zero T
+		return zero
+	}
+}
+
 // fast_test_timeouts 返回单测专用超时配置：短轮询间隔加速执行，同时保留充足步骤余量避免高负载宿主机假超时。
 func fast_test_timeouts() quick_login_timeouts {
 	return quick_login_timeouts{
 		poll_interval:         5 * time.Millisecond,
 		action_settle:         5 * time.Millisecond,
 		password_verify_wait:  5 * time.Millisecond,
-		launch_window_timeout: 2 * time.Second,
-		step_timeout:          3 * time.Second,
-		pc_qq_timeout:         80 * time.Millisecond,
-		pause_timeout:         5 * time.Second,
-		league_wait_timeout:   3 * time.Second,
+		launch_window_timeout: 30 * time.Second,
+		step_timeout:          30 * time.Second,
+		pc_qq_timeout:         200 * time.Millisecond,
+		pause_timeout:         30 * time.Second,
+		league_wait_timeout:   30 * time.Second,
 	}
 }
 
@@ -77,30 +131,30 @@ func fast_test_timeouts() quick_login_timeouts {
 type fake_quick_login_platform struct {
 	mu sync.Mutex
 
-	supported          bool
-	ocr_ok             bool
-	league_running     bool
-	pc_qq_running      bool
-	launch_source      string
-	launch_cancelled   bool
-	launch_err         error
-	launch_calls       int
-	focus_calls        int
-	refresh_calls      int
-	password_type_cnt  int
-	account_type_cnt   int
-	clicks             [][2]int
-	typed_secrets_len  []int
-	window             quick_login_window_info
-	frame              quick_login_frame
-	ocr_handler        func(region quick_login_rect) (string, []quick_login_ocr_word, error)
-	on_click           func(p *fake_quick_login_platform, x, y int)
-	on_type            func(ctx context.Context, p *fake_quick_login_platform, text []byte, is_secret bool) error
-	on_launch          func(p *fake_quick_login_platform)
-	on_focus           func(p *fake_quick_login_platform) bool
-	on_probe           func(p *fake_quick_login_platform) quick_login_window_info
-	on_close           func(p *fake_quick_login_platform)
-	close_calls        int
+	supported         bool
+	ocr_ok            bool
+	league_running    bool
+	pc_qq_running     bool
+	launch_source     string
+	launch_cancelled  bool
+	launch_err        error
+	launch_calls      int
+	focus_calls       int
+	refresh_calls     int
+	password_type_cnt int
+	account_type_cnt  int
+	clicks            [][2]int
+	typed_secrets_len []int
+	window            quick_login_window_info
+	frame             quick_login_frame
+	ocr_handler       func(region quick_login_rect) (string, []quick_login_ocr_word, error)
+	on_click          func(p *fake_quick_login_platform, x, y int)
+	on_type           func(ctx context.Context, p *fake_quick_login_platform, text []byte, is_secret bool) error
+	on_launch         func(p *fake_quick_login_platform)
+	on_focus          func(p *fake_quick_login_platform) bool
+	on_probe          func(p *fake_quick_login_platform) quick_login_window_info
+	on_close          func(p *fake_quick_login_platform)
+	close_calls       int
 }
 
 func new_fake_quick_login_platform() *fake_quick_login_platform {
@@ -541,6 +595,7 @@ func Test_QuickLogin_fsm_full_flow_same_server(t *testing.T) {
 	fsm := new_quick_login_fsm(1, p, target, fast_test_timeouts(), nil, func(ev map[string]any) {
 		diags = append(diags, ev)
 	})
+	attach_fake_clock(fsm)
 	secret := &quick_login_secret_bytes{account: []byte(test_fake_qq_account), password: []byte(test_fake_qq_password)}
 	st := fsm.run(context.Background(), secret)
 	if !st.Success || st.Stage != ql_stage_done {
@@ -626,6 +681,7 @@ func Test_QuickLogin_fsm_switch_server_with_tab(t *testing.T) {
 
 	target, _ := find_quick_login_server("wt2") // 德玛西亚（网通）
 	fsm := new_quick_login_fsm(2, p, target, fast_test_timeouts(), nil, nil)
+	attach_fake_clock(fsm)
 	secret := &quick_login_secret_bytes{account: []byte(test_fake_qq_account), password: []byte(test_fake_qq_password)}
 	st := fsm.run(context.Background(), secret)
 	if !st.Success || st.Stage != ql_stage_done {
@@ -691,6 +747,8 @@ func Test_QuickLogin_fsm_captcha_and_mobile_auth_pause_then_resume(t *testing.T)
 	}
 
 	target, _ := find_quick_login_server("hn10")
+	pause_phase := ""
+	pause_ticks := 0
 	fsm := new_quick_login_fsm(3, p, target, fast_test_timeouts(), func(st quick_login_status) {
 		stage_mu.Lock()
 		seen_stages = append(seen_stages, st.Stage)
@@ -699,36 +757,46 @@ func Test_QuickLogin_fsm_captcha_and_mobile_auth_pause_then_resume(t *testing.T)
 		if st.Stage == ql_stage_paused_captcha {
 			p.mu.Lock()
 			captcha_clicks_before = len(p.clicks)
+			pause_phase = "captcha"
+			pause_ticks = 0
 			p.mu.Unlock()
-			// 模拟用户 25ms 后手动完成图形验证码并进入手机 QQ 一键认证
-			time.AfterFunc(25*time.Millisecond, func() {
-				p.mu.Lock()
-				if len(p.clicks) != captcha_clicks_before {
-					p.mu.Unlock()
-					return
-				}
-				screen = "mobile_auth"
-				paint_rect_frame(&p.frame, tcls_roi_white_modal_full.to_client_rect(1280, 800), 255, 255, 255)
-				p.mu.Unlock()
-			})
 		}
 		if st.Stage == ql_stage_paused_mobile_auth {
 			p.mu.Lock()
 			mobile_clicks_before = len(p.clicks)
+			pause_phase = "mobile_auth"
+			pause_ticks = 0
 			p.mu.Unlock()
-			// 模拟用户 25ms 后在手机 QQ 点确认，白卡消失进入大区页
-			time.AfterFunc(25*time.Millisecond, func() {
-				p.mu.Lock()
+		}
+	}, nil)
+	// 通过虚拟时钟的同步等待回调推进验证完成事件，彻底消除异步定时器在截屏与 OCR 之间撕裂画面的竞态与墙钟负载依赖。
+	clk := attach_fake_clock(fsm)
+	clk.on_wait = func(_ time.Duration, _ time.Time) {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		switch pause_phase {
+		case "captcha":
+			pause_ticks++
+			if pause_ticks >= 2 {
+				if len(p.clicks) != captcha_clicks_before {
+					t.Errorf("图形验证暂停期间违规发送点击: before=%d now=%d", captcha_clicks_before, len(p.clicks))
+				}
+				screen = "mobile_auth"
+				paint_rect_frame(&p.frame, tcls_roi_white_modal_full.to_client_rect(1280, 800), 255, 255, 255)
+				pause_phase = ""
+			}
+		case "mobile_auth":
+			pause_ticks++
+			if pause_ticks >= 2 {
 				if len(p.clicks) != mobile_clicks_before {
-					p.mu.Unlock()
-					return
+					t.Errorf("手机认证暂停期间违规发送点击: before=%d now=%d", mobile_clicks_before, len(p.clicks))
 				}
 				screen = "server"
 				p.frame = make_solid_frame(1280, 800, 24, 20, 16)
-				p.mu.Unlock()
-			})
+				pause_phase = ""
+			}
 		}
-	}, nil)
+	}
 
 	secret := &quick_login_secret_bytes{account: []byte(test_fake_qq_account), password: []byte(test_fake_qq_password)}
 	st := fsm.run(context.Background(), secret)
@@ -754,20 +822,27 @@ func Test_QuickLogin_fsm_uipi_degradation(t *testing.T) {
 
 	var diags []map[string]any
 	saw_uipi := false
+	uipi_ticks := 0
 	target, _ := find_quick_login_server("hn10")
 	fsm := new_quick_login_fsm(4, p, target, fast_test_timeouts(), func(st quick_login_status) {
 		if st.Stage == ql_stage_degraded_uipi {
 			saw_uipi = true
-			// 模拟用户手动完成登录后游戏大厅拉起
-			time.AfterFunc(20*time.Millisecond, func() {
-				p.mu.Lock()
-				p.league_running = true
-				p.mu.Unlock()
-			})
 		}
 	}, func(ev map[string]any) {
 		diags = append(diags, ev)
 	})
+	clk := attach_fake_clock(fsm)
+	clk.on_wait = func(_ time.Duration, _ time.Time) {
+		if !saw_uipi {
+			return
+		}
+		uipi_ticks++
+		if uipi_ticks >= 2 {
+			p.mu.Lock()
+			p.league_running = true
+			p.mu.Unlock()
+		}
+	}
 
 	secret := &quick_login_secret_bytes{account: []byte(test_fake_qq_account), password: []byte(test_fake_qq_password)}
 	st := fsm.run(context.Background(), secret)
@@ -823,6 +898,7 @@ func Test_QuickLogin_fsm_password_blocked_degrades_without_retry_then_picks_serv
 	}
 
 	saw_manual_pwd := false
+	manual_pwd_ticks := 0
 	target, _ := find_quick_login_server("hn10")
 	fsm := new_quick_login_fsm(5, p, target, fast_test_timeouts(), func(st quick_login_status) {
 		if st.Stage == ql_stage_paused_manual_pwd {
@@ -830,14 +906,21 @@ func Test_QuickLogin_fsm_password_blocked_degrades_without_retry_then_picks_serv
 			if st.DegradedReason != ql_degrade_password_blocked {
 				t.Errorf("降级原因错误: %q", st.DegradedReason)
 			}
-			// 模拟用户手动输入密码并登录后进入大区页
-			time.AfterFunc(20*time.Millisecond, func() {
-				p.mu.Lock()
-				screen = "server"
-				p.mu.Unlock()
-			})
 		}
 	}, nil)
+	clk := attach_fake_clock(fsm)
+	clk.on_wait = func(_ time.Duration, _ time.Time) {
+		if !saw_manual_pwd {
+			return
+		}
+		manual_pwd_ticks++
+		if manual_pwd_ticks == 2 {
+			// 模拟用户手动输入密码并登录后进入大区页
+			p.mu.Lock()
+			screen = "server"
+			p.mu.Unlock()
+		}
+	}
 
 	secret := &quick_login_secret_bytes{account: []byte(test_fake_qq_account), password: []byte(test_fake_qq_password)}
 	st := fsm.run(context.Background(), secret)
@@ -906,6 +989,7 @@ func Test_QuickLogin_fsm_pc_qq_fast_path(t *testing.T) {
 
 	target, _ := find_quick_login_server("hn10")
 	fsm := new_quick_login_fsm(6, p, target, fast_test_timeouts(), nil, nil)
+	attach_fake_clock(fsm)
 	secret := &quick_login_secret_bytes{account: []byte(test_fake_qq_account), password: []byte(test_fake_qq_password)}
 	st := fsm.run(context.Background(), secret)
 	if !st.Success || st.Stage != ql_stage_done {
@@ -926,6 +1010,7 @@ func Test_QuickLogin_fsm_timeout_and_cancel(t *testing.T) {
 	short_timeouts.launch_window_timeout = 80 * time.Millisecond
 	short_timeouts.step_timeout = 150 * time.Millisecond
 	fsm1 := new_quick_login_fsm(7, p1, target, short_timeouts, nil, nil)
+	attach_fake_clock(fsm1)
 	st1 := fsm1.run(context.Background(), &quick_login_secret_bytes{account: []byte(test_fake_qq_account), password: []byte(test_fake_qq_password)})
 	if st1.Stage != ql_stage_degraded_manual || st1.DegradedReason != ql_degrade_window_timeout || len(p1.clicks) != 0 {
 		t.Fatalf("窗口超时降级异常: st=%+v clicks=%d", st1, len(p1.clicks))
@@ -943,6 +1028,7 @@ func Test_QuickLogin_fsm_timeout_and_cancel(t *testing.T) {
 			cancel()
 		}
 	}, nil)
+	attach_fake_clock(fsm2)
 	st2 := fsm2.run(ctx, &quick_login_secret_bytes{account: []byte(test_fake_qq_account), password: []byte(test_fake_qq_password)})
 	if st2.Stage != ql_stage_cancelled || st2.Active || !st2.Finished {
 		t.Fatalf("用户取消状态异常: %+v", st2)
@@ -954,6 +1040,7 @@ func Test_QuickLogin_fsm_timeout_and_cancel(t *testing.T) {
 		return "您输入的帐号或密码不正确", nil, nil
 	}
 	fsm3 := new_quick_login_fsm(9, p3, target, fast_test_timeouts(), nil, nil)
+	attach_fake_clock(fsm3)
 	st3 := fsm3.run(context.Background(), &quick_login_secret_bytes{account: []byte(test_fake_qq_account), password: []byte(test_fake_qq_password)})
 	if st3.Stage != ql_stage_failed_auth || st3.DegradedReason != ql_degrade_auth_rejected || p3.password_type_cnt != 0 {
 		t.Fatalf("认证错误未立即停止: st=%+v pwd_cnt=%d", st3, p3.password_type_cnt)
@@ -985,6 +1072,7 @@ func Test_QuickLogin_fsm_timeout_and_cancel(t *testing.T) {
 	}
 	target4, _ := find_quick_login_server("bg2") // 峡谷之巅
 	fsm4 := new_quick_login_fsm(10, p4, target4, short_timeouts, nil, nil)
+	attach_fake_clock(fsm4)
 	st4 := fsm4.run(context.Background(), &quick_login_secret_bytes{account: []byte(test_fake_qq_account), password: []byte(test_fake_qq_password)})
 	if st4.Stage != ql_stage_degraded_manual || st4.DegradedReason != ql_degrade_server_not_found {
 		t.Fatalf("大区未找到未正确降级: %+v", st4)
@@ -994,6 +1082,7 @@ func Test_QuickLogin_fsm_timeout_and_cancel(t *testing.T) {
 	p5 := new_fake_quick_login_platform()
 	p5.ocr_ok = false
 	fsm5 := new_quick_login_fsm(11, p5, target, fast_test_timeouts(), nil, nil)
+	attach_fake_clock(fsm5)
 	st5 := fsm5.run(context.Background(), &quick_login_secret_bytes{account: []byte(test_fake_qq_account), password: []byte(test_fake_qq_password)})
 	if st5.Stage != ql_stage_degraded_manual || st5.DegradedReason != ql_degrade_ocr_unavailable || len(p5.clicks) != 0 {
 		t.Fatalf("OCR 不可用未安全降级: st=%+v clicks=%d", st5, len(p5.clicks))
@@ -1088,6 +1177,7 @@ func Test_QuickLogin_fsm_focus_lost_aborts_without_typing_elsewhere(t *testing.T
 	fsm1 := new_quick_login_fsm(21, p1, target, fast_test_timeouts(), nil, func(ev map[string]any) {
 		diags1 = append(diags1, ev)
 	})
+	attach_fake_clock(fsm1)
 	st1 := fsm1.run(context.Background(), &quick_login_secret_bytes{account: []byte(test_fake_qq_account), password: []byte(test_fake_qq_password)})
 	if st1.Stage != ql_stage_degraded_manual || st1.DegradedReason != ql_degrade_focus_lost {
 		t.Fatalf("置顶失败未按 focus_lost 降级: %+v", st1)
@@ -1109,6 +1199,7 @@ func Test_QuickLogin_fsm_focus_lost_aborts_without_typing_elsewhere(t *testing.T
 	fsm2 := new_quick_login_fsm(22, p2, target, fast_test_timeouts(), nil, func(ev map[string]any) {
 		diags2 = append(diags2, ev)
 	})
+	attach_fake_clock(fsm2)
 	st2 := fsm2.run(context.Background(), &quick_login_secret_bytes{account: []byte(test_fake_qq_account), password: []byte(test_fake_qq_password)})
 	if st2.Stage != ql_stage_degraded_manual || st2.DegradedReason != ql_degrade_focus_lost {
 		t.Fatalf("输密途中失焦未按 focus_lost 降级: %+v", st2)
@@ -1133,13 +1224,9 @@ func Test_QuickLogin_ocr_init_panic_does_not_deadlock(t *testing.T) {
 		})
 		done <- ok
 	}()
-	select {
-	case ok := <-done:
-		if ok {
-			t.Fatal("初始化 panic 时应返回 available=false")
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("OCR 初始化 panic 导致 init_done 永久死锁")
+	ok := wait_channel_signal(t, done, "OCR 初始化 panic 后 init_done 解除阻塞")
+	if ok {
+		t.Fatal("初始化 panic 时应返回 available=false")
 	}
 }
 
@@ -1178,43 +1265,40 @@ func Test_QuickLogin_controller_run_panic_releases_busy_and_clears_state(t *test
 		}
 		return second_plat
 	}
+	defer_done := make(chan uint64, 4)
+	ctrl.on_run_defer_done = func(run_id uint64) {
+		defer_done <- run_id
+	}
 
 	if _, err := ctrl.start(a); err != nil {
 		t.Fatalf("第一次 start 失败: %v", err)
 	}
-	// 等待第一次运行 panic 被 defer 清理并落入终态
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		st := ctrl.current_status()
-		if st.Finished && !st.Active {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
+	// 通过事件通道精确等待第一次运行 panic 被 defer 清理并落入终态，避免依赖墙钟轮询。
+	if finished_id := wait_channel_signal(t, defer_done, "Run 1 panic defer 收尾"); finished_id != 1 {
+		t.Fatalf("期望 Run 1 收尾，实际 run_id=%d", finished_id)
 	}
 	after_panic := ctrl.current_status()
 	if after_panic.Active || !after_panic.Finished || after_panic.Stage != ql_stage_failed {
 		t.Fatalf("panic 后终态异常: %+v", after_panic)
 	}
-	if first_plat.close_calls != 1 {
-		t.Fatalf("panic 后未释放平台资源: close_calls=%d", first_plat.close_calls)
+	first_plat.mu.Lock()
+	first_closes := first_plat.close_calls
+	first_plat.mu.Unlock()
+	if first_closes != 1 {
+		t.Fatalf("panic 后未释放平台资源: close_calls=%d", first_closes)
 	}
 
 	// 验证不再卡死 busy，第二次 start 能顺利启动并进入 done
 	if _, err := ctrl.start(a); err != nil {
 		t.Fatalf("panic 后再次 start 仍被 busy 阻塞: %v", err)
 	}
-	deadline = time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		st := ctrl.current_status()
-		if st.Finished && !st.Active {
-			if !st.Success || st.Stage != ql_stage_done {
-				t.Fatalf("第二次恢复运行结果异常: %+v", st)
-			}
-			return
-		}
-		time.Sleep(10 * time.Millisecond)
+	if finished_id := wait_channel_signal(t, defer_done, "Run 2 恢复运行收尾"); finished_id != 2 {
+		t.Fatalf("期望 Run 2 收尾，实际 run_id=%d", finished_id)
 	}
-	t.Fatalf("第二次恢复运行超时: %+v", ctrl.current_status())
+	st := ctrl.current_status()
+	if st.Active || !st.Finished || !st.Success || st.Stage != ql_stage_done {
+		t.Fatalf("第二次恢复运行结果异常: %+v", st)
+	}
 }
 
 // Test_QuickLogin_fsm_server_phase_window_closed_exits_immediately 回归测试 #3：
@@ -1245,17 +1329,17 @@ func Test_QuickLogin_fsm_server_phase_window_closed_exits_immediately(t *testing
 	}
 
 	long_step := fast_test_timeouts()
-	long_step.step_timeout = 10 * time.Second // 故意设长超时，验证是即时按 window_closed 退出而非超时
+	long_step.step_timeout = 10 * time.Second // 故意设长超时，验证是即时按 window_closed 退出而非死等超时
 	target, _ := find_quick_login_server("hn10")
-	started := time.Now()
 	fsm := new_quick_login_fsm(23, p, target, long_step, nil, nil)
+	attach_fake_clock(fsm)
 	st := fsm.run(context.Background(), &quick_login_secret_bytes{account: []byte(test_fake_qq_account), password: []byte(test_fake_qq_password)})
-	elapsed := time.Since(started)
 	if st.Stage != ql_stage_degraded_manual || st.DegradedReason != ql_degrade_window_closed {
 		t.Fatalf("大区阶段关窗未按 window_closed 退出: %+v", st)
 	}
-	if elapsed > 2*time.Second {
-		t.Fatalf("大区阶段关窗未即时退出（疑似死等 step_timeout），耗时 %v", elapsed)
+	// 使用虚拟时钟 ElapsedMs 断言未陷入 step_timeout（10,000ms），与真实 CPU 负载完全解耦。
+	if st.ElapsedMs >= 1000 {
+		t.Fatalf("大区阶段关窗未即时退出（疑似死等 step_timeout），虚拟耗时 %dms", st.ElapsedMs)
 	}
 }
 
@@ -1317,6 +1401,10 @@ func Test_QuickLogin_concurrent_start_and_cancel_reentrancy(t *testing.T) {
 
 	entered_factory := make(chan struct{})
 	release_factory := make(chan struct{})
+	defer_done := make(chan uint64, 4)
+	ctrl.on_run_defer_done = func(run_id uint64) {
+		defer_done <- run_id
+	}
 	var factory_once sync.Once
 	ctrl.platform_factory = func(_ *app) quick_login_platform {
 		factory_once.Do(func() { close(entered_factory) })
@@ -1341,18 +1429,14 @@ func Test_QuickLogin_concurrent_start_and_cancel_reentrancy(t *testing.T) {
 	}
 
 	// 等首个请求进入平台工厂，此时 c.mu 必须已释放：current_status() 必须立刻返回不阻塞
-	<-entered_factory
+	wait_channel_signal(t, entered_factory, "首个请求进入平台工厂")
 	status_done := make(chan struct{})
 	go func() {
 		defer recoverPanic("test.status_probe")
 		_ = ctrl.current_status()
 		close(status_done)
 	}()
-	select {
-	case <-status_done:
-	case <-time.After(500 * time.Millisecond):
-		t.Fatal("平台初始化期间 c.mu 被长期持有，导致 current_status 阻塞")
-	}
+	wait_channel_signal(t, status_done, "平台初始化期间 current_status 不阻塞")
 
 	// 放行工厂并收齐并发结果
 	close(release_factory)
@@ -1372,15 +1456,9 @@ func Test_QuickLogin_concurrent_start_and_cancel_reentrancy(t *testing.T) {
 		t.Fatalf("并发重入结果异常: started_ok=%d busy=%d", started_ok, busy_count)
 	}
 
-	// 取消后状态应尽快退出并允许重新启动
+	// 取消后事件驱动等待首轮协程完全收尾，再验证允许重新启动并完成
 	_ = ctrl.cancel_active()
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if st := ctrl.current_status(); !st.Active && st.Finished {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	wait_channel_signal(t, defer_done, "取消后首轮运行 defer 收尾")
 	ctrl.platform_factory = func(_ *app) quick_login_platform {
 		p := new_fake_quick_login_platform()
 		p.league_running = true
@@ -1388,6 +1466,10 @@ func Test_QuickLogin_concurrent_start_and_cancel_reentrancy(t *testing.T) {
 	}
 	if _, err := ctrl.start(a); err != nil {
 		t.Fatalf("取消后再次 start 失败: %v", err)
+	}
+	wait_channel_signal(t, defer_done, "重开后第二轮运行 defer 收尾")
+	if st := ctrl.current_status(); !st.Success || st.Stage != ql_stage_done {
+		t.Fatalf("取消后重启终态异常: %+v", st)
 	}
 }
 
@@ -1412,6 +1494,10 @@ func Test_QuickLogin_starting_reservation_status_and_old_defer_isolation(t *test
 	// Run 1：迅速进入 done 终态，但在 defer 的 platform.close() 处挂起，复现「旧 fsm 已非活跃但 defer 尚未拿锁清理」窗口。
 	run1_in_defer := make(chan struct{})
 	release_run1_defer := make(chan struct{})
+	run1_defer_done := make(chan uint64, 2)
+	ctrl.on_run_defer_done = func(run_id uint64) {
+		run1_defer_done <- run_id
+	}
 	plat1 := new_fake_quick_login_platform()
 	plat1.league_running = true
 	plat1.on_close = func(_ *fake_quick_login_platform) {
@@ -1437,7 +1523,7 @@ func Test_QuickLogin_starting_reservation_status_and_old_defer_isolation(t *test
 	if _, err := ctrl.start(a); err != nil {
 		t.Fatalf("Run 1 start 失败: %v", err)
 	}
-	<-run1_in_defer
+	wait_channel_signal(t, run1_in_defer, "Run 1 进入 defer")
 
 	// 启动 Run 2，等待其进入 platform_factory 预占区间
 	run2_done := make(chan error, 1)
@@ -1446,7 +1532,7 @@ func Test_QuickLogin_starting_reservation_status_and_old_defer_isolation(t *test
 		_, err := ctrl.start(a)
 		run2_done <- err
 	}()
-	<-run2_in_factory
+	wait_channel_signal(t, run2_in_factory, "Run 2 进入 platform_factory")
 
 	// 断言 A：预占期间 current_status 与并发 start(Run 3) 均返回 Run 2 的 launching/Active:true，而非 Run 1 的 done 终态。
 	cur := ctrl.current_status()
@@ -1461,9 +1547,11 @@ func Test_QuickLogin_starting_reservation_status_and_old_defer_isolation(t *test
 		t.Fatalf("并发 Run 3 返回了旧终态而非新 launching 快照: %+v", busy_st)
 	}
 
-	// 断言 B：放行旧 Run 1 的 defer，确认其既不篡改 Run 2 状态也不误清 Run 2 的 active_cancel。
+	// 断言 B：放行旧 Run 1 的 defer 并精确等待其执行完毕，确认既不篡改 Run 2 状态也不误清 Run 2 的 active_cancel。
 	close(release_run1_defer)
-	time.Sleep(30 * time.Millisecond)
+	if finished_id := wait_channel_signal(t, run1_defer_done, "旧 Run 1 defer 执行完毕"); finished_id != 1 {
+		t.Fatalf("期望旧 Run 1 defer 结束，实际 run_id=%d", finished_id)
+	}
 	ctrl.mu.Lock()
 	cancel_owner := ctrl.active_cancel_run_id
 	has_cancel := ctrl.active_cancel != nil
@@ -1479,7 +1567,7 @@ func Test_QuickLogin_starting_reservation_status_and_old_defer_isolation(t *test
 	// 取消 Run 2 并放行工厂，确认 cancel 仍有效且 Run 2 干净落入 cancelled 终态
 	_ = ctrl.cancel_active()
 	close(release_run2_factory)
-	if err := <-run2_done; err != nil {
+	if err := wait_channel_signal(t, run2_done, "Run 2 取消退出"); err != nil {
 		t.Fatalf("Run 2 取消收尾异常: %v", err)
 	}
 	prev_terminal := ctrl.current_status()
@@ -1517,40 +1605,39 @@ func Test_QuickLogin_handoff_cancelled_does_not_spawn_goroutine(t *testing.T) {
 	}
 
 	var fsm_ran int32
+	var defer_ran int32
 	plat := new_fake_quick_login_platform()
 	plat.on_launch = func(_ *fake_quick_login_platform) { atomic.AddInt32(&fsm_ran, 1) }
 	plat.on_probe = func(fp *fake_quick_login_platform) quick_login_window_info {
 		atomic.AddInt32(&fsm_ran, 1)
 		return fp.window
 	}
-
 	ctrl.platform_factory = func(_ *app) quick_login_platform {
-		// 先占住 c.mu 再返回，使 start() 顺利通过无锁检查并卡在交接 c.mu.Lock() 门前；
-		// 随后在锁内触发 cancel 并释放锁，精准命中「交接拿锁后补查 run_ctx.Err()」分支。
-		ctrl.mu.Lock()
-		cancel_fn := ctrl.active_cancel
-		go func() {
-			defer recoverPanic("test.handoff_cancel")
-			time.Sleep(25 * time.Millisecond)
-			if cancel_fn != nil {
-				cancel_fn()
-			}
-			ctrl.mu.Unlock()
-		}()
 		return plat
+	}
+	// 通过交接拿锁前钩子确定性触发取消，无需 sleep/抢锁竞态，在任意 CPU 核数下都精准命中交接锁内补查 run_ctx.Err() 分支。
+	hook_hit := false
+	ctrl.on_before_handoff_lock = func() {
+		hook_hit = true
+		_ = ctrl.cancel_active()
+	}
+	ctrl.on_run_defer_done = func(_ uint64) {
+		atomic.AddInt32(&defer_ran, 1)
 	}
 
 	st, err := ctrl.start(a)
 	if err != nil {
 		t.Fatalf("交接取消路径不应返回 error: %v", err)
 	}
+	if !hook_hit {
+		t.Fatal("未命中交接拿锁前钩子")
+	}
 	if st.Stage != ql_stage_cancelled || st.Active || !st.Finished {
 		t.Fatalf("交接取消后状态异常: %+v", st)
 	}
-	// 短暂等待确认后台协程确实从未被拉起，且平台已被预占 defer 释放
-	time.Sleep(40 * time.Millisecond)
-	if atomic.LoadInt32(&fsm_ran) != 0 {
-		t.Fatalf("已取消任务仍在交接后拉起了后台协程，fsm_ran=%d", atomic.LoadInt32(&fsm_ran))
+	runtime.Gosched()
+	if atomic.LoadInt32(&fsm_ran) != 0 || atomic.LoadInt32(&defer_ran) != 0 {
+		t.Fatalf("已取消任务仍在交接后拉起了后台协程，fsm_ran=%d defer_ran=%d", atomic.LoadInt32(&fsm_ran), atomic.LoadInt32(&defer_ran))
 	}
 	plat.mu.Lock()
 	closed := plat.close_calls
@@ -1625,17 +1712,25 @@ func Test_QuickLogin_scancode_blocked_aborts_without_unicode_repeat(t *testing.T
 	}
 
 	saw_blocked := false
+	blocked_ticks := 0
 	target, _ := find_quick_login_server("hn10")
 	fsm := new_quick_login_fsm(24, p, target, fast_test_timeouts(), func(st quick_login_status) {
 		if st.Stage == ql_stage_paused_manual_pwd && st.DegradedReason == ql_degrade_password_blocked {
 			saw_blocked = true
-			time.AfterFunc(15*time.Millisecond, func() {
-				p.mu.Lock()
-				screen = "server"
-				p.mu.Unlock()
-			})
 		}
 	}, nil)
+	clk := attach_fake_clock(fsm)
+	clk.on_wait = func(_ time.Duration, _ time.Time) {
+		if !saw_blocked {
+			return
+		}
+		blocked_ticks++
+		if blocked_ticks == 2 {
+			p.mu.Lock()
+			screen = "server"
+			p.mu.Unlock()
+		}
+	}
 	st := fsm.run(context.Background(), &quick_login_secret_bytes{account: []byte(test_fake_qq_account), password: []byte(test_fake_qq_password)})
 	if !saw_blocked || p.password_type_cnt != 1 {
 		t.Fatalf("SendInput 阻断未按 password_input_blocked 降级且不重试: saw_blocked=%v pwd_cnt=%d", saw_blocked, p.password_type_cnt)

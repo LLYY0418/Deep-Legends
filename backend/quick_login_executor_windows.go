@@ -48,19 +48,19 @@ const (
 )
 
 var (
-	ql_user32              = windows.NewLazySystemDLL("user32.dll")
-	ql_kernel32            = windows.NewLazySystemDLL("kernel32.dll")
-	ql_proc_send_input     = ql_user32.NewProc("SendInput")
-	ql_proc_show_window    = ql_user32.NewProc("ShowWindow")
-	ql_proc_set_fg         = ql_user32.NewProc("SetForegroundWindow")
-	ql_proc_bring_top      = ql_user32.NewProc("BringWindowToTop")
-	ql_proc_sys_metrics    = ql_user32.NewProc("GetSystemMetrics")
-	ql_proc_vk_key_scan    = ql_user32.NewProc("VkKeyScanW")
-	ql_proc_map_vk         = ql_user32.NewProc("MapVirtualKeyW")
-	ql_proc_get_keystate   = ql_user32.NewProc("GetKeyState")
-	ql_proc_get_kbd_state  = ql_user32.NewProc("GetKeyboardState")
-	ql_proc_attach_input   = ql_user32.NewProc("AttachThreadInput")
-	ql_proc_get_cur_tid    = ql_kernel32.NewProc("GetCurrentThreadId")
+	ql_user32             = windows.NewLazySystemDLL("user32.dll")
+	ql_kernel32           = windows.NewLazySystemDLL("kernel32.dll")
+	ql_proc_send_input    = ql_user32.NewProc("SendInput")
+	ql_proc_show_window   = ql_user32.NewProc("ShowWindow")
+	ql_proc_set_fg        = ql_user32.NewProc("SetForegroundWindow")
+	ql_proc_bring_top     = ql_user32.NewProc("BringWindowToTop")
+	ql_proc_sys_metrics   = ql_user32.NewProc("GetSystemMetrics")
+	ql_proc_vk_key_scan   = ql_user32.NewProc("VkKeyScanW")
+	ql_proc_map_vk        = ql_user32.NewProc("MapVirtualKeyW")
+	ql_proc_get_keystate  = ql_user32.NewProc("GetKeyState")
+	ql_proc_get_kbd_state = ql_user32.NewProc("GetKeyboardState")
+	ql_proc_attach_input  = ql_user32.NewProc("AttachThreadInput")
+	ql_proc_get_cur_tid   = ql_kernel32.NewProc("GetCurrentThreadId")
 )
 
 // win_mouse_input 对齐 Win32 MOUSEINPUT 结构布局。
@@ -571,8 +571,8 @@ func (p *windows_quick_login_platform) click_client(win quick_login_window_info,
 			err = errors.New("virtual desktop metrics unavailable")
 			return
 		}
-		nx := int32(((screen_x - vx) * 65535 + (vw - 1) / 2) / (vw - 1))
-		ny := int32(((screen_y - vy) * 65535 + (vh - 1) / 2) / (vh - 1))
+		nx := int32(((screen_x-vx)*65535 + (vw-1)/2) / (vw - 1))
+		ny := int32(((screen_y-vy)*65535 + (vh-1)/2) / (vh - 1))
 
 		move_ev := win_input_mouse{
 			input_type: ql_input_mouse,
@@ -652,9 +652,9 @@ func (p *windows_quick_login_platform) clear_focused_input(win quick_login_windo
 
 // read_live_capslock_state 读取目标前台线程真实的 CapsLock 切换态。
 // 选型说明：
-// 1. 保留硬件扫描码 KEYEVENTF_SCANCODE（不退化为纯 KEYEVENTF_UNICODE），因腾讯 SafeEdit 控件对扫描码兼容性显著高于 Unicode 事件；
-// 2. 无消息循环的后台 Go 线程直接调用 GetKeyState(VK_CAPITAL) 会读到陈旧线程队列缓存，因此锁线程短暂 AttachThreadInput 到前台窗口线程后
-//    调用 GetKeyboardState 读取实时 VK_CAPITAL 切换位，读完立即解绑，绝不在 SendInput 期间保持附着。
+//  1. 保留硬件扫描码 KEYEVENTF_SCANCODE（不退化为纯 KEYEVENTF_UNICODE），因腾讯 SafeEdit 控件对扫描码兼容性显著高于 Unicode 事件；
+//  2. 无消息循环的后台 Go 线程直接调用 GetKeyState(VK_CAPITAL) 会读到陈旧线程队列缓存，因此锁线程短暂 AttachThreadInput 到前台窗口线程后
+//     调用 GetKeyboardState 读取实时 VK_CAPITAL 切换位，读完立即解绑，绝不在 SendInput 期间保持附着。
 func read_live_capslock_state(target_hwnd uintptr) bool {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
