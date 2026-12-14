@@ -29,8 +29,6 @@ const (
 	mayhemAsyncStatusCompleted  = 1
 	mayhemWinRTOCRTimeout       = 220 * time.Millisecond
 	mayhemWinRTOCRWarmupTimeout = 2 * time.Second
-	mayhemWinRTOCRWarmupWidth   = 64
-	mayhemWinRTOCRWarmupHeight  = 32
 	mayhemWinRTOCRCancelWait    = 20 * time.Millisecond
 	mayhemWinRTOCRPollInterval  = 2 * time.Millisecond
 )
@@ -303,17 +301,15 @@ func (o *winrtMayhemTitleOCR) Close() {
 	o.worker.Close()
 }
 
-// Warmup 通过一张 64×32 纯黑内存空图触发一次 WinRT RecognizeAsync，提前加载中文 OCR 识别模型，消除首帧冷启动耗时。
+// Warmup 通过一张 128×48 白底黑字中文笔画点阵内存小图触发一次 WinRT RecognizeAsync，
+// 迫使中文 OCR 模型权重在进局加载期真正完成冷加载（避免 64×32 纯黑空图短路退出导致首轮首槽仍耗 70ms+）。
 // 预热优先级严格低于真实识别且单进程最多执行一次；真实识别到来或关停时立即取消让出 COM 线程，失败绝不修改 available 且不重试。
 func (o *winrtMayhemTitleOCR) Warmup(ctx context.Context) error {
 	if !o.Available() || o.worker == nil {
 		return errors.New("winrt ocr unavailable")
 	}
-	bgra := make([]byte, mayhemWinRTOCRWarmupWidth*mayhemWinRTOCRWarmupHeight*4)
-	for i := 3; i < len(bgra); i += 4 {
-		bgra[i] = 255
-	}
-	return o.worker.Warmup(ctx, bgra, mayhemWinRTOCRWarmupWidth, mayhemWinRTOCRWarmupHeight, mayhemWinRTOCRWarmupTimeout)
+	bgra, w, h := buildMayhemOCRWarmupBGRA()
+	return o.worker.Warmup(ctx, bgra, w, h, mayhemWinRTOCRWarmupTimeout)
 }
 
 func (o *winrtMayhemTitleOCR) RecognizeTitle(view MayhemPixelView, rect image.Rectangle) (MayhemOCRResult, error) {

@@ -1267,8 +1267,9 @@ func TestR328T47Rework1FadeInNoFlashAndPendingRoundRollback(t *testing.T) {
 				}
 			}
 		}
-		if firstVisFrame != 3 || firstReadyFrame != 3 {
-			t.Fatalf("expected fade-in real augment ready overlay at frame 3 (faster than pre-fix frame 4), got vis=%d ready=%d",
+		// R329 T59 引入余辉清晰帧试评后，第 2 帧（100% 清晰真海克斯）即完整通过分类并出 3/3 Ready（严守第 1 帧 75% 淡入不抢发、零空骨架屏且不晚于第 3 帧）。
+		if firstVisFrame < 2 || firstVisFrame > 3 || firstReadyFrame != firstVisFrame {
+			t.Fatalf("expected fade-in real augment ready overlay at frame 2..3 without skeleton flash, got vis=%d ready=%d",
 				firstVisFrame, firstReadyFrame)
 		}
 	})

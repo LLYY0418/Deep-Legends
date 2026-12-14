@@ -183,6 +183,9 @@ type MayhemOverlayInGameMessage struct {
 	StylesReady   bool                        `json:"stylesReady"`
 	Settings      MayhemOverlayInGameSettings `json:"settings"`
 	Cards         []MayhemOverlayInGameCard   `json:"cards,omitempty"`
+	// R329 T59：仅在 appear 首帧携带的脱敏首显耗时关联字段，供桌面端上报 mayhem_overlay_present_timing。
+	StateToSSEMs *int64 `json:"stateToSseMs,omitempty"`
+	HeroCacheHit *bool  `json:"heroCacheHit,omitempty"`
 }
 
 // MayhemOverlayPrewarmMessage 对应进局预建隐藏叠加窗指令（type="prewarm"，严格对齐 desktop/mayhem-overlay.cjs）。
@@ -241,11 +244,12 @@ type MayhemOverlayHideMessage struct {
 	ForceNativeHide bool   `json:"forceNativeHide,omitempty"`
 }
 
-// mayhemInGameFrame 绑定一次富化到生成该帧时的识别状态与数据版本。
+// mayhemInGameFrame 绑定一次富化到生成该帧时的识别状态、数据版本与主后端接收时刻。
 type mayhemInGameFrame struct {
 	update      *MayhemInGameStateUpdate
 	version     uint64
 	dataVersion uint64
+	receivedAt  time.Time
 }
 
 // mayhemOverlaySubscriber 表示单个 SSE 连接的 O(1) 折叠待发队列。
@@ -1027,6 +1031,9 @@ func (a *app) adaptMayhemInGameStateUpdate(frame mayhemInGameFrame) MayhemOverla
 		foreground = cloneMayhemBoolPtr(update.Foreground)
 	}
 	var statsReady, stylesReady bool
+	var heroCacheHit bool
+	var stateToSSEMsPtr *int64
+	var heroCacheHitPtr *bool
 	effectiveRound := ev.Round
 	displayRound := effectiveRound
 	effectiveCardCount := ev.CardCount
@@ -1044,6 +1051,7 @@ func (a *app) adaptMayhemInGameStateUpdate(frame mayhemInGameFrame) MayhemOverla
 			effectiveGameIDHash = hub.inGameGameIDHash
 		}
 		if emitEnabled {
+			heroCacheHit = championID > 0 && hub.inGameHeroCache[championID] != nil
 			effectiveRound = hub.resolveInGameEffectiveRoundLocked(
 				effectiveGameIDHash,
 				championID,
@@ -1203,6 +1211,17 @@ func (a *app) adaptMayhemInGameStateUpdate(frame mayhemInGameFrame) MayhemOverla
 					clientRectDip = &dip
 				}
 			}
+			if ev.Trigger == MayhemTriggerAppear {
+				elapsed := int64(0)
+				if !frame.receivedAt.IsZero() {
+					if d := nowFn().Sub(frame.receivedAt).Milliseconds(); d > 0 {
+						elapsed = d
+					}
+				}
+				stateToSSEMsPtr = &elapsed
+				hitCopy := heroCacheHit
+				heroCacheHitPtr = &hitCopy
+			}
 		}
 	}
 
@@ -1223,6 +1242,8 @@ func (a *app) adaptMayhemInGameStateUpdate(frame mayhemInGameFrame) MayhemOverla
 		StylesReady:   stylesReady,
 		Settings:      igSettings,
 		Cards:         cards,
+		StateToSSEMs:  stateToSSEMsPtr,
+		HeroCacheHit:  heroCacheHitPtr,
 	}
 }
 
@@ -1273,6 +1294,11 @@ func (a *app) HandleMayhemRecognizerInGameState(update MayhemInGameStateUpdate) 
 	update.State.Slots = append([]MayhemRecognizerSlotState(nil), update.State.Slots...)
 	hub.lastInGameUpdate = &update
 	frame := hub.nextInGameFrameLocked()
+	if hub.inGameWarmNow != nil {
+		frame.receivedAt = hub.inGameWarmNow()
+	} else {
+		frame.receivedAt = time.Now()
+	}
 	hub.mu.Unlock()
 	if prevWarmCancel != nil {
 		prevWarmCancel()
@@ -1285,7 +1311,11 @@ func (h *mayhemOverlayHub) nextInGameFrameLocked() mayhemInGameFrame {
 		return mayhemInGameFrame{}
 	}
 	h.inGameFrameVersion++
-	return mayhemInGameFrame{h.lastInGameUpdate, h.inGameFrameVersion, h.inGameDataVersion}
+	return mayhemInGameFrame{
+		update:      h.lastInGameUpdate,
+		version:     h.inGameFrameVersion,
+		dataVersion: h.inGameDataVersion,
+	}
 }
 
 func (h *mayhemOverlayHub) isCurrentInGameFrameLocked(frame mayhemInGameFrame) bool {

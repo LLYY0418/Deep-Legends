@@ -34,25 +34,27 @@ func (p MayhemRecognizerPhase) String() string {
 
 // MayhemEngineConfig 集中配置状态机防抖、帧差阈值与自我保护参数。
 type MayhemEngineConfig struct {
-	AppearConfirmFrames       int              // 连续命中门禁确认面板出现的帧数（默认 2）
-	DisappearConfirmFrames    int              // 连续未命中门禁确认面板消失的帧数（默认 2）
-	RerollStableFrames        int              // 刷新后动画停稳需连续满足稳态的帧数（默认 2）
-	RerollIconMAD             float64          // 单槽触发刷新清空的图标区帧差门槛
-	RerollTitleMAD            float64          // 单槽触发刷新清空的标题区帧差门槛（无 Tooltip 时）
-	RerollTitleHamming        int              // 单槽触发刷新清空的标题指纹汉明距离门槛
-	StableIconMAD             float64          // 判定图标已停稳的最大帧差
-	StableTitleMAD            float64          // 判定标题已停稳的最大帧差
-	IdlePollInterval          time.Duration    // 等待期建议采样间隔（300ms）
-	ActivePollInterval        time.Duration    // 选卡期建议采样间隔（80ms）
-	SlowFrameBudgetMs         float64          // 单帧识别耗时触发自保护降频的门槛（50ms）
-	SlowFrameConsecutive      int              // 连续超预算帧数触发降频
-	BlackFramePauseCount      int              // 连续黑屏帧数进入低频保护
-	MinGameTimeSec            float64          // 2999 辅助门控：避开开局过场动画（1.0s）
-	UnknownRetryInterval      time.Duration    // 非遮挡 unknown 槽自动重试间隔（默认 250ms）
-	UnknownMaxRetries         int              // 非遮挡 unknown 槽自动重试次数上限（默认 5）
-	StrongSignalFastEnter     bool             // 强信号（门禁全中且识别/恢复明确）允许 Idle 首帧直接进入 Active
-	SuspendedIdlePollInterval time.Duration    // 刚收起挂起后的短窗（20s）Idle 顶带快检间隔（0 表示沿用 IdlePollInterval）
-	Now                       func() time.Time // 可选时钟函数（nil 时默认 time.Now），供离线时序测试注入确定性单调时钟
+	AppearConfirmFrames         int              // 连续命中门禁确认面板出现的帧数（默认 2）
+	DisappearConfirmFrames      int              // 连续未命中门禁确认面板消失的帧数（默认 2）
+	RerollStableFrames          int              // 刷新后动画停稳需连续满足稳态的帧数（默认 2）
+	RerollIconMAD               float64          // 单槽触发刷新清空的图标区帧差门槛
+	RerollTitleMAD              float64          // 单槽触发刷新清空的标题区帧差门槛（无 Tooltip 时）
+	RerollTitleHamming          int              // 单槽触发刷新清空的标题指纹汉明距离门槛
+	StableIconMAD               float64          // 判定图标已停稳的最大帧差
+	StableTitleMAD              float64          // 判定标题已停稳的最大帧差
+	IdlePollInterval            time.Duration    // 等待期建议采样间隔（300ms）
+	ActivePollInterval          time.Duration    // 选卡期建议采样间隔（80ms）
+	SlowFrameBudgetMs           float64          // 单帧识别耗时触发自保护降频的门槛（50ms）
+	SlowFrameConsecutive        int              // 连续超预算帧数触发降频
+	BlackFramePauseCount        int              // 连续黑屏帧数进入低频保护（启用分级时为一档阈值，如 15 帧）
+	BlackFrameMildPauseInterval time.Duration    // R329 T59：黑屏一档保护采样间隔（如 400ms，0 表示不分级直接 1000ms）
+	BlackFrameHeavyPauseCount   int              // R329 T59：黑屏二档保护（1000ms）连续黑屏帧数阈值（如 30 帧）
+	MinGameTimeSec              float64          // 2999 辅助门控：避开开局过场动画（1.0s）
+	UnknownRetryInterval        time.Duration    // 非遮挡 unknown 槽自动重试间隔（默认 250ms）
+	UnknownMaxRetries           int              // 非遮挡 unknown 槽自动重试次数上限（默认 5）
+	StrongSignalFastEnter       bool             // 强信号（门禁全中且识别/恢复明确）允许 Idle 首帧直接进入 Active
+	SuspendedIdlePollInterval   time.Duration    // 刚收起挂起后的短窗（20s）Idle 顶带快检间隔（0 表示沿用 IdlePollInterval）
+	Now                         func() time.Time // 可选时钟函数（nil 时默认 time.Now），供离线时序测试注入确定性单调时钟
 }
 
 // DefaultMayhemEngineConfig 返回符合方案 §2.3/§2.4 与工单 R1 的默认状态机配置。
@@ -113,6 +115,16 @@ const (
 	mayhemMaxSubTagProbeTriesPerRound = 2
 	mayhemMaxSteadyFrameOCRCalls      = 2
 	mayhemSuspendedFastIdleWindow     = 20 * time.Second
+
+	// R329 T59：次级强信号快通与流光余辉清晰帧试评的暗底/图标清晰度门槛。
+	// 仅在卡片暗底已清晰落暗且图标动态范围充足时触发，避开流光未散及低亮度淡入过渡帧。
+	mayhemFastAppearMaxDarkLuma       = 25.0
+	mayhemFastAppearMinIconRange      = 120.0
+	mayhemFastAppearAllClearMinTopSeg = 165.0
+	mayhemAfterglowClearMaxIconMAD    = 14.0
+	mayhemAfterglowClearMaxDarkLuma   = 24.0
+	mayhemAfterglowClearMaxDarkStd    = 12.0
+	mayhemAfterglowClearMinIconRange  = 120.0
 )
 
 // mayhemHardLockShadowRetryBackoff 计算已锁槽静态偏离影子重试的指数退避间隔（220ms -> 440ms -> 880ms -> 1500ms）。
@@ -384,16 +396,17 @@ type MayhemRecognizerEngine struct {
 	nowFn      func() time.Time
 
 	// 会话与设置状态（由 stdin 命令更新）。
-	gameIDHash  string
-	championID  int
-	patch       string
-	overlayEmit bool
-	settings    MayhemRecognizerSettings
-	hasGameTick bool
-	gameTimeSec float64
-	playerLevel int
-	gameMode    string
-	stopped     bool
+	gameIDHash     string
+	championID     int
+	patch          string
+	overlayEmit    bool
+	settings       MayhemRecognizerSettings
+	hasGameTick    bool
+	gameTimeSec    float64
+	lastGameTickAt time.Time // R329 T59：记录收到 game_tick 时刻，用于 MinGameTimeSec 墙钟外推消除 2s 静态冻结
+	playerLevel    int
+	gameMode       string
+	stopped        bool
 
 	// 轮次与面板状态机。
 	phase                      MayhemRecognizerPhase
@@ -404,6 +417,8 @@ type MayhemRecognizerEngine struct {
 	activeRarity               string
 	activeGameRect             MayhemRecognizerRect
 	appearStreak               int
+	appearFrames               int   // R329 T59：从首次通过门禁至发射 appear 经历的帧数
+	appearOCRTotalMs           int64 // R329 T59：首次出现链路内累计 OCR 耗时（ms）
 	appearFirstAt              time.Time
 	lastFrameAt                time.Time
 	absentStreak               int
@@ -515,6 +530,52 @@ func (e *MayhemRecognizerEngine) CompletedRounds() int {
 	return e.completedRounds
 }
 
+// CandidateCardCount 返回 Appearing 或 Active 阶段已识别的候选槽数（3 或 4），Idle 时返回 0。
+func (e *MayhemRecognizerEngine) CandidateCardCount() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if (e.phase == MayhemPhaseAppearing || e.phase == MayhemPhaseActive) && (e.activeCardCount == 3 || e.activeCardCount == 4) {
+		return e.activeCardCount
+	}
+	return 0
+}
+
+// IsForgeSuppressed 判断引擎当前是否正处于属性锻造器静默期（供子进程禁用热跟拍与避免双采）。
+func (e *MayhemRecognizerEngine) IsForgeSuppressed() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.forgeSuppressed
+}
+
+// IsThrottledOrBlackPaused 判断引擎当前是否处于慢帧自保护降频（throttled）或黑屏分级保护暂停期。
+func (e *MayhemRecognizerEngine) IsThrottledOrBlackPaused() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.stopped || !e.settings.AugmentCards {
+		return false
+	}
+	if e.throttled {
+		return true
+	}
+	return e.engineCfg.BlackFramePauseCount > 0 && e.blackStreak >= e.engineCfg.BlackFramePauseCount
+}
+
+// IsSuspendedFastIdleActive 判断当前是否处于收起挂起后的 20s 顶带快检窗口内（供 pacer 跳过 Idle 占空比退避）。
+func (e *MayhemRecognizerEngine) IsSuspendedFastIdleActive() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.stopped || !e.settings.AugmentCards || e.phase != MayhemPhaseIdle || e.throttled {
+		return false
+	}
+	if e.engineCfg.BlackFramePauseCount > 0 && e.blackStreak >= e.engineCfg.BlackFramePauseCount {
+		return false
+	}
+	if !e.suspended.valid || e.engineCfg.SuspendedIdlePollInterval <= 0 || e.engineCfg.SuspendedIdlePollInterval >= e.engineCfg.IdlePollInterval {
+		return false
+	}
+	return e.suspended.suspendedAt.IsZero() || e.now().Sub(e.suspended.suspendedAt) <= mayhemSuspendedFastIdleWindow
+}
+
 // SuggestedPollInterval 返回当前状态及自我保护机制下的推荐截屏采样间隔。
 func (e *MayhemRecognizerEngine) SuggestedPollInterval() time.Duration {
 	e.mu.Lock()
@@ -522,7 +583,12 @@ func (e *MayhemRecognizerEngine) SuggestedPollInterval() time.Duration {
 	if e.stopped || !e.settings.AugmentCards {
 		return e.engineCfg.IdlePollInterval
 	}
-	if e.blackStreak >= e.engineCfg.BlackFramePauseCount {
+	if e.engineCfg.BlackFramePauseCount > 0 && e.blackStreak >= e.engineCfg.BlackFramePauseCount {
+		if e.engineCfg.BlackFrameMildPauseInterval > 0 &&
+			e.engineCfg.BlackFrameHeavyPauseCount > e.engineCfg.BlackFramePauseCount &&
+			e.blackStreak < e.engineCfg.BlackFrameHeavyPauseCount {
+			return e.engineCfg.BlackFrameMildPauseInterval
+		}
 		return time.Second
 	}
 	base := e.engineCfg.IdlePollInterval
@@ -565,6 +631,7 @@ func (e *MayhemRecognizerEngine) HandleCommand(cmd MayhemRecognizerCommand) []Ma
 	case MayhemCmdGameTick:
 		e.hasGameTick = true
 		e.gameTimeSec = cmd.GameTimeSec
+		e.lastGameTickAt = e.now()
 		e.playerLevel = cmd.Level
 		e.gameMode = cmd.GameMode
 	case MayhemCmdSettings:
@@ -598,6 +665,7 @@ func (e *MayhemRecognizerEngine) resetSession() {
 	e.currentRound = 0
 	e.hasGameTick = false
 	e.gameTimeSec = 0
+	e.lastGameTickAt = time.Time{}
 	e.playerLevel = 0
 	e.gameMode = ""
 	e.slowStreak = 0
@@ -632,6 +700,8 @@ func (e *MayhemRecognizerEngine) resetRoundOnly() {
 	e.activeCardCount = 0
 	e.activeRarity = ""
 	e.appearStreak = 0
+	e.appearFrames = 0
+	e.appearOCRTotalMs = 0
 	e.appearFirstAt = time.Time{}
 	e.lastFrameAt = time.Time{}
 	e.absentStreak = 0
@@ -868,12 +938,14 @@ func (e *MayhemRecognizerEngine) suspendActiveRound() {
 
 // classifySuspendedResume 对比当前帧卡组与挂起轮次快照，判定「同一轮展开 / 真正进入下一轮 / 判据不确定」。
 // 仅在「确定不同」时计入不匹配，模糊灰区一律归为不确定（宁可不自增），交由后续有限窗口稳定帧复核。
+// R329 T59：明确换品质且无一槽匹配旧轮时直接推进；同品质且 >=2 槽明确不同并满足清晰暗底（curFastClear）时亦直接推进，消除跨轮闷屏。
 func (e *MayhemRecognizerEngine) classifySuspendedResume(
 	gate MayhemGateResult,
 	curIcons *[4][mayhemIconVecLen]uint8,
 	curIconOK *[4]bool,
 	curFPs *[4]MayhemTitleFingerprint,
 	curStable *[4]bool,
+	curFastClear *[4]bool,
 ) (decision mayhemSuspendDecision, slotMatched [4]bool, slotDefinitelyChanged [4]bool) {
 	if !e.suspended.valid || e.suspended.round <= 0 {
 		return mayhemSuspendNone, slotMatched, slotDefinitelyChanged
@@ -894,7 +966,10 @@ func (e *MayhemRecognizerEngine) classifySuspendedResume(
 		gate.Rarity != e.suspended.rarity
 
 	matchedCount := 0
+	iconMatchedCount := 0
+	definitelyChangedCount := 0
 	mismatchedStableCount := 0
+	mismatchedClearCount := 0
 	for i := 0; i < gate.CardCount && i < len(e.suspended.slots); i++ {
 		prev := &e.suspended.slots[i]
 		tooltipBlk := i < len(gate.TooltipBlocked) && gate.TooltipBlocked[i]
@@ -912,6 +987,12 @@ func (e *MayhemRecognizerEngine) classifySuspendedResume(
 		titleDefinitelyDifferent := titleDist >= 0 && titleDist > titleDiffLimit
 		definitelyChanged := iconDefinitelyDifferent || titleDefinitelyDifferent
 		slotDefinitelyChanged[i] = definitelyChanged
+		if iconMatched {
+			iconMatchedCount++
+		}
+		if definitelyChanged {
+			definitelyChangedCount++
+		}
 
 		// 当两轮稀有度均已知且明确变化（如银->金）时，不再仅凭无标题佐证的共享图标判为同卡。
 		slotSame := !definitelyChanged &&
@@ -924,6 +1005,9 @@ func (e *MayhemRecognizerEngine) classifySuspendedResume(
 		// 仅「确定不同」的稳定槽才计入不匹配；灰区（如 10 < iconMAD < 18 且标题未明确不同）不计入不匹配。
 		if curStable[i] && definitelyChanged {
 			mismatchedStableCount++
+			mismatchedClearCount++
+		} else if curFastClear != nil && curFastClear[i] && definitelyChanged {
+			mismatchedClearCount++
 		}
 	}
 
@@ -935,6 +1019,17 @@ func (e *MayhemRecognizerEngine) classifySuspendedResume(
 		return mayhemSuspendAdvance, slotMatched, slotDefinitelyChanged
 	}
 	if rarityDefinitelyDifferent && matchedCount == 0 && mismatchedStableCount >= 1 {
+		// 稳定帧明确换品质且至少 1 槽已稳定变更（即使另两槽共享旧图标且无标题佐证）时推进新轮。
+		return mayhemSuspendAdvance, slotMatched, slotDefinitelyChanged
+	}
+	if rarityDefinitelyDifferent && matchedCount == 0 && iconMatchedCount == 0 && definitelyChangedCount >= 1 {
+		// R329 T59：明确换品质且无一槽匹配（含无一槽 iconMatched），且至少 1 槽明确变更时直接推进，
+		// 避免流光末期 curStable=false 退入 1s 闷屏复核，同时防止同卡重展首帧误判品质+标题遮挡时误推进轮次；
+		// 若随后分类为属性锻造器页，enterActive 的 savedSuspended 回滚机制仍保障无损还原旧轮。
+		return mayhemSuspendAdvance, slotMatched, slotDefinitelyChanged
+	}
+	if matchedCount == 0 && mismatchedClearCount >= 2 {
+		// R329 T59：同品质但至少 2 槽与挂起轮明确不同且当前帧本身已达高清晰暗底（余辉散尽），直接推进新轮。
 		return mayhemSuspendAdvance, slotMatched, slotDefinitelyChanged
 	}
 	return mayhemSuspendUncertain, slotMatched, slotDefinitelyChanged
@@ -966,9 +1061,15 @@ func (e *MayhemRecognizerEngine) ProcessFrame(in MayhemFrameInput) MayhemStepOut
 	if e.stopped || !e.settings.AugmentCards {
 		return out
 	}
-	// 2999 辅助门控：若已收到游戏时间且仍处于开局前 1 秒过场动画，直接跳过门禁防误触发。
-	if e.hasGameTick && e.gameTimeSec < e.engineCfg.MinGameTimeSec {
-		return out
+	// 2999 辅助门控：若已收到游戏时间，结合墙钟外推有效对局时间，避开开局前 1 秒过场动画并消除 2s 静态 game_tick 冻结。
+	if e.hasGameTick && e.engineCfg.MinGameTimeSec > 0 {
+		effectiveGameTime := e.gameTimeSec
+		if !e.lastGameTickAt.IsZero() && startWall.After(e.lastGameTickAt) {
+			effectiveGameTime += startWall.Sub(e.lastGameTickAt).Seconds()
+		}
+		if effectiveGameTime < e.engineCfg.MinGameTimeSec {
+			return out
+		}
 	}
 	ts := in.Timestamp
 	if ts.IsZero() {
@@ -1038,6 +1139,8 @@ func (e *MayhemRecognizerEngine) ProcessFrame(in MayhemFrameInput) MayhemStepOut
 		if gate.Present {
 			e.phase = MayhemPhaseAppearing
 			e.appearStreak = 1
+			e.appearFrames = 1
+			e.appearOCRTotalMs = 0
 			e.appearFirstAt = ts
 			e.activeCardCount = gate.CardCount
 			e.activeRarity = gate.Rarity
@@ -1053,6 +1156,8 @@ func (e *MayhemRecognizerEngine) ProcessFrame(in MayhemFrameInput) MayhemStepOut
 			if gate.Present {
 				// 槽数跳变：以新槽数重新计数。
 				e.appearStreak = 1
+				e.appearFrames = 1
+				e.appearOCRTotalMs = 0
 				e.appearFirstAt = ts
 				e.activeCardCount = gate.CardCount
 				e.activeRarity = gate.Rarity
@@ -1064,6 +1169,7 @@ func (e *MayhemRecognizerEngine) ProcessFrame(in MayhemFrameInput) MayhemStepOut
 			break
 		}
 		e.appearStreak++
+		e.appearFrames++
 		if gate.Rarity != MayhemRarityUnknown {
 			e.activeRarity = gate.Rarity
 		}
@@ -1136,15 +1242,21 @@ func (e *MayhemRecognizerEngine) isStrongAppearSignal(view MayhemPixelView, gate
 
 	// 1. 刚收起挂起后再次展开同一轮：直接与挂起稳态快照比对，命中明确恢复立即直入。
 	if e.suspended.valid && e.suspended.cardCount == gate.CardCount {
-		decision, _, _ := e.classifySuspendedResume(gate, &curIcons, &curIconOK, &curFPs, &curStable)
+		decision, _, _ := e.classifySuspendedResume(gate, &curIcons, &curIconOK, &curFPs, &curStable, nil)
 		if decision == mayhemSuspendResume {
 			return true
 		}
 	}
 
-	// 2. 全新弹出清晰卡组：要求至少 2 槽经模板匹配或严格标题缓存直接命中不同的合法海克斯 ID。
+	// 2. 全新弹出清晰卡组：
+	//    (a) 主条件：至少 2 槽经模板匹配或严格标题缓存直接命中不同的合法海克斯 ID；
+	//    (b) R329 T59 次级快通：无挂起旧轮冲突且至少 1 槽全池唯一硬锁图标或严格标题缓存命中时，
+	//        若全部槽均满足满亮度顶框与清晰暗底（TopSegMin >= 165 排除 75% 淡入过渡帧，DarkMedLuma <= 25 && IconRange >= 120 排除流光未散），
+	//        允许 1 硬锁图标 + 2 OCR 清晰卡组首帧直入（入场后仍完整执行槽位识别与 classifyMayhemPage 四层锻造器裁决）。
 	seenIDs := make(map[int64]struct{}, gate.CardCount)
 	strongHits := 0
+	hardStrongHits := 0
+	var slotStrongHit [4]bool
 	strictHamming := 16
 	strictAspect := 2
 	if e.matcher != nil {
@@ -1156,26 +1268,56 @@ func (e *MayhemRecognizerEngine) isStrongAppearSignal(view MayhemPixelView, gate
 			continue
 		}
 		var hitID int64
+		hardHit := false
 		if e.matcher != nil {
 			iconRes := e.matcher.MatchIcon(curIcons[i], gate.Rarity)
 			if iconRes.Unique && iconRes.Best.AugmentID >= mayhemMinAugmentID &&
 				(iconRes.FullPoolUnique || iconRes.Best.Score >= 0.84) {
 				hitID = iconRes.Best.AugmentID
+				hardHit = iconRes.FullPoolUnique
 			}
 		}
 		if hitID == 0 && e.titleCache != nil && curFPs[i].Valid {
 			if id, _, hit := e.titleCache.Lookup(curFPs[i], gate.Rarity, nil, strictHamming, strictAspect); hit && id >= mayhemMinAugmentID {
 				hitID = id
+				hardHit = true
 			}
 		}
 		if hitID >= mayhemMinAugmentID {
 			if _, dup := seenIDs[hitID]; !dup {
 				seenIDs[hitID] = struct{}{}
 				strongHits++
+				if hardHit {
+					hardStrongHits++
+				}
+				slotStrongHit[i] = true
 			}
 		}
 	}
-	return strongHits >= 2
+	if strongHits >= 2 {
+		return true
+	}
+	if hardStrongHits >= 1 && !e.suspended.valid && len(gate.SlotMetrics) >= gate.CardCount {
+		allFullClear := true
+		for i := 0; i < gate.CardCount; i++ {
+			m := gate.SlotMetrics[i]
+			if !m.Passed || !curIconOK[i] || m.TopSegMin < mayhemFastAppearAllClearMinTopSeg {
+				allFullClear = false
+				break
+			}
+			if slotStrongHit[i] {
+				continue
+			}
+			if m.DarkMedLuma > mayhemFastAppearMaxDarkLuma || m.IconRange < mayhemFastAppearMinIconRange {
+				allFullClear = false
+				break
+			}
+		}
+		if allFullClear {
+			return true
+		}
+	}
+	return false
 }
 
 func (e *MayhemRecognizerEngine) enterActive(in MayhemFrameInput, gate MayhemGateResult, ts time.Time, out *MayhemStepOutput) {
@@ -1201,7 +1343,9 @@ func (e *MayhemRecognizerEngine) enterActive(in MayhemFrameInput, gate MayhemGat
 	var curTitleOK [4]bool
 	var curFPs [4]MayhemTitleFingerprint
 	var curStable [4]bool
+	var curAfterglowClear [4]bool
 	var curTooltipBlk [4]bool
+	anyTrueStable := false
 
 	for i := 0; i < gate.CardCount; i++ {
 		tr := &e.slots[i]
@@ -1226,8 +1370,24 @@ func (e *MayhemRecognizerEngine) enterActive(in MayhemFrameInput, gate MayhemGat
 		curTitleOK[i] = titleOK
 		curTooltipBlk[i] = tooltipBlk
 		curStable[i] = stable
+		if stable {
+			anyTrueStable = true
+		}
 		if !tooltipBlk {
 			curFPs[i] = ComputeMayhemTitleFingerprint(in.View, gate.Layout.Slots[i].TitleRect)
+		}
+		// R329 T59：前帧尚带流光余辉致 iconMAD 落在 (5.5, 14.0]，但当前帧本身已满足高清晰暗底与有效标题特征时，
+		// 允许按清晰帧立即试评并完整走 classifyMayhemPage；仅当识别出合法海克斯且非锻造器时才发射 appear。
+		if !stable && e.engineCfg.StrongSignalFastEnter && slotPassed && iconOK &&
+			tr.hasPrevIcon && iconMAD > e.engineCfg.StableIconMAD && iconMAD <= mayhemAfterglowClearMaxIconMAD &&
+			i < len(gate.SlotMetrics) {
+			sm := gate.SlotMetrics[i]
+			if sm.DarkMedLuma <= mayhemAfterglowClearMaxDarkLuma &&
+				sm.DarkMedStd <= mayhemAfterglowClearMaxDarkStd &&
+				sm.IconRange >= mayhemAfterglowClearMinIconRange &&
+				(tooltipBlk || curFPs[i].Valid) {
+				curAfterglowClear[i] = true
+			}
 		}
 	}
 
@@ -1241,7 +1401,7 @@ func (e *MayhemRecognizerEngine) enterActive(in MayhemFrameInput, gate MayhemGat
 	savedCurrent := e.currentRound
 
 	if e.suspended.valid {
-		decision, matched, defChanged := e.classifySuspendedResume(gate, &curIcons, &curIconOK, &curFPs, &curStable)
+		decision, matched, defChanged := e.classifySuspendedResume(gate, &curIcons, &curIconOK, &curFPs, &curStable, &curAfterglowClear)
 		switch decision {
 		case mayhemSuspendResume:
 			resuming = true
@@ -1354,7 +1514,7 @@ func (e *MayhemRecognizerEngine) enterActive(in MayhemFrameInput, gate MayhemGat
 			// uncertain 首帧把原挂起 ready 槽保留成 loading，防止灰区瞬时误识覆写旧结果并等待 pendingRoundCheck 落定。
 			tr.state.TooltipBlocked = tooltipBlk
 			tr.stableStreak = 0
-		} else if curStable[i] {
+		} else if curStable[i] || curAfterglowClear[i] {
 			// 阶段 1：先执行基础识别（唯一硬锁、零 OCR 标题缓存与普通碰撞槽 OCR），暂缓软锁同步 OCR，
 			// 使本帧所有普通碰撞槽先统计出实际消耗的 frameOCRCalls，再与软锁复核共享全局单帧 OCR 预算。
 			ocrStrategy := mayhemOCRStrategyRawOnly
@@ -1377,6 +1537,9 @@ func (e *MayhemRecognizerEngine) enterActive(in MayhemFrameInput, gate MayhemGat
 				frameBinarizedCalls++
 			}
 			frameOCRCalls += rec.OCRCalls
+			if rec.OCRCalls > 0 {
+				e.appearOCRTotalMs += slotDur.Milliseconds()
+			}
 			enterEvals[i] = enterEvalSlot{
 				evaluated:           true,
 				rec:                 rec,
@@ -1424,6 +1587,9 @@ func (e *MayhemRecognizerEngine) enterActive(in MayhemFrameInput, gate MayhemGat
 			verifyDur := e.now().Sub(t0)
 			if verifyDur > 0 {
 				ev.elapsedMs += verifyDur.Milliseconds()
+				if titleRec.OCRCalls > 0 {
+					e.appearOCRTotalMs += verifyDur.Milliseconds()
+				}
 			}
 			if titleRec.BinarizedCalled {
 				frameBinarizedCalls++
@@ -1518,6 +1684,7 @@ func (e *MayhemRecognizerEngine) enterActive(in MayhemFrameInput, gate MayhemGat
 			return
 		}
 		disable3a, limit3a := e.subTagProbe3aControl(ts, frameOCRCalls, true, false)
+		clsStart := e.now()
 		pageCls := classifyMayhemPage(mayhemPageClassifyInput{
 			View:                 in.View,
 			Gate:                 gate,
@@ -1530,6 +1697,9 @@ func (e *MayhemRecognizerEngine) enterActive(in MayhemFrameInput, gate MayhemGat
 			Matcher:              e.matcher,
 			Slots:                e.buildPageSignalsFromSlots(gate.CardCount, gate.TooltipBlocked),
 		})
+		if clsDur := e.now().Sub(clsStart); clsDur > 0 && pageCls.ExtraOCRCalls > 0 {
+			e.appearOCRTotalMs += clsDur.Milliseconds()
+		}
 		e.recordSubTagProbe3a(pageCls, ts, &frameOCRCalls)
 		if pageCls.Page == MayhemPageForge {
 			e.suspended = savedSuspended
@@ -1541,6 +1711,33 @@ func (e *MayhemRecognizerEngine) enterActive(in MayhemFrameInput, gate MayhemGat
 		}
 		if pageCls.SubTagCheckedNonForge {
 			e.activeSubTagVerified = true
+		}
+		// R329 T59 余辉清晰帧试评安全门：若所有槽仅凭余辉试评（尚无真正稳定帧）且未识别出任何合法海克斯，
+		// 复原试评槽回 loading 并走 R328 T47 暂缓，绝不抢发全 unknown 骨架。
+		if !anyTrueStable && !anyReady {
+			for i := 0; i < gate.CardCount; i++ {
+				if curAfterglowClear[i] {
+					tr := &e.slots[i]
+					tr.clearSlotLock()
+					tr.state = MayhemRecognizerSlotState{
+						Slot:           i,
+						Status:         MayhemSlotStatusLoading,
+						Method:         MayhemMethodNone,
+						TooltipBlocked: curTooltipBlk[i],
+					}
+					tr.stableStreak = 0
+					tr.steadySnapStreak = 0
+					tr.hasSettledSnap = false
+				}
+			}
+			e.pendingPreSuspendedValid = true
+			e.pendingPreSuspended = savedSuspended
+			e.pendingPreCompleted = savedCompleted
+			e.pendingPreCurrent = savedCurrent
+			e.appearEmitted = false
+			e.lastFrameAt = ts
+			e.appendLearnedTitleCache(learnedCacheEntries, out)
+			return
 		}
 	}
 
@@ -1585,6 +1782,9 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 		return
 	}
 	e.absentStreak = 0
+	if !e.appearEmitted {
+		e.appearFrames++
+	}
 	e.activeGameRect = in.GameRect
 	if gate.Rarity != MayhemRarityUnknown && e.activeRarity == MayhemRarityUnknown {
 		e.activeRarity = gate.Rarity
@@ -1748,7 +1948,7 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 		if !e.suspended.valid {
 			e.clearPendingRoundCheck()
 		} else {
-			decision, slotMatched, slotDefinitelyChanged := e.classifySuspendedResume(gate, &curIcons, &curIconOK, &curFPs, &curStable)
+			decision, slotMatched, slotDefinitelyChanged := e.classifySuspendedResume(gate, &curIcons, &curIconOK, &curFPs, &curStable, nil)
 			switch decision {
 			case mayhemSuspendResume:
 				for i := 0; i < e.activeCardCount && i < len(e.suspended.slots); i++ {
@@ -2536,7 +2736,13 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 					if tr.skipIconOnce && iconMAD > e.engineCfg.StableIconMAD {
 						tr.skipIconOnce = false
 					}
+					tSlot := e.now()
 					learned, binCalled, ocrCalls := e.recognizeAndUpdateSlotWithStrategy(i, in.View, slotLayout, tBlk, iconThumb, iconOK, ts, ocrStrategy, !e.pendingRoundCheck, frameOCRCalls < mayhemMaxSoftVerifyOCRPerFrame, tr.skipIconOnce)
+					if !e.appearEmitted && ocrCalls > 0 {
+						if slotDur := e.now().Sub(tSlot); slotDur > 0 {
+							e.appearOCRTotalMs += slotDur.Milliseconds()
+						}
+					}
 					if binCalled {
 						frameBinarizedCalls++
 					}
@@ -2740,6 +2946,7 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 		}
 		if !e.appearEmitted || anyForgeHitThisFrame || !e.anySlotReady() || (e.activeRarity == MayhemRaritySilver && !e.activeSubTagVerified) {
 			disable3a, limit3a := e.subTagProbe3aControl(ts, frameOCRCalls, !e.appearEmitted, false)
+			clsStart := e.now()
 			pageCls := classifyMayhemPage(mayhemPageClassifyInput{
 				View:                 in.View,
 				Gate:                 gate,
@@ -2752,6 +2959,11 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 				Matcher:              e.matcher,
 				Slots:                e.buildPageSignalsFromSlots(e.activeCardCount, gate.TooltipBlocked),
 			})
+			if !e.appearEmitted && pageCls.ExtraOCRCalls > 0 {
+				if clsDur := e.now().Sub(clsStart); clsDur > 0 {
+					e.appearOCRTotalMs += clsDur.Milliseconds()
+				}
+			}
 			e.recordSubTagProbe3a(pageCls, ts, &frameOCRCalls)
 			if pageCls.Page == MayhemPageForge {
 				if !e.appearEmitted && savedPendingPreValid {
@@ -3439,21 +3651,44 @@ func (e *MayhemRecognizerEngine) buildRoundDiagEvent(trigger string, clearMs, re
 			TooltipBlocked: s.TooltipBlocked,
 		}
 	}
+	payload := map[string]any{
+		"game_id_hash": e.gameIDHash,
+		"champion_id":  e.championID,
+		"page":         MayhemPageAugment,
+		"round":        e.currentRound,
+		"trigger":      trigger,
+		"card_count":   e.activeCardCount,
+		"rarity":       e.activeRarity,
+		"clear_ms":     clearMs,
+		"ready_ms":     readyMs,
+		"slots":        slots,
+	}
+	if trigger == MayhemTriggerAppear {
+		// R329 T59：补齐首现全链路脱敏延迟诊断字段；子进程 tracker 会在此基础上补齐流光前段（probe_to_emit_ms / idle_poll_ms）。
+		fadeWaitMs := int64(0)
+		if !e.appearFirstAt.IsZero() && e.lastFrameAt.After(e.appearFirstAt) {
+			fadeWaitMs = e.lastFrameAt.Sub(e.appearFirstAt).Milliseconds()
+		}
+		gateToEmitMs := fadeWaitMs
+		if !e.appearFirstAt.IsZero() {
+			if wall := e.now().Sub(e.appearFirstAt).Milliseconds(); wall > gateToEmitMs {
+				gateToEmitMs = wall
+			}
+		}
+		appearFrames := e.appearFrames
+		if appearFrames <= 0 {
+			appearFrames = 1
+		}
+		payload["probe_to_emit_ms"] = gateToEmitMs
+		payload["gate_to_emit_ms"] = gateToEmitMs
+		payload["fade_wait_ms"] = fadeWaitMs
+		payload["ocr_total_ms"] = e.appearOCRTotalMs
+		payload["appear_frames"] = appearFrames
+	}
 	return MayhemRecognizerDiagEvent{
-		Type:  MayhemMsgDiag,
-		Event: "mayhem_augment_round_observed",
-		Payload: map[string]any{
-			"game_id_hash": e.gameIDHash,
-			"champion_id":  e.championID,
-			"page":         MayhemPageAugment,
-			"round":        e.currentRound,
-			"trigger":      trigger,
-			"card_count":   e.activeCardCount,
-			"rarity":       e.activeRarity,
-			"clear_ms":     clearMs,
-			"ready_ms":     readyMs,
-			"slots":        slots,
-		},
+		Type:    MayhemMsgDiag,
+		Event:   "mayhem_augment_round_observed",
+		Payload: payload,
 	}
 }
 
