@@ -185,6 +185,10 @@ func (p *proRuneProvider) walkOPGGSeries(ctx context.Context, league proRuneLeag
 
 // fetchOPGGSeriesPageWithin 在共享总耗时预算内拉取单页赛段历史，并区分总预算超限与单页上游超时。
 func (p *proRuneProvider) fetchOPGGSeriesPageWithin(outerCtx context.Context, league proRuneLeague, page int, started time.Time, budget time.Duration, requirePage bool) ([]proOPGGBuild, error) {
+	// 优先响应调用方外部取消，避免总预算恰好耗尽时误判为 errOPGGWalkBudgetExceeded 并触发 30s 短冷却。
+	if err := outerCtx.Err(); err != nil {
+		return nil, err
+	}
 	pageCtx := outerCtx
 	var cancel context.CancelFunc
 	if budget > 0 {

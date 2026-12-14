@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"net/http"
 	"path/filepath"
 	"strconv"
@@ -273,6 +275,66 @@ func TestR329T60PreviousOPGGPeriodBinarySearch(t *testing.T) {
 		)
 		if err == nil || !strings.Contains(err.Error(), "invalid OP.GG tournament metadata") {
 			t.Fatalf("expected invalid metadata error for non-monotonic pages, got %v", err)
+		}
+	})
+
+	t.Run("external context cancellation returns cancel error instead of budget exceeded and skips 30s cooldown", func(t *testing.T) {
+		now := proSegmentTime("2026-12-14T03:00:00Z")
+		worldsEnd := proSegmentTime("2026-11-14T23:00:00Z")
+		var clockMu sync.Mutex
+		p := newProRuneProvider(r328T45Provider(), nil, nil)
+		p.walkBudget = 8 * time.Second
+		p.now = func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return now
+		}
+
+		// 1. 直接验证 fetchOPGGSeriesPageWithin：外部已取消且预算已耗尽时，必须返回 context.Canceled 且不发请求。
+		var directCalls atomic.Int32
+		p.provider.client = &http.Client{Transport: championRoundTripFunc(func(*http.Request) (*http.Response, error) {
+			directCalls.Add(1)
+			return proOPGGReply([]proOPGGBuild{}), nil
+		})}
+		canceledCtx, cancelDirect := context.WithCancel(t.Context())
+		cancelDirect()
+		_, err := p.fetchOPGGSeriesPageWithin(canceledCtx, proRuneLeague{"96", "Worlds", false}, 1, now.Add(-10*time.Second), 8*time.Second, false)
+		if !errors.Is(err, context.Canceled) || errors.Is(err, errOPGGWalkBudgetExceeded) {
+			t.Fatalf("expected context.Canceled (not errOPGGWalkBudgetExceeded), got %v", err)
+		}
+		if directCalls.Load() != 0 {
+			t.Fatalf("expected 0 HTTP calls on canceled outerCtx, got %d", directCalls.Load())
+		}
+
+		// 2. 端到端验证 previousOPGGPeriod：第 0 页返回后预算耗尽且外部取消 ctx，不得误记 30s 冷却。
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		p.provider.client = &http.Client{Transport: championRoundTripFunc(func(*http.Request) (*http.Response, error) {
+			clockMu.Lock()
+			now = now.Add(9 * time.Second)
+			clockMu.Unlock()
+			cancel()
+			rows := make([]proOPGGBuild, proOPGGPageSize)
+			for i := range rows {
+				at := worldsEnd.Add(-time.Duration(i) * time.Minute)
+				rows[i] = proSegmentBuild(base, strconv.Itoa(400000+i), "741", at.Format(time.RFC3339), 103)
+			}
+			return proOPGGReply(rows), nil
+		})}
+		state := proOPGGSegmentState{
+			Heads: []proRuneScope{{proRuneLeague: proRuneLeague{"96", "Worlds", false}, Serie: "741", Last: worldsEnd}},
+			At:    now,
+		}
+		current := proCurrentPeriod(state.Heads)
+		_, err = p.previousOPGGPeriod(ctx, state, current, now, false)
+		if !errors.Is(err, context.Canceled) || errors.Is(err, errOPGGWalkBudgetExceeded) {
+			t.Fatalf("expected context.Canceled from previousOPGGPeriod, got %v", err)
+		}
+		p.mu.Lock()
+		cooldownCount := len(p.opggPreviousCooldowns)
+		p.mu.Unlock()
+		if cooldownCount != 0 {
+			t.Fatalf("external cancellation must not trigger 30s previous cooldown, got %d entries", cooldownCount)
 		}
 	})
 }

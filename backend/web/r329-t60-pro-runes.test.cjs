@@ -133,6 +133,45 @@ test("R329 T60 训练营/快速匹配/ARAM/URF/自定义/其他模式均渲染�
   }
 });
 
+test("R329 T60 缺少 position 与 resolvedPosition 时发出 position=other 且不误填分路", async () => {
+  const cases = [
+    { name: "极地大乱斗 450 无分路", queueId: 450, gameMode: "ARAM", mapId: 12, recommendations: { hasRunes: true, hasTopPlayers: false, runes: { opgg: [] } } },
+    { name: "训练营 3140 尚未解析分路", queueId: 3140, gameMode: "PRACTICETOOL", mapId: 11, recommendations: null },
+  ];
+
+  for (const tc of cases) {
+    const proCalls = [];
+    const { state, fn } = compileProModeHarness({
+      api: async (url) => {
+        proCalls.push(url);
+        return { pros: [], reason: "no-sample", stale: false, readAt: new Date().toISOString() };
+      },
+    });
+    const data = {
+      phase: "ChampSelect",
+      gameId: 9131348858,
+      queueId: tc.queueId,
+      gameMode: tc.gameMode,
+      mapId: tc.mapId,
+      players: [{ isCurrent: true, championId: 145, championLocked: true }],
+      recommendations: tc.recommendations,
+    };
+    state.live = data;
+
+    const target = fn.proRequestTarget(data);
+    assert.ok(target, `${tc.name} 必须返回有效职业选手目标`);
+    assert.equal(target.position, "other", `${tc.name} 缺分路时应保持 other，不得误填分路`);
+    assert.equal(target.key, "145:other", `${tc.name} 缓存键应为 145:other`);
+
+    await fn.ensureProRunes(data);
+    assert.equal(proCalls.length, 1, `${tc.name} 应发起一次职业选手符文请求`);
+    const parsed = new URL(proCalls[0], "http://fixture.invalid");
+    assert.equal(parsed.pathname, "/api/gameplay/pro-runes");
+    assert.equal(parsed.searchParams.get("championId"), "145");
+    assert.equal(parsed.searchParams.get("position"), "other", `${tc.name} 必须发出 position=other`);
+  }
+});
+
 test("R329 T60 海克斯大乱斗与斗魂竞技场（无符文页）不请求职业选手接口也不渲染 pro tab", async () => {
   const augmentModes = [
     { name: "海克斯大乱斗 3270", queueId: 3270, gameMode: "KIWI", mapId: 12 },
