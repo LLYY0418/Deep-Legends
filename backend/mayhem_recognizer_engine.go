@@ -540,6 +540,26 @@ func (e *MayhemRecognizerEngine) CandidateCardCount() int {
 	return 0
 }
 
+// IsForgeSuppressed 判断引擎当前是否正处于属性锻造器静默期（供子进程禁用热跟拍与避免双采）。
+func (e *MayhemRecognizerEngine) IsForgeSuppressed() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.forgeSuppressed
+}
+
+// IsThrottledOrBlackPaused 判断引擎当前是否处于慢帧自保护降频（throttled）或黑屏分级保护暂停期。
+func (e *MayhemRecognizerEngine) IsThrottledOrBlackPaused() bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.stopped || !e.settings.AugmentCards {
+		return false
+	}
+	if e.throttled {
+		return true
+	}
+	return e.engineCfg.BlackFramePauseCount > 0 && e.blackStreak >= e.engineCfg.BlackFramePauseCount
+}
+
 // IsSuspendedFastIdleActive 判断当前是否处于收起挂起后的 20s 顶带快检窗口内（供 pacer 跳过 Idle 占空比退避）。
 func (e *MayhemRecognizerEngine) IsSuspendedFastIdleActive() bool {
 	e.mu.Lock()
@@ -946,6 +966,8 @@ func (e *MayhemRecognizerEngine) classifySuspendedResume(
 		gate.Rarity != e.suspended.rarity
 
 	matchedCount := 0
+	iconMatchedCount := 0
+	definitelyChangedCount := 0
 	mismatchedStableCount := 0
 	mismatchedClearCount := 0
 	for i := 0; i < gate.CardCount && i < len(e.suspended.slots); i++ {
@@ -965,6 +987,12 @@ func (e *MayhemRecognizerEngine) classifySuspendedResume(
 		titleDefinitelyDifferent := titleDist >= 0 && titleDist > titleDiffLimit
 		definitelyChanged := iconDefinitelyDifferent || titleDefinitelyDifferent
 		slotDefinitelyChanged[i] = definitelyChanged
+		if iconMatched {
+			iconMatchedCount++
+		}
+		if definitelyChanged {
+			definitelyChangedCount++
+		}
 
 		// 当两轮稀有度均已知且明确变化（如银->金）时，不再仅凭无标题佐证的共享图标判为同卡。
 		slotSame := !definitelyChanged &&
@@ -990,8 +1018,13 @@ func (e *MayhemRecognizerEngine) classifySuspendedResume(
 	if mismatchedStableCount >= 2 {
 		return mayhemSuspendAdvance, slotMatched, slotDefinitelyChanged
 	}
-	if rarityDefinitelyDifferent && matchedCount == 0 {
-		// R329 T59：明确换品质（如银↔金↔棱彩）且无一槽匹配旧轮时直接推进，避免因流光末期 curStable=false 退入 1s 闷屏复核；
+	if rarityDefinitelyDifferent && matchedCount == 0 && mismatchedStableCount >= 1 {
+		// 稳定帧明确换品质且至少 1 槽已稳定变更（即使另两槽共享旧图标且无标题佐证）时推进新轮。
+		return mayhemSuspendAdvance, slotMatched, slotDefinitelyChanged
+	}
+	if rarityDefinitelyDifferent && matchedCount == 0 && iconMatchedCount == 0 && definitelyChangedCount >= 1 {
+		// R329 T59：明确换品质且无一槽匹配（含无一槽 iconMatched），且至少 1 槽明确变更时直接推进，
+		// 避免流光末期 curStable=false 退入 1s 闷屏复核，同时防止同卡重展首帧误判品质+标题遮挡时误推进轮次；
 		// 若随后分类为属性锻造器页，enterActive 的 savedSuspended 回滚机制仍保障无损还原旧轮。
 		return mayhemSuspendAdvance, slotMatched, slotDefinitelyChanged
 	}

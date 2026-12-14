@@ -1251,5 +1251,696 @@ func TestR329T59PresentTimingHubFieldsAndClientDiagnosticEndpoint(t *testing.T) 
 	})
 }
 
+// TestR329T59Rework1ForgeSuppressedNoHotFollowNoDoubleBitBltAndCleanProbeMetric 回归验证返工项 1 与建议 4：
+// 1. 锻造器静默期间（IsForgeSuppressed()==true）绝不触发 55ms 热跟拍（维持 Idle 180ms+）；
+// 2. 静默期间单帧仅做 1 次 3/4 并集带 BitBlt（ForceFullBand=true, CandidateCardCount=0），零同帧双采；
+// 3. 静默期间不写入 probeFirstHitAt，离开锻造器后紧接着弹出真实海克斯时 probe_to_emit_ms 不被此前停留时长污染。
+func TestR329T59Rework1ForgeSuppressedNoHotFollowNoDoubleBitBltAndCleanProbeMetric(t *testing.T) {
+	manifest, forgeView := loadR328T47ForgeFixture(t)
+	fRect := manifest.GameRect
+	fLay3, _ := ComputeMayhemLayout(fRect, 3, 1.0, nil)
+	unionBand, okUnion := ComputeMayhemCaptureUnionBand(fRect, nil)
+	if !okUnion {
+		t.Fatal("compute union band failed")
+	}
+
+	emptyImg := image.NewNRGBA(image.Rect(0, 0, fRect.W, fRect.H))
+	for i := 0; i < len(emptyImg.Pix); i += 4 {
+		emptyImg.Pix[i], emptyImg.Pix[i+1], emptyImg.Pix[i+2], emptyImg.Pix[i+3] = 36, 48, 60, 255
+	}
+	emptyView := NewMayhemPixelViewFromImage(emptyImg, image.Point{})
+
+	icon1 := r327SynthIconVec(69101)
+	icon2 := r327SynthIconVec(69102)
+	icon3 := r327SynthIconVec(69103)
+	catalog := []MayhemCatalogEntry{
+		{ID: 69101, Name: "真海克斯甲", Rarity: MayhemRarityGold, IconVec: icon1},
+		{ID: 69102, Name: "真海克斯乙", Rarity: MayhemRarityGold, IconVec: icon2},
+		{ID: 69103, Name: "真海克斯丙", Rarity: MayhemRarityGold, IconVec: icon3},
+	}
+	realAugView := r327BuildCardsPanelFrame(fRect, MayhemRarityGold, []int64{69101, 69102, 69103}, map[int64][]byte{
+		69101: icon1, 69102: icon2, 69103: icon3,
+	}, nil)
+
+	var clockNs atomic.Int64
+	clockNs.Store(time.Date(2026, 12, 14, 13, 0, 0, 0, time.UTC).UnixNano())
+	virtualNow := func() time.Time { return time.Unix(0, clockNs.Load()).UTC() }
+	advanceClock := func(d time.Duration) { clockNs.Add(int64(d)) }
+
+	ocr := &r328T47RectAwareOCR{available: true}
+	ocr.setLayoutAndTexts(fLay3,
+		map[int]string{0: "力量碎片", 1: "法术强度碎片", 2: "坚不可摧碎片"},
+		map[int]string{0: "属性锻造器", 1: "属性锻造器", 2: "属性锻造器"},
+	)
+
+	// 帧序：
+	// 0: 空屏；1-2: 进入并确认锻造器页（第 2 帧后进入 forgeSuppressed）；
+	// 3-6: 连续 4 帧停留锻造器（每帧停 180ms 合计 > 720ms，必须零热跟拍、零双 BitBlt、零 probeFirstHitAt 写入）；
+	// 7: 空屏离开锻造器；8-9: 弹出真实海克斯三选一。
+	steps := []r329T59CapturerStep{
+		{view: emptyView, probeCapMs: 15, fullCapMs: 25},   // 0: idle empty
+		{view: forgeView, probeCapMs: 15, fullCapMs: 25},   // 1: forge frame 1 (Appearing)
+		{view: forgeView, probeCapMs: 15, fullCapMs: 25},   // 2: forge frame 2 -> enterForgeSuppressed
+		{view: forgeView, probeCapMs: 15, fullCapMs: 25},   // 3: forge suppressed stay 1
+		{view: forgeView, probeCapMs: 15, fullCapMs: 25},   // 4: forge suppressed stay 2
+		{view: forgeView, probeCapMs: 15, fullCapMs: 25},   // 5: forge suppressed stay 3
+		{view: forgeView, probeCapMs: 15, fullCapMs: 25},   // 6: forge suppressed stay 4
+		{view: emptyView, probeCapMs: 15, fullCapMs: 25},   // 7: leave forge (clearForgeSuppressed)
+		{view: realAugView, probeCapMs: 15, fullCapMs: 25}, // 8: real augment fast-enter appear
+		{view: realAugView, probeCapMs: 15, fullCapMs: 25}, // 9: real augment active
+	}
+	capStub := &r329T59ScriptedCapturer{
+		rect:         fRect,
+		steps:        steps,
+		advanceClock: advanceClock,
+		doneCh:       make(chan struct{}),
+		onStep: func(stepIdx int, _ r329T59CapturerStep) {
+			if stepIdx == 8 {
+				ocr.setLayoutAndTexts(fLay3,
+					map[int]string{0: "真海克斯甲", 1: "真海克斯乙", 2: "真海克斯丙"},
+					map[int]string{0: "", 1: "", 2: ""},
+				)
+			}
+		},
+	}
+
+	engCfg := defaultMayhemProcEngineConfig()
+	engCfg.Now = virtualNow
+	engCfg.IdlePollInterval = defaultMayhemProcIdlePollInterval
+	engCfg.ActivePollInterval = defaultMayhemProcActivePollInterval
+
+	var (
+		delaysMu sync.Mutex
+		delays   []recordedPollDelay
+	)
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	procDone := make(chan int, 1)
+	go func() {
+		defer outW.Close()
+		code := runMayhemRecognizerProcess(inR, outW, &MayhemRecognizerProcConfig{
+			Capturer:        capStub,
+			OCR:             ocr,
+			EngineCfg:       &engCfg,
+			MetricsInterval: time.Hour,
+			Now:             virtualNow,
+			PID:             5911,
+			onPollDelay: func(phase MayhemRecognizerPhase, elapsed, delay time.Duration) {
+				delaysMu.Lock()
+				delays = append(delays, recordedPollDelay{phase: phase, elapsed: elapsed, delay: delay})
+				delaysMu.Unlock()
+				advanceClock(delay)
+			},
+		})
+		procDone <- code
+	}()
+
+	reader := NewMayhemRecognizerLineReader(outR)
+	if _, err := reader.ReadMessage(); err != nil {
+		t.Fatalf("read ready: %v", err)
+	}
+	catLines, err := EncodeMayhemInitCatalogCommands(catalog, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range catLines {
+		if _, err := inW.Write(line); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := WriteMayhemRecognizerLine(inW, MayhemRecognizerCommand{
+		Cmd:         MayhemCmdStart,
+		Seq:         1,
+		GameIDHash:  "r329rework1forge",
+		ChampionID:  222,
+		OverlayEmit: true,
+		Settings:    &MayhemRecognizerSettings{AugmentCards: true, RecommendBadge: true, StyleFitHint: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		msgsMu sync.Mutex
+		states []MayhemRecognizerStateEvent
+		diags  []MayhemRecognizerDiagEvent
+	)
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		for {
+			msg, rErr := reader.ReadMessage()
+			if rErr != nil {
+				return
+			}
+			msgsMu.Lock()
+			if msg.Type == MayhemMsgState && msg.State != nil {
+				states = append(states, *msg.State)
+			}
+			if msg.Type == MayhemMsgDiag && msg.Diag != nil {
+				diags = append(diags, *msg.Diag)
+			}
+			msgsMu.Unlock()
+		}
+	}()
+
+	select {
+	case <-capStub.doneCh:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for forge suppressed replay")
+	}
+	_ = WriteMayhemRecognizerLine(inW, MayhemRecognizerCommand{Cmd: MayhemCmdStop, Reason: "done"})
+	_ = inW.Close()
+	code := <-procDone
+	<-readDone
+	if code != 0 {
+		t.Fatalf("subprocess exited with code=%d, want 0", code)
+	}
+
+	logs := capStub.snapshotLogs()
+	delaysMu.Lock()
+	gotDelays := append([]recordedPollDelay(nil), delays...)
+	delaysMu.Unlock()
+	if len(logs) < len(steps) || len(gotDelays) < len(steps) {
+		t.Fatalf("insufficient logs/delays: logs=%d delays=%d", len(logs), len(gotDelays))
+	}
+
+	// 帧 3-6 为锻造器静默停留期：必须单次并集带 BitBlt（零双采）、ForceFullBand=true、CandidateCardCount=0，且绝不切到 55ms 热跟拍。
+	for i := 3; i <= 6; i++ {
+		if !logs[i].hint.ForceFullBand || logs[i].hint.CandidateCardCount != 0 {
+			t.Fatalf("forge suppressed frame %d expected ForceFullBand=true CandidateCardCount=0, got hint=%+v", i, logs[i].hint)
+		}
+		if len(logs[i].bands) != 1 || logs[i].bands[0] != unionBand {
+			t.Fatalf("forge suppressed frame %d must do single unionBand BitBlt (no double capture), got bands=%v want=[%v]", i, logs[i].bands, unionBand)
+		}
+		eff := gotDelays[i].elapsed + gotDelays[i].delay
+		if eff < defaultMayhemProcIdlePollInterval {
+			t.Fatalf("forge suppressed frame %d must not enter 55ms hot-follow, got eff=%v (%+v)", i, eff, gotDelays[i])
+		}
+	}
+
+	// 核对锻造器期间发出强制真隐藏且无任何误显，随后真实海克斯正常 appear 且 probe_to_emit_ms 未被锻造器停留时长（>700ms）污染。
+	msgsMu.Lock()
+	gotStates := append([]MayhemRecognizerStateEvent(nil), states...)
+	gotDiags := append([]MayhemRecognizerDiagEvent(nil), diags...)
+	msgsMu.Unlock()
+
+	sawForgeHide := false
+	sawAugAppear := false
+	for _, st := range gotStates {
+		if st.Page == MayhemPageForge && st.ForceNativeHide && !st.Visible {
+			sawForgeHide = true
+		}
+		if st.Visible {
+			if st.Page == MayhemPageForge {
+				t.Fatalf("forge state must never be Visible=true: %+v", st)
+			}
+			if st.Trigger == MayhemTriggerAppear {
+				sawAugAppear = true
+			}
+		}
+	}
+	if !sawForgeHide || !sawAugAppear {
+		t.Fatalf("expected forge hide and subsequent real augment appear, forgeHide=%v augAppear=%v states=%+v", sawForgeHide, sawAugAppear, gotStates)
+	}
+
+	var appearDiag *MayhemRecognizerDiagEvent
+	for i := range gotDiags {
+		if gotDiags[i].Event == "mayhem_augment_round_observed" && gotDiags[i].Payload["trigger"] == MayhemTriggerAppear {
+			appearDiag = &gotDiags[i]
+			break
+		}
+	}
+	if appearDiag == nil {
+		t.Fatalf("expected appear diag after leaving forge, got %+v", gotDiags)
+	}
+	probeToEmit := int64FromAny(appearDiag.Payload["probe_to_emit_ms"])
+	gateToEmit := int64FromAny(appearDiag.Payload["gate_to_emit_ms"])
+	if probeToEmit < 0 || probeToEmit > 150 {
+		t.Fatalf("probe_to_emit_ms=%d was polluted by earlier forge stay (want <=150ms), payload=%+v", probeToEmit, appearDiag.Payload)
+	}
+	if gateToEmit < 0 || gateToEmit > 150 {
+		t.Fatalf("gate_to_emit_ms=%d out of range, payload=%+v", gateToEmit, appearDiag.Payload)
+	}
+}
+
+// TestR329T59Rework1SameCardReexpandMisclassifiedRarityDoesNotAdvance 回归验证返工项 2：
+//  1. 同卡重展首帧出现品质误判（如 Prismatic->Gold）+ 标题全遮挡时，即使 matchedCount==0，因存在 iconMatched 且无 definitelyChanged，
+//     classifySuspendedResume 必须返回 uncertain 而绝不误推进轮次；次帧品质恢复后无损 Resume 原轮次；
+//  2. 同卡重展图标落入灰区（无 iconMatched 但也无 definitelyChanged）+ 品质误判同样返回 uncertain 不推进；
+//  3. 真跨品质新轮（无 iconMatched 且至少 1 槽 definitelyChanged，即使 curStable=false）仍立即返回 advance。
+func TestR329T59Rework1SameCardReexpandMisclassifiedRarityDoesNotAdvance(t *testing.T) {
+	rect := MayhemRecognizerRect{W: 1920, H: 1080}
+	lay3, _ := ComputeMayhemLayout(rect, 3, 1.0, nil)
+	t0 := time.Date(2026, 12, 14, 13, 10, 0, 0, time.UTC)
+
+	catalog := []MayhemCatalogEntry{
+		{ID: 7101, Name: "重展卡甲", Rarity: MayhemRarityPrismatic, IconVec: r327SynthIconVec(7101)},
+		{ID: 7102, Name: "重展卡乙", Rarity: MayhemRarityPrismatic, IconVec: r327SynthIconVec(7102)},
+		{ID: 7103, Name: "重展卡丙", Rarity: MayhemRarityPrismatic, IconVec: r327SynthIconVec(7103)},
+		{ID: 7201, Name: "新轮金甲", Rarity: MayhemRarityGold, IconVec: r327SynthIconVec(7201)},
+		{ID: 7202, Name: "新轮金乙", Rarity: MayhemRarityGold, IconVec: r327SynthIconVec(7202)},
+		{ID: 7203, Name: "新轮金丙", Rarity: MayhemRarityGold, IconVec: r327SynthIconVec(7203)},
+	}
+	iconMap := map[int64][]byte{}
+	for _, c := range catalog {
+		iconMap[c.ID] = c.IconVec
+	}
+	r1View := r327BuildCardsPanelFrame(rect, MayhemRarityPrismatic, []int64{7101, 7102, 7103}, iconMap, nil)
+	emptyView := r327CachedBasePanelFrame(rect, 3, MayhemRarityPrismatic, false, true)
+
+	ocr := &r327ScriptedSlotOCR{available: true}
+	ocr.setLayoutAndTexts(lay3, map[int]string{0: "重展卡甲", 1: "重展卡乙", 2: "重展卡丙"})
+	engCfg := defaultMayhemProcEngineConfig()
+	engCfg.Now = newDeterministicRecognizerClock(t0, time.Millisecond)
+	eng := NewMayhemRecognizerEngine(NewMayhemCatalogMatcher(catalog, nil), NewMayhemTitleCache(64), ocr, nil, nil, &engCfg)
+	eng.HandleCommand(MayhemRecognizerCommand{Cmd: MayhemCmdStart, Seq: 1, Settings: &MayhemRecognizerSettings{AugmentCards: true}})
+
+	// 先建立并收起第 1 轮（Prismatic）。
+	eng.ProcessFrame(MayhemFrameInput{View: r1View, GameRect: rect, DPIScale: 1.0, Timestamp: t0})
+	eng.ProcessFrame(MayhemFrameInput{View: r1View, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(55 * time.Millisecond)})
+	if eng.CurrentRound() != 1 || eng.Phase() != MayhemPhaseActive {
+		t.Fatalf("round 1 setup failed: round=%d phase=%v", eng.CurrentRound(), eng.Phase())
+	}
+	for i := 1; i <= 5; i++ {
+		eng.ProcessFrame(MayhemFrameInput{View: emptyView, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(time.Duration(100+i*55) * time.Millisecond)})
+	}
+	if !eng.suspended.valid || eng.suspended.round != 1 {
+		t.Fatalf("expected round 1 suspended, got valid=%v round=%d", eng.suspended.valid, eng.suspended.round)
+	}
+
+	var sameIcons [4][mayhemIconVecLen]uint8
+	var sameIconOK [4]bool
+	for i := 0; i < 3; i++ {
+		v, ok := ExtractMayhemIconVector(r1View, lay3.Slots[i].IconRect)
+		if !ok {
+			t.Fatalf("extract r1 icon %d failed", i)
+		}
+		sameIcons[i] = v
+		sameIconOK[i] = true
+	}
+	var emptyFPs [4]MayhemTitleFingerprint
+	var unstable [4]bool
+	var fastClear [4]bool
+
+	// 1. 同卡重展首帧：品质误判为 Gold + 标题全遮挡（TooltipBlocked=true）+ 图标完全一致（iconMatchedCount=3, definitelyChangedCount=0）。
+	misclassifiedGate := MayhemGateResult{
+		Present:        true,
+		CardCount:      3,
+		Rarity:         MayhemRarityGold,
+		Layout:         lay3,
+		TooltipBlocked: []bool{true, true, true},
+	}
+	decSame, _, _ := eng.classifySuspendedResume(misclassifiedGate, &sameIcons, &sameIconOK, &emptyFPs, &unstable, &fastClear)
+	if decSame != mayhemSuspendUncertain {
+		t.Fatalf("same-card re-expand with misclassified rarity + occluded titles must return uncertain, got %v", decSame)
+	}
+
+	// 2. 同卡重展灰区：品质误判为 Gold + 标题全遮挡 + 图标受流光轻微偏亮（iconMAD≈13，落在 (10,18) 灰区，无 iconMatched 也无 definitelyChanged）。
+	var grayIcons [4][mayhemIconVecLen]uint8
+	for i := 0; i < 3; i++ {
+		for j := 0; j < mayhemIconVecLen; j++ {
+			v := int(sameIcons[i][j]) + 13
+			if v > 255 {
+				v = 255
+			}
+			grayIcons[i][j] = uint8(v)
+		}
+	}
+	decGray, _, _ := eng.classifySuspendedResume(misclassifiedGate, &grayIcons, &sameIconOK, &emptyFPs, &unstable, &fastClear)
+	if decGray != mayhemSuspendUncertain {
+		t.Fatalf("same-card re-expand with gray-zone icon + misclassified rarity must return uncertain, got %v", decGray)
+	}
+
+	// 3. 端到端验证：先给一帧同卡但被误标为 Gold 且标题区域强高亮遮挡的帧，轮次不得推进；紧接着恢复真 Prismatic 帧，仍恢复第 1 轮。
+	miscoloredSame := r327BuildCardsPanelFrame(rect, MayhemRarityGold, []int64{7101, 7102, 7103}, iconMap, nil)
+	miscoloredSame = r327CloneModifySlotROIs(miscoloredSame, lay3, []int{0, 1, 2}, 0, 180, false)
+	eng.ProcessFrame(MayhemFrameInput{View: miscoloredSame, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(600 * time.Millisecond)})
+	if eng.CurrentRound() != 1 {
+		t.Fatalf("misclassified same-card re-expand frame must not advance round, got round=%d", eng.CurrentRound())
+	}
+	eng.ProcessFrame(MayhemFrameInput{View: r1View, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(655 * time.Millisecond)})
+	outResume := eng.ProcessFrame(MayhemFrameInput{View: r1View, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(710 * time.Millisecond)})
+	if eng.CurrentRound() != 1 || eng.Phase() != MayhemPhaseActive {
+		t.Fatalf("after true rarity restored, should stay round 1 active, got round=%d phase=%v events=%+v", eng.CurrentRound(), eng.Phase(), outResume.StateEvents)
+	}
+
+	// 4. 对比验证：真跨品质新轮（R2 Gold 新图标，无 iconMatched 且 3 槽 definitelyChanged，即使 curStable=false）仍立即返回 advance。
+	for i := 1; i <= 5; i++ {
+		eng.ProcessFrame(MayhemFrameInput{View: emptyView, GameRect: rect, DPIScale: 1.0, Timestamp: t0.Add(time.Duration(800+i*55) * time.Millisecond)})
+	}
+	r2View := r327BuildCardsPanelFrame(rect, MayhemRarityGold, []int64{7201, 7202, 7203}, iconMap, nil)
+	var newIcons [4][mayhemIconVecLen]uint8
+	var newIconOK [4]bool
+	for i := 0; i < 3; i++ {
+		v, ok := ExtractMayhemIconVector(r2View, lay3.Slots[i].IconRect)
+		if !ok {
+			t.Fatalf("extract r2 icon %d failed", i)
+		}
+		newIcons[i] = v
+		newIconOK[i] = true
+	}
+	decNew, _, _ := eng.classifySuspendedResume(MayhemGateResult{
+		Present:   true,
+		CardCount: 3,
+		Rarity:    MayhemRarityGold,
+		Layout:    lay3,
+	}, &newIcons, &newIconOK, &emptyFPs, &unstable, &fastClear)
+	if decNew != mayhemSuspendAdvance {
+		t.Fatalf("true cross-rarity new round with definitelyChanged icons should advance immediately, got %v", decNew)
+	}
+}
+
+// TestR329T59Rework1SlowFrameThrottledBlocksHotFollow 回归验证返工项 3(A) 与建议 4：
+// 当引擎触发慢帧自保护降频（throttled=true, SuggestedPollInterval=360ms < 400ms）时，
+// 即使顶带命中（ProbeHit=true）也必须禁止进入 55ms 热跟拍，维持 360ms 慢帧自保护且强制走 3/4 并集带。
+func TestR329T59Rework1SlowFrameThrottledBlocksHotFollow(t *testing.T) {
+	_, fixtures := loadR325RecognizerFixtures(t)
+	var f1 loadedR325Fixture
+	found := false
+	for _, fx := range fixtures {
+		if filepath.Base(fx.item.File) == "v1-007.7s-appear-1.jpg" {
+			f1 = fx
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatal("missing v1-007.7s-appear-1.jpg fixture")
+	}
+	rect := f1.item.GameRect
+	unionBand, okUnion := ComputeMayhemCaptureUnionBand(rect, nil)
+	if !okUnion {
+		t.Fatal("compute union band failed")
+	}
+
+	// 1. 直接验证 pacer 在 target=360ms + disableHotFollow=true 时拒绝热跟拍。
+	baseTime := time.Date(2026, 12, 14, 13, 20, 0, 0, time.UTC)
+	var pacer mayhemPollPacer
+	d := pacer.nextDelayWithOptions(mayhemPollPacerOpts{
+		target:           360 * time.Millisecond,
+		frameElapsed:     30 * time.Millisecond,
+		phase:            MayhemPhaseIdle,
+		captureMs:        20,
+		captured:         true,
+		windowFound:      true,
+		now:              baseTime,
+		activeTarget:     defaultMayhemProcActivePollInterval,
+		probeHit:         true,
+		probeCardCount:   3,
+		disableHotFollow: true,
+	})
+	if pacer.hotFollowActive || d != 330*time.Millisecond {
+		t.Fatalf("throttled 360ms with disableHotFollow=true must not enter hot-follow, active=%v delay=%v want=330ms", pacer.hotFollowActive, d)
+	}
+
+	// 2. 端到端验证：在 runMayhemRecognizerProcess 中通过慢帧识别触发 engine.throttled=true（360ms），
+	// 随后即便帧顶带命中（f1.view 流光首帧，ProbeHit=true 且 Gate.Present=false），仍不拉回 55ms 热跟拍且走并集带。
+	var clockNs atomic.Int64
+	clockNs.Store(baseTime.UnixNano())
+	// 每次 Now() 推进 12ms，使单帧 ProcessFrame（startWall -> finishFrameMetrics 之间至少 1 次 Now）超 SlowFrameBudgetMs=5ms。
+	virtualNow := func() time.Time {
+		return time.Unix(0, clockNs.Add(int64(12*time.Millisecond))).UTC()
+	}
+
+	steps := []r329T59CapturerStep{
+		{view: f1.view, probeCapMs: 5, fullCapMs: 5}, // 0: slow frame 1
+		{view: f1.view, probeCapMs: 5, fullCapMs: 5}, // 1: slow frame 2 -> throttled=true (360ms)
+		{view: f1.view, probeCapMs: 5, fullCapMs: 5}, // 2: throttled 期间顶带命中 -> 禁入热跟拍且单次并集带
+		{view: f1.view, probeCapMs: 5, fullCapMs: 5}, // 3: 维持 360ms
+	}
+	capStub := &r329T59ScriptedCapturer{
+		rect:   rect,
+		steps:  steps,
+		doneCh: make(chan struct{}),
+	}
+
+	engCfg := defaultMayhemProcEngineConfig()
+	engCfg.Now = virtualNow
+	engCfg.IdlePollInterval = defaultMayhemProcIdlePollInterval // 180ms -> throttled 后为 360ms
+	engCfg.ActivePollInterval = defaultMayhemProcActivePollInterval
+	engCfg.SlowFrameBudgetMs = 5
+	engCfg.SlowFrameConsecutive = 2
+
+	var (
+		delaysMu sync.Mutex
+		delays   []recordedPollDelay
+	)
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	procDone := make(chan int, 1)
+	go func() {
+		defer outW.Close()
+		code := runMayhemRecognizerProcess(inR, outW, &MayhemRecognizerProcConfig{
+			Capturer:        capStub,
+			OCR:             &r327ScriptedSlotOCR{available: true},
+			EngineCfg:       &engCfg,
+			MetricsInterval: time.Hour,
+			Now:             virtualNow,
+			PID:             5912,
+			onPollDelay: func(phase MayhemRecognizerPhase, elapsed, delay time.Duration) {
+				delaysMu.Lock()
+				delays = append(delays, recordedPollDelay{phase: phase, elapsed: elapsed, delay: delay})
+				delaysMu.Unlock()
+			},
+		})
+		procDone <- code
+	}()
+
+	reader := NewMayhemRecognizerLineReader(outR)
+	if _, err := reader.ReadMessage(); err != nil {
+		t.Fatalf("read ready: %v", err)
+	}
+	if err := WriteMayhemRecognizerLine(inW, MayhemRecognizerCommand{
+		Cmd:         MayhemCmdStart,
+		Seq:         1,
+		GameIDHash:  "r329rework1throttled",
+		ChampionID:  222,
+		OverlayEmit: true,
+		Settings:    &MayhemRecognizerSettings{AugmentCards: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		for {
+			if _, rErr := reader.ReadMessage(); rErr != nil {
+				return
+			}
+		}
+	}()
+
+	select {
+	case <-capStub.doneCh:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for throttled replay")
+	}
+	_ = WriteMayhemRecognizerLine(inW, MayhemRecognizerCommand{Cmd: MayhemCmdStop, Reason: "done"})
+	_ = inW.Close()
+	if code := <-procDone; code != 0 {
+		t.Fatalf("subprocess exited with code=%d", code)
+	}
+	<-readDone
+
+	logs := capStub.snapshotLogs()
+	delaysMu.Lock()
+	gotDelays := append([]recordedPollDelay(nil), delays...)
+	delaysMu.Unlock()
+	if len(logs) < len(steps) || len(gotDelays) < len(steps) {
+		t.Fatalf("insufficient logs/delays: logs=%d delays=%d", len(logs), len(gotDelays))
+	}
+	// 帧 1 触发 throttled 后，帧 1/2/3 的有效轮询周期均须为 360ms（绝不被 probeHit 拉回 55ms），且帧 2/3 走并集带单次 BitBlt。
+	for i := 1; i <= 3; i++ {
+		if !logs[i].probeHit {
+			t.Fatalf("frame %d expected probeHit=true on glow frame, got %+v", i, logs[i])
+		}
+		eff := gotDelays[i].elapsed + gotDelays[i].delay
+		if eff != 360*time.Millisecond {
+			t.Fatalf("throttled frame %d should stay at 360ms even with probeHit=true, got eff=%v (%+v)", i, eff, gotDelays[i])
+		}
+	}
+	for i := 2; i <= 3; i++ {
+		if !logs[i].hint.ForceFullBand || logs[i].hint.CandidateCardCount != 0 {
+			t.Fatalf("throttled frame %d expected ForceFullBand=true CandidateCardCount=0, got hint=%+v", i, logs[i].hint)
+		}
+		if len(logs[i].bands) != 1 || logs[i].bands[0] != unionBand {
+			t.Fatalf("throttled frame %d expected single unionBand BitBlt, got bands=%v want=[%v]", i, logs[i].bands, unionBand)
+		}
+	}
+}
+
+// TestR329T59Rework1HotFollowExhaustionWritesCooldownAndEarlyMissClearsCooldown 回归验证返工项 3(B)：
+// 1. 帧数耗尽（hotFollowFramesLeft<=0）末帧恰逢单帧 miss 时，一律写入 1500ms 冷却，冷却内 probeHit 不重入热跟拍；
+// 2. 时间窗口耗尽（now>=hotFollowUntil）末帧恰逢单帧 miss 时，同样一律写入冷却；
+// 3. 仅在窗口未耗尽且连续丢失 MaxMisses 帧提前退出时清零冷却，下一帧 probeHit 可立即重入热跟拍。
+func TestR329T59Rework1HotFollowExhaustionWritesCooldownAndEarlyMissClearsCooldown(t *testing.T) {
+	t0 := time.Date(2026, 12, 14, 13, 30, 0, 0, time.UTC)
+
+	t.Run("FrameExhaustedOnSingleMissWritesCooldown", func(t *testing.T) {
+		var p mayhemPollPacer
+		now := t0
+		// 首帧触发热跟拍（hotFollowFramesLeft = 15）。
+		p.nextDelayWithOptions(mayhemPollPacerOpts{
+			target:         180 * time.Millisecond,
+			phase:          MayhemPhaseIdle,
+			captured:       true,
+			windowFound:    true,
+			now:            now,
+			activeTarget:   55 * time.Millisecond,
+			probeHit:       true,
+			probeCardCount: 3,
+		})
+		if !p.hotFollowActive {
+			t.Fatal("expected hot-follow active after initial probeHit")
+		}
+		// 跑完前 MaxFrames-1 帧命中（间隔 40ms，总时长 560ms < 850ms 窗口，确保是帧数先耗尽）。
+		for i := 0; i < defaultMayhemProcHotFollowMaxFrames-1; i++ {
+			now = now.Add(40 * time.Millisecond)
+			p.nextDelayWithOptions(mayhemPollPacerOpts{
+				target:         180 * time.Millisecond,
+				phase:          MayhemPhaseIdle,
+				captured:       true,
+				windowFound:    true,
+				now:            now,
+				activeTarget:   55 * time.Millisecond,
+				probeHit:       true,
+				probeCardCount: 3,
+			})
+			if !p.hotFollowActive {
+				t.Fatalf("hot-follow ended early at step %d", i)
+			}
+		}
+		// 末帧（hotFollowFramesLeft 归 0）恰逢单帧 miss（missStreak=1 < MaxMisses）：必须写冷却！
+		now = now.Add(40 * time.Millisecond)
+		dExit := p.nextDelayWithOptions(mayhemPollPacerOpts{
+			target:       180 * time.Millisecond,
+			phase:        MayhemPhaseIdle,
+			captured:     true,
+			windowFound:  true,
+			now:          now,
+			activeTarget: 55 * time.Millisecond,
+			probeHit:     false,
+		})
+		if p.hotFollowActive {
+			t.Fatal("expected hot-follow exit when frames exhausted")
+		}
+		if p.hotFollowCooldownUntil != now.Add(defaultMayhemProcHotFollowCooldown) {
+			t.Fatalf("frame-exhausted exit on single miss must write cooldown=%v, got %v", now.Add(defaultMayhemProcHotFollowCooldown), p.hotFollowCooldownUntil)
+		}
+		if dExit != 180*time.Millisecond {
+			t.Fatalf("after exhaustion exit expected 180ms Idle delay, got %v", dExit)
+		}
+		// 冷却期内再次 probeHit 不得重入热跟拍。
+		now = now.Add(180 * time.Millisecond)
+		dCool := p.nextDelayWithOptions(mayhemPollPacerOpts{
+			target:         180 * time.Millisecond,
+			phase:          MayhemPhaseIdle,
+			captured:       true,
+			windowFound:    true,
+			now:            now,
+			activeTarget:   55 * time.Millisecond,
+			probeHit:       true,
+			probeCardCount: 3,
+		})
+		if p.hotFollowActive || dCool != 180*time.Millisecond {
+			t.Fatalf("probeHit during cooldown must not re-enter hot-follow, active=%v delay=%v", p.hotFollowActive, dCool)
+		}
+	})
+
+	t.Run("TimeExhaustedOnSingleMissWritesCooldown", func(t *testing.T) {
+		var p mayhemPollPacer
+		now := t0
+		p.nextDelayWithOptions(mayhemPollPacerOpts{
+			target:         180 * time.Millisecond,
+			phase:          MayhemPhaseIdle,
+			captured:       true,
+			windowFound:    true,
+			now:            now,
+			activeTarget:   55 * time.Millisecond,
+			probeHit:       true,
+			probeCardCount: 3,
+		})
+		// 推进至时间窗口耗尽（now == t0 + 850ms，此时 framesLeft 仍充裕）并恰逢单帧 miss。
+		now = now.Add(defaultMayhemProcHotFollowWindow)
+		p.nextDelayWithOptions(mayhemPollPacerOpts{
+			target:       180 * time.Millisecond,
+			phase:        MayhemPhaseIdle,
+			captured:     true,
+			windowFound:  true,
+			now:          now,
+			activeTarget: 55 * time.Millisecond,
+			probeHit:     false,
+		})
+		if p.hotFollowActive {
+			t.Fatal("expected hot-follow exit when time window exhausted")
+		}
+		if p.hotFollowCooldownUntil != now.Add(defaultMayhemProcHotFollowCooldown) {
+			t.Fatalf("time-exhausted exit on single miss must write cooldown=%v, got %v", now.Add(defaultMayhemProcHotFollowCooldown), p.hotFollowCooldownUntil)
+		}
+		// 冷却期内再次 probeHit 不得重入热跟拍。
+		now = now.Add(200 * time.Millisecond)
+		p.nextDelayWithOptions(mayhemPollPacerOpts{
+			target:         180 * time.Millisecond,
+			phase:          MayhemPhaseIdle,
+			captured:       true,
+			windowFound:    true,
+			now:            now,
+			activeTarget:   55 * time.Millisecond,
+			probeHit:       true,
+			probeCardCount: 3,
+		})
+		if p.hotFollowActive {
+			t.Fatal("probeHit during time-exhausted cooldown must not re-enter hot-follow")
+		}
+	})
+
+	t.Run("EarlyConsecutiveMaxMissesClearsCooldown", func(t *testing.T) {
+		var p mayhemPollPacer
+		now := t0
+		p.nextDelayWithOptions(mayhemPollPacerOpts{
+			target:         180 * time.Millisecond,
+			phase:          MayhemPhaseIdle,
+			captured:       true,
+			windowFound:    true,
+			now:            now,
+			activeTarget:   55 * time.Millisecond,
+			probeHit:       true,
+			probeCardCount: 3,
+		})
+		// 窗口未耗尽时连丢 MaxMisses（2 帧）提前退出 -> 必须清冷却。
+		for i := 0; i < defaultMayhemProcHotFollowMaxMisses; i++ {
+			now = now.Add(55 * time.Millisecond)
+			p.nextDelayWithOptions(mayhemPollPacerOpts{
+				target:       180 * time.Millisecond,
+				phase:        MayhemPhaseIdle,
+				captured:     true,
+				windowFound:  true,
+				now:          now,
+				activeTarget: 55 * time.Millisecond,
+				probeHit:     false,
+			})
+		}
+		if p.hotFollowActive || !p.hotFollowCooldownUntil.IsZero() {
+			t.Fatalf("early MaxMisses exit must clear cooldown, active=%v cooldown=%v", p.hotFollowActive, p.hotFollowCooldownUntil)
+		}
+		// 紧接着再次 probeHit 应能立即重入 55ms 热跟拍。
+		now = now.Add(180 * time.Millisecond)
+		dReenter := p.nextDelayWithOptions(mayhemPollPacerOpts{
+			target:         180 * time.Millisecond,
+			phase:          MayhemPhaseIdle,
+			captured:       true,
+			windowFound:    true,
+			now:            now,
+			activeTarget:   55 * time.Millisecond,
+			probeHit:       true,
+			probeCardCount: 3,
+		})
+		if !p.hotFollowActive || dReenter != 55*time.Millisecond {
+			t.Fatalf("after early MaxMisses exit, next probeHit should re-enter 55ms hot-follow, active=%v delay=%v", p.hotFollowActive, dReenter)
+		}
+	})
+}
+
 // 确保辅助函数不被误报未使用（errors 已在其它测试同包共享，此处保持显式使用）。
 var _ = errors.Is

@@ -140,19 +140,20 @@ func buildMayhemOCRWarmupBGRA() ([]byte, int, int) {
 	return bgra, w, h
 }
 
-// mayhemPollPacerOpts 封装单帧节拍计算所需的完整上下文（含热跟拍与收起快检跳过退避标记）。
+// mayhemPollPacerOpts 封装单帧节拍计算所需的完整上下文（含热跟拍、降频禁入与收起快检跳过退避标记）。
 type mayhemPollPacerOpts struct {
-	target          time.Duration
-	frameElapsed    time.Duration
-	phase           MayhemRecognizerPhase
-	captureMs       float64
-	captured        bool
-	windowFound     bool
-	now             time.Time
-	activeTarget    time.Duration
-	probeHit        bool
-	probeCardCount  int
-	skipIdleBackoff bool
+	target           time.Duration
+	frameElapsed     time.Duration
+	phase            MayhemRecognizerPhase
+	captureMs        float64
+	captured         bool
+	windowFound      bool
+	now              time.Time
+	activeTarget     time.Duration
+	probeHit         bool
+	probeCardCount   int
+	skipIdleBackoff  bool
+	disableHotFollow bool
 }
 
 // mayhemPollPacer 根据目标节拍、本帧实际耗时、顶带热跟拍与 Idle 期抓帧占空比计算下一帧等待时间：
@@ -224,12 +225,14 @@ func (p *mayhemPollPacer) nextDelayWithOptions(opts mayhemPollPacerOpts) time.Du
 				effectiveTarget = defaultMayhemProcNoWindowPollDelay
 			}
 		} else {
-			// 顶带命中热跟拍状态流转（黑屏保护期不启动热跟拍）。
-			inBlackPause := target >= defaultMayhemProcBlackMildPauseInterval
-			if inBlackPause {
+			// 顶带命中热跟拍状态流转（黑屏保护、慢帧自保护降频与锻造器静默期间一律禁入热跟拍）。
+			hotFollowDisabled := opts.disableHotFollow || target >= defaultMayhemProcBlackMildPauseInterval
+			if hotFollowDisabled {
 				p.clearHotFollow(false)
 			} else if p.hotFollowActive {
 				p.hotFollowFramesLeft--
+				exhausted := p.hotFollowFramesLeft <= 0 ||
+					(!p.hotFollowUntil.IsZero() && !opts.now.IsZero() && !opts.now.Before(p.hotFollowUntil))
 				if opts.probeHit {
 					p.hotFollowMissStreak = 0
 					if opts.probeCardCount == 4 {
@@ -237,19 +240,18 @@ func (p *mayhemPollPacer) nextDelayWithOptions(opts mayhemPollPacerOpts) time.Du
 					} else if p.hotFollowCardCount == 0 && opts.probeCardCount == 3 {
 						p.hotFollowCardCount = 3
 					}
-					if p.hotFollowFramesLeft <= 0 || (!p.hotFollowUntil.IsZero() && !opts.now.IsZero() && !opts.now.Before(p.hotFollowUntil)) {
-						p.clearHotFollow(false)
-						if !opts.now.IsZero() {
-							p.hotFollowCooldownUntil = opts.now.Add(defaultMayhemProcHotFollowCooldown)
-						}
-					}
 				} else {
 					p.hotFollowMissStreak++
-					if p.hotFollowMissStreak >= defaultMayhemProcHotFollowMaxMisses ||
-						p.hotFollowFramesLeft <= 0 ||
-						(!p.hotFollowUntil.IsZero() && !opts.now.IsZero() && !opts.now.Before(p.hotFollowUntil)) {
-						p.clearHotFollow(true)
+				}
+				if exhausted {
+					// 帧数或时间窗口耗尽退出一律写入冷却，避免末帧恰逢单帧 miss 时清冷却绕过保护。
+					p.clearHotFollow(false)
+					if !opts.now.IsZero() {
+						p.hotFollowCooldownUntil = opts.now.Add(defaultMayhemProcHotFollowCooldown)
 					}
+				} else if !opts.probeHit && p.hotFollowMissStreak >= defaultMayhemProcHotFollowMaxMisses {
+					// 仅窗口未耗尽且连续丢失 MaxMisses 帧提前退出时清冷却。
+					p.clearHotFollow(true)
 				}
 			} else if opts.probeHit {
 				inCooldown := !p.hotFollowCooldownUntil.IsZero() && !opts.now.IsZero() && opts.now.Before(p.hotFollowCooldownUntil)
@@ -1588,21 +1590,28 @@ func runMayhemRecognizerProcess(stdin io.Reader, stdout io.Writer, cfg *MayhemRe
 			)
 			if capturer != nil {
 				phaseBefore := engine.Phase()
+				forgeSuppressedBefore := engine.IsForgeSuppressed()
+				throttledOrBlackBefore := engine.IsThrottledOrBlackPaused()
 				if hintedCapturer != nil {
 					activeCards := 0
 					if phaseBefore == MayhemPhaseActive && tracker.active {
 						activeCards = tracker.cardCount
 					}
+					// 当上一帧引擎仍判定黑屏、或 Idle 处于锻造器静默/黑屏/慢帧降频保护态时，
+					// 强制走 3/4 并集带单次截屏（candidateCards 置 0），既避免同帧双 BitBlt 也防漏检 4 卡页；
+					// 常规顶带命中热跟拍窗口则保持按命中槽数（3 卡宽/4 卡宽）单次截屏。
+					nonHotForceFull := engineBlackPending ||
+						(phaseBefore == MayhemPhaseIdle && (forgeSuppressedBefore || throttledOrBlackBefore || engine.SuggestedPollInterval() > engineCfg.IdlePollInterval))
+					hotFollowForceFull := phaseBefore == MayhemPhaseIdle && pacer.hotFollowActive && !nonHotForceFull
+					forceFullBand := nonHotForceFull || hotFollowForceFull
 					candidateCards := 0
-					if phaseBefore == MayhemPhaseIdle && pacer.hotFollowActive {
+					if nonHotForceFull {
+						candidateCards = 0
+					} else if hotFollowForceFull {
 						candidateCards = pacer.hotFollowCardCount
 					} else if phaseBefore == MayhemPhaseAppearing {
 						candidateCards = engine.CandidateCardCount()
 					}
-					// 当上一帧引擎仍判定黑屏、Idle 处于黑屏/慢帧降频保护态、或处于顶带命中热跟拍窗口时，
-					// 强制单次截取目标完整带（仅 3 槽命中按 3 卡宽截屏），跳过同帧双 BitBlt。
-					forceFullBand := engineBlackPending ||
-						(phaseBefore == MayhemPhaseIdle && (pacer.hotFollowActive || engine.SuggestedPollInterval() > engineCfg.IdlePollInterval))
 					hintedCapturer.SetCaptureHint(mayhemCaptureHint{
 						Phase:              phaseBefore,
 						ActiveCardCount:    activeCards,
@@ -1629,9 +1638,6 @@ func runMayhemRecognizerProcess(stdin io.Reader, stdout io.Writer, cfg *MayhemRe
 				}
 				if capErr == nil && captured {
 					hasMetricsSample = true
-					if phaseBefore == MayhemPhaseIdle && frame.ProbeHit && tracker.probeFirstHitAt.IsZero() {
-						tracker.probeFirstHitAt = frameStart
-					}
 					if frame.ProbeSkipped {
 						// Idle 顶带快检已确认非黑无卡，跳过 EvaluateMayhemGate 重扫，仅登记截屏耗时指标。
 						if engine.metrics != nil && frame.CaptureMs >= 0 {
@@ -1645,12 +1651,18 @@ func runMayhemRecognizerProcess(stdin io.Reader, stdout io.Writer, cfg *MayhemRe
 							Timestamp: frameStart,
 							CaptureMs: frame.CaptureMs,
 						})
-						if phaseBefore == MayhemPhaseIdle && out.Gate.Present {
-							if tracker.gateFirstAt.IsZero() {
-								tracker.gateFirstAt = frameStart
-							}
-							if tracker.probeFirstHitAt.IsZero() {
+						// 锻造器静默期间不写 probeFirstHitAt/gateFirstAt，防止后续真实海克斯首现的 probe_to_emit_ms 虚高。
+						if phaseBefore == MayhemPhaseIdle && !engine.IsForgeSuppressed() {
+							if frame.ProbeHit && tracker.probeFirstHitAt.IsZero() {
 								tracker.probeFirstHitAt = frameStart
+							}
+							if out.Gate.Present {
+								if tracker.gateFirstAt.IsZero() {
+									tracker.gateFirstAt = frameStart
+								}
+								if tracker.probeFirstHitAt.IsZero() {
+									tracker.probeFirstHitAt = frameStart
+								}
 							}
 						}
 						engineBlackPending = out.Gate.BlackFrame
@@ -1683,23 +1695,25 @@ func runMayhemRecognizerProcess(stdin io.Reader, stdout io.Writer, cfg *MayhemRe
 			nowAfter := c.Now()
 			frameElapsed := nowAfter.Sub(frameStart)
 			phaseAfter := engine.Phase()
+			forgeSuppressedAfter := engine.IsForgeSuppressed()
 			nextDelay := pacer.nextDelayWithOptions(mayhemPollPacerOpts{
-				target:          engine.SuggestedPollInterval(),
-				frameElapsed:    frameElapsed,
-				phase:           phaseAfter,
-				captureMs:       frame.CaptureMs,
-				captured:        capErr == nil && captured,
-				windowFound:     frame.WindowFound,
-				now:             nowAfter,
-				activeTarget:    engineCfg.ActivePollInterval,
-				probeHit:        frame.ProbeHit,
-				probeCardCount:  frame.ProbeCardCount,
-				skipIdleBackoff: engine.IsSuspendedFastIdleActive(),
+				target:           engine.SuggestedPollInterval(),
+				frameElapsed:     frameElapsed,
+				phase:            phaseAfter,
+				captureMs:        frame.CaptureMs,
+				captured:         capErr == nil && captured,
+				windowFound:      frame.WindowFound,
+				now:              nowAfter,
+				activeTarget:     engineCfg.ActivePollInterval,
+				probeHit:         frame.ProbeHit,
+				probeCardCount:   frame.ProbeCardCount,
+				skipIdleBackoff:  engine.IsSuspendedFastIdleActive(),
+				disableHotFollow: forgeSuppressedAfter || engine.IsThrottledOrBlackPaused(),
 			})
-			if phaseAfter == MayhemPhaseIdle && !pacer.hotFollowActive {
+			if forgeSuppressedAfter || (phaseAfter == MayhemPhaseIdle && !pacer.hotFollowActive) {
 				tracker.probeFirstHitAt = time.Time{}
 				tracker.gateFirstAt = time.Time{}
-				if pacer.lastEffectiveTarget > 0 {
+				if phaseAfter == MayhemPhaseIdle && pacer.lastEffectiveTarget > 0 {
 					tracker.lastIdlePollMs = pacer.lastEffectiveTarget.Milliseconds()
 				}
 			}
