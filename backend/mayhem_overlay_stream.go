@@ -145,8 +145,9 @@ type MayhemOverlayInGameSettings struct {
 
 // MayhemOverlayInGameStyleFit 对应局内单张卡片的流派契合提示（预留给 T11/T14）。
 type MayhemOverlayInGameStyleFit struct {
-	Name      string `json:"name"`
-	CoreItems []int  `json:"coreItems,omitempty"`
+	Name      string           `json:"name"`
+	CoreItems []int            `json:"coreItems,omitempty"`
+	ItemIcons []MayhemItemIcon `json:"itemIcons,omitempty"`
 }
 
 // MayhemOverlayInGameCard 对应局内叠加消息中的单张海克斯卡片槽位（预留给 T11/T14）。
@@ -162,6 +163,7 @@ type MayhemOverlayInGameCard struct {
 	StageRank    int                          `json:"stageRank,omitempty"`
 	StageTotal   int                          `json:"stageTotal,omitempty"`
 	Games        int                          `json:"games,omitempty"`
+	StatSource   string                       `json:"statSource,omitempty"`
 	Recommended  bool                         `json:"recommended,omitempty"`
 	StyleFit     *MayhemOverlayInGameStyleFit `json:"styleFit,omitempty"`
 }

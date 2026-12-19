@@ -1020,9 +1020,10 @@ test("R329 T56：不在推荐流派时不渲染否定提示且卡片自然收紧
     assert.ok(slots[0].querySelector("[data-overlay-style-fit]"));
     assert.match(slots[0].querySelector("[data-overlay-style-fit]").textContent, /契合 攻速暴击 流派/);
     assert.equal(slots[0].querySelectorAll(".mayhem-ao-item img").length, 2);
+    // R330 D5 变更：流派标签已移出数据框主体外挂在 .mayhem-ao-wrap 左上边缘，主体仅保留推荐角标与两段数据块。
     assert.deepEqual(
       [...slots[0].querySelector(".mayhem-ao-chip").children].map((el) => el.classList[0]),
-      ["mayhem-ao-rec", "mayhem-ao-main", "mayhem-ao-stats", "mayhem-ao-tag"],
+      ["mayhem-ao-rec", "mayhem-ao-main", "mayhem-ao-stats"],
     );
 
     // 槽 1（空白流派名）与槽 2（无 styleFit）：不渲染任何流派标签或空占位
@@ -1059,6 +1060,127 @@ test("R329 T56：不在推荐流派时不渲染否定提示且卡片自然收紧
     }));
     assert.equal(h.stage.querySelectorAll("[data-overlay-style-fit]").length, 2);
     assert.equal(h.stage.querySelector("[data-overlay-style-fit-none]"), null);
+  } finally {
+    h.close();
+  }
+});
+
+test("T03 A5：局内卡片流派核心装图标按候选链逐个回退，全部失败隐藏图片保留占位，普通四位装备兼容", () => {
+  const h = createAugmentOverlayHarness();
+  try {
+    const base_cards = sampleInGameOverlayPayload().cards;
+    const lcu_src = "/api/image?path=%2Flol-game-data%2Fassets%2FASSETS%2FItems%2FIcons2D%2F6697_Hubris.png";
+    const aramkit_src = "/api/champion-asset?source=aramkit&path=%2Fassets%2Fitems%2F126697.png";
+    h.push(sampleInGameOverlayPayload({
+      stylesReady: true,
+      settings: { recommendBadge: true, styleFitHint: true },
+      cards: [
+        {
+          ...base_cards[0],
+          styleFit: {
+            name: "穿甲爆发",
+            coreItems: [126697, 3036],
+            itemIcons: [
+              { id: 126697, name: "狂妄", sources: [lcu_src, aramkit_src] },
+            ],
+          },
+        },
+        {
+          ...base_cards[1],
+          styleFit: {
+            name: "无候选六位装",
+            coreItems: [126699],
+          },
+        },
+        base_cards[2],
+      ],
+    }));
+
+    const slots = [...h.stage.querySelectorAll("[data-overlay-slot]")];
+    const items0 = [...slots[0].querySelectorAll(".mayhem-ao-item")];
+    assert.equal(items0.length, 2);
+
+    // 1. 6 位数装备 126697 先加载第 1 候选（LCU），触发 error 切换到第 2 候选（ARAMKit），再失败隐藏 img 保留 is-missing 占位。
+    const img_six = items0[0].querySelector("img");
+    assert.ok(img_six);
+    assert.equal(img_six.getAttribute("src"), lcu_src);
+    assert.equal(items0[0].classList.contains("is-missing"), false);
+
+    const ViewEvent = h.stage.ownerDocument.defaultView.Event;
+    img_six.dispatchEvent(new ViewEvent("error"));
+    assert.equal(img_six.getAttribute("src"), aramkit_src);
+    assert.equal(img_six.hidden, false);
+
+    img_six.dispatchEvent(new ViewEvent("error"));
+    assert.equal(img_six.hidden, true);
+    assert.equal(img_six.getAttribute("src"), null);
+    assert.equal(items0[0].classList.contains("is-missing"), true);
+
+    // 2. 普通 4 位数装备 3036 在未传 itemIcons 条目时行为不变。
+    const img_four = items0[1].querySelector("img");
+    assert.ok(img_four);
+    assert.equal(
+      img_four.getAttribute("src"),
+      "/api/image?path=%2Flol-game-data%2Fassets%2Fv1%2Fitems%2F3036.png",
+    );
+
+    // 3. 6 位数装备无候选时直接渲染等宽占位，不硬拼必败地址。
+    const item_missing = slots[1].querySelector(".mayhem-ao-item");
+    assert.ok(item_missing);
+    assert.equal(item_missing.classList.contains("is-missing"), true);
+    assert.equal(item_missing.querySelector("img"), null);
+  } finally {
+    h.close();
+  }
+});
+
+test("T03 D5：流派标签移出数据框主体挂在左上边缘外挂，有/无流派三卡主体等高对齐且与推荐不重叠", () => {
+  // 1. CSS 结构守卫：外挂标签脱离主体文档流，与 ★推荐 保持同一视觉语言（20px 高、11px 字号、10px 圆角），超长截断且与推荐左右不重叠。
+  const wrap_rule = overlayCSS.match(/\.mayhem-ao-wrap\s*\{[^}]*\}/)?.[0] || "";
+  const tag_rule = overlayCSS.match(/\.mayhem-ao-tag\s*\{[^}]*\}/)?.[0] || "";
+  const tag_with_rec_rule = overlayCSS.match(/\.mayhem-ao-wrap\.has-rec\s+\.mayhem-ao-tag\s*\{[^}]*\}/)?.[0] || "";
+  const tag_text_rule = overlayCSS.match(/\.mayhem-ao-tag-text\s*\{[^}]*\}/)?.[0] || "";
+  assert.match(wrap_rule, /position:\s*relative/, "外层容器须为相对定位锚点");
+  assert.match(tag_rule, /position:\s*absolute/, "流派标签须绝对定位脱离数据框主体流");
+  assert.match(tag_rule, /left:\s*0/, "流派标签须锚定在左上边缘");
+  assert.match(tag_rule, /bottom:\s*calc\(100%\s*-\s*1px\)/, "流派标签须向上外挂贴合数据框上沿");
+  assert.match(tag_rule, /height:\s*20px/, "流派标签须与 ★推荐 保持同高度 20px");
+  assert.match(tag_rule, /font-size:\s*11px/, "流派标签须与 ★推荐 保持同字号 11px");
+  assert.match(tag_rule, /border-top-left-radius:\s*10px/, "流派标签须沿用 10px 圆角");
+  assert.match(tag_with_rec_rule, /max-width:\s*calc\(100%\s*-\s*68px\)/, "与 ★推荐 同屏时须限定左侧宽度防止重叠");
+  assert.match(tag_text_rule, /text-overflow:\s*ellipsis/, "过长流派文字须省略号截断");
+
+  // 2. DOM 结构断言：有流派（含推荐）与无流派卡片的主体 .mayhem-ao-chip 内容流完全一致，外挂标签不在主体内。
+  const h = createAugmentOverlayHarness();
+  try {
+    const base_cards = sampleInGameOverlayPayload().cards;
+    h.push(sampleInGameOverlayPayload({
+      stylesReady: true,
+      settings: { recommendBadge: true, styleFitHint: true },
+      cards: [
+        { ...base_cards[0], recommended: true, styleFit: { name: "叠角龙+缩小引擎超长流派名称测试", coreItems: [126697, 3036] } },
+        { ...base_cards[1], recommended: false, styleFit: null },
+        { ...base_cards[2], recommended: false, styleFit: null },
+      ],
+    }));
+
+    const slots = [...h.stage.querySelectorAll("[data-overlay-slot]")];
+    const flow_children = (slot) => [...slot.querySelector(".mayhem-ao-chip").children]
+      .filter((el) => !el.classList.contains("mayhem-ao-rec"))
+      .map((el) => el.classList[0]);
+
+    // 有流派槽 0 与无流派槽 1/2 的数据框主体内容流必须完全一致，保证三卡等高且上下对齐。
+    assert.deepEqual(flow_children(slots[0]), ["mayhem-ao-main", "mayhem-ao-stats"]);
+    assert.deepEqual(flow_children(slots[1]), ["mayhem-ao-main", "mayhem-ao-stats"]);
+    assert.deepEqual(flow_children(slots[2]), ["mayhem-ao-main", "mayhem-ao-stats"]);
+
+    const tag0 = slots[0].querySelector("[data-overlay-style-fit]");
+    assert.ok(tag0, "命中流派槽 0 须渲染外挂标签");
+    assert.equal(slots[0].querySelector(".mayhem-ao-chip [data-overlay-style-fit]"), null, "流派标签不得位于数据框主体 .mayhem-ao-chip 内");
+    assert.equal(tag0.parentElement.classList.contains("mayhem-ao-wrap"), true, "流派标签须挂载在外层 .mayhem-ao-wrap");
+    assert.equal(tag0.parentElement.classList.contains("has-rec"), true, "同屏有 ★推荐 时外层容器须标记 has-rec");
+    assert.equal(slots[1].querySelector("[data-overlay-style-fit]"), null, "无流派槽不得渲染流派标签或空行");
+    assert.equal(slots[2].querySelector("[data-overlay-style-fit]"), null, "无流派槽不得渲染流派标签或空行");
   } finally {
     h.close();
   }
