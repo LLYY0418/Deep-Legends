@@ -4,8 +4,11 @@ package main
 
 import (
 	"bytes"
+	"os"
 	"testing"
 	"unsafe"
+
+	"golang.org/x/sys/windows"
 )
 
 func Test_QuickLogin_windows_input_struct_sizes_dpapi_and_image_filter(t *testing.T) {
@@ -44,4 +47,46 @@ func Test_QuickLogin_windows_input_struct_sizes_dpapi_and_image_filter(t *testin
 		t.Fatal("DPAPI 解密结果与原文不一致")
 	}
 	clear(got)
+}
+
+func Test_QuickLogin_windows_named_pipe_acl_and_pid_check(t *testing.T) {
+	sa, err := build_current_user_pipe_security_attributes()
+	if err != nil || sa == nil || sa.SecurityDescriptor == nil {
+		t.Fatalf("构造当前用户管道安全属性失败: %v", err)
+	}
+	pipe_name, err := generate_quick_login_pipe_name()
+	if err != nil {
+		t.Fatalf("生成管道名失败: %v", err)
+	}
+	server_handle, err := create_quick_login_named_pipe(pipe_name)
+	if err != nil {
+		t.Fatalf("创建命名管道失败: %v", err)
+	}
+	defer windows.CloseHandle(server_handle)
+
+	// 校验客户端与服务端 PID 均可正确查询且等于当前测试进程 PID
+	full_path, _ := windows.UTF16PtrFromString(`\\.\pipe\` + pipe_name)
+	client_handle, err := windows.CreateFile(
+		full_path,
+		windows.GENERIC_READ|windows.GENERIC_WRITE,
+		0,
+		nil,
+		windows.OPEN_EXISTING,
+		windows.FILE_FLAG_OVERLAPPED,
+		0,
+	)
+	if err != nil {
+		t.Fatalf("连接命名管道失败: %v", err)
+	}
+	defer windows.CloseHandle(client_handle)
+
+	self_pid := uint32(os.Getpid())
+	client_pid, err := get_named_pipe_client_pid(server_handle)
+	if err != nil || validate_pipe_peer_pid(client_pid, self_pid) != nil {
+		t.Fatalf("服务端校验客户端 PID 失败: pid=%d self=%d err=%v", client_pid, self_pid, err)
+	}
+	server_pid, err := get_named_pipe_server_pid(client_handle)
+	if err != nil || validate_pipe_peer_pid(server_pid, self_pid) != nil {
+		t.Fatalf("客户端校验服务端 PID 失败: pid=%d self=%d err=%v", server_pid, self_pid, err)
+	}
 }

@@ -151,10 +151,16 @@ type fake_quick_login_platform struct {
 	on_click          func(p *fake_quick_login_platform, x, y int)
 	on_type           func(ctx context.Context, p *fake_quick_login_platform, text []byte, is_secret bool) error
 	on_launch         func(p *fake_quick_login_platform)
-	on_focus          func(p *fake_quick_login_platform) bool
-	on_probe          func(p *fake_quick_login_platform) quick_login_window_info
-	on_close          func(p *fake_quick_login_platform)
-	close_calls       int
+	on_focus              func(p *fake_quick_login_platform) bool
+	on_probe              func(p *fake_quick_login_platform) quick_login_window_info
+	on_close              func(p *fake_quick_login_platform)
+	close_calls           int
+	self_elevated_val     bool
+	self_elevated_known   bool
+	tcls_process_alive_fn func(p *fake_quick_login_platform) (bool, bool)
+	helper_enabled        bool
+	helper_calls          int
+	on_run_helper         func(ctx context.Context, run_id uint64, srv quick_login_server, secret *quick_login_secret_bytes, timeouts quick_login_timeouts, reporter quick_login_stage_reporter) (bool, quick_login_status, error)
 }
 
 func new_fake_quick_login_platform() *fake_quick_login_platform {
@@ -185,6 +191,46 @@ func new_fake_quick_login_platform() *fake_quick_login_platform {
 
 func (p *fake_quick_login_platform) platform_supported() bool { return p.supported }
 func (p *fake_quick_login_platform) ocr_available() bool      { return p.ocr_ok }
+
+func (p *fake_quick_login_platform) is_self_elevated() (bool, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.self_elevated_val, p.self_elevated_known
+}
+
+func (p *fake_quick_login_platform) is_tcls_process_alive() (bool, bool) {
+	p.mu.Lock()
+	fn := p.tcls_process_alive_fn
+	p.mu.Unlock()
+	if fn != nil {
+		return fn(p)
+	}
+	return true, true
+}
+
+func (p *fake_quick_login_platform) can_run_elevated_helper() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.helper_enabled
+}
+
+func (p *fake_quick_login_platform) run_elevated_helper(
+	ctx context.Context,
+	run_id uint64,
+	target_server quick_login_server,
+	secret *quick_login_secret_bytes,
+	timeouts quick_login_timeouts,
+	reporter quick_login_stage_reporter,
+) (bool, quick_login_status, error) {
+	p.mu.Lock()
+	p.helper_calls++
+	cb := p.on_run_helper
+	p.mu.Unlock()
+	if cb != nil {
+		return cb(ctx, run_id, target_server, secret, timeouts, reporter)
+	}
+	return false, quick_login_status{}, errors.New("fake helper runner not configured")
+}
 
 func (p *fake_quick_login_platform) launch_tcls(_ context.Context) (string, bool, error) {
 	p.mu.Lock()

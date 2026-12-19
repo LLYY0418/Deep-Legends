@@ -166,7 +166,7 @@
   function render_status_banner(st) {
     const doc = root.document;
     const launchpad = doc?.getElementById("client-launchpad");
-    if (!launchpad || !st || st.stage === "idle") {
+    if (!launchpad || !st || st.stage === "idle" || st.stage === "cancelled_silent") {
       remove_status_banner();
       return;
     }
