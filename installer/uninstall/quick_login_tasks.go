@@ -7,6 +7,17 @@ import (
 )
 
 const quick_login_helper_task_prefix = "DeepLegendsQuickLoginHelper-"
+const quick_login_helper_program_files_subdir = `DeepLegends\QuickLoginHelper`
+
+// quick_login_helper_admin_dir 返回 %ProgramFiles%\DeepLegends\QuickLoginHelper 路径。
+func quick_login_helper_admin_dir(program_files string) string {
+	base := strings.TrimSpace(strings.Trim(program_files, `"`))
+	if base == "" {
+		return ""
+	}
+	base = strings.ReplaceAll(base, "/", `\`)
+	return strings.TrimRight(base, `\`) + `\` + quick_login_helper_program_files_subdir
+}
 
 // filter_quick_login_helper_tasks 从 `schtasks /Query /FO CSV /NH` 输出中筛选所有以
 // DeepLegendsQuickLoginHelper- 开头的任务名（兼容带前导反斜杠的根路径任务名），去重保序返回。
@@ -61,4 +72,22 @@ func cleanup_quick_login_helper_tasks_with(query_csv func() (string, error), del
 		}
 	}
 	return deleted
+}
+
+// cleanup_quick_login_helper_tasks_and_dir 批量删除所有 DeepLegendsQuickLoginHelper-* 计划任务，
+// 并清理管理员副本目录 %ProgramFiles%\DeepLegends\QuickLoginHelper。
+func cleanup_quick_login_helper_tasks_and_dir(
+	query_csv func() (string, error),
+	delete_task func(task_name string) error,
+	program_files string,
+	remove_all func(string) error,
+) ([]string, string) {
+	deleted := cleanup_quick_login_helper_tasks_with(query_csv, delete_task)
+	removed_dir := ""
+	if target_dir := quick_login_helper_admin_dir(program_files); target_dir != "" && remove_all != nil {
+		if remove_all(target_dir) == nil {
+			removed_dir = target_dir
+		}
+	}
+	return deleted, removed_dir
 }

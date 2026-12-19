@@ -6,9 +6,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -16,6 +18,7 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/registry"
 )
 
 const (
@@ -23,19 +26,40 @@ const (
 	ql_error_cancelled             uint32 = 1223
 	ql_pipe_buf_size               uint32 = 65536
 	ql_pipe_reject_remote_clients  uint32 = 0x00000008
+	ql_acl_size_information        uint32 = 2
+	ql_access_allowed_ace_type     uint8  = 0
 	ql_task_connect_timeout               = 15 * time.Second
 	ql_schtasks_elevated_timeout          = 30 * time.Second
 )
 
 var (
 	ql_shell32                   = windows.NewLazySystemDLL("shell32.dll")
+	ql_advapi32                  = windows.NewLazySystemDLL("advapi32.dll")
 	ql_proc_shell_execute_ex     = ql_shell32.NewProc("ShellExecuteExW")
 	ql_proc_get_pipe_client_pid  = ql_kernel32.NewProc("GetNamedPipeClientProcessId")
 	ql_proc_get_pipe_server_pid  = ql_kernel32.NewProc("GetNamedPipeServerProcessId")
 	ql_proc_cancel_io_ex         = ql_kernel32.NewProc("CancelIoEx")
 	ql_proc_connect_named_pipe   = ql_kernel32.NewProc("ConnectNamedPipe")
 	ql_proc_create_named_pipe    = ql_kernel32.NewProc("CreateNamedPipeW")
+	ql_proc_get_acl_information  = ql_advapi32.NewProc("GetAclInformation")
+	ql_proc_get_ace              = ql_advapi32.NewProc("GetAce")
 )
+
+// win_acl_size_information 对应 Win32 ACL_SIZE_INFORMATION。
+type win_acl_size_information struct {
+	ace_count       uint32
+	acl_bytes_in_use uint32
+	acl_bytes_free  uint32
+}
+
+// win_access_allowed_ace_header 对应 Win32 ACCESS_ALLOWED_ACE 头部（SidStart 紧随 Mask）。
+type win_access_allowed_ace_header struct {
+	ace_type  uint8
+	ace_flags uint8
+	ace_size  uint16
+	mask      uint32
+	sid_start uint32
+}
 
 // win_shell_execute_info 对应 Win32 SHELLEXECUTEINFOW 结构布局。
 type win_shell_execute_info struct {
@@ -444,11 +468,13 @@ func (p *windows_quick_login_platform) run_elevated_helper_via_task(
 		_ = windows.CloseHandle(pipe_handle)
 		return quick_login_status{}, errors.New("invalid helper client pid for scheduled task")
 	}
-	// 若能读取对端进程路径，额外确认其与自身 exe 为同一路径（未提权父进程读取高权限子进程路径被拒时，依赖子进程侧双向路径校验）。
-	if self_exe, exe_err := os.Executable(); exe_err == nil {
-		if client_exe := strings.TrimSpace(windowsProcessImagePath(client_pid)); client_exe != "" && !same_executable_path(client_exe, self_exe) {
-			_ = windows.CloseHandle(pipe_handle)
-			return quick_login_status{}, errors.New("scheduled task client executable mismatch")
+	// 校验客户端若可读出路径，必须位于管理员副本目录下（未提权父进程读取高权限子进程路径被拒时，由子进程侧强校验自身目录 ACL 与父进程身份）。
+	if pf, pf_err := backend.program_files_dir(); pf_err == nil {
+		if expected_copy, copy_err := quick_login_helper_copy_path(pf, quick_login_helper_protocol_version); copy_err == nil {
+			if client_exe := strings.TrimSpace(windowsProcessImagePath(client_pid)); client_exe != "" && !same_executable_path(client_exe, expected_copy) {
+				_ = windows.CloseHandle(pipe_handle)
+				return quick_login_status{}, errors.New("scheduled task client executable mismatch")
+			}
 		}
 	}
 
@@ -528,7 +554,11 @@ func (p *windows_quick_login_platform) run_elevated_helper_via_runas(
 }
 
 // run_quick_login_helper_task_process 为计划任务启动的提权助手入口：
-// 读取并立即删除一次性会话文件，校验时效≤30s、服务端 PID 与父进程映像路径一致后运行状态机。
+// 1. 读取并立即删除一次性会话文件，校验时效≤30s；
+// 2. 连接命名管道并校验服务端 PID；
+// 3. 校验自身所在目录 ACL 不允许非管理员写入，不通过则回报 helper_untrusted_location 并拒绝运行；
+// 4. 校验父进程映像路径位于当前用户安装目录且父进程 SID 与助手为同一用户 SID；
+// 5. 全部通过后发送 ready 接收凭据并运行状态机。
 func run_quick_login_helper_task_process() int {
 	session_path, err := quick_login_helper_session_path(os.Getenv("LOCALAPPDATA"))
 	if err != nil {
@@ -543,10 +573,10 @@ func run_quick_login_helper_task_process() int {
 
 // run_quick_login_helper_process 为 runas 提权助手进程主入口。
 func run_quick_login_helper_process(pipe_short_name string, expected_parent_pid uint32) int {
-	return run_quick_login_helper_process_verified(pipe_short_name, expected_parent_pid, true)
+	return run_quick_login_helper_process_verified(pipe_short_name, expected_parent_pid, false)
 }
 
-func run_quick_login_helper_process_verified(pipe_short_name string, expected_parent_pid uint32, verify_parent_exe bool) int {
+func run_quick_login_helper_process_verified(pipe_short_name string, expected_parent_pid uint32, is_task_mode bool) int {
 	if !validate_quick_login_pipe_name(pipe_short_name) || expected_parent_pid == 0 {
 		return 2
 	}
@@ -573,22 +603,284 @@ func run_quick_login_helper_process_verified(pipe_short_name string, expected_pa
 		_ = windows.CloseHandle(pipe_handle)
 		return 4
 	}
-	if verify_parent_exe {
-		self_exe, exe_err := os.Executable()
+	conn := new_win_overlapped_pipe_conn(pipe_handle)
+
+	self_exe, exe_err := os.Executable()
+	if exe_err != nil || strings.TrimSpace(self_exe) == "" {
+		_ = conn.Close()
+		return 4
+	}
+
+	if is_task_mode {
+		// 校验助手自身所在目录 ACL 不允许非管理员写入，否则回报 helper_untrusted_location 并拒绝运行。
+		if !verify_helper_dir_admin_only_writable(filepath.Dir(self_exe)) {
+			_ = reject_quick_login_helper_session(conn, ql_degrade_helper_untrusted_location)
+			return 6
+		}
+		// 校验父进程映像路径位于当前用户安装目录且与助手为同一用户 SID。
 		parent_exe := strings.TrimSpace(windowsProcessImagePath(server_pid))
-		if exe_err != nil || parent_exe == "" || !same_executable_path(parent_exe, self_exe) {
-			_ = windows.CloseHandle(pipe_handle)
+		parent_sid, psid_err := query_process_user_sid(server_pid)
+		self_sid, ssid_err := query_current_user_sid()
+		if psid_err != nil || ssid_err != nil || !is_trusted_parent_executable(
+			parent_exe,
+			parent_sid,
+			self_sid,
+			os.Getenv("LOCALAPPDATA"),
+			query_installed_app_dirs(),
+		) {
+			_ = reject_quick_login_helper_session(conn, "helper_untrusted_parent")
+			return 4
+		}
+	} else {
+		// runas 回退模式：父进程为当前用户启动的同一主程序 exe，且同一用户 SID。
+		parent_exe := strings.TrimSpace(windowsProcessImagePath(server_pid))
+		parent_sid, psid_err := query_process_user_sid(server_pid)
+		self_sid, ssid_err := query_current_user_sid()
+		if psid_err != nil || ssid_err != nil || !strings.EqualFold(parent_sid, self_sid) || !same_executable_path(parent_exe, self_exe) {
+			_ = conn.Close()
 			return 4
 		}
 	}
 
-	conn := new_win_overlapped_pipe_conn(pipe_handle)
 	helper_app := &app{}
 	err = run_quick_login_helper_session(context.Background(), conn, func() quick_login_platform {
 		return new_native_quick_login_platform(helper_app)
 	})
 	if err != nil {
 		return 5
+	}
+	return 0
+}
+
+func query_current_user_sid() (string, error) {
+	token := windows.GetCurrentProcessToken()
+	user, err := token.GetTokenUser()
+	if err != nil {
+		return "", err
+	}
+	return user.User.Sid.String(), nil
+}
+
+// query_process_user_sid 查询指定 PID 进程所属的用户 SID。
+func query_process_user_sid(pid uint32) (string, error) {
+	if pid == 0 {
+		return "", errors.New("zero pid")
+	}
+	proc, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+	if err != nil {
+		return "", err
+	}
+	defer windows.CloseHandle(proc)
+
+	var tok windows.Token
+	if err := windows.OpenProcessToken(proc, windows.TOKEN_QUERY, &tok); err != nil {
+		return "", err
+	}
+	defer tok.Close()
+
+	user, err := tok.GetTokenUser()
+	if err != nil {
+		return "", err
+	}
+	return user.User.Sid.String(), nil
+}
+
+// query_installed_app_dirs 从当前用户注册表卸载项读取 Deep Legends 的安装目录列表。
+func query_installed_app_dirs() []string {
+	var dirs []string
+	for _, view := range []uint32{registry.WOW64_64KEY, registry.WOW64_32KEY} {
+		key, err := registry.OpenKey(registry.CURRENT_USER, `SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall`, registry.READ|view)
+		if err != nil {
+			continue
+		}
+		names, _ := key.ReadSubKeyNames(-1)
+		for _, name := range names {
+			entry, open_err := registry.OpenKey(key, name, registry.QUERY_VALUE|view)
+			if open_err != nil {
+				continue
+			}
+			display_name, _, _ := entry.GetStringValue("DisplayName")
+			location, _, _ := entry.GetStringValue("InstallLocation")
+			entry.Close()
+			if strings.EqualFold(strings.TrimSpace(display_name), "Deep Legends") && strings.TrimSpace(location) != "" {
+				dirs = append(dirs, location)
+			}
+		}
+		key.Close()
+	}
+	return dirs
+}
+
+// set_admin_only_writable_acl 显式设置受保护 DACL（不依赖继承）：
+// SYSTEM 与 Administrators 完全控制，Users 仅只读执行。
+func set_admin_only_writable_acl(target_path string) error {
+	sddl := "D:P(A;OICI;GA;;;SY)(A;OICI;GA;;;BA)(A;OICI;GXGR;;;BU)"
+	sd, err := windows.SecurityDescriptorFromString(sddl)
+	if err != nil {
+		return err
+	}
+	dacl, defaulted, err := sd.DACL()
+	if err != nil || dacl == nil {
+		if err != nil {
+			return err
+		}
+		return errors.New("empty DACL in admin security descriptor")
+	}
+	_ = defaulted
+	return windows.SetNamedSecurityInfo(
+		target_path,
+		windows.SE_FILE_OBJECT,
+		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
+		nil,
+		nil,
+		dacl,
+		nil,
+	)
+}
+
+// verify_helper_dir_admin_only_writable 读取目录 DACL 并校验不允许任何非管理员 SID 写入。
+func verify_helper_dir_admin_only_writable(dir_path string) bool {
+	if strings.TrimSpace(dir_path) == "" {
+		return false
+	}
+	sd, err := windows.GetNamedSecurityInfo(dir_path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	if err != nil || sd == nil {
+		return false
+	}
+	dacl, _, err := sd.DACL()
+	if err != nil || dacl == nil {
+		return false
+	}
+	var info win_acl_size_information
+	r1, _, _ := ql_proc_get_acl_information.Call(
+		uintptr(unsafe.Pointer(dacl)),
+		uintptr(unsafe.Pointer(&info)),
+		unsafe.Sizeof(info),
+		uintptr(ql_acl_size_information),
+	)
+	if r1 == 0 || info.ace_count == 0 {
+		return false
+	}
+	entries := make([]helper_acl_entry, 0, info.ace_count)
+	for i := uint32(0); i < info.ace_count; i++ {
+		var hdr *win_access_allowed_ace_header
+		ok, _, _ := ql_proc_get_ace.Call(
+			uintptr(unsafe.Pointer(dacl)),
+			uintptr(i),
+			uintptr(unsafe.Pointer(&hdr)),
+		)
+		if ok == 0 || hdr == nil {
+			return false
+		}
+		if hdr.ace_type != ql_access_allowed_ace_type {
+			continue
+		}
+		sid := (*windows.SID)(unsafe.Pointer(&hdr.sid_start))
+		entries = append(entries, helper_acl_entry{
+			trustee_sid: sid.String(),
+			access_mask: hdr.mask,
+			is_allow:    true,
+		})
+	}
+	return is_helper_dir_dacl_trusted(entries)
+}
+
+// copy_file_atomic 将源文件原子复制到目标路径。
+func copy_file_atomic(src_path, dst_path string) error {
+	src, err := os.Open(src_path)
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+
+	tmp_path := dst_path + ".tmp"
+	_ = os.Remove(tmp_path)
+	dst, err := os.OpenFile(tmp_path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0755)
+	if err != nil {
+		return err
+	}
+	_, copy_err := io.Copy(dst, src)
+	close_err := dst.Close()
+	if copy_err != nil {
+		_ = os.Remove(tmp_path)
+		return copy_err
+	}
+	if close_err != nil {
+		_ = os.Remove(tmp_path)
+		return close_err
+	}
+	_ = os.Remove(dst_path)
+	if err := os.Rename(tmp_path, dst_path); err != nil {
+		_ = os.Remove(tmp_path)
+		return err
+	}
+	return nil
+}
+
+// run_quick_login_helper_install_task_process 在一次 UAC 提权进程内完成：
+// 创建 %ProgramFiles%\DeepLegends\QuickLoginHelper\<ver>、显式设置管理员只写 ACL、
+// 复制 helper.exe、清理旧版本目录并注册计划任务。
+func run_quick_login_helper_install_task_process(task_name, source_exe, xml_path string) int {
+	if !strings.HasPrefix(task_name, ql_helper_task_name_prefix) || source_exe == "" || xml_path == "" {
+		return 2
+	}
+	pf, err := windows_program_files_dir()
+	if err != nil {
+		return 3
+	}
+	helper_root, err := quick_login_helper_root_dir(pf)
+	if err != nil {
+		return 3
+	}
+	target_exe, err := quick_login_helper_copy_path(pf, quick_login_helper_protocol_version)
+	if err != nil {
+		return 3
+	}
+	version_dir := filepath.Dir(target_exe)
+	if err := os.MkdirAll(version_dir, 0755); err != nil {
+		return 4
+	}
+	if err := set_admin_only_writable_acl(helper_root); err != nil {
+		return 5
+	}
+	if err := set_admin_only_writable_acl(version_dir); err != nil {
+		return 5
+	}
+	if err := copy_file_atomic(source_exe, target_exe); err != nil {
+		return 6
+	}
+	if err := set_admin_only_writable_acl(target_exe); err != nil {
+		return 7
+	}
+	// 删除旧协议版本子目录，仅保留当前协议版本目录。
+	cur_ver_name := strconv.Itoa(quick_login_helper_protocol_version)
+	if entries, read_err := os.ReadDir(helper_root); read_err == nil {
+		for _, entry := range entries {
+			if entry.Name() != cur_ver_name {
+				_ = os.RemoveAll(filepath.Join(helper_root, entry.Name()))
+			}
+		}
+	}
+
+	cmd := exec.Command(windows_schtasks_path(), "/Create", "/F", "/TN", task_name, "/XML", xml_path)
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_NO_WINDOW}
+	if err := cmd.Run(); err != nil {
+		return 8
+	}
+	return 0
+}
+
+// run_quick_login_helper_uninstall_task_process 在一次 UAC 提权进程内删除计划任务与管理员副本目录。
+func run_quick_login_helper_uninstall_task_process(task_name string) int {
+	if strings.HasPrefix(task_name, ql_helper_task_name_prefix) {
+		cmd := exec.Command(windows_schtasks_path(), "/Delete", "/F", "/TN", task_name)
+		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_NO_WINDOW}
+		_ = cmd.Run()
+	}
+	if pf, err := windows_program_files_dir(); err == nil {
+		if helper_root, root_err := quick_login_helper_root_dir(pf); root_err == nil {
+			_ = os.RemoveAll(helper_root)
+		}
 	}
 	return 0
 }
@@ -630,16 +922,18 @@ func write_current_user_restricted_file(target_path string, data []byte) error {
 	return nil
 }
 
-// windows_quick_login_task_backend 实现基于 schtasks.exe 的 Windows 计划任务管理。
+// windows_quick_login_task_backend 实现基于管理员副本目录与 schtasks.exe 的 Windows 计划任务管理。
 type windows_quick_login_task_backend struct{}
 
-func (b *windows_quick_login_task_backend) current_user_sid() (string, error) {
-	token := windows.GetCurrentProcessToken()
-	user, err := token.GetTokenUser()
-	if err != nil {
-		return "", err
+func windows_program_files_dir() (string, error) {
+	if pf := strings.TrimSpace(os.Getenv("ProgramFiles")); pf != "" {
+		return filepath.Clean(pf), nil
 	}
-	return user.User.Sid.String(), nil
+	return `C:\Program Files`, nil
+}
+
+func (b *windows_quick_login_task_backend) current_user_sid() (string, error) {
+	return query_current_user_sid()
 }
 
 func (b *windows_quick_login_task_backend) current_executable_path() (string, error) {
@@ -648,6 +942,18 @@ func (b *windows_quick_login_task_backend) current_executable_path() (string, er
 		return "", errors.New("cannot resolve current executable path")
 	}
 	return filepath.Clean(exe), nil
+}
+
+func (b *windows_quick_login_task_backend) program_files_dir() (string, error) {
+	return windows_program_files_dir()
+}
+
+func (b *windows_quick_login_task_backend) file_exists(path string) bool {
+	if strings.TrimSpace(path) == "" {
+		return false
+	}
+	_, err := os.Stat(path)
+	return err == nil
 }
 
 func windows_schtasks_path() string {
@@ -751,7 +1057,11 @@ func run_elevated_command_wait(ctx context.Context, exe_path string, args_str st
 	return false, 0, errors.New("WaitForMultipleObjects failed for schtasks")
 }
 
-func (b *windows_quick_login_task_backend) register_task_elevated(ctx context.Context, task_name string, xml_utf16_le []byte) (bool, error) {
+func (b *windows_quick_login_task_backend) install_helper_and_register_task(
+	ctx context.Context,
+	task_name, source_exe, _ string,
+	xml_utf16_le []byte,
+) (bool, error) {
 	tmp_file, err := os.CreateTemp("", "dl-ql-task-*.xml")
 	if err != nil {
 		return false, err
@@ -766,14 +1076,19 @@ func (b *windows_quick_login_task_backend) register_task_elevated(ctx context.Co
 		return false, err
 	}
 
-	args_str := fmt.Sprintf(`/Create /F /TN %s /XML %s`, windows.EscapeArg(task_name), windows.EscapeArg(tmp_path))
-	// 若当前进程已提权，直接执行 schtasks，不再弹 UAC。
 	if self_elev, ok := query_current_process_elevated(); ok && self_elev {
-		cmd := exec.CommandContext(ctx, windows_schtasks_path(), "/Create", "/F", "/TN", task_name, "/XML", tmp_path)
-		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_NO_WINDOW}
-		return false, cmd.Run()
+		if code := run_quick_login_helper_install_task_process(task_name, source_exe, tmp_path); code != 0 {
+			return false, fmt.Errorf("install helper task exited with code %d", code)
+		}
+		return false, nil
 	}
-	cancelled, code, run_err := run_elevated_command_wait(ctx, windows_schtasks_path(), args_str, ql_schtasks_elevated_timeout)
+	args_str := fmt.Sprintf(
+		`--quick-login-helper-install-task --quick-login-helper-task-name=%s --quick-login-helper-source=%s --quick-login-helper-xml=%s`,
+		windows.EscapeArg(task_name),
+		windows.EscapeArg(source_exe),
+		windows.EscapeArg(tmp_path),
+	)
+	cancelled, code, run_err := run_elevated_command_wait(ctx, source_exe, args_str, ql_schtasks_elevated_timeout)
 	if cancelled {
 		return true, nil
 	}
@@ -781,7 +1096,7 @@ func (b *windows_quick_login_task_backend) register_task_elevated(ctx context.Co
 		return false, run_err
 	}
 	if code != 0 {
-		return false, fmt.Errorf("schtasks create exited with code %d", code)
+		return false, fmt.Errorf("elevated helper task install exited with code %d", code)
 	}
 	return false, nil
 }
@@ -792,17 +1107,20 @@ func (b *windows_quick_login_task_backend) run_task(ctx context.Context, task_na
 	return cmd.Run()
 }
 
-func (b *windows_quick_login_task_backend) delete_task(ctx context.Context, task_name string) (bool, error) {
-	cmd := exec.CommandContext(ctx, windows_schtasks_path(), "/Delete", "/F", "/TN", task_name)
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_NO_WINDOW}
-	if err := cmd.Run(); err == nil {
+func (b *windows_quick_login_task_backend) delete_task_and_helper_dir(ctx context.Context, task_name, _ string) (bool, error) {
+	if self_elev, ok := query_current_process_elevated(); ok && self_elev {
+		_ = run_quick_login_helper_uninstall_task_process(task_name)
 		return false, nil
 	}
-	if self_elev, ok := query_current_process_elevated(); ok && self_elev {
-		return false, errors.New("schtasks delete failed while elevated")
+	self_exe, err := os.Executable()
+	if err != nil || strings.TrimSpace(self_exe) == "" {
+		return false, errors.New("cannot resolve executable for task uninstall")
 	}
-	args_str := fmt.Sprintf(`/Delete /F /TN %s`, windows.EscapeArg(task_name))
-	cancelled, code, run_err := run_elevated_command_wait(ctx, windows_schtasks_path(), args_str, ql_schtasks_elevated_timeout)
+	args_str := fmt.Sprintf(
+		`--quick-login-helper-uninstall-task --quick-login-helper-task-name=%s`,
+		windows.EscapeArg(task_name),
+	)
+	cancelled, code, run_err := run_elevated_command_wait(ctx, self_exe, args_str, ql_schtasks_elevated_timeout)
 	if cancelled {
 		return true, nil
 	}
@@ -810,7 +1128,7 @@ func (b *windows_quick_login_task_backend) delete_task(ctx context.Context, task
 		return false, run_err
 	}
 	if code != 0 {
-		return false, fmt.Errorf("schtasks delete exited with code %d", code)
+		return false, fmt.Errorf("elevated helper task uninstall exited with code %d", code)
 	}
 	return false, nil
 }

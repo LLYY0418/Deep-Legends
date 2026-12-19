@@ -461,6 +461,11 @@ func main() {
 	quick_login_helper_pipe := flag.String("quick-login-helper", "", "run elevated quick-login helper over named pipe and exit")
 	quick_login_helper_parent_pid := flag.Uint("quick-login-helper-parent-pid", 0, "expected parent process ID for quick-login helper")
 	quick_login_helper_task := flag.Bool("quick-login-helper-task", false, "run elevated quick-login helper launched by scheduled task and exit")
+	quick_login_helper_install_task := flag.Bool("quick-login-helper-install-task", false, "install admin helper copy and register scheduled task and exit")
+	quick_login_helper_uninstall_task := flag.Bool("quick-login-helper-uninstall-task", false, "delete scheduled task and admin helper copy and exit")
+	quick_login_helper_task_name := flag.String("quick-login-helper-task-name", "", "scheduled task name for helper install/uninstall")
+	quick_login_helper_source := flag.String("quick-login-helper-source", "", "source executable path for admin helper copy")
+	quick_login_helper_xml := flag.String("quick-login-helper-xml", "", "temporary task XML path for helper task registration")
 	flag.Parse()
 	// Execution-only warmup must precede every persistent/service initializer.
 	// --self-test below also validates user/provider state and is not read-only.
@@ -492,7 +497,17 @@ func main() {
 	if *mayhemRecognizerFlag {
 		os.Exit(runMayhemRecognizerProcess(os.Stdin, os.Stdout, nil))
 	}
-	// T01：提权快捷登录助手模式，不初始化存储、奖池或 HTTP 服务，仅经命名管道执行状态机后退出。
+	// T01：提权快捷登录助手与计划任务安装/卸载模式，不初始化存储、奖池或 HTTP 服务。
+	if *quick_login_helper_install_task {
+		os.Exit(run_quick_login_helper_install_task_process(
+			strings.TrimSpace(*quick_login_helper_task_name),
+			strings.TrimSpace(*quick_login_helper_source),
+			strings.TrimSpace(*quick_login_helper_xml),
+		))
+	}
+	if *quick_login_helper_uninstall_task {
+		os.Exit(run_quick_login_helper_uninstall_task_process(strings.TrimSpace(*quick_login_helper_task_name)))
+	}
 	if *quick_login_helper_task {
 		os.Exit(run_quick_login_helper_task_process())
 	}

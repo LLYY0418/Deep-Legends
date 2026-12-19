@@ -15,10 +15,16 @@ func Test_Uninstall_CleanupQuickLoginHelperTasks_BatchDeletesOnlyMatchingPrefix(
 		`"\SubFolder\DeepLegendsQuickLoginHelper-S-1-5-21-999","N/A","Ready"` + "\r\n"
 
 	var deleted_calls []string
-	deleted := cleanup_quick_login_helper_tasks_with(
+	var removed_dirs []string
+	deleted, removed_dir := cleanup_quick_login_helper_tasks_and_dir(
 		func() (string, error) { return csv_output, nil },
 		func(task_name string) error {
 			deleted_calls = append(deleted_calls, task_name)
+			return nil
+		},
+		`C:\Program Files`,
+		func(dir string) error {
+			removed_dirs = append(removed_dirs, dir)
 			return nil
 		},
 	)
@@ -32,5 +38,9 @@ func Test_Uninstall_CleanupQuickLoginHelperTasks_BatchDeletesOnlyMatchingPrefix(
 	}
 	if !reflect.DeepEqual(deleted, want) {
 		t.Fatalf("期望返回已删除列表 %v，实际 %v", want, deleted)
+	}
+	want_dir := `C:\Program Files\DeepLegends\QuickLoginHelper`
+	if removed_dir != want_dir || len(removed_dirs) != 1 || removed_dirs[0] != want_dir {
+		t.Fatalf("期望清理管理员副本目录 %q，实际 removed_dir=%q calls=%v", want_dir, removed_dir, removed_dirs)
 	}
 }

@@ -7,14 +7,22 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf16"
 )
 
 const (
+	// 提权助手协议版本：仅当管道协议、会话文件格式或命令行参数变化时递增。
+	// 主程序升级但协议版本不变时直接复用管理员目录中的已安装副本，无需再次 UAC。
+	quick_login_helper_protocol_version = 1
 	// 计划任务名前缀（卸载时按此前缀批量清理全部用户的同名任务）。
 	ql_helper_task_name_prefix = "DeepLegendsQuickLoginHelper-"
+	// 管理员目录中助手副本相对 %ProgramFiles% 的固定根目录。
+	ql_helper_program_files_subdir = `DeepLegends\QuickLoginHelper`
+	// 管理员目录中助手副本固定文件名。
+	ql_helper_copy_filename = "helper.exe"
 	// 计划任务动作固定参数（绝不含凭据或动态路径）。
 	ql_helper_task_arg = "--quick-login-helper-task"
 	// 会话文件名（存于 %LOCALAPPDATA%\LOLLootAssistant，仅含管道名与父 PID，不含凭据）。
@@ -26,7 +34,12 @@ const (
 	// 诊断字段 helper_launch 的合法枚举值。
 	ql_helper_launch_task  = "task"
 	ql_helper_launch_runas = "runas"
+	// 不可信目录拒绝原因常量。
+	ql_degrade_helper_untrusted_location = "helper_untrusted_location"
 )
+
+// 不可信目录错误（触发父进程回退 runas）。
+var err_helper_untrusted_location = errors.New(ql_degrade_helper_untrusted_location)
 
 // quick_login_helper_session_file 保存计划任务启动助手所需的一次性握手参数，绝不包含任何账号或密码。
 type quick_login_helper_session_file struct {
@@ -36,14 +49,149 @@ type quick_login_helper_session_file struct {
 	CreatedAt int64  `json:"created_at_unix_ms"`
 }
 
-// quick_login_task_backend 抽象 Windows 计划任务注册/查询/启动/删除能力，便于 macOS 离线全覆盖单测。
+// helper_acl_entry 描述单条目录 DACL 允许项，用于跨平台可单测的管理员写权限校验。
+type helper_acl_entry struct {
+	trustee_sid string
+	access_mask uint32
+	is_allow    bool
+}
+
+// Windows 文件/目录写与权限修改掩码位集合（任一位被非管理员持有均视为不可信目录）。
+const ql_acl_write_mask uint32 = 0x00000002 | // FILE_WRITE_DATA / FILE_ADD_FILE
+	0x00000004 | // FILE_APPEND_DATA / FILE_ADD_SUBDIRECTORY
+	0x00000010 | // FILE_WRITE_EA
+	0x00000040 | // FILE_DELETE_CHILD
+	0x00000100 | // FILE_WRITE_ATTRIBUTES
+	0x00010000 | // DELETE
+	0x00040000 | // WRITE_DAC
+	0x00080000 | // WRITE_OWNER
+	0x10000000 | // GENERIC_ALL
+	0x40000000 // GENERIC_WRITE
+
+// quick_login_task_backend 抽象 Windows 计划任务与管理员副本目录管理能力，便于 macOS 离线单测。
 type quick_login_task_backend interface {
 	current_user_sid() (string, error)
 	current_executable_path() (string, error)
+	program_files_dir() (string, error)
+	file_exists(path string) bool
 	query_task_xml(task_name string) (xml_text string, exists bool, err error)
-	register_task_elevated(ctx context.Context, task_name string, xml_utf16_le []byte) (cancelled bool, err error)
+	install_helper_and_register_task(ctx context.Context, task_name, source_exe, target_helper_exe string, xml_utf16_le []byte) (cancelled bool, err error)
 	run_task(ctx context.Context, task_name string) error
-	delete_task(ctx context.Context, task_name string) (cancelled bool, err error)
+	delete_task_and_helper_dir(ctx context.Context, task_name, helper_root_dir string) (cancelled bool, err error)
+}
+
+// quick_login_helper_root_dir 返回管理员只写根目录：%ProgramFiles%\DeepLegends\QuickLoginHelper。
+func quick_login_helper_root_dir(program_files string) (string, error) {
+	base := normalize_windows_path(program_files)
+	if base == "" {
+		return "", errors.New("ProgramFiles directory is empty")
+	}
+	return strings.TrimRight(base, `\`) + `\` + ql_helper_program_files_subdir, nil
+}
+
+// quick_login_helper_copy_path 返回指定协议版本的助手副本路径：%ProgramFiles%\DeepLegends\QuickLoginHelper\<ver>\helper.exe。
+func quick_login_helper_copy_path(program_files string, protocol_version int) (string, error) {
+	if protocol_version <= 0 {
+		return "", errors.New("invalid helper protocol version")
+	}
+	root, err := quick_login_helper_root_dir(program_files)
+	if err != nil {
+		return "", err
+	}
+	return root + `\` + strconv.Itoa(protocol_version) + `\` + ql_helper_copy_filename, nil
+}
+
+// normalize_windows_path 统一 Windows 风格反斜杠与首尾空白/引号。
+func normalize_windows_path(p string) string {
+	trimmed := strings.TrimSpace(strings.Trim(p, `"`))
+	if trimmed == "" {
+		return ""
+	}
+	cleaned := strings.ReplaceAll(trimmed, "/", `\`)
+	for strings.Contains(cleaned, `\\`) {
+		// 仅合并普通路径中重复的反斜杠（不破坏 UNC 或 \\.\pipe\，此处只用于普通本地文件路径）。
+		if strings.HasPrefix(cleaned, `\\`) {
+			rest := strings.ReplaceAll(cleaned[2:], `\\`, `\`)
+			cleaned = `\\` + rest
+			break
+		}
+		cleaned = strings.ReplaceAll(cleaned, `\\`, `\`)
+	}
+	if len(cleaned) > 3 {
+		cleaned = strings.TrimRight(cleaned, `\`)
+	}
+	return cleaned
+}
+
+// is_helper_dir_dacl_trusted 校验目录 DACL 是否严格仅允许系统/管理员/TrustedInstaller 写入；
+// 只要存在任意非管理员 SID 持有写/改/删权限或 DACL 为空，均判定为不可信。
+func is_helper_dir_dacl_trusted(aces []helper_acl_entry) bool {
+	if len(aces) == 0 {
+		return false
+	}
+	has_admin_or_system := false
+	for _, ace := range aces {
+		if !ace.is_allow {
+			continue
+		}
+		sid := strings.ToUpper(strings.TrimSpace(ace.trustee_sid))
+		is_trusted_writer := sid == "S-1-5-18" || // LOCAL_SYSTEM
+			sid == "S-1-5-32-544" || // BUILTIN\Administrators
+			sid == "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464" // TrustedInstaller
+		if is_trusted_writer {
+			has_admin_or_system = true
+			continue
+		}
+		if ace.access_mask&ql_acl_write_mask != 0 {
+			return false
+		}
+	}
+	return has_admin_or_system
+}
+
+// is_path_within_dir 判断 file_path 是否严格位于 base_dir 之下（防前缀误匹配与 .. 穿越）。
+func is_path_within_dir(file_path, base_dir string) bool {
+	fp := normalize_windows_path(file_path)
+	bd := normalize_windows_path(base_dir)
+	if fp == "" || bd == "" || strings.Contains(fp, "..") || strings.Contains(bd, "..") {
+		return false
+	}
+	prefix := strings.TrimRight(bd, `\`) + `\`
+	if len(fp) <= len(prefix) {
+		return false
+	}
+	return strings.EqualFold(fp[:len(prefix)], prefix)
+}
+
+// is_trusted_parent_executable 校验计划任务助手的父进程映像路径是否位于当前用户安装目录下，
+// 且父进程与助手为同一用户 SID（绝不要求父进程与管理员目录中的 helper.exe 同路径）。
+func is_trusted_parent_executable(parent_exe, parent_sid, helper_sid, local_app_data string, installed_dirs []string) bool {
+	if strings.TrimSpace(parent_sid) == "" || strings.TrimSpace(helper_sid) == "" {
+		return false
+	}
+	if !strings.EqualFold(strings.TrimSpace(parent_sid), strings.TrimSpace(helper_sid)) {
+		return false
+	}
+	norm_exe := normalize_windows_path(parent_exe)
+	if norm_exe == "" || !strings.HasSuffix(strings.ToLower(norm_exe), ".exe") {
+		return false
+	}
+
+	candidates := make([]string, 0, len(installed_dirs)+1)
+	for _, dir := range installed_dirs {
+		if norm_dir := normalize_windows_path(dir); norm_dir != "" {
+			candidates = append(candidates, norm_dir)
+		}
+	}
+	if lad := normalize_windows_path(local_app_data); lad != "" {
+		candidates = append(candidates, strings.TrimRight(lad, `\`)+`\Programs\Deep Legends`)
+	}
+	for _, dir := range candidates {
+		if is_path_within_dir(norm_exe, dir) {
+			return true
+		}
+	}
+	return false
 }
 
 // quick_login_task_name_for_sid 根据当前用户 SID 生成固定计划任务名。
@@ -65,14 +213,14 @@ func quick_login_task_name_for_sid(sid string) (string, error) {
 }
 
 // build_quick_login_task_xml 生成 Windows Task Scheduler 1.2 规范的任务 XML（UTF-16LE 带 BOM），
-// 严格设置 RunLevel=HighestAvailable、LogonType=InteractiveToken、仅当前用户 SID，动作不含任何凭据。
-func build_quick_login_task_xml(user_sid, exe_path string) ([]byte, string, error) {
+// 严格设置 RunLevel=HighestAvailable、LogonType=InteractiveToken、仅当前用户 SID，动作指向管理员副本且不含任何凭据。
+func build_quick_login_task_xml(user_sid, helper_copy_exe string) ([]byte, string, error) {
 	if _, err := quick_login_task_name_for_sid(user_sid); err != nil {
 		return nil, "", err
 	}
-	exe_clean := strings.TrimSpace(exe_path)
+	exe_clean := strings.TrimSpace(helper_copy_exe)
 	if exe_clean == "" {
-		return nil, "", errors.New("empty executable path")
+		return nil, "", errors.New("empty helper copy path")
 	}
 	escaped_sid := xml_escape_text(strings.TrimSpace(user_sid))
 	escaped_exe := xml_escape_text(exe_clean)
@@ -165,7 +313,6 @@ func decode_task_xml_bytes(raw []byte) string {
 // extract_task_xml_exec 解析任务 XML 的动作命令、参数与提权属性。
 func extract_task_xml_exec(xml_text string) (command, arguments, run_level, logon_type string, ok bool) {
 	cleaned := strings.TrimSpace(xml_text)
-	// Go encoding/xml 默认仅支持 UTF-8 声明，解析前剥离 encoding="UTF-16" 声明。
 	cleaned = strings.Replace(cleaned, `encoding="UTF-16"`, `encoding="UTF-8"`, 1)
 	cleaned = strings.Replace(cleaned, `encoding="utf-16"`, `encoding="UTF-8"`, 1)
 	var parsed parsed_quick_login_task_xml
@@ -186,23 +333,21 @@ func extract_task_xml_exec(xml_text string) (command, arguments, run_level, logo
 
 // same_executable_path 忽略大小写和冗余分隔符比对两个可执行文件路径是否指向同一文件。
 func same_executable_path(a, b string) bool {
-	ca := strings.TrimSpace(strings.Trim(a, `"`))
-	cb := strings.TrimSpace(strings.Trim(b, `"`))
-	if ca == "" || cb == "" {
+	na := normalize_windows_path(a)
+	nb := normalize_windows_path(b)
+	if na == "" || nb == "" {
 		return false
 	}
-	na := strings.ReplaceAll(filepath.Clean(ca), "/", `\`)
-	nb := strings.ReplaceAll(filepath.Clean(cb), "/", `\`)
 	return strings.EqualFold(na, nb)
 }
 
-// task_matches_current_exe 判断已注册计划任务的动作路径、参数与提权配置是否与当前程序一致。
-func task_matches_current_exe(xml_text, current_exe string) bool {
+// task_matches_helper_copy 判断已注册计划任务的动作路径是否精确指向当前协议版本的管理员目录副本。
+func task_matches_helper_copy(xml_text, expected_helper_exe string) bool {
 	cmd, args, run_level, logon_type, ok := extract_task_xml_exec(xml_text)
 	if !ok {
 		return false
 	}
-	if !same_executable_path(cmd, current_exe) {
+	if !same_executable_path(cmd, expected_helper_exe) {
 		return false
 	}
 	if args != ql_helper_task_arg {
@@ -217,9 +362,13 @@ func task_matches_current_exe(xml_text, current_exe string) bool {
 	return true
 }
 
-// ensure_quick_login_helper_task 确保当前用户的提权计划任务已存在且动作路径指向当前 exe；
-// 若任务不存在或升级后 exe 路径发生变化，触发一次 runas 重新注册。
-func ensure_quick_login_helper_task(ctx context.Context, backend quick_login_task_backend) (task_name string, registered_now bool, cancelled bool, err error) {
+// ensure_quick_login_helper_task_for_version 确保当前用户的提权计划任务已存在、指向指定协议版本的
+// 管理员只写副本路径且副本文件存在；仅在任务缺失、副本缺失或协议版本变更时才经一次 runas 重新复制并注册。
+func ensure_quick_login_helper_task_for_version(
+	ctx context.Context,
+	backend quick_login_task_backend,
+	protocol_version int,
+) (task_name string, registered_now bool, cancelled bool, err error) {
 	if backend == nil {
 		return "", false, false, errors.New("task backend unavailable")
 	}
@@ -231,21 +380,29 @@ func ensure_quick_login_helper_task(ctx context.Context, backend quick_login_tas
 	if err != nil {
 		return "", false, false, err
 	}
-	exe_path, err := backend.current_executable_path()
+	program_files, err := backend.program_files_dir()
+	if err != nil {
+		return "", false, false, err
+	}
+	expected_helper_exe, err := quick_login_helper_copy_path(program_files, protocol_version)
 	if err != nil {
 		return "", false, false, err
 	}
 
 	existing_xml, exists, q_err := backend.query_task_xml(task_name)
-	if q_err == nil && exists && task_matches_current_exe(existing_xml, exe_path) {
+	if q_err == nil && exists && backend.file_exists(expected_helper_exe) && task_matches_helper_copy(existing_xml, expected_helper_exe) {
 		return task_name, false, false, nil
 	}
 
-	xml_bytes, _, err := build_quick_login_task_xml(sid, exe_path)
+	source_exe, err := backend.current_executable_path()
 	if err != nil {
 		return "", false, false, err
 	}
-	cancelled, reg_err := backend.register_task_elevated(ctx, task_name, xml_bytes)
+	xml_bytes, _, err := build_quick_login_task_xml(sid, expected_helper_exe)
+	if err != nil {
+		return "", false, false, err
+	}
+	cancelled, reg_err := backend.install_helper_and_register_task(ctx, task_name, source_exe, expected_helper_exe, xml_bytes)
 	if cancelled {
 		return task_name, false, true, nil
 	}
@@ -255,7 +412,12 @@ func ensure_quick_login_helper_task(ctx context.Context, backend quick_login_tas
 	return task_name, true, false, nil
 }
 
-// delete_quick_login_helper_task 删除当前用户的快捷登录提权计划任务（若不存在则视为成功）。
+// ensure_quick_login_helper_task 使用当前 quick_login_helper_protocol_version 确保计划任务与管理员副本就绪。
+func ensure_quick_login_helper_task(ctx context.Context, backend quick_login_task_backend) (task_name string, registered_now bool, cancelled bool, err error) {
+	return ensure_quick_login_helper_task_for_version(ctx, backend, quick_login_helper_protocol_version)
+}
+
+// delete_quick_login_helper_task 删除当前用户的快捷登录计划任务并清理管理员副本目录（若均不存在则直接返回）。
 func delete_quick_login_helper_task(ctx context.Context, backend quick_login_task_backend) (cancelled bool, err error) {
 	if backend == nil {
 		return false, nil
@@ -268,11 +430,16 @@ func delete_quick_login_helper_task(ctx context.Context, backend quick_login_tas
 	if err != nil {
 		return false, err
 	}
+	helper_root := ""
+	if pf, pf_err := backend.program_files_dir(); pf_err == nil {
+		helper_root, _ = quick_login_helper_root_dir(pf)
+	}
 	_, exists, q_err := backend.query_task_xml(task_name)
-	if q_err == nil && !exists {
+	root_exists := helper_root != "" && backend.file_exists(helper_root)
+	if q_err == nil && !exists && !root_exists {
 		return false, nil
 	}
-	return backend.delete_task(ctx, task_name)
+	return backend.delete_task_and_helper_dir(ctx, task_name, helper_root)
 }
 
 // quick_login_helper_session_path 返回本程序在 %LOCALAPPDATA% 下的会话文件路径。
@@ -340,10 +507,10 @@ func read_and_consume_helper_session_file(session_path string, now time.Time) (q
 	return sess, nil
 }
 
-// run_helper_with_task_fallback 按 D4 策略启动提权助手：
-// 1. 优先确保计划任务存在且路径匹配，随后通过计划任务免重复 UAC 启动；
-// 2. 若注册任务时用户拒绝 UAC（1223），直接静默取消不再重复弹框；
-// 3. 若计划任务注册失败、启动失败或未能连入管道，自动退回原 runas 方案。
+// run_helper_with_task_fallback 按 D4 安全加固策略启动提权助手：
+// 1. 优先确保计划任务存在且指向当前协议版本的管理员目录副本，随后经计划任务免 UAC 启动；
+// 2. 若安装副本/注册任务时用户拒绝 UAC（1223），直接静默取消不再重复弹框；
+// 3. 若计划任务安装失败、启动失败、助手回报 helper_untrusted_location 或未能连入管道，自动退回 runas 方案。
 func run_helper_with_task_fallback(
 	ctx context.Context,
 	backend quick_login_task_backend,
@@ -360,7 +527,6 @@ func run_helper_with_task_fallback(
 			if task_err == nil {
 				return ql_helper_launch_task, false, st, nil
 			}
-			// 若在任务执行期间主程序已主动取消，不再回退弹 UAC。
 			if ctx.Err() != nil {
 				return ql_helper_launch_task, false, st, ctx.Err()
 			}
