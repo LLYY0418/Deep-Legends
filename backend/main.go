@@ -458,6 +458,8 @@ func main() {
 	listenAddress := flag.String("listen", "127.0.0.1:0", "loopback address for the local UI")
 	listenFallback := flag.Bool("listen-fallback", false, "use a random loopback port when the --listen port is busy")
 	encryptRiotKeyFlag := flag.String("encrypt-riot-key", "", "encrypt a Riot API key for embedding in riot_api.go and exit")
+	quick_login_helper_pipe := flag.String("quick-login-helper", "", "run elevated quick-login helper over named pipe and exit")
+	quick_login_helper_parent_pid := flag.Uint("quick-login-helper-parent-pid", 0, "expected parent process ID for quick-login helper")
 	flag.Parse()
 	// Execution-only warmup must precede every persistent/service initializer.
 	// --self-test below also validates user/provider state and is not read-only.
@@ -488,6 +490,10 @@ func main() {
 	// R325 W3 T11：复用主二进制入口进入隔离识别子进程模式，不初始化存储/奖池/HTTP 服务。
 	if *mayhemRecognizerFlag {
 		os.Exit(runMayhemRecognizerProcess(os.Stdin, os.Stdout, nil))
+	}
+	// T01：提权快捷登录助手模式，不初始化存储、奖池或 HTTP 服务，仅经命名管道执行状态机后退出。
+	if pipe_name := strings.TrimSpace(*quick_login_helper_pipe); pipe_name != "" {
+		os.Exit(run_quick_login_helper_process(pipe_name, uint32(*quick_login_helper_parent_pid)))
 	}
 	poolBytes, err := embedded.ReadFile("data/reroll_pool_14_5.json")
 	if err != nil {

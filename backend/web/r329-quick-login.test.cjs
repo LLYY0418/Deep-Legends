@@ -314,3 +314,44 @@ test("R329 T58 并发 open_config_dialog() 在异步请求乱序/重叠返回时
     h.dom.window.close();
   }
 });
+
+test("T01 静默取消终态（UAC 被拒/登录器退出）不渲染提示条且不弹 toast", async () => {
+  let poll_count = 0;
+  let toast_calls = 0;
+  const h = create_quick_login_dom(async (url) => {
+    if (url === "/api/quick-login/start") {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          run_id: 9,
+          active: false,
+          finished: true,
+          success: false,
+          stage: "cancelled_silent",
+          message: "",
+          needs_user_action: false,
+          can_cancel: false,
+        }),
+      };
+    }
+    if (url === "/api/quick-login/status") {
+      poll_count += 1;
+      return { ok: true, status: 200, json: async () => ({ active: false, stage: "idle" }) };
+    }
+    return { ok: true, status: 200, json: async () => ({}) };
+  });
+  h.w.showToast = () => { toast_calls += 1; };
+  try {
+    h.d.getElementById("client-launchpad").hidden = false;
+    const st = await h.w.deepLegendsQuickLogin.start_quick_login();
+    assert.equal(st.stage, "cancelled_silent");
+    assert.equal(h.d.getElementById("quick_login_banner"), null, "静默终态不得展示状态条或文案");
+    assert.equal(toast_calls, 0, "静默终态不得弹出 toast");
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(poll_count, 0, "静默终态不得继续轮询状态");
+  } finally {
+    h.w.deepLegendsQuickLogin.stop_status_polling();
+    h.dom.window.close();
+  }
+});

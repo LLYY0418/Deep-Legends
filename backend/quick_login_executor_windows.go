@@ -193,6 +193,44 @@ func (p *windows_quick_login_platform) is_pc_qq_running() bool {
 	return ok
 }
 
+func (p *windows_quick_login_platform) is_self_elevated() (bool, bool) {
+	return query_current_process_elevated()
+}
+
+// is_tcls_process_alive 检测国服登录器或其更新程序进程是否仍在运行。
+func (p *windows_quick_login_platform) is_tcls_process_alive() (bool, bool) {
+	main_pids, popup_pids := p.collect_tcls_process_ids()
+	if len(main_pids) > 0 || len(popup_pids) > 0 {
+		return true, true
+	}
+	snapshot, err := syscall.CreateToolhelp32Snapshot(syscall.TH32CS_SNAPPROCESS, 0)
+	if err != nil {
+		return false, false
+	}
+	defer syscall.CloseHandle(snapshot)
+
+	entry := syscall.ProcessEntry32{Size: uint32(unsafe.Sizeof(syscall.ProcessEntry32{}))}
+	if syscall.Process32First(snapshot, &entry) != nil {
+		return false, false
+	}
+	for {
+		exe_name := strings.ToLower(syscall.UTF16ToString(entry.ExeFile[:]))
+		switch exe_name {
+		case "liveupdate.exe", "tcls_core.exe", "teniodl.exe", "tenio_dl.exe", "lolpatcher.exe":
+			return true, true
+		case "patcher.exe", "crossproxy.exe":
+			raw_img := strings.ToLower(filepath.Clean(windowsProcessImagePath(entry.ProcessID)))
+			if strings.Contains(raw_img, `\tcls\`) || strings.Contains(raw_img, `\launcher\`) || strings.Contains(raw_img, `英雄联盟`) || strings.Contains(raw_img, `league of legends`) {
+				return true, true
+			}
+		}
+		if syscall.Process32Next(snapshot, &entry) != nil {
+			break
+		}
+	}
+	return false, true
+}
+
 func (p *windows_quick_login_platform) notify_refresh() {
 	if p.owner != nil {
 		p.owner.requestRefresh()

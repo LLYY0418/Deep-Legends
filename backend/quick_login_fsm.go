@@ -28,6 +28,7 @@ const (
 	ql_stage_waiting_league      = "waiting_league"
 	ql_stage_done                = "done"
 	ql_stage_cancelled           = "cancelled"
+	ql_stage_cancelled_silent    = "cancelled_silent"
 	ql_stage_failed_auth         = "failed_auth"
 	ql_stage_degraded_manual     = "degraded_manual"
 	ql_stage_failed              = "failed"
@@ -74,6 +75,8 @@ type quick_login_window_info struct {
 type quick_login_platform interface {
 	platform_supported() bool
 	ocr_available() bool
+	is_self_elevated() (bool, bool)
+	is_tcls_process_alive() (bool, bool)
 	launch_tcls(ctx context.Context) (launch_source string, cancelled bool, err error)
 	is_league_running() bool
 	is_pc_qq_running() bool
@@ -94,6 +97,7 @@ type quick_login_timeouts struct {
 	action_settle         time.Duration
 	password_verify_wait  time.Duration
 	launch_window_timeout time.Duration
+	launcher_appear_grace time.Duration
 	step_timeout          time.Duration
 	pc_qq_timeout         time.Duration
 	pause_timeout         time.Duration
@@ -105,7 +109,8 @@ func default_quick_login_timeouts() quick_login_timeouts {
 		poll_interval:         280 * time.Millisecond,
 		action_settle:         320 * time.Millisecond,
 		password_verify_wait:  180 * time.Millisecond,
-		launch_window_timeout: 20 * time.Second,
+		launch_window_timeout: 15 * time.Minute,
+		launcher_appear_grace: 5 * time.Second,
 		step_timeout:          10 * time.Second,
 		pc_qq_timeout:         2500 * time.Millisecond,
 		pause_timeout:         180 * time.Second,
@@ -136,8 +141,8 @@ type quick_login_fsm struct {
 	timeouts      quick_login_timeouts
 	now           func() time.Time
 	wait_fn       func(context.Context, time.Duration) bool
-	on_status     func(quick_login_status)
-	on_diag       func(map[string]any)
+	reporter      quick_login_stage_reporter
+	in_helper     bool
 
 	mu              sync.Mutex
 	started_at      time.Time
@@ -169,8 +174,10 @@ func new_quick_login_fsm(
 		target_server: target_server,
 		timeouts:      timeouts,
 		now:           now,
-		on_status:     on_status,
-		on_diag:       on_diag,
+		reporter: func_quick_login_reporter{
+			on_status: on_status,
+			on_diag:   on_diag,
+		},
 		started_at:    t0,
 		stage_started: t0,
 		status: quick_login_status{
@@ -181,6 +188,28 @@ func new_quick_login_fsm(
 			CanCancel:      true,
 			TargetServerID: target_server.ID,
 		},
+	}
+}
+
+// set_reporter 注入自定义阶段与诊断上报器（供提权助手模式经命名管道回传使用）。
+func (f *quick_login_fsm) set_reporter(reporter quick_login_stage_reporter) {
+	f.mu.Lock()
+	f.reporter = reporter
+	f.mu.Unlock()
+}
+
+// apply_remote_status 将提权助手回传的阶段快照同步至主程序状态机并通知上报器。
+func (f *quick_login_fsm) apply_remote_status(st quick_login_status) {
+	st.RunID = f.run_id
+	if st.TargetServerID == "" {
+		st.TargetServerID = f.target_server.ID
+	}
+	f.mu.Lock()
+	f.status = st
+	rep := f.reporter
+	f.mu.Unlock()
+	if rep != nil {
+		rep.report_stage(st)
 	}
 }
 
@@ -245,10 +274,11 @@ func (f *quick_login_fsm) set_stage(stage, message, degraded_reason string, need
 	f.status = next
 	win := f.last_win
 	launch_src := f.launch_source
+	rep := f.reporter
 	f.mu.Unlock()
 
-	if f.on_status != nil {
-		f.on_status(next)
+	if rep != nil {
+		rep.report_stage(next)
 	}
 	if prev_stage != stage || finished {
 		f.emit_diag(stage, degraded_reason, prev_stage, prev_stage_ms, next.ElapsedMs, win, launch_src)
@@ -256,8 +286,18 @@ func (f *quick_login_fsm) set_stage(stage, message, degraded_reason string, need
 }
 
 func (f *quick_login_fsm) emit_diag(stage, degraded_reason, prev_stage string, prev_stage_ms, total_ms int64, win quick_login_window_info, launch_src string) {
-	if f.on_diag == nil {
+	f.mu.Lock()
+	rep := f.reporter
+	in_helper := f.in_helper
+	f.mu.Unlock()
+	if rep == nil {
 		return
+	}
+	elevated := win.self_elevated
+	if !win.elevation_known && f.platform != nil {
+		if self_elev, ok := f.platform.is_self_elevated(); ok {
+			elevated = self_elev
+		}
 	}
 	// 严格仅写入非敏感枚举、尺寸、DPI、权限与耗时字段，绝不写入任何账号/密码/昵称/截屏内容。
 	ev := map[string]any{
@@ -268,6 +308,8 @@ func (f *quick_login_fsm) emit_diag(stage, degraded_reason, prev_stage string, p
 		"elapsed_ms":        total_ms,
 		"server_id":         f.target_server.ID,
 		"degraded_reason":   degraded_reason,
+		"helper":            in_helper,
+		"elevated":          elevated,
 		"window_w":          win.client_rect.w,
 		"window_h":          win.client_rect.h,
 		"dpi":               win.dpi,
@@ -283,7 +325,7 @@ func (f *quick_login_fsm) emit_diag(stage, degraded_reason, prev_stage string, p
 	if launch_src != "" {
 		ev["launch_source"] = launch_src
 	}
-	f.on_diag(ev)
+	rep.report_diag(ev)
 }
 
 func (f *quick_login_fsm) snapshot() quick_login_status {
@@ -294,6 +336,79 @@ func (f *quick_login_fsm) snapshot() quick_login_status {
 		st.ElapsedMs = f.current_time().Sub(f.started_at).Milliseconds()
 	}
 	return st
+}
+
+// set_silent_cancelled 进入静默终态（用于 UAC 1223 拒绝或登录器进程全部退出），前端恢复未登录状态不弹提示。
+func (f *quick_login_fsm) set_silent_cancelled() quick_login_status {
+	f.set_stage(ql_stage_cancelled_silent, "", ql_degrade_none, false, false, true, false)
+	return f.snapshot()
+}
+
+// should_use_elevated_helper 判断当前是否应通过提权助手执行快捷登录：
+// 1. 已在助手内、平台不支持提权助手或本程序已提权时，维持进程内流程；
+// 2. 本程序未提权时：若登录器已运行且确认未提权，维持进程内流程；
+//    否则（登录器未运行，或登录器已提权，或无法确认目标未提权）一律走提权助手，用户只需确认一次 UAC。
+func (f *quick_login_fsm) should_use_elevated_helper(existing quick_login_window_info) (quick_login_helper_capable, bool) {
+	if f.in_helper || f.platform == nil {
+		return nil, false
+	}
+	helper_cap, ok := f.platform.(quick_login_helper_capable)
+	if !ok || !helper_cap.can_run_elevated_helper() {
+		return nil, false
+	}
+	self_elev, self_known := f.platform.is_self_elevated()
+	if !self_known || self_elev {
+		return nil, false
+	}
+	if existing.found && existing.elevation_known && !existing.target_elevated {
+		return nil, false
+	}
+	return helper_cap, true
+}
+
+// run_via_elevated_helper 委托提权助手进程运行完整状态机，并将助手回传的阶段和诊断透明同步到主程序。
+func (f *quick_login_fsm) run_via_elevated_helper(ctx context.Context, helper_cap quick_login_helper_capable, secret *quick_login_secret_bytes) quick_login_status {
+	f.set_stage(ql_stage_launching, "正在启动国服客户端…", ql_degrade_none, false, true, false, false)
+	bridge := func_quick_login_reporter{
+		on_status: func(st quick_login_status) {
+			f.apply_remote_status(st)
+		},
+		on_diag: func(ev map[string]any) {
+			f.mu.Lock()
+			rep := f.reporter
+			f.mu.Unlock()
+			if rep != nil {
+				rep.report_diag(ev)
+			}
+		},
+	}
+	cancelled, final_status, err := helper_cap.run_elevated_helper(ctx, f.run_id, f.target_server, secret, f.timeouts, bridge)
+	if ctx.Err() != nil {
+		f.set_stage(ql_stage_cancelled, "已取消快捷登录", ql_degrade_none, false, false, true, false)
+		return f.snapshot()
+	}
+	if cancelled {
+		return f.set_silent_cancelled()
+	}
+	if err != nil {
+		if f.platform.is_league_running() {
+			f.platform.notify_refresh()
+			f.set_stage(ql_stage_done, "已进入游戏大厅", ql_degrade_none, false, false, true, true)
+			return f.snapshot()
+		}
+		f.set_stage(ql_stage_failed, "启动提权助手失败，请手动打开客户端", ql_degrade_none, false, false, true, false)
+		return f.snapshot()
+	}
+	if final_status.Finished {
+		f.apply_remote_status(final_status)
+		return f.snapshot()
+	}
+	if f.platform.is_league_running() {
+		f.platform.notify_refresh()
+		f.set_stage(ql_stage_done, "已进入游戏大厅", ql_degrade_none, false, false, true, true)
+		return f.snapshot()
+	}
+	return f.set_silent_cancelled()
 }
 
 // run 执行完整快捷登录状态机；传入的 secret 会在函数退出时（无论成功、降级或取消）立刻清零。
@@ -311,8 +426,13 @@ func (f *quick_login_fsm) run(ctx context.Context, secret *quick_login_secret_by
 		return f.snapshot()
 	}
 
-	// 1. 若登录器尚未打开则拉起 TCLS；已打开则直接复用到后续步骤。
+	// 1. 探测现有 TCLS 窗口；若当前未提权且需要提权助手，直接委托提权助手执行全流程（只弹一次 UAC）。
 	existing := f.platform.probe_tcls_window()
+	if helper_cap, use_helper := f.should_use_elevated_helper(existing); use_helper {
+		return f.run_via_elevated_helper(ctx, helper_cap, secret)
+	}
+
+	// 若登录器尚未打开则拉起 TCLS；已打开则直接复用到后续步骤。
 	if !existing.found {
 		f.set_stage(ql_stage_launching, "正在启动国服客户端…", ql_degrade_none, false, true, false, false)
 		launch_src, cancelled, err := f.platform.launch_tcls(ctx)
@@ -324,8 +444,8 @@ func (f *quick_login_fsm) run(ctx context.Context, secret *quick_login_secret_by
 			return f.snapshot()
 		}
 		if cancelled {
-			f.set_stage(ql_stage_cancelled, "已取消启动登录器", ql_degrade_none, false, false, true, false)
-			return f.snapshot()
+			// UAC 被拒（1223）静默恢复为未登录状态，不弹任何提示。
+			return f.set_silent_cancelled()
 		}
 		if err != nil {
 			f.set_stage(ql_stage_failed, err.Error(), ql_degrade_none, false, false, true, false)
@@ -334,14 +454,20 @@ func (f *quick_login_fsm) run(ctx context.Context, secret *quick_login_secret_by
 	}
 
 	// 2. 等待 TCLS 窗口出现并进行 UIPI 权限自检。
-	f.set_stage(ql_stage_waiting_window, "正在等待登录器窗口…", ql_degrade_none, false, true, false, false)
+	f.set_stage(ql_stage_waiting_window, "等待登录器就绪…", ql_degrade_none, false, true, false, false)
 	win, ok := f.wait_for_tcls_window(ctx)
 	if !ok {
 		return f.snapshot()
 	}
 
-	// UIPI 自检：目标进程已提权而本软件未提权时，绝不发送任何键鼠输入，降级为只读等待用户手动登录。
+	// UIPI 自检：目标进程已提权而本软件未提权时，优先尝试提权助手；用户拒绝则静默结束，
+	// 不支持助手时维持原有只读降级等待。
 	if win.elevation_known && win.target_elevated && !win.self_elevated {
+		if !f.in_helper {
+			if helper_cap, can_help := f.platform.(quick_login_helper_capable); can_help && helper_cap.can_run_elevated_helper() {
+				return f.run_via_elevated_helper(ctx, helper_cap, secret)
+			}
+		}
 		f.set_stage(ql_stage_degraded_uipi, "登录器以管理员权限运行，请在登录器窗口手动完成登录", ql_degrade_uipi_mismatch, true, true, false, false)
 		return f.wait_until_league_or_cancel(ctx, ql_degrade_uipi_mismatch)
 	}
@@ -373,7 +499,15 @@ func (f *quick_login_fsm) run(ctx context.Context, secret *quick_login_secret_by
 }
 
 func (f *quick_login_fsm) wait_for_tcls_window(ctx context.Context) (quick_login_window_info, bool) {
-	deadline := f.current_time().Add(f.timeouts.launch_window_timeout)
+	now := f.current_time()
+	deadline := now.Add(f.timeouts.launch_window_timeout)
+	grace := f.timeouts.launcher_appear_grace
+	if grace <= 0 {
+		grace = 5 * time.Second
+	}
+	grace_deadline := now.Add(grace)
+	saw_launcher_process := false
+
 	for {
 		if ctx.Err() != nil {
 			f.set_stage(ql_stage_cancelled, "已取消快捷登录", ql_degrade_none, false, false, true, false)
@@ -390,6 +524,19 @@ func (f *quick_login_fsm) wait_for_tcls_window(ctx context.Context) (quick_login
 			f.last_win = win
 			f.mu.Unlock()
 			return win, true
+		}
+		if alive, known := f.platform.is_tcls_process_alive(); known {
+			if alive {
+				saw_launcher_process = true
+			} else if saw_launcher_process || !f.current_time().Before(grace_deadline) {
+				if f.platform.is_league_running() {
+					f.platform.notify_refresh()
+					f.set_stage(ql_stage_done, "已进入游戏大厅", ql_degrade_none, false, false, true, true)
+					return quick_login_window_info{}, false
+				}
+				f.set_silent_cancelled()
+				return quick_login_window_info{}, false
+			}
 		}
 		if !f.current_time().Before(deadline) {
 			f.set_stage(ql_stage_degraded_manual, "未检测到登录器窗口，请手动完成登录", ql_degrade_window_timeout, true, false, true, false)
@@ -478,7 +625,10 @@ func (f *quick_login_fsm) fail_focus_lost() {
 
 // run_login_phase 执行登录器首页选 QQ 登录、PC QQ 免密优先尝试、账密填写与验证码/手 Q 暂停自动续跑。
 func (f *quick_login_fsm) run_login_phase(ctx context.Context, secret *quick_login_secret_bytes, win quick_login_window_info) (quick_login_window_info, bool) {
-	step_deadline := f.current_time().Add(f.timeouts.step_timeout)
+	now := f.current_time()
+	step_deadline := now.Add(f.timeouts.step_timeout)
+	ready_deadline := now.Add(f.timeouts.launch_window_timeout)
+	seen_login_ui := false
 	qq_clicked := false
 	pc_qq_tried := false
 	credentials_submitted := false
@@ -496,10 +646,49 @@ func (f *quick_login_fsm) run_login_phase(ctx context.Context, secret *quick_log
 			return win, false
 		}
 
-		var win_alive bool
-		win, win_alive = f.refresh_tcls_window_or_exit(win)
-		if !win_alive {
-			return win, false
+		if !seen_login_ui && !qq_clicked && !credentials_submitted && !in_pause {
+			cur_win := f.platform.probe_tcls_window()
+			if !cur_win.found {
+				if f.platform.is_league_running() {
+					f.platform.notify_refresh()
+					f.set_stage(ql_stage_done, "已进入游戏大厅", ql_degrade_none, false, false, true, true)
+					return cur_win, false
+				}
+				if alive, known := f.platform.is_tcls_process_alive(); known {
+					if !alive {
+						f.set_silent_cancelled()
+						return cur_win, false
+					}
+					// 登录器或更新程序仍存活（例如更新完毕重启主窗），持续等待最长 ready_deadline。
+					if !f.current_time().Before(ready_deadline) {
+						f.set_stage(ql_stage_degraded_manual, "未检测到登录器窗口，请手动完成登录", ql_degrade_window_timeout, true, false, true, false)
+						return cur_win, false
+					}
+					if f.snapshot().Stage != ql_stage_waiting_window {
+						f.set_stage(ql_stage_waiting_window, "等待登录器就绪…", ql_degrade_none, false, true, false, false)
+					}
+					step_deadline = f.current_time().Add(f.timeouts.step_timeout)
+					if !f.wait_step(ctx, f.timeouts.poll_interval) {
+						f.set_stage(ql_stage_cancelled, "已取消快捷登录", ql_degrade_none, false, false, true, false)
+						return cur_win, false
+					}
+					continue
+				}
+				f.set_stage(ql_stage_degraded_manual, "登录器窗口已关闭", ql_degrade_window_closed, false, false, true, false)
+				return cur_win, false
+			}
+			if cur_win.client_rect.valid() {
+				f.mu.Lock()
+				f.last_win = cur_win
+				f.mu.Unlock()
+				win = cur_win
+			}
+		} else {
+			var win_alive bool
+			win, win_alive = f.refresh_tcls_window_or_exit(win)
+			if !win_alive {
+				return win, false
+			}
 		}
 
 		// 若尚未处于人工暂停态且窗口最小化或不在前台，尝试置顶以便截屏识别
@@ -509,6 +698,19 @@ func (f *quick_login_fsm) run_login_phase(ctx context.Context, secret *quick_log
 
 		frame, cap_ok := f.platform.capture_tcls_client(win)
 		if !cap_ok || !frame.valid() {
+			if !seen_login_ui && !qq_clicked && !credentials_submitted && !in_pause {
+				if alive, known := f.platform.is_tcls_process_alive(); known && alive && f.current_time().Before(ready_deadline) {
+					if f.snapshot().Stage != ql_stage_waiting_window {
+						f.set_stage(ql_stage_waiting_window, "等待登录器就绪…", ql_degrade_none, false, true, false, false)
+					}
+					step_deadline = f.current_time().Add(f.timeouts.step_timeout)
+					if !f.wait_step(ctx, f.timeouts.poll_interval) {
+						f.set_stage(ql_stage_cancelled, "已取消快捷登录", ql_degrade_none, false, false, true, false)
+						return win, false
+					}
+					continue
+				}
+			}
 			if !f.current_time().Before(step_deadline) && !in_pause {
 				f.platform.focus_tcls_window(win.hwnd)
 				f.set_stage(ql_stage_degraded_manual, "无法读取登录器画面，请手动完成登录", ql_degrade_capture_failed, true, false, true, false)
@@ -522,6 +724,29 @@ func (f *quick_login_fsm) run_login_phase(ctx context.Context, secret *quick_log
 		}
 
 		kind, _, words := f.inspect_login_screen(ctx, win, frame)
+		if kind != screen_unknown {
+			seen_login_ui = true
+		} else if !seen_login_ui && !qq_clicked && !credentials_submitted && !in_pause {
+			// 登录器窗口已出但画面尚未进入登录页（如正在下载更新/校验资源），持续等待不计入 step_timeout。
+			if alive, known := f.platform.is_tcls_process_alive(); !known || alive {
+				if !f.current_time().Before(ready_deadline) {
+					f.platform.focus_tcls_window(win.hwnd)
+					f.set_stage(ql_stage_degraded_manual, "未检测到登录界面，请手动完成登录", ql_degrade_window_timeout, true, false, true, false)
+					return win, false
+				}
+				if f.snapshot().Stage != ql_stage_waiting_window {
+					f.set_stage(ql_stage_waiting_window, "等待登录器就绪…", ql_degrade_none, false, true, false, false)
+				}
+				step_deadline = f.current_time().Add(f.timeouts.step_timeout)
+				if !f.wait_step(ctx, f.timeouts.poll_interval) {
+					f.set_stage(ql_stage_cancelled, "已取消快捷登录", ql_degrade_none, false, false, true, false)
+					return win, false
+				}
+				continue
+			}
+			f.set_silent_cancelled()
+			return win, false
+		}
 
 		switch kind {
 		case screen_server_select:
