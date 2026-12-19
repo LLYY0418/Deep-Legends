@@ -1562,12 +1562,21 @@ func TestR327T29OCRMatch1028NoFalsePositiveCacheAndBinarization(t *testing.T) {
 	}
 
 	// 不引入新误识：不同名相近词（侵蚀 vs 侵害、快步 vs 快跑）、错 1 无关字、单字、乱码均不得误识！
-	slot0View := r327BuildCardsPanelFrame(rect, MayhemRaritySilver, []int64{1028, 2064, 3055}, map[int64][]byte{1028: sameIcon}, nil)
+	// R330 T04 起 28/1028 双胞胎 ID 归一为 1028：同图标满分命中时图标即可唯一确定 1028，不再依赖 OCR。
+	twinView := r327BuildCardsPanelFrame(rect, MayhemRaritySilver, []int64{1028, 2064, 3055}, map[int64][]byte{1028: sameIcon}, nil)
+	twinOCR := &r327ScriptedSlotOCR{available: true}
+	twinOCR.setLayoutAndTexts(lay3, map[int]string{0: "侵"})
+	if twinRes := matcher.RecognizeSlot(twinView, lay3.Slots[0], MayhemRaritySilver, false, NewMayhemTitleCache(16), twinOCR); twinRes.AugmentID != 1028 || twinRes.Method != MayhemMethodIcon {
+		t.Fatalf("twin 28/1028 icon must canonicalize to 1028 via icon, got %+v", twinRes)
+	}
+	// 误识防护针对图标无法确定时的 OCR 路径：卡面画目录外图标（9999），只能靠 OCR 文本。
+	noIconView := r327BuildCardsPanelFrame(rect, MayhemRaritySilver, []int64{9999, 2064, 3055}, nil, nil)
+	slot0View := twinView
 	falsePositives := []string{"侵", "侵甲", "快甲", "阿巴阿巴", "未知乱码词"}
 	for _, badTxt := range falsePositives {
 		badOCR := &r327ScriptedSlotOCR{available: true}
 		badOCR.setLayoutAndTexts(lay3, map[int]string{0: badTxt})
-		res := matcher.RecognizeSlot(slot0View, lay3.Slots[0], MayhemRaritySilver, false, NewMayhemTitleCache(16), badOCR)
+		res := matcher.RecognizeSlot(noIconView, lay3.Slots[0], MayhemRaritySilver, false, NewMayhemTitleCache(16), badOCR)
 		if res.Status != MayhemSlotStatusUnknown || res.AugmentID != 0 {
 			t.Fatalf("OCR text %q must NOT false-positive match, got %+v", badTxt, res)
 		}
@@ -1584,19 +1593,35 @@ func TestR327T29OCRMatch1028NoFalsePositiveCacheAndBinarization(t *testing.T) {
 		t.Fatalf("ambiguous near-name OCR must not false-positive, got %+v", ambigRes)
 	}
 
+	// R330 T04 起 28/1028 归一后图标会直接锁定 1028，第 2、3 段要测的是「图标无法唯一、只能靠 OCR」的路径，
+	// 因此另建 ocrMatcher：加入一个不同规范 ID、不同名的诱饵条目 2200 与 1028 共用同一图标向量，
+	// 使 slot0View 上的图标在 1028 与 2200 之间并列无法唯一，候选池仍包含 1028，继续走 OCR。
+	ocrMatcher := NewMayhemCatalogMatcher([]MayhemCatalogEntry{
+		{ID: 28, Name: "侵蚀", Rarity: MayhemRaritySilver, IconVec: sameIcon},
+		{ID: 1028, Name: "侵蚀", Rarity: MayhemRaritySilver, IconVec: sameIcon},
+		{ID: 2200, Name: "坚韧不拔", Rarity: MayhemRaritySilver, IconVec: sameIcon}, // 诱饵：同图标不同名
+		{ID: 2064, Name: "快步", Rarity: MayhemRaritySilver, IconVec: r327SynthIconVec(2064)},
+		{ID: 2099, Name: "快跑", Rarity: MayhemRaritySilver, IconVec: r327SynthIconVec(2099)},
+		{ID: 2100, Name: "侵害", Rarity: MayhemRaritySilver, IconVec: r327SynthIconVec(2100)},
+		{ID: 3055, Name: "终极循环往复", Rarity: MayhemRaritySilver}, // 缺图标模板
+	}, nil)
+	if probe := ocrMatcher.RecognizeSlot(slot0View, lay3.Slots[0], MayhemRaritySilver, false, NewMayhemTitleCache(16), &r327ScriptedSlotOCR{available: false}); probe.Method == MayhemMethodIcon {
+		t.Fatalf("decoy 2200 must make icon non-unique so OCR path is exercised, got %+v", probe)
+	}
+
 	// 2. 会话级内存去重缓存验证：带 1 噪点字「侵蚀1」(0.55 <= sim=0.704 < 0.75) 命中 1028 后，
 	// 不落盘（LearnedTitleCache==nil 且 ExportEntries==0），但第 2 次直接命中内存 cache、零额外 OCR！
 	sessionCache := NewMayhemTitleCache(32)
 	noisyOCR := &r327ScriptedSlotOCR{available: true}
 	noisyOCR.setLayoutAndTexts(lay3, map[int]string{0: "侵蚀1"})
-	resFirst := matcher.RecognizeSlot(slot0View, lay3.Slots[0], MayhemRaritySilver, false, sessionCache, noisyOCR)
+	resFirst := ocrMatcher.RecognizeSlot(slot0View, lay3.Slots[0], MayhemRaritySilver, false, sessionCache, noisyOCR)
 	if resFirst.Status != MayhemSlotStatusReady || resFirst.AugmentID != 1028 || resFirst.Method != MayhemMethodOCR || resFirst.LearnedTitleCache != nil {
 		t.Fatalf("expected candidate-pool noisy OCR hit 1028 without disk persist, got %+v", resFirst)
 	}
 	if len(sessionCache.ExportEntries()) != 0 {
 		t.Fatalf("session-only dedup entry must not leak into ExportEntries(), got %d", len(sessionCache.ExportEntries()))
 	}
-	resSecond := matcher.RecognizeSlot(slot0View, lay3.Slots[0], MayhemRaritySilver, false, sessionCache, noisyOCR)
+	resSecond := ocrMatcher.RecognizeSlot(slot0View, lay3.Slots[0], MayhemRaritySilver, false, sessionCache, noisyOCR)
 	if resSecond.Status != MayhemSlotStatusReady || resSecond.AugmentID != 1028 || resSecond.Method != MayhemMethodCache || noisyOCR.snapshotTotalCalls() != 1 {
 		t.Fatalf("expected second recognition to hit session cache with 0 new OCR calls, got %+v calls=%d", resSecond, noisyOCR.snapshotTotalCalls())
 	}
@@ -1607,11 +1632,11 @@ func TestR327T29OCRMatch1028NoFalsePositiveCacheAndBinarization(t *testing.T) {
 	cache3055 := NewMayhemTitleCache(32)
 	ocr3055 := &r327ScriptedSlotOCR{available: true}
 	ocr3055.setLayoutAndTexts(lay3, map[int]string{0: "终极循环往复"})
-	r3055First := matcher.RecognizeSlot(view3055, lay3.Slots[0], MayhemRaritySilver, false, cache3055, ocr3055)
+	r3055First := ocrMatcher.RecognizeSlot(view3055, lay3.Slots[0], MayhemRaritySilver, false, cache3055, ocr3055)
 	if r3055First.Status != MayhemSlotStatusReady || r3055First.AugmentID != 3055 || r3055First.Method != MayhemMethodOCR || ocr3055.snapshotTotalCalls() != 1 {
 		t.Fatalf("expected 3055 first OCR hit, got %+v calls=%d", r3055First, ocr3055.snapshotTotalCalls())
 	}
-	r3055Second := matcher.RecognizeSlot(view3055, lay3.Slots[0], MayhemRaritySilver, false, cache3055, ocr3055)
+	r3055Second := ocrMatcher.RecognizeSlot(view3055, lay3.Slots[0], MayhemRaritySilver, false, cache3055, ocr3055)
 	if r3055Second.Status != MayhemSlotStatusReady || r3055Second.AugmentID != 3055 || r3055Second.Method != MayhemMethodCache || ocr3055.snapshotTotalCalls() != 1 {
 		t.Fatalf("expected 3055 second call to hit strict fallback title cache with 0 OCR, got %+v calls=%d", r3055Second, ocr3055.snapshotTotalCalls())
 	}
