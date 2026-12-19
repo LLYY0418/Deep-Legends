@@ -81,8 +81,13 @@ func (a *app) handle_quick_login_config(w http.ResponseWriter, r *http.Request) 
 	}
 }
 
-// handle_quick_login_credentials 处理 DELETE /api/quick-login/credentials（彻底销毁本机加密凭据）。
+// handle_quick_login_credentials 处理 GET /api/quick-login/credentials（设置页编辑弹窗读取本机明文预填）
+// 与 DELETE /api/quick-login/credentials（彻底销毁本机加密凭据）。
 func (a *app) handle_quick_login_credentials(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		a.handle_quick_login_credentials_reveal(w)
+		return
+	}
 	if r.Method != http.MethodDelete {
 		http.Error(w, "方法不支持", http.StatusMethodNotAllowed)
 		return
@@ -99,6 +104,23 @@ func (a *app) handle_quick_login_credentials(w http.ResponseWriter, r *http.Requ
 		"has_credential": cfg.HasCredential,
 	})
 	respondJSON(w, cfg)
+}
+
+// handle_quick_login_credentials_reveal 返回本机解密后的账号与密码，仅经本地令牌鉴权访问；
+// 响应禁止缓存，诊断只记录 has_account 布尔，绝不写入账号或密码。
+func (a *app) handle_quick_login_credentials_reveal(w http.ResponseWriter) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Pragma", "no-cache")
+	view, err := a.ensure_quick_login().store.reveal_credentials()
+	if err != nil {
+		a.recordDiagnostic(map[string]any{
+			"event":       "quick_login_credentials_reveal_failed",
+			"has_account": false,
+		})
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	respondJSON(w, view)
 }
 
 // handle_quick_login_start 处理 POST /api/quick-login/start，启动异步快捷登录状态机。

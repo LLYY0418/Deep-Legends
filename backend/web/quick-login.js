@@ -85,30 +85,11 @@
     show_toast.timer = setTimeout(() => { node.hidden = true; }, 3200);
   }
 
-  function filter_servers(servers, query) {
-    const q = String(query || "").trim().toLowerCase();
-    if (!q) return servers;
-    return servers.filter((srv) => {
-      const hay = `${srv.name || ""} ${srv.group || ""} ${srv.alliance || ""} ${srv.pinyin || ""} ${srv.id || ""}`.toLowerCase();
-      return hay.includes(q);
-    });
-  }
-
-  function populate_server_select(select_el, servers, selected_id, query) {
+  function populate_server_select(select_el, servers, selected_id) {
     const doc = select_el.ownerDocument;
-    const matched = filter_servers(servers, query);
     select_el.replaceChildren();
-    if (!matched.length) {
-      const empty_opt = doc.createElement("option");
-      empty_opt.value = "";
-      empty_opt.textContent = "无匹配大区";
-      empty_opt.disabled = true;
-      empty_opt.selected = true;
-      select_el.append(empty_opt);
-      return;
-    }
     const groups = new Map();
-    for (const srv of matched) {
+    for (const srv of servers) {
       const group_name = srv.group || "其他";
       if (!groups.has(group_name)) groups.set(group_name, []);
       groups.get(group_name).push(srv);
@@ -129,8 +110,19 @@
       }
       select_el.append(optgroup);
     }
-    if (!matched_selected && matched.length > 0) {
-      select_el.value = matched[0].id;
+    if (!matched_selected && servers.length > 0) {
+      select_el.value = servers[0].id;
+    }
+  }
+
+  // load_saved_credentials 从本机接口读取已保存的明文账号与密码，仅用于编辑弹窗预填；失败时返回 null 走留空保持原值。
+  async function load_saved_credentials() {
+    try {
+      const creds = await request_json("/api/quick-login/credentials", { cache: "no-store" });
+      if (!creds?.has_credential) return null;
+      return { account: String(creds.account || ""), password: String(creds.password || "") };
+    } catch (_) {
+      return null;
     }
   }
 
@@ -288,6 +280,10 @@
     const servers = Array.isArray(cfg?.servers) && cfg.servers.length ? cfg.servers : fallback_servers;
     const is_settings = Boolean(options.is_settings);
     const has_existing = Boolean(cfg?.has_credential);
+    const saved_creds = has_existing ? await load_saved_credentials() : null;
+    if (my_seq !== dialog_open_seq) {
+      return { action: "cancel" };
+    }
 
     return new Promise((resolve) => {
       let settled = false;
@@ -346,7 +342,8 @@
       account_input.maxLength = 12;
       account_input.autocomplete = "off";
       account_input.spellcheck = false;
-      account_input.placeholder = has_existing && cfg.account_masked ? `已保存 ${cfg.account_masked}，留空保持不变` : "请输入 QQ 号";
+      account_input.placeholder = has_existing && !saved_creds && cfg.account_masked ? `已保存 ${cfg.account_masked}，留空保持不变` : "请输入 QQ 号";
+      if (saved_creds) account_input.value = saved_creds.account;
       account_field.append(account_label, account_input);
 
       // QQ 密码输入（支持显示切换，关闭/保存后立即清空 value）
@@ -365,7 +362,8 @@
       password_input.maxLength = 128;
       password_input.autocomplete = "off";
       password_input.spellcheck = false;
-      password_input.placeholder = has_existing ? "已保存，留空保持原密码" : "请输入 QQ 密码";
+      password_input.placeholder = has_existing && !saved_creds ? "已保存，留空保持原密码" : "请输入 QQ 密码";
+      if (saved_creds) password_input.value = saved_creds.password;
       const reveal_btn = doc.createElement("button");
       reveal_btn.type = "button";
       reveal_btn.className = "quick_login_reveal_btn";
@@ -381,27 +379,23 @@
       password_wrap.append(password_input, reveal_btn);
       password_field.append(password_label, password_wrap);
 
-      // 目标大区可搜索下拉
+      // 目标大区下拉（由 app.js 的统一下拉 enhanceNativeSelect 接管外观）
       const server_field = doc.createElement("div");
       server_field.className = "quick_login_field";
-      const server_label = doc.createElement("label");
+      const server_label = doc.createElement("span");
       server_label.className = "quick_login_label";
-      server_label.htmlFor = "quick_login_server";
+      server_label.id = "quick_login_server_label";
       server_label.textContent = "目标大区";
-      const server_filter = doc.createElement("input");
-      server_filter.id = "quick_login_server_filter";
-      server_filter.className = "quick_login_input";
-      server_filter.type = "search";
-      server_filter.autocomplete = "off";
-      server_filter.placeholder = "搜索大区（支持拼音，如 黑色玫瑰 / hsmg）";
+      const server_wrap = doc.createElement("div");
+      server_wrap.className = "select-wrap quick_login_select_wrap";
       const server_select = doc.createElement("select");
       server_select.id = "quick_login_server";
       server_select.className = "quick_login_select";
-      populate_server_select(server_select, servers, cfg?.target_server_id || "hn1", "");
-      server_filter.addEventListener("input", () => {
-        populate_server_select(server_select, servers, server_select.value, server_filter.value);
-      });
-      server_field.append(server_label, server_filter, server_select);
+      server_select.setAttribute("aria-labelledby", "quick_login_server_label");
+      server_select.setAttribute("aria-label", "目标大区");
+      populate_server_select(server_select, servers, cfg?.target_server_id || "hn1");
+      server_wrap.append(server_select);
+      server_field.append(server_label, server_wrap);
 
       const error_box = doc.createElement("p");
       error_box.id = "quick_login_error";
@@ -499,6 +493,14 @@
         }
       });
 
+      // 大区菜单展开时按 Esc 只收起菜单，不关闭整个弹窗（捕获阶段先于菜单自身的 keydown 处理）。
+      dialog.addEventListener("keydown", (event) => {
+        if (event.key !== "Escape") return;
+        if (dialog.querySelector('.native-select-menu [data-app-select-trigger][aria-expanded="true"]')) {
+          event.preventDefault();
+        }
+      }, true);
+
       dialog.addEventListener("cancel", (event) => {
         event.preventDefault();
         finish({ action: "cancel" });
@@ -508,6 +510,7 @@
 
       doc.body.append(dialog);
       active_dialog = dialog;
+      root.deepLegendsSelects?.enhance?.(dialog);
       if (typeof dialog.showModal === "function") {
         dialog.showModal();
       } else {
@@ -575,7 +578,6 @@
     start_quick_login,
     render_status_banner,
     stop_status_polling,
-    filter_servers,
     fallback_servers,
   });
 });

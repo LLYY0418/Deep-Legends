@@ -907,6 +907,7 @@ func (a *app) newLocalUIMux(webFS fs.FS) *http.ServeMux {
 	mux.HandleFunc("POST /api/client-launch", a.authorized(a.handleClientLaunch))
 	mux.HandleFunc("GET /api/quick-login/config", a.authorized(a.handle_quick_login_config))
 	mux.HandleFunc("POST /api/quick-login/config", a.authorized(a.handle_quick_login_config))
+	mux.HandleFunc("GET /api/quick-login/credentials", a.authorized(a.handle_quick_login_credentials))
 	mux.HandleFunc("DELETE /api/quick-login/credentials", a.authorized(a.handle_quick_login_credentials))
 	mux.HandleFunc("POST /api/quick-login/start", a.authorized(a.handle_quick_login_start))
 	mux.HandleFunc("POST /api/quick-login/cancel", a.authorized(a.handle_quick_login_cancel))

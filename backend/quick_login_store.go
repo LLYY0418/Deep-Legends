@@ -436,3 +436,32 @@ func (s *quick_login_store) public_config_locked() quick_login_public_config {
 		Servers:          all_quick_login_servers(),
 	}
 }
+
+// quick_login_credentials_view 仅供设置页编辑弹窗预填使用的本机明文视图，不得写入诊断、日志或导出。
+type quick_login_credentials_view struct {
+	HasCredential bool   `json:"has_credential"`
+	Account       string `json:"account"`
+	Password      string `json:"password"`
+}
+
+// reveal_credentials 一次性解密本机凭据供编辑弹窗预填；无凭据时返回 has_credential=false 且不报错。
+func (s *quick_login_store) reveal_credentials() (quick_login_credentials_view, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.storage == nil {
+		return quick_login_credentials_view{}, errors.New("本地存储不可用")
+	}
+	if !quick_login_cred_file_valid(s.storage) {
+		return quick_login_credentials_view{}, nil
+	}
+	secret, err := s.load_secret_locked()
+	if err != nil {
+		return quick_login_credentials_view{}, err
+	}
+	defer secret.clear_all()
+	return quick_login_credentials_view{
+		HasCredential: true,
+		Account:       string(secret.account),
+		Password:      string(secret.password),
+	}, nil
+}
