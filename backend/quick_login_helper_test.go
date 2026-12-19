@@ -553,6 +553,9 @@ func Test_QuickLogin_helper_session_cancel_and_disconnect(t *testing.T) {
 			})
 		}()
 
+		// 读取助手发来的 ready 握手后写入 start，再直接关闭父端模拟主程序意外退出
+		br := bufio.NewReader(parent_conn)
+		_, _ = read_quick_login_pipe_msg(br)
 		pw := new_quick_login_pipe_writer(parent_conn)
 		_ = pw.write_msg(&quick_login_pipe_message{
 			Type:           ql_pipe_msg_start,
@@ -562,7 +565,6 @@ func Test_QuickLogin_helper_session_cancel_and_disconnect(t *testing.T) {
 			Password:       []byte(test_fake_qq_password),
 			Timeouts:       encode_helper_timeouts(fast_test_timeouts()),
 		})
-		// 直接关闭父端管道模拟主程序意外退出
 		_ = parent_conn.Close()
 		wait_channel_signal(t, helper_done, "助手应在检测到管道断开后自行退出")
 	})

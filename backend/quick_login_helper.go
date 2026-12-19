@@ -25,6 +25,8 @@ const (
 
 // 命名管道消息类型常量。
 const (
+	ql_pipe_msg_ready   = "ready"
+	ql_pipe_msg_reject  = "reject"
 	ql_pipe_msg_start   = "start"
 	ql_pipe_msg_cancel  = "cancel"
 	ql_pipe_msg_stage   = "stage"
@@ -136,8 +138,10 @@ func decode_helper_timeouts(w *quick_login_helper_timeouts_wire) quick_login_tim
 // Account 与 Password 仅在 start 消息中经本机受限命名管道传输一次，绝不落盘或写入日志。
 type quick_login_pipe_message struct {
 	Type           string                            `json:"type"`
+	Reason         string                            `json:"reason,omitempty"`
 	RunID          uint64                            `json:"run_id,omitempty"`
 	TargetServerID string                            `json:"target_server_id,omitempty"`
+	HelperLaunch   string                            `json:"helper_launch,omitempty"`
 	Account        []byte                            `json:"account,omitempty"`
 	Password       []byte                            `json:"password,omitempty"`
 	Timeouts       *quick_login_helper_timeouts_wire `json:"timeouts,omitempty"`
@@ -293,11 +297,26 @@ func (w *helper_refresh_platform_wrapper) notify_refresh() {
 	}
 }
 
+// reject_quick_login_helper_session 在助手自检失败（例如自身目录可被非管理员写入）时，
+// 在接收任何凭据之前向父进程回报拒绝原因并立即关闭管道退出。
+func reject_quick_login_helper_session(conn io.ReadWriteCloser, reason string) error {
+	if conn == nil {
+		return errors.New("helper pipe connection is nil")
+	}
+	defer conn.Close()
+	pw := new_quick_login_pipe_writer(conn)
+	return pw.write_msg(&quick_login_pipe_message{
+		Type:   ql_pipe_msg_reject,
+		Reason: reason,
+	})
+}
+
 // run_quick_login_helper_session 在助手进程中运行单次管道会话：
-// 1. 读取 start 消息（含目标大区与一次性凭据）；
-// 2. 启动后台协程监听 cancel 或管道断开（主程序退出即自动取消）；
-// 3. 复用 quick_login_fsm 全流程并通过 pipe_quick_login_reporter 实时回传 stage/diag；
-// 4. 结束后回传 done 并清零全部凭据。
+// 1. 先向父进程发送 ready 握手（确保自检通过前父进程不会发送凭据）；
+// 2. 读取 start 消息（含目标大区与一次性凭据）；
+// 3. 启动后台协程监听 cancel 或管道断开（主程序退出即自动取消）；
+// 4. 复用 quick_login_fsm 全流程并通过 pipe_quick_login_reporter 实时回传 stage/diag；
+// 5. 结束后回传 done 并清零全部凭据。
 func run_quick_login_helper_session(
 	ctx context.Context,
 	conn io.ReadWriteCloser,
@@ -310,6 +329,10 @@ func run_quick_login_helper_session(
 
 	br := bufio.NewReaderSize(conn, 8192)
 	pw := new_quick_login_pipe_writer(conn)
+
+	if err := pw.write_msg(&quick_login_pipe_message{Type: ql_pipe_msg_ready}); err != nil {
+		return err
+	}
 
 	start_msg, err := read_quick_login_pipe_msg(br)
 	if err != nil {
@@ -343,6 +366,27 @@ func run_quick_login_helper_session(
 	if closer, ok := base_platform.(interface{ close() }); ok {
 		defer closer.close()
 	}
+	reporter := &pipe_quick_login_reporter{writer: pw}
+	if reject_hook, ok := base_platform.(interface {
+		set_trust_reject_reporter(func(source, file_name, reason string))
+	}); ok {
+		launch_mode := start_msg.HelperLaunch
+		reject_hook.set_trust_reject_reporter(func(source, file_name, reason string) {
+			ev := map[string]any{
+				"event":           "quick_login_stage",
+				"stage":           ql_stage_launching,
+				"degraded_reason": ql_degrade_helper_launch_untrusted_target,
+				"reject_reason":   reason,
+				"file_name":       file_name,
+				"launch_source":   source,
+				"helper":          true,
+			}
+			if launch_mode == ql_helper_launch_task || launch_mode == ql_helper_launch_runas {
+				ev["helper_launch"] = launch_mode
+			}
+			reporter.report_diag(ev)
+		})
+	}
 	wrapped_platform := &helper_refresh_platform_wrapper{
 		quick_login_platform: base_platform,
 		on_refresh: func() {
@@ -370,9 +414,11 @@ func run_quick_login_helper_session(
 		}
 	}()
 
-	reporter := &pipe_quick_login_reporter{writer: pw}
 	fsm := new_quick_login_fsm(start_msg.RunID, wrapped_platform, target_server, timeouts, nil, nil)
 	fsm.in_helper = true
+	if start_msg.HelperLaunch == ql_helper_launch_task || start_msg.HelperLaunch == ql_helper_launch_runas {
+		fsm.helper_launch = start_msg.HelperLaunch
+	}
 	fsm.set_reporter(reporter)
 
 	final_status := fsm.run(run_ctx, secret)
@@ -396,6 +442,7 @@ func run_quick_login_parent_session(
 	timeouts quick_login_timeouts,
 	reporter quick_login_stage_reporter,
 	on_refresh func(),
+	helper_launch ...string,
 ) (quick_login_status, bool, error) {
 	if conn == nil {
 		return quick_login_status{}, false, errors.New("parent pipe connection is nil")
@@ -404,6 +451,44 @@ func run_quick_login_parent_session(
 
 	pw := new_quick_login_pipe_writer(conn)
 	br := bufio.NewReaderSize(conn, 8192)
+
+	launch_mode := ""
+	if len(helper_launch) > 0 {
+		launch_mode = helper_launch[0]
+	}
+
+	// 先等待助手自检通过并回报 ready，确认可信后才发送含凭据的 start 消息；
+	// 若助手回报 reject（如 helper_untrusted_location），绝不发送凭据并立即返回错误触发回退。
+	hello_msg, hello_err := read_quick_login_pipe_msg(br)
+	if hello_err != nil {
+		return quick_login_status{}, false, hello_err
+	}
+	hello_msg.clear_secret()
+	if hello_msg.Type == ql_pipe_msg_reject {
+		reason := strings.TrimSpace(hello_msg.Reason)
+		if reason == "" {
+			reason = "helper_rejected"
+		}
+		if reporter != nil {
+			ev := map[string]any{
+				"event":           "quick_login_stage",
+				"stage":           ql_stage_launching,
+				"degraded_reason": reason,
+				"helper":          true,
+			}
+			if launch_mode == ql_helper_launch_task || launch_mode == ql_helper_launch_runas {
+				ev["helper_launch"] = launch_mode
+			}
+			reporter.report_diag(ev)
+		}
+		if reason == ql_degrade_helper_untrusted_location {
+			return quick_login_status{}, false, err_helper_untrusted_location
+		}
+		return quick_login_status{}, false, errors.New(reason)
+	}
+	if hello_msg.Type != ql_pipe_msg_ready {
+		return quick_login_status{}, false, errors.New("unexpected helper handshake message")
+	}
 
 	var acct_copy, pwd_copy []byte
 	if secret != nil {
@@ -416,6 +501,7 @@ func run_quick_login_parent_session(
 		Type:           ql_pipe_msg_start,
 		RunID:          run_id,
 		TargetServerID: target_server.ID,
+		HelperLaunch:   launch_mode,
 		Account:        acct_copy,
 		Password:       pwd_copy,
 		Timeouts:       encode_helper_timeouts(timeouts),

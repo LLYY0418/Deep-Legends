@@ -103,11 +103,13 @@ type win_token_elevation struct {
 // windows_quick_login_platform 为国服 TCLS 快捷登录提供 Windows 平台能力，
 // 复用现有 Per-Monitor DPI V2、BitBlt/PrintWindow DIB 截屏与 WinRT 中文 OCR。
 type windows_quick_login_platform struct {
-	owner      *app
-	mu         sync.Mutex
-	ocr        *quick_login_winrt_ocr
-	capture_db mayhemWindowsDIB
-	closed     bool
+	owner           *app
+	in_helper       bool
+	on_trust_reject func(source, file_name, reason string)
+	mu              sync.Mutex
+	ocr             *quick_login_winrt_ocr
+	capture_db      mayhemWindowsDIB
+	closed          bool
 }
 
 func new_native_quick_login_platform(owner *app) quick_login_platform {
@@ -115,6 +117,20 @@ func new_native_quick_login_platform(owner *app) quick_login_platform {
 		owner: owner,
 		ocr:   new_quick_login_winrt_ocr(),
 	}
+}
+
+func new_helper_quick_login_platform(owner *app) quick_login_platform {
+	return &windows_quick_login_platform{
+		owner:     owner,
+		in_helper: true,
+		ocr:       new_quick_login_winrt_ocr(),
+	}
+}
+
+func (p *windows_quick_login_platform) set_trust_reject_reporter(fn func(source, file_name, reason string)) {
+	p.mu.Lock()
+	p.on_trust_reject = fn
+	p.mu.Unlock()
 }
 
 func (p *windows_quick_login_platform) close() {
@@ -167,6 +183,14 @@ func (p *windows_quick_login_platform) launch_tcls(ctx context.Context) (string,
 		reordered.shortcut = reordered.launchCandidates[0].shortcut
 	}
 
+	// 提权助手模式下（含 task 与 runas 两条路径），启动任何候选前必须：
+	// 1. 仅允许白名单文件名（Client.exe）；
+	// 2. 以 FILE_SHARE_READ 锁定文件句柄至启动返回，防 open→verify→launch TOCTOU；
+	// 3. 通过 WinVerifyTrust + 腾讯官方签名白名单校验；全部拒绝则返回 err_quick_login_untrusted_target。
+	if p.in_helper {
+		return p.launch_tcls_verified_in_helper(ctx, reordered)
+	}
+
 	result, err := p.owner.launchDetectedClientInstallationContext(ctx, reordered)
 	for _, failure := range result.Failures {
 		p.owner.recordClientLaunchAttempt("tcls", failure)
@@ -181,6 +205,86 @@ func (p *windows_quick_login_platform) launch_tcls(ctx context.Context) (string,
 	}
 	p.owner.recordClientLaunchStarted("tcls", result.Source)
 	return result.Source, false, nil
+}
+
+func (p *windows_quick_login_platform) launch_tcls_verified_in_helper(ctx context.Context, installation clientInstallation) (string, bool, error) {
+	candidates := installation.candidates()
+	if len(candidates) == 0 {
+		return "", false, err_quick_login_untrusted_target
+	}
+	report_reject := func(source, file_name, reason string) {
+		p.mu.Lock()
+		cb := p.on_trust_reject
+		p.mu.Unlock()
+		if cb != nil {
+			cb(source, file_name, reason)
+		}
+	}
+
+	var last_err error
+	launched_any_trusted := false
+	for _, cand := range candidates {
+		safe_src := safeClientLaunchSource(cand.Source)
+		exe_path := strings.TrimSpace(cand.executable)
+		if exe_path == "" && strings.TrimSpace(cand.shortcut) != "" {
+			if resolved, link_err := shellLinkTarget(cand.shortcut); link_err == nil {
+				exe_path = strings.TrimSpace(resolved)
+			}
+		}
+		if exe_path == "" {
+			report_reject(safe_src, "", "empty_target")
+			continue
+		}
+		if !is_allowed_tcls_filename(exe_path) {
+			report_reject(safe_src, safe_file_basename(exe_path), "filename_not_allowed")
+			continue
+		}
+		locked_handle, open_err := open_locked_readonly_exe(exe_path)
+		if open_err != nil {
+			report_reject(safe_src, safe_file_basename(exe_path), "open_lock_failed")
+			continue
+		}
+		trusted, reject_reason := verify_helper_launch_target(exe_path, windows_handle_signature_verifier{handle: locked_handle})
+		if !trusted {
+			_ = windows.CloseHandle(locked_handle)
+			report_reject(safe_src, safe_file_basename(exe_path), reject_reason)
+			continue
+		}
+
+		// 已通过签名校验：保持 FILE_SHARE_READ 句柄锁定，直到启动调用返回后再关闭。
+		launched_any_trusted = true
+		single := installation
+		single.executable = exe_path
+		single.shortcut = ""
+		single.launchCandidates = []clientLaunchCandidate{{
+			Source:     safe_src,
+			executable: exe_path,
+			arguments:  append([]string(nil), cand.arguments...),
+		}}
+		result, err := p.owner.launchDetectedClientInstallationContext(ctx, single)
+		_ = windows.CloseHandle(locked_handle)
+
+		for _, failure := range result.Failures {
+			p.owner.recordClientLaunchAttempt("tcls", failure)
+		}
+		if result.Cancelled {
+			p.owner.recordClientLaunch("tcls", "cancelled")
+			return result.Source, true, nil
+		}
+		if err == nil {
+			p.owner.recordClientLaunchStarted("tcls", result.Source)
+			return result.Source, false, nil
+		}
+		last_err = err
+	}
+	if !launched_any_trusted {
+		return "", false, err_quick_login_untrusted_target
+	}
+	p.owner.recordClientLaunch("tcls", "failed")
+	if last_err != nil {
+		return "", false, errors.New("国服登录器启动失败，请尝试从桌面快捷方式打开")
+	}
+	return "", false, err_quick_login_untrusted_target
 }
 
 func (p *windows_quick_login_platform) is_league_running() bool {
