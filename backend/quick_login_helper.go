@@ -366,6 +366,27 @@ func run_quick_login_helper_session(
 	if closer, ok := base_platform.(interface{ close() }); ok {
 		defer closer.close()
 	}
+	reporter := &pipe_quick_login_reporter{writer: pw}
+	if reject_hook, ok := base_platform.(interface {
+		set_trust_reject_reporter(func(source, file_name, reason string))
+	}); ok {
+		launch_mode := start_msg.HelperLaunch
+		reject_hook.set_trust_reject_reporter(func(source, file_name, reason string) {
+			ev := map[string]any{
+				"event":           "quick_login_stage",
+				"stage":           ql_stage_launching,
+				"degraded_reason": ql_degrade_helper_launch_untrusted_target,
+				"reject_reason":   reason,
+				"file_name":       file_name,
+				"launch_source":   source,
+				"helper":          true,
+			}
+			if launch_mode == ql_helper_launch_task || launch_mode == ql_helper_launch_runas {
+				ev["helper_launch"] = launch_mode
+			}
+			reporter.report_diag(ev)
+		})
+	}
 	wrapped_platform := &helper_refresh_platform_wrapper{
 		quick_login_platform: base_platform,
 		on_refresh: func() {
@@ -393,7 +414,6 @@ func run_quick_login_helper_session(
 		}
 	}()
 
-	reporter := &pipe_quick_login_reporter{writer: pw}
 	fsm := new_quick_login_fsm(start_msg.RunID, wrapped_platform, target_server, timeouts, nil, nil)
 	fsm.in_helper = true
 	if start_msg.HelperLaunch == ql_helper_launch_task || start_msg.HelperLaunch == ql_helper_launch_runas {

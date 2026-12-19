@@ -644,7 +644,7 @@ func run_quick_login_helper_process_verified(pipe_short_name string, expected_pa
 
 	helper_app := &app{}
 	err = run_quick_login_helper_session(context.Background(), conn, func() quick_login_platform {
-		return new_native_quick_login_platform(helper_app)
+		return new_helper_quick_login_platform(helper_app)
 	})
 	if err != nil {
 		return 5

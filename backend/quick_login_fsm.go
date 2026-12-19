@@ -453,6 +453,11 @@ func (f *quick_login_fsm) run(ctx context.Context, secret *quick_login_secret_by
 			return f.set_silent_cancelled()
 		}
 		if err != nil {
+			if errors.Is(err, err_quick_login_untrusted_target) {
+				// 提权助手校验拒绝所有候选目标：记录脱敏原因并静默恢复为未登录，不弹提示。
+				f.set_stage(ql_stage_cancelled_silent, "", ql_degrade_helper_launch_untrusted_target, false, false, true, false)
+				return f.snapshot()
+			}
 			f.set_stage(ql_stage_failed, err.Error(), ql_degrade_none, false, false, true, false)
 			return f.snapshot()
 		}
