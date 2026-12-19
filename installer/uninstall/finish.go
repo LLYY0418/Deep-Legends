@@ -17,6 +17,7 @@ func finishUninstall(code int, deleteData bool, localAppData string, removeAll f
 		}
 	}
 	cleanupLicenseCredentials(deleteData, removeAll, emit, roamingAppData)
+	cleanupQuickLoginHelperTasks()
 	emit("done", nil)
 	return true
 }

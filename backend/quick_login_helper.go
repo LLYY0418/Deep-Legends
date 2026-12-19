@@ -138,6 +138,7 @@ type quick_login_pipe_message struct {
 	Type           string                            `json:"type"`
 	RunID          uint64                            `json:"run_id,omitempty"`
 	TargetServerID string                            `json:"target_server_id,omitempty"`
+	HelperLaunch   string                            `json:"helper_launch,omitempty"`
 	Account        []byte                            `json:"account,omitempty"`
 	Password       []byte                            `json:"password,omitempty"`
 	Timeouts       *quick_login_helper_timeouts_wire `json:"timeouts,omitempty"`
@@ -373,6 +374,9 @@ func run_quick_login_helper_session(
 	reporter := &pipe_quick_login_reporter{writer: pw}
 	fsm := new_quick_login_fsm(start_msg.RunID, wrapped_platform, target_server, timeouts, nil, nil)
 	fsm.in_helper = true
+	if start_msg.HelperLaunch == ql_helper_launch_task || start_msg.HelperLaunch == ql_helper_launch_runas {
+		fsm.helper_launch = start_msg.HelperLaunch
+	}
 	fsm.set_reporter(reporter)
 
 	final_status := fsm.run(run_ctx, secret)
@@ -396,6 +400,7 @@ func run_quick_login_parent_session(
 	timeouts quick_login_timeouts,
 	reporter quick_login_stage_reporter,
 	on_refresh func(),
+	helper_launch ...string,
 ) (quick_login_status, bool, error) {
 	if conn == nil {
 		return quick_login_status{}, false, errors.New("parent pipe connection is nil")
@@ -412,10 +417,15 @@ func run_quick_login_parent_session(
 		pwd_copy = make([]byte, len(secret.password))
 		copy(pwd_copy, secret.password)
 	}
+	launch_mode := ""
+	if len(helper_launch) > 0 {
+		launch_mode = helper_launch[0]
+	}
 	start_msg := &quick_login_pipe_message{
 		Type:           ql_pipe_msg_start,
 		RunID:          run_id,
 		TargetServerID: target_server.ID,
+		HelperLaunch:   launch_mode,
 		Account:        acct_copy,
 		Password:       pwd_copy,
 		Timeouts:       encode_helper_timeouts(timeouts),

@@ -460,6 +460,7 @@ func main() {
 	encryptRiotKeyFlag := flag.String("encrypt-riot-key", "", "encrypt a Riot API key for embedding in riot_api.go and exit")
 	quick_login_helper_pipe := flag.String("quick-login-helper", "", "run elevated quick-login helper over named pipe and exit")
 	quick_login_helper_parent_pid := flag.Uint("quick-login-helper-parent-pid", 0, "expected parent process ID for quick-login helper")
+	quick_login_helper_task := flag.Bool("quick-login-helper-task", false, "run elevated quick-login helper launched by scheduled task and exit")
 	flag.Parse()
 	// Execution-only warmup must precede every persistent/service initializer.
 	// --self-test below also validates user/provider state and is not read-only.
@@ -492,6 +493,9 @@ func main() {
 		os.Exit(runMayhemRecognizerProcess(os.Stdin, os.Stdout, nil))
 	}
 	// T01：提权快捷登录助手模式，不初始化存储、奖池或 HTTP 服务，仅经命名管道执行状态机后退出。
+	if *quick_login_helper_task {
+		os.Exit(run_quick_login_helper_task_process())
+	}
 	if pipe_name := strings.TrimSpace(*quick_login_helper_pipe); pipe_name != "" {
 		os.Exit(run_quick_login_helper_process(pipe_name, uint32(*quick_login_helper_parent_pid)))
 	}

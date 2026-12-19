@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -18,9 +19,12 @@ import (
 )
 
 const (
-	ql_see_mask_nocloseprocess uint32 = 0x00000040
-	ql_error_cancelled         uint32 = 1223
-	ql_pipe_buf_size           uint32 = 65536
+	ql_see_mask_nocloseprocess     uint32 = 0x00000040
+	ql_error_cancelled             uint32 = 1223
+	ql_pipe_buf_size               uint32 = 65536
+	ql_pipe_reject_remote_clients  uint32 = 0x00000008
+	ql_task_connect_timeout               = 15 * time.Second
+	ql_schtasks_elevated_timeout          = 30 * time.Second
 )
 
 var (
@@ -91,7 +95,7 @@ func create_quick_login_named_pipe(pipe_short_name string) (windows.Handle, erro
 		return windows.InvalidHandle, err
 	}
 	open_mode := uint32(windows.PIPE_ACCESS_DUPLEX | windows.FILE_FLAG_OVERLAPPED | windows.FILE_FLAG_FIRST_PIPE_INSTANCE)
-	pipe_mode := uint32(windows.PIPE_TYPE_BYTE | windows.PIPE_READMODE_BYTE | windows.PIPE_WAIT)
+	pipe_mode := uint32(windows.PIPE_TYPE_BYTE | windows.PIPE_READMODE_BYTE | windows.PIPE_WAIT | ql_pipe_reject_remote_clients)
 	r1, _, call_err := ql_proc_create_named_pipe.Call(
 		uintptr(unsafe.Pointer(path_ptr)),
 		uintptr(open_mode),
@@ -364,9 +368,107 @@ func (p *windows_quick_login_platform) can_run_elevated_helper() bool {
 	return true
 }
 
-// run_elevated_helper 在主程序中创建仅当前用户可访问的命名管道、拉起提权助手、
-// 校验对端 PID，随后通过管道收发凭据、阶段与诊断事件。
+// run_elevated_helper 优先通过当前用户的最高权限计划任务免重复 UAC 启动助手；
+// 若计划任务不存在/路径变更则仅弹一次 UAC 重新注册，任务失败则自动退回 runas 方案。
 func (p *windows_quick_login_platform) run_elevated_helper(
+	ctx context.Context,
+	run_id uint64,
+	target_server quick_login_server,
+	secret *quick_login_secret_bytes,
+	timeouts quick_login_timeouts,
+	reporter quick_login_stage_reporter,
+) (bool, quick_login_status, error) {
+	backend := &windows_quick_login_task_backend{}
+	_, cancelled, final_status, err := run_helper_with_task_fallback(
+		ctx,
+		backend,
+		func(task_ctx context.Context, task_name string) (quick_login_status, error) {
+			return p.run_elevated_helper_via_task(task_ctx, backend, task_name, run_id, target_server, secret, timeouts, reporter)
+		},
+		func(runas_ctx context.Context) (bool, quick_login_status, error) {
+			return p.run_elevated_helper_via_runas(runas_ctx, run_id, target_server, secret, timeouts, reporter)
+		},
+	)
+	return cancelled, final_status, err
+}
+
+// run_elevated_helper_via_task 经计划任务启动提权助手：创建管道 → 写当前用户 ACL 会话文件 → schtasks /run → 等待连接并校验对端 PID。
+func (p *windows_quick_login_platform) run_elevated_helper_via_task(
+	ctx context.Context,
+	backend *windows_quick_login_task_backend,
+	task_name string,
+	run_id uint64,
+	target_server quick_login_server,
+	secret *quick_login_secret_bytes,
+	timeouts quick_login_timeouts,
+	reporter quick_login_stage_reporter,
+) (quick_login_status, error) {
+	pipe_name, err := generate_quick_login_pipe_name()
+	if err != nil {
+		return quick_login_status{}, err
+	}
+	pipe_handle, err := create_quick_login_named_pipe(pipe_name)
+	if err != nil {
+		return quick_login_status{}, err
+	}
+
+	parent_pid := uint32(os.Getpid())
+	session_path, err := quick_login_helper_session_path(os.Getenv("LOCALAPPDATA"))
+	if err != nil {
+		_ = windows.CloseHandle(pipe_handle)
+		return quick_login_status{}, err
+	}
+	session_bytes, err := encode_helper_session_file(pipe_name, parent_pid, time.Now())
+	if err != nil {
+		_ = windows.CloseHandle(pipe_handle)
+		return quick_login_status{}, err
+	}
+	if err := write_current_user_restricted_file(session_path, session_bytes); err != nil {
+		_ = windows.CloseHandle(pipe_handle)
+		return quick_login_status{}, err
+	}
+	defer os.Remove(session_path)
+
+	if err := backend.run_task(ctx, task_name); err != nil {
+		_ = windows.CloseHandle(pipe_handle)
+		return quick_login_status{}, err
+	}
+
+	if err := wait_named_pipe_client_connected(ctx, pipe_handle, 0, ql_task_connect_timeout); err != nil {
+		_ = windows.CloseHandle(pipe_handle)
+		return quick_login_status{}, err
+	}
+
+	client_pid, pid_err := get_named_pipe_client_pid(pipe_handle)
+	if pid_err != nil || client_pid == 0 || client_pid == parent_pid {
+		_ = windows.CloseHandle(pipe_handle)
+		return quick_login_status{}, errors.New("invalid helper client pid for scheduled task")
+	}
+	// 若能读取对端进程路径，额外确认其与自身 exe 为同一路径（未提权父进程读取高权限子进程路径被拒时，依赖子进程侧双向路径校验）。
+	if self_exe, exe_err := os.Executable(); exe_err == nil {
+		if client_exe := strings.TrimSpace(windowsProcessImagePath(client_pid)); client_exe != "" && !same_executable_path(client_exe, self_exe) {
+			_ = windows.CloseHandle(pipe_handle)
+			return quick_login_status{}, errors.New("scheduled task client executable mismatch")
+		}
+	}
+
+	conn := new_win_overlapped_pipe_conn(pipe_handle)
+	final_status, _, sess_err := run_quick_login_parent_session(
+		ctx,
+		conn,
+		run_id,
+		target_server,
+		secret,
+		timeouts,
+		reporter,
+		p.notify_refresh,
+		ql_helper_launch_task,
+	)
+	return final_status, sess_err
+}
+
+// run_elevated_helper_via_runas 通过 ShellExecuteExW("runas") 启动提权助手（计划任务不可用时的回退路径）。
+func (p *windows_quick_login_platform) run_elevated_helper_via_runas(
 	ctx context.Context,
 	run_id uint64,
 	target_server quick_login_server,
@@ -420,13 +522,31 @@ func (p *windows_quick_login_platform) run_elevated_helper(
 		timeouts,
 		reporter,
 		p.notify_refresh,
+		ql_helper_launch_runas,
 	)
 	return false, final_status, sess_err
 }
 
-// run_quick_login_helper_process 为 Windows 提权助手进程主入口：
-// 校验管道名与父进程 PID，连接命名管道后校验服务端 PID，随后运行快捷登录状态机。
+// run_quick_login_helper_task_process 为计划任务启动的提权助手入口：
+// 读取并立即删除一次性会话文件，校验时效≤30s、服务端 PID 与父进程映像路径一致后运行状态机。
+func run_quick_login_helper_task_process() int {
+	session_path, err := quick_login_helper_session_path(os.Getenv("LOCALAPPDATA"))
+	if err != nil {
+		return 2
+	}
+	sess, err := read_and_consume_helper_session_file(session_path, time.Now())
+	if err != nil {
+		return 2
+	}
+	return run_quick_login_helper_process_verified(sess.PipeName, sess.ParentPID, true)
+}
+
+// run_quick_login_helper_process 为 runas 提权助手进程主入口。
 func run_quick_login_helper_process(pipe_short_name string, expected_parent_pid uint32) int {
+	return run_quick_login_helper_process_verified(pipe_short_name, expected_parent_pid, true)
+}
+
+func run_quick_login_helper_process_verified(pipe_short_name string, expected_parent_pid uint32, verify_parent_exe bool) int {
 	if !validate_quick_login_pipe_name(pipe_short_name) || expected_parent_pid == 0 {
 		return 2
 	}
@@ -453,6 +573,14 @@ func run_quick_login_helper_process(pipe_short_name string, expected_parent_pid 
 		_ = windows.CloseHandle(pipe_handle)
 		return 4
 	}
+	if verify_parent_exe {
+		self_exe, exe_err := os.Executable()
+		parent_exe := strings.TrimSpace(windowsProcessImagePath(server_pid))
+		if exe_err != nil || parent_exe == "" || !same_executable_path(parent_exe, self_exe) {
+			_ = windows.CloseHandle(pipe_handle)
+			return 4
+		}
+	}
 
 	conn := new_win_overlapped_pipe_conn(pipe_handle)
 	helper_app := &app{}
@@ -463,4 +591,243 @@ func run_quick_login_helper_process(pipe_short_name string, expected_parent_pid 
 		return 5
 	}
 	return 0
+}
+
+// write_current_user_restricted_file 使用仅允许当前用户访问的 SECURITY_ATTRIBUTES 原子写入会话文件。
+func write_current_user_restricted_file(target_path string, data []byte) error {
+	if err := os.MkdirAll(filepath.Dir(target_path), 0700); err != nil {
+		return err
+	}
+	sa, err := build_current_user_pipe_security_attributes()
+	if err != nil {
+		return err
+	}
+	_ = os.Remove(target_path)
+	path_ptr, err := windows.UTF16PtrFromString(target_path)
+	if err != nil {
+		return err
+	}
+	h, err := windows.CreateFile(
+		path_ptr,
+		windows.GENERIC_WRITE,
+		0,
+		sa,
+		windows.CREATE_ALWAYS,
+		windows.FILE_ATTRIBUTE_NORMAL,
+		0,
+	)
+	if err != nil {
+		return err
+	}
+	defer windows.CloseHandle(h)
+	var written uint32
+	if err := windows.WriteFile(h, data, &written, nil); err != nil {
+		return err
+	}
+	if int(written) != len(data) {
+		return errors.New("short write on helper session file")
+	}
+	return nil
+}
+
+// windows_quick_login_task_backend 实现基于 schtasks.exe 的 Windows 计划任务管理。
+type windows_quick_login_task_backend struct{}
+
+func (b *windows_quick_login_task_backend) current_user_sid() (string, error) {
+	token := windows.GetCurrentProcessToken()
+	user, err := token.GetTokenUser()
+	if err != nil {
+		return "", err
+	}
+	return user.User.Sid.String(), nil
+}
+
+func (b *windows_quick_login_task_backend) current_executable_path() (string, error) {
+	exe, err := os.Executable()
+	if err != nil || strings.TrimSpace(exe) == "" {
+		return "", errors.New("cannot resolve current executable path")
+	}
+	return filepath.Clean(exe), nil
+}
+
+func windows_schtasks_path() string {
+	if sys_dir, err := windows.GetSystemDirectory(); err == nil && strings.TrimSpace(sys_dir) != "" {
+		return filepath.Join(sys_dir, "schtasks.exe")
+	}
+	return "schtasks.exe"
+}
+
+func (b *windows_quick_login_task_backend) query_task_xml(task_name string) (string, bool, error) {
+	cmd := exec.Command(windows_schtasks_path(), "/Query", "/TN", task_name, "/XML")
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_NO_WINDOW}
+	out, err := cmd.Output()
+	if err != nil {
+		return "", false, nil
+	}
+	return decode_task_xml_bytes(out), true, nil
+}
+
+func run_elevated_command_wait(ctx context.Context, exe_path string, args_str string, timeout time.Duration) (cancelled bool, exit_code uint32, err error) {
+	verb_ptr, err := windows.UTF16PtrFromString("runas")
+	if err != nil {
+		return false, 0, err
+	}
+	file_ptr, err := windows.UTF16PtrFromString(exe_path)
+	if err != nil {
+		return false, 0, err
+	}
+	params_ptr, err := windows.UTF16PtrFromString(args_str)
+	if err != nil {
+		return false, 0, err
+	}
+	dir_ptr, err := windows.UTF16PtrFromString(filepath.Dir(exe_path))
+	if err != nil {
+		return false, 0, err
+	}
+	sei := win_shell_execute_info{
+		cb_size:       uint32(unsafe.Sizeof(win_shell_execute_info{})),
+		f_mask:        ql_see_mask_nocloseprocess,
+		lp_verb:       verb_ptr,
+		lp_file:       file_ptr,
+		lp_parameters: params_ptr,
+		lp_directory:  dir_ptr,
+		n_show:        windows.SW_HIDE,
+	}
+	r1, _, call_err := ql_proc_shell_execute_ex.Call(uintptr(unsafe.Pointer(&sei)))
+	if r1 == 0 {
+		if errno, ok := call_err.(syscall.Errno); ok && uint32(errno) == ql_error_cancelled {
+			return true, 0, nil
+		}
+		if call_err != nil {
+			return false, 0, call_err
+		}
+		return false, 0, errors.New("ShellExecuteExW runas failed")
+	}
+	if sei.h_process == 0 {
+		return false, 0, errors.New("ShellExecuteExW returned empty process handle")
+	}
+	defer windows.CloseHandle(sei.h_process)
+
+	cancel_ev, err := windows.CreateEvent(nil, 1, 0, nil)
+	if err != nil {
+		return false, 0, err
+	}
+	defer windows.CloseHandle(cancel_ev)
+	stop_watch := make(chan struct{})
+	defer close(stop_watch)
+	go func() {
+		defer recoverPanic("quick_login_task.wait_elevated_cancel")
+		select {
+		case <-ctx.Done():
+			_ = windows.SetEvent(cancel_ev)
+		case <-stop_watch:
+		}
+	}()
+
+	wait_ms := uint32(timeout.Milliseconds())
+	if wait_ms == 0 {
+		wait_ms = uint32(ql_schtasks_elevated_timeout.Milliseconds())
+	}
+	wait_res, wait_err := windows.WaitForMultipleObjects([]windows.Handle{sei.h_process, cancel_ev}, false, wait_ms)
+	if wait_res == windows.WAIT_OBJECT_0 {
+		var code uint32
+		if code_err := windows.GetExitCodeProcess(sei.h_process, &code); code_err != nil {
+			return false, 0, code_err
+		}
+		return false, code, nil
+	}
+	if wait_res == windows.WAIT_OBJECT_0+1 {
+		if ctx.Err() != nil {
+			return false, 0, ctx.Err()
+		}
+		return false, 0, context.Canceled
+	}
+	if wait_res == uint32(windows.WAIT_TIMEOUT) {
+		return false, 0, errors.New("elevated schtasks command timed out")
+	}
+	if wait_err != nil {
+		return false, 0, wait_err
+	}
+	return false, 0, errors.New("WaitForMultipleObjects failed for schtasks")
+}
+
+func (b *windows_quick_login_task_backend) register_task_elevated(ctx context.Context, task_name string, xml_utf16_le []byte) (bool, error) {
+	tmp_file, err := os.CreateTemp("", "dl-ql-task-*.xml")
+	if err != nil {
+		return false, err
+	}
+	tmp_path := tmp_file.Name()
+	defer os.Remove(tmp_path)
+	if _, err := tmp_file.Write(xml_utf16_le); err != nil {
+		_ = tmp_file.Close()
+		return false, err
+	}
+	if err := tmp_file.Close(); err != nil {
+		return false, err
+	}
+
+	args_str := fmt.Sprintf(`/Create /F /TN %s /XML %s`, windows.EscapeArg(task_name), windows.EscapeArg(tmp_path))
+	// 若当前进程已提权，直接执行 schtasks，不再弹 UAC。
+	if self_elev, ok := query_current_process_elevated(); ok && self_elev {
+		cmd := exec.CommandContext(ctx, windows_schtasks_path(), "/Create", "/F", "/TN", task_name, "/XML", tmp_path)
+		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_NO_WINDOW}
+		return false, cmd.Run()
+	}
+	cancelled, code, run_err := run_elevated_command_wait(ctx, windows_schtasks_path(), args_str, ql_schtasks_elevated_timeout)
+	if cancelled {
+		return true, nil
+	}
+	if run_err != nil {
+		return false, run_err
+	}
+	if code != 0 {
+		return false, fmt.Errorf("schtasks create exited with code %d", code)
+	}
+	return false, nil
+}
+
+func (b *windows_quick_login_task_backend) run_task(ctx context.Context, task_name string) error {
+	cmd := exec.CommandContext(ctx, windows_schtasks_path(), "/Run", "/TN", task_name)
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_NO_WINDOW}
+	return cmd.Run()
+}
+
+func (b *windows_quick_login_task_backend) delete_task(ctx context.Context, task_name string) (bool, error) {
+	cmd := exec.CommandContext(ctx, windows_schtasks_path(), "/Delete", "/F", "/TN", task_name)
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_NO_WINDOW}
+	if err := cmd.Run(); err == nil {
+		return false, nil
+	}
+	if self_elev, ok := query_current_process_elevated(); ok && self_elev {
+		return false, errors.New("schtasks delete failed while elevated")
+	}
+	args_str := fmt.Sprintf(`/Delete /F /TN %s`, windows.EscapeArg(task_name))
+	cancelled, code, run_err := run_elevated_command_wait(ctx, windows_schtasks_path(), args_str, ql_schtasks_elevated_timeout)
+	if cancelled {
+		return true, nil
+	}
+	if run_err != nil {
+		return false, run_err
+	}
+	if code != 0 {
+		return false, fmt.Errorf("schtasks delete exited with code %d", code)
+	}
+	return false, nil
+}
+
+var ql_task_op_mu sync.Mutex
+
+// ensure_native_quick_login_helper_task 在首次开启快捷登录时尝试注册计划任务（仅弹一次 UAC，拒绝则静默）。
+func ensure_native_quick_login_helper_task(ctx context.Context) (bool, error) {
+	ql_task_op_mu.Lock()
+	defer ql_task_op_mu.Unlock()
+	_, _, cancelled, err := ensure_quick_login_helper_task(ctx, &windows_quick_login_task_backend{})
+	return cancelled, err
+}
+
+// delete_native_quick_login_helper_task 在关闭快捷登录或清除凭据时删除计划任务（拒绝则静默）。
+func delete_native_quick_login_helper_task(ctx context.Context) (bool, error) {
+	ql_task_op_mu.Lock()
+	defer ql_task_op_mu.Unlock()
+	return delete_quick_login_helper_task(ctx, &windows_quick_login_task_backend{})
 }

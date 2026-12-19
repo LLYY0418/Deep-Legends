@@ -143,6 +143,7 @@ type quick_login_fsm struct {
 	wait_fn       func(context.Context, time.Duration) bool
 	reporter      quick_login_stage_reporter
 	in_helper     bool
+	helper_launch string
 
 	mu              sync.Mutex
 	started_at      time.Time
@@ -289,6 +290,7 @@ func (f *quick_login_fsm) emit_diag(stage, degraded_reason, prev_stage string, p
 	f.mu.Lock()
 	rep := f.reporter
 	in_helper := f.in_helper
+	helper_launch := f.helper_launch
 	f.mu.Unlock()
 	if rep == nil {
 		return
@@ -318,6 +320,9 @@ func (f *quick_login_fsm) emit_diag(stage, degraded_reason, prev_stage string, p
 		"elevation_known":   win.elevation_known,
 		"elevated_mismatch": win.elevation_known && win.target_elevated && !win.self_elevated,
 		"ocr_available":     f.platform != nil && f.platform.ocr_available(),
+	}
+	if helper_launch == ql_helper_launch_task || helper_launch == ql_helper_launch_runas {
+		ev["helper_launch"] = helper_launch
 	}
 	if win.elevation_probe_code != "" {
 		ev["elevation_probe"] = win.elevation_probe_code

@@ -22,6 +22,30 @@ type quick_login_controller struct {
 	timeouts               quick_login_timeouts
 	on_before_handoff_lock func()
 	on_run_defer_done      func(run_id uint64)
+	on_ensure_helper_task  func(context.Context) (bool, error)
+	on_delete_helper_task  func(context.Context) (bool, error)
+}
+
+func (c *quick_login_controller) ensure_helper_task(ctx context.Context) {
+	c.mu.Lock()
+	fn := c.on_ensure_helper_task
+	c.mu.Unlock()
+	if fn != nil {
+		_, _ = fn(ctx)
+		return
+	}
+	_, _ = ensure_native_quick_login_helper_task(ctx)
+}
+
+func (c *quick_login_controller) delete_helper_task(ctx context.Context) {
+	c.mu.Lock()
+	fn := c.on_delete_helper_task
+	c.mu.Unlock()
+	if fn != nil {
+		_, _ = fn(ctx)
+		return
+	}
+	_, _ = delete_native_quick_login_helper_task(ctx)
 }
 
 func new_quick_login_controller(storage *localStore) *quick_login_controller {
@@ -63,10 +87,17 @@ func (a *app) handle_quick_login_config(w http.ResponseWriter, r *http.Request) 
 			http.Error(w, "快捷登录配置请求格式无效", http.StatusBadRequest)
 			return
 		}
+		prev_mode := ctrl.store.public_config().Mode
 		cfg, err := ctrl.store.save_config(req)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
+		}
+		// 首次开启快捷登录时触发一次提权计划任务注册；关闭快捷登录开关时删除计划任务（拒绝 UAC 均静默）。
+		if cfg.Mode == quick_login_mode_auto && prev_mode != quick_login_mode_auto {
+			ctrl.ensure_helper_task(r.Context())
+		} else if cfg.Mode != quick_login_mode_auto && prev_mode == quick_login_mode_auto {
+			ctrl.delete_helper_task(r.Context())
 		}
 		a.recordDiagnostic(map[string]any{
 			"event":          "quick_login_config_saved",
@@ -94,6 +125,7 @@ func (a *app) handle_quick_login_credentials(w http.ResponseWriter, r *http.Requ
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	ctrl.delete_helper_task(r.Context())
 	a.recordDiagnostic(map[string]any{
 		"event":          "quick_login_credentials_cleared",
 		"has_credential": cfg.HasCredential,
