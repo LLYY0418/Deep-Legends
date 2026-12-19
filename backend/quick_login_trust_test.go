@@ -8,6 +8,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"unicode"
+	"unicode/utf8"
 )
 
 // fake_signature_verifier 供单测注入不同文件的签名校验结果。
@@ -90,6 +92,74 @@ func Test_QuickLogin_trust_signature_and_filename_whitelist(t *testing.T) {
 	defer rejects_mu.Unlock()
 	if len(rejects) != 2 || rejects[0] != "shortcut:evil.exe:filename_not_allowed" || rejects[1] != "registry:Client.exe:signer_not_tencent:Evil Corp Ltd|Contoso" {
 		t.Fatalf("拒绝脱敏记录不符合预期: %v", rejects)
+	}
+}
+
+// Test_QuickLogin_trust_signer_whitelist_and_diag_sanitization 验证：
+// 1. 白名单主体 Shenzhen Tencent Computer Systems Company Limited 通过；
+// 2. 带有前后缀的相似主体名被拒；
+// 3. 超长且带换行/控制字符的主体名在诊断原因中最多保留 3 条，每条不超过 80 个 rune 且无控制字符。
+func Test_QuickLogin_trust_signer_whitelist_and_diag_sanitization(t *testing.T) {
+	tencent_sys_exe := `C:\WeGameApps\英雄联盟\TCLS\Client.exe`
+	similar_suffix_exe := `C:\Fake1\Client.exe`
+	similar_prefix_exe := `C:\Fake2\Client.exe`
+	long_ctrl_exe := `C:\Fake3\Client.exe`
+
+	long_ascii := "Fake\nSigner\r\tName\x00" + strings.Repeat("A", 120)
+	long_cjk := "伪造\n签名\x1b主体" + strings.Repeat("测", 95)
+	third_ctrl := "Third\r\nEntry\x7f"
+	fourth_extra := "FourthShouldBeDropped"
+
+	verifier := &fake_signature_verifier{
+		results: map[string]struct {
+			valid   bool
+			signers []string
+			err     error
+		}{
+			tencent_sys_exe:    {valid: true, signers: []string{"Shenzhen Tencent Computer Systems Company Limited"}},
+			similar_suffix_exe: {valid: true, signers: []string{"Shenzhen Tencent Computer Systems Company Limited Evil"}},
+			similar_prefix_exe: {valid: true, signers: []string{"Evil Shenzhen Tencent Computer Systems Company Limited"}},
+			long_ctrl_exe:      {valid: true, signers: []string{long_ascii, long_cjk, third_ctrl, fourth_extra}},
+		},
+	}
+
+	if ok, reason := verify_helper_launch_target(tencent_sys_exe, verifier); !ok || reason != "" {
+		t.Fatalf("白名单主体 Shenzhen Tencent Computer Systems Company Limited 应通过: ok=%v reason=%q", ok, reason)
+	}
+	if ok, reason := verify_helper_launch_target(similar_suffix_exe, verifier); ok || !strings.HasPrefix(reason, "signer_not_tencent:") {
+		t.Fatalf("后缀相似主体名必须被拒: ok=%v reason=%q", ok, reason)
+	}
+	if ok, reason := verify_helper_launch_target(similar_prefix_exe, verifier); ok || !strings.HasPrefix(reason, "signer_not_tencent:") {
+		t.Fatalf("前缀相似主体名必须被拒: ok=%v reason=%q", ok, reason)
+	}
+
+	ok, reason := verify_helper_launch_target(long_ctrl_exe, verifier)
+	if ok || !strings.HasPrefix(reason, "signer_not_tencent:") {
+		t.Fatalf("超长非白名单主体名必须被拒: ok=%v reason=%q", ok, reason)
+	}
+	diag_body := strings.TrimPrefix(reason, "signer_not_tencent:")
+	parts := strings.Split(diag_body, "|")
+	if len(parts) != 3 {
+		t.Fatalf("诊断主体最多保留 3 条，实际 %d 条: %q", len(parts), diag_body)
+	}
+	if strings.Contains(diag_body, fourth_extra) {
+		t.Fatalf("第 4 条主体名不应出现在诊断中: %q", diag_body)
+	}
+	for idx, item := range parts {
+		if n := utf8.RuneCountInString(item); n > 80 {
+			t.Fatalf("第 %d 条诊断主体超过 80 rune (%d): %q", idx, n, item)
+		}
+		for _, r := range item {
+			if unicode.IsControl(r) {
+				t.Fatalf("第 %d 条诊断主体包含控制字符 %U: %q", idx, r, item)
+			}
+		}
+	}
+	if utf8.RuneCountInString(parts[0]) != 80 || utf8.RuneCountInString(parts[1]) != 80 {
+		t.Fatalf("超长诊断主体应按 rune 截断到 80，实际长度 %d / %d", utf8.RuneCountInString(parts[0]), utf8.RuneCountInString(parts[1]))
+	}
+	if parts[2] != "ThirdEntry" {
+		t.Fatalf("第 3 条控制字符清理结果不符合预期: %q", parts[2])
 	}
 }
 

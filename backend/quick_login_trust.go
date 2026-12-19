@@ -4,6 +4,7 @@ import (
 	"errors"
 	"path/filepath"
 	"strings"
+	"unicode"
 )
 
 const (
@@ -70,6 +71,24 @@ func safe_file_basename(path string) string {
 	return filepath.Base(cleaned)
 }
 
+// sanitize_signer_diag_name 清理单条签名主体诊断文本：移除控制字符，并按 rune 截断到最多 80 个字符。
+func sanitize_signer_diag_name(raw string) string {
+	const max_runes = 80
+	var b strings.Builder
+	count := 0
+	for _, r := range raw {
+		if unicode.IsControl(r) {
+			continue
+		}
+		if count >= max_runes {
+			break
+		}
+		b.WriteRune(r)
+		count++
+	}
+	return b.String()
+}
+
 // verify_helper_launch_target 对单个待启动候选执行「文件名白名单 + Authenticode 有效 + 腾讯签名者」校验。
 func verify_helper_launch_target(exe_path string, verifier quick_login_signature_verifier) (bool, string) {
 	if !is_allowed_tcls_filename(exe_path) {
@@ -83,10 +102,15 @@ func verify_helper_launch_target(exe_path string, verifier quick_login_signature
 		return false, "signature_invalid"
 	}
 	if !is_trusted_tencent_signer(signers...) {
-		// 签名主体是公开的公司名，不属隐私；带上便于真机诊断时补白名单。
-		names := signers
-		if len(names) > 3 {
-			names = names[:3]
+		// 签名主体是公开的公司名，不属隐私；带上便于真机诊断时补白名单，
+		// 仅保留最多 3 条、移除控制字符并按 rune 截断到 80，不影响白名单判定本身。
+		limit := len(signers)
+		if limit > 3 {
+			limit = 3
+		}
+		names := make([]string, 0, limit)
+		for _, s := range signers[:limit] {
+			names = append(names, sanitize_signer_diag_name(s))
 		}
 		return false, "signer_not_tencent:" + strings.Join(names, "|")
 	}

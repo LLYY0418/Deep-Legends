@@ -41,11 +41,12 @@ function json_response(body) {
 
 test("R330 T05 设置弹窗预填已保存账号与圆点密码，去掉大区搜索框并使用统一下拉", async () => {
   const requests = [];
+  const cred_payload = { has_credential: true, account: fake_qq, password: fake_pwd };
   const h = create_dom(async (url, opts = {}) => {
     const method = opts.method || "GET";
     requests.push({ url, method, body: opts.body ? JSON.parse(opts.body) : null, cache: opts.cache });
     if (url === "/api/quick-login/credentials" && method === "GET") {
-      return json_response({ has_credential: true, account: fake_qq, password: fake_pwd });
+      return json_response(cred_payload);
     }
     if (url === "/api/quick-login/config" && method === "POST") return json_response(saved_cfg);
     return json_response({});
@@ -61,6 +62,8 @@ test("R330 T05 设置弹窗预填已保存账号与圆点密码，去掉大区�
     const pwd = h.d.getElementById("quick_login_password");
     assert.equal(acct.value, fake_qq, "账号框必须预填已保存的明文账号");
     assert.equal(pwd.value, fake_pwd, "密码框必须预填已保存的密码");
+    assert.equal(cred_payload.account, "", "预填后接口返回对象上的 account 字段必须立即清空");
+    assert.equal(cred_payload.password, "", "预填后接口返回对象上的 password 字段必须立即清空");
     assert.equal(pwd.type, "password", "密码默认以圆点显示");
     assert.doesNotMatch(acct.placeholder + pwd.placeholder, /留空|已保存/, "预填成功后不再出现留空保持提示");
 

@@ -120,7 +120,9 @@
     try {
       const creds = await request_json("/api/quick-login/credentials", { cache: "no-store" });
       if (!creds?.has_credential) return null;
-      return { account: String(creds.account || ""), password: String(creds.password || "") };
+      creds.account = String(creds.account || "");
+      creds.password = String(creds.password || "");
+      return creds;
     } catch (_) {
       return null;
     }
@@ -282,6 +284,10 @@
     const has_existing = Boolean(cfg?.has_credential);
     const saved_creds = has_existing ? await load_saved_credentials() : null;
     if (my_seq !== dialog_open_seq) {
+      if (saved_creds) {
+        saved_creds.account = "";
+        saved_creds.password = "";
+      }
       return { action: "cancel" };
     }
 
@@ -363,7 +369,12 @@
       password_input.autocomplete = "off";
       password_input.spellcheck = false;
       password_input.placeholder = has_existing && !saved_creds ? "已保存，留空保持原密码" : "请输入 QQ 密码";
-      if (saved_creds) password_input.value = saved_creds.password;
+      if (saved_creds) {
+        password_input.value = saved_creds.password;
+        // 预填完成后立即清空接口返回对象上的明文账密引用，避免在闭包中继续驻留
+        saved_creds.account = "";
+        saved_creds.password = "";
+      }
       const reveal_btn = doc.createElement("button");
       reveal_btn.type = "button";
       reveal_btn.className = "quick_login_reveal_btn";
