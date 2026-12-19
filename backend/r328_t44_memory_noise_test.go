@@ -312,11 +312,21 @@ func TestR328T44ClientInstallationsScanDedupesCachedDiagnostics(t *testing.T) {
 		t.Fatalf("changed rescan emitted %d scan events, want 2", got)
 	}
 
-	// 显式 force=1 强制重新记录第 3 轮候选事件（client_installations_scan 本身受 60s 噪声去重约束，client_launch_candidates 立即新增）。
+	// R330 T06：force=1 但候选签名未变时 10 分钟内不再重复记录候选事件。
 	beforeForceCandidates := len(r175Events(t, a, "client_launch_candidates"))
 	call("?force=1")
-	if got := len(r175Events(t, a, "client_launch_candidates")); got <= beforeForceCandidates {
-		t.Fatalf("force=1 did not record candidates: before=%d after=%d", beforeForceCandidates, got)
+	call("?force=1")
+	if got := len(r175Events(t, a, "client_launch_candidates")); got != beforeForceCandidates {
+		t.Fatalf("unchanged force=1 re-recorded candidates: before=%d after=%d", beforeForceCandidates, got)
+	}
+	// 节流窗口过后再次 force=1，记录一轮并带上被抑制的次数。
+	a.clientInstallationsMu.Lock()
+	a.clientInstallationsDiagAt = time.Now().Add(-clientInstallationDiagnosticRepeat - time.Second)
+	a.clientInstallationsMu.Unlock()
+	call("?force=1")
+	rows := r175Events(t, a, "client_launch_candidates")
+	if len(rows) <= beforeForceCandidates || rows[len(rows)-1]["repeat_count"] != float64(2) {
+		t.Fatalf("throttled force=1 rows=%d last=%v, want repeat_count=2", len(rows), rows[len(rows)-1])
 	}
 }
 

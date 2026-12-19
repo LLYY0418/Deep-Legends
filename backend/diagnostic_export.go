@@ -67,7 +67,9 @@ func (s *localStore) snapshotDiagnosticExport() (snapshot *diagnosticExportSnaps
 			snapshot.close()
 		}
 	}()
-	for _, name := range []string{"diagnostics.jsonl", "diagnostics.1.jsonl", "diagnostics.2.jsonl", "diagnostics.3.jsonl", "diagnostics.4.jsonl"} {
+	// The retained key-event copy goes first so an interrupted download still
+	// carries login, launch and overlay lifecycle evidence.
+	for _, name := range []string{diagnosticKeyEventsFile, "diagnostics.jsonl", "diagnostics.1.jsonl", "diagnostics.2.jsonl", "diagnostics.3.jsonl", "diagnostics.4.jsonl"} {
 		path := filepath.Join(s.root, "logs", name)
 		info, statErr := os.Lstat(path)
 		if errors.Is(statErr, os.ErrNotExist) {

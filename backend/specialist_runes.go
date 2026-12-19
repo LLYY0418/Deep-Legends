@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -31,6 +32,9 @@ const (
 	specialistMatchConcurrency     = 3
 	specialistRecentSummaryTTL     = 30 * time.Minute
 	specialistMatchFailureLimit    = 3
+	// Stop scanning a player after this many examined details without one
+	// game on the requested champion and lane (two detail windows).
+	specialistNoSampleProbe = 2 * specialistMatchConcurrency
 )
 
 type specialistOutcome string
@@ -187,13 +191,9 @@ func (a *app) handleGameplaySpecialistRunes(w http.ResponseWriter, r *http.Reque
 		// QQ101 can identify a candidate early when the client has no lane.
 		// Only the confirmed lane permits Riot lookups.
 		warmLeaderboard := func(candidate string) {
-			if candidate == "" || provider.cache == nil {
-				return
+			if candidate != "" {
+				a.riot.prefetchSpecialistLeaderboard(metadata.Slug, candidate, "handler-position")
 			}
-			go func() {
-				defer recoverPanic("specialist_runes.positionLeaderboard")
-				provider.loadTopPlayersForPosition(ctx, metadata.Slug, candidate)
-			}()
 		}
 		var onOfficialPositions func([]championPositionOption)
 		if position != "" {
@@ -378,7 +378,7 @@ func (p *riotProvider) loadSpecialistRunes(ctx context.Context, championID int64
 func (p *riotProvider) scanSpecialistRunes(ctx context.Context, championID int64, championSlug, championName, position string, publish func(gameplayRecommendationRune)) (result []gameplayRecommendationRune, outcome specialistOutcome) {
 	started := time.Now()
 	prefetchStarted := 0
-	players := p.champions.loadTopPlayersForPosition(ctx, championSlug, position)
+	players, boardLookup := p.specialistLeaderboard(ctx, championSlug, position, false)
 	if len(players) > specialistRunePlayerLimit {
 		players = players[:specialistRunePlayerLimit]
 	}
@@ -394,13 +394,16 @@ func (p *riotProvider) scanSpecialistRunes(ctx context.Context, championID int64
 	budget := specialistRequestBudget{remaining: specialistRuneRequestBudget}
 	var budgetMu sync.Mutex
 	failures := &specialistFailureTracker{}
-	p.recordSpecialistDiagnostic(map[string]any{"event": "specialist_runes_start", "champion_id": championID, "position": canonicalSpecialistPosition(position), "players_parsed": len(players), "leaderboard_ms": leaderboardMS, "parallel": true})
+	var noSampleShortCircuits atomic.Int64
+	p.recordSpecialistDiagnostic(map[string]any{"event": "specialist_runes_start", "champion_id": championID, "position": canonicalSpecialistPosition(position), "players_parsed": len(players), "leaderboard_ms": leaderboardMS, "parallel": true,
+		"cache_hit": boardLookup.CacheHit, "prefetch_hit": boardLookup.PrefetchHit, "leaderboard_joined": boardLookup.Joined})
 	defer func() {
 		budgetMu.Lock()
 		remaining := budget.remaining
 		budgetMu.Unlock()
 		p.recordSpecialistDiagnostic(map[string]any{"event": "specialist_runes_done", "champion_id": championID, "position": canonicalSpecialistPosition(position), "runes_returned": len(result), "outcome": outcome, "budget_used": specialistRuneRequestBudget - remaining, "prefetch_started": prefetchStarted, "duration_ms": time.Since(started).Milliseconds(), "parallel": true,
-			"leaderboard_ms": leaderboardMS, "players_ms": timings, "opponent_ranks_ms": ranksMS})
+			"leaderboard_ms": leaderboardMS, "players_ms": timings, "opponent_ranks_ms": ranksMS,
+			"cache_hit": boardLookup.CacheHit, "prefetch_hit": boardLookup.PrefetchHit, "no_sample_short_circuits": noSampleShortCircuits.Load()})
 	}()
 	playerResults := make([][]gameplayRecommendationRune, len(players))
 	var workers sync.WaitGroup
@@ -486,6 +489,15 @@ func (p *riotProvider) scanSpecialistRunes(ctx context.Context, championID int64
 					}()
 				}
 			}
+			// A player whose first probe windows hold no game on this champion
+			// and lane will almost never fill the remaining slots, so no detail
+			// beyond the probe is requested until one matching game is found.
+			refillEnd := func(end int) int {
+				if len(matches) == 0 && end > specialistNoSampleProbe {
+					return specialistNoSampleProbe
+				}
+				return end
+			}
 			startDetails(specialistMatchConcurrency)
 			freshSummaries := make([]specialistMatchSummary, 0, len(matchIDs))
 			for index := 0; index < next; index++ {
@@ -504,7 +516,7 @@ func (p *riotProvider) scanSpecialistRunes(ctx context.Context, championID int64
 					scanComplete = false
 					// Keep the existing failure cutoff at each old batch boundary.
 					if (index+1)%specialistMatchConcurrency == 0 && consecutiveDetailFailures < specialistMatchFailureLimit && ctx.Err() == nil {
-						startDetails(index + 1 + specialistMatchConcurrency)
+						startDetails(refillEnd(index + 1 + specialistMatchConcurrency))
 					}
 					continue
 				}
@@ -512,7 +524,7 @@ func (p *riotProvider) scanSpecialistRunes(ctx context.Context, championID int64
 				// Refill the ordered window after a success. On consecutive
 				// failures, finish the existing window before sending more.
 				if ctx.Err() == nil {
-					startDetails(index + 1 + specialistMatchConcurrency)
+					startDetails(refillEnd(index + 1 + specialistMatchConcurrency))
 				}
 				match := detail.match
 				participant, found := specialistParticipant(match, account.PUUID)
@@ -539,11 +551,18 @@ func (p *riotProvider) scanSpecialistRunes(ctx context.Context, championID int64
 					rune.opponentPUUID = strings.TrimSpace(opponent.PUUID)
 				}
 				matches = append(matches, rune)
+				if ctx.Err() == nil {
+					startDetails(index + 1 + specialistMatchConcurrency)
+				}
 				if publish != nil {
 					preview := rune
 					preview.Key = "specialist-preview-" + strconv.Itoa(playerIndex) + "-" + strconv.Itoa(len(matches)-1)
 					publish(preview)
 				}
+			}
+			if len(matches) == 0 && next == specialistNoSampleProbe && len(matchIDs) > specialistNoSampleProbe {
+				noSampleShortCircuits.Add(1)
+				scanComplete = false
 			}
 			if !summaryHit && scanComplete && len(freshSummaries) == len(matchIDs) {
 				p.cacheSpecialistRecentSummaries(account.PUUID, freshSummaries, time.Now())

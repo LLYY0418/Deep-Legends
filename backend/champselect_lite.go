@@ -334,6 +334,7 @@ func (a *app) publishChampSelectLite(ctx context.Context, client *LCUClient, arr
 	a.broadcastEvent(string(raw))
 	a.noteChampSelectLatency("event_to_sse", time.Since(arrived).Milliseconds())
 	a.prewarmArenaSession(ctx, client, session)
+	a.prefetchSpecialistForChampSelect(session)
 	return true
 }
 func (a *app) noteChampSelectLatency(stage string, ms int64) {

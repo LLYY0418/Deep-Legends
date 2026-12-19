@@ -599,8 +599,9 @@ func TestSpecialistRunesDoesNotUseAnotherChampion(t *testing.T) {
 	if runes, outcome := provider.specialistRunes(context.Background(), 64, "leesin", "李青", "mid"); len(runes) != 0 || outcome != specialistOutcomeNoPositionSample {
 		t.Fatalf("another champion's runes were returned: %#v", runes)
 	}
-	if details.Load() != int64(len(matchIDs)) {
-		t.Fatalf("match detail requests = %d, want %d", details.Load(), len(matchIDs))
+	// No game on the requested champion inside the probe windows stops the scan early.
+	if details.Load() != specialistNoSampleProbe {
+		t.Fatalf("match detail requests = %d, want %d", details.Load(), specialistNoSampleProbe)
 	}
 }
 
@@ -633,7 +634,7 @@ func TestSpecialistRunesStopsAtTenWithoutWrongPositionFallback(t *testing.T) {
 		}
 	}))
 	runes, outcome := provider.specialistRunes(context.Background(), 64, "leesin", "李青", "top")
-	if len(runes) != 0 || outcome != specialistOutcomeNoPositionSample || details.Load() != specialistRuneMatchScanMax {
+	if len(runes) != 0 || outcome != specialistOutcomeNoPositionSample || details.Load() != specialistNoSampleProbe {
 		t.Fatalf("bounded no-position sample = runes:%#v outcome:%q details:%d", runes, outcome, details.Load())
 	}
 }
