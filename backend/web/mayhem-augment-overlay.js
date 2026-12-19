@@ -340,10 +340,12 @@
     }
 
     const best_cls = is_best ? " is-best" : "";
+    const wrap_cls = is_best ? "mayhem-ao-wrap has-rec" : "mayhem-ao-wrap";
+    // R330 D5：流派标签移出数据框主体，挂在 .mayhem-ao-wrap 左上边缘向上外挂，确保三卡主体等高对齐。
     return {
       card_status: has_win_rate ? "ready" : "no-stats",
       augment_id,
-      chip_html: `<div class="${base_cls}${best_cls}">${rec_html}<div class="mayhem-ao-main">${render_tier_badge(tier)}<div class="mayhem-ao-wr">${wr_val_html}<span class="mayhem-ao-wr-label">${wr_label}</span></div>${delta_html}</div><div class="mayhem-ao-stats"><div class="mayhem-ao-stat"><em class="mayhem-ao-stat-label">选取率</em><b class="mayhem-ao-stat-val mayhem-ao-stat-pick">${escape_html(pick_text)}</b></div><div class="mayhem-ao-stat"><em class="mayhem-ao-stat-label">${rank_label}</em><b class="mayhem-ao-stat-val mayhem-ao-stat-rank">${rank_html}</b></div><div class="mayhem-ao-stat"><em class="mayhem-ao-stat-label">场次</em><b class="mayhem-ao-stat-val mayhem-ao-stat-games">${escape_html(games_text)}</b></div></div>${tag_html}</div>`,
+      chip_html: `<div class="${wrap_cls}"><div class="${base_cls}${best_cls}">${rec_html}<div class="mayhem-ao-main">${render_tier_badge(tier)}<div class="mayhem-ao-wr">${wr_val_html}<span class="mayhem-ao-wr-label">${wr_label}</span></div>${delta_html}</div><div class="mayhem-ao-stats"><div class="mayhem-ao-stat"><em class="mayhem-ao-stat-label">选取率</em><b class="mayhem-ao-stat-val mayhem-ao-stat-pick">${escape_html(pick_text)}</b></div><div class="mayhem-ao-stat"><em class="mayhem-ao-stat-label">${rank_label}</em><b class="mayhem-ao-stat-val mayhem-ao-stat-rank">${rank_html}</b></div><div class="mayhem-ao-stat"><em class="mayhem-ao-stat-label">场次</em><b class="mayhem-ao-stat-val mayhem-ao-stat-games">${escape_html(games_text)}</b></div></div></div>${tag_html}</div>`,
     };
   }
 

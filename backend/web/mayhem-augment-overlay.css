@@ -74,6 +74,13 @@
   min-width: 0;
 }
 
+/* R330 D5：卡片外层锚点容器，供流派外挂标签脱离主体流锚定在数据框左上边缘。 */
+.mayhem-ao-wrap {
+  position: relative;
+  width: 100%;
+  min-width: 0;
+}
+
 /* 卡片按内容自然收紧并贴合安全带底部，无流派契合行时不拉伸、不留空白条。 */
 .mayhem-ao-chip {
   position: relative;
@@ -315,14 +322,32 @@
   color: rgb(207 212 222);
 }
 
+/* R330 D5：流派标签挂在数据框左上边缘向上外挂，与右上角 ★推荐 同高度/字号/圆角语言，不撑高数据框主体。 */
 .mayhem-ao-tag {
-  margin-top: 5px;
-  display: flex;
+  position: absolute;
+  left: 0;
+  bottom: calc(100% - 1px);
+  z-index: 1;
+  height: 20px;
+  max-width: 100%;
+  padding: 0 8px;
+  display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
   min-width: 0;
+  overflow: hidden;
   font-size: 11px;
   color: rgb(220 203 255);
+  background: linear-gradient(180deg, var(--ao-bg-top), var(--ao-bg-bot));
+  border: 1px solid var(--ao-line);
+  border-bottom: 0;
+  border-top-left-radius: 10px;
+  border-top-right-radius: 10px;
+}
+
+/* 与右上角 ★推荐 同屏时限定左侧最大宽度，确保左右各一绝不重叠。 */
+.mayhem-ao-wrap.has-rec .mayhem-ao-tag {
+  max-width: calc(100% - 68px);
 }
 
 .mayhem-ao-tag-dot {
