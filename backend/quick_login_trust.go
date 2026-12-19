@@ -41,8 +41,9 @@ func normalize_signer_name(name string) string {
 
 // trusted_tencent_signer_norms 为腾讯官方代码签名主题白名单的标准化集合。
 var trusted_tencent_signer_norms = map[string]bool{
-	normalize_signer_name("Tencent Technology (Shenzhen) Company Limited"): true,
-	normalize_signer_name("Tencent Technology(Shenzhen) Company Limited"):  true,
+	normalize_signer_name("Tencent Technology (Shenzhen) Company Limited"):     true,
+	normalize_signer_name("Tencent Technology(Shenzhen) Company Limited"):      true,
+	normalize_signer_name("Shenzhen Tencent Computer Systems Company Limited"): true,
 }
 
 // is_trusted_tencent_signer 判断提取到的证书 CN/O 主题名列表中是否命中腾讯官方签名白名单。
@@ -82,7 +83,12 @@ func verify_helper_launch_target(exe_path string, verifier quick_login_signature
 		return false, "signature_invalid"
 	}
 	if !is_trusted_tencent_signer(signers...) {
-		return false, "signer_not_tencent"
+		// 签名主体是公开的公司名，不属隐私；带上便于真机诊断时补白名单。
+		names := signers
+		if len(names) > 3 {
+			names = names[:3]
+		}
+		return false, "signer_not_tencent:" + strings.Join(names, "|")
 	}
 	return true, ""
 }

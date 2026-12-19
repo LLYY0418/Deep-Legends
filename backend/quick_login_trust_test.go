@@ -60,7 +60,7 @@ func Test_QuickLogin_trust_signature_and_filename_whitelist(t *testing.T) {
 	if ok, reason := verify_helper_launch_target(unsigned_exe, verifier); ok || reason != "signature_invalid" {
 		t.Fatalf("未签名 exe 必须拒绝: ok=%v reason=%q", ok, reason)
 	}
-	if ok, reason := verify_helper_launch_target(other_signer_exe, verifier); ok || reason != "signer_not_tencent" {
+	if ok, reason := verify_helper_launch_target(other_signer_exe, verifier); ok || reason != "signer_not_tencent:Evil Corp Ltd|Contoso" {
 		t.Fatalf("非腾讯签名 exe 必须拒绝: ok=%v reason=%q", ok, reason)
 	}
 	if ok, reason := verify_helper_launch_target(bad_filename_exe, verifier); ok || reason != "filename_not_allowed" {
@@ -83,7 +83,7 @@ func Test_QuickLogin_trust_signature_and_filename_whitelist(t *testing.T) {
 	if !ok || chosen_path != tencent_ok_1 || chosen.Source != "tcls" || chosen.shortcut != "" {
 		t.Fatalf("应跳过非法候选并选中腾讯签名候选: ok=%v path=%q chosen=%+v", ok, chosen_path, chosen)
 	}
-	if len(rejects) != 2 || rejects[0] != "shortcut:evil.exe:filename_not_allowed" || rejects[1] != "registry:Client.exe:signer_not_tencent" {
+	if len(rejects) != 2 || rejects[0] != "shortcut:evil.exe:filename_not_allowed" || rejects[1] != "registry:Client.exe:signer_not_tencent:Evil Corp Ltd|Contoso" {
 		t.Fatalf("拒绝脱敏记录不符合预期: %v", rejects)
 	}
 }
