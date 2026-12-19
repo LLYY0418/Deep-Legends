@@ -138,8 +138,8 @@ func TestR327T29Rework4StatTableFixedByHeroAndRound(t *testing.T) {
 		}
 
 		// 第 3 批：槽 2 (1056，缺失于 Stages[1] 但存在于 All) 识别完成。
-		// 整组仍必须固定查 Stages[1]：槽 0 (3055) 与槽 1 (1099) 照常显示 Stages[1] 原始胜率，缺失于 Stages[1] 的槽 2 绝不回退 All；
-		// 按 R328 D20（D9 口径），因槽 2 缺统计（!hasStat），整组不出 ★推荐。
+		// R330 A4 变更：槽 0 (3055) 与槽 1 (1099) 照常显示 Stages[1] 原始胜率；缺失于 Stages[1] 的槽 2 回退 All 仅用于展示（不伪造本轮排名，标记 statSource="all"）；
+		// 仍按 R328 D20（D9 口径），回退卡不参与 ★推荐竞选，整组不出 ★推荐。
 		m3 := push("rework4-batch-01", 1, MayhemRarityGold, 3, MayhemTriggerUpdate, []MayhemRecognizerSlotState{
 			{Slot: 0, Status: MayhemSlotStatusReady, AugmentID: 3055},
 			{Slot: 1, Status: MayhemSlotStatusReady, AugmentID: 1099},
@@ -154,8 +154,8 @@ func TestR327T29Rework4StatTableFixedByHeroAndRound(t *testing.T) {
 		if m3.Cards[1].WinRate == nil || *m3.Cards[1].WinRate != 0.610 || m3.Cards[1].Games != 320 || m3.Cards[1].StageTotal != 111 || m3.Cards[1].Recommended {
 			t.Fatalf("D20: batch 3 slot 1 (1099) must keep Stages[1] raw metrics and suppress ★ recommend when slot 2 has no stat: %+v", m3.Cards[1])
 		}
-		if m3.Cards[2].WinRate != nil || m3.Cards[2].Games != 0 || m3.Cards[2].Recommended {
-			t.Fatalf("batch 3 missing card 1056 must stay without stats (no All fallback), got %+v", m3.Cards[2])
+		if m3.Cards[2].WinRate == nil || *m3.Cards[2].WinRate != 0.501 || m3.Cards[2].Games != 2520 || m3.Cards[2].StageRank != 0 || m3.Cards[2].StageTotal != 0 || m3.Cards[2].StatSource != "all" || m3.Cards[2].Recommended {
+			t.Fatalf("R330 A4: batch 3 missing card 1056 must fall back to All for display only without stage rank or recommend, got %+v", m3.Cards[2])
 		}
 	})
 
@@ -206,8 +206,9 @@ func TestR327T29Rework4StatTableFixedByHeroAndRound(t *testing.T) {
 		if !reflect.DeepEqual(mAfter.Cards[1], wantSlot1) {
 			t.Fatalf("D20: unchanged slot 1 metrics must stay identical with Recommended=false when slot 2 lacks stat:\ngot:  %+v\nwant: %+v", mAfter.Cards[1], wantSlot1)
 		}
-		if mAfter.Cards[2].WinRate != nil || mAfter.Cards[2].Games != 0 || mAfter.Cards[2].Recommended {
-			t.Fatalf("rerolled missing card 1056 must stay low-sample under Stages[1], got %+v", mAfter.Cards[2])
+		// R330 A4 变更：重随后的槽 2 (1056) 在 Stages[1] 缺失，回退 All 仅用于展示（不伪造本轮排名，标记 statSource="all"），不参与推荐竞选。
+		if mAfter.Cards[2].WinRate == nil || *mAfter.Cards[2].WinRate != 0.501 || mAfter.Cards[2].Games != 2520 || mAfter.Cards[2].StageRank != 0 || mAfter.Cards[2].StageTotal != 0 || mAfter.Cards[2].StatSource != "all" || mAfter.Cards[2].Recommended {
+			t.Fatalf("R330 A4: rerolled missing card 1056 must fall back to All for display only without stage rank or recommend, got %+v", mAfter.Cards[2])
 		}
 	})
 

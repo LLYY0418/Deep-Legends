@@ -215,8 +215,9 @@ func TestR327T29Rework3RecommendPureAllSixPermutationsAndStrictTotalOrder(t *tes
 		if got[0].WinRate == nil || *got[0].WinRate != 0.485 || got[0].Recommended || got[1].Recommended || got[2].Recommended {
 			t.Fatalf("D20: missing stat on slot 1 (1056) must suppress ★ recommend while keeping raw winRate on 3055, got %+v", got)
 		}
-		if got[1].WinRate != nil || got[1].Games != 0 || got[1].StageTotal != 0 {
-			t.Fatalf("missing card 1056 in Stages[1] must degrade to low-sample without falling back to All, got %+v", got[1])
+		// R330 A4 变更：1056 在 Stages[1] 缺失时回退 All 仅用于展示（胜率/选取率/场次取 All，不伪造本轮排名，标记 statSource="all"，不参与推荐）。
+		if got[1].WinRate == nil || *got[1].WinRate != 0.501 || got[1].Games != 2520 || got[1].StageRank != 0 || got[1].StageTotal != 0 || got[1].StatSource != "all" || got[1].Recommended {
+			t.Fatalf("R330 A4: missing card 1056 in Stages[1] must fall back to All for display only without stage rank or recommend, got %+v", got[1])
 		}
 
 		// 仅当该轮 Stages[round] 为空（例如 round=3）时，整组才统一退回 All（stageTotal=138），且 UsedAllTable=true。

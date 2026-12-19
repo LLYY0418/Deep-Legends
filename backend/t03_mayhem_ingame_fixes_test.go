@@ -79,8 +79,69 @@ func TestT03_A4_UpgradeSheenNameNormalizationAndMatch(t *testing.T) {
 	}
 }
 
-// TestT03_A5_StyleFitSixDigitItemIconCandidates 验证 A5 后端候选提取：
-// 六位模式专用装备（如 126697 狂妄）复用 mayhem_item_icons.go 生成 LCU/ARAMKit 候选链，普通四位装备行为不变。
+// TestT03_A4_UpgradeSheenStageMissingFallbackToAll 验证 A4 分轮缺失回退路径：
+// 第 4 轮中 1996（升级：耀光）缺失于 Stages[4] 但存在于 All 时，仅用于展示 All 胜率/选取率/场次，
+// 不伪造本轮排名（StageRank/StageTotal 为 0），标记 statSource="all"，且不参与 ★推荐竞选。
+func TestT03_A4_UpgradeSheenStageMissingFallbackToAll(t *testing.T) {
+	hero := &mayhemInGameHeroData{
+		ChampionID:      145,
+		Patch:           "16.24",
+		ChampionWinRate: 0.50,
+		Stages: map[int]map[int64]mayhemInGameAugmentStat{
+			4: {
+				2139: {Tier: "S", WinRate: 0.545, PickRate: 0.08, StageRank: 10, StageTotal: 110, Games: 2400},
+				3116: {Tier: "A", WinRate: 0.520, PickRate: 0.06, StageRank: 28, StageTotal: 110, Games: 1800},
+			},
+		},
+		All: map[int64]mayhemInGameAugmentStat{
+			2139: {Tier: "S", WinRate: 0.540, PickRate: 0.08, StageRank: 12, StageTotal: 140, Games: 9000},
+			3116: {Tier: "A", WinRate: 0.515, PickRate: 0.06, StageRank: 30, StageTotal: 140, Games: 7000},
+			// 刻意设置更高的 All 胜率，验证回退卡绝不参与本轮 ★推荐竞选。
+			1996: {Tier: "OP", WinRate: 0.612, PickRate: 0.045, StageRank: 3, StageTotal: 140, Games: 1520},
+		},
+		Styles: []MayhemStyle{},
+	}
+	settings := MayhemOverlayInGameSettings{RecommendBadge: true, StyleFitHint: true}
+	got := enrichMayhemInGameCards([]MayhemOverlayInGameCard{
+		{Slot: 0, Status: MayhemSlotStatusReady, AugmentID: 2139},
+		{Slot: 1, Status: MayhemSlotStatusReady, AugmentID: 3116},
+		{Slot: 2, Status: MayhemSlotStatusReady, AugmentID: 1996},
+	}, 4, settings, hero, nil)
+
+	if len(got) != 3 {
+		t.Fatalf("len(got) = %d, want 3", len(got))
+	}
+	// 槽 0/1 保持第 4 轮数据。
+	if got[0].StageTotal != 110 || got[0].StatSource != "" || got[1].StageTotal != 110 || got[1].StatSource != "" {
+		t.Fatalf("slot 0/1 must stay on stage 4 without fallback marker: %+v %+v", got[0], got[1])
+	}
+	// 槽 2（1996）回退 All 仅用于展示：胜率/选取率/场次取 All，本轮排名清零，标记 statSource="all"，不出推荐。
+	c := got[2]
+	if c.Name != "升级：耀光" {
+		t.Fatalf("slot 2 name = %q, want 升级：耀光", c.Name)
+	}
+	if c.WinRate == nil || *c.WinRate != 0.612 {
+		t.Fatalf("slot 2 winRate = %v, want 0.612", c.WinRate)
+	}
+	if c.PickRate == nil || *c.PickRate != 0.045 {
+		t.Fatalf("slot 2 pickRate = %v, want 0.045", c.PickRate)
+	}
+	if c.Games != 1520 || c.Tier != "OP" {
+		t.Fatalf("slot 2 games/tier = (%d, %q), want (1520, OP)", c.Games, c.Tier)
+	}
+	if c.StageRank != 0 || c.StageTotal != 0 {
+		t.Fatalf("slot 2 stage rank must be 0 when falling back to All, got (%d, %d)", c.StageRank, c.StageTotal)
+	}
+	if c.StatSource != "all" {
+		t.Fatalf("slot 2 statSource = %q, want \"all\"", c.StatSource)
+	}
+	if got[0].Recommended || got[1].Recommended || got[2].Recommended {
+		t.Fatalf("fallback card must not participate in recommend and must suppress group ★: %+v", got)
+	}
+}
+
+// TestT03_A5_StyleFitSixDigitItemIconCandidates 验证 A5 后端端到端候选链：
+// 六位模式专用装备（如 126697 狂妄）复用 mayhem_item_icons.go 经 lookupMayhemStyleFit / cloneMayhemInGameCard 输出候选链，普通四位装备行为不变。
 func TestT03_A5_StyleFitSixDigitItemIconCandidates(t *testing.T) {
 	styles := []MayhemStyle{
 		{
@@ -103,17 +164,25 @@ func TestT03_A5_StyleFitSixDigitItemIconCandidates(t *testing.T) {
 		},
 	}
 	attached := attachMayhemItemIcons(styles, src)
-	icons := resolveMayhemStyleFitItemIcons([]int{126697, 3036}, &attached[0])
-	if len(icons) != 2 {
-		t.Fatalf("len(icons) = %d, want 2", len(icons))
+	sf := lookupMayhemStyleFit(1996, attached)
+	if sf == nil || len(sf.ItemIcons) != 2 {
+		t.Fatalf("lookupMayhemStyleFit(1996) = %+v, want 2 ItemIcons", sf)
 	}
-	if icons[0].ID != 126697 || len(icons[0].Sources) != 2 {
-		t.Fatalf("six-digit item 126697 icons = %+v, want 2 candidates (LCU + ARAMKit)", icons[0])
+	if sf.ItemIcons[0].ID != 126697 || len(sf.ItemIcons[0].Sources) != 2 {
+		t.Fatalf("six-digit item 126697 icons = %+v, want 2 candidates (LCU + ARAMKit)", sf.ItemIcons[0])
 	}
-	if icons[0].Sources[0] != "/api/image?path=%2Flol-game-data%2Fassets%2FASSETS%2FItems%2FIcons2D%2F6697_Hubris.png" {
-		t.Fatalf("first candidate for 126697 = %q", icons[0].Sources[0])
+	if sf.ItemIcons[0].Sources[0] != "/api/image?path=%2Flol-game-data%2Fassets%2FASSETS%2FItems%2FIcons2D%2F6697_Hubris.png" {
+		t.Fatalf("first candidate for 126697 = %q", sf.ItemIcons[0].Sources[0])
 	}
-	if icons[1].ID != 3036 || len(icons[1].Sources) != 2 {
-		t.Fatalf("four-digit item 3036 icons = %+v, want 2 candidates (ARAMKit + DDragon)", icons[1])
+	if sf.ItemIcons[1].ID != 3036 || len(sf.ItemIcons[1].Sources) != 2 {
+		t.Fatalf("four-digit item 3036 icons = %+v, want 2 candidates (ARAMKit + DDragon)", sf.ItemIcons[1])
+	}
+
+	// 验证 cloneMayhemInGameCard 深拷贝 StyleFit.ItemIcons，修改副本不影响源切片。
+	orig := MayhemOverlayInGameCard{Slot: 0, Status: MayhemSlotStatusReady, AugmentID: 1996, StyleFit: sf}
+	cloned := cloneMayhemInGameCard(orig)
+	cloned.StyleFit.ItemIcons[0].Sources[0] = "/mutated"
+	if orig.StyleFit.ItemIcons[0].Sources[0] == "/mutated" {
+		t.Fatalf("cloneMayhemInGameCard did not deep-copy StyleFit.ItemIcons.Sources")
 	}
 }

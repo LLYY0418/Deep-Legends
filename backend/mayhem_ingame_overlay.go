@@ -652,6 +652,7 @@ func lookupMayhemStyleFit(augmentID int64, styles []MayhemStyle) *MayhemOverlayI
 	return &MayhemOverlayInGameStyleFit{
 		Name:      strings.TrimSpace(matched.Name),
 		CoreItems: coreItems,
+		ItemIcons: resolveMayhemStyleFitItemIcons(coreItems, matched),
 	}
 }
 
@@ -886,9 +887,26 @@ func computeMayhemInGameRecommendation(in mayhemInGameRecommendInput) mayhemInGa
 				}
 			}
 		} else {
-			// R328 D20（D9 口径）：任一槽缺失统计（!hasStat 或 Games==0 或胜率非法）时标记整组统计不全。
+			// R328 D20（D9 口径）：任一槽在本轮统计表缺失有效样本时标记整组统计不全，不参与 ★推荐竞选。
 			allHaveValidStat = false
-			if hasStat && stat.Games > 0 {
+			// R330 A4：分轮统计缺失该海克斯时，回退至 hero.All 仅用于展示（不伪造本轮排名，不参与推荐竞选）。
+			fallbackApplied := false
+			if statRound > 0 && hero != nil && len(hero.All) > 0 {
+				if allStat, ok := hero.All[id]; ok && allStat.Games >= mayhemInGameCardMinSample && allStat.WinRate > 0 && allStat.WinRate <= 1 {
+					card.Tier = allStat.Tier
+					card.WinRate = mayhemOverlayFloatPtr(allStat.WinRate)
+					if hero.ChampionWinRate > 0 && hero.ChampionWinRate <= 1 {
+						card.DeltaWinRate = mayhemOverlayFloatPtr(allStat.WinRate - hero.ChampionWinRate)
+					}
+					if allStat.PickRate > 0 && allStat.PickRate <= 1 {
+						card.PickRate = mayhemOverlayFloatPtr(allStat.PickRate)
+					}
+					card.Games = allStat.Games
+					card.StatSource = "all"
+					fallbackApplied = true
+				}
+			}
+			if !fallbackApplied && hasStat && stat.Games > 0 {
 				// 无合法胜率时仅透传场次、不伪造胜率、不参与推荐竞选。
 				card.Games = stat.Games
 			}
@@ -1024,6 +1042,13 @@ func cloneMayhemInGameCard(c MayhemOverlayInGameCard) MayhemOverlayInGameCard {
 		sf := *c.StyleFit
 		if len(c.StyleFit.CoreItems) > 0 {
 			sf.CoreItems = append([]int(nil), c.StyleFit.CoreItems...)
+		}
+		if len(c.StyleFit.ItemIcons) > 0 {
+			sf.ItemIcons = make([]MayhemItemIcon, len(c.StyleFit.ItemIcons))
+			for i, icon := range c.StyleFit.ItemIcons {
+				icon.Sources = append([]string(nil), icon.Sources...)
+				sf.ItemIcons[i] = icon
+			}
 		}
 		cp.StyleFit = &sf
 	}
