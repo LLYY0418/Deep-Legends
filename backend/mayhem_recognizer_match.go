@@ -281,6 +281,54 @@ var cachedBundledMayhemCatalog = sync.OnceValue(func() []MayhemCatalogEntry {
 	return entries
 })
 
+var bundledMayhemTwinIDMap = sync.OnceValue(func() map[int64]int64 {
+	mayhemSnap := readCurrentMayhem()
+	bundled := readBundledAugments()
+
+	// 先建立海斗统计目录（ID >= mayhemMinAugmentID）的规范名称 -> 主 ID 映射。
+	mayhemByNormName := make(map[string]int64, len(mayhemSnap.Augments))
+	for _, item := range mayhemSnap.Augments {
+		id := int64(item.ID)
+		if id < mayhemMinAugmentID {
+			continue
+		}
+		norm := NormalizeMayhemAugmentName(item.Name)
+		if norm == "" {
+			continue
+		}
+		if _, exists := mayhemByNormName[norm]; !exists {
+			mayhemByNormName[norm] = id
+		}
+	}
+
+	// 将内置词典中 < mayhemMinAugmentID 的双胞胎 ID（如 54 物法皆修）统一映射到海斗统计主 ID（1054）。
+	twins := make(map[int64]int64, 128)
+	for _, row := range bundled.rows {
+		if row.ID <= 0 || row.ID >= mayhemMinAugmentID {
+			continue
+		}
+		norm := NormalizeMayhemAugmentName(row.Name)
+		if norm == "" {
+			continue
+		}
+		if canonID, ok := mayhemByNormName[norm]; ok && canonID >= mayhemMinAugmentID {
+			twins[row.ID] = canonID
+		}
+	}
+	return twins
+})
+
+// CanonicalizeMayhemAugmentID 将 Arena/双胞胎低 ID（如 54 物法皆修）统一映射到海斗统计主 ID（1054）。
+func CanonicalizeMayhemAugmentID(id int64) int64 {
+	if id <= 0 || id >= mayhemMinAugmentID {
+		return id
+	}
+	if canonID, ok := bundledMayhemTwinIDMap()[id]; ok && canonID >= mayhemMinAugmentID {
+		return canonID
+	}
+	return id
+}
+
 // BuildBundledMayhemCatalog 从仓库内置海斗词典与图标包构建默认离线模板表（深拷贝返回，线程安全）。
 func BuildBundledMayhemCatalog() []MayhemCatalogEntry {
 	src := cachedBundledMayhemCatalog()
@@ -330,35 +378,37 @@ type MayhemIconMatchResult struct {
 
 // MayhemMatchConfig 控制图标唯一性、标题缓存与 OCR 融合门槛。
 type MayhemMatchConfig struct {
-	IconWeightIntensity  float64 // 图标强度 ZNCC 权重（默认 0.60）
-	IconWeightGradient   float64 // 图标梯度幅值 ZNCC 权重（默认 0.40）
-	IconUniqueMinScore   float64 // 图标直接唯一锁定最低分
-	IconUniqueMinMargin  float64 // 图标直接唯一锁定领先第 2 名的最小差值
-	IconCandidateMin     float64 // 进入碰撞候选集的最低图标分
-	IconCandidateBand    float64 // 与最高分差在此范围内均进入候选集
-	TitleCacheMaxHamming int     // 标题指纹缓存命中最大汉明距离（满分 256 bit）
-	TitleCacheMaxAspectD int     // 标题指纹缓存命中最大宽高比量化差
-	TitleCacheWriteMin   float64 // OCR 自动回写缓存所需的最低文本相似度
-	OCRCandidateMinSim   float64 // 图标碰撞候选集内 OCR 最低文本相似度
-	OCRGlobalMinSim      float64 // 全词典 OCR 兜底最低文本相似度
-	OCRMinMargin         float64 // OCR 锁定领先次佳候选的最小融合分差
+	IconWeightIntensity    float64 // 图标强度 ZNCC 权重（默认 0.60）
+	IconWeightGradient     float64 // 图标梯度幅值 ZNCC 权重（默认 0.40）
+	IconUniqueMinScore     float64 // 图标直接唯一锁定最低分
+	IconDirectLockMinScore float64 // 图标免 OCR 直接硬锁最低分（低于该值时优先用标题/OCR 复核，防徽标遮挡错认）
+	IconUniqueMinMargin    float64 // 图标直接唯一锁定领先第 2 名的最小差值
+	IconCandidateMin       float64 // 进入碰撞候选集的最低图标分
+	IconCandidateBand      float64 // 与最高分差在此范围内均进入候选集
+	TitleCacheMaxHamming   int     // 标题指纹缓存命中最大汉明距离（满分 256 bit）
+	TitleCacheMaxAspectD   int     // 标题指纹缓存命中最大宽高比量化差
+	TitleCacheWriteMin     float64 // OCR 自动回写缓存所需的最低文本相似度
+	OCRCandidateMinSim     float64 // 图标碰撞候选集内 OCR 最低文本相似度
+	OCRGlobalMinSim        float64 // 全词典 OCR 兜底最低文本相似度
+	OCRMinMargin           float64 // OCR 锁定领先次佳候选的最小融合分差
 }
 
 // DefaultMayhemMatchConfig 返回基于 261 海斗海克斯与 28 实机帧验证的默认匹配配置。
 func DefaultMayhemMatchConfig() MayhemMatchConfig {
 	return MayhemMatchConfig{
-		IconWeightIntensity:  0.60,
-		IconWeightGradient:   0.40,
-		IconUniqueMinScore:   0.85,
-		IconUniqueMinMargin:  0.032,
-		IconCandidateMin:     0.78,
-		IconCandidateBand:    0.042,
-		TitleCacheMaxHamming: 34,
-		TitleCacheMaxAspectD: 4,
-		TitleCacheWriteMin:   0.75,
-		OCRCandidateMinSim:   0.55,
-		OCRGlobalMinSim:      0.78,
-		OCRMinMargin:         0.10,
+		IconWeightIntensity:    0.60,
+		IconWeightGradient:     0.40,
+		IconUniqueMinScore:     0.85,
+		IconDirectLockMinScore: 0.92,
+		IconUniqueMinMargin:    0.032,
+		IconCandidateMin:       0.78,
+		IconCandidateBand:      0.042,
+		TitleCacheMaxHamming:   34,
+		TitleCacheMaxAspectD:   4,
+		TitleCacheWriteMin:     0.75,
+		OCRCandidateMinSim:     0.55,
+		OCRGlobalMinSim:        0.78,
+		OCRMinMargin:           0.10,
 	}
 }
 
@@ -369,6 +419,7 @@ type MayhemCatalogMatcher struct {
 	cfg                       MayhemMatchConfig
 	templates                 []mayhemPreparedTemplate
 	byID                      map[int64]int
+	canonicalTwinByID         map[int64]int64 // 同名双胞胎低 ID（如 54）-> 有统计的海斗主 ID（如 1054）
 	missingIconByRarity       map[string]bool // 各稀有度下是否存在缺图标模板的海斗条目（ID >= 1000）
 	missingUnknownKeyByRarity map[string]bool // 各稀有度下是否存在无 iconKey 的缺图条目（无法按图标键排除混淆）
 	missingHexKeyByRarity     map[string]bool // 各稀有度下是否存在 16 位哈希 iconKey 的内置缺图条目（如 3081）
@@ -461,6 +512,33 @@ func (m *MayhemCatalogMatcher) rebuildMissingIconFlagsLocked() {
 		m.missingIconKeys = make(map[string]bool, 48)
 	} else {
 		clear(m.missingIconKeys)
+	}
+	if m.canonicalTwinByID == nil {
+		m.canonicalTwinByID = make(map[int64]int64, 32)
+	} else {
+		clear(m.canonicalTwinByID)
+	}
+	// 构建同名双胞胎归一映射：同 normName 下优先选择 >= mayhemMinAugmentID 的海斗主 ID（如 54 -> 1054）。
+	canonicalByNormName := make(map[string]int64, len(m.templates))
+	for i := range m.templates {
+		tpl := &m.templates[i]
+		if tpl.id < mayhemMinAugmentID || tpl.normName == "" {
+			continue
+		}
+		if prev, exists := canonicalByNormName[tpl.normName]; !exists || tpl.id < prev {
+			canonicalByNormName[tpl.normName] = tpl.id
+		}
+	}
+	for i := range m.templates {
+		tpl := &m.templates[i]
+		if tpl.id <= 0 || tpl.id >= mayhemMinAugmentID || tpl.normName == "" {
+			continue
+		}
+		if canonID, ok := canonicalByNormName[tpl.normName]; ok && canonID >= mayhemMinAugmentID {
+			m.canonicalTwinByID[tpl.id] = canonID
+		} else if canonID := CanonicalizeMayhemAugmentID(tpl.id); canonID >= mayhemMinAugmentID {
+			m.canonicalTwinByID[tpl.id] = canonID
+		}
 	}
 	m.anyMissingIcon = false
 	m.anyMissingUnknownKey = false
@@ -572,6 +650,30 @@ func (m *MayhemCatalogMatcher) CatalogSize() int {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return len(m.templates)
+}
+
+// CanonicalizeAugmentID 将词典或内置表中的双胞胎低 ID（如 54）统一映射为有统计的海斗主 ID（1054）。
+func (m *MayhemCatalogMatcher) CanonicalizeAugmentID(id int64) int64 {
+	if id <= 0 || id >= mayhemMinAugmentID {
+		return id
+	}
+	if m != nil {
+		m.mu.RLock()
+		canonID := m.canonicalizeAugmentIDLocked(id)
+		m.mu.RUnlock()
+		return canonID
+	}
+	return CanonicalizeMayhemAugmentID(id)
+}
+
+func (m *MayhemCatalogMatcher) canonicalizeAugmentIDLocked(id int64) int64 {
+	if id <= 0 || id >= mayhemMinAugmentID {
+		return id
+	}
+	if canonID, ok := m.canonicalTwinByID[id]; ok && canonID >= mayhemMinAugmentID {
+		return canonID
+	}
+	return CanonicalizeMayhemAugmentID(id)
 }
 
 // LookupName 按海克斯 ID 查询名称。
@@ -762,13 +864,44 @@ func (m *MayhemCatalogMatcher) matchIconPool(iUnit, gUnit *[mayhemIconVecLen]flo
 			continue
 		}
 		score := wI*dot256Float32(iUnit, &tpl.intensityUnit) + wG*dot256Float32(gUnit, &tpl.gradientUnit)
+		canonID := m.canonicalizeAugmentIDLocked(tpl.id)
+		// 同规范 ID（如双胞胎 54 与 1054）去重取较高分，防止双胞胎互相拉低 Margin。
+		existingIdx := -1
+		for k := 0; k < topN; k++ {
+			if top[k].AugmentID == canonID {
+				existingIdx = k
+				break
+			}
+		}
+		if existingIdx >= 0 {
+			if score <= top[existingIdx].Score {
+				continue
+			}
+			cand := top[existingIdx]
+			cand.Score = score
+			pos := existingIdx
+			for pos > 0 && score > top[pos-1].Score {
+				top[pos] = top[pos-1]
+				pos--
+			}
+			top[pos] = cand
+			continue
+		}
 		if topN == maxTop && score <= top[topN-1].Score {
 			continue
 		}
+		candName := tpl.name
+		candRarity := tpl.rarity
+		if canonID != tpl.id {
+			if cIdx, ok := m.byID[canonID]; ok {
+				candName = m.templates[cIdx].name
+				candRarity = m.templates[cIdx].rarity
+			}
+		}
 		cand := MayhemMatchCandidate{
-			AugmentID: tpl.id,
-			Name:      tpl.name,
-			Rarity:    tpl.rarity,
+			AugmentID: canonID,
+			Name:      candName,
+			Rarity:    candRarity,
 			Score:     score,
 		}
 		pos := topN
@@ -1566,56 +1699,73 @@ func (m *MayhemCatalogMatcher) MatchOCRText(
 				secondScore = sc.score
 			}
 		}
-		if bestTextSim >= m.cfg.OCRCandidateMinSim {
-			return bestCand, bestScore - secondScore, bestTextSim
-		}
 	}
 
-	// 兜底：在同稀有度（或全词典）中检索，兼容 LCU 图标未收录或新版新海克斯。
-	scanPool := func(filterRarity string) {
-		bestScore, secondScore, bestTextSim = 0, 0, 0
-		bestCand = MayhemMatchCandidate{}
-		bestNormName = ""
+	// 兜底：在同稀有度（或全词典）中检索，兼容 LCU 图标未收录、徽标遮挡错认或新版新海克斯。
+	scanPool := func(filterRarity string) (cand MayhemMatchCandidate, marginVal float64, simVal float64) {
+		var bScore, sScore, bTextSim float64
+		var bCand MayhemMatchCandidate
+		var bNormName string
 		for i := range m.templates {
 			tpl := &m.templates[i]
 			if filterRarity != MayhemRarityUnknown && tpl.rarity != MayhemRarityUnknown && tpl.rarity != filterRarity {
 				continue
 			}
 			sim := MayhemNameSimilarity(norm, tpl.normName)
-			if sim > bestScore+1e-9 || (bestCand.AugmentID > 0 && math.Abs(sim-bestScore) <= 1e-9 && tpl.normName == bestNormName && preferSameName(tpl.id, bestCand.AugmentID)) {
-				bestScore = sim
-				bestCand = MayhemMatchCandidate{
-					AugmentID: tpl.id,
+			canonID := m.canonicalizeAugmentIDLocked(tpl.id)
+			if sim > bScore+1e-9 || (bCand.AugmentID > 0 && math.Abs(sim-bScore) <= 1e-9 && tpl.normName == bNormName && preferSameName(canonID, bCand.AugmentID)) {
+				bScore = sim
+				bCand = MayhemMatchCandidate{
+					AugmentID: canonID,
 					Name:      tpl.name,
 					Rarity:    tpl.rarity,
 					Score:     sim,
 				}
-				bestNormName = tpl.normName
-				bestTextSim = sim
+				bNormName = tpl.normName
+				bTextSim = sim
 			}
 		}
-		if bestCand.AugmentID == 0 {
-			return
+		if bCand.AugmentID == 0 {
+			return MayhemMatchCandidate{}, 0, 0
 		}
 		for i := range m.templates {
 			tpl := &m.templates[i]
 			if filterRarity != MayhemRarityUnknown && tpl.rarity != MayhemRarityUnknown && tpl.rarity != filterRarity {
 				continue
 			}
-			if tpl.normName == bestNormName {
+			if tpl.normName == bNormName {
 				continue
 			}
 			sim := MayhemNameSimilarity(norm, tpl.normName)
-			if sim > secondScore {
-				secondScore = sim
+			if sim > sScore {
+				sScore = sim
 			}
 		}
+		return bCand, bScore - sScore, bTextSim
 	}
-	scanPool(rarity)
-	if bestTextSim < m.cfg.OCRGlobalMinSim && rarity != MayhemRarityUnknown {
-		scanPool(MayhemRarityUnknown)
+
+	if len(iconCandidates) > 0 && bestTextSim >= m.cfg.OCRCandidateMinSim {
+		bestCand.AugmentID = m.canonicalizeAugmentIDLocked(bestCand.AugmentID)
+		// 若图标候选集内的名称匹配并不高（<0.85），复查全词典是否存在更清晰的标题命中；
+		// 标题文字清晰且与图标候选冲突时，以 OCR 名称为准。
+		if bestTextSim < 0.85 {
+			gCand, gMargin, gSim := scanPool(rarity)
+			if gSim < m.cfg.OCRGlobalMinSim && rarity != MayhemRarityUnknown {
+				gCand, gMargin, gSim = scanPool(MayhemRarityUnknown)
+			}
+			if gCand.AugmentID >= mayhemMinAugmentID && gSim >= m.cfg.OCRGlobalMinSim && gSim >= bestTextSim+0.15 {
+				return gCand, gMargin, gSim
+			}
+		}
+		return bestCand, bestScore - secondScore, bestTextSim
 	}
-	return bestCand, bestScore - secondScore, bestTextSim
+
+	gCand, gMargin, gSim := scanPool(rarity)
+	if gSim < m.cfg.OCRGlobalMinSim && rarity != MayhemRarityUnknown {
+		gCand, gMargin, gSim = scanPool(MayhemRarityUnknown)
+	}
+	gCand.AugmentID = m.canonicalizeAugmentIDLocked(gCand.AugmentID)
+	return gCand, gMargin, gSim
 }
 
 // MayhemSlotRecognitionResult 汇总单张卡片融合识别结果。
@@ -1623,6 +1773,7 @@ type MayhemSlotRecognitionResult struct {
 	Status                    string
 	AugmentID                 int64
 	Method                    string
+	Reason                    string
 	Confidence                float64
 	TooltipBlocked            bool
 	TitleFP                   MayhemTitleFingerprint
@@ -1684,15 +1835,77 @@ func (m *MayhemCatalogMatcher) recognizeSlotWithOCRStrategy(
 		res.IconBestScore = iconRes.FullPoolBestScore
 		res.IconFullPoolMargin = iconRes.FullPoolMargin
 		if iconRes.Unique {
+			iconID := m.CanonicalizeAugmentID(iconRes.Best.AugmentID)
+			directLockMin := m.cfg.IconDirectLockMinScore
+			if directLockMin <= 0 {
+				directLockMin = 0.92
+			}
 			res.Status = MayhemSlotStatusReady
-			res.AugmentID = iconRes.Best.AugmentID
+			res.AugmentID = iconID
 			res.Method = MayhemMethodIcon
 			res.Confidence = roundConfidence(clamp01(iconRes.Best.Score))
 			res.IconFullPoolUnique = iconRes.FullPoolUnique
 			res.IconFullPoolRawUnique = iconRes.FullPoolRawUnique
 			res.IconUnknownHexMissingRisk = iconRes.UnknownHexMissingRisk
+			res.Reason = "icon_unique"
 			if !tooltipBlocked {
 				res.TitleFP = ComputeMayhemTitleFingerprint(view, slot.TitleRect)
+			}
+			// 当图标命中分低于直接硬锁门槛（如 0.895，可能因左上角徽标遮挡或缺失模板落到相似图标）时，
+			// 在无遮挡条件下优先用标题缓存/OCR 复核：若 OCR 清晰读出标题且与图标冲突，以 OCR 名称为准；
+			// 若无法完成 OCR 复核，则降级为非全池硬锁并适度下调置信度，交由后续帧继续复核。
+			if iconRes.Best.Score < directLockMin {
+				res.IconFullPoolUnique = false
+				verified := false
+				if !tooltipBlocked && (cache != nil || (ocr != nil && ocr.Available())) {
+					verifyStrategy := ocrStrategy
+					if verifyStrategy == mayhemOCRStrategyRawThenBinarized {
+						verifyStrategy = mayhemOCRStrategyRawOnly
+					}
+					titleRec := m.recognizeSlotByTitleOnly(view, slot, rarity, false, cache, ocr, verifyStrategy, iconID, nil)
+					res.OCRCalls += titleRec.OCRCalls
+					res.BinarizedCalled = res.BinarizedCalled || titleRec.BinarizedCalled
+					res.BinarizedTried = res.BinarizedTried || titleRec.BinarizedTried
+					if titleRec.OCRNonEmpty {
+						res.OCRNonEmpty = true
+					}
+					if titleRec.ForgeTitleHit {
+						res.ForgeTitleHit = true
+						res.Status = MayhemSlotStatusUnknown
+						res.AugmentID = 0
+						res.Method = MayhemMethodUnknown
+						res.Confidence = 0
+						res.Reason = "forge_title_hit"
+						return res
+					}
+					if titleRec.Status == MayhemSlotStatusReady && titleRec.AugmentID >= mayhemMinAugmentID {
+						canonTitleID := m.CanonicalizeAugmentID(titleRec.AugmentID)
+						res.AugmentID = canonTitleID
+						res.Method = titleRec.Method
+						res.Confidence = titleRec.Confidence
+						res.IconFullPoolUnique = true
+						if titleRec.TitleFP.Valid {
+							res.TitleFP = titleRec.TitleFP
+						}
+						res.LearnedTitleCache = titleRec.LearnedTitleCache
+						if canonTitleID != iconID {
+							if titleRec.Method == MayhemMethodCache {
+								res.Reason = "cache_override_icon"
+							} else {
+								res.Reason = "ocr_override_icon"
+							}
+						} else {
+							res.Reason = "ocr_confirmed_icon"
+						}
+						verified = true
+					}
+				}
+				if !verified {
+					if res.Confidence > 0.78 {
+						res.Confidence = 0.78
+					}
+					res.Reason = "icon_unverified_low_score"
+				}
 			}
 			return res
 		}
@@ -1700,6 +1913,7 @@ func (m *MayhemCatalogMatcher) recognizeSlotWithOCRStrategy(
 
 	// 标题受中央 Tooltip 遮挡时，不查询/不写入脏指纹、不送脏图给 OCR，等待 Tooltip 移开后补识。
 	if tooltipBlocked {
+		res.Reason = "tooltip_blocked"
 		return res
 	}
 
@@ -1720,8 +1934,9 @@ func (m *MayhemCatalogMatcher) recognizeSlotWithOCRStrategy(
 	if cache != nil && fp.Valid {
 		if id, conf, hit := cache.Lookup(fp, rarity, allowedIDs, m.cfg.TitleCacheMaxHamming, m.cfg.TitleCacheMaxAspectD); hit && id >= mayhemMinAugmentID {
 			res.Status = MayhemSlotStatusReady
-			res.AugmentID = id
+			res.AugmentID = m.CanonicalizeAugmentID(id)
 			res.Method = MayhemMethodCache
+			res.Reason = "cache_hit"
 			res.Confidence = roundConfidence(conf)
 			return res
 		}
@@ -1732,8 +1947,9 @@ func (m *MayhemCatalogMatcher) recognizeSlotWithOCRStrategy(
 			strictAspect := mayhemMinInt(2, m.cfg.TitleCacheMaxAspectD)
 			if id, conf, hit := cache.Lookup(fp, rarity, nil, strictHamming, strictAspect); hit && id >= mayhemMinAugmentID {
 				res.Status = MayhemSlotStatusReady
-				res.AugmentID = id
+				res.AugmentID = m.CanonicalizeAugmentID(id)
 				res.Method = MayhemMethodCache
+				res.Reason = "cache_hit_strict"
 				res.Confidence = roundConfidence(conf)
 				return res
 			}
@@ -1773,28 +1989,34 @@ func (m *MayhemCatalogMatcher) recognizeSlotWithOCRStrategy(
 			if !qualified || cand.AugmentID < mayhemMinAugmentID {
 				return false
 			}
+			canonID := m.CanonicalizeAugmentID(cand.AugmentID)
 			finalConf := clamp01(cand.Score * (0.75 + 0.25*ocrConf))
 			res.Status = MayhemSlotStatusReady
-			res.AugmentID = cand.AugmentID
+			res.AugmentID = canonID
 			res.Method = MayhemMethodOCR
+			if !inIconCand && len(allowedIDs) > 0 {
+				res.Reason = "ocr_override_icon"
+			} else {
+				res.Reason = "ocr_match"
+			}
 			res.Confidence = roundConfidence(finalConf)
 			if fp.Valid {
 				normRarity := NormalizeMayhemRarity(rarity)
 				if textSim >= m.cfg.TitleCacheWriteMin {
 					// 高置信度 OCR 命中且无 Tooltip 遮挡时回写标题指纹缓存，并导出条目供主后端经 writeLocalStoreFile 落盘。
 					if cache != nil {
-						cache.Put(fp, cand.AugmentID, normRarity)
+						cache.Put(fp, canonID, normRarity)
 					}
 					entry := MayhemTitleCacheEntry{
 						Fingerprint: fp.Hex(),
 						AspectQ:     fp.AspectQ,
-						AugmentID:   cand.AugmentID,
+						AugmentID:   canonID,
 						Rarity:      normRarity,
 					}
 					res.LearnedTitleCache = &entry
 				} else if cache != nil {
 					// 通过候选集门槛但低于落盘阈值时，仅写入会话级内存去重缓存，避免重复调用 OCR 且不污染落盘缓存。
-					cache.PutSession(fp, cand.AugmentID, normRarity)
+					cache.PutSession(fp, canonID, normRarity)
 				}
 			}
 			return true
@@ -1850,6 +2072,9 @@ func (m *MayhemCatalogMatcher) recognizeSlotWithOCRStrategy(
 	}
 
 	// 所有层级均未达标：明确降级为 unknown，绝不猜测或沿用旧海克斯。
+	if res.Reason == "" {
+		res.Reason = "unrecognized"
+	}
 	return res
 }
 

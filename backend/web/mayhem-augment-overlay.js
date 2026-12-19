@@ -20,6 +20,8 @@
   const BASE_BAND_HEIGHT = 111;
   // R328 T43：已有识别结果的槽位短暂跌入 loading/unknown 时最多抑制 300ms，避免悬停抖动闪烁。
   const DEFAULT_TRANSIENT_HOLD_MS = 300;
+  // T04：任意槽位停留在 loading（识别中）最多 1500ms 后必须落地为「未识别」态，绝不无限识别中。
+  const DEFAULT_LOADING_FALLBACK_MS = 1500;
   const MIN_CARDS = 2;
   const MAX_CARDS = 4;
   const DEFAULT_CARDS = 3;
@@ -361,6 +363,10 @@
     const transient_hold_ms = raw_hold_ms !== undefined && Number.isFinite(Number(raw_hold_ms)) && Number(raw_hold_ms) >= 0
       ? Number(raw_hold_ms)
       : DEFAULT_TRANSIENT_HOLD_MS;
+    const raw_loading_fallback_ms = options.loadingFallbackMs;
+    const loading_fallback_ms = raw_loading_fallback_ms !== undefined && Number.isFinite(Number(raw_loading_fallback_ms)) && Number(raw_loading_fallback_ms) >= 0
+      ? Number(raw_loading_fallback_ms)
+      : DEFAULT_LOADING_FALLBACK_MS;
 
     let stage_el = null;
     let band_el = null;
@@ -368,6 +374,10 @@
     let rendered_slots = [];
     const held_slots = new Map();
     const expired_hold_slots = new Set();
+    const loading_timers = new Map();
+    const loading_started_at = new Map();
+    const loading_timed_out_slots = new Set();
+    const now_ms_fn = typeof options.nowFn === "function" ? options.nowFn : () => Date.now();
     let active_context_key = "";
     let active_cols_cls = "";
     let last_scale_str = "";
@@ -470,6 +480,25 @@
       }
     }
 
+    function cancel_slot_loading_timer(slot_index) {
+      const timer = loading_timers.get(slot_index);
+      if (timer !== undefined) {
+        loading_timers.delete(slot_index);
+        clear_timeout_fn(timer);
+      }
+      loading_started_at.delete(slot_index);
+      loading_timed_out_slots.delete(slot_index);
+    }
+
+    function clear_all_loading_timers() {
+      for (const timer of loading_timers.values()) {
+        clear_timeout_fn(timer);
+      }
+      loading_timers.clear();
+      loading_started_at.clear();
+      loading_timed_out_slots.clear();
+    }
+
     function clear_all_holds() {
       for (const entry of held_slots.values()) {
         if (entry.timer !== null) {
@@ -506,6 +535,7 @@
 
     function clear_stage() {
       clear_all_holds();
+      clear_all_loading_timers();
       reset_dom_cache();
       const stage = resolve_stage();
       if (!stage) return;
@@ -573,6 +603,9 @@
       if (context_changed || payload.statsReady === false || all_slots_transient) {
         clear_all_holds();
       }
+      if (context_changed || all_slots_transient) {
+        clear_all_loading_timers();
+      }
 
       // 按槽解析有效展示卡：已有识别结果跌入 loading/unknown 时最多抑制 transient_hold_ms（默认 300ms）。
       const can_hold = !context_changed && payload.statsReady !== false && !all_slots_transient && transient_hold_ms > 0;
@@ -616,6 +649,42 @@
           // 有效结果到达（恢复原卡或重随出新卡）：立即解除该槽抑制并应用新状态。
           cancel_slot_hold(index);
           effective_cards[index] = incoming;
+        }
+      }
+
+      // T04 loading 落地兜底：在部分槽已出结果（!all_slots_transient）时，任意槽位实际处于 loading（识别中）
+      // 超过 loading_fallback_ms（默认 1500ms）后自动落地为现有「未识别」态，绝不无限停留在「识别中」。
+      const now_ms = now_ms_fn();
+      for (let index = 0; index < card_count; index += 1) {
+        const eff_card = effective_cards[index];
+        const is_loading = !eff_card || eff_card.status === "loading";
+        if (is_loading && !all_slots_transient && payload.statsReady !== false && loading_fallback_ms > 0) {
+          if (!loading_started_at.has(index)) {
+            loading_started_at.set(index, now_ms);
+          }
+          const elapsed_ms = now_ms - loading_started_at.get(index);
+          if (loading_timed_out_slots.has(index) || elapsed_ms >= loading_fallback_ms) {
+            loading_timed_out_slots.add(index);
+            effective_cards[index] = {
+              ...(eff_card && typeof eff_card === "object" ? eff_card : {}),
+              slot: index,
+              status: "unknown",
+              augmentId: 0,
+            };
+          } else if (!loading_timers.has(index) && !expired_hold_slots.has(index)) {
+            const remaining_ms = Math.max(1, loading_fallback_ms - elapsed_ms);
+            const timer_id = set_timeout_fn(() => {
+              if (disposed || loading_timers.get(index) !== timer_id) return;
+              loading_timers.delete(index);
+              loading_timed_out_slots.add(index);
+              if (latest_payload) {
+                apply_render(latest_payload);
+              }
+            }, remaining_ms);
+            loading_timers.set(index, timer_id);
+          }
+        } else {
+          cancel_slot_loading_timer(index);
         }
       }
 
@@ -700,6 +769,7 @@
       while (slot_els.length > card_count) {
         const removed_index = slot_els.length - 1;
         cancel_slot_hold(removed_index);
+        cancel_slot_loading_timer(removed_index);
         const removed_el = slot_els.pop();
         if (removed_el && removed_el.parentNode === band_el) {
           band_el.removeChild(removed_el);
