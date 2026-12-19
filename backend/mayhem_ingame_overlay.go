@@ -248,16 +248,30 @@ func mayhemInGameOverlayConfig() (enabled bool, source string) {
 	}
 }
 
-// bundledMayhemAugmentNames 从内置静态海克斯快照构建纯内存 ID→中文名兜底表，零磁盘/网络 IO。
+// bundledMayhemAugmentNames 从内置静态海克斯快照与当前版本海斗快照合并构建纯内存 ID→中文名兜底表，零磁盘/网络 IO。
 var bundledMayhemAugmentNames = sync.OnceValue(func() map[int64]string {
 	state := readBundledAugments()
-	out := make(map[int64]string, len(state.rows))
+	mayhemSnap := readCurrentMayhem()
+	out := make(map[int64]string, len(state.rows)+len(mayhemSnap.Augments))
 	for _, row := range state.rows {
 		if row.ID <= 0 || row.Unknown {
 			continue
 		}
 		if name := trimAugmentTrailingPunct(row.Name); name != "" {
 			out[row.ID] = name
+		}
+	}
+	// 合并 mayhem_augments 快照中 augment_catalog 缺失的新海克斯名称（如 3116/3055/3170 等）。
+	for _, item := range mayhemSnap.Augments {
+		id := int64(item.ID)
+		if id <= 0 {
+			continue
+		}
+		if _, exists := out[id]; exists {
+			continue
+		}
+		if name := trimAugmentTrailingPunct(item.Name); name != "" {
+			out[id] = name
 		}
 	}
 	return out
@@ -567,6 +581,33 @@ func loadMayhemInGameHeroStyles(ctx context.Context, p *championProvider, hero *
 	full := *hero
 	full.Styles = cloneMayhemInGameStyles(result.Styles)
 	return &full, nil
+}
+
+// resolveMayhemStyleFitItemIcons 按 coreItems 顺序从流派已解析的 ItemIcons 候选中提取对应条目（深拷贝）。
+func resolveMayhemStyleFitItemIcons(coreItems []int, style *MayhemStyle) []MayhemItemIcon {
+	if len(coreItems) == 0 || style == nil || len(style.ItemIcons) == 0 {
+		return nil
+	}
+	byID := make(map[int]MayhemItemIcon, len(style.ItemIcons))
+	for _, icon := range style.ItemIcons {
+		if icon.ID > 0 {
+			byID[icon.ID] = icon
+		}
+	}
+	out := make([]MayhemItemIcon, 0, len(coreItems))
+	for _, id := range coreItems {
+		icon, ok := byID[id]
+		if !ok {
+			continue
+		}
+		cp := icon
+		cp.Sources = append([]string(nil), icon.Sources...)
+		out = append(out, cp)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // lookupMayhemStyleFit 为单个海克斯匹配当前英雄的推荐流派（优先命中核心海克斯与最高胜率流派）。
@@ -1651,6 +1692,14 @@ func (h *mayhemOverlayHub) triggerInGameHeroWarmLocked(championID int, dataVersi
 				stylesCtx, endStyles := context.WithTimeout(ctx, stylesTimeout)
 				loaded, err = loadMayhemInGameHeroStyles(stylesCtx, provider, loaded)
 				endStyles()
+				// 复用选人浮层的 LCU 装备目录候选，为六位模式专用装备提供精确本机图标路径。
+				if err == nil && loaded != nil && len(loaded.Styles) > 0 && h.app != nil {
+					if lcuPaths := h.app.mayhemLCUItemIconPaths(ctx); len(lcuPaths) > 0 {
+						enriched := *loaded
+						enriched.Styles = enrichMayhemStylesWithLCUIcons(loaded.Styles, lcuPaths)
+						loaded = &enriched
+					}
+				}
 			}
 			if err == nil && (loaded == nil || !loaded.isComplete()) {
 				err = ctx.Err()

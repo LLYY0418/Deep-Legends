@@ -372,6 +372,15 @@
   display: block;
 }
 
+.mayhem-ao-item.is-missing {
+  background: rgba(20 25 37 / 0.6);
+  border-style: dashed;
+}
+
+.mayhem-ao-item img[hidden] {
+  display: none;
+}
+
 .mayhem-ao-sk {
   display: block;
   border-radius: 6px;

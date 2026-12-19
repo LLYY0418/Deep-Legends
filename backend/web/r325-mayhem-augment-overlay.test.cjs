@@ -1063,3 +1063,72 @@ test("R329 T56：不在推荐流派时不渲染否定提示且卡片自然收紧
     h.close();
   }
 });
+
+test("T03 A5：局内卡片流派核心装图标按候选链逐个回退，全部失败隐藏图片保留占位，普通四位装备兼容", () => {
+  const h = createAugmentOverlayHarness();
+  try {
+    const base_cards = sampleInGameOverlayPayload().cards;
+    const lcu_src = "/api/image?path=%2Flol-game-data%2Fassets%2FASSETS%2FItems%2FIcons2D%2F6697_Hubris.png";
+    const aramkit_src = "/api/champion-asset?source=aramkit&path=%2Fassets%2Fitems%2F126697.png";
+    h.push(sampleInGameOverlayPayload({
+      stylesReady: true,
+      settings: { recommendBadge: true, styleFitHint: true },
+      cards: [
+        {
+          ...base_cards[0],
+          styleFit: {
+            name: "穿甲爆发",
+            coreItems: [126697, 3036],
+            itemIcons: [
+              { id: 126697, name: "狂妄", sources: [lcu_src, aramkit_src] },
+            ],
+          },
+        },
+        {
+          ...base_cards[1],
+          styleFit: {
+            name: "无候选六位装",
+            coreItems: [126699],
+          },
+        },
+        base_cards[2],
+      ],
+    }));
+
+    const slots = [...h.stage.querySelectorAll("[data-overlay-slot]")];
+    const items0 = [...slots[0].querySelectorAll(".mayhem-ao-item")];
+    assert.equal(items0.length, 2);
+
+    // 1. 6 位数装备 126697 先加载第 1 候选（LCU），触发 error 切换到第 2 候选（ARAMKit），再失败隐藏 img 保留 is-missing 占位。
+    const img_six = items0[0].querySelector("img");
+    assert.ok(img_six);
+    assert.equal(img_six.getAttribute("src"), lcu_src);
+    assert.equal(items0[0].classList.contains("is-missing"), false);
+
+    const ViewEvent = h.stage.ownerDocument.defaultView.Event;
+    img_six.dispatchEvent(new ViewEvent("error"));
+    assert.equal(img_six.getAttribute("src"), aramkit_src);
+    assert.equal(img_six.hidden, false);
+
+    img_six.dispatchEvent(new ViewEvent("error"));
+    assert.equal(img_six.hidden, true);
+    assert.equal(img_six.getAttribute("src"), null);
+    assert.equal(items0[0].classList.contains("is-missing"), true);
+
+    // 2. 普通 4 位数装备 3036 在未传 itemIcons 条目时行为不变。
+    const img_four = items0[1].querySelector("img");
+    assert.ok(img_four);
+    assert.equal(
+      img_four.getAttribute("src"),
+      "/api/image?path=%2Flol-game-data%2Fassets%2Fv1%2Fitems%2F3036.png",
+    );
+
+    // 3. 6 位数装备无候选时直接渲染等宽占位，不硬拼必败地址。
+    const item_missing = slots[1].querySelector(".mayhem-ao-item");
+    assert.ok(item_missing);
+    assert.equal(item_missing.classList.contains("is-missing"), true);
+    assert.equal(item_missing.querySelector("img"), null);
+  } finally {
+    h.close();
+  }
+});

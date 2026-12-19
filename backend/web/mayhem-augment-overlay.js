@@ -23,6 +23,9 @@
   const MIN_CARDS = 2;
   const MAX_CARDS = 4;
   const DEFAULT_CARDS = 3;
+  // 与选人浮层一致：单件装备最多保留 4 个同源图标候选，error 时依次回退，全部失败隐藏图片保留占位。
+  const ITEM_ICON_FALLBACK_ATTR = "data-item-icon-fallbacks";
+  const MAX_ITEM_SOURCES = 4;
 
   const BAND_GEOMETRY_RATIOS = Object.freeze({
     cardWidthRef: 0.16643,
@@ -269,7 +272,7 @@
   }
 
   // 生成单个槽位的增量渲染描述（按 D16 有多少数据显示多少，忽略低样本标记字段，无统计以「—」占位）。
-  function build_slot_render(card, rarity_cls, round_num, settings, { statsReady, stylesReady }) {
+  function build_slot_render(card, rarity_cls, round_num, settings, { statsReady, stylesReady }, render_item_icon_fn) {
     const base_cls = `mayhem-ao-chip${rarity_cls ? ` ${rarity_cls}` : ""}`;
     if (!card || card.status === "loading") {
       return {
@@ -328,11 +331,7 @@
       const style_name = String(style_fit?.name || "").trim();
       if (style_name) {
         const core_items = Array.isArray(style_fit.coreItems) ? style_fit.coreItems.slice(0, 2) : [];
-        const items_html = core_items.map((raw_id) => {
-          const url = item_icon_url(raw_id);
-          if (!url) return "";
-          return `<span class="mayhem-ao-item"><img src="${escape_html(url)}" alt="${escape_html(String(raw_id))}" decoding="async"></span>`;
-        }).filter(Boolean).join("");
+        const items_html = core_items.map((raw_id) => render_item_icon_fn(style_fit, raw_id)).filter(Boolean).join("");
         const items_wrap = items_html ? `<span class="mayhem-ao-items">${items_html}</span>` : "";
         tag_html = `<div class="mayhem-ao-tag" data-overlay-style-fit><span class="mayhem-ao-tag-dot"></span><span class="mayhem-ao-tag-text">契合 <b class="mayhem-ao-tag-name">${escape_html(style_name)}</b> 流派</span>${items_wrap}</div>`;
       }
@@ -377,6 +376,84 @@
     let latest_payload = null;
     let resize_bound = false;
     let disposed = false;
+    // 实例私有的失败装备图标集合，避免同一叠加窗生命周期内重复请求已失败地址，dispose() 时清空。
+    const failed_icon_urls = new Set();
+
+    function resolve_item_icon(style_fit, raw_id) {
+      const id = Number(raw_id);
+      if (!Number.isInteger(id) || id <= 0) return null;
+      const entry = Array.isArray(style_fit?.itemIcons)
+        ? style_fit.itemIcons.find((item) => Number(item?.id) === id) || null
+        : null;
+      const sources = [];
+      if (entry) {
+        const candidates = Array.isArray(entry.sources) ? entry.sources : [];
+        for (const raw of candidates) {
+          const safe = safe_same_origin_url(raw);
+          if (!safe || failed_icon_urls.has(safe) || sources.includes(safe)) continue;
+          sources.push(safe);
+          if (sources.length >= MAX_ITEM_SOURCES) break;
+        }
+      } else if (id < 10000) {
+        // 普通 4 位数装备在无 itemIcons 字段时沿用既有代理路径，保持向后兼容。
+        const fallback_url = item_icon_url(id);
+        if (fallback_url && !failed_icon_urls.has(fallback_url)) {
+          sources.push(fallback_url);
+        }
+      }
+      return { id, name: String(entry?.name || "").trim(), sources };
+    }
+
+    // 装备图标：有候选时渲染 <img> 并附带剩余候选列表，无候选时直接渲染等宽占位，不出现破图。
+    function render_item_icon(style_fit, raw_id) {
+      const resolved = resolve_item_icon(style_fit, raw_id);
+      if (!resolved) return "";
+      const label = escape_html(resolved.name || String(resolved.id));
+      if (!resolved.sources.length) {
+        return `<span class="mayhem-ao-item is-missing" data-item-id="${resolved.id}" title="${label}"></span>`;
+      }
+      const [first, ...rest] = resolved.sources;
+      const fallback_attr = ` ${ITEM_ICON_FALLBACK_ATTR}="${escape_html(JSON.stringify(rest))}"`;
+      return `<span class="mayhem-ao-item" data-item-id="${resolved.id}" title="${label}"><img src="${escape_html(first)}" alt="${escape_html(String(resolved.id))}"${fallback_attr} decoding="async"></span>`;
+    }
+
+    // 图标加载失败：记录失败地址并切换到下一个候选；候选耗尽后隐藏 <img>、给容器加 is-missing 占位。
+    function handle_item_icon_error(event) {
+      if (disposed) return;
+      const img = event?.target;
+      if (!img || typeof img.getAttribute !== "function") return;
+      const failed = img.getAttribute("src");
+      if (failed) failed_icon_urls.add(failed);
+      let rest = [];
+      try {
+        const parsed = JSON.parse(img.getAttribute(ITEM_ICON_FALLBACK_ATTR) || "[]");
+        if (Array.isArray(parsed)) {
+          rest = parsed.map(safe_same_origin_url).filter((url) => url && !failed_icon_urls.has(url));
+        }
+      } catch (_) {
+        rest = [];
+      }
+      const next = rest.shift();
+      if (next) {
+        img.setAttribute(ITEM_ICON_FALLBACK_ATTR, JSON.stringify(rest));
+        img.setAttribute("src", next);
+        return;
+      }
+      img.hidden = true;
+      img.removeAttribute("src");
+      img.parentElement?.classList?.add("is-missing");
+    }
+
+    // error 事件不冒泡，挂载后逐个 <img> 绑定回退监听（严守 CSP，不使用内联 onerror）。
+    function bind_item_icon_fallbacks(container) {
+      if (!container?.querySelectorAll) return;
+      for (const img of container.querySelectorAll(`img[${ITEM_ICON_FALLBACK_ATTR}]`)) {
+        img.addEventListener("error", handle_item_icon_error);
+        if (img.complete === true && img.naturalWidth === 0 && img.getAttribute("src")) {
+          handle_item_icon_error({ target: img });
+        }
+      }
+    }
 
     function resolve_stage() {
       if (stage_el && stage_el.isConnected) return stage_el;
@@ -451,6 +528,7 @@
         delete slot_el.dataset.augmentId;
       }
       slot_el.innerHTML = next_render.chip_html;
+      bind_item_icon_fallbacks(slot_el);
     }
 
     function apply_render(payload) {
@@ -643,7 +721,7 @@
       let any_slot_changed = structure_changed;
       for (let index = 0; index < card_count; index += 1) {
         const eff_card = effective_cards[index];
-        const next_render = build_slot_render(eff_card, rarity_cls, round_num, settings, payload);
+        const next_render = build_slot_render(eff_card, rarity_cls, round_num, settings, payload, render_item_icon);
         const prev_render = rendered_slots[index];
         const same = Boolean(prev_render)
           && prev_render.card_status === next_render.card_status
@@ -735,6 +813,7 @@
         resize_bound = false;
         root.removeEventListener("resize", on_resize);
       }
+      failed_icon_urls.clear();
       clear_stage();
     }
 
