@@ -688,6 +688,8 @@ var privacyMkdirCallPins = map[string]int{
 	"pro_runes.go":                   1, // pro-runes-v1 职业赛事缓存
 	"storage.go":                     2, // 启动期目录清单 + writeLocalStoreFile 的隐式父目录
 	"update.go":                      1, // updates 目录兜底
+	"quick_login_helper_windows.go":  2, // R330 T01：本机快捷登录助手会话文件目录（仅管道名+父 PID、30s 过期读后即删，当前用户 ACL，不含凭据）与 ProgramFiles 下管理员只读的助手程序副本目录；均非用户数据 store。
+	"diagnostic_key_events.go":       1, // R330 T06：既有 logs 目录下 diagnostics.key.jsonl 关键诊断副本（上限 256KB，与主诊断日志同口径脱敏，不新增采集）。
 }
 var privacyStoreWriteCallPins = map[string]int{
 	// R317 retired observation files no longer own persistent account data.
