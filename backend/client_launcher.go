@@ -455,27 +455,48 @@ func (a *app) recordClientInstallationScanIfChanged(scan clientInstallationScan,
 	if a == nil {
 		return
 	}
+	a.recordClientInstallationScanAt(scan, items, force, time.Now())
+}
+
+// clientInstallationDiagnosticRepeat bounds diagnostics for an unchanged
+// candidate set. Forced refreshes used to log every candidate on every call
+// (473 client_launch_candidates rows in one export); an unchanged signature is
+// now written at most once per window with the number of suppressed scans.
+const clientInstallationDiagnosticRepeat = 10 * time.Minute
+
+func (a *app) recordClientInstallationScanAt(scan clientInstallationScan, items []clientInstallation, force bool, now time.Time) {
 	sig := clientInstallationScanSignature(scan, items)
 	a.clientInstallationsMu.Lock()
-	if !force && sig == a.clientInstallationsDiagSig {
+	if sig == a.clientInstallationsDiagSig && (!force || now.Sub(a.clientInstallationsDiagAt) < clientInstallationDiagnosticRepeat) {
+		a.clientInstallationsDiagRepeats++
 		a.clientInstallationsMu.Unlock()
 		return
 	}
-	a.clientInstallationsDiagSig = sig
+	repeats := 0
+	if sig == a.clientInstallationsDiagSig {
+		repeats = a.clientInstallationsDiagRepeats
+	}
+	a.clientInstallationsDiagSig, a.clientInstallationsDiagAt, a.clientInstallationsDiagRepeats = sig, now, 0
 	a.clientInstallationsMu.Unlock()
-	a.recordClientInstallationScan(scan, items)
+	a.recordClientInstallationScan(scan, items, repeats)
 }
 
-func (a *app) recordClientInstallationScan(scan clientInstallationScan, items []clientInstallation) {
+func (a *app) recordClientInstallationScan(scan clientInstallationScan, items []clientInstallation, repeats int) {
+	candidate := func(event map[string]any) {
+		if repeats > 0 {
+			event["repeat_count"] = repeats
+		}
+		a.recordDiagnostic(event)
+	}
 	for _, observation := range scan.Candidates {
-		a.recordDiagnostic(map[string]any{"event": "client_launch_candidates", "source": observation.Source, "file_version": observation.FileVersion, "exists": observation.Exists, "chosen": observation.Chosen})
+		candidate(map[string]any{"event": "client_launch_candidates", "source": observation.Source, "file_version": observation.FileVersion, "exists": observation.Exists, "chosen": observation.Chosen})
 	}
 	for _, item := range items {
 		if item.ID == "wegame" {
 			continue
 		}
 		for i, c := range item.candidates() {
-			a.recordDiagnostic(map[string]any{"event": "client_launch_candidates", "source": safeClientLaunchSource(c.Source), "file_version": "unresolved", "exists": true, "chosen": i == 0})
+			candidate(map[string]any{"event": "client_launch_candidates", "source": safeClientLaunchSource(c.Source), "file_version": "unresolved", "exists": true, "chosen": i == 0})
 		}
 	}
 

@@ -115,7 +115,14 @@ type LCUClient struct {
 	requestDiagnostics  map[string]*lcuRequestDiagnosticBucket
 }
 
-const lcuRequestDiagnosticWindow = 60 * time.Second
+// Successful fast LCU requests are summarized per method+path+status over
+// this window; failures and slow requests are still written one by one. A
+// 60s window produced ~1,400 lcu_request rows in one export, so the summary
+// period is five minutes and each bucket keeps a bounded sample set.
+const (
+	lcuRequestDiagnosticWindow      = 5 * time.Minute
+	lcuRequestDiagnosticSampleLimit = 4096
+)
 
 type lcuRequestTrace struct {
 	mu            sync.Mutex
@@ -143,6 +150,10 @@ type lcuRequestDiagnosticBucket struct {
 	method      string
 	path        string
 	samples     []lcuRequestDiagnosticSample
+	// overflow counts successful requests beyond the sample limit; they all
+	// returned 2xx within the fast threshold, so only the count is kept.
+	overflow       int
+	overflowStatus map[string]int
 }
 
 func newLCURequestTrace() *lcuRequestTrace {
@@ -255,7 +266,15 @@ func (c *LCUClient) recordRequestDiagnostic(method, path string, trace *lcuReque
 		bucket = &lcuRequestDiagnosticBucket{windowStart: windowStart, method: method, path: normalizedPath}
 		c.requestDiagnostics[key] = bucket
 	}
-	bucket.samples = append(bucket.samples, trace.sample(status))
+	if len(bucket.samples) < lcuRequestDiagnosticSampleLimit {
+		bucket.samples = append(bucket.samples, trace.sample(status))
+	} else {
+		bucket.overflow++
+		if bucket.overflowStatus == nil {
+			bucket.overflowStatus = make(map[string]int)
+		}
+		bucket.overflowStatus[strconv.Itoa(status)]++
+	}
 	observe := c.diagnosticObserve
 	c.diagnosticMu.Unlock()
 	if len(completed) > 0 {
@@ -339,12 +358,19 @@ func lcuRequestDiagnosticEvent(bucket *lcuRequestDiagnosticBucket) map[string]an
 			reused++
 		}
 	}
-	return map[string]any{
+	for code, count := range bucket.overflowStatus {
+		statusCounts[code] += count
+	}
+	event := map[string]any{
 		"event": "lcu_request", "method": bucket.method, "path": bucket.path, "window_start": bucket.windowStart.UTC().Format(time.RFC3339),
-		"count": len(bucket.samples), "duration_ms": lcuMetricSummary(durations), "conn_wait_ms": lcuMetricSummary(connWaits),
+		"count": len(bucket.samples) + bucket.overflow, "duration_ms": lcuMetricSummary(durations), "conn_wait_ms": lcuMetricSummary(connWaits),
 		"tls_ms": lcuMetricSummary(tlsTimes), "ttfb_ms": lcuMetricSummary(ttfbTimes),
 		"conn_reused": reused > 0, "reused_ratio": float64(reused) / float64(max(1, len(bucket.samples))), "http_status": statusCounts,
 	}
+	if bucket.overflow > 0 {
+		event["samples_capped"] = bucket.overflow
+	}
+	return event
 }
 
 func lcuMetricSummary(values []int64) map[string]int64 {

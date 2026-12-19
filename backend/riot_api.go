@@ -178,6 +178,7 @@ type riotProvider struct {
 	specialistFlights map[string]*specialistRuneFlight
 	specialistRecent  map[string]specialistRecentSummaryCacheEntry
 	specialistSlots   chan struct{}
+	specialistBoards  specialistLeaderboardCache
 	opponentRankScore func(context.Context, string) rankScoreEntry
 	starterCache      *championDataCache
 	starterFailures   map[string]time.Time

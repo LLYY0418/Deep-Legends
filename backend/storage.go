@@ -628,6 +628,10 @@ func (s *localStore) appendDiagnostic(event map[string]any) error {
 	}
 	record["run_id"], record["log_seq"] = s.diagnosticRunID, s.diagnosticSequence
 	rotated, err := s.appendDiagnosticLocked(record)
+	if err == nil {
+		// Best effort: the retained copy must never fail the primary write.
+		_ = s.appendKeyDiagnosticLocked(record)
+	}
 	callback := s.onDiagnosticRotation
 	s.diagnosticMu.Unlock()
 	if rotated && callback != nil {

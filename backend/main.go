@@ -217,6 +217,8 @@ type app struct {
 	clientInstallationsCacheScan    clientInstallationScan
 	clientInstallationsCacheAt      time.Time
 	clientInstallationsDiagSig      string
+	clientInstallationsDiagAt       time.Time
+	clientInstallationsDiagRepeats  int
 	collectionProbe                 func(context.Context, *LCUClient, int64) (bool, int)
 	collectionRefresh               func(*LCUClient) bool
 	gameplayPrewarmHook             func()
@@ -2246,6 +2248,10 @@ func (a *app) appendDiagnosticEvent(event map[string]any) {
 }
 
 func isNoisyDiagnosticEvent(event string) bool {
+	// Lifecycle evidence is never deduplicated or sampled away.
+	if isKeyDiagnosticEvent(event) {
+		return false
+	}
 	switch event {
 	case "same_credential", "champselect_source", "champselect_trace", "sgp_ranked_stats_incomplete", "riot_match_disk_write", "lp_annotate", "lp_chip_render", "sgp_participant_keys", "champselect_ban_probe", "pro_identity_match", "ranked_winrate_resolved", "ranked_data_source_decision", "specialist_runes_client_skip", "client_installations_scan", "lcu_discovery", "live_position_shape", "social_presence_resolved":
 		return true
