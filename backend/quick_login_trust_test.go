@@ -73,16 +73,21 @@ func Test_QuickLogin_trust_signature_and_filename_whitelist(t *testing.T) {
 		{Source: "registry", executable: other_signer_exe},
 		{Source: "tcls", executable: tencent_ok_1},
 	}
+	var rejects_mu sync.Mutex
 	var rejects []string
 	chosen, chosen_path, ok := select_trusted_tcls_candidate(candidates, nil, verifier, func(source, file_name, reason string) {
 		if strings.Contains(file_name, `\`) || strings.Contains(file_name, ":") {
 			t.Errorf("拒绝诊断中的 file_name 必须脱敏不含路径: %q", file_name)
 		}
+		rejects_mu.Lock()
 		rejects = append(rejects, source+":"+file_name+":"+reason)
+		rejects_mu.Unlock()
 	})
 	if !ok || chosen_path != tencent_ok_1 || chosen.Source != "tcls" || chosen.shortcut != "" {
 		t.Fatalf("应跳过非法候选并选中腾讯签名候选: ok=%v path=%q chosen=%+v", ok, chosen_path, chosen)
 	}
+	rejects_mu.Lock()
+	defer rejects_mu.Unlock()
 	if len(rejects) != 2 || rejects[0] != "shortcut:evil.exe:filename_not_allowed" || rejects[1] != "registry:Client.exe:signer_not_tencent:Evil Corp Ltd|Contoso" {
 		t.Fatalf("拒绝脱敏记录不符合预期: %v", rejects)
 	}

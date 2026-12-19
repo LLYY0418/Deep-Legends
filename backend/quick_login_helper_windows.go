@@ -22,34 +22,34 @@ import (
 )
 
 const (
-	ql_see_mask_nocloseprocess     uint32 = 0x00000040
-	ql_error_cancelled             uint32 = 1223
-	ql_pipe_buf_size               uint32 = 65536
-	ql_pipe_reject_remote_clients  uint32 = 0x00000008
-	ql_acl_size_information        uint32 = 2
-	ql_access_allowed_ace_type     uint8  = 0
-	ql_task_connect_timeout               = 15 * time.Second
-	ql_schtasks_elevated_timeout          = 30 * time.Second
+	ql_see_mask_nocloseprocess    uint32 = 0x00000040
+	ql_error_cancelled            uint32 = 1223
+	ql_pipe_buf_size              uint32 = 65536
+	ql_pipe_reject_remote_clients uint32 = 0x00000008
+	ql_acl_size_information       uint32 = 2
+	ql_access_allowed_ace_type    uint8  = 0
+	ql_task_connect_timeout              = 15 * time.Second
+	ql_schtasks_elevated_timeout         = 30 * time.Second
 )
 
 var (
-	ql_shell32                   = windows.NewLazySystemDLL("shell32.dll")
-	ql_advapi32                  = windows.NewLazySystemDLL("advapi32.dll")
-	ql_proc_shell_execute_ex     = ql_shell32.NewProc("ShellExecuteExW")
-	ql_proc_get_pipe_client_pid  = ql_kernel32.NewProc("GetNamedPipeClientProcessId")
-	ql_proc_get_pipe_server_pid  = ql_kernel32.NewProc("GetNamedPipeServerProcessId")
-	ql_proc_cancel_io_ex         = ql_kernel32.NewProc("CancelIoEx")
-	ql_proc_connect_named_pipe   = ql_kernel32.NewProc("ConnectNamedPipe")
-	ql_proc_create_named_pipe    = ql_kernel32.NewProc("CreateNamedPipeW")
-	ql_proc_get_acl_information  = ql_advapi32.NewProc("GetAclInformation")
-	ql_proc_get_ace              = ql_advapi32.NewProc("GetAce")
+	ql_shell32                  = windows.NewLazySystemDLL("shell32.dll")
+	ql_advapi32                 = windows.NewLazySystemDLL("advapi32.dll")
+	ql_proc_shell_execute_ex    = ql_shell32.NewProc("ShellExecuteExW")
+	ql_proc_get_pipe_client_pid = ql_kernel32.NewProc("GetNamedPipeClientProcessId")
+	ql_proc_get_pipe_server_pid = ql_kernel32.NewProc("GetNamedPipeServerProcessId")
+	ql_proc_cancel_io_ex        = ql_kernel32.NewProc("CancelIoEx")
+	ql_proc_connect_named_pipe  = ql_kernel32.NewProc("ConnectNamedPipe")
+	ql_proc_create_named_pipe   = ql_kernel32.NewProc("CreateNamedPipeW")
+	ql_proc_get_acl_information = ql_advapi32.NewProc("GetAclInformation")
+	ql_proc_get_ace             = ql_advapi32.NewProc("GetAce")
 )
 
 // win_acl_size_information 对应 Win32 ACL_SIZE_INFORMATION。
 type win_acl_size_information struct {
-	ace_count       uint32
+	ace_count        uint32
 	acl_bytes_in_use uint32
-	acl_bytes_free  uint32
+	acl_bytes_free   uint32
 }
 
 // win_access_allowed_ace_header 对应 Win32 ACCESS_ALLOWED_ACE 头部（SidStart 紧随 Mask）。

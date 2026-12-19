@@ -14,9 +14,9 @@ func new_native_quick_login_platform(_ *app) quick_login_platform {
 	return &stub_quick_login_platform{}
 }
 
-func (s *stub_quick_login_platform) platform_supported() bool        { return false }
-func (s *stub_quick_login_platform) ocr_available() bool             { return false }
-func (s *stub_quick_login_platform) is_self_elevated() (bool, bool)  { return false, false }
+func (s *stub_quick_login_platform) platform_supported() bool       { return false }
+func (s *stub_quick_login_platform) ocr_available() bool            { return false }
+func (s *stub_quick_login_platform) is_self_elevated() (bool, bool) { return false, false }
 func (s *stub_quick_login_platform) is_tcls_process_alive() (bool, bool) {
 	return false, false
 }

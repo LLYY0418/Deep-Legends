@@ -19,22 +19,22 @@ import (
 
 // fake_quick_login_task_backend 模拟 Windows 计划任务与管理员目录后端，供 macOS 离线单测使用。
 type fake_quick_login_task_backend struct {
-	mu              sync.Mutex
-	sid             string
-	exe_path        string
-	program_files   string
-	files           map[string]bool
-	tasks           map[string]string
-	register_calls  int
-	run_calls       int
-	delete_calls    int
-	register_cancel bool
-	register_err    error
-	run_err         error
-	delete_cancel   bool
-	delete_err      error
-	last_registered string
-	last_target_exe string
+	mu               sync.Mutex
+	sid              string
+	exe_path         string
+	program_files    string
+	files            map[string]bool
+	tasks            map[string]string
+	register_calls   int
+	run_calls        int
+	delete_calls     int
+	register_cancel  bool
+	register_err     error
+	run_err          error
+	delete_cancel    bool
+	delete_err       error
+	last_registered  string
+	last_target_exe  string
 	last_deleted_dir string
 }
 

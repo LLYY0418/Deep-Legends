@@ -199,9 +199,9 @@ type mayhemSlotTracker struct {
 	binarizedTried        bool
 	binarizedTriedFP      MayhemTitleFingerprint
 	lastOCRBinarized      bool
-	lastForgeTitleHit     bool      // 最近一次识别 OCR 标题是否命中属性锻造器/碎片关键词
-	lastOCRNonEmpty       bool      // 最近一次识别 OCR 是否读出非空标题文字
-	lastIconBestScore     float64   // 最近一次全池图标最高匹配分
+	lastForgeTitleHit     bool    // 最近一次识别 OCR 标题是否命中属性锻造器/碎片关键词
+	lastOCRNonEmpty       bool    // 最近一次识别 OCR 是否读出非空标题文字
+	lastIconBestScore     float64 // 最近一次全池图标最高匹配分
 	hasLastIconBestScore  bool
 	loadingStartedAt      time.Time // 槽位进入 loading 的首次时间戳（同一次 loading 期间不顺延，用于超时强制落地）
 	lastReason            string    // 最近一次状态落地的脱敏原因码（供诊断日志追踪）

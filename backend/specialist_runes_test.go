@@ -1000,14 +1000,21 @@ func TestSpecialistRunesWithoutRiotKeyReturnsEmptyWithoutRequests(t *testing.T) 
 func TestR68SpecialistHandlerRecordsResolvedADCPosition(t *testing.T) {
 	t.Setenv("RIOT_API_KEY", "")
 	provider := newChampionProvider()
+	var eventsMu sync.Mutex
 	var events []map[string]any
-	provider.diag = func(event map[string]any) { events = append(events, event) }
+	provider.diag = func(event map[string]any) {
+		eventsMu.Lock()
+		events = append(events, event)
+		eventsMu.Unlock()
+	}
 	a := &app{champions: provider}
 	recorder := httptest.NewRecorder()
 	a.handleGameplaySpecialistRunes(recorder, httptest.NewRequest(http.MethodGet, "/api/gameplay/specialist-runes?championId=222&position=adc", nil))
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("handler status = %d: %s", recorder.Code, recorder.Body.String())
 	}
+	eventsMu.Lock()
+	defer eventsMu.Unlock()
 	if len(events) != 1 || events[0]["event"] != "specialist_runes_handler" || events[0]["champion_id"] != int64(222) || events[0]["position"] != "adc" {
 		t.Fatalf("specialist handler diagnostic = %#v", events)
 	}
@@ -1022,11 +1029,18 @@ func TestSpecialistRunesRecordsStartFailureAndDoneDiagnostics(t *testing.T) {
 		}
 		return specialistTestResponse(request, http.StatusForbidden, `{}`)
 	}))
+	var eventsMu sync.Mutex
 	var events []map[string]any
-	provider.champions.diag = func(event map[string]any) { events = append(events, event) }
+	provider.champions.diag = func(event map[string]any) {
+		eventsMu.Lock()
+		events = append(events, event)
+		eventsMu.Unlock()
+	}
 	if runes, _ := provider.loadSpecialistRunes(context.Background(), 64, "leesin", "李青", "jungle"); len(runes) != 0 {
 		t.Fatalf("runes = %#v", runes)
 	}
+	eventsMu.Lock()
+	defer eventsMu.Unlock()
 	var specialistEvents []map[string]any
 	for _, event := range events {
 		if strings.HasPrefix(fmt.Sprint(event["event"]), "specialist_runes_") {

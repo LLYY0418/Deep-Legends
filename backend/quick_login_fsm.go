@@ -350,9 +350,9 @@ func (f *quick_login_fsm) set_silent_cancelled() quick_login_status {
 }
 
 // should_use_elevated_helper 判断当前是否应通过提权助手执行快捷登录：
-// 1. 已在助手内、平台不支持提权助手或本程序已提权时，维持进程内流程；
-// 2. 本程序未提权时：若登录器已运行且确认未提权，维持进程内流程；
-//    否则（登录器未运行，或登录器已提权，或无法确认目标未提权）一律走提权助手，用户只需确认一次 UAC。
+//  1. 已在助手内、平台不支持提权助手或本程序已提权时，维持进程内流程；
+//  2. 本程序未提权时：若登录器已运行且确认未提权，维持进程内流程；
+//     否则（登录器未运行，或登录器已提权，或无法确认目标未提权）一律走提权助手，用户只需确认一次 UAC。
 func (f *quick_login_fsm) should_use_elevated_helper(existing quick_login_window_info) (quick_login_helper_capable, bool) {
 	if f.in_helper || f.platform == nil {
 		return nil, false

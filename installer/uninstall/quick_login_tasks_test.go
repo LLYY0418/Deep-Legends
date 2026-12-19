@@ -2,6 +2,7 @@ package main
 
 import (
 	"reflect"
+	"sync"
 	"testing"
 )
 
@@ -14,16 +15,21 @@ func Test_Uninstall_CleanupQuickLoginHelperTasks_BatchDeletesOnlyMatchingPrefix(
 		`"\OtherVendorTask","N/A","Ready"` + "\r\n" +
 		`"\SubFolder\DeepLegendsQuickLoginHelper-S-1-5-21-999","N/A","Ready"` + "\r\n"
 
+	var calls_mu sync.Mutex
 	var deleted_calls []string
 	var removed_dirs []string
 	deleted, removed_dir := cleanup_quick_login_helper_tasks_and_dir(
 		func() (string, error) { return csv_output, nil },
 		func(task_name string) error {
+			calls_mu.Lock()
+			defer calls_mu.Unlock()
 			deleted_calls = append(deleted_calls, task_name)
 			return nil
 		},
 		`C:\Program Files`,
 		func(dir string) error {
+			calls_mu.Lock()
+			defer calls_mu.Unlock()
 			removed_dirs = append(removed_dirs, dir)
 			return nil
 		},
@@ -33,6 +39,8 @@ func Test_Uninstall_CleanupQuickLoginHelperTasks_BatchDeletesOnlyMatchingPrefix(
 		"DeepLegendsQuickLoginHelper-S-1-5-21-100-200-300-1001",
 		"DeepLegendsQuickLoginHelper-S-1-5-21-100-200-300-1002",
 	}
+	calls_mu.Lock()
+	defer calls_mu.Unlock()
 	if !reflect.DeepEqual(deleted_calls, want) {
 		t.Fatalf("期望批量删除 %v，实际调用 %v", want, deleted_calls)
 	}

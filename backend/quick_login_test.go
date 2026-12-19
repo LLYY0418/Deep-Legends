@@ -131,26 +131,26 @@ func fast_test_timeouts() quick_login_timeouts {
 type fake_quick_login_platform struct {
 	mu sync.Mutex
 
-	supported         bool
-	ocr_ok            bool
-	league_running    bool
-	pc_qq_running     bool
-	launch_source     string
-	launch_cancelled  bool
-	launch_err        error
-	launch_calls      int
-	focus_calls       int
-	refresh_calls     int
-	password_type_cnt int
-	account_type_cnt  int
-	clicks            [][2]int
-	typed_secrets_len []int
-	window            quick_login_window_info
-	frame             quick_login_frame
-	ocr_handler       func(region quick_login_rect) (string, []quick_login_ocr_word, error)
-	on_click          func(p *fake_quick_login_platform, x, y int)
-	on_type           func(ctx context.Context, p *fake_quick_login_platform, text []byte, is_secret bool) error
-	on_launch         func(p *fake_quick_login_platform)
+	supported             bool
+	ocr_ok                bool
+	league_running        bool
+	pc_qq_running         bool
+	launch_source         string
+	launch_cancelled      bool
+	launch_err            error
+	launch_calls          int
+	focus_calls           int
+	refresh_calls         int
+	password_type_cnt     int
+	account_type_cnt      int
+	clicks                [][2]int
+	typed_secrets_len     []int
+	window                quick_login_window_info
+	frame                 quick_login_frame
+	ocr_handler           func(region quick_login_rect) (string, []quick_login_ocr_word, error)
+	on_click              func(p *fake_quick_login_platform, x, y int)
+	on_type               func(ctx context.Context, p *fake_quick_login_platform, text []byte, is_secret bool) error
+	on_launch             func(p *fake_quick_login_platform)
 	on_focus              func(p *fake_quick_login_platform) bool
 	on_probe              func(p *fake_quick_login_platform) quick_login_window_info
 	on_close              func(p *fake_quick_login_platform)
