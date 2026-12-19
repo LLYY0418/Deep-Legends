@@ -247,7 +247,7 @@ func Test_QuickLogin_helper_untrusted_location_rejected_and_falls_back(t *testin
 		},
 	}
 
-	runas_called := 0
+	var runas_called atomic.Int32
 	mode, cancelled, st, err := run_helper_with_task_fallback(
 		context.Background(),
 		backend,
@@ -273,12 +273,12 @@ func Test_QuickLogin_helper_untrusted_location_rejected_and_falls_back(t *testin
 			return got_st, sess_err
 		},
 		func(_ context.Context) (bool, quick_login_status, error) {
-			runas_called++
+			runas_called.Add(1)
 			return false, quick_login_status{Stage: ql_stage_done, Finished: true, Success: true}, nil
 		},
 	)
-	if err != nil || cancelled || mode != ql_helper_launch_runas || runas_called != 1 || !st.Success {
-		t.Fatalf("不可信目录拒绝后应回退 runas: mode=%q cancelled=%v runas_called=%d st=%+v err=%v", mode, cancelled, runas_called, st, err)
+	if err != nil || cancelled || mode != ql_helper_launch_runas || runas_called.Load() != 1 || !st.Success {
+		t.Fatalf("不可信目录拒绝后应回退 runas: mode=%q cancelled=%v runas_called=%d st=%+v err=%v", mode, cancelled, runas_called.Load(), st, err)
 	}
 	diag_mu.Lock()
 	raw, _ := json.Marshal(diags)
@@ -339,7 +339,7 @@ func Test_QuickLogin_task_fallback_to_runas_and_diag(t *testing.T) {
 
 	t.Run("task_run_failure_falls_back_to_runas", func(t *testing.T) {
 		backend := new_fake_quick_login_task_backend(sid, exe, `C:\Program Files`)
-		runas_called := 0
+		var runas_called atomic.Int32
 		mode, cancelled, st, err := run_helper_with_task_fallback(
 			context.Background(),
 			backend,
@@ -347,19 +347,19 @@ func Test_QuickLogin_task_fallback_to_runas_and_diag(t *testing.T) {
 				return quick_login_status{}, errors.New("schtasks run failed")
 			},
 			func(_ context.Context) (bool, quick_login_status, error) {
-				runas_called++
+				runas_called.Add(1)
 				return false, quick_login_status{Stage: ql_stage_done, Finished: true, Success: true}, nil
 			},
 		)
-		if err != nil || cancelled || mode != ql_helper_launch_runas || runas_called != 1 || !st.Success {
-			t.Fatalf("任务运行失败应回退 runas: mode=%q cancelled=%v runas_called=%d st=%+v err=%v", mode, cancelled, runas_called, st, err)
+		if err != nil || cancelled || mode != ql_helper_launch_runas || runas_called.Load() != 1 || !st.Success {
+			t.Fatalf("任务运行失败应回退 runas: mode=%q cancelled=%v runas_called=%d st=%+v err=%v", mode, cancelled, runas_called.Load(), st, err)
 		}
 	})
 
 	t.Run("task_register_uac_cancelled_does_not_fallback_to_second_uac", func(t *testing.T) {
 		backend := new_fake_quick_login_task_backend(sid, exe, `C:\Program Files`)
 		backend.register_cancel = true
-		runas_called := 0
+		var runas_called atomic.Int32
 		mode, cancelled, _, err := run_helper_with_task_fallback(
 			context.Background(),
 			backend,
@@ -368,12 +368,12 @@ func Test_QuickLogin_task_fallback_to_runas_and_diag(t *testing.T) {
 				return quick_login_status{}, nil
 			},
 			func(_ context.Context) (bool, quick_login_status, error) {
-				runas_called++
+				runas_called.Add(1)
 				return false, quick_login_status{}, nil
 			},
 		)
-		if err != nil || !cancelled || mode != ql_helper_launch_task || runas_called != 0 {
-			t.Fatalf("注册 UAC 被拒应静默取消且不再二次弹 runas: mode=%q cancelled=%v runas_called=%d err=%v", mode, cancelled, runas_called, err)
+		if err != nil || !cancelled || mode != ql_helper_launch_task || runas_called.Load() != 0 {
+			t.Fatalf("注册 UAC 被拒应静默取消且不再二次弹 runas: mode=%q cancelled=%v runas_called=%d err=%v", mode, cancelled, runas_called.Load(), err)
 		}
 	})
 
