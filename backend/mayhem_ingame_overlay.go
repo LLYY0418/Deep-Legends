@@ -1811,12 +1811,43 @@ func (h *mayhemOverlayHub) clearInGameRuntimeStateLocked() (context.CancelFunc, 
 	h.inGameFrameVersion++
 	h.inGameWindowProbeCache = mayhemInGameWindowProbeCache{}
 	h.inGameCurrentRound = mayhemInGameRoundTracker{}
+	clearMayhemInGameGuardTracker(h)
 	return h.invalidateInGameDataLocked()
 }
 
-// guardInGameUpdateSlots 为 R328 D17 Hub 层槽位保护防线：
-// 处于同一轮且同卡数时，拒绝用遮挡（TooltipBlocked）、unknown、极低置信（<0.70）或多槽同时清零覆盖已知槽位；
-// 若已判定新一轮（消失再现出现非本组有效 ID，或可见期 >=2 槽同时换成不同有效 ID）或卡数变化，则完全放行不干预。
+const (
+	// mayhemInGameSlotLoadingTimeout 限制 Hub 层单槽持续透传 loading 的最长时长，超时必须落地。
+	mayhemInGameSlotLoadingTimeout = 1500 * time.Millisecond
+	// mayhemInGameDispatchDiagInterval 控制 mayhem_overlay_slots_dispatched 同签名节流上报间隔。
+	mayhemInGameDispatchDiagInterval = 2 * time.Second
+)
+
+type mayhemInGameGuardSlotTracker struct {
+	roundKey     string
+	loadingSince []time.Time
+	lastDiagSig  string
+	lastDiagAt   time.Time
+}
+
+var (
+	mayhemInGameGuardTrackersMu sync.Mutex
+	mayhemInGameGuardTrackers   = map[*mayhemOverlayHub]*mayhemInGameGuardSlotTracker{}
+)
+
+func clearMayhemInGameGuardTracker(h *mayhemOverlayHub) {
+	if h == nil {
+		return
+	}
+	mayhemInGameGuardTrackersMu.Lock()
+	delete(mayhemInGameGuardTrackers, h)
+	mayhemInGameGuardTrackersMu.Unlock()
+}
+
+// guardInGameUpdateSlots 为 R328 D17 Hub 层槽位保护防线与 T04 loading 超时兜底：
+// 1. 将双胞胎低 ID（如 54 物法皆修）统一映射为有统计的海斗主 ID（1054）；
+// 2. 处于同一轮且同卡数时，拒绝用遮挡（TooltipBlocked）、unknown、极低置信（<0.70）或多槽同时清零覆盖已知槽位；
+// 3. 任意槽位持续 loading 超过 mayhemInGameSlotLoadingTimeout（1.5s）时强制落地（优先恢复同轮合法旧卡，否则落地 unknown）；
+// 4. 节流记录 mayhem_overlay_slots_dispatched 诊断事件，写明每槽最终送到叠加层的 status（ready/loading/unknown）与 reason。
 func (h *mayhemOverlayHub) guardInGameUpdateSlots(update MayhemInGameStateUpdate) MayhemInGameStateUpdate {
 	if h == nil || !update.State.Visible || len(update.State.Slots) == 0 {
 		return update
@@ -1837,70 +1868,145 @@ func (h *mayhemOverlayHub) guardInGameUpdateSlots(update MayhemInGameStateUpdate
 		effectiveGameIDHash = h.inGameGameIDHash
 	}
 	prevSlots := append([]int64(nil), cur.slotIDs...)
+	nowFn := h.inGameWarmNow
 	h.mu.Unlock()
-
-	if !cur.valid || cur.round <= 0 || cur.gameIDHash != effectiveGameIDHash || cur.championID != championID {
-		return update
-	}
-	// R328 返工 1：仅在同轮活跃可见态（!cur.softHidden 且非 MayhemTriggerAppear）下执行防退化回填；
-	// 面板曾消失进入 softHidden 恢复/新一轮确认期，或收到 MayhemTriggerAppear 时直接放行交由 D10 机制处理，
-	// 避免新一轮首帧 loading/unknown 被回填成上一轮旧卡并误清 softHidden 吞掉第 2 轮。
-	if cur.softHidden || update.State.Trigger == MayhemTriggerAppear {
-		return update
-	}
-	if len(prevSlots) == 0 || (cur.cardCount > 0 && cur.cardCount != cardCount) || len(prevSlots) != cardCount {
-		return update
+	now := time.Now()
+	if nowFn != nil {
+		now = nowFn()
 	}
 
-	// 先检查本次事件是否已明确为可见期新一轮（D11）：>=2 个原有效槽换成不同有效 ID 时直接放行不回填旧轮槽位。
-	curSlotIDs := make([]int64, cardCount)
-	loadingKnownCount := 0
-	unknownKnownCount := 0
-	for i, s := range update.State.Slots {
-		idx := s.Slot
-		if idx < 0 || idx >= cardCount {
-			idx = i
+	// 先克隆槽位并执行双胞胎低 ID 归一化（如 54 -> 1054），确保后续统计与推荐查询不丢数据。
+	guardedSlots := append([]MayhemRecognizerSlotState(nil), update.State.Slots...)
+	slotReasons := make([]string, len(guardedSlots))
+	modified := false
+	for i := range guardedSlots {
+		s := &guardedSlots[i]
+		if s.AugmentID > 0 && s.AugmentID < mayhemMinAugmentID {
+			if canonID := CanonicalizeMayhemAugmentID(s.AugmentID); canonID >= mayhemMinAugmentID && canonID != s.AugmentID {
+				s.AugmentID = canonID
+				slotReasons[i] = "twin_canonicalized"
+				modified = true
+			}
 		}
-		if idx < 0 || idx >= cardCount {
-			continue
-		}
-		prevID := prevSlots[idx]
-		lowConf := s.Confidence > 0 && s.Confidence < mayhemInGameGuardMinConfidence
-		if s.Status == MayhemSlotStatusReady && s.AugmentID >= mayhemMinAugmentID && !s.TooltipBlocked && !lowConf {
-			curSlotIDs[idx] = s.AugmentID
-		} else if prevID >= mayhemMinAugmentID {
-			if s.Status == MayhemSlotStatusLoading {
-				loadingKnownCount++
-			} else {
-				unknownKnownCount++
+		if slotReasons[i] == "" {
+			switch s.Status {
+			case MayhemSlotStatusReady:
+				slotReasons[i] = "passthrough_ready"
+			case MayhemSlotStatusLoading:
+				slotReasons[i] = "passthrough_loading"
+			default:
+				if s.TooltipBlocked {
+					slotReasons[i] = "passthrough_tooltip_blocked"
+				} else {
+					slotReasons[i] = "passthrough_unknown"
+				}
 			}
 		}
 	}
-	replacedValid, _ := countMayhemSlotChanges(prevSlots, curSlotIDs)
-	if replacedValid >= 2 {
-		return update
-	}
 
-	// 同轮保护：构造克隆切片，避免修改调用方入参。
-	guardedSlots := append([]MayhemRecognizerSlotState(nil), update.State.Slots...)
+	sameActiveRound := cur.valid &&
+		cur.round > 0 &&
+		cur.gameIDHash == effectiveGameIDHash &&
+		cur.championID == championID &&
+		!cur.softHidden &&
+		update.State.Trigger != MayhemTriggerAppear &&
+		len(prevSlots) == cardCount &&
+		(cur.cardCount <= 0 || cur.cardCount == cardCount)
+
 	usedIDs := make(map[int64]bool, cardCount)
-	for i, s := range guardedSlots {
-		idx := s.Slot
-		if idx < 0 || idx >= cardCount {
-			idx = i
+	if sameActiveRound {
+		// 先检查本次事件是否已明确为可见期新一轮（D11）：>=2 个原有效槽换成不同有效 ID 时直接放行不回填旧轮槽位。
+		curSlotIDs := make([]int64, cardCount)
+		loadingKnownCount := 0
+		unknownKnownCount := 0
+		for i, s := range guardedSlots {
+			idx := s.Slot
+			if idx < 0 || idx >= cardCount {
+				idx = i
+			}
+			if idx < 0 || idx >= cardCount {
+				continue
+			}
+			prevID := prevSlots[idx]
+			lowConf := s.Confidence > 0 && s.Confidence < mayhemInGameGuardMinConfidence
+			if s.Status == MayhemSlotStatusReady && s.AugmentID >= mayhemMinAugmentID && !s.TooltipBlocked && !lowConf {
+				curSlotIDs[idx] = s.AugmentID
+				usedIDs[s.AugmentID] = true
+			} else if prevID >= mayhemMinAugmentID {
+				if s.Status == MayhemSlotStatusLoading {
+					loadingKnownCount++
+				} else {
+					unknownKnownCount++
+				}
+			}
 		}
-		if idx < 0 || idx >= cardCount {
-			continue
-		}
-		lowConf := s.Confidence > 0 && s.Confidence < mayhemInGameGuardMinConfidence
-		if s.Status == MayhemSlotStatusReady && s.AugmentID >= mayhemMinAugmentID && !lowConf && !s.TooltipBlocked {
-			usedIDs[s.AugmentID] = true
+		replacedValid, _ := countMayhemSlotChanges(prevSlots, curSlotIDs)
+		if replacedValid < 2 {
+			allowSingleRerollLoading := update.State.Trigger == MayhemTriggerReroll && loadingKnownCount == 1 && unknownKnownCount == 0
+			for i, s := range guardedSlots {
+				idx := s.Slot
+				if idx < 0 || idx >= cardCount {
+					idx = i
+				}
+				if idx < 0 || idx >= cardCount {
+					continue
+				}
+				prevID := prevSlots[idx]
+				if prevID < mayhemMinAugmentID {
+					continue
+				}
+				reject := false
+				switch {
+				case s.TooltipBlocked && (s.Status != MayhemSlotStatusReady || s.AugmentID < mayhemMinAugmentID):
+					reject = true
+				case s.Status == MayhemSlotStatusUnknown:
+					reject = true
+				case s.Status == MayhemSlotStatusReady && s.AugmentID < mayhemMinAugmentID:
+					reject = true
+				case s.Status == MayhemSlotStatusReady && s.AugmentID != prevID && s.Confidence > 0 && s.Confidence < mayhemInGameGuardMinConfidence:
+					reject = true
+				case s.Status == MayhemSlotStatusLoading && !allowSingleRerollLoading:
+					reject = true
+				}
+				if !reject {
+					continue
+				}
+				if usedIDs[prevID] {
+					// 若 prevID 已被本帧另一槽合法占用，则不强制回填以免造出同组重复 ID。
+					continue
+				}
+				guardedSlots[i] = MayhemRecognizerSlotState{
+					Slot:           idx,
+					Status:         MayhemSlotStatusReady,
+					AugmentID:      prevID,
+					Method:         s.Method,
+					Confidence:     s.Confidence,
+					TooltipBlocked: false,
+				}
+				slotReasons[i] = "guard_restore_prev"
+				usedIDs[prevID] = true
+				modified = true
+			}
 		}
 	}
 
-	allowSingleRerollLoading := update.State.Trigger == MayhemTriggerReroll && loadingKnownCount == 1 && unknownKnownCount == 0
-	modified := false
-	for i, s := range guardedSlots {
+	// Hub 层 loading 超时强制落地：防止任意槽位持续处于 loading 导致叠加层无限显示「识别中」。
+	roundKey := fmt.Sprintf("%s|%d|%d|%d", effectiveGameIDHash, championID, update.State.Round, cardCount)
+	var diagSlots []map[string]any
+	shouldEmitDiag := false
+
+	mayhemInGameGuardTrackersMu.Lock()
+	tr := mayhemInGameGuardTrackers[h]
+	if tr == nil {
+		tr = &mayhemInGameGuardSlotTracker{}
+		mayhemInGameGuardTrackers[h] = tr
+	}
+	if tr.roundKey != roundKey || len(tr.loadingSince) != cardCount {
+		tr.roundKey = roundKey
+		tr.loadingSince = make([]time.Time, cardCount)
+	}
+	for i := range guardedSlots {
+		s := &guardedSlots[i]
 		idx := s.Slot
 		if idx < 0 || idx >= cardCount {
 			idx = i
@@ -1908,41 +2014,72 @@ func (h *mayhemOverlayHub) guardInGameUpdateSlots(update MayhemInGameStateUpdate
 		if idx < 0 || idx >= cardCount {
 			continue
 		}
-		prevID := prevSlots[idx]
-		if prevID < mayhemMinAugmentID {
-			continue
+		if s.Status == MayhemSlotStatusLoading {
+			if tr.loadingSince[idx].IsZero() {
+				tr.loadingSince[idx] = now
+			} else if !now.Before(tr.loadingSince[idx]) && now.Sub(tr.loadingSince[idx]) >= mayhemInGameSlotLoadingTimeout {
+				// 单槽 loading 超时：优先恢复同轮合法旧卡，否则明确落地 unknown。
+				if sameActiveRound && idx < len(prevSlots) && prevSlots[idx] >= mayhemMinAugmentID && !usedIDs[prevSlots[idx]] {
+					s.Status = MayhemSlotStatusReady
+					s.AugmentID = prevSlots[idx]
+					s.TooltipBlocked = false
+					usedIDs[prevSlots[idx]] = true
+					slotReasons[i] = "hub_loading_timeout_restore"
+				} else {
+					s.Status = MayhemSlotStatusUnknown
+					s.AugmentID = 0
+					s.Method = MayhemMethodUnknown
+					s.Confidence = 0
+					slotReasons[i] = "hub_loading_timeout_unknown"
+				}
+				tr.loadingSince[idx] = time.Time{}
+				modified = true
+			}
+		} else {
+			tr.loadingSince[idx] = time.Time{}
 		}
-		reject := false
-		switch {
-		case s.TooltipBlocked && (s.Status != MayhemSlotStatusReady || s.AugmentID < mayhemMinAugmentID):
-			reject = true
-		case s.Status == MayhemSlotStatusUnknown:
-			reject = true
-		case s.Status == MayhemSlotStatusReady && s.AugmentID < mayhemMinAugmentID:
-			reject = true
-		case s.Status == MayhemSlotStatusReady && s.AugmentID != prevID && s.Confidence > 0 && s.Confidence < mayhemInGameGuardMinConfidence:
-			reject = true
-		case s.Status == MayhemSlotStatusLoading && !allowSingleRerollLoading:
-			reject = true
-		}
-		if !reject {
-			continue
-		}
-		if usedIDs[prevID] {
-			// 若 prevID 已被本帧另一槽合法占用，则不强制回填以免造出同组重复 ID。
-			continue
-		}
-		guardedSlots[i] = MayhemRecognizerSlotState{
-			Slot:           idx,
-			Status:         MayhemSlotStatusReady,
-			AugmentID:      prevID,
-			Method:         s.Method,
-			Confidence:     s.Confidence,
-			TooltipBlocked: false,
-		}
-		usedIDs[prevID] = true
-		modified = true
 	}
+
+	if h.app != nil {
+		var sigBuilder strings.Builder
+		sigBuilder.WriteString(roundKey)
+		diagSlots = make([]map[string]any, 0, len(guardedSlots))
+		for i, s := range guardedSlots {
+			sigBuilder.WriteByte('|')
+			sigBuilder.WriteString(strconv.Itoa(s.Slot))
+			sigBuilder.WriteByte(':')
+			sigBuilder.WriteString(s.Status)
+			sigBuilder.WriteByte(':')
+			sigBuilder.WriteString(strconv.FormatInt(s.AugmentID, 10))
+			sigBuilder.WriteByte(':')
+			sigBuilder.WriteString(slotReasons[i])
+			diagSlots = append(diagSlots, map[string]any{
+				"slot":       s.Slot,
+				"status":     s.Status,
+				"augment_id": s.AugmentID,
+				"reason":     slotReasons[i],
+			})
+		}
+		sig := sigBuilder.String()
+		if sig != tr.lastDiagSig || tr.lastDiagAt.IsZero() || now.Sub(tr.lastDiagAt) >= mayhemInGameDispatchDiagInterval {
+			tr.lastDiagSig = sig
+			tr.lastDiagAt = now
+			shouldEmitDiag = true
+		}
+	}
+	mayhemInGameGuardTrackersMu.Unlock()
+
+	if shouldEmitDiag && h.app != nil {
+		h.app.recordDiagnostic(map[string]any{
+			"event":       "mayhem_overlay_slots_dispatched",
+			"champion_id": championID,
+			"round":       update.State.Round,
+			"trigger":     update.State.Trigger,
+			"card_count":  cardCount,
+			"slots":       diagSlots,
+		})
+	}
+
 	if !modified {
 		return update
 	}

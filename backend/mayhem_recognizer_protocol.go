@@ -168,6 +168,8 @@ type MayhemRecognizerStateEvent struct {
 // MayhemRecognizerDiagSlot 诊断日志中的单槽脱敏摘要（严禁写入截屏像素或长文本）。
 type MayhemRecognizerDiagSlot struct {
 	Slot           int     `json:"slot"`
+	Status         string  `json:"status,omitempty"`
+	Reason         string  `json:"reason,omitempty"`
 	Method         string  `json:"method"`
 	AugmentID      int64   `json:"augment_id"`
 	Confidence     float64 `json:"confidence"`

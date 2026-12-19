@@ -52,6 +52,7 @@ type MayhemEngineConfig struct {
 	MinGameTimeSec              float64          // 2999 辅助门控：避开开局过场动画（1.0s）
 	UnknownRetryInterval        time.Duration    // 非遮挡 unknown 槽自动重试间隔（默认 250ms）
 	UnknownMaxRetries           int              // 非遮挡 unknown 槽自动重试次数上限（默认 5）
+	LoadingMaxDuration          time.Duration    // 单槽处于 loading 状态的最大允许时长（默认 1500ms），超时强制落地
 	StrongSignalFastEnter       bool             // 强信号（门禁全中且识别/恢复明确）允许 Idle 首帧直接进入 Active
 	SuspendedIdlePollInterval   time.Duration    // 刚收起挂起后的短窗（20s）Idle 顶带快检间隔（0 表示沿用 IdlePollInterval）
 	Now                         func() time.Time // 可选时钟函数（nil 时默认 time.Now），供离线时序测试注入确定性单调时钟
@@ -76,10 +77,13 @@ func DefaultMayhemEngineConfig() MayhemEngineConfig {
 		MinGameTimeSec:         1.0,
 		UnknownRetryInterval:   250 * time.Millisecond,
 		UnknownMaxRetries:      5,
+		LoadingMaxDuration:     1500 * time.Millisecond,
 	}
 }
 
 const (
+	// mayhemDefaultSlotLoadingMaxDuration 限制任意槽位停留在 loading 的最长时长，超时必须落地（ready 或 unknown）。
+	mayhemDefaultSlotLoadingMaxDuration = 1500 * time.Millisecond
 	// mayhemPendingRoundCheckStableGrayMaxFrames 与 mayhemPendingRoundCheckStableGrayMaxWindow 限制全槽已停稳但处于灰区时的复核窗口：
 	// R328 T40：从 5 帧（~277ms）收缩至 2 帧且 <=180ms 快速收敛落定当前轮，显著压低展开闷屏延迟。
 	mayhemPendingRoundCheckStableGrayMaxFrames = 2
@@ -195,10 +199,59 @@ type mayhemSlotTracker struct {
 	binarizedTried        bool
 	binarizedTriedFP      MayhemTitleFingerprint
 	lastOCRBinarized      bool
-	lastForgeTitleHit     bool    // 最近一次识别 OCR 标题是否命中属性锻造器/碎片关键词
-	lastOCRNonEmpty       bool    // 最近一次识别 OCR 是否读出非空标题文字
-	lastIconBestScore     float64 // 最近一次全池图标最高匹配分
+	lastForgeTitleHit     bool      // 最近一次识别 OCR 标题是否命中属性锻造器/碎片关键词
+	lastOCRNonEmpty       bool      // 最近一次识别 OCR 是否读出非空标题文字
+	lastIconBestScore     float64   // 最近一次全池图标最高匹配分
 	hasLastIconBestScore  bool
+	loadingStartedAt      time.Time // 槽位进入 loading 的首次时间戳（同一次 loading 期间不顺延，用于超时强制落地）
+	lastReason            string    // 最近一次状态落地的脱敏原因码（供诊断日志追踪）
+}
+
+// markLoading 将槽位标记为 loading 并记录首次进入 loading 的时间戳（同一次 loading 期间不顺延）。
+func (tr *mayhemSlotTracker) markLoading(slotIdx int, tooltipBlk bool, ts time.Time, reason string) {
+	if tr.state.Status != MayhemSlotStatusLoading || tr.loadingStartedAt.IsZero() {
+		tr.loadingStartedAt = ts
+	}
+	tr.lastReason = reason
+	tr.state = MayhemRecognizerSlotState{
+		Slot:           slotIdx,
+		Status:         MayhemSlotStatusLoading,
+		AugmentID:      0,
+		Method:         MayhemMethodNone,
+		Confidence:     0,
+		ElapsedMs:      0,
+		TooltipBlocked: tooltipBlk,
+	}
+}
+
+// resolveDiagReason 返回当前槽位的脱敏诊断原因码，缺失时按状态与识别方法兜底推断。
+func (tr *mayhemSlotTracker) resolveDiagReason() string {
+	if tr.lastReason != "" {
+		return tr.lastReason
+	}
+	switch tr.state.Status {
+	case MayhemSlotStatusReady:
+		switch tr.state.Method {
+		case MayhemMethodIcon:
+			return "icon_unique"
+		case MayhemMethodCache:
+			return "cache_hit"
+		case MayhemMethodOCR:
+			return "ocr_match"
+		default:
+			return "ready"
+		}
+	case MayhemSlotStatusLoading:
+		if tr.rerolling {
+			return "reroll_loading"
+		}
+		return "loading"
+	default:
+		if tr.state.TooltipBlocked {
+			return "tooltip_blocked"
+		}
+		return "unrecognized"
+	}
 }
 
 func (tr *mayhemSlotTracker) applySlotLock(
@@ -1478,12 +1531,8 @@ func (e *MayhemRecognizerEngine) enterActive(in MayhemFrameInput, gate MayhemGat
 		tr.settledHasIcon = false
 		tr.settledHasTitle = false
 		tr.settledTitleFP = MayhemTitleFingerprint{}
-		tr.state = MayhemRecognizerSlotState{
-			Slot:   i,
-			Status: MayhemSlotStatusLoading,
-			Method: MayhemMethodNone,
-		}
 		tooltipBlk := curTooltipBlk[i]
+		tr.markLoading(i, tooltipBlk, ts, "appear_loading")
 
 		// 同一轮展开恢复：已 ready 且像素重合、或在 2/3 恢复时落入灰区但无明确变化的槽位，
 		// 直接沿用原识别结果、锁定记忆与指纹，跳过重新识别与额外 OCR，防止灰区误识。
@@ -1725,12 +1774,7 @@ func (e *MayhemRecognizerEngine) enterActive(in MayhemFrameInput, gate MayhemGat
 				if curAfterglowClear[i] {
 					tr := &e.slots[i]
 					tr.clearSlotLock()
-					tr.state = MayhemRecognizerSlotState{
-						Slot:           i,
-						Status:         MayhemSlotStatusLoading,
-						Method:         MayhemMethodNone,
-						TooltipBlocked: curTooltipBlk[i],
-					}
+					tr.markLoading(i, curTooltipBlk[i], ts, "afterglow_loading")
 					tr.stableStreak = 0
 					tr.steadySnapStreak = 0
 					tr.hasSettledSnap = false
@@ -2000,12 +2044,7 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 					} else if !slotMatched[i] && tr.state.Status != MayhemSlotStatusLoading {
 						// 2/3 匹配中明确变化或原非 ready 的槽重设为 loading 以重新识别清晰卡面。
 						tr.clearSlotLock()
-						tr.state = MayhemRecognizerSlotState{
-							Slot:           i,
-							Status:         MayhemSlotStatusLoading,
-							Method:         MayhemMethodNone,
-							TooltipBlocked: tooltipBlk[i],
-						}
+						tr.markLoading(i, tooltipBlk[i], ts, "resume_changed_loading")
 						tr.rerolling = false
 						tr.stableStreak = 0
 						tr.steadySnapStreak = 0
@@ -2034,12 +2073,7 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 				for i := 0; i < e.activeCardCount; i++ {
 					tr := &e.slots[i]
 					tr.clearSlotLock()
-					tr.state = MayhemRecognizerSlotState{
-						Slot:           i,
-						Status:         MayhemSlotStatusLoading,
-						Method:         MayhemMethodNone,
-						TooltipBlocked: tooltipBlk[i],
-					}
+					tr.markLoading(i, tooltipBlk[i], ts, "advance_loading")
 					tr.rerolling = false
 					tr.steadySnapStreak = 0
 					tr.unknownRetries = 0
@@ -2440,15 +2474,7 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 								tr.lastIconBestScore = 0
 								tr.hasLastIconBestScore = false
 								tr.lastTitleFP = MayhemTitleFingerprint{}
-								tr.state = MayhemRecognizerSlotState{
-									Slot:           i,
-									Status:         MayhemSlotStatusLoading,
-									AugmentID:      0,
-									Method:         MayhemMethodNone,
-									Confidence:     0,
-									ElapsedMs:      0,
-									TooltipBlocked: tBlk,
-								}
+								tr.markLoading(i, tBlk, ts, "reroll_loading")
 								clearedAny = true
 								frameElapsed := e.now().Sub(startWall)
 								if frameElapsed < 0 {
@@ -2609,15 +2635,7 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 				tr.lastIconBestScore = 0
 				tr.hasLastIconBestScore = false
 				tr.lastTitleFP = MayhemTitleFingerprint{}
-				tr.state = MayhemRecognizerSlotState{
-					Slot:           i,
-					Status:         MayhemSlotStatusLoading,
-					AugmentID:      0,
-					Method:         MayhemMethodNone,
-					Confidence:     0,
-					ElapsedMs:      0,
-					TooltipBlocked: tBlk,
-				}
+				tr.markLoading(i, tBlk, ts, "reroll_loading")
 				clearedAny = true
 				// 实测从上一帧旧卡有效观测到本帧清旧完成的真实耗时（帧采样间隔 + 本帧处理耗时）。
 				frameElapsed := e.now().Sub(startWall)
@@ -2733,63 +2751,93 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 				tr.steadySnapStreak = 0
 			}
 		} else {
-			// 2. 正在刷新/加载中的槽位：判定动画停稳，连续稳态后只重识该槽（≤0.25s 出新）。
+			// 2. 正在刷新/加载中的槽位：判定动画停稳，连续稳态后只重识该槽（≤0.25s 出新）；
+			// 若因卡面特效/徽标闪烁导致长时间无法停稳，达到 LoadingMaxDuration（默认 1.5s）后强制执行一次最终落地，
+			// 有高置信结果则落地 ready，否则落地 unknown，杜绝无限 loading。
+			if tr.loadingStartedAt.IsZero() {
+				tr.loadingStartedAt = ts
+			}
+			loadingMaxDur := e.engineCfg.LoadingMaxDuration
+			if loadingMaxDur <= 0 {
+				loadingMaxDur = mayhemDefaultSlotLoadingMaxDuration
+			}
+			loadingTimedOut := !ts.Before(tr.loadingStartedAt) && ts.Sub(tr.loadingStartedAt) >= loadingMaxDur
+
 			isSteady := passed && iconOK && iconMAD <= e.engineCfg.StableIconMAD && (tBlk || tr.prevTooltipBlk || !titleOK || titleMAD <= e.engineCfg.StableTitleMAD)
 			if isSteady {
 				if tr.stableStreak == 0 {
 					tr.stabilizedAt = ts
 				}
 				tr.stableStreak++
-				needStableFrames := e.engineCfg.RerollStableFrames
-				if !tr.rerolling && !e.appearEmitted && !e.pendingRoundCheck {
-					// 入场首帧淡入全 loading 暂缓期：isSteady 表明当前帧与上一帧已连续 2 帧一致停稳，
-					// 无需套用单槽重随烟雾的 2 次稳态计数（3 帧），停稳当帧立即识别并分类，确保真海克斯出现不晚于改前。
-					needStableFrames = 1
-				}
-				if tr.stableStreak >= needStableFrames {
-					ocrStrategy := mayhemOCRStrategyRawOnly
-					if frameBinarizedCalls < mayhemMaxBinarizedOCRPerFrame {
-						ocrStrategy = mayhemOCRStrategyRawThenBinarized
-					}
-					if tr.skipIconOnce && iconMAD > e.engineCfg.StableIconMAD {
-						tr.skipIconOnce = false
-					}
-					var tSlot time.Time
-					if !e.appearEmitted {
-						tSlot = e.now()
-					}
-					learned, binCalled, ocrCalls := e.recognizeAndUpdateSlotWithStrategy(i, in.View, slotLayout, tBlk, iconThumb, iconOK, ts, ocrStrategy, !e.pendingRoundCheck, frameOCRCalls < mayhemMaxSoftVerifyOCRPerFrame, tr.skipIconOnce)
-					if !e.appearEmitted && ocrCalls > 0 {
-						if slotDur := e.now().Sub(tSlot); slotDur > 0 {
-							e.appearOCRTotalMs += slotDur.Milliseconds()
-						}
-					}
-					if binCalled {
-						frameBinarizedCalls++
-					}
-					frameOCRCalls += ocrCalls
-					if learned != nil {
-						learnedCacheEntries = append(learnedCacheEntries, *learned)
-					}
-					wasReroll := tr.rerolling
-					tr.rerolling = false
-					tr.steadySnapStreak = 0
-					tr.captureSettledSnapshot(iconThumb, iconOK, titleThumb, titleOK)
-					if wasReroll {
-						rerollReadyAny = true
-						if !tr.stabilizedAt.IsZero() && !ts.Before(tr.stabilizedAt) {
-							d := ts.Sub(tr.stabilizedAt).Milliseconds() + tr.state.ElapsedMs
-							if d > rerollReadyMs {
-								rerollReadyMs = d
-							}
-						}
-					} else {
-						updatedAny = true
-					}
-				}
 			} else {
 				tr.stableStreak = 0
 				tr.stabilizedAt = time.Time{}
+			}
+			needStableFrames := e.engineCfg.RerollStableFrames
+			if !tr.rerolling && !e.appearEmitted && !e.pendingRoundCheck {
+				// 入场首帧淡入全 loading 暂缓期：isSteady 表明当前帧与上一帧已连续 2 帧一致停稳，
+				// 无需套用单槽重随烟雾的 2 次稳态计数（3 帧），停稳当帧立即识别并分类，确保真海克斯出现不晚于改前。
+				needStableFrames = 1
+			}
+			if (isSteady && tr.stableStreak >= needStableFrames) || loadingTimedOut {
+				ocrStrategy := mayhemOCRStrategyRawOnly
+				if frameBinarizedCalls < mayhemMaxBinarizedOCRPerFrame {
+					ocrStrategy = mayhemOCRStrategyRawThenBinarized
+				}
+				if tr.skipIconOnce && iconMAD > e.engineCfg.StableIconMAD {
+					tr.skipIconOnce = false
+				}
+				var tSlot time.Time
+				if !e.appearEmitted {
+					tSlot = e.now()
+				}
+				learned, binCalled, ocrCalls := e.recognizeAndUpdateSlotWithStrategy(i, in.View, slotLayout, tBlk, iconThumb, iconOK, ts, ocrStrategy, !e.pendingRoundCheck, frameOCRCalls < mayhemMaxSoftVerifyOCRPerFrame, tr.skipIconOnce)
+				if !e.appearEmitted && ocrCalls > 0 {
+					if slotDur := e.now().Sub(tSlot); slotDur > 0 {
+						e.appearOCRTotalMs += slotDur.Milliseconds()
+					}
+				}
+				if binCalled {
+					frameBinarizedCalls++
+				}
+				frameOCRCalls += ocrCalls
+				if learned != nil {
+					learnedCacheEntries = append(learnedCacheEntries, *learned)
+				}
+				// 超时强制落地安全门：若超时触发且未能拿到高置信合法结果，明确落地为 unknown，绝不继续悬停 loading。
+				if loadingTimedOut && !(isSteady && tr.stableStreak >= needStableFrames) {
+					if tr.state.Status == MayhemSlotStatusReady && tr.state.AugmentID >= mayhemMinAugmentID && tr.state.Confidence >= mayhemInGameGuardMinConfidence {
+						tr.lastReason = "loading_timeout_ready"
+					} else {
+						tr.clearSlotLock()
+						tr.state = MayhemRecognizerSlotState{
+							Slot:           i,
+							Status:         MayhemSlotStatusUnknown,
+							AugmentID:      0,
+							Method:         MayhemMethodUnknown,
+							Confidence:     0,
+							ElapsedMs:      tr.state.ElapsedMs,
+							TooltipBlocked: tBlk,
+						}
+						tr.lastReason = "loading_timeout_unknown"
+					}
+				}
+				tr.loadingStartedAt = time.Time{}
+				wasReroll := tr.rerolling
+				tr.rerolling = false
+				tr.steadySnapStreak = 0
+				tr.captureSettledSnapshot(iconThumb, iconOK, titleThumb, titleOK)
+				if wasReroll {
+					rerollReadyAny = true
+					if !tr.stabilizedAt.IsZero() && !ts.Before(tr.stabilizedAt) {
+						d := ts.Sub(tr.stabilizedAt).Milliseconds() + tr.state.ElapsedMs
+						if d > rerollReadyMs {
+							rerollReadyMs = d
+						}
+					}
+				} else {
+					updatedAny = true
+				}
 			}
 		}
 
@@ -2901,12 +2949,7 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 				// 新一轮中本帧尚未产出新有效 ID 但明显偏离的槽，清旧锁让下帧按新轮重新识别。
 				tr.clearSlotLock()
 				tr.skipIconOnce = false
-				tr.state = MayhemRecognizerSlotState{
-					Slot:           i,
-					Status:         MayhemSlotStatusLoading,
-					Method:         MayhemMethodNone,
-					TooltipBlocked: tooltipBlk[i],
-				}
+				tr.markLoading(i, tooltipBlk[i], ts, "new_round_loading")
 				tr.rerolling = false
 				tr.stableStreak = 0
 				tr.steadySnapStreak = 0
@@ -3242,6 +3285,14 @@ func (e *MayhemRecognizerEngine) applySlotRecognitionResult(
 		Confidence:     rec.Confidence,
 		ElapsedMs:      elapsedMs,
 		TooltipBlocked: rec.TooltipBlocked,
+	}
+	if rec.Status != MayhemSlotStatusLoading {
+		tr.loadingStartedAt = time.Time{}
+	}
+	if rec.Reason != "" {
+		tr.lastReason = rec.Reason
+	} else {
+		tr.lastReason = ""
 	}
 	if rec.TitleFP.Valid {
 		tr.lastTitleFP = rec.TitleFP
@@ -3668,6 +3719,8 @@ func (e *MayhemRecognizerEngine) buildRoundDiagEvent(trigger string, clearMs, re
 		s := e.slots[i].state
 		slots[i] = MayhemRecognizerDiagSlot{
 			Slot:           s.Slot,
+			Status:         s.Status,
+			Reason:         e.slots[i].resolveDiagReason(),
 			Method:         s.Method,
 			AugmentID:      s.AugmentID,
 			Confidence:     s.Confidence,
