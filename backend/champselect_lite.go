@@ -227,6 +227,36 @@ func (a *app) mergeLatestChampSelect(client *LCUClient, v gameplayLiveResponse) 
 	return v
 }
 
+// invalidateChampSelectLite 作废内存中缓存的最新选人 lite 快照（保留延迟采样），避免跨局回退读到上一局数据。
+func (a *app) invalidateChampSelectLite() {
+	if a == nil {
+		return
+	}
+	s := &a.champLite
+	s.mu.Lock()
+	s.client = nil
+	s.latest = champSelectLite{}
+	s.latestSig = ""
+	s.latestAt = time.Time{}
+	s.mu.Unlock()
+}
+
+// invalidateChampSelectLiteIfGame 仅当内存中的选人 lite 属于指定旧对局时作废，避免误清已到达的新局数据。
+func (a *app) invalidateChampSelectLiteIfGame(gameID int64) {
+	if a == nil || gameID <= 0 {
+		return
+	}
+	s := &a.champLite
+	s.mu.Lock()
+	if s.latest.Version > 0 && s.latest.GameID == gameID {
+		s.client = nil
+		s.latest = champSelectLite{}
+		s.latestSig = ""
+		s.latestAt = time.Time{}
+	}
+	s.mu.Unlock()
+}
+
 // Leading delivery, a fixed (never reset) 150ms window, and one trailing
 // delivery. One consumer owns reads, so slow LCU responses cannot reorder cells.
 func (a *app) runChampSelectLitePump(ctx context.Context, client *LCUClient, events <-chan time.Time) {

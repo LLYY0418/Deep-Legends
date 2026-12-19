@@ -32,10 +32,14 @@ const (
 	// R326 T22（D9）：保留 150ms 定时轮询 + Windows 侧经严格校验的 HWND 缓存，不改用 Win32 SetWinEventHook 事件钩子。
 	// 原因：缺少 Windows 真机环境验证事件钩子的消息泵生命周期、最小化/还原边界与反作弊风险，改动风险过高。
 	// 延迟预期：窗口移动、缩放、最小化或还原的探测延迟在 0–150ms（平均约 75ms）；缓存命中时走单句柄 O(1) 只读查询。
-	mayhemOverlayDefaultPollInterval = 150 * time.Millisecond
-	mayhemOverlayMaxTrackedApps      = 64
-	mayhemOverlayMaxBenchItems       = 10
-	mayhemOverlayMaxTeamItems        = 5
+	mayhemOverlayDefaultPollInterval       = 150 * time.Millisecond
+	mayhemOverlayDefaultRetryInterval      = time.Second
+	mayhemOverlayDefaultRetryMaxAttempts   = 30
+	mayhemOverlayDefaultForegroundGrace    = 1500 * time.Millisecond
+	mayhemOverlayDefaultDiagThrottleWindow = 5 * time.Second
+	mayhemOverlayMaxTrackedApps            = 64
+	mayhemOverlayMaxBenchItems             = 10
+	mayhemOverlayMaxTeamItems              = 5
 )
 
 // MayhemOverlayChampSelectSettings 对应选人叠加消息中的设置开关快照。
@@ -360,10 +364,53 @@ func marshalMayhemOverlayHideWithForce(target string, destroy, forceNativeHide b
 	return raw
 }
 
+// mayhemChampOverlayWindowFlags 记录窗口探测标记，供选人浮层诊断事件使用。
+type mayhemChampOverlayWindowFlags struct {
+	OK          bool
+	Found       bool
+	Visible     bool
+	Minimized   bool
+	Foreground  bool
+	RectValid   bool
+	AspectValid bool
+}
+
+func (f mayhemChampOverlayWindowFlags) toMap() map[string]any {
+	return map[string]any{
+		"ok":           f.OK,
+		"found":        f.Found,
+		"visible":      f.Visible,
+		"minimized":    f.Minimized,
+		"foreground":   f.Foreground,
+		"rect_valid":   f.RectValid,
+		"aspect_valid": f.AspectValid,
+	}
+}
+
+// mayhemChampDiagThrottle 对连续相同 reason 的选人浮层诊断事件做时间窗口节流并累计 repeat_count。
+type mayhemChampDiagThrottle struct {
+	mu         sync.Mutex
+	lastReason string
+	lastAt     time.Time
+	suppressed int
+}
+
+// mayhemMatchConfirmResult 细分海斗对局核对结果，区分 gameId 失配（换局旧缓存）与确认非海斗模式。
+type mayhemMatchConfirmResult struct {
+	confirmed      bool
+	ok             bool
+	gameIDMismatch bool
+	flowPhase      string
+	flowGameID     int64
+	queueID        int64
+	hasFlowMode    bool
+}
+
 // mayhemOverlayChampCache 缓存单局海斗选人态已聚合的数据，避免窗口轮询和相同阵容重复计算。
 type mayhemOverlayChampCache struct {
 	client           *LCUClient
 	gameID           int64
+	expectedGameID   int64 // 从 gameflow 获知的当前局 gameId，用于拦截跨局残留的旧 lite
 	flowConfirmed    bool
 	flowChecked      bool
 	flowSession      lcuGameflowSession
@@ -377,8 +424,9 @@ type mayhemOverlayChampCache struct {
 	styles           []MayhemStyle
 	hasStyles        bool
 	activeVisible    bool
-	dataLoadingSeq   uint64 // 正在加载洞察/流派数据的评估序号；非 0 且等于当前 evalSeq 时渲染骨架占位（R326 T22）
-	lastChampLoading bool   // 最近推送的选人可见帧是否带 loading 骨架标记，用于提前返回时及时解除骨架滞留
+	foregroundLostAt time.Time // 已显示状态下前台短暂丢失的起始时间，用于前台抖动去抖
+	dataLoadingSeq   uint64    // 正在加载洞察/流派数据的评估序号；非 0 且等于当前 evalSeq 时渲染骨架占位（R326 T22）
+	lastChampLoading bool      // 最近推送的选人可见帧是否带 loading 骨架标记，用于提前返回时及时解除骨架滞留
 	lastChampFrame   []byte
 	lastInGameFrame  []byte
 	inGameVisible    bool
@@ -409,6 +457,19 @@ type mayhemOverlayHub struct {
 	evalSeq                 uint64
 	evalCancel              context.CancelFunc
 	evalDone                chan struct{}
+	retryInterval           time.Duration
+	retryMaxAttempts        int
+	retryCancel             context.CancelFunc
+	retryDone               chan struct{}
+	retryAttempts           int
+	foregroundGrace         time.Duration
+	nowFn                   func() time.Time
+	diagThrottleWindow      time.Duration
+	diagThrottle            mayhemChampDiagThrottle
+	pendingChampSelect      bool
+	pendingChampLite        *champSelectLite
+	pendingFlowGameID       int64
+	pendingSyncTriggered    bool
 	inGameWarmCancel        context.CancelFunc
 	inGameWarmDone          chan struct{}
 	inGameWarmChamp         int
@@ -1368,8 +1429,10 @@ func (a *app) handleMayhemOverlayStream(w http.ResponseWriter, r *http.Request) 
 	flusher.Flush()
 
 	// 从 0 订阅者恢复连接时必须强制按当前对局阶段重新取数，避免复用断连前滞留缓存；
-	// 已有活跃订阅者时复核当前态即可。
-	hub.triggerSync(wasEmpty)
+	// 若无订阅者期间缓存了待补发 ChampSelect 状态且 subscribe 已触发补发，则不覆盖此次同步。
+	if !hub.consumePendingSyncTriggered() {
+		hub.triggerSync(wasEmpty)
+	}
 
 	if heartbeatInterval <= 0 {
 		heartbeatInterval = mayhemOverlayDefaultHeartbeatInterval
@@ -1427,6 +1490,7 @@ func (h *mayhemOverlayHub) subscribe() (*mayhemOverlaySubscriber, [][]byte, time
 	var initial [][]byte
 	// 仅在事件桥接持续运行（已有活跃连接）时直推最新快照；
 	// 全部断开后重连（wasEmpty=true）不推过期选人/可见帧，但若进局时尚无连接且已登记待发 prewarm 帧则立即补发一次。
+	var triggerPendingSync bool
 	if !wasEmpty {
 		if h.cache.activeVisible && len(h.cache.lastChampFrame) > 0 {
 			initial = append(initial, h.cache.lastChampFrame)
@@ -1444,18 +1508,45 @@ func (h *mayhemOverlayHub) subscribe() (*mayhemOverlaySubscriber, [][]byte, time
 			initial = append(initial, h.inGamePrewarmFrame)
 			h.inGamePrewarmSent = true
 		}
+		// 消费无订阅者期间缓存的最新 ChampSelect 状态，避免订阅者尚未连接时丢失选人浮层。
+		if h.pendingChampSelect {
+			h.inChampSelect = true
+			if h.pendingFlowGameID > 0 {
+				h.cache.expectedGameID = h.pendingFlowGameID
+			}
+			if h.pendingChampLite != nil {
+				h.cache.lite = *h.pendingChampLite
+				h.cache.hasLite = true
+			}
+			h.pendingChampSelect = false
+			h.pendingChampLite = nil
+			h.pendingFlowGameID = 0
+			h.pendingSyncTriggered = true
+			triggerPendingSync = true
+		}
 		h.startEventBridgeLocked()
 	}
 	h.mu.Unlock()
+	if triggerPendingSync {
+		h.triggerSync(false)
+	}
 	return sub, initial, heartbeat, wasEmpty, true
+}
+
+func (h *mayhemOverlayHub) consumePendingSyncTriggered() bool {
+	h.mu.Lock()
+	triggered := h.pendingSyncTriggered
+	h.pendingSyncTriggered = false
+	h.mu.Unlock()
+	return triggered
 }
 
 func (h *mayhemOverlayHub) unsubscribe(sub *mayhemOverlaySubscriber) {
 	h.mu.Lock()
 	delete(h.subscribers, sub)
 	empty := len(h.subscribers) == 0
-	var bridgeCancel, pollCancel, evalCancel, warmCancel context.CancelFunc
-	var bridgeDone, pollDone, evalDone, warmDone chan struct{}
+	var bridgeCancel, pollCancel, evalCancel, retryCancel, warmCancel context.CancelFunc
+	var bridgeDone, pollDone, evalDone, retryDone, warmDone chan struct{}
 	if empty {
 		bridgeCancel, bridgeDone = h.bridgeCancel, h.bridgeDone
 		h.bridgeCancel, h.bridgeDone = nil, nil
@@ -1463,6 +1554,10 @@ func (h *mayhemOverlayHub) unsubscribe(sub *mayhemOverlaySubscriber) {
 		h.pollCancel, h.pollDone = nil, nil
 		evalCancel, evalDone = h.evalCancel, h.evalDone
 		h.evalCancel, h.evalDone = nil, nil
+		retryCancel, retryDone = h.retryCancel, h.retryDone
+		h.retryCancel, h.retryDone = nil, nil
+		h.retryAttempts = 0
+		h.pendingSyncTriggered = false
 		warmCancel, warmDone = h.clearInGameRuntimeStateLocked()
 		// 最后一个 SSE 断开停桥时清空选人态标记与全量缓存，并递增 evalSeq 使在途评估立即失效，防止重连闪推过期快照。
 		h.evalSeq++
@@ -1473,6 +1568,9 @@ func (h *mayhemOverlayHub) unsubscribe(sub *mayhemOverlaySubscriber) {
 
 	if warmCancel != nil {
 		warmCancel()
+	}
+	if retryCancel != nil {
+		retryCancel()
 	}
 	if evalCancel != nil {
 		evalCancel()
@@ -1491,6 +1589,9 @@ func (h *mayhemOverlayHub) unsubscribe(sub *mayhemOverlaySubscriber) {
 	}
 	if evalDone != nil {
 		<-evalDone
+	}
+	if retryDone != nil {
+		<-retryDone
 	}
 	if warmDone != nil {
 		<-warmDone
@@ -1566,28 +1667,98 @@ func (h *mayhemOverlayHub) startEventBridgeLocked() {
 	}()
 }
 
-// parseMayhemOverlayGameflowPhase 解析广播事件 "gameflow:<phase>" 或 "gameflow:{json}" 中的阶段名。
+// parseMayhemOverlayGameflowEvent 解析广播事件 "gameflow:<phase>" 或 "gameflow:{json}" 中的阶段名与可选 gameId。
 // 参照 gameplay_identity.go 与 web/app.js 约定：非法 JSON 或缺失 phase 字段时忽略，绝不误判为离局销毁叠加窗。
-func parseMayhemOverlayGameflowPhase(raw string) (string, bool) {
+func parseMayhemOverlayGameflowEvent(raw string) (string, int64, bool) {
 	if !strings.HasPrefix(raw, "gameflow:") {
-		return "", false
+		return "", 0, false
 	}
 	payload := strings.TrimSpace(strings.TrimPrefix(raw, "gameflow:"))
 	if payload == "" {
-		return "", false
+		return "", 0, false
 	}
 	if strings.HasPrefix(payload, "{") {
 		var identity gameplayPhaseIdentity
 		if err := json.Unmarshal([]byte(payload), &identity); err != nil {
-			return "", false
+			return "", 0, false
 		}
 		phase := strings.TrimSpace(identity.Phase)
 		if phase == "" {
-			return "", false
+			return "", 0, false
 		}
-		return phase, true
+		return phase, identity.GameID, true
 	}
-	return payload, true
+	return payload, 0, true
+}
+
+// parseMayhemOverlayGameflowPhase 解析广播事件 "gameflow:<phase>" 或 "gameflow:{json}" 中的阶段名。
+func parseMayhemOverlayGameflowPhase(raw string) (string, bool) {
+	phase, _, ok := parseMayhemOverlayGameflowEvent(raw)
+	return phase, ok
+}
+
+func (h *mayhemOverlayHub) now() time.Time {
+	h.mu.Lock()
+	fn := h.nowFn
+	h.mu.Unlock()
+	if fn != nil {
+		return fn()
+	}
+	return time.Now()
+}
+
+// recordChampSelectDecision 记录选人浮层决策诊断事件，连续相同 reason 在节流窗口内（默认 5s）仅写一次并累计 repeat_count。
+func (h *mayhemOverlayHub) recordChampSelectDecision(reason string, gameID int64, queueID int64, win *mayhemChampOverlayWindowFlags) {
+	if h == nil || h.app == nil || strings.TrimSpace(reason) == "" {
+		return
+	}
+	h.mu.Lock()
+	window := h.diagThrottleWindow
+	fn := h.nowFn
+	h.mu.Unlock()
+	if window <= 0 {
+		window = mayhemOverlayDefaultDiagThrottleWindow
+	}
+	now := time.Now()
+	if fn != nil {
+		now = fn()
+	}
+
+	repeatCount := 1
+	prevSuppressed := 0
+	h.diagThrottle.mu.Lock()
+	if h.diagThrottle.lastReason == reason && !h.diagThrottle.lastAt.IsZero() && now.Sub(h.diagThrottle.lastAt) < window {
+		h.diagThrottle.suppressed++
+		h.diagThrottle.mu.Unlock()
+		return
+	}
+	if h.diagThrottle.lastReason == reason {
+		repeatCount = h.diagThrottle.suppressed + 1
+	} else if h.diagThrottle.suppressed > 0 {
+		prevSuppressed = h.diagThrottle.suppressed
+	}
+	h.diagThrottle.lastReason = reason
+	h.diagThrottle.lastAt = now
+	h.diagThrottle.suppressed = 0
+	h.diagThrottle.mu.Unlock()
+
+	ev := map[string]any{
+		"event":        "mayhem_champselect_overlay_decision",
+		"reason":       reason,
+		"game_id_hash": "",
+		"queue_id":     queueID,
+		"repeat_count": repeatCount,
+	}
+	if gameID > 0 {
+		ev["game_id_hash"] = diagnosticGameIDHash(gameID)
+	}
+	if prevSuppressed > 0 {
+		ev["previous_repeat_count"] = prevSuppressed
+	}
+	if win != nil {
+		ev["window"] = win.toMap()
+	}
+	h.app.recordDiagnostic(ev)
 }
 
 func (h *mayhemOverlayHub) handleAppEvent(ctx context.Context, raw string) {
@@ -1595,15 +1766,47 @@ func (h *mayhemOverlayHub) handleAppEvent(ctx context.Context, raw string) {
 		return
 	}
 	if strings.HasPrefix(raw, "gameflow:") {
-		phase, ok := parseMayhemOverlayGameflowPhase(raw)
+		phase, flowGameID, ok := parseMayhemOverlayGameflowEvent(raw)
 		if !ok {
 			return
 		}
 		if phase == "ChampSelect" {
+			// 新局进入 ChampSelect 且携带新 gameId 时，立即作废上一局残留的 app.champLite.latest。
+			if flowGameID > 0 && h.app != nil {
+				h.app.champLite.mu.Lock()
+				staleID := h.app.champLite.latest.GameID
+				hasLatest := h.app.champLite.latest.Version > 0
+				h.app.champLite.mu.Unlock()
+				if hasLatest && staleID > 0 && staleID != flowGameID {
+					h.app.invalidateChampSelectLiteIfGame(staleID)
+				}
+			}
 			h.mu.Lock()
-			if ctx.Err() != nil || len(h.subscribers) == 0 {
+			if ctx.Err() != nil {
 				h.mu.Unlock()
 				return
+			}
+			if len(h.subscribers) == 0 {
+				// 无订阅者时缓存最新 ChampSelect 状态，待订阅者连接后立即补发。
+				h.pendingChampSelect = true
+				if flowGameID > 0 {
+					h.pendingFlowGameID = flowGameID
+					if h.pendingChampLite != nil && h.pendingChampLite.GameID > 0 && h.pendingChampLite.GameID != flowGameID {
+						h.pendingChampLite = nil
+					}
+				}
+				h.mu.Unlock()
+				h.recordChampSelectDecision("no_subscribers", flowGameID, 0, nil)
+				return
+			}
+			if flowGameID > 0 && h.cache.expectedGameID != flowGameID {
+				h.cache.expectedGameID = flowGameID
+				h.retryAttempts = 0
+				if h.cache.hasLite && h.cache.lite.GameID > 0 && h.cache.lite.GameID != flowGameID {
+					h.cache.hasLite = false
+					h.cache.lite = champSelectLite{}
+					h.resetChampDataCacheLocked()
+				}
 			}
 			h.inChampSelect = true
 			h.mu.Unlock()
@@ -1612,6 +1815,10 @@ func (h *mayhemOverlayHub) handleAppEvent(ctx context.Context, raw string) {
 		}
 		h.leaveChampSelect()
 		if !gameplayIdentityPhase(phase) {
+			// 对局结束或回到大厅/无对局时作废跨局 champLite，避免第二局选人误读上一局旧快照。
+			if h.app != nil {
+				h.app.invalidateChampSelectLite()
+			}
 			h.app.HideMayhemInGameOverlay(true)
 		}
 		return
@@ -1648,6 +1855,9 @@ func (h *mayhemOverlayHub) handleAppEvent(ctx context.Context, raw string) {
 	case "client-view":
 		if head.State == "no-client" || head.State == "exiting" {
 			h.leaveChampSelect()
+			if h.app != nil {
+				h.app.invalidateChampSelectLite()
+			}
 		}
 		if head.State == "exiting" {
 			h.app.HideMayhemInGameOverlay(true)
@@ -1657,15 +1867,31 @@ func (h *mayhemOverlayHub) handleAppEvent(ctx context.Context, raw string) {
 
 func (h *mayhemOverlayHub) onChampSelectLite(ctx context.Context, lite champSelectLite) {
 	h.mu.Lock()
-	if ctx.Err() != nil || len(h.subscribers) == 0 {
+	if ctx.Err() != nil {
 		h.mu.Unlock()
+		return
+	}
+	if len(h.subscribers) == 0 {
+		// 无订阅者时缓存最新选人 lite，供新订阅者连接时补发。
+		cp := lite
+		h.pendingChampSelect = true
+		h.pendingChampLite = &cp
+		if lite.GameID > 0 {
+			h.pendingFlowGameID = lite.GameID
+		}
+		h.mu.Unlock()
+		h.recordChampSelectDecision("no_subscribers", lite.GameID, 0, nil)
 		return
 	}
 	if h.cache.hasLite && h.cache.lite.GameID != lite.GameID {
 		h.resetChampDataCacheLocked()
+		h.retryAttempts = 0
 	}
 	h.cache.lite = lite
 	h.cache.hasLite = true
+	if lite.GameID > 0 {
+		h.cache.expectedGameID = lite.GameID
+	}
 	h.inChampSelect = true
 	h.mu.Unlock()
 	h.triggerSync(false)
@@ -1739,12 +1965,101 @@ func (h *mayhemOverlayHub) resetChampDataCacheLocked() {
 func (h *mayhemOverlayHub) leaveChampSelect() {
 	h.mu.Lock()
 	wasInChampSelect := h.inChampSelect
+	lastGameID := h.cache.gameID
+	if lastGameID == 0 && h.cache.hasLite {
+		lastGameID = h.cache.lite.GameID
+	}
+	lastQueueID := h.cache.flowSession.GameData.Queue.ID
 	h.inChampSelect = false
+	h.pendingChampSelect = false
+	h.pendingChampLite = nil
+	h.pendingFlowGameID = 0
 	h.cache.hasLite = false
 	h.cache.lite = champSelectLite{}
+	h.cache.expectedGameID = 0
+	h.cache.foregroundLostAt = time.Time{}
+	h.retryAttempts = 0
+	retryCancel := h.retryCancel
+	h.retryCancel = nil
 	h.resetChampDataCacheLocked()
 	h.mu.Unlock()
+	if retryCancel != nil {
+		retryCancel()
+	}
+	if wasInChampSelect {
+		h.recordChampSelectDecision("left", lastGameID, lastQueueID, nil)
+	}
 	h.hideAndStopChampSelect(true, wasInChampSelect)
+}
+
+func (h *mayhemOverlayHub) invalidateStaleChampSelectLite(staleGameID int64) {
+	if h.app != nil {
+		h.app.invalidateChampSelectLiteIfGame(staleGameID)
+	}
+	h.mu.Lock()
+	if h.cache.hasLite && (staleGameID == 0 || h.cache.lite.GameID == staleGameID) {
+		h.cache.hasLite = false
+		h.cache.lite = champSelectLite{}
+		h.resetChampDataCacheLocked()
+	}
+	h.mu.Unlock()
+}
+
+// scheduleChampSelectRetry 在 gameflow 仍为 ChampSelect 但 lite 缺失/过期或对局暂未确认时，定期（默认 1s，带上限）重新评估。
+func (h *mayhemOverlayHub) scheduleChampSelectRetry(seq uint64) {
+	h.mu.Lock()
+	if len(h.subscribers) == 0 || !h.inChampSelect || h.evalSeq != seq {
+		h.mu.Unlock()
+		return
+	}
+	maxAttempts := h.retryMaxAttempts
+	if maxAttempts <= 0 {
+		maxAttempts = mayhemOverlayDefaultRetryMaxAttempts
+	}
+	if h.retryAttempts >= maxAttempts {
+		h.mu.Unlock()
+		return
+	}
+	interval := h.retryInterval
+	if interval <= 0 {
+		interval = mayhemOverlayDefaultRetryInterval
+	}
+	if h.retryCancel != nil {
+		h.retryCancel()
+	}
+	h.retryAttempts++
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	h.retryCancel = cancel
+	h.retryDone = done
+	h.mu.Unlock()
+
+	go func() {
+		defer h.app.recoverPanic("mayhem_overlay_stream.retry_champ_select")
+		defer func() {
+			cancel()
+			h.mu.Lock()
+			if h.retryDone == done {
+				h.retryCancel = nil
+				h.retryDone = nil
+			}
+			h.mu.Unlock()
+			close(done)
+		}()
+		timer := time.NewTimer(interval)
+		defer timer.Stop()
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+			h.mu.Lock()
+			stillValid := len(h.subscribers) > 0 && h.inChampSelect && h.evalSeq == seq
+			h.mu.Unlock()
+			if stillValid {
+				h.triggerSync(true)
+			}
+		}
+	}()
 }
 
 func (h *mayhemOverlayHub) hideAndStopChampSelect(destroy bool, forceBroadcast bool) {
@@ -1827,7 +2142,9 @@ func (h *mayhemOverlayHub) ensureWindowPoller() {
 func (h *mayhemOverlayHub) triggerSync(forceRefresh bool) {
 	h.mu.Lock()
 	if len(h.subscribers) == 0 {
+		expectedGameID := h.pendingFlowGameID
 		h.mu.Unlock()
+		h.recordChampSelectDecision("no_subscribers", expectedGameID, 0, nil)
 		return
 	}
 	h.evalSeq++
@@ -1914,6 +2231,7 @@ func (h *mayhemOverlayHub) evaluateChampSelect(ctx context.Context, seq uint64, 
 
 	client, _, err := h.app.gameplayClient()
 	if err != nil || client == nil {
+		h.recordChampSelectDecision("not_champselect", 0, 0, nil)
 		h.leaveChampSelect()
 		return
 	}
@@ -1925,30 +2243,90 @@ func (h *mayhemOverlayHub) evaluateChampSelect(ctx context.Context, seq uint64, 
 	}
 	if phase != "ChampSelect" {
 		if phase != "" {
+			h.recordChampSelectDecision("not_champselect", 0, 0, nil)
 			h.leaveChampSelect()
 		}
 		// phase 为空提前返回时由顶部 defer 清零 dataLoadingSeq，并在必要时刷新撤除滞留骨架帧。
 		return
 	}
 
-	// 获取当前选人态 lite：优先使用事件缓存，其次读 a.champLite，最后只读 GET /lol-champ-select/v1/session。
-	lite, hasLite, sessionQueueID := h.resolveChampSelectLite(ctx, client, forceRefresh)
-	if !h.isCurrentEval(seq) || !hasLite {
+	h.mu.Lock()
+	expectedGameID := h.cache.expectedGameID
+	h.inChampSelect = true
+	h.mu.Unlock()
+
+	// 获取当前选人态 lite：优先使用事件缓存，其次读 a.champLite（校验 gameId 一致），最后只读 GET /lol-champ-select/v1/session。
+	lite, hasLite, sessionQueueID := h.resolveChampSelectLite(ctx, client, forceRefresh, expectedGameID)
+	if !h.isCurrentEval(seq) {
+		return
+	}
+	if !hasLite {
+		h.recordChampSelectDecision("no_lite", expectedGameID, sessionQueueID, nil)
+		h.scheduleChampSelectRetry(seq)
 		// !hasLite 提前返回时由顶部 defer 清零 dataLoadingSeq，并在必要时刷新撤除滞留骨架帧。
 		return
 	}
 
 	// 严格核对当前对局为海克斯大乱斗（复用 mayhem_item_sets.go 的 isConfirmedMayhemAutoMatch，排除经典版）。
-	confirmed, ok := h.confirmMayhemMatch(ctx, seq, client, lite.GameID, sessionQueueID, forceRefresh)
+	res := h.confirmMayhemMatch(ctx, seq, client, lite.GameID, sessionQueueID, forceRefresh)
 	if !h.isCurrentEval(seq) {
 		return
 	}
-	if !ok {
+	// 遇到 gameId 不一致（典型为跨局残留旧 lite）：不直接 leave，先作废旧 lite 并用 forceRefresh 重新读取 champ-select session 重试。
+	if res.ok && res.gameIDMismatch {
+		h.recordChampSelectDecision("stale_lite", lite.GameID, res.queueID, nil)
+		h.invalidateStaleChampSelectLite(lite.GameID)
+		if !forceRefresh {
+			refreshedLite, refreshedHasLite, refreshedQueueID := h.resolveChampSelectLite(ctx, client, true, res.flowGameID)
+			if !h.isCurrentEval(seq) {
+				return
+			}
+			if !refreshedHasLite {
+				h.recordChampSelectDecision("no_lite", res.flowGameID, res.queueID, nil)
+				if res.flowPhase != "" && res.flowPhase != "ChampSelect" {
+					h.leaveChampSelect()
+				} else {
+					h.scheduleChampSelectRetry(seq)
+				}
+				return
+			}
+			lite, sessionQueueID = refreshedLite, refreshedQueueID
+			res = h.confirmMayhemMatch(ctx, seq, client, lite.GameID, sessionQueueID, true)
+			if !h.isCurrentEval(seq) {
+				return
+			}
+		}
+	}
+	if !res.ok {
+		h.recordChampSelectDecision("unconfirmed", lite.GameID, res.queueID, nil)
+		h.scheduleChampSelectRetry(seq)
 		// 瞬时校验失败提前返回时由顶部 defer 清零 dataLoadingSeq，并在必要时刷新撤除滞留骨架帧。
 		return
 	}
-	if !confirmed {
-		h.leaveChampSelect()
+	if res.gameIDMismatch {
+		// 强制刷新后仍然 gameId 不一致：仅当 gameflow 确实不在 ChampSelect 时才 leave，否则定期重试等待 LCU 同步。
+		h.recordChampSelectDecision("stale_lite", lite.GameID, res.queueID, nil)
+		if res.flowPhase != "" && res.flowPhase != "ChampSelect" {
+			h.leaveChampSelect()
+		} else {
+			h.scheduleChampSelectRetry(seq)
+		}
+		return
+	}
+	if !res.confirmed {
+		if res.flowPhase != "" && res.flowPhase != "ChampSelect" {
+			h.recordChampSelectDecision("not_champselect", res.flowGameID, res.queueID, nil)
+			h.leaveChampSelect()
+			return
+		}
+		h.recordChampSelectDecision("unconfirmed", lite.GameID, res.queueID, nil)
+		if res.queueID == 0 && !res.hasFlowMode {
+			// gameflow 刚切到 ChampSelect 且队列/模式信息尚未填充，定期重新评估。
+			h.scheduleChampSelectRetry(seq)
+		} else {
+			// 明确确认非海斗模式（如 450 普通大乱斗），隐藏浮层并停止选人轮询。
+			h.hideAndStopChampSelect(true, false)
+		}
 		return
 	}
 
@@ -1957,12 +2335,21 @@ func (h *mayhemOverlayHub) evaluateChampSelect(ctx context.Context, seq uint64, 
 		h.mu.Unlock()
 		return
 	}
+	retryCancel := h.retryCancel
+	h.retryCancel = nil
+	h.retryAttempts = 0
 	h.inChampSelect = true
 	h.cache.client = client
 	h.cache.gameID = lite.GameID
+	if lite.GameID > 0 {
+		h.cache.expectedGameID = lite.GameID
+	}
 	h.cache.lite = lite
 	h.cache.hasLite = true
 	h.mu.Unlock()
+	if retryCancel != nil {
+		retryCancel()
+	}
 
 	teamCells, selfID, _, candidateIDs, _ := extractMayhemOverlayChampContext(lite)
 
@@ -2149,14 +2536,47 @@ func (h *mayhemOverlayHub) publishChampSelectWithWindowProbe(seq uint64) {
 		probeFn = ProbeLeagueClientWindow
 	}
 	win, ok := probeFn()
-	windowUsable := ok && win.Found && win.Visible && !win.Minimized && win.Foreground &&
-		win.ClientRect.Valid() && MayhemClientWindowAspectValid(win.ClientRect)
+	rectValid := win.ClientRect.Valid()
+	aspectValid := rectValid && MayhemClientWindowAspectValid(win.ClientRect)
+	winFlags := mayhemChampOverlayWindowFlags{
+		OK:          ok,
+		Found:       win.Found,
+		Visible:     win.Visible,
+		Minimized:   win.Minimized,
+		Foreground:  win.Foreground,
+		RectValid:   rectValid,
+		AspectValid: aspectValid,
+	}
+	baseUsable := ok && win.Found && win.Visible && !win.Minimized && rectValid && aspectValid
+	windowUsable := baseUsable && win.Foreground
 	if !windowUsable {
 		h.mu.Lock()
 		// 与 windowUsable==true 分支保持对称守卫：忽略末连接断开、旧 evalSeq 或已被更新探测超越的滞后结果。
 		if len(h.subscribers) == 0 || !h.inChampSelect || h.evalSeq != seq || h.windowProbeSeq != probeSeq {
 			h.mu.Unlock()
 			return
+		}
+		queueID := h.cache.flowSession.GameData.Queue.ID
+		// 仅 Foreground 短暂丢失（其他窗口条件仍有效）且浮层处于已显示状态时，在去抖窗口内保留浮层不撤下。
+		if baseUsable && !win.Foreground && h.cache.activeVisible {
+			grace := h.foregroundGrace
+			if grace <= 0 {
+				grace = mayhemOverlayDefaultForegroundGrace
+			}
+			now := time.Now()
+			if h.nowFn != nil {
+				now = h.nowFn()
+			}
+			if h.cache.foregroundLostAt.IsZero() {
+				h.cache.foregroundLostAt = now
+			}
+			if now.Sub(h.cache.foregroundLostAt) < grace {
+				h.mu.Unlock()
+				h.recordChampSelectDecision("window_unusable", lite.GameID, queueID, &winFlags)
+				return
+			}
+		} else if !baseUsable {
+			h.cache.foregroundLostAt = time.Time{}
 		}
 		wasVisible := h.cache.activeVisible
 		h.cache.activeVisible = false
@@ -2172,6 +2592,7 @@ func (h *mayhemOverlayHub) publishChampSelectWithWindowProbe(seq uint64) {
 			}
 		}
 		h.mu.Unlock()
+		h.recordChampSelectDecision("window_unusable", lite.GameID, queueID, &winFlags)
 		return
 	}
 
@@ -2197,10 +2618,12 @@ func (h *mayhemOverlayHub) publishChampSelectWithWindowProbe(seq uint64) {
 		h.mu.Unlock()
 		return
 	}
+	h.cache.foregroundLostAt = time.Time{}
 	if h.cache.activeVisible && string(h.cache.lastChampFrame) == string(raw) {
 		h.mu.Unlock()
 		return
 	}
+	queueID := h.cache.flowSession.GameData.Queue.ID
 	h.cache.activeVisible = true
 	h.cache.lastChampLoading = loading
 	h.cache.lastChampFrame = raw
@@ -2209,6 +2632,7 @@ func (h *mayhemOverlayHub) publishChampSelectWithWindowProbe(seq uint64) {
 		sub.enqueue(mayhemOverlayTargetChampSelect, false, raw)
 	}
 	h.mu.Unlock()
+	h.recordChampSelectDecision("published", lite.GameID, queueID, &winFlags)
 }
 
 func (h *mayhemOverlayHub) currentPhaseForClient(ctx context.Context, client *LCUClient, forceRefresh bool) string {
@@ -2236,23 +2660,38 @@ func (h *mayhemOverlayHub) currentPhaseForClient(ctx context.Context, client *LC
 	return ""
 }
 
-func (h *mayhemOverlayHub) resolveChampSelectLite(ctx context.Context, client *LCUClient, forceRefresh bool) (champSelectLite, bool, int64) {
+func (h *mayhemOverlayHub) resolveChampSelectLite(ctx context.Context, client *LCUClient, forceRefresh bool, expectedGameID int64) (champSelectLite, bool, int64) {
 	if !forceRefresh {
 		h.mu.Lock()
 		if h.cache.hasLite && (h.cache.client == nil || h.cache.client == client) {
 			lite := h.cache.lite
+			if expectedGameID > 0 && lite.GameID > 0 && lite.GameID != expectedGameID {
+				// 缓存中的 lite 属于上一局，直接作废并回退到 LCU 重新拉取。
+				h.cache.hasLite = false
+				h.cache.lite = champSelectLite{}
+				h.mu.Unlock()
+				h.recordChampSelectDecision("stale_lite", lite.GameID, 0, nil)
+			} else {
+				h.mu.Unlock()
+				return lite, true, 0
+			}
+		} else {
 			h.mu.Unlock()
-			return lite, true, 0
 		}
-		h.mu.Unlock()
 
 		h.app.champLite.mu.Lock()
 		if h.app.champLite.client == client && h.app.champLite.latest.Version > 0 {
 			lite := h.app.champLite.latest
 			h.app.champLite.mu.Unlock()
-			return lite, true, 0
+			if expectedGameID > 0 && lite.GameID > 0 && lite.GameID != expectedGameID {
+				h.app.invalidateChampSelectLiteIfGame(lite.GameID)
+				h.recordChampSelectDecision("stale_lite", lite.GameID, 0, nil)
+			} else {
+				return lite, true, 0
+			}
+		} else {
+			h.app.champLite.mu.Unlock()
 		}
-		h.app.champLite.mu.Unlock()
 	}
 
 	readCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
@@ -2271,12 +2710,19 @@ func (h *mayhemOverlayHub) resolveChampSelectLite(ctx context.Context, client *L
 	return lite, true, session.QueueID
 }
 
-func (h *mayhemOverlayHub) confirmMayhemMatch(ctx context.Context, seq uint64, client *LCUClient, gameID, csQueueID int64, forceRefresh bool) (bool, bool) {
+func (h *mayhemOverlayHub) confirmMayhemMatch(ctx context.Context, seq uint64, client *LCUClient, gameID, csQueueID int64, forceRefresh bool) mayhemMatchConfirmResult {
 	h.mu.Lock()
 	if !forceRefresh && h.cache.client == client && h.cache.flowChecked && (gameID == 0 || h.cache.gameID == gameID) {
-		confirmed := h.cache.flowConfirmed
+		res := mayhemMatchConfirmResult{
+			confirmed:   h.cache.flowConfirmed,
+			ok:          true,
+			flowPhase:   strings.TrimSpace(h.cache.flowSession.Phase),
+			flowGameID:  h.cache.flowSession.GameData.GameID,
+			queueID:     h.cache.flowSession.GameData.Queue.ID,
+			hasFlowMode: strings.TrimSpace(firstNonEmpty(h.cache.flowSession.GameData.Queue.GameMode, h.cache.flowSession.Map.GameMode)) != "" || h.cache.flowSession.GameData.Queue.MapID > 0 || h.cache.flowSession.Map.ID > 0,
+		}
 		h.mu.Unlock()
-		return confirmed, true
+		return res
 	}
 	h.mu.Unlock()
 
@@ -2284,13 +2730,33 @@ func (h *mayhemOverlayHub) confirmMayhemMatch(ctx context.Context, seq uint64, c
 	defer cancel()
 	var flow lcuGameflowSession
 	if err := client.RequestJSON(readCtx, http.MethodGet, "/lol-gameflow/v1/session", nil, &flow); err != nil {
-		return false, false
+		return mayhemMatchConfirmResult{ok: false}
+	}
+	flowPhase := strings.TrimSpace(flow.Phase)
+	flowGameID := flow.GameData.GameID
+	queueID := flow.GameData.Queue.ID
+	if queueID == 0 {
+		queueID = csQueueID
+	}
+	hasFlowMode := strings.TrimSpace(firstNonEmpty(flow.GameData.Queue.GameMode, flow.Map.GameMode)) != "" || flow.GameData.Queue.MapID > 0 || flow.Map.ID > 0
+	gameIDMismatch := gameID > 0 && flowGameID > 0 && gameID != flowGameID
+	if gameIDMismatch {
+		// gameId 失配时不把错误的 flowConfirmed=false 写入缓存，交由上层作废旧 lite 并强制刷新重试。
+		return mayhemMatchConfirmResult{
+			confirmed:      false,
+			ok:             true,
+			gameIDMismatch: true,
+			flowPhase:      flowPhase,
+			flowGameID:     flowGameID,
+			queueID:        queueID,
+			hasFlowMode:    hasFlowMode,
+		}
 	}
 	csCheck := lcuChampSelectSession{GameID: gameID, QueueID: csQueueID}
 	confirmed := mayhemChampSelectMatchesFlow(csCheck, flow) && isConfirmedMayhemAutoMatch(flow, csQueueID)
 
 	h.mu.Lock()
-	if h.evalSeq == seq && len(h.subscribers) > 0 {
+	if h.evalSeq == seq && len(h.subscribers) > 0 && (confirmed || queueID > 0 || hasFlowMode) {
 		h.cache.client = client
 		h.cache.gameID = gameID
 		h.cache.flowSession = flow
@@ -2298,7 +2764,14 @@ func (h *mayhemOverlayHub) confirmMayhemMatch(ctx context.Context, seq uint64, c
 		h.cache.flowConfirmed = confirmed
 	}
 	h.mu.Unlock()
-	return confirmed, true
+	return mayhemMatchConfirmResult{
+		confirmed:   confirmed,
+		ok:          true,
+		flowPhase:   flowPhase,
+		flowGameID:  flowGameID,
+		queueID:     queueID,
+		hasFlowMode: hasFlowMode,
+	}
 }
 
 func (h *mayhemOverlayHub) loadInsight(ctx context.Context, team []int, self int, bench []int) (MayhemChampSelectInsight, error) {
