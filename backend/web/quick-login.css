@@ -9,6 +9,8 @@
   background: var(--surface);
   color: var(--ink);
   box-shadow: 0 18px 44px rgb(0 0 0 / .22);
+  /* 统一大区下拉菜单需越出弹窗底边显示，弹窗本身不裁切 */
+  overflow: visible;
 }
 
 .quick_login_dialog::backdrop {
@@ -173,4 +175,25 @@
 .quick_login_settings_meta {
   display: inline-block;
   margin-top: 4px;
+}
+
+/* 统一下拉（app.js enhanceNativeSelect）在弹窗内与输入框同宽、同底色，菜单浮于弹窗之上 */
+.quick_login_select_wrap > .native-select-menu {
+  width: 100%;
+}
+
+.quick_login_select_wrap .app-select-trigger {
+  min-height: 38px;
+  background: var(--surface-strong);
+  border-radius: 10px;
+  font-size: 13px;
+}
+
+.quick_login_select_wrap .app-select-menu {
+  left: 0;
+  right: 0;
+  z-index: 40;
+  width: auto;
+  max-width: none;
+  max-height: min(280px, calc(45vh / var(--ui-zoom, 1)));
 }

@@ -115,11 +115,11 @@ test("R329 T58 首次保存并登录清空密码 DOM、展示验证码暂停提�
     const run_promise = h.w.deepLegendsQuickLogin.run(null, async () => {});
     await new Promise((r) => setTimeout(r, 15));
 
-    // 测试大区拼音搜索过滤
-    const filter = h.d.getElementById("quick_login_server_filter");
-    filter.value = "hsmg";
-    filter.dispatchEvent(new h.w.Event("input"));
-    assert.equal(h.d.getElementById("quick_login_server").value, "hn10");
+    // 大区独立搜索框已移除，直接在下拉里选择目标大区
+    assert.equal(h.d.getElementById("quick_login_server_filter"), null);
+    const server_select = h.d.getElementById("quick_login_server");
+    server_select.value = "hn10";
+    assert.equal(server_select.value, "hn10");
 
     const acct_input = h.d.getElementById("quick_login_account");
     const pwd_input = h.d.getElementById("quick_login_password");

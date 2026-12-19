@@ -1414,7 +1414,7 @@ func Test_QuickLogin_fsm_server_phase_window_closed_exits_immediately(t *testing
 }
 
 // Test_QuickLogin_newLocalUIMux_requires_token_401 建议测试 #6a：
-// 经真实 newLocalUIMux 访问全部 6 个快捷登录接口，无本地令牌必须全部返回 401，带合法令牌放行。
+// 经真实 newLocalUIMux 访问全部 7 个快捷登录接口，无本地令牌必须全部返回 401，带合法令牌放行。
 func Test_QuickLogin_newLocalUIMux_requires_token_401(t *testing.T) {
 	store := &localStore{root: t.TempDir()}
 	a := &app{storage: store, token: "unit-secret-token"}
@@ -1427,6 +1427,7 @@ func Test_QuickLogin_newLocalUIMux_requires_token_401(t *testing.T) {
 	}{
 		{http.MethodGet, "/api/quick-login/config", ""},
 		{http.MethodPost, "/api/quick-login/config", `{"mode":"manual"}`},
+		{http.MethodGet, "/api/quick-login/credentials", ""},
 		{http.MethodDelete, "/api/quick-login/credentials", ""},
 		{http.MethodPost, "/api/quick-login/start", `{}`},
 		{http.MethodPost, "/api/quick-login/cancel", ""},
@@ -1810,5 +1811,79 @@ func Test_QuickLogin_scancode_blocked_aborts_without_unicode_repeat(t *testing.T
 	}
 	if !st.Success || st.Stage != ql_stage_done {
 		t.Fatalf("手动完成登录后未自动完成选区: %+v", st)
+	}
+}
+
+// Test_QuickLogin_credentials_reveal_for_settings_dialog 覆盖设置弹窗预填接口：
+// 需令牌、返回明文账号密码字段、Cache-Control: no-store、无凭据时 has_credential=false，且本地诊断文件不含明文。
+func Test_QuickLogin_credentials_reveal_for_settings_dialog(t *testing.T) {
+	root := t.TempDir()
+	store := &localStore{root: root}
+	a := &app{storage: store, token: "unit-secret-token"}
+	mux := a.newLocalUIMux(embedded)
+
+	get := func(with_token bool) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/api/quick-login/credentials", nil)
+		if with_token {
+			req.Header.Set("X-Local-Token", "unit-secret-token")
+		}
+		mux.ServeHTTP(rec, req)
+		return rec
+	}
+
+	if rec := get(false); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("无 token 读取凭据返回 %d，期望 401", rec.Code)
+	}
+
+	rec := get(true)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("无凭据时读取返回 %d body=%s", rec.Code, rec.Body.String())
+	}
+	var empty quick_login_credentials_view
+	if err := json.Unmarshal(rec.Body.Bytes(), &empty); err != nil || empty.HasCredential || empty.Account != "" || empty.Password != "" {
+		t.Fatalf("无凭据时响应异常: %+v err=%v", empty, err)
+	}
+
+	if _, err := a.ensure_quick_login().store.save_config(quick_login_save_request{
+		Mode:           quick_login_mode_auto,
+		Account:        test_fake_qq_account,
+		Password:       test_fake_qq_password,
+		TargetServerID: "hn10",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	rec = get(true)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("读取凭据返回 %d body=%s", rec.Code, rec.Body.String())
+	}
+	if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("Cache-Control=%q，期望 no-store", got)
+	}
+	var fields map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &fields); err != nil {
+		t.Fatal(err)
+	}
+	if len(fields) != 3 || fields["has_credential"] != true || fields["account"] != test_fake_qq_account || fields["password"] != test_fake_qq_password {
+		t.Fatalf("凭据响应字段异常: %v", fields)
+	}
+
+	// 诊断与本地其他文件（加密凭据文件除外）不得出现明文账号或密码。
+	err := filepath.WalkDir(root, func(path string, d os.DirEntry, walk_err error) error {
+		if walk_err != nil || d.IsDir() || d.Name() == quick_login_cred_file {
+			return walk_err
+		}
+		raw, read_err := os.ReadFile(path)
+		if read_err != nil {
+			return read_err
+		}
+		if strings.Contains(string(raw), test_fake_qq_account) || strings.Contains(string(raw), test_fake_qq_password) {
+			t.Fatalf("本地文件 %s 泄露明文凭据", d.Name())
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 }
