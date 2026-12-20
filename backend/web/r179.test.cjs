@@ -23,7 +23,7 @@ test('R179 enemy placeholder is champ-select only and keeps R193 live hidden ide
 });
 function runeHarness(){
  const state={section:'live',live:{phase:'ChampSelect',spell1Id:4,spell2Id:12},runeSourceTab:'specialist',liveGameGeneration:1,specialistRunes:new Map(),specialistRuneFlights:new Map(),specialistRuneFailures:new Map(),runeStarterRequests:new Map()};
- let calls=0,reply=[{key:'row',playedAt:1000,itemIds:[1001],starterItemIds:[1055]}],release;
+ let calls=0,reply=[{key:'row',playedAt:1000,itemIds:[1001],starterItemIds:[1055],build:{skillOrder:['Q','W','E']}}],release;
  const deps={state,liveRecommendationTarget:d=>({championId:61,position:'mid',clientPosition:'mid',gameMode:'CLASSIC',mapId:11,tier:'all',spellKey:d.phase==='ChampSelect'?`${d.spell1Id}-${d.spell2Id}`:'none'}),liveRecommendationsFor:()=>null,recommendationQueueHasTopPlayers:()=>true,recordSpecialistRuneClientSkip:()=>{},specialistRuneFailure:()=>null,renderLive:()=>{},ensurePerks:()=>{},api:async()=>{calls++;if(release)await new Promise(resolve=>release=resolve);return structuredClone(reply);}};
  const functions=compile(['specialistPosition','specialistRequestTarget','ensureSpecialistRunes','specialistRuneFlightActive','retainRuneStarterItems','renderRuneEquipment'],{renderSummonerSpellIcon:()=>'',renderItemIcon:id=>`<img src="item-${id}">`,...deps});
  return {state,...functions,calls:()=>calls,setReply:r=>reply=r,deps};

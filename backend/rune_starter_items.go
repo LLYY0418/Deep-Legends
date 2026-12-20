@@ -7,11 +7,25 @@ import (
 	"fmt"
 	"net/http"
 	"path/filepath"
+	"sort"
+	"strings"
 	"sync"
 	"time"
 )
 
-const runeStarterRowLimit = specialistRunePlayerLimit * specialistRunePerPlayerMax
+const (
+	runeStarterRowLimit       = specialistRunePlayerLimit * specialistRunePerPlayerMax
+	runeStarterCacheKeyPrefix = "rune-starters-v2|"
+)
+
+func runeStarterCacheKey(matchID string) string {
+	return runeStarterCacheKeyPrefix + matchID
+}
+
+type specialistMatchTimelineData struct {
+	StarterItemIDs []int64  `json:"starterItemIds"`
+	SkillOrder     []string `json:"skillOrder,omitempty"`
+}
 
 func isRuneTrinket(id int64) bool {
 	switch id {
@@ -55,6 +69,51 @@ func participantStarterItems(frames []timelineFrame, participantID int64) []int6
 	return items[:min(len(items), 6)]
 }
 
+var skillSlotLabels = [4]string{"Q", "W", "E", "R"}
+
+// 从完整时间线事件按时间顺序提取该玩家的技能加点（1-4 映射 Q/W/E/R，排除 EVOLVE，最多 18 级）。
+// 只要出现非法的技能槽位即视为不可信并留空。
+func participantSkillOrder(frames []timelineFrame, participantID int64) []string {
+	type timedSkill struct {
+		timestamp int64
+		slot      int
+	}
+	ups := make([]timedSkill, 0, 18)
+	for _, frame := range frames {
+		for _, event := range frame.Events {
+			if event.ParticipantID != participantID {
+				continue
+			}
+			eventType := strings.TrimSpace(event.Type)
+			if eventType == "" {
+				eventType = strings.TrimSpace(event.EventType)
+			}
+			if !strings.EqualFold(eventType, "SKILL_LEVEL_UP") {
+				continue
+			}
+			if strings.EqualFold(event.LevelUpType, "EVOLVE") {
+				continue
+			}
+			if event.SkillSlot < 1 || event.SkillSlot > 4 {
+				return nil
+			}
+			ups = append(ups, timedSkill{timestamp: event.Timestamp, slot: event.SkillSlot})
+		}
+	}
+	if len(ups) == 0 {
+		return nil
+	}
+	sort.SliceStable(ups, func(i, j int) bool {
+		return ups[i].timestamp < ups[j].timestamp
+	})
+	limit := min(len(ups), 18)
+	order := make([]string, limit)
+	for i := 0; i < limit; i++ {
+		order[i] = skillSlotLabels[ups[i].slot-1]
+	}
+	return order
+}
+
 type runeStarterRowRequest struct {
 	Key      string `json:"key"`
 	PlayedAt int64  `json:"playedAt"`
@@ -68,9 +127,10 @@ type runeStarterRequest struct {
 }
 
 type runeStarterRow struct {
-	Key            string  `json:"key"`
-	PlayedAt       int64   `json:"playedAt"`
-	StarterItemIDs []int64 `json:"starterItemIds"`
+	Key            string   `json:"key"`
+	PlayedAt       int64    `json:"playedAt"`
+	StarterItemIDs []int64  `json:"starterItemIds"`
+	SkillOrder     []string `json:"skillOrder,omitempty"`
 }
 
 type runeStarterBatchKey struct{}
@@ -175,18 +235,33 @@ func (p *riotProvider) specialistStarterRows(ctx context.Context, championID int
 	// This budget is separate from specialistRuneRequestBudget (36). At most
 	// nine visible games may load, with two workers and bounded foreground admission.
 	runeStarterParallel(ctx, selected, 2, func(index int, row gameplayRecommendationRune) {
-		items, err := p.specialistMatchStarters(ctx, row.runeMatchID, row.runeParticipantID)
+		entry, err := p.specialistMatchTimeline(ctx, row.runeMatchID, row.runeParticipantID)
 		recordRuneStarterBatchError(ctx, err)
 		if err == nil {
-			result[index] = runeStarterRow{row.Key, row.PlayedAt, items}
+			result[index] = runeStarterRow{
+				Key:            row.Key,
+				PlayedAt:       row.PlayedAt,
+				StarterItemIDs: entry.StarterItemIDs,
+				SkillOrder:     entry.SkillOrder,
+			}
 		}
 	})
 	return nonemptyStarterRows(result)
 }
 
 func (p *riotProvider) specialistMatchStarters(ctx context.Context, matchID string, participantID int64) ([]int64, error) {
+	entry, err := p.specialistMatchTimeline(ctx, matchID, participantID)
+	if err != nil {
+		return nil, err
+	}
+	return entry.StarterItemIDs, nil
+}
+
+// 从同一份对局时间线提取并缓存所有参与者的出门装与技能加点。
+// 使用 v2 缓存键以自动失效仅含出门装的旧版缓存，确保补齐加点且不重复请求。
+func (p *riotProvider) specialistMatchTimeline(ctx context.Context, matchID string, participantID int64) (specialistMatchTimelineData, error) {
 	if !validRiotMatchID(matchID) || participantID <= 0 {
-		return nil, errors.New("invalid starter match")
+		return specialistMatchTimelineData{}, errors.New("invalid starter match")
 	}
 	p.specialistMu.Lock()
 	cache := p.starterCache
@@ -209,9 +284,9 @@ func (p *riotProvider) specialistMatchStarters(ctx context.Context, matchID stri
 	failedAt := p.starterFailures[matchID]
 	p.specialistMu.Unlock()
 	if !failedAt.IsZero() && time.Since(failedAt) < 90*time.Second {
-		return nil, errors.New("starter retry cooldown")
+		return specialistMatchTimelineData{}, errors.New("starter retry cooldown")
 	}
-	loaded, err := cache.loadWithStatus(ctx, "rune-starters-v1|"+matchID, 365*24*time.Hour, 0, true, func(ctx context.Context) ([]byte, error) {
+	loaded, err := cache.loadWithStatus(ctx, runeStarterCacheKey(matchID), 365*24*time.Hour, 0, true, func(ctx context.Context) ([]byte, error) {
 		frames, err := p.matchTimeline(withRiotQueueLimit(ctx, 6*time.Second), matchID)
 		if err != nil {
 			if riotErrorStatus(err) == http.StatusTooManyRequests && !errors.Is(err, errThrottled) {
@@ -219,19 +294,22 @@ func (p *riotProvider) specialistMatchStarters(ctx context.Context, matchID stri
 			}
 			return nil, err
 		}
-		participants := map[int64][]int64{}
+		participants := map[int64]specialistMatchTimelineData{}
 		for _, frame := range frames {
 			for _, event := range frame.Events {
 				if event.ParticipantID > 0 {
-					participants[event.ParticipantID] = nil
+					participants[event.ParticipantID] = specialistMatchTimelineData{}
 				}
 			}
 		}
 		for id := range participants {
-			participants[id] = participantStarterItems(frames, id)
+			participants[id] = specialistMatchTimelineData{
+				StarterItemIDs: participantStarterItems(frames, id),
+				SkillOrder:     participantSkillOrder(frames, id),
+			}
 		}
-		// Cache only derived opening items for every participant, not multi-MB
-		// timelines or player identities; the match key and cache have fixed bounds.
+		// Cache only derived opening items and skill orders for every participant,
+		// not multi-MB timelines or player identities; the match key and cache have fixed bounds.
 		data, err := json.Marshal(participants)
 		if fromPrefetch, _ := ctx.Value(specialistStarterPrefetchContextKey{}).(bool); err == nil && fromPrefetch {
 			p.specialistMu.Lock()
@@ -254,7 +332,7 @@ func (p *riotProvider) specialistMatchStarters(ctx context.Context, matchID stri
 			p.specialistMu.Unlock()
 		}
 		p.recordSpecialistDiagnostic(map[string]any{"event": "rune_starter_items", "source": "specialist", "outcome": "failed", "reason": specialistErrorKind(err)})
-		return nil, err
+		return specialistMatchTimelineData{}, err
 	}
 	p.specialistMu.Lock()
 	prefetched := p.starterPrefetches[matchID].success
@@ -266,12 +344,13 @@ func (p *riotProvider) specialistMatchStarters(ctx context.Context, matchID stri
 			batch.mu.Unlock()
 		}
 	}
-	var items map[int64][]int64
-	if err := json.Unmarshal(loaded.data, &items); err != nil {
-		return nil, err
+	var entries map[int64]specialistMatchTimelineData
+	if err := json.Unmarshal(loaded.data, &entries); err != nil {
+		return specialistMatchTimelineData{}, err
 	}
-	p.recordSpecialistDiagnostic(map[string]any{"event": "rune_starter_items", "source": "specialist", "outcome": "success", "cache": loaded.state, "item_count": len(items[participantID])})
-	return items[participantID], nil
+	entry := entries[participantID]
+	p.recordSpecialistDiagnostic(map[string]any{"event": "rune_starter_items", "source": "specialist", "outcome": "success", "cache": loaded.state, "item_count": len(entry.StarterItemIDs)})
+	return entry, nil
 }
 
 func nonemptyStarterRows(rows []runeStarterRow) []runeStarterRow {
