@@ -28,25 +28,29 @@ type specialistStarterPrefetchItem struct {
 
 // 按 FIFO 顺序消费的预取队列：保证首条与前序行优先占槽，同时限制并发度并响应 ctx 取消。
 type specialistStarterPrefetchQueue struct {
-	provider *riotProvider
-	ctx      context.Context
-	cancel   context.CancelFunc
-	jobs     chan specialistStarterPrefetchItem
-	closed   bool
+	provider  *riotProvider
+	ctx       context.Context
+	cancel    context.CancelFunc
+	stopWatch func() bool
+	jobs      chan specialistStarterPrefetchItem
+	closed    bool
 }
 
 func (p *riotProvider) newSpecialistStarterPrefetchQueue(ctx context.Context, workers int) *specialistStarterPrefetchQueue {
 	if workers <= 0 {
 		workers = specialistStarterPrefetchConcurrency
 	}
-	// 脱离单次 HTTP 响应结束后的 defer cancel，但保留 cancel 句柄供扫描中途取消时立刻终止预取。
+	// 扫描期间通过 AfterFunc 监听 ctx 取消并立刻停止预取；扫描正常完成后调用 detach，
+	// 避免单次 HTTP 响应结束后的 defer cancel 误杀已入队的后台预取。
 	preCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	preCtx = context.WithValue(preCtx, specialistStarterPrefetchContextKey{}, true)
+	stopWatch := context.AfterFunc(ctx, cancel)
 	q := &specialistStarterPrefetchQueue{
-		provider: p,
-		ctx:      preCtx,
-		cancel:   cancel,
-		jobs:     make(chan specialistStarterPrefetchItem, 8),
+		provider:  p,
+		ctx:       preCtx,
+		cancel:    cancel,
+		stopWatch: stopWatch,
+		jobs:      make(chan specialistStarterPrefetchItem, 8),
 	}
 	goSafe("specialist-starter-prefetch-queue", func() {
 		defer cancel()
@@ -88,6 +92,13 @@ func (q *specialistStarterPrefetchQueue) enqueue(rows ...gameplayRecommendationR
 		q.jobs <- item
 	}
 	return len(selected)
+}
+
+func (q *specialistStarterPrefetchQueue) detach() {
+	if q == nil || q.stopWatch == nil {
+		return
+	}
+	q.stopWatch()
 }
 
 func (q *specialistStarterPrefetchQueue) close() {

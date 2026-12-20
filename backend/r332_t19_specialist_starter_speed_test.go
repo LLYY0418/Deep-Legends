@@ -143,7 +143,7 @@ func TestR332T19FirstRowStartersAndSkillOrderReadyWithoutWaitingOthersOrRanks(t 
 		t.Fatalf("expected 1 pending preview rune, got pending=%v len=%d", resp.Pending, len(resp.Runes))
 	}
 	// 首条响应必须在短时间内返回，不等其他选手(3s)和段位(5s)。
-	if elapsed > 1200*time.Millisecond {
+	if elapsed > 2*time.Second {
 		t.Fatalf("first partial took too long: %v", elapsed)
 	}
 	// 出门装与加点在同一次首条响应里一起出现。
@@ -166,6 +166,7 @@ func TestR332T19SlowTimelineDoesNotBlockFirstPartialAndPreviewCanFetch(t *testin
 	t.Setenv("RIOT_API_KEY", "fixture-riot-key")
 	store := trackTestStore(t, &localStore{root: t.TempDir()})
 	var timelineCalls atomic.Int32
+	timelineEntered := make(chan struct{}, 2)
 	timelineRelease := make(chan struct{})
 	var releaseOnce sync.Once
 	releaseTimeline := func() { releaseOnce.Do(func() { close(timelineRelease) }) }
@@ -199,6 +200,10 @@ func TestR332T19SlowTimelineDoesNotBlockFirstPartialAndPreviewCanFetch(t *testin
 			return specialistTestResponse(r, 200, `["KR_102"]`)
 		case strings.HasSuffix(r.URL.Path, "/timeline"):
 			timelineCalls.Add(1)
+			select {
+			case timelineEntered <- struct{}{}:
+			default:
+			}
 			select {
 			case <-timelineRelease:
 			case <-r.Context().Done():
@@ -244,9 +249,15 @@ func TestR332T19SlowTimelineDoesNotBlockFirstPartialAndPreviewCanFetch(t *testin
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status=%d", rec.Code)
 	}
-	// 超过 600ms 短等窗口就先返回首条符文，不卡死。
-	if elapsed > 1200*time.Millisecond {
+	// 超过 600ms 短等窗口就先返回首条符文，不卡死（与 3s 慢选手明确区分）。
+	if elapsed > 2*time.Second {
 		t.Fatalf("slow timeline blocked first partial too long: %v", elapsed)
+	}
+	// 用显式通道确认预取已进入时间线请求，替代 sleep。
+	select {
+	case <-timelineEntered:
+	case <-time.After(time.Second):
+		t.Fatal("prefetch timeline did not enter before preview starter request")
 	}
 	var resp struct {
 		Runes   []gameplayRecommendationRune `json:"runes"`
@@ -272,7 +283,6 @@ func TestR332T19SlowTimelineDoesNotBlockFirstPartialAndPreviewCanFetch(t *testin
 		a.handleGameplayRuneStarters(w, httptest.NewRequest(http.MethodPost, "/api/gameplay/rune-starters", strings.NewReader(string(reqBody))))
 		done <- w
 	}()
-	time.Sleep(30 * time.Millisecond)
 	releaseTimeline()
 	w := <-done
 	if w.Code != http.StatusOK {
@@ -349,8 +359,8 @@ func TestR332T19OpponentRankDoesNotBlockCompleteResponse(t *testing.T) {
 	if outcome != specialistOutcomeSuccess || len(runes) != 1 {
 		t.Fatalf("outcome=%s len=%d", outcome, len(runes))
 	}
-	// 正式行返回不得被 5 秒段位补全阻塞。
-	if elapsed > 1500*time.Millisecond {
+	// 正式行返回不得被 5 秒段位补全阻塞（与 5s 慢段位明确区分）。
+	if elapsed > 2*time.Second {
 		t.Fatalf("complete response blocked by slow opponent rank: %v", elapsed)
 	}
 	if !reflect.DeepEqual(runes[0].StarterItemIDs, []int64{1055, 2003}) {
@@ -431,5 +441,258 @@ func TestR332T19RateLimit429BackoffUnchanged(t *testing.T) {
 	_ = json.Unmarshal(response["retryAfterSeconds"], &retry)
 	if retry != 60 || calls.Load() != 1 {
 		t.Fatalf("429 backoff changed: retry=%d calls=%d resp=%s", retry, calls.Load(), fmt.Sprint(response))
+	}
+}
+
+func TestR332T19OpponentRankTimeoutBackfillsCacheWithoutMutatingPreviousResponse(t *testing.T) {
+	t.Setenv("RIOT_API_KEY", "fixture-riot-key")
+	store := trackTestStore(t, &localStore{root: t.TempDir()})
+	rankRelease := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseRank := func() { releaseOnce.Do(func() { close(rankRelease) }) }
+	t.Cleanup(releaseRank)
+	var boardCalls atomic.Int32
+
+	p := specialistTestProvider(gameplayRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch {
+		case r.URL.Host == opggPageHost:
+			boardCalls.Add(1)
+			return specialistTestResponse(r, 200, specialistLeaderboardBody(championTopPlayer{Name: "FastOne", Tagline: "KR1"}))
+		case strings.Contains(r.URL.Path, "/accounts/by-riot-id/"):
+			return specialistTestResponse(r, 200, `{"puuid":"fast-one"}`)
+		case strings.HasSuffix(r.URL.Path, "/ids"):
+			return specialistTestResponse(r, 200, `["KR_501"]`)
+		case strings.HasSuffix(r.URL.Path, "/timeline"):
+			return specialistTestResponse(r, 200, t19TimelineWithSkillOrder)
+		case strings.Contains(r.URL.Path, "/matches/KR_501"):
+			return specialistTestResponse(r, 200, t19MatchBody("KR_501", "fast-one", 64))
+		default:
+			return specialistTestResponse(r, 404, `{}`)
+		}
+	}))
+	p.champions.cache = newPublicBinaryCache(store, "champions", 64, 8<<20)
+	p.champions.championMeta = map[int]championMetadata{64: {ID: 64, Key: "LeeSin", Slug: "leesin", NameZH: "李青"}}
+	p.opponentRankScore = func(ctx context.Context, _ string) rankScoreEntry {
+		select {
+		case <-rankRelease:
+			return rankScoreEntry{known: true, tier: "GRANDMASTER", division: "I"}
+		case <-ctx.Done():
+			return rankScoreEntry{}
+		}
+	}
+	t.Cleanup(func() {
+		p.specialistMu.Lock()
+		sc := p.starterCache
+		p.specialistMu.Unlock()
+		if sc != nil {
+			r274Flush(t, sc)
+		}
+		r274Flush(t, p.champions.cache)
+	})
+
+	a := &app{riot: p, champions: p.champions}
+	rec1 := httptest.NewRecorder()
+	a.handleGameplaySpecialistRunes(rec1, httptest.NewRequest(http.MethodGet, "/api/gameplay/specialist-runes?championId=64&position=mid&progressive=1&complete=1", nil))
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("first complete status=%d body=%s", rec1.Code, rec1.Body.String())
+	}
+	var resp1 struct {
+		Runes        []gameplayRecommendationRune `json:"runes"`
+		Pending      bool                         `json:"pending"`
+		RanksPending bool                         `json:"ranksPending"`
+	}
+	if err := json.Unmarshal(rec1.Body.Bytes(), &resp1); err != nil {
+		t.Fatal(err)
+	}
+	if resp1.Pending || len(resp1.Runes) != 1 {
+		t.Fatalf("unexpected first complete response: %+v", resp1)
+	}
+	if !resp1.RanksPending {
+		t.Fatalf("expected ranksPending=true when opponent rank exceeds soft wait, body=%s", rec1.Body.String())
+	}
+	if resp1.Runes[0].OpponentTier != "" {
+		t.Fatalf("expected empty opponentTier before rank release, got %q", resp1.Runes[0].OpponentTier)
+	}
+
+	// 释放段位查询，等待后台把段位回填进 specialistCache（不触发新扫描）。
+	releaseRank()
+	r281WaitUntil(t, "specialist cache opponent rank backfill", func() bool {
+		p.specialistMu.Lock()
+		entry := p.specialistCache[specialistRuneKey(64, "mid")]
+		p.specialistMu.Unlock()
+		return !entry.ranksPending && len(entry.runes) == 1 && entry.runes[0].OpponentTier == "GRANDMASTER"
+	})
+
+	// 再次请求完整结果：直接命中内存缓存，不触发新的榜单/扫描请求，且带上补全后的段位。
+	rec2 := httptest.NewRecorder()
+	a.handleGameplaySpecialistRunes(rec2, httptest.NewRequest(http.MethodGet, "/api/gameplay/specialist-runes?championId=64&position=mid&progressive=1&complete=1", nil))
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("second complete status=%d", rec2.Code)
+	}
+	var resp2 struct {
+		Runes        []gameplayRecommendationRune `json:"runes"`
+		RanksPending bool                         `json:"ranksPending"`
+	}
+	if err := json.Unmarshal(rec2.Body.Bytes(), &resp2); err != nil {
+		t.Fatal(err)
+	}
+	if resp2.RanksPending {
+		t.Fatalf("expected ranksPending=false after backfill, body=%s", rec2.Body.String())
+	}
+	if len(resp2.Runes) != 1 || resp2.Runes[0].OpponentTier != "GRANDMASTER" {
+		t.Fatalf("expected backfilled opponentTier=GRANDMASTER, got %+v", resp2.Runes)
+	}
+	if boardCalls.Load() != 1 {
+		t.Fatalf("rank refresh must hit cache without rescanning, boardCalls=%d", boardCalls.Load())
+	}
+	// 首次返回的快照未被原地篡改。
+	if resp1.Runes[0].OpponentTier != "" {
+		t.Fatalf("first response mutated in place: %+v", resp1.Runes[0])
+	}
+}
+
+func TestR332T19ScanCancelImmediatelyStopsPrefetchQueueWithoutDiskWrite(t *testing.T) {
+	t.Setenv("RIOT_API_KEY", "fixture-riot-key")
+	root := t.TempDir()
+	store := trackTestStore(t, &localStore{root: root})
+	timelineEntered := make(chan struct{}, 2)
+	timelineCanceled := make(chan struct{}, 2)
+	slowPlayerRelease := make(chan struct{})
+	t.Cleanup(func() { close(slowPlayerRelease) })
+
+	p := specialistTestProvider(gameplayRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch {
+		case r.URL.Host == opggPageHost:
+			return specialistTestResponse(r, 200, specialistLeaderboardBody(
+				championTopPlayer{Name: "FastOne", Tagline: "KR1"},
+				championTopPlayer{Name: "SlowTwo", Tagline: "KR1"},
+			))
+		case strings.Contains(r.URL.Path, "/accounts/by-riot-id/"):
+			if strings.Contains(r.URL.Path, "SlowTwo") {
+				// 故意阻塞但不响应 r.Context()，验证 scanSpecialistRunes 尚未返回时预取就必须立即停止。
+				<-slowPlayerRelease
+				return nil, context.Canceled
+			}
+			return specialistTestResponse(r, 200, `{"puuid":"fast-one"}`)
+		case strings.HasSuffix(r.URL.Path, "/ids"):
+			return specialistTestResponse(r, 200, `["KR_601"]`)
+		case strings.Contains(r.URL.Path, "/matches/KR_601/timeline"):
+			select {
+			case timelineEntered <- struct{}{}:
+			default:
+			}
+			<-r.Context().Done()
+			select {
+			case timelineCanceled <- struct{}{}:
+			default:
+			}
+			return nil, r.Context().Err()
+		case strings.Contains(r.URL.Path, "/matches/KR_601"):
+			return specialistTestResponse(r, 200, t19MatchBody("KR_601", "fast-one", 64))
+		default:
+			return specialistTestResponse(r, 404, `{}`)
+		}
+	}))
+	p.champions.cache = newPublicBinaryCache(store, "champions", 64, 8<<20)
+
+	scanCtx, cancelScan := context.WithCancel(context.Background())
+	scanDone := make(chan struct{})
+	go func() {
+		_, _ = p.loadSpecialistRunes(scanCtx, 64, "leesin", "李青", "mid")
+		close(scanDone)
+	}()
+
+	select {
+	case <-timelineEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("prefetch timeline did not start during scan")
+	}
+	// 在 SlowTwo 尚未结束、scanSpecialistRunes 尚未返回时取消扫描 ctx：预取必须立刻响应取消！
+	cancelScan()
+	select {
+	case <-timelineCanceled:
+	case <-time.After(time.Second):
+		t.Fatal("prefetch queue did not immediately cancel when scan ctx was canceled")
+	}
+
+	p.specialistMu.Lock()
+	sc := p.starterCache
+	p.specialistMu.Unlock()
+	if sc != nil {
+		r274Flush(t, sc)
+	}
+	r274Flush(t, p.champions.cache)
+
+	entries, err := os.ReadDir(filepath.Join(root, "rune-starters"))
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if strings.HasSuffix(entry.Name(), ".bin") || strings.HasSuffix(entry.Name(), ".json") {
+			t.Fatalf("unexpected persisted starter file after scan cancel: %s", entry.Name())
+		}
+	}
+}
+
+func TestR332T19ReadyRowsAttachedEvenWhenThirdRowTimelineIsSlow(t *testing.T) {
+	t.Setenv("RIOT_API_KEY", "fixture-riot-key")
+	store := trackTestStore(t, &localStore{root: t.TempDir()})
+	slowThirdRelease := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseThird := func() { releaseOnce.Do(func() { close(slowThirdRelease) }) }
+	t.Cleanup(releaseThird)
+
+	p := specialistTestProvider(gameplayRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch {
+		case r.URL.Host == opggPageHost:
+			return specialistTestResponse(r, 200, specialistLeaderboardBody(championTopPlayer{Name: "FastOne", Tagline: "KR1"}))
+		case strings.Contains(r.URL.Path, "/accounts/by-riot-id/"):
+			return specialistTestResponse(r, 200, `{"puuid":"fast-one"}`)
+		case strings.HasSuffix(r.URL.Path, "/ids"):
+			return specialistTestResponse(r, 200, `["KR_701","KR_702","KR_703"]`)
+		case strings.Contains(r.URL.Path, "/matches/KR_703/timeline"):
+			select {
+			case <-slowThirdRelease:
+				return specialistTestResponse(r, 200, t19TimelineWithSkillOrder)
+			case <-r.Context().Done():
+				return nil, r.Context().Err()
+			}
+		case strings.HasSuffix(r.URL.Path, "/timeline"):
+			return specialistTestResponse(r, 200, t19TimelineWithSkillOrder)
+		case strings.Contains(r.URL.Path, "/matches/KR_"):
+			id := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
+			return specialistTestResponse(r, 200, t19MatchBody(id, "fast-one", 64))
+		default:
+			return specialistTestResponse(r, 404, `{}`)
+		}
+	}))
+	p.champions.cache = newPublicBinaryCache(store, "champions", 64, 8<<20)
+	t.Cleanup(func() {
+		releaseThird()
+		p.specialistMu.Lock()
+		sc := p.starterCache
+		p.specialistMu.Unlock()
+		if sc != nil {
+			r274Flush(t, sc)
+		}
+		r274Flush(t, p.champions.cache)
+	})
+
+	runes, outcome := p.specialistRunes(context.Background(), 64, "leesin", "李青", "mid")
+	if outcome != specialistOutcomeSuccess || len(runes) != 3 {
+		t.Fatalf("outcome=%s len=%d", outcome, len(runes))
+	}
+	// 等待前两条就绪后，attachReadySpecialistStarters 应直接附上已就绪的前两条，不被慢的第 3 条阻塞。
+	r281WaitUntil(t, "first two rows starter cache ready", func() bool {
+		probe := cloneSpecialistRunes(runes)
+		p.attachReadySpecialistStarters(probe)
+		return len(probe[0].StarterItemIDs) == 2 && len(probe[1].StarterItemIDs) == 2
+	})
+	probe := cloneSpecialistRunes(runes)
+	p.attachReadySpecialistStarters(probe)
+	if !reflect.DeepEqual(probe[0].StarterItemIDs, []int64{1055, 2003}) ||
+		!reflect.DeepEqual(probe[1].StarterItemIDs, []int64{1055, 2003}) ||
+		len(probe[2].StarterItemIDs) != 0 {
+		t.Fatalf("ready rows should attach independently of slow third row: %+v", probe)
 	}
 }

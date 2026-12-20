@@ -50,21 +50,23 @@ const (
 )
 
 type specialistRuneCacheEntry struct {
-	expiresAt time.Time
-	position  string
-	runes     []gameplayRecommendationRune
-	outcome   specialistOutcome
+	expiresAt    time.Time
+	position     string
+	runes        []gameplayRecommendationRune
+	outcome      specialistOutcome
+	ranksPending bool
 }
 
 type specialistRuneFlight struct {
-	done      chan struct{}
-	first     chan struct{}
-	partialMu sync.Mutex
-	partial   []gameplayRecommendationRune
-	position  string
-	runes     []gameplayRecommendationRune
-	outcome   specialistOutcome
-	waiters   int
+	done         chan struct{}
+	first        chan struct{}
+	partialMu    sync.Mutex
+	partial      []gameplayRecommendationRune
+	position     string
+	runes        []gameplayRecommendationRune
+	outcome      specialistOutcome
+	ranksPending bool
+	waiters      int
 }
 
 func (f *specialistRuneFlight) snapshotPartial() []gameplayRecommendationRune {
@@ -232,7 +234,7 @@ func (a *app) handleGameplaySpecialistRunes(w http.ResponseWriter, r *http.Reque
 			return
 		}
 	}
-	runes, outcome, pending := a.riot.requestSpecialistRunes(ctx, championID, metadata.Slug, metadata.NameZH, position, progressive && query.Get("complete") != "1")
+	runes, outcome, pending, ranksPending := a.riot.requestSpecialistRunes(ctx, championID, metadata.Slug, metadata.NameZH, position, progressive && query.Get("complete") != "1")
 	if len(runes) == 0 {
 		reason := string(outcome)
 		if riotActiveKeyInvalid() {
@@ -251,7 +253,11 @@ func (a *app) handleGameplaySpecialistRunes(w http.ResponseWriter, r *http.Reque
 	a.riot.attachReadySpecialistStarters(runes)
 	if progressive {
 		recordHandler("ready", "")
-		respondJSON(w, map[string]any{"runes": runes, "position": position, "pending": pending})
+		payload := map[string]any{"runes": runes, "position": position, "pending": pending}
+		if ranksPending {
+			payload["ranksPending"] = true
+		}
+		respondJSON(w, payload)
 		return
 	}
 	respondJSON(w, runes)
@@ -262,13 +268,13 @@ func (p *riotProvider) specialistRunes(ctx context.Context, championID int64, ch
 	if len(positions) > 0 {
 		position = positions[0]
 	}
-	runes, outcome, _ := p.requestSpecialistRunes(ctx, championID, championSlug, championName, position, false)
+	runes, outcome, _, _ := p.requestSpecialistRunes(ctx, championID, championSlug, championName, position, false)
 	return runes, outcome
 }
 
-func (p *riotProvider) requestSpecialistRunes(ctx context.Context, championID int64, championSlug, championName, position string, progressive bool) ([]gameplayRecommendationRune, specialistOutcome, bool) {
+func (p *riotProvider) requestSpecialistRunes(ctx context.Context, championID int64, championSlug, championName, position string, progressive bool) ([]gameplayRecommendationRune, specialistOutcome, bool, bool) {
 	if p == nil || p.champions == nil || !riotKeyConfigured() || championID <= 0 || strings.TrimSpace(championSlug) == "" {
-		return []gameplayRecommendationRune{}, specialistOutcomeError, false
+		return []gameplayRecommendationRune{}, specialistOutcomeError, false, false
 	}
 	now := time.Now()
 	position = canonicalSpecialistPosition(position)
@@ -277,9 +283,10 @@ func (p *riotProvider) requestSpecialistRunes(ctx context.Context, championID in
 	pruneTTLCache(p.specialistCache, now, 256, func(v specialistRuneCacheEntry) time.Time { return v.expiresAt })
 	if cached, ok := p.specialistCache[key]; ok && cached.position == position && now.Before(cached.expiresAt) {
 		result := cloneSpecialistRunes(cached.runes)
+		ranksPending := cached.ranksPending
 		p.specialistMu.Unlock()
 		p.attachReadySpecialistStarters(result)
-		return result, cached.outcome, false
+		return result, cached.outcome, false, ranksPending
 	}
 	if flight := p.specialistFlights[key]; flight != nil {
 		flight.waiters++
@@ -291,7 +298,7 @@ func (p *riotProvider) requestSpecialistRunes(ctx context.Context, championID in
 	p.specialistMu.Unlock()
 	if ctx.Err() != nil {
 		p.finishSpecialistRuneFlight(key, flight, nil, specialistOutcomeTimeout, time.Now())
-		return []gameplayRecommendationRune{}, specialistOutcomeTimeout, false
+		return []gameplayRecommendationRune{}, specialistOutcomeTimeout, false, false
 	}
 	if progressive {
 		// The initial response can close its request while the shared scan and
@@ -307,41 +314,41 @@ func (p *riotProvider) requestSpecialistRunes(ctx context.Context, championID in
 	p.runSpecialistRuneFlight(ctx, key, flight, championID, championSlug, championName, false)
 	result := cloneSpecialistRunes(flight.runes)
 	p.attachReadySpecialistStarters(result)
-	return result, flight.outcome, false
+	return result, flight.outcome, false, flight.ranksPending
 }
 
-func (p *riotProvider) finishSpecialistWait(ctx context.Context, flight *specialistRuneFlight, progressive bool) ([]gameplayRecommendationRune, specialistOutcome, bool) {
-	runes, outcome, pending := waitSpecialistRuneFlight(ctx, flight, progressive)
+func (p *riotProvider) finishSpecialistWait(ctx context.Context, flight *specialistRuneFlight, progressive bool) ([]gameplayRecommendationRune, specialistOutcome, bool, bool) {
+	runes, outcome, pending, ranksPending := waitSpecialistRuneFlight(ctx, flight, progressive)
 	if len(runes) > 0 {
 		if pending {
 			p.waitSpecialistStarterReady(ctx, runes, specialistPartialStarterWait)
 		}
 		p.attachReadySpecialistStarters(runes)
 	}
-	return runes, outcome, pending
+	return runes, outcome, pending, ranksPending
 }
 
-func waitSpecialistRuneFlight(ctx context.Context, flight *specialistRuneFlight, progressive bool) ([]gameplayRecommendationRune, specialistOutcome, bool) {
+func waitSpecialistRuneFlight(ctx context.Context, flight *specialistRuneFlight, progressive bool) ([]gameplayRecommendationRune, specialistOutcome, bool, bool) {
 	var first <-chan struct{}
 	if progressive {
 		first = flight.first
 	}
 	select {
 	case <-flight.done:
-		return cloneSpecialistRunes(flight.runes), flight.outcome, false
+		return cloneSpecialistRunes(flight.runes), flight.outcome, false, flight.ranksPending
 	case <-first:
 		select {
 		case <-flight.done:
-			return cloneSpecialistRunes(flight.runes), flight.outcome, false
+			return cloneSpecialistRunes(flight.runes), flight.outcome, false, flight.ranksPending
 		default:
-			return flight.snapshotPartial(), specialistOutcomeSuccess, true
+			return flight.snapshotPartial(), specialistOutcomeSuccess, true, false
 		}
 	case <-ctx.Done():
 		select {
 		case <-flight.done:
-			return cloneSpecialistRunes(flight.runes), flight.outcome, false
+			return cloneSpecialistRunes(flight.runes), flight.outcome, false, flight.ranksPending
 		default:
-			return []gameplayRecommendationRune{}, specialistOutcomeTimeout, false
+			return []gameplayRecommendationRune{}, specialistOutcomeTimeout, false, false
 		}
 	}
 }
@@ -349,7 +356,11 @@ func waitSpecialistRuneFlight(ctx context.Context, flight *specialistRuneFlight,
 func (p *riotProvider) runSpecialistRuneFlight(ctx context.Context, key string, flight *specialistRuneFlight, championID int64, championSlug, championName string, progressive bool) {
 	var runes []gameplayRecommendationRune
 	outcome := specialistOutcomeError
-	defer func() { p.finishSpecialistRuneFlight(key, flight, runes, outcome, time.Now()) }()
+	ranksPending := false
+	defer func() {
+		flight.ranksPending = ranksPending
+		p.finishSpecialistRuneFlight(key, flight, runes, outcome, time.Now())
+	}()
 	if err := acquireSpecialistSlot(ctx, p.specialistSlots, specialistSlotQueueTimeout); err != nil {
 		outcome = specialistOutcomeTimeout
 		if errors.Is(err, errThrottled) {
@@ -374,7 +385,7 @@ func (p *riotProvider) runSpecialistRuneFlight(ctx context.Context, key string, 
 		})
 		return published
 	}
-	runes, outcome = p.scanSpecialistRunes(ctx, championID, championSlug, championName, flight.position, progressive, publish)
+	runes, outcome, ranksPending = p.scanSpecialistRunes(ctx, championID, championSlug, championName, flight.position, progressive, flight, publish)
 }
 
 func (p *riotProvider) finishSpecialistRuneFlight(key string, flight *specialistRuneFlight, runes []gameplayRecommendationRune, outcome specialistOutcome, fetchedAt time.Time) {
@@ -390,7 +401,7 @@ func (p *riotProvider) finishSpecialistRuneFlight(key string, flight *specialist
 		} else if len(result) < specialistRunePlayerLimit*specialistRunePerPlayerMax {
 			ttl = specialistRunePartialCacheTTL
 		}
-		p.specialistCache[key] = specialistRuneCacheEntry{expiresAt: fetchedAt.Add(ttl), position: flight.position, runes: result, outcome: outcome}
+		p.specialistCache[key] = specialistRuneCacheEntry{expiresAt: fetchedAt.Add(ttl), position: flight.position, runes: result, outcome: outcome, ranksPending: flight.ranksPending}
 		pruneTTLCache(p.specialistCache, fetchedAt, 256, func(v specialistRuneCacheEntry) time.Time { return v.expiresAt })
 	}
 	flight.runes = cloneSpecialistRunes(result)
@@ -403,10 +414,11 @@ func (p *riotProvider) finishSpecialistRuneFlight(key string, flight *specialist
 }
 
 func (p *riotProvider) loadSpecialistRunes(ctx context.Context, championID int64, championSlug, championName, position string) ([]gameplayRecommendationRune, specialistOutcome) {
-	return p.scanSpecialistRunes(ctx, championID, championSlug, championName, position, false, nil)
+	runes, outcome, _ := p.scanSpecialistRunes(ctx, championID, championSlug, championName, position, false, nil, nil)
+	return runes, outcome
 }
 
-func (p *riotProvider) scanSpecialistRunes(ctx context.Context, championID int64, championSlug, championName, position string, progressive bool, publish func(gameplayRecommendationRune) bool) (result []gameplayRecommendationRune, outcome specialistOutcome) {
+func (p *riotProvider) scanSpecialistRunes(ctx context.Context, championID int64, championSlug, championName, position string, progressive bool, flight *specialistRuneFlight, publish func(gameplayRecommendationRune) bool) (result []gameplayRecommendationRune, outcome specialistOutcome, ranksPending bool) {
 	started := time.Now()
 	var prefetchStarted atomic.Int64
 	var firstPreviewClaimed atomic.Bool
@@ -424,6 +436,8 @@ func (p *riotProvider) scanSpecialistRunes(ctx context.Context, championID int64
 		prefetchMu.Lock()
 		if ctx.Err() != nil {
 			prefetchQueue.cancel()
+		} else {
+			prefetchQueue.detach()
 		}
 		prefetchQueue.close()
 		prefetchMu.Unlock()
@@ -641,23 +655,35 @@ func (p *riotProvider) scanSpecialistRunes(ctx context.Context, championID int64
 		// 补齐前 3 行的预取（已预取的会由 starterPrefetches 键去重）。
 		enqueuePrefetch(result[:min(3, len(result))]...)
 	}
-	// 短软窗口内等待对手段位补全；超时则先应用已就绪段位并返回正式行，剩余段位后台回填内存缓存。
+	// 短软窗口内等待对手段位补全；超时则先应用已就绪段位并返回正式行，
+	// 剩余段位等 flight 落入 specialistCache 后再拷贝回填，不原地改已返回快照。
 	ranksStarted := time.Now()
 	if opponentRanks.waitWithTimeout(specialistOpponentRankSoftWait) {
 		opponentRanks.applyReady(result)
 		rankCancel()
 	} else {
 		opponentRanks.applyReady(result)
-		if errors.Is(ctx.Err(), context.Canceled) {
+		if len(result) == 0 || errors.Is(ctx.Err(), context.Canceled) {
 			rankCancel()
 		} else {
+			ranksPending = true
 			cacheKey := specialistRuneKey(championID, position)
+			var flightDone <-chan struct{}
+			if flight != nil {
+				flightDone = flight.done
+			}
 			goSafe("specialist-opponent-ranks-tail", func() {
 				defer rankCancel()
+				if flightDone != nil {
+					<-flightDone
+				}
 				opponentRanks.wait.Wait()
 				p.specialistMu.Lock()
-				if entry, ok := p.specialistCache[cacheKey]; ok && len(entry.runes) > 0 {
-					opponentRanks.applyReady(entry.runes)
+				if entry, ok := p.specialistCache[cacheKey]; ok && entry.ranksPending && len(entry.runes) > 0 {
+					updated := cloneSpecialistRunes(entry.runes)
+					opponentRanks.applyReady(updated)
+					entry.runes = updated
+					entry.ranksPending = false
 					p.specialistCache[cacheKey] = entry
 				}
 				p.specialistMu.Unlock()
@@ -666,9 +692,9 @@ func (p *riotProvider) scanSpecialistRunes(ctx context.Context, championID int64
 	}
 	ranksMS = time.Since(ranksStarted).Milliseconds()
 	if len(result) > 0 {
-		return result, specialistOutcomeSuccess
+		return result, specialistOutcomeSuccess, ranksPending
 	}
-	return result, failures.outcome(ctx.Err())
+	return result, failures.outcome(ctx.Err()), false
 }
 
 func specialistStepContext(ctx context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
