@@ -688,7 +688,6 @@ var privacyMkdirCallPins = map[string]int{
 	"pro_runes.go":                   1, // pro-runes-v1 职业赛事缓存
 	"storage.go":                     2, // 启动期目录清单 + writeLocalStoreFile 的隐式父目录
 	"update.go":                      1, // updates 目录兜底
-	"quick_login_helper_windows.go":  2, // R330 T01：本机快捷登录助手会话文件目录（仅管道名+父 PID、30s 过期读后即删，当前用户 ACL，不含凭据）与 ProgramFiles 下管理员只读的助手程序副本目录；均非用户数据 store。
 	"diagnostic_key_events.go":       1, // R330 T06：既有 logs 目录下 diagnostics.key.jsonl 关键诊断副本（上限 256KB，与主诊断日志同口径脱敏，不新增采集）。
 }
 var privacyStoreWriteCallPins = map[string]int{
@@ -716,7 +715,6 @@ var privacyStoreWriteCallPins = map[string]int{
 	"update.go":                       3, // 根级 update-settings.json ×1、update-manifest.json ×2
 	"update_sources.go":               1, // 根级 update-settings.json 的成功线路偏好；既有 stores 自动更新设置，不含账号数据。
 	"mayhem_recognizer_supervisor.go": 1, // R325 W3 T11：根级 mayhem-title-fingerprints.json（256-bit 标题指纹缓存，上限 512 条 / 128 KiB；stores 明确声明，不含像素、账号或凭据）。
-	"quick_login_store.go":            2, // R329 T58：根级 quick-login-config.json（非敏感模式与大区偏好）与 quick-login-cred.dat（可选 DPAPI 独立附加熵加密凭据，选「自己登录」不创建）；stores 明确声明，不含明文日志或外发。
 }
 
 func TestPrivacyStoreDirectoryCreationCallSitesArePinned(t *testing.T) {

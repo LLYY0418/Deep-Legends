@@ -229,8 +229,6 @@ type app struct {
 	clientLaunch                    clientLaunchState
 	clientAutostart                 clientAutostartState
 	clientLaunchTiming              clientLaunchTimingState
-	quick_login_once                sync.Once
-	quick_login                     *quick_login_controller
 	coldLaunch                      coldLaunchTimeline
 	coldDiscovery                   coldLCUDiscovery
 	clientRiotIdentities            clientRiotIdentityState
@@ -460,14 +458,6 @@ func main() {
 	listenAddress := flag.String("listen", "127.0.0.1:0", "loopback address for the local UI")
 	listenFallback := flag.Bool("listen-fallback", false, "use a random loopback port when the --listen port is busy")
 	encryptRiotKeyFlag := flag.String("encrypt-riot-key", "", "encrypt a Riot API key for embedding in riot_api.go and exit")
-	quick_login_helper_pipe := flag.String("quick-login-helper", "", "run elevated quick-login helper over named pipe and exit")
-	quick_login_helper_parent_pid := flag.Uint("quick-login-helper-parent-pid", 0, "expected parent process ID for quick-login helper")
-	quick_login_helper_task := flag.Bool("quick-login-helper-task", false, "run elevated quick-login helper launched by scheduled task and exit")
-	quick_login_helper_install_task := flag.Bool("quick-login-helper-install-task", false, "install admin helper copy and register scheduled task and exit")
-	quick_login_helper_uninstall_task := flag.Bool("quick-login-helper-uninstall-task", false, "delete scheduled task and admin helper copy and exit")
-	quick_login_helper_task_name := flag.String("quick-login-helper-task-name", "", "scheduled task name for helper install/uninstall")
-	quick_login_helper_source := flag.String("quick-login-helper-source", "", "source executable path for admin helper copy")
-	quick_login_helper_xml := flag.String("quick-login-helper-xml", "", "temporary task XML path for helper task registration")
 	flag.Parse()
 	// Execution-only warmup must precede every persistent/service initializer.
 	// --self-test below also validates user/provider state and is not read-only.
@@ -498,23 +488,6 @@ func main() {
 	// R325 W3 T11：复用主二进制入口进入隔离识别子进程模式，不初始化存储/奖池/HTTP 服务。
 	if *mayhemRecognizerFlag {
 		os.Exit(runMayhemRecognizerProcess(os.Stdin, os.Stdout, nil))
-	}
-	// T01：提权快捷登录助手与计划任务安装/卸载模式，不初始化存储、奖池或 HTTP 服务。
-	if *quick_login_helper_install_task {
-		os.Exit(run_quick_login_helper_install_task_process(
-			strings.TrimSpace(*quick_login_helper_task_name),
-			strings.TrimSpace(*quick_login_helper_source),
-			strings.TrimSpace(*quick_login_helper_xml),
-		))
-	}
-	if *quick_login_helper_uninstall_task {
-		os.Exit(run_quick_login_helper_uninstall_task_process(strings.TrimSpace(*quick_login_helper_task_name)))
-	}
-	if *quick_login_helper_task {
-		os.Exit(run_quick_login_helper_task_process())
-	}
-	if pipe_name := strings.TrimSpace(*quick_login_helper_pipe); pipe_name != "" {
-		os.Exit(run_quick_login_helper_process(pipe_name, uint32(*quick_login_helper_parent_pid)))
 	}
 	poolBytes, err := embedded.ReadFile("data/reroll_pool_14_5.json")
 	if err != nil {
@@ -660,6 +633,8 @@ func main() {
 		log.Printf("Deep Legends %s 自检通过：奖池 %d 条，哈希 %s", version, len(builtInPool.Names), builtInPool.Hash[:12])
 		return
 	}
+	// 启动后在后台静默清理旧版登录残留文件与当前用户计划任务，失败不影响启动。
+	start_legacy_login_cleanup(store)
 	riotUserKeys.verified = func() { a.broadcastEvent("riot-key-updated") }
 	championProvider.networkRecovered = a.recoverExternalNetwork
 	championProvider.diag = func(event map[string]any) {
@@ -926,13 +901,6 @@ func (a *app) newLocalUIMux(webFS fs.FS) *http.ServeMux {
 	mux.HandleFunc("GET /api/privacy", a.authorized(a.handlePrivacy))
 	mux.HandleFunc("GET /api/client-installations", a.authorized(a.handleClientInstallations))
 	mux.HandleFunc("POST /api/client-launch", a.authorized(a.handleClientLaunch))
-	mux.HandleFunc("GET /api/quick-login/config", a.authorized(a.handle_quick_login_config))
-	mux.HandleFunc("POST /api/quick-login/config", a.authorized(a.handle_quick_login_config))
-	mux.HandleFunc("GET /api/quick-login/credentials", a.authorized(a.handle_quick_login_credentials))
-	mux.HandleFunc("DELETE /api/quick-login/credentials", a.authorized(a.handle_quick_login_credentials))
-	mux.HandleFunc("POST /api/quick-login/start", a.authorized(a.handle_quick_login_start))
-	mux.HandleFunc("POST /api/quick-login/cancel", a.authorized(a.handle_quick_login_cancel))
-	mux.HandleFunc("GET /api/quick-login/status", a.authorized(a.handle_quick_login_status))
 	mux.HandleFunc("POST /api/quit", a.authorized(a.handleQuit))
 	a.registerUpdateRoutes(mux)
 	return mux

@@ -20,8 +20,6 @@ const (
 
 func isKeyDiagnosticEvent(event string) bool {
 	switch {
-	case strings.HasPrefix(event, "quick_login_"):
-		return true
 	case event == "client_launch_candidates":
 		return false
 	case strings.HasPrefix(event, "client_launch"), event == "official_login_launch":
