@@ -4589,9 +4589,7 @@
           gameId: entry.match.gameId,
           createdAt: entry.match.createdAt,
           duration: entry.match.duration,
-          // R127 P1-c.2：真正的开局/结束时间。后端会拿这三个时间基准分别和
-          // OP.GG 的 created_at 比较、取差值最小的；只给 createdAt（房间创建
-          // 时间）会整页对不上。
+          // R127 P1-c.2：后端用三个时间基准对 OP.GG 的 created_at 取最小差；只给 createdAt 会对不上。
           startAt: Number(entry.match.startedAt) || 0,
           endAt: Number(entry.match.endedAt) || 0,
         }));
@@ -4607,8 +4605,7 @@
         }, `match-tiers:${scope}:${entries.map(([gameID]) => gameID).join(",")}`, 20000);
         for (const [gameID, entry] of entries) {
           const candidate = result?.[gameID];
-          // R127 P1-c.5：来源明确落后时后端会给一个没有 tier、但带 sourceStale 的
-          // 条目，界面显示「来源暂未收录」，而不是一条让人以为出 bug 的横线。
+          // R127 P1-c.5：带 sourceStale 而无 tier 时显示「来源暂未收录」。
           const value = candidate?.tier ? candidate : (candidate?.sourceStale ? { sourceStale: true } : null);
           state.matchTiers.set(entry.cacheKey, value);
           state.matchTierFailures?.delete(entry.cacheKey);
@@ -4656,8 +4653,7 @@
     }
     const playerScores = new Map();
     let cacheHits = 0;
-    // R127 P1-b.3：批与批之间不再串行 await。最多 MATCH_TIERS_PARALLEL_BATCHES 批
-    // 同时在途，每批一返回就立刻回填「参与者已全部有结果」的对局，不等其它批次。
+    // R127 P1-b.3：批次并行，每批返回即回填已齐的对局。
     const batches = [];
     for (let offset = 0; offset < uniqueRefs.length; offset += MATCH_TIERS_MAX_REFS) {
       batches.push({ offset, refs: uniqueRefs.slice(offset, offset + MATCH_TIERS_MAX_REFS) });
@@ -4673,7 +4669,7 @@
         const refs = refsByGame.get(gameID) || [];
         if (!refs.length) { applied.add(gameID); continue; }
         if (refs.some((ref) => outstanding.has(ref))) continue;
-        // 参与者里有人查询失败时平均值会偏，宁可留白等重试，也不写一个错的平均段位。
+        // 有人查询失败时平均值会偏，留白等重试。
         if (refs.some((ref) => failedRefs.has(ref))) continue;
         applied.add(gameID);
         const scores = refs.map((ref) => playerScores.get(ref)).filter((score) => Number.isFinite(score));
@@ -4711,7 +4707,7 @@
       for (const [gameID, entry] of entries) {
         if (applied.has(gameID)) continue;
         noteMatchTierFailure(entry.cacheKey);
-        // retryable：保留 pending 标记并安排重试，一批失败不该把整屏对局永久打成横线。
+        // retryable：保留 pending 并安排重试。
         applyMatchTierValue(container, scope, gameID, null, true);
       }
       recordMatchTierOverviewBatch(totalRefs, uniqueRefs.length, cacheHits, Date.now() - startedAt, batchFailed);
@@ -4747,8 +4743,7 @@
         totalRefs: Math.max(0, Number(totalRefs) || 0),
         uniqueRefs: Math.max(0, Number(uniqueRefs) || 0),
         cacheHits: Math.max(0, Number(cacheHits) || 0),
-        // R127 P0-3：从第一批请求发出到最后一批返回的耗时。以前只报人数与缓存
-        // 命中，日志里根本看不出平均段位花了多久（8 秒是靠时间戳相减推出来的）。
+        // R127 P0-3：首批请求发出到末批返回的耗时。
         durationMs: Math.max(0, Number(durationMs) || 0),
       }),
     }).catch(() => {});
@@ -6790,7 +6785,7 @@
       if (!cached || Number(cached.playedAt) !== Number(row.playedAt)) continue;
       if (row.starterItemIds === undefined && Array.isArray(cached.starterItemIds)) row.starterItemIds = [...cached.starterItemIds];
       if (!Array.isArray(row.build?.skillOrder) && Array.isArray(cached.build?.skillOrder)) {
-        row.build = { ...(row.build || {}), skillOrder: [...cached.build.skillOrder] };
+        row.build = { ...row.build, skillOrder: [...cached.build.skillOrder] };
       }
     }
   }
@@ -6847,9 +6842,8 @@
         if (source === "specialist") {
           // 后端省略 skillOrder 时写入空数组，标记该局已明确无加点，避免重复补取。
           const order = Array.isArray(patch.skillOrder)
-            ? patch.skillOrder.map(key => String(key || "").toUpperCase()).filter(key => key === "Q" || key === "W" || key === "E" || key === "R").slice(0, 18)
-            : [];
-          config.build = { ...(config.build || {}), skillOrder: order };
+            ? patch.skillOrder.filter(key => /^[QWER]$/.test(key)).slice(0, 18) : [];
+          config.build = { ...config.build, skillOrder: order };
         }
       }
       patchRuneStarterEquipment(current || []);
@@ -6874,54 +6868,30 @@
 
   function patchRuneStarterEquipment(configs) {
     const byKey = new Map(configs.map(config => [String(config.key), config]));
-    const ensureFooter = (row) => {
-      let footer = row.querySelector(".specialist-game-footer");
-      if (footer) return footer;
-      const host = row.querySelector(".specialist-game-runes");
-      if (!host) return null;
-      footer = document.createElement("div");
-      footer.className = "specialist-game-footer";
-      const status = host.querySelector(".pro-rune-status");
-      if (status) status.before(footer);
-      else host.append(footer);
-      return footer;
-    };
     for (const row of nodes.liveContent.querySelectorAll(".specialist-game-row[data-rune-choice]")) {
       const config = byKey.get(row.dataset.runeChoice);
-      if (!config) continue;
-      const hasStarters = Boolean(config.starterItemIds?.length);
-      const skillHTML = typeof renderProSkillOrder === "function" ? renderProSkillOrder(config.build) : "";
-      if (!hasStarters && !skillHTML) continue;
-      if (hasStarters) {
-        const next = document.createElement("div");
-        next.innerHTML = renderRuneEquipment(config);
-        const starter = next.querySelector(".sg-starters");
-        if (starter) {
-          const current = row.querySelector(".sg-starters");
-          if (current) current.replaceWith(starter);
-          else {
-            const final = row.querySelector(".sg-items:not(.sg-starters)");
-            if (final) final.before(starter);
-            else ensureFooter(row)?.prepend(starter);
-          }
-          prepareImages(starter);
-        }
+      const addSkills = config?.build?.skillOrder?.length && !row.querySelector(".sg-skills");
+      if (!addSkills && !config?.starterItemIds?.length) continue;
+      const next = document.createElement("div");
+      next.innerHTML = renderRuneEquipment(config, addSkills ? renderProSkillOrder(config.build) : "");
+      const starter = next.querySelector(".sg-starters"), skills = next.querySelector(".sg-skills");
+      const current = row.querySelector(".sg-starters"), final = row.querySelector(".sg-items");
+      const host = row.querySelector(".specialist-game-runes");
+      let footer = row.querySelector(".specialist-game-footer");
+      if (!footer && host) {
+        footer = document.createElement("div");
+        footer.className = "specialist-game-footer";
+        host.insertBefore(footer, host.querySelector(".pro-rune-status"));
       }
-      if (skillHTML) {
-        const nextSkills = document.createElement("div");
-        nextSkills.innerHTML = skillHTML;
-        const skillsEl = nextSkills.querySelector(".sg-skills");
-        if (skillsEl) {
-          const currentSkills = row.querySelector(".sg-skills");
-          if (currentSkills) currentSkills.replaceWith(skillsEl);
-          else {
-            const footer = ensureFooter(row);
-            const spells = footer?.querySelector("[data-card-spells]");
-            if (spells) spells.before(skillsEl);
-            else footer?.append(skillsEl);
-          }
-          row.querySelector(".specialist-game-runes")?.classList.add("has-skills");
-        }
+      if (starter) {
+        if (current) current.replaceWith(starter);
+        else if (final) final.before(starter);
+        else footer?.prepend(starter);
+        prepareImages(starter);
+      }
+      if (skills && footer) {
+        footer.insertBefore(skills, footer.querySelector(":scope > [data-card-spells]"));
+        host?.classList.add("has-skills");
       }
     }
     rememberLiveRecommendationMarkup();

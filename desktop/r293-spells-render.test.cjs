@@ -15,7 +15,7 @@ test("R293 pro and specialist rows share one pair that moves between adaptive sp
     const config = {...structuredClone(capture.pros[0]),spell1Id:4,spell2Id:12,build:{skillOrder:["Q","W","E"]}};
     for (const source of ["pro","specialist"]) {
       root.innerHTML = renderSpecialistPlayers([config],source);
-      assert.equal(root.querySelector(".specialist-game-runes").classList.contains("has-skills"),source==="pro");
+      assert.equal(root.querySelector(".specialist-game-runes").classList.contains("has-skills"),true);
       for (const selector of [".rune-shards > .rune-corner-spells > [data-card-spells]"]) {
         const pair = root.querySelector(selector);
         assert.ok(pair,selector);
@@ -24,7 +24,7 @@ test("R293 pro and specialist rows share one pair that moves between adaptive sp
         assert.equal(pair.querySelectorAll("[data-tooltip]").length,2,"original icon tooltips are retained");
       }
       assert.equal(root.querySelectorAll(".specialist-game-footer").length,1);
-      if (source==="specialist") assert.equal(root.querySelector(".sg-skills"),null);
+      assert.equal(root.querySelectorAll(".sg-skills").length,1,source);
     }
     root.innerHTML = renderSpecialistPlayers([{...config,selectedComplete:false}],"pro");
     const row = root.querySelector(".specialist-game-row"), skills = row.querySelector(".sg-skills"), spells = row.querySelector(".sg-spells"), corner = row.querySelector(".rune-corner-spells");
