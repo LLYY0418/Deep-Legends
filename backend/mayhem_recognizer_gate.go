@@ -1525,24 +1525,6 @@ func classifyMayhemAbsence(
 		return res
 	}
 
-	// 0. 选完瞬间清空的纯黑空框快速通道：若至少 2 张卡的图标区同步清空为极暗平坦纯黑空框，
-	// 明确说明玩家已点选卡片正在关闭面板，直接判 cardsGone（确保选完消失速度不退化）。
-	emptyBlackSlots := 0
-	for _, s := range layout.Slots {
-		ir := s.IconRect.Intersect(view.Bounds)
-		if ir.Dx() < 8 || ir.Dy() < 8 {
-			continue
-		}
-		meanL, stdL, ok := mayhemRectLumaStatsGrid(view, ir, 10, 10)
-		if ok && meanL < 18.0 && stdL < 4.5 {
-			emptyBlackSlots++
-		}
-	}
-	if emptyBlackSlots >= 2 {
-		res.Class = MayhemAbsenceCardsGone
-		return res
-	}
-
 	// 1. 残余卡片边框证据：将外框 8–14 个小块与上一良好帧参考逐段对比（允许流光变化）。
 	var hitSlotMask uint8
 	if reference != nil && reference.Valid {
@@ -1604,16 +1586,37 @@ func classifyMayhemAbsence(
 	for m := hitSlotMask; m != 0; m &= m - 1 {
 		hitSlots++
 	}
-	if res.BorderAvail >= 4 && res.BorderHits >= 3 && (float64(res.BorderHits)/float64(res.BorderAvail) >= 0.30 || hitSlots >= 2) {
+	hasBorderEvidence := res.BorderAvail >= 4 && res.BorderHits >= 3 && (float64(res.BorderHits)/float64(res.BorderAvail) >= 0.30 || hitSlots >= 2)
+
+	// 统计是否存在 >=2 张卡的图标区呈现极暗平坦区域（既可能是选完纯黑空框，也可能是暗色商店/设置面板覆盖）。
+	emptyBlackSlots := 0
+	for _, s := range layout.Slots {
+		ir := s.IconRect.Intersect(view.Bounds)
+		if ir.Dx() < 8 || ir.Dy() < 8 {
+			continue
+		}
+		meanL, stdL, ok := mayhemRectLumaStatsGrid(view, ir, 10, 10)
+		if ok && meanL < 18.0 && stdL < 4.5 {
+			emptyBlackSlots++
+		}
+	}
+
+	// 若未触发纯黑空框疑点且外框证据明确，直接短路返回 cardsVisible（避免无谓的弹窗扫描开销）。
+	if hasBorderEvidence && emptyBlackSlots < 2 {
 		res.Class = MayhemAbsenceCardsVisible
 		return res
 	}
 
-	// 2. 弹窗覆盖证据：卡片区域被大块低饱和深色、低方差且有直线金/青边的面板覆盖（商店全盖等）。
+	// 2. 弹窗覆盖证据：先判断弹窗特征，确保暗色商店/设置面板（luma 8–17、std<4.5）绝不被纯黑空框快速通道误杀。
 	res.DarkFlatRatio, res.HasDialogLine, res.DialogLineSpan = detectMayhemDialogCovering(view, layout.GroupRect)
 	borderCoveredRatio := 0.0
 	if res.BorderAvail > 0 {
 		borderCoveredRatio = float64(res.BorderCoveredByDialog) / float64(res.BorderAvail)
+	}
+	// 暗色弹窗半盖（露出卡片外框且同时具备弹窗直线边框特征）→ cardsVisible。
+	if hasBorderEvidence && res.HasDialogLine {
+		res.Class = MayhemAbsenceCardsVisible
+		return res
 	}
 	// 仅当弹窗确实大面积覆盖卡片区且外框区域也大多被弹窗遮盖（而非外框已露出游戏背景）时判 dialogCovering，
 	// 从而保证「商店全盖→保持」，而「设置半盖且卡片边框已消失（选完）→ cardsGone 立即隐藏」。
@@ -1622,7 +1625,13 @@ func classifyMayhemAbsence(
 		return res
 	}
 
-	// 3. 弱证据过渡态（最多保持约 400ms 后按卡片消失处理）；残余边框需至少跨 2 张卡或含侧框，避免单卡特效误触发。
+	// 3. 确认无弹窗特征后，若 >=2 张卡的图标区同步清空为极暗平坦纯黑空框，说明玩家已点选卡片正在关闭面板，直接判 cardsGone（选完 2 帧内消失）。
+	if emptyBlackSlots >= 2 {
+		res.Class = MayhemAbsenceCardsGone
+		return res
+	}
+
+	// 4. 弱证据过渡态（最多保持约 400ms 后按卡片消失处理）；残余边框需至少跨 2 张卡或含侧框，避免单卡特效误触发。
 	if (res.BorderHits == 2 && hitSlots >= 2) || (res.DarkFlatRatio >= 0.35 && res.DialogLineSpan >= 0.10 && (res.BorderAvail == 0 || borderCoveredRatio >= 0.35)) {
 		res.Class = MayhemAbsenceUncertain
 		return res

@@ -1959,6 +1959,7 @@ func (e *MayhemRecognizerEngine) handleAbsenceHold(res MayhemAbsenceResult, ts t
 			e.absenceLastClass = effectiveClass
 		}
 		e.absentStreak = 0
+		e.allBlockedStreak = 0
 		return true
 	}
 
@@ -3175,6 +3176,15 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 			e.activeSubTagVerified = shadowSubTagVerified
 			e.activeSubTagProbeTries = 0
 			e.lastSubTagProbeAt = time.Time{}
+			// R332 T18 返工：可见期直接换轮那一刻立即作废旧参考，并在本帧可用时重新采集新一轮参考。
+			e.absenceRef = MayhemAbsenceReference{}
+			e.absenceRefCapturedAt = time.Time{}
+			if gate.Present && !allSlotsTooltipBlocked(gate.CardCount, gate.TooltipBlocked) {
+				if ref := CaptureMayhemAbsenceReference(in.View, gate.Layout); ref.Valid {
+					e.absenceRef = ref
+					e.absenceRefCapturedAt = ts
+				}
+			}
 		}
 		for i := 0; i < e.activeCardCount; i++ {
 			tr := &e.slots[i]
