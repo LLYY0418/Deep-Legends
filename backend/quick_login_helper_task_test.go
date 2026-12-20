@@ -528,3 +528,69 @@ func Test_QuickLogin_api_toggle_and_clear_manage_helper_task(t *testing.T) {
 		t.Fatalf("未传递管理员副本根目录进行删除: %q", backend.last_deleted_dir)
 	}
 }
+
+// Test_QuickLogin_t12_task_stop_existing_protocol_v2_and_fallback_diag 覆盖 T12 F、G：
+// 1. 协议版本已升为 2，新生成的任务 XML 使用 MultipleInstancesPolicy=StopExisting；
+// 2. 旧版 IgnoreNew 任务 XML 不通过 task_matches_helper_copy，确保触发升级重注册；
+// 3. schtasks 运行中状态识别（英文 Running / 中文 正在运行）；
+// 4. 任务失败回退 runas 时，回调上报脱敏的 stage 与 category，绝不透出包含用户名的路径。
+func Test_QuickLogin_t12_task_stop_existing_protocol_v2_and_fallback_diag(t *testing.T) {
+	if quick_login_helper_protocol_version != 2 {
+		t.Fatalf("协议版本应为 2，实际=%d", quick_login_helper_protocol_version)
+	}
+	sid := "S-1-5-21-1000-2000-3000-1001"
+	v2_exe := `C:\Program Files\DeepLegends\QuickLoginHelper\2\helper.exe`
+	_, xml_str, err := build_quick_login_task_xml(sid, v2_exe)
+	if err != nil {
+		t.Fatalf("生成任务 XML 失败: %v", err)
+	}
+	if !strings.Contains(xml_str, "<MultipleInstancesPolicy>StopExisting</MultipleInstancesPolicy>") {
+		t.Fatalf("任务 XML 未设置 StopExisting: %s", xml_str)
+	}
+	if !task_matches_helper_copy(xml_str, v2_exe) {
+		t.Fatal("合法 v2 StopExisting XML 未通过校验")
+	}
+	legacy_xml := strings.Replace(xml_str, "StopExisting", "IgnoreNew", 1)
+	if task_matches_helper_copy(legacy_xml, v2_exe) {
+		t.Fatal("旧 IgnoreNew 策略 XML 不应通过校验")
+	}
+
+	if !is_schtasks_query_running(`"DeepLegendsQuickLoginHelper-S-1","N/A","Running"`) || !is_schtasks_query_running(`"DeepLegendsQuickLoginHelper-S-1","N/A","正在运行"`) {
+		t.Fatal("未能识别 schtasks 运行中状态")
+	}
+	if is_schtasks_query_running(`"DeepLegendsQuickLoginHelper-S-1","N/A","Ready"`) {
+		t.Fatal("Ready 状态不应误判为运行中")
+	}
+
+	backend := new_fake_quick_login_task_backend(sid, `C:\Users\secret_alice\AppData\Local\Programs\Deep Legends\backend.exe`, `C:\Program Files`)
+	var diag_mu sync.Mutex
+	var got_stage, got_cat string
+	mode, cancelled, st, err := run_helper_with_task_fallback(
+		context.Background(),
+		backend,
+		func(_ context.Context, _ string) (quick_login_status, error) {
+			return quick_login_status{}, wrap_task_failure("connect_pipe", errors.New(`timed out waiting for C:\Users\secret_alice\helper.exe`))
+		},
+		func(_ context.Context) (bool, quick_login_status, error) {
+			return false, quick_login_status{Stage: ql_stage_done, Finished: true, Success: true}, nil
+		},
+		func(stage, category string) {
+			diag_mu.Lock()
+			got_stage = stage
+			got_cat = category
+			diag_mu.Unlock()
+		},
+	)
+	if err != nil || cancelled || mode != ql_helper_launch_runas || !st.Success {
+		t.Fatalf("回退 runas 异常: mode=%q cancelled=%v st=%+v err=%v", mode, cancelled, st, err)
+	}
+	diag_mu.Lock()
+	s, c := got_stage, got_cat
+	diag_mu.Unlock()
+	if s != "connect_pipe" || c != "timeout" {
+		t.Fatalf("回退诊断阶段/类别错误: stage=%q category=%q", s, c)
+	}
+	if strings.Contains(s+c, "secret_alice") || strings.Contains(s+c, `C:\`) {
+		t.Fatalf("回退诊断泄露路径或用户名: stage=%q category=%q", s, c)
+	}
+}

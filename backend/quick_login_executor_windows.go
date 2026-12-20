@@ -44,24 +44,58 @@ const (
 	ql_vk_escape            uint16 = 0x1B
 	ql_vk_a                 uint16 = 0x41
 	ql_sw_restore                  = 9
+	ql_wm_char              uint32 = 0x0102
 	ql_token_elevation_info uint32 = 20 // TokenElevation
 )
 
 var (
-	ql_user32             = windows.NewLazySystemDLL("user32.dll")
-	ql_kernel32           = windows.NewLazySystemDLL("kernel32.dll")
-	ql_proc_send_input    = ql_user32.NewProc("SendInput")
-	ql_proc_show_window   = ql_user32.NewProc("ShowWindow")
-	ql_proc_set_fg        = ql_user32.NewProc("SetForegroundWindow")
-	ql_proc_bring_top     = ql_user32.NewProc("BringWindowToTop")
-	ql_proc_sys_metrics   = ql_user32.NewProc("GetSystemMetrics")
-	ql_proc_vk_key_scan   = ql_user32.NewProc("VkKeyScanW")
-	ql_proc_map_vk        = ql_user32.NewProc("MapVirtualKeyW")
-	ql_proc_get_keystate  = ql_user32.NewProc("GetKeyState")
-	ql_proc_get_kbd_state = ql_user32.NewProc("GetKeyboardState")
-	ql_proc_attach_input  = ql_user32.NewProc("AttachThreadInput")
-	ql_proc_get_cur_tid   = ql_kernel32.NewProc("GetCurrentThreadId")
+	ql_user32              = windows.NewLazySystemDLL("user32.dll")
+	ql_kernel32            = windows.NewLazySystemDLL("kernel32.dll")
+	ql_proc_send_input     = ql_user32.NewProc("SendInput")
+	ql_proc_show_window    = ql_user32.NewProc("ShowWindow")
+	ql_proc_set_fg         = ql_user32.NewProc("SetForegroundWindow")
+	ql_proc_bring_top      = ql_user32.NewProc("BringWindowToTop")
+	ql_proc_sys_metrics    = ql_user32.NewProc("GetSystemMetrics")
+	ql_proc_get_cursor_pos = ql_user32.NewProc("GetCursorPos")
+	ql_proc_vk_key_scan    = ql_user32.NewProc("VkKeyScanW")
+	ql_proc_vk_key_scan_ex = ql_user32.NewProc("VkKeyScanExW")
+	ql_proc_map_vk         = ql_user32.NewProc("MapVirtualKeyW")
+	ql_proc_map_vk_ex      = ql_user32.NewProc("MapVirtualKeyExW")
+	ql_proc_get_kbd_layout = ql_user32.NewProc("GetKeyboardLayout")
+	ql_proc_get_gui_thread = ql_user32.NewProc("GetGUIThreadInfo")
+	ql_proc_post_message   = ql_user32.NewProc("PostMessageW")
+	ql_proc_get_keystate   = ql_user32.NewProc("GetKeyState")
+	ql_proc_get_kbd_state  = ql_user32.NewProc("GetKeyboardState")
+	ql_proc_attach_input   = ql_user32.NewProc("AttachThreadInput")
+	ql_proc_get_cur_tid    = ql_kernel32.NewProc("GetCurrentThreadId")
 )
+
+// win_point 对应 Win32 POINT 结构布局（8 字节）。
+type win_point struct {
+	x int32
+	y int32
+}
+
+// win_rect 对应 Win32 RECT 结构布局（16 字节）。
+type win_rect struct {
+	left   int32
+	top    int32
+	right  int32
+	bottom int32
+}
+
+// win_gui_thread_info 对应 Win32 GUITHREADINFO 结构布局（amd64 为 72 字节，386 为 48 字节）。
+type win_gui_thread_info struct {
+	cb_size         uint32
+	flags           uint32
+	hwnd_active     uintptr
+	hwnd_focus      uintptr
+	hwnd_capture    uintptr
+	hwnd_menu_owner uintptr
+	hwnd_move_size  uintptr
+	hwnd_caret      uintptr
+	rc_caret        win_rect
+}
 
 // win_mouse_input 对齐 Win32 MOUSEINPUT 结构布局。
 type win_mouse_input struct {
@@ -575,6 +609,41 @@ func verify_tcls_foreground(win quick_login_window_info) bool {
 	return target_pid != 0 && mayhemWindowPID(fg) == target_pid
 }
 
+// is_tcls_foreground 查询当前系统前台状态：返回（是否属于 TCLS、前台句柄是否为 0 切换中、抢占者进程文件名）。
+// 严禁读取或记录任何窗口标题，仅提取进程文件名用于脱敏诊断。
+func (p *windows_quick_login_platform) is_tcls_foreground(win quick_login_window_info) (bool, bool, string) {
+	if !win.found || win.hwnd == 0 {
+		return false, false, ""
+	}
+	alive, _, _ := mayhemIsWindow.Call(win.hwnd)
+	if alive == 0 {
+		return false, false, ""
+	}
+	iconic, _, _ := mayhemIconic.Call(win.hwnd)
+	if iconic != 0 {
+		return false, false, ""
+	}
+	fg, _, _ := mayhemGetFG.Call()
+	if fg == 0 {
+		return false, true, ""
+	}
+	if fg == win.hwnd {
+		return true, false, ""
+	}
+	target_pid := win.pid
+	if target_pid == 0 {
+		target_pid = mayhemWindowPID(win.hwnd)
+	}
+	fg_pid := mayhemWindowPID(fg)
+	if target_pid != 0 && fg_pid == target_pid {
+		return true, false, ""
+	}
+	if fg_pid != 0 {
+		return false, false, safe_file_basename(windowsProcessImagePath(fg_pid))
+	}
+	return false, false, ""
+}
+
 func (p *windows_quick_login_platform) focus_tcls_window(hwnd uintptr) bool {
 	if hwnd == 0 {
 		return false
@@ -594,6 +663,28 @@ func (p *windows_quick_login_platform) focus_tcls_window(hwnd uintptr) bool {
 	}
 	ql_proc_bring_top.Call(hwnd)
 	ql_proc_set_fg.Call(hwnd)
+	if verify_tcls_foreground(target_info) {
+		return true
+	}
+
+	// 常规置顶未生效时，锁线程短暂 AttachThreadInput 到当前前台线程后再次置顶并立即解除绑定。
+	fg, _, _ := mayhemGetFG.Call()
+	if fg != 0 && fg != hwnd {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+
+		cur_tid, _, _ := ql_proc_get_cur_tid.Call()
+		var fg_pid uint32
+		fg_tid, _, _ := mayhemGetPID.Call(fg, uintptr(unsafe.Pointer(&fg_pid)))
+		if cur_tid != 0 && fg_tid != 0 && cur_tid != fg_tid {
+			attached, _, _ := ql_proc_attach_input.Call(cur_tid, fg_tid, 1)
+			if attached != 0 {
+				defer ql_proc_attach_input.Call(cur_tid, fg_tid, 0)
+				ql_proc_bring_top.Call(hwnd)
+				ql_proc_set_fg.Call(hwnd)
+			}
+		}
+	}
 	return verify_tcls_foreground(target_info)
 }
 
@@ -724,22 +815,41 @@ func (p *windows_quick_login_platform) click_client(win quick_login_window_info,
 				dw_flags: ql_mouse_move | ql_mouse_absolute | ql_mouse_virtual_desk,
 			},
 		}
-		if send_mouse_inputs(move_ev) != 1 {
-			err = errors.New("send mouse move blocked")
-			return
+		// 移动后用 GetCursorPos 核对物理光标偏差（≤3 像素），偏了重新移动，最多 3 次。
+		for move_try := 0; move_try < 3; move_try++ {
+			if send_mouse_inputs(move_ev) != 1 {
+				err = errors.New("send mouse move blocked")
+				return
+			}
+			time.Sleep(20 * time.Millisecond)
+			var pt win_point
+			ok_pos, _, _ := ql_proc_get_cursor_pos.Call(uintptr(unsafe.Pointer(&pt)))
+			if ok_pos != 0 {
+				dx := int(pt.x) - screen_x
+				if dx < 0 {
+					dx = -dx
+				}
+				dy := int(pt.y) - screen_y
+				if dy < 0 {
+					dy = -dy
+				}
+				if dx <= 3 && dy <= 3 {
+					break
+				}
+			}
 		}
-		time.Sleep(25 * time.Millisecond)
 		if !verify_tcls_foreground(win) {
 			err = err_quick_login_focus_lost
 			return
 		}
 
+		// 按下与抬起均携带 MOVE|ABSOLUTE|VIRTUALDESK，防止按下瞬间坐标未绑定被远程控制或用户挪偏。
 		down_ev := win_input_mouse{
 			input_type: ql_input_mouse,
 			mi: win_mouse_input{
 				dx:       nx,
 				dy:       ny,
-				dw_flags: ql_mouse_left_down | ql_mouse_absolute | ql_mouse_virtual_desk,
+				dw_flags: ql_mouse_move | ql_mouse_left_down | ql_mouse_absolute | ql_mouse_virtual_desk,
 			},
 		}
 		up_ev := win_input_mouse{
@@ -747,7 +857,7 @@ func (p *windows_quick_login_platform) click_client(win quick_login_window_info,
 			mi: win_mouse_input{
 				dx:       nx,
 				dy:       ny,
-				dw_flags: ql_mouse_left_up | ql_mouse_absolute | ql_mouse_virtual_desk,
+				dw_flags: ql_mouse_move | ql_mouse_left_up | ql_mouse_absolute | ql_mouse_virtual_desk,
 			},
 		}
 		if send_mouse_inputs(down_ev) != 1 {
@@ -842,9 +952,14 @@ func wait_quick_login_ctx_delay(ctx context.Context, d time.Duration) error {
 	}
 }
 
-// type_text_bytes 通过纯用户态 SendInput（ASCII 优先硬件扫描码 + Shift，非 ASCII 回退 Unicode）逐字输入；
+// type_text_bytes 默认采用硬件扫描码方式逐字输入，委托至 type_text_with_method。
+func (p *windows_quick_login_platform) type_text_bytes(ctx context.Context, win quick_login_window_info, text []byte, is_secret bool) error {
+	return p.type_text_with_method(ctx, win, ql_input_method_scancode, text, is_secret)
+}
+
+// type_text_with_method 按指定输入方式逐字输入（①scancode ②vk_scancode ③unicode ④wm_char）；
 // 直接用 utf8.DecodeRune 遍历 []byte（零 string 堆副本），每字前校验 ctx 取消与 TCLS 前台焦点，绝不把密码键入他窗。
-func (p *windows_quick_login_platform) type_text_bytes(ctx context.Context, win quick_login_window_info, text []byte, _ bool) error {
+func (p *windows_quick_login_platform) type_text_with_method(ctx context.Context, win quick_login_window_info, method quick_login_input_method, text []byte, _ bool) error {
 	if len(text) == 0 {
 		return nil
 	}
@@ -854,8 +969,32 @@ func (p *windows_quick_login_platform) type_text_bytes(ctx context.Context, win 
 	if !verify_tcls_foreground(win) {
 		return err_quick_login_focus_lost
 	}
-	caps_on := read_live_capslock_state(win.hwnd)
-	shift_sc := map_vk_to_scancode(ql_vk_shift)
+
+	var caps_on bool
+	var shift_sc uint16
+	var hkl uintptr
+	var focus_hwnd uintptr
+
+	switch method {
+	case ql_input_method_scancode:
+		caps_on = read_live_capslock_state(win.hwnd)
+		shift_sc = map_vk_to_scancode(ql_vk_shift)
+	case ql_input_method_vk_scancode:
+		caps_on = read_live_capslock_state(win.hwnd)
+		hkl = query_window_keyboard_layout(win.hwnd)
+		shift_sc = map_vk_to_scancode_ex(ql_vk_shift, hkl)
+	case ql_input_method_unicode:
+		// 纯 KEYEVENTF_UNICODE 无需扫描码与 CapsLock 状态
+	case ql_input_method_wm_char:
+		var err error
+		focus_hwnd, err = resolve_tcls_focus_control(win)
+		if err != nil {
+			return err
+		}
+	default:
+		caps_on = read_live_capslock_state(win.hwnd)
+		shift_sc = map_vk_to_scancode(ql_vk_shift)
+	}
 
 	for offset := 0; offset < len(text); {
 		if ctx != nil && ctx.Err() != nil {
@@ -869,15 +1008,144 @@ func (p *windows_quick_login_platform) type_text_bytes(ctx context.Context, win 
 			break
 		}
 		offset += size
-		if err := dispatch_ascii_or_unicode_rune(
-			r,
-			func(ch rune) error { return send_ascii_rune_scancode(ch, caps_on, shift_sc) },
-			send_unicode_rune,
-		); err != nil {
-			return err
+
+		var send_err error
+		switch method {
+		case ql_input_method_vk_scancode:
+			send_err = dispatch_ascii_or_unicode_rune(
+				r,
+				func(ch rune) error { return send_ascii_rune_vk_scancode(ch, caps_on, shift_sc, hkl) },
+				send_unicode_rune,
+			)
+		case ql_input_method_unicode:
+			send_err = send_unicode_rune(r)
+		case ql_input_method_wm_char:
+			send_err = send_wm_char_rune(focus_hwnd, r)
+		default:
+			send_err = dispatch_ascii_or_unicode_rune(
+				r,
+				func(ch rune) error { return send_ascii_rune_scancode(ch, caps_on, shift_sc) },
+				send_unicode_rune,
+			)
+		}
+		if send_err != nil {
+			return send_err
 		}
 		if err := wait_quick_login_ctx_delay(ctx, 20*time.Millisecond); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+// query_window_keyboard_layout 获取目标窗口线程的键盘布局句柄 HKL。
+func query_window_keyboard_layout(hwnd uintptr) uintptr {
+	var pid uint32
+	tid, _, _ := mayhemGetPID.Call(hwnd, uintptr(unsafe.Pointer(&pid)))
+	hkl, _, _ := ql_proc_get_kbd_layout.Call(tid)
+	return hkl
+}
+
+func map_vk_to_scancode_ex(vk uint16, hkl uintptr) uint16 {
+	if hkl != 0 {
+		sc, _, _ := ql_proc_map_vk_ex.Call(uintptr(vk), uintptr(ql_mapvk_vk_to_vsc), hkl)
+		if sc != 0 {
+			return uint16(sc)
+		}
+	}
+	return map_vk_to_scancode(vk)
+}
+
+func make_vk_scancode_key(vk, sc uint16, key_up bool) win_input_keybd {
+	var flags uint32
+	if key_up {
+		flags = ql_keyevent_keyup
+	}
+	return win_input_keybd{
+		input_type: ql_input_keyboard,
+		ki: win_keybd_input{
+			w_vk:     vk,
+			w_scan:   sc,
+			dw_flags: flags,
+		},
+	}
+}
+
+// send_ascii_rune_vk_scancode 同时填充 wVk 与 wScan（不设 KEYEVENTF_SCANCODE），使用 VkKeyScanExW/MapVirtualKeyExW 含 Shift。
+func send_ascii_rune_vk_scancode(r rune, caps_on bool, shift_sc uint16, hkl uintptr) error {
+	var res uintptr
+	if hkl != 0 {
+		res, _, _ = ql_proc_vk_key_scan_ex.Call(uintptr(uint16(r)), hkl)
+	} else {
+		res, _, _ = ql_proc_vk_key_scan.Call(uintptr(uint16(r)))
+	}
+	packed := int16(res)
+	if packed == -1 {
+		return err_quick_login_scancode_unmapped
+	}
+	vk := uint16(packed & 0xFF)
+	shift_state := byte((packed >> 8) & 0xFF)
+	if shift_state&0x06 != 0 {
+		return err_quick_login_scancode_unmapped
+	}
+	need_shift := (shift_state & 0x01) != 0
+	if caps_on && ((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z')) {
+		need_shift = !need_shift
+	}
+	sc := map_vk_to_scancode_ex(vk, hkl)
+	if need_shift {
+		if send_keybd_inputs(make_vk_scancode_key(ql_vk_shift, shift_sc, false)) != 1 {
+			return err_quick_login_send_input_blocked
+		}
+		defer func() {
+			_ = send_keybd_inputs(make_vk_scancode_key(ql_vk_shift, shift_sc, true))
+		}()
+	}
+	if send_keybd_inputs(make_vk_scancode_key(vk, sc, false)) != 1 {
+		return err_quick_login_send_input_blocked
+	}
+	time.Sleep(12 * time.Millisecond)
+	if send_keybd_inputs(make_vk_scancode_key(vk, sc, true)) != 1 {
+		return err_quick_login_send_input_blocked
+	}
+	return nil
+}
+
+// resolve_tcls_focus_control 通过 GetGUIThreadInfo 获取前台线程当前焦点控件句柄，并严格校验其归属登录器进程。
+func resolve_tcls_focus_control(win quick_login_window_info) (uintptr, error) {
+	fg, _, _ := mayhemGetFG.Call()
+	if fg == 0 {
+		return 0, err_quick_login_focus_lost
+	}
+	target_pid := win.pid
+	if target_pid == 0 {
+		target_pid = mayhemWindowPID(win.hwnd)
+	}
+	var fg_pid uint32
+	fg_tid, _, _ := mayhemGetPID.Call(fg, uintptr(unsafe.Pointer(&fg_pid)))
+	if target_pid == 0 || fg_pid != target_pid || fg_tid == 0 {
+		return 0, err_quick_login_focus_lost
+	}
+	info := win_gui_thread_info{
+		cb_size: uint32(unsafe.Sizeof(win_gui_thread_info{})),
+	}
+	ok, _, _ := ql_proc_get_gui_thread.Call(fg_tid, uintptr(unsafe.Pointer(&info)))
+	if ok == 0 || info.hwnd_focus == 0 {
+		return 0, errors.New("gui thread focus control unavailable")
+	}
+	if mayhemWindowPID(info.hwnd_focus) != target_pid {
+		return 0, err_quick_login_focus_lost
+	}
+	return info.hwnd_focus, nil
+}
+
+// send_wm_char_rune 向已核验属于登录器进程的焦点控件发送 WM_CHAR 消息。
+func send_wm_char_rune(focus_hwnd uintptr, r rune) error {
+	units := utf16.Encode([]rune{r})
+	for _, u := range units {
+		ok, _, _ := ql_proc_post_message.Call(focus_hwnd, uintptr(ql_wm_char), uintptr(u), 1)
+		if ok == 0 {
+			return err_quick_login_send_input_blocked
 		}
 	}
 	return nil

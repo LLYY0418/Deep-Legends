@@ -323,6 +323,301 @@ func verify_password_box_non_empty(before, after quick_login_box_ink) bool {
 	return after.bright_pixels >= 16
 }
 
+// count_password_dots 对密码框内亮像素做 4-邻域连通域分析，尽量数清掩码圆点数量。
+// 过滤闪烁细竖线光标（宽<=2 且高>=10）与单点噪点；若出现粘连大块（无法准确拆点）则返回 reliable=false，
+// 交由调用方退回现有的「明显非空」亮像素判定。
+func count_password_dots(frame quick_login_frame, box quick_login_rect) (int, bool) {
+	if !frame.valid() || !box.valid() {
+		return 0, false
+	}
+	clamped := box.clamp_to_bounds(frame.width, frame.height)
+	if clamped.w < 16 || clamped.h < 8 {
+		return 0, false
+	}
+	inset_x := clamped.w / 14
+	if inset_x < 4 {
+		inset_x = 4
+	}
+	inset_y := clamped.h / 5
+	if inset_y < 3 {
+		inset_y = 3
+	}
+	// 覆盖左侧 85% 区域以容纳较长密码圆点列，同时避开右侧显隐眼睛图标。
+	inner_w := int(float64(clamped.w-inset_x*2) * 0.85)
+	inner_h := clamped.h - inset_y*2
+	if inner_w < 8 || inner_h < 4 {
+		return 0, false
+	}
+	inner := quick_login_rect{
+		x: clamped.x + inset_x,
+		y: clamped.y + inset_y,
+		w: inner_w,
+		h: inner_h,
+	}.clamp_to_bounds(frame.width, frame.height)
+	if !inner.valid() {
+		return 0, false
+	}
+
+	stride := frame.width * 4
+	var hist [256]int
+	total := inner.w * inner.h
+	luma_buf := make([]byte, total)
+	for ry := 0; ry < inner.h; ry++ {
+		row_off := (inner.y + ry) * stride
+		dst_off := ry * inner.w
+		for rx := 0; rx < inner.w; rx++ {
+			off := row_off + (inner.x+rx)*4
+			lv := byte(quick_login_pixel_luma(frame.bgra[off], frame.bgra[off+1], frame.bgra[off+2]))
+			luma_buf[dst_off+rx] = lv
+			hist[lv]++
+		}
+	}
+	half := total / 2
+	acc := 0
+	median := 0
+	for v := 0; v < 256; v++ {
+		acc += hist[v]
+		if acc >= half {
+			median = v
+			break
+		}
+	}
+	threshold := median + 55
+	if threshold < 105 {
+		threshold = 105
+	}
+	if threshold > 220 {
+		threshold = 220
+	}
+
+	visited := make([]bool, total)
+	queue := make([]int, 0, 64)
+	type dot_blob struct {
+		cy float64
+	}
+	dots := make([]dot_blob, 0, 32)
+	for ry := 0; ry < inner.h; ry++ {
+		for rx := 0; rx < inner.w; rx++ {
+			idx := ry*inner.w + rx
+			if visited[idx] || int(luma_buf[idx]) < threshold {
+				continue
+			}
+			visited[idx] = true
+			queue = queue[:0]
+			queue = append(queue, idx)
+			min_x, max_x := rx, rx
+			min_y, max_y := ry, ry
+			area := 0
+			for head := 0; head < len(queue); head++ {
+				cur := queue[head]
+				cx := cur % inner.w
+				cy := cur / inner.w
+				area++
+				if cx < min_x {
+					min_x = cx
+				}
+				if cx > max_x {
+					max_x = cx
+				}
+				if cy < min_y {
+					min_y = cy
+				}
+				if cy > max_y {
+					max_y = cy
+				}
+				if cx > 0 {
+					n := cur - 1
+					if !visited[n] && int(luma_buf[n]) >= threshold {
+						visited[n] = true
+						queue = append(queue, n)
+					}
+				}
+				if cx+1 < inner.w {
+					n := cur + 1
+					if !visited[n] && int(luma_buf[n]) >= threshold {
+						visited[n] = true
+						queue = append(queue, n)
+					}
+				}
+				if cy > 0 {
+					n := cur - inner.w
+					if !visited[n] && int(luma_buf[n]) >= threshold {
+						visited[n] = true
+						queue = append(queue, n)
+					}
+				}
+				if cy+1 < inner.h {
+					n := cur + inner.w
+					if !visited[n] && int(luma_buf[n]) >= threshold {
+						visited[n] = true
+						queue = append(queue, n)
+					}
+				}
+			}
+
+			bw := max_x - min_x + 1
+			bh := max_y - min_y + 1
+			// 忽略孤立噪点
+			if area < 3 {
+				continue
+			}
+			// 忽略密码框闪烁竖线光标（窄而高）
+			if bw <= 2 && bh >= 8 {
+				continue
+			}
+			// 出现粘连或超大亮块（如占位文字或圆点融合），说明无法可靠逐个计数，回退非空判定
+			if bw > 18 || bh > 18 || area > 220 {
+				return 0, false
+			}
+			if bw >= 2 && bh >= 2 && max_int(bw, bh) <= min_int(bw, bh)*3 {
+				dots = append(dots, dot_blob{cy: float64(min_y+max_y) / 2.0})
+			}
+		}
+	}
+	if len(dots) == 0 {
+		return 0, false
+	}
+	// 检查圆点纵向中心是否大致处于同一水平基线（排除杂散伪影）
+	cys := make([]float64, len(dots))
+	for i, d := range dots {
+		cys[i] = d.cy
+	}
+	sort.Float64s(cys)
+	med_cy := cys[len(cys)/2]
+	aligned := 0
+	for _, d := range dots {
+		if math.Abs(d.cy-med_cy) <= 5.0 {
+			aligned++
+		}
+	}
+	if aligned == 0 {
+		return 0, false
+	}
+	return aligned, true
+}
+
+// account_ocr_matches 仅在内存中比对账号框 OCR 文本与已保存账号字节是否完全一致（绝不写入日志）。
+func account_ocr_matches(ocr_text string, account_bytes []byte) bool {
+	if len(account_bytes) == 0 {
+		return false
+	}
+	// 去除 OCR 文本中的空白与常见分隔符，仅保留有效字符做精确比对
+	var cleaned strings.Builder
+	cleaned.Grow(len(ocr_text))
+	for _, r := range ocr_text {
+		if r == ' ' || r == '\t' || r == '\r' || r == '\n' {
+			continue
+		}
+		cleaned.WriteRune(r)
+	}
+	got := cleaned.String()
+	if got == "" {
+		return false
+	}
+	if len(got) != len(account_bytes) {
+		return false
+	}
+	for i := 0; i < len(account_bytes); i++ {
+		a := got[i]
+		b := account_bytes[i]
+		if a >= 'A' && a <= 'Z' {
+			a += 'a' - 'A'
+		}
+		if b >= 'A' && b <= 'Z' {
+			b += 'a' - 'A'
+		}
+		if a != b {
+			return false
+		}
+	}
+	return true
+}
+
+// upscale_and_binarize_roi 对大区名等艺术字区域做 2 倍双线性放大与自适应二值化（白底黑字），提高 WinRT OCR 命中率。
+func upscale_and_binarize_roi(frame quick_login_frame, region quick_login_rect) (quick_login_frame, quick_login_rect) {
+	if !frame.valid() || !region.valid() {
+		return quick_login_frame{}, quick_login_rect{}
+	}
+	roi := region.clamp_to_bounds(frame.width, frame.height)
+	if roi.w < 8 || roi.h < 8 {
+		return quick_login_frame{}, quick_login_rect{}
+	}
+	src_stride := frame.width * 4
+	var hist [256]int
+	luma := make([]int, roi.w*roi.h)
+	for y := 0; y < roi.h; y++ {
+		row_off := (roi.y + y) * src_stride
+		for x := 0; x < roi.w; x++ {
+			off := row_off + (roi.x+x)*4
+			lv := quick_login_pixel_luma(frame.bgra[off], frame.bgra[off+1], frame.bgra[off+2])
+			luma[y*roi.w+x] = lv
+			hist[lv]++
+		}
+	}
+	total := roi.w * roi.h
+	acc := 0
+	median := 0
+	for v := 0; v < 256; v++ {
+		acc += hist[v]
+		if acc >= total/2 {
+			median = v
+			break
+		}
+	}
+	threshold := median + 45
+	if threshold < 120 {
+		threshold = 120
+	}
+	if threshold > 215 {
+		threshold = 215
+	}
+
+	out_w := roi.w * 2
+	out_h := roi.h * 2
+	out_bgra := make([]byte, out_w*out_h*4)
+	for oy := 0; oy < out_h; oy++ {
+		sy := float64(oy) * 0.5
+		y0 := int(sy)
+		y1 := y0 + 1
+		if y1 >= roi.h {
+			y1 = roi.h - 1
+		}
+		fy := sy - float64(y0)
+		for ox := 0; ox < out_w; ox++ {
+			sx := float64(ox) * 0.5
+			x0 := int(sx)
+			x1 := x0 + 1
+			if x1 >= roi.w {
+				x1 = roi.w - 1
+			}
+			fx := sx - float64(x0)
+
+			v00 := float64(luma[y0*roi.w+x0])
+			v10 := float64(luma[y0*roi.w+x1])
+			v01 := float64(luma[y1*roi.w+x0])
+			v11 := float64(luma[y1*roi.w+x1])
+			val := (v00*(1-fx)+v10*fx)*(1-fy) + (v01*(1-fx)+v11*fx)*fy
+
+			// 亮色艺术字转黑色前景，暗色背景转纯白背景，便于 WinRT OCR 识别
+			var c byte = 255
+			if int(math.Round(val)) >= threshold {
+				c = 0
+			}
+			off := (oy*out_w + ox) * 4
+			out_bgra[off] = c
+			out_bgra[off+1] = c
+			out_bgra[off+2] = c
+			out_bgra[off+3] = 255
+		}
+	}
+	return quick_login_frame{
+		width:          out_w,
+		height:         out_h,
+		bgra:           out_bgra,
+		capture_engine: frame.capture_engine,
+	}, quick_login_rect{x: 0, y: 0, w: out_w, h: out_h}
+}
+
 // detect_checkbox_checked 检测协议复选框内部是否已出现亮色勾选标记。
 func detect_checkbox_checked(frame quick_login_frame, box quick_login_rect) bool {
 	if !frame.valid() || !box.valid() {

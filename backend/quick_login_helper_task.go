@@ -14,9 +14,9 @@ import (
 )
 
 const (
-	// 提权助手协议版本：仅当管道协议、会话文件格式或命令行参数变化时递增。
+	// 提权助手协议版本：仅当管道协议、会话文件格式、任务策略或助手行为变化时递增。
 	// 主程序升级但协议版本不变时直接复用管理员目录中的已安装副本，无需再次 UAC。
-	quick_login_helper_protocol_version = 1
+	quick_login_helper_protocol_version = 2
 	// 计划任务名前缀（卸载时按此前缀批量清理全部用户的同名任务）。
 	ql_helper_task_name_prefix = "DeepLegendsQuickLoginHelper-"
 	// 管理员目录中助手副本相对 %ProgramFiles% 的固定根目录。
@@ -240,7 +240,7 @@ func build_quick_login_task_xml(user_sid, helper_copy_exe string) ([]byte, strin
 		`    </Principal>` + "\r\n" +
 		`  </Principals>` + "\r\n" +
 		`  <Settings>` + "\r\n" +
-		`    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>` + "\r\n" +
+		`    <MultipleInstancesPolicy>StopExisting</MultipleInstancesPolicy>` + "\r\n" +
 		`    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>` + "\r\n" +
 		`    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>` + "\r\n" +
 		`    <AllowHardTerminate>true</AllowHardTerminate>` + "\r\n" +
@@ -281,7 +281,7 @@ func encode_utf16le_with_bom(s string) []byte {
 	return out
 }
 
-// parsed_quick_login_task_xml 用于从 schtasks /Query /XML 输出中提取动作路径、参数和权限配置。
+// parsed_quick_login_task_xml 用于从 schtasks /Query /XML 输出中提取动作路径、参数、实例策略和权限配置。
 type parsed_quick_login_task_xml struct {
 	Principals struct {
 		Principal []struct {
@@ -290,6 +290,9 @@ type parsed_quick_login_task_xml struct {
 			RunLevel  string `xml:"RunLevel"`
 		} `xml:"Principal"`
 	} `xml:"Principals"`
+	Settings struct {
+		MultipleInstancesPolicy string `xml:"MultipleInstancesPolicy"`
+	} `xml:"Settings"`
 	Actions struct {
 		Exec []struct {
 			Command   string `xml:"Command"`
@@ -341,7 +344,8 @@ func same_executable_path(a, b string) bool {
 	return strings.EqualFold(na, nb)
 }
 
-// task_matches_helper_copy 判断已注册计划任务的动作路径是否精确指向当前协议版本的管理员目录副本。
+// task_matches_helper_copy 判断已注册计划任务的动作路径是否精确指向当前协议版本的管理员目录副本，
+// 且多实例策略已采用 StopExisting。
 func task_matches_helper_copy(xml_text, expected_helper_exe string) bool {
 	cmd, args, run_level, logon_type, ok := extract_task_xml_exec(xml_text)
 	if !ok {
@@ -358,6 +362,16 @@ func task_matches_helper_copy(xml_text, expected_helper_exe string) bool {
 	}
 	if logon_type != "" && !strings.EqualFold(logon_type, "InteractiveToken") {
 		return false
+	}
+	cleaned := strings.TrimSpace(xml_text)
+	cleaned = strings.Replace(cleaned, `encoding="UTF-16"`, `encoding="UTF-8"`, 1)
+	cleaned = strings.Replace(cleaned, `encoding="utf-16"`, `encoding="UTF-8"`, 1)
+	var parsed parsed_quick_login_task_xml
+	if err := xml.Unmarshal([]byte(cleaned), &parsed); err == nil {
+		policy := strings.TrimSpace(parsed.Settings.MultipleInstancesPolicy)
+		if policy != "" && !strings.EqualFold(policy, "StopExisting") {
+			return false
+		}
 	}
 	return true
 }
@@ -507,28 +521,126 @@ func read_and_consume_helper_session_file(session_path string, now time.Time) (q
 	return sess, nil
 }
 
+// quick_login_task_failure 携带计划任务失败阶段与脱敏错误类别，用于回退 runas 时写入诊断（绝不含路径与用户名）。
+type quick_login_task_failure struct {
+	stage    string
+	category string
+	err      error
+}
+
+func (e *quick_login_task_failure) Error() string {
+	if e == nil {
+		return ""
+	}
+	if e.err != nil {
+		return e.stage + ": " + e.err.Error()
+	}
+	return e.stage + ": " + e.category
+}
+
+func (e *quick_login_task_failure) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.err
+}
+
+func wrap_task_failure(stage string, err error) error {
+	if err == nil {
+		return nil
+	}
+	var existing *quick_login_task_failure
+	if errors.As(err, &existing) {
+		return err
+	}
+	return &quick_login_task_failure{
+		stage:    stage,
+		category: classify_task_error_category(err),
+		err:      err,
+	}
+}
+
+// classify_task_error_category 将底层错误归一为脱敏错误类别枚举，绝不透出包含用户名的路径或原始报错文本。
+func classify_task_error_category(err error) string {
+	if err == nil {
+		return "none"
+	}
+	if errors.Is(err, err_helper_untrusted_location) {
+		return ql_degrade_helper_untrusted_location
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "timeout"
+	}
+	if errors.Is(err, context.Canceled) {
+		return "cancelled"
+	}
+	lower := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(lower, "timed out") || strings.Contains(lower, "timeout"):
+		return "timeout"
+	case strings.Contains(lower, "access is denied") || strings.Contains(lower, "access denied") || strings.Contains(lower, "permission"):
+		return "access_denied"
+	case strings.Contains(lower, "not found") || strings.Contains(lower, "cannot find"):
+		return "not_found"
+	case strings.Contains(lower, "untrusted"):
+		return "untrusted"
+	case strings.Contains(lower, "pid") || strings.Contains(lower, "mismatch"):
+		return "peer_verify_failed"
+	case strings.Contains(lower, "pipe") || strings.Contains(lower, "eof") || strings.Contains(lower, "closed"):
+		return "pipe_error"
+	case strings.Contains(lower, "exit status") || strings.Contains(lower, "exited with code"):
+		return "exec_failed"
+	default:
+		return "unknown"
+	}
+}
+
+// is_schtasks_query_running 解析 schtasks /Query /FO CSV /NH 输出，判断计划任务是否处于运行中。
+func is_schtasks_query_running(output string) bool {
+	lower := strings.ToLower(output)
+	return strings.Contains(lower, "running") || strings.Contains(output, "正在运行")
+}
+
 // run_helper_with_task_fallback 按 D4 安全加固策略启动提权助手：
-// 1. 优先确保计划任务存在且指向当前协议版本的管理员目录副本，随后经计划任务免 UAC 启动；
-// 2. 若安装副本/注册任务时用户拒绝 UAC（1223），直接静默取消不再重复弹框；
-// 3. 若计划任务安装失败、启动失败、助手回报 helper_untrusted_location 或未能连入管道，自动退回 runas 方案。
+//  1. 优先确保计划任务存在且指向当前协议版本的管理员目录副本，随后经计划任务免 UAC 启动；
+//  2. 若安装副本/注册任务时用户拒绝 UAC（1223），直接静默取消不再重复弹框；
+//  3. 若计划任务安装失败、启动失败、助手回报 helper_untrusted_location 或未能连入管道，自动退回 runas 方案，
+//     并通过可选回调报告 task 失败的阶段与脱敏错误类别（不含路径中的用户名）。
 func run_helper_with_task_fallback(
 	ctx context.Context,
 	backend quick_login_task_backend,
 	run_via_task func(ctx context.Context, task_name string) (quick_login_status, error),
 	run_via_runas func(ctx context.Context) (cancelled bool, final_status quick_login_status, err error),
+	on_task_fallback ...func(stage, category string),
 ) (launch_mode string, cancelled bool, final_status quick_login_status, err error) {
+	notify_fallback := func(stage, category string) {
+		for _, fn := range on_task_fallback {
+			if fn != nil {
+				fn(stage, category)
+			}
+		}
+	}
+
 	if backend != nil && run_via_task != nil {
 		task_name, _, reg_cancelled, ensure_err := ensure_quick_login_helper_task(ctx, backend)
 		if reg_cancelled {
 			return ql_helper_launch_task, true, quick_login_status{}, nil
 		}
-		if ensure_err == nil && task_name != "" {
+		if ensure_err != nil {
+			notify_fallback("ensure_task", classify_task_error_category(ensure_err))
+		} else if task_name != "" {
 			st, task_err := run_via_task(ctx, task_name)
 			if task_err == nil {
 				return ql_helper_launch_task, false, st, nil
 			}
 			if ctx.Err() != nil {
 				return ql_helper_launch_task, false, st, ctx.Err()
+			}
+			var tf *quick_login_task_failure
+			if errors.As(task_err, &tf) {
+				notify_fallback(tf.stage, tf.category)
+			} else {
+				notify_fallback("run_task", classify_task_error_category(task_err))
 			}
 		}
 	}

@@ -74,28 +74,34 @@ type quick_login_helper_capable interface {
 
 // quick_login_helper_timeouts_wire 为通过命名管道传递给助手的超时配置（毫秒）。
 type quick_login_helper_timeouts_wire struct {
-	PollIntervalMs        int64 `json:"poll_interval_ms,omitempty"`
-	ActionSettleMs        int64 `json:"action_settle_ms,omitempty"`
-	PasswordVerifyWaitMs  int64 `json:"password_verify_wait_ms,omitempty"`
-	LaunchWindowTimeoutMs int64 `json:"launch_window_timeout_ms,omitempty"`
-	LauncherAppearGraceMs int64 `json:"launcher_appear_grace_ms,omitempty"`
-	StepTimeoutMs         int64 `json:"step_timeout_ms,omitempty"`
-	PCQQTimeoutMs         int64 `json:"pc_qq_timeout_ms,omitempty"`
-	PauseTimeoutMs        int64 `json:"pause_timeout_ms,omitempty"`
-	LeagueWaitTimeoutMs   int64 `json:"league_wait_timeout_ms,omitempty"`
+	PollIntervalMs          int64 `json:"poll_interval_ms,omitempty"`
+	ActionSettleMs          int64 `json:"action_settle_ms,omitempty"`
+	PasswordVerifyWaitMs    int64 `json:"password_verify_wait_ms,omitempty"`
+	LaunchWindowTimeoutMs   int64 `json:"launch_window_timeout_ms,omitempty"`
+	LauncherAppearGraceMs   int64 `json:"launcher_appear_grace_ms,omitempty"`
+	StepTimeoutMs           int64 `json:"step_timeout_ms,omitempty"`
+	PCQQTimeoutMs           int64 `json:"pc_qq_timeout_ms,omitempty"`
+	PauseTimeoutMs          int64 `json:"pause_timeout_ms,omitempty"`
+	LeagueWaitTimeoutMs     int64 `json:"league_wait_timeout_ms,omitempty"`
+	FocusRetryTimeoutMs     int64 `json:"focus_retry_timeout_ms,omitempty"`
+	FocusStableIntervalMs   int64 `json:"focus_stable_interval_ms,omitempty"`
+	ServerNameReadTimeoutMs int64 `json:"server_name_read_timeout_ms,omitempty"`
 }
 
 func encode_helper_timeouts(t quick_login_timeouts) *quick_login_helper_timeouts_wire {
 	return &quick_login_helper_timeouts_wire{
-		PollIntervalMs:        t.poll_interval.Milliseconds(),
-		ActionSettleMs:        t.action_settle.Milliseconds(),
-		PasswordVerifyWaitMs:  t.password_verify_wait.Milliseconds(),
-		LaunchWindowTimeoutMs: t.launch_window_timeout.Milliseconds(),
-		LauncherAppearGraceMs: t.launcher_appear_grace.Milliseconds(),
-		StepTimeoutMs:         t.step_timeout.Milliseconds(),
-		PCQQTimeoutMs:         t.pc_qq_timeout.Milliseconds(),
-		PauseTimeoutMs:        t.pause_timeout.Milliseconds(),
-		LeagueWaitTimeoutMs:   t.league_wait_timeout.Milliseconds(),
+		PollIntervalMs:          t.poll_interval.Milliseconds(),
+		ActionSettleMs:          t.action_settle.Milliseconds(),
+		PasswordVerifyWaitMs:    t.password_verify_wait.Milliseconds(),
+		LaunchWindowTimeoutMs:   t.launch_window_timeout.Milliseconds(),
+		LauncherAppearGraceMs:   t.launcher_appear_grace.Milliseconds(),
+		StepTimeoutMs:           t.step_timeout.Milliseconds(),
+		PCQQTimeoutMs:           t.pc_qq_timeout.Milliseconds(),
+		PauseTimeoutMs:          t.pause_timeout.Milliseconds(),
+		LeagueWaitTimeoutMs:     t.league_wait_timeout.Milliseconds(),
+		FocusRetryTimeoutMs:     t.focus_retry_timeout.Milliseconds(),
+		FocusStableIntervalMs:   t.focus_stable_interval.Milliseconds(),
+		ServerNameReadTimeoutMs: t.server_name_read_timeout.Milliseconds(),
 	}
 }
 
@@ -130,6 +136,15 @@ func decode_helper_timeouts(w *quick_login_helper_timeouts_wire) quick_login_tim
 	}
 	if w.LeagueWaitTimeoutMs > 0 {
 		out.league_wait_timeout = time.Duration(w.LeagueWaitTimeoutMs) * time.Millisecond
+	}
+	if w.FocusRetryTimeoutMs > 0 {
+		out.focus_retry_timeout = time.Duration(w.FocusRetryTimeoutMs) * time.Millisecond
+	}
+	if w.FocusStableIntervalMs > 0 {
+		out.focus_stable_interval = time.Duration(w.FocusStableIntervalMs) * time.Millisecond
+	}
+	if w.ServerNameReadTimeoutMs > 0 {
+		out.server_name_read_timeout = time.Duration(w.ServerNameReadTimeoutMs) * time.Millisecond
 	}
 	return out
 }
@@ -282,7 +297,7 @@ func (r *pipe_quick_login_reporter) report_diag(ev map[string]any) {
 	})
 }
 
-// helper_refresh_platform_wrapper 在助手端包装平台实例，将 notify_refresh 转发给主程序。
+// helper_refresh_platform_wrapper 在助手端包装平台实例，转发 notify_refresh 及可选的焦点探测与分方式键入能力。
 type helper_refresh_platform_wrapper struct {
 	quick_login_platform
 	on_refresh func()
@@ -295,6 +310,23 @@ func (w *helper_refresh_platform_wrapper) notify_refresh() {
 	if w.quick_login_platform != nil {
 		w.quick_login_platform.notify_refresh()
 	}
+}
+
+func (w *helper_refresh_platform_wrapper) is_tcls_foreground(win quick_login_window_info) (bool, bool, string) {
+	if ins, ok := w.quick_login_platform.(quick_login_focus_inspector); ok {
+		return ins.is_tcls_foreground(win)
+	}
+	return w.quick_login_platform != nil && w.quick_login_platform.focus_tcls_window(win.hwnd), false, ""
+}
+
+func (w *helper_refresh_platform_wrapper) type_text_with_method(ctx context.Context, win quick_login_window_info, method quick_login_input_method, text []byte, is_secret bool) error {
+	if tp, ok := w.quick_login_platform.(quick_login_typed_input_platform); ok {
+		return tp.type_text_with_method(ctx, win, method, text, is_secret)
+	}
+	if w.quick_login_platform == nil {
+		return errors.New("platform unavailable")
+	}
+	return w.quick_login_platform.type_text_bytes(ctx, win, text, is_secret)
 }
 
 // reject_quick_login_helper_session 在助手自检失败（例如自身目录可被非管理员写入）时，
@@ -334,7 +366,23 @@ func run_quick_login_helper_session(
 		return err
 	}
 
+	// 若父进程在握手后失联未发送 start，5 秒内主动关闭管道避免助手进程僵死。
+	start_received := make(chan struct{})
+	go func() {
+		defer recoverPanic("quick_login_helper.start_handshake_timeout")
+		timer := time.NewTimer(5 * time.Second)
+		defer timer.Stop()
+		select {
+		case <-start_received:
+		case <-ctx.Done():
+			_ = conn.Close()
+		case <-timer.C:
+			_ = conn.Close()
+		}
+	}()
+
 	start_msg, err := read_quick_login_pipe_msg(br)
+	close(start_received)
 	if err != nil {
 		return err
 	}

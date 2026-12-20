@@ -130,6 +130,12 @@ func make_full_login_fake_platform(elevated bool) *fake_quick_login_platform {
 				return "QQ登录", []quick_login_ocr_word{{text: "QQ登录", rect: quick_login_rect{x: 1100, y: 330, w: 90, h: 30}}}, nil
 			}
 		case 2:
+			if region.x > 800 && region.h <= 60 {
+				p.mu.Lock()
+				acct := p.typed_account
+				p.mu.Unlock()
+				return acct, nil, nil
+			}
 			if region.x > 800 && region.y < 400 {
 				return "QQ帐号 QQ密码 进入游戏", []quick_login_ocr_word{
 					{text: "QQ帐号", rect: quick_login_rect{x: 1050, y: 290, w: 70, h: 20}},
@@ -148,11 +154,11 @@ func make_full_login_fake_platform(elevated bool) *fake_quick_login_platform {
 		}
 		return "", nil, nil
 	}
-	p.on_type = func(_ context.Context, fp *fake_quick_login_platform, _ []byte, is_secret bool) error {
+	p.on_type = func(_ context.Context, fp *fake_quick_login_platform, text []byte, is_secret bool) error {
 		if is_secret {
 			fp.mu.Lock()
 			pwd_box := tcls_roi_password_box.to_client_rect(1280, 800)
-			paint_password_dots(&fp.frame, pwd_box, 8)
+			paint_password_dots(&fp.frame, pwd_box, len(text))
 			fp.mu.Unlock()
 		}
 		return nil
