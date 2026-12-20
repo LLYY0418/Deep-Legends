@@ -3324,3 +3324,38 @@ func Test_QuickLogin_r2_dot_count_mismatch_never_submits(t *testing.T) {
 		t.Fatalf("圆点数不等于密码长度时绝不允许提交: paused=%v login_clicked=%v", saw_paused.Load(), login_clicked.Load())
 	}
 }
+
+// 掩码圆点残留（粘连、靠右边界）即使 OCR 返回空串也必须判为有残留；边框与工字形指针不得误判。
+func Test_QuickLogin_r3_password_residue_evidence(t *testing.T) {
+	box := quick_login_rect{x: 1045, y: 369, w: 201, h: 30}
+	inner := compute_input_box_inner_rect(1282, 768, box)
+	if inner.x-box.x > 12 {
+		t.Fatalf("左内缩 %d 会裁掉首个圆点", inner.x-box.x)
+	}
+	mid := inner.y + inner.h/2
+	cases := []struct {
+		name    string
+		rects   []quick_login_rect
+		residue bool
+	}{
+		{"空框", nil, false},
+		{"单个圆点", []quick_login_rect{{x: box.x + 16, y: mid - 3, w: 7, h: 7}}, true},
+		{"粘连圆点", []quick_login_rect{{x: box.x + 16, y: mid - 3, w: 60, h: 7}}, true},
+		{"圆点贴右边界", []quick_login_rect{{x: inner.x + inner.w - 7, y: mid - 3, w: 7, h: 7}}, true},
+		{"亮边框线", []quick_login_rect{{x: box.x, y: inner.y, w: box.w, h: 2}}, false},
+		{"工字形指针", []quick_login_rect{
+			{x: 1140, y: inner.y, w: 13, h: 1}, {x: 1145, y: inner.y, w: 3, h: inner.h},
+			{x: 1140, y: inner.y + inner.h - 1, w: 13, h: 1}}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			frame := make_solid_frame(1282, 768, 20, 20, 20)
+			for _, r := range tc.rects {
+				paint_rect_frame(&frame, r, 220, 220, 220)
+			}
+			if got := analyze_input_box_blobs(frame, box); !got.valid || got.has_residue_blob != tc.residue {
+				t.Fatalf("残留判定应为 %v，实际 %+v", tc.residue, got)
+			}
+		})
+	}
+}

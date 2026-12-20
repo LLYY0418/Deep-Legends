@@ -236,10 +236,8 @@ func compute_input_box_inner_rect(frame_w, frame_h int, box quick_login_rect) qu
 	if clamped.w < 16 || clamped.h < 8 {
 		return quick_login_rect{}
 	}
-	inset_x := clamped.w / 12
-	if inset_x < 6 {
-		inset_x = 6
-	}
+	// 左内缩过大会裁掉首个密码圆点，使圆点数恒少 1。
+	inset_x := max_int(4, min_int(10, clamped.w/25))
 	inset_y := clamped.h / 4
 	if inset_y < 4 {
 		inset_y = 4
@@ -297,6 +295,8 @@ func verify_password_box_non_empty(before, after quick_login_box_ink) bool {
 
 // quick_login_box_blobs 记录输入框内部连通域分析结果（已过滤闪烁竖线光标与单点噪点）。
 type quick_login_box_blobs struct {
+	// has_residue_blob 只要有疑似圆点或实心大块即为真，不受圆点计数是否可靠影响。
+	has_residue_blob        bool
 	valid                   bool
 	dot_count               int
 	dots_reliable           bool
@@ -369,6 +369,7 @@ func analyze_input_box_blobs(frame quick_login_frame, box quick_login_rect) quic
 	dots := make([]dot_blob, 0, 32)
 	non_caret_bright := 0
 	has_oversized_blob := false
+	has_solid_oversized := false
 
 	for ry := 0; ry < inner.h; ry++ {
 		for rx := 0; rx < inner.w; rx++ {
@@ -439,10 +440,18 @@ func analyze_input_box_blobs(frame quick_login_frame, box quick_login_rect) quic
 			if bw <= caret_max_w && bh >= caret_min_h {
 				continue
 			}
+			// 截图可能带上工字形鼠标指针：高度占大半、填充率低，既不是圆点也不是残留。
+			if bw <= inner.h && bh*4 >= inner.h*3 && area*2 < bw*bh {
+				continue
+			}
 			non_caret_bright += area
 			// 出现粘连或超大亮块（如文字或圆点融合），标记圆点计数不可靠但保留非空像素数
 			if bw > 18 || bh > 18 || area > 220 {
 				has_oversized_blob = true
+				// 细线或低填充率的框线是输入框边框；实心大块才是粘连圆点或文字。
+				if min_int(bw, bh) > 2 && area*4 >= bw*bh {
+					has_solid_oversized = true
+				}
 				continue
 			}
 			if bw >= 2 && bh >= 2 && max_int(bw, bh) <= min_int(bw, bh)*3 {
@@ -459,6 +468,7 @@ func analyze_input_box_blobs(frame quick_login_frame, box quick_login_rect) quic
 		non_caret_bright_pixels: non_caret_bright,
 		total_pixels:            total,
 		bg_median_luma:          median,
+		has_residue_blob:        len(dots) > 0 || has_solid_oversized,
 	}
 	if has_oversized_blob || len(dots) == 0 {
 		return res

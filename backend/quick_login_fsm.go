@@ -908,7 +908,7 @@ func (f *quick_login_fsm) clear_with_method(win quick_login_window_info, method 
 
 // ensure_input_box_cleared_with_fallback 逐级尝试清空方式（scancode → vk_scancode → wm_key），
 // 每次清空后按证据复核是否为空：
-//   - 密码框：检测到圆点（dot_count>=1）→ 非空；无圆点且 OCR 成功返回空或占位文字 → 空（亮边框、占位字、光标不单独判非空）；
+//   - 密码框：读到占位文字 → 空；OCR 为空且无疑似圆点/实心大块 → 空（亮边框、光标不单独判非空）；其余非空；
 //   - 账号框：OCR 成功且为空或占位文字 → 空；OCR 读到非占位字母/数字 → 非空；
 //   - OCR 调用失败（ocr_err != nil）：严禁把失败当作空，改用加大内缩后的像素检查（非光标亮像素 < 10 才判空）；
 //   - 所有清法试完仍无法确认为空：写入脱敏 clear_failed 诊断并立即中止，绝不继续键入或提交。
@@ -935,18 +935,14 @@ func (f *quick_login_fsm) ensure_input_box_cleared_with_fallback(
 		}
 		ocr_text, _, ocr_err := f.platform.ocr_region(ctx, frame, box)
 		if !is_account {
-			// 密码框：只要检测到至少 1 个圆点即明确非空
-			if blobs.dot_count >= 1 {
-				return false, ink, true
-			}
-			// 无圆点且 OCR 调用成功：为空或命中占位文字即判为空，亮边框/占位字/光标不单独判非空；
-			// 同时将基线亮像素归零，避免占位文字消失后圆点总像素少于占位文字导致前后增量误判。
 			if ocr_err == nil {
-				if strings.TrimSpace(ocr_text) == "" || is_input_placeholder_ocr(ocr_text) {
+				// 明确读到占位文字即为空；占位文字键入后会消失，故基线亮像素归零。
+				if strings.TrimSpace(ocr_text) != "" && is_input_placeholder_ocr(ocr_text) {
 					ink.bright_pixels = 0
 					return true, ink, true
 				}
-				return false, ink, true
+				// OCR 常把掩码圆点读成空串：有疑似圆点或实心大块一律视为残留，仅余边框时才判空。
+				return strings.TrimSpace(ocr_text) == "" && !blobs.has_residue_blob, ink, true
 			}
 			// OCR 调用失败：绝不当作空，使用加大内缩的非光标亮像素判定
 			return blobs.non_caret_bright_pixels < 10, ink, true

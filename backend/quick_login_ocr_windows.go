@@ -311,7 +311,10 @@ func recognize_bgra_words_with_winrt(ctx context.Context, stop_ch <-chan struct{
 	full_text := ""
 	hr = ocr_result.call(8, uintptr(unsafe.Pointer(&text_hstr)))
 	runtime.KeepAlive(&text_hstr)
-	if !winrtFailed(hr) && text_hstr != 0 {
+	if winrtFailed(hr) {
+		return "", nil, errors.New("OcrResult get_Text failed")
+	}
+	if text_hstr != 0 {
 		full_text = strings.TrimSpace(winrtHStringToGo(text_hstr))
 		winrtDeleteHString(text_hstr)
 	}
