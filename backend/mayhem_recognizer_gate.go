@@ -1676,6 +1676,11 @@ func classifyMayhemAbsence(
 	if res.BorderAvail > 0 {
 		borderCoveredRatio = float64(res.BorderCoveredByDialog) / float64(res.BorderAvail)
 	}
+	// 亮背景会剔除低对比参考块，使有效块只剩 2–3 个：此时要求跨卡全中且弹窗证据齐全，才认定卡片仍在弹窗旁。
+	if res.BorderAvail >= 2 && res.BorderAvail < 4 && res.BorderHits == res.BorderAvail && hitSlots >= 2 &&
+		res.HasDialogLine && res.DarkFlatRatio >= 0.35 {
+		hasBorderEvidence = true
+	}
 	// 残余外框成立且（非选完纯黑空框 或 存在弹窗直线证据）→ cardsVisible。
 	if hasBorderEvidence && (emptyBlackSlots < 2 || res.HasDialogLine) {
 		res.Class = MayhemAbsenceCardsVisible
@@ -1695,7 +1700,7 @@ func classifyMayhemAbsence(
 	}
 
 	// 4. 弱证据过渡态（最多保持约 400ms 后按卡片消失处理）；残余边框需至少跨 2 张卡或含侧框，避免单卡特效误触发。
-	if (res.BorderHits == 2 && hitSlots >= 2) || (res.DarkFlatRatio >= 0.35 && res.DialogLineSpan >= 0.10 && (res.BorderAvail == 0 || borderCoveredRatio >= 0.35)) {
+	if (res.BorderHits >= 2 && hitSlots >= 2) || (res.DarkFlatRatio >= 0.35 && res.DialogLineSpan >= 0.10 && (res.BorderAvail == 0 || borderCoveredRatio >= 0.35)) {
 		res.Class = MayhemAbsenceUncertain
 		return res
 	}

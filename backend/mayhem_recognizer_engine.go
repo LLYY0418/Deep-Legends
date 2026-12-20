@@ -34,27 +34,27 @@ func (p MayhemRecognizerPhase) String() string {
 
 // MayhemEngineConfig 集中配置状态机防抖、帧差阈值与自我保护参数。
 type MayhemEngineConfig struct {
-	AppearConfirmFrames         int              // 连续命中门禁确认面板出现的帧数（默认 2）
-	DisappearConfirmFrames      int              // 连续未命中门禁确认面板消失的帧数（默认 2）
-	RerollStableFrames          int              // 刷新后动画停稳需连续满足稳态的帧数（默认 2）
-	RerollIconMAD               float64          // 单槽触发刷新清空的图标区帧差门槛
-	RerollTitleMAD              float64          // 单槽触发刷新清空的标题区帧差门槛（无 Tooltip 时）
-	RerollTitleHamming          int              // 单槽触发刷新清空的标题指纹汉明距离门槛
-	StableIconMAD               float64          // 判定图标已停稳的最大帧差
-	StableTitleMAD              float64          // 判定标题已停稳的最大帧差
-	IdlePollInterval            time.Duration    // 等待期建议采样间隔（300ms）
-	ActivePollInterval          time.Duration    // 选卡期建议采样间隔（80ms）
-	SlowFrameBudgetMs           float64          // 单帧识别耗时触发自保护降频的门槛（50ms）
-	SlowFrameConsecutive        int              // 连续超预算帧数触发降频
-	BlackFramePauseCount        int              // 连续黑屏帧数进入低频保护（启用分级时为一档阈值，如 15 帧）
-	BlackFrameMildPauseInterval time.Duration    // R329 T59：黑屏一档保护采样间隔（如 400ms，0 表示不分级直接 1000ms）
-	BlackFrameHeavyPauseCount   int              // R329 T59：黑屏二档保护（1000ms）连续黑屏帧数阈值（如 30 帧）
-	MinGameTimeSec              float64          // 2999 辅助门控：避开开局过场动画（1.0s）
-	UnknownRetryInterval        time.Duration    // 非遮挡 unknown 槽自动重试间隔（默认 250ms）
-	UnknownMaxRetries           int              // 非遮挡 unknown 槽自动重试次数上限（默认 5）
-	LoadingMaxDuration          time.Duration    // 单槽处于 loading 状态的最大允许时长（默认 1500ms），超时强制落地
-	StrongSignalFastEnter       bool             // 强信号（门禁全中且识别/恢复明确）允许 Idle 首帧直接进入 Active
-	SuspendedIdlePollInterval   time.Duration    // 刚收起挂起后的短窗（20s）Idle 顶带快检间隔（0 表示沿用 IdlePollInterval）
+	AppearConfirmFrames           int              // 连续命中门禁确认面板出现的帧数（默认 2）
+	DisappearConfirmFrames        int              // 连续未命中门禁确认面板消失的帧数（默认 2）
+	RerollStableFrames            int              // 刷新后动画停稳需连续满足稳态的帧数（默认 2）
+	RerollIconMAD                 float64          // 单槽触发刷新清空的图标区帧差门槛
+	RerollTitleMAD                float64          // 单槽触发刷新清空的标题区帧差门槛（无 Tooltip 时）
+	RerollTitleHamming            int              // 单槽触发刷新清空的标题指纹汉明距离门槛
+	StableIconMAD                 float64          // 判定图标已停稳的最大帧差
+	StableTitleMAD                float64          // 判定标题已停稳的最大帧差
+	IdlePollInterval              time.Duration    // 等待期建议采样间隔（300ms）
+	ActivePollInterval            time.Duration    // 选卡期建议采样间隔（80ms）
+	SlowFrameBudgetMs             float64          // 单帧识别耗时触发自保护降频的门槛（50ms）
+	SlowFrameConsecutive          int              // 连续超预算帧数触发降频
+	BlackFramePauseCount          int              // 连续黑屏帧数进入低频保护（启用分级时为一档阈值，如 15 帧）
+	BlackFrameMildPauseInterval   time.Duration    // R329 T59：黑屏一档保护采样间隔（如 400ms，0 表示不分级直接 1000ms）
+	BlackFrameHeavyPauseCount     int              // R329 T59：黑屏二档保护（1000ms）连续黑屏帧数阈值（如 30 帧）
+	MinGameTimeSec                float64          // 2999 辅助门控：避开开局过场动画（1.0s）
+	UnknownRetryInterval          time.Duration    // 非遮挡 unknown 槽自动重试间隔（默认 250ms）
+	UnknownMaxRetries             int              // 非遮挡 unknown 槽自动重试次数上限（默认 5）
+	LoadingMaxDuration            time.Duration    // 单槽处于 loading 状态的最大允许时长（默认 1500ms），超时强制落地
+	StrongSignalFastEnter         bool             // 强信号（门禁全中且识别/恢复明确）允许 Idle 首帧直接进入 Active
+	SuspendedIdlePollInterval     time.Duration    // 刚收起挂起后的短窗（20s）Idle 顶带快检间隔（0 表示沿用 IdlePollInterval）
 	DialogCoverMaxHoldMs          int              // R332 T18：弹窗全盖且无残余边框时的最长保持时间（默认 60000ms）
 	AbsenceUncertainMaxHoldMs     int              // R332 T18：缺席/遮挡证据都弱时的最长保持时间（默认 400ms）
 	CardsVisibleNoDialogMaxHoldMs int              // R332 T18 返工 2：无弹窗证据的 cardsVisible 且门禁不通过时的兜底最长保持时间（默认 1500ms）

@@ -1463,3 +1463,45 @@ func TestR332T18Rework2RoundAdvanceSkipsRefWhenTooltipBlocked(t *testing.T) {
 			validAfterClear, atAfterClear)
 	}
 }
+
+// TestR332T18SparseReferenceOnBrightBackground 验证亮背景把有效外框参考块削到 2–3 个时：
+// 开设置仍判 cardsVisible；卡片消失（无弹窗）或只剩地图时仍判 cardsGone。
+func TestR332T18SparseReferenceOnBrightBackground(t *testing.T) {
+	sparse := func(ref MayhemAbsenceReference, keep int) MayhemAbsenceReference {
+		seen := map[int]bool{}
+		kept := 0
+		for i := 0; i < ref.Count; i++ {
+			p := &ref.Patches[i]
+			if p.valid && p.refOutDelta >= 25 && kept < keep && (!seen[p.slot] || len(seen) >= 2) {
+				seen[p.slot] = true
+				kept++
+				continue
+			}
+			p.valid = false
+		}
+		if kept != keep || len(seen) < 2 {
+			t.Fatalf("无法构造 %d 块跨卡参考：kept=%d slots=%d", keep, kept, len(seen))
+		}
+		return ref
+	}
+
+	goodView, gr := loadR332FixtureView(t, "kuaibu_gold.jpg")
+	settingsView, _ := loadR332FixtureView(t, "settings_occluded.jpg")
+	good := EvaluateMayhemGate(goodView, gr, 1.0, nil, nil)
+	r328Views, gr328 := loadR328FramesByName(t)
+	v0 := r328Views["v1-00000ms.jpg"]
+	g328 := EvaluateMayhemGate(v0, gr328, 1.0, nil, nil)
+
+	for _, keep := range []int{2, 3} {
+		ref := sparse(CaptureMayhemAbsenceReference(goodView, good.Layout), keep)
+		if got := classifyMayhemAbsence(settingsView, good.Layout, &ref); got.Class != MayhemAbsenceCardsVisible {
+			t.Errorf("keep=%d 开设置应保持显示，got %+v", keep, got)
+		}
+		refMap := sparse(CaptureMayhemAbsenceReference(v0, g328.Layout), keep)
+		for _, name := range []string{"v1-00600ms.jpg", "v1-00900ms.jpg"} {
+			if got := classifyMayhemAbsence(r328Views[name], g328.Layout, &refMap); got.Class != MayhemAbsenceCardsGone {
+				t.Errorf("keep=%d %s 应判消失，got %+v", keep, name, got)
+			}
+		}
+	}
+}
