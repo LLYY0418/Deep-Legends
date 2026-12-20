@@ -21,7 +21,7 @@ async function withBrowser(run,{assetFixture}={}){
  server=http.createServer((req,res)=>{const url=new URL(req.url,'http://fixture'),name=url.pathname;
   if(name==='/__r290/release-settings-css'&&process.env.R290_DELAY_SETTINGS_CSS==='1'){settingsCSSReleased=true;releaseSettingsCSS?.();res.writeHead(204);res.end();return;}
   if(process.env.R284_STRICT_CSP==='1')res.setHeader('Content-Security-Policy',"default-src 'self'; img-src 'self'; style-src 'self'; script-src 'self'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'");
-  if(name==='/api/announcements'){res.writeHead(200,{'Content-Type':'application/json'});const notices=JSON.parse(fs.readFileSync(path.join(root,'backend/announcements/announcements.json')));notices[0].revision=noticeRevision;notices.forEach(n=>n.popup=false);res.end(JSON.stringify({announcements:notices,source:'bundled'}));return}
+  if(name==='/api/announcements'){res.writeHead(200,{'Content-Type':'application/json'});const notices=require('./lib/announcement-fixture.cjs')(noticeRevision,false);res.end(JSON.stringify({announcements:notices,source:'bundled'}));return}
   if(name==='/api/gameplay/phase'){res.writeHead(200,{'Content-Type':'application/json'});res.end(JSON.stringify({phase:'None'}));return}
   if(name==='/api/events'){res.writeHead(200,{'Content-Type':'text/event-stream'});res.write('event: heartbeat\ndata: {}\n\n');const timer=setInterval(()=>res.write('event: heartbeat\ndata: {}\n\n'),2000);req.on('close',()=>clearInterval(timer));return}
   if(name==='/api/license/status'){res.writeHead(200,{'Content-Type':'application/json'});res.end(JSON.stringify({state:'ACTIVE',generation:1,message:''}));return}
