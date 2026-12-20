@@ -6914,7 +6914,12 @@
         if (skillsEl) {
           const currentSkills = row.querySelector(".sg-skills");
           if (currentSkills) currentSkills.replaceWith(skillsEl);
-          else ensureFooter(row)?.append(skillsEl);
+          else {
+            const footer = ensureFooter(row);
+            const spells = footer?.querySelector("[data-card-spells]");
+            if (spells) spells.before(skillsEl);
+            else footer?.append(skillsEl);
+          }
           row.querySelector(".specialist-game-runes")?.classList.add("has-skills");
         }
       }

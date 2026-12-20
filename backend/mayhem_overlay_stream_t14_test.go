@@ -324,6 +324,10 @@ func TestT14PhaseLeaveHidesImmediatelyWithoutWaitingForProbeOrNetwork(t *testing
 			// 先显示并启动轮询，随后让下一次探测阻塞住
 			hub.publishChampSelectWithWindowProbe(1)
 			_ = sub.drain()
+			select { // 清掉首帧留下的通知信号
+			case <-sub.notify:
+			default:
+			}
 			blockProbe.Store(true)
 			hub.ensureWindowPoller()
 			select {
@@ -434,6 +438,7 @@ func TestT14ResumeForegroundUsesCacheWithoutSkeletonOrRefetch(t *testing.T) {
 		t.Fatalf("subscribe rejected")
 	}
 	defer hub.unsubscribe(sub)
+	hub.triggerSync(true) // 与 SSE 入口首个订阅者的行为一致
 
 	// 等待首次完整非骨架帧落地
 	deadline := time.Now().Add(2 * time.Second)
@@ -553,7 +558,7 @@ func TestT14WindowPollIntervalAdaptsToVisibility(t *testing.T) {
 	hub.subscribers[sub] = struct{}{}
 	hub.inChampSelect = true
 	hub.evalSeq = 1
-	hub.pollInterval = 120 * time.Millisecond
+	hub.pollInterval = 250 * time.Millisecond
 	hub.visiblePollInterval = 20 * time.Millisecond
 	hub.probeClientWindow = func() (MayhemClientWindow, bool) {
 		probeCount.Add(1)
@@ -567,20 +572,20 @@ func TestT14WindowPollIntervalAdaptsToVisibility(t *testing.T) {
 	hub.cache.flowSession = newR325T13MayhemFlow(941404)
 	hub.mu.Unlock()
 
-	// 先进入可见态并启动轮询，在 150ms 窗口内应有多次探测（20ms 间隔 ≈ 6-7 次）
+	// 先进入可见态并启动轮询，在 300ms 窗口内应有多次探测（Windows 时钟粒度下也有约 9 次）
 	hub.publishChampSelectWithWindowProbe(1)
 	_ = sub.drain()
 	probeCount.Store(0)
 	hub.ensureWindowPoller()
 	defer hub.hideAndStopChampSelect(true, false)
 
-	time.Sleep(150 * time.Millisecond)
+	time.Sleep(300 * time.Millisecond)
 	visibleProbes := probeCount.Load()
 	if visibleProbes < 4 {
-		t.Fatalf("expected frequent polling (~20ms) while overlay is visible, got only %d probes in 150ms", visibleProbes)
+		t.Fatalf("expected frequent polling (~20ms) while overlay is visible, got only %d probes in 300ms", visibleProbes)
 	}
 
-	// 切到其他窗口隐藏浮层 → 轮询立即切回 120ms 慢速，接下来 180ms 内应显著减少（1-2 次）
+	// 切到其他窗口隐藏浮层 → 轮询立即切回 250ms 慢速，接下来 300ms 内应显著减少（1-2 次）
 	winMu.Lock()
 	curWin.Foreground = false
 	curWin.ForegroundOwner = MayhemForegroundOwnerOther
@@ -588,10 +593,11 @@ func TestT14WindowPollIntervalAdaptsToVisibility(t *testing.T) {
 	hub.publishChampSelectWithWindowProbe(1)
 	_ = sub.drain()
 
+	time.Sleep(50 * time.Millisecond) // 让切换前残留的 tick 先走完
 	probeCount.Store(0)
-	time.Sleep(180 * time.Millisecond)
+	time.Sleep(300 * time.Millisecond)
 	hiddenProbes := probeCount.Load()
 	if hiddenProbes >= visibleProbes || hiddenProbes > 3 {
-		t.Fatalf("expected slower polling (~120ms) while overlay is hidden, got hidden=%d visible=%d", hiddenProbes, visibleProbes)
+		t.Fatalf("expected slower polling (~250ms) while overlay is hidden, got hidden=%d visible=%d", hiddenProbes, visibleProbes)
 	}
 }
