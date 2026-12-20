@@ -1,0 +1,38 @@
+[
+  {
+    "file": "fig4_hero_glow_silver.jpg",
+    "description": "图四：3张白银卡，前两张上方有英雄形象及主题光晕",
+    "gameW": 1280,
+    "gameH": 800,
+    "cropOriginX": 96,
+    "cropOriginY": 114,
+    "expectedCards": 3
+  },
+  {
+    "file": "fig5_settings_blocked.jpg",
+    "description": "图五：设置面板完全遮挡三张卡片标题区域",
+    "gameW": 1280,
+    "gameH": 800,
+    "cropOriginX": 96,
+    "cropOriginY": 114,
+    "expectedCards": 3
+  },
+  {
+    "file": "fig7_4cards_gold.jpg",
+    "description": "图七：4张黄金卡，无英雄形象，正常显示",
+    "gameW": 1280,
+    "gameH": 800,
+    "cropOriginX": 96,
+    "cropOriginY": 114,
+    "expectedCards": 4
+  },
+  {
+    "file": "fig8_hero_glow_partial.jpg",
+    "description": "图八：3张白银卡，中间槽上方有英雄形象及光晕",
+    "gameW": 1280,
+    "gameH": 800,
+    "cropOriginX": 96,
+    "cropOriginY": 114,
+    "expectedCards": 3
+  }
+]

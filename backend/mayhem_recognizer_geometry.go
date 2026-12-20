@@ -121,6 +121,12 @@ type MayhemCardSubRegions struct {
 	DarkBelowIconX1  float64
 	DarkBelowIconY0  float64
 	DarkBelowIconY1  float64
+	DarkLowLeftX0    float64 // 抗上部主题光晕：图标下方左右两侧安全暗带（位于 CaptureBand 内）
+	DarkLowLeftX1    float64
+	DarkLowRightX0   float64
+	DarkLowRightX1   float64
+	DarkLowY0        float64
+	DarkLowY1        float64
 	IconX0           float64
 	IconX1           float64
 	IconY0           float64
@@ -202,6 +208,12 @@ func DefaultMayhemGeometryTable() MayhemGeometryTable {
 			DarkBelowIconX1:  0.85,
 			DarkBelowIconY0:  0.375,
 			DarkBelowIconY1:  0.410,
+			DarkLowLeftX0:    0.08,
+			DarkLowLeftX1:    0.22,
+			DarkLowRightX0:   0.78,
+			DarkLowRightX1:   0.92,
+			DarkLowY0:        0.510,
+			DarkLowY1:        0.555,
 			IconX0:           0.2556,
 			IconX1:           0.7444,
 			IconY0:           0.0753,
@@ -240,18 +252,19 @@ func (t *MayhemGeometryTable) SelectProfile(w, h int) MayhemGeometryProfile {
 
 // MayhemCardLayout 描述单张卡片在游戏客户区局部物理坐标系中的各关键 ROI。
 type MayhemCardLayout struct {
-	Slot            int
-	CardRect        image.Rectangle
-	TopBorderRect   image.Rectangle
-	TopSegmentRects [3]image.Rectangle
-	AboveBgRect     image.Rectangle
-	DarkBandRects   [3]image.Rectangle // 左暗带、右暗带、图标下方暗带（全部在 Tooltip 之上）
-	BorderSampleTop image.Rectangle
-	BorderSampleL   image.Rectangle
-	BorderSampleR   image.Rectangle
-	IconRect        image.Rectangle
-	TitleRect       image.Rectangle
-	SubTagRect      image.Rectangle // 标题下方小标签 ROI（用于区分属性锻造器标签与海克斯分类标签）
+	Slot               int
+	CardRect           image.Rectangle
+	TopBorderRect      image.Rectangle
+	TopSegmentRects    [3]image.Rectangle
+	AboveBgRect        image.Rectangle
+	DarkBandRects      [3]image.Rectangle // 左暗带、右暗带、图标下方暗带（全部在 Tooltip 之上）
+	LowerDarkBandRects [2]image.Rectangle // 标题/副标签两侧下半区安全暗带（抗上部英雄形象光晕，仍在 CaptureBand 内）
+	BorderSampleTop    image.Rectangle
+	BorderSampleL      image.Rectangle
+	BorderSampleR      image.Rectangle
+	IconRect           image.Rectangle
+	TitleRect          image.Rectangle
+	SubTagRect         image.Rectangle // 标题下方小标签 ROI（用于区分属性锻造器标签与海克斯分类标签）
 }
 
 // MayhemPanelLayout 为某一槽数（3 或 4）下完整的选卡面板几何布局。
@@ -292,6 +305,15 @@ func ComputeMayhemLayout(gameRect MayhemRecognizerRect, cardCount int, dpiScale 
 		sub.SubTagX1 = 0.88
 		sub.SubTagY0 = 0.508
 		sub.SubTagY1 = 0.558
+	}
+	if sub.DarkLowY1 <= sub.DarkLowY0 || sub.DarkLowLeftX1 <= sub.DarkLowLeftX0 || sub.DarkLowRightX1 <= sub.DarkLowRightX0 {
+		// 兼容外部构造的自定义 MayhemGeometryTable 未显式填写下半区侧暗带参数的场景。
+		sub.DarkLowLeftX0 = 0.08
+		sub.DarkLowLeftX1 = 0.22
+		sub.DarkLowRightX0 = 0.78
+		sub.DarkLowRightX1 = 0.92
+		sub.DarkLowY0 = 0.510
+		sub.DarkLowY1 = 0.555
 	}
 
 	wRef := float64(gameRect.H) * 16.0 / 9.0
@@ -352,6 +374,10 @@ func ComputeMayhemLayout(gameRect MayhemRecognizerRect, cardCount int, dpiScale 
 				relRect(sub.DarkLeftX0, sub.DarkSideY0, sub.DarkLeftX1, sub.DarkSideY1),
 				relRect(sub.DarkRightX0, sub.DarkSideY0, sub.DarkRightX1, sub.DarkSideY1),
 				relRect(sub.DarkBelowIconX0, sub.DarkBelowIconY0, sub.DarkBelowIconX1, sub.DarkBelowIconY1),
+			},
+			LowerDarkBandRects: [2]image.Rectangle{
+				relRect(sub.DarkLowLeftX0, sub.DarkLowY0, sub.DarkLowLeftX1, sub.DarkLowY1),
+				relRect(sub.DarkLowRightX0, sub.DarkLowY0, sub.DarkLowRightX1, sub.DarkLowY1),
 			},
 			BorderSampleTop: relRect(0.12, sub.BorderBodyTopY0, 0.88, sub.BorderBodyTopY1),
 			BorderSampleL:   relRect(sub.BorderSideInset0, sub.BorderSideY0, sub.BorderSideInset1, sub.BorderSideY1),

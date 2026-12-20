@@ -78,14 +78,15 @@ const (
 //   - 卡组消失后再出现（softHidden）：只要任一已识别 ID 不在 deckIDs 里立刻判新一轮（round+1）；
 //     全部在 deckIDs 里则暂定当前轮以命中缓存，待全部槽到齐且排序集合与 deckIDs 完全相等时确认是同一轮。
 type mayhemInGameRoundTracker struct {
-	valid      bool
-	softHidden bool
-	gameIDHash string
-	championID int
-	cardCount  int
-	round      int
-	slotIDs    []int64
-	deckIDs    []int64
+	valid        bool
+	softHidden   bool
+	deckComplete bool
+	gameIDHash   string
+	championID   int
+	cardCount    int
+	round        int
+	slotIDs      []int64
+	deckIDs      []int64
 }
 
 // mayhemInGameRecommendInput 封装局内推荐纯函数的全部确定性输入（零隐式状态、零槽位顺序依赖）。
@@ -1237,13 +1238,44 @@ func countMayhemSlotChanges(prevSlots, curSlots []int64) (replacedValid int, cle
 	return replacedValid, clearedValid
 }
 
+// mayhemMaxRoundForLevel 按海斗等级（3/7/11/15 级各给一轮）返回显示轮次理论上限；等级未知（<=0）时返回 0 表示不限制。
+func mayhemMaxRoundForLevel(level int) int {
+	if level <= 0 {
+		return 0
+	}
+	switch {
+	case level < 7:
+		return 1
+	case level < 11:
+		return 2
+	case level < 15:
+		return 3
+	default:
+		return 4
+	}
+}
+
+// clampMayhemRoundByLevel 在英雄等级已知时对有效轮次施加理论上限，绝不抬高迟选轮次。
+func clampMayhemRoundByLevel(round, level int) int {
+	if round <= 0 {
+		return round
+	}
+	maxRound := mayhemMaxRoundForLevel(level)
+	if maxRound > 0 && round > maxRound {
+		return maxRound
+	}
+	return round
+}
+
 // resolveInGameEffectiveRoundLocked 按 D10 消失后集合比对与可见期兜底规则决定本帧有效轮次（不采用引擎 evRound 漂移值）：
-//  1. 本局首个卡组（或换局/换英雄重置后）：取引擎 evRound 并限制在 [1..4]，无值取 1；
-//  2. 卡数发生变化（3 <-> 4）：不受是否先收到消失事件或旧轮 deckIDs 是否为空影响，立刻判新一轮（cur.round + 1）；
-//  3. 卡组一直可见（!softHidden）：若同一事件中有 >=2 个原有效槽同时换成了不同的有效 ID（>=1000），
+//  1. 本局首个卡组（或换局/换英雄重置后）：取引擎 evRound 并限制在 [1..4]，无值取 1，再受英雄等级上限约束；
+//  2. R331 T13：未全部就绪的过渡帧不得推进显示轮次，避免旧缓存残留+新卡或分批识别连续 +1 虚增轮次；
+//  3. 卡数发生变化（3 <-> 4）：不受是否先收到消失事件或旧轮 deckIDs 是否为空影响，立刻判新一轮（cur.round + 1）；
+//  4. 卡组一直可见（!softHidden）：若同一事件中有 >=2 个原有效槽同时换成了不同的有效 ID（>=1000），
 //     一次重随只会换一张卡，按「消失后又出现新卡组」判为新一轮（cur.round + 1）；否则保持当前轮次不变；
-//  4. 卡组消失后再出现（softHidden）：若已识别 ID（ready 且 >=1000）里只要有一个不在当前轮 deckIDs 中，
-//     立刻判为新一轮（cur.round + 1）；若全部在 deckIDs 中（含空集/全 unknown），暂定为当前轮以命中缓存。
+//  5. 卡组消失后再出现（softHidden）：若已识别 ID（ready 且 >=1000）里只要有一个不在当前轮 deckIDs 中，
+//     立刻判为新一轮（cur.round + 1）；若全部在 deckIDs 中（含空集/全 unknown），暂定为当前轮以命中缓存；
+//  6. 所有返回轮次均受英雄等级理论上限约束（等级未知时不限制），追踪器保存限制后的值防止后续继续偏大。
 func (h *mayhemOverlayHub) resolveInGameEffectiveRoundLocked(
 	gameIDHash string,
 	championID int,
@@ -1251,30 +1283,48 @@ func (h *mayhemOverlayHub) resolveInGameEffectiveRoundLocked(
 	evRound int,
 	curSlotIDs []int64,
 	curSortedIDs []int64,
+	allSlotsReady bool,
+	hasLoading bool,
+	playerLevel int,
 ) int {
 	cur := &h.inGameCurrentRound
 	if !cur.valid || cur.round <= 0 || cur.gameIDHash != gameIDHash || cur.championID != championID {
-		return clampMayhemInitialRound(evRound)
+		return clampMayhemRoundByLevel(clampMayhemInitialRound(evRound), playerLevel)
+	}
+	// R331 T13：未全部就绪且引擎轮次未增加时，仍在加载中或当前轮尚未攒齐完整槽位都不得推进。
+	if !allSlotsReady && evRound <= cur.round && (hasLoading || !cur.deckComplete) {
+		return clampMayhemRoundByLevel(cur.round, playerLevel)
 	}
 	// 卡数变化优先于 !softHidden 与 len(deckIDs)==0，确保活跃期直接 3<->4 切换或全 unknown 后换卡数立刻推进新一轮。
 	if cur.cardCount > 0 && cardCount > 0 && cur.cardCount != cardCount {
-		return cur.round + 1
+		return clampMayhemRoundByLevel(cur.round+1, playerLevel)
+	}
+	// R331 T13：上一轮有槽始终未识别时，引擎未报新轮则空槽补出的新 ID 不算换轮证据；
+	// 引擎已报新轮时，可见态换掉一张原有效卡即推进，消失重现的交由下方集合比对判定。
+	if !cur.deckComplete && len(cur.deckIDs) > 0 {
+		replacedValid, _ := countMayhemSlotChanges(cur.slotIDs, curSlotIDs)
+		if evRound > cur.round && !cur.softHidden && replacedValid >= 1 {
+			return clampMayhemRoundByLevel(cur.round+1, playerLevel)
+		}
+		if evRound <= cur.round && replacedValid < 2 {
+			return clampMayhemRoundByLevel(cur.round, playerLevel)
+		}
 	}
 	if !cur.softHidden {
 		// 可见态兜底：一次重随只会换一张卡；若同一事件里 >=2 个原有效槽同时换成了不同的有效 ID（>=1000），
 		// 不按 Reroll 处理，直接落入下方「消失后集合比对」分支判定是否为新一轮（同组卡打乱顺序仍留在当前轮）。
 		replacedValid, _ := countMayhemSlotChanges(cur.slotIDs, curSlotIDs)
 		if replacedValid < 2 {
-			return cur.round
+			return clampMayhemRoundByLevel(cur.round, playerLevel)
 		}
 	}
 	if len(cur.deckIDs) == 0 {
-		return cur.round
+		return clampMayhemRoundByLevel(cur.round, playerLevel)
 	}
 	if !allSortedInt64InSet(curSortedIDs, cur.deckIDs) {
-		return cur.round + 1
+		return clampMayhemRoundByLevel(cur.round+1, playerLevel)
 	}
-	return cur.round
+	return clampMayhemRoundByLevel(cur.round, playerLevel)
 }
 
 // upsertInGameCurrentRoundLocked 按 D10 规则维护当前轮次追踪器状态：
@@ -1306,14 +1356,15 @@ func (h *mayhemOverlayHub) upsertInGameCurrentRoundLocked(
 	if !sameMatch || cur.round != effectiveRound {
 		slotCopy := append([]int64(nil), curSlotIDs...)
 		h.inGameCurrentRound = mayhemInGameRoundTracker{
-			valid:      true,
-			softHidden: false,
-			gameIDHash: gameIDHash,
-			championID: championID,
-			cardCount:  cardCount,
-			round:      effectiveRound,
-			slotIDs:    slotCopy,
-			deckIDs:    canonicalizeMayhemAugmentIDs(slotCopy),
+			valid:        true,
+			softHidden:   false,
+			deckComplete: allSlotsReady,
+			gameIDHash:   gameIDHash,
+			championID:   championID,
+			cardCount:    cardCount,
+			round:        effectiveRound,
+			slotIDs:      slotCopy,
+			deckIDs:      canonicalizeMayhemAugmentIDs(slotCopy),
 		}
 		return
 	}
@@ -1321,14 +1372,18 @@ func (h *mayhemOverlayHub) upsertInGameCurrentRoundLocked(
 	if cur.softHidden {
 		if len(cur.deckIDs) == 0 {
 			cur.softHidden = false
+			cur.deckComplete = allSlotsReady
 			cur.cardCount = cardCount
 			cur.slotIDs = append([]int64(nil), curSlotIDs...)
 			cur.deckIDs = canonicalizeMayhemAugmentIDs(cur.slotIDs)
 			return
 		}
-		if allSlotsReady && slicesEqualInt64(curSortedIDs, cur.deckIDs) {
+		if allSlotsReady && len(curSortedIDs) == cardCount {
 			cur.softHidden = false
+			cur.deckComplete = true
+			cur.cardCount = cardCount
 			cur.slotIDs = append([]int64(nil), curSlotIDs...)
+			cur.deckIDs = canonicalizeMayhemAugmentIDs(cur.slotIDs)
 			return
 		}
 		if trigger == MayhemTriggerReroll {
@@ -1369,6 +1424,9 @@ func (h *mayhemOverlayHub) upsertInGameCurrentRoundLocked(
 	}
 	if updated {
 		cur.deckIDs = canonicalizeMayhemAugmentIDs(cur.slotIDs)
+	}
+	if allSlotsReady {
+		cur.deckComplete = true
 	}
 }
 

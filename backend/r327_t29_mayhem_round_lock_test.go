@@ -764,6 +764,9 @@ func TestR327T29ReplayLastMatchSixCollapseExpandRoundAndCardsLocked(t *testing.T
 			_ = sub.drain()
 
 		case "expand":
+			if st.ExpectedRound >= 2 {
+				eng.HandleCommand(MayhemRecognizerCommand{Cmd: MayhemCmdGameTick, GameTimeSec: 180.0, Level: 7, GameMode: "KIWI"})
+			}
 			setSlotTexts(st.Slots)
 			view := r327BuildCardsPanelFrame(fx.GameRect, st.Rarity, st.Slots, iconOverride, nil)
 			stepFrame(view, baseTS)
