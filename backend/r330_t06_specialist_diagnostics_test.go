@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -237,12 +238,15 @@ func TestR330KeyDiagnosticEventsSurviveRotationInExport(t *testing.T) {
 	if _, err := a.storage.readDiagnosticLog(); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"diagnostics.jsonl", "diagnostics.1.jsonl"} {
-		_ = os.Remove(filepath.Join(a.storage.root, "logs", name))
-	}
+	// 先释放诊断文件句柄再删除文件，避免 Windows 上因句柄未关导致 os.Remove 失败。
 	a.storage.diagnosticMu.Lock()
 	_ = a.storage.releaseDiagnosticLocked()
 	a.storage.diagnosticMu.Unlock()
+	for _, name := range []string{"diagnostics.jsonl", "diagnostics.1.jsonl"} {
+		if err := os.Remove(filepath.Join(a.storage.root, "logs", name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("remove %s: %v", name, err)
+		}
+	}
 	data, err := a.storage.readDiagnosticLogForExport()
 	if err != nil {
 		t.Fatal(err)

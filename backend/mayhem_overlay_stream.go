@@ -2396,6 +2396,10 @@ func (h *mayhemOverlayHub) evaluateChampSelect(ctx context.Context, seq uint64, 
 		cachedInsight := !forceRefresh && h.cache.hasInsight && h.cache.insightKey == qKey
 		h.mu.Unlock()
 		if !cachedInsight {
+			// 推骨架首帧后、发起洞察请求前复核评估序号，避免订阅者已断开或新评估已取代时仍触发冗余请求。
+			if !h.isCurrentEval(seq) {
+				return
+			}
 			loaded, loadErr := h.loadInsight(ctx, teamIDs, selfID, candidateIDs)
 			if !h.isCurrentEval(seq) {
 				return
@@ -2420,6 +2424,10 @@ func (h *mayhemOverlayHub) evaluateChampSelect(ctx context.Context, seq uint64, 
 		cachedStyles := !forceRefresh && h.cache.hasStyles && h.cache.stylesChampID == selfID
 		h.mu.Unlock()
 		if !cachedStyles {
+			// 加载流派数据前复核评估序号，避免评估失效后仍发起冗余流派请求。
+			if !h.isCurrentEval(seq) {
+				return
+			}
 			loadedStyles, styleErr := h.loadStyles(ctx, selfID)
 			if !h.isCurrentEval(seq) {
 				return

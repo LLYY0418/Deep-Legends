@@ -895,7 +895,16 @@ func TestR325W3T13OverlayStreamDisconnectClearsCacheAndReconnectResyncs(t *testi
 		hub.mu.Unlock()
 
 		webFS := fstest.MapFS{"index.html": {Data: []byte("<html></html>")}}
-		srv := httptest.NewServer(a.newLocalUIMux(webFS))
+		base_mux := a.newLocalUIMux(webFS)
+		first_stream_done := make(chan struct{})
+		var first_stream_once sync.Once
+		// 外包一层以观测首个 SSE 处理函数真正返回，原样透传 ResponseWriter 以保留 http.Flusher。
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/api/mayhem/overlay-stream" {
+				defer first_stream_once.Do(func() { close(first_stream_done) })
+			}
+			base_mux.ServeHTTP(w, r)
+		}))
 		defer srv.Close()
 
 		// 1. 首次连接并收到选人快照
@@ -923,6 +932,12 @@ func TestR325W3T13OverlayStreamDisconnectClearsCacheAndReconnectResyncs(t *testi
 		}
 		if hub.subscriberCount() != 0 {
 			t.Fatalf("expected subscriberCount=0 after disconnect, got %d", hub.subscriberCount())
+		}
+		// 等待首个 SSE 服务端处理函数真正返回，确保同步 unsubscribe 已等完在途评估后再采样洞察计数。
+		select {
+		case <-first_stream_done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for first SSE handler to return after disconnect")
 		}
 		hub.mu.Lock()
 		staleState := hub.inChampSelect || hub.cache.activeVisible || len(hub.cache.lastChampFrame) > 0 ||
