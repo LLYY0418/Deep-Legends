@@ -35,6 +35,12 @@ const (
 
 	// mayhemLocateWindowMaxSteps 限制 Z 序顶层窗口遍历上限，避免真实 Windows 桌面 300–800+ 顶层窗口被提前截断，同时防死循环。
 	mayhemLocateWindowMaxSteps = 4096
+
+	// 前台窗口归属分类（R331 T14）：用于精确区分客户端自身进程、本软件不可激活叠加窗、切换瞬间空句柄与其他窗口。
+	MayhemForegroundOwnerClient  = "client"
+	MayhemForegroundOwnerOverlay = "overlay"
+	MayhemForegroundOwnerNone    = "none"
+	MayhemForegroundOwnerOther   = "other"
 )
 
 // Win32 窗口样式掩码常量（跨平台定义以便在所有平台对分类逻辑做单元测试）。
@@ -72,15 +78,16 @@ func (r MayhemWindowRect) AspectRatio() float64 {
 // ClientRectDip 仅以所在单显示器物理原点 MonitorRect.(X,Y) 与有效 DPI 估算 DIP（在左/上异 DPI 副屏或主屏非 100% 拓扑下，
 // 原点并非系统虚拟桌面真实 DIP 原点，仅供单屏/同原点参考，不得直接作为跨屏叠加窗定位坐标）。
 type MayhemClientWindow struct {
-	Found         bool             `json:"found"`
-	Visible       bool             `json:"visible"`
-	Minimized     bool             `json:"minimized"`
-	Foreground    bool             `json:"foreground"`
-	DPI           uint32           `json:"dpi"`
-	ScaleFactor   float64          `json:"scaleFactor"`
-	ClientRect    MayhemWindowRect `json:"clientRect"`
-	ClientRectDip MayhemWindowRect `json:"clientRectDip"`
-	MonitorRect   MayhemWindowRect `json:"monitorRect"`
+	Found           bool             `json:"found"`
+	Visible         bool             `json:"visible"`
+	Minimized       bool             `json:"minimized"`
+	Foreground      bool             `json:"foreground"`
+	ForegroundOwner string           `json:"foregroundOwner,omitempty"`
+	DPI             uint32           `json:"dpi"`
+	ScaleFactor     float64          `json:"scaleFactor"`
+	ClientRect      MayhemWindowRect `json:"clientRect"`
+	ClientRectDip   MayhemWindowRect `json:"clientRectDip"`
+	MonitorRect     MayhemWindowRect `json:"monitorRect"`
 }
 
 // MayhemGameWindow 描述英雄联盟对局窗口（League of Legends.exe）的只读探测结果，供 T11 识别器与 runtime-state 复用。
@@ -309,17 +316,105 @@ func shouldInvalidateMayhemClientHWNDCache(state mayhemClientWindowCacheState) b
 	return !isMayhemClientWindowCacheable(state)
 }
 
+// classifyMayhemClientForegroundOwner 根据目标客户端窗口句柄、当前前台窗口句柄与进程 PID 判定前台归属。
+// 规则（R331 T14）：
+//   - fg == 0：窗口切换瞬间句柄为空（MayhemForegroundOwnerNone）；
+//   - fg == hwnd 或 fgPID 属于客户端进程集合（LeagueClientUx / LeagueClient）：客户端自身在前台（MayhemForegroundOwnerClient）；
+//   - isOverlayWindow 为 true：本软件不可激活叠加窗（MayhemForegroundOwnerOverlay）；
+//   - 其余（含本软件主窗口与其他应用）：其他（MayhemForegroundOwnerOther）。
+func classifyMayhemClientForegroundOwner(
+	hwnd, fg uintptr,
+	clientPID, fgPID uint32,
+	clientPIDs map[uint32]bool,
+	isOverlayWindow bool,
+) (foreground bool, owner string) {
+	if fg == 0 {
+		return false, MayhemForegroundOwnerNone
+	}
+	if hwnd != 0 && fg == hwnd {
+		return true, MayhemForegroundOwnerClient
+	}
+	if fgPID != 0 && ((clientPID != 0 && fgPID == clientPID) || clientPIDs[fgPID]) {
+		return true, MayhemForegroundOwnerClient
+	}
+	if isOverlayWindow {
+		return false, MayhemForegroundOwnerOverlay
+	}
+	return false, MayhemForegroundOwnerOther
+}
+
+// normalizeMayhemClientForegroundOwner 归一化客户端窗口的前台归属；
+// 兼容仅填充 Foreground 布尔值而未填 ForegroundOwner 的测试桩与旧调用方。
+func normalizeMayhemClientForegroundOwner(win MayhemClientWindow) string {
+	switch strings.ToLower(strings.TrimSpace(win.ForegroundOwner)) {
+	case MayhemForegroundOwnerClient:
+		return MayhemForegroundOwnerClient
+	case MayhemForegroundOwnerOverlay:
+		return MayhemForegroundOwnerOverlay
+	case MayhemForegroundOwnerNone:
+		return MayhemForegroundOwnerNone
+	case MayhemForegroundOwnerOther:
+		return MayhemForegroundOwnerOther
+	case "":
+		if win.Foreground {
+			return MayhemForegroundOwnerClient
+		}
+		return MayhemForegroundOwnerOther
+	default:
+		return MayhemForegroundOwnerOther
+	}
+}
+
+// isMayhemClientForegroundUsable 判定当前前台归属是否允许选人浮层显示/保持显示。
+func isMayhemClientForegroundUsable(win MayhemClientWindow) bool {
+	owner := normalizeMayhemClientForegroundOwner(win)
+	return owner == MayhemForegroundOwnerClient || owner == MayhemForegroundOwnerOverlay
+}
+
 // mayhemClientWindowCache 维护经状态校验的 RCLIENT 句柄缓存（跨平台实现，便于无 Windows 真机环境单测）。
 type mayhemClientWindowCache struct {
-	mu   sync.Mutex
-	hwnd uintptr
-	pid  uint32
+	mu         sync.Mutex
+	hwnd       uintptr
+	pid        uint32
+	clientPIDs map[uint32]bool
 }
 
 func (c *mayhemClientWindowCache) load() (uintptr, uint32) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.hwnd, c.pid
+}
+
+// setClientPIDsIfMatch 在缓存仍指向指定句柄时保存客户端进程 PID 集合，供缓存命中时 O(1) 判断同客户端其他窗口是否在前台。
+func (c *mayhemClientWindowCache) setClientPIDsIfMatch(hwnd uintptr, pids map[uint32]bool) {
+	if hwnd == 0 || len(pids) == 0 {
+		return
+	}
+	cp := make(map[uint32]bool, len(pids))
+	for pid := range pids {
+		if pid != 0 {
+			cp[pid] = true
+		}
+	}
+	c.mu.Lock()
+	if c.hwnd == hwnd {
+		c.clientPIDs = cp
+	}
+	c.mu.Unlock()
+}
+
+// snapshotClientPIDs 返回当前缓存的客户端进程 PID 集合浅拷贝，供单次探测在无锁状态下 O(1) 查询。
+func (c *mayhemClientWindowCache) snapshotClientPIDs() map[uint32]bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.clientPIDs) == 0 {
+		return nil
+	}
+	cp := make(map[uint32]bool, len(c.clientPIDs))
+	for pid := range c.clientPIDs {
+		cp[pid] = true
+	}
+	return cp
 }
 
 func (c *mayhemClientWindowCache) storeIfCacheable(hwnd uintptr, pid uint32, state mayhemClientWindowCacheState) bool {
@@ -336,6 +431,7 @@ func (c *mayhemClientWindowCache) invalidateIfMatch(hwnd uintptr, pid uint32) {
 	c.mu.Lock()
 	if c.hwnd == hwnd && c.pid == pid {
 		c.hwnd, c.pid = 0, 0
+		c.clientPIDs = nil
 	}
 	c.mu.Unlock()
 }
