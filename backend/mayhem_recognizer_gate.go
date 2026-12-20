@@ -1681,6 +1681,13 @@ func classifyMayhemAbsence(
 		res.HasDialogLine && res.DarkFlatRatio >= 0.35 {
 		hasBorderEvidence = true
 	}
+	// 所有卡图标都已清空而外框几乎全部可见：弹窗要盖住全部图标必然会挡住部分内侧外框，
+	// 因此只能是选完后的空卡框，直接判 cardsGone（不受卡框自身直线干扰）。
+	if emptyBlackSlots == len(layout.Slots) && res.BorderAvail >= 4 && res.BorderCoveredByDialog == 0 &&
+		float64(res.BorderHits) >= 0.9*float64(res.BorderAvail) {
+		res.Class = MayhemAbsenceCardsGone
+		return res
+	}
 	// 残余外框成立且（非选完纯黑空框 或 存在弹窗直线证据）→ cardsVisible。
 	if hasBorderEvidence && (emptyBlackSlots < 2 || res.HasDialogLine) {
 		res.Class = MayhemAbsenceCardsVisible

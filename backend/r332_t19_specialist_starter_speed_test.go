@@ -39,6 +39,11 @@ func TestR332T19FirstRowStartersAndSkillOrderReadyWithoutWaitingOthersOrRanks(t 
 	store := trackTestStore(t, &localStore{root: t.TempDir()})
 	var timelineMu sync.Mutex
 	timelineCalls := map[string]int{}
+	recordTimelineCall := func(matchID string) {
+		timelineMu.Lock()
+		defer timelineMu.Unlock()
+		timelineCalls[matchID]++
+	}
 	otherPlayerDelay := 3 * time.Second
 	rankDelay := 5 * time.Second
 	firstTimelineDelay := 80 * time.Millisecond
@@ -73,9 +78,7 @@ func TestR332T19FirstRowStartersAndSkillOrderReadyWithoutWaitingOthersOrRanks(t 
 		case strings.HasSuffix(r.URL.Path, "/timeline"):
 			parts := strings.Split(strings.TrimSuffix(r.URL.Path, "/timeline"), "/")
 			matchID := parts[len(parts)-1]
-			timelineMu.Lock()
-			timelineCalls[matchID]++
-			timelineMu.Unlock()
+			recordTimelineCall(matchID)
 			select {
 			case <-time.After(firstTimelineDelay):
 			case <-r.Context().Done():

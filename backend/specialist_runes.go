@@ -849,6 +849,7 @@ func (b *specialistOpponentRankBatch) waitWithTimeout(timeout time.Duration) boo
 	}
 	done := make(chan struct{})
 	go func() {
+		defer recoverPanic("specialist_runes.waitWithTimeout")
 		b.wait.Wait()
 		close(done)
 	}()
