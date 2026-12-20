@@ -966,3 +966,500 @@ func TestR332T18Rework4ShopTimeoutRecoverGateFalseSettingsRerollAndPickThenShop(
 		}
 	})
 }
+
+type r332FixtureKind string
+
+const (
+	r332FixtureHasCards       r332FixtureKind = "has_cards"
+	r332FixtureNoCards        r332FixtureKind = "no_cards"
+	r332FixtureDialogOccluded r332FixtureKind = "dialog_occluded"
+)
+
+func loadR325FramesByName(t *testing.T) (map[string]MayhemPixelView, map[string]MayhemRecognizerRect) {
+	t.Helper()
+	_, loaded := loadR325RecognizerFixtures(t)
+	views := make(map[string]MayhemPixelView, len(loaded))
+	rects := make(map[string]MayhemRecognizerRect, len(loaded))
+	for _, fx := range loaded {
+		base := filepath.Base(fx.item.File)
+		views[base] = fx.view
+		rects[base] = fx.item.GameRect
+	}
+	return views, rects
+}
+
+func loadR328FramesByName(t *testing.T) (map[string]MayhemPixelView, MayhemRecognizerRect) {
+	t.Helper()
+	mf, loaded := loadR328T40Fixtures(t)
+	views := make(map[string]MayhemPixelView, len(loaded))
+	for _, fr := range loaded {
+		views[filepath.Base(fr.meta.File)] = fr.view
+	}
+	return views, mf.GameRect
+}
+
+func scaleViewLuma(view MayhemPixelView, factor float64) MayhemPixelView {
+	b := view.Bounds
+	img := image.NewNRGBA(image.Rect(0, 0, b.Dx(), b.Dy()))
+	for y := b.Min.Y; y < b.Max.Y; y++ {
+		for x := b.Min.X; x < b.Max.X; x++ {
+			r, g, bl, _ := view.PixelRGB(x, y)
+			scaleU8 := func(v uint8) uint8 {
+				nv := int(float64(v)*factor + 0.5)
+				if nv < 0 {
+					return 0
+				}
+				if nv > 255 {
+					return 255
+				}
+				return uint8(nv)
+			}
+			img.SetNRGBA(x-b.Min.X, y-b.Min.Y, color.NRGBA{scaleU8(r), scaleU8(g), scaleU8(bl), 255})
+		}
+	}
+	return NewMayhemPixelViewFromImage(img, b.Min)
+}
+
+// TestR332T18Rework2FixtureMatrix64Frames 逐张覆盖 r325(28) + r328(30) + r331(4) + r332(2) 共 64 张夹具：
+// 同一段视频用最后一张识别成功的帧做参考，所有「无卡/淡残影」帧都不得判为 cardsVisible 或 dialogCovering，
+// 所有「被弹窗盖住」帧必须判为 cardsVisible 或 dialogCovering。
+func TestR332T18Rework2FixtureMatrix64Frames(t *testing.T) {
+	r325Views, r325Rects := loadR325FramesByName(t)
+	r328Views, r328Rect := loadR328FramesByName(t)
+	r331Fixtures := loadR331T13Fixtures(t)
+	r332Kuaibu, r332Rect := loadR332FixtureView(t, "kuaibu_gold.jpg")
+	r332Settings, _ := loadR332FixtureView(t, "settings_occluded.jpg")
+
+	type matrixRow struct {
+		suite   string
+		name    string
+		refName string
+		kind    r332FixtureKind
+		view    MayhemPixelView
+		refView MayhemPixelView
+		rect    MayhemRecognizerRect
+	}
+
+	var rows []matrixRow
+	addR325 := func(name, refName string, kind r332FixtureKind) {
+		rows = append(rows, matrixRow{
+			suite: "r325", name: name, refName: refName, kind: kind,
+			view: r325Views[name], refView: r325Views[refName], rect: r325Rects[name],
+		})
+	}
+	// r325 v1 (20 张，最后一张识别成功帧为 v1-019.0s-end.jpg)
+	addR325("v1-000.0s-start.jpg", "v1-019.0s-end.jpg", r332FixtureNoCards)
+	addR325("v1-007.5s-pre-panel.jpg", "v1-019.0s-end.jpg", r332FixtureNoCards)
+	addR325("v1-007.67s-appear-0.jpg", "v1-019.0s-end.jpg", r332FixtureNoCards)
+	for _, nm := range []string{
+		"v1-007.7s-appear-1.jpg", "v1-007.83s-appear-mid.jpg", "v1-008.0s-appear-2.jpg",
+		"v1-008.20s-tooltip-off.jpg", "v1-008.37s-tooltip-flash.jpg", "v1-009.5s-panel-stable.jpg",
+		"v1-010.5s-reroll-r-start.jpg", "v1-010.7s-reroll-r-mid.jpg", "v1-010.90s-reroll-r-clear.jpg",
+		"v1-011.2s-reroll-r-done.jpg", "v1-012.4s-reroll-l-start.jpg", "v1-012.6s-reroll-l-mid.jpg",
+		"v1-013.2s-reroll-l-done.jpg", "v1-014.7s-reroll-m-start.jpg", "v1-014.9s-reroll-m-mid.jpg",
+		"v1-015.5s-reroll-m-done.jpg", "v1-019.0s-end.jpg",
+	} {
+		addR325(nm, "v1-019.0s-end.jpg", r332FixtureHasCards)
+	}
+	// r325 v2 (8 张，最后一张识别成功帧为 v2-001.6s-pre-pick.jpg)
+	addR325("v2-000.0s-panel-open.jpg", "v2-001.6s-pre-pick.jpg", r332FixtureHasCards)
+	addR325("v2-001.6s-pre-pick.jpg", "v2-001.6s-pre-pick.jpg", r332FixtureHasCards)
+	for _, nm := range []string{
+		"v2-001.77s-pick-start.jpg", "v2-001.8s-pick-anim.jpg", "v2-002.00s-pick-fade.jpg",
+		"v2-002.2s-pick-anim2.jpg", "v2-002.60s-close-end.jpg", "v2-003.0s-closed.jpg",
+	} {
+		addR325(nm, "v2-001.6s-pre-pick.jpg", r332FixtureNoCards)
+	}
+
+	addR328 := func(name, refName string, kind r332FixtureKind) {
+		rows = append(rows, matrixRow{
+			suite: "r328", name: name, refName: refName, kind: kind,
+			view: r328Views[name], refView: r328Views[refName], rect: r328Rect,
+		})
+	}
+	// r328 s1/s2 (2 张)
+	addR328("s1-131314-prismatic-healthbar.jpg", "s1-131314-prismatic-healthbar.jpg", r332FixtureHasCards)
+	addR328("s2-133116-gold-settings.jpg", "v3-07000ms.jpg", r332FixtureDialogOccluded)
+	// r328 v1 (10 张，收起前最后一张识别成功帧 v1-00000ms.jpg)
+	addR328("v1-00000ms.jpg", "v1-00000ms.jpg", r332FixtureHasCards)
+	addR328("v1-00600ms.jpg", "v1-00000ms.jpg", r332FixtureNoCards)
+	addR328("v1-00900ms.jpg", "v1-00000ms.jpg", r332FixtureNoCards)
+	for _, nm := range []string{
+		"v1-01200ms.jpg", "v1-01400ms.jpg", "v1-01500ms.jpg",
+		"v1-01700ms.jpg", "v1-02000ms.jpg", "v1-03400ms.jpg", "v1-03700ms.jpg",
+	} {
+		addR328(nm, "v1-03700ms.jpg", r332FixtureHasCards)
+	}
+	// r328 v2 (8 张，棱彩卡流光)
+	for _, nm := range []string{
+		"v2-00000ms.jpg", "v2-01000ms.jpg", "v2-02000ms.jpg", "v2-02500ms.jpg",
+		"v2-03000ms.jpg", "v2-03500ms.jpg", "v2-04000ms.jpg", "v2-06000ms.jpg",
+	} {
+		addR328(nm, "v2-06000ms.jpg", r332FixtureHasCards)
+	}
+	// r328 v3 (10 张，设置开关交替)
+	for _, nm := range []string{"v3-00000ms.jpg", "v3-00600ms.jpg", "v3-03500ms.jpg", "v3-05000ms.jpg"} {
+		addR328(nm, "v3-07000ms.jpg", r332FixtureDialogOccluded)
+	}
+	for _, nm := range []string{
+		"v3-01500ms.jpg", "v3-02000ms.jpg", "v3-02500ms.jpg",
+		"v3-04000ms.jpg", "v3-05500ms.jpg", "v3-07000ms.jpg",
+	} {
+		addR328(nm, "v3-07000ms.jpg", r332FixtureHasCards)
+	}
+
+	// r331 (4 张)
+	fig4 := r331Fixtures["fig4_hero_glow_silver.jpg"]
+	fig5 := r331Fixtures["fig5_settings_blocked.jpg"]
+	fig7 := r331Fixtures["fig7_4cards_gold.jpg"]
+	fig8 := r331Fixtures["fig8_hero_glow_partial.jpg"]
+	r331Rect := MayhemRecognizerRect{W: fig4.entry.GameW, H: fig4.entry.GameH}
+	rows = append(rows,
+		matrixRow{suite: "r331", name: "fig4_hero_glow_silver.jpg", refName: "fig4_hero_glow_silver.jpg", kind: r332FixtureHasCards, view: fig4.view, refView: fig4.view, rect: r331Rect},
+		matrixRow{suite: "r331", name: "fig5_settings_blocked.jpg", refName: "fig4_hero_glow_silver.jpg", kind: r332FixtureDialogOccluded, view: fig5.view, refView: fig4.view, rect: r331Rect},
+		matrixRow{suite: "r331", name: "fig7_4cards_gold.jpg", refName: "fig7_4cards_gold.jpg", kind: r332FixtureHasCards, view: fig7.view, refView: fig7.view, rect: r331Rect},
+		matrixRow{suite: "r331", name: "fig8_hero_glow_partial.jpg", refName: "fig8_hero_glow_partial.jpg", kind: r332FixtureHasCards, view: fig8.view, refView: fig8.view, rect: r331Rect},
+	)
+	// r332 (2 张)
+	rows = append(rows,
+		matrixRow{suite: "r332", name: "kuaibu_gold.jpg", refName: "kuaibu_gold.jpg", kind: r332FixtureHasCards, view: r332Kuaibu, refView: r332Kuaibu, rect: r332Rect},
+		matrixRow{suite: "r332", name: "settings_occluded.jpg", refName: "kuaibu_gold.jpg", kind: r332FixtureDialogOccluded, view: r332Settings, refView: r332Kuaibu, rect: r332Rect},
+	)
+
+	if len(rows) != 64 {
+		t.Fatalf("expected 64 total fixture frames, got %d", len(rows))
+	}
+
+	var cntHas, cntNo, cntDlg int
+	maxMapNoCardsHits := 0
+	minDialogHits := 999
+	minDialogDark := 1.0
+	for _, row := range rows {
+		if row.view.Empty() || row.refView.Empty() {
+			t.Fatalf("missing view for %s/%s (ref=%s)", row.suite, row.name, row.refName)
+		}
+		refGate := EvaluateMayhemGate(row.refView, row.rect, 1.0, nil, nil)
+		if !refGate.Present {
+			t.Fatalf("ref %s/%s gate not present", row.suite, row.refName)
+		}
+		ref := CaptureMayhemAbsenceReference(row.refView, refGate.Layout)
+		if !ref.Valid {
+			t.Fatalf("ref %s/%s absence ref invalid (count=%d)", row.suite, row.refName, ref.Count)
+		}
+		res := classifyMayhemAbsence(row.view, refGate.Layout, &ref)
+		switch row.kind {
+		case r332FixtureHasCards:
+			cntHas++
+		case r332FixtureNoCards:
+			cntNo++
+			if row.name != "v2-001.77s-pick-start.jpg" && row.name != "v2-001.8s-pick-anim.jpg" && res.BorderHits > maxMapNoCardsHits {
+				maxMapNoCardsHits = res.BorderHits
+			}
+			if res.Class == MayhemAbsenceCardsVisible || res.Class == MayhemAbsenceDialogCovering {
+				t.Errorf("NO-CARDS %s/%s misclassified as %s (hits=%d/%d dark=%.2f line=%v span=%.2f)",
+					row.suite, row.name, res.Class, res.BorderHits, res.BorderAvail, res.DarkFlatRatio, res.HasDialogLine, res.DialogLineSpan)
+			}
+		case r332FixtureDialogOccluded:
+			cntDlg++
+			if res.BorderHits < minDialogHits {
+				minDialogHits = res.BorderHits
+			}
+			if res.DarkFlatRatio < minDialogDark {
+				minDialogDark = res.DarkFlatRatio
+			}
+			if res.Class != MayhemAbsenceCardsVisible && res.Class != MayhemAbsenceDialogCovering {
+				t.Errorf("DIALOG %s/%s expected cardsVisible/dialogCovering, got %s (hits=%d/%d dark=%.2f line=%v span=%.2f)",
+					row.suite, row.name, res.Class, res.BorderHits, res.BorderAvail, res.DarkFlatRatio, res.HasDialogLine, res.DialogLineSpan)
+			}
+		}
+	}
+	t.Logf("matrix summary: total=%d has_cards=%d no_cards=%d dialog_occluded=%d | maxMapNoCardsHits=%d minDialogHits=%d minDialogDark=%.3f",
+		len(rows), cntHas, cntNo, cntDlg, maxMapNoCardsHits, minDialogHits, minDialogDark)
+}
+
+// TestR332T18Rework2EndToEndCollapseR328V1 验证：
+// 00000ms 识别成功后连续送入 00600ms / 00900ms 帧，按现有 80ms 抓帧间隔必须在 2 帧内（<=400ms）发出隐藏。
+func TestR332T18Rework2EndToEndCollapseR328V1(t *testing.T) {
+	r328Views, gr := loadR328FramesByName(t)
+	v0 := r328Views["v1-00000ms.jpg"]
+	v600 := r328Views["v1-00600ms.jpg"]
+	v900 := r328Views["v1-00900ms.jpg"]
+	g0 := EvaluateMayhemGate(v0, gr, 1.0, nil, nil)
+
+	ocr := &fixtureSlotOCR{
+		available: true,
+		layout:    g0.Layout,
+		titles:    map[string]string{"0": "物法皆修", "1": "珠光护手", "2": "你摸不到"},
+	}
+	eng, curNow := newR332TestEngine(t, ocr, time.Date(2026, 12, 20, 22, 35, 0, 0, time.UTC))
+	for i := 0; i < 2; i++ {
+		*curNow = curNow.Add(80 * time.Millisecond)
+		eng.ProcessFrame(MayhemFrameInput{View: v0, GameRect: gr, DPIScale: 1.0, Timestamp: *curNow})
+	}
+	startHideAt := *curNow
+	// 连续送入 00600ms + 00900ms（共 2 帧 @ 80ms = 160ms <= 400ms），必须发出 Visible=false。
+	hid := false
+	var hidElapsed time.Duration
+	for idx, v := range []MayhemPixelView{v600, v900} {
+		*curNow = curNow.Add(80 * time.Millisecond)
+		out := eng.ProcessFrame(MayhemFrameInput{View: v, GameRect: gr, DPIScale: 1.0, Timestamp: *curNow})
+		for _, ev := range out.StateEvents {
+			if !ev.Visible {
+				hid = true
+				hidElapsed = curNow.Sub(startHideAt)
+			}
+		}
+		if idx == 0 && hid {
+			t.Fatalf("frame 1 (00600ms) should wait DisappearConfirmFrames=2")
+		}
+	}
+	if !hid || hidElapsed > 400*time.Millisecond {
+		t.Fatalf("collapse 00600/00900ms must hide within 2 frames (<=400ms), hid=%v elapsed=%v", hid, hidElapsed)
+	}
+}
+
+// TestR332T18Rework2CardsVisibleNoDialogTimeout1500ms 验证：
+// 1. 判为 cardsVisible 但无任何弹窗证据（HasDialogLine=false && DarkFlatRatio<0.35）且门禁一直不通过，超过 1500ms 后必须隐藏；
+// 2. 有弹窗证据时持续 10s 仍不隐藏。
+func TestR332T18Rework2CardsVisibleNoDialogTimeout1500ms(t *testing.T) {
+	goodView, gr := loadR332FixtureView(t, "kuaibu_gold.jpg")
+	settingsView, _ := loadR332FixtureView(t, "settings_occluded.jpg")
+	gateGood := EvaluateMayhemGate(goodView, gr, 1.0, nil, nil)
+	ref := CaptureMayhemAbsenceReference(goodView, gateGood.Layout)
+	groundView := buildGameGroundFrame(goodView.Bounds)
+
+	// 构造「只有残余卡片顶框 + 游戏地面，完全无弹窗证据」的画面（gate.Present=false，cardsVisible=true，HasDialogLine=false，DarkFlatRatio<0.35）。
+	b := goodView.Bounds
+	ghostImg := image.NewNRGBA(image.Rect(0, 0, b.Dx(), b.Dy()))
+	copy(ghostImg.Pix, groundView.Pix)
+	for i := 0; i < ref.Count; i++ {
+		r := ref.Patches[i].rect.Intersect(b)
+		for y := r.Min.Y; y < r.Max.Y; y++ {
+			for x := r.Min.X; x < r.Max.X; x++ {
+				cr, cg, cb, _ := goodView.PixelRGB(x, y)
+				ghostImg.SetNRGBA(x-b.Min.X, y-b.Min.Y, color.NRGBA{cr, cg, cb, 255})
+			}
+		}
+	}
+	ghostView := NewMayhemPixelViewFromImage(ghostImg, b.Min)
+	if EvaluateMayhemGate(ghostView, gr, 1.0, nil, nil).Present {
+		t.Fatal("ghostView must have gate.Present=false")
+	}
+	absGhost := classifyMayhemAbsence(ghostView, gateGood.Layout, &ref)
+	if absGhost.Class != MayhemAbsenceCardsVisible || absGhost.HasDialogLine || absGhost.DarkFlatRatio >= 0.35 {
+		t.Fatalf("ghostView expected cardsVisible without dialog evidence, got %+v", absGhost)
+	}
+
+	ocr := &fixtureSlotOCR{
+		available: true,
+		layout:    gateGood.Layout,
+		titles:    map[string]string{"0": "快步", "1": "急急小子", "2": "循环往复"},
+	}
+
+	// 子场景 1：无弹窗证据的 cardsVisible 超过 1500ms 后隐藏。
+	eng, curNow := newR332TestEngine(t, ocr, time.Date(2026, 12, 20, 22, 40, 0, 0, time.UTC))
+	for i := 0; i < 2; i++ {
+		*curNow = curNow.Add(80 * time.Millisecond)
+		eng.ProcessFrame(MayhemFrameInput{View: goodView, GameRect: gr, DPIScale: 1.0, Timestamp: *curNow})
+	}
+	// 1200ms 内保持可见
+	for i := 0; i < 15; i++ {
+		*curNow = curNow.Add(80 * time.Millisecond)
+		out := eng.ProcessFrame(MayhemFrameInput{View: ghostView, GameRect: gr, DPIScale: 1.0, Timestamp: *curNow})
+		for _, ev := range out.StateEvents {
+			if !ev.Visible {
+				t.Fatalf("no-dialog cardsVisible hid too early at %dms", (i+1)*80)
+			}
+		}
+	}
+	// 超过 1500ms 后（连 2 帧确认）必须隐藏
+	hid := false
+	for i := 0; i < 8; i++ {
+		*curNow = curNow.Add(100 * time.Millisecond)
+		out := eng.ProcessFrame(MayhemFrameInput{View: ghostView, GameRect: gr, DPIScale: 1.0, Timestamp: *curNow})
+		for _, ev := range out.StateEvents {
+			if !ev.Visible {
+				hid = true
+			}
+		}
+	}
+	if !hid {
+		t.Fatal("cardsVisible without dialog evidence exceeding 1500ms must hide")
+	}
+
+	// 子场景 2：真实设置弹窗（有弹窗证据）持续 10s 仍不隐藏。
+	eng2, curNow2 := newR332TestEngine(t, ocr, time.Date(2026, 12, 20, 22, 42, 0, 0, time.UTC))
+	for i := 0; i < 2; i++ {
+		*curNow2 = curNow2.Add(80 * time.Millisecond)
+		eng2.ProcessFrame(MayhemFrameInput{View: goodView, GameRect: gr, DPIScale: 1.0, Timestamp: *curNow2})
+	}
+	for i := 0; i < 125; i++ {
+		*curNow2 = curNow2.Add(80 * time.Millisecond)
+		out := eng2.ProcessFrame(MayhemFrameInput{View: settingsView, GameRect: gr, DPIScale: 1.0, Timestamp: *curNow2})
+		for _, ev := range out.StateEvents {
+			if !ev.Visible {
+				t.Fatalf("settings with dialog evidence hid at frame %d", i)
+			}
+		}
+	}
+}
+
+// TestR332T18Rework2AllBlockedHoldEndToEndDebounce 验证：
+// allBlocked 保持结束后，单帧 cardsGone 不隐藏，第 2 帧才隐藏（端到端 StateEvents 断言）。
+func TestR332T18Rework2AllBlockedHoldEndToEndDebounce(t *testing.T) {
+	goodView, gr := loadR332FixtureView(t, "kuaibu_gold.jpg")
+	settingsView, _ := loadR332FixtureView(t, "settings_occluded.jpg")
+	gateGood := EvaluateMayhemGate(goodView, gr, 1.0, nil, nil)
+	settingsGoneView := buildSettingsPanelWithoutCardsFrame(settingsView, gateGood.Layout)
+	ocr := &fixtureSlotOCR{
+		available: true,
+		layout:    gateGood.Layout,
+		titles:    map[string]string{"0": "快步", "1": "急急小子", "2": "循环往复"},
+	}
+
+	eng, curNow := newR332TestEngine(t, ocr, time.Date(2026, 12, 20, 22, 45, 0, 0, time.UTC))
+	for i := 0; i < 2; i++ {
+		*curNow = curNow.Add(80 * time.Millisecond)
+		eng.ProcessFrame(MayhemFrameInput{View: goodView, GameRect: gr, DPIScale: 1.0, Timestamp: *curNow})
+	}
+	for i := 0; i < 6; i++ {
+		*curNow = curNow.Add(80 * time.Millisecond)
+		eng.ProcessFrame(MayhemFrameInput{View: settingsView, GameRect: gr, DPIScale: 1.0, Timestamp: *curNow})
+	}
+	// 第 1 帧 cardsGone 不得隐藏
+	*curNow = curNow.Add(80 * time.Millisecond)
+	out1 := eng.ProcessFrame(MayhemFrameInput{View: settingsGoneView, GameRect: gr, DPIScale: 1.0, Timestamp: *curNow})
+	for _, ev := range out1.StateEvents {
+		if !ev.Visible {
+			t.Fatalf("single cardsGone frame after allBlocked hold must NOT hide, got %+v", out1.StateEvents)
+		}
+	}
+	// 第 2 帧 cardsGone 才隐藏
+	*curNow = curNow.Add(80 * time.Millisecond)
+	out2 := eng.ProcessFrame(MayhemFrameInput{View: settingsGoneView, GameRect: gr, DPIScale: 1.0, Timestamp: *curNow})
+	if len(out2.StateEvents) != 1 || out2.StateEvents[0].Visible {
+		t.Fatalf("second consecutive cardsGone frame must hide, got %+v", out2.StateEvents)
+	}
+}
+
+// TestR332T18Rework2PickStartDarkened5And10PctNotCardsVisible 验证：
+// 将 v2-001.77s-pick-start.jpg 整体压暗 5% 和 10%，都不得判为 cardsVisible 或 dialogCovering。
+func TestR332T18Rework2PickStartDarkened5And10PctNotCardsVisible(t *testing.T) {
+	r325Views, r325Rects := loadR325FramesByName(t)
+	prePick := r325Views["v2-001.6s-pre-pick.jpg"]
+	pickStart := r325Views["v2-001.77s-pick-start.jpg"]
+	gr := r325Rects["v2-001.6s-pre-pick.jpg"]
+	refGate := EvaluateMayhemGate(prePick, gr, 1.0, nil, nil)
+	ref := CaptureMayhemAbsenceReference(prePick, refGate.Layout)
+
+	for _, pct := range []struct {
+		name   string
+		factor float64
+	}{
+		{"orig", 1.0},
+		{"dark5pct", 0.95},
+		{"dark10pct", 0.90},
+	} {
+		v := scaleViewLuma(pickStart, pct.factor)
+		res := classifyMayhemAbsence(v, refGate.Layout, &ref)
+		if res.Class == MayhemAbsenceCardsVisible || res.Class == MayhemAbsenceDialogCovering {
+			t.Errorf("pick-start (%s) must NOT be cardsVisible/dialogCovering, got %+v", pct.name, res)
+		}
+	}
+}
+
+// TestR332T18Rework2RoundAdvanceSkipsRefWhenTooltipBlocked 验证：
+// 可见期直接换轮时，若任一单槽被 tooltip 遮挡，不立即写入 absenceRef 也不更新 absenceRefCapturedAt，等下一帧无遮挡再采。
+func TestR332T18Rework2RoundAdvanceSkipsRefWhenTooltipBlocked(t *testing.T) {
+	rect := MayhemRecognizerRect{W: 1920, H: 1080}
+	lay3, _ := ComputeMayhemLayout(rect, 3, 1.0, nil)
+	t0 := time.Date(2026, 12, 20, 22, 50, 0, 0, time.UTC)
+
+	catalog := []MayhemCatalogEntry{
+		{ID: 1101, Name: "甲卡", Rarity: MayhemRaritySilver, IconVec: r327SynthIconVec(1101)},
+		{ID: 1102, Name: "乙卡", Rarity: MayhemRaritySilver, IconVec: r327SynthIconVec(1102)},
+		{ID: 1103, Name: "丙卡", Rarity: MayhemRaritySilver, IconVec: r327SynthIconVec(1103)},
+		{ID: 1201, Name: "新甲卡", Rarity: MayhemRarityGold, IconVec: r327SynthIconVec(1201)},
+		{ID: 1202, Name: "新乙卡", Rarity: MayhemRarityGold, IconVec: r327SynthIconVec(1202)},
+		{ID: 1203, Name: "新丙卡", Rarity: MayhemRarityGold, IconVec: r327SynthIconVec(1203)},
+	}
+	vRound1 := r327BuildCardsPanelFrame(rect, MayhemRaritySilver, []int64{1101, 1102, 1103}, nil, nil)
+	vRound2Clear := r327BuildCardsPanelFrame(rect, MayhemRarityGold, []int64{1201, 1202, 1203}, nil, nil)
+	// 在 vRound2Clear 上绘制覆盖槽 1 标题与左右间隙的高对比 Tooltip 框，使 TooltipBlocked[1]=true（且非全槽遮挡）。
+	b2 := vRound2Clear.Bounds
+	imgBlk := image.NewNRGBA(image.Rect(0, 0, b2.Dx(), b2.Dy()))
+	copy(imgBlk.Pix, vRound2Clear.Pix)
+	ttRect := image.Rect(
+		lay3.GapTitleRects[0].Min.X-4,
+		lay3.Slots[1].TitleRect.Min.Y-2,
+		lay3.GapTitleRects[1].Max.X+4,
+		lay3.Slots[1].TitleRect.Max.Y+2,
+	).Intersect(b2)
+	for y := ttRect.Min.Y; y < ttRect.Max.Y; y++ {
+		for x := ttRect.Min.X; x < ttRect.Max.X; x++ {
+			c := color.NRGBA{20, 22, 26, 255}
+			if y == ttRect.Min.Y || y == ttRect.Min.Y+1 || y == ttRect.Max.Y-1 || ((x+y)%4 == 0 && y > ttRect.Min.Y+3 && y < ttRect.Max.Y-3) {
+				c = color.NRGBA{210, 195, 145, 255}
+			}
+			imgBlk.SetNRGBA(x-b2.Min.X, y-b2.Min.Y, c)
+		}
+	}
+	vRound2Blocked := NewMayhemPixelViewFromImage(imgBlk, b2.Min)
+
+	gChk := EvaluateMayhemGate(vRound2Blocked, rect, 1.0, nil, nil)
+	anyTT := false
+	for _, b := range gChk.TooltipBlocked {
+		if b {
+			anyTT = true
+		}
+	}
+	if !gChk.Present || !anyTT {
+		t.Fatalf("vRound2Blocked must have Present=true and at least 1 tooltipBlocked slot, got %+v", gChk.TooltipBlocked)
+	}
+
+	curNow := t0
+	engCfg := defaultMayhemProcEngineConfig()
+	engCfg.Now = func() time.Time { return curNow }
+	engCfg.MinGameTimeSec = 0
+	ocr := &r327ScriptedSlotOCR{available: true}
+	ocr.setLayoutAndTexts(lay3, map[int]string{0: "甲卡", 1: "乙卡", 2: "丙卡"})
+	eng := NewMayhemRecognizerEngine(NewMayhemCatalogMatcher(catalog, nil), NewMayhemTitleCache(64), ocr, nil, nil, &engCfg)
+	eng.HandleCommand(MayhemRecognizerCommand{Cmd: MayhemCmdStart, Seq: 1, Settings: &MayhemRecognizerSettings{AugmentCards: true}})
+
+	for i := 0; i < 2; i++ {
+		curNow = curNow.Add(80 * time.Millisecond)
+		eng.ProcessFrame(MayhemFrameInput{View: vRound1, GameRect: rect, DPIScale: 1.0, Timestamp: curNow})
+	}
+	// 换轮期间带单槽 tooltip 遮挡：换到第 2 轮时不得写入带遮挡的 absenceRef，也不更新 absenceRefCapturedAt。
+	ocr.setLayoutAndTexts(lay3, map[int]string{0: "新甲卡", 1: "新乙卡", 2: "新丙卡"})
+	for i := 0; i < 3; i++ {
+		curNow = curNow.Add(50 * time.Millisecond)
+		eng.ProcessFrame(MayhemFrameInput{View: vRound2Blocked, GameRect: rect, DPIScale: 1.0, Timestamp: curNow})
+		if eng.CurrentRound() == 2 {
+			break
+		}
+	}
+	if eng.CurrentRound() != 2 {
+		t.Fatalf("expected round 2 on vRound2Blocked, got %d", eng.CurrentRound())
+	}
+	eng.mu.Lock()
+	validWhileBlocked := eng.absenceRef.Valid
+	atWhileBlocked := eng.absenceRefCapturedAt
+	eng.mu.Unlock()
+	if validWhileBlocked || !atWhileBlocked.IsZero() {
+		t.Fatalf("round advance with any tooltipBlocked slot must NOT capture absenceRef, got valid=%v at=%v",
+			validWhileBlocked, atWhileBlocked)
+	}
+
+	// 下一帧无遮挡后立即采集新一轮 absenceRef。
+	curNow = curNow.Add(80 * time.Millisecond)
+	eng.ProcessFrame(MayhemFrameInput{View: vRound2Clear, GameRect: rect, DPIScale: 1.0, Timestamp: curNow})
+	eng.mu.Lock()
+	validAfterClear := eng.absenceRef.Valid
+	atAfterClear := eng.absenceRefCapturedAt
+	eng.mu.Unlock()
+	if !validAfterClear || atAfterClear.IsZero() {
+		t.Fatalf("next clear frame after tooltip-blocked round advance must capture absenceRef, valid=%v at=%v",
+			validAfterClear, atAfterClear)
+	}
+}

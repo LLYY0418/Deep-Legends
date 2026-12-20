@@ -55,33 +55,35 @@ type MayhemEngineConfig struct {
 	LoadingMaxDuration          time.Duration    // 单槽处于 loading 状态的最大允许时长（默认 1500ms），超时强制落地
 	StrongSignalFastEnter       bool             // 强信号（门禁全中且识别/恢复明确）允许 Idle 首帧直接进入 Active
 	SuspendedIdlePollInterval   time.Duration    // 刚收起挂起后的短窗（20s）Idle 顶带快检间隔（0 表示沿用 IdlePollInterval）
-	DialogCoverMaxHoldMs        int              // R332 T18：弹窗全盖且无残余边框时的最长保持时间（默认 60000ms）
-	AbsenceUncertainMaxHoldMs   int              // R332 T18：缺席/遮挡证据都弱时的最长保持时间（默认 400ms）
-	Now                         func() time.Time // 可选时钟函数（nil 时默认 time.Now），供离线时序测试注入确定性单调时钟
+	DialogCoverMaxHoldMs          int              // R332 T18：弹窗全盖且无残余边框时的最长保持时间（默认 60000ms）
+	AbsenceUncertainMaxHoldMs     int              // R332 T18：缺席/遮挡证据都弱时的最长保持时间（默认 400ms）
+	CardsVisibleNoDialogMaxHoldMs int              // R332 T18 返工 2：无弹窗证据的 cardsVisible 且门禁不通过时的兜底最长保持时间（默认 1500ms）
+	Now                           func() time.Time // 可选时钟函数（nil 时默认 time.Now），供离线时序测试注入确定性单调时钟
 }
 
 // DefaultMayhemEngineConfig 返回符合方案 §2.3/§2.4 与工单 R1 的默认状态机配置。
 func DefaultMayhemEngineConfig() MayhemEngineConfig {
 	return MayhemEngineConfig{
-		AppearConfirmFrames:       2,
-		DisappearConfirmFrames:    2,
-		RerollStableFrames:        2,
-		RerollIconMAD:             18.0,
-		RerollTitleMAD:            18.0,
-		RerollTitleHamming:        42,
-		StableIconMAD:             5.5,
-		StableTitleMAD:            7.0,
-		IdlePollInterval:          300 * time.Millisecond,
-		ActivePollInterval:        80 * time.Millisecond,
-		SlowFrameBudgetMs:         50.0,
-		SlowFrameConsecutive:      3,
-		BlackFramePauseCount:      10,
-		MinGameTimeSec:            1.0,
-		UnknownRetryInterval:      250 * time.Millisecond,
-		UnknownMaxRetries:         5,
-		LoadingMaxDuration:        1500 * time.Millisecond,
-		DialogCoverMaxHoldMs:      60000,
-		AbsenceUncertainMaxHoldMs: 400,
+		AppearConfirmFrames:           2,
+		DisappearConfirmFrames:        2,
+		RerollStableFrames:            2,
+		RerollIconMAD:                 18.0,
+		RerollTitleMAD:                18.0,
+		RerollTitleHamming:            42,
+		StableIconMAD:                 5.5,
+		StableTitleMAD:                7.0,
+		IdlePollInterval:              300 * time.Millisecond,
+		ActivePollInterval:            80 * time.Millisecond,
+		SlowFrameBudgetMs:             50.0,
+		SlowFrameConsecutive:          3,
+		BlackFramePauseCount:          10,
+		MinGameTimeSec:                1.0,
+		UnknownRetryInterval:          250 * time.Millisecond,
+		UnknownMaxRetries:             5,
+		LoadingMaxDuration:            1500 * time.Millisecond,
+		DialogCoverMaxHoldMs:          60000,
+		AbsenceUncertainMaxHoldMs:     400,
+		CardsVisibleNoDialogMaxHoldMs: 1500,
 	}
 }
 
@@ -513,6 +515,7 @@ type MayhemRecognizerEngine struct {
 	absenceHoldStartedAt      time.Time
 	absenceDialogStartedAt    time.Time
 	absenceUncertainStartedAt time.Time
+	absenceNoDialogStartedAt  time.Time
 	// R331 T13：刚从挂起轮或活跃轮推进新轮时记录旧轮 ID 集合，若全槽识别完成后与旧轮完全相同或最多差 1 张重随，回退误加轮次。
 	advancedFromSuspendedValid     bool
 	advancedFromSuspendedRound     int
@@ -796,6 +799,7 @@ func (e *MayhemRecognizerEngine) resetRoundOnly() {
 	e.absenceHoldStartedAt = time.Time{}
 	e.absenceDialogStartedAt = time.Time{}
 	e.absenceUncertainStartedAt = time.Time{}
+	e.absenceNoDialogStartedAt = time.Time{}
 	e.clearAdvancedFromSuspended()
 	e.activeSubTagVerified = false
 	e.activeSubTagProbeTries = 0
@@ -1438,6 +1442,7 @@ func (e *MayhemRecognizerEngine) enterActive(in MayhemFrameInput, gate MayhemGat
 	e.absenceHoldStartedAt = time.Time{}
 	e.absenceDialogStartedAt = time.Time{}
 	e.absenceUncertainStartedAt = time.Time{}
+	e.absenceNoDialogStartedAt = time.Time{}
 
 	// 预先采样本帧各槽图标、标题缩略图、稳态标记与标题指纹，用于判定收起恢复 vs 真正下一轮。
 	var curIcons [4][mayhemIconVecLen]uint8
@@ -1861,12 +1866,22 @@ func (e *MayhemRecognizerEngine) enterActive(in MayhemFrameInput, gate MayhemGat
 	}
 }
 
-// maybeRefreshAbsenceReference 在良好帧（已发布且至少一槽识别成功、非全槽被挡）按需刷新外框缩小参考。
+// anySlotTooltipBlocked 判断是否存在任意单槽被 Tooltip 或弹窗遮挡。
+func anySlotTooltipBlocked(cardCount int, blocked []bool) bool {
+	for i := 0; i < cardCount && i < len(blocked); i++ {
+		if blocked[i] {
+			return true
+		}
+	}
+	return false
+}
+
+// maybeRefreshAbsenceReference 在良好帧（已发布且至少一槽识别成功、无单槽 tooltip 遮挡）按需刷新外框缩小参考。
 func (e *MayhemRecognizerEngine) maybeRefreshAbsenceReference(view MayhemPixelView, gate MayhemGateResult, ts time.Time) {
 	if !e.appearEmitted || !e.anySlotReady() || !gate.Present {
 		return
 	}
-	if allSlotsTooltipBlocked(gate.CardCount, gate.TooltipBlocked) {
+	if anySlotTooltipBlocked(gate.CardCount, gate.TooltipBlocked) {
 		return
 	}
 	if e.absenceRef.Valid && e.absenceRef.Layout.CardCount == gate.CardCount &&
@@ -1904,7 +1919,7 @@ func (e *MayhemRecognizerEngine) emitAbsenceDiag(class string, durMs int64, res 
 
 // handleAbsenceHold 在已识别活动轮次遇门禁不通过或全槽被挡时判定是否继续保持叠加层显示。
 // 返回 true 表示保持当前轮与已发布数据（不发 disappear、不 suspend、不重识别）。
-func (e *MayhemRecognizerEngine) handleAbsenceHold(res MayhemAbsenceResult, ts time.Time, out *MayhemStepOutput) bool {
+func (e *MayhemRecognizerEngine) handleAbsenceHold(res MayhemAbsenceResult, gatePresent bool, ts time.Time, out *MayhemStepOutput) bool {
 	dialogMaxMs := e.engineCfg.DialogCoverMaxHoldMs
 	if dialogMaxMs <= 0 {
 		dialogMaxMs = 60000
@@ -1912,6 +1927,10 @@ func (e *MayhemRecognizerEngine) handleAbsenceHold(res MayhemAbsenceResult, ts t
 	uncertainMaxMs := e.engineCfg.AbsenceUncertainMaxHoldMs
 	if uncertainMaxMs <= 0 {
 		uncertainMaxMs = 400
+	}
+	noDialogMaxMs := e.engineCfg.CardsVisibleNoDialogMaxHoldMs
+	if noDialogMaxMs <= 0 {
+		noDialogMaxMs = 1500
 	}
 
 	effectiveClass := res.Class
@@ -1921,12 +1940,27 @@ func (e *MayhemRecognizerEngine) handleAbsenceHold(res MayhemAbsenceResult, ts t
 	case MayhemAbsenceCardsVisible:
 		e.absenceDialogStartedAt = time.Time{}
 		e.absenceUncertainStartedAt = time.Time{}
-		hold = true
+		hasDialogEvidence := res.HasDialogLine || res.DarkFlatRatio >= 0.35
+		if !gatePresent && !hasDialogEvidence {
+			// 返工 2 时限兜底：无任何弹窗证据且门禁一直不通过的 cardsVisible 超过 1500ms 后按 cardsGone 隐藏。
+			if e.absenceNoDialogStartedAt.IsZero() {
+				e.absenceNoDialogStartedAt = ts
+			}
+			if ts.Sub(e.absenceNoDialogStartedAt) <= time.Duration(noDialogMaxMs)*time.Millisecond {
+				hold = true
+			} else {
+				effectiveClass = MayhemAbsenceCardsGone
+			}
+		} else {
+			e.absenceNoDialogStartedAt = time.Time{}
+			hold = true
+		}
 	case MayhemAbsenceDialogCovering:
 		if e.absenceDialogStartedAt.IsZero() {
 			e.absenceDialogStartedAt = ts
 		}
 		e.absenceUncertainStartedAt = time.Time{}
+		e.absenceNoDialogStartedAt = time.Time{}
 		if ts.Sub(e.absenceDialogStartedAt) <= time.Duration(dialogMaxMs)*time.Millisecond {
 			hold = true
 		} else {
@@ -1936,6 +1970,7 @@ func (e *MayhemRecognizerEngine) handleAbsenceHold(res MayhemAbsenceResult, ts t
 		if e.absenceUncertainStartedAt.IsZero() {
 			e.absenceUncertainStartedAt = ts
 		}
+		e.absenceNoDialogStartedAt = time.Time{}
 		if ts.Sub(e.absenceUncertainStartedAt) <= time.Duration(uncertainMaxMs)*time.Millisecond {
 			hold = true
 		} else {
@@ -1997,6 +2032,7 @@ func (e *MayhemRecognizerEngine) recoverFromAbsenceHold(ts time.Time, out *Mayhe
 	e.absenceHoldStartedAt = time.Time{}
 	e.absenceDialogStartedAt = time.Time{}
 	e.absenceUncertainStartedAt = time.Time{}
+	e.absenceNoDialogStartedAt = time.Time{}
 }
 
 func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGateResult, ts time.Time, startWall time.Time, out *MayhemStepOutput) {
@@ -2004,7 +2040,7 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 		// R332 P2 T18：仅在已有一轮识别成功过的活动轮次中，通过纯函数区分「弹窗遮挡」与「卡片真实消失」。
 		if e.appearEmitted && e.anySlotReady() && e.absenceRef.Valid {
 			absRes := classifyMayhemAbsence(in.View, e.absenceRef.Layout, &e.absenceRef)
-			if e.handleAbsenceHold(absRes, ts, out) {
+			if e.handleAbsenceHold(absRes, false, ts, out) {
 				e.lastFrameAt = ts
 				return
 			}
@@ -2093,7 +2129,7 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 					refLayout = e.absenceRef.Layout
 				}
 				absRes := classifyMayhemAbsence(in.View, refLayout, &e.absenceRef)
-				if e.handleAbsenceHold(absRes, ts, out) {
+				if e.handleAbsenceHold(absRes, true, ts, out) {
 					e.lastFrameAt = ts
 					return
 				}
@@ -3176,10 +3212,12 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 			e.activeSubTagVerified = shadowSubTagVerified
 			e.activeSubTagProbeTries = 0
 			e.lastSubTagProbeAt = time.Time{}
-			// R332 T18 返工：可见期直接换轮那一刻立即作废旧参考，并在本帧可用时重新采集新一轮参考。
+			// R332 T18 返工：可见期直接换轮那一刻立即作废旧参考并清零兜底计时；
+			// 仅当无任何单槽 tooltip 遮挡时立即重采，有任一单槽遮挡时留待下一无遮挡帧再采。
 			e.absenceRef = MayhemAbsenceReference{}
 			e.absenceRefCapturedAt = time.Time{}
-			if gate.Present && !allSlotsTooltipBlocked(gate.CardCount, gate.TooltipBlocked) {
+			e.absenceNoDialogStartedAt = time.Time{}
+			if gate.Present && !anySlotTooltipBlocked(gate.CardCount, gate.TooltipBlocked) {
 				if ref := CaptureMayhemAbsenceReference(in.View, gate.Layout); ref.Valid {
 					e.absenceRef = ref
 					e.absenceRefCapturedAt = ts
