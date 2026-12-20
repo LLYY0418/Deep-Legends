@@ -220,7 +220,12 @@ func (a *app) handleGameplayRuneStarters(w http.ResponseWriter, r *http.Request)
 
 func (p *riotProvider) specialistStarterRows(ctx context.Context, championID int64, position string, wanted map[string]int64) []runeStarterRow {
 	p.specialistMu.Lock()
-	rows := cloneSpecialistRunes(p.specialistCache[specialistRuneKey(championID, position)].runes)
+	key := specialistRuneKey(championID, position)
+	rows := cloneSpecialistRunes(p.specialistCache[key].runes)
+	if flight := p.specialistFlights[key]; flight != nil {
+		// 预览阶段结果尚未进入正式缓存，同时从在途 flight 匹配预览行并复用 singleflight 预取。
+		rows = append(rows, flight.snapshotPartial()...)
+	}
 	p.specialistMu.Unlock()
 	selected := []gameplayRecommendationRune{}
 	for _, row := range rows {
@@ -321,7 +326,7 @@ func (p *riotProvider) specialistMatchTimeline(ctx context.Context, matchID stri
 		return data, err
 	})
 	if err != nil {
-		if !errors.Is(err, errThrottled) {
+		if !errors.Is(err, errThrottled) && !errors.Is(err, context.Canceled) {
 			p.specialistMu.Lock()
 			for id, at := range p.starterFailures {
 				if time.Since(at) >= 90*time.Second || len(p.starterFailures) >= riotMatchCacheMax {

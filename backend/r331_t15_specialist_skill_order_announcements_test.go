@@ -93,6 +93,16 @@ func TestR331T15SpecialistStartersReturnSkillOrderWithoutExtraRequests(t *testin
 		}
 	}))
 	p.champions.cache = newPublicBinaryCache(store, "champions", 64, 8<<20)
+	// 等待后台缓存写盘收尾，避免 t.TempDir() 清理时因并发写文件偶发失败。
+	t.Cleanup(func() {
+		p.specialistMu.Lock()
+		sc := p.starterCache
+		p.specialistMu.Unlock()
+		if sc != nil {
+			r274Flush(t, sc)
+		}
+		r274Flush(t, p.champions.cache)
+	})
 
 	cachedRows := []gameplayRecommendationRune{
 		{Key: "spec-101", PlayedAt: 1700000001000, runeMatchID: "KR_101", runeParticipantID: 1},
@@ -193,6 +203,16 @@ func TestR331T15LegacyStarterCacheUpgradesToIncludeSkillOrder(t *testing.T) {
 		return updateResponse(200, []byte(body)), nil
 	}))
 	p.champions.cache = newPublicBinaryCache(store, "champions", 64, 8<<20)
+	// 等待后台缓存写盘收尾，避免 t.TempDir() 清理时因并发写文件偶发失败。
+	t.Cleanup(func() {
+		p.specialistMu.Lock()
+		sc := p.starterCache
+		p.specialistMu.Unlock()
+		if sc != nil {
+			r274Flush(t, sc)
+		}
+		r274Flush(t, p.champions.cache)
+	})
 
 	entry, err := p.specialistMatchTimeline(context.Background(), "KR_99", 1)
 	if err != nil {

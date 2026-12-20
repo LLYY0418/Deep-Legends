@@ -94,6 +94,12 @@
           state.specialistRuneFailures.set(inherited.key, failure);
         }
       };
+      const stopRankRefresh = () => {
+        clearTimeout(state.specialistRankTimer);
+        state.specialistRankTimer = 0;
+        state.specialistRankToken = Number(state.specialistRankToken || 0) + 1;
+      };
+      stopRankRefresh();
       (state.specialistRuneFlightTokens ||= new Map()).set(target.key, flightToken);
       state.specialistRuneFlights.set(target.key, now);
       if (activeTarget()) renderLive("rune");
@@ -180,6 +186,39 @@
           if (!isActiveFlight()) return;
           if (!Array.isArray(response?.runes) || !response.runes.length) throw new Error("绝活哥符文补全失败");
           update(response.runes, isPreviewRunes(response.runes));
+        }
+        // 段位软超时后，后端会异步回填内存缓存；此处静默轮询最多 3 次，仅合并段位，不闪动、不显示加载态。
+        if (response?.ranksPending === true && !response?.pending && resolvedPosition) {
+          const rankToken = (state.specialistRankToken = Number(state.specialistRankToken || 0) + 1);
+          const rankActive = () => !state.destroyed && state.specialistRankToken === rankToken && currentGeneration()
+            && state.section === "live" && ["ChampSelect", "InProgress"].includes(state.live?.phase) && activeTarget();
+          const pollRanks = (attempt) => {
+            if (attempt >= 3 || !rankActive()) return;
+            state.specialistRankTimer = setTimeout(async () => {
+              state.specialistRankTimer = 0;
+              if (!rankActive()) return;
+              try {
+                const q = new URLSearchParams({ championId: String(target.championId), position: resolvedPosition, progressive: "1", complete: "1" });
+                const fresh = await api(`/api/gameplay/specialist-runes?${q}`, {}, `live-specialist-ranks:${resolvedKey}`, 10000);
+                if (!rankActive() || !Array.isArray(fresh?.runes)) return;
+                const existing = state.specialistRunes.get(resolvedKey);
+                if (!Array.isArray(existing) || !existing.length) return;
+                const byKey = new Map(fresh.runes.map(r => [String(r.key), r]));
+                let changed = false;
+                for (const row of existing) {
+                  const next = byKey.get(String(row.key));
+                  if (!next || Number(next.playedAt) !== Number(row.playedAt)) continue;
+                  if (next.opponentTier && next.opponentTier !== row.opponentTier) { row.opponentTier = next.opponentTier; changed = true; }
+                  if (next.opponentDivision && next.opponentDivision !== row.opponentDivision) { row.opponentDivision = next.opponentDivision; changed = true; }
+                  if (next.opponentWinRate !== undefined && next.opponentWinRate !== row.opponentWinRate) { row.opponentWinRate = next.opponentWinRate; changed = true; }
+                }
+                if (changed) renderLive("rune");
+                if (fresh.ranksPending === true) pollRanks(attempt + 1);
+              } catch (_) {
+              }
+            }, 2000);
+          };
+          pollRanks(0);
         }
       } catch (error) {
         if (isActiveFlight() && error.name !== "RequestCancelled") {

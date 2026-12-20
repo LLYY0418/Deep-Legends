@@ -6778,121 +6778,107 @@
     return requestSpecialistRunes(data);
   }
 
-  function retainRuneStarterItems(runes, previous) {
-    const known = new Map((previous || []).filter(row => Array.isArray(row.starterItemIds) || Array.isArray(row.build?.skillOrder)).map(row => [String(row.key), row]));
-    for (const row of runes) {
-      const cached = known.get(String(row.key));
-      if (!cached || Number(cached.playedAt) !== Number(row.playedAt)) continue;
-      if (row.starterItemIds === undefined && Array.isArray(cached.starterItemIds)) row.starterItemIds = [...cached.starterItemIds];
-      if (!Array.isArray(row.build?.skillOrder) && Array.isArray(cached.build?.skillOrder)) {
-        row.build = { ...row.build, skillOrder: [...cached.build.skillOrder] };
-      }
+  function retainRuneStarterItems(runes, prev) {
+    const m = new Map();
+    for (const r of prev || []) {
+      if (!Array.isArray(r.starterItemIds) && !Array.isArray(r.build?.skillOrder)) continue;
+      m.set(String(r.key), r);
+      const t = Number(r.playedAt);
+      if (r.title && t > 0) m.set(`${r.title}\0${t}`, r);
+    }
+    for (const r of runes) {
+      const t = Number(r.playedAt), c = m.get(String(r.key)) || (r.title && t > 0 && m.get(`${r.title}\0${t}`));
+      if (!c || Number(c.playedAt) !== t) continue;
+      if (r.starterItemIds === undefined && Array.isArray(c.starterItemIds)) r.starterItemIds = [...c.starterItemIds];
+      if (!Array.isArray(r.build?.skillOrder) && Array.isArray(c.build?.skillOrder)) r.build = { ...r.build, skillOrder: [...c.build.skillOrder] };
     }
   }
 
-  function clearRuneStarterRetries(keepSource = "", keepTarget = "") {
-    for (const [key, entry] of state.runeStarterRequests || []) {
-      if (entry.source === keepSource && entry.targetKey === keepTarget) continue;
-      clearTimeout(entry.timer);
-      entry.timer = 0;
-      entry.cancelled = true;
-      if (entry.pending) state.controllers?.get?.(`live-rune-starters:${key}`)?.abort?.();
+  function clearRuneStarterRetries(src = "", tk = "") {
+    for (const [k, e] of state.runeStarterRequests || []) {
+      if (e.source === src && e.targetKey === tk) continue;
+      clearTimeout(e.timer);
+      e.timer = 0;
+      e.cancelled = true;
+      if (e.pending) state.controllers?.get?.(`live-rune-starters:${k}`)?.abort?.();
     }
   }
 
-  function runeStarterTargetActive(entry) {
-    if (entry.cancelled || entry.generation !== Number(state.liveGameGeneration || 0)) return false;
-    if (state.section !== "live" || !["ChampSelect", "InProgress"].includes(state.live?.phase) || document.hidden) return false;
-    if (state.runeSourceTab !== entry.source) return false;
-    const target = entry.source === "pro" ? proRequestTarget(state.live) : specialistRequestTarget(state.live);
-    return target?.key === entry.targetKey;
+  function runeStarterTargetActive(e) {
+    if (e.cancelled || e.generation !== Number(state.liveGameGeneration || 0) || state.section !== "live" || !["ChampSelect", "InProgress"].includes(state.live?.phase) || document.hidden || state.runeSourceTab !== e.source) return false;
+    return (e.source === "pro" ? proRequestTarget(state.live) : specialistRequestTarget(state.live))?.key === e.targetKey;
   }
 
   async function ensureRuneStarterItems(data, retryKey = "") {
-    const source = state.runeSourceTab;
-    const target = source === "pro" ? proRequestTarget(data) : source === "specialist" ? specialistRequestTarget(data) : null;
-    clearRuneStarterRetries(source, target?.key || "");
+    const src = state.runeSourceTab, isPro = src === "pro";
+    const target = isPro ? proRequestTarget(data) : src === "specialist" ? specialistRequestTarget(data) : null;
+    clearRuneStarterRetries(src, target?.key || "");
     if (!target) return;
-    const runes = source === "pro" ? proRunesFor(data) : specialistRunesFor(data);
+    const listOf = d => isPro ? proRunesFor(d) : specialistRunesFor(d);
+    const runes = listOf(data);
     if (!Array.isArray(runes)) return;
-    const visible = new Set([...nodes.liveContent.querySelectorAll(".specialist-game-row[data-rune-choice]")].map(row => row.dataset.runeChoice));
-    const needsPatch = (row) => row.starterItemIds === undefined || (source === "specialist" && !Array.isArray(row.build?.skillOrder));
-    const rows = runes.filter(row => visible.has(String(row.key)) && !String(row.key).startsWith("specialist-preview-") && needsPatch(row))
-      .slice(0, source === "pro" ? 5 : 3).map(row => ({ key: String(row.key), playedAt: Number(row.playedAt) }));
+    const visOf = () => new Set([...nodes.liveContent.querySelectorAll(".specialist-game-row[data-rune-choice]")].map(r => r.dataset.runeChoice));
+    const vis = visOf(), need = r => r.starterItemIds === undefined || (!isPro && !Array.isArray(r.build?.skillOrder));
+    const picked = runes.filter(r => vis.has(String(r.key)) && need(r)).slice(0, isPro ? 5 : 3);
+    const rows = picked.map(r => ({ key: String(r.key), playedAt: Number(r.playedAt) }));
     if (!rows.length) return;
-    state.runeStarterRequests ||= new Map();
-    const requestKey = retryKey || `${source}:${target.key}:${rows.map(row => `${row.key}:${row.playedAt}`).join(",")}`;
-    const previous = state.runeStarterRequests.get(requestKey);
-    if (previous?.pending || (!retryKey && previous && Date.now() - previous.at < 90000)) return;
-    if (!retryKey && [...state.runeStarterRequests.values()].some(entry => entry.source === source && entry.targetKey === target.key && (entry.pending || entry.timer || Date.now() - entry.at < 90000 && entry.rows?.some(old => rows.some(row => row.key === old.key && row.playedAt === old.playedAt))))) return;
-    if (retryKey && (!previous || !runeStarterTargetActive(previous) || previous.retries >= 2)) return;
-    const generation = Number(state.liveGameGeneration || 0);
-    const entry = { source, targetKey: target.key, generation, rows: previous?.rows || rows, pending: true, at: Date.now(), retries: (previous?.retries || 0) + (retryKey ? 1 : 0), timer: 0, cancelled: false };
-    state.runeStarterRequests.set(requestKey, entry);
-    let retryAfter = 0;
+    const titles = new Map(picked.filter(r => r.title).map(r => [String(r.key), r.title]));
+    const reqs = (state.runeStarterRequests ||= new Map());
+    const rk = retryKey || `${src}:${target.key}:${rows.map(r => `${r.key}:${r.playedAt}`).join(",")}`;
+    const prev = reqs.get(rk), now = Date.now();
+    if (prev?.pending || (!retryKey && prev && now - prev.at < 90000)) return;
+    if (!retryKey && [...reqs.values()].some(e => e.source === src && e.targetKey === target.key && (e.pending || e.timer || now - e.at < 90000 && e.rows?.some(o => rows.some(r => r.key === o.key && r.playedAt === o.playedAt))))) return;
+    if (retryKey && (!prev || !runeStarterTargetActive(prev) || prev.retries >= 2)) return;
+    const e = { source: src, targetKey: target.key, generation: Number(state.liveGameGeneration || 0), rows: prev?.rows || rows, pending: true, at: now, retries: (prev?.retries || 0) + (retryKey ? 1 : 0), timer: 0, cancelled: false };
+    reqs.set(rk, e);
+    let ra = 0;
     try {
-      const response = await api("/api/gameplay/rune-starters", { method: "POST", body: JSON.stringify({ source, championId: target.championId, position: target.position, rows }) }, `live-rune-starters:${requestKey}`, 32000);
-      if (!runeStarterTargetActive(entry) || !Array.isArray(response?.starters)) return;
-      const patches = new Map(response.starters.map(row => [String(row.key), row]));
-      const current = source === "pro" ? proRunesFor(state.live) : specialistRunesFor(state.live);
-      for (const config of current || []) {
-        const patch = patches.get(String(config.key));
-        if (!patch || Number(patch.playedAt) !== Number(config.playedAt) || !Array.isArray(patch.starterItemIds)) continue;
-        config.starterItemIds = patch.starterItemIds.map(Number).filter(id => Number.isInteger(id) && id > 0).slice(0, 6);
-        if (source === "specialist") {
-          // 后端省略 skillOrder 时写入空数组，标记该局已明确无加点，避免重复补取。
-          const order = Array.isArray(patch.skillOrder)
-            ? patch.skillOrder.filter(key => /^[QWER]$/.test(key)).slice(0, 18) : [];
-          config.build = { ...config.build, skillOrder: order };
-        }
+      const res = await api("/api/gameplay/rune-starters", { method: "POST", body: JSON.stringify({ source: src, championId: target.championId, position: target.position, rows }) }, `live-rune-starters:${rk}`, 32000);
+      if (!runeStarterTargetActive(e) || !Array.isArray(res?.starters)) return;
+      const pm = new Map();
+      for (const r of res.starters) {
+        const k = String(r.key), at = Number(r.playedAt), t = titles.get(k);
+        pm.set(k, r);
+        if (t && at > 0) pm.set(`${t}\0${at}`, r);
       }
-      patchRuneStarterEquipment(current || []);
-      if (Number.isFinite(Number(response.retryAfterSeconds)) && Number(response.retryAfterSeconds) > 0
-        && (current || []).some(row => visible.has(String(row.key)) && needsPatch(row))) {
-        retryAfter = Math.min(45, Math.max(5, Number(response.retryAfterSeconds)));
+      const cur = listOf(state.live) || [];
+      for (const c of cur) {
+        const at = Number(c.playedAt), p = pm.get(String(c.key)) || (c.title && at > 0 && pm.get(`${c.title}\0${at}`));
+        if (!p || Number(p.playedAt) !== at || !Array.isArray(p.starterItemIds)) continue;
+        c.starterItemIds = p.starterItemIds.map(Number).filter(id => Number.isInteger(id) && id > 0).slice(0, 6);
+        if (!isPro) c.build = { ...c.build, skillOrder: Array.isArray(p.skillOrder) ? p.skillOrder.filter(k => /^[QWER]$/.test(k)).slice(0, 18) : [] };
       }
+      patchRuneStarterEquipment(cur);
+      const n = Number(res.retryAfterSeconds);
+      if (n > 0 && cur.some(r => vis.has(String(r.key)) && need(r))) ra = Math.min(45, Math.max(5, n));
     } catch (_) {
     } finally {
-      if (state.runeStarterRequests.get(requestKey) === entry) {
-        entry.pending = false;
-        entry.at = Date.now();
-        if (retryAfter && entry.retries < 2 && runeStarterTargetActive(entry)) {
-          entry.timer = setTimeout(() => {
-            entry.timer = 0;
-            if (state.runeStarterRequests.get(requestKey) === entry && runeStarterTargetActive(entry)) void ensureRuneStarterItems(state.live, requestKey);
-          }, retryAfter * 1000);
+      if (reqs.get(rk) === e) {
+        e.pending = false;
+        e.at = Date.now();
+        if (ra && e.retries < 2 && runeStarterTargetActive(e)) {
+          e.timer = setTimeout(() => { e.timer = 0; if (reqs.get(rk) === e && runeStarterTargetActive(e)) void ensureRuneStarterItems(state.live, rk); }, ra * 1000);
+        } else if (!ra && runeStarterTargetActive(e)) {
+          const nv = visOf(), cur = listOf(state.live) || [];
+          if (cur.some(r => nv.has(String(r.key)) && need(r) && !rows.some(o => o.playedAt === Number(r.playedAt) && (o.key === String(r.key) || (r.title && o.playedAt > 0 && titles.get(o.key) === r.title))))) void ensureRuneStarterItems(state.live);
         }
       }
     }
   }
 
   function patchRuneStarterEquipment(configs) {
-    const byKey = new Map(configs.map(config => [String(config.key), config]));
+    const byKey = new Map(configs.map(c => [String(c.key), c]));
     for (const row of nodes.liveContent.querySelectorAll(".specialist-game-row[data-rune-choice]")) {
-      const config = byKey.get(row.dataset.runeChoice);
-      const addSkills = config?.build?.skillOrder?.length && !row.querySelector(".sg-skills");
-      if (!addSkills && !config?.starterItemIds?.length) continue;
-      const next = document.createElement("div");
-      next.innerHTML = renderRuneEquipment(config, addSkills ? renderProSkillOrder(config.build) : "");
-      const starter = next.querySelector(".sg-starters"), skills = next.querySelector(".sg-skills");
-      const current = row.querySelector(".sg-starters"), final = row.querySelector(".sg-items");
-      const host = row.querySelector(".specialist-game-runes");
-      let footer = row.querySelector(".specialist-game-footer");
-      if (!footer && host) {
-        footer = document.createElement("div");
-        footer.className = "specialist-game-footer";
-        host.insertBefore(footer, host.querySelector(".pro-rune-status"));
-      }
-      if (starter) {
-        if (current) current.replaceWith(starter);
-        else if (final) final.before(starter);
-        else footer?.prepend(starter);
-        prepareImages(starter);
-      }
-      if (skills && footer) {
-        footer.insertBefore(skills, footer.querySelector(":scope > [data-card-spells]"));
-        host?.classList.add("has-skills");
-      }
+      const c = byKey.get(row.dataset.runeChoice), q = (n, s) => n.querySelector(s);
+      const addS = c?.build?.skillOrder?.length && !q(row, ".sg-skills");
+      if (!addS && !c?.starterItemIds?.length) continue;
+      const nx = document.createElement("div");
+      nx.innerHTML = renderRuneEquipment(c, addS ? renderProSkillOrder(c.build) : "");
+      const st = q(nx, ".sg-starters"), sk = q(nx, ".sg-skills"), cur = q(row, ".sg-starters"), fin = q(row, ".sg-items"), host = q(row, ".specialist-game-runes");
+      let ft = q(row, ".specialist-game-footer");
+      if (!ft && host) { ft = document.createElement("div"); ft.className = "specialist-game-footer"; host.insertBefore(ft, q(host, ".pro-rune-status")); }
+      if (st) { cur ? cur.replaceWith(st) : fin ? fin.before(st) : ft?.prepend(st); prepareImages(st); }
+      if (sk && ft) { ft.insertBefore(sk, q(ft, ":scope > [data-card-spells]")); host?.classList.add("has-skills"); }
     }
     rememberLiveRecommendationMarkup();
   }
