@@ -74,15 +74,18 @@ func DefaultMayhemGateConfig() MayhemGateConfig {
 
 // MayhemSlotGateMetrics 记录单槽门禁关键特征，用于诊断和单元测试断言。
 type MayhemSlotGateMetrics struct {
-	Passed       bool
-	TopSegMin    float64
-	AboveBgLuma  float64
-	DarkMedLuma  float64
-	DarkMedStd   float64
-	IconRange    float64
-	IconStd      float64
-	HasContent   bool
-	TooltipBlock bool
+	Passed           bool
+	TopSegMin        float64
+	AboveBgLuma      float64
+	DarkMedLuma      float64
+	DarkMedStd       float64
+	LowerDarkMedLuma float64 // 不受上部光晕影响的下半区三带（图标下+左右下侧）中位数亮度
+	LowerDarkMedStd  float64 // 下半区三带中位数标准差
+	SideBorderMin    float64 // 左右实体金属侧边框的较低平均亮度
+	IconRange        float64
+	IconStd          float64
+	HasContent       bool
+	TooltipBlock     bool
 }
 
 // MayhemGateResult 描述单帧门禁与稀有度判定结果。
@@ -285,12 +288,17 @@ func evaluateSingleSlotGate(view MayhemPixelView, slot MayhemCardLayout, c *Mayh
 	var dls [3]float64
 	var dss [3]float64
 	dCnt := 0
+	var belowL, belowS float64
+	var belowOK bool
 	for i := 0; i < 3; i++ {
 		dl, ds, ok := mayhemRectLumaStatsGrid(view, slot.DarkBandRects[i], 10, 8)
 		if ok {
 			dls[dCnt] = dl
 			dss[dCnt] = ds
 			dCnt++
+			if i == 2 {
+				belowL, belowS, belowOK = dl, ds, true
+			}
 		}
 	}
 	if dCnt == 3 {
@@ -306,6 +314,46 @@ func evaluateSingleSlotGate(view MayhemPixelView, slot MayhemCardLayout, c *Mayh
 		m.DarkMedStd = 255
 	}
 
+	// 3b. 抗上部主题光晕的下半区暗带（图标下方 + 标题/副标签左右两侧，全部位于 CaptureBand 内）与左右实体侧边框。
+	var ldls [3]float64
+	var ldss [3]float64
+	ldCnt := 0
+	if belowOK {
+		ldls[ldCnt] = belowL
+		ldss[ldCnt] = belowS
+		ldCnt++
+	}
+	for i := 0; i < 2; i++ {
+		dl, ds, ok := mayhemRectLumaStatsGrid(view, slot.LowerDarkBandRects[i], 10, 8)
+		if ok {
+			ldls[ldCnt] = dl
+			ldss[ldCnt] = ds
+			ldCnt++
+		}
+	}
+	if ldCnt == 3 {
+		sort3Float64(&ldls)
+		sort3Float64(&ldss)
+		m.LowerDarkMedLuma = ldls[1]
+		m.LowerDarkMedStd = ldss[1]
+	} else if ldCnt == 2 {
+		m.LowerDarkMedLuma = 0.5 * (ldls[0] + ldls[1])
+		m.LowerDarkMedStd = 0.5 * (ldss[0] + ldss[1])
+	} else if ldCnt == 1 {
+		m.LowerDarkMedLuma = ldls[0]
+		m.LowerDarkMedStd = ldss[0]
+	} else {
+		m.LowerDarkMedLuma = 255
+		m.LowerDarkMedStd = 255
+	}
+
+	sideL, _, sideLOK := mayhemRectLumaStatsGrid(view, slot.BorderSampleL, 6, 10)
+	sideR, _, sideROK := mayhemRectLumaStatsGrid(view, slot.BorderSampleR, 6, 10)
+	sideOK := sideLOK && sideROK
+	if sideOK {
+		m.SideBorderMin = math.Min(sideL, sideR)
+	}
+
 	// 4. 卡内图标区有效内容门禁：排除选中后瞬间清空的纯黑空框（14x14 网格 O(1) 采样）。
 	iRange, iStd, iOK := mayhemRectDynamicRangeGrid(view, slot.IconRect, 14, 14)
 	if iOK {
@@ -314,11 +362,33 @@ func evaluateSingleSlotGate(view MayhemPixelView, slot MayhemCardLayout, c *Mayh
 		m.HasContent = iRange >= c.MinIconRange && iStd >= c.MinIconStd
 	}
 
-	m.Passed = bgOK &&
-		m.TopSegMin >= c.MinTopSegLuma &&
-		(m.TopSegMin-m.AboveBgLuma) >= c.MinTopBgDelta &&
-		m.DarkMedLuma <= c.MaxDarkLuma &&
-		m.DarkMedStd <= c.MaxDarkStd &&
+	// 暗底判定：优先采用上部三暗带（抗中央 Tooltip 遮挡）；若上部受英雄主题光晕照亮，则以不受上部光晕影响的
+	// 下半区三暗带（仍受 MaxDarkLuma/MaxDarkStd 严格约束）结合顶框对比度与左右侧边框完整性放行。
+	upperDarkOK := m.DarkMedLuma <= c.MaxDarkLuma && m.DarkMedStd <= c.MaxDarkStd
+	lowerDarkOK := ldCnt >= 2 &&
+		m.LowerDarkMedLuma <= c.MaxDarkLuma &&
+		m.LowerDarkMedStd <= c.MaxDarkStd &&
+		m.DarkMedLuma <= c.MaxDarkLuma*2.2 &&
+		(m.TopSegMin-m.DarkMedLuma) >= 80.0 &&
+		sideOK && m.SideBorderMin >= c.MinTopSegLuma*0.80
+	darkOK := upperDarkOK || lowerDarkOK
+
+	effectiveDark := m.DarkMedLuma
+	if lowerDarkOK && m.LowerDarkMedLuma < effectiveDark {
+		effectiveDark = m.LowerDarkMedLuma
+	}
+	// 上方外部背景差在卡片上方出现明亮英雄形象时不再作为绝对否决条件：
+	// 若左右金属侧边框与卡内暗底形成强闭合框对比（且布局级暗间隙仍由 evaluateLayoutGate 把关），允许补足通过。
+	topBgOK := bgOK && (m.TopSegMin-m.AboveBgLuma) >= c.MinTopBgDelta
+	sideFrameOK := sideOK &&
+		m.SideBorderMin >= c.MinTopSegLuma*0.85 &&
+		(m.TopSegMin-effectiveDark) >= 90.0 &&
+		(m.SideBorderMin-effectiveDark) >= 75.0
+	topContrastOK := topBgOK || sideFrameOK
+
+	m.Passed = m.TopSegMin >= c.MinTopSegLuma &&
+		topContrastOK &&
+		darkOK &&
 		m.HasContent
 	return m
 }

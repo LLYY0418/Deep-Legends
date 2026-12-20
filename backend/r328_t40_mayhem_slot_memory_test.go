@@ -465,7 +465,11 @@ func TestR328T40SettingsPanelOcclusionSlotMemoryProtected(t *testing.T) {
 		}
 		for _, ev := range out.StateEvents {
 			if !ev.Visible {
-				t.Fatalf("settings panel frame %s falsely emitted disappear", fr.meta.File)
+				// R331 T13：设置面板全遮挡期间允许隐藏叠加层，但非遮挡帧不得误发 disappear，且内部槽位记忆必须完好保留。
+				if !fr.meta.Occluded {
+					t.Fatalf("non-occluded frame %s falsely emitted disappear", fr.meta.File)
+				}
+				continue
 			}
 			for i, w := range want {
 				if ev.Slots[i].Status != MayhemSlotStatusReady || ev.Slots[i].AugmentID != w {

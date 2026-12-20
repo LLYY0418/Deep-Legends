@@ -62,6 +62,7 @@ type MayhemInGameStateUpdate struct {
 	WindowMode  string                     `json:"windowMode"`
 	DPIScale    float64                    `json:"dpiScale,omitempty"`
 	Foreground  *bool                      `json:"foreground,omitempty"`
+	PlayerLevel int                        `json:"playerLevel,omitempty"`
 	OverlayEmit bool                       `json:"overlayEmit"`
 	Settings    MayhemRecognizerSettings   `json:"settings"`
 	State       MayhemRecognizerStateEvent `json:"state"`
@@ -404,6 +405,7 @@ type MayhemRecognizerSupervisor struct {
 	lastSettings    MayhemRecognizerSettings
 	lastWindowMode  string
 	lastKnownGameID int64
+	lastPlayerLevel int
 	liveGameEnded   bool
 	liveEndedGameID int64
 	nextInstID      uint64
@@ -825,6 +827,9 @@ func (s *MayhemRecognizerSupervisor) launchProcess(ctx context.Context, decision
 	s.activeDecision = decision
 	s.lastSettings = decision.Settings
 	s.lastWindowMode = decision.WindowMode
+	if s.lastKnownGameID != decision.GameID {
+		s.lastPlayerLevel = 0
+	}
 	s.lastKnownGameID = decision.GameID
 	s.state = MayhemRecognizerStateStarting
 	overlayEmit := s.overlayEmit
@@ -1098,6 +1103,13 @@ func (s *MayhemRecognizerSupervisor) handleSubprocessMessage(inst *runningMayhem
 			if foreground == nil {
 				foreground = cloneMayhemBoolPtr(decision.Foreground)
 			}
+			playerLevel := stateCopy.PlayerLevel
+			if playerLevel <= 0 {
+				s.mu.RLock()
+				playerLevel = s.lastPlayerLevel
+				s.mu.RUnlock()
+			}
+			stateCopy.PlayerLevel = playerLevel
 			handler(MayhemInGameStateUpdate{
 				GameIDHash:  decision.GameIDHash,
 				ChampionID:  decision.ChampionID,
@@ -1105,6 +1117,7 @@ func (s *MayhemRecognizerSupervisor) handleSubprocessMessage(inst *runningMayhem
 				WindowMode:  windowMode,
 				DPIScale:    dpiScale,
 				Foreground:  foreground,
+				PlayerLevel: playerLevel,
 				OverlayEmit: true,
 				Settings:    settings,
 				State:       stateCopy,
@@ -1576,6 +1589,11 @@ func (s *MayhemRecognizerSupervisor) pollLiveClientGameTick(ctx context.Context)
 	level := payload.ActivePlayer.Level
 	if level < 0 {
 		level = 0
+	}
+	if level > 0 {
+		s.mu.Lock()
+		s.lastPlayerLevel = level
+		s.mu.Unlock()
 	}
 	if err := inst.enqueueCommand(MayhemRecognizerCommand{
 		Cmd:         MayhemCmdGameTick,

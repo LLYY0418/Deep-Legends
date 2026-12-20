@@ -1115,6 +1115,17 @@ func (a *app) adaptMayhemInGameStateUpdate(frame mayhemInGameFrame) MayhemOverla
 		}
 		if emitEnabled {
 			heroCacheHit = championID > 0 && hub.inGameHeroCache[championID] != nil
+			playerLevel := ev.PlayerLevel
+			if playerLevel <= 0 {
+				playerLevel = update.PlayerLevel
+			}
+			hasLoading := false
+			for _, c := range cards {
+				if c.Status == MayhemSlotStatusLoading {
+					hasLoading = true
+					break
+				}
+			}
 			effectiveRound = hub.resolveInGameEffectiveRoundLocked(
 				effectiveGameIDHash,
 				championID,
@@ -1122,6 +1133,9 @@ func (a *app) adaptMayhemInGameStateUpdate(frame mayhemInGameFrame) MayhemOverla
 				ev.Round,
 				curSlotIDs,
 				curSortedIDs,
+				allSlotsReady,
+				hasLoading,
+				playerLevel,
 			)
 			displayRound = effectiveRound
 		}

@@ -3,6 +3,7 @@ package main
 import (
 	"image"
 	"math"
+	"slices"
 	"sync"
 	"time"
 )
@@ -498,6 +499,14 @@ type MayhemRecognizerEngine struct {
 	pendingPreSuspended        mayhemSuspendedRound
 	pendingPreCompleted        int
 	pendingPreCurrent          int
+	// R331 T13：全槽同时被模态面板（如设置页）遮挡时的隐藏标记与防抖计数（保留已识别结果与轮次，面板关闭后原样恢复）。
+	allBlockedHidden bool
+	allBlockedStreak int
+	// R331 T13：刚从挂起轮或活跃轮推进新轮时记录旧轮 ID 集合，若全槽识别完成后与旧轮完全相同或最多差 1 张重随，回退误加轮次。
+	advancedFromSuspendedValid     bool
+	advancedFromSuspendedRound     int
+	advancedFromSuspendedCardCount int
+	advancedFromSuspendedIDs       []int64
 
 	// 属性锻造器页静默状态（不进入 Active、不污染 D17 按格位记忆与轮次挂起，离开或换页即刻恢复海克斯识别）。
 	forgeSuppressed  bool
@@ -722,6 +731,7 @@ func (e *MayhemRecognizerEngine) resetSession() {
 	e.suspended = mayhemSuspendedRound{}
 	e.completedRounds = 0
 	e.currentRound = 0
+	e.clearAdvancedFromSuspended()
 	e.hasGameTick = false
 	e.gameTimeSec = 0
 	e.lastGameTickAt = time.Time{}
@@ -766,6 +776,9 @@ func (e *MayhemRecognizerEngine) resetRoundOnly() {
 	e.absentStreak = 0
 	e.roundObserved = false
 	e.appearEmitted = false
+	e.allBlockedHidden = false
+	e.allBlockedStreak = 0
+	e.clearAdvancedFromSuspended()
 	e.activeSubTagVerified = false
 	e.activeSubTagProbeTries = 0
 	e.lastSubTagProbeAt = time.Time{}
@@ -1044,7 +1057,8 @@ func (e *MayhemRecognizerEngine) classifySuspendedResume(
 		iconDefinitelyDifferent := iconMAD >= iconDiffLimit
 		titleMatched := titleDist >= 0 && titleDist <= 34
 		titleDefinitelyDifferent := titleDist >= 0 && titleDist > titleDiffLimit
-		definitelyChanged := iconDefinitelyDifferent || titleDefinitelyDifferent
+		// R331 T13：当标题指纹已明确命中且同品质时，不允许仅因亮度/流光漂移的原始 iconMAD 否决同卡恢复。
+		definitelyChanged := titleDefinitelyDifferent || (iconDefinitelyDifferent && (!titleMatched || rarityDefinitelyDifferent))
 		slotDefinitelyChanged[i] = definitelyChanged
 		if iconMatched {
 			iconMatchedCount++
@@ -1276,6 +1290,9 @@ func (e *MayhemRecognizerEngine) isStrongAppearSignal(view MayhemPixelView, gate
 	if !gate.Present || gate.CardCount < 3 || gate.CardCount > 4 {
 		return false
 	}
+	if allSlotsTooltipBlocked(gate.CardCount, gate.TooltipBlocked) {
+		return false
+	}
 	if gate.SlotHits != gate.CardCount || gate.GapDarkHits != len(gate.Layout.GapTopRects) {
 		return false
 	}
@@ -1360,7 +1377,7 @@ func (e *MayhemRecognizerEngine) isStrongAppearSignal(view MayhemPixelView, gate
 		allFullClear := true
 		for i := 0; i < gate.CardCount; i++ {
 			m := gate.SlotMetrics[i]
-			if !m.Passed || !curIconOK[i] || m.TopSegMin < mayhemFastAppearAllClearMinTopSeg {
+			if !m.Passed || !curIconOK[i] || m.TooltipBlock || m.TopSegMin < mayhemFastAppearAllClearMinTopSeg {
 				allFullClear = false
 				break
 			}
@@ -1394,6 +1411,8 @@ func (e *MayhemRecognizerEngine) enterActive(in MayhemFrameInput, gate MayhemGat
 	e.lastSubTagProbeAt = time.Time{}
 	e.clearPendingRoundCheck()
 	e.multiSlotSurgeStreak = 0
+	e.allBlockedHidden = false
+	e.allBlockedStreak = 0
 
 	// 预先采样本帧各槽图标、标题缩略图、稳态标记与标题指纹，用于判定收起恢复 vs 真正下一轮。
 	var curIcons [4][mayhemIconVecLen]uint8
@@ -1470,6 +1489,7 @@ func (e *MayhemRecognizerEngine) enterActive(in MayhemFrameInput, gate MayhemGat
 			e.currentRound = e.suspended.round
 			e.suspended = mayhemSuspendedRound{}
 		case mayhemSuspendAdvance:
+			e.recordAdvancedFromSuspendedRound(savedSuspended)
 			e.completedRounds++
 			e.currentRound = e.completedRounds + 1
 			e.suspended = mayhemSuspendedRound{}
@@ -1706,6 +1726,7 @@ func (e *MayhemRecognizerEngine) enterActive(in MayhemFrameInput, gate MayhemGat
 		if dupLearned, _ := e.resolveDuplicateSlotIDs(in.View, gate, &curIcons, &curIconOK, &curTitles, &curTitleOK, &curTooltipBlk, ts, &frameBinarizedCalls); len(dupLearned) > 0 {
 			learnedCacheEntries = append(learnedCacheEntries, dupLearned...)
 		}
+		e.maybeRollbackMisadvancedRound()
 		anyReady = e.anySlotReady()
 	}
 
@@ -1722,13 +1743,20 @@ func (e *MayhemRecognizerEngine) enterActive(in MayhemFrameInput, gate MayhemGat
 	//   待画面停稳完成首次识别与页面分类后再决定发射 appear 或无损回滚进 forgeSuppressed，杜绝锻造器页淡入闪现。
 	// - 若判定为属性锻造器页，回滚轮次与挂起快照、丢弃学习缓存与按格位锁定，直接走真隐藏并记录 page=forge。
 	if !resuming {
-		evaluatedCount := 0
-		for i := 0; i < gate.CardCount; i++ {
+		// R331 T13：刚出现时全部槽处于 loading，或已加载词典且全部槽处于 loading/TooltipBlocked（无一槽 ready 且无未遮挡 unknown），
+		// 暂缓发射 appear，避免瞬时弹出「未识别」或加载骨架；若全槽均为 TooltipBlocked 则同步标记 allBlockedHidden。
+		allLoading := e.activeCardCount > 0
+		for i := 0; i < e.activeCardCount; i++ {
 			if e.slots[i].state.Status != MayhemSlotStatusLoading {
-				evaluatedCount++
+				allLoading = false
+				break
 			}
 		}
-		if evaluatedCount == 0 {
+		catalogLoaded := e.matcher != nil && e.matcher.CatalogSize() > 0
+		if allLoading || (catalogLoaded && e.allSlotsLoadingOrBlocked()) {
+			if catalogLoaded && allSlotsTooltipBlocked(gate.CardCount, gate.TooltipBlocked) && !anyReady {
+				e.allBlockedHidden = true
+			}
 			e.pendingPreSuspendedValid = true
 			e.pendingPreSuspended = savedSuspended
 			e.pendingPreCompleted = savedCompleted
@@ -1812,6 +1840,16 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 		e.absentStreak++
 		disappearThreshold := mayhemMaxInt(1, e.engineCfg.DisappearConfirmFrames)
 		if e.absentStreak >= disappearThreshold {
+			if e.allBlockedHidden {
+				// R331 T13：整面被挡期间已隐藏叠加层，若面板在遮挡下关闭：
+				// - 已展示过：挂起原已识别槽位（未被遮挡帧覆盖），不重复发 disappear；
+				// - 未展示过：不覆盖挂起快照、不推进轮次，直接归零当前轮临时态。
+				if e.appearEmitted {
+					e.suspendActiveRound()
+				}
+				e.resetRoundOnly()
+				return
+			}
 			if e.appearEmitted {
 				if !e.roundObserved {
 					out.DiagEvents = append(out.DiagEvents, e.buildRoundDiagEvent(MayhemTriggerDisappear, 0, 0))
@@ -1858,6 +1896,52 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 		e.appearFirstAt = ts
 		e.enterActive(in, gate, ts, out)
 		return
+	}
+
+	// R331 T13：活跃期全部槽同时 TooltipBlocked（例如游戏设置页盖住整面）：
+	// - 未显示过且已加载词典（排除无词典纯空白标题单测）且无任何已就绪槽 -> 静默不下发叠加层，面板关闭后再走正常 enterActive 识别；
+	// - 已显示过 -> 连续确认达到 DisappearConfirmFrames（防单帧淡出/瞬时闪断误隐藏）后隐藏叠加层，
+	//   同时保留已识别结果、锁定与轮次；面板关闭后原样恢复且不加轮次。
+	if !e.pendingRoundCheck && e.matcher != nil && e.matcher.CatalogSize() > 0 && allSlotsTooltipBlocked(e.activeCardCount, gate.TooltipBlocked) {
+		e.allBlockedStreak++
+		if !e.appearEmitted {
+			if !e.anySlotReady() {
+				e.allBlockedHidden = true
+				e.lastFrameAt = ts
+				return
+			}
+		} else {
+			hideThreshold := mayhemMaxInt(1, e.engineCfg.DisappearConfirmFrames)
+			if !e.allBlockedHidden && e.allBlockedStreak >= hideThreshold {
+				e.allBlockedHidden = true
+				out.StateEvents = append(out.StateEvents, e.emitDisappearState())
+			}
+			if e.allBlockedHidden {
+				e.lastFrameAt = ts
+				return
+			}
+		}
+	} else {
+		e.allBlockedStreak = 0
+		if e.allBlockedHidden {
+			e.allBlockedHidden = false
+			if !e.appearEmitted {
+				if e.pendingPreSuspendedValid {
+					e.suspended = e.pendingPreSuspended
+					e.completedRounds = e.pendingPreCompleted
+					e.currentRound = e.pendingPreCurrent
+					e.pendingPreSuspendedValid = false
+				}
+				e.appearFirstAt = ts
+				e.enterActive(in, gate, ts, out)
+				return
+			}
+			// 面板关闭恢复：刷新帧差基线避免首帧误判重随，并立即补发 appear 恢复原卡数据。
+			e.snapshotSlotThumbs(in.View, gate.Layout, gate.TooltipBlocked)
+			e.lastFrameAt = ts
+			out.StateEvents = append(out.StateEvents, e.buildStateEvent(true, MayhemTriggerAppear, 0, 0))
+			return
+		}
 	}
 
 	var clearedAny bool
@@ -2065,6 +2149,7 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 				e.clearPendingRoundCheck()
 				updatedAny = true
 			case mayhemSuspendAdvance:
+				e.recordAdvancedFromSuspendedRound(e.suspended)
 				e.completedRounds++
 				e.currentRound = e.completedRounds + 1
 				e.suspended = mayhemSuspendedRound{}
@@ -2967,6 +3052,9 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 				updatedAny = true
 			}
 		}
+		if e.maybeRollbackMisadvancedRound() {
+			updatedAny = true
+		}
 	}
 
 	if e.pendingRoundCheck {
@@ -2976,17 +3064,17 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 		return
 	}
 
-	// 若尚未发射 appear 且全部槽仍处于 loading（持续淡入动画尚未停稳），在有限窗口内继续暂缓 appear，
-	// 待至少 1 槽停稳评估后完成页面分类再发射 appear 或无损回滚进 forgeSuppressed。
+	// 若尚未发射 appear 且全部槽仍处于 loading 或 TooltipBlocked（淡入动画或瞬时遮挡尚未解除），
+	// 在有限窗口内继续暂缓 appear，待至少 1 槽停稳评估后再决定发射 appear 或无损回滚进 forgeSuppressed。
 	if !e.appearEmitted {
-		allSlotsLoading := e.activeCardCount > 0
+		allLoading := e.activeCardCount > 0
 		for i := 0; i < e.activeCardCount; i++ {
 			if e.slots[i].state.Status != MayhemSlotStatusLoading {
-				allSlotsLoading = false
+				allLoading = false
 				break
 			}
 		}
-		if allSlotsLoading {
+		if allLoading || (!wasPendingThisFrame && e.matcher != nil && e.matcher.CatalogSize() > 0 && e.allSlotsLoadingOrBlocked()) {
 			fadeWaitElapsed := time.Duration(0)
 			if !e.appearFirstAt.IsZero() && ts.After(e.appearFirstAt) {
 				fadeWaitElapsed = ts.Sub(e.appearFirstAt)
@@ -3602,6 +3690,101 @@ func (e *MayhemRecognizerEngine) snapshotSlotThumbs(view MayhemPixelView, layout
 	}
 }
 
+func allSlotsTooltipBlocked(cardCount int, tooltipBlocked []bool) bool {
+	if cardCount <= 0 || len(tooltipBlocked) < cardCount {
+		return false
+	}
+	for i := 0; i < cardCount; i++ {
+		if !tooltipBlocked[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func (e *MayhemRecognizerEngine) allSlotsLoadingOrBlocked() bool {
+	if e.activeCardCount <= 0 {
+		return false
+	}
+	for i := 0; i < e.activeCardCount; i++ {
+		st := e.slots[i].state
+		if st.Status == MayhemSlotStatusLoading {
+			continue
+		}
+		if st.Status == MayhemSlotStatusUnknown && st.TooltipBlocked {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func (e *MayhemRecognizerEngine) clearAdvancedFromSuspended() {
+	e.advancedFromSuspendedValid = false
+	e.advancedFromSuspendedRound = 0
+	e.advancedFromSuspendedCardCount = 0
+	e.advancedFromSuspendedIDs = nil
+}
+
+func (e *MayhemRecognizerEngine) recordAdvancedFromSuspendedRound(prev mayhemSuspendedRound) {
+	e.clearAdvancedFromSuspended()
+	if !prev.valid || prev.round <= 0 || prev.cardCount <= 0 {
+		return
+	}
+	ids := make([]int64, 0, prev.cardCount)
+	for i := 0; i < prev.cardCount && i < len(prev.slots); i++ {
+		st := prev.slots[i].state
+		if st.Status != MayhemSlotStatusReady || st.AugmentID < mayhemMinAugmentID {
+			return
+		}
+		ids = append(ids, st.AugmentID)
+	}
+	if len(ids) != prev.cardCount {
+		return
+	}
+	slices.Sort(ids)
+	e.advancedFromSuspendedValid = true
+	e.advancedFromSuspendedRound = prev.round
+	e.advancedFromSuspendedCardCount = prev.cardCount
+	e.advancedFromSuspendedIDs = ids
+}
+
+// maybeRollbackMisadvancedRound 在新卡组全部槽位识别完成后核对 ID 集合：
+// 若与刚挂起的旧轮完全相同（或最多差 1 张重随卡），说明是同轮收起/展开误推进，立即回退误加的轮次。
+func (e *MayhemRecognizerEngine) maybeRollbackMisadvancedRound() bool {
+	if !e.advancedFromSuspendedValid || e.activeCardCount <= 0 {
+		return false
+	}
+	curIDs := make([]int64, 0, e.activeCardCount)
+	for i := 0; i < e.activeCardCount && i < len(e.slots); i++ {
+		st := e.slots[i].state
+		if st.Status != MayhemSlotStatusReady || st.AugmentID < mayhemMinAugmentID {
+			return false
+		}
+		curIDs = append(curIDs, st.AugmentID)
+	}
+	prevRound := e.advancedFromSuspendedRound
+	prevCount := e.advancedFromSuspendedCardCount
+	prevIDs := e.advancedFromSuspendedIDs
+	e.clearAdvancedFromSuspended()
+	if e.activeCardCount != prevCount || len(curIDs) != len(prevIDs) || prevRound <= 0 {
+		return false
+	}
+	slices.Sort(curIDs)
+	diffCount := 0
+	for _, id := range curIDs {
+		if _, found := slices.BinarySearch(prevIDs, id); !found {
+			diffCount++
+		}
+	}
+	if diffCount <= 1 && e.currentRound > prevRound {
+		e.currentRound = prevRound
+		e.completedRounds = mayhemMaxInt(0, prevRound-1)
+		return true
+	}
+	return false
+}
+
 func (e *MayhemRecognizerEngine) anySlotReady() bool {
 	for i := 0; i < e.activeCardCount; i++ {
 		if e.slots[i].state.Status == MayhemSlotStatusReady {
@@ -3635,36 +3818,38 @@ func (e *MayhemRecognizerEngine) buildStateEvent(visible bool, trigger string, c
 		slots[i] = e.slots[i].state
 	}
 	return MayhemRecognizerStateEvent{
-		Type:      MayhemMsgState,
-		Seq:       e.seq,
-		Visible:   visible,
-		Trigger:   trigger,
-		Page:      MayhemPageAugment,
-		Round:     e.currentRound,
-		Rarity:    e.activeRarity,
-		CardCount: e.activeCardCount,
-		GameRect:  e.activeGameRect,
-		Slots:     slots,
-		ClearMs:   clearMs,
-		ReadyMs:   readyMs,
+		Type:        MayhemMsgState,
+		Seq:         e.seq,
+		Visible:     visible,
+		Trigger:     trigger,
+		Page:        MayhemPageAugment,
+		Round:       e.currentRound,
+		PlayerLevel: e.playerLevel,
+		Rarity:      e.activeRarity,
+		CardCount:   e.activeCardCount,
+		GameRect:    e.activeGameRect,
+		Slots:       slots,
+		ClearMs:     clearMs,
+		ReadyMs:     readyMs,
 	}
 }
 
 func (e *MayhemRecognizerEngine) emitDisappearState() MayhemRecognizerStateEvent {
 	e.seq++
 	return MayhemRecognizerStateEvent{
-		Type:      MayhemMsgState,
-		Seq:       e.seq,
-		Visible:   false,
-		Trigger:   MayhemTriggerDisappear,
-		Page:      MayhemPageAugment,
-		Round:     e.currentRound,
-		Rarity:    e.activeRarity,
-		CardCount: 0,
-		GameRect:  e.activeGameRect,
-		Slots:     []MayhemRecognizerSlotState{},
-		ClearMs:   0,
-		ReadyMs:   0,
+		Type:        MayhemMsgState,
+		Seq:         e.seq,
+		Visible:     false,
+		Trigger:     MayhemTriggerDisappear,
+		Page:        MayhemPageAugment,
+		Round:       e.currentRound,
+		PlayerLevel: e.playerLevel,
+		Rarity:      e.activeRarity,
+		CardCount:   0,
+		GameRect:    e.activeGameRect,
+		Slots:       []MayhemRecognizerSlotState{},
+		ClearMs:     0,
+		ReadyMs:     0,
 	}
 }
 

@@ -155,6 +155,7 @@ type MayhemRecognizerStateEvent struct {
 	Page            string                      `json:"page,omitempty"`
 	ForceNativeHide bool                        `json:"forceNativeHide,omitempty"`
 	Round           int                         `json:"round"`
+	PlayerLevel     int                         `json:"playerLevel,omitempty"`
 	Rarity          string                      `json:"rarity"`
 	CardCount       int                         `json:"cardCount"`
 	GameRect        MayhemRecognizerRect        `json:"gameRect"`
