@@ -222,34 +222,37 @@ func TestR331T13FixtureGateRarityAndAllBlocked(t *testing.T) {
 		origSlotIDs[i] = s.AugmentID
 	}
 
-	// (c) 已显示后再次打开设置页（图五）-> 连续达到确认帧数后必须发射隐藏事件（Visible=false），且不推进轮次、不清空已识别结果。
+	// (c) R332 P2 T18：已显示并识别后再次打开设置页（图五）-> 保持叠加层照常显示原数据，0 次 disappear，不推进轮次、不清空已识别结果。
 	var hideEvents []MayhemRecognizerStateEvent
-	for i := 0; i < 2; i++ {
+	for i := 0; i < 3; i++ {
 		curNow = curNow.Add(80 * time.Millisecond)
 		outHide := eng.ProcessFrame(MayhemFrameInput{View: fig5.view, GameRect: gr5, DPIScale: 1.0, Timestamp: curNow})
 		hideEvents = append(hideEvents, outHide.StateEvents...)
 	}
-	if len(hideEvents) != 1 || hideEvents[0].Visible {
-		t.Fatalf("opening settings over active panel must emit Visible=false hide event, got %+v", hideEvents)
-	}
-	// 持续遮挡后续帧不再重复发事件。
-	curNow = curNow.Add(80 * time.Millisecond)
-	outStillHidden := eng.ProcessFrame(MayhemFrameInput{View: fig5.view, GameRect: gr5, DPIScale: 1.0, Timestamp: curNow})
-	if len(outStillHidden.StateEvents) != 0 {
-		t.Fatalf("continued all-blocked frames must stay silent, got %+v", outStillHidden.StateEvents)
+	if len(hideEvents) != 0 {
+		t.Fatalf("opening settings over recognized active panel must keep visible (0 events), got %+v", hideEvents)
 	}
 
-	// (d) 关闭设置页（回到图四）-> 立即恢复原卡数据且轮次仍为 1。
+	// (d) R332 P2 T18：关闭设置页（回到图四）-> 直接延续原卡数据且不重播 appear，轮次仍为 1。
 	curNow = curNow.Add(80 * time.Millisecond)
 	outRestore := eng.ProcessFrame(MayhemFrameInput{View: fig4.view, GameRect: gr4, DPIScale: 1.0, Timestamp: curNow})
-	if len(outRestore.StateEvents) != 1 || !outRestore.StateEvents[0].Visible || outRestore.StateEvents[0].Round != 1 {
-		t.Fatalf("closing settings must restore visible overlay at round=1, got %+v", outRestore.StateEvents)
-	}
-	for i, s := range outRestore.StateEvents[0].Slots {
-		if s.AugmentID != origSlotIDs[i] {
-			t.Fatalf("slot %d restored id=%d want %d", i, s.AugmentID, origSlotIDs[i])
+	for _, ev := range outRestore.StateEvents {
+		if ev.Trigger == MayhemTriggerAppear {
+			t.Fatalf("closing settings with same cards must not replay appear, got %+v", outRestore.StateEvents)
 		}
 	}
+	if eng.CurrentRound() != 1 {
+		t.Fatalf("closing settings must keep round=1, got %d", eng.CurrentRound())
+	}
+	eng.mu.Lock()
+	for i, wantID := range origSlotIDs {
+		if eng.slots[i].state.AugmentID != wantID {
+			got := eng.slots[i].state.AugmentID
+			eng.mu.Unlock()
+			t.Fatalf("slot %d kept id=%d want %d", i, got, wantID)
+		}
+	}
+	eng.mu.Unlock()
 
 	// 7. 上方明亮英雄形象覆盖 AboveBgRect（AboveBgLuma 极高导致 TopSegMin-AboveBgLuma < 42）时不得否决门禁。
 	brightAboveImg := image.NewNRGBA(image.Rect(0, 0, fig4.view.Bounds.Dx(), fig4.view.Bounds.Dy()))

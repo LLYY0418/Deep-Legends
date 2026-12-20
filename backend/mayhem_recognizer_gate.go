@@ -1101,3 +1101,610 @@ func insertionSortFloat64(s []float64) {
 	}
 	slices.Sort(s)
 }
+
+// R332 P2 T18：活动轮次门禁不通过或全槽被挡时的缺席/遮挡分类器（纯函数、栈上固定缓冲、零堆分配）。
+// 用于区分「弹窗半盖但卡片外框仍在（cardsVisible）」「大弹窗全盖卡片区（dialogCovering）」「卡片真实消失（cardsGone）」
+// 以及弱证据过渡态（uncertain）。
+
+// MayhemAbsenceClass 表示门禁缺席/全槽被挡时的画面分类结果。
+type MayhemAbsenceClass string
+
+const (
+	MayhemAbsenceCardsGone      MayhemAbsenceClass = "cardsGone"
+	MayhemAbsenceCardsVisible   MayhemAbsenceClass = "cardsVisible"
+	MayhemAbsenceDialogCovering MayhemAbsenceClass = "dialogCovering"
+	MayhemAbsenceUncertain      MayhemAbsenceClass = "uncertain"
+)
+
+const (
+	mayhemAbsenceMaxPatches = 14 // 最多 4 卡×2 顶段(8) + 最左卡上下侧(2) + 最右卡上下侧(2) + 下外角(2)
+	mayhemAbsencePatchGridW = 6
+	mayhemAbsencePatchGridH = 4
+	mayhemAbsencePatchLen   = mayhemAbsencePatchGridW * mayhemAbsencePatchGridH
+)
+
+type mayhemAbsenceBorderPatch struct {
+	rect        image.Rectangle
+	outRect     image.Rectangle
+	slot        int
+	valid       bool
+	refMean     float64
+	refOutDelta float64 // 参考帧采集时的 refMean - refOutMean（外侧亮度对比度）
+	hasOutRef   bool
+	refVec      [mayhemAbsencePatchLen]float64
+	hasVec      bool
+}
+
+// MayhemAbsenceReference 保存最近一次良好帧的卡片外框缩小参考与布局。
+type MayhemAbsenceReference struct {
+	Valid   bool
+	Layout  MayhemPanelLayout
+	Count   int
+	Patches [mayhemAbsenceMaxPatches]mayhemAbsenceBorderPatch
+}
+
+// MayhemAbsenceResult 汇总 classifyMayhemAbsence 的分类结果与脱敏诊断指标。
+type MayhemAbsenceResult struct {
+	Class                 MayhemAbsenceClass
+	BorderHits            int
+	BorderAvail           int
+	BorderCoveredByDialog int
+	DarkFlatRatio         float64
+	HasDialogLine         bool
+	DialogLineSpan        float64
+}
+
+// sampleMayhemAbsencePatch 采样小块 6x4 亮度网格，返回均值、标准差及零均值单位化结构向量。
+func sampleMayhemAbsencePatch(
+	view MayhemPixelView,
+	rect image.Rectangle,
+) (mean float64, std float64, raw [mayhemAbsencePatchLen]float64, vec [mayhemAbsencePatchLen]float64, hasVec bool, ok bool) {
+	r := rect.Intersect(view.Bounds)
+	if r.Dx() < 2 || r.Dy() < 2 || view.Empty() {
+		return 0, 0, raw, vec, false, false
+	}
+	w := float64(r.Dx())
+	h := float64(r.Dy())
+	var sum float64
+	idx := 0
+	for gy := 0; gy < mayhemAbsencePatchGridH; gy++ {
+		y := r.Min.Y + int((float64(gy)+0.5)*h/float64(mayhemAbsencePatchGridH))
+		if y >= r.Max.Y {
+			y = r.Max.Y - 1
+		}
+		for gx := 0; gx < mayhemAbsencePatchGridW; gx++ {
+			x := r.Min.X + int((float64(gx)+0.5)*w/float64(mayhemAbsencePatchGridW))
+			if x >= r.Max.X {
+				x = r.Max.X - 1
+			}
+			l := view.pixelLumaInline(x, y)
+			raw[idx] = l
+			sum += l
+			idx++
+		}
+	}
+	mean = sum / float64(mayhemAbsencePatchLen)
+	var sq float64
+	for i := 0; i < mayhemAbsencePatchLen; i++ {
+		d := raw[i] - mean
+		vec[i] = d
+		sq += d * d
+	}
+	std = math.Sqrt(sq / float64(mayhemAbsencePatchLen))
+	if sq > 1e-6 && std >= 4.0 {
+		inv := 1.0 / math.Sqrt(sq)
+		for i := 0; i < mayhemAbsencePatchLen; i++ {
+			vec[i] *= inv
+		}
+		hasVec = true
+	}
+	return mean, std, raw, vec, hasVec, true
+}
+
+// buildMayhemAbsenceBorderRects 按良好帧 layout 生成 8–14 个卡片外框检测小块（自动兼容局部 CaptureBand 与全卡视图）。
+func buildMayhemAbsenceBorderRects(layout MayhemPanelLayout, bounds image.Rectangle) (rects [mayhemAbsenceMaxPatches]image.Rectangle, outRects [mayhemAbsenceMaxPatches]image.Rectangle, slots [mayhemAbsenceMaxPatches]int, count int) {
+	n := len(layout.Slots)
+	if n == 0 {
+		return
+	}
+	add := func(r, out image.Rectangle, slotIdx int) {
+		if count >= mayhemAbsenceMaxPatches {
+			return
+		}
+		ri := r.Intersect(bounds)
+		if ri.Dx() < 4 || ri.Dy() < 2 {
+			return
+		}
+		// 要求至少 70% 面积落在当前像素视图内，防止半截裁剪块失真。
+		if r.Dx()*r.Dy() > 0 && ri.Dx()*ri.Dy()*10 < r.Dx()*r.Dy()*7 {
+			return
+		}
+		rects[count] = ri
+		outRects[count] = out.Intersect(bounds)
+		slots[count] = slotIdx
+		count++
+	}
+	relRect := func(cRect image.Rectangle, rx0, ry0, rx1, ry1 float64) image.Rectangle {
+		cw := float64(cRect.Dx())
+		ch := float64(cRect.Dy())
+		return image.Rect(
+			cRect.Min.X+mayhemRoundInt(rx0*cw),
+			cRect.Min.Y+mayhemRoundInt(ry0*ch),
+			cRect.Min.X+mayhemRoundInt(rx1*cw),
+			cRect.Min.Y+mayhemRoundInt(ry1*ch),
+		)
+	}
+
+	// 1. 每张卡的上边框左右两段（位于 CaptureBand 内，设置面板通常无法盖住）。
+	for i, s := range layout.Slots {
+		cw := float64(s.CardRect.Dx())
+		tb := s.TopBorderRect
+		ab := s.AboveBgRect
+		lTop := image.Rect(s.CardRect.Min.X+mayhemRoundInt(0.10*cw), tb.Min.Y, s.CardRect.Min.X+mayhemRoundInt(0.38*cw), tb.Max.Y)
+		lOut := image.Rect(s.CardRect.Min.X+mayhemRoundInt(0.10*cw), ab.Min.Y, s.CardRect.Min.X+mayhemRoundInt(0.38*cw), ab.Max.Y)
+		add(lTop, lOut, i)
+
+		rTop := image.Rect(s.CardRect.Min.X+mayhemRoundInt(0.62*cw), tb.Min.Y, s.CardRect.Min.X+mayhemRoundInt(0.90*cw), tb.Max.Y)
+		rOut := image.Rect(s.CardRect.Min.X+mayhemRoundInt(0.62*cw), ab.Min.Y, s.CardRect.Min.X+mayhemRoundInt(0.90*cw), ab.Max.Y)
+		add(rTop, rOut, i)
+	}
+
+	// 2. 最左卡左边框（上段一定在 CaptureBand 内；下段与左下外角在全卡视图内自动启用）。
+	first := layout.Slots[0]
+	add(first.BorderSampleL, relRect(first.CardRect, -0.07, 0.11, -0.02, 0.34), 0)
+	add(relRect(first.CardRect, 0.015, 0.68, 0.050, 0.88), relRect(first.CardRect, -0.07, 0.68, -0.02, 0.88), 0)
+	add(relRect(first.CardRect, 0.05, 0.955, 0.28, 0.995), relRect(first.CardRect, 0.05, 1.015, 0.28, 1.055), 0)
+
+	// 3. 最右卡右边框（上段一定在 CaptureBand 内；下段与右下外角在全卡视图内自动启用）。
+	last := layout.Slots[n-1]
+	add(last.BorderSampleR, relRect(last.CardRect, 1.02, 0.11, 1.07, 0.34), n-1)
+	add(relRect(last.CardRect, 0.950, 0.68, 0.985, 0.88), relRect(last.CardRect, 1.02, 0.68, 1.07, 0.88), n-1)
+	add(relRect(last.CardRect, 0.72, 0.955, 0.95, 0.995), relRect(last.CardRect, 0.72, 1.015, 0.95, 1.055), n-1)
+	return
+}
+
+// CaptureMayhemAbsenceReference 从良好帧采样卡片外框缩小参考。
+func CaptureMayhemAbsenceReference(view MayhemPixelView, layout MayhemPanelLayout) MayhemAbsenceReference {
+	var ref MayhemAbsenceReference
+	if view.Empty() || len(layout.Slots) == 0 {
+		return ref
+	}
+	rects, outRects, slots, count := buildMayhemAbsenceBorderRects(layout, view.Bounds)
+	if count == 0 {
+		return ref
+	}
+	ref.Layout = layout
+	for i := 0; i < count; i++ {
+		mean, _, _, vec, hasVec, ok := sampleMayhemAbsencePatch(view, rects[i])
+		if !ok {
+			continue
+		}
+		var refOutDelta float64
+		hasOutRef := false
+		if !outRects[i].Empty() {
+			if outMean, _, okOut := mayhemRectLumaStatsGrid(view, outRects[i], 6, 3); okOut {
+				refOutDelta = mean - outMean
+				hasOutRef = true
+			}
+		}
+		ref.Patches[ref.Count] = mayhemAbsenceBorderPatch{
+			rect:        rects[i],
+			outRect:     outRects[i],
+			slot:        slots[i],
+			valid:       true,
+			refMean:     mean,
+			refOutDelta: refOutDelta,
+			hasOutRef:   hasOutRef,
+			refVec:      vec,
+			hasVec:      hasVec,
+		}
+		ref.Count++
+	}
+	ref.Valid = ref.Count >= 4
+	return ref
+}
+
+// isMayhemDialogBorderPixel 判断像素是否为 LOL 设置/商店弹窗的金色或青色直线边框色。
+func isMayhemDialogBorderPixel(r, g, b uint8) bool {
+	h, s, v := mayhemRGBToHSV(r, g, b)
+	// 金色边框（选项外框、商店金边）
+	if h >= 18.0 && h <= 68.0 && s >= 0.14 && v >= 0.22 && v <= 0.92 {
+		return true
+	}
+	// 青色/暗青色边框（标签、按钮、分隔线）
+	if h >= 145.0 && h <= 220.0 && s >= 0.12 && v >= 0.18 && v <= 0.88 {
+		return true
+	}
+	return false
+}
+
+// detectMayhemDialogCovering 分析卡片组区域内是否存在大块低饱和深色低方差面板及直线金/青边框。
+// 扫描直线时排除各卡槽自身外框边线附近（按布局缩放约 6px）的横线和竖线，避免把选完空框边框误认作弹窗线。
+func detectMayhemDialogCovering(view MayhemPixelView, layout MayhemPanelLayout) (darkFlatRatio float64, hasLine bool, maxSpan float64) {
+	a := layout.GroupRect.Intersect(view.Bounds)
+	if a.Dx() < 48 || a.Dy() < 32 || view.Empty() {
+		return 0, false, 0
+	}
+
+	// 按分辨率缩放的卡片外框排斥半宽（800p 下约 6px），用于过滤卡片自身边框。
+	edgeMargin := 6
+	if layout.GameRect.H > 0 {
+		edgeMargin = mayhemMaxInt(4, mayhemRoundInt(6.0*float64(layout.GameRect.H)/800.0))
+	}
+	isNearCardHorizBorder := func(y int) bool {
+		for _, s := range layout.Slots {
+			if !s.TopBorderRect.Empty() && y >= s.TopBorderRect.Min.Y-edgeMargin && y <= s.TopBorderRect.Max.Y+edgeMargin {
+				return true
+			}
+			if (y >= s.CardRect.Min.Y-edgeMargin && y <= s.CardRect.Min.Y+edgeMargin) ||
+				(y >= s.CardRect.Max.Y-edgeMargin && y <= s.CardRect.Max.Y+edgeMargin) {
+				return true
+			}
+		}
+		return false
+	}
+	isNearCardVertBorder := func(x int) bool {
+		for _, s := range layout.Slots {
+			if !s.BorderSampleL.Empty() && x >= s.BorderSampleL.Min.X-edgeMargin && x <= s.BorderSampleL.Max.X+edgeMargin {
+				return true
+			}
+			if !s.BorderSampleR.Empty() && x >= s.BorderSampleR.Min.X-edgeMargin && x <= s.BorderSampleR.Max.X+edgeMargin {
+				return true
+			}
+			if (x >= s.CardRect.Min.X-edgeMargin && x <= s.CardRect.Min.X+edgeMargin) ||
+				(x >= s.CardRect.Max.X-edgeMargin && x <= s.CardRect.Max.X+edgeMargin) {
+				return true
+			}
+		}
+		return false
+	}
+
+	// 1. 8x6 分块统计：大块低饱和深色低方差（与游戏嚎哭深渊地面明显不同）。
+	const gridX, gridY = 8, 6
+	totalCells := 0
+	darkFlatCells := 0
+	for cy := 0; cy < gridY; cy++ {
+		y0 := a.Min.Y + cy*a.Dy()/gridY
+		y1 := a.Min.Y + (cy+1)*a.Dy()/gridY
+		if y1 <= y0 {
+			continue
+		}
+		for cx := 0; cx < gridX; cx++ {
+			x0 := a.Min.X + cx*a.Dx()/gridX
+			x1 := a.Min.X + (cx+1)*a.Dx()/gridX
+			if x1 <= x0 {
+				continue
+			}
+			var sumL, sumL2, sumS, sumC float64
+			cnt := 0
+			for sy := 0; sy < 4; sy++ {
+				py := y0 + (sy*2+1)*(y1-y0)/8
+				if py >= y1 {
+					py = y1 - 1
+				}
+				for sx := 0; sx < 4; sx++ {
+					px := x0 + (sx*2+1)*(x1-x0)/8
+					if px >= x1 {
+						px = x1 - 1
+					}
+					r, g, b, ok := view.PixelRGB(px, py)
+					if !ok {
+						continue
+					}
+					l := 0.299*float64(r) + 0.587*float64(g) + 0.114*float64(b)
+					_, s, _ := mayhemRGBToHSV(r, g, b)
+					mx := r
+					if g > mx {
+						mx = g
+					}
+					if b > mx {
+						mx = b
+					}
+					mn := r
+					if g < mn {
+						mn = g
+					}
+					if b < mn {
+						mn = b
+					}
+					sumL += l
+					sumL2 += l * l
+					sumS += s
+					sumC += float64(mx-mn) / 255.0
+					cnt++
+				}
+			}
+			if cnt == 0 {
+				continue
+			}
+			totalCells++
+			meanL := sumL / float64(cnt)
+			varL := sumL2/float64(cnt) - meanL*meanL
+			if varL < 0 {
+				varL = 0
+			}
+			stdL := math.Sqrt(varL)
+			meanS := sumS / float64(cnt)
+			meanC := sumC / float64(cnt)
+			// 深色低饱和面板底色：暗青黑底色在低 V 下 HSV S 可能达 0.5–0.6，但绝对色度 chroma 很低（<=0.14）。
+			if meanL >= 7.0 && meanL <= 78.0 && stdL <= 28.0 && (meanS <= 0.42 || meanC <= 0.14) {
+				darkFlatCells++
+			}
+		}
+	}
+	if totalCells > 0 {
+		darkFlatRatio = float64(darkFlatCells) / float64(totalCells)
+	}
+	// 深色低方差面板占比不足 0.32 时直接早退，省去游戏地面帧的边框线扫描开销。
+	if darkFlatRatio < 0.32 {
+		return darkFlatRatio, false, 0
+	}
+
+	// 快速预判是否为潜在金/青边框像素：深色面板底色（luma < 42）在整数层直接跳过，避免无谓 HSV 浮点计算。
+	isCandidateBorder := func(r, g, b uint8) bool {
+		if r < 40 && g < 40 && b < 40 {
+			return false
+		}
+		mx := r
+		if g > mx {
+			mx = g
+		}
+		if b > mx {
+			mx = b
+		}
+		mn := r
+		if g < mn {
+			mn = g
+		}
+		if b < mn {
+			mn = b
+		}
+		if mx-mn < 10 {
+			return false
+		}
+		return isMayhemDialogBorderPixel(r, g, b)
+	}
+
+	// 2. 直线金/青边框扫描（水平优先、2px 步长避免漏扫细边框，排除卡片外框带，命中 >=0.20 即早退）。
+	const sampleCols = 48
+	const sampleRows = 32
+	rowStep := 2
+	colStep := mayhemMaxInt(1, a.Dx()/sampleCols)
+	for y := a.Min.Y + 3; y < a.Max.Y-3; y += rowStep {
+		if isNearCardHorizBorder(y) {
+			continue
+		}
+		curRun := 0
+		gap := 0
+		bestRun := 0
+		steps := 0
+		for x := a.Min.X; x < a.Max.X; x += colStep {
+			steps++
+			r, g, b, ok := view.PixelRGB(x, y)
+			hit := false
+			if ok && isCandidateBorder(r, g, b) {
+				l := 0.299*float64(r) + 0.587*float64(g) + 0.114*float64(b)
+				lUp := view.pixelLumaInline(x, y-3)
+				lDn := view.pixelLumaInline(x, y+3)
+				if (l-lUp >= 14.0 && lUp <= 85.0) || (l-lDn >= 14.0 && lDn <= 85.0) {
+					hit = true
+				}
+			}
+			if hit {
+				curRun++
+				gap = 0
+				if curRun > bestRun {
+					bestRun = curRun
+				}
+			} else {
+				gap++
+				if gap > 1 {
+					curRun = 0
+				}
+			}
+		}
+		if steps > 0 {
+			span := float64(bestRun) / float64(steps)
+			if span > maxSpan {
+				maxSpan = span
+				if maxSpan >= 0.20 {
+					return darkFlatRatio, true, maxSpan
+				}
+			}
+		}
+	}
+	// 水平未命中时再补扫垂直直线边框（同样排除卡片外框带并早退）。
+	vColStep := 2
+	vRowStep := mayhemMaxInt(1, a.Dy()/sampleRows)
+	for x := a.Min.X + 3; x < a.Max.X-3; x += vColStep {
+		if isNearCardVertBorder(x) {
+			continue
+		}
+		curRun := 0
+		gap := 0
+		bestRun := 0
+		steps := 0
+		for y := a.Min.Y; y < a.Max.Y; y += vRowStep {
+			steps++
+			r, g, b, ok := view.PixelRGB(x, y)
+			hit := false
+			if ok && isCandidateBorder(r, g, b) {
+				l := 0.299*float64(r) + 0.587*float64(g) + 0.114*float64(b)
+				lLt := view.pixelLumaInline(x-3, y)
+				lRt := view.pixelLumaInline(x+3, y)
+				if (l-lLt >= 14.0 && lLt <= 85.0) || (l-lRt >= 14.0 && lRt <= 85.0) {
+					hit = true
+				}
+			}
+			if hit {
+				curRun++
+				gap = 0
+				if curRun > bestRun {
+					bestRun = curRun
+				}
+			} else {
+				gap++
+				if gap > 1 {
+					curRun = 0
+				}
+			}
+		}
+		if steps > 0 {
+			span := float64(bestRun) / float64(steps)
+			if span > maxSpan {
+				maxSpan = span
+				if maxSpan >= 0.20 {
+					return darkFlatRatio, true, maxSpan
+				}
+			}
+		}
+	}
+
+	hasLine = maxSpan >= 0.18
+	return darkFlatRatio, hasLine, maxSpan
+}
+
+// classifyMayhemAbsence 纯函数：仅在已有一轮识别成功过的活动轮次、且门禁不通过或全槽被挡时调用，
+// 依据上一良好帧的卡片外框缩小参考与弹窗面板特征判定 cardsVisible / dialogCovering / uncertain / cardsGone。
+func classifyMayhemAbsence(
+	view MayhemPixelView,
+	layout MayhemPanelLayout,
+	reference *MayhemAbsenceReference,
+) MayhemAbsenceResult {
+	var res MayhemAbsenceResult
+	res.Class = MayhemAbsenceCardsGone
+	if view.Empty() || len(layout.Slots) == 0 {
+		return res
+	}
+
+	// 1. 残余卡片边框证据：将外框 8–14 个小块与上一良好帧参考逐段对比（允许流光变化，但严禁仅靠地图雪地亮度接近命中）。
+	const (
+		absenceMinOutContrast    = 25.0 // 当前块相对紧邻外侧最小亮度差
+		absenceMinRefOutContrast = 25.0 // 参考帧自身外侧对比不足的块无区分度，不计入 BorderAvail/BorderHits
+		absenceStrongStructDot   = 0.60 // 无外侧参照时的强结构点积门槛
+		absenceStructDot         = 0.35 // 有外侧对比前提下的结构点积门槛
+		absenceMaxLumaDiff       = 55.0 // 有外侧对比前提下的亮度差上限
+		absenceMinOutRatio       = 0.40 // 有外侧对比前提下的相对参考外侧对比保持比例
+	)
+	var hitSlotMask uint8
+	if reference != nil && reference.Valid {
+		for i := 0; i < reference.Count; i++ {
+			p := &reference.Patches[i]
+			if !p.valid || p.refMean < 95.0 {
+				continue
+			}
+			// 要求 1c：参考帧自身外侧对比 < 25 的块没有区分度，不计入 BorderAvail 和 BorderHits。
+			if p.hasOutRef && p.refOutDelta < absenceMinRefOutContrast {
+				continue
+			}
+			curMean, curStd, _, curVec, curHasVec, ok := sampleMayhemAbsencePatch(view, p.rect)
+			if !ok {
+				continue
+			}
+			res.BorderAvail++
+
+			// 统计该外框位置本身是否被低饱和深色低方差弹窗盖住（用于区分商店全盖 vs 设置半盖后卡片消失）。
+			if curMean >= 7.0 && curMean <= 78.0 && curStd <= 28.0 {
+				res.BorderCoveredByDialog++
+			}
+
+			if curMean < 95.0 || curMean < p.refMean*0.62 {
+				continue
+			}
+			var outMean float64
+			okOut := false
+			if !p.outRect.Empty() {
+				outMean, _, okOut = mayhemRectLumaStatsGrid(view, p.outRect, 6, 3)
+			}
+			// 排除选卡爆发特效造成的整片纯白/纯黄过曝（无边缘且外侧背景同样高亮过曝）。
+			if !curHasVec && curMean > 240.0 && okOut && outMean > 180.0 {
+				continue
+			}
+			hasDot := p.hasVec && curHasVec
+			dot := 0.0
+			if hasDot {
+				for k := 0; k < mayhemAbsencePatchLen; k++ {
+					dot += p.refVec[k] * curVec[k]
+				}
+			}
+
+			// 要求 1a/1b：收紧单块命中，亮度接近不能再单独算命中。
+			matched := false
+			if okOut {
+				curOutDelta := curMean - outMean
+				if curOutDelta >= absenceMinOutContrast {
+					if (hasDot && dot >= absenceStructDot) ||
+						(math.Abs(curMean-p.refMean) <= absenceMaxLumaDiff && (!p.hasOutRef || curOutDelta >= p.refOutDelta*absenceMinOutRatio)) {
+						matched = true
+					}
+				}
+			} else if hasDot && dot >= absenceStrongStructDot {
+				matched = true
+			}
+			if matched {
+				res.BorderHits++
+				if p.slot >= 0 && p.slot < 8 {
+					hitSlotMask |= 1 << uint(p.slot)
+				}
+			}
+		}
+	}
+
+	hitSlots := 0
+	for m := hitSlotMask; m != 0; m &= m - 1 {
+		hitSlots++
+	}
+	hasBorderEvidence := res.BorderAvail >= 4 && res.BorderHits >= 3 && (float64(res.BorderHits)/float64(res.BorderAvail) >= 0.30 || hitSlots >= 2)
+
+	// 统计是否存在 >=2 张卡的图标区呈现极暗平坦区域（既可能是选完纯黑空框，也可能是暗色商店/设置面板覆盖）。
+	emptyBlackSlots := 0
+	for _, s := range layout.Slots {
+		ir := s.IconRect.Intersect(view.Bounds)
+		if ir.Dx() < 8 || ir.Dy() < 8 {
+			continue
+		}
+		meanL, stdL, ok := mayhemRectLumaStatsGrid(view, ir, 10, 10)
+		if ok && meanL < 18.0 && stdL < 4.5 {
+			emptyBlackSlots++
+		}
+	}
+
+	// 2. 弹窗覆盖证据：缺席路径统一补采弹窗证据（绝不进正常识别路径），
+	// 使 cardsVisible 携带弹窗证据供引擎 1500ms 无弹窗时限兜底使用，同时避免暗色商店被纯黑空框快速通道误杀。
+	res.DarkFlatRatio, res.HasDialogLine, res.DialogLineSpan = detectMayhemDialogCovering(view, layout)
+	borderCoveredRatio := 0.0
+	if res.BorderAvail > 0 {
+		borderCoveredRatio = float64(res.BorderCoveredByDialog) / float64(res.BorderAvail)
+	}
+	// 亮背景会剔除低对比参考块，使有效块只剩 2–3 个：此时要求跨卡全中且弹窗证据齐全，才认定卡片仍在弹窗旁。
+	if res.BorderAvail >= 2 && res.BorderAvail < 4 && res.BorderHits == res.BorderAvail && hitSlots >= 2 &&
+		res.HasDialogLine && res.DarkFlatRatio >= 0.35 {
+		hasBorderEvidence = true
+	}
+	// 残余外框成立且（非选完纯黑空框 或 存在弹窗直线证据）→ cardsVisible。
+	if hasBorderEvidence && (emptyBlackSlots < 2 || res.HasDialogLine) {
+		res.Class = MayhemAbsenceCardsVisible
+		return res
+	}
+	// 仅当弹窗确实大面积覆盖卡片区且外框区域也大多被弹窗遮盖（而非外框已露出游戏背景）时判 dialogCovering，
+	// 从而保证「商店全盖→保持」，而「设置半盖且卡片边框已消失（选完）→ cardsGone 立即隐藏」。
+	if res.DarkFlatRatio >= 0.42 && res.HasDialogLine && (res.BorderAvail == 0 || borderCoveredRatio >= 0.50) {
+		res.Class = MayhemAbsenceDialogCovering
+		return res
+	}
+
+	// 3. 确认无弹窗特征后，若 >=2 张卡的图标区同步清空为极暗平坦纯黑空框，说明玩家已点选卡片正在关闭面板，直接判 cardsGone（选完 2 帧内消失）。
+	if emptyBlackSlots >= 2 {
+		res.Class = MayhemAbsenceCardsGone
+		return res
+	}
+
+	// 4. 弱证据过渡态（最多保持约 400ms 后按卡片消失处理）；残余边框需至少跨 2 张卡或含侧框，避免单卡特效误触发。
+	if (res.BorderHits >= 2 && hitSlots >= 2) || (res.DarkFlatRatio >= 0.35 && res.DialogLineSpan >= 0.10 && (res.BorderAvail == 0 || borderCoveredRatio >= 0.35)) {
+		res.Class = MayhemAbsenceUncertain
+		return res
+	}
+
+	res.Class = MayhemAbsenceCardsGone
+	return res
+}
