@@ -1291,22 +1291,24 @@ func (h *mayhemOverlayHub) resolveInGameEffectiveRoundLocked(
 	if !cur.valid || cur.round <= 0 || cur.gameIDHash != gameIDHash || cur.championID != championID {
 		return clampMayhemRoundByLevel(clampMayhemInitialRound(evRound), playerLevel)
 	}
-	// R331 T13：
-	// - 未全部就绪且引擎轮次未增加（evRound <= cur.round）时，若仍在加载中或当前轮尚未攒齐完整槽位，拦截推进；
-	// - 若上一轮未攒齐（!cur.deckComplete）但引擎已报新轮（evRound > cur.round），不得被 !cur.deckComplete 锁死在旧轮，
-	//   直接采用引擎轮次（受等级上限约束，避免再按 cur.round+1 叠加）。
-	if !allSlotsReady {
-		if evRound <= cur.round && (hasLoading || !cur.deckComplete) {
-			return clampMayhemRoundByLevel(cur.round, playerLevel)
-		}
-		cardCountChanged := cur.cardCount > 0 && cardCount > 0 && cur.cardCount != cardCount
-		if !cur.deckComplete && evRound > cur.round && (cur.softHidden || cardCountChanged) {
-			return clampMayhemRoundByLevel(evRound, playerLevel)
-		}
+	// R331 T13：未全部就绪且引擎轮次未增加时，仍在加载中或当前轮尚未攒齐完整槽位都不得推进。
+	if !allSlotsReady && evRound <= cur.round && (hasLoading || !cur.deckComplete) {
+		return clampMayhemRoundByLevel(cur.round, playerLevel)
 	}
 	// 卡数变化优先于 !softHidden 与 len(deckIDs)==0，确保活跃期直接 3<->4 切换或全 unknown 后换卡数立刻推进新一轮。
 	if cur.cardCount > 0 && cardCount > 0 && cur.cardCount != cardCount {
 		return clampMayhemRoundByLevel(cur.round+1, playerLevel)
+	}
+	// R331 T13：上一轮有槽始终未识别时，引擎未报新轮则空槽补出的新 ID 不算换轮证据；
+	// 引擎已报新轮时，可见态换掉一张原有效卡即推进，消失重现的交由下方集合比对判定。
+	if !cur.deckComplete && len(cur.deckIDs) > 0 {
+		replacedValid, _ := countMayhemSlotChanges(cur.slotIDs, curSlotIDs)
+		if evRound > cur.round && !cur.softHidden && replacedValid >= 1 {
+			return clampMayhemRoundByLevel(cur.round+1, playerLevel)
+		}
+		if evRound <= cur.round && replacedValid < 2 {
+			return clampMayhemRoundByLevel(cur.round, playerLevel)
+		}
 	}
 	if !cur.softHidden {
 		// 可见态兜底：一次重随只会换一张卡；若同一事件里 >=2 个原有效槽同时换成了不同的有效 ID（>=1000），

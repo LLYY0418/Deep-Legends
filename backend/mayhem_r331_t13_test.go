@@ -939,3 +939,36 @@ func TestR331T13Rework5DarkLowY0AvoidsLongTitleOverlap(t *testing.T) {
 		t.Fatalf("fig7 slot 0 lower dark band still polluted by long title: %.1f/%.1f", s0.LowerDarkMedLuma, s0.LowerDarkMedStd)
 	}
 }
+
+// 上一轮有槽始终未识别时：同卡数分批换新轮必须推进；空槽补出新 ID 或引擎过渡帧误报不得虚增。
+func TestR331T13Rework3IncompleteDeckNeedsReplacedCard(t *testing.T) {
+	cases := []struct {
+		name       string
+		softHidden bool
+		evRound    int
+		slots      []int64
+		want       int
+	}{
+		{"可见态分批换新轮", false, 2, []int64{2101, 1102, 0}, 2},
+		{"隐藏后分批换新轮", true, 2, []int64{2101, 0, 0}, 2},
+		{"新卡只落在空槽", false, 2, []int64{1101, 1102, 2103}, 1},
+		{"同轮重现补齐空槽", true, 1, []int64{1101, 1102, 1103}, 1},
+		{"过渡帧误报新轮", true, 2, []int64{0, 0, 0}, 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			hub := &mayhemOverlayHub{}
+			cur := &hub.inGameCurrentRound
+			cur.valid, cur.gameIDHash, cur.championID, cur.round, cur.cardCount = true, "g", 13, 1, 3
+			cur.slotIDs = []int64{1101, 1102, 0}
+			cur.deckIDs = canonicalizeMayhemAugmentIDs(cur.slotIDs)
+			cur.softHidden = tc.softHidden
+			ready := tc.slots[0] > 0 && tc.slots[1] > 0 && tc.slots[2] > 0
+			got := hub.resolveInGameEffectiveRoundLocked("g", 13, 3, tc.evRound, tc.slots,
+				canonicalizeMayhemAugmentIDs(tc.slots), ready, !ready, 7)
+			if got != tc.want {
+				t.Fatalf("want round %d, got %d", tc.want, got)
+			}
+		})
+	}
+}

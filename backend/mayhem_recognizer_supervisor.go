@@ -824,10 +824,11 @@ func (s *MayhemRecognizerSupervisor) launchProcess(ctx context.Context, decision
 	s.nextInstID++
 	inst := newRunningMayhemSubprocess(s.nextInstID, proc, queueSize, s.cfg.Now())
 	s.activeInst = inst
+	prevGameIDHash := s.activeDecision.GameIDHash
 	s.activeDecision = decision
 	s.lastSettings = decision.Settings
 	s.lastWindowMode = decision.WindowMode
-	if s.lastKnownGameID != decision.GameID || s.activeDecision.GameIDHash != decision.GameIDHash {
+	if s.lastKnownGameID != decision.GameID || prevGameIDHash != decision.GameIDHash {
 		s.lastPlayerLevel = 0
 	}
 	s.lastKnownGameID = decision.GameID
