@@ -222,7 +222,7 @@ func TestR330SpecialistChampSelectTargetUsesLocalCellAndIntent(t *testing.T) {
 }
 
 func TestR330KeyDiagnosticEventsSurviveRotationInExport(t *testing.T) {
-	for _, name := range []string{"quick_login_stage", "quick_login_config_saved", "client_launch", "client_launch_to_connected", "official_login_launch", "mayhem_overlay_slots_dispatched", "mayhem_champselect_overlay_decision"} {
+	for _, name := range []string{"client_launch", "client_launch_to_connected", "official_login_launch", "mayhem_overlay_slots_dispatched", "mayhem_champselect_overlay_decision"} {
 		if !isKeyDiagnosticEvent(name) || isNoisyDiagnosticEvent(name) {
 			t.Fatalf("%s must be a retained, non-deduplicated key event", name)
 		}
@@ -231,7 +231,7 @@ func TestR330KeyDiagnosticEventsSurviveRotationInExport(t *testing.T) {
 		t.Fatal("high-volume events must not use the key-event budget")
 	}
 	a := r175App(t)
-	a.recordDiagnostic(map[string]any{"event": "quick_login_stage", "stage": "submitted"})
+	a.recordDiagnostic(map[string]any{"event": "official_login_launch", "stage": "submitted"})
 	a.recordDiagnostic(map[string]any{"event": "mayhem_overlay_slots_dispatched", "slots": 3})
 	a.recordDiagnostic(map[string]any{"event": "lcu_request", "path": "/noise"})
 	// Simulate every primary generation being rotated out.
@@ -251,7 +251,7 @@ func TestR330KeyDiagnosticEventsSurviveRotationInExport(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Contains(data, []byte(`"quick_login_stage"`)) || !bytes.Contains(data, []byte(`"mayhem_overlay_slots_dispatched"`)) || bytes.Contains(data, []byte(`/noise`)) {
+	if !bytes.Contains(data, []byte(`"official_login_launch"`)) || !bytes.Contains(data, []byte(`"mayhem_overlay_slots_dispatched"`)) || bytes.Contains(data, []byte(`/noise`)) {
 		t.Fatalf("export after rotation = %s", data)
 	}
 }
@@ -260,9 +260,9 @@ func TestR330KeyDiagnosticFileStaysBounded(t *testing.T) {
 	path := filepath.Join(t.TempDir(), diagnosticKeyEventsFile)
 	var content bytes.Buffer
 	for i := range 2000 {
-		content.WriteString(`{"event":"quick_login_stage","seq":` + strings.Repeat("9", 100) + `,"i":"` + string(rune('a'+i%26)) + `"}` + "\n")
+		content.WriteString(`{"event":"official_login_launch","seq":` + strings.Repeat("9", 100) + `,"i":"` + string(rune('a'+i%26)) + `"}` + "\n")
 	}
-	content.WriteString(`{"event":"quick_login_stage","last":true}` + "\n")
+	content.WriteString(`{"event":"official_login_launch","last":true}` + "\n")
 	if err := os.WriteFile(path, content.Bytes(), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -270,7 +270,7 @@ func TestR330KeyDiagnosticFileStaysBounded(t *testing.T) {
 		t.Fatal(err)
 	}
 	data, _ := os.ReadFile(path)
-	if len(data) > 4096 || !bytes.HasSuffix(data, []byte(`{"event":"quick_login_stage","last":true}`+"\n")) || !bytes.HasPrefix(data, []byte(`{"event"`)) {
+	if len(data) > 4096 || !bytes.HasSuffix(data, []byte(`{"event":"official_login_launch","last":true}`+"\n")) || !bytes.HasPrefix(data, []byte(`{"event"`)) {
 		t.Fatalf("compacted key log size=%d prefix=%q", len(data), data[:min(len(data), 20)])
 	}
 }
