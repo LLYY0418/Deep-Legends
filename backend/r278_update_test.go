@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -141,18 +140,12 @@ func TestR278P13ReadyPredownloadDoesNotStartAnotherTransfer(t *testing.T) {
 	}
 }
 func TestR278P12CachedAndInvalidCacheFallback(t *testing.T) {
+	sample := []byte(`[{"id":"sample-notice","revision":"cached","popup":true,"title":"公告","summary":"摘要","content":"## 正文","images":[],"publishedAt":"2026-10-14T00:00:00+08:00","updatedAt":"2026-10-19T00:00:00+08:00"}]`)
 	for _, valid := range []bool{true, false} {
 		t.Run(fmt.Sprint(valid), func(t *testing.T) {
 			store := trackTestStore(t, &localStore{root: t.TempDir()})
-			raw := bundledAnnouncements
-			if valid {
-				list, err := decodeAnnouncements(raw)
-				if err != nil {
-					t.Fatal(err)
-				}
-				list[0].Revision = "cached"
-				raw, _ = json.Marshal(list)
-			} else {
+			raw := sample
+			if !valid {
 				raw = []byte(`[{"popup":null}]`)
 			}
 			if err := writeLocalStoreFile(store, "announcements.json", raw); err != nil {
@@ -160,10 +153,7 @@ func TestR278P12CachedAndInvalidCacheFallback(t *testing.T) {
 			}
 			a := &app{storage: store}
 			cache := a.announcementState()
-			if len(cache.notices) == 0 {
-				t.Fatal("offline notice lost")
-			}
-			if valid && (cache.source != "cache" || cache.notices[0].Revision != "cached") {
+			if valid && (cache.source != "cache" || len(cache.notices) != 1 || cache.notices[0].Revision != "cached") {
 				t.Fatal("valid cache ignored")
 			}
 			if !valid && cache.source != "bundled" {

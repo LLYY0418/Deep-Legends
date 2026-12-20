@@ -14,7 +14,7 @@ test('R288 only strong syntax is added and HTML remains escaped',()=>{
  } finally {dom.window.close()}
 });
 test('R288 a body edit keeps read revision closed and legacy renderer has no stars',()=>{
- const n=require('../announcements/announcements.json')[0],memory=new Map(),storage={getItem:k=>memory.get(k),setItem:(k,v)=>memory.set(k,v)};
+ const n={id:'sample-notice',revision:'1',content:'从每晚**21**点左右开始维护。'},memory=new Map(),storage={getItem:k=>memory.get(k),setItem:(k,v)=>memory.set(k,v)};
  api.createReadState(storage).read({...n,content:'旧正文'});
  assert.equal(n.revision,'1');assert(api.createReadState(storage).isRead(n));
  const legacy=n.content.replaceAll('**21**','21');

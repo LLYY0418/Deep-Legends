@@ -947,6 +947,11 @@ func cloneSpecialistRunes(source []gameplayRecommendationRune) []gameplayRecomme
 		result[index].StatModIDs = append([]int64(nil), source[index].StatModIDs...)
 		result[index].ItemIDs = append([]int64(nil), source[index].ItemIDs...)
 		result[index].StarterItemIDs = append([]int64(nil), source[index].StarterItemIDs...)
+		if source[index].Build != nil {
+			build := *source[index].Build
+			build.SkillOrder = append([]string(nil), source[index].Build.SkillOrder...)
+			result[index].Build = &build
+		}
 		if source[index].OpponentWinRate != nil {
 			winRate := *source[index].OpponentWinRate
 			result[index].OpponentWinRate = &winRate

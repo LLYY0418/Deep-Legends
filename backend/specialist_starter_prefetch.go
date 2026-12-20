@@ -63,14 +63,21 @@ func (p *riotProvider) attachReadySpecialistStarters(rows []gameplayRecommendati
 	cache := p.starterCache
 	p.specialistMu.Unlock()
 	for i := range rows {
-		data, ok := cache.lookupReady("rune-starters-v1|" + rows[i].runeMatchID)
+		data, ok := cache.lookupReady(runeStarterCacheKey(rows[i].runeMatchID))
 		if !ok {
 			continue
 		}
-		var participants map[int64][]int64
+		var participants map[int64]specialistMatchTimelineData
 		if json.Unmarshal(data, &participants) == nil {
-			if items, ok := participants[rows[i].runeParticipantID]; ok {
-				rows[i].StarterItemIDs = append([]int64{}, items...)
+			if entry, ok := participants[rows[i].runeParticipantID]; ok {
+				rows[i].StarterItemIDs = append([]int64{}, entry.StarterItemIDs...)
+				if len(entry.SkillOrder) > 0 {
+					// 预取已命中 v2 缓存时一并附带技能加点，首屏可直接渲染。
+					if rows[i].Build == nil {
+						rows[i].Build = &gameplayRecommendationBuild{}
+					}
+					rows[i].Build.SkillOrder = append([]string{}, entry.SkillOrder...)
+				}
 			}
 		}
 	}

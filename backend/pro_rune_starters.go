@@ -148,7 +148,7 @@ func (p *proRuneProvider) starterRows(ctx context.Context, championID int, posit
 			if len(items) == 0 {
 				err = errors.New("opening-items-empty")
 			}
-			result[index] = runeStarterRow{proRuneRowKey(row), row.Game.Start.UnixMilli(), items}
+			result[index] = runeStarterRow{Key: proRuneRowKey(row), PlayedAt: row.Game.Start.UnixMilli(), StarterItemIDs: items}
 		}
 		if p.provider.diag != nil {
 			outcome, reason := "success", ""

@@ -155,7 +155,7 @@ func TestR301AnnouncementIndependentMirrorBudget(t *testing.T) {
 		if strings.HasSuffix(r.URL.Path, "announcements.v2.json") {
 			return updateResponse(404, nil), nil
 		}
-		return updateResponse(200, bundledAnnouncements), nil
+		return updateResponse(200, r288SampleAnnouncements), nil
 	})}
 	started := time.Now()
 	_, list, err := fetchAnnouncementDocument(context.Background(), client)

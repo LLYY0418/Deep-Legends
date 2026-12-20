@@ -6784,10 +6784,14 @@
   }
 
   function retainRuneStarterItems(runes, previous) {
-    const known = new Map((previous || []).filter(row => Array.isArray(row.starterItemIds)).map(row => [String(row.key), row]));
+    const known = new Map((previous || []).filter(row => Array.isArray(row.starterItemIds) || Array.isArray(row.build?.skillOrder)).map(row => [String(row.key), row]));
     for (const row of runes) {
       const cached = known.get(String(row.key));
-      if (row.starterItemIds === undefined && cached && Number(cached.playedAt) === Number(row.playedAt)) row.starterItemIds = [...cached.starterItemIds];
+      if (!cached || Number(cached.playedAt) !== Number(row.playedAt)) continue;
+      if (row.starterItemIds === undefined && Array.isArray(cached.starterItemIds)) row.starterItemIds = [...cached.starterItemIds];
+      if (!Array.isArray(row.build?.skillOrder) && Array.isArray(cached.build?.skillOrder)) {
+        row.build = { ...(row.build || {}), skillOrder: [...cached.build.skillOrder] };
+      }
     }
   }
 
@@ -6817,7 +6821,8 @@
     const runes = source === "pro" ? proRunesFor(data) : specialistRunesFor(data);
     if (!Array.isArray(runes)) return;
     const visible = new Set([...nodes.liveContent.querySelectorAll(".specialist-game-row[data-rune-choice]")].map(row => row.dataset.runeChoice));
-    const rows = runes.filter(row => visible.has(String(row.key)) && !String(row.key).startsWith("specialist-preview-") && row.starterItemIds === undefined)
+    const needsPatch = (row) => row.starterItemIds === undefined || (source === "specialist" && !Array.isArray(row.build?.skillOrder));
+    const rows = runes.filter(row => visible.has(String(row.key)) && !String(row.key).startsWith("specialist-preview-") && needsPatch(row))
       .slice(0, source === "pro" ? 5 : 3).map(row => ({ key: String(row.key), playedAt: Number(row.playedAt) }));
     if (!rows.length) return;
     state.runeStarterRequests ||= new Map();
@@ -6839,10 +6844,17 @@
         const patch = patches.get(String(config.key));
         if (!patch || Number(patch.playedAt) !== Number(config.playedAt) || !Array.isArray(patch.starterItemIds)) continue;
         config.starterItemIds = patch.starterItemIds.map(Number).filter(id => Number.isInteger(id) && id > 0).slice(0, 6);
+        if (source === "specialist") {
+          // 后端省略 skillOrder 时写入空数组，标记该局已明确无加点，避免重复补取。
+          const order = Array.isArray(patch.skillOrder)
+            ? patch.skillOrder.map(key => String(key || "").toUpperCase()).filter(key => key === "Q" || key === "W" || key === "E" || key === "R").slice(0, 18)
+            : [];
+          config.build = { ...(config.build || {}), skillOrder: order };
+        }
       }
       patchRuneStarterEquipment(current || []);
       if (Number.isFinite(Number(response.retryAfterSeconds)) && Number(response.retryAfterSeconds) > 0
-        && (current || []).some(row => visible.has(String(row.key)) && row.starterItemIds === undefined)) {
+        && (current || []).some(row => visible.has(String(row.key)) && needsPatch(row))) {
         retryAfter = Math.min(45, Math.max(5, Number(response.retryAfterSeconds)));
       }
     } catch (_) {
@@ -6862,16 +6874,50 @@
 
   function patchRuneStarterEquipment(configs) {
     const byKey = new Map(configs.map(config => [String(config.key), config]));
+    const ensureFooter = (row) => {
+      let footer = row.querySelector(".specialist-game-footer");
+      if (footer) return footer;
+      const host = row.querySelector(".specialist-game-runes");
+      if (!host) return null;
+      footer = document.createElement("div");
+      footer.className = "specialist-game-footer";
+      const status = host.querySelector(".pro-rune-status");
+      if (status) status.before(footer);
+      else host.append(footer);
+      return footer;
+    };
     for (const row of nodes.liveContent.querySelectorAll(".specialist-game-row[data-rune-choice]")) {
       const config = byKey.get(row.dataset.runeChoice);
-      if (!config?.starterItemIds?.length) continue;
-      const next = document.createElement("div");
-      next.innerHTML = renderRuneEquipment(config);
-      const starter=next.querySelector(".sg-starters");if(!starter)continue;
-      const current=row.querySelector(".sg-starters");
-      if(current)current.replaceWith(starter);
-      else {const footer=row.querySelector(".specialist-game-footer"),final=row.querySelector(".sg-items");if(final)final.before(starter);else if(footer)footer.prepend(starter);else{const host=row.querySelector(".specialist-game-runes");if(!host)continue;const footer=document.createElement("div");footer.className="specialist-game-footer";footer.append(starter);host.append(footer);}}
-      prepareImages(starter);
+      if (!config) continue;
+      const hasStarters = Boolean(config.starterItemIds?.length);
+      const skillHTML = typeof renderProSkillOrder === "function" ? renderProSkillOrder(config.build) : "";
+      if (!hasStarters && !skillHTML) continue;
+      if (hasStarters) {
+        const next = document.createElement("div");
+        next.innerHTML = renderRuneEquipment(config);
+        const starter = next.querySelector(".sg-starters");
+        if (starter) {
+          const current = row.querySelector(".sg-starters");
+          if (current) current.replaceWith(starter);
+          else {
+            const final = row.querySelector(".sg-items:not(.sg-starters)");
+            if (final) final.before(starter);
+            else ensureFooter(row)?.prepend(starter);
+          }
+          prepareImages(starter);
+        }
+      }
+      if (skillHTML) {
+        const nextSkills = document.createElement("div");
+        nextSkills.innerHTML = skillHTML;
+        const skillsEl = nextSkills.querySelector(".sg-skills");
+        if (skillsEl) {
+          const currentSkills = row.querySelector(".sg-skills");
+          if (currentSkills) currentSkills.replaceWith(skillsEl);
+          else ensureFooter(row)?.append(skillsEl);
+          row.querySelector(".specialist-game-runes")?.classList.add("has-skills");
+        }
+      }
     }
     rememberLiveRecommendationMarkup();
   }
@@ -8157,7 +8203,7 @@
 	  const opponentRank = opponentRankText
 	    ? `<span class="specialist-opponent-rank">${config.opponentTier ? rankCrestIcon(config.opponentTier) : ""}<small>${escapeHTML(opponentRankTitle)}${opponentRankTitle && opponentWinRate ? " · " : ""}${opponentWinRate ? `胜率 <b class="win-rate-value">${Math.round(Number(config.opponentWinRate))}%</b>` : ""}</small></span>`
 	    : "";
-      const skills = source === "pro" ? renderProSkillOrder(config.build) : "";
+      const skills = source === "pro" || source === "specialist" ? renderProSkillOrder(config.build) : "";
       const items = renderRuneEquipment(config, skills, false);
       const cornerSpells = renderRuneSpellIcons(config);
 	      return `<div class="specialist-game-row ${tone}${selected ? " is-selected" : ""}" role="radio" aria-checked="${selected}" tabindex="0" data-rune-choice="${escapeHTML(choiceKey)}"><div class="specialist-game-head"><span class="specialist-game-choice"><span class="radio-mark" aria-hidden="true"></span>${championIcon}<span class="specialist-game-title"><strong>${escapeHTML(title)}</strong><span class="specialist-game-meta">${position ? `<span class="rune-position-tag">${escapeHTML(position)}</span>` : ""}${config.eventLabel ? `<span class="pro-event-label">${escapeHTML(config.eventLabel)}</span>` : ""}${config.winKnown === false ? '<span data-tooltip="该局胜负未获官方确认">胜负未确认</span>' : ""}</span></span></span><span class="specialist-opponent is-${tone.slice(3)}"><span class="specialist-result-dot" aria-hidden="true"></span>${config.opponentChampionId ? iconFigure("champion", config.opponentChampionId, opponentName, "small") : ""}<span class="specialist-opponent-copy"><b>${escapeHTML(opponentName)}</b><small>${escapeHTML(opponentPlayer)}</small></span>${opponentRank}</span></div><div class="specialist-game-content"><div class="specialist-game-runes${skills ? " has-skills" : ""}">${renderUnifiedRuneBoard(config, cornerSpells)}${items}${config.selectedComplete === false ? '<p class="pro-rune-status">属性碎片：上游未提供完整槽位；这套数据尚不完整，暂时不能应用。</p>' : ""}</div></div></div>`;

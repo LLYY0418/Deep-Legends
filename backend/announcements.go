@@ -49,6 +49,22 @@ type announcementCache struct {
 
 var noticeIdentifier = regexp.MustCompile(`^[a-zA-Z0-9._-]{1,80}$`)
 
+// 已撤回公告 ID 列表：即使远程不可用且用户本地缓存中仍有旧条目，也不再展示或弹窗。
+var withdrawnAnnouncementIDs = map[string]bool{
+	"cn-history-evening-20261014": true,
+}
+
+func filterWithdrawnAnnouncements(list []announcement) []announcement {
+	out := make([]announcement, 0, len(list))
+	for _, n := range list {
+		if withdrawnAnnouncementIDs[n.ID] {
+			continue
+		}
+		out = append(out, n)
+	}
+	return out
+}
+
 func announcementImagePath(value string) bool {
 	u, err := url.Parse(value)
 	return err == nil && u.Scheme == "" && u.Host == "" && u.RawQuery == "" && u.Fragment == "" && !strings.HasPrefix(value, "/") && !strings.Contains(value, "\\") && path.Clean(value) == value && !strings.Contains(value, "..") && strings.HasPrefix(value, "images/") && len(value) <= 180
@@ -61,7 +77,7 @@ func decodeAnnouncements(data []byte) ([]announcement, error) {
 	if json.Unmarshal(data, &objects) != nil || objects == nil || len(objects) > 32 {
 		return nil, errors.New("invalid notice list")
 	}
-	var out []announcement
+	out := []announcement{}
 	seen := map[string]bool{}
 	for _, o := range objects {
 		for _, key := range []string{"id", "revision", "popup", "title", "summary", "content", "images", "publishedAt", "updatedAt"} {
@@ -107,6 +123,7 @@ func decodeAnnouncements(data []byte) ([]announcement, error) {
 func (a *app) announcementState() *announcementCache {
 	a.announcementsOnce.Do(func() {
 		notices, _ := decodeAnnouncements(bundledAnnouncements)
+		notices = filterWithdrawnAnnouncements(notices)
 		source := "bundled"
 		if a.storage != nil {
 			if raw, err := readLocalStoreFile(a.storage, "announcements.json"); err == nil {
@@ -121,12 +138,15 @@ func (a *app) announcementState() *announcementCache {
 	return a.announcements
 }
 func mergeAnnouncements(bundled, remote []announcement) []announcement {
-	out := append([]announcement(nil), remote...)
+	out := filterWithdrawnAnnouncements(remote)
 	ids := map[string]int{}
 	for i, n := range out {
 		ids[n.ID] = i
 	}
 	for _, n := range bundled {
+		if withdrawnAnnouncementIDs[n.ID] {
+			continue
+		}
 		if i, ok := ids[n.ID]; !ok {
 			out = append(out, n)
 		} else {
@@ -239,8 +259,11 @@ func (a *app) handleAnnouncements(w http.ResponseWriter, r *http.Request) {
 	list := append([]announcement(nil), c.notices...)
 	source := c.source
 	c.mu.Unlock()
-	active := list[:0]
+	active := make([]announcement, 0, len(list))
 	for _, n := range list {
+		if withdrawnAnnouncementIDs[n.ID] {
+			continue
+		}
 		if n.ExpiresAt != "" {
 			expires, _ := time.Parse(time.RFC3339, n.ExpiresAt)
 			if !expires.After(time.Now()) {
