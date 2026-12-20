@@ -169,3 +169,20 @@ test("R332 设置页不渲染多余登录设置卡片且无空卡片", async () 
     dom.window.close();
   }
 });
+
+test("R332 打开登录程序失败后解除占用并显示错误，可再次点击", async () => {
+  const state = {}, toasts = [];
+  let calls = 0;
+  const launch = compile_launch_official_login({
+    state, renderLaunchpad() {}, monitorClientLaunch() {}, refreshStatus() {}, setTimeout: () => 0,
+    showToast: (msg) => { toasts.push(msg); },
+    api: async () => { calls += 1; throw new Error("找不到登录程序"); },
+  });
+  await launch({});
+  assert.equal(state.clientLaunchPending.tcls, undefined);
+  assert.equal(state.clientLaunchInFlight, "");
+  assert.equal(state.officialLoginMessage, "找不到登录程序");
+  assert.deepEqual(toasts, ["找不到登录程序"]);
+  await launch({});
+  assert.equal(calls, 2);
+});

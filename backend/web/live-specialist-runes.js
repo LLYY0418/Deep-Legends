@@ -398,6 +398,9 @@
       clearTimeout(state.proRuneTimer);
       state.proRuneTimer = 0;
       state.proRuneCancelRetries?.clear?.();
+      clearTimeout(state.specialistRankTimer);
+      state.specialistRankTimer = 0;
+      state.specialistRankToken = Number(state.specialistRankToken || 0) + 1;
     }
     const flights = state?.liveRecommendationSupplementFlights;
     if (flights?.entries) {

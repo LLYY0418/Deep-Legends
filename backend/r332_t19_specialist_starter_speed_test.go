@@ -558,7 +558,14 @@ func TestR332T19ScanCancelImmediatelyStopsPrefetchQueueWithoutDiskWrite(t *testi
 	timelineEntered := make(chan struct{}, 2)
 	timelineCanceled := make(chan struct{}, 2)
 	slowPlayerRelease := make(chan struct{})
-	t.Cleanup(func() { close(slowPlayerRelease) })
+	scanDone := make(chan struct{})
+	var scanStarted atomic.Bool
+	t.Cleanup(func() {
+		close(slowPlayerRelease)
+		if scanStarted.Load() {
+			<-scanDone
+		}
+	})
 
 	p := specialistTestProvider(gameplayRoundTripFunc(func(r *http.Request) (*http.Response, error) {
 		switch {
@@ -596,7 +603,7 @@ func TestR332T19ScanCancelImmediatelyStopsPrefetchQueueWithoutDiskWrite(t *testi
 	p.champions.cache = newPublicBinaryCache(store, "champions", 64, 8<<20)
 
 	scanCtx, cancelScan := context.WithCancel(context.Background())
-	scanDone := make(chan struct{})
+	scanStarted.Store(true)
 	go func() {
 		_, _ = p.loadSpecialistRunes(scanCtx, 64, "leesin", "李青", "mid")
 		close(scanDone)

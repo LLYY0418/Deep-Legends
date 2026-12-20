@@ -6850,7 +6850,7 @@
       }
       patchRuneStarterEquipment(cur);
       const n = Number(res.retryAfterSeconds);
-      if (n > 0 && cur.some(r => vis.has(String(r.key)) && need(r))) ra = Math.min(45, Math.max(5, n));
+      if (n > 0 && cur.some(r => visOf().has(String(r.key)) && need(r))) ra = Math.min(45, Math.max(5, n));
     } catch (_) {
     } finally {
       if (reqs.get(rk) === e) {
