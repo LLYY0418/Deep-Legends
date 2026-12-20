@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"errors"
-	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
@@ -122,6 +121,27 @@ type quick_login_focus_diag struct {
 // quick_login_focus_inspector 为可选平台能力接口，供状态机只读检测前台归属与抢占者进程文件名。
 type quick_login_focus_inspector interface {
 	is_tcls_foreground(win quick_login_window_info) (foreground bool, fg_zero bool, preemptor_image string)
+}
+
+// quick_login_clear_method 表示可替换的输入框清空方式（逐级尝试并截图核对）。
+type quick_login_clear_method string
+
+const (
+	ql_clear_method_scancode    quick_login_clear_method = "scancode"
+	ql_clear_method_vk_scancode quick_login_clear_method = "vk_scancode"
+	ql_clear_method_wm_key      quick_login_clear_method = "wm_key"
+)
+
+// default_quick_login_clear_methods 定义清空输入框的逐级换法顺序。
+var default_quick_login_clear_methods = []quick_login_clear_method{
+	ql_clear_method_scancode,
+	ql_clear_method_vk_scancode,
+	ql_clear_method_wm_key,
+}
+
+// quick_login_clear_input_platform 为可选平台能力接口，支持按指定方式清空焦点输入框。
+type quick_login_clear_input_platform interface {
+	clear_focused_input_with_method(win quick_login_window_info, method quick_login_clear_method) error
 }
 
 // quick_login_typed_input_platform 为可选平台能力接口，支持按指定输入方式逐字键入。
@@ -872,6 +892,61 @@ func (f *quick_login_fsm) click_with_focus_retry(ctx context.Context, win quick_
 	return err_quick_login_focus_lost
 }
 
+func (f *quick_login_fsm) clear_with_method(win quick_login_window_info, method quick_login_clear_method) error {
+	if cp, ok := f.platform.(quick_login_clear_input_platform); ok {
+		return cp.clear_focused_input_with_method(win, method)
+	}
+	return f.platform.clear_focused_input(win)
+}
+
+// ensure_input_box_cleared_with_fallback 逐级尝试清空方式（scancode → vk_scancode → wm_key），
+// 每次清空后重新截图核对是否为空（过滤闪烁光标与低对比度占位文字，账号框同时核对非占位 OCR）。
+// 若所有清空方式试完仍确认非空，返回 cleared=false，调用方必须立即中止，严禁继续键入或提交。
+func (f *quick_login_fsm) ensure_input_box_cleared_with_fallback(
+	ctx context.Context,
+	win quick_login_window_info,
+	box quick_login_rect,
+	is_account bool,
+) (cleared bool, baseline quick_login_box_ink, res_code cred_submit_result) {
+	check_empty := func() (bool, quick_login_box_ink, bool) {
+		frame, ok := f.platform.capture_tcls_client(win)
+		if !ok || !frame.valid() {
+			return false, quick_login_box_ink{}, false
+		}
+		ink := measure_password_box_ink(frame, box)
+		vis_empty, vis_valid := is_input_box_visually_empty(frame, box)
+		if is_account {
+			ocr_text, _, ocr_err := f.platform.ocr_region(ctx, frame, box)
+			if ocr_err == nil && !is_input_placeholder_ocr(ocr_text) {
+				// 账号框 OCR 仍读出有效非占位文本，明确非空
+				return false, ink, true
+			}
+		}
+		if vis_valid {
+			return vis_empty, ink, true
+		}
+		return false, ink, false
+	}
+
+	for _, method := range default_quick_login_clear_methods {
+		if err := f.clear_with_method(win, method); err != nil {
+			if errors.Is(err, err_quick_login_focus_lost) {
+				return false, quick_login_box_ink{}, cred_submit_focus_lost
+			}
+			// 清空方式本身失败时继续尝试下一种清空方式
+		}
+		if !f.wait_step(ctx, 50*time.Millisecond) {
+			return false, quick_login_box_ink{}, cred_submit_cancelled
+		}
+		is_empty, ink, valid := check_empty()
+		if valid && is_empty {
+			return true, ink, cred_submit_ok
+		}
+		// 若截图有效且明确仍非空，继续尝试下一种清空方式
+	}
+	return false, quick_login_box_ink{}, cred_submit_password_blocked
+}
+
 func (f *quick_login_fsm) type_with_method(ctx context.Context, win quick_login_window_info, method quick_login_input_method, text []byte, is_secret bool) error {
 	if tp, ok := f.platform.(quick_login_typed_input_platform); ok {
 		return tp.type_text_with_method(ctx, win, method, text, is_secret)
@@ -1330,7 +1405,7 @@ func (f *quick_login_fsm) fill_credentials_and_submit(ctx context.Context, win q
 		acct_ok := false
 		for _, method := range default_quick_login_input_methods {
 			verified, res_code := f.try_fill_account_with_method(ctx, win, acct_box, method, secret.account)
-			if res_code == cred_submit_cancelled || res_code == cred_submit_focus_lost {
+			if res_code == cred_submit_cancelled || res_code == cred_submit_focus_lost || res_code == cred_submit_password_blocked {
 				return res_code
 			}
 			f.emit_custom_diag(map[string]any{
@@ -1350,16 +1425,17 @@ func (f *quick_login_fsm) fill_credentials_and_submit(ctx context.Context, win q
 		}
 	}
 
-	// 2. 密码框处理：优先采用账号框验证有效的方式，逐级尝试；每次换法前确认清空，核对亮像素与圆点数。
+	// 2. 密码框处理：优先采用账号框验证有效的方式，逐级尝试；每次换法前逐级清空并核对为空，核对亮像素与圆点数。
 	f.set_stage(ql_stage_filling_password, "正在填写 QQ 密码…", ql_degrade_none, false, true, false, false)
 	f.pwd_attempted = true
 	ordered_methods := build_ordered_input_methods(preferred_method)
 	pwd_verified := false
 	var after_frame quick_login_frame
+	var verified_before_ink quick_login_box_ink
 
 	for _, method := range ordered_methods {
-		verified, dots_match, captured_after, res_code := f.try_fill_password_with_method(ctx, win, pwd_box, method, secret.password)
-		if res_code == cred_submit_cancelled || res_code == cred_submit_focus_lost {
+		verified, dots_match, before_ink, captured_after, res_code := f.try_fill_password_with_method(ctx, win, pwd_box, method, secret.password)
+		if res_code == cred_submit_cancelled || res_code == cred_submit_focus_lost || res_code == cred_submit_password_blocked {
 			return res_code
 		}
 		f.emit_custom_diag(map[string]any{
@@ -1372,18 +1448,23 @@ func (f *quick_login_fsm) fill_credentials_and_submit(ctx context.Context, win q
 		if verified {
 			pwd_verified = true
 			after_frame = captured_after
+			verified_before_ink = before_ink
 			break
-		}
-		// 核对未通过（含圆点数不符）：清空密码框后再换下一种方式
-		if f.ensure_stable_focus(ctx, win) {
-			_ = f.platform.clear_focused_input(win)
-			if !f.wait_step(ctx, 50*time.Millisecond) {
-				return cred_submit_cancelled
-			}
 		}
 	}
 
 	if !pwd_verified {
+		return cred_submit_password_blocked
+	}
+
+	// 提交前最后一道关：核对密码框圆点数可靠时必须等于密码长度；不可靠时须满足明显非空判定。
+	if !after_frame.valid() {
+		return cred_submit_password_blocked
+	}
+	final_ink := measure_password_box_ink(after_frame, pwd_box)
+	final_non_empty := verify_password_box_non_empty(verified_before_ink, final_ink)
+	final_dots, final_dots_reliable := count_password_dots(after_frame, pwd_box)
+	if !final_non_empty || (final_dots_reliable && final_dots != utf8.RuneCount(secret.password)) {
 		return cred_submit_password_blocked
 	}
 
@@ -1420,7 +1501,8 @@ func (f *quick_login_fsm) fill_credentials_and_submit(ctx context.Context, win q
 	return cred_submit_ok
 }
 
-// try_fill_account_with_method 使用指定方式清空并填写账号框，并用 OCR 或画面变化核对；
+// try_fill_account_with_method 使用指定方式逐级清空并填写账号框，并用 OCR 或画面变化核对；
+// 若全部清空方式试完仍确认非空，立即返回 cred_submit_password_blocked 中止，严禁追加输入；
 // 若打字途中失焦，立即停手、重新取得焦点后从清空该框开始重来（最多重试 2 次）。
 func (f *quick_login_fsm) try_fill_account_with_method(
 	ctx context.Context,
@@ -1443,18 +1525,15 @@ func (f *quick_login_fsm) try_fill_account_with_method(
 		if !f.wait_step(ctx, 80*time.Millisecond) {
 			return false, cred_submit_cancelled
 		}
-		if err := f.platform.clear_focused_input(win); err != nil {
-			if errors.Is(err, err_quick_login_focus_lost) {
-				continue
-			}
-			return false, cred_submit_failed
+		cleared, cleared_ink, clear_res := f.ensure_input_box_cleared_with_fallback(ctx, win, acct_box, true)
+		if clear_res == cred_submit_focus_lost {
+			continue
 		}
-		if !f.wait_step(ctx, 50*time.Millisecond) {
+		if clear_res == cred_submit_cancelled {
 			return false, cred_submit_cancelled
 		}
-		var cleared_ink quick_login_box_ink
-		if cleared_frame, ok_clear := f.platform.capture_tcls_client(win); ok_clear && cleared_frame.valid() {
-			cleared_ink = measure_password_box_ink(cleared_frame, acct_box)
+		if !cleared {
+			return false, cred_submit_password_blocked
 		}
 
 		type_err := f.type_with_method(ctx, win, method, account, false)
@@ -1480,10 +1559,11 @@ func (f *quick_login_fsm) try_fill_account_with_method(
 		if ocr_err == nil && account_ocr_matches(after_text, account) {
 			return true, cred_submit_ok
 		}
-		// OCR 读不出时，至少要求账号区域相对清空后有明显画面变化
-		if ocr_err != nil || strings.TrimSpace(after_text) == "" {
+		// OCR 读不出时，至少要求账号区域相对清空后有明显画面变化（且排除纯光标与占位文字）
+		if ocr_err != nil || is_input_placeholder_ocr(after_text) {
+			vis_empty, vis_valid := is_input_box_visually_empty(after_frame, acct_box)
 			after_ink := measure_password_box_ink(after_frame, acct_box)
-			if verify_password_box_non_empty(cleared_ink, after_ink) {
+			if vis_valid && !vis_empty && verify_password_box_non_empty(cleared_ink, after_ink) {
 				return true, cred_submit_ok
 			}
 		}
@@ -1492,7 +1572,8 @@ func (f *quick_login_fsm) try_fill_account_with_method(
 	return false, cred_submit_focus_lost
 }
 
-// try_fill_password_with_method 使用指定方式确认密码框为空后输入密码，并用亮像素增量与圆点连通域计数核对；
+// try_fill_password_with_method 使用指定方式逐级清空并确认密码框为空后输入密码，并用亮像素增量与圆点连通域计数核对；
+// 若所有清空方式试完仍确认非空，立即中止返回 cred_submit_password_blocked，绝不追加键入或提交；
 // 若打字途中失焦，立即停手、重新取得焦点后从清空密码框开始重来（最多重试 2 次）。
 func (f *quick_login_fsm) try_fill_password_with_method(
 	ctx context.Context,
@@ -1500,71 +1581,54 @@ func (f *quick_login_fsm) try_fill_password_with_method(
 	pwd_box quick_login_rect,
 	method quick_login_input_method,
 	password []byte,
-) (bool, bool, quick_login_frame, cred_submit_result) {
+) (bool, bool, quick_login_box_ink, quick_login_frame, cred_submit_result) {
 	px, py := pwd_box.center()
 	expected_len := utf8.RuneCount(password)
 
 	for focus_try := 0; focus_try < 3; focus_try++ {
 		if err := f.click_with_focus_retry(ctx, win, px, py); err != nil {
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-				return false, false, quick_login_frame{}, cred_submit_cancelled
+				return false, false, quick_login_box_ink{}, quick_login_frame{}, cred_submit_cancelled
 			}
 			if errors.Is(err, err_quick_login_focus_lost) {
-				return false, false, quick_login_frame{}, cred_submit_focus_lost
+				return false, false, quick_login_box_ink{}, quick_login_frame{}, cred_submit_focus_lost
 			}
-			return false, false, quick_login_frame{}, cred_submit_password_blocked
+			return false, false, quick_login_box_ink{}, quick_login_frame{}, cred_submit_password_blocked
 		}
 		if !f.wait_step(ctx, 80*time.Millisecond) {
-			return false, false, quick_login_frame{}, cred_submit_cancelled
+			return false, false, quick_login_box_ink{}, quick_login_frame{}, cred_submit_cancelled
 		}
-		// 每次尝试前先清空并采集清空后的基线，确保密码框为空再输入
-		if err := f.platform.clear_focused_input(win); err != nil {
-			if errors.Is(err, err_quick_login_focus_lost) {
-				continue
-			}
-			return false, false, quick_login_frame{}, cred_submit_password_blocked
+		// 逐级清空并核对密码框为空（过滤闪烁光标与占位提示），清不掉则严禁继续键入
+		cleared, before_ink, clear_res := f.ensure_input_box_cleared_with_fallback(ctx, win, pwd_box, false)
+		if clear_res == cred_submit_focus_lost {
+			continue
 		}
-		if !f.wait_step(ctx, 50*time.Millisecond) {
-			return false, false, quick_login_frame{}, cred_submit_cancelled
+		if clear_res == cred_submit_cancelled {
+			return false, false, quick_login_box_ink{}, quick_login_frame{}, cred_submit_cancelled
 		}
-		var before_ink quick_login_box_ink
-		if before_frame, ok_before := f.platform.capture_tcls_client(win); ok_before && before_frame.valid() {
-			before_ink = measure_password_box_ink(before_frame, pwd_box)
-			// 若清空后仍非空或检测不确定，再补清空一次并重新采集基线
-			if !before_ink.valid || before_ink.bright_pixels >= 10 {
-				if err := f.platform.clear_focused_input(win); err != nil {
-					if errors.Is(err, err_quick_login_focus_lost) {
-						continue
-					}
-					return false, false, quick_login_frame{}, cred_submit_password_blocked
-				}
-				if !f.wait_step(ctx, 50*time.Millisecond) {
-					return false, false, quick_login_frame{}, cred_submit_cancelled
-				}
-				if before_frame2, ok_before2 := f.platform.capture_tcls_client(win); ok_before2 && before_frame2.valid() {
-					before_ink = measure_password_box_ink(before_frame2, pwd_box)
-				}
-			}
+		if !cleared {
+			return false, false, quick_login_box_ink{}, quick_login_frame{}, cred_submit_password_blocked
 		}
 
 		type_err := f.type_with_method(ctx, win, method, password, true)
 		if type_err != nil {
 			if errors.Is(type_err, context.Canceled) || errors.Is(type_err, context.DeadlineExceeded) {
-				return false, false, quick_login_frame{}, cred_submit_cancelled
+				return false, false, quick_login_box_ink{}, quick_login_frame{}, cred_submit_cancelled
 			}
 			if errors.Is(type_err, err_quick_login_focus_lost) {
 				// 打字过程中失焦：立即停手，下一轮重新取得焦点并从清空密码框开始重来
 				continue
 			}
-			return false, false, quick_login_frame{}, cred_submit_password_blocked
+			// 当前输入方式被拦截时返回未通过，让上层继续尝试下一种输入方式
+			return false, false, before_ink, quick_login_frame{}, cred_submit_ok
 		}
 		if !f.wait_step(ctx, f.timeouts.password_verify_wait) {
-			return false, false, quick_login_frame{}, cred_submit_cancelled
+			return false, false, quick_login_box_ink{}, quick_login_frame{}, cred_submit_cancelled
 		}
 
 		after_frame, ok_after := f.platform.capture_tcls_client(win)
 		if !ok_after || !after_frame.valid() {
-			return false, false, quick_login_frame{}, cred_submit_ok
+			return false, false, before_ink, quick_login_frame{}, cred_submit_ok
 		}
 		after_ink := measure_password_box_ink(after_frame, pwd_box)
 		non_empty := verify_password_box_non_empty(before_ink, after_ink)
@@ -1572,9 +1636,9 @@ func (f *quick_login_fsm) try_fill_password_with_method(
 		dots_match := dots_reliable && dot_count == expected_len
 		// 能数清圆点时必须与密码长度一致；数不清时沿用明显非空判定
 		verified := non_empty && (!dots_reliable || dots_match)
-		return verified, dots_match, after_frame, cred_submit_ok
+		return verified, dots_match, before_ink, after_frame, cred_submit_ok
 	}
-	return false, false, quick_login_frame{}, cred_submit_focus_lost
+	return false, false, quick_login_box_ink{}, quick_login_frame{}, cred_submit_focus_lost
 }
 
 // run_server_phase 在大区选择页核对当前大区：已是目标则直接点「确认选择」，否则进「服务器列表」切区并确认。
@@ -1960,4 +2024,75 @@ func dispatch_ascii_or_unicode_rune(r rune, try_scancode func(rune) error, try_u
 		}
 	}
 	return try_unicode(r)
+}
+
+// send_modifier_chord 分步按下修饰键与主键，并用 defer 保证任何失败路径均释放修饰键，防止卡键。
+func send_modifier_chord(
+	mod_down func() bool,
+	mod_up func() bool,
+	key_down func() bool,
+	key_up func() bool,
+	hold_fn func(),
+) error {
+	if !mod_down() {
+		return err_quick_login_send_input_blocked
+	}
+	defer func() {
+		_ = mod_up()
+	}()
+	if !key_down() {
+		return err_quick_login_send_input_blocked
+	}
+	if hold_fn != nil {
+		hold_fn()
+	}
+	if !key_up() {
+		return err_quick_login_send_input_blocked
+	}
+	return nil
+}
+
+// cursor_within_tolerance 判断当前物理光标坐标与目标屏幕坐标偏差是否在允许像素阈值内。
+func cursor_within_tolerance(cur_x, cur_y, target_x, target_y, max_delta int) bool {
+	dx := cur_x - target_x
+	if dx < 0 {
+		dx = -dx
+	}
+	dy := cur_y - target_y
+	if dy < 0 {
+		dy = -dy
+	}
+	return dx <= max_delta && dy <= max_delta
+}
+
+// send_wm_char_sequence 逐字发送 WM_CHAR，每字发送前均执行焦点控件复核（有效、句柄未变且属登录器 PID）。
+func send_wm_char_sequence(
+	ctx context.Context,
+	text []byte,
+	verify_focus func() error,
+	send_rune func(rune) error,
+	wait_between func(context.Context) error,
+) error {
+	for offset := 0; offset < len(text); {
+		if ctx != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err := verify_focus(); err != nil {
+			return err
+		}
+		r, size := utf8.DecodeRune(text[offset:])
+		if size <= 0 {
+			break
+		}
+		offset += size
+		if err := send_rune(r); err != nil {
+			return err
+		}
+		if wait_between != nil {
+			if err := wait_between(ctx); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }

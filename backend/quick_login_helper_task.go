@@ -521,11 +521,18 @@ func read_and_consume_helper_session_file(session_path string, now time.Time) (q
 	return sess, nil
 }
 
+// quick_login_task_ender 为可选任务后端接口，用于在回退 runas 前直接结束计划任务旧实例。
+type quick_login_task_ender interface {
+	end_task(ctx context.Context, task_name string)
+}
+
 // quick_login_task_failure 携带计划任务失败阶段与脱敏错误类别，用于回退 runas 时写入诊断（绝不含路径与用户名）。
+// 当 no_fallback 为 true（已向助手发出 start 凭据之后发生失败）时，严禁回退 runas 或自动重跑。
 type quick_login_task_failure struct {
-	stage    string
-	category string
-	err      error
+	stage       string
+	category    string
+	no_fallback bool
+	err         error
 }
 
 func (e *quick_login_task_failure) Error() string {
@@ -557,6 +564,23 @@ func wrap_task_failure(stage string, err error) error {
 		stage:    stage,
 		category: classify_task_error_category(err),
 		err:      err,
+	}
+}
+
+func wrap_task_failure_no_fallback(stage string, err error) error {
+	if err == nil {
+		return nil
+	}
+	var existing *quick_login_task_failure
+	if errors.As(err, &existing) {
+		existing.no_fallback = true
+		return err
+	}
+	return &quick_login_task_failure{
+		stage:       stage,
+		category:    classify_task_error_category(err),
+		no_fallback: true,
+		err:         err,
 	}
 }
 
@@ -595,17 +619,12 @@ func classify_task_error_category(err error) string {
 	}
 }
 
-// is_schtasks_query_running 解析 schtasks /Query /FO CSV /NH 输出，判断计划任务是否处于运行中。
-func is_schtasks_query_running(output string) bool {
-	lower := strings.ToLower(output)
-	return strings.Contains(lower, "running") || strings.Contains(output, "正在运行")
-}
-
 // run_helper_with_task_fallback 按 D4 安全加固策略启动提权助手：
 //  1. 优先确保计划任务存在且指向当前协议版本的管理员目录副本，随后经计划任务免 UAC 启动；
 //  2. 若安装副本/注册任务时用户拒绝 UAC（1223），直接静默取消不再重复弹框；
-//  3. 若计划任务安装失败、启动失败、助手回报 helper_untrusted_location 或未能连入管道，自动退回 runas 方案，
-//     并通过可选回调报告 task 失败的阶段与脱敏错误类别（不含路径中的用户名）。
+//  3. 只要已向助手发出 start（no_fallback=true），之后任何失败严禁回退 runas 或自动重跑，直接返回失败由用户决定；
+//  4. 仅在确定尚未发送 start 时（安装失败、启动失败、连接超时、校验失败、助手回报 reject）先结束旧任务实例，
+//     上报脱敏失败阶段与错误类别后回退 runas。
 func run_helper_with_task_fallback(
 	ctx context.Context,
 	backend quick_login_task_backend,
@@ -638,8 +657,17 @@ func run_helper_with_task_fallback(
 			}
 			var tf *quick_login_task_failure
 			if errors.As(task_err, &tf) {
+				if tf.no_fallback {
+					return ql_helper_launch_task, false, st, task_err
+				}
+				if ender, ok := backend.(quick_login_task_ender); ok {
+					ender.end_task(ctx, task_name)
+				}
 				notify_fallback(tf.stage, tf.category)
 			} else {
+				if ender, ok := backend.(quick_login_task_ender); ok {
+					ender.end_task(ctx, task_name)
+				}
 				notify_fallback("run_task", classify_task_error_category(task_err))
 			}
 		}

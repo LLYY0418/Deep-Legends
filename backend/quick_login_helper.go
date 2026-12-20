@@ -11,6 +11,7 @@ import (
 	"io"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -319,6 +320,16 @@ func (w *helper_refresh_platform_wrapper) is_tcls_foreground(win quick_login_win
 	return w.quick_login_platform != nil && w.quick_login_platform.focus_tcls_window(win.hwnd), false, ""
 }
 
+func (w *helper_refresh_platform_wrapper) clear_focused_input_with_method(win quick_login_window_info, method quick_login_clear_method) error {
+	if cp, ok := w.quick_login_platform.(quick_login_clear_input_platform); ok {
+		return cp.clear_focused_input_with_method(win, method)
+	}
+	if w.quick_login_platform == nil {
+		return errors.New("platform unavailable")
+	}
+	return w.quick_login_platform.clear_focused_input(win)
+}
+
 func (w *helper_refresh_platform_wrapper) type_text_with_method(ctx context.Context, win quick_login_window_info, method quick_login_input_method, text []byte, is_secret bool) error {
 	if tp, ok := w.quick_login_platform.(quick_login_typed_input_platform); ok {
 		return tp.type_text_with_method(ctx, win, method, text, is_secret)
@@ -346,13 +357,14 @@ func reject_quick_login_helper_session(conn io.ReadWriteCloser, reason string) e
 // run_quick_login_helper_session 在助手进程中运行单次管道会话：
 // 1. 先向父进程发送 ready 握手（确保自检通过前父进程不会发送凭据）；
 // 2. 读取 start 消息（含目标大区与一次性凭据）；
-// 3. 启动后台协程监听 cancel 或管道断开（主程序退出即自动取消）；
+// 3. 启动后台协程监听 cancel 或管道断开（主程序退出/取消/断管均立刻触发 run_cancel 与可选 on_abort 2 秒兜底退出）；
 // 4. 复用 quick_login_fsm 全流程并通过 pipe_quick_login_reporter 实时回传 stage/diag；
-// 5. 结束后回传 done 并清零全部凭据。
+// 5. 正常完成后先将 done 送达父进程再标记完成并关闭管道，避免被兜底定时器误杀。
 func run_quick_login_helper_session(
 	ctx context.Context,
 	conn io.ReadWriteCloser,
 	platform_factory func() quick_login_platform,
+	on_abort ...func(),
 ) error {
 	if conn == nil {
 		return errors.New("helper pipe connection is nil")
@@ -445,18 +457,31 @@ func run_quick_login_helper_session(
 	run_ctx, run_cancel := context.WithCancel(ctx)
 	defer run_cancel()
 
-	// 监听主程序发来的 cancel 指令或管道断开（主程序退出），立即中止状态机。
+	var session_done atomic.Bool
+	trigger_abort := func() {
+		for _, fn := range on_abort {
+			if fn != nil {
+				fn()
+			}
+		}
+	}
+
+	// 监听主程序发来的 cancel 指令或管道意外断开，立即中止状态机并触发 2 秒兜底退出回调。
 	go func() {
 		defer recoverPanic("quick_login_helper.watch_parent")
 		for {
 			msg, read_err := read_quick_login_pipe_msg(br)
 			if read_err != nil {
-				run_cancel()
+				if !session_done.Load() {
+					run_cancel()
+					trigger_abort()
+				}
 				return
 			}
 			msg.clear_secret()
 			if msg.Type == ql_pipe_msg_cancel {
 				run_cancel()
+				trigger_abort()
 				return
 			}
 		}
@@ -471,10 +496,12 @@ func run_quick_login_helper_session(
 
 	final_status := fsm.run(run_ctx, secret)
 	final_copy := final_status
+	// 先确保 done 消息送达父进程，再标记 session_done，防止正常完成触发断管看门狗误杀。
 	_ = pw.write_msg(&quick_login_pipe_message{
 		Type:   ql_pipe_msg_done,
 		Status: &final_copy,
 	})
+	session_done.Store(true)
 	return nil
 }
 
@@ -557,7 +584,9 @@ func run_quick_login_parent_session(
 	write_err := pw.write_msg(start_msg)
 	start_msg.clear_secret()
 	if write_err != nil {
-		return quick_login_status{}, false, write_err
+		// start 写入失败视为凭据未送达（或连接立即断裂），保守起见若未确定未送达也可按 no_fallback 处理；
+		// 此处仅在 write_msg 成功返回后标记 start_sent，写失败返回 handshake 阶段错误。
+		return quick_login_status{}, false, wrap_task_failure("send_start", write_err)
 	}
 
 	// 监听 ctx 取消，向助手发送 cancel 并主动关闭连接以唤醒阻塞读。
@@ -584,10 +613,8 @@ func run_quick_login_parent_session(
 			if ctx.Err() != nil {
 				return last_status, false, ctx.Err()
 			}
-			if errors.Is(err, io.EOF) {
-				return last_status, false, nil
-			}
-			return last_status, false, err
+			// start 已发出后发生任何管道断开/异常，一律标记 no_fallback，严禁回退 runas 造成双助手或二次提交。
+			return last_status, false, wrap_task_failure_no_fallback("session_after_start", err)
 		}
 		msg.clear_secret()
 		switch msg.Type {

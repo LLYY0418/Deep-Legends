@@ -44,7 +44,11 @@ const (
 	ql_vk_escape            uint16 = 0x1B
 	ql_vk_a                 uint16 = 0x41
 	ql_sw_restore                  = 9
+	ql_wm_keydown           uint32 = 0x0100
+	ql_wm_keyup             uint32 = 0x0101
 	ql_wm_char              uint32 = 0x0102
+	ql_em_setsel            uint32 = 0x00B1
+	ql_wm_clear             uint32 = 0x0303
 	ql_token_elevation_info uint32 = 20 // TokenElevation
 )
 
@@ -815,7 +819,8 @@ func (p *windows_quick_login_platform) click_client(win quick_login_window_info,
 				dw_flags: ql_mouse_move | ql_mouse_absolute | ql_mouse_virtual_desk,
 			},
 		}
-		// 移动后用 GetCursorPos 核对物理光标偏差（≤3 像素），偏了重新移动，最多 3 次。
+		// 移动后用 GetCursorPos 核对物理光标偏差（≤3 像素），偏了重新移动，最多 3 次；3 次均超限则返回错误不点击。
+		cursor_aligned := false
 		for move_try := 0; move_try < 3; move_try++ {
 			if send_mouse_inputs(move_ev) != 1 {
 				err = errors.New("send mouse move blocked")
@@ -824,19 +829,14 @@ func (p *windows_quick_login_platform) click_client(win quick_login_window_info,
 			time.Sleep(20 * time.Millisecond)
 			var pt win_point
 			ok_pos, _, _ := ql_proc_get_cursor_pos.Call(uintptr(unsafe.Pointer(&pt)))
-			if ok_pos != 0 {
-				dx := int(pt.x) - screen_x
-				if dx < 0 {
-					dx = -dx
-				}
-				dy := int(pt.y) - screen_y
-				if dy < 0 {
-					dy = -dy
-				}
-				if dx <= 3 && dy <= 3 {
-					break
-				}
+			if ok_pos != 0 && cursor_within_tolerance(int(pt.x), int(pt.y), screen_x, screen_y, 3) {
+				cursor_aligned = true
+				break
 			}
+		}
+		if !cursor_aligned {
+			err = errors.New("cursor position verification failed")
+			return
 		}
 		if !verify_tcls_foreground(win) {
 			err = err_quick_login_focus_lost
@@ -874,32 +874,82 @@ func (p *windows_quick_login_platform) click_client(win quick_login_window_info,
 }
 
 func (p *windows_quick_login_platform) clear_focused_input(win quick_login_window_info) error {
+	return p.clear_focused_input_with_method(win, ql_clear_method_scancode)
+}
+
+// clear_focused_input_with_method 按指定方式清空焦点输入框（scancode / vk_scancode / wm_key）；
+// Ctrl 与 A 分步按下并用 defer 保证任何失败路径都释放 Ctrl，避免系统卡键。
+func (p *windows_quick_login_platform) clear_focused_input_with_method(win quick_login_window_info, method quick_login_clear_method) error {
 	if !verify_tcls_foreground(win) {
 		return err_quick_login_focus_lost
 	}
-	ctrl_sc := map_vk_to_scancode(ql_vk_control)
-	a_sc := map_vk_to_scancode(ql_vk_a)
-	back_sc := map_vk_to_scancode(ql_vk_back)
-	if ctrl_sc == 0 || a_sc == 0 || back_sc == 0 {
-		return errors.New("scancode unavailable")
+	switch method {
+	case ql_clear_method_vk_scancode:
+		hkl := query_window_keyboard_layout(win.hwnd)
+		ctrl_sc := map_vk_to_scancode_ex(ql_vk_control, hkl)
+		a_sc := map_vk_to_scancode_ex(ql_vk_a, hkl)
+		back_sc := map_vk_to_scancode_ex(ql_vk_back, hkl)
+		if err := send_modifier_chord(
+			func() bool { return send_keybd_inputs(make_vk_scancode_key(ql_vk_control, ctrl_sc, false)) == 1 },
+			func() bool { return send_keybd_inputs(make_vk_scancode_key(ql_vk_control, ctrl_sc, true)) == 1 },
+			func() bool { return send_keybd_inputs(make_vk_scancode_key(ql_vk_a, a_sc, false)) == 1 },
+			func() bool { return send_keybd_inputs(make_vk_scancode_key(ql_vk_a, a_sc, true)) == 1 },
+			func() { time.Sleep(20 * time.Millisecond) },
+		); err != nil {
+			return err
+		}
+		time.Sleep(25 * time.Millisecond)
+		if !verify_tcls_foreground(win) {
+			return err_quick_login_focus_lost
+		}
+		if send_keybd_inputs(make_vk_scancode_key(ql_vk_back, back_sc, false), make_vk_scancode_key(ql_vk_back, back_sc, true)) != 2 {
+			return errors.New("send vk backspace blocked")
+		}
+		time.Sleep(25 * time.Millisecond)
+		return nil
+
+	case ql_clear_method_wm_key:
+		focus_hwnd, err := resolve_tcls_focus_control(win)
+		if err != nil {
+			return err
+		}
+		if err := verify_tcls_focus_control_unchanged(win, focus_hwnd); err != nil {
+			return err
+		}
+		// 对已核验归属登录器 PID 的焦点控件发送全选清空与退格消息
+		_, _, _ = ql_proc_post_message.Call(focus_hwnd, uintptr(ql_em_setsel), 0, ^uintptr(0))
+		_, _, _ = ql_proc_post_message.Call(focus_hwnd, uintptr(ql_wm_clear), 0, 0)
+		_, _, _ = ql_proc_post_message.Call(focus_hwnd, uintptr(ql_wm_keydown), uintptr(ql_vk_back), 1)
+		_, _, _ = ql_proc_post_message.Call(focus_hwnd, uintptr(ql_wm_keyup), uintptr(ql_vk_back), 1)
+		time.Sleep(25 * time.Millisecond)
+		return nil
+
+	default:
+		ctrl_sc := map_vk_to_scancode(ql_vk_control)
+		a_sc := map_vk_to_scancode(ql_vk_a)
+		back_sc := map_vk_to_scancode(ql_vk_back)
+		if ctrl_sc == 0 || a_sc == 0 || back_sc == 0 {
+			return errors.New("scancode unavailable")
+		}
+		if err := send_modifier_chord(
+			func() bool { return send_keybd_inputs(make_scancode_key(ctrl_sc, false)) == 1 },
+			func() bool { return send_keybd_inputs(make_scancode_key(ctrl_sc, true)) == 1 },
+			func() bool { return send_keybd_inputs(make_scancode_key(a_sc, false)) == 1 },
+			func() bool { return send_keybd_inputs(make_scancode_key(a_sc, true)) == 1 },
+			func() { time.Sleep(20 * time.Millisecond) },
+		); err != nil {
+			return err
+		}
+		time.Sleep(25 * time.Millisecond)
+		if !verify_tcls_foreground(win) {
+			return err_quick_login_focus_lost
+		}
+		if send_keybd_inputs(make_scancode_key(back_sc, false), make_scancode_key(back_sc, true)) != 2 {
+			return errors.New("send backspace blocked")
+		}
+		time.Sleep(25 * time.Millisecond)
+		return nil
 	}
-	if send_keybd_inputs(make_scancode_key(ctrl_sc, false), make_scancode_key(a_sc, false)) != 2 {
-		return errors.New("send ctrl+a down blocked")
-	}
-	time.Sleep(20 * time.Millisecond)
-	// 先成对抬起修饰键，避免目标失焦时遗留卡住的 Ctrl 键状态。
-	if send_keybd_inputs(make_scancode_key(a_sc, true), make_scancode_key(ctrl_sc, true)) != 2 {
-		return errors.New("send ctrl+a up blocked")
-	}
-	time.Sleep(25 * time.Millisecond)
-	if !verify_tcls_foreground(win) {
-		return err_quick_login_focus_lost
-	}
-	if send_keybd_inputs(make_scancode_key(back_sc, false), make_scancode_key(back_sc, true)) != 2 {
-		return errors.New("send backspace blocked")
-	}
-	time.Sleep(25 * time.Millisecond)
-	return nil
 }
 
 // read_live_capslock_state 读取目标前台线程真实的 CapsLock 切换态。
@@ -991,6 +1041,14 @@ func (p *windows_quick_login_platform) type_text_with_method(ctx context.Context
 		if err != nil {
 			return err
 		}
+		// wm_char 逐字发送前均复核焦点控件仍有效、句柄未变且属于登录器 PID；任一不满足立即停止。
+		return send_wm_char_sequence(
+			ctx,
+			text,
+			func() error { return verify_tcls_focus_control_unchanged(win, focus_hwnd) },
+			func(r rune) error { return send_wm_char_rune(focus_hwnd, r) },
+			func(c context.Context) error { return wait_quick_login_ctx_delay(c, 20*time.Millisecond) },
+		)
 	default:
 		caps_on = read_live_capslock_state(win.hwnd)
 		shift_sc = map_vk_to_scancode(ql_vk_shift)
@@ -1019,8 +1077,6 @@ func (p *windows_quick_login_platform) type_text_with_method(ctx context.Context
 			)
 		case ql_input_method_unicode:
 			send_err = send_unicode_rune(r)
-		case ql_input_method_wm_char:
-			send_err = send_wm_char_rune(focus_hwnd, r)
 		default:
 			send_err = dispatch_ascii_or_unicode_rune(
 				r,
@@ -1137,6 +1193,29 @@ func resolve_tcls_focus_control(win quick_login_window_info) (uintptr, error) {
 		return 0, err_quick_login_focus_lost
 	}
 	return info.hwnd_focus, nil
+}
+
+// verify_tcls_focus_control_unchanged 复核目标焦点控件句柄仍有效、归属登录器 PID 且仍是前台线程当前焦点控件。
+func verify_tcls_focus_control_unchanged(win quick_login_window_info, expected_focus uintptr) error {
+	if expected_focus == 0 || !verify_tcls_foreground(win) {
+		return err_quick_login_focus_lost
+	}
+	alive, _, _ := mayhemIsWindow.Call(expected_focus)
+	if alive == 0 {
+		return err_quick_login_focus_lost
+	}
+	target_pid := win.pid
+	if target_pid == 0 {
+		target_pid = mayhemWindowPID(win.hwnd)
+	}
+	if target_pid == 0 || mayhemWindowPID(expected_focus) != target_pid {
+		return err_quick_login_focus_lost
+	}
+	cur_focus, err := resolve_tcls_focus_control(win)
+	if err != nil || cur_focus != expected_focus {
+		return err_quick_login_focus_lost
+	}
+	return nil
 }
 
 // send_wm_char_rune 向已核验属于登录器进程的焦点控件发送 WM_CHAR 消息。

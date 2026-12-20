@@ -323,16 +323,27 @@ func verify_password_box_non_empty(before, after quick_login_box_ink) bool {
 	return after.bright_pixels >= 16
 }
 
-// count_password_dots 对密码框内亮像素做 4-邻域连通域分析，尽量数清掩码圆点数量。
-// 过滤闪烁细竖线光标（宽<=2 且高>=10）与单点噪点；若出现粘连大块（无法准确拆点）则返回 reliable=false，
-// 交由调用方退回现有的「明显非空」亮像素判定。
-func count_password_dots(frame quick_login_frame, box quick_login_rect) (int, bool) {
+// quick_login_box_blobs 记录输入框内部连通域分析结果（已过滤闪烁竖线光标与单点噪点）。
+type quick_login_box_blobs struct {
+	valid                   bool
+	dot_count               int
+	dots_reliable           bool
+	non_caret_bright_pixels int
+	total_pixels            int
+}
+
+// analyze_input_box_blobs 对输入框内部亮像素做 4-邻域连通域分析：
+//  1. 闪烁竖线光标宽度阈值按控件高度动态缩放（bw <= max(2, inner.h/10) 且 bh >= max(8, inner.h*35/100)），
+//     过滤后不计入圆点也不计入非光标亮像素，避免空框内闪烁光标误判为非空；
+//  2. 若最右圆点贴近采样区右边界（可能被长密码横向滚动或右边界裁切），标记 dots_reliable=false；
+//  3. 若出现粘连大块（无法准确拆点），标记 dots_reliable=false 但保留 non_caret_bright_pixels 供非空判定。
+func analyze_input_box_blobs(frame quick_login_frame, box quick_login_rect) quick_login_box_blobs {
 	if !frame.valid() || !box.valid() {
-		return 0, false
+		return quick_login_box_blobs{}
 	}
 	clamped := box.clamp_to_bounds(frame.width, frame.height)
 	if clamped.w < 16 || clamped.h < 8 {
-		return 0, false
+		return quick_login_box_blobs{}
 	}
 	inset_x := clamped.w / 14
 	if inset_x < 4 {
@@ -346,7 +357,7 @@ func count_password_dots(frame quick_login_frame, box quick_login_rect) (int, bo
 	inner_w := int(float64(clamped.w-inset_x*2) * 0.85)
 	inner_h := clamped.h - inset_y*2
 	if inner_w < 8 || inner_h < 4 {
-		return 0, false
+		return quick_login_box_blobs{}
 	}
 	inner := quick_login_rect{
 		x: clamped.x + inset_x,
@@ -355,7 +366,7 @@ func count_password_dots(frame quick_login_frame, box quick_login_rect) (int, bo
 		h: inner_h,
 	}.clamp_to_bounds(frame.width, frame.height)
 	if !inner.valid() {
-		return 0, false
+		return quick_login_box_blobs{}
 	}
 
 	stride := frame.width * 4
@@ -390,12 +401,24 @@ func count_password_dots(frame quick_login_frame, box quick_login_rect) (int, bo
 		threshold = 220
 	}
 
+	// 光标宽度与高度阈值随输入框高度缩放，兼容高 DPI 下 3-4px 宽闪烁光标。
+	caret_max_w := max_int(2, inner.h/10)
+	caret_min_h := max_int(8, inner.h*35/100)
+	if caret_min_h > inner.h {
+		caret_min_h = inner.h
+	}
+	right_edge_margin := max_int(6, inner.h/4)
+
 	visited := make([]bool, total)
 	queue := make([]int, 0, 64)
 	type dot_blob struct {
-		cy float64
+		cy    float64
+		max_x int
 	}
 	dots := make([]dot_blob, 0, 32)
+	non_caret_bright := 0
+	has_oversized_blob := false
+
 	for ry := 0; ry < inner.h; ry++ {
 		for rx := 0; rx < inner.w; rx++ {
 			idx := ry*inner.w + rx
@@ -461,26 +484,41 @@ func count_password_dots(frame quick_login_frame, box quick_login_rect) (int, bo
 			if area < 3 {
 				continue
 			}
-			// 忽略密码框闪烁竖线光标（窄而高）
-			if bw <= 2 && bh >= 8 {
+			// 忽略闪烁竖线光标（按输入框高度缩放宽度阈值，绝不计入非空像素）
+			if bw <= caret_max_w && bh >= caret_min_h {
 				continue
 			}
-			// 出现粘连或超大亮块（如占位文字或圆点融合），说明无法可靠逐个计数，回退非空判定
+			non_caret_bright += area
+			// 出现粘连或超大亮块（如文字或圆点融合），标记圆点计数不可靠但保留非空像素数
 			if bw > 18 || bh > 18 || area > 220 {
-				return 0, false
+				has_oversized_blob = true
+				continue
 			}
 			if bw >= 2 && bh >= 2 && max_int(bw, bh) <= min_int(bw, bh)*3 {
-				dots = append(dots, dot_blob{cy: float64(min_y+max_y) / 2.0})
+				dots = append(dots, dot_blob{
+					cy:    float64(min_y+max_y) / 2.0,
+					max_x: max_x,
+				})
 			}
 		}
 	}
-	if len(dots) == 0 {
-		return 0, false
+
+	res := quick_login_box_blobs{
+		valid:                   true,
+		non_caret_bright_pixels: non_caret_bright,
+		total_pixels:            total,
+	}
+	if has_oversized_blob || len(dots) == 0 {
+		return res
 	}
 	// 检查圆点纵向中心是否大致处于同一水平基线（排除杂散伪影）
 	cys := make([]float64, len(dots))
+	rightmost_x := 0
 	for i, d := range dots {
 		cys[i] = d.cy
+		if d.max_x > rightmost_x {
+			rightmost_x = d.max_x
+		}
 	}
 	sort.Float64s(cys)
 	med_cy := cys[len(cys)/2]
@@ -491,9 +529,45 @@ func count_password_dots(frame quick_login_frame, box quick_login_rect) (int, bo
 		}
 	}
 	if aligned == 0 {
+		return res
+	}
+	// 末尾圆点贴近识别区右边界时可能存在截断或横向滚动，标记为不可靠（交由非空判定）
+	if inner.w-1-rightmost_x <= right_edge_margin {
+		return res
+	}
+	res.dot_count = aligned
+	res.dots_reliable = true
+	return res
+}
+
+// count_password_dots 对密码框内亮像素做 4-邻域连通域分析，尽量数清掩码圆点数量。
+func count_password_dots(frame quick_login_frame, box quick_login_rect) (int, bool) {
+	blobs := analyze_input_box_blobs(frame, box)
+	if !blobs.valid || !blobs.dots_reliable {
 		return 0, false
 	}
-	return aligned, true
+	return blobs.dot_count, true
+}
+
+// is_input_box_visually_empty 判断输入框是否视觉为空（过滤闪烁光标与低对比度占位提示后无有效内容）。
+// 返回 (是否为空, 采样是否有效)。
+func is_input_box_visually_empty(frame quick_login_frame, box quick_login_rect) (bool, bool) {
+	blobs := analyze_input_box_blobs(frame, box)
+	if !blobs.valid {
+		return false, false
+	}
+	if blobs.dot_count > 0 || blobs.non_caret_bright_pixels >= 10 {
+		return false, true
+	}
+	return true, true
+}
+
+// is_input_placeholder_ocr 判断 OCR 文本是否仅为输入框占位提示文字（不得算作已输入内容）。
+func is_input_placeholder_ocr(ocr_text string) bool {
+	if strings.TrimSpace(ocr_text) == "" {
+		return true
+	}
+	return ocr_text_contains_any(ocr_text, "请输入", "qq帐号", "qq账号", "qq号码", "qq密码", "支持qq", "手机号", "邮箱")
 }
 
 // account_ocr_matches 仅在内存中比对账号框 OCR 文本与已保存账号字节是否完全一致（绝不写入日志）。

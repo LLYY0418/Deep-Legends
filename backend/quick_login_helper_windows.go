@@ -471,12 +471,16 @@ func (p *windows_quick_login_platform) run_elevated_helper_via_task(
 
 	if err := wait_named_pipe_client_connected(ctx, pipe_handle, 0, ql_task_connect_timeout); err != nil {
 		_ = windows.CloseHandle(pipe_handle)
+		_ = os.Remove(session_path)
+		backend.end_task(ctx, task_name)
 		return quick_login_status{}, wrap_task_failure("connect_pipe", err)
 	}
 
 	client_pid, pid_err := get_named_pipe_client_pid(pipe_handle)
 	if pid_err != nil || client_pid == 0 || client_pid == parent_pid {
 		_ = windows.CloseHandle(pipe_handle)
+		_ = os.Remove(session_path)
+		backend.end_task(ctx, task_name)
 		return quick_login_status{}, wrap_task_failure("verify_peer", errors.New("invalid helper client pid for scheduled task"))
 	}
 	// 校验客户端若可读出路径，必须位于管理员副本目录下（未提权父进程读取高权限子进程路径被拒时，由子进程侧强校验自身目录 ACL 与父进程身份）。
@@ -484,6 +488,8 @@ func (p *windows_quick_login_platform) run_elevated_helper_via_task(
 		if expected_copy, copy_err := quick_login_helper_copy_path(pf, quick_login_helper_protocol_version); copy_err == nil {
 			if client_exe := strings.TrimSpace(windowsProcessImagePath(client_pid)); client_exe != "" && !same_executable_path(client_exe, expected_copy) {
 				_ = windows.CloseHandle(pipe_handle)
+				_ = os.Remove(session_path)
+				backend.end_task(ctx, task_name)
 				return quick_login_status{}, wrap_task_failure("verify_peer", errors.New("scheduled task client executable mismatch"))
 			}
 		}
@@ -502,7 +508,14 @@ func (p *windows_quick_login_platform) run_elevated_helper_via_task(
 		ql_helper_launch_task,
 	)
 	if sess_err != nil {
-		return final_status, wrap_task_failure("session", sess_err)
+		// 若 sess_err 已是 session_after_start（no_fallback=true），wrap_task_failure 原样保留，绝不回退 runas；
+		// 若是握手/reject 阶段失败（尚未发出 start），先结束旧任务再允许回退 runas。
+		wrapped := wrap_task_failure("handshake", sess_err)
+		var tf *quick_login_task_failure
+		if !errors.As(wrapped, &tf) || !tf.no_fallback {
+			backend.end_task(ctx, task_name)
+		}
+		return final_status, wrapped
 	}
 	return final_status, nil
 }
@@ -656,7 +669,17 @@ func run_quick_login_helper_process_verified(pipe_short_name string, expected_pa
 		}
 	}
 
-	// 监听父进程句柄退出：一旦父进程异常崩溃或管道断开，确保助手进程在 2 秒内彻底退出，不留僵尸实例。
+	// cancel、断管、父进程退出三条异常/中止路径共用 2 秒兜底退出定时器；
+	// 正常完成路径由 run_quick_login_helper_session 先把 done 送达父进程后再正常返回，绝不被提前误杀。
+	var watchdog_once sync.Once
+	arm_abort_watchdog := func() {
+		watchdog_once.Do(func() {
+			time.AfterFunc(ql_helper_exit_watchdog, func() {
+				os.Exit(0)
+			})
+		})
+	}
+
 	session_ctx, session_cancel := context.WithCancel(context.Background())
 	defer session_cancel()
 	if parent_proc, open_err := windows.OpenProcess(windows.SYNCHRONIZE, false, server_pid); open_err == nil {
@@ -666,25 +689,18 @@ func run_quick_login_helper_process_verified(pipe_short_name string, expected_pa
 			_, _ = windows.WaitForSingleObject(parent_proc, windows.INFINITE)
 			session_cancel()
 			_ = conn.Close()
-			time.AfterFunc(ql_helper_exit_watchdog, func() {
-				os.Exit(0)
-			})
+			arm_abort_watchdog()
 		}()
 	}
 
 	helper_app := &app{}
 	err = run_quick_login_helper_session(session_ctx, conn, func() quick_login_platform {
 		return new_helper_quick_login_platform(helper_app)
-	})
-	// 会话结束后启动 2 秒兜底退出定时器，防止任何 COM/Win32 清理阻塞导致计划任务卡在 Running。
-	exit_code := 0
+	}, arm_abort_watchdog)
 	if err != nil {
-		exit_code = 5
+		return 5
 	}
-	time.AfterFunc(ql_helper_exit_watchdog, func() {
-		os.Exit(exit_code)
-	})
-	return exit_code
+	return 0
 }
 
 func query_current_user_sid() (string, error) {
@@ -1136,26 +1152,27 @@ func (b *windows_quick_login_task_backend) install_helper_and_register_task(
 	return false, nil
 }
 
-// end_running_task_if_needed 启动前检查计划任务是否仍处于运行中，若是则先执行 schtasks /End 结束旧实例。
-func end_running_task_if_needed(ctx context.Context, task_name string) {
-	q_ctx, q_cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer q_cancel()
-	q_cmd := exec.CommandContext(q_ctx, windows_schtasks_path(), "/Query", "/TN", task_name, "/FO", "CSV", "/NH")
-	q_cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_NO_WINDOW}
-	out, err := q_cmd.Output()
-	if err != nil || !is_schtasks_query_running(string(out)) {
+// end_task 直接对本应用的计划任务执行 schtasks /End，不依赖任何本地化输出文本；
+// 忽略「未在运行」等错误，限时 1.5 秒且不阻塞主流程。
+func (b *windows_quick_login_task_backend) end_task(ctx context.Context, task_name string) {
+	if !strings.HasPrefix(task_name, ql_helper_task_name_prefix) {
 		return
 	}
-	end_ctx, end_cancel := context.WithTimeout(ctx, 2*time.Second)
+	base_ctx := ctx
+	if base_ctx == nil || base_ctx.Err() != nil {
+		base_ctx = context.Background()
+	}
+	end_ctx, end_cancel := context.WithTimeout(base_ctx, 1500*time.Millisecond)
 	defer end_cancel()
 	end_cmd := exec.CommandContext(end_ctx, windows_schtasks_path(), "/End", "/TN", task_name)
 	end_cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_NO_WINDOW}
-	_ = end_cmd.Run()
-	_ = wait_quick_login_ctx_delay(ctx, 150*time.Millisecond)
+	if err := end_cmd.Run(); err == nil {
+		_ = wait_quick_login_ctx_delay(base_ctx, 150*time.Millisecond)
+	}
 }
 
 func (b *windows_quick_login_task_backend) run_task(ctx context.Context, task_name string) error {
-	end_running_task_if_needed(ctx, task_name)
+	b.end_task(ctx, task_name)
 	cmd := exec.CommandContext(ctx, windows_schtasks_path(), "/Run", "/TN", task_name)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: windows.CREATE_NO_WINDOW}
 	return cmd.Run()
