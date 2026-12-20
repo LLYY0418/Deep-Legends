@@ -3,8 +3,10 @@ package main
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 // 状态机阶段常量（所有值均为脱敏枚举，安全写入诊断与前端状态）。
@@ -91,30 +93,95 @@ type quick_login_platform interface {
 	notify_refresh()
 }
 
+// quick_login_input_method 表示可替换的键盘输入方式（按优先级逐个尝试，并用画面核对）。
+type quick_login_input_method string
+
+const (
+	ql_input_method_scancode    quick_login_input_method = "scancode"
+	ql_input_method_vk_scancode quick_login_input_method = "vk_scancode"
+	ql_input_method_unicode     quick_login_input_method = "unicode"
+	ql_input_method_wm_char     quick_login_input_method = "wm_char"
+)
+
+// default_quick_login_input_methods 定义键盘逐级换法的默认尝试顺序。
+var default_quick_login_input_methods = []quick_login_input_method{
+	ql_input_method_scancode,
+	ql_input_method_vk_scancode,
+	ql_input_method_unicode,
+	ql_input_method_wm_char,
+}
+
+// quick_login_focus_diag 记录单次取得并稳定前台的脱敏诊断数据（绝不记录窗口标题）。
+type quick_login_focus_diag struct {
+	ok              bool
+	attempts        int
+	elapsed_ms      int64
+	preemptor_image string
+}
+
+// quick_login_focus_inspector 为可选平台能力接口，供状态机只读检测前台归属与抢占者进程文件名。
+type quick_login_focus_inspector interface {
+	is_tcls_foreground(win quick_login_window_info) (foreground bool, fg_zero bool, preemptor_image string)
+}
+
+// quick_login_clear_method 表示可替换的输入框清空方式（逐级尝试并截图核对）。
+type quick_login_clear_method string
+
+const (
+	ql_clear_method_scancode    quick_login_clear_method = "scancode"
+	ql_clear_method_vk_scancode quick_login_clear_method = "vk_scancode"
+	ql_clear_method_wm_key      quick_login_clear_method = "wm_key"
+)
+
+// default_quick_login_clear_methods 定义清空输入框的逐级换法顺序。
+var default_quick_login_clear_methods = []quick_login_clear_method{
+	ql_clear_method_scancode,
+	ql_clear_method_vk_scancode,
+	ql_clear_method_wm_key,
+}
+
+// quick_login_clear_input_platform 为可选平台能力接口，支持按指定方式清空焦点输入框。
+type quick_login_clear_input_platform interface {
+	clear_focused_input_with_method(win quick_login_window_info, method quick_login_clear_method) error
+}
+
+// quick_login_typed_input_platform 为可选平台能力接口，支持按指定输入方式逐字键入。
+type quick_login_typed_input_platform interface {
+	type_text_with_method(ctx context.Context, win quick_login_window_info, method quick_login_input_method, text []byte, is_secret bool) error
+}
+
 // quick_login_timeouts 控制状态机各阶段超时与轮询间隔，单测可覆写为毫秒级以加速验证。
 type quick_login_timeouts struct {
-	poll_interval         time.Duration
-	action_settle         time.Duration
-	password_verify_wait  time.Duration
-	launch_window_timeout time.Duration
-	launcher_appear_grace time.Duration
-	step_timeout          time.Duration
-	pc_qq_timeout         time.Duration
-	pause_timeout         time.Duration
-	league_wait_timeout   time.Duration
+	poll_interval            time.Duration
+	action_settle            time.Duration
+	password_verify_wait     time.Duration
+	launch_window_timeout    time.Duration
+	launcher_appear_grace    time.Duration
+	step_timeout             time.Duration
+	pc_qq_timeout            time.Duration
+	pause_timeout            time.Duration
+	league_wait_timeout      time.Duration
+	focus_retry_timeout      time.Duration
+	focus_stable_interval    time.Duration
+	focus_resume_stable      time.Duration
+	server_name_read_timeout time.Duration
 }
 
 func default_quick_login_timeouts() quick_login_timeouts {
 	return quick_login_timeouts{
-		poll_interval:         280 * time.Millisecond,
-		action_settle:         320 * time.Millisecond,
-		password_verify_wait:  180 * time.Millisecond,
-		launch_window_timeout: 15 * time.Minute,
-		launcher_appear_grace: 5 * time.Second,
-		step_timeout:          10 * time.Second,
-		pc_qq_timeout:         2500 * time.Millisecond,
-		pause_timeout:         180 * time.Second,
-		league_wait_timeout:   30 * time.Second,
+		poll_interval:            280 * time.Millisecond,
+		action_settle:            320 * time.Millisecond,
+		password_verify_wait:     180 * time.Millisecond,
+		launch_window_timeout:    15 * time.Minute,
+		launcher_appear_grace:    5 * time.Second,
+		step_timeout:             10 * time.Second,
+		pc_qq_timeout:            2500 * time.Millisecond,
+		pause_timeout:            180 * time.Second,
+		league_wait_timeout:      30 * time.Second,
+		focus_retry_timeout:      2 * time.Second,
+		focus_stable_interval:    40 * time.Millisecond,
+		focus_resume_stable:      300 * time.Millisecond,
+		server_name_read_timeout: 1200 * time.Millisecond,
 	}
 }
 
@@ -145,15 +212,18 @@ type quick_login_fsm struct {
 	in_helper     bool
 	helper_launch string
 
-	mu              sync.Mutex
-	started_at      time.Time
-	stage_started   time.Time
-	status          quick_login_status
-	last_win        quick_login_window_info
-	launch_source   string
-	used_pc_qq      bool
-	pwd_attempted   bool
-	server_list_try bool
+	mu                        sync.Mutex
+	started_at                time.Time
+	stage_started             time.Time
+	status                    quick_login_status
+	last_win                  quick_login_window_info
+	launch_source             string
+	used_pc_qq                bool
+	pwd_attempted             bool
+	server_list_try           bool
+	submitted_or_server_phase bool
+	last_focus_diag           quick_login_focus_diag
+	focus_resume_count        int
 }
 
 func new_quick_login_fsm(
@@ -166,6 +236,19 @@ func new_quick_login_fsm(
 ) *quick_login_fsm {
 	if timeouts.poll_interval <= 0 {
 		timeouts = default_quick_login_timeouts()
+	}
+	defaults := default_quick_login_timeouts()
+	if timeouts.focus_retry_timeout <= 0 {
+		timeouts.focus_retry_timeout = defaults.focus_retry_timeout
+	}
+	if timeouts.focus_stable_interval <= 0 {
+		timeouts.focus_stable_interval = defaults.focus_stable_interval
+	}
+	if timeouts.focus_resume_stable <= 0 {
+		timeouts.focus_resume_stable = defaults.focus_resume_stable
+	}
+	if timeouts.server_name_read_timeout <= 0 {
+		timeouts.server_name_read_timeout = defaults.server_name_read_timeout
 	}
 	now := time.Now
 	t0 := now()
@@ -330,7 +413,47 @@ func (f *quick_login_fsm) emit_diag(stage, degraded_reason, prev_stage string, p
 	if launch_src != "" {
 		ev["launch_source"] = launch_src
 	}
+	if degraded_reason == ql_degrade_focus_lost {
+		f.mu.Lock()
+		fd := f.last_focus_diag
+		f.mu.Unlock()
+		if fd.attempts > 0 {
+			ev["focus_attempts"] = fd.attempts
+			ev["focus_elapsed_ms"] = fd.elapsed_ms
+			if fd.preemptor_image != "" {
+				ev["focus_preemptor"] = fd.preemptor_image
+			}
+		}
+	}
 	rep.report_diag(ev)
+}
+
+func (f *quick_login_fsm) emit_custom_diag(ev map[string]any) {
+	f.mu.Lock()
+	rep := f.reporter
+	in_helper := f.in_helper
+	helper_launch := f.helper_launch
+	f.mu.Unlock()
+	if rep == nil || ev == nil {
+		return
+	}
+	ev["helper"] = in_helper
+	if helper_launch == ql_helper_launch_task || helper_launch == ql_helper_launch_runas {
+		ev["helper_launch"] = helper_launch
+	}
+	rep.report_diag(ev)
+}
+
+func (f *quick_login_fsm) mark_post_submit_or_server_phase() {
+	f.mu.Lock()
+	f.submitted_or_server_phase = true
+	f.mu.Unlock()
+}
+
+func (f *quick_login_fsm) is_post_submit_or_server_phase() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.submitted_or_server_phase
 }
 
 func (f *quick_login_fsm) snapshot() quick_login_status {
@@ -606,9 +729,11 @@ func (f *quick_login_fsm) inspect_login_screen(ctx context.Context, win quick_lo
 	return kind, sidebar_text, sidebar_words
 }
 
-// refresh_tcls_window_or_exit 统一刷新 TCLS 窗口状态；窗口消失时先查游戏大厅是否已启动，
-// 若未启动则立即按 window_closed 退出，不再滞留等待超时。
-func (f *quick_login_fsm) refresh_tcls_window_or_exit(prev quick_login_window_info) (quick_login_window_info, bool) {
+// refresh_tcls_window_or_exit 统一刷新 TCLS 窗口状态；窗口消失时：
+// 1. 游戏大厅已启动 → 直接成功；
+// 2. 已提交登录或已进入大区/确认阶段 → 转入 wait_league_after_confirm 等待游戏客户端，超时才提示；
+// 3. 更早阶段用户主动关窗 → 静默恢复成未登录状态，不显示错误。
+func (f *quick_login_fsm) refresh_tcls_window_or_exit(ctx context.Context, prev quick_login_window_info) (quick_login_window_info, bool) {
 	cur_win := f.platform.probe_tcls_window()
 	if !cur_win.found {
 		if f.platform.is_league_running() {
@@ -616,7 +741,11 @@ func (f *quick_login_fsm) refresh_tcls_window_or_exit(prev quick_login_window_in
 			f.set_stage(ql_stage_done, "已进入游戏大厅", ql_degrade_none, false, false, true, true)
 			return cur_win, false
 		}
-		f.set_stage(ql_stage_degraded_manual, "登录器窗口已关闭", ql_degrade_window_closed, false, false, true, false)
+		if f.is_post_submit_or_server_phase() {
+			f.wait_league_after_confirm(ctx)
+			return cur_win, false
+		}
+		f.set_silent_cancelled()
 		return cur_win, false
 	}
 	if cur_win.client_rect.valid() {
@@ -628,7 +757,335 @@ func (f *quick_login_fsm) refresh_tcls_window_or_exit(prev quick_login_window_in
 	return prev, true
 }
 
-// fail_focus_lost 在检测到登录器未处于前台或键鼠输入途中失焦时立即中止并降级为手动登录。
+// ensure_stable_focus 取得并稳定 TCLS 前台焦点：
+// 最多在 focus_retry_timeout（约 2 秒）内重试，要求连续两次间隔约 40ms 校验都属于登录器进程才算成功；
+// 前台句柄为 0 视为窗口切换中继续等待；记录尝试次数、耗时与抢占者进程文件名（绝不记标题）。
+func (f *quick_login_fsm) ensure_stable_focus(ctx context.Context, win quick_login_window_info) bool {
+	start := f.current_time()
+	retry_budget := f.timeouts.focus_retry_timeout
+	if retry_budget <= 0 {
+		retry_budget = 2 * time.Second
+	}
+	stable_gap := f.timeouts.focus_stable_interval
+	if stable_gap <= 0 {
+		stable_gap = 40 * time.Millisecond
+	}
+	deadline := start.Add(retry_budget)
+	inspector, has_inspector := f.platform.(quick_login_focus_inspector)
+
+	attempts := 0
+	last_preemptor := ""
+
+	for {
+		if ctx != nil && ctx.Err() != nil {
+			return false
+		}
+		attempts++
+		first_ok := false
+		fg_zero := false
+		if has_inspector {
+			fg_ok, is_zero, preemptor := inspector.is_tcls_foreground(win)
+			if preemptor != "" {
+				last_preemptor = preemptor
+			}
+			if fg_ok {
+				first_ok = true
+			} else if is_zero {
+				fg_zero = true
+			} else {
+				_ = f.platform.focus_tcls_window(win.hwnd)
+				fg_ok2, is_zero2, preemptor2 := inspector.is_tcls_foreground(win)
+				if preemptor2 != "" {
+					last_preemptor = preemptor2
+				}
+				first_ok = fg_ok2
+				fg_zero = is_zero2
+			}
+		} else {
+			first_ok = f.platform.focus_tcls_window(win.hwnd)
+		}
+
+		if first_ok {
+			if !f.wait_step(ctx, stable_gap) {
+				return false
+			}
+			second_ok := false
+			if has_inspector {
+				fg_ok2, is_zero2, preemptor2 := inspector.is_tcls_foreground(win)
+				if preemptor2 != "" {
+					last_preemptor = preemptor2
+				}
+				second_ok = fg_ok2
+				fg_zero = is_zero2
+			} else {
+				second_ok = f.platform.focus_tcls_window(win.hwnd)
+			}
+			if second_ok {
+				diag := quick_login_focus_diag{
+					ok:              true,
+					attempts:        attempts,
+					elapsed_ms:      f.current_time().Sub(start).Milliseconds(),
+					preemptor_image: last_preemptor,
+				}
+				f.mu.Lock()
+				f.last_focus_diag = diag
+				f.mu.Unlock()
+				if attempts > 1 {
+					ev := map[string]any{
+						"event":            "quick_login_focus",
+						"focus_ok":         true,
+						"focus_attempts":   diag.attempts,
+						"focus_elapsed_ms": diag.elapsed_ms,
+					}
+					if diag.preemptor_image != "" {
+						ev["focus_preemptor"] = diag.preemptor_image
+					}
+					f.emit_custom_diag(ev)
+				}
+				return true
+			}
+		}
+
+		if !f.current_time().Before(deadline) {
+			diag := quick_login_focus_diag{
+				ok:              false,
+				attempts:        attempts,
+				elapsed_ms:      f.current_time().Sub(start).Milliseconds(),
+				preemptor_image: last_preemptor,
+			}
+			f.mu.Lock()
+			f.last_focus_diag = diag
+			f.mu.Unlock()
+			ev := map[string]any{
+				"event":            "quick_login_focus",
+				"focus_ok":         false,
+				"focus_attempts":   diag.attempts,
+				"focus_elapsed_ms": diag.elapsed_ms,
+			}
+			if diag.preemptor_image != "" {
+				ev["focus_preemptor"] = diag.preemptor_image
+			}
+			f.emit_custom_diag(ev)
+			return false
+		}
+
+		retry_wait := stable_gap
+		if !fg_zero && retry_wait < 50*time.Millisecond && retry_budget >= 500*time.Millisecond {
+			retry_wait = 50 * time.Millisecond
+		}
+		if !f.wait_step(ctx, retry_wait) {
+			return false
+		}
+	}
+}
+
+// click_with_focus_retry 点击前确保焦点稳定，若点击途中失焦则重新取得稳定焦点后重试（最多 3 次）。
+func (f *quick_login_fsm) click_with_focus_retry(ctx context.Context, win quick_login_window_info, cx, cy int) error {
+	for attempt := 0; attempt < 3; attempt++ {
+		if !f.ensure_stable_focus(ctx, win) {
+			if ctx != nil && ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return err_quick_login_focus_lost
+		}
+		err := f.platform.click_client(win, cx, cy)
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, err_quick_login_focus_lost) {
+			return err
+		}
+	}
+	return err_quick_login_focus_lost
+}
+
+func (f *quick_login_fsm) clear_with_method(win quick_login_window_info, method quick_login_clear_method) error {
+	if cp, ok := f.platform.(quick_login_clear_input_platform); ok {
+		return cp.clear_focused_input_with_method(win, method)
+	}
+	return f.platform.clear_focused_input(win)
+}
+
+// ensure_input_box_cleared_with_fallback 逐级尝试清空方式（scancode → vk_scancode → wm_key），
+// 每次清空后按证据复核是否为空：
+//   - 密码框：读到占位文字 → 空；OCR 为空且无疑似圆点/实心大块 → 空（亮边框、光标不单独判非空）；其余非空；
+//   - 账号框：OCR 成功且为空或占位文字 → 空；OCR 读到非占位字母/数字 → 非空；
+//   - OCR 调用失败（ocr_err != nil）：严禁把失败当作空，改用加大内缩后的像素检查（非光标亮像素 < 10 才判空）；
+//   - 所有清法试完仍无法确认为空：写入脱敏 clear_failed 诊断并立即中止，绝不继续键入或提交。
+func (f *quick_login_fsm) ensure_input_box_cleared_with_fallback(
+	ctx context.Context,
+	win quick_login_window_info,
+	box quick_login_rect,
+	is_account bool,
+) (cleared bool, baseline quick_login_box_ink, res_code cred_submit_result) {
+	check_empty := func() (bool, quick_login_box_ink, bool) {
+		frame, ok := f.platform.capture_tcls_client(win)
+		if !ok || !frame.valid() {
+			return false, quick_login_box_ink{}, false
+		}
+		blobs := analyze_input_box_blobs(frame, box)
+		if !blobs.valid {
+			return false, quick_login_box_ink{}, false
+		}
+		ink := quick_login_box_ink{
+			valid:          true,
+			total_pixels:   blobs.total_pixels,
+			bright_pixels:  blobs.non_caret_bright_pixels,
+			bg_median_luma: blobs.bg_median_luma,
+		}
+		ocr_text, _, ocr_err := f.platform.ocr_region(ctx, frame, box)
+		if !is_account {
+			if ocr_err == nil {
+				// 明确读到占位文字即为空；占位文字键入后会消失，故基线亮像素归零。
+				if strings.TrimSpace(ocr_text) != "" && is_input_placeholder_ocr(ocr_text) {
+					ink.bright_pixels = 0
+					return true, ink, true
+				}
+				// OCR 常把掩码圆点读成空串：有疑似圆点或实心大块一律视为残留，仅余边框时才判空。
+				return strings.TrimSpace(ocr_text) == "" && !blobs.has_residue_blob, ink, true
+			}
+			// OCR 调用失败：绝不当作空，使用加大内缩的非光标亮像素判定
+			return blobs.non_caret_bright_pixels < 10, ink, true
+		}
+
+		// 账号框：优先依据 OCR 成功结果区分空/占位与真实字母数字
+		if ocr_err == nil {
+			if strings.TrimSpace(ocr_text) == "" || is_input_placeholder_ocr(ocr_text) {
+				return true, ink, true
+			}
+			if has_non_placeholder_alnum(ocr_text) {
+				return false, ink, true
+			}
+			return true, ink, true
+		}
+		// OCR 调用失败：绝不当作空，使用加大内缩的非光标亮像素判定
+		return blobs.non_caret_bright_pixels < 10, ink, true
+	}
+
+	for _, method := range default_quick_login_clear_methods {
+		if err := f.clear_with_method(win, method); err != nil {
+			if errors.Is(err, err_quick_login_focus_lost) {
+				return false, quick_login_box_ink{}, cred_submit_focus_lost
+			}
+			// 清空方式本身失败时继续尝试下一种清空方式
+		}
+		if !f.wait_step(ctx, 50*time.Millisecond) {
+			return false, quick_login_box_ink{}, cred_submit_cancelled
+		}
+		is_empty, ink, valid := check_empty()
+		if valid && is_empty {
+			return true, ink, cred_submit_ok
+		}
+	}
+
+	field_name := "password"
+	fail_res := cred_submit_password_blocked
+	if is_account {
+		field_name = "account"
+		fail_res = cred_submit_account_clear_failed
+	}
+	f.emit_custom_diag(map[string]any{
+		"event":        "quick_login_input",
+		"field":        field_name,
+		"clear_failed": true,
+		"ok":           false,
+	})
+	return false, quick_login_box_ink{}, fail_res
+}
+
+func (f *quick_login_fsm) type_with_method(ctx context.Context, win quick_login_window_info, method quick_login_input_method, text []byte, is_secret bool) error {
+	if tp, ok := f.platform.(quick_login_typed_input_platform); ok {
+		return tp.type_text_with_method(ctx, win, method, text, is_secret)
+	}
+	return f.platform.type_text_bytes(ctx, win, text, is_secret)
+}
+
+func build_ordered_input_methods(preferred quick_login_input_method) []quick_login_input_method {
+	out := make([]quick_login_input_method, 0, len(default_quick_login_input_methods))
+	if preferred != "" {
+		out = append(out, preferred)
+	}
+	for _, m := range default_quick_login_input_methods {
+		if m != preferred {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// wait_for_focus_resume 在 2 秒焦点恢复重试耗尽后进入可续跑暂停态（原因仍为 focus_lost）：
+// 期间不点击、不输入、不抢焦点；检测到前台回到登录器并持续稳定约 300ms 后返回 true 从当前步骤重来；
+// 超过 pause_timeout 才落终态 fail_focus_lost，取消与断管立即生效。
+func (f *quick_login_fsm) wait_for_focus_resume(ctx context.Context, win quick_login_window_info) (bool, quick_login_window_info) {
+	f.mu.Lock()
+	f.focus_resume_count++
+	resume_cnt := f.focus_resume_count
+	f.mu.Unlock()
+	if resume_cnt > 5 {
+		f.fail_focus_lost()
+		return false, win
+	}
+
+	f.set_stage(ql_stage_degraded_manual, "登录器失去前台焦点，切回登录器窗口后自动继续", ql_degrade_focus_lost, true, true, false, false)
+	pause_deadline := f.current_time().Add(f.timeouts.pause_timeout)
+	stable_need := f.timeouts.focus_resume_stable
+	if stable_need <= 0 {
+		stable_need = 300 * time.Millisecond
+	}
+	inspector, has_inspector := f.platform.(quick_login_focus_inspector)
+	var fg_since time.Time
+
+	for {
+		if ctx != nil && ctx.Err() != nil {
+			f.set_stage(ql_stage_cancelled, "已取消快捷登录", ql_degrade_none, false, false, true, false)
+			return false, win
+		}
+		if f.platform.is_league_running() {
+			f.platform.notify_refresh()
+			f.set_stage(ql_stage_done, "已进入游戏大厅", ql_degrade_none, false, false, true, true)
+			return false, win
+		}
+		var win_alive bool
+		win, win_alive = f.refresh_tcls_window_or_exit(ctx, win)
+		if !win_alive {
+			return false, win
+		}
+
+		fg_ok := false
+		if has_inspector {
+			fg_ok, _, _ = inspector.is_tcls_foreground(win)
+		} else {
+			fg_ok = win.foreground && !win.minimized
+		}
+
+		now := f.current_time()
+		if fg_ok {
+			if fg_since.IsZero() {
+				fg_since = now
+			} else if now.Sub(fg_since) >= stable_need {
+				return true, win
+			}
+		} else {
+			fg_since = time.Time{}
+		}
+
+		if !now.Before(pause_deadline) {
+			f.fail_focus_lost()
+			return false, win
+		}
+
+		step := f.timeouts.poll_interval
+		if !fg_since.IsZero() && step > 100*time.Millisecond {
+			step = 100 * time.Millisecond
+		}
+		if !f.wait_step(ctx, step) {
+			f.set_stage(ql_stage_cancelled, "已取消快捷登录", ql_degrade_none, false, false, true, false)
+			return false, win
+		}
+	}
+}
+
+// fail_focus_lost 在检测到登录器焦点暂停超时或超过最大续跑次数时落终态并降级为手动登录。
 func (f *quick_login_fsm) fail_focus_lost() {
 	f.set_stage(ql_stage_degraded_manual, "登录器失去前台焦点，已停止自动操作，请手动完成登录", ql_degrade_focus_lost, true, false, true, false)
 }
@@ -639,7 +1096,7 @@ func (f *quick_login_fsm) run_login_phase(ctx context.Context, secret *quick_log
 	step_deadline := now.Add(f.timeouts.step_timeout)
 	ready_deadline := now.Add(f.timeouts.launch_window_timeout)
 	seen_login_ui := false
-	qq_clicked := false
+	qq_click_attempts := 0
 	pc_qq_tried := false
 	credentials_submitted := false
 	in_pause := false
@@ -656,7 +1113,7 @@ func (f *quick_login_fsm) run_login_phase(ctx context.Context, secret *quick_log
 			return win, false
 		}
 
-		if !seen_login_ui && !qq_clicked && !credentials_submitted && !in_pause {
+		if !seen_login_ui && qq_click_attempts == 0 && !credentials_submitted && !in_pause {
 			cur_win := f.platform.probe_tcls_window()
 			if !cur_win.found {
 				if f.platform.is_league_running() {
@@ -684,7 +1141,7 @@ func (f *quick_login_fsm) run_login_phase(ctx context.Context, secret *quick_log
 					}
 					continue
 				}
-				f.set_stage(ql_stage_degraded_manual, "登录器窗口已关闭", ql_degrade_window_closed, false, false, true, false)
+				f.set_silent_cancelled()
 				return cur_win, false
 			}
 			if cur_win.client_rect.valid() {
@@ -695,7 +1152,7 @@ func (f *quick_login_fsm) run_login_phase(ctx context.Context, secret *quick_log
 			}
 		} else {
 			var win_alive bool
-			win, win_alive = f.refresh_tcls_window_or_exit(win)
+			win, win_alive = f.refresh_tcls_window_or_exit(ctx, win)
 			if !win_alive {
 				return win, false
 			}
@@ -708,7 +1165,7 @@ func (f *quick_login_fsm) run_login_phase(ctx context.Context, secret *quick_log
 
 		frame, cap_ok := f.platform.capture_tcls_client(win)
 		if !cap_ok || !frame.valid() {
-			if !seen_login_ui && !qq_clicked && !credentials_submitted && !in_pause {
+			if !seen_login_ui && qq_click_attempts == 0 && !credentials_submitted && !in_pause {
 				if alive, known := f.platform.is_tcls_process_alive(); known && alive && f.current_time().Before(ready_deadline) {
 					if f.snapshot().Stage != ql_stage_waiting_window {
 						f.set_stage(ql_stage_waiting_window, "等待登录器就绪…", ql_degrade_none, false, true, false, false)
@@ -736,7 +1193,7 @@ func (f *quick_login_fsm) run_login_phase(ctx context.Context, secret *quick_log
 		kind, _, words := f.inspect_login_screen(ctx, win, frame)
 		if kind != screen_unknown {
 			seen_login_ui = true
-		} else if !seen_login_ui && !qq_clicked && !credentials_submitted && !in_pause {
+		} else if !seen_login_ui && qq_click_attempts == 0 && !credentials_submitted && !in_pause {
 			// 登录器窗口已出但画面尚未进入登录页（如正在下载更新/校验资源），持续等待不计入 step_timeout。
 			if alive, known := f.platform.is_tcls_process_alive(); !known || alive {
 				if !f.current_time().Before(ready_deadline) {
@@ -761,6 +1218,7 @@ func (f *quick_login_fsm) run_login_phase(ctx context.Context, secret *quick_log
 		switch kind {
 		case screen_server_select:
 			// 已进入大区选择页（包含从手机 QQ 认证 / 图形验证码 / 手动输入密码自动恢复！）
+			f.mark_post_submit_or_server_phase()
 			return win, true
 
 		case screen_auth_error:
@@ -791,26 +1249,32 @@ func (f *quick_login_fsm) run_login_phase(ctx context.Context, secret *quick_log
 				// 人工暂停期间不主动发输入，静待变化或超时
 				break
 			}
-			if !qq_clicked {
+			// 点击「QQ登录」后需确认画面已离开首页，未离开则重新取得焦点再点，最多 3 次。
+			if qq_click_attempts < 3 {
 				f.set_stage(ql_stage_selecting_qq, "正在选择 QQ 登录…", ql_degrade_none, false, true, false, false)
-				if !f.platform.focus_tcls_window(win.hwnd) {
-					f.fail_focus_lost()
-					return win, false
-				}
 				cx, cy := norm_point_to_client(frame.width, frame.height, 0.895, 0.415)
 				if rect, found := find_ocr_phrase_rect(words, "qq登录"); found {
 					cx, cy = rect.center()
 				}
-				if err := f.platform.click_client(win, cx, cy); err != nil {
-					if errors.Is(err, err_quick_login_focus_lost) {
-						f.fail_focus_lost()
+				if err := f.click_with_focus_retry(ctx, win, cx, cy); err != nil {
+					if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+						f.set_stage(ql_stage_cancelled, "已取消快捷登录", ql_degrade_none, false, false, true, false)
 						return win, false
+					}
+					if errors.Is(err, err_quick_login_focus_lost) {
+						var resumed bool
+						resumed, win = f.wait_for_focus_resume(ctx, win)
+						if !resumed {
+							return win, false
+						}
+						step_deadline = f.current_time().Add(f.timeouts.step_timeout)
+						continue
 					}
 					f.platform.focus_tcls_window(win.hwnd)
 					f.set_stage(ql_stage_degraded_manual, "无法点击 QQ 登录，请手动完成登录", ql_degrade_input_failed, true, false, true, false)
 					return win, false
 				}
-				qq_clicked = true
+				qq_click_attempts++
 				step_deadline = f.current_time().Add(f.timeouts.step_timeout)
 				if !f.wait_step(ctx, f.timeouts.action_settle) {
 					f.set_stage(ql_stage_cancelled, "已取消快捷登录", ql_degrade_none, false, false, true, false)
@@ -827,34 +1291,43 @@ func (f *quick_login_fsm) run_login_phase(ctx context.Context, secret *quick_log
 			if !credentials_submitted && secret != nil {
 				if acct_rect, matched := find_ocr_account_rect(words, secret.account); matched {
 					f.set_stage(ql_stage_submitting_login, "已匹配本机 QQ，正在一键登录…", ql_degrade_none, false, true, false, false)
-					if !f.platform.focus_tcls_window(win.hwnd) {
-						f.fail_focus_lost()
-						return win, false
-					}
 					ax, ay := acct_rect.center()
-					if err := f.platform.click_client(win, ax, ay); err == nil {
+					if err := f.click_with_focus_retry(ctx, win, ax, ay); err == nil {
 						f.used_pc_qq = true
 						credentials_submitted = true
+						f.mark_post_submit_or_server_phase()
 						step_deadline = f.current_time().Add(f.timeouts.step_timeout)
 						if !f.wait_step(ctx, f.timeouts.action_settle) {
 							f.set_stage(ql_stage_cancelled, "已取消快捷登录", ql_degrade_none, false, false, true, false)
 							return win, false
 						}
 						continue
-					} else if errors.Is(err, err_quick_login_focus_lost) {
-						f.fail_focus_lost()
+					} else if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+						f.set_stage(ql_stage_cancelled, "已取消快捷登录", ql_degrade_none, false, false, true, false)
 						return win, false
+					} else if errors.Is(err, err_quick_login_focus_lost) {
+						var resumed bool
+						resumed, win = f.wait_for_focus_resume(ctx, win)
+						if !resumed {
+							return win, false
+						}
+						step_deadline = f.current_time().Add(f.timeouts.step_timeout)
+						continue
 					}
 				}
 				// 列表里未找到目标账号：点「切换至帐号密码登录」回退到账密页
 				if back_rect, found := find_ocr_phrase_rect(words, "切换至帐号密码", "切换至账号密码", "帐号密码登录", "账号密码登录"); found {
-					if !f.platform.focus_tcls_window(win.hwnd) {
-						f.fail_focus_lost()
-						return win, false
-					}
 					bx, by := back_rect.center()
-					if err := f.platform.click_client(win, bx, by); errors.Is(err, err_quick_login_focus_lost) {
-						f.fail_focus_lost()
+					if err := f.click_with_focus_retry(ctx, win, bx, by); errors.Is(err, err_quick_login_focus_lost) {
+						var resumed bool
+						resumed, win = f.wait_for_focus_resume(ctx, win)
+						if !resumed {
+							return win, false
+						}
+						step_deadline = f.current_time().Add(f.timeouts.step_timeout)
+						continue
+					} else if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+						f.set_stage(ql_stage_cancelled, "已取消快捷登录", ql_degrade_none, false, false, true, false)
 						return win, false
 					}
 					pc_qq_tried = true
@@ -879,12 +1352,18 @@ func (f *quick_login_fsm) run_login_phase(ctx context.Context, secret *quick_log
 						pc_qq_tried = true
 						quick_ok, focus_lost := f.try_pc_qq_quick_login(ctx, win, quick_rect, secret.account)
 						if focus_lost {
-							f.fail_focus_lost()
-							return win, false
+							var resumed bool
+							resumed, win = f.wait_for_focus_resume(ctx, win)
+							if !resumed {
+								return win, false
+							}
+							step_deadline = f.current_time().Add(f.timeouts.step_timeout)
+							continue
 						}
 						if quick_ok {
 							f.used_pc_qq = true
 							credentials_submitted = true
+							f.mark_post_submit_or_server_phase()
 							step_deadline = f.current_time().Add(f.timeouts.step_timeout)
 							continue
 						}
@@ -894,7 +1373,7 @@ func (f *quick_login_fsm) run_login_phase(ctx context.Context, secret *quick_log
 					}
 				}
 
-				// 走账密填写路径（填完密码后必须截图验证非空，失败绝不重试并降级为手动输入密码；失焦立即中止）
+				// 走账密填写路径（填完密码后必须截图验证非空，失败绝不提交并降级暂停；失焦进入可续跑暂停态）
 				res := f.fill_credentials_and_submit(ctx, win, frame, words, secret)
 				switch res {
 				case cred_submit_ok:
@@ -902,8 +1381,18 @@ func (f *quick_login_fsm) run_login_phase(ctx context.Context, secret *quick_log
 					step_deadline = f.current_time().Add(f.timeouts.step_timeout)
 					continue
 				case cred_submit_focus_lost:
-					f.fail_focus_lost()
-					return win, false
+					var resumed bool
+					resumed, win = f.wait_for_focus_resume(ctx, win)
+					if !resumed {
+						return win, false
+					}
+					step_deadline = f.current_time().Add(f.timeouts.step_timeout)
+					continue
+				case cred_submit_account_clear_failed:
+					f.platform.focus_tcls_window(win.hwnd)
+					f.set_stage(ql_stage_paused_manual_pwd, "请在登录器手动完成登录，完成后自动选大区", ql_degrade_input_failed, true, true, false, false)
+					in_pause = true
+					pause_deadline = f.current_time().Add(f.timeouts.pause_timeout)
 				case cred_submit_password_blocked:
 					// D3 硬约束：密码框验证仍为空，绝不重试，置顶并提示手动输入密码，之后自动接管选大区！
 					f.platform.focus_tcls_window(win.hwnd)
@@ -946,11 +1435,8 @@ func (f *quick_login_fsm) run_login_phase(ctx context.Context, secret *quick_log
 // 返回 (是否免密登录成功, 是否因失焦中止)。
 func (f *quick_login_fsm) try_pc_qq_quick_login(ctx context.Context, win quick_login_window_info, switch_rect quick_login_rect, account_bytes []byte) (bool, bool) {
 	f.set_stage(ql_stage_trying_pc_qq, "正在检查本机 QQ 快速登录…", ql_degrade_none, false, true, false, false)
-	if !f.platform.focus_tcls_window(win.hwnd) {
-		return false, true
-	}
 	sx, sy := switch_rect.center()
-	if err := f.platform.click_client(win, sx, sy); err != nil {
+	if err := f.click_with_focus_retry(ctx, win, sx, sy); err != nil {
 		return false, errors.Is(err, err_quick_login_focus_lost)
 	}
 	deadline := f.current_time().Add(f.timeouts.pc_qq_timeout)
@@ -971,11 +1457,8 @@ func (f *quick_login_fsm) try_pc_qq_quick_login(ctx context.Context, win quick_l
 		last_words = words
 		if acct_rect, matched := find_ocr_account_rect(words, account_bytes); matched {
 			f.set_stage(ql_stage_submitting_login, "已匹配本机 QQ，正在一键登录…", ql_degrade_none, false, true, false, false)
-			if !f.platform.focus_tcls_window(win.hwnd) {
-				return false, true
-			}
 			ax, ay := acct_rect.center()
-			if err := f.platform.click_client(win, ax, ay); err == nil {
+			if err := f.click_with_focus_retry(ctx, win, ax, ay); err == nil {
 				_ = f.wait_step(ctx, f.timeouts.action_settle)
 				return true, false
 			} else if errors.Is(err, err_quick_login_focus_lost) {
@@ -986,11 +1469,8 @@ func (f *quick_login_fsm) try_pc_qq_quick_login(ctx context.Context, win quick_l
 	}
 	// 快速登录未命中目标账号，切回账密页
 	if back_rect, found := find_ocr_phrase_rect(last_words, "切换至帐号密码", "切换至账号密码", "帐号密码登录", "账号密码登录"); found {
-		if !f.platform.focus_tcls_window(win.hwnd) {
-			return false, true
-		}
 		bx, by := back_rect.center()
-		if err := f.platform.click_client(win, bx, by); errors.Is(err, err_quick_login_focus_lost) {
+		if err := f.click_with_focus_retry(ctx, win, bx, by); errors.Is(err, err_quick_login_focus_lost) {
 			return false, true
 		}
 		_ = f.wait_step(ctx, f.timeouts.action_settle)
@@ -1003,6 +1483,7 @@ type cred_submit_result int
 const (
 	cred_submit_ok cred_submit_result = iota
 	cred_submit_password_blocked
+	cred_submit_account_clear_failed
 	cred_submit_focus_lost
 	cred_submit_cancelled
 	cred_submit_failed
@@ -1042,129 +1523,288 @@ func resolve_credential_boxes(frame quick_login_frame, words []quick_login_ocr_w
 	return acct_box, pwd_box, agree_box, login_x, login_y
 }
 
-// fill_credentials_and_submit 填写 QQ 账号与密码，并用截图验证密码框非空；
-// 每次键鼠前严格校验前台归属 TCLS，失焦立刻中止绝不向他窗输入密码；密码验证失败不重试直接降级。
+// fill_credentials_and_submit 填写 QQ 账号与密码，并按逐级换法 + 画面核对验证输入生效：
+//  1. 账号框先 OCR 校验，已与保存账号完全一致则跳过填写；否则逐级尝试输入方式并核对 OCR 或画面变化；
+//  2. 密码框优先采用账号框验证有效的方式，每次换法前确认清空，输入后核对亮像素增量与圆点数；
+//  3. 打字途中失焦立即停手、重新取得焦点后从清空该框开始重来，重试耗尽才返回 focus_lost；
+//  4. 仅当密码核对通过才补勾协议并点击「进入游戏」一次；全部方式失败进入 paused_manual_pwd，绝不提交登录。
 func (f *quick_login_fsm) fill_credentials_and_submit(ctx context.Context, win quick_login_window_info, frame quick_login_frame, words []quick_login_ocr_word, secret *quick_login_secret_bytes) cred_submit_result {
 	if secret == nil || len(secret.account) == 0 || len(secret.password) == 0 {
 		return cred_submit_password_blocked
 	}
 	acct_box, pwd_box, agree_box, login_x, login_y := resolve_credential_boxes(frame, words)
 
-	// 1. 填写 QQ 账号（前置失败直接按失焦中止）
+	// 1. 账号框处理：先 OCR 核对是否已与保存账号完全一致，一致则直接跳过填写。
 	f.set_stage(ql_stage_filling_account, "正在填写 QQ 账号…", ql_degrade_none, false, true, false, false)
-	if !f.platform.focus_tcls_window(win.hwnd) {
-		return cred_submit_focus_lost
-	}
-	ax, ay := acct_box.center()
-	if err := f.platform.click_client(win, ax, ay); err != nil {
-		if errors.Is(err, err_quick_login_focus_lost) {
-			return cred_submit_focus_lost
+	var preferred_method quick_login_input_method
+	acct_already_ok := false
+	if existing_acct_text, _, ocr_err := f.platform.ocr_region(ctx, frame, acct_box); ocr_err == nil {
+		if account_ocr_matches(existing_acct_text, secret.account) {
+			acct_already_ok = true
+			f.emit_custom_diag(map[string]any{
+				"event":   "quick_login_input",
+				"field":   "account",
+				"skipped": true,
+				"ok":      true,
+			})
 		}
-		return cred_submit_failed
-	}
-	if !f.wait_step(ctx, 80*time.Millisecond) {
-		return cred_submit_cancelled
-	}
-	if err := f.platform.clear_focused_input(win); err != nil {
-		if errors.Is(err, err_quick_login_focus_lost) {
-			return cred_submit_focus_lost
-		}
-		return cred_submit_failed
-	}
-	if err := f.platform.type_text_bytes(ctx, win, secret.account, false); err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return cred_submit_cancelled
-		}
-		if errors.Is(err, err_quick_login_focus_lost) {
-			return cred_submit_focus_lost
-		}
-		return cred_submit_failed
-	}
-	if !f.wait_step(ctx, 100*time.Millisecond) {
-		return cred_submit_cancelled
 	}
 
-	// 2. 填写 QQ 密码（仅尝试一次，失败绝不重试；任一步失焦立即中止绝不键入他窗）
+	if !acct_already_ok {
+		acct_ok := false
+		for _, method := range default_quick_login_input_methods {
+			verified, res_code := f.try_fill_account_with_method(ctx, win, acct_box, method, secret.account)
+			if res_code == cred_submit_cancelled || res_code == cred_submit_focus_lost || res_code == cred_submit_password_blocked || res_code == cred_submit_account_clear_failed {
+				return res_code
+			}
+			f.emit_custom_diag(map[string]any{
+				"event":  "quick_login_input",
+				"field":  "account",
+				"method": string(method),
+				"ok":     verified,
+			})
+			if verified {
+				preferred_method = method
+				acct_ok = true
+				break
+			}
+		}
+		if !acct_ok {
+			return cred_submit_failed
+		}
+	}
+
+	// 2. 密码框处理：优先采用账号框验证有效的方式，逐级尝试；每次换法前逐级清空并核对为空，核对亮像素与圆点数。
 	f.set_stage(ql_stage_filling_password, "正在填写 QQ 密码…", ql_degrade_none, false, true, false, false)
 	f.pwd_attempted = true
-	if !f.platform.focus_tcls_window(win.hwnd) {
-		return cred_submit_focus_lost
-	}
-	// 记录填密前密码框内部亮像素基线
-	before_frame, ok_before := f.platform.capture_tcls_client(win)
-	var before_ink quick_login_box_ink
-	if ok_before && before_frame.valid() {
-		before_ink = measure_password_box_ink(before_frame, pwd_box)
-	}
-	px, py := pwd_box.center()
-	if err := f.platform.click_client(win, px, py); err != nil {
-		if errors.Is(err, err_quick_login_focus_lost) {
-			return cred_submit_focus_lost
+	ordered_methods := build_ordered_input_methods(preferred_method)
+	pwd_verified := false
+	var after_frame quick_login_frame
+	var verified_before_ink quick_login_box_ink
+
+	for _, method := range ordered_methods {
+		verified, dots_match, before_ink, captured_after, res_code := f.try_fill_password_with_method(ctx, win, pwd_box, method, secret.password)
+		if res_code == cred_submit_cancelled || res_code == cred_submit_focus_lost || res_code == cred_submit_password_blocked {
+			return res_code
 		}
-		return cred_submit_password_blocked
-	}
-	if !f.wait_step(ctx, 80*time.Millisecond) {
-		return cred_submit_cancelled
-	}
-	if err := f.platform.clear_focused_input(win); err != nil {
-		if errors.Is(err, err_quick_login_focus_lost) {
-			return cred_submit_focus_lost
+		f.emit_custom_diag(map[string]any{
+			"event":      "quick_login_input",
+			"field":      "password",
+			"method":     string(method),
+			"ok":         verified,
+			"dots_match": dots_match,
+		})
+		if verified {
+			pwd_verified = true
+			after_frame = captured_after
+			verified_before_ink = before_ink
+			break
 		}
-		return cred_submit_password_blocked
-	}
-	if err := f.platform.type_text_bytes(ctx, win, secret.password, true); err != nil {
-		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-			return cred_submit_cancelled
-		}
-		if errors.Is(err, err_quick_login_focus_lost) {
-			return cred_submit_focus_lost
-		}
-		return cred_submit_password_blocked
-	}
-	if !f.wait_step(ctx, f.timeouts.password_verify_wait) {
-		return cred_submit_cancelled
 	}
 
-	// 3. 截图验证密码框是否非空（掩码圆点）；若验证未通过则判定被安全控件拦截，绝不重试！
-	after_frame, ok_after := f.platform.capture_tcls_client(win)
-	if !ok_after || !after_frame.valid() {
-		return cred_submit_password_blocked
-	}
-	after_ink := measure_password_box_ink(after_frame, pwd_box)
-	if !verify_password_box_non_empty(before_ink, after_ink) {
+	if !pwd_verified {
 		return cred_submit_password_blocked
 	}
 
-	// 4. 确认协议勾选框已勾选（未勾选时补勾一次），随后点击「进入游戏」
+	// 提交前最后一道关：核对密码框圆点数可靠时必须等于密码长度；不可靠时须满足明显非空判定。
+	if !after_frame.valid() {
+		return cred_submit_password_blocked
+	}
+	final_ink := measure_password_box_ink(after_frame, pwd_box)
+	final_non_empty := verify_password_box_non_empty(verified_before_ink, final_ink)
+	final_dots, final_dots_reliable := count_password_dots(after_frame, pwd_box)
+	if final_dots_reliable {
+		if final_dots != utf8.RuneCount(secret.password) || final_ink.bright_pixels < 10 {
+			return cred_submit_password_blocked
+		}
+	} else if !final_non_empty {
+		return cred_submit_password_blocked
+	}
+
+	// 3. 确认协议勾选框已勾选（未勾选时补勾一次），随后仅点击「进入游戏」提交一次。
 	f.set_stage(ql_stage_submitting_login, "正在登录…", ql_degrade_none, false, true, false, false)
-	if !f.platform.focus_tcls_window(win.hwnd) {
-		return cred_submit_focus_lost
-	}
 	if !detect_checkbox_checked(after_frame, agree_box) {
 		gx, gy := agree_box.center()
-		if err := f.platform.click_client(win, gx, gy); errors.Is(err, err_quick_login_focus_lost) {
-			return cred_submit_focus_lost
+		if err := f.click_with_focus_retry(ctx, win, gx, gy); err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return cred_submit_cancelled
+			}
+			if errors.Is(err, err_quick_login_focus_lost) {
+				return cred_submit_focus_lost
+			}
+			return cred_submit_failed
 		}
 		if !f.wait_step(ctx, 80*time.Millisecond) {
 			return cred_submit_cancelled
 		}
 	}
-	if err := f.platform.click_client(win, login_x, login_y); err != nil {
+	if err := f.click_with_focus_retry(ctx, win, login_x, login_y); err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return cred_submit_cancelled
+		}
 		if errors.Is(err, err_quick_login_focus_lost) {
 			return cred_submit_focus_lost
 		}
 		return cred_submit_failed
 	}
+	f.mark_post_submit_or_server_phase()
 	if !f.wait_step(ctx, f.timeouts.action_settle) {
 		return cred_submit_cancelled
 	}
 	return cred_submit_ok
 }
 
+// try_fill_account_with_method 使用指定方式逐级清空并填写账号框，并用 OCR 或画面变化核对；
+// 若全部清空方式试完仍确认非空，立即返回 cred_submit_password_blocked 中止，严禁追加输入；
+// 若打字途中失焦，立即停手、重新取得焦点后从清空该框开始重来（最多重试 2 次）。
+func (f *quick_login_fsm) try_fill_account_with_method(
+	ctx context.Context,
+	win quick_login_window_info,
+	acct_box quick_login_rect,
+	method quick_login_input_method,
+	account []byte,
+) (bool, cred_submit_result) {
+	ax, ay := acct_box.center()
+	for focus_try := 0; focus_try < 3; focus_try++ {
+		if err := f.click_with_focus_retry(ctx, win, ax, ay); err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return false, cred_submit_cancelled
+			}
+			if errors.Is(err, err_quick_login_focus_lost) {
+				return false, cred_submit_focus_lost
+			}
+			return false, cred_submit_failed
+		}
+		if !f.wait_step(ctx, 80*time.Millisecond) {
+			return false, cred_submit_cancelled
+		}
+		cleared, cleared_ink, clear_res := f.ensure_input_box_cleared_with_fallback(ctx, win, acct_box, true)
+		if clear_res == cred_submit_focus_lost {
+			continue
+		}
+		if clear_res == cred_submit_cancelled {
+			return false, cred_submit_cancelled
+		}
+		if !cleared {
+			return false, clear_res
+		}
+
+		type_err := f.type_with_method(ctx, win, method, account, false)
+		if type_err != nil {
+			if errors.Is(type_err, context.Canceled) || errors.Is(type_err, context.DeadlineExceeded) {
+				return false, cred_submit_cancelled
+			}
+			if errors.Is(type_err, err_quick_login_focus_lost) {
+				// 打字过程中失焦：立即停手，下一轮重新取得焦点并从清空账号框开始重来
+				continue
+			}
+			return false, cred_submit_failed
+		}
+		if !f.wait_step(ctx, 100*time.Millisecond) {
+			return false, cred_submit_cancelled
+		}
+
+		after_frame, ok_after := f.platform.capture_tcls_client(win)
+		if !ok_after || !after_frame.valid() {
+			return false, cred_submit_ok
+		}
+		after_text, _, ocr_err := f.platform.ocr_region(ctx, after_frame, acct_box)
+		if ocr_err == nil && account_ocr_matches(after_text, account) {
+			return true, cred_submit_ok
+		}
+		// OCR 读不出时，至少要求账号区域相对清空后有明显画面变化（且排除纯光标与占位文字）
+		if ocr_err != nil || is_input_placeholder_ocr(after_text) {
+			vis_empty, vis_valid := is_input_box_visually_empty(after_frame, acct_box)
+			after_ink := measure_password_box_ink(after_frame, acct_box)
+			if vis_valid && !vis_empty && verify_password_box_non_empty(cleared_ink, after_ink) {
+				return true, cred_submit_ok
+			}
+		}
+		return false, cred_submit_ok
+	}
+	return false, cred_submit_focus_lost
+}
+
+// try_fill_password_with_method 使用指定方式逐级清空并确认密码框为空后输入密码，并用亮像素增量与圆点连通域计数核对；
+// 若所有清空方式试完仍确认非空，立即中止返回 cred_submit_password_blocked，绝不追加键入或提交；
+// 若打字途中失焦，立即停手、重新取得焦点后从清空密码框开始重来（最多重试 2 次）。
+func (f *quick_login_fsm) try_fill_password_with_method(
+	ctx context.Context,
+	win quick_login_window_info,
+	pwd_box quick_login_rect,
+	method quick_login_input_method,
+	password []byte,
+) (bool, bool, quick_login_box_ink, quick_login_frame, cred_submit_result) {
+	px, py := pwd_box.center()
+	expected_len := utf8.RuneCount(password)
+
+	for focus_try := 0; focus_try < 3; focus_try++ {
+		if err := f.click_with_focus_retry(ctx, win, px, py); err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return false, false, quick_login_box_ink{}, quick_login_frame{}, cred_submit_cancelled
+			}
+			if errors.Is(err, err_quick_login_focus_lost) {
+				return false, false, quick_login_box_ink{}, quick_login_frame{}, cred_submit_focus_lost
+			}
+			return false, false, quick_login_box_ink{}, quick_login_frame{}, cred_submit_password_blocked
+		}
+		if !f.wait_step(ctx, 80*time.Millisecond) {
+			return false, false, quick_login_box_ink{}, quick_login_frame{}, cred_submit_cancelled
+		}
+		// 逐级清空并核对密码框为空（过滤闪烁光标与占位提示），清不掉则严禁继续键入
+		cleared, before_ink, clear_res := f.ensure_input_box_cleared_with_fallback(ctx, win, pwd_box, false)
+		if clear_res == cred_submit_focus_lost {
+			continue
+		}
+		if clear_res == cred_submit_cancelled {
+			return false, false, quick_login_box_ink{}, quick_login_frame{}, cred_submit_cancelled
+		}
+		if !cleared {
+			return false, false, quick_login_box_ink{}, quick_login_frame{}, cred_submit_password_blocked
+		}
+
+		type_err := f.type_with_method(ctx, win, method, password, true)
+		if type_err != nil {
+			if errors.Is(type_err, context.Canceled) || errors.Is(type_err, context.DeadlineExceeded) {
+				return false, false, quick_login_box_ink{}, quick_login_frame{}, cred_submit_cancelled
+			}
+			if errors.Is(type_err, err_quick_login_focus_lost) {
+				// 打字过程中失焦：立即停手，下一轮重新取得焦点并从清空密码框开始重来
+				continue
+			}
+			// 当前输入方式被拦截时返回未通过，让上层继续尝试下一种输入方式
+			return false, false, before_ink, quick_login_frame{}, cred_submit_ok
+		}
+		if !f.wait_step(ctx, f.timeouts.password_verify_wait) {
+			return false, false, quick_login_box_ink{}, quick_login_frame{}, cred_submit_cancelled
+		}
+
+		after_frame, ok_after := f.platform.capture_tcls_client(win)
+		if !ok_after || !after_frame.valid() {
+			return false, false, before_ink, quick_login_frame{}, cred_submit_ok
+		}
+		after_ink := measure_password_box_ink(after_frame, pwd_box)
+		non_empty := verify_password_box_non_empty(before_ink, after_ink)
+		dot_count, dots_reliable := count_password_dots(after_frame, pwd_box)
+		dots_match := dots_reliable && dot_count == expected_len
+		// 能数清圆点时必须与密码长度一致；数不清时沿用明显非空判定
+		verified := non_empty && (!dots_reliable || dots_match)
+		return verified, dots_match, before_ink, after_frame, cred_submit_ok
+	}
+	return false, false, quick_login_box_ink{}, quick_login_frame{}, cred_submit_focus_lost
+}
+
 // run_server_phase 在大区选择页核对当前大区：已是目标则直接点「确认选择」，否则进「服务器列表」切区并确认。
 func (f *quick_login_fsm) run_server_phase(ctx context.Context, win quick_login_window_info) bool {
+	f.mark_post_submit_or_server_phase()
 	f.set_stage(ql_stage_checking_server, "正在核对目标大区…", ql_degrade_none, false, true, false, false)
-	deadline := f.current_time().Add(f.timeouts.step_timeout)
+	entered_at := f.current_time()
+	deadline := entered_at.Add(f.timeouts.step_timeout)
+	read_timeout := f.timeouts.server_name_read_timeout
+	if read_timeout <= 0 {
+		read_timeout = 1200 * time.Millisecond
+	}
+	list_fallback_at := entered_at.Add(read_timeout)
 
 	for {
 		if ctx.Err() != nil {
@@ -1177,7 +1817,7 @@ func (f *quick_login_fsm) run_server_phase(ctx context.Context, win quick_login_
 			return false
 		}
 		var win_alive bool
-		win, win_alive = f.refresh_tcls_window_or_exit(win)
+		win, win_alive = f.refresh_tcls_window_or_exit(ctx, win)
 		if !win_alive {
 			return false
 		}
@@ -1205,6 +1845,14 @@ func (f *quick_login_fsm) run_server_phase(ctx context.Context, win quick_login_
 		if !srv_known {
 			current_srv, srv_known = match_quick_login_server_text(page_text)
 		}
+		// 艺术字大区名初次读不出时，对大区名区域做 2 倍放大+二值化再识别一次提高命中率
+		if !srv_known {
+			if enh_frame, enh_roi := upscale_and_binarize_roi(frame, name_roi); enh_frame.valid() && enh_roi.valid() {
+				if enh_text, _, enh_err := f.platform.ocr_region(ctx, enh_frame, enh_roi); enh_err == nil {
+					current_srv, srv_known = match_quick_login_server_text(enh_text)
+				}
+			}
+		}
 
 		// 1. 当前大区正是目标大区 → 直接点「确认选择」进入游戏！
 		if srv_known && current_srv.ID == f.target_server.ID {
@@ -1221,8 +1869,8 @@ func (f *quick_login_fsm) run_server_phase(ctx context.Context, win quick_login_
 			return f.pick_server_from_list(ctx, win, list_btn)
 		}
 
-		// 3. 若未读出当前大区名但明确看到「服务器列表」且超过一半等待时间，也直接进列表找目标大区，避免盲点确认
-		if has_list_btn && !f.current_time().Before(deadline.Add(-f.timeouts.step_timeout/2)) {
+		// 3. 进入大区页约 1.2 秒仍读不出大区名但可见「服务器列表」→ 立即进列表选目标大区，绝不盲点确认
+		if has_list_btn && !f.current_time().Before(list_fallback_at) {
 			return f.pick_server_from_list(ctx, win, list_btn)
 		}
 
@@ -1241,15 +1889,23 @@ func (f *quick_login_fsm) run_server_phase(ctx context.Context, win quick_login_
 // pick_server_from_list 点击「服务器列表」，使用 WinRT OCR 词框定位目标大区（含按需切换分组 Tab），选完后点「确认选择」。
 func (f *quick_login_fsm) pick_server_from_list(ctx context.Context, win quick_login_window_info, list_btn quick_login_rect) bool {
 	f.set_stage(ql_stage_opening_server_list, "正在打开服务器列表…", ql_degrade_none, false, true, false, false)
-	if !f.platform.focus_tcls_window(win.hwnd) {
-		f.fail_focus_lost()
-		return false
-	}
 	lx, ly := list_btn.center()
-	if err := f.platform.click_client(win, lx, ly); err != nil {
-		if errors.Is(err, err_quick_login_focus_lost) {
-			f.fail_focus_lost()
+	for {
+		err := f.click_with_focus_retry(ctx, win, lx, ly)
+		if err == nil {
+			break
+		}
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			f.set_stage(ql_stage_cancelled, "已取消快捷登录", ql_degrade_none, false, false, true, false)
 			return false
+		}
+		if errors.Is(err, err_quick_login_focus_lost) {
+			var resumed bool
+			resumed, win = f.wait_for_focus_resume(ctx, win)
+			if !resumed {
+				return false
+			}
+			continue
 		}
 		f.set_stage(ql_stage_degraded_manual, "无法打开服务器列表，请手动选择大区", ql_degrade_input_failed, true, false, true, false)
 		return false
@@ -1276,7 +1932,7 @@ func (f *quick_login_fsm) pick_server_from_list(ctx context.Context, win quick_l
 			return false
 		}
 		var win_alive bool
-		win, win_alive = f.refresh_tcls_window_or_exit(win)
+		win, win_alive = f.refresh_tcls_window_or_exit(ctx, win)
 		if !win_alive {
 			return false
 		}
@@ -1299,15 +1955,20 @@ func (f *quick_login_fsm) pick_server_from_list(ctx context.Context, win quick_l
 		if err == nil {
 			// 在当前列表直接寻找目标大区词框
 			if target_rect, found := find_ocr_phrase_rect(words, target_names...); found {
-				if !f.platform.focus_tcls_window(win.hwnd) {
-					f.fail_focus_lost()
-					return false
-				}
 				tx, ty := target_rect.center()
-				if click_err := f.platform.click_client(win, tx, ty); click_err != nil {
-					if errors.Is(click_err, err_quick_login_focus_lost) {
-						f.fail_focus_lost()
+				if click_err := f.click_with_focus_retry(ctx, win, tx, ty); click_err != nil {
+					if errors.Is(click_err, context.Canceled) || errors.Is(click_err, context.DeadlineExceeded) {
+						f.set_stage(ql_stage_cancelled, "已取消快捷登录", ql_degrade_none, false, false, true, false)
 						return false
+					}
+					if errors.Is(click_err, err_quick_login_focus_lost) {
+						var resumed bool
+						resumed, win = f.wait_for_focus_resume(ctx, win)
+						if !resumed {
+							return false
+						}
+						deadline = f.current_time().Add(f.timeouts.step_timeout)
+						continue
 					}
 					f.set_stage(ql_stage_degraded_manual, "点击目标大区失败，请手动完成", ql_degrade_input_failed, true, false, true, false)
 					return false
@@ -1327,13 +1988,18 @@ func (f *quick_login_fsm) pick_server_from_list(ctx context.Context, win quick_l
 				}
 				if tab_rect, found := find_ocr_phrase_rect(words, tab_kw); found {
 					tried_tabs[tab_kw] = true
-					if !f.platform.focus_tcls_window(win.hwnd) {
-						f.fail_focus_lost()
-						return false
-					}
 					tab_x, tab_y := tab_rect.center()
-					if click_err := f.platform.click_client(win, tab_x, tab_y); errors.Is(click_err, err_quick_login_focus_lost) {
-						f.fail_focus_lost()
+					if click_err := f.click_with_focus_retry(ctx, win, tab_x, tab_y); errors.Is(click_err, err_quick_login_focus_lost) {
+						delete(tried_tabs, tab_kw)
+						var resumed bool
+						resumed, win = f.wait_for_focus_resume(ctx, win)
+						if !resumed {
+							return false
+						}
+						switched_tab = true
+						break
+					} else if errors.Is(click_err, context.Canceled) || errors.Is(click_err, context.DeadlineExceeded) {
+						f.set_stage(ql_stage_cancelled, "已取消快捷登录", ql_degrade_none, false, false, true, false)
 						return false
 					}
 					switched_tab = true
@@ -1379,7 +2045,7 @@ func (f *quick_login_fsm) wait_and_confirm_after_pick(ctx context.Context, win q
 			return false
 		}
 		var win_alive bool
-		win, win_alive = f.refresh_tcls_window_or_exit(win)
+		win, win_alive = f.refresh_tcls_window_or_exit(ctx, win)
 		if !win_alive {
 			return false
 		}
@@ -1394,13 +2060,18 @@ func (f *quick_login_fsm) wait_and_confirm_after_pick(ctx context.Context, win q
 				if !clicked_intermediate_ok {
 					if ok_rect, found := find_ocr_phrase_rect(words, "确定"); found {
 						clicked_intermediate_ok = true
-						if !f.platform.focus_tcls_window(win.hwnd) {
-							f.fail_focus_lost()
-							return false
-						}
 						ox, oy := ok_rect.center()
-						if click_err := f.platform.click_client(win, ox, oy); errors.Is(click_err, err_quick_login_focus_lost) {
-							f.fail_focus_lost()
+						if click_err := f.click_with_focus_retry(ctx, win, ox, oy); errors.Is(click_err, err_quick_login_focus_lost) {
+							clicked_intermediate_ok = false
+							var resumed bool
+							resumed, win = f.wait_for_focus_resume(ctx, win)
+							if !resumed {
+								return false
+							}
+							deadline = f.current_time().Add(f.timeouts.step_timeout)
+							continue
+						} else if errors.Is(click_err, context.Canceled) || errors.Is(click_err, context.DeadlineExceeded) {
+							f.set_stage(ql_stage_cancelled, "已取消快捷登录", ql_degrade_none, false, false, true, false)
 							return false
 						}
 						if !f.wait_step(ctx, f.timeouts.action_settle) {
@@ -1437,24 +2108,51 @@ func (f *quick_login_fsm) click_confirm_server(ctx context.Context, win quick_lo
 	return f.click_confirm_rect(ctx, win, confirm_rect)
 }
 
+// click_confirm_rect 点击「确认选择」，若点击后页面未变化（仍可见确认选择且登录器未关、大厅未起）最多再点 2 次。
 func (f *quick_login_fsm) click_confirm_rect(ctx context.Context, win quick_login_window_info, rect quick_login_rect) bool {
 	f.set_stage(ql_stage_confirming_server, "正在确认进入："+f.target_server.Name, ql_degrade_none, false, true, false, false)
-	if !f.platform.focus_tcls_window(win.hwnd) {
-		f.fail_focus_lost()
-		return false
-	}
 	cx, cy := rect.center()
-	if err := f.platform.click_client(win, cx, cy); err != nil {
-		if errors.Is(err, err_quick_login_focus_lost) {
-			f.fail_focus_lost()
+	for attempt := 0; attempt < 3; attempt++ {
+		if err := f.click_with_focus_retry(ctx, win, cx, cy); err != nil {
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				f.set_stage(ql_stage_cancelled, "已取消快捷登录", ql_degrade_none, false, false, true, false)
+				return false
+			}
+			if errors.Is(err, err_quick_login_focus_lost) {
+				var resumed bool
+				resumed, win = f.wait_for_focus_resume(ctx, win)
+				if !resumed {
+					return false
+				}
+				attempt--
+				continue
+			}
+			f.set_stage(ql_stage_degraded_manual, "点击确认选择失败，请手动进入游戏", ql_degrade_input_failed, true, false, true, false)
 			return false
 		}
-		f.set_stage(ql_stage_degraded_manual, "点击确认选择失败，请手动进入游戏", ql_degrade_input_failed, true, false, true, false)
-		return false
-	}
-	if !f.wait_step(ctx, f.timeouts.action_settle) {
-		f.set_stage(ql_stage_cancelled, "已取消快捷登录", ql_degrade_none, false, false, true, false)
-		return false
+		if !f.wait_step(ctx, f.timeouts.action_settle) {
+			f.set_stage(ql_stage_cancelled, "已取消快捷登录", ql_degrade_none, false, false, true, false)
+			return false
+		}
+		if f.platform.is_league_running() {
+			return true
+		}
+		cur_win := f.platform.probe_tcls_window()
+		if !cur_win.found {
+			// 登录器窗口已关闭，交由 wait_league_after_confirm 等待客户端启动
+			return true
+		}
+		if attempt < 2 {
+			if after_frame, ok := f.platform.capture_tcls_client(cur_win); ok && after_frame.valid() {
+				page_roi := tcls_roi_server_page_ocr.to_client_rect(after_frame.width, after_frame.height)
+				page_text, _, ocr_err := f.platform.ocr_region(ctx, after_frame, page_roi)
+				if ocr_err != nil || !ocr_text_contains_any(page_text, "确认选择") {
+					return true
+				}
+			} else {
+				return true
+			}
+		}
 	}
 	return true
 }
@@ -1509,4 +2207,75 @@ func dispatch_ascii_or_unicode_rune(r rune, try_scancode func(rune) error, try_u
 		}
 	}
 	return try_unicode(r)
+}
+
+// send_modifier_chord 分步按下修饰键与主键，并用 defer 保证任何失败路径均释放修饰键，防止卡键。
+func send_modifier_chord(
+	mod_down func() bool,
+	mod_up func() bool,
+	key_down func() bool,
+	key_up func() bool,
+	hold_fn func(),
+) error {
+	if !mod_down() {
+		return err_quick_login_send_input_blocked
+	}
+	defer func() {
+		_ = mod_up()
+	}()
+	if !key_down() {
+		return err_quick_login_send_input_blocked
+	}
+	if hold_fn != nil {
+		hold_fn()
+	}
+	if !key_up() {
+		return err_quick_login_send_input_blocked
+	}
+	return nil
+}
+
+// cursor_within_tolerance 判断当前物理光标坐标与目标屏幕坐标偏差是否在允许像素阈值内。
+func cursor_within_tolerance(cur_x, cur_y, target_x, target_y, max_delta int) bool {
+	dx := cur_x - target_x
+	if dx < 0 {
+		dx = -dx
+	}
+	dy := cur_y - target_y
+	if dy < 0 {
+		dy = -dy
+	}
+	return dx <= max_delta && dy <= max_delta
+}
+
+// send_wm_char_sequence 逐字发送 WM_CHAR，每字发送前均执行焦点控件复核（有效、句柄未变且属登录器 PID）。
+func send_wm_char_sequence(
+	ctx context.Context,
+	text []byte,
+	verify_focus func() error,
+	send_rune func(rune) error,
+	wait_between func(context.Context) error,
+) error {
+	for offset := 0; offset < len(text); {
+		if ctx != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err := verify_focus(); err != nil {
+			return err
+		}
+		r, size := utf8.DecodeRune(text[offset:])
+		if size <= 0 {
+			break
+		}
+		offset += size
+		if err := send_rune(r); err != nil {
+			return err
+		}
+		if wait_between != nil {
+			if err := wait_between(ctx); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -27,7 +28,9 @@ type fake_quick_login_task_backend struct {
 	tasks            map[string]string
 	register_calls   int
 	run_calls        int
+	end_calls        int
 	delete_calls     int
+	on_end           func(task_name string)
 	register_cancel  bool
 	register_err     error
 	run_err          error
@@ -115,6 +118,16 @@ func (b *fake_quick_login_task_backend) run_task(_ context.Context, task_name st
 		return errors.New("task not found")
 	}
 	return nil
+}
+
+func (b *fake_quick_login_task_backend) end_task(_ context.Context, task_name string) {
+	b.mu.Lock()
+	b.end_calls++
+	cb := b.on_end
+	b.mu.Unlock()
+	if cb != nil {
+		cb(task_name)
+	}
 }
 
 func (b *fake_quick_login_task_backend) delete_task_and_helper_dir(_ context.Context, task_name, helper_root_dir string) (bool, error) {
@@ -527,4 +540,339 @@ func Test_QuickLogin_api_toggle_and_clear_manage_helper_task(t *testing.T) {
 	if !same_executable_path(backend.last_deleted_dir, `C:\Program Files\DeepLegends\QuickLoginHelper`) {
 		t.Fatalf("未传递管理员副本根目录进行删除: %q", backend.last_deleted_dir)
 	}
+}
+
+// Test_QuickLogin_t12_task_stop_existing_protocol_v2_and_fallback_diag 覆盖 T12 F、G：
+// 1. 协议版本已升为 2，新生成的任务 XML 使用 MultipleInstancesPolicy=StopExisting；
+// 2. 旧版 IgnoreNew 任务 XML 不通过 task_matches_helper_copy，确保触发升级重注册；
+// 3. schtasks 运行中状态识别（英文 Running / 中文 正在运行）；
+// 4. 任务失败回退 runas 时，回调上报脱敏的 stage 与 category，绝不透出包含用户名的路径。
+func Test_QuickLogin_t12_task_stop_existing_protocol_v2_and_fallback_diag(t *testing.T) {
+	if quick_login_helper_protocol_version != 2 {
+		t.Fatalf("协议版本应为 2，实际=%d", quick_login_helper_protocol_version)
+	}
+	sid := "S-1-5-21-1000-2000-3000-1001"
+	v2_exe := `C:\Program Files\DeepLegends\QuickLoginHelper\2\helper.exe`
+	_, xml_str, err := build_quick_login_task_xml(sid, v2_exe)
+	if err != nil {
+		t.Fatalf("生成任务 XML 失败: %v", err)
+	}
+	if !strings.Contains(xml_str, "<MultipleInstancesPolicy>StopExisting</MultipleInstancesPolicy>") {
+		t.Fatalf("任务 XML 未设置 StopExisting: %s", xml_str)
+	}
+	if !task_matches_helper_copy(xml_str, v2_exe) {
+		t.Fatal("合法 v2 StopExisting XML 未通过校验")
+	}
+	legacy_xml := strings.Replace(xml_str, "StopExisting", "IgnoreNew", 1)
+	if task_matches_helper_copy(legacy_xml, v2_exe) {
+		t.Fatal("旧 IgnoreNew 策略 XML 不应通过校验")
+	}
+
+	backend := new_fake_quick_login_task_backend(sid, `C:\Users\secret_alice\AppData\Local\Programs\Deep Legends\backend.exe`, `C:\Program Files`)
+	var diag_mu sync.Mutex
+	var got_stage, got_cat string
+	var order_mu sync.Mutex
+	var order []string
+	backend.on_end = func(_ string) {
+		order_mu.Lock()
+		order = append(order, "end_task")
+		order_mu.Unlock()
+	}
+	// 模拟连接超时后关闭旧管道，确保迟到旧助手连不上且回退 runas 前先结束旧任务
+	parent_conn, late_helper_conn := net.Pipe()
+	mode, cancelled, st, err := run_helper_with_task_fallback(
+		context.Background(),
+		backend,
+		func(_ context.Context, _ string) (quick_login_status, error) {
+			_ = parent_conn.Close()
+			return quick_login_status{}, wrap_task_failure("connect_pipe", errors.New(`timed out waiting for C:\Users\secret_alice\helper.exe`))
+		},
+		func(_ context.Context) (bool, quick_login_status, error) {
+			order_mu.Lock()
+			order = append(order, "runas")
+			order_mu.Unlock()
+			return false, quick_login_status{Stage: ql_stage_done, Finished: true, Success: true}, nil
+		},
+		func(stage, category string) {
+			diag_mu.Lock()
+			got_stage = stage
+			got_cat = category
+			diag_mu.Unlock()
+		},
+	)
+	if err != nil || cancelled || mode != ql_helper_launch_runas || !st.Success {
+		t.Fatalf("回退 runas 异常: mode=%q cancelled=%v st=%+v err=%v", mode, cancelled, st, err)
+	}
+	// 迟到旧助手向已关闭旧管道发 ready 必须被拒，无法拿到凭据
+	pw_late := new_quick_login_pipe_writer(late_helper_conn)
+	if write_err := pw_late.write_msg(&quick_login_pipe_message{Type: ql_pipe_msg_ready}); write_err == nil {
+		t.Fatal("旧管道关闭后迟到助手不应能写入消息")
+	}
+	_ = late_helper_conn.Close()
+
+	order_mu.Lock()
+	got_order := strings.Join(order, "->")
+	order_mu.Unlock()
+	if got_order != "end_task->runas" {
+		t.Fatalf("连接超时回退 runas 前必须先结束旧任务，实际顺序=%q", got_order)
+	}
+	diag_mu.Lock()
+	s, c := got_stage, got_cat
+	diag_mu.Unlock()
+	if s != "connect_pipe" || c != "timeout" {
+		t.Fatalf("回退诊断阶段/类别错误: stage=%q category=%q", s, c)
+	}
+	if strings.Contains(s+c, "secret_alice") || strings.Contains(s+c, `C:\`) {
+		t.Fatalf("回退诊断泄露路径或用户名: stage=%q category=%q", s, c)
+	}
+}
+
+// Test_QuickLogin_t12_rework_no_fallback_after_start_and_abort_watchdog 覆盖返工项 2、4：
+// 1. 已向助手发出 start（凭据已送出）后管道断开，严禁回退 runas 或自动重跑；
+// 2. 助手收到 cancel 与父端断管均触发 2 秒兜底退出回调；正常完成时先送达 done 且不触发兜底退出误杀。
+func Test_QuickLogin_t12_rework_no_fallback_after_start_and_abort_watchdog(t *testing.T) {
+	target, _ := find_quick_login_server("hn10")
+	sid := "S-1-5-21-1000-2000-3000-1001"
+	exe := `C:\Users\tester\AppData\Local\Programs\Deep Legends\backend.exe`
+
+	t.Run("disconnect_after_start_never_falls_back_to_runas", func(t *testing.T) {
+		backend := new_fake_quick_login_task_backend(sid, exe, `C:\Program Files`)
+		var runas_called atomic.Int32
+
+		mode, cancelled, _, err := run_helper_with_task_fallback(
+			context.Background(),
+			backend,
+			func(ctx context.Context, _ string) (quick_login_status, error) {
+				parent_conn, helper_conn := net.Pipe()
+				// 助手端发 ready，读走 start 后立即断管，模拟已拿到凭据后中途异常
+				go func() {
+					defer helper_conn.Close()
+					pw := new_quick_login_pipe_writer(helper_conn)
+					_ = pw.write_msg(&quick_login_pipe_message{Type: ql_pipe_msg_ready})
+					br := bufio.NewReader(helper_conn)
+					msg, rerr := read_quick_login_pipe_msg(br)
+					if rerr == nil {
+						msg.clear_secret()
+					}
+				}()
+				st, _, sess_err := run_quick_login_parent_session(
+					ctx,
+					parent_conn,
+					601,
+					target,
+					&quick_login_secret_bytes{account: []byte(test_fake_qq_account), password: []byte(test_fake_qq_password)},
+					fast_test_timeouts(),
+					nil,
+					nil,
+					ql_helper_launch_task,
+				)
+				return st, sess_err
+			},
+			func(_ context.Context) (bool, quick_login_status, error) {
+				runas_called.Add(1)
+				return false, quick_login_status{Stage: ql_stage_done, Finished: true, Success: true}, nil
+			},
+		)
+		if err == nil {
+			t.Fatal("已发 start 后管道断开应返回失败错误")
+		}
+		if runas_called.Load() != 0 {
+			t.Fatalf("已发 start 后严禁回退 runas，实际 runas_called=%d", runas_called.Load())
+		}
+		if cancelled || mode != ql_helper_launch_task {
+			t.Fatalf("结果状态异常: mode=%q cancelled=%v", mode, cancelled)
+		}
+	})
+
+	t.Run("cancel_and_disconnect_arm_abort_watchdog_normal_does_not", func(t *testing.T) {
+		// 1. 收到 cancel 触发 on_abort
+		parent1, helper1 := net.Pipe()
+		ctx1, cancel1 := context.WithCancel(context.Background())
+		var abort1 atomic.Int32
+		done1 := make(chan error, 1)
+		go func() {
+			done1 <- run_quick_login_helper_session(context.Background(), helper1, func() quick_login_platform {
+				var p *fake_quick_login_platform = new_fake_quick_login_platform()
+				p.window.found = false
+				return p
+			}, func() { abort1.Add(1) })
+		}()
+		_, _, _ = run_quick_login_parent_session(
+			ctx1,
+			parent1,
+			602,
+			target,
+			&quick_login_secret_bytes{account: []byte(test_fake_qq_account), password: []byte(test_fake_qq_password)},
+			fast_test_timeouts(),
+			func_quick_login_reporter{
+				on_status: func(st quick_login_status) {
+					if st.Stage == ql_stage_waiting_window {
+						cancel1()
+					}
+				},
+			},
+			nil,
+		)
+		wait_channel_signal(t, done1, "cancel 路径助手应退出")
+		if abort1.Load() == 0 {
+			t.Fatal("收到 cancel 时必须触发 2 秒兜底退出回调")
+		}
+
+		// 2. 父端断管触发 on_abort
+		parent2, helper2 := net.Pipe()
+		var abort2 atomic.Int32
+		done2 := make(chan error, 1)
+		go func() {
+			done2 <- run_quick_login_helper_session(context.Background(), helper2, func() quick_login_platform {
+				var p *fake_quick_login_platform = new_fake_quick_login_platform()
+				p.window.found = false
+				return p
+			}, func() { abort2.Add(1) })
+		}()
+		br2 := bufio.NewReader(parent2)
+		_, _ = read_quick_login_pipe_msg(br2)
+		pw2 := new_quick_login_pipe_writer(parent2)
+		_ = pw2.write_msg(&quick_login_pipe_message{
+			Type:           ql_pipe_msg_start,
+			RunID:          603,
+			TargetServerID: target.ID,
+			Account:        []byte(test_fake_qq_account),
+			Password:       []byte(test_fake_qq_password),
+			Timeouts:       encode_helper_timeouts(fast_test_timeouts()),
+		})
+		_ = parent2.Close()
+		wait_channel_signal(t, done2, "断管路径助手应退出")
+		if abort2.Load() == 0 {
+			t.Fatal("父端主动断管时必须触发 2 秒兜底退出回调")
+		}
+
+		// 3. 正常完成：done 先送达父进程且绝不触发 on_abort 误杀
+		parent3, helper3 := net.Pipe()
+		var abort3 atomic.Int32
+		done3 := make(chan error, 1)
+		go func() {
+			done3 <- run_quick_login_helper_session(context.Background(), helper3, func() quick_login_platform {
+				return make_full_login_fake_platform(true)
+			}, func() { abort3.Add(1) })
+		}()
+		st3, got_done3, err3 := run_quick_login_parent_session(
+			context.Background(),
+			parent3,
+			604,
+			target,
+			&quick_login_secret_bytes{account: []byte(test_fake_qq_account), password: []byte(test_fake_qq_password)},
+			fast_test_timeouts(),
+			nil,
+			nil,
+			ql_helper_launch_task,
+		)
+		wait_channel_signal(t, done3, "正常完成路径助手应退出")
+		if err3 != nil || !got_done3 || !st3.Success {
+			t.Fatalf("正常完成路径结果未正确送达父进程: got_done=%v st=%+v err=%v", got_done3, st3, err3)
+		}
+		if abort3.Load() != 0 {
+			t.Fatalf("正常完成路径绝不应触发异常兜底退出，abort3=%d", abort3.Load())
+		}
+	})
+}
+
+// failing_write_after_ready_conn 模拟读完 ready 后、写入 start 报错的管道连接。
+type failing_write_after_ready_conn struct {
+	reader *strings.Reader
+}
+
+func (c *failing_write_after_ready_conn) Read(p []byte) (int, error) { return c.reader.Read(p) }
+func (c *failing_write_after_ready_conn) Write(_ []byte) (int, error) {
+	return 0, errors.New("broken pipe on start write")
+}
+func (c *failing_write_after_ready_conn) Close() error { return nil }
+
+// Test_QuickLogin_r2_done_immediate_close_and_send_start_no_fallback 覆盖返工 2 项 3、4：
+// 1. done 写出后父端立刻关闭管道，连续多轮均不触发 on_abort（消除 session_done 竞态）；
+// 2. send_start 写管道失败返回 no_fallback，绝不回退 runas。
+func Test_QuickLogin_r2_done_immediate_close_and_send_start_no_fallback(t *testing.T) {
+	target, _ := find_quick_login_server("hn10")
+	sid := "S-1-5-21-1000-2000-3000-1001"
+	exe := `C:\Users\tester\AppData\Local\Programs\Deep Legends\backend.exe`
+
+	t.Run("done_immediate_close_never_triggers_abort", func(t *testing.T) {
+		for round := 0; round < 10; round++ {
+			parent_conn, helper_conn := net.Pipe()
+			var abort_cnt atomic.Int32
+			done_ch := make(chan error, 1)
+			go func() {
+				done_ch <- run_quick_login_helper_session(context.Background(), helper_conn, func() quick_login_platform {
+					var p *fake_quick_login_platform = new_fake_quick_login_platform()
+					p.league_running = true
+					return p
+				}, func() { abort_cnt.Add(1) })
+			}()
+
+			br := bufio.NewReader(parent_conn)
+			_, _ = read_quick_login_pipe_msg(br)
+			pw := new_quick_login_pipe_writer(parent_conn)
+			_ = pw.write_msg(&quick_login_pipe_message{
+				Type:           ql_pipe_msg_start,
+				RunID:          uint64(700 + round),
+				TargetServerID: target.ID,
+				Account:        []byte(test_fake_qq_account),
+				Password:       []byte(test_fake_qq_password),
+				Timeouts:       encode_helper_timeouts(fast_test_timeouts()),
+			})
+			// 读到 done 立刻关闭父端管道
+			for {
+				m, rerr := read_quick_login_pipe_msg(br)
+				if rerr != nil {
+					break
+				}
+				if m.Type == ql_pipe_msg_done {
+					_ = parent_conn.Close()
+					break
+				}
+			}
+			wait_channel_signal(t, done_ch, "助手应正常退出")
+			if abort_cnt.Load() != 0 {
+				t.Fatalf("第 %d 轮 done 写出后父端立刻关管误触发 abort: %d", round, abort_cnt.Load())
+			}
+		}
+	})
+
+	t.Run("send_start_write_error_never_falls_back_to_runas", func(t *testing.T) {
+		backend := new_fake_quick_login_task_backend(sid, exe, `C:\Program Files`)
+		var runas_called atomic.Int32
+		mode, cancelled, _, err := run_helper_with_task_fallback(
+			context.Background(),
+			backend,
+			func(ctx context.Context, _ string) (quick_login_status, error) {
+				conn := &failing_write_after_ready_conn{
+					reader: strings.NewReader(`{"type":"ready"}` + "\n"),
+				}
+				st, _, sess_err := run_quick_login_parent_session(
+					ctx,
+					conn,
+					750,
+					target,
+					&quick_login_secret_bytes{account: []byte(test_fake_qq_account), password: []byte(test_fake_qq_password)},
+					fast_test_timeouts(),
+					nil,
+					nil,
+					ql_helper_launch_task,
+				)
+				return st, sess_err
+			},
+			func(_ context.Context) (bool, quick_login_status, error) {
+				runas_called.Add(1)
+				return false, quick_login_status{Stage: ql_stage_done, Finished: true, Success: true}, nil
+			},
+		)
+		if err == nil {
+			t.Fatal("send_start 写失败应返回错误")
+		}
+		if runas_called.Load() != 0 {
+			t.Fatalf("send_start 写失败严禁回退 runas，实际 runas_called=%d", runas_called.Load())
+		}
+		if cancelled || mode != ql_helper_launch_task {
+			t.Fatalf("结果状态异常: mode=%q cancelled=%v", mode, cancelled)
+		}
+	})
 }

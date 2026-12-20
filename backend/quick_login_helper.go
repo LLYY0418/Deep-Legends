@@ -11,6 +11,7 @@ import (
 	"io"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -74,28 +75,36 @@ type quick_login_helper_capable interface {
 
 // quick_login_helper_timeouts_wire 为通过命名管道传递给助手的超时配置（毫秒）。
 type quick_login_helper_timeouts_wire struct {
-	PollIntervalMs        int64 `json:"poll_interval_ms,omitempty"`
-	ActionSettleMs        int64 `json:"action_settle_ms,omitempty"`
-	PasswordVerifyWaitMs  int64 `json:"password_verify_wait_ms,omitempty"`
-	LaunchWindowTimeoutMs int64 `json:"launch_window_timeout_ms,omitempty"`
-	LauncherAppearGraceMs int64 `json:"launcher_appear_grace_ms,omitempty"`
-	StepTimeoutMs         int64 `json:"step_timeout_ms,omitempty"`
-	PCQQTimeoutMs         int64 `json:"pc_qq_timeout_ms,omitempty"`
-	PauseTimeoutMs        int64 `json:"pause_timeout_ms,omitempty"`
-	LeagueWaitTimeoutMs   int64 `json:"league_wait_timeout_ms,omitempty"`
+	PollIntervalMs          int64 `json:"poll_interval_ms,omitempty"`
+	ActionSettleMs          int64 `json:"action_settle_ms,omitempty"`
+	PasswordVerifyWaitMs    int64 `json:"password_verify_wait_ms,omitempty"`
+	LaunchWindowTimeoutMs   int64 `json:"launch_window_timeout_ms,omitempty"`
+	LauncherAppearGraceMs   int64 `json:"launcher_appear_grace_ms,omitempty"`
+	StepTimeoutMs           int64 `json:"step_timeout_ms,omitempty"`
+	PCQQTimeoutMs           int64 `json:"pc_qq_timeout_ms,omitempty"`
+	PauseTimeoutMs          int64 `json:"pause_timeout_ms,omitempty"`
+	LeagueWaitTimeoutMs     int64 `json:"league_wait_timeout_ms,omitempty"`
+	FocusRetryTimeoutMs     int64 `json:"focus_retry_timeout_ms,omitempty"`
+	FocusStableIntervalMs   int64 `json:"focus_stable_interval_ms,omitempty"`
+	FocusResumeStableMs     int64 `json:"focus_resume_stable_ms,omitempty"`
+	ServerNameReadTimeoutMs int64 `json:"server_name_read_timeout_ms,omitempty"`
 }
 
 func encode_helper_timeouts(t quick_login_timeouts) *quick_login_helper_timeouts_wire {
 	return &quick_login_helper_timeouts_wire{
-		PollIntervalMs:        t.poll_interval.Milliseconds(),
-		ActionSettleMs:        t.action_settle.Milliseconds(),
-		PasswordVerifyWaitMs:  t.password_verify_wait.Milliseconds(),
-		LaunchWindowTimeoutMs: t.launch_window_timeout.Milliseconds(),
-		LauncherAppearGraceMs: t.launcher_appear_grace.Milliseconds(),
-		StepTimeoutMs:         t.step_timeout.Milliseconds(),
-		PCQQTimeoutMs:         t.pc_qq_timeout.Milliseconds(),
-		PauseTimeoutMs:        t.pause_timeout.Milliseconds(),
-		LeagueWaitTimeoutMs:   t.league_wait_timeout.Milliseconds(),
+		PollIntervalMs:          t.poll_interval.Milliseconds(),
+		ActionSettleMs:          t.action_settle.Milliseconds(),
+		PasswordVerifyWaitMs:    t.password_verify_wait.Milliseconds(),
+		LaunchWindowTimeoutMs:   t.launch_window_timeout.Milliseconds(),
+		LauncherAppearGraceMs:   t.launcher_appear_grace.Milliseconds(),
+		StepTimeoutMs:           t.step_timeout.Milliseconds(),
+		PCQQTimeoutMs:           t.pc_qq_timeout.Milliseconds(),
+		PauseTimeoutMs:          t.pause_timeout.Milliseconds(),
+		LeagueWaitTimeoutMs:     t.league_wait_timeout.Milliseconds(),
+		FocusRetryTimeoutMs:     t.focus_retry_timeout.Milliseconds(),
+		FocusStableIntervalMs:   t.focus_stable_interval.Milliseconds(),
+		FocusResumeStableMs:     t.focus_resume_stable.Milliseconds(),
+		ServerNameReadTimeoutMs: t.server_name_read_timeout.Milliseconds(),
 	}
 }
 
@@ -130,6 +139,18 @@ func decode_helper_timeouts(w *quick_login_helper_timeouts_wire) quick_login_tim
 	}
 	if w.LeagueWaitTimeoutMs > 0 {
 		out.league_wait_timeout = time.Duration(w.LeagueWaitTimeoutMs) * time.Millisecond
+	}
+	if w.FocusRetryTimeoutMs > 0 {
+		out.focus_retry_timeout = time.Duration(w.FocusRetryTimeoutMs) * time.Millisecond
+	}
+	if w.FocusStableIntervalMs > 0 {
+		out.focus_stable_interval = time.Duration(w.FocusStableIntervalMs) * time.Millisecond
+	}
+	if w.FocusResumeStableMs > 0 {
+		out.focus_resume_stable = time.Duration(w.FocusResumeStableMs) * time.Millisecond
+	}
+	if w.ServerNameReadTimeoutMs > 0 {
+		out.server_name_read_timeout = time.Duration(w.ServerNameReadTimeoutMs) * time.Millisecond
 	}
 	return out
 }
@@ -282,7 +303,7 @@ func (r *pipe_quick_login_reporter) report_diag(ev map[string]any) {
 	})
 }
 
-// helper_refresh_platform_wrapper 在助手端包装平台实例，将 notify_refresh 转发给主程序。
+// helper_refresh_platform_wrapper 在助手端包装平台实例，转发 notify_refresh 及可选的焦点探测与分方式键入能力。
 type helper_refresh_platform_wrapper struct {
 	quick_login_platform
 	on_refresh func()
@@ -295,6 +316,33 @@ func (w *helper_refresh_platform_wrapper) notify_refresh() {
 	if w.quick_login_platform != nil {
 		w.quick_login_platform.notify_refresh()
 	}
+}
+
+func (w *helper_refresh_platform_wrapper) is_tcls_foreground(win quick_login_window_info) (bool, bool, string) {
+	if ins, ok := w.quick_login_platform.(quick_login_focus_inspector); ok {
+		return ins.is_tcls_foreground(win)
+	}
+	return w.quick_login_platform != nil && w.quick_login_platform.focus_tcls_window(win.hwnd), false, ""
+}
+
+func (w *helper_refresh_platform_wrapper) clear_focused_input_with_method(win quick_login_window_info, method quick_login_clear_method) error {
+	if cp, ok := w.quick_login_platform.(quick_login_clear_input_platform); ok {
+		return cp.clear_focused_input_with_method(win, method)
+	}
+	if w.quick_login_platform == nil {
+		return errors.New("platform unavailable")
+	}
+	return w.quick_login_platform.clear_focused_input(win)
+}
+
+func (w *helper_refresh_platform_wrapper) type_text_with_method(ctx context.Context, win quick_login_window_info, method quick_login_input_method, text []byte, is_secret bool) error {
+	if tp, ok := w.quick_login_platform.(quick_login_typed_input_platform); ok {
+		return tp.type_text_with_method(ctx, win, method, text, is_secret)
+	}
+	if w.quick_login_platform == nil {
+		return errors.New("platform unavailable")
+	}
+	return w.quick_login_platform.type_text_bytes(ctx, win, text, is_secret)
 }
 
 // reject_quick_login_helper_session 在助手自检失败（例如自身目录可被非管理员写入）时，
@@ -314,13 +362,14 @@ func reject_quick_login_helper_session(conn io.ReadWriteCloser, reason string) e
 // run_quick_login_helper_session 在助手进程中运行单次管道会话：
 // 1. 先向父进程发送 ready 握手（确保自检通过前父进程不会发送凭据）；
 // 2. 读取 start 消息（含目标大区与一次性凭据）；
-// 3. 启动后台协程监听 cancel 或管道断开（主程序退出即自动取消）；
+// 3. 启动后台协程监听 cancel 或管道断开（主程序退出/取消/断管均立刻触发 run_cancel 与可选 on_abort 2 秒兜底退出）；
 // 4. 复用 quick_login_fsm 全流程并通过 pipe_quick_login_reporter 实时回传 stage/diag；
-// 5. 结束后回传 done 并清零全部凭据。
+// 5. 正常完成后先将 done 送达父进程再标记完成并关闭管道，避免被兜底定时器误杀。
 func run_quick_login_helper_session(
 	ctx context.Context,
 	conn io.ReadWriteCloser,
 	platform_factory func() quick_login_platform,
+	on_abort ...func(),
 ) error {
 	if conn == nil {
 		return errors.New("helper pipe connection is nil")
@@ -334,7 +383,23 @@ func run_quick_login_helper_session(
 		return err
 	}
 
+	// 若父进程在握手后失联未发送 start，5 秒内主动关闭管道避免助手进程僵死。
+	start_received := make(chan struct{})
+	go func() {
+		defer recoverPanic("quick_login_helper.start_handshake_timeout")
+		timer := time.NewTimer(5 * time.Second)
+		defer timer.Stop()
+		select {
+		case <-start_received:
+		case <-ctx.Done():
+			_ = conn.Close()
+		case <-timer.C:
+			_ = conn.Close()
+		}
+	}()
+
 	start_msg, err := read_quick_login_pipe_msg(br)
+	close(start_received)
 	if err != nil {
 		return err
 	}
@@ -397,18 +462,31 @@ func run_quick_login_helper_session(
 	run_ctx, run_cancel := context.WithCancel(ctx)
 	defer run_cancel()
 
-	// 监听主程序发来的 cancel 指令或管道断开（主程序退出），立即中止状态机。
+	var session_done atomic.Bool
+	trigger_abort := func() {
+		for _, fn := range on_abort {
+			if fn != nil {
+				fn()
+			}
+		}
+	}
+
+	// 监听主程序发来的 cancel 指令或管道意外断开，立即中止状态机并触发 2 秒兜底退出回调。
 	go func() {
 		defer recoverPanic("quick_login_helper.watch_parent")
 		for {
 			msg, read_err := read_quick_login_pipe_msg(br)
 			if read_err != nil {
-				run_cancel()
+				if !session_done.Load() {
+					run_cancel()
+					trigger_abort()
+				}
 				return
 			}
 			msg.clear_secret()
 			if msg.Type == ql_pipe_msg_cancel {
 				run_cancel()
+				trigger_abort()
 				return
 			}
 		}
@@ -423,10 +501,15 @@ func run_quick_login_helper_session(
 
 	final_status := fsm.run(run_ctx, secret)
 	final_copy := final_status
-	_ = pw.write_msg(&quick_login_pipe_message{
+	// 先标记正常完成再写出 done，消除父进程读到 done 立刻关管导致 watch_parent 误触发 abort 的竞态；
+	// 即使 write_msg 失败也会立即返回并退出助手进程，不会永久驻留。
+	session_done.Store(true)
+	if err := pw.write_msg(&quick_login_pipe_message{
 		Type:   ql_pipe_msg_done,
 		Status: &final_copy,
-	})
+	}); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -509,7 +592,8 @@ func run_quick_login_parent_session(
 	write_err := pw.write_msg(start_msg)
 	start_msg.clear_secret()
 	if write_err != nil {
-		return quick_login_status{}, false, write_err
+		// start 写入发生异常时无法排除对端已收到凭据的可能，保守标记 no_fallback 严禁回退 runas。
+		return quick_login_status{}, false, wrap_task_failure_no_fallback("send_start", write_err)
 	}
 
 	// 监听 ctx 取消，向助手发送 cancel 并主动关闭连接以唤醒阻塞读。
@@ -536,10 +620,8 @@ func run_quick_login_parent_session(
 			if ctx.Err() != nil {
 				return last_status, false, ctx.Err()
 			}
-			if errors.Is(err, io.EOF) {
-				return last_status, false, nil
-			}
-			return last_status, false, err
+			// start 已发出后发生任何管道断开/异常，一律标记 no_fallback，严禁回退 runas 造成双助手或二次提交。
+			return last_status, false, wrap_task_failure_no_fallback("session_after_start", err)
 		}
 		msg.clear_secret()
 		switch msg.Type {

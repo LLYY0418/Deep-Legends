@@ -15,6 +15,16 @@ func Test_QuickLogin_windows_input_struct_sizes_dpapi_and_image_filter(t *testin
 	if unsafe.Sizeof(win_input_mouse{}) != unsafe.Sizeof(win_input_keybd{}) {
 		t.Fatalf("Win32 INPUT 尺寸不一致: mouse=%d keybd=%d", unsafe.Sizeof(win_input_mouse{}), unsafe.Sizeof(win_input_keybd{}))
 	}
+	if unsafe.Sizeof(win_point{}) != 8 {
+		t.Fatalf("Win32 POINT 尺寸异常: got=%d want=8", unsafe.Sizeof(win_point{}))
+	}
+	if unsafe.Sizeof(win_rect{}) != 16 {
+		t.Fatalf("Win32 RECT 尺寸异常: got=%d want=16", unsafe.Sizeof(win_rect{}))
+	}
+	want_gui_size := uintptr(24) + 6*unsafe.Sizeof(uintptr(0))
+	if unsafe.Sizeof(win_gui_thread_info{}) != want_gui_size {
+		t.Fatalf("Win32 GUITHREADINFO 尺寸异常: got=%d want=%d", unsafe.Sizeof(win_gui_thread_info{}), want_gui_size)
+	}
 	// 空路径不得匹配，精确路径与 TCLS/Launcher 路径匹配
 	known := map[string]bool{`d:\custom\client.exe`: true}
 	if is_tcls_client_image("", known) || is_tcls_client_image(".", known) {
