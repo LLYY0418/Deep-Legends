@@ -6779,9 +6779,14 @@
   }
 
   function retainRuneStarterItems(runes, previous) {
-    const known = new Map((previous || []).filter(row => Array.isArray(row.starterItemIds) || Array.isArray(row.build?.skillOrder)).map(row => [String(row.key), row]));
+    const known = new Map();
+    for (const row of previous || []) {
+      if (!Array.isArray(row.starterItemIds) && !Array.isArray(row.build?.skillOrder)) continue;
+      known.set(String(row.key), row);
+      if (row.title) known.set(`${row.title}\0${Number(row.playedAt)}`, row);
+    }
     for (const row of runes) {
-      const cached = known.get(String(row.key));
+      const cached = known.get(String(row.key)) || (row.title && known.get(`${row.title}\0${Number(row.playedAt)}`));
       if (!cached || Number(cached.playedAt) !== Number(row.playedAt)) continue;
       if (row.starterItemIds === undefined && Array.isArray(cached.starterItemIds)) row.starterItemIds = [...cached.starterItemIds];
       if (!Array.isArray(row.build?.skillOrder) && Array.isArray(cached.build?.skillOrder)) {
@@ -6817,7 +6822,7 @@
     if (!Array.isArray(runes)) return;
     const visible = new Set([...nodes.liveContent.querySelectorAll(".specialist-game-row[data-rune-choice]")].map(row => row.dataset.runeChoice));
     const needsPatch = (row) => row.starterItemIds === undefined || (source === "specialist" && !Array.isArray(row.build?.skillOrder));
-    const rows = runes.filter(row => visible.has(String(row.key)) && !String(row.key).startsWith("specialist-preview-") && needsPatch(row))
+    const rows = runes.filter(row => visible.has(String(row.key)) && needsPatch(row))
       .slice(0, source === "pro" ? 5 : 3).map(row => ({ key: String(row.key), playedAt: Number(row.playedAt) }));
     if (!rows.length) return;
     state.runeStarterRequests ||= new Map();

@@ -3,7 +3,13 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"sync"
 	"time"
+)
+
+const (
+	specialistStarterPrefetchConcurrency = 2
+	specialistPartialStarterWait         = 600 * time.Millisecond
 )
 
 type specialistStarterPrefetchContextKey struct{}
@@ -12,10 +18,88 @@ type specialistStarterPrefetch struct {
 	at      time.Time
 	done    bool
 	success bool
+	ready   chan struct{}
 }
 
-func (p *riotProvider) prefetchSpecialistStarters(ctx context.Context, rows []gameplayRecommendationRune) int {
-	selected := []gameplayRecommendationRune{}
+type specialistStarterPrefetchItem struct {
+	row   gameplayRecommendationRune
+	ready chan struct{}
+}
+
+// 按 FIFO 顺序消费的预取队列：保证首条与前序行优先占槽，同时限制并发度并响应 ctx 取消。
+type specialistStarterPrefetchQueue struct {
+	provider *riotProvider
+	ctx      context.Context
+	cancel   context.CancelFunc
+	jobs     chan specialistStarterPrefetchItem
+	closed   bool
+}
+
+func (p *riotProvider) newSpecialistStarterPrefetchQueue(ctx context.Context, workers int) *specialistStarterPrefetchQueue {
+	if workers <= 0 {
+		workers = specialistStarterPrefetchConcurrency
+	}
+	// 脱离单次 HTTP 响应结束后的 defer cancel，但保留 cancel 句柄供扫描中途取消时立刻终止预取。
+	preCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	preCtx = context.WithValue(preCtx, specialistStarterPrefetchContextKey{}, true)
+	q := &specialistStarterPrefetchQueue{
+		provider: p,
+		ctx:      preCtx,
+		cancel:   cancel,
+		jobs:     make(chan specialistStarterPrefetchItem, 8),
+	}
+	goSafe("specialist-starter-prefetch-queue", func() {
+		defer cancel()
+		var done sync.WaitGroup
+		for i := 0; i < workers; i++ {
+			done.Add(1)
+			go func() {
+				defer recoverPanic("specialist_starter_prefetch.worker")
+				defer done.Done()
+				for item := range q.jobs {
+					func() {
+						defer func() {
+							p.specialistMu.Lock()
+							state := p.starterPrefetches[item.row.runeMatchID]
+							state.done = true
+							p.starterPrefetches[item.row.runeMatchID] = state
+							p.specialistMu.Unlock()
+							close(item.ready)
+						}()
+						if q.ctx.Err() != nil {
+							return
+						}
+						_, _ = p.specialistMatchStarters(q.ctx, item.row.runeMatchID, item.row.runeParticipantID)
+					}()
+				}
+			}()
+		}
+		done.Wait()
+	})
+	return q
+}
+
+func (q *specialistStarterPrefetchQueue) enqueue(rows ...gameplayRecommendationRune) int {
+	if q == nil || q.closed || q.ctx.Err() != nil || len(rows) == 0 {
+		return 0
+	}
+	selected := q.provider.claimSpecialistStarterPrefetches(rows)
+	for _, item := range selected {
+		q.jobs <- item
+	}
+	return len(selected)
+}
+
+func (q *specialistStarterPrefetchQueue) close() {
+	if q == nil || q.closed {
+		return
+	}
+	q.closed = true
+	close(q.jobs)
+}
+
+func (p *riotProvider) claimSpecialistStarterPrefetches(rows []gameplayRecommendationRune) []specialistStarterPrefetchItem {
+	selected := []specialistStarterPrefetchItem{}
 	p.specialistMu.Lock()
 	if p.starterPrefetches == nil {
 		p.starterPrefetches = map[string]specialistStarterPrefetch{}
@@ -32,31 +116,67 @@ func (p *riotProvider) prefetchSpecialistStarters(ctx context.Context, rows []ga
 		if _, exists := p.starterPrefetches[row.runeMatchID]; exists {
 			continue
 		}
-		p.starterPrefetches[row.runeMatchID] = specialistStarterPrefetch{at: time.Now()}
-		selected = append(selected, row)
+		ready := make(chan struct{})
+		p.starterPrefetches[row.runeMatchID] = specialistStarterPrefetch{at: time.Now(), ready: ready}
+		selected = append(selected, specialistStarterPrefetchItem{row: row, ready: ready})
 	}
 	p.specialistMu.Unlock()
+	return selected
+}
+
+func (p *riotProvider) prefetchSpecialistStarters(ctx context.Context, rows []gameplayRecommendationRune) int {
+	if ctx.Err() != nil || len(rows) == 0 {
+		return 0
+	}
+	selected := p.claimSpecialistStarterPrefetches(rows)
 	if len(selected) == 0 {
 		return 0
 	}
-	// Detached from the response, but bounded independently. Both workers use
-	// specialistMatchStarters' cache singleflight and foreground six-second queue.
-	preCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	preCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	preCtx = context.WithValue(preCtx, specialistStarterPrefetchContextKey{}, true)
 	goSafe("specialist-starter-prefetch", func() {
 		defer cancel()
-		runeStarterParallel(preCtx, selected, 2, func(_ int, row gameplayRecommendationRune) {
+		runeStarterParallel(preCtx, selected, specialistStarterPrefetchConcurrency, func(_ int, item specialistStarterPrefetchItem) {
 			defer func() {
 				p.specialistMu.Lock()
-				state := p.starterPrefetches[row.runeMatchID]
+				state := p.starterPrefetches[item.row.runeMatchID]
 				state.done = true
-				p.starterPrefetches[row.runeMatchID] = state
+				p.starterPrefetches[item.row.runeMatchID] = state
 				p.specialistMu.Unlock()
+				close(item.ready)
 			}()
-			_, _ = p.specialistMatchStarters(preCtx, row.runeMatchID, row.runeParticipantID)
+			_, _ = p.specialistMatchStarters(preCtx, item.row.runeMatchID, item.row.runeParticipantID)
 		})
 	})
 	return len(selected)
+}
+
+// 首条 partial 响应短等预取就绪（不超过 maxWait）；超时直接返回，不拖慢首条符文展示。
+func (p *riotProvider) waitSpecialistStarterReady(ctx context.Context, rows []gameplayRecommendationRune, maxWait time.Duration) {
+	if len(rows) == 0 || maxWait <= 0 {
+		return
+	}
+	row := rows[0]
+	if !validRiotMatchID(row.runeMatchID) {
+		return
+	}
+	p.specialistMu.Lock()
+	cache := p.starterCache
+	state, exists := p.starterPrefetches[row.runeMatchID]
+	p.specialistMu.Unlock()
+	if _, ok := cache.lookupReady(runeStarterCacheKey(row.runeMatchID)); ok {
+		return
+	}
+	if !exists || state.done || state.ready == nil {
+		return
+	}
+	timer := time.NewTimer(maxWait)
+	defer timer.Stop()
+	select {
+	case <-state.ready:
+	case <-timer.C:
+	case <-ctx.Done():
+	}
 }
 func (p *riotProvider) attachReadySpecialistStarters(rows []gameplayRecommendationRune) {
 	p.specialistMu.Lock()
