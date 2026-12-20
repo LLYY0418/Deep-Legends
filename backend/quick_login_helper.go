@@ -86,6 +86,7 @@ type quick_login_helper_timeouts_wire struct {
 	LeagueWaitTimeoutMs     int64 `json:"league_wait_timeout_ms,omitempty"`
 	FocusRetryTimeoutMs     int64 `json:"focus_retry_timeout_ms,omitempty"`
 	FocusStableIntervalMs   int64 `json:"focus_stable_interval_ms,omitempty"`
+	FocusResumeStableMs     int64 `json:"focus_resume_stable_ms,omitempty"`
 	ServerNameReadTimeoutMs int64 `json:"server_name_read_timeout_ms,omitempty"`
 }
 
@@ -102,6 +103,7 @@ func encode_helper_timeouts(t quick_login_timeouts) *quick_login_helper_timeouts
 		LeagueWaitTimeoutMs:     t.league_wait_timeout.Milliseconds(),
 		FocusRetryTimeoutMs:     t.focus_retry_timeout.Milliseconds(),
 		FocusStableIntervalMs:   t.focus_stable_interval.Milliseconds(),
+		FocusResumeStableMs:     t.focus_resume_stable.Milliseconds(),
 		ServerNameReadTimeoutMs: t.server_name_read_timeout.Milliseconds(),
 	}
 }
@@ -143,6 +145,9 @@ func decode_helper_timeouts(w *quick_login_helper_timeouts_wire) quick_login_tim
 	}
 	if w.FocusStableIntervalMs > 0 {
 		out.focus_stable_interval = time.Duration(w.FocusStableIntervalMs) * time.Millisecond
+	}
+	if w.FocusResumeStableMs > 0 {
+		out.focus_resume_stable = time.Duration(w.FocusResumeStableMs) * time.Millisecond
 	}
 	if w.ServerNameReadTimeoutMs > 0 {
 		out.server_name_read_timeout = time.Duration(w.ServerNameReadTimeoutMs) * time.Millisecond
@@ -496,12 +501,15 @@ func run_quick_login_helper_session(
 
 	final_status := fsm.run(run_ctx, secret)
 	final_copy := final_status
-	// 先确保 done 消息送达父进程，再标记 session_done，防止正常完成触发断管看门狗误杀。
-	_ = pw.write_msg(&quick_login_pipe_message{
+	// 先标记正常完成再写出 done，消除父进程读到 done 立刻关管导致 watch_parent 误触发 abort 的竞态；
+	// 即使 write_msg 失败也会立即返回并退出助手进程，不会永久驻留。
+	session_done.Store(true)
+	if err := pw.write_msg(&quick_login_pipe_message{
 		Type:   ql_pipe_msg_done,
 		Status: &final_copy,
-	})
-	session_done.Store(true)
+	}); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -584,9 +592,8 @@ func run_quick_login_parent_session(
 	write_err := pw.write_msg(start_msg)
 	start_msg.clear_secret()
 	if write_err != nil {
-		// start 写入失败视为凭据未送达（或连接立即断裂），保守起见若未确定未送达也可按 no_fallback 处理；
-		// 此处仅在 write_msg 成功返回后标记 start_sent，写失败返回 handshake 阶段错误。
-		return quick_login_status{}, false, wrap_task_failure("send_start", write_err)
+		// start 写入发生异常时无法排除对端已收到凭据的可能，保守标记 no_fallback 严禁回退 runas。
+		return quick_login_status{}, false, wrap_task_failure_no_fallback("send_start", write_err)
 	}
 
 	// 监听 ctx 取消，向助手发送 cancel 并主动关闭连接以唤醒阻塞读。

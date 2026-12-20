@@ -229,80 +229,52 @@ type quick_login_box_ink struct {
 	bg_median_luma int
 }
 
-// measure_password_box_ink 采样密码框内缩 ROI（避开金色边框，重点采样左侧 70% 掩码点区域）的亮像素数量。
-func measure_password_box_ink(frame quick_login_frame, box quick_login_rect) quick_login_box_ink {
-	if !frame.valid() || !box.valid() {
-		return quick_login_box_ink{}
-	}
-	clamped := box.clamp_to_bounds(frame.width, frame.height)
+// compute_input_box_inner_rect 计算输入框内缩采样区，适当加大四边内缩以排除亮色边框，
+// 同时覆盖左侧 85% 区域以容纳密码圆点列并避开右侧显隐眼睛图标。
+func compute_input_box_inner_rect(frame_w, frame_h int, box quick_login_rect) quick_login_rect {
+	clamped := box.clamp_to_bounds(frame_w, frame_h)
 	if clamped.w < 16 || clamped.h < 8 {
-		return quick_login_box_ink{}
+		return quick_login_rect{}
 	}
-	inset_x := clamped.w / 14
-	if inset_x < 4 {
-		inset_x = 4
+	inset_x := clamped.w / 12
+	if inset_x < 6 {
+		inset_x = 6
 	}
-	inset_y := clamped.h / 5
-	if inset_y < 3 {
-		inset_y = 3
+	inset_y := clamped.h / 4
+	if inset_y < 4 {
+		inset_y = 4
 	}
-	inner_w := int(float64(clamped.w-inset_x*2) * 0.72)
+	if clamped.h-inset_y*2 < 6 {
+		inset_y = (clamped.h - 6) / 2
+		if inset_y < 2 {
+			inset_y = 2
+		}
+	}
+	inner_w := int(float64(clamped.w-inset_x*2) * 0.85)
 	inner_h := clamped.h - inset_y*2
 	if inner_w < 8 || inner_h < 4 {
-		return quick_login_box_ink{}
+		return quick_login_rect{}
 	}
-	inner := quick_login_rect{
+	return quick_login_rect{
 		x: clamped.x + inset_x,
 		y: clamped.y + inset_y,
 		w: inner_w,
 		h: inner_h,
-	}.clamp_to_bounds(frame.width, frame.height)
-	if !inner.valid() {
-		return quick_login_box_ink{}
-	}
+	}.clamp_to_bounds(frame_w, frame_h)
+}
 
-	stride := frame.width * 4
-	var hist [256]int
-	total := 0
-	for y := inner.y; y < inner.y+inner.h; y++ {
-		row_off := y * stride
-		for x := inner.x; x < inner.x+inner.w; x++ {
-			off := row_off + x*4
-			luma := quick_login_pixel_luma(frame.bgra[off], frame.bgra[off+1], frame.bgra[off+2])
-			hist[luma]++
-			total++
-		}
-	}
-	if total == 0 {
+// measure_password_box_ink 采样密码框内缩 ROI 的非光标亮像素数量，
+// 复用 analyze_input_box_blobs 的 non_caret_bright_pixels 过滤闪烁光标，避免光标闪灭干扰前后增量判定。
+func measure_password_box_ink(frame quick_login_frame, box quick_login_rect) quick_login_box_ink {
+	blobs := analyze_input_box_blobs(frame, box)
+	if !blobs.valid {
 		return quick_login_box_ink{}
-	}
-	// 计算中位背景亮度（暗色输入框正常在 10..45 之间）
-	half := total / 2
-	acc := 0
-	median := 0
-	for v := 0; v < 256; v++ {
-		acc += hist[v]
-		if acc >= half {
-			median = v
-			break
-		}
-	}
-	threshold := median + 55
-	if threshold < 105 {
-		threshold = 105
-	}
-	if threshold > 220 {
-		threshold = 220
-	}
-	bright := 0
-	for v := threshold; v < 256; v++ {
-		bright += hist[v]
 	}
 	return quick_login_box_ink{
 		valid:          true,
-		total_pixels:   total,
-		bright_pixels:  bright,
-		bg_median_luma: median,
+		total_pixels:   blobs.total_pixels,
+		bright_pixels:  blobs.non_caret_bright_pixels,
+		bg_median_luma: blobs.bg_median_luma,
 	}
 }
 
@@ -330,41 +302,20 @@ type quick_login_box_blobs struct {
 	dots_reliable           bool
 	non_caret_bright_pixels int
 	total_pixels            int
+	bg_median_luma          int
 }
 
 // analyze_input_box_blobs 对输入框内部亮像素做 4-邻域连通域分析：
-//  1. 闪烁竖线光标宽度阈值按控件高度动态缩放（bw <= max(2, inner.h/10) 且 bh >= max(8, inner.h*35/100)），
+//  1. 使用加大内缩的采样区排除四周边框；
+//  2. 闪烁竖线光标宽度阈值按控件高度动态缩放（bw <= max(2, inner.h/10) 且 bh >= max(8, inner.h*35/100)），
 //     过滤后不计入圆点也不计入非光标亮像素，避免空框内闪烁光标误判为非空；
-//  2. 若最右圆点贴近采样区右边界（可能被长密码横向滚动或右边界裁切），标记 dots_reliable=false；
-//  3. 若出现粘连大块（无法准确拆点），标记 dots_reliable=false 但保留 non_caret_bright_pixels 供非空判定。
+//  3. 若最右圆点贴近采样区右边界（可能被长密码横向滚动或右边界裁切），标记 dots_reliable=false；
+//  4. 若出现粘连大块（无法准确拆点），标记 dots_reliable=false 但保留 non_caret_bright_pixels 供非空判定。
 func analyze_input_box_blobs(frame quick_login_frame, box quick_login_rect) quick_login_box_blobs {
 	if !frame.valid() || !box.valid() {
 		return quick_login_box_blobs{}
 	}
-	clamped := box.clamp_to_bounds(frame.width, frame.height)
-	if clamped.w < 16 || clamped.h < 8 {
-		return quick_login_box_blobs{}
-	}
-	inset_x := clamped.w / 14
-	if inset_x < 4 {
-		inset_x = 4
-	}
-	inset_y := clamped.h / 5
-	if inset_y < 3 {
-		inset_y = 3
-	}
-	// 覆盖左侧 85% 区域以容纳较长密码圆点列，同时避开右侧显隐眼睛图标。
-	inner_w := int(float64(clamped.w-inset_x*2) * 0.85)
-	inner_h := clamped.h - inset_y*2
-	if inner_w < 8 || inner_h < 4 {
-		return quick_login_box_blobs{}
-	}
-	inner := quick_login_rect{
-		x: clamped.x + inset_x,
-		y: clamped.y + inset_y,
-		w: inner_w,
-		h: inner_h,
-	}.clamp_to_bounds(frame.width, frame.height)
+	inner := compute_input_box_inner_rect(frame.width, frame.height, box)
 	if !inner.valid() {
 		return quick_login_box_blobs{}
 	}
@@ -507,6 +458,7 @@ func analyze_input_box_blobs(frame quick_login_frame, box quick_login_rect) quic
 		valid:                   true,
 		non_caret_bright_pixels: non_caret_bright,
 		total_pixels:            total,
+		bg_median_luma:          median,
 	}
 	if has_oversized_blob || len(dots) == 0 {
 		return res
@@ -567,7 +519,20 @@ func is_input_placeholder_ocr(ocr_text string) bool {
 	if strings.TrimSpace(ocr_text) == "" {
 		return true
 	}
-	return ocr_text_contains_any(ocr_text, "请输入", "qq帐号", "qq账号", "qq号码", "qq密码", "支持qq", "手机号", "邮箱")
+	return ocr_text_contains_any(ocr_text, "请输入", "qq帐号", "qq账号", "qq号码", "qq密码", "支持qq", "手机号", "邮箱", "密码")
+}
+
+// has_non_placeholder_alnum 判断 OCR 文本是否包含非占位的字母或数字（账号框用于区分真实残留与空框/占位文字）。
+func has_non_placeholder_alnum(ocr_text string) bool {
+	if is_input_placeholder_ocr(ocr_text) {
+		return false
+	}
+	for _, r := range ocr_text {
+		if (r >= '0' && r <= '9') || (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') {
+			return true
+		}
+	}
+	return false
 }
 
 // account_ocr_matches 仅在内存中比对账号框 OCR 文本与已保存账号字节是否完全一致（绝不写入日志）。

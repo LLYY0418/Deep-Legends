@@ -55,11 +55,11 @@ func paint_password_dots(frame *quick_login_frame, box quick_login_rect, count i
 	if count <= 0 || !box.valid() {
 		return
 	}
-	inset_x := box.w / 14
-	if inset_x < 4 {
-		inset_x = 4
+	inner := compute_input_box_inner_rect(frame.width, frame.height, box)
+	if !inner.valid() {
+		return
 	}
-	avail_w := int(float64(box.w-inset_x*2)*0.85) - 4
+	avail_w := inner.w - max_int(8, inner.h/4) - 4
 	step := 10
 	dot_w := 5
 	if count*step > avail_w && avail_w > 0 {
@@ -74,8 +74,8 @@ func paint_password_dots(frame *quick_login_frame, box quick_login_rect, count i
 			dot_w = 2
 		}
 	}
-	cy := box.y + box.h/2
-	start_x := box.x + inset_x + 2
+	cy := inner.y + inner.h/2
+	start_x := inner.x + 2
 	for i := 0; i < count; i++ {
 		dx := start_x + i*step
 		paint_rect_frame(frame, quick_login_rect{x: dx, y: cy - dot_w/2, w: dot_w, h: dot_w}, 240, 240, 240)
@@ -149,6 +149,7 @@ func fast_test_timeouts() quick_login_timeouts {
 		league_wait_timeout:      30 * time.Second,
 		focus_retry_timeout:      50 * time.Millisecond,
 		focus_stable_interval:    2 * time.Millisecond,
+		focus_resume_stable:      15 * time.Millisecond,
 		server_name_read_timeout: 1200 * time.Millisecond,
 	}
 }
@@ -670,6 +671,9 @@ func Test_QuickLogin_fsm_full_flow_same_server(t *testing.T) {
 			}
 		case "credentials":
 			if region.x > 900 && region.h <= 60 {
+				if region.y >= 360 {
+					return "", nil, nil
+				}
 				p.mu.Lock()
 				acct := p.typed_account
 				p.mu.Unlock()
@@ -854,6 +858,9 @@ func Test_QuickLogin_fsm_captcha_and_mobile_auth_pause_then_resume(t *testing.T)
 		switch cur {
 		case "credentials":
 			if region.x > 900 && region.h <= 60 {
+				if region.y >= 360 {
+					return "", nil, nil
+				}
 				return acct, nil, nil
 			}
 			if region.x > 900 {
@@ -1026,6 +1033,9 @@ func Test_QuickLogin_fsm_password_blocked_degrades_without_retry_then_picks_serv
 		switch cur {
 		case "credentials":
 			if region.x > 900 && region.h <= 60 {
+				if region.y >= 360 {
+					return "", nil, nil
+				}
 				return acct, nil, nil
 			}
 			if region.x > 900 {
@@ -1351,10 +1361,20 @@ func Test_QuickLogin_fsm_focus_lost_aborts_without_typing_elsewhere(t *testing.T
 		t.Fatalf("失焦时绝不应发任何键鼠: clicks=%d acct=%d pwd=%d", len(p1.clicks), p1.account_type_cnt, p1.password_type_cnt)
 	}
 
-	// 子场景 B：密码输入过程中窗口持续失焦，重试耗尽后按 focus_lost 中止且绝不点击登录按钮、不误判为 password_input_blocked
+	// 子场景 B：密码输入过程中窗口持续失焦，暂停超时后按 focus_lost 降级且绝不点击登录按钮、不误判为 password_input_blocked
 	p2 := new_fake_quick_login_platform()
+	var p2_lost atomic.Bool
+	p2.on_focus_inspect = func(_ *fake_quick_login_platform) (bool, bool, string) {
+		if p2_lost.Load() {
+			return false, false, "other.exe"
+		}
+		return true, false, ""
+	}
 	p2.ocr_handler = func(region quick_login_rect) (string, []quick_login_ocr_word, error) {
 		if region.x > 900 && region.h <= 60 {
+			if region.y >= 360 {
+				return "", nil, nil
+			}
 			p2.mu.Lock()
 			acct := p2.typed_account
 			p2.mu.Unlock()
@@ -1364,6 +1384,7 @@ func Test_QuickLogin_fsm_focus_lost_aborts_without_typing_elsewhere(t *testing.T
 	}
 	p2.on_type = func(_ context.Context, _ *fake_quick_login_platform, _ []byte, is_secret bool) error {
 		if is_secret {
+			p2_lost.Store(true)
 			return err_quick_login_focus_lost
 		}
 		return nil
@@ -1872,6 +1893,9 @@ func Test_QuickLogin_scancode_blocked_aborts_without_unicode_repeat(t *testing.T
 		acct := p.typed_account
 		p.mu.Unlock()
 		if cur == "credentials" && region.x > 900 && region.h <= 60 {
+			if region.y >= 360 {
+				return "", nil, nil
+			}
 			return acct, nil, nil
 		}
 		if cur == "credentials" && region.x > 900 {
@@ -2043,6 +2067,9 @@ func Test_QuickLogin_t12_focus_recovery_and_mid_type_restart(t *testing.T) {
 			}
 		case "credentials":
 			if region.x > 900 && region.h <= 60 {
+				if region.y >= 360 {
+					return "", nil, nil
+				}
 				p.mu.Lock()
 				acct := p.typed_account
 				p.mu.Unlock()
@@ -2147,6 +2174,9 @@ func Test_QuickLogin_t12_input_method_fallback_and_dot_mismatch(t *testing.T) {
 			screen_mu.Unlock()
 			if cur == "credentials" {
 				if region.x > 900 && region.h <= 60 {
+					if region.y >= 360 {
+						return "", nil, nil
+					}
 					p.mu.Lock()
 					acct := p.typed_account
 					p.mu.Unlock()
@@ -2240,6 +2270,9 @@ func Test_QuickLogin_t12_input_method_fallback_and_dot_mismatch(t *testing.T) {
 			screen_mu.Unlock()
 			if cur == "credentials" {
 				if region.x > 900 && region.h <= 60 {
+					if region.y >= 360 {
+						return "", nil, nil
+					}
 					return test_fake_qq_account, nil, nil
 				}
 				if region.x > 900 {
@@ -2337,6 +2370,9 @@ func Test_QuickLogin_t12_single_submit_and_auth_error_no_retry(t *testing.T) {
 		screen_mu.Unlock()
 		if cur == "credentials" {
 			if region.x > 900 && region.h <= 60 {
+				if region.y >= 360 {
+					return "", nil, nil
+				}
 				return test_fake_qq_account, nil, nil
 			}
 			if region.x > 900 {
@@ -2474,6 +2510,9 @@ func Test_QuickLogin_t12_window_close_post_submit_vs_early(t *testing.T) {
 		var p *fake_quick_login_platform = new_fake_quick_login_platform()
 		p.ocr_handler = func(region quick_login_rect) (string, []quick_login_ocr_word, error) {
 			if region.x > 900 && region.h <= 60 {
+				if region.y >= 360 {
+					return "", nil, nil
+				}
 				return test_fake_qq_account, nil, nil
 			}
 			if region.x > 900 {
@@ -2569,6 +2608,9 @@ func Test_QuickLogin_t12_rework_clear_fallback_caret_and_boundary(t *testing.T) 
 
 		p.ocr_handler = func(region quick_login_rect) (string, []quick_login_ocr_word, error) {
 			if region.x > 900 && region.h <= 60 {
+				if region.y >= 360 {
+					return "", nil, nil
+				}
 				return test_fake_qq_account, nil, nil
 			}
 			if region.x > 900 {
@@ -2641,6 +2683,9 @@ func Test_QuickLogin_t12_rework_clear_fallback_caret_and_boundary(t *testing.T) 
 			screen_mu.Unlock()
 			if cur == "credentials" {
 				if region.x > 900 && region.h <= 60 {
+					if region.y >= 360 {
+						return "", nil, nil
+					}
 					p.mu.Lock()
 					acct := p.typed_account
 					p.mu.Unlock()
@@ -2752,12 +2797,11 @@ func Test_QuickLogin_t12_rework_clear_fallback_caret_and_boundary(t *testing.T) 
 	t.Run("right_edge_dot_marked_unreliable_and_cursor_tolerance", func(t *testing.T) {
 		f := make_solid_frame(1280, 800, 24, 20, 16)
 		// 在采样区右边缘附近绘制圆点（模拟长密码截断或滚动）
-		inset_x := pwd_box.w / 14
-		inner_w := int(float64(pwd_box.w-inset_x*2) * 0.85)
-		cy := pwd_box.y + pwd_box.h/2
+		inner := compute_input_box_inner_rect(1280, 800, pwd_box)
+		cy := inner.y + inner.h/2
 		// 先画 3 个普通圆点，再在贴近 inner 右边界处画第 4 个圆点
 		paint_password_dots(&f, pwd_box, 3)
-		right_dot_x := pwd_box.x + inset_x + inner_w - 6
+		right_dot_x := inner.x + inner.w - 6
 		paint_rect_frame(&f, quick_login_rect{x: right_dot_x, y: cy - 2, w: 5, h: 5}, 240, 240, 240)
 		if cnt, reliable := count_password_dots(f, pwd_box); reliable {
 			t.Fatalf("贴近右边界的圆点必须标记为不可靠，实际 cnt=%d reliable=%v", cnt, reliable)
@@ -2770,4 +2814,513 @@ func Test_QuickLogin_t12_rework_clear_fallback_caret_and_boundary(t *testing.T) 
 			t.Fatal("超过 3px 应判定为未对齐")
 		}
 	})
+}
+
+// Test_QuickLogin_r2_focus_pause_resume_clears_and_submits_once 覆盖返工 2 项 1：
+// 失焦 2s 重试耗尽 → 进入可续跑暂停态（期间无点击无输入）→ 焦点回归稳定 300ms → 清空重输 → 只提交一次并完成。
+func Test_QuickLogin_r2_focus_pause_resume_clears_and_submits_once(t *testing.T) {
+	var p *fake_quick_login_platform = new_fake_quick_login_platform()
+	pwd_box := quick_login_rect{x: 1043, y: 387, w: 201, h: 32}
+	var screen_mu sync.Mutex
+	screen := "credentials"
+	var fg_lost atomic.Bool
+	var lost_once atomic.Bool
+	var paused_seen atomic.Bool
+	var pause_ticks atomic.Int32
+	var clicks_during_pause atomic.Int32
+	var types_during_pause atomic.Int32
+	var submit_clicks atomic.Int32
+
+	p.on_focus_inspect = func(_ *fake_quick_login_platform) (bool, bool, string) {
+		if fg_lost.Load() {
+			return false, false, "other.exe"
+		}
+		return true, false, ""
+	}
+	p.on_clear = func(fp *fake_quick_login_platform) error {
+		fp.mu.Lock()
+		paint_rect_frame(&fp.frame, pwd_box, 24, 20, 16)
+		fp.mu.Unlock()
+		return nil
+	}
+	p.ocr_handler = func(region quick_login_rect) (string, []quick_login_ocr_word, error) {
+		screen_mu.Lock()
+		cur := screen
+		screen_mu.Unlock()
+		if cur == "credentials" {
+			if region.x > 900 && region.h <= 60 {
+				if region.y >= 360 {
+					return "", nil, nil
+				}
+				return test_fake_qq_account, nil, nil
+			}
+			if region.x > 900 {
+				return "QQ帐号 QQ密码 进入游戏", []quick_login_ocr_word{
+					{text: "QQ帐号", rect: quick_login_rect{x: 1045, y: 300, w: 60, h: 18}},
+					{text: "QQ密码", rect: quick_login_rect{x: 1045, y: 365, w: 60, h: 18}},
+					{text: "进入游戏", rect: quick_login_rect{x: 1100, y: 585, w: 80, h: 30}},
+				}, nil
+			}
+		}
+		if cur == "server" {
+			return "黑色玫瑰 确认选择 服务器列表", []quick_login_ocr_word{
+				{text: "黑色玫瑰", rect: quick_login_rect{x: 820, y: 500, w: 120, h: 36}},
+				{text: "确认选择", rect: quick_login_rect{x: 860, y: 635, w: 100, h: 32}},
+			}, nil
+		}
+		return "", nil, nil
+	}
+	p.on_type = func(_ context.Context, fp *fake_quick_login_platform, text []byte, is_secret bool) error {
+		if paused_seen.Load() && fg_lost.Load() {
+			types_during_pause.Add(1)
+		}
+		if is_secret {
+			if lost_once.CompareAndSwap(false, true) {
+				// 首次输密时画出半截圆点并失焦，耗尽 2s 恢复进入暂停态
+				fp.mu.Lock()
+				paint_password_dots(&fp.frame, pwd_box, 3)
+				fp.mu.Unlock()
+				fg_lost.Store(true)
+				return err_quick_login_focus_lost
+			}
+			fp.mu.Lock()
+			paint_password_dots(&fp.frame, pwd_box, len(text))
+			fp.mu.Unlock()
+		}
+		return nil
+	}
+	p.on_click = func(fp *fake_quick_login_platform, x, y int) {
+		if paused_seen.Load() && fg_lost.Load() {
+			clicks_during_pause.Add(1)
+		}
+		screen_mu.Lock()
+		cur := screen
+		screen_mu.Unlock()
+		if cur == "credentials" && x > 1050 && y >= 570 {
+			submit_clicks.Add(1)
+			screen_mu.Lock()
+			screen = "server"
+			screen_mu.Unlock()
+		} else if cur == "server" && x >= 850 && y >= 625 {
+			fp.mu.Lock()
+			fp.league_running = true
+			fp.mu.Unlock()
+		}
+	}
+
+	to := fast_test_timeouts()
+	to.focus_resume_stable = 300 * time.Millisecond
+	target, _ := find_quick_login_server("hn10")
+	fsm := new_quick_login_fsm(501, p, target, to, func(st quick_login_status) {
+		if st.DegradedReason == ql_degrade_focus_lost && st.Active && !st.Finished {
+			paused_seen.Store(true)
+		}
+	}, nil)
+	clk := attach_fake_clock(fsm)
+	clk.on_wait = func(_ time.Duration, _ time.Time) {
+		if paused_seen.Load() && fg_lost.Load() {
+			if pause_ticks.Add(1) >= 3 {
+				// 模拟用户切回登录器窗口
+				fg_lost.Store(false)
+			}
+		}
+	}
+	st := fsm.run(context.Background(), &quick_login_secret_bytes{account: []byte(test_fake_qq_account), password: []byte("GoodPwd123")})
+	if !paused_seen.Load() {
+		t.Fatal("失焦重试耗尽未进入可续跑暂停态")
+	}
+	if clicks_during_pause.Load() != 0 || types_during_pause.Load() != 0 {
+		t.Fatalf("暂停期间严禁点击或输入: clicks=%d types=%d", clicks_during_pause.Load(), types_during_pause.Load())
+	}
+	if !st.Success || st.Stage != ql_stage_done {
+		t.Fatalf("焦点回归后未自动清空重输并完成: %+v", st)
+	}
+	if submit_clicks.Load() != 1 {
+		t.Fatalf("登录应仅提交一次，实际=%d", submit_clicks.Load())
+	}
+	if p.clear_calls < 2 {
+		t.Fatalf("续跑时必须重新清空输入框，clear_calls=%d", p.clear_calls)
+	}
+}
+
+// Test_QuickLogin_r2_post_submit_focus_loss_resume_no_resubmit 覆盖返工 2 项 1：
+// 已提交登录后在大区页发生失焦暂停再回归 → 继续完成选大区，绝不再提交登录。
+func Test_QuickLogin_r2_post_submit_focus_loss_resume_no_resubmit(t *testing.T) {
+	var p *fake_quick_login_platform = new_fake_quick_login_platform()
+	pwd_box := quick_login_rect{x: 1043, y: 387, w: 201, h: 32}
+	var screen_mu sync.Mutex
+	screen := "credentials"
+	var fg_lost atomic.Bool
+	var server_lost_once atomic.Bool
+	var paused_seen atomic.Bool
+	var pause_ticks atomic.Int32
+	var submit_clicks atomic.Int32
+
+	p.on_focus_inspect = func(_ *fake_quick_login_platform) (bool, bool, string) {
+		if fg_lost.Load() {
+			return false, false, "other.exe"
+		}
+		return true, false, ""
+	}
+	p.ocr_handler = func(region quick_login_rect) (string, []quick_login_ocr_word, error) {
+		screen_mu.Lock()
+		cur := screen
+		screen_mu.Unlock()
+		if cur == "credentials" {
+			if region.x > 900 && region.h <= 60 {
+				if region.y >= 360 {
+					return "", nil, nil
+				}
+				return test_fake_qq_account, nil, nil
+			}
+			if region.x > 900 {
+				return "QQ帐号 QQ密码 进入游戏", []quick_login_ocr_word{
+					{text: "QQ帐号", rect: quick_login_rect{x: 1045, y: 300, w: 60, h: 18}},
+					{text: "QQ密码", rect: quick_login_rect{x: 1045, y: 365, w: 60, h: 18}},
+					{text: "进入游戏", rect: quick_login_rect{x: 1100, y: 585, w: 80, h: 30}},
+				}, nil
+			}
+		}
+		if cur == "server" {
+			if server_lost_once.CompareAndSwap(false, true) {
+				fg_lost.Store(true)
+			}
+			return "黑色玫瑰 确认选择 服务器列表", []quick_login_ocr_word{
+				{text: "黑色玫瑰", rect: quick_login_rect{x: 820, y: 500, w: 120, h: 36}},
+				{text: "确认选择", rect: quick_login_rect{x: 860, y: 635, w: 100, h: 32}},
+			}, nil
+		}
+		return "", nil, nil
+	}
+	p.on_type = func(_ context.Context, fp *fake_quick_login_platform, text []byte, is_secret bool) error {
+		if is_secret {
+			fp.mu.Lock()
+			paint_password_dots(&fp.frame, pwd_box, len(text))
+			fp.mu.Unlock()
+		}
+		return nil
+	}
+	p.on_click = func(fp *fake_quick_login_platform, x, y int) {
+		screen_mu.Lock()
+		cur := screen
+		screen_mu.Unlock()
+		if cur == "credentials" && x > 1050 && y >= 570 {
+			submit_clicks.Add(1)
+			screen_mu.Lock()
+			screen = "server"
+			screen_mu.Unlock()
+		} else if cur == "server" && x >= 850 && y >= 625 {
+			fp.mu.Lock()
+			fp.league_running = true
+			fp.mu.Unlock()
+		}
+	}
+
+	target, _ := find_quick_login_server("hn10")
+	fsm := new_quick_login_fsm(502, p, target, fast_test_timeouts(), func(st quick_login_status) {
+		if st.DegradedReason == ql_degrade_focus_lost && st.Active && !st.Finished {
+			paused_seen.Store(true)
+		}
+	}, nil)
+	clk := attach_fake_clock(fsm)
+	clk.on_wait = func(_ time.Duration, _ time.Time) {
+		if paused_seen.Load() && fg_lost.Load() {
+			if pause_ticks.Add(1) >= 2 {
+				fg_lost.Store(false)
+			}
+		}
+	}
+	st := fsm.run(context.Background(), &quick_login_secret_bytes{account: []byte(test_fake_qq_account), password: []byte("GoodPwd123")})
+	if !paused_seen.Load() || !st.Success || st.Stage != ql_stage_done {
+		t.Fatalf("已提交后大区页失焦回归未完成: paused=%v st=%+v", paused_seen.Load(), st)
+	}
+	if submit_clicks.Load() != 1 || p.password_type_cnt != 1 {
+		t.Fatalf("已提交后失焦回归严禁再次提交或重输密码: submit=%d pwd=%d", submit_clicks.Load(), p.password_type_cnt)
+	}
+}
+
+// Test_QuickLogin_r2_focus_pause_cancel_stops_immediately 覆盖返工 2 项 1：
+// 失焦暂停中取消立即停止且零输入。
+func Test_QuickLogin_r2_focus_pause_cancel_stops_immediately(t *testing.T) {
+	var p *fake_quick_login_platform = new_fake_quick_login_platform()
+	p.on_focus_inspect = func(_ *fake_quick_login_platform) (bool, bool, string) {
+		return false, false, "other.exe"
+	}
+	p.ocr_handler = func(region quick_login_rect) (string, []quick_login_ocr_word, error) {
+		if region.x > 900 {
+			return "QQ帐号 QQ密码 进入游戏", []quick_login_ocr_word{
+				{text: "QQ帐号", rect: quick_login_rect{x: 1045, y: 300, w: 60, h: 18}},
+				{text: "QQ密码", rect: quick_login_rect{x: 1045, y: 365, w: 60, h: 18}},
+				{text: "进入游戏", rect: quick_login_rect{x: 1100, y: 585, w: 80, h: 30}},
+			}, nil
+		}
+		return "", nil, nil
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var paused_seen atomic.Bool
+	target, _ := find_quick_login_server("hn10")
+	fsm := new_quick_login_fsm(503, p, target, fast_test_timeouts(), func(st quick_login_status) {
+		if st.DegradedReason == ql_degrade_focus_lost && st.Active && !st.Finished {
+			paused_seen.Store(true)
+			cancel()
+		}
+	}, nil)
+	attach_fake_clock(fsm)
+	st := fsm.run(ctx, &quick_login_secret_bytes{account: []byte(test_fake_qq_account), password: []byte("GoodPwd123")})
+	if !paused_seen.Load() || st.Stage != ql_stage_cancelled {
+		t.Fatalf("暂停中取消未立即停止: paused=%v st=%+v", paused_seen.Load(), st)
+	}
+	if len(p.clicks) != 0 || p.account_type_cnt != 0 || p.password_type_cnt != 0 {
+		t.Fatalf("暂停中取消应零点击零输入: clicks=%d acct=%d pwd=%d", len(p.clicks), p.account_type_cnt, p.password_type_cnt)
+	}
+}
+
+// Test_QuickLogin_r2_empty_pwd_box_with_bright_border_and_placeholder 覆盖返工 2 项 2、6：
+// 1. 密码空框带亮边框 + 中亮占位文字（luma>=105）→ 判空并正常继续完成；
+// 2. 残留 1 个圆点 → 判非空，清不掉则绝不键入、绝不提交。
+func Test_QuickLogin_r2_empty_pwd_box_with_bright_border_and_placeholder(t *testing.T) {
+	target, _ := find_quick_login_server("hn10")
+	pwd_box := quick_login_rect{x: 1043, y: 387, w: 201, h: 32}
+
+	t.Run("bright_border_and_placeholder_treated_as_empty", func(t *testing.T) {
+		var p *fake_quick_login_platform = new_fake_quick_login_platform()
+		var screen_mu sync.Mutex
+		screen := "credentials"
+		var pwd_typed atomic.Bool
+
+		// 1. 给密码框四边画 3px 亮金色边框
+		paint_rect_frame(&p.frame, quick_login_rect{x: pwd_box.x, y: pwd_box.y, w: pwd_box.w, h: 3}, 80, 190, 230)
+		paint_rect_frame(&p.frame, quick_login_rect{x: pwd_box.x, y: pwd_box.y + pwd_box.h - 3, w: pwd_box.w, h: 3}, 80, 190, 230)
+		paint_rect_frame(&p.frame, quick_login_rect{x: pwd_box.x, y: pwd_box.y, w: 3, h: pwd_box.h}, 80, 190, 230)
+		paint_rect_frame(&p.frame, quick_login_rect{x: pwd_box.x + pwd_box.w - 3, y: pwd_box.y, w: 3, h: pwd_box.h}, 80, 190, 230)
+		// 2. 在框内画一条中亮灰占位文字宽色块（luma=125 >= 105，模拟中亮占位提示字）
+		paint_rect_frame(&p.frame, quick_login_rect{x: pwd_box.x + 24, y: pwd_box.y + 12, w: 60, h: 8}, 125, 125, 125)
+
+		p.ocr_handler = func(region quick_login_rect) (string, []quick_login_ocr_word, error) {
+			screen_mu.Lock()
+			cur := screen
+			screen_mu.Unlock()
+			if cur == "credentials" {
+				if region.x > 900 && region.h <= 60 {
+					// 账号框已一致；密码框在未输入前返回占位文字
+					if region.y >= 370 {
+						if !pwd_typed.Load() {
+							return "请输入QQ密码", nil, nil
+						}
+						return "", nil, nil
+					}
+					return test_fake_qq_account, nil, nil
+				}
+				if region.x > 900 {
+					return "QQ帐号 QQ密码 进入游戏", []quick_login_ocr_word{
+						{text: "QQ帐号", rect: quick_login_rect{x: 1045, y: 300, w: 60, h: 18}},
+						{text: "QQ密码", rect: quick_login_rect{x: 1045, y: 365, w: 60, h: 18}},
+						{text: "进入游戏", rect: quick_login_rect{x: 1100, y: 585, w: 80, h: 30}},
+					}, nil
+				}
+			}
+			if cur == "server" {
+				return "黑色玫瑰 确认选择 服务器列表", []quick_login_ocr_word{
+					{text: "黑色玫瑰", rect: quick_login_rect{x: 820, y: 500, w: 120, h: 36}},
+					{text: "确认选择", rect: quick_login_rect{x: 860, y: 635, w: 100, h: 32}},
+				}, nil
+			}
+			return "", nil, nil
+		}
+		p.on_type = func(_ context.Context, fp *fake_quick_login_platform, text []byte, is_secret bool) error {
+			if is_secret {
+				pwd_typed.Store(true)
+				fp.mu.Lock()
+				// 真实输入后占位字消失，出现真实高亮密码圆点
+				paint_rect_frame(&fp.frame, pwd_box, 24, 20, 16)
+				paint_password_dots(&fp.frame, pwd_box, len(text))
+				fp.mu.Unlock()
+			}
+			return nil
+		}
+		p.on_click = func(fp *fake_quick_login_platform, x, y int) {
+			screen_mu.Lock()
+			cur := screen
+			screen_mu.Unlock()
+			if cur == "credentials" && x > 1050 && y >= 570 {
+				screen_mu.Lock()
+				screen = "server"
+				screen_mu.Unlock()
+			} else if cur == "server" && x >= 850 && y >= 625 {
+				fp.mu.Lock()
+				fp.league_running = true
+				fp.mu.Unlock()
+			}
+		}
+
+		fsm := new_quick_login_fsm(504, p, target, fast_test_timeouts(), nil, nil)
+		attach_fake_clock(fsm)
+		st := fsm.run(context.Background(), &quick_login_secret_bytes{account: []byte(test_fake_qq_account), password: []byte("GoodPwd123")})
+		if !st.Success || st.Stage != ql_stage_done {
+			t.Fatalf("带亮边框与占位文字的空密码框应判空并正常完成: %+v", st)
+		}
+	})
+
+	t.Run("single_residual_dot_is_non_empty", func(t *testing.T) {
+		var p *fake_quick_login_platform = new_fake_quick_login_platform()
+		paint_password_dots(&p.frame, pwd_box, 1)
+		var login_clicked atomic.Bool
+		p.ocr_handler = func(region quick_login_rect) (string, []quick_login_ocr_word, error) {
+			if region.x > 900 && region.h <= 60 {
+				if region.y >= 370 {
+					return "", nil, nil
+				}
+				return test_fake_qq_account, nil, nil
+			}
+			if region.x > 900 {
+				return "QQ帐号 QQ密码 进入游戏", []quick_login_ocr_word{
+					{text: "QQ帐号", rect: quick_login_rect{x: 1045, y: 300, w: 60, h: 18}},
+					{text: "QQ密码", rect: quick_login_rect{x: 1045, y: 365, w: 60, h: 18}},
+					{text: "进入游戏", rect: quick_login_rect{x: 1100, y: 585, w: 80, h: 30}},
+				}, nil
+			}
+			return "", nil, nil
+		}
+		p.on_click = func(_ *fake_quick_login_platform, x, y int) {
+			if x > 1050 && y >= 570 {
+				login_clicked.Store(true)
+			}
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		var saw_paused atomic.Bool
+		fsm := new_quick_login_fsm(505, p, target, fast_test_timeouts(), func(st quick_login_status) {
+			if st.Stage == ql_stage_paused_manual_pwd {
+				saw_paused.Store(true)
+				cancel()
+			}
+		}, nil)
+		attach_fake_clock(fsm)
+		_ = fsm.run(ctx, &quick_login_secret_bytes{account: []byte(test_fake_qq_account), password: []byte("GoodPwd123")})
+		if !saw_paused.Load() || p.password_type_cnt != 0 || login_clicked.Load() {
+			t.Fatalf("残留 1 个圆点必须判非空并中止: paused=%v pwd_cnt=%d login_clicked=%v", saw_paused.Load(), p.password_type_cnt, login_clicked.Load())
+		}
+	})
+}
+
+// Test_QuickLogin_r2_account_ocr_fail_and_pixel_non_empty_stops 覆盖返工 2 项 2、5：
+// 账号框 OCR 调用失败（非返回空）且像素非空 → 停下不输入不提交，诊断含 field=account 与 clear_failed=true。
+func Test_QuickLogin_r2_account_ocr_fail_and_pixel_non_empty_stops(t *testing.T) {
+	var p *fake_quick_login_platform = new_fake_quick_login_platform()
+	acct_box := quick_login_rect{x: 1043, y: 322, w: 179, h: 32}
+	// 在账号框内绘制残留亮像素（清不掉）
+	paint_password_dots(&p.frame, acct_box, 5)
+	var login_clicked atomic.Bool
+
+	p.ocr_handler = func(region quick_login_rect) (string, []quick_login_ocr_word, error) {
+		if region.x > 900 && region.h <= 60 {
+			// 账号框 OCR 调用失败，绝不得当作空
+			return "", nil, errors.New("ocr engine failed")
+		}
+		if region.x > 900 {
+			return "QQ帐号 QQ密码 进入游戏", []quick_login_ocr_word{
+				{text: "QQ帐号", rect: quick_login_rect{x: 1045, y: 300, w: 60, h: 18}},
+				{text: "QQ密码", rect: quick_login_rect{x: 1045, y: 365, w: 60, h: 18}},
+				{text: "进入游戏", rect: quick_login_rect{x: 1100, y: 585, w: 80, h: 30}},
+			}, nil
+		}
+		return "", nil, nil
+	}
+	p.on_click = func(_ *fake_quick_login_platform, x, y int) {
+		if x > 1050 && y >= 570 {
+			login_clicked.Store(true)
+		}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var diag_mu sync.Mutex
+	var diags []map[string]any
+	var saw_paused atomic.Bool
+	target, _ := find_quick_login_server("hn10")
+	fsm := new_quick_login_fsm(506, p, target, fast_test_timeouts(), func(st quick_login_status) {
+		if st.Stage == ql_stage_paused_manual_pwd {
+			saw_paused.Store(true)
+			cancel()
+		}
+	}, func(ev map[string]any) {
+		diag_mu.Lock()
+		diags = append(diags, ev)
+		diag_mu.Unlock()
+	})
+	attach_fake_clock(fsm)
+	_ = fsm.run(ctx, &quick_login_secret_bytes{account: []byte(test_fake_qq_account), password: []byte("GoodPwd123")})
+	if !saw_paused.Load() || p.account_type_cnt != 0 || p.password_type_cnt != 0 || login_clicked.Load() {
+		t.Fatalf("账号框 OCR 失败且像素非空应停下不输入不提交: paused=%v acct=%d pwd=%d login=%v", saw_paused.Load(), p.account_type_cnt, p.password_type_cnt, login_clicked.Load())
+	}
+	diag_mu.Lock()
+	raw_diag, _ := json.Marshal(diags)
+	diag_mu.Unlock()
+	if !strings.Contains(string(raw_diag), `"field":"account"`) || !strings.Contains(string(raw_diag), `"clear_failed":true`) {
+		t.Fatalf("账号框清空失败诊断缺少 field=account 或 clear_failed=true: %s", raw_diag)
+	}
+}
+
+// Test_QuickLogin_r2_dot_count_mismatch_never_submits 覆盖返工 2 项 2：
+// 密码圆点数可靠但不等于密码长度 → 所有方式均不通过，绝不提交登录。
+func Test_QuickLogin_r2_dot_count_mismatch_never_submits(t *testing.T) {
+	var p *fake_quick_login_platform = new_fake_quick_login_platform()
+	pwd_box := quick_login_rect{x: 1043, y: 387, w: 201, h: 32}
+	var login_clicked atomic.Bool
+
+	p.on_clear = func(fp *fake_quick_login_platform) error {
+		fp.mu.Lock()
+		paint_rect_frame(&fp.frame, pwd_box, 24, 20, 16)
+		fp.mu.Unlock()
+		return nil
+	}
+	p.ocr_handler = func(region quick_login_rect) (string, []quick_login_ocr_word, error) {
+		if region.x > 900 && region.h <= 60 {
+			if region.y >= 370 {
+				return "", nil, nil
+			}
+			return test_fake_qq_account, nil, nil
+		}
+		if region.x > 900 {
+			return "QQ帐号 QQ密码 进入游戏", []quick_login_ocr_word{
+				{text: "QQ帐号", rect: quick_login_rect{x: 1045, y: 300, w: 60, h: 18}},
+				{text: "QQ密码", rect: quick_login_rect{x: 1045, y: 365, w: 60, h: 18}},
+				{text: "进入游戏", rect: quick_login_rect{x: 1100, y: 585, w: 80, h: 30}},
+			}, nil
+		}
+		return "", nil, nil
+	}
+	p.on_type = func(_ context.Context, fp *fake_quick_login_platform, _ []byte, is_secret bool) error {
+		if is_secret {
+			fp.mu.Lock()
+			// 密码长 10，始终只画出 4 个清晰圆点
+			paint_password_dots(&fp.frame, pwd_box, 4)
+			fp.mu.Unlock()
+		}
+		return nil
+	}
+	p.on_click = func(_ *fake_quick_login_platform, x, y int) {
+		if x > 1050 && y >= 570 {
+			login_clicked.Store(true)
+		}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var saw_paused atomic.Bool
+	target, _ := find_quick_login_server("hn10")
+	fsm := new_quick_login_fsm(507, p, target, fast_test_timeouts(), func(st quick_login_status) {
+		if st.Stage == ql_stage_paused_manual_pwd {
+			saw_paused.Store(true)
+			cancel()
+		}
+	}, nil)
+	attach_fake_clock(fsm)
+	_ = fsm.run(ctx, &quick_login_secret_bytes{account: []byte(test_fake_qq_account), password: []byte("GoodPwd123")})
+	if !saw_paused.Load() || login_clicked.Load() {
+		t.Fatalf("圆点数不等于密码长度时绝不允许提交: paused=%v login_clicked=%v", saw_paused.Load(), login_clicked.Load())
+	}
 }

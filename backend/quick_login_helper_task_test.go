@@ -775,3 +775,104 @@ func Test_QuickLogin_t12_rework_no_fallback_after_start_and_abort_watchdog(t *te
 		}
 	})
 }
+
+// failing_write_after_ready_conn 模拟读完 ready 后、写入 start 报错的管道连接。
+type failing_write_after_ready_conn struct {
+	reader *strings.Reader
+}
+
+func (c *failing_write_after_ready_conn) Read(p []byte) (int, error) { return c.reader.Read(p) }
+func (c *failing_write_after_ready_conn) Write(_ []byte) (int, error) {
+	return 0, errors.New("broken pipe on start write")
+}
+func (c *failing_write_after_ready_conn) Close() error { return nil }
+
+// Test_QuickLogin_r2_done_immediate_close_and_send_start_no_fallback 覆盖返工 2 项 3、4：
+// 1. done 写出后父端立刻关闭管道，连续多轮均不触发 on_abort（消除 session_done 竞态）；
+// 2. send_start 写管道失败返回 no_fallback，绝不回退 runas。
+func Test_QuickLogin_r2_done_immediate_close_and_send_start_no_fallback(t *testing.T) {
+	target, _ := find_quick_login_server("hn10")
+	sid := "S-1-5-21-1000-2000-3000-1001"
+	exe := `C:\Users\tester\AppData\Local\Programs\Deep Legends\backend.exe`
+
+	t.Run("done_immediate_close_never_triggers_abort", func(t *testing.T) {
+		for round := 0; round < 10; round++ {
+			parent_conn, helper_conn := net.Pipe()
+			var abort_cnt atomic.Int32
+			done_ch := make(chan error, 1)
+			go func() {
+				done_ch <- run_quick_login_helper_session(context.Background(), helper_conn, func() quick_login_platform {
+					var p *fake_quick_login_platform = new_fake_quick_login_platform()
+					p.league_running = true
+					return p
+				}, func() { abort_cnt.Add(1) })
+			}()
+
+			br := bufio.NewReader(parent_conn)
+			_, _ = read_quick_login_pipe_msg(br)
+			pw := new_quick_login_pipe_writer(parent_conn)
+			_ = pw.write_msg(&quick_login_pipe_message{
+				Type:           ql_pipe_msg_start,
+				RunID:          uint64(700 + round),
+				TargetServerID: target.ID,
+				Account:        []byte(test_fake_qq_account),
+				Password:       []byte(test_fake_qq_password),
+				Timeouts:       encode_helper_timeouts(fast_test_timeouts()),
+			})
+			// 读到 done 立刻关闭父端管道
+			for {
+				m, rerr := read_quick_login_pipe_msg(br)
+				if rerr != nil {
+					break
+				}
+				if m.Type == ql_pipe_msg_done {
+					_ = parent_conn.Close()
+					break
+				}
+			}
+			wait_channel_signal(t, done_ch, "助手应正常退出")
+			if abort_cnt.Load() != 0 {
+				t.Fatalf("第 %d 轮 done 写出后父端立刻关管误触发 abort: %d", round, abort_cnt.Load())
+			}
+		}
+	})
+
+	t.Run("send_start_write_error_never_falls_back_to_runas", func(t *testing.T) {
+		backend := new_fake_quick_login_task_backend(sid, exe, `C:\Program Files`)
+		var runas_called atomic.Int32
+		mode, cancelled, _, err := run_helper_with_task_fallback(
+			context.Background(),
+			backend,
+			func(ctx context.Context, _ string) (quick_login_status, error) {
+				conn := &failing_write_after_ready_conn{
+					reader: strings.NewReader(`{"type":"ready"}` + "\n"),
+				}
+				st, _, sess_err := run_quick_login_parent_session(
+					ctx,
+					conn,
+					750,
+					target,
+					&quick_login_secret_bytes{account: []byte(test_fake_qq_account), password: []byte(test_fake_qq_password)},
+					fast_test_timeouts(),
+					nil,
+					nil,
+					ql_helper_launch_task,
+				)
+				return st, sess_err
+			},
+			func(_ context.Context) (bool, quick_login_status, error) {
+				runas_called.Add(1)
+				return false, quick_login_status{Stage: ql_stage_done, Finished: true, Success: true}, nil
+			},
+		)
+		if err == nil {
+			t.Fatal("send_start 写失败应返回错误")
+		}
+		if runas_called.Load() != 0 {
+			t.Fatalf("send_start 写失败严禁回退 runas，实际 runas_called=%d", runas_called.Load())
+		}
+		if cancelled || mode != ql_helper_launch_task {
+			t.Fatalf("结果状态异常: mode=%q cancelled=%v", mode, cancelled)
+		}
+	})
+}

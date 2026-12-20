@@ -131,6 +131,9 @@ func make_full_login_fake_platform(elevated bool) *fake_quick_login_platform {
 			}
 		case 2:
 			if region.x > 800 && region.h <= 60 {
+				if region.y >= 360 {
+					return "", nil, nil
+				}
 				p.mu.Lock()
 				acct := p.typed_account
 				p.mu.Unlock()
