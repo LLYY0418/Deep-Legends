@@ -332,19 +332,26 @@ func mayhemInspectClientHWND(hwnd uintptr, expectedPID uint32, expectedPIDs map[
 }
 
 // mayhemBuildClientWindow 复用已查得的状态快照与物理客户区矩形构造 MayhemClientWindow，避免重复查询 GetClientRect。
-func mayhemBuildClientWindow(hwnd uintptr, state mayhemClientWindowCacheState, phys MayhemWindowRect) MayhemClientWindow {
+// 前台归属仅做 O(1) Win32 句柄与 PID 比对，不枚举进程快照；本软件叠加窗本就不可激活，非客户端前台统一按「其他」处理（主窗口在前台立即撤下）。
+func mayhemBuildClientWindow(hwnd uintptr, clientPID uint32, clientPIDs map[uint32]bool, state mayhemClientWindowCacheState, phys MayhemWindowRect) MayhemClientWindow {
 	fg, _, _ := mayhemGetFG.Call()
+	var fgPID uint32
+	if fg != 0 && fg != hwnd {
+		fgPID = mayhemWindowPID(fg)
+	}
+	foreground, fgOwner := classifyMayhemClientForegroundOwner(hwnd, fg, clientPID, fgPID, clientPIDs, false)
 	monRect, rawDPI, _ := mayhemQueryMonitorInfo(hwnd)
 	dpi, scale := normalizeMayhemDPI(rawDPI)
 
 	result := MayhemClientWindow{
-		Found:       true,
-		Visible:     state.Visible,
-		Minimized:   state.Minimized,
-		Foreground:  fg == hwnd,
-		DPI:         dpi,
-		ScaleFactor: scale,
-		MonitorRect: monRect,
+		Found:           true,
+		Visible:         state.Visible,
+		Minimized:       state.Minimized,
+		Foreground:      foreground,
+		ForegroundOwner: fgOwner,
+		DPI:             dpi,
+		ScaleFactor:     scale,
+		MonitorRect:     monRect,
 	}
 	if !state.Minimized && state.HasClientArea {
 		dip, dipScale := ScaleMayhemRectToDIPOnMonitor(phys, monRect, dpi)
@@ -358,15 +365,17 @@ func mayhemBuildClientWindow(hwnd uintptr, state mayhemClientWindowCacheState, p
 func nativeProbeLeagueClientWindow() (MayhemClientWindow, bool) {
 	var result MayhemClientWindow
 	found := false
+	var locatedPIDs map[uint32]bool
 
-	_, _, _, ok := mayhemClientHWNDCache.resolve(
+	resolvedHWND, _, fromCache, ok := mayhemClientHWNDCache.resolve(
 		func(cachedHWND uintptr, cachedPID uint32) (mayhemClientWindowCacheState, bool) {
 			var state mayhemClientWindowCacheState
+			cachedPIDs := mayhemClientHWNDCache.snapshotClientPIDs()
 			withPerMonitorDPIContext(func() {
 				var phys MayhemWindowRect
 				_, state, phys = mayhemInspectClientHWND(cachedHWND, cachedPID, nil)
 				if !shouldInvalidateMayhemClientHWNDCache(state) {
-					result = mayhemBuildClientWindow(cachedHWND, state, phys)
+					result = mayhemBuildClientWindow(cachedHWND, cachedPID, cachedPIDs, state, phys)
 					found = true
 				}
 			})
@@ -392,7 +401,8 @@ func nativeProbeLeagueClientWindow() (MayhemClientWindow, bool) {
 					return
 				}
 				locatedHWND = hwnd
-				result = mayhemBuildClientWindow(hwnd, state, phys)
+				locatedPIDs = pids
+				result = mayhemBuildClientWindow(hwnd, locatedPID, pids, state, phys)
 				found = true
 				located = true
 			})
@@ -401,6 +411,9 @@ func nativeProbeLeagueClientWindow() (MayhemClientWindow, bool) {
 	)
 	if !ok || !found {
 		return MayhemClientWindow{}, false
+	}
+	if !fromCache && resolvedHWND != 0 && len(locatedPIDs) > 0 {
+		mayhemClientHWNDCache.setClientPIDsIfMatch(resolvedHWND, locatedPIDs)
 	}
 	return result, true
 }

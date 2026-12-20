@@ -29,13 +29,14 @@ const (
 
 	mayhemOverlayDefaultMaxSubscribers    = 4
 	mayhemOverlayDefaultHeartbeatInterval = 20 * time.Second
-	// R326 T22（D9）：保留 150ms 定时轮询 + Windows 侧经严格校验的 HWND 缓存，不改用 Win32 SetWinEventHook 事件钩子。
-	// 原因：缺少 Windows 真机环境验证事件钩子的消息泵生命周期、最小化/还原边界与反作弊风险，改动风险过高。
-	// 延迟预期：窗口移动、缩放、最小化或还原的探测延迟在 0–150ms（平均约 75ms）；缓存命中时走单句柄 O(1) 只读查询。
-	mayhemOverlayDefaultPollInterval       = 150 * time.Millisecond
-	mayhemOverlayDefaultRetryInterval      = time.Second
-	mayhemOverlayDefaultRetryMaxAttempts   = 30
-	mayhemOverlayDefaultForegroundGrace    = 1500 * time.Millisecond
+	// R331 T14：已显示浮层时采用约 50ms 高频轮询以同步跟随客户端前台消失，未显示时维持 150ms 省资源；
+	// 配合 Windows 侧经校验的 HWND/PID 缓存，缓存命中时仅做 O(1) 只读查询，不枚举进程快照。
+	mayhemOverlayDefaultPollInterval        = 150 * time.Millisecond
+	mayhemOverlayDefaultVisiblePollInterval = 50 * time.Millisecond
+	mayhemOverlayDefaultRetryInterval       = time.Second
+	mayhemOverlayDefaultRetryMaxAttempts    = 30
+	// R331 T14：仅前台句柄为空（切换瞬间）时短暂保留最多 200ms；前台切至其他窗口或最小化/不可见时当次探测立即撤下。
+	mayhemOverlayDefaultForegroundGrace    = 200 * time.Millisecond
 	mayhemOverlayDefaultDiagThrottleWindow = 5 * time.Second
 	mayhemOverlayMaxTrackedApps            = 64
 	mayhemOverlayMaxBenchItems             = 10
@@ -368,17 +369,20 @@ func marshalMayhemOverlayHideWithForce(target string, destroy, forceNativeHide b
 
 // mayhemChampOverlayWindowFlags 记录窗口探测标记，供选人浮层诊断事件使用。
 type mayhemChampOverlayWindowFlags struct {
-	OK          bool
-	Found       bool
-	Visible     bool
-	Minimized   bool
-	Foreground  bool
-	RectValid   bool
-	AspectValid bool
+	OK                     bool
+	Found                  bool
+	Visible                bool
+	Minimized              bool
+	Foreground             bool
+	ForegroundOwner        string
+	RectValid              bool
+	AspectValid            bool
+	HideReason             string
+	ForegroundLossToHideMs *int64
 }
 
 func (f mayhemChampOverlayWindowFlags) toMap() map[string]any {
-	return map[string]any{
+	m := map[string]any{
 		"ok":           f.OK,
 		"found":        f.Found,
 		"visible":      f.Visible,
@@ -387,6 +391,16 @@ func (f mayhemChampOverlayWindowFlags) toMap() map[string]any {
 		"rect_valid":   f.RectValid,
 		"aspect_valid": f.AspectValid,
 	}
+	if f.ForegroundOwner != "" {
+		m["foreground_owner"] = f.ForegroundOwner
+	}
+	if f.HideReason != "" {
+		m["hide_reason"] = f.HideReason
+	}
+	if f.ForegroundLossToHideMs != nil {
+		m["foreground_loss_to_hide_ms"] = *f.ForegroundLossToHideMs
+	}
+	return m
 }
 
 // mayhemChampDiagThrottle 对连续相同 reason 的选人浮层诊断事件做时间窗口节流并累计 repeat_count。
@@ -436,13 +450,14 @@ type mayhemOverlayChampCache struct {
 
 // mayhemOverlayHub 按 *app 维护叠加窗 SSE 订阅者、选人态聚合缓存、客户端窗口轮询与事件桥接。
 type mayhemOverlayHub struct {
-	mu                sync.Mutex
-	app               *app
-	subscribers       map[*mayhemOverlaySubscriber]struct{}
-	maxSubscribers    int
-	heartbeatInterval time.Duration
-	pollInterval      time.Duration
-	inGameOverlayEmit bool
+	mu                  sync.Mutex
+	app                 *app
+	subscribers         map[*mayhemOverlaySubscriber]struct{}
+	maxSubscribers      int
+	heartbeatInterval   time.Duration
+	pollInterval        time.Duration
+	visiblePollInterval time.Duration
+	inGameOverlayEmit   bool
 
 	// 可注入依赖，默认指向真实平台探测与 W2 数据接口，便于跨平台单测覆盖全部路径。
 	probeClientWindow func() (MayhemClientWindow, bool)
@@ -456,6 +471,7 @@ type mayhemOverlayHub struct {
 	bridgeDone              chan struct{}
 	pollCancel              context.CancelFunc
 	pollDone                chan struct{}
+	pollWake                chan struct{}
 	evalSeq                 uint64
 	evalCancel              context.CancelFunc
 	evalDone                chan struct{}
@@ -2068,6 +2084,7 @@ func (h *mayhemOverlayHub) hideAndStopChampSelect(destroy bool, forceBroadcast b
 	h.mu.Lock()
 	pollCancel, pollDone := h.pollCancel, h.pollDone
 	h.pollCancel, h.pollDone = nil, nil
+	h.pollWake = nil
 	if destroy {
 		h.evalSeq++
 		h.cache.dataLoadingSeq = 0
@@ -2079,10 +2096,23 @@ func (h *mayhemOverlayHub) hideAndStopChampSelect(destroy bool, forceBroadcast b
 	hadOverlay := forceBroadcast || h.cache.activeVisible || len(h.cache.lastChampFrame) > 0
 	h.cache.activeVisible = false
 	h.cache.lastChampLoading = false
+	h.cache.foregroundLostAt = time.Time{}
+	var hideFrame []byte
 	if destroy {
 		h.cache.lastChampFrame = nil
 	} else if hadOverlay {
-		h.cache.lastChampFrame = marshalMayhemOverlayHide(mayhemOverlayTargetChampSelect, false)
+		hideFrame = marshalMayhemOverlayHide(mayhemOverlayTargetChampSelect, false)
+		h.cache.lastChampFrame = hideFrame
+	}
+	// 先在锁内立即向所有订阅者入队 hide 帧，再停止轮询协程，确保阶段离开选人时零等待立即撤下。
+	if hadOverlay {
+		for sub := range h.subscribers {
+			if destroy {
+				sub.enqueue(mayhemOverlayTargetChampSelect, true, nil)
+			} else {
+				sub.enqueue(mayhemOverlayTargetChampSelect, false, hideFrame)
+			}
+		}
 	}
 	h.mu.Unlock()
 
@@ -2092,8 +2122,43 @@ func (h *mayhemOverlayHub) hideAndStopChampSelect(destroy bool, forceBroadcast b
 	if pollDone != nil {
 		<-pollDone
 	}
-	if hadOverlay {
-		h.broadcastHide(mayhemOverlayTargetChampSelect, destroy)
+}
+
+// currentWindowPollIntervalLocked 根据浮层当前是否已显示返回对应的轮询间隔（已显示约 50ms，未显示维持 150ms）。
+func (h *mayhemOverlayHub) currentWindowPollIntervalLocked() time.Duration {
+	idleInterval := h.pollInterval
+	if idleInterval <= 0 {
+		idleInterval = mayhemOverlayDefaultPollInterval
+	}
+	if !h.cache.activeVisible {
+		return idleInterval
+	}
+	visibleInterval := h.visiblePollInterval
+	if visibleInterval <= 0 {
+		visibleInterval = mayhemOverlayDefaultVisiblePollInterval
+		// 若单测将 pollInterval 设得比默认 50ms 更短且未单独设 visiblePollInterval，可见时沿用更短间隔不减速。
+		if idleInterval < visibleInterval {
+			return idleInterval
+		}
+	}
+	return visibleInterval
+}
+
+func (h *mayhemOverlayHub) currentWindowPollInterval() time.Duration {
+	h.mu.Lock()
+	d := h.currentWindowPollIntervalLocked()
+	h.mu.Unlock()
+	return d
+}
+
+// notifyWindowPollerLocked 在浮层显隐状态变化时非阻塞唤醒轮询协程，立即切换 50ms/150ms 轮询间隔。
+func (h *mayhemOverlayHub) notifyWindowPollerLocked() {
+	if h.pollWake == nil {
+		return
+	}
+	select {
+	case h.pollWake <- struct{}{}:
+	default:
 	}
 }
 
@@ -2103,14 +2168,13 @@ func (h *mayhemOverlayHub) ensureWindowPoller() {
 		h.mu.Unlock()
 		return
 	}
-	interval := h.pollInterval
-	if interval <= 0 {
-		interval = mayhemOverlayDefaultPollInterval
-	}
+	initialInterval := h.currentWindowPollIntervalLocked()
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
+	wake := make(chan struct{}, 1)
 	h.pollCancel = cancel
 	h.pollDone = done
+	h.pollWake = wake
 	h.mu.Unlock()
 
 	go func() {
@@ -2121,19 +2185,30 @@ func (h *mayhemOverlayHub) ensureWindowPoller() {
 			if h.pollDone == done {
 				h.pollCancel = nil
 				h.pollDone = nil
+				h.pollWake = nil
 			}
 			h.mu.Unlock()
 			close(done)
 		}()
-		ticker := time.NewTicker(interval)
+		curInterval := initialInterval
+		ticker := time.NewTicker(curInterval)
 		defer ticker.Stop()
 		for {
 			select {
 			case <-ctx.Done():
 				return
+			case <-wake:
+				if next := h.currentWindowPollInterval(); next != curInterval {
+					ticker.Reset(next)
+					curInterval = next
+				}
 			case <-ticker.C:
 				if !h.pollWindowTick() {
 					return
+				}
+				if next := h.currentWindowPollInterval(); next != curInterval {
+					ticker.Reset(next)
+					curInterval = next
 				}
 			}
 		}
@@ -2495,6 +2570,26 @@ func (h *mayhemOverlayHub) pollWindowTick() bool {
 	return true
 }
 
+// classifyMayhemChampHideReason 将窗口不可用原因归类为稳定诊断标签。
+func classifyMayhemChampHideReason(ok bool, win MayhemClientWindow, rectValid, aspectValid bool, fgOwner string) string {
+	switch {
+	case !ok || !win.Found:
+		return "not_found"
+	case win.Minimized:
+		return "minimized"
+	case !win.Visible:
+		return "invisible"
+	case !rectValid:
+		return "rect_invalid"
+	case !aspectValid:
+		return "aspect_invalid"
+	case fgOwner == MayhemForegroundOwnerNone:
+		return "foreground_none_timeout"
+	default:
+		return "foreground_other"
+	}
+}
+
 func (h *mayhemOverlayHub) publishChampSelectWithWindowProbe(seq uint64) {
 	h.mu.Lock()
 	if len(h.subscribers) == 0 || !h.inChampSelect || !h.cache.hasLite || !h.cache.flowConfirmed || h.evalSeq != seq {
@@ -2535,6 +2630,7 @@ func (h *mayhemOverlayHub) publishChampSelectWithWindowProbe(seq uint64) {
 		h.cache.dataLoadingSeq = 0
 		h.cache.lastChampLoading = false
 		h.cache.lastChampFrame = nil
+		h.notifyWindowPollerLocked()
 		h.mu.Unlock()
 		if needBroadcast {
 			h.broadcastHide(mayhemOverlayTargetChampSelect, true)
@@ -2548,17 +2644,20 @@ func (h *mayhemOverlayHub) publishChampSelectWithWindowProbe(seq uint64) {
 	win, ok := probeFn()
 	rectValid := win.ClientRect.Valid()
 	aspectValid := rectValid && MayhemClientWindowAspectValid(win.ClientRect)
+	fgOwner := normalizeMayhemClientForegroundOwner(win)
+	fgUsable := isMayhemClientForegroundUsable(win)
 	winFlags := mayhemChampOverlayWindowFlags{
-		OK:          ok,
-		Found:       win.Found,
-		Visible:     win.Visible,
-		Minimized:   win.Minimized,
-		Foreground:  win.Foreground,
-		RectValid:   rectValid,
-		AspectValid: aspectValid,
+		OK:              ok,
+		Found:           win.Found,
+		Visible:         win.Visible,
+		Minimized:       win.Minimized,
+		Foreground:      fgUsable,
+		ForegroundOwner: fgOwner,
+		RectValid:       rectValid,
+		AspectValid:     aspectValid,
 	}
 	baseUsable := ok && win.Found && win.Visible && !win.Minimized && rectValid && aspectValid
-	windowUsable := baseUsable && win.Foreground
+	windowUsable := baseUsable && fgUsable
 	if !windowUsable {
 		h.mu.Lock()
 		// 与 windowUsable==true 分支保持对称守卫：忽略末连接断开、旧 evalSeq 或已被更新探测超越的滞后结果。
@@ -2567,28 +2666,33 @@ func (h *mayhemOverlayHub) publishChampSelectWithWindowProbe(seq uint64) {
 			return
 		}
 		queueID := h.cache.flowSession.GameData.Queue.ID
-		// 仅 Foreground 短暂丢失（其他窗口条件仍有效）且浮层处于已显示状态时，在去抖窗口内保留浮层不撤下。
-		if baseUsable && !win.Foreground && h.cache.activeVisible {
+		now := time.Now()
+		if h.nowFn != nil {
+			now = h.nowFn()
+		}
+		// R331 T14：仅前台句柄为空（切换瞬间）且窗口基础状态有效、浮层已显示时短暂保留（默认最多 200ms）；
+		// 保留期间不发 hide 也不刷 decision 日志；客户端最小化/不可见/关闭或前台切至「其他」当次探测立即撤下。
+		if baseUsable && fgOwner == MayhemForegroundOwnerNone && h.cache.activeVisible {
 			grace := h.foregroundGrace
 			if grace <= 0 {
 				grace = mayhemOverlayDefaultForegroundGrace
-			}
-			now := time.Now()
-			if h.nowFn != nil {
-				now = h.nowFn()
 			}
 			if h.cache.foregroundLostAt.IsZero() {
 				h.cache.foregroundLostAt = now
 			}
 			if now.Sub(h.cache.foregroundLostAt) < grace {
 				h.mu.Unlock()
-				h.recordChampSelectDecision("window_unusable", lite.GameID, queueID, &winFlags)
 				return
 			}
-		} else if !baseUsable {
-			h.cache.foregroundLostAt = time.Time{}
 		}
 		wasVisible := h.cache.activeVisible
+		var lossToHideMs int64
+		if wasVisible && !h.cache.foregroundLostAt.IsZero() {
+			if elapsed := now.Sub(h.cache.foregroundLostAt).Milliseconds(); elapsed > 0 {
+				lossToHideMs = elapsed
+			}
+		}
+		h.cache.foregroundLostAt = time.Time{}
 		h.cache.activeVisible = false
 		h.cache.lastChampLoading = false
 		hideFrame := marshalMayhemOverlayHide(mayhemOverlayTargetChampSelect, false)
@@ -2597,6 +2701,10 @@ func (h *mayhemOverlayHub) publishChampSelectWithWindowProbe(seq uint64) {
 			h.cache.lastChampFrame = hideFrame
 		}
 		if wasVisible {
+			winFlags.HideReason = classifyMayhemChampHideReason(ok, win, rectValid, aspectValid, fgOwner)
+			ms := lossToHideMs
+			winFlags.ForegroundLossToHideMs = &ms
+			h.notifyWindowPollerLocked()
 			for sub := range h.subscribers {
 				sub.enqueue(mayhemOverlayTargetChampSelect, false, hideFrame)
 			}
@@ -2634,9 +2742,13 @@ func (h *mayhemOverlayHub) publishChampSelectWithWindowProbe(seq uint64) {
 		return
 	}
 	queueID := h.cache.flowSession.GameData.Queue.ID
+	wasVisible := h.cache.activeVisible
 	h.cache.activeVisible = true
 	h.cache.lastChampLoading = loading
 	h.cache.lastChampFrame = raw
+	if !wasVisible {
+		h.notifyWindowPollerLocked()
+	}
 	// 缓存与订阅队列按同一顺序更新，避免较慢的可见帧覆盖更新的隐藏帧。
 	for sub := range h.subscribers {
 		sub.enqueue(mayhemOverlayTargetChampSelect, false, raw)
@@ -3132,7 +3244,7 @@ func buildMayhemOverlayChampSelectMessage(
 		Visible:          true,
 		ClientRect:       clientRect,
 		DPIScale:         dpiScale,
-		Foreground:       win.Foreground && !win.Minimized && win.Visible,
+		Foreground:       isMayhemClientForegroundUsable(win) && !win.Minimized && win.Visible,
 		Settings:         settings,
 		SelfChampionID:   selfID,
 		SelfChampionName: mayhemOverlayChampionName(selfID, ""),

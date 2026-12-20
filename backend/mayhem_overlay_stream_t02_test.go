@@ -359,9 +359,9 @@ func TestT02GameIDMismatchRetriesInsteadOfLeaving(t *testing.T) {
 	}
 }
 
-// TestT02ForegroundJitterDoesNotHideOverlay 验证前台短暂抖动去抖：
-// 已显示状态下 Foreground 丢失 < foregroundGrace 时不撤下浮层；恢复前台后继续正常显示；
-// 持续丢失 >= foregroundGrace 后才撤下；最小化则立即撤下。
+// TestT02ForegroundJitterDoesNotHideOverlay 验证窗口切换瞬间去抖新语义（R331 T14）：
+// 已显示状态下仅前台句柄为空（none）持续 < 200ms 时保留浮层不闪；恢复客户端前台后重置计时器；
+// 句柄为空持续 >= 200ms 撤下；前台切至「其他」（含本软件主窗口）或最小化则当次探测立即撤下。
 func TestT02ForegroundJitterDoesNotHideOverlay(t *testing.T) {
 	a := r175App(t)
 	hub := a.mayhemOverlayHub()
@@ -376,12 +376,13 @@ func TestT02ForegroundJitterDoesNotHideOverlay(t *testing.T) {
 
 	var winMu sync.Mutex
 	curWin := MayhemClientWindow{
-		Found:       true,
-		Visible:     true,
-		Minimized:   false,
-		Foreground:  true,
-		ScaleFactor: 1.0,
-		ClientRect:  MayhemWindowRect{X: 100, Y: 100, W: 1600, H: 900},
+		Found:           true,
+		Visible:         true,
+		Minimized:       false,
+		Foreground:      true,
+		ForegroundOwner: MayhemForegroundOwnerClient,
+		ScaleFactor:     1.0,
+		ClientRect:      MayhemWindowRect{X: 100, Y: 100, W: 1600, H: 900},
 	}
 
 	sub := newMayhemOverlaySubscriber()
@@ -390,7 +391,6 @@ func TestT02ForegroundJitterDoesNotHideOverlay(t *testing.T) {
 	hub.subscribers[sub] = struct{}{}
 	hub.inChampSelect = true
 	hub.evalSeq = 1
-	hub.foregroundGrace = 1500 * time.Millisecond
 	hub.nowFn = func() time.Time {
 		nowMu.Lock()
 		defer nowMu.Unlock()
@@ -414,47 +414,69 @@ func TestT02ForegroundJitterDoesNotHideOverlay(t *testing.T) {
 		t.Fatalf("expected initial champ-select frame, got %d frames", len(frames))
 	}
 
-	// 2. 前台短暂丢失 500ms / 1200ms（< 1500ms）→ 保留浮层，不发 hide
+	// 2. 前台句柄为空（切换瞬间）持续 80ms / 160ms（< 200ms）→ 保留浮层，不发 hide
 	winMu.Lock()
 	curWin.Foreground = false
+	curWin.ForegroundOwner = MayhemForegroundOwnerNone
 	winMu.Unlock()
 	hub.publishChampSelectWithWindowProbe(1)
-	advance(500 * time.Millisecond)
+	advance(80 * time.Millisecond)
 	hub.publishChampSelectWithWindowProbe(1)
-	advance(700 * time.Millisecond)
+	advance(80 * time.Millisecond)
 	hub.publishChampSelectWithWindowProbe(1)
 	if got := sub.drain(); len(got) != 0 {
-		t.Fatalf("short foreground jitter (<1500ms) must not emit hide, got %s", string(got[0]))
+		t.Fatalf("short null-foreground jitter (<200ms) must not emit hide, got %s", string(got[0]))
 	}
 
-	// 3. 前台恢复 → 重置计时器，再次短抖 1000ms 仍不撤下
+	// 3. 前台恢复 → 重置计时器，再次句柄为空 120ms 仍不撤下
 	winMu.Lock()
 	curWin.Foreground = true
+	curWin.ForegroundOwner = MayhemForegroundOwnerClient
 	winMu.Unlock()
-	advance(100 * time.Millisecond)
+	advance(50 * time.Millisecond)
 	hub.publishChampSelectWithWindowProbe(1)
 
 	winMu.Lock()
 	curWin.Foreground = false
+	curWin.ForegroundOwner = MayhemForegroundOwnerNone
 	winMu.Unlock()
 	hub.publishChampSelectWithWindowProbe(1)
-	advance(1000 * time.Millisecond)
+	advance(120 * time.Millisecond)
 	hub.publishChampSelectWithWindowProbe(1)
 	if got := sub.drain(); len(got) != 0 {
-		t.Fatalf("second short foreground jitter after recovery must not emit hide, got %s", string(got[0]))
+		t.Fatalf("second short null-foreground jitter after recovery must not emit hide, got %s", string(got[0]))
 	}
 
-	// 4. 前台持续丢失达到 >= 1500ms → 撤下浮层（hide destroy=false）
-	advance(600 * time.Millisecond)
+	// 4. 句柄为空持续达到 >= 200ms → 撤下浮层（hide destroy=false）
+	advance(100 * time.Millisecond)
 	hub.publishChampSelectWithWindowProbe(1)
 	gotHide := sub.drain()
 	if len(gotHide) != 1 || !strings.Contains(string(gotHide[0]), `"type":"hide"`) || strings.Contains(string(gotHide[0]), `"destroy":true`) {
-		t.Fatalf("expected soft hide after >=1500ms foreground loss, got %v", gotHide)
+		t.Fatalf("expected soft hide after >=200ms null-foreground loss, got %v", gotHide)
 	}
 
-	// 5. 恢复前台再显示，随后最小化 → 立即撤下（不受前台去抖保护）
+	// 5. 恢复前台再显示，随后切到「其他」窗口 → 当次探测立即撤下（不受 200ms 保护）
 	winMu.Lock()
 	curWin.Foreground = true
+	curWin.ForegroundOwner = MayhemForegroundOwnerClient
+	winMu.Unlock()
+	hub.publishChampSelectWithWindowProbe(1)
+	_ = sub.drain()
+
+	winMu.Lock()
+	curWin.Foreground = false
+	curWin.ForegroundOwner = MayhemForegroundOwnerOther
+	winMu.Unlock()
+	hub.publishChampSelectWithWindowProbe(1)
+	gotOtherHide := sub.drain()
+	if len(gotOtherHide) != 1 || !strings.Contains(string(gotOtherHide[0]), `"type":"hide"`) || strings.Contains(string(gotOtherHide[0]), `"destroy":true`) {
+		t.Fatalf("foreground other window must hide immediately on same probe, got %v", gotOtherHide)
+	}
+
+	// 6. 恢复前台再显示，随后最小化 → 立即撤下
+	winMu.Lock()
+	curWin.Foreground = true
+	curWin.ForegroundOwner = MayhemForegroundOwnerClient
 	winMu.Unlock()
 	hub.publishChampSelectWithWindowProbe(1)
 	_ = sub.drain()
@@ -462,6 +484,7 @@ func TestT02ForegroundJitterDoesNotHideOverlay(t *testing.T) {
 	winMu.Lock()
 	curWin.Minimized = true
 	curWin.Foreground = false
+	curWin.ForegroundOwner = MayhemForegroundOwnerNone
 	winMu.Unlock()
 	hub.publishChampSelectWithWindowProbe(1)
 	gotMinHide := sub.drain()
