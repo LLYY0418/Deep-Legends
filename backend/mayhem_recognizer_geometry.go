@@ -212,7 +212,7 @@ func DefaultMayhemGeometryTable() MayhemGeometryTable {
 			DarkLowLeftX1:    0.22,
 			DarkLowRightX0:   0.78,
 			DarkLowRightX1:   0.92,
-			DarkLowY0:        0.490,
+			DarkLowY0:        0.510,
 			DarkLowY1:        0.555,
 			IconX0:           0.2556,
 			IconX1:           0.7444,
@@ -312,7 +312,7 @@ func ComputeMayhemLayout(gameRect MayhemRecognizerRect, cardCount int, dpiScale 
 		sub.DarkLowLeftX1 = 0.22
 		sub.DarkLowRightX0 = 0.78
 		sub.DarkLowRightX1 = 0.92
-		sub.DarkLowY0 = 0.490
+		sub.DarkLowY0 = 0.510
 		sub.DarkLowY1 = 0.555
 	}
 

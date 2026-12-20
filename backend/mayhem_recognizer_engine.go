@@ -3,7 +3,6 @@ package main
 import (
 	"image"
 	"math"
-	"slices"
 	"sync"
 	"time"
 )
@@ -1843,9 +1842,13 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 			if e.allBlockedHidden {
 				// R331 T13：整面被挡期间已隐藏叠加层，若面板在遮挡下关闭：
 				// - 已展示过：挂起原已识别槽位（未被遮挡帧覆盖），不重复发 disappear；
-				// - 未展示过：不覆盖挂起快照、不推进轮次，直接归零当前轮临时态。
+				// - 未展示过且保留了入场前挂起快照：无损恢复挂起快照与轮次，避免丢快照或永久虚增轮次。
 				if e.appearEmitted {
 					e.suspendActiveRound()
+				} else if e.pendingPreSuspendedValid {
+					e.suspended = e.pendingPreSuspended
+					e.completedRounds = e.pendingPreCompleted
+					e.currentRound = e.pendingPreCurrent
 				}
 				e.resetRoundOnly()
 				return
@@ -3742,15 +3745,15 @@ func (e *MayhemRecognizerEngine) recordAdvancedFromSuspendedRound(prev mayhemSus
 	if len(ids) != prev.cardCount {
 		return
 	}
-	slices.Sort(ids)
+	// R331 T13 返工：按槽位顺序保存，避免无序集合把「新一轮跨槽位出现旧卡」或重复 ID 误判为同轮回退。
 	e.advancedFromSuspendedValid = true
 	e.advancedFromSuspendedRound = prev.round
 	e.advancedFromSuspendedCardCount = prev.cardCount
 	e.advancedFromSuspendedIDs = ids
 }
 
-// maybeRollbackMisadvancedRound 在新卡组全部槽位识别完成后核对 ID 集合：
-// 若与刚挂起的旧轮完全相同（或最多差 1 张重随卡），说明是同轮收起/展开误推进，立即回退误加的轮次。
+// maybeRollbackMisadvancedRound 在新卡组全部槽位识别完成后按槽位逐一比对 ID：
+// 仅当与刚挂起的旧轮同槽位完全相同（或同位置最多换 1 张重随卡）时，回退误加的轮次。
 func (e *MayhemRecognizerEngine) maybeRollbackMisadvancedRound() bool {
 	if !e.advancedFromSuspendedValid || e.activeCardCount <= 0 {
 		return false
@@ -3770,10 +3773,9 @@ func (e *MayhemRecognizerEngine) maybeRollbackMisadvancedRound() bool {
 	if e.activeCardCount != prevCount || len(curIDs) != len(prevIDs) || prevRound <= 0 {
 		return false
 	}
-	slices.Sort(curIDs)
 	diffCount := 0
-	for _, id := range curIDs {
-		if _, found := slices.BinarySearch(prevIDs, id); !found {
+	for i := range curIDs {
+		if curIDs[i] != prevIDs[i] {
 			diffCount++
 		}
 	}

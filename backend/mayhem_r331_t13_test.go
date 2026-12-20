@@ -6,6 +6,7 @@ import (
 	"image"
 	"image/color"
 	_ "image/jpeg"
+	"net/http"
 	"os"
 	"path/filepath"
 	"testing"
@@ -621,5 +622,320 @@ func TestR331T13Timeline0711SameDeckCollapseExpandNoRoundInflate(t *testing.T) {
 	if !rolledBack || gotRound != 1 || gotCompleted != 0 {
 		t.Fatalf("1-card reroll diff should rollback misadvanced round to 1 (completed=0), got rolledBack=%v round=%d completed=%d",
 			rolledBack, gotRound, gotCompleted)
+	}
+}
+
+func TestR331T13Rework1AllBlockedDisappearRestoresSuspendedRound(t *testing.T) {
+	fixtures := loadR331T13Fixtures(t)
+	fig4 := fixtures["fig4_hero_glow_silver.jpg"]
+	fig5 := fixtures["fig5_settings_blocked.jpg"]
+	fig7 := fixtures["fig7_4cards_gold.jpg"]
+	gr := MayhemRecognizerRect{W: fig4.entry.GameW, H: fig4.entry.GameH}
+	gate4 := EvaluateMayhemGate(fig4.view, gr, 1.0, nil, nil)
+	gate7 := EvaluateMayhemGate(fig7.view, gr, 1.0, nil, nil)
+
+	blankImg := image.NewNRGBA(image.Rect(0, 0, fig4.view.Bounds.Dx(), fig4.view.Bounds.Dy()))
+	for i := 0; i < len(blankImg.Pix); i += 4 {
+		blankImg.Pix[i] = 45
+		blankImg.Pix[i+1] = 50
+		blankImg.Pix[i+2] = 60
+		blankImg.Pix[i+3] = 255
+	}
+	blankView := NewMayhemPixelViewFromImage(blankImg, fig4.view.Bounds.Min)
+
+	catalog := BuildBundledMayhemCatalog()
+	matcher := NewMayhemCatalogMatcher(catalog, nil)
+	ocr := &fixtureSlotOCR{
+		available: true,
+		layout:    gate4.Layout,
+		titles:    map[string]string{"0": "火狐", "1": "点亮他们！", "2": "前进时间到"},
+	}
+
+	curNow := time.Date(2026, 12, 20, 8, 0, 0, 0, time.UTC)
+	cfg := DefaultMayhemEngineConfig()
+	cfg.Now = func() time.Time { return curNow }
+	cfg.AppearConfirmFrames = 1
+	cfg.DisappearConfirmFrames = 2
+	cfg.MinGameTimeSec = 0
+
+	eng := NewMayhemRecognizerEngine(matcher, NewMayhemTitleCache(64), ocr, nil, nil, &cfg)
+	eng.HandleCommand(MayhemRecognizerCommand{
+		Cmd:         MayhemCmdStart,
+		GameIDHash:  "r331-rework1",
+		ChampionID:  18,
+		OverlayEmit: true,
+		Settings:    &MayhemRecognizerSettings{AugmentCards: true},
+	})
+	eng.HandleCommand(MayhemRecognizerCommand{Cmd: MayhemCmdGameTick, GameTimeSec: 20, Level: 3, GameMode: "KIWI"})
+
+	// 1. 第 1 轮已展示并挂起。
+	for i := 0; i < 2; i++ {
+		curNow = curNow.Add(80 * time.Millisecond)
+		eng.ProcessFrame(MayhemFrameInput{View: fig4.view, GameRect: gr, DPIScale: 1.0, Timestamp: curNow})
+	}
+	if eng.CurrentRound() != 1 {
+		t.Fatalf("round 1 expected 1, got %d", eng.CurrentRound())
+	}
+	for i := 0; i < 2; i++ {
+		curNow = curNow.Add(80 * time.Millisecond)
+		eng.ProcessFrame(MayhemFrameInput{View: blankView, GameRect: gr, DPIScale: 1.0, Timestamp: curNow})
+	}
+	eng.mu.Lock()
+	suspBefore := eng.suspended.valid && eng.suspended.round == 1
+	eng.mu.Unlock()
+	if !suspBefore || eng.CompletedRounds() != 0 {
+		t.Fatalf("round 1 must be suspended with completed=0, susp=%v completed=%d", suspBefore, eng.CompletedRounds())
+	}
+
+	// 2. 设置页整面遮挡（fig5）下重现，触发 allBlockedHidden && !appearEmitted（且含 pendingPreSuspendedValid）。
+	curNow = curNow.Add(80 * time.Millisecond)
+	outBlocked := eng.ProcessFrame(MayhemFrameInput{View: fig5.view, GameRect: gr, DPIScale: 1.0, Timestamp: curNow})
+	if len(outBlocked.StateEvents) != 0 {
+		t.Fatalf("fig5 re-appear under settings must not emit state, got %+v", outBlocked.StateEvents)
+	}
+	eng.mu.Lock()
+	inAllBlockedHidden := eng.allBlockedHidden && !eng.appearEmitted
+	eng.mu.Unlock()
+	if !inAllBlockedHidden {
+		t.Fatal("expected allBlockedHidden=true and appearEmitted=false on fig5")
+	}
+
+	// 3. 面板随即消失：必须无损恢复第 1 轮挂起快照且 completedRounds 仍为 0（不永久虚增 1 轮）。
+	for i := 0; i < 2; i++ {
+		curNow = curNow.Add(80 * time.Millisecond)
+		eng.ProcessFrame(MayhemFrameInput{View: blankView, GameRect: gr, DPIScale: 1.0, Timestamp: curNow})
+	}
+	eng.mu.Lock()
+	suspAfter := eng.suspended.valid && eng.suspended.round == 1
+	eng.mu.Unlock()
+	if !suspAfter || eng.CompletedRounds() != 0 {
+		t.Fatalf("disappear during allBlockedHidden must restore suspended round 1, susp=%v completed=%d", suspAfter, eng.CompletedRounds())
+	}
+
+	// 4. 真正第 2 轮（fig7 4 金卡）出现时，轮次必须是 2（绝不是 3）。
+	eng.HandleCommand(MayhemRecognizerCommand{Cmd: MayhemCmdGameTick, GameTimeSec: 180, Level: 7, GameMode: "KIWI"})
+	ocr.layout = gate7.Layout
+	ocr.titles = map[string]string{"0": "鼓声暴起 低音轰鸣", "1": "王冠之重", "2": "屹立不倒", "3": "超强大脑"}
+	var r2Events []MayhemRecognizerStateEvent
+	for i := 0; i < 3; i++ {
+		curNow = curNow.Add(80 * time.Millisecond)
+		out := eng.ProcessFrame(MayhemFrameInput{View: fig7.view, GameRect: gr, DPIScale: 1.0, Timestamp: curNow})
+		r2Events = append(r2Events, out.StateEvents...)
+	}
+	if eng.CurrentRound() != 2 || eng.CompletedRounds() != 1 || len(r2Events) == 0 || r2Events[len(r2Events)-1].Round != 2 {
+		t.Fatalf("real round 2 after blocked disappear must be round 2 (completed=1), got current=%d completed=%d events=%+v",
+			eng.CurrentRound(), eng.CompletedRounds(), r2Events)
+	}
+}
+
+func TestR331T13Rework2IncompletePrevDeckAllowsEvRoundAdvance(t *testing.T) {
+	hero := &mayhemInGameHeroData{
+		ChampionID: 13,
+		Patch:      "16.24",
+		Stages: map[int]map[int64]mayhemInGameAugmentStat{
+			1: {
+				1101: {Tier: "A", WinRate: 0.51, StageRank: 20, StageTotal: 89, Games: 2000},
+				1102: {Tier: "A", WinRate: 0.50, StageRank: 30, StageTotal: 89, Games: 2000},
+			},
+			2: {
+				2101: {Tier: "S", WinRate: 0.55, StageRank: 5, StageTotal: 89, Games: 3000},
+				2102: {Tier: "A", WinRate: 0.52, StageRank: 18, StageTotal: 89, Games: 3000},
+				2103: {Tier: "A", WinRate: 0.51, StageRank: 22, StageTotal: 89, Games: 3000},
+			},
+		},
+	}
+
+	runSub := func(t *testing.T, gameHash string, cardCount2, evRound2 int, slots2 []MayhemRecognizerSlotState, wantRound int) {
+		t.Helper()
+		a := r175App(t)
+		a.configureMayhemInGameOverlay(true)
+		defer a.configureMayhemInGameOverlay(false)
+		hub := a.mayhemOverlayHub()
+		hub.mu.Lock()
+		hub.loadInGameHeroFn = func(context.Context, int) (*mayhemInGameHeroData, error) { return hero, nil }
+		hub.probeGameWindow = func() (MayhemGameWindow, bool) {
+			return MayhemGameWindow{
+				Found: true, Visible: true, Foreground: true, ScaleFactor: 1.0,
+				ClientRect: MayhemWindowRect{W: 1920, H: 1080}, ClientRectDip: MayhemWindowRect{W: 1920, H: 1080},
+			}, true
+		}
+		hub.mu.Unlock()
+		sub, _, _, _, _ := hub.subscribe()
+		defer hub.unsubscribe(sub)
+
+		push := func(trigger string, round, level, cardCount int, slots []MayhemRecognizerSlotState) MayhemOverlayInGameMessage {
+			a.handleMayhemRecognizerInGameStateWithSlotGuard(MayhemInGameStateUpdate{
+				GameIDHash:  gameHash,
+				ChampionID:  13,
+				Patch:       "16.24",
+				PlayerLevel: level,
+				OverlayEmit: true,
+				Settings:    MayhemRecognizerSettings{AugmentCards: true},
+				State: MayhemRecognizerStateEvent{
+					Type: MayhemMsgState, Visible: true, Trigger: trigger,
+					Round: round, PlayerLevel: level, Rarity: MayhemRaritySilver,
+					CardCount: cardCount, GameRect: MayhemRecognizerRect{W: 1920, H: 1080}, DPIScale: 1.0,
+					Slots: slots,
+				},
+			})
+			msg, ok := r327DrainLastInGameMsg(t, sub)
+			if !ok {
+				t.Fatal("expected in-game message")
+			}
+			return msg
+		}
+
+		// 第 1 轮有一槽始终 Unknown -> cur.deckComplete == false。
+		m1 := push(MayhemTriggerAppear, 1, 7, 3, []MayhemRecognizerSlotState{
+			{Slot: 0, Status: MayhemSlotStatusReady, AugmentID: 1101, Confidence: 0.96},
+			{Slot: 1, Status: MayhemSlotStatusReady, AugmentID: 1102, Confidence: 0.96},
+			{Slot: 2, Status: MayhemSlotStatusUnknown},
+		})
+		if m1.Round != 1 {
+			t.Fatalf("round 1 expected 1, got %d", m1.Round)
+		}
+		a.HideMayhemInGameOverlay(false)
+		_ = sub.drain()
+
+		m2 := push(MayhemTriggerAppear, evRound2, 7, cardCount2, slots2)
+		if m2.Round != wantRound {
+			t.Fatalf("want display round=%d, got %d", wantRound, m2.Round)
+		}
+	}
+
+	t.Run("PrevUnknown_EvRound2WithLoading_AdvancesTo2", func(t *testing.T) {
+		runSub(t, "r331-rw2-a", 3, 2, []MayhemRecognizerSlotState{
+			{Slot: 0, Status: MayhemSlotStatusReady, AugmentID: 2101, Confidence: 0.96},
+			{Slot: 1, Status: MayhemSlotStatusReady, AugmentID: 2102, Confidence: 0.96},
+			{Slot: 2, Status: MayhemSlotStatusLoading},
+		}, 2)
+	})
+	t.Run("PrevUnknown_3To4CardsEvRound2_AdvancesTo2", func(t *testing.T) {
+		runSub(t, "r331-rw2-b", 4, 2, []MayhemRecognizerSlotState{
+			{Slot: 0, Status: MayhemSlotStatusReady, AugmentID: 2101, Confidence: 0.96},
+			{Slot: 1, Status: MayhemSlotStatusReady, AugmentID: 2102, Confidence: 0.96},
+			{Slot: 2, Status: MayhemSlotStatusReady, AugmentID: 2103, Confidence: 0.96},
+			{Slot: 3, Status: MayhemSlotStatusLoading},
+		}, 2)
+	})
+	t.Run("PrevUnknown_EvRoundNotIncreased_Stays1", func(t *testing.T) {
+		runSub(t, "r331-rw2-c", 3, 1, []MayhemRecognizerSlotState{
+			{Slot: 0, Status: MayhemSlotStatusReady, AugmentID: 2101, Confidence: 0.96},
+			{Slot: 1, Status: MayhemSlotStatusLoading},
+			{Slot: 2, Status: MayhemSlotStatusReady, AugmentID: 2102, Confidence: 0.96},
+		}, 1)
+	})
+}
+
+func TestR331T13Rework3SupervisorStaleGameTickLevelDiscarded(t *testing.T) {
+	a := r175App(t)
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	a.liveClientAllGameData = func(ctx context.Context) ([]byte, int, error) {
+		close(entered)
+		<-release
+		return []byte(`{"activePlayer":{"level":18},"gameData":{"gameMode":"KIWI","gameTime":900}}`), http.StatusOK, nil
+	}
+
+	sup := NewMayhemRecognizerSupervisor(a, &MayhemRecognizerSupervisorConfig{})
+	oldInst := newRunningMayhemSubprocess(1, nil, 4, time.Now())
+	newInst := newRunningMayhemSubprocess(2, nil, 4, time.Now())
+	sup.mu.Lock()
+	sup.activeInst = oldInst
+	sup.lastKnownGameID = 1001
+	sup.lastPlayerLevel = 0
+	sup.mu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		sup.pollLiveClientGameTick(context.Background())
+	}()
+
+	// 等旧局 HTTP 请求挂住，期间模拟换局并清零等级。
+	<-entered
+	sup.mu.Lock()
+	sup.activeInst = newInst
+	sup.lastKnownGameID = 1002
+	sup.lastPlayerLevel = 0
+	sup.mu.Unlock()
+
+	close(release)
+	<-done
+
+	sup.mu.RLock()
+	gotLevel := sup.lastPlayerLevel
+	sup.mu.RUnlock()
+	if gotLevel != 0 {
+		t.Fatalf("stale HTTP response from old game must be discarded, got lastPlayerLevel=%d want 0", gotLevel)
+	}
+	if len(oldInst.stdinCh) != 0 || len(newInst.stdinCh) != 0 {
+		t.Fatalf("stale game_tick must not enqueue command to old or new inst: old=%d new=%d", len(oldInst.stdinCh), len(newInst.stdinCh))
+	}
+}
+
+func TestR331T13Rework4RollbackSlotOrderedAndDuplicateSafe(t *testing.T) {
+	runCase := func(t *testing.T, prevIDs, curIDs []int64, wantRollback bool) {
+		t.Helper()
+		eng := NewMayhemRecognizerEngine(nil, nil, nil, nil, nil, nil)
+		var susp mayhemSuspendedRound
+		susp.valid = true
+		susp.round = 1
+		susp.cardCount = len(prevIDs)
+		for i, id := range prevIDs {
+			susp.slots[i] = mayhemSuspendedSlot{state: MayhemRecognizerSlotState{Slot: i, Status: MayhemSlotStatusReady, AugmentID: id}}
+		}
+		eng.mu.Lock()
+		eng.recordAdvancedFromSuspendedRound(susp)
+		eng.completedRounds = 1
+		eng.currentRound = 2
+		eng.activeCardCount = len(curIDs)
+		for i, id := range curIDs {
+			eng.slots[i].state = MayhemRecognizerSlotState{Slot: i, Status: MayhemSlotStatusReady, AugmentID: id}
+		}
+		got := eng.maybeRollbackMisadvancedRound()
+		gotRound := eng.currentRound
+		eng.mu.Unlock()
+		if got != wantRollback {
+			t.Fatalf("prev=%v cur=%v: rollback=%v want %v (round=%d)", prevIDs, curIDs, got, wantRollback, gotRound)
+		}
+		if wantRollback && gotRound != 1 {
+			t.Fatalf("expected round rolled back to 1, got %d", gotRound)
+		}
+		if !wantRollback && gotRound != 2 {
+			t.Fatalf("expected round kept at 2, got %d", gotRound)
+		}
+	}
+
+	t.Run("IdenticalSlots_Rollback", func(t *testing.T) {
+		runCase(t, []int64{3078, 3132, 3131, 1180}, []int64{3078, 3132, 3131, 1180}, true)
+	})
+	t.Run("SingleSlotRerollSamePos_Rollback", func(t *testing.T) {
+		runCase(t, []int64{3078, 3132, 3131, 1180}, []int64{3078, 3132, 3131, 9999}, true)
+	})
+	t.Run("TwoOldCardsDifferentSlots_NoRollback", func(t *testing.T) {
+		runCase(t, []int64{1101, 1102, 1103}, []int64{1102, 1101, 2001}, false)
+	})
+	t.Run("DuplicateIDs_NoFalseRollback", func(t *testing.T) {
+		runCase(t, []int64{3078, 3132, 3131, 1180}, []int64{3078, 3078, 3078, 1180}, false)
+	})
+}
+
+func TestR331T13Rework5DarkLowY0AvoidsLongTitleOverlap(t *testing.T) {
+	geom := DefaultMayhemGeometryTable()
+	if geom.SubRegions.DarkLowY0 != 0.510 || geom.SubRegions.DarkLowY0 <= geom.SubRegions.TitleY1 {
+		t.Fatalf("DarkLowY0 must be 0.510 (> TitleY1=%.4f), got %.4f", geom.SubRegions.TitleY1, geom.SubRegions.DarkLowY0)
+	}
+	fixtures := loadR331T13Fixtures(t)
+	fig7 := fixtures["fig7_4cards_gold.jpg"]
+	gr7 := MayhemRecognizerRect{W: fig7.entry.GameW, H: fig7.entry.GameH}
+	gate7 := EvaluateMayhemGate(fig7.view, gr7, 1.0, nil, nil)
+	if !gate7.Present || gate7.CardCount != 4 || gate7.SlotHits != 4 {
+		t.Fatalf("fig7 gate failed: %+v", gate7)
+	}
+	// 长标题槽 0（「鼓声暴起 低音轰鸣」）下暗带不再受标题文字侵入（修前 28.6/39.3）。
+	s0 := gate7.SlotMetrics[0]
+	if s0.LowerDarkMedLuma > 20.0 || s0.LowerDarkMedStd > 10.0 {
+		t.Fatalf("fig7 slot 0 lower dark band still polluted by long title: %.1f/%.1f", s0.LowerDarkMedLuma, s0.LowerDarkMedStd)
 	}
 }

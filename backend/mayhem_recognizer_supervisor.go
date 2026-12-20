@@ -827,7 +827,7 @@ func (s *MayhemRecognizerSupervisor) launchProcess(ctx context.Context, decision
 	s.activeDecision = decision
 	s.lastSettings = decision.Settings
 	s.lastWindowMode = decision.WindowMode
-	if s.lastKnownGameID != decision.GameID {
+	if s.lastKnownGameID != decision.GameID || s.activeDecision.GameIDHash != decision.GameIDHash {
 		s.lastPlayerLevel = 0
 	}
 	s.lastKnownGameID = decision.GameID
@@ -1354,6 +1354,7 @@ func (s *MayhemRecognizerSupervisor) stopActiveProcess(reason string) {
 	s.mu.Lock()
 	if s.activeInst == inst {
 		s.activeInst = nil
+		s.lastPlayerLevel = 0
 	}
 	decision := s.activeDecision
 	overlayEmit := s.overlayEmit
@@ -1590,10 +1591,15 @@ func (s *MayhemRecognizerSupervisor) pollLiveClientGameTick(ctx context.Context)
 	if level < 0 {
 		level = 0
 	}
-	if level > 0 {
-		s.mu.Lock()
+	// R331 T13 返工：异步 HTTP 返回后加锁校验实例与局号归属，换局或停机后的迟到响应直接丢弃且不再下发 GameTick。
+	s.mu.Lock()
+	sameGame := s.activeInst == inst && s.lastKnownGameID == gameID
+	if sameGame && level > 0 {
 		s.lastPlayerLevel = level
-		s.mu.Unlock()
+	}
+	s.mu.Unlock()
+	if !sameGame {
+		return
 	}
 	if err := inst.enqueueCommand(MayhemRecognizerCommand{
 		Cmd:         MayhemCmdGameTick,
