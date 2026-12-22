@@ -29,6 +29,9 @@ func TestR276RecoveryScopeFixtureControlsCooldown(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			_, p, _ := r266Embedded(t)
+			for _, d := range []time.Duration{300 * time.Millisecond, 400 * time.Millisecond, 500 * time.Millisecond} {
+				riotRelays.recordTTFB(d)
+			}
 			if p.identityDisk != nil {
 				t.Fatal("this recovery fixture must not add persisted identity refreshes")
 			}

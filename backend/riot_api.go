@@ -285,21 +285,23 @@ type riotProvider struct {
 	accountCache     map[string]riotAccountCacheEntry
 	accountFlights   map[string]*riotAccountFlight
 
-	specialistMu        sync.Mutex
-	specialistCache     map[string]specialistRuneCacheEntry
-	specialistFlights   map[string]*specialistRuneFlight
-	specialistTargets   map[string]*specialistTargetState
-	specialistRecent    map[string]specialistRecentSummaryCacheEntry
-	specialistSlots     chan struct{}
-	specialistBoards    specialistLeaderboardCache
-	specialistMatchIdx  *championDataCache
-	specialistActiveMu  sync.Mutex
-	specialistActiveKey string
-	opponentRankScore   func(context.Context, string) rankScoreEntry
-	starterCache        *championDataCache
-	starterFailures     map[string]starterFailureRecord
-	starterPrefetches   map[string]specialistStarterPrefetch
-	starterNow          func() time.Time
+	specialistMu                   sync.Mutex
+	specialistCache                map[string]specialistRuneCacheEntry
+	specialistFlights              map[string]*specialistRuneFlight
+	specialistTargets              map[string]*specialistTargetState
+	specialistRecent               map[string]specialistRecentSummaryCacheEntry
+	specialistSlots                chan struct{}
+	specialistBoards               specialistLeaderboardCache
+	specialistMatchIdx             *championDataCache
+	specialistActiveMu             sync.Mutex
+	specialistActiveKey            string
+	specialistClosed               atomic.Bool
+	specialistScanBeforeFinishHook func()
+	opponentRankScore              func(context.Context, string) rankScoreEntry
+	starterCache                   *championDataCache
+	starterFailures                map[string]starterFailureRecord
+	starterPrefetches              map[string]specialistStarterPrefetch
+	starterNow                     func() time.Time
 }
 
 type riotOverviewCostTrackerKey struct{}
@@ -1087,7 +1089,7 @@ func (p *riotProvider) accountByRiotID(ctx context.Context, gameName, tagLine st
 				if riotRelayRecentlyHealthy() && riotRelayMedianFastEnough() {
 					fallback = true
 					riotUserKeys.mu.Lock()
-					riotUserKeys.routeUntil = time.Now().Add(time.Duration(status.retryAfter) * time.Second)
+					setEmbeddedRouteCooldownLocked(riotUserKeys, time.Now().Add(time.Duration(status.retryAfter)*time.Second), riotRouteReasonRateLimit)
 					riotUserKeys.mu.Unlock()
 				} else {
 					fallback = false

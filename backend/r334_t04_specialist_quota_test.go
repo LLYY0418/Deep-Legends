@@ -1148,4 +1148,361 @@ func TestR334T04RelayRollingTTFBWindowSurvivesSummaryClearAndResetsOnOriginSwitc
 	if riotRelayMedianFastEnough() {
 		t.Fatal("samples older than 10 minutes must be evicted")
 	}
+
+	// 验证 ensureForce 切换 s.config 时一并清空 recentTTFB 和 recentTTFBOrigin。
+	for _, d := range []time.Duration{200 * time.Millisecond, 300 * time.Millisecond, 400 * time.Millisecond} {
+		riotRelays.recordTTFB(d)
+	}
+	if !riotRelayMedianFastEnough() {
+		t.Fatal("expected samples populated before config change")
+	}
+	riotRelayAddresses = []string{"https://relay-c.example"}
+	ctxCancel, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, _ = riotRelays.ensureForce(ctxCancel, &http.Client{}, nil, false)
+	if riotRelayMedianFastEnough() {
+		t.Fatal("ensureForce changing s.config must clear recentTTFB")
+	}
+}
+
+// 返工 2 必测 1：80% 额度遥测提示时，账号请求（经 riotPinnedIdentityContext）仍走直连不打中转。
+func TestR334T04Embedded80PercentHintStaysDirectForAccount(t *testing.T) {
+	s, p, _ := r266Embedded(t)
+	// 注入慢中转样本，确保即使 80% 触发 observeEmbeddedQuota 也不走中转。
+	for _, d := range []time.Duration{2000 * time.Millisecond, 2200 * time.Millisecond, 2500 * time.Millisecond} {
+		riotRelays.recordTTFB(d)
+	}
+	var directCalls, relayCalls atomic.Int32
+	p.champions.client = &http.Client{Transport: r196RoundTrip(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host == "relay.example" {
+			relayCalls.Add(1)
+			return r206RelayResponse(200, []byte(`{"puuid":"relay-puuid","gameName":"HintTest","tagLine":"KR1"}`)), nil
+		}
+		directCalls.Add(1)
+		resp := r206RelayResponse(200, []byte(`{"puuid":"direct-puuid","gameName":"HintTest","tagLine":"KR1"}`))
+		resp.Header.Set("X-App-Rate-Limit", "100:120")
+		resp.Header.Set("X-App-Rate-Limit-Count", "82:120")
+		return resp, nil
+	})}
+	// 模拟触发 80% 遥测提示写入 quotaWindowAt + 120s。
+	p.observeEmbeddedQuota(http.Header{
+		"X-App-Rate-Limit":       {"100:120"},
+		"X-App-Rate-Limit-Count": {"82:120"},
+	}, 200)
+	s.mu.Lock()
+	if s.routeUntil.IsZero() {
+		s.mu.Unlock()
+		t.Fatal("expected observeEmbeddedQuota to record 80% telemetry hint")
+	}
+	s.mu.Unlock()
+
+	acct, err := p.accountByRiotID(context.Background(), "HintTest", "KR1")
+	if err != nil {
+		t.Fatalf("accountByRiotID failed: %v", err)
+	}
+	if acct.PUUID != "direct-puuid" || directCalls.Load() != 1 || relayCalls.Load() != 0 {
+		t.Fatalf("80%% hint must stay direct: puuid=%s direct=%d relay=%d", acct.PUUID, directCalls.Load(), relayCalls.Load())
+	}
+}
+
+// 返工 2 必测 2：429 冷却中途中转变慢后不再走中转、上游零请求（含 pinned 账号请求）。
+func TestR334T04RateLimitCooldownStopsRelayWhenRelayTurnsSlow(t *testing.T) {
+	_, p, _ := r266Embedded(t)
+	for _, d := range []time.Duration{200 * time.Millisecond, 300 * time.Millisecond, 400 * time.Millisecond} {
+		riotRelays.recordTTFB(d)
+	}
+	var directCalls, relayCalls atomic.Int32
+	p.champions.client = &http.Client{Transport: r196RoundTrip(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host == "relay.example" {
+			relayCalls.Add(1)
+			return r206RelayResponse(200, []byte(`{"ok":true}`)), nil
+		}
+		directCalls.Add(1)
+		resp := r206RelayResponse(429, []byte(`{"status":{"status_code":429}}`))
+		resp.Header.Set("Retry-After", "45")
+		return resp, nil
+	})}
+
+	// 第 1 次：快中转下收到 429，进入 45s 真正 429 冷却并走中转成功。
+	var out map[string]any
+	if err := p.get(context.Background(), p.platformHost(), "/lol/status/v4/platform-data", nil, &out); err != nil {
+		t.Fatalf("first fast-relay 429 fallback failed: %v", err)
+	}
+	if directCalls.Load() != 1 || relayCalls.Load() != 1 {
+		t.Fatalf("first call expected 1 direct + 1 relay, got %d/%d", directCalls.Load(), relayCalls.Load())
+	}
+
+	// 冷却中途中转变慢（中位 >1.5s）。
+	riotRelays.mu.Lock()
+	riotRelays.recentTTFB = nil
+	riotRelays.mu.Unlock()
+	for _, d := range []time.Duration{1900 * time.Millisecond, 2100 * time.Millisecond, 2300 * time.Millisecond} {
+		riotRelays.recordTTFB(d)
+	}
+
+	// 第 2 次普通请求：本地直接返回 errThrottled（带剩余秒数），既不走中转也不打上游。
+	err2 := p.get(context.Background(), p.platformHost(), "/lol/status/v4/platform-data", nil, &out)
+	if !errors.Is(err2, errThrottled) {
+		t.Fatalf("expected errThrottled after relay turned slow, got %v", err2)
+	}
+	var statusErr *riotStatusError
+	if !errors.As(err2, &statusErr) || statusErr.retryAfter <= 0 {
+		t.Fatalf("expected positive retryAfter, got %v", err2)
+	}
+	// 第 3 次 pinned 账号请求：同样本地拒绝，不绕过去直连打上游。
+	_, err3 := p.accountByRiotID(context.Background(), "CooldownUser", "KR1")
+	if !errors.Is(err3, errThrottled) {
+		t.Fatalf("pinned account during 429 cooldown with slow relay expected errThrottled, got %v", err3)
+	}
+	if directCalls.Load() != 1 || relayCalls.Load() != 1 {
+		t.Fatalf("slow relay during 429 cooldown must send zero new upstream/relay requests: direct=%d relay=%d", directCalls.Load(), relayCalls.Load())
+	}
+}
+
+// 返工 2 必测 3：网络故障冷却仍照旧走中转（即使中转慢也不误判为额度问题）。
+func TestR334T04NetworkFailureCooldownStillUsesRelay(t *testing.T) {
+	s, p, _ := r266Embedded(t)
+	// 故意不放快样本（中转未达 <1.5s 门槛），验证网络故障冷却仍走中转。
+	riotRelays.mu.Lock()
+	riotRelays.recentTTFB = nil
+	riotRelays.mu.Unlock()
+
+	s.mu.Lock()
+	s.networkFailures = 3
+	setEmbeddedRouteCooldownLocked(s, time.Now().Add(5*time.Minute), riotRouteReasonNetwork)
+	s.mu.Unlock()
+
+	var directCalls, relayCalls atomic.Int32
+	p.champions.client = &http.Client{Transport: r196RoundTrip(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host == "relay.example" {
+			relayCalls.Add(1)
+			return r206RelayResponse(200, []byte(`{"ok":true}`)), nil
+		}
+		directCalls.Add(1)
+		return r206RelayResponse(500, []byte(`{}`)), nil
+	})}
+
+	var out map[string]any
+	if err := p.get(context.Background(), p.platformHost(), "/lol/status/v4/platform-data", nil, &out); err != nil {
+		t.Fatalf("network failure cooldown should still use relay: %v", err)
+	}
+	if directCalls.Load() != 0 || relayCalls.Load() != 1 {
+		t.Fatalf("expected 0 direct + 1 relay call, got %d/%d", directCalls.Load(), relayCalls.Load())
+	}
+}
+
+// 返工 2 必测 4：用可控钩子卡在「循环退出后、defer 之前」时提升前台，能无缝衔接新一轮前台扫描拿到完整结果。
+func TestR334T04PromoteBetweenLoopExitAndDeferGetsFullResult(t *testing.T) {
+	hookHit := make(chan struct{})
+	releaseHook := make(chan struct{})
+	var hookOnce sync.Once
+
+	rt := newFakeQuotaRiotTransport(100, 120*time.Second)
+	rt.boards["leblanc"] = []championTopPlayer{
+		{Name: "LbP0", Tagline: "KR1"},
+		{Name: "LbP1", Tagline: "KR1"},
+	}
+	rt.playerGames["puuid-LbP0"] = []string{"KR_7301"}
+	rt.playerGames["puuid-LbP1"] = []string{"KR_7302"}
+	rt.matchOwners["KR_7301"] = "puuid-LbP0"
+	rt.matchOwners["KR_7302"] = "puuid-LbP1"
+	rt.matchChamps["KR_7301"] = 7
+	rt.matchChamps["KR_7302"] = 7
+
+	_, p := r334SpecialistApp(t, rt)
+	// 先把窗口已用设为 59（允许启动后台预取），并在 LbP1 account 响应头里拉到 70，使后台扫描在循环退出进入 defer。
+	p.limitMu.Lock()
+	p.rateHosts = map[string]*riotHostRate{
+		p.clusterHost(): {
+			app: riotRateBucket{
+				windows: map[time.Duration]*riotRateWindow{
+					120 * time.Second: {limit: 100, used: 59, reset: time.Now().Add(60 * time.Second)},
+				},
+			},
+			appFromHeaders: true,
+		},
+	}
+	p.limitMu.Unlock()
+
+	rt.onRequest = func(r *http.Request) (*http.Response, error) {
+		if strings.Contains(r.URL.Path, "/accounts/by-riot-id/LbP1/") {
+			resp, err := specialistTestResponse(r, 200, `{"puuid":"puuid-LbP1","gameName":"LbP1","tagLine":"KR1"}`)
+			resp.Header.Set("X-App-Rate-Limit", "100:120")
+			resp.Header.Set("X-App-Rate-Limit-Count", "70:120")
+			return resp, err
+		}
+		return nil, nil
+	}
+
+	target := p.getOrCreateSpecialistTarget(specialistRuneKey(7, "mid"), 7, "leblanc", "乐芙兰", "mid")
+	target.mu.Lock()
+	target.boardLoaded = true
+	target.boardExpires = time.Now().Add(time.Hour)
+	target.players = []*specialistPlayerSlot{
+		{meta: rt.boards["leblanc"][0], state: specialistPlayerStateReady, expiresAt: time.Now().Add(time.Hour)},
+		{meta: rt.boards["leblanc"][1], state: specialistPlayerStateIdle},
+	}
+	target.mu.Unlock()
+
+	// 卡在后台扫描循环退出后、defer 获取 target.mu 之前。
+	p.specialistScanBeforeFinishHook = func() {
+		hookOnce.Do(func() {
+			close(hookHit)
+			<-releaseHook
+		})
+	}
+
+	target.mu.Lock()
+	p.maybeStartSpecialistBackgroundPrefetchLocked(target)
+	target.mu.Unlock()
+
+	select {
+	case <-hookHit:
+	case <-time.After(2 * time.Second):
+		t.Fatal("background scan did not reach before-finish hook")
+	}
+
+	// 此时后台扫描已因 70 退出循环，尚未进入 defer 持锁；前台并发并入并提升为前台策略。
+	fgDone := make(chan specialistRunesResult, 1)
+	go func() {
+		fgDone <- p.requestSpecialistRunesWithOptions(context.Background(), 7, "leblanc", "乐芙兰", "mid", specialistRunesRequestOptions{
+			PlayerIndex: 1,
+			Complete:    true,
+		})
+	}()
+	r281WaitUntil(t, "foreground promoted flight at before-finish window", func() bool {
+		target.mu.Lock()
+		defer target.mu.Unlock()
+		return target.players[1].flight != nil && !target.players[1].flight.background.Load() && target.players[1].flight.waiters == 1
+	})
+
+	// 放行 defer：不应落 idle 交空结果，而是无缝衔接到新一轮前台扫描并返回带加点的完整结果！
+	close(releaseHook)
+	select {
+	case fgRes := <-fgDone:
+		var p1Rows []gameplayRecommendationRune
+		for _, row := range fgRes.Runes {
+			if row.PlayerIndex == 1 {
+				p1Rows = append(p1Rows, row)
+			}
+		}
+		if len(p1Rows) != 1 || p1Rows[0].Build == nil || len(p1Rows[0].Build.SkillOrder) == 0 {
+			t.Fatalf("expected full result after promotion before defer, got %+v", fgRes)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("foreground waiter timed out waiting for promoted continuation")
+	}
+}
+
+// 返工 2 必测 5：最后一个等待者取消后紧接着新请求（同步与 progressive）不并入 abandoned flight，能拿到完整结果。
+func TestR334T04NewRequestRightAfterCancelGetsResult(t *testing.T) {
+	accountEntered := make(chan struct{})
+	releaseFinish := make(chan struct{})
+	var enteredOnce sync.Once
+	var finishOnce sync.Once
+	var calls atomic.Int32
+
+	rt := newFakeQuotaRiotTransport(100, 120*time.Second)
+	rt.boards["talon"] = []championTopPlayer{{Name: "TalonP0", Tagline: "KR1"}}
+	rt.playerGames["puuid-TalonP0"] = []string{"KR_7401"}
+	rt.matchOwners["KR_7401"] = "puuid-TalonP0"
+	rt.matchChamps["KR_7401"] = 91
+	rt.onRequest = func(r *http.Request) (*http.Response, error) {
+		if strings.Contains(r.URL.Path, "/accounts/by-riot-id/") {
+			if calls.Add(1) == 1 {
+				enteredOnce.Do(func() { close(accountEntered) })
+				<-r.Context().Done()
+				return nil, r.Context().Err()
+			}
+		}
+		return nil, nil
+	}
+
+	_, p := r334SpecialistApp(t, rt)
+	// 用 hook 故意延后第 1 轮被取消的 flight 清空 slot.flight，精准制造「已 abandoned 但尚未收尾」窗口。
+	p.specialistScanBeforeFinishHook = func() {
+		finishOnce.Do(func() {
+			<-releaseFinish
+		})
+	}
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	done1 := make(chan struct{})
+	go func() {
+		_, _ = p.specialistRunes(ctx1, 91, "talon", "泰隆", "mid")
+		close(done1)
+	}()
+	select {
+	case <-accountEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first caller never entered account request")
+	}
+
+	// 取消第 1 个调用方：flight 被标为 abandoned 并取消，但被 releaseFinish 拦在 defer 前。
+	cancel1()
+	target := p.specialistTargets[specialistRuneKey(91, "mid")]
+	r281WaitUntil(t, "first flight marked abandoned", func() bool {
+		target.mu.Lock()
+		defer target.mu.Unlock()
+		return len(target.players) > 0 && target.players[0].flight != nil && target.players[0].flight.abandoned
+	})
+
+	// 紧接着发新请求（此时 slot.flight 仍非空且 abandoned=true）：不并入，等待旧 flight done 后开新一轮并拿到结果！
+	done2 := make(chan []gameplayRecommendationRune, 1)
+	go func() {
+		runes, _ := p.specialistRunes(context.Background(), 91, "talon", "泰隆", "mid")
+		done2 <- runes
+	}()
+	// 放行旧 flight 的 defer 收尾。
+	close(releaseFinish)
+	<-done1
+
+	select {
+	case runes2 := <-done2:
+		if len(runes2) != 1 || runes2[0].Build == nil || len(runes2[0].Build.SkillOrder) == 0 {
+			t.Fatalf("new request right after cancel expected full result, got %+v", runes2)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("new request right after cancel timed out")
+	}
+}
+
+// 返工 2 必测 6：closeSpecialistState 置位关闭标志后，新请求与已到点的自动续扫都不发请求。
+func TestR334T04CloseSpecialistStateBlocksNewAndAutoResume(t *testing.T) {
+	rt := newFakeQuotaRiotTransport(100, 120*time.Second)
+	rt.boards["veigar"] = []championTopPlayer{{Name: "VeigarP0", Tagline: "KR1"}}
+	rt.playerGames["puuid-VeigarP0"] = []string{"KR_7501"}
+	rt.matchOwners["KR_7501"] = "puuid-VeigarP0"
+	rt.matchChamps["KR_7501"] = 45
+
+	_, p := r334SpecialistApp(t, rt)
+	target := p.getOrCreateSpecialistTarget(specialistRuneKey(45, "mid"), 45, "veigar", "维迦", "mid")
+	target.mu.Lock()
+	target.boardLoaded = true
+	target.boardExpires = time.Now().Add(time.Hour)
+	target.players = []*specialistPlayerSlot{
+		{meta: rt.boards["veigar"][0], state: specialistPlayerStateWaiting, waitUntil: time.Now().Add(50 * time.Millisecond)},
+	}
+	p.scheduleSpecialistAutoResumeLocked(target, time.Now().Add(50*time.Millisecond))
+	target.mu.Unlock()
+
+	// 立即关闭绝活哥状态。
+	p.closeSpecialistState()
+	if p.isSpecialistTargetActive(target.key) {
+		t.Fatal("isSpecialistTargetActive must return false after closeSpecialistState")
+	}
+
+	// 关闭后新请求直接返回空结果，不发起任何上游请求。
+	res := p.requestSpecialistRunesWithOptions(context.Background(), 45, "veigar", "维迦", "mid", specialistRunesRequestOptions{
+		PlayerIndex: 0,
+		Complete:    true,
+	})
+	if len(res.Runes) != 0 {
+		t.Fatalf("closed provider must not return runes: %+v", res)
+	}
+	// 等超过原定续扫时刻（50ms），确认已到点的续扫回调也不会发任何请求。
+	time.Sleep(120 * time.Millisecond)
+	if rt.totalCalls.Load() != 0 {
+		t.Fatalf("closed provider must send zero Riot requests, got %d", rt.totalCalls.Load())
+	}
 }

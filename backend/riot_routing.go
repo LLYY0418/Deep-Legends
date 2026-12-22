@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/url"
 	"sort"
@@ -259,12 +260,83 @@ func (p *riotProvider) relayFallback(ctx context.Context, host, path string, que
 	return relay.getScopedPUUID(ctx, host, path, query, out, max)
 }
 
+const (
+	riotRouteReasonRateLimit = "rate-limit"
+	riotRouteReasonNetwork   = "network"
+)
+
+var (
+	riotRouteReasonsMu sync.Mutex
+	riotRouteReasons   = map[*riotKeyStore]string{}
+)
+
+// embeddedRouteCooldownLocked 返回当前内置 Key 是否处于真实冷却期、冷却原因和剩余时长。
+// 严格排除 80% 额度遥测提示（routeUntil == quotaWindowAt + 120s）。调用方必须已持有 s.mu。
+func embeddedRouteCooldownLocked(s *riotKeyStore, now time.Time) (bool, string, time.Duration) {
+	if s == nil || s.routeUntil.IsZero() || !now.Before(s.routeUntil) {
+		return false, "", 0
+	}
+	quotaHint := !s.quotaWindowAt.IsZero() && s.routeUntil.Equal(s.quotaWindowAt.Add(120*time.Second))
+	if quotaHint {
+		return false, "", 0
+	}
+	riotRouteReasonsMu.Lock()
+	reason := riotRouteReasons[s]
+	riotRouteReasonsMu.Unlock()
+	if reason == "" {
+		if s.networkFailures >= 3 {
+			reason = riotRouteReasonNetwork
+		} else {
+			reason = riotRouteReasonRateLimit
+		}
+	}
+	return true, reason, s.routeUntil.Sub(now)
+}
+
+func setEmbeddedRouteCooldownLocked(s *riotKeyStore, until time.Time, reason string) {
+	s.routeUntil = until
+	riotRouteReasonsMu.Lock()
+	if until.IsZero() || reason == "" {
+		delete(riotRouteReasons, s)
+	} else {
+		for k := range riotRouteReasons {
+			if k != s && k != riotUserKeys {
+				delete(riotRouteReasons, k)
+			}
+		}
+		riotRouteReasons[s] = reason
+	}
+	riotRouteReasonsMu.Unlock()
+}
+
+func embeddedRateLimitCooldownError(remaining time.Duration) error {
+	seconds := max(1, int(math.Ceil(remaining.Seconds())))
+	return fmt.Errorf("%w: %w", errThrottled, &riotStatusError{
+		status:     http.StatusTooManyRequests,
+		retryAfter: seconds,
+		message:    fmt.Sprintf("韩服查询额度正在恢复，请约 %d 秒后重试；已加载的战绩仍可查看", seconds),
+	})
+}
+
 func (p *riotProvider) getLimited(ctx context.Context, host, path string, query url.Values, out any, max int64) error {
 	if route, _ := ctx.Value(riotRouteKey{}).(string); route != "" {
 		if route == "relay" {
 			// Explicit identity retries keep their cache owner but must use the
 			// relay's admission state, not the exhausted direct credential bucket.
 			return p.relayFallback(ctx, host, path, query, out, max)
+		}
+		// pinned 上下文在真正 429 冷却且中转不达标时，不能绕过冷却直接打上游，本地直接拒绝。
+		_, source := riotRequestCredential(ctx)
+		if source == "embedded" && !isRiotBackground(ctx) {
+			s := riotUserKeys
+			s.mu.Lock()
+			cooling, reason, remaining := embeddedRouteCooldownLocked(s, time.Now())
+			s.mu.Unlock()
+			if cooling && reason == riotRouteReasonRateLimit {
+				if !riotRelayRecentlyHealthy() || !riotRelayMedianFastEnough() {
+					return embeddedRateLimitCooldownError(remaining)
+				}
+			}
 		}
 		return p.getScopedPUUID(ctx, host, path, query, out, max)
 	}
@@ -279,14 +351,16 @@ func (p *riotProvider) getLimited(ctx context.Context, host, path string, query 
 	}
 	s := riotUserKeys
 	s.mu.Lock()
-	// The old embedded 80% hint is telemetry, not a sticky route. The actual
-	// local application limiter decides overflow for both credential sources,
-	// and permits direct I/O immediately when its controlled window recovers.
-	quotaHint := !s.quotaWindowAt.IsZero() && s.routeUntil.Equal(s.quotaWindowAt.Add(120*time.Second))
-	cooldown := time.Now().Before(s.routeUntil) && !quotaHint
+	cooldown, cooldownReason, cooldownRemaining := embeddedRouteCooldownLocked(s, time.Now())
 	probe := s.networkFailures >= 3 && !cooldown
 	s.mu.Unlock()
 	if cooldown {
+		if cooldownReason == riotRouteReasonRateLimit {
+			// 真正 429 冷却期内每次都复查中转健康与速度；不达标则本地拒绝，不打上游也不走慢中转。
+			if !riotRelayRecentlyHealthy() || !riotRelayMedianFastEnough() {
+				return embeddedRateLimitCooldownError(cooldownRemaining)
+			}
+		}
 		return p.relayFallback(ctx, host, path, query, out, max)
 	}
 	if probe {
@@ -305,9 +379,9 @@ func (p *riotProvider) getLimited(ctx context.Context, host, path string, query 
 		s.probing = false
 		if err == nil {
 			s.networkFailures = 0
-			s.routeUntil = time.Time{}
+			setEmbeddedRouteCooldownLocked(s, time.Time{}, "")
 		} else {
-			s.routeUntil = time.Now().Add(5 * time.Minute)
+			setEmbeddedRouteCooldownLocked(s, time.Now().Add(5*time.Minute), riotRouteReasonNetwork)
 		}
 		s.mu.Unlock()
 		if err != nil {
@@ -340,7 +414,7 @@ func (p *riotProvider) getLimited(ctx context.Context, host, path string, query 
 				return fmt.Errorf("%w: %w", errThrottled, status)
 			}
 			s.mu.Lock()
-			s.routeUntil = time.Now().Add(time.Duration(status.retryAfter) * time.Second)
+			setEmbeddedRouteCooldownLocked(s, time.Now().Add(time.Duration(status.retryAfter)*time.Second), riotRouteReasonRateLimit)
 			s.mu.Unlock()
 			p.routeRecord(map[string]any{"event": "riot_quota_guard", "priority": riotPriority(ctx), "action": "relay", "window_s": status.retryAfter})
 			return p.relayFallback(ctx, host, path, query, out, max)
@@ -367,7 +441,7 @@ func (p *riotProvider) getLimited(ctx context.Context, host, path string, query 
 	s.mu.Lock()
 	s.networkFailures++
 	if s.networkFailures >= 3 {
-		s.routeUntil = time.Now().Add(5 * time.Minute)
+		setEmbeddedRouteCooldownLocked(s, time.Now().Add(5*time.Minute), riotRouteReasonNetwork)
 	}
 	s.mu.Unlock()
 	p.routeRecord(map[string]any{"event": "riot_route_switch", "from": "direct", "to": "relay", "reason": "network"})

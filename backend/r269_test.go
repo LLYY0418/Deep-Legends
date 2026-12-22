@@ -457,6 +457,11 @@ func TestR269DecryptRecoveryKeepsReturnedCredentialScope(t *testing.T) {
 	for _, accountStatus := range []int{200, 429} {
 		t.Run(fmt.Sprint(accountStatus), func(t *testing.T) {
 			_, p, _ := r266Embedded(t)
+			if accountStatus == 429 {
+				for _, d := range []time.Duration{300 * time.Millisecond, 400 * time.Millisecond, 500 * time.Millisecond} {
+					riotRelays.recordTTFB(d)
+				}
+			}
 			var directAccounts, relayAccounts, wrongRelay, wrongDirect atomic.Int32
 			p.champions.client = &http.Client{Transport: r196RoundTrip(func(r *http.Request) (*http.Response, error) {
 				relay := r.URL.Host == "relay.example"
