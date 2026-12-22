@@ -6778,109 +6778,39 @@
     return requestSpecialistRunes(data);
   }
 
+  // T24：逐行补全、重试与页脚状态机位于按需模块 live-specialist-runes.js，此处保留薄转发以守住首屏体积。
+  function runeRowFill() {
+    if (state._runeRowFill) return state._runeRowFill;
+    const mod = globalThis.deepLegendsSpecialistRunes;
+    if (!mod?.createRuneRowFill) return null;
+    return (state._runeRowFill = mod.createRuneRowFill({
+      state, nodes, api, specialistRequestTarget, specialistRunesFor, proRequestTarget, proRunesFor,
+      renderRuneEquipment, renderProSkillOrder, prepareImages, rememberLiveRecommendationMarkup,
+      escapeHTML, document: typeof document !== "undefined" ? document : null, window: typeof window !== "undefined" ? window : null,
+    }));
+  }
+
   function retainRuneStarterItems(runes, prev) {
-    const m = new Map();
-    for (const r of prev || []) {
-      if (!Array.isArray(r.starterItemIds) && !Array.isArray(r.build?.skillOrder)) continue;
-      m.set(String(r.key), r);
-      const t = Number(r.playedAt);
-      if (r.title && t > 0) m.set(`${r.title}\0${t}`, r);
-    }
-    for (const r of runes) {
-      const t = Number(r.playedAt), c = m.get(String(r.key)) || (r.title && t > 0 && m.get(`${r.title}\0${t}`));
-      if (!c || Number(c.playedAt) !== t) continue;
-      if (r.starterItemIds === undefined && Array.isArray(c.starterItemIds)) r.starterItemIds = [...c.starterItemIds];
-      if (!Array.isArray(r.build?.skillOrder) && Array.isArray(c.build?.skillOrder)) r.build = { ...r.build, skillOrder: [...c.build.skillOrder] };
-    }
+    globalThis.deepLegendsSpecialistRunes?.retainRuneStarterItems?.(runes, prev);
   }
 
   function clearRuneStarterRetries(src = "", tk = "") {
-    for (const [k, e] of state.runeStarterRequests || []) {
-      if (e.source === src && e.targetKey === tk) continue;
-      clearTimeout(e.timer);
-      e.timer = 0;
-      e.cancelled = true;
-      if (e.pending) state.controllers?.get?.(`live-rune-starters:${k}`)?.abort?.();
-    }
-  }
-
-  function runeStarterTargetActive(e) {
-    if (e.cancelled || e.generation !== Number(state.liveGameGeneration || 0) || state.section !== "live" || !["ChampSelect", "InProgress"].includes(state.live?.phase) || document.hidden || state.runeSourceTab !== e.source) return false;
-    return (e.source === "pro" ? proRequestTarget(state.live) : specialistRequestTarget(state.live))?.key === e.targetKey;
+    state._runeRowFill?.clearRuneStarterRetries?.(src, tk);
   }
 
   async function ensureRuneStarterItems(data, retryKey = "") {
-    const src = state.runeSourceTab, isPro = src === "pro";
-    const target = isPro ? proRequestTarget(data) : src === "specialist" ? specialistRequestTarget(data) : null;
-    clearRuneStarterRetries(src, target?.key || "");
-    if (!target) return;
-    const listOf = d => isPro ? proRunesFor(d) : specialistRunesFor(d);
-    const runes = listOf(data);
-    if (!Array.isArray(runes)) return;
-    const visOf = () => new Set([...nodes.liveContent.querySelectorAll(".specialist-game-row[data-rune-choice]")].map(r => r.dataset.runeChoice));
-    const vis = visOf(), need = r => r.starterItemIds === undefined || (!isPro && !Array.isArray(r.build?.skillOrder));
-    const picked = runes.filter(r => vis.has(String(r.key)) && need(r)).slice(0, isPro ? 5 : 3);
-    const rows = picked.map(r => ({ key: String(r.key), playedAt: Number(r.playedAt) }));
-    if (!rows.length) return;
-    const titles = new Map(picked.filter(r => r.title).map(r => [String(r.key), r.title]));
-    const reqs = (state.runeStarterRequests ||= new Map());
-    const rk = retryKey || `${src}:${target.key}:${rows.map(r => `${r.key}:${r.playedAt}`).join(",")}`;
-    const prev = reqs.get(rk), now = Date.now();
-    if (prev?.pending || (!retryKey && prev && now - prev.at < 90000)) return;
-    if (!retryKey && [...reqs.values()].some(e => e.source === src && e.targetKey === target.key && (e.pending || e.timer || now - e.at < 90000 && e.rows?.some(o => rows.some(r => r.key === o.key && r.playedAt === o.playedAt))))) return;
-    if (retryKey && (!prev || !runeStarterTargetActive(prev) || prev.retries >= 2)) return;
-    const e = { source: src, targetKey: target.key, generation: Number(state.liveGameGeneration || 0), rows: prev?.rows || rows, pending: true, at: now, retries: (prev?.retries || 0) + (retryKey ? 1 : 0), timer: 0, cancelled: false };
-    reqs.set(rk, e);
-    let ra = 0;
-    try {
-      const res = await api("/api/gameplay/rune-starters", { method: "POST", body: JSON.stringify({ source: src, championId: target.championId, position: target.position, rows }) }, `live-rune-starters:${rk}`, 32000);
-      if (!runeStarterTargetActive(e) || !Array.isArray(res?.starters)) return;
-      const pm = new Map();
-      for (const r of res.starters) {
-        const k = String(r.key), at = Number(r.playedAt), t = titles.get(k);
-        pm.set(k, r);
-        if (t && at > 0) pm.set(`${t}\0${at}`, r);
-      }
-      const cur = listOf(state.live) || [];
-      for (const c of cur) {
-        const at = Number(c.playedAt), p = pm.get(String(c.key)) || (c.title && at > 0 && pm.get(`${c.title}\0${at}`));
-        if (!p || Number(p.playedAt) !== at || !Array.isArray(p.starterItemIds)) continue;
-        c.starterItemIds = p.starterItemIds.map(Number).filter(id => Number.isInteger(id) && id > 0).slice(0, 6);
-        if (!isPro) c.build = { ...c.build, skillOrder: Array.isArray(p.skillOrder) ? p.skillOrder.filter(k => /^[QWER]$/.test(k)).slice(0, 18) : [] };
-      }
-      patchRuneStarterEquipment(cur);
-      const n = Number(res.retryAfterSeconds);
-      if (n > 0 && cur.some(r => visOf().has(String(r.key)) && need(r))) ra = Math.min(45, Math.max(5, n));
-    } catch (_) {
-    } finally {
-      if (reqs.get(rk) === e) {
-        e.pending = false;
-        e.at = Date.now();
-        if (ra && e.retries < 2 && runeStarterTargetActive(e)) {
-          e.timer = setTimeout(() => { e.timer = 0; if (reqs.get(rk) === e && runeStarterTargetActive(e)) void ensureRuneStarterItems(state.live, rk); }, ra * 1000);
-        } else if (!ra && runeStarterTargetActive(e)) {
-          const nv = visOf(), cur = listOf(state.live) || [];
-          if (cur.some(r => nv.has(String(r.key)) && need(r) && !rows.some(o => o.playedAt === Number(r.playedAt) && (o.key === String(r.key) || (r.title && o.playedAt > 0 && titles.get(o.key) === r.title))))) void ensureRuneStarterItems(state.live);
-        }
-      }
+    let ctrl = runeRowFill();
+    if (!ctrl && globalThis.deepLegendsSections?.load) {
+      const g = Number(state.liveGameGeneration || 0);
+      try { await globalThis.deepLegendsSections.load("live-specialist-runes"); } catch (_) { return; }
+      if (state.destroyed || g !== Number(state.liveGameGeneration || 0)) return;
+      ctrl = runeRowFill();
     }
+    return ctrl?.ensureRuneStarterItems?.(data, retryKey);
   }
 
   function patchRuneStarterEquipment(configs) {
-    const byKey = new Map(configs.map(c => [String(c.key), c]));
-    for (const row of nodes.liveContent.querySelectorAll(".specialist-game-row[data-rune-choice]")) {
-      const c = byKey.get(row.dataset.runeChoice), q = (n, s) => n.querySelector(s);
-      const addS = c?.build?.skillOrder?.length && !q(row, ".sg-skills");
-      if (!addS && !c?.starterItemIds?.length) continue;
-      const nx = document.createElement("div");
-      nx.innerHTML = renderRuneEquipment(c, addS ? renderProSkillOrder(c.build) : "");
-      const st = q(nx, ".sg-starters"), sk = q(nx, ".sg-skills"), cur = q(row, ".sg-starters"), fin = q(row, ".sg-items"), host = q(row, ".specialist-game-runes");
-      let ft = q(row, ".specialist-game-footer");
-      if (!ft && host) { ft = document.createElement("div"); ft.className = "specialist-game-footer"; host.insertBefore(ft, q(host, ".pro-rune-status")); }
-      if (st) { cur ? cur.replaceWith(st) : fin ? fin.before(st) : ft?.prepend(st); prepareImages(st); }
-      if (sk && ft) { ft.insertBefore(sk, q(ft, ":scope > [data-card-spells]")); host?.classList.add("has-skills"); }
-    }
-    rememberLiveRecommendationMarkup();
+    return runeRowFill()?.patchRuneStarterEquipment?.(configs);
   }
 
 	function specialistRuneFailure(value) {
@@ -8164,10 +8094,13 @@
 	  const opponentRank = opponentRankText
 	    ? `<span class="specialist-opponent-rank">${config.opponentTier ? rankCrestIcon(config.opponentTier) : ""}<small>${escapeHTML(opponentRankTitle)}${opponentRankTitle && opponentWinRate ? " · " : ""}${opponentWinRate ? `胜率 <b class="win-rate-value">${Math.round(Number(config.opponentWinRate))}%</b>` : ""}</small></span>`
 	    : "";
-      const skills = source === "pro" || source === "specialist" ? renderProSkillOrder(config.build) : "";
-      const items = renderRuneEquipment(config, skills, false);
+      const rowFill = source === "specialist" && typeof runeRowFill === "function" ? runeRowFill() : null;
+      const footer = rowFill ? rowFill.renderSpecialistRowFooter(config, source, target?.key || "") : null;
+      const skills = footer ? "" : (source === "pro" || source === "specialist" ? renderProSkillOrder(config.build) : "");
+      const hasSkills = footer ? footer.hasSkills : Boolean(skills);
+      const items = footer ? footer.html : renderRuneEquipment(config, skills, false);
       const cornerSpells = renderRuneSpellIcons(config);
-	      return `<div class="specialist-game-row ${tone}${selected ? " is-selected" : ""}" role="radio" aria-checked="${selected}" tabindex="0" data-rune-choice="${escapeHTML(choiceKey)}"><div class="specialist-game-head"><span class="specialist-game-choice"><span class="radio-mark" aria-hidden="true"></span>${championIcon}<span class="specialist-game-title"><strong>${escapeHTML(title)}</strong><span class="specialist-game-meta">${position ? `<span class="rune-position-tag">${escapeHTML(position)}</span>` : ""}${config.eventLabel ? `<span class="pro-event-label">${escapeHTML(config.eventLabel)}</span>` : ""}${config.winKnown === false ? '<span data-tooltip="该局胜负未获官方确认">胜负未确认</span>' : ""}</span></span></span><span class="specialist-opponent is-${tone.slice(3)}"><span class="specialist-result-dot" aria-hidden="true"></span>${config.opponentChampionId ? iconFigure("champion", config.opponentChampionId, opponentName, "small") : ""}<span class="specialist-opponent-copy"><b>${escapeHTML(opponentName)}</b><small>${escapeHTML(opponentPlayer)}</small></span>${opponentRank}</span></div><div class="specialist-game-content"><div class="specialist-game-runes${skills ? " has-skills" : ""}">${renderUnifiedRuneBoard(config, cornerSpells)}${items}${config.selectedComplete === false ? '<p class="pro-rune-status">属性碎片：上游未提供完整槽位；这套数据尚不完整，暂时不能应用。</p>' : ""}</div></div></div>`;
+	      return `<div class="specialist-game-row ${tone}${selected ? " is-selected" : ""}" role="radio" aria-checked="${selected}" tabindex="0" data-rune-choice="${escapeHTML(choiceKey)}"><div class="specialist-game-head"><span class="specialist-game-choice"><span class="radio-mark" aria-hidden="true"></span>${championIcon}<span class="specialist-game-title"><strong>${escapeHTML(title)}</strong><span class="specialist-game-meta">${position ? `<span class="rune-position-tag">${escapeHTML(position)}</span>` : ""}${config.eventLabel ? `<span class="pro-event-label">${escapeHTML(config.eventLabel)}</span>` : ""}${config.winKnown === false ? '<span data-tooltip="该局胜负未获官方确认">胜负未确认</span>' : ""}</span></span></span><span class="specialist-opponent is-${tone.slice(3)}"><span class="specialist-result-dot" aria-hidden="true"></span>${config.opponentChampionId ? iconFigure("champion", config.opponentChampionId, opponentName, "small") : ""}<span class="specialist-opponent-copy"><b>${escapeHTML(opponentName)}</b><small>${escapeHTML(opponentPlayer)}</small></span>${opponentRank}</span></div><div class="specialist-game-content"><div class="specialist-game-runes${hasSkills ? " has-skills" : ""}">${renderUnifiedRuneBoard(config, cornerSpells)}${items}${config.selectedComplete === false ? '<p class="pro-rune-status">属性碎片：上游未提供完整槽位；这套数据尚不完整，暂时不能应用。</p>' : ""}</div></div></div>`;
     }).join("");
     return `<div class="specialist-player-tabs" role="tablist" aria-label="${source === "pro" ? "职业选手" : "绝活哥玩家"}">${tabs}</div><div class="specialist-player-games" role="radiogroup" aria-label="${source === "pro" ? "职业比赛符文" : "绝活哥最近对局符文"}">${rows || '<p class="section-empty">暂无最近对局符文数据</p>'}</div>`;
   }
@@ -8691,6 +8624,7 @@
 	  state.specialistRunes.delete(target.key);
 	  void ensureSpecialistRunes(state.live);
 	});
+    if (typeof runeRowFill === "function") runeRowFill()?.bindRetryButtons?.(root);
     void ensureRuneStarterItems(state.live);
   }
 
