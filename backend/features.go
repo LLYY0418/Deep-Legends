@@ -340,6 +340,11 @@ type clientDiagnosticRequest struct {
 	PrewarmHit              bool                        `json:"prewarm_hit,omitempty"`
 	OpacityMode             bool                        `json:"opacity_mode,omitempty"`
 	HeroCacheHit            bool                        `json:"hero_cache_hit,omitempty"`
+	RowOrdinal              int                         `json:"rowOrdinal,omitempty"`
+	Attempts                int                         `json:"attempts,omitempty"`
+	ElapsedMs               int                         `json:"elapsedMs,omitempty"`
+	LastError               string                      `json:"lastError,omitempty"`
+	Visible                 bool                        `json:"visible,omitempty"`
 }
 
 // 绝活哥符文前端跳过/失败上报白名单，与前端 recordSpecialistRuneClientSkip 枚举保持一致。
@@ -441,6 +446,17 @@ var clientDiagnosticEvents = map[string]map[string]bool{
 	"lane_matchup_candidate_fetch": {"lanes-pending": true, "lanes-failed": true, "lane-not-locked": true, "lane-ambiguous": true, "context-unavailable": true, "own-champion-selected": true, "requested": true, "in-flight": true, "succeeded": true, "failed": true, "cached": true},
 	"item_set_apply":               {"success": true, "failed": true},
 	"match_tiers_overview_batch":   {"complete": true, "failed": true},
+	"rune_row_fill": {
+		"filled": true, "filled-late": true, "retrying": true,
+		"exhausted": true, "not-retryable": true, "left-view": true, "manual-retry": true,
+	},
+}
+
+var runeRowFillLastErrors = map[string]bool{
+	"": true, "rate-limit": true, "timeout": true, "canceled": true,
+	"not-found": true, "forbidden": true, "upstream": true, "parse": true,
+	"network": true, "row-missing": true, "unavailable": true, "no-key": true,
+	"other": true, "client-timeout": true, "client-network": true,
 }
 
 const clientDiagnosticTextLimit = 128
@@ -539,6 +555,30 @@ func (a *app) handleClientDiagnostic(w http.ResponseWriter, r *http.Request) {
 			"prewarm_hit":       request.PrewarmHit,
 			"opacity_mode":      request.OpacityMode,
 			"hero_cache_hit":    request.HeroCacheHit,
+		})
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if request.Event == "rune_row_fill" {
+		// R333 T23：记录绝活哥/职业哥单行出门装与加点补全状态，严格校验枚举与边界。
+		if (request.Source != "specialist" && request.Source != "pro") ||
+			request.RowOrdinal < 1 || request.RowOrdinal > 9 ||
+			request.Attempts < 0 || request.Attempts > 20 ||
+			request.ElapsedMs < 0 || request.ElapsedMs > 600000 ||
+			!runeRowFillLastErrors[request.LastError] {
+			a.recordClientDiagnosticRejected("invalid-rune-row-fill", request.Event)
+			http.Error(w, "invalid rune_row_fill diagnostic", http.StatusBadRequest)
+			return
+		}
+		a.recordDiagnostic(map[string]any{
+			"event":       request.Event,
+			"reason":      request.Reason,
+			"source":      request.Source,
+			"row_ordinal": request.RowOrdinal,
+			"attempts":    request.Attempts,
+			"elapsed_ms":  request.ElapsedMs,
+			"last_error":  request.LastError,
+			"visible":     request.Visible,
 		})
 		w.WriteHeader(http.StatusNoContent)
 		return

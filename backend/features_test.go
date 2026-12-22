@@ -85,6 +85,9 @@ func TestClientDiagnosticAcceptsMultipleEventWhitelists(t *testing.T) {
 			if event == "mayhem_augment_detail_client" {
 				body = `{"event":"` + event + `","reason":"read","r278":{"augment_id":1,"source":"cache","ms":0,"result":"ok"}}`
 			}
+			if event == "rune_row_fill" {
+				body = `{"event":"` + event + `","reason":"` + reason + `","source":"specialist","rowOrdinal":1,"attempts":1,"elapsedMs":120,"lastError":"","visible":true}`
+			}
 			request := httptest.NewRequest(http.MethodPost, "/api/diagnostics/client", strings.NewReader(body))
 			(&app{}).handleClientDiagnostic(recorder, request)
 			if recorder.Code != http.StatusNoContent {

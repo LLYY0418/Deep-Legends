@@ -419,8 +419,17 @@ func TestR173StarterRequestBudgetAndOptionalFailure(t *testing.T) {
 	body, _ = json.Marshal(runeStarterRequest{Source: "specialist", ChampionID: 64, Position: "mid", Rows: rows[:9]})
 	rec = httptest.NewRecorder()
 	a.handleGameplayRuneStarters(rec, httptest.NewRequest("POST", "/", strings.NewReader(string(body))))
-	if rec.Code != 200 || strings.TrimSpace(rec.Body.String()) != `{"starters":[]}` {
+	var noKeyResp struct {
+		Starters []runeStarterRow       `json:"starters"`
+		Failed   []runeStarterFailedRow `json:"failed"`
+	}
+	if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &noKeyResp) != nil || len(noKeyResp.Starters) != 0 || len(noKeyResp.Failed) != 9 {
 		t.Fatal("optional source failure changed rune list", rec.Code, rec.Body.String())
+	}
+	for _, item := range noKeyResp.Failed {
+		if item.Reason != "no-key" || item.Retryable || item.RetryAfterSeconds != 0 {
+			t.Fatalf("unexpected no-key failed item: %+v", item)
+		}
 	}
 }
 

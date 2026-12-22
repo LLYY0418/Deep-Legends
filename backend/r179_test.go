@@ -65,7 +65,7 @@ func TestR179SpecialistPrefetchCoalescesVisibleRows(t *testing.T) {
 	if outcome != specialistOutcomeSuccess || len(rows) != 6 {
 		t.Fatalf("rows=%d outcome=%s", len(rows), outcome)
 	}
-	for i := 0; i < 2; i++ {
+	for i := 0; i < specialistStarterPrefetchConcurrency; i++ {
 		if !r287WaitSelect(t, "backend/r179_test.go:69 wait", time.Second, func(r287Deadline <-chan time.Time) bool {
 			select {
 			case <-started:
@@ -74,7 +74,7 @@ func TestR179SpecialistPrefetchCoalescesVisibleRows(t *testing.T) {
 				return false
 			}
 		}) {
-			t.Fatal("first two prefetch workers not started")
+			t.Fatal("initial prefetch workers not started")
 		}
 	}
 	// The async timeline calls remain blocked; the response cache lookup must return.
@@ -104,7 +104,7 @@ func TestR179SpecialistPrefetchCoalescesVisibleRows(t *testing.T) {
 	// Observe absence of duplicate requests while the original flights remain
 	// deliberately blocked; the real joined result is checked after unblock.
 	time.Sleep(20 * time.Millisecond)
-	if timelines.Load() != 2 {
+	if timelines.Load() != int32(specialistStarterPrefetchConcurrency) {
 		t.Fatalf("preflight/visible duplicate calls=%d", timelines.Load())
 	}
 	unblock()
@@ -121,24 +121,28 @@ func TestR179SpecialistPrefetchCoalescesVisibleRows(t *testing.T) {
 	}) {
 		t.Fatal("merged request blocked")
 	}
-	r281RequireProgress(t, "specialist timeline completion", func() (bool, int, string) {
-		count := timelines.Load()
-		return count >= 3, int(3 - count), fmt.Sprint(count)
+	r281WaitUntil(t, "all 6 specialist prefetches completed", func() bool {
+		p.specialistMu.Lock()
+		defer p.specialistMu.Unlock()
+		for _, row := range rows {
+			state, ok := p.starterPrefetches[row.runeMatchID]
+			if !ok || !state.done {
+				return false
+			}
+		}
+		return true
 	})
 	p.attachReadySpecialistStarters(rows)
-	for i, row := range rows {
-		if i < 3 && !reflect.DeepEqual(row.StarterItemIDs, []int64{1055}) {
+	for _, row := range rows {
+		if !reflect.DeepEqual(row.StarterItemIDs, []int64{1055}) {
 			t.Fatal("prefetch cache not attached", row)
 		}
-		if i >= 3 && len(row.StarterItemIDs) > 0 {
-			t.Fatal("other specialist prefetched", row)
-		}
 	}
-	if timelines.Load() != 3 {
-		t.Fatal("more than first three prefetched", timelines.Load())
+	if timelines.Load() != 6 {
+		t.Fatal("expected all six rows prefetched once", timelines.Load())
 	}
 	done := r175Events(t, a, "specialist_runes_done")
-	if len(done) != 1 || done[0]["prefetch_started"] != float64(3) {
+	if len(done) != 1 || done[0]["prefetch_started"] != float64(6) {
 		t.Fatal(done)
 	}
 	encoded, _ := json.Marshal(runeStarterRequest{Source: "specialist", ChampionID: 64, Position: "mid", Rows: []runeStarterRowRequest{{Key: rows[0].Key, PlayedAt: rows[0].PlayedAt}}})
