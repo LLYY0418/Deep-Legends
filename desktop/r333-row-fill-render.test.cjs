@@ -135,7 +135,7 @@ function bootSpecialistRenderPage({ starterHandler }) {
   return { dom, w, errors, starterCalls };
 }
 
-test("R333 真实页面渲染：绝活哥页脚三种状态（占位、加载中、重试按钮）、样式防溢出及点击不选中行", async () => {
+test("R333/R334 真实页面渲染：绝活哥装备立显与固定空白加点区、无加载或重试文案、失败后台重试与补齐", async () => {
   const resolvers = new Map();
   let mode = "hold";
   const { dom, w, errors, starterCalls } = bootSpecialistRenderPage({
@@ -165,64 +165,44 @@ test("R333 真实页面渲染：绝活哥页脚三种状态（占位、加载中
     const tab = w.document.querySelector('[data-rune-source="specialist"]');
     assert.ok(tab, "绝活哥页签应存在");
     tab.click();
-    await waitFor(() => w.document.querySelector('[data-rune-choice="spec-row-0"] .sg-fill-placeholder'), { label: "占位" });
+    await waitFor(() => w.document.querySelector('#live-content [data-rune-choice="spec-row-0"] .sg-items'), { label: "绝活哥行装备立显" });
 
     // 页面后台刷新时会整行重建节点，每次都按当前页面取行，不持有旧节点。
     const row0 = () => w.document.querySelector('#live-content [data-rune-choice="spec-row-0"]');
     const row1 = () => w.document.querySelector('#live-content [data-rune-choice="spec-row-1"]');
     assert.ok(row0() && row1(), "绝活哥两行应已渲染");
 
-    // 1. 状态一：1500ms 内等待占位「装备与加点加载中」
-    const placeholder = row0().querySelector(".sg-fill-placeholder");
-    assert.ok(placeholder, "1500ms 内应显示占位");
-    assert.equal(placeholder.textContent, "装备与加点加载中");
-    const placeholderFooter = row0().querySelector(".specialist-game-footer.is-row-fill-placeholder");
-    assert.ok(placeholderFooter);
-    assert.equal(w.getComputedStyle(placeholderFooter).minHeight, "56px", "占位页脚应维持与正常页脚一致的最小高度");
-
-    // 2. 状态二：超过 1500ms 后显示最终装备 +「加载中」
-    await waitFor(() => !row0().querySelector(".sg-fill-placeholder"), { label: "超时后撤掉占位" });
+    // 1. 装备立即可见，无 1500ms 整行占位、无「装备与加点加载中」、无「加载中」
     assert.equal(row0().querySelector(".sg-fill-placeholder"), null);
-    assert.ok(row0().querySelector(".sg-items"), "超时后应显示最终装备");
-    const loadingText = row0().querySelector(".sg-fill-status");
-    assert.ok(loadingText, "超时后加点位置应显示加载中");
-    assert.equal(loadingText.textContent, "加载中");
+    assert.equal(row0().querySelector(".sg-fill-status"), null);
+    assert.ok(row0().querySelector(".sg-items"), "装备有了应立即显示，不再等加点");
+    const emptySkill0 = row0().querySelector(".sg-skills.is-fill-empty");
+    assert.ok(emptySkill0, "加点区应保留固定高度空白容器");
+    assert.equal(emptySkill0.textContent, "");
+    assert.equal(w.getComputedStyle(emptySkill0).minHeight, "34px", "空白加点区应固定 34px 最小高度避免行高跳动");
+    assert.ok(row0().querySelector(".specialist-game-runes").classList.contains("has-skills"), "has-skills 应全程保持");
+    assert.doesNotMatch(row0().textContent, /装备与加点加载中|加载中|暂时没取到/);
 
-    // 3. 状态三：row1 不可重试进入终态，显示重试按钮「暂时没取到，点此重试」
+    // 2. row1 失败后仍保持空白，不渲染「暂时没取到，点此重试」按钮
     mode = "fail-permanent";
     resolvers.get("spec-row-1")?.({
       starters: [],
       failed: [{ key: "spec-row-1", playedAt: 1700000002000, reason: "forbidden", retryable: false, retryAfterSeconds: 0 }],
     });
-    await waitFor(() => row1().querySelector("[data-retry-rune-row]"), { label: "重试按钮" });
-    const retryBtn = row1().querySelector("[data-retry-rune-row]");
-    assert.ok(retryBtn, "终态失败行应渲染重试按钮");
-    assert.equal(retryBtn.textContent, "暂时没取到，点此重试");
+    await waitFor(() => starterCalls.some((c) => c.rows?.[0]?.key === "spec-row-1"), { label: "row1 已请求" });
+    assert.equal(row1().querySelector("[data-retry-rune-row]"), null, "失败后不得渲染重试按钮");
+    assert.ok(row1().querySelector(".sg-skills.is-fill-empty"), "失败后仍保持空白加点区");
+    assert.doesNotMatch(row1().textContent, /暂时没取到|加载中/);
 
-    // 窄宽度防溢出样式检查
-    const btnStyle = w.getComputedStyle(retryBtn);
-    assert.equal(btnStyle.maxWidth, "100%");
-    assert.equal(btnStyle.overflow, "hidden");
-    assert.equal(btnStyle.textOverflow, "ellipsis");
-
-    // 4. 点击重试按钮：只重试 spec-row-1，不选中 spec-row-1
-    const wasSelected = row1().classList.contains("is-selected");
-    mode = "succeed";
-    const beforeCalls = starterCalls.length;
-    retryBtn.click();
-    await waitFor(() => row1().querySelector(".sg-starters"), { label: "手动重试补齐" });
-    assert.equal(row1().classList.contains("is-selected"), wasSelected, "点击重试按钮不得改变行选中态");
-    assert.equal(starterCalls.length, beforeCalls + 1, "点击重试只发 1 次请求");
-    assert.equal(starterCalls.at(-1).rows[0].key, "spec-row-1");
-    assert.ok(row1().querySelector(".sg-starters"), "手动重试成功后应补上出门装");
-    assert.ok(row1().querySelector(".sg-skills:not(.is-fill-status)"), "手动重试成功后应补上加点");
-
-    // 释放 row0 避免残留挂起 Promise
+    // 3. row0 数据到达后直接补上出门装和加点，行布局类 has-skills 不变
     resolvers.get("spec-row-0")?.({
-      starters: [{ key: "spec-row-0", playedAt: 1700000001000, starterItemIds: [1101], skillOrder: ["Q", "W"] }],
+      starters: [{ key: "spec-row-0", playedAt: 1700000001000, starterItemIds: [1101, 2003], skillOrder: ["Q", "W", "E", "Q", "Q", "R"] }],
       failed: [],
     });
     await waitFor(() => row0().querySelector(".sg-starters"), { label: "首行补齐" });
+    assert.equal(row0().querySelector(".sg-skills.is-fill-empty"), null);
+    assert.ok(row0().querySelector(".sg-skills:not(.is-fill-empty)"));
+    assert.ok(row0().querySelector(".specialist-game-runes").classList.contains("has-skills"));
     assert.deepEqual(errors, []);
   } finally {
     w.dispatchEvent(new w.Event("deep-legends:dispose"));

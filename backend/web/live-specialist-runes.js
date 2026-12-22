@@ -6,7 +6,8 @@
     liveRecommendationsFor, noteChampSelectReady, specialistRuneFlightActive, specialistRuneTargetFlightActive,
     specialistRuneFailure, renderLive, api, retainRuneStarterItems, ensurePerks,
   }) {
-    async function ensureSpecialistRunes(data, options = {}) {
+    async function ensureSpecialistRunes(data) {
+      const options = arguments[1] || {};
       const target = specialistRequestTarget(data);
       if (!target) { recordSpecialistRuneClientSkip("no-target", null, data); return; }
       if (!recommendationQueueHasTopPlayers(data)) { recordSpecialistRuneClientSkip("no-top-players", target, data); return; }
@@ -273,7 +274,8 @@
         }
         if (partial && !runes.length && !hasPlayersRoster(response)) throw new Error("绝活哥符文补全失败");
         if (isFailureReason(reason)) {
-          // 失败结果不能删除或覆盖已有缓存（尤其是完整缓存与预览缓存）。
+          // 失败结果不能删除或覆盖已有缓存；若其他选手有行则先保留其他选手的行。
+          if (runes.length && hasPlayersRoster(response)) update(runes, isPreviewRunes(runes));
           const failureReason = reason === "position-source-unavailable" ? "upstream-error" : reason;
           setPendingState(null);
           recordFailure({ reason: failureReason, at: Date.now() }, !response?.position);
@@ -302,7 +304,13 @@
           }
         }
 
-        const needsComplete = response?.pending === true && (runes.length > 0 || hasPlayersRoster(response));
+        const requestedRosterEntry = hasPlayersRoster(response)
+          ? response.players.find((p) => Number(p?.index) === requestedPlayerIndex)
+          : null;
+        const playerNeedsComplete = hasPlayersRoster(response)
+          ? (!requestedRosterEntry || !["ready", "empty", "failed"].includes(String(requestedRosterEntry.state || "")))
+          : !hasCompleteRunes(resolvedKey);
+        const needsComplete = response?.pending === true && (runes.length > 0 || hasPlayersRoster(response)) && playerNeedsComplete;
         if (needsComplete && !isFailureReason(reason)) {
           partial = true;
           const complete = new URLSearchParams({
@@ -324,6 +332,7 @@
           }
           const completeReason = String(response?.reason || "");
           if (isFailureReason(completeReason)) {
+            if (completeRunes?.length && hasPlayersRoster(response)) update(completeRunes, isPreviewRunes(completeRunes));
             setPendingState(null);
             recordFailure({ reason: completeReason === "position-source-unavailable" ? "upstream-error" : completeReason, at: Date.now() }, !response?.position);
             return;

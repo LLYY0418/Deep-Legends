@@ -289,10 +289,9 @@ test("R333 场景③：全部失败后恢复，自动补齐全部 6 行", async 
   }
 });
 
-test("R333 场景④：一直失败到次数用尽出现重试按钮，点击与键盘仅重试该行且不选中该行", async () => {
+test("R333 场景④：多次失败保持空白并在后台继续带退避重试，恢复后自动补齐，切走即停", async () => {
   const runes = makeRows(2);
   let failRow0 = true;
-  let selectedCount = 0;
   const h = createRowFillHarness({
     runes,
     visibleCount: 2,
@@ -301,7 +300,7 @@ test("R333 场景④：一直失败到次数用尽出现重试按钮，点击与
       if (r.key === "spec-0" && failRow0) {
         return {
           starters: [],
-          failed: [{ key: r.key, playedAt: r.playedAt, reason: "upstream", retryable: true, retryAfterSeconds: 0 }],
+          failed: [{ key: r.key, playedAt: r.playedAt, reason: "rate-limited", retryable: true, retryAfterSeconds: 0 }],
         };
       }
       return {
@@ -312,31 +311,31 @@ test("R333 场景④：一直失败到次数用尽出现重试按钮，点击与
   });
   try {
     const row0El = h.liveContent.querySelector('[data-rune-choice="spec-0"]');
-    row0El.addEventListener("click", () => { selectedCount += 1; });
-    row0El.addEventListener("keydown", () => { selectedCount += 1; });
-
     await h.ctrl.ensureRuneStarterItems(h.state.live);
     for (const delay of [2000, 4000, 8000, 16000, 30000]) {
       await h.clock.advance(delay);
     }
     const row0Calls = h.apiCalls.filter((c) => c.payload.rows[0].key === "spec-0");
-    assert.equal(row0Calls.length, 6, "共尝试 6 次（初试 + 5 次自动重试）");
-    const retryBtn = row0El.querySelector("[data-retry-rune-row]");
-    assert.ok(retryBtn, "终态失败应渲染重试按钮");
-    assert.equal(retryBtn.textContent, "暂时没取到，点此重试");
+    assert.equal(row0Calls.length, 6, "前 6 次按退避表尝试");
+    // 多次失败后不显示重试按钮或任何加载文字，保持固定高度空白占位
+    assert.equal(row0El.querySelector("[data-retry-rune-row]"), null, "不得渲染「暂时没取到，点此重试」按钮");
+    assert.ok(row0El.querySelector(".sg-skills.is-fill-empty"), "多次失败后加点区应保持空白占位");
+    assert.equal(row0El.querySelector(".sg-skills.is-fill-empty").textContent, "");
 
-    // 键盘 Enter 触发手动重试（期间仍在途则先保持失败一次以测点击，再成功）
-    let resolveManual;
+    // 切走页签后停止后台重试
+    h.state.runeSourceTab = "opgg";
+    h.ctrl.clearRuneStarterRetries();
+    await h.clock.advance(60000);
+    assert.equal(h.apiCalls.filter((c) => c.payload.rows[0].key === "spec-0").length, 6, "切走后不再后台刷屏");
+
+    // 切回并恢复正常：后台继续重试（封顶 60s 退避）并自动补齐
     failRow0 = false;
-    const origCalls = h.apiCalls.length;
-    retryBtn.dispatchEvent(new h.dom.window.KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    h.state.runeSourceTab = "specialist";
+    await h.ctrl.ensureRuneStarterItems(h.state.live);
     await h.clock.flush();
-    assert.equal(selectedCount, 0, "键盘触发重试必须阻止冒泡，不得选中该行");
-    assert.equal(h.apiCalls.length, origCalls + 1, "手动重试只重试该行");
-    assert.equal(h.apiCalls.at(-1).payload.rows[0].key, "spec-0");
     assert.deepEqual(runes[0].starterItemIds, [1055]);
-    assert.ok(row0El.querySelector(".sg-skills:not(.is-fill-status)"));
-    assert.equal(resolveManual, undefined);
+    assert.ok(row0El.querySelector(".sg-skills:not(.is-fill-empty)"));
+    assert.equal(row0El.querySelector(".sg-skills.is-fill-empty"), null);
   } finally {
     h.cleanup();
   }
@@ -409,14 +408,14 @@ test("R333 场景⑥：窗口隐藏期间返回的结果不丢，恢复可见后
     await h.clock.flush();
     assert.deepEqual(runes[0].starterItemIds, [1055, 2003], "隐藏期间到达的结果不得丢弃");
     const rowEl = h.liveContent.querySelector('[data-rune-choice="spec-0"]');
-    assert.ok(rowEl.querySelector(".is-row-fill-placeholder"), "隐藏期间不碰 DOM");
+    assert.ok(rowEl.querySelector(".sg-skills.is-fill-empty"), "隐藏期间不碰 DOM");
 
     // 恢复可见：立即更新 DOM 显示结果
     h.setHidden(false);
     await h.clock.flush();
-    assert.equal(rowEl.querySelector(".is-row-fill-placeholder"), null);
+    assert.equal(rowEl.querySelector(".sg-skills.is-fill-empty"), null);
     assert.ok(rowEl.querySelector(".sg-starters"));
-    assert.ok(rowEl.querySelector(".sg-skills"));
+    assert.ok(rowEl.querySelector(".sg-skills:not(.is-fill-empty)"));
   } finally {
     h.cleanup();
   }
@@ -501,7 +500,7 @@ test("R333 场景⑧：断网与前端超时都会自动重试并上报对应错
   }
 });
 
-test("R333 场景⑨：预览行换成正式行时不重复请求、1500ms 计时延续", async () => {
+test("R333 场景⑨：预览行换成正式行时不重复请求，等待期间直接显示装备与空白加点区", async () => {
   const preview = [{ key: "specialist-preview-0-0", title: "Player1#T1", playedAt: 1700000001000, itemIds: [3006] }];
   let release;
   const h = createRowFillHarness({
@@ -522,15 +521,10 @@ test("R333 场景⑨：预览行换成正式行时不重复请求、1500ms 计�
     void h.ctrl.ensureRuneStarterItems(h.state.live);
     await h.clock.flush();
     assert.equal(h.apiCalls.length, 1, "预览换正式不应重复发起请求");
-    // 此时仅过了 1000ms，仍在占位态
-    assert.ok(h.liveContent.querySelector(".is-row-fill-placeholder"));
-
-    // 再推进 500ms（累计 1500ms，而非重新从 0 计 1500ms），应切到最终装备 +「加载中」
-    await h.clock.advance(500);
     const rowEl = h.liveContent.querySelector('[data-rune-choice="specialist-0"]');
-    assert.equal(rowEl.querySelector(".is-row-fill-placeholder"), null);
-    assert.ok(rowEl.querySelector(".sg-items"));
-    assert.equal(rowEl.querySelector(".sg-fill-status")?.textContent, "加载中");
+    assert.ok(rowEl.querySelector(".sg-items"), "装备有了应立即显示");
+    assert.ok(rowEl.querySelector(".sg-skills.is-fill-empty"), "加点区保留固定高度空白");
+    assert.equal(rowEl.querySelector(".sg-skills.is-fill-empty").textContent, "");
 
     // 响应到达后回填到正式行
     release({
@@ -540,13 +534,14 @@ test("R333 场景⑨：预览行换成正式行时不重复请求、1500ms 计�
     await h.clock.flush();
     assert.deepEqual(formal[0].starterItemIds, [1055]);
     assert.ok(rowEl.querySelector(".sg-starters"));
-    assert.ok(rowEl.querySelector(".sg-skills:not(.is-fill-status)"));
+    assert.equal(rowEl.querySelector(".sg-skills.is-fill-empty"), null);
+    assert.ok(rowEl.querySelector(".sg-skills:not(.is-fill-empty)"));
   } finally {
     h.cleanup();
   }
 });
 
-test("R333 场景⑩：1500ms 内齐→一次性出现，超时→先装备加「加载中」，之后补上", async () => {
+test("R333 场景⑩：装备立即显示、加点区固定空白无加载文字，数据到达后直接显示", async () => {
   const runes = makeRows(2);
   const resolvers = new Map();
   const h = createRowFillHarness({
@@ -555,41 +550,46 @@ test("R333 场景⑩：1500ms 内齐→一次性出现，超时→先装备加�
     apiHandler: (payload) => new Promise((resolve) => resolvers.set(payload.rows[0].key, resolve)),
   });
   try {
-    // 初始等待态：两行都显示占位「装备与加点加载中」，不提前露最终装备
+    // 初始等待态：装备立即可见，加点区留空，不显示任何加载文字
     const row0 = h.liveContent.querySelector('[data-rune-choice="spec-0"]');
     const row1 = h.liveContent.querySelector('[data-rune-choice="spec-1"]');
-    assert.equal(row0.querySelector(".sg-fill-placeholder")?.textContent, "装备与加点加载中");
-    assert.equal(row0.querySelector(".sg-items"), null);
-    assert.equal(row1.querySelector(".sg-fill-placeholder")?.textContent, "装备与加点加载中");
+    assert.equal(row0.querySelector(".sg-fill-placeholder"), null);
+    assert.ok(row0.querySelector(".sg-items"), "装备有了立即显示，不再等加点");
+    assert.ok(row0.querySelector(".sg-skills.is-fill-empty"));
+    assert.equal(row0.querySelector(".sg-skills.is-fill-empty").textContent, "");
+    assert.ok(row0.querySelector(".specialist-game-runes").classList.contains("has-skills"));
+    assert.ok(row1.querySelector(".sg-items"));
+    assert.ok(row1.querySelector(".sg-skills.is-fill-empty"));
 
     void h.ctrl.ensureRuneStarterItems(h.state.live);
     await h.clock.advance(800);
-    // spec-0 在 800ms（<=1500ms）内到达：出门装、最终装备、加点一次性出现
+    // spec-0 到达：补上出门装和加点，has-skills 保持不变
     resolvers.get("spec-0")({
       starters: [{ key: "spec-0", playedAt: runes[0].playedAt, starterItemIds: [1055], skillOrder: ["Q", "W", "E"] }],
       failed: [],
     });
     await h.clock.flush();
-    assert.equal(row0.querySelector(".sg-fill-placeholder"), null);
     assert.ok(row0.querySelector(".sg-starters"));
     assert.ok(row0.querySelector(".sg-items:not(.sg-starters)"));
-    assert.ok(row0.querySelector(".sg-skills:not(.is-fill-status)"));
+    assert.equal(row0.querySelector(".sg-skills.is-fill-empty"), null);
+    assert.ok(row0.querySelector(".sg-skills:not(.is-fill-empty)"));
+    assert.ok(row0.querySelector(".specialist-game-runes").classList.contains("has-skills"));
 
-    // 推进到 1500ms：spec-1 仍未到达，显示最终装备 +「加载中」
-    await h.clock.advance(700);
-    assert.equal(row1.querySelector(".sg-fill-placeholder"), null);
+    // 推进超过 1500ms：spec-1 仍保持装备 + 空白加点区，无「加载中」
+    await h.clock.advance(1000);
     assert.ok(row1.querySelector(".sg-items"));
-    assert.equal(row1.querySelector(".sg-fill-status")?.textContent, "加载中");
+    assert.ok(row1.querySelector(".sg-skills.is-fill-empty"));
+    assert.doesNotMatch(row1.textContent, /加载中|装备与加点加载中|暂时没取到/);
 
-    // 之后 spec-1 到达，补上出门装和加点
+    // 之后 spec-1 到达，直接补上出门装和加点
     resolvers.get("spec-1")({
       starters: [{ key: "spec-1", playedAt: runes[1].playedAt, starterItemIds: [1056], skillOrder: ["E", "Q"] }],
       failed: [],
     });
     await h.clock.flush();
     assert.ok(row1.querySelector(".sg-starters"));
-    assert.equal(row1.querySelector(".sg-fill-status"), null);
-    assert.ok(row1.querySelector(".sg-skills:not(.is-fill-status)"));
+    assert.equal(row1.querySelector(".sg-skills.is-fill-empty"), null);
+    assert.ok(row1.querySelector(".sg-skills:not(.is-fill-empty)"));
   } finally {
     h.cleanup();
   }
@@ -907,25 +907,24 @@ test("R333 返工③：manualRetryRow 遵守 3 并发上限并排在队首，真
     assert.equal(inFlight, 3, "应有 3 个在途请求");
     assert.equal(maxInFlight, 3);
 
-    // 点击 spec-0 重试按钮：不得超过 3 并发
+    // 手动重试 spec-0：不得超过 3 并发，且发出时带 retry:true
     failRow0 = false;
-    const retryBtn = h.liveContent.querySelector('[data-rune-choice="spec-0"] [data-retry-rune-row]');
-    assert.ok(retryBtn);
-    retryBtn.click();
+    h.ctrl.manualRetryRow("spec-0");
     await h.clock.flush();
     assert.equal(maxInFlight, 3, "手动重试不得突破 3 并发上限");
 
-    // 释放 1 个槽位：下一个发出的必须是手动重试的 spec-0（优先于排队的 spec-4）
+    // 释放 1 个槽位：下一个发出的必须是手动重试的 spec-0（优先于排队的 spec-4）且带 retry:true
     const firstKey = [...resolvers.keys()][0];
     resolvers.get(firstKey)({ starters: [{ key: "spec-1", playedAt: runes[1].playedAt, starterItemIds: [1055], skillOrder: ["Q"] }], failed: [] });
     await h.clock.flush();
     assert.equal(order.at(-1), "spec-0", "手动重试行应排在队首优先发出");
+    assert.equal(h.apiCalls.at(-1).payload.retry, true, "手动重试请求体应携带 retry:true");
   } finally {
     h.cleanup();
   }
 });
 
-test("R333 返工④：非可见行入队不计 firstSeenAt，首次切到第 2 位选手仍享有 1500ms 整行等待", async () => {
+test("R333 返工④：切到第 2 位选手直接显示最终装备与固定空白加点区，无加载文字", async () => {
   const runes = makeRows(6);
   const resolvers = new Map();
   const h = createRowFillHarness({
@@ -938,19 +937,12 @@ test("R333 返工④：非可见行入队不计 firstSeenAt，首次切到第 2 
   });
   try {
     void h.ctrl.ensureRuneStarterItems(h.state.live);
-    // 等待 2000ms（超过 1500ms）后再首次切到选手 2（行 3,4,5）
     await h.clock.advance(2000);
     h.mountRows(runes.slice(3, 6));
     const row3 = h.liveContent.querySelector('[data-rune-choice="spec-3"]');
-    assert.equal(row3.querySelector(".sg-fill-placeholder")?.textContent, "装备与加点加载中", "首次切到第 2 位选手应从此刻开始 1500ms 整行等待");
-
-    // 1000ms 后仍在等待窗口内
-    await h.clock.advance(1000);
-    assert.ok(row3.querySelector(".sg-fill-placeholder"));
-    // 再过 500ms（累计 1500ms）才切到「加载中」
-    void h.ctrl.ensureRuneStarterItems(h.state.live);
-    await h.clock.advance(500);
-    assert.equal(row3.querySelector(".sg-fill-status")?.textContent, "加载中");
+    assert.ok(row3.querySelector(".sg-items"), "切到第 2 位选手应直接显示最终装备");
+    assert.ok(row3.querySelector(".sg-skills.is-fill-empty"), "加点区保留固定高度空白");
+    assert.doesNotMatch(row3.textContent, /加载中|装备与加点加载中|暂时没取到/);
   } finally {
     h.cleanup();
   }
@@ -1075,6 +1067,226 @@ test("R333 复审：全局 6 槽被两个旧英雄占满时，切到第三个英
     stuck = false;
     await show(heroes[0]);
     for (const row of heroes[0].runes) assert.deepEqual(row.starterItemIds, [1056], "被让位的旧英雄换回后重新取到");
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("R334 T05 C1：名单一到即渲染三位选手页签，切选手带 player=N，切英雄中止旧请求，waitSeconds 自动继续，retry=1 合并且失败提示只留一句", async () => {
+  const mod = loadSpecialistRunesModule();
+  const requests = [];
+  const aborted = [];
+  let renderCount = 0;
+  let target = { key: "64:jungle", championId: 64, position: "jungle", clientPosition: "jungle", tier: "emerald_plus", gameMode: "CLASSIC" };
+  const state = {
+    section: "live",
+    runeSourceTab: "specialist",
+    liveGameGeneration: 1,
+    riotKeyGeneration: 1,
+    live: { phase: "ChampSelect", queueId: 420, gameMode: "CLASSIC", mapId: 11 },
+    specialistRunes: new Map(),
+    specialistPlayers: new Map(),
+    specialistPending: new Map(),
+    specialistWaitTimers: new Map(),
+    specialistRuneFlights: new Map(),
+    specialistRuneFlightTokens: new Map(),
+    specialistRuneFlightPlayers: new Map(),
+    specialistRuneFailures: new Map(),
+    specialistPlayerTabs: new Map(),
+    controllers: new Map(),
+    settings: {},
+  };
+
+  const compiled = compileFromSource(gameplaySource, [
+    "specialistRuneFailure",
+    "specialistRuneFlightActive",
+    "specialistRuneTargetFlightActive",
+    "renderRuneRecommendations",
+    "renderRuneSourceSection",
+    "renderSpecialistPlayers",
+    "renderRuneEquipment",
+    "renderRuneSpellIcons",
+    "renderProSkillOrder",
+  ], {
+    state,
+    window: { deepLegendsRuntime: runtime, deepLegendsAutoConfigLive: null },
+    escapeHTML,
+    privacyName: ({ gameName, tagLine }) => (tagLine ? `${gameName}#${tagLine}` : gameName),
+    positionLabel: (p) => p,
+    livePositionDisplay: (p) => p,
+    recommendationQueueHasTopPlayers: () => true,
+    liveRecommendationTarget: () => target,
+    liveRecommendationsFor: () => ({ hasTopPlayers: true, runes: { opgg: [] } }),
+    proRequestTarget: () => null,
+    proRunesFor: () => [],
+    specialistRequestTarget: () => target,
+    specialistRunesFor: () => state.specialistRunes.get(target.key) || [],
+    renderRuneChoice: () => "",
+    recommendedRuneSpellIDs: () => [],
+    renderRuneSpellPair: () => "",
+    iconFigure: () => "<i></i>",
+    championDisplayName: () => "盲僧",
+    runeConfigurationTitle: (c) => c.title || "绝活哥",
+    rankTitle: () => "",
+    rankCrestIcon: () => "",
+    renderUnifiedRuneBoard: () => '<div class="unified-rune-board"></div>',
+    renderItemIcon: (id) => `<i data-item="${id}"></i>`,
+    renderSummonerSpellIcon: (id) => `<i data-spell="${id}"></i>`,
+    runeRowFill: () => null,
+  });
+
+  const ensureSpecialistRunes = mod.create({
+    state,
+    specialistRequestTarget: () => target,
+    recommendationQueueHasTopPlayers: () => true,
+    recordSpecialistRuneClientSkip: () => {},
+    liveRecommendationsFor: () => ({ hasTopPlayers: true, runes: { opgg: [] } }),
+    noteChampSelectReady: () => {},
+    specialistRuneFlightActive: compiled.specialistRuneFlightActive,
+    specialistRuneTargetFlightActive: compiled.specialistRuneTargetFlightActive,
+    specialistRuneFailure: compiled.specialistRuneFailure,
+    renderLive: () => { renderCount += 1; },
+    api: (url, _opts, controllerKey) => {
+      state.controllers.set(controllerKey, { abort: () => aborted.push(controllerKey) });
+      return new Promise((resolve, reject) => requests.push({ url: new URL(url, "http://fixture.invalid"), controllerKey, resolve, reject }));
+    },
+    retainRuneStarterItems: mod.retainRuneStarterItems,
+    ensurePerks: () => {},
+  });
+
+  const roster = [
+    { index: 0, playerName: "OneTrickA", tagLine: "KR1", region: "kr", state: "scanning" },
+    { index: 1, playerName: "OneTrickB", tagLine: "KR1", region: "kr", state: "idle" },
+    { index: 2, playerName: "OneTrickC", tagLine: "KR1", region: "kr", state: "idle" },
+  ];
+
+  try {
+    // 1. 首次请求带 player=0，名单先到（runes 为空、pending=true）立刻渲染 3 个选手页签和骨架
+    const firstReq = ensureSpecialistRunes(state.live);
+    await new Promise(setImmediate);
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].url.searchParams.get("player"), "0");
+    requests[0].resolve({ players: roster, runes: [], position: "jungle", pending: true, waitSeconds: 0, reason: "" });
+    await new Promise(setImmediate);
+
+    const rosterHtml = compiled.renderRuneRecommendations(state.live, true);
+    assert.match(rosterHtml, /OneTrickA/);
+    assert.match(rosterHtml, /OneTrickB/);
+    assert.match(rosterHtml, /OneTrickC/);
+    assert.match(rosterHtml, /data-specialist-player-index="1"/);
+    assert.match(rosterHtml, /specialist-player-skeleton/);
+    assert.equal(requests.length, 2, "名单返回 pending=true 后自动发 complete=1");
+    assert.equal(requests[1].url.searchParams.get("complete"), "1");
+    assert.equal(requests[1].url.searchParams.get("player"), "0");
+
+    // 2. 选手 0 扫完返回行数据；点第 2 位选手发起 player=1 请求
+    requests[1].resolve({
+      players: [
+        { ...roster[0], state: "ready" },
+        { ...roster[1], state: "idle" },
+        { ...roster[2], state: "idle" },
+      ],
+      runes: [{ key: "spec-p0", playerIndex: 0, playerName: "OneTrickA", tagLine: "KR1", region: "kr", title: "OneTrickA#KR1", playedAt: 1001, itemIds: [3071] }],
+      position: "jungle",
+      pending: false,
+      waitSeconds: 0,
+      reason: "",
+    });
+    await firstReq;
+
+    state.specialistPlayerTabs.set(target.key, "OneTrickB#KR1");
+    const secondReq = ensureSpecialistRunes(state.live, { playerIndex: 1 });
+    await new Promise(setImmediate);
+    assert.equal(requests.length, 3);
+    assert.equal(requests[2].url.searchParams.get("player"), "1");
+
+    // 3. 选手 1 返回 waitSeconds=1：保持骨架不显示错误，到点后自动重新请求
+    requests[2].resolve({
+      players: [
+        { ...roster[0], state: "ready" },
+        { ...roster[1], state: "waiting" },
+        { ...roster[2], state: "idle" },
+      ],
+      runes: [{ key: "spec-p0", playerIndex: 0, playerName: "OneTrickA", tagLine: "KR1", region: "kr", title: "OneTrickA#KR1", playedAt: 1001, itemIds: [3071] }],
+      position: "jungle",
+      pending: true,
+      waitSeconds: 1,
+      reason: "",
+    });
+    await secondReq;
+    assert.equal(state.specialistRuneFailures.has(target.key), false, "waitSeconds>0 不得记录失败");
+    const waitingHtml = compiled.renderRuneRecommendations(state.live, true);
+    assert.match(waitingHtml, /specialist-player-skeleton/);
+    assert.doesNotMatch(waitingHtml, /data-retry-specialist-runes|超时|失败/);
+
+    // 等待自动重试定时器触发
+    await new Promise((r) => setTimeout(r, 1150));
+    assert.equal(requests.length, 4, "waitSeconds 到点后自动重新请求");
+    assert.equal(requests[3].url.searchParams.get("player"), "1");
+
+    // 4. 切英雄时中止旧英雄的在途 HTTP 请求
+    target = { key: "103:mid", championId: 103, position: "mid", clientPosition: "mid", tier: "emerald_plus", gameMode: "CLASSIC" };
+    const newHeroReq = ensureSpecialistRunes(state.live);
+    await new Promise(setImmediate);
+    assert.ok(aborted.includes("live-specialist-runes:64:jungle"), "切英雄必须中止旧英雄 HTTP 请求");
+    assert.equal(requests.length, 5);
+
+    // 5. 失败提示只留一句（无重复 <p>），且手动重试带 retry=1、进行中重复点击合并成一次
+    requests[4].resolve({ players: [], runes: [], position: "mid", pending: false, waitSeconds: 0, reason: "rate-limited" });
+    await newHeroReq;
+    const failedHtml = compiled.renderRuneRecommendations(state.live, true);
+    assert.match(failedHtml, /<strong>请求额度已达上限，请稍后重试。<\/strong>/);
+    assert.doesNotMatch(failedHtml, /<p>/, "失败提示只保留一句，不再重复输出 <p>");
+    assert.match(failedHtml, /data-retry-specialist-runes/);
+
+    // 连续两次手动重试合并成一次，请求带 retry=1，且进行中按钮 disabled
+    const retry1 = ensureSpecialistRunes(state.live, { retry: true });
+    const retry2 = ensureSpecialistRunes(state.live, { retry: true });
+    await new Promise(setImmediate);
+    assert.equal(requests.length, 6, "进行中重复触发重试应合并成一次");
+    assert.equal(requests[5].url.searchParams.get("retry"), "1");
+    requests[5].resolve({
+      runes: [{ key: "legacy-0", playerName: "LegacyPro", tagLine: "KR1", region: "kr", title: "LegacyPro#KR1", playedAt: 2001, itemIds: [3089] }],
+      position: "mid",
+    });
+    await Promise.all([retry1, retry2]);
+
+    // 6. 旧响应（无 players 字段）照常正常显示
+    const legacyHtml = compiled.renderRuneRecommendations(state.live, true);
+    assert.match(legacyHtml, /LegacyPro/);
+    assert.match(legacyHtml, /sg-skills is-fill-empty/);
+    assert.ok(renderCount > 0);
+  } finally {
+    mod.cancelAll(state);
+  }
+});
+
+test("R334 T05：职业选手（pro）行内填充与 renderSpecialistRowFooter 零回归", async () => {
+  const proRows = [
+    { key: "pro-0", title: "Faker", playedAt: 1700000010000, itemIds: [3089, 3157] },
+  ];
+  const h = createRowFillHarness({
+    runes: proRows,
+    visibleCount: 1,
+    source: "pro",
+    target: { key: "103:mid", championId: 103, position: "mid" },
+    apiHandler: async (payload) => {
+      const r = payload.rows[0];
+      return {
+        starters: [{ key: r.key, playedAt: r.playedAt, starterItemIds: [1056, 2003] }],
+        failed: [],
+      };
+    },
+  });
+  try {
+    const rowEl = h.liveContent.querySelector('[data-rune-choice="pro-0"]');
+    // 职业选手不渲染绝活哥空白加点占位
+    assert.equal(rowEl.querySelector(".sg-skills.is-fill-empty"), null);
+    assert.ok(rowEl.querySelector(".sg-items"));
+    await h.ctrl.ensureRuneStarterItems(h.state.live);
+    await h.clock.flush();
+    assert.deepEqual(proRows[0].starterItemIds, [1056, 2003]);
+    assert.ok(rowEl.querySelector(".sg-starters"));
   } finally {
     h.cleanup();
   }

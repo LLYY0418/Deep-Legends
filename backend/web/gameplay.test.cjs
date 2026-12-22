@@ -1309,7 +1309,7 @@ test("R177 starter rate hint retries at eight seconds twice and keeps one flight
     assert.equal(h.calls.length, 1);
     await h.clock.advance(1);
     assert.equal(h.calls.length, 2);
-    // T24：最多自动重试 5 次（共 6 次尝试），退避取 max(backoff, retryAfter)=8s,8s,8s,16s,30s。
+    // R334 T05：多次失败保持空白并在后台继续带退避重试（退避封顶 60s，切走即停）。
     await h.clock.advance(8000);
     assert.equal(h.calls.length, 3);
     await h.clock.advance(8000);
@@ -1318,10 +1318,15 @@ test("R177 starter rate hint retries at eight seconds twice and keeps one flight
     assert.equal(h.calls.length, 5);
     await h.clock.advance(30000);
     assert.equal(h.calls.length, 6);
+    assert.equal(h.clock.timers.size, 1);
+    await h.clock.advance(60000);
+    assert.equal(h.calls.length, 7);
+    h.state.runeSourceTab = "opgg";
+    h.funcs.clearRuneStarterRetries();
     assert.equal(h.clock.timers.size, 0);
     await h.clock.advance(90000);
-    assert.equal(h.calls.length, 6);
-    assert.deepEqual(h.calls.map(call => call.rows), Array(6).fill([{ key: "row-1", playedAt: 1000 }]));
+    assert.equal(h.calls.length, 7);
+    assert.deepEqual(h.calls.map(call => call.rows), Array(7).fill([{ key: "row-1", playedAt: 1000 }]));
   } finally { h.funcs.dispose(); h.dom.window.close(); }
 });
 
@@ -1355,7 +1360,7 @@ test("R177 starter waiting retry rejects a new generation source target or invis
 });
 
 test("R177 starter no quota hint or network failure never schedules a retry", async () => {
-  // T24 新规则：断网与空响应均按 2s/4s/8s/16s/30s 自动重试最多 5 次（共 6 次尝试）。
+  // R334 T05：断网与空响应按 2s/4s/8s/16s/30s/60s 封顶退避在后台持续重试，切走视图立即停止。
   for (const response of [{ starters: [] }, new Error("network failed")]) {
     const h = r177StarterHarness([response]);
     try {
@@ -1363,9 +1368,14 @@ test("R177 starter no quota hint or network failure never schedules a retry", as
       assert.equal(h.calls.length, 1);
       for (const step of [2000, 4000, 8000, 16000, 30000]) await h.clock.advance(step);
       assert.equal(h.calls.length, 6);
+      assert.equal(h.clock.timers.size, 1);
+      await h.clock.advance(60000);
+      assert.equal(h.calls.length, 7);
+      h.state.runeSourceTab = "opgg";
+      h.funcs.clearRuneStarterRetries();
       assert.equal(h.clock.timers.size, 0);
       await h.clock.advance(90000);
-      assert.equal(h.calls.length, 6);
+      assert.equal(h.calls.length, 7);
     } finally { h.funcs.dispose(); h.dom.window.close(); }
   }
 });

@@ -6770,7 +6770,8 @@
   }
 
   let requestSpecialistRunes;
-  async function ensureSpecialistRunes(data, options) {
+  async function ensureSpecialistRunes(data) {
+    const options = arguments[1];
     // T24 deferred specialist request
     if (!requestSpecialistRunes) {
       const target = specialistRequestTarget(data);
@@ -7973,6 +7974,7 @@
     const payload = liveRecommendationsFor(data) || {};
     const runes = payload.runes || {};
     const target = liveRecommendationTarget(data);
+		const hasTopPlayers = recommendationQueueHasTopPlayers(data);
 		const specialistTarget = specialistRequestTarget(data);
 		const specialistPlayers = specialistTarget ? (state.specialistPlayers?.get(specialistTarget.key) || []) : [];
 		const specialistPending = specialistTarget ? state.specialistPending?.get(specialistTarget.key) : null;
