@@ -16,6 +16,7 @@ $projectRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $desktopRoot = Join-Path $projectRoot "desktop"
 $backendRoot = Join-Path $desktopRoot "backend"
 $backendOutput = Join-Path $backendRoot "loot-service.exe"
+$spellInputHelperOutput = Join-Path $backendRoot "spell-input-helper.exe"
 
 & node (Join-Path $projectRoot "scripts\normalize-source-line-endings.cjs")
 if ($LASTEXITCODE -ne 0) { throw "Source line ending normalization failed" }
@@ -156,7 +157,11 @@ try {
         $env:GOOS = "windows"
         $env:GOARCH = "amd64"
         $env:CGO_ENABLED = "0"
-        $ldflags = "-s -w -H=windowsgui -buildid= -X main.version=$Version -X main.buildFingerprint=$sourceFingerprint -X main.riotAPIKey= -X main.riotAPIKeyCipher=$RiotAPIKeyCipher"
+        go build -tags= -buildvcs=false -trimpath -ldflags "-s -w -H=windowsgui -buildid=" -o $spellInputHelperOutput ./spellinput/helper
+        if ($LASTEXITCODE -ne 0) { throw "Spell input helper build failed" }
+        $spellInputHelperSha256 = (Get-FileHash -Algorithm SHA256 $spellInputHelperOutput).Hash.ToLowerInvariant()
+        if ($spellInputHelperSha256 -notmatch '^[0-9a-f]{64}$') { throw "Invalid spell input helper SHA256: $spellInputHelperSha256" }
+        $ldflags = "-s -w -H=windowsgui -buildid= -X main.version=$Version -X main.buildFingerprint=$sourceFingerprint -X main.spellInputHelperSHA256=$spellInputHelperSha256 -X main.riotAPIKey= -X main.riotAPIKeyCipher=$RiotAPIKeyCipher"
         go build -tags= -buildvcs=false -trimpath -ldflags $ldflags -o $backendOutput ./backend
         if ($LASTEXITCODE -ne 0) { throw "Backend build failed" }
     } finally {

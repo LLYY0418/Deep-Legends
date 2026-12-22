@@ -47,6 +47,9 @@ function sourceFingerprint(projectRoot = root) {
   const files = [...new Set([
     ...filesUnder("backend/web", projectRoot).filter((name) => !name.endsWith(".cjs")),
     ...filesUnder("backend", projectRoot).filter((name) => name.endsWith(".go") && !name.endsWith("_test.go")),
+    ...(fs.existsSync(path.join(projectRoot, "spellinput"))
+      ? filesUnder("spellinput", projectRoot).filter((name) => name.endsWith(".go") && !name.endsWith("_test.go"))
+      : []),
     ...desktopRuntimeFiles,
     ...filesUnder("installer", projectRoot).filter((file) => {
       const relative = path.relative(path.join(projectRoot, "installer"), file).replaceAll(path.sep, "/");

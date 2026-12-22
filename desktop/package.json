@@ -34,7 +34,8 @@
     },
     "asarUnpack": [
       "native/*.node",
-      "backend/loot-service.exe"
+      "backend/loot-service.exe",
+      "backend/spell-input-helper.exe"
     ],
     "directories": {
       "output": "../dist/desktop"
@@ -68,6 +69,7 @@
       "window-bounds-store.cjs",
       "ui-scale.cjs",
       "backend/loot-service.exe",
+      "backend/spell-input-helper.exe",
       "assets/hexcore-icon.ico",
       "assets/splash-mark.png"
     ],

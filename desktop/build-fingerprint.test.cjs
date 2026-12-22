@@ -29,6 +29,7 @@ function copyFingerprintFixture(project, root) {
     fs.copyFileSync(path.join(project, relative), path.join(root, relative));
   }
   copySourceTree(path.join(project, "backend", "web"), path.join(root, "backend", "web"));
+  copySourceTree(path.join(project, "spellinput"), path.join(root, "spellinput"));
   copySourceTree(path.join(project, "installer"), path.join(root, "installer"));
 }
 
@@ -54,7 +55,7 @@ test("R70 fingerprint tracks embedded assets/build inputs but excludes tests and
     assert.notEqual(sourceFingerprint(root), original, `${name} must invalidate the build`);
     fs.writeFileSync(file, bytes);
   }
-  for (const name of ["desktop/build-resize-border.cjs", "desktop/native/resize-border/binding.gyp", "desktop/native/resize-border/resize_border.cc", "backend/prestige_chromas.json", "backend/announcements/announcements.json", "go.mod", "desktop/package-lock.json", "backend/data/reroll_pool_14_5.json", "backend/data/skin_release_dates.json", "backend/data/skin_release_overrides.json", "backend/data/augment_descriptions_20261017.json", "backend/data/augment_catalog_20260924.json", "backend/data/augment_icons_20260924.bin", "backend/data/arena_items_20260924.json", "backend/data/champion_names_16.19.1_zh_cn.json", "backend/data/champion_icons_16.19.1.bin", "backend/web/app.js", "backend/web/runtime.js", "desktop/nsis/portable.nsi", "installer/main_windows.go", "installer/ui/installer.html", "installer/ui/notice.html", "installer/go.sum", "installer/rsrc_windows_amd64.syso", "installer/build-shell.cjs"]) {
+  for (const name of ["spellinput/protocol.go", "spellinput/helper/session.go", "desktop/build-resize-border.cjs", "desktop/native/resize-border/binding.gyp", "desktop/native/resize-border/resize_border.cc", "backend/prestige_chromas.json", "backend/announcements/announcements.json", "go.mod", "desktop/package-lock.json", "backend/data/reroll_pool_14_5.json", "backend/data/skin_release_dates.json", "backend/data/skin_release_overrides.json", "backend/data/augment_descriptions_20261017.json", "backend/data/augment_catalog_20260924.json", "backend/data/augment_icons_20260924.bin", "backend/data/arena_items_20260924.json", "backend/data/champion_names_16.19.1_zh_cn.json", "backend/data/champion_icons_16.19.1.bin", "backend/web/app.js", "backend/web/runtime.js", "desktop/nsis/portable.nsi", "installer/main_windows.go", "installer/ui/installer.html", "installer/ui/notice.html", "installer/go.sum", "installer/rsrc_windows_amd64.syso", "installer/build-shell.cjs"]) {
     const file = path.join(root, name);
     const bytes = fs.readFileSync(file);
     fs.appendFileSync(file, "\n");

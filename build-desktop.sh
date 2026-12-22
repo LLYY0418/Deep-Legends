@@ -72,8 +72,13 @@ fi
 run_stage augment-snapshot node scripts/update-augment-descriptions.cjs --check
 source_fingerprint="$(run_stage source-fingerprint node desktop/source-fingerprint.cjs)"
 [[ "$source_fingerprint" =~ ^[0-9a-f]{12}$ ]] || { echo "Invalid source fingerprint" >&2; exit 1; }
+run_stage spell-input-helper-build env GOCACHE="$GOCACHE" GOTMPDIR="${GOTMPDIR:-/private/tmp}" GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -tags= -buildvcs=false -trimpath \
+  -ldflags="-s -w -H=windowsgui -buildid=" \
+  -o desktop/backend/spell-input-helper.exe ./spellinput/helper
+spell_input_helper_sha256="$(node -e 'const c=require("node:crypto"),f=require("node:fs");process.stdout.write(c.createHash("sha256").update(f.readFileSync(process.argv[1])).digest("hex"))' desktop/backend/spell-input-helper.exe)"
+[[ "$spell_input_helper_sha256" =~ ^[0-9a-f]{64}$ ]] || { echo "Invalid spell-input-helper sha256" >&2; exit 1; }
 run_stage backend-build env GOCACHE="$GOCACHE" GOTMPDIR="${GOTMPDIR:-/private/tmp}" GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -tags= -buildvcs=false -trimpath \
-  -ldflags="-s -w -H=windowsgui -buildid= -X main.version=$version -X main.buildFingerprint=$source_fingerprint -X main.riotAPIKey= -X main.riotAPIKeyCipher=$cipher" \
+  -ldflags="-s -w -H=windowsgui -buildid= -X main.version=$version -X main.buildFingerprint=$source_fingerprint -X main.spellInputHelperSHA256=$spell_input_helper_sha256 -X main.riotAPIKey= -X main.riotAPIKeyCipher=$cipher" \
   -o desktop/backend/loot-service.exe ./backend
 run_stage backend-fingerprint node desktop/verify-build-fingerprint.cjs desktop/backend/loot-service.exe "$source_fingerprint"
 run_stage backend-digest node desktop/generate-backend-digest.cjs
