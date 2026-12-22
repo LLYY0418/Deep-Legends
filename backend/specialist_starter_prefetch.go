@@ -8,17 +8,19 @@ import (
 )
 
 const (
-	specialistStarterPrefetchConcurrency = 2
+	specialistStarterPrefetchConcurrency = 3
+	specialistStarterPrefetchQueueSize   = 32
 	specialistPartialStarterWait         = 600 * time.Millisecond
 )
 
 type specialistStarterPrefetchContextKey struct{}
 
 type specialistStarterPrefetch struct {
-	at      time.Time
-	done    bool
-	success bool
-	ready   chan struct{}
+	at               time.Time
+	done             bool
+	success          bool
+	loadedByPrefetch bool
+	ready            chan struct{}
 }
 
 type specialistStarterPrefetchItem struct {
@@ -50,7 +52,7 @@ func (p *riotProvider) newSpecialistStarterPrefetchQueue(ctx context.Context, wo
 		ctx:       preCtx,
 		cancel:    cancel,
 		stopWatch: stopWatch,
-		jobs:      make(chan specialistStarterPrefetchItem, 8),
+		jobs:      make(chan specialistStarterPrefetchItem, specialistStarterPrefetchQueueSize),
 	}
 	goSafe("specialist-starter-prefetch-queue", func() {
 		defer cancel()
@@ -62,18 +64,25 @@ func (p *riotProvider) newSpecialistStarterPrefetchQueue(ctx context.Context, wo
 				defer done.Done()
 				for item := range q.jobs {
 					func() {
+						var err error
 						defer func() {
 							p.specialistMu.Lock()
-							state := p.starterPrefetches[item.row.runeMatchID]
-							state.done = true
-							p.starterPrefetches[item.row.runeMatchID] = state
+							// 仅当 map 里的记录仍是本次认领（按 ready 通道核对）时才收尾，避免旧 worker 覆盖重新认领的新记录。
+							if state, ok := p.starterPrefetches[item.row.runeMatchID]; ok && state.ready == item.ready {
+								state.done = true
+								if err == nil {
+									state.success = true
+								}
+								p.starterPrefetches[item.row.runeMatchID] = state
+							}
 							p.specialistMu.Unlock()
 							close(item.ready)
 						}()
 						if q.ctx.Err() != nil {
+							err = q.ctx.Err()
 							return
 						}
-						_, _ = p.specialistMatchStarters(q.ctx, item.row.runeMatchID, item.row.runeParticipantID)
+						_, err = p.specialistMatchStarters(q.ctx, item.row.runeMatchID, item.row.runeParticipantID)
 					}()
 				}
 			}()
@@ -88,10 +97,35 @@ func (q *specialistStarterPrefetchQueue) enqueue(rows ...gameplayRecommendationR
 		return 0
 	}
 	selected := q.provider.claimSpecialistStarterPrefetches(rows)
-	for _, item := range selected {
-		q.jobs <- item
+	enqueued := 0
+	for i, item := range selected {
+		select {
+		case q.jobs <- item:
+			enqueued++
+		case <-q.ctx.Done():
+			// 入队因 ctx 取消而放弃时，将剩余已认领记录标 done 并关闭 ready，不遗留 pending。
+			q.provider.abandonSpecialistStarterPrefetches(selected[i:])
+			return enqueued
+		}
 	}
-	return len(selected)
+	return enqueued
+}
+
+func (p *riotProvider) abandonSpecialistStarterPrefetches(items []specialistStarterPrefetchItem) {
+	if len(items) == 0 {
+		return
+	}
+	p.specialistMu.Lock()
+	for _, item := range items {
+		if state, ok := p.starterPrefetches[item.row.runeMatchID]; ok && state.ready == item.ready {
+			state.done = true
+			p.starterPrefetches[item.row.runeMatchID] = state
+		}
+	}
+	p.specialistMu.Unlock()
+	for _, item := range items {
+		close(item.ready)
+	}
 }
 
 func (q *specialistStarterPrefetchQueue) detach() {
@@ -120,11 +154,12 @@ func (p *riotProvider) claimSpecialistStarterPrefetches(rows []gameplayRecommend
 			delete(p.starterPrefetches, id)
 		}
 	}
-	for _, row := range rows[:min(3, len(rows))] {
+	for _, row := range rows[:min(runeStarterRowLimit, len(rows))] {
 		if !validRiotMatchID(row.runeMatchID) || row.runeParticipantID <= 0 {
 			continue
 		}
-		if _, exists := p.starterPrefetches[row.runeMatchID]; exists {
+		// 仍在进行或已成功的跳过；已完成但失败的允许重新认领。
+		if state, exists := p.starterPrefetches[row.runeMatchID]; exists && (!state.done || state.success) {
 			continue
 		}
 		ready := make(chan struct{})
@@ -148,15 +183,20 @@ func (p *riotProvider) prefetchSpecialistStarters(ctx context.Context, rows []ga
 	goSafe("specialist-starter-prefetch", func() {
 		defer cancel()
 		runeStarterParallel(preCtx, selected, specialistStarterPrefetchConcurrency, func(_ int, item specialistStarterPrefetchItem) {
+			var err error
 			defer func() {
 				p.specialistMu.Lock()
-				state := p.starterPrefetches[item.row.runeMatchID]
-				state.done = true
-				p.starterPrefetches[item.row.runeMatchID] = state
+				if state, ok := p.starterPrefetches[item.row.runeMatchID]; ok && state.ready == item.ready {
+					state.done = true
+					if err == nil {
+						state.success = true
+					}
+					p.starterPrefetches[item.row.runeMatchID] = state
+				}
 				p.specialistMu.Unlock()
 				close(item.ready)
 			}()
-			_, _ = p.specialistMatchStarters(preCtx, item.row.runeMatchID, item.row.runeParticipantID)
+			_, err = p.specialistMatchStarters(preCtx, item.row.runeMatchID, item.row.runeParticipantID)
 		})
 	})
 	return len(selected)

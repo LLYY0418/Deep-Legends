@@ -652,8 +652,8 @@ func (p *riotProvider) scanSpecialistRunes(ctx context.Context, championID int64
 		}
 	}
 	if len(result) > 0 {
-		// 补齐前 3 行的预取（已预取的会由 starterPrefetches 键去重）。
-		enqueuePrefetch(result[:min(3, len(result))]...)
+		// 补齐全部行的预取（最多 runeStarterRowLimit 行，已预取成功的会由 starterPrefetches 键去重）。
+		enqueuePrefetch(result...)
 	}
 	// 短软窗口内等待对手段位补全；超时则先应用已就绪段位并返回正式行，
 	// 剩余段位等 flight 落入 specialistCache 后再拷贝回填，不原地改已返回快照。
