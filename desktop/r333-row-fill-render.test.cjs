@@ -6,6 +6,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
 const { JSDOM } = require("jsdom");
+const { waitFor } = require("../scripts/lib/wait-progress.cjs");
 
 const WEB = path.join(__dirname, "..", "backend", "web");
 
@@ -158,13 +159,13 @@ test("R333 真实页面渲染：绝活哥页脚三种状态（占位、加载中
 
   try {
     w.document.dispatchEvent(new w.Event("DOMContentLoaded", { bubbles: true }));
-    await new Promise((r) => setTimeout(r, 350));
+    await waitFor(() => w.document.querySelector('[data-section="live"]'), { label: "对局入口" });
     w.document.querySelector('[data-section="live"]').click();
-    await new Promise((r) => setTimeout(r, 350));
+    await waitFor(() => w.document.querySelector('[data-rune-source="specialist"]'), { label: "绝活哥页签" });
     const tab = w.document.querySelector('[data-rune-source="specialist"]');
     assert.ok(tab, "绝活哥页签应存在");
     tab.click();
-    await new Promise((r) => setTimeout(r, 350));
+    await waitFor(() => w.document.querySelector('[data-rune-choice="spec-row-0"] .sg-fill-placeholder'), { label: "占位" });
 
     const live = w.document.querySelector("#live-content");
     const row0 = live.querySelector('[data-rune-choice="spec-row-0"]');
@@ -180,7 +181,7 @@ test("R333 真实页面渲染：绝活哥页脚三种状态（占位、加载中
     assert.equal(w.getComputedStyle(placeholderFooter).minHeight, "56px", "占位页脚应维持与正常页脚一致的最小高度");
 
     // 2. 状态二：超过 1500ms 后显示最终装备 +「加载中」
-    await new Promise((r) => setTimeout(r, 1400));
+    await waitFor(() => !row0.querySelector(".sg-fill-placeholder"), { label: "超时后撤掉占位" });
     assert.equal(row0.querySelector(".sg-fill-placeholder"), null);
     assert.ok(row0.querySelector(".sg-items"), "超时后应显示最终装备");
     const loadingText = row0.querySelector(".sg-fill-status");
@@ -193,7 +194,7 @@ test("R333 真实页面渲染：绝活哥页脚三种状态（占位、加载中
       starters: [],
       failed: [{ key: "spec-row-1", playedAt: 1700000002000, reason: "forbidden", retryable: false, retryAfterSeconds: 0 }],
     });
-    await new Promise((r) => setTimeout(r, 120));
+    await waitFor(() => row1.querySelector("[data-retry-rune-row]"), { label: "重试按钮" });
     const retryBtn = row1.querySelector("[data-retry-rune-row]");
     assert.ok(retryBtn, "终态失败行应渲染重试按钮");
     assert.equal(retryBtn.textContent, "暂时没取到，点此重试");
@@ -209,7 +210,7 @@ test("R333 真实页面渲染：绝活哥页脚三种状态（占位、加载中
     mode = "succeed";
     const beforeCalls = starterCalls.length;
     retryBtn.click();
-    await new Promise((r) => setTimeout(r, 150));
+    await waitFor(() => row1.querySelector(".sg-starters"), { label: "手动重试补齐" });
     assert.equal(row1.classList.contains("is-selected"), wasSelected, "点击重试按钮不得改变行选中态");
     assert.equal(starterCalls.length, beforeCalls + 1, "点击重试只发 1 次请求");
     assert.equal(starterCalls.at(-1).rows[0].key, "spec-row-1");
@@ -221,7 +222,7 @@ test("R333 真实页面渲染：绝活哥页脚三种状态（占位、加载中
       starters: [{ key: "spec-row-0", playedAt: 1700000001000, starterItemIds: [1101], skillOrder: ["Q", "W"] }],
       failed: [],
     });
-    await new Promise((r) => setTimeout(r, 80));
+    await waitFor(() => row0.querySelector(".sg-starters"), { label: "首行补齐" });
     assert.deepEqual(errors, []);
   } finally {
     w.dispatchEvent(new w.Event("deep-legends:dispose"));
