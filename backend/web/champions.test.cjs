@@ -85,7 +85,18 @@ test("R69 career-column reentry preserves match width through the 1600 DIP band"
   );
 });
 
+// 同一份源码的同名函数只扫描一次；键含完整源码，变异用例不会命中旧结果。
+const functionSourceCache = new Map();
 function functionSource(source, name) {
+  let known = functionSourceCache.get(source);
+  if (!known) {
+    if (functionSourceCache.size >= 8) functionSourceCache.delete(functionSourceCache.keys().next().value);
+    functionSourceCache.set(source, known = new Map());
+  }
+  if (!known.has(name)) known.set(name, scanFunctionSource(source, name));
+  return known.get(name);
+}
+function scanFunctionSource(source, name) {
   if(source.includes("R309 deferred history renderer: "+name)||source.includes("R309 deferred live renderer: "+name))source=require("./r277-deferred-fixture.cjs").join(source);
   let start = source.indexOf(`function ${name}(`);
   assert.notEqual(start, -1, `${name} source not found`);

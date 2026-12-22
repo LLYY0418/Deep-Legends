@@ -101,7 +101,18 @@ test("2326 manual and automatic current-game failures retain their own trigger",
 
 
 
+// 同一份源码的同名函数只扫描一次；键含完整源码，变异用例不会命中旧结果。
+const functionSourceCache = new Map();
 function functionSource(script, name) {
+  let known = functionSourceCache.get(script);
+  if (!known) {
+    if (functionSourceCache.size >= 8) functionSourceCache.delete(functionSourceCache.keys().next().value);
+    functionSourceCache.set(script, known = new Map());
+  }
+  if (!known.has(name)) known.set(name, scanFunctionSource(script, name));
+  return known.get(name);
+}
+function scanFunctionSource(script, name) {
   if(script.includes("R309 deferred history renderer: "+name)||script.includes("R309 deferred live renderer: "+name))script=require("./r277-deferred-fixture.cjs").join(script);
   const marker = `function ${name}(`;
   const markerStart = script.indexOf(marker);
