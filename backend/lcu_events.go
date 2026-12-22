@@ -154,6 +154,8 @@ func (c *LCUClient) listenEventsWithOptions(ctx context.Context, onReady func(),
 	})
 	defer close(done)
 	uriStats := make(map[string]lcuEventURIStat)
+	// 在监听循环外分配一次 32KiB 临时读缓冲并跨帧复用，避免高频事件带来额外 GC 压力。
+	scratch := make([]byte, 32*1024)
 
 	for {
 		_, reader, err := conn.NextReader()
@@ -163,7 +165,7 @@ func (c *LCUClient) listenEventsWithOptions(ctx context.Context, onReady func(),
 			}
 			return &lcuEventStreamError{Err: fmt.Errorf("LCU event stream closed: %w", err), TopURIs: topLCUEventURIStats(uriStats, 3)}
 		}
-		data, skipped, reason, skippedURI, totalBytes, err := readLCUEventFrame(reader, maxBytes, discardLimit, opts.allowURI)
+		data, skipped, reason, skippedURI, totalBytes, err := readLCUEventFrame(reader, maxBytes, discardLimit, opts.allowURI, scratch)
 		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
@@ -202,58 +204,161 @@ func (c *LCUClient) listenEventsWithOptions(ctx context.Context, onReady func(),
 	}
 }
 
-// extractJSONStringField 从片段中轻量提取指定 JSON 字符串字段值（例如 "uri"），
-// 用于在流式读取开头或尾部窗口时免整条反序列化判断事件 URI。
-func extractJSONStringField(chunk []byte, key string) (string, bool) {
-	needle := []byte(`"` + key + `"`)
-	idx := bytes.Index(chunk, needle)
-	if idx < 0 {
-		return "", false
+// scanJSONString 从 data[start]（必须是开头双引号 '"'）扫描完整 JSON 字符串，
+// 返回解码后的字符串和结束引号之后的下标；若字符串在窗口内被截断或格式非法则返回 false。
+func scanJSONString(data []byte, start int) (string, int, bool) {
+	if start < 0 || start >= len(data) || data[start] != '"' {
+		return "", start, false
 	}
-	rest := chunk[idx+len(needle):]
-	for len(rest) > 0 && (rest[0] == ' ' || rest[0] == '\t' || rest[0] == '\r' || rest[0] == '\n') {
-		rest = rest[1:]
-	}
-	if len(rest) == 0 || rest[0] != ':' {
-		return "", false
-	}
-	rest = rest[1:]
-	for len(rest) > 0 && (rest[0] == ' ' || rest[0] == '\t' || rest[0] == '\r' || rest[0] == '\n') {
-		rest = rest[1:]
-	}
-	if len(rest) == 0 || rest[0] != '"' {
-		return "", false
-	}
-	rest = rest[1:]
-	end := 0
-	for end < len(rest) {
-		if rest[end] == '\\' {
-			end += 2
+	for i := start + 1; i < len(data); i++ {
+		if data[i] == '\\' {
+			i++
+			if i >= len(data) {
+				return "", start, false
+			}
 			continue
 		}
-		if rest[end] == '"' {
+		if data[i] == '"' {
 			var decoded string
-			if json.Unmarshal(rest[:end+1], &decoded) == nil {
-				return decoded, true
+			// 传入包含首尾双引号的完整 JSON 字符串切片，保证转义字符（如 \", \\, \uXXXX）正确解码。
+			if err := json.Unmarshal(data[start:i+1], &decoded); err != nil {
+				return "", start, false
 			}
-			return string(rest[:end]), true
+			return decoded, i + 1, true
 		}
-		end++
+	}
+	return "", start, false
+}
+
+func skipJSONWhitespace(data []byte, i int) int {
+	for i < len(data) && (data[i] == ' ' || data[i] == '\t' || data[i] == '\r' || data[i] == '\n') {
+		i++
+	}
+	return i
+}
+
+// extractEventTopLevelURI 扫描 LCU WAMP 事件报文开头片段：
+// 形如 [8, "OnJsonApiEvent", {"data": ..., "eventType": ..., "uri": "..."}]。
+// 严格跟踪字符串、转义与 {}[] 深度，只在顶层数组第 3 个元素（事件对象）的第一层键位置识别 "uri"，
+// 且其字符串值必须完整落在窗口内才返回 ok=true；未找到或被截断时返回 ok=false，绝不误判 data 内部的嵌套 uri。
+func extractEventTopLevelURI(head []byte) (string, bool) {
+	i := skipJSONWhitespace(head, 0)
+	if i >= len(head) || head[i] != '[' {
+		return "", false
+	}
+	i++
+	arrDepth := 1
+	objDepth := 0
+	topElemIdx := 0
+	expectTopKey := false
+
+	for i < len(head) {
+		i = skipJSONWhitespace(head, i)
+		if i >= len(head) {
+			return "", false
+		}
+		b := head[i]
+		if b == '"' {
+			str, next, ok := scanJSONString(head, i)
+			if !ok {
+				return "", false
+			}
+			// 仅在事件对象顶层（arrDepth==1 && objDepth==1）且处于键位置时检查 "uri"。
+			if arrDepth == 1 && objDepth == 1 && topElemIdx == 2 && expectTopKey {
+				afterKey := skipJSONWhitespace(head, next)
+				if afterKey < len(head) && head[afterKey] == ':' {
+					expectTopKey = false
+					if str == "uri" {
+						valStart := skipJSONWhitespace(head, afterKey+1)
+						if valStart < len(head) && head[valStart] == '"' {
+							uri, _, valOK := scanJSONString(head, valStart)
+							return uri, valOK
+						}
+						return "", false
+					}
+					i = afterKey + 1
+					continue
+				}
+			}
+			i = next
+			continue
+		}
+		switch b {
+		case '{':
+			objDepth++
+			if arrDepth == 1 && objDepth == 1 && topElemIdx == 2 {
+				expectTopKey = true
+			}
+			i++
+		case '}':
+			if objDepth > 0 {
+				objDepth--
+			}
+			if arrDepth == 1 && objDepth == 0 && topElemIdx == 2 {
+				return "", false
+			}
+			i++
+		case '[':
+			arrDepth++
+			i++
+		case ']':
+			arrDepth--
+			if arrDepth <= 0 {
+				return "", false
+			}
+			i++
+		case ',':
+			if arrDepth == 1 && objDepth == 0 {
+				topElemIdx++
+			} else if arrDepth == 1 && objDepth == 1 && topElemIdx == 2 {
+				expectTopKey = true
+			}
+			i++
+		default:
+			i++
+		}
 	}
 	return "", false
 }
 
+// guessTailEventURI 从超大消息的尾部滑动窗口推测 "uri" 字段值，仅用于诊断日志记录，
+// 不参与过滤决策。优先取窗口中最后一次出现的 "uri"（字母序 JSON 中事件顶层 uri 位于末尾）。
+func guessTailEventURI(tail []byte) string {
+	needle := []byte(`"uri"`)
+	search := tail
+	for len(search) > 0 {
+		idx := bytes.LastIndex(search, needle)
+		if idx < 0 {
+			return ""
+		}
+		pos := skipJSONWhitespace(tail, idx+len(needle))
+		if pos < len(tail) && tail[pos] == ':' {
+			pos = skipJSONWhitespace(tail, pos+1)
+			if pos < len(tail) && tail[pos] == '"' {
+				if uri, _, ok := scanJSONString(tail, pos); ok {
+					return uri
+				}
+			}
+		}
+		search = search[:idx]
+	}
+	return ""
+}
+
 // readLCUEventFrame 流式读取单条 WebSocket 事件消息：
-// 1. 先读开头探测 URI，若 allowURI 判定不需要则直接流式丢弃剩余字节，不整条读入内存；
-// 2. 若消息超过 maxBytes（默认 8 MiB），释放已缓冲内容并流式丢弃剩余字节，同时在尾部滑动窗口提取 URI；
-// 3. 若总字节数超过 discardLimit（默认 256 MiB），返回 websocket.ErrReadLimit 触发断开保护。
-func readLCUEventFrame(r io.Reader, maxBytes, discardLimit int64, allowURI func(uri string) bool) ([]byte, bool, string, string, int64, error) {
+// 1. 先读开头探测事件对象顶层 URI，若 allowURI 判定不需要则直接流式丢弃剩余字节，不整条读入内存；
+// 2. 若消息超过 maxBytes（默认 8 MiB），释放已缓冲内容并流式丢弃剩余字节，同时从尾部滑动窗口推测 URI 供诊断；
+// 3. 若总字节数超过 discardLimit（默认 256 MiB），返回 websocket.ErrReadLimit 触发断开保护；
+// 4. 复用调用方传入的 scratch 缓冲，返回的 payload 切片独立分配，绝不引用 scratch。
+func readLCUEventFrame(r io.Reader, maxBytes, discardLimit int64, allowURI func(uri string) bool, scratch []byte) ([]byte, bool, string, string, int64, error) {
+	if len(scratch) == 0 {
+		scratch = make([]byte, 32*1024)
+	}
 	probeSize := int64(lcuEventHeaderProbeBytes)
 	if maxBytes > 0 && probeSize > maxBytes {
 		probeSize = maxBytes
 	}
 	head := make([]byte, 0, probeSize)
-	scratch := make([]byte, 32*1024)
 	var total int64
 
 	// 先读取开头探测段
@@ -275,7 +380,7 @@ func readLCUEventFrame(r io.Reader, maxBytes, discardLimit int64, allowURI func(
 		}
 	}
 
-	headURI, hasHeadURI := extractJSONStringField(head, "uri")
+	headURI, hasHeadURI := extractEventTopLevelURI(head)
 	if hasHeadURI && allowURI != nil && !allowURI(headURI) {
 		// 用不到的事件：直接流式丢弃剩余内容，不整条读入内存。
 		drained, _, err := discardLCUEventRemainder(r, total, discardLimit, scratch, nil)
@@ -292,7 +397,7 @@ func readLCUEventFrame(r io.Reader, maxBytes, discardLimit int64, allowURI func(
 		if n > 0 {
 			total += int64(n)
 			if total > maxBytes {
-				// 超过 8 MiB：立即释放内存缓冲并切换为流式丢弃，同时用尾部窗口捕捉 URI。
+				// 超过 8 MiB：立即释放内存缓冲并切换为流式丢弃，同时用尾部窗口推测 URI 仅作诊断。
 				var tail []byte
 				if !hasHeadURI {
 					prev := buf.Bytes()
@@ -318,9 +423,8 @@ func readLCUEventFrame(r io.Reader, maxBytes, discardLimit int64, allowURI func(
 				}
 				uri := headURI
 				if uri == "" {
-					if tailURI, ok := extractJSONStringField(tail, "uri"); ok {
-						uri = tailURI
-					}
+					// 尾部推测值仅用于诊断记录，不参与事件过滤。
+					uri = guessTailEventURI(tail)
 				}
 				return nil, true, "oversize", uri, drained, nil
 			}
@@ -383,6 +487,7 @@ func isObservedLCUEventURI(uri string) bool {
 	for _, prefix := range []string{
 		"/lol-gameflow/",
 		"/lol-champ-select/",
+		"/lol-champ-select-legacy/",
 		"/lol-matchmaking/",
 		"/lol-lobby/",
 		"/lol-perks/",
@@ -398,6 +503,8 @@ func isObservedLCUEventURI(uri string) bool {
 		"/lol-loot/",
 		"/lol-rewards/",
 		"/lol-missions/",
+		"/lol-notifications/",
+		"/lol-event-hub/",
 		"/lol-honor",
 		"/lol-pre-end-of-game/",
 		"/lol-league-session/",

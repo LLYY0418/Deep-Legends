@@ -505,30 +505,30 @@
   },
   {
     "file": "backend/lcu_events_test.go",
-    "line": 270,
+    "line": 383,
     "target": "accountRefreshes",
-    "source_sha256": "ea1e352ff5a22cb74573e01589e5b4c3fb7630cea2bec88c35271ce1422e042a",
+    "source_sha256": "8b6efc3648ce4749d0c4053dcebb24fbc4d2e76dc7acad53d292d42aee70a5c9",
     "comment": "r276-capture-safe: TestCollectionDebounceOnlyMarksDirty: ListenEvents invokes callbacks serially; channels carry each completed event and the canceled reader result back to the test"
   },
   {
     "file": "backend/lcu_events_test.go",
-    "line": 271,
+    "line": 384,
     "target": "fullRefreshes",
-    "source_sha256": "ea1e352ff5a22cb74573e01589e5b4c3fb7630cea2bec88c35271ce1422e042a",
+    "source_sha256": "8b6efc3648ce4749d0c4053dcebb24fbc4d2e76dc7acad53d292d42aee70a5c9",
     "comment": "r276-capture-safe: TestCollectionDebounceOnlyMarksDirty: ListenEvents invokes callbacks serially; channels carry each completed event and the canceled reader result back to the test"
   },
   {
     "file": "backend/lcu_events_test.go",
-    "line": 310,
+    "line": 423,
     "target": "accountRefreshes",
-    "source_sha256": "ea1e352ff5a22cb74573e01589e5b4c3fb7630cea2bec88c35271ce1422e042a",
+    "source_sha256": "8b6efc3648ce4749d0c4053dcebb24fbc4d2e76dc7acad53d292d42aee70a5c9",
     "comment": "r276-capture-safe: TestDebouncedAccountAndCollectionScopesPreserveBothActions: ListenEvents invokes callbacks serially; channels carry each completed event and the canceled reader result back to the test"
   },
   {
     "file": "backend/lcu_events_test.go",
-    "line": 311,
+    "line": 424,
     "target": "fullRefreshes",
-    "source_sha256": "ea1e352ff5a22cb74573e01589e5b4c3fb7630cea2bec88c35271ce1422e042a",
+    "source_sha256": "8b6efc3648ce4749d0c4053dcebb24fbc4d2e76dc7acad53d292d42aee70a5c9",
     "comment": "r276-capture-safe: TestDebouncedAccountAndCollectionScopesPreserveBothActions: ListenEvents invokes callbacks serially; channels carry each completed event and the canceled reader result back to the test"
   },
   {

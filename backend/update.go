@@ -159,19 +159,22 @@ type updateSettings struct {
 }
 
 type updateManager struct {
-	warmedInstaller      *warmedUpdateInstaller
-	standby              updateStandbyState
-	startStandby         func(context.Context, string, string) (updateStandbyProcess, error)
-	warmInstaller        func(context.Context, string) error
-	applyTiming          *updateApplyTiming
-	applyTimingMu        sync.Mutex
-	verifiedFile         *verifiedUpdateFile
-	trustKeys            map[string]ed25519.PublicKey
-	migrationDirectory   func() (string, error)
-	startSourceTimer     func(time.Duration, func()) func()
-	progressTicks        func() (<-chan time.Time, func())
-	downloadClock        func() time.Time
-	sourceDefaults       []string
+	warmedInstaller    *warmedUpdateInstaller
+	standby            updateStandbyState
+	startStandby       func(context.Context, string, string) (updateStandbyProcess, error)
+	warmInstaller      func(context.Context, string) error
+	applyTiming        *updateApplyTiming
+	applyTimingMu      sync.Mutex
+	verifiedFile       *verifiedUpdateFile
+	trustKeys          map[string]ed25519.PublicKey
+	migrationDirectory func() (string, error)
+	startSourceTimer   func(time.Duration, func()) func()
+	progressTicks      func() (<-chan time.Time, func())
+	downloadClock      func() time.Time
+	sourceDefaults     []string
+	// downloadDirMu 保护更新下载目录的清理与下载/安装入口的忙状态切换。
+	// 全仓严格遵守锁顺序：先 downloadDirMu，后 mu；绝不在持有 mu 时获取 downloadDirMu。
+	downloadDirMu        sync.Mutex
 	mu                   sync.Mutex
 	status               updateStatus
 	manifest             *updateManifest
@@ -492,7 +495,7 @@ func (u *updateManager) Check(force bool) bool {
 		// Reserve the check before cleanup so a manual download cannot race it.
 		// 清理旧安装包失败不中断检查更新，延后 30 秒再尝试清理一次。
 		if upgraded {
-			u.cleanDownloadsNonBlocking("")
+			u.cleanDownloadsNonBlocking(true, "")
 			u.mu.Lock()
 			u.cache.Current = u.status.Current
 			data, _ := json.Marshal(u.cache)
@@ -507,7 +510,7 @@ func (u *updateManager) Check(force bool) bool {
 			if compareVersions(manifest.Version, u.status.Current) > 0 {
 				keep = manifest.Asset.Name
 			}
-			u.cleanDownloadsNonBlocking(keep)
+			u.cleanDownloadsNonBlocking(false, keep)
 		}
 		ready := false
 		if err == nil && u.ctx.Err() == nil && compareVersions(manifest.Version, u.status.Current) > 0 {
@@ -644,13 +647,22 @@ func (u *updateManager) fetchManifestSource(ctx context.Context, target string) 
 	return manifest, nil
 }
 
+func (u *updateManager) keepFileLocked() string {
+	if u.manifest != nil && compareVersions(u.manifest.Version, u.status.Current) > 0 {
+		return u.manifest.Asset.Name
+	}
+	return ""
+}
+
 func (u *updateManager) cleanDownloads(keep string) error {
+	u.downloadDirMu.Lock()
+	defer u.downloadDirMu.Unlock()
 	_, err := u.cleanDownloadsDetail(keep)
 	return err
 }
 
 // cleanDownloadsDetail 保持原有删除范围不变，额外返回是否有文件因占用被延后，
-// 并在诊断事件中记录 Windows 错误码（数值）。
+// 并在诊断事件中记录 Windows 错误码（数值）。调用方必须持有 u.downloadDirMu 且不得持有 u.mu。
 func (u *updateManager) cleanDownloadsDetail(keep string) (bool, error) {
 	entries, err := os.ReadDir(u.directory)
 	if os.IsNotExist(err) {
@@ -704,10 +716,27 @@ func (u *updateManager) recordCleanupDiagnostic(event, codeText string, err erro
 	u.recordUpdateCheck(fields)
 }
 
-// cleanDownloadsNonBlocking 在检查更新路径下执行清理：失败或文件被占用时
-// 不中断检查更新，安排 30 秒后再清理一次。
-func (u *updateManager) cleanDownloadsNonBlocking(keep string) {
+// cleanDownloadsNonBlocking 在检查更新路径下执行清理：
+// 先拿 downloadDirMu 再拿 u.mu 确认当前未处于下载/安装忙状态并计算 keep，
+// 放开 u.mu 后在持有 downloadDirMu 下执行删除；失败或占用时不中断检查更新，安排 30 秒后再清一次。
+func (u *updateManager) cleanDownloadsNonBlocking(clearAll bool, checkKeep string) {
+	u.downloadDirMu.Lock()
+	u.mu.Lock()
+	if (u.ctx != nil && u.ctx.Err() != nil) || u.status.State == "downloading" || u.status.State == "applying" {
+		u.mu.Unlock()
+		u.downloadDirMu.Unlock()
+		return
+	}
+	keep := ""
+	if !clearAll {
+		keep = checkKeep
+		if currentKeep := u.keepFileLocked(); currentKeep != "" {
+			keep = currentKeep
+		}
+	}
+	u.mu.Unlock()
 	deferred, err := u.cleanDownloadsDetail(keep)
+	u.downloadDirMu.Unlock()
 	if deferred || err != nil {
 		u.scheduleCleanupRetry()
 	}
@@ -725,16 +754,16 @@ func (u *updateManager) scheduleCleanupRetry() {
 	}
 	u.cleanupRetryTimer = time.AfterFunc(delay, func() {
 		defer recoverPanic("update.cleanupRetry")
+		// 严格按「先 downloadDirMu、后 u.mu」取锁，检查 busyLocked 并重算 keep 后放开 u.mu 再删除。
+		u.downloadDirMu.Lock()
+		defer u.downloadDirMu.Unlock()
 		u.mu.Lock()
 		u.cleanupRetryTimer = nil
 		if u.ctx == nil || u.ctx.Err() != nil || u.busyLocked() {
 			u.mu.Unlock()
 			return
 		}
-		keep := ""
-		if u.manifest != nil && compareVersions(u.manifest.Version, u.status.Current) > 0 {
-			keep = u.manifest.Asset.Name
-		}
+		keep := u.keepFileLocked()
 		u.mu.Unlock()
 		_, _ = u.cleanDownloadsDetail(keep)
 	})

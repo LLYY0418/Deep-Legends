@@ -98,3 +98,82 @@ func TestUpdateCheckContinuesWhenCleanupFailsAndRetriesLater(t *testing.T) {
 	}
 	t.Fatalf("stale installer was not removed by delayed cleanup retry (calls=%d)", removeCalls.Load())
 }
+
+func TestUpdateCleanupConcurrentWithDownloadPreservesNewPartAndInstaller(t *testing.T) {
+	payload := []byte("new-release-installer-binary-payload")
+	manifest := updateTestManifest(payload)
+	u := updateTestManager(t, payload)
+	u.cleanupRetryDelay = 10 * time.Millisecond
+
+	// 预先放入一个旧版本残留文件，并准备模拟延迟清理与下载并发。
+	staleFile := filepath.Join(u.directory, "Deep-Legends-Setup-0.11.0.exe")
+	if err := os.WriteFile(staleFile, []byte("stale"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	cleanupStarted := make(chan struct{})
+	releaseCleanup := make(chan struct{})
+	var cleanupOnce sync.Once
+	u.removeDownload = func(path string) error {
+		cleanupOnce.Do(func() {
+			close(cleanupStarted)
+			<-releaseCleanup
+		})
+		return os.RemoveAll(path)
+	}
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(payload)
+	}))
+	t.Cleanup(server.Close)
+	u.mirrors = []string{server.URL + "/"}
+	u.client = server.Client()
+
+	// 启动延迟清理，待其进入删除阶段（持有 downloadDirMu）时并发触发 Download()。
+	u.scheduleCleanupRetry()
+	select {
+	case <-cleanupStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("delayed cleanup did not start")
+	}
+
+	downloadErrCh := make(chan error, 1)
+	go func() {
+		downloadErrCh <- u.Download()
+	}()
+
+	// 放行正在进行的清理，再在下载过程中再次并发触发清理，验证新 .part 与新安装包均不被误删。
+	close(releaseCleanup)
+	if err := <-downloadErrCh; err != nil {
+		t.Fatalf("Download() err = %v", err)
+	}
+
+	// 下载进行中再次尝试清理（模拟与 .part 写入并发）。
+	u.cleanDownloadsNonBlocking(false, "")
+
+	u.mu.Lock()
+	done := u.downloadDone
+	u.mu.Unlock()
+	if done != nil {
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for download completion")
+		}
+	}
+
+	// 下载完成后再跑一次清理，验证新安装包完好保留、旧残留已被删除。
+	u.cleanDownloadsNonBlocking(false, "")
+	finalPath := filepath.Join(u.directory, manifest.Asset.Name)
+	got, err := os.ReadFile(finalPath)
+	if err != nil {
+		t.Fatalf("new installer missing after concurrent cleanup: %v", err)
+	}
+	if string(got) != string(payload) {
+		t.Fatalf("new installer content mismatch: len=%d want=%d", len(got), len(payload))
+	}
+	if _, err := os.Stat(staleFile); !os.IsNotExist(err) {
+		t.Fatalf("stale file should be removed, stat err=%v", err)
+	}
+}
