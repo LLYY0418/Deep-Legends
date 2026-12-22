@@ -241,6 +241,7 @@ type app struct {
 	arenaRecommendationTimeline     arenaRecommendationTimeline
 	liveRecommendationPrewarmer     *liveRecommendationPrewarmer
 	riot                            *riotProvider
+	spellTimer                      *spellTimerManager
 	sgp                             *sgpProvider
 	arenaTruthRetryWait             func(context.Context, time.Duration) error
 	proSeedTimeout                  func(context.Context, time.Duration) (context.Context, context.CancelFunc)
@@ -715,10 +716,12 @@ func main() {
 	a.runtimeMetricsDone = make(chan struct{})
 	a.startMayhemRecognizerSupervisor(runtimeContext)
 	defer a.stopMayhemRecognizerSupervisor("server-exit")
+	defer a.stopSpellTimer("server-exit")
 	a.goSafe("backend_runtime_metrics", func() {
 		defer close(a.runtimeMetricsDone)
 		a.runBackendRuntimeMetrics(runtimeContext, nil, nil)
 		a.stopMayhemRecognizerSupervisor("app-shutdown")
+		a.stopSpellTimer("app-shutdown")
 	})
 	a.goSafe("augment-catalog-warm", func() { a.warmAugmentCatalog(runtimeContext) })
 	if gameRunning, err := nativeLeagueGameProcessRunning(); err == nil && gameRunning {
@@ -792,6 +795,9 @@ func (a *app) newLocalUIMux(webFS fs.FS) *http.ServeMux {
 	mux.HandleFunc("POST /api/player-tags", a.authorized(a.handlePlayerTags))
 	mux.HandleFunc("GET /api/ui-preferences", a.authorized(a.handleUIPreferences))
 	mux.HandleFunc("POST /api/ui-preferences", a.authorized(a.handleUIPreferencesWithMayhemSync))
+	mux.HandleFunc("GET /api/spell-timer/status", a.authorized(a.handleSpellTimerStatus))
+	mux.HandleFunc("POST /api/spell-timer/enabled", a.authorized(a.handleSpellTimerEnabled))
+	mux.HandleFunc("POST /api/spell-timer/confirm", a.authorized(a.handleSpellTimerConfirm))
 	mux.HandleFunc("GET /api/gameplay/live", a.authorized(a.handleGameplayLive))
 	mux.HandleFunc("GET /api/gameplay/live/match", a.authorized(a.handleGameplayLiveMatch))
 	mux.HandleFunc("GET /api/gameplay/mayhem-rating", a.authorized(a.handleGameplayMayhemRating))

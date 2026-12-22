@@ -86,10 +86,20 @@ func validUIPreference(key, value string) bool {
 	return (uiPreferenceKey.MatchString(key) && !strings.HasPrefix(key, "lol-loot-demo") || key == "deep-legends-announcements-read-v1" || key == "deep-legends-announcements-dismissed-v1") && len(value) <= 8192
 }
 
+// SpellTimerSettings 保存敌方技能计时开关的持久化设置（默认关闭，不进备份恢复）。
+type SpellTimerSettings struct {
+	Enabled bool `json:"enabled"`
+}
+
+func defaultSpellTimerSettings() SpellTimerSettings {
+	return SpellTimerSettings{Enabled: false}
+}
+
 type uiPreferences struct {
 	Schema       int                  `json:"schema"`
 	Values       map[string]string    `json:"values"`
 	MayhemAssist MayhemAssistSettings `json:"mayhemAssist"`
+	SpellTimer   SpellTimerSettings   `json:"spellTimer"`
 }
 
 func (s *localStore) readUIPreferencesWithMetaLocked() (uiPreferences, bool, error) {
@@ -97,6 +107,7 @@ func (s *localStore) readUIPreferencesWithMetaLocked() (uiPreferences, bool, err
 		Schema:       1,
 		Values:       map[string]string{},
 		MayhemAssist: defaultMayhemAssistSettings(),
+		SpellTimer:   defaultSpellTimerSettings(),
 	}
 	raw, err := readLocalStoreFile(s, "ui-preferences.json")
 	if errors.Is(err, os.ErrNotExist) {
@@ -205,6 +216,35 @@ func (a *app) mayhemAssistSettings() MayhemAssistSettings {
 // mayhemAssistEnabled 判断指定海斗助手子开关当前是否生效。
 func (a *app) mayhemAssistEnabled(key string) bool {
 	return a.mayhemAssistSettings().Effective(key)
+}
+
+// spellTimerSettings 读取敌方技能计时设置；旧文件缺少该字段或出错时默认关闭。
+func (s *localStore) spellTimerSettings() SpellTimerSettings {
+	if s == nil {
+		return defaultSpellTimerSettings()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	value, err := s.readUIPreferencesLocked()
+	if err != nil {
+		return defaultSpellTimerSettings()
+	}
+	return value.SpellTimer
+}
+
+// setSpellTimerEnabled 仅更新 spellTimer.enabled，不改动 values 与 mayhemAssist。
+func (s *localStore) setSpellTimerEnabled(enabled bool) error {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	value, err := s.readUIPreferencesLocked()
+	if err != nil {
+		return err
+	}
+	value.SpellTimer.Enabled = enabled
+	return s.writeUIPreferencesLocked(value)
 }
 
 func (a *app) handleUIPreferences(w http.ResponseWriter, r *http.Request) {

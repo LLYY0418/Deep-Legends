@@ -4,9 +4,33 @@ package main
 
 import (
 	"image"
+	"runtime"
 	"sync"
 	"unsafe"
+
+	"golang.org/x/sys/windows"
 )
+
+var (
+	stCapKernel32          = windows.NewLazySystemDLL("kernel32.dll")
+	stCapGetCurrentThread  = stCapKernel32.NewProc("GetCurrentThread")
+	stCapSetThreadPriority = stCapKernel32.NewProc("SetThreadPriority")
+)
+
+const stThreadPriorityBelowNormal = ^uintptr(0) // -1 (THREAD_PRIORITY_BELOW_NORMAL)
+
+// withSpellTimerLowPriorityThread 在锁定 OS 线程并将优先级降为 BELOW_NORMAL 后执行 fn，
+// 避免首次开 Tab 截面板与模板匹配影响游戏或按键采集线程。
+func withSpellTimerLowPriorityThread(fn func()) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	hThread, _, _ := stCapGetCurrentThread.Call()
+	if hThread != 0 {
+		stCapSetThreadPriority.Call(hThread, stThreadPriorityBelowNormal)
+		defer stCapSetThreadPriority.Call(hThread, 0) // THREAD_PRIORITY_NORMAL
+	}
+	fn()
+}
 
 // spellTimerWindowInfo 描述游戏窗口的只读状态与客户区物理矩形。
 type spellTimerWindowInfo struct {

@@ -36,3 +36,7 @@ func (unsupportedSpellTimerCapturer) CaptureClientRect(image.Rectangle) (MayhemP
 }
 
 func (unsupportedSpellTimerCapturer) Close() {}
+
+func withSpellTimerLowPriorityThread(fn func()) {
+	fn()
+}
