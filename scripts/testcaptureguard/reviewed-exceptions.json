@@ -2033,14 +2033,14 @@
     "file": "backend/r269_test.go",
     "line": 188,
     "target": "waits",
-    "source_sha256": "6c2f983c1225b2bb1d3198007f2514078d53e04ce6c9647db587ceda5d333ef7",
+    "source_sha256": "85bc350a921d8d167e91d2f19a5a660f3257c60b2800f83cabdccbc7bb583051",
     "comment": "r276-capture-safe: TestR269SGPBackoffAndEarlyProbe: the audited fixture operations in this test invoke this callback serially and return before waits is asserted; this source-bound exception does not permit a concurrent fixture caller"
   },
   {
     "file": "backend/r269_test.go",
     "line": 192,
     "target": "calls",
-    "source_sha256": "6c2f983c1225b2bb1d3198007f2514078d53e04ce6c9647db587ceda5d333ef7",
+    "source_sha256": "85bc350a921d8d167e91d2f19a5a660f3257c60b2800f83cabdccbc7bb583051",
     "comment": "r276-capture-safe: TestR269SGPBackoffAndEarlyProbe: the audited fixture operations in this test invoke this callback serially and return before calls is asserted; this source-bound exception does not permit a concurrent fixture caller"
   },
   {
