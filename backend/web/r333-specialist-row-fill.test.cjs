@@ -1074,6 +1074,7 @@ test("R333 复审：全局 6 槽被两个旧英雄占满时，切到第三个英
 
 test("R334 T05 C1：名单一到即渲染三位选手页签，切选手带 player=N，切英雄中止旧请求，waitSeconds 自动继续，retry=1 合并且失败提示只留一句", async () => {
   const mod = loadSpecialistRunesModule();
+  const clock = createFakeClock();
   const requests = [];
   const aborted = [];
   let renderCount = 0;
@@ -1109,6 +1110,7 @@ test("R334 T05 C1：名单一到即渲染三位选手页签，切选手带 playe
     "renderProSkillOrder",
   ], {
     state,
+    globalThis: { deepLegendsSpecialistRunes: mod },
     window: { deepLegendsRuntime: runtime, deepLegendsAutoConfigLive: null },
     escapeHTML,
     privacyName: ({ gameName, tagLine }) => (tagLine ? `${gameName}#${tagLine}` : gameName),
@@ -1152,6 +1154,8 @@ test("R334 T05 C1：名单一到即渲染三位选手页签，切选手带 playe
     },
     retainRuneStarterItems: mod.retainRuneStarterItems,
     ensurePerks: () => {},
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
   });
 
   const roster = [
@@ -1219,9 +1223,11 @@ test("R334 T05 C1：名单一到即渲染三位选手页签，切选手带 playe
     assert.match(waitingHtml, /specialist-player-skeleton/);
     assert.doesNotMatch(waitingHtml, /data-retry-specialist-runes|超时|失败/);
 
-    // 等待自动重试定时器触发
-    await new Promise((r) => setTimeout(r, 1150));
-    assert.equal(requests.length, 4, "waitSeconds 到点后自动重新请求");
+    // 使用假时钟推进到 waitSeconds 到点：到点前不请求，到点后恰好请求一次
+    await clock.advance(999);
+    assert.equal(requests.length, 3, "waitSeconds 到点前不得提前重新请求");
+    await clock.advance(1);
+    assert.equal(requests.length, 4, "waitSeconds 到点后自动重新请求一次");
     assert.equal(requests[3].url.searchParams.get("player"), "1");
 
     // 4. 切英雄时中止旧英雄的在途 HTTP 请求

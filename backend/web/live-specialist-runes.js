@@ -5,7 +5,10 @@
     state, specialistRequestTarget, recommendationQueueHasTopPlayers, recordSpecialistRuneClientSkip,
     liveRecommendationsFor, noteChampSelectReady, specialistRuneFlightActive, specialistRuneTargetFlightActive,
     specialistRuneFailure, renderLive, api, retainRuneStarterItems, ensurePerks,
+    setTimeout: setTimerFn, clearTimeout: clearTimerFn,
   }) {
+    const setTimer = typeof setTimerFn === "function" ? setTimerFn : (...args) => setTimeout(...args);
+    const clearTimer = typeof clearTimerFn === "function" ? clearTimerFn : (id) => clearTimeout(id);
     async function ensureSpecialistRunes(data) {
       const options = arguments[1] || {};
       const target = specialistRequestTarget(data);
@@ -24,7 +27,7 @@
       const clearWaitTimer = (key) => {
         if (!key) return;
         const id = waitTimers.get(key);
-        if (id) { clearTimeout(id); waitTimers.delete(key); }
+        if (id) { clearTimer(id); waitTimers.delete(key); }
       };
       const playerTabKeyOf = (p) => {
         if (!p) return "";
@@ -179,7 +182,7 @@
         clearWaitTimer(resolvedKey);
         clearWaitTimer(target.key);
         const timerKey = resolvedKey;
-        const timerId = setTimeout(() => {
+        const timerId = setTimer(() => {
           waitTimers.delete(timerKey);
           if (state.destroyed || !currentGeneration()) return;
           setPendingState(null);
@@ -565,6 +568,8 @@
       for (const timerId of state.specialistWaitTimers?.values?.() || []) clearTimeout(timerId);
       state.specialistWaitTimers?.clear?.();
       state.specialistPending?.clear?.();
+      state.specialistPlayers?.clear?.();
+      state.specialistRuneFlightPlayers?.clear?.();
       state._runeRowFill?.dispose?.();
     } else if (targetKey && state) {
       const timerId = state.specialistWaitTimers?.get?.(targetKey);
@@ -1438,6 +1443,57 @@
     };
   }
 
+  // 按后端名册（players）为绝活哥对局行分组，最多保留前 3 位选手。
+  function groupRoster(players, items) {
+    if (!Array.isArray(players) || !players.length) return null;
+    const groups = [];
+    const byPlayer = new Map();
+    const byIndex = new Map();
+    for (const p of players.slice(0, 3)) {
+      const idx = Number.isInteger(Number(p?.index)) ? Number(p.index) : groups.length;
+      const key = p?.playerName && p?.tagLine ? `${p.playerName}#${p.tagLine}` : p?.playerName || `绝活哥 ${idx + 1}`;
+      const entry = { key, games: [], player: { ...p, index: idx } };
+      groups.push(entry);
+      byPlayer.set(key, entry);
+      byIndex.set(idx, entry);
+    }
+    for (const [index, item] of (items || []).entries()) {
+      const idx = item.playerIndex != null && Number.isInteger(Number(item.playerIndex)) ? Number(item.playerIndex) : -1;
+      const fallbackKey = item.playerName && item.tagLine ? `${item.playerName}#${item.tagLine}` : item.playerName || item.title || "绝活哥";
+      const targetEntry = (idx >= 0 ? byIndex.get(idx) : null) || byPlayer.get(fallbackKey);
+      if (targetEntry) {
+        targetEntry.games.push({ config: item, choiceKey: String(item.key || `specialist-${index}`) });
+      }
+    }
+    return groups;
+  }
+
+  // 绝活哥等待额度恢复或扫描中的骨架占位，与选手空态共用同一份标记。
+  function skeletonMarkup(label = "正在加载选手符文") {
+    return `<div class="specialist-player-skeleton" role="status" aria-label="${label}"><div class="specialist-player-skeleton-row"></div><div class="specialist-player-skeleton-row"></div></div>`;
+  }
+
+  // 渲染无对局行时当前选中选手的空态（失败提示或骨架占位）。
+  function emptyPanel(player, meta) {
+    if (!player) return "";
+    const playerState = String(player.state || "");
+    const isPlayerLoading = Boolean(meta?.loading || Number(meta?.pendingInfo?.waitSeconds) > 0 || ["idle", "scanning", "waiting"].includes(playerState));
+    if (playerState === "failed" && !isPlayerLoading) {
+      return `<div class="recommendation-empty"><strong>韩服绝活哥符文读取失败，请稍后重试。</strong><button class="text-button" type="button" data-retry-specialist-runes${meta?.loading ? ' disabled aria-busy="true"' : ""}>重试</button></div>`;
+    }
+    if (isPlayerLoading) return skeletonMarkup("正在加载选手符文");
+    return "";
+  }
+
+  // 计算绝活哥页签在渲染时的名册、等待、加载与失败状态，减少首屏 gameplay.js 体积。
+  function sectionState(state, target, hasTopPlayers, flightActive, failureInfo) {
+    const players = target ? (state.specialistPlayers?.get(target.key) || []) : [];
+    const pendingInfo = target ? state.specialistPending?.get(target.key) : null;
+    const loading = Boolean(hasTopPlayers && (flightActive || pendingInfo?.pending || Number(pendingInfo?.waitSeconds) > 0));
+    const failed = Boolean(target && !loading && failureInfo && !state.specialistRunes.has(target.key) && !players.length);
+    return { players: hasTopPlayers ? players : [], pendingInfo, loading, failed };
+  }
+
   window.deepLegendsSpecialistRunes = Object.freeze({
     create,
     createPro,
@@ -1446,6 +1502,10 @@
     mergeRecommendationSupplement,
     supplementRecommendation,
     cancelAll,
+    groupRoster,
+    skeletonMarkup,
+    emptyPanel,
+    sectionState,
   });
   window.deepLegendsSections.register("live-specialist-runes", () => {});
 })();

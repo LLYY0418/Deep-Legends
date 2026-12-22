@@ -1166,11 +1166,11 @@ body.overview-share-document::-webkit-scrollbar { display: none; }
 
 
 .sg-skills { flex: 1 1 100%; flex-wrap: wrap; row-gap: 8px; padding-top: 10px; border-top: 1px solid var(--line); }
-/* 加点尚未到达时保留与加点格子等高的空白占位，避免数据到达后行高跳动 */
+/* 加点空白等高占位，避免行高跳动 */
 .sg-skills.is-fill-empty { min-height: 34px; }
 .sg-skills.is-fill-empty::before { content: ""; display: block; height: 34px; }
 .specialist-player-skeleton { display: flex; flex-direction: column; gap: 10px; padding: 12px 0; }
-.specialist-player-skeleton-row { height: 118px; border: 1px solid var(--line); border-radius: 10px; background: linear-gradient(90deg, color-mix(in oklab, var(--surface-strong) 55%, transparent) 25%, color-mix(in oklab, var(--surface-strong) 85%, transparent) 50%, color-mix(in oklab, var(--surface-strong) 55%, transparent) 75%); background-size: 200% 100%; }
+.specialist-player-skeleton-row { height: 118px; border: 1px solid var(--line); border-radius: 10px; background: color-mix(in oklab, var(--surface-strong) 65%, transparent); }
 .sg-skills .skill-priority-summary { flex: 0 0 auto; margin: 0; font-size: 15px; letter-spacing: .12em; }
 .sg-skills .skill-priority-summary b { font-weight: 800; }
 .sg-skills .skill-priority-summary b.is-q { color: var(--skill-q); }
