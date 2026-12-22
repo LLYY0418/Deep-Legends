@@ -170,38 +170,6 @@ func (p *riotProvider) claimSpecialistStarterPrefetches(rows []gameplayRecommend
 	return selected
 }
 
-func (p *riotProvider) prefetchSpecialistStarters(ctx context.Context, rows []gameplayRecommendationRune) int {
-	if ctx.Err() != nil || len(rows) == 0 {
-		return 0
-	}
-	selected := p.claimSpecialistStarterPrefetches(rows)
-	if len(selected) == 0 {
-		return 0
-	}
-	preCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	preCtx = context.WithValue(preCtx, specialistStarterPrefetchContextKey{}, true)
-	goSafe("specialist-starter-prefetch", func() {
-		defer cancel()
-		runeStarterParallel(preCtx, selected, specialistStarterPrefetchConcurrency, func(_ int, item specialistStarterPrefetchItem) {
-			var err error
-			defer func() {
-				p.specialistMu.Lock()
-				if state, ok := p.starterPrefetches[item.row.runeMatchID]; ok && state.ready == item.ready {
-					state.done = true
-					if err == nil {
-						state.success = true
-					}
-					p.starterPrefetches[item.row.runeMatchID] = state
-				}
-				p.specialistMu.Unlock()
-				close(item.ready)
-			}()
-			_, err = p.specialistMatchStarters(preCtx, item.row.runeMatchID, item.row.runeParticipantID)
-		})
-	})
-	return len(selected)
-}
-
 // 首条 partial 响应短等预取就绪（不超过 maxWait）；超时直接返回，不拖慢首条符文展示。
 func (p *riotProvider) waitSpecialistStarterReady(ctx context.Context, rows []gameplayRecommendationRune, maxWait time.Duration) {
 	if len(rows) == 0 || maxWait <= 0 {

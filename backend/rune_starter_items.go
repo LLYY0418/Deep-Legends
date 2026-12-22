@@ -22,18 +22,13 @@ const (
 	starterFailureExpire      = 10 * time.Minute
 )
 
-var (
-	starterFailureBackoffs = []time.Duration{
-		2 * time.Second,
-		4 * time.Second,
-		8 * time.Second,
-		16 * time.Second,
-		30 * time.Second,
-	}
-	starterNow           = time.Now
-	starterFailureMetaMu sync.Mutex
-	starterFailureMeta   = map[*riotProvider]map[string]starterFailureRecord{}
-)
+var starterFailureBackoffs = []time.Duration{
+	2 * time.Second,
+	4 * time.Second,
+	8 * time.Second,
+	16 * time.Second,
+	30 * time.Second,
+}
 
 type starterFailureRecord struct {
 	at     time.Time
@@ -51,6 +46,13 @@ func (e *starterCooldownError) Error() string {
 	return "starter retry cooldown"
 }
 
+func (p *riotProvider) nowTime() time.Time {
+	if p != nil && p.starterNow != nil {
+		return p.starterNow()
+	}
+	return time.Now()
+}
+
 func starterFailureCooldownDuration(count int) time.Duration {
 	if count <= 1 {
 		return starterFailureBackoffs[0]
@@ -63,32 +65,19 @@ func starterFailureCooldownDuration(count int) time.Duration {
 
 // 调用方必须已持有 p.specialistMu。
 func (p *riotProvider) lookupStarterFailureLocked(matchID string, now time.Time) (starterFailureRecord, bool) {
-	failedAt := p.starterFailures[matchID]
-	if failedAt.IsZero() {
-		starterFailureMetaMu.Lock()
-		if meta := starterFailureMeta[p]; meta != nil {
-			delete(meta, matchID)
-			if len(meta) == 0 {
-				delete(starterFailureMeta, p)
-			}
-		}
-		starterFailureMetaMu.Unlock()
-		return starterFailureRecord{}, false
-	}
-	var rec starterFailureRecord
-	starterFailureMetaMu.Lock()
-	if meta := starterFailureMeta[p]; meta != nil {
-		if existing, ok := meta[matchID]; ok && existing.at.Equal(failedAt) {
-			rec = existing
-		}
-	}
-	starterFailureMetaMu.Unlock()
+	rec := p.starterFailures[matchID]
 	if rec.at.IsZero() {
-		rec = starterFailureRecord{at: failedAt, count: 1, reason: "other"}
+		return starterFailureRecord{}, false
 	}
 	if now.Sub(rec.at) >= starterFailureExpire {
-		p.clearStarterFailureLocked(matchID)
+		delete(p.starterFailures, matchID)
 		return starterFailureRecord{}, false
+	}
+	if rec.count <= 0 {
+		rec.count = 1
+	}
+	if rec.reason == "" {
+		rec.reason = "other"
 	}
 	return rec, true
 }
@@ -96,7 +85,7 @@ func (p *riotProvider) lookupStarterFailureLocked(matchID string, now time.Time)
 // 调用方必须已持有 p.specialistMu。
 func (p *riotProvider) recordStarterFailureLocked(matchID, reason string, now time.Time) {
 	if p.starterFailures == nil {
-		p.starterFailures = map[string]time.Time{}
+		p.starterFailures = map[string]starterFailureRecord{}
 	}
 	if reason == "" {
 		reason = "other"
@@ -106,34 +95,17 @@ func (p *riotProvider) recordStarterFailureLocked(matchID, reason string, now ti
 	if hasPrev {
 		nextCount = prev.count + 1
 	}
-	starterFailureMetaMu.Lock()
-	meta := starterFailureMeta[p]
-	if meta == nil {
-		meta = map[string]starterFailureRecord{}
-		starterFailureMeta[p] = meta
-	}
-	for id, at := range p.starterFailures {
-		if now.Sub(at) >= starterFailureExpire || len(p.starterFailures) >= riotMatchCacheMax {
+	for id, rec := range p.starterFailures {
+		if now.Sub(rec.at) >= starterFailureExpire || len(p.starterFailures) >= riotMatchCacheMax {
 			delete(p.starterFailures, id)
-			delete(meta, id)
 		}
 	}
-	p.starterFailures[matchID] = now
-	meta[matchID] = starterFailureRecord{at: now, count: nextCount, reason: reason}
-	starterFailureMetaMu.Unlock()
+	p.starterFailures[matchID] = starterFailureRecord{at: now, count: nextCount, reason: reason}
 }
 
 // 调用方必须已持有 p.specialistMu。
 func (p *riotProvider) clearStarterFailureLocked(matchID string) {
 	delete(p.starterFailures, matchID)
-	starterFailureMetaMu.Lock()
-	if meta := starterFailureMeta[p]; meta != nil {
-		delete(meta, matchID)
-		if len(meta) == 0 {
-			delete(starterFailureMeta, p)
-		}
-	}
-	starterFailureMetaMu.Unlock()
 }
 
 func runeStarterCacheKey(matchID string) string {
@@ -267,16 +239,21 @@ type runeStarterBatchStats struct {
 	failedReasons                map[string]int
 }
 
-func recordRuneStarterBatchError(ctx context.Context, err error) {
-	batch, _ := ctx.Value(runeStarterBatchKey{}).(*runeStarterBatchStats)
-	if batch == nil || !errors.Is(err, errThrottled) {
-		return
-	}
+func riotRateLimitRetryAfter(err error) int {
 	retry := 5
 	var status *riotStatusError
 	if errors.As(err, &status) {
 		retry = min(60, max(5, status.retryAfter))
 	}
+	return retry
+}
+
+func recordRuneStarterBatchError(ctx context.Context, err error) {
+	batch, _ := ctx.Value(runeStarterBatchKey{}).(*runeStarterBatchStats)
+	if batch == nil || !errors.Is(err, errThrottled) {
+		return
+	}
+	retry := riotRateLimitRetryAfter(err)
 	batch.mu.Lock()
 	batch.rateLimit++
 	batch.retryAfterSeconds = max(batch.retryAfterSeconds, retry)
@@ -326,6 +303,38 @@ func runeStarterErrorReason(err error) string {
 	if errors.As(err, &cooldownErr) && cooldownErr.reason != "" {
 		return cooldownErr.reason
 	}
+	if errors.Is(err, errThrottled) {
+		return "rate-limit"
+	}
+	if errors.Is(err, context.Canceled) {
+		return "canceled"
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "timeout"
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return "timeout"
+	}
+	if errors.Is(err, errRiotRelayUnavailable) {
+		return "upstream"
+	}
+	var statusErr *riotStatusError
+	if errors.As(err, &statusErr) {
+		switch {
+		case statusErr.status == http.StatusTooManyRequests:
+			return "rate-limit"
+		case statusErr.status == http.StatusNotFound:
+			return "not-found"
+		case statusErr.status == http.StatusUnauthorized || statusErr.status == http.StatusForbidden:
+			return "forbidden"
+		case statusErr.status >= 500 && statusErr.status <= 599:
+			return "upstream"
+		}
+	}
+	if errors.Is(err, errRiotNotFound) {
+		return "not-found"
+	}
 	switch specialistErrorKind(err) {
 	case "rate-limit":
 		return "rate-limit"
@@ -360,12 +369,7 @@ func runeStarterRetryable(reason string) bool {
 
 func runeStarterRowRetryAfter(err error, reason string) int {
 	if reason == "rate-limit" || errors.Is(err, errThrottled) {
-		retry := 5
-		var status *riotStatusError
-		if errors.As(err, &status) {
-			retry = min(60, max(5, status.retryAfter))
-		}
-		return retry
+		return riotRateLimitRetryAfter(err)
 	}
 	var cooldownErr *starterCooldownError
 	if errors.As(err, &cooldownErr) {
@@ -624,7 +628,7 @@ func (p *riotProvider) specialistMatchStarters(ctx context.Context, matchID stri
 // 从同一份对局时间线提取并缓存所有参与者的出门装与技能加点。
 // 使用 v2 缓存键以自动失效仅含出门装的旧版缓存，确保补齐加点且不重复请求。
 func (p *riotProvider) specialistMatchTimeline(ctx context.Context, matchID string, participantID int64) (specialistMatchTimelineData, error) {
-	started := starterNow()
+	started := p.nowTime()
 	if !validRiotMatchID(matchID) || participantID <= 0 {
 		return specialistMatchTimelineData{}, errors.New("invalid starter match")
 	}
@@ -652,13 +656,13 @@ func (p *riotProvider) specialistMatchTimeline(ctx context.Context, matchID stri
 		if p.starterCache == nil {
 			p.starterCache = prepared
 			if p.starterFailures == nil {
-				p.starterFailures = map[string]time.Time{}
+				p.starterFailures = map[string]starterFailureRecord{}
 			}
 		}
 		cache = p.starterCache
 		p.specialistMu.Unlock()
 	}
-	now := starterNow()
+	now := p.nowTime()
 	p.specialistMu.Lock()
 	failureRec, hasFailure := p.lookupStarterFailureLocked(matchID, now)
 	p.specialistMu.Unlock()
@@ -674,7 +678,7 @@ func (p *riotProvider) specialistMatchTimeline(ctx context.Context, matchID stri
 				"reason":      failureRec.reason,
 				"cooldown":    true,
 				"prefetch":    prefetchState,
-				"duration_ms": starterNow().Sub(started).Milliseconds(),
+				"duration_ms": p.nowTime().Sub(started).Milliseconds(),
 			})
 			return specialistMatchTimelineData{}, &starterCooldownError{
 				remainingSeconds: remainingSeconds,
@@ -687,6 +691,13 @@ func (p *riotProvider) specialistMatchTimeline(ctx context.Context, matchID stri
 		if err != nil {
 			if riotErrorStatus(err) == http.StatusTooManyRequests && !errors.Is(err, errThrottled) {
 				err = fmt.Errorf("%w: %w", errThrottled, err)
+			}
+			// 仅在真正发起上游请求的 loader 闭包里记一次失败，避免合并请求的多个等待者重复累加退避计数。
+			reason := runeStarterErrorReason(err)
+			if !errors.Is(err, errThrottled) && !errors.Is(err, context.Canceled) && reason != "rate-limit" && reason != "canceled" {
+				p.specialistMu.Lock()
+				p.recordStarterFailureLocked(matchID, reason, p.nowTime())
+				p.specialistMu.Unlock()
 			}
 			return nil, err
 		}
@@ -718,19 +729,13 @@ func (p *riotProvider) specialistMatchTimeline(ctx context.Context, matchID stri
 		return data, err
 	})
 	if err != nil {
-		reason := runeStarterErrorReason(err)
-		if !errors.Is(err, errThrottled) && !errors.Is(err, context.Canceled) && reason != "rate-limit" && reason != "canceled" {
-			p.specialistMu.Lock()
-			p.recordStarterFailureLocked(matchID, reason, starterNow())
-			p.specialistMu.Unlock()
-		}
 		p.recordSpecialistDiagnostic(map[string]any{
 			"event":       "rune_starter_items",
 			"source":      "specialist",
 			"outcome":     "failed",
-			"reason":      reason,
+			"reason":      runeStarterErrorReason(err),
 			"prefetch":    prefetchState,
-			"duration_ms": starterNow().Sub(started).Milliseconds(),
+			"duration_ms": p.nowTime().Sub(started).Milliseconds(),
 		})
 		return specialistMatchTimelineData{}, err
 	}
@@ -757,7 +762,7 @@ func (p *riotProvider) specialistMatchTimeline(ctx context.Context, matchID stri
 		"cache":       loaded.state,
 		"item_count":  len(entry.StarterItemIDs),
 		"prefetch":    prefetchState,
-		"duration_ms": starterNow().Sub(started).Milliseconds(),
+		"duration_ms": p.nowTime().Sub(started).Milliseconds(),
 	})
 	return entry, nil
 }

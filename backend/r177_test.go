@@ -136,7 +136,7 @@ func TestR177StarterOtherErrorsKeepCooldown(t *testing.T) {
 			if _, ok := first["retryAfterSeconds"]; ok {
 				t.Fatal("non-quota failure has retry")
 			}
-			if a.riot.starterFailures["KR_1"].IsZero() {
+			if a.riot.starterFailures["KR_1"].at.IsZero() {
 				t.Fatal("missing failure cooldown")
 			}
 			count := calls.Load()
@@ -161,7 +161,7 @@ func TestR177StarterBatchMixedCountsAndPrivacy(t *testing.T) {
 	if _, err := a.riot.specialistMatchStarters(context.Background(), "KR_1", 1); err != nil {
 		t.Fatal(err)
 	}
-	a.riot.starterFailures["KR_3"] = time.Now()
+	a.riot.starterFailures["KR_3"] = starterFailureRecord{at: time.Now(), count: 1, reason: "other"}
 	a.riot.rateHosts[riotClusterHost].app.windows[120*time.Second].used = 100
 	r177StarterRequest(t, a, 1, 2, 3)
 	events := r175Events(t, a, "rune_starter_batch")
