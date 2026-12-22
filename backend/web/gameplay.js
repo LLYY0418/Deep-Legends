@@ -8047,7 +8047,7 @@
 		const emptyTitle = !championSelected ? "请先选定英雄" : section.unsupported ? "当前队列没有可用的绝活哥榜单" : section.loading ? "正在读取韩服绝活哥符文" : specialistRelayUnavailable ? "战绩服务暂时不可用" : specialistKeyInvalid ? "Riot Key 无效" : specialistKeyMissing ? "未配置 Riot Key" : specialistNoPositionSample ? "最近 10 局没有该位置样本" : specialistTimeout ? "韩服接口响应超时，请稍后重试。" : specialistThrottled ? "请求过于频繁，约 1 分钟后可重试。" : specialistRateLimited ? "请求额度已达上限，请稍后重试。" : specialistUpstreamError ? "上游数据异常，请稍后重试。" : section.failed ? "韩服绝活哥符文读取失败，请稍后重试。" : section.key === "opgg" ? "等待完整符文数据" : section.key === "specialist" ? "暂无可核验的韩服绝活哥符文" : "暂无可核验数据源";
     const specialistWaitingQuota = section.key === "specialist" && Number(section.pendingInfo?.waitSeconds) > 0;
     const content = section.key === "specialist" && (section.items.length || section.players?.length)
-      ? renderSpecialistPlayers(section.items, "specialist", { players: section.players, loading: section.loading, pendingInfo: section.pendingInfo, failure: specialistFailureInfo })
+      ? renderSpecialistPlayers(section.items, "specialist", section)
       : section.items.length
       ? `<div class="rune-choice-list" role="radiogroup" aria-label="${escapeHTML(section.title)}符文">${section.items.map((config, index) => renderRuneChoice({ ...config, sourceKey: section.key, key: config.key || (section.key === "opgg" && index === 0 ? "opgg" : `${section.key}-${index}`) })).join("")}</div>`
       : specialistWaitingQuota
