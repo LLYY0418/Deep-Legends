@@ -533,6 +533,7 @@
   }
 
   const ROW_FILL_MAX_CONCURRENT = 3;
+  const ROW_FILL_GLOBAL_MAX_CONCURRENT = 6;
   const ROW_FILL_MAX_ATTEMPTS = 6;
   const ROW_FILL_BACKOFF_MS = [2000, 4000, 8000, 16000, 30000];
   const ROW_FILL_TIMEOUT_MS = 25000;
@@ -566,7 +567,7 @@
     const {
       state, nodes, api, specialistRequestTarget, specialistRunesFor, proRequestTarget, proRunesFor,
       renderRuneEquipment, renderProSkillOrder, prepareImages, rememberLiveRecommendationMarkup,
-      escapeHTML,
+      renderRecommendationArea, escapeHTML,
     } = deps;
     const doc = deps.document || (typeof document !== "undefined" ? document : null);
     const win = deps.window || (typeof window !== "undefined" ? window : null);
@@ -613,13 +614,16 @@
       if (!fetchFn || !entry) return;
       const now = nowFn();
       const rawError = lastErrorOverride !== undefined ? lastErrorOverride : (entry.lastError || "");
+      const originAt = entry.firstSeenAt && entry.firstRequestedAt
+        ? Math.min(entry.firstSeenAt, entry.firstRequestedAt)
+        : (entry.firstSeenAt || entry.firstRequestedAt || now);
       const payload = {
         event: "rune_row_fill",
         reason,
         source: entry.source === "pro" ? "pro" : "specialist",
         rowOrdinal: Math.min(9, Math.max(1, Math.round(Number(entry.rowOrdinal) || 1))),
         attempts: Math.min(20, Math.max(0, Math.round(Number(entry.attempts) || 0))),
-        elapsedMs: Math.min(600000, Math.max(0, Math.round(now - (entry.firstSeenAt || now)))),
+        elapsedMs: Math.min(600000, Math.max(0, Math.round(now - originAt))),
         lastError: rawError ? normalizeRowFillError(rawError) : "",
         visible: Boolean(isRowVisible(entry)),
       };
@@ -719,7 +723,8 @@
     };
 
     // 获取或创建行状态；预览行换正式行时通过 rowId 延续首次出现时间与重试状态。
-    const ensureEntry = (source, target, row, ordinal) => {
+    // firstSeenAt 仅在行首次渲染可见时开始计时，避免后台排队的非可见行提前消耗 1500ms 窗口。
+    const ensureEntry = (source, target, row, ordinal, visible = false) => {
       syncGeneration();
       const store = getStore();
       const id = rowIdentityOf(row);
@@ -738,7 +743,8 @@
           championId: Number(target.championId || 0),
           position: String(target.position || ""),
           generation: Number(state.liveGameGeneration || 0),
-          firstSeenAt: now,
+          firstSeenAt: visible ? now : 0,
+          firstRequestedAt: 0,
           attempts: 0,
           inFlight: false,
           nextRetryAt: 0,
@@ -764,6 +770,7 @@
         if (Number(target.championId) > 0) entry.championId = Number(target.championId);
         if (target.position) entry.position = String(target.position);
         if (ordinal >= 1) entry.rowOrdinal = Math.min(9, Math.max(1, ordinal));
+        if (visible && !entry.firstSeenAt) entry.firstSeenAt = now;
         if (rowDataComplete(row, source)) {
           entry.done = true;
           entry.terminal = false;
@@ -790,14 +797,14 @@
         : targetKey
           ? { key: targetKey, championId: Number(config.championId || current?.championId || 0), position: config.position || current?.position || "" }
           : current;
-      const entry = target?.key ? ensureEntry("specialist", target, config, 0) : null;
+      const entry = target?.key ? ensureEntry("specialist", target, config, 0, true) : null;
       const now = nowFn();
       if (entry?.terminal) {
         const choiceKey = String(config.key || entry.rowKey || "");
         const retryBlock = `<div class="sg-skills is-fill-status"><button type="button" class="sg-fill-retry" data-retry-rune-row="${escapeHTML(choiceKey)}">暂时没取到，点此重试</button></div>`;
         return { html: renderRuneEquipment(config, retryBlock, false), hasSkills: true };
       }
-      if (entry && (entry.revealExpired || now - entry.firstSeenAt >= ROW_FILL_REVEAL_WAIT_MS)) {
+      if (entry && (entry.revealExpired || (entry.firstSeenAt > 0 && now - entry.firstSeenAt >= ROW_FILL_REVEAL_WAIT_MS))) {
         entry.revealExpired = true;
         const loadingBlock = '<div class="sg-skills is-fill-status"><span class="sg-fill-status" role="status">加载中</span></div>';
         return { html: renderRuneEquipment(config, loadingBlock, false), hasSkills: true };
@@ -833,6 +840,30 @@
           if (event.key === "Enter" || event.key === " ") trigger(event);
         });
       }
+    };
+
+    // 同步 #recommendation-panel-runes._livePanelMarkup 与行 _liveMarkup，避免后续 updateLivePanels 误重建节点。
+    const syncRowMarkupCache = (rowNode) => {
+      const panel = nodes?.liveContent?.querySelector?.("#recommendation-panel-runes");
+      if (typeof renderRecommendationArea === "function" && panel && state.live && doc) {
+        const snapshot = doc.createElement("div");
+        snapshot.innerHTML = renderRecommendationArea(state.live);
+        const expected = snapshot.querySelector("#recommendation-panel-runes");
+        if (expected) {
+          panel._livePanelMarkup = expected.innerHTML;
+          for (const expectedRow of expected.querySelectorAll("[data-rune-choice]")) {
+            if (expectedRow.dataset.runeChoice === rowNode.dataset.runeChoice) {
+              rowNode._liveMarkup = expectedRow.outerHTML;
+              break;
+            }
+          }
+          rememberLiveRecommendationMarkup?.();
+          return;
+        }
+      }
+      if (rowNode) rowNode._liveMarkup = rowNode.outerHTML;
+      if (panel) panel._livePanelMarkup = panel.innerHTML;
+      rememberLiveRecommendationMarkup?.();
     };
 
     // 仅局部更新单行页脚 DOM，保留 [data-card-spells] 与 .sg-spells 位置并维持现有布局契约。
@@ -874,7 +905,7 @@
           ft.insertBefore(sk, ft.querySelector(":scope > [data-card-spells], :scope > .sg-spells"));
           host?.classList.add("has-skills");
         }
-        rememberLiveRecommendationMarkup?.();
+        syncRowMarkupCache(rowNode);
         return true;
       }
 
@@ -898,7 +929,7 @@
         }
       }
       host.classList.toggle("has-skills", hasSkills);
-      rememberLiveRecommendationMarkup?.();
+      syncRowMarkupCache(rowNode);
       return true;
     };
 
@@ -912,15 +943,18 @@
       if (!patched) rememberLiveRecommendationMarkup?.();
     };
 
-    // 为绝活哥等待中的行设置 1500ms 整行显示窗口定时器。
+    // 为绝活哥等待中的行设置 1500ms 整行显示窗口定时器；已超时但 DOM 仍在占位态时立即切为「加载中」。
     const scheduleRevealTimer = (entry) => {
-      if (entry.source !== "specialist" || entry.done || entry.terminal || entry.revealExpired || entry.revealTimer) return;
-      if (!isViewActive(entry.source, entry.targetKey)) return;
+      if (entry.source !== "specialist" || entry.done || entry.terminal || entry.revealTimer) return;
+      if (!isViewActive(entry.source, entry.targetKey) || !entry.firstSeenAt) return;
       const remaining = ROW_FILL_REVEAL_WAIT_MS - (nowFn() - entry.firstSeenAt);
-      if (remaining <= 0) {
+      if (entry.revealExpired || remaining <= 0) {
         entry.revealExpired = true;
-        const config = findConfigInLists(entry.source, entry.targetKey, entry.championId, entry);
-        if (config) patchSingleRowDOM(config, entry.source, entry.targetKey);
+        const domRow = findDomRow(entry.rowKey);
+        if (!domRow || domRow.querySelector?.(".is-row-fill-placeholder")) {
+          const config = findConfigInLists(entry.source, entry.targetKey, entry.championId, entry);
+          if (config) patchSingleRowDOM(config, entry.source, entry.targetKey);
+        }
         return;
       }
       entry.revealTimer = setTimer(() => {
@@ -932,6 +966,29 @@
         const config = findConfigInLists(entry.source, entry.targetKey, entry.championId, entry);
         if (config) patchSingleRowDOM(config, entry.source, entry.targetKey);
       }, remaining);
+    };
+
+    const scheduleRetryTimer = (entry, delayMs) => {
+      if (!isViewActive(entry.source, entry.targetKey)) return;
+      if (entry.retryTimer) clearTimer(entry.retryTimer);
+      entry.retryTimer = setTimer(() => {
+        entry.retryTimer = 0;
+        if (!disposed && !state.destroyed && entry.generation === Number(state.liveGameGeneration || 0) && isViewActive(entry.source, entry.targetKey)) {
+          void ensureRuneStarterItems(state.live);
+        }
+      }, delayMs);
+    };
+
+    const settleTerminal = (entry, terminalReason, normalized) => {
+      entry.terminal = true;
+      entry.terminalReason = terminalReason;
+      entry.revealExpired = true;
+      clearEntryTimers(entry);
+      reportDiagnostic(entry, terminalReason, normalized);
+      if (entry.source === "specialist" && isViewActive(entry.source, entry.targetKey)) {
+        const config = findConfigInLists(entry.source, entry.targetKey, entry.championId, entry);
+        if (config) patchSingleRowDOM(config, entry.source, entry.targetKey);
+      }
     };
 
     const classifyClientError = (error) => {
@@ -966,27 +1023,11 @@
       entry.lastAttemptAt = now;
       entry.lastError = normalized;
       if (!retryable) {
-        entry.terminal = true;
-        entry.terminalReason = "not-retryable";
-        entry.revealExpired = true;
-        clearEntryTimers(entry);
-        reportDiagnostic(entry, "not-retryable", normalized);
-        if (entry.source === "specialist" && isViewActive(entry.source, entry.targetKey)) {
-          const config = findConfigInLists(entry.source, entry.targetKey, entry.championId, entry);
-          if (config) patchSingleRowDOM(config, entry.source, entry.targetKey);
-        }
+        settleTerminal(entry, "not-retryable", normalized);
         return;
       }
       if (entry.attempts >= ROW_FILL_MAX_ATTEMPTS) {
-        entry.terminal = true;
-        entry.terminalReason = "exhausted";
-        entry.revealExpired = true;
-        clearEntryTimers(entry);
-        reportDiagnostic(entry, "exhausted", normalized);
-        if (entry.source === "specialist" && isViewActive(entry.source, entry.targetKey)) {
-          const config = findConfigInLists(entry.source, entry.targetKey, entry.championId, entry);
-          if (config) patchSingleRowDOM(config, entry.source, entry.targetKey);
-        }
+        settleTerminal(entry, "exhausted", normalized);
         return;
       }
       const backoffMs = ROW_FILL_BACKOFF_MS[Math.min(Math.max(0, entry.attempts - 1), ROW_FILL_BACKOFF_MS.length - 1)];
@@ -995,15 +1036,7 @@
       entry.nextRetryAt = now + delayMs;
       if (raMs > 0) entry.rateLimitUntil = Math.max(entry.rateLimitUntil || 0, now + raMs);
       reportDiagnostic(entry, "retrying", normalized);
-      if (isViewActive(entry.source, entry.targetKey)) {
-        if (entry.retryTimer) clearTimer(entry.retryTimer);
-        entry.retryTimer = setTimer(() => {
-          entry.retryTimer = 0;
-          if (!disposed && !state.destroyed && entry.generation === Number(state.liveGameGeneration || 0) && isViewActive(entry.source, entry.targetKey)) {
-            void ensureRuneStarterItems(state.live);
-          }
-        }, delayMs);
-      }
+      scheduleRetryTimer(entry, delayMs);
     };
 
     const launchRowRequest = (entry) => {
@@ -1011,6 +1044,7 @@
       entry.inFlight = true;
       entry.manualPriority = false;
       entry.leftViewReported = false;
+      if (!entry.firstRequestedAt) entry.firstRequestedAt = nowFn();
       entry.attempts += 1;
       if (entry.retryTimer) { clearTimer(entry.retryTimer); entry.retryTimer = 0; }
       const requestKey = entry.rowKey;
@@ -1035,8 +1069,6 @@
       return promise.then((res) => {
         if (disposed || state.destroyed || entry.cancelled) return;
         if (requestGen !== Number(state.liveGameGeneration || 0)) return;
-        const currentTarget = currentTargetFor(entry.source, state.live);
-        if (currentTarget && Number(currentTarget.championId) !== Number(entry.championId)) return;
 
         const starters = Array.isArray(res?.starters) ? res.starters : [];
         const failedList = Array.isArray(res?.failed) ? res.failed : [];
@@ -1049,6 +1081,7 @@
           const skillOrder = entry.source === "specialist"
             ? (Array.isArray(hit.skillOrder) ? hit.skillOrder.filter((k) => /^[QWER]$/.test(k)).slice(0, 18) : [])
             : null;
+          // 同代次内换英雄时 candidateListsFor 仅写回该目标自身缓存，不碰当前英雄与 DOM。
           const lists = candidateListsFor(entry.source, entry.targetKey, entry.championId);
           let matchedConfig = null;
           for (const list of lists) {
@@ -1069,10 +1102,11 @@
           clearEntryTimers(entry);
           if (!entry.reportedSuccess) {
             entry.reportedSuccess = true;
-            const elapsed = nowFn() - (entry.firstSeenAt || nowFn());
-            reportDiagnostic(entry, elapsed <= ROW_FILL_REVEAL_WAIT_MS ? "filled" : "filled-late", "");
+            // 数据在行首次可见前已取到时直接算 filled；否则以首次可见时间起算 1500ms。
+            const filledFast = !entry.firstSeenAt || (nowFn() - entry.firstSeenAt <= ROW_FILL_REVEAL_WAIT_MS);
+            reportDiagnostic(entry, filledFast ? "filled" : "filled-late", "");
           }
-          // 页签切走或窗口隐藏时只写入数据、不碰 DOM；视图激活时立刻局部更新该行。
+          // 页签切走、换英雄或窗口隐藏时只写入数据、不碰 DOM；视图激活时立刻局部更新该行。
           if (matchedConfig && isViewActive(entry.source, entry.targetKey)) {
             patchSingleRowDOM(matchedConfig, entry.source, entry.targetKey);
           }
@@ -1093,16 +1127,7 @@
         // 响应里两边都没有：按 row-missing 可重试失败处理。
         handleRowFailure(entry, "row-missing", true, Number(res?.retryAfterSeconds || 0));
       }, (error) => {
-        if (disposed || state.destroyed || entry.cancelled) {
-          entry.attempts = Math.max(0, entry.attempts - 1);
-          return;
-        }
-        if (requestGen !== Number(state.liveGameGeneration || 0)) {
-          entry.attempts = Math.max(0, entry.attempts - 1);
-          return;
-        }
-        const currentTarget = currentTargetFor(entry.source, state.live);
-        if (currentTarget && Number(currentTarget.championId) !== Number(entry.championId)) {
+        if (disposed || state.destroyed || entry.cancelled || requestGen !== Number(state.liveGameGeneration || 0)) {
           entry.attempts = Math.max(0, entry.attempts - 1);
           return;
         }
@@ -1115,13 +1140,18 @@
         handleRowFailure(entry, classified.reason, true, classified.retryAfterSeconds);
       }).finally(() => {
         entry.inFlight = false;
-        if (!disposed && !state.destroyed && requestGen === Number(state.liveGameGeneration || 0) && isViewActive(entry.source, entry.targetKey)) {
-          void ensureRuneStarterItems(state.live);
+        // 任何请求结束后，针对当前激活的来源和目标重新调度，避免旧请求占槽后新视图饥饿。
+        if (!disposed && !state.destroyed && requestGen === Number(state.liveGameGeneration || 0)) {
+          const activeSource = state.runeSourceTab;
+          const activeTarget = currentTargetFor(activeSource, state.live);
+          if (activeTarget && isViewActive(activeSource, activeTarget.key)) {
+            void ensureRuneStarterItems(state.live);
+          }
         }
       });
     };
 
-    // 手动重试单行：清零次数并立即请求，显示回「加载中」。
+    // 手动重试单行：清零次数、置队首优先并走统一调度，显示回「加载中」。
     const manualRetryRow = (choiceKey) => {
       if (!choiceKey || disposed || state.destroyed) return;
       syncGeneration();
@@ -1132,7 +1162,7 @@
       const index = (list || []).findIndex((row) => String(row.key) === String(choiceKey));
       if (index < 0) return;
       const config = list[index];
-      const entry = ensureEntry(source, target, config, index + 1);
+      const entry = ensureEntry(source, target, config, index + 1, true);
       clearEntryTimers(entry);
       entry.attempts = 0;
       entry.terminal = false;
@@ -1146,9 +1176,7 @@
       if (source === "specialist" && isViewActive(source, target.key)) {
         patchSingleRowDOM(config, source, target.key);
       }
-      if (!entry.inFlight) {
-        void launchRowRequest(entry);
-      }
+      void ensureRuneStarterItems(state.live);
     };
 
     // 取消或暂停：对局代次变化时全部清空并中止；否则仅暂停非激活目标。
@@ -1161,12 +1189,15 @@
       pauseInactive(src, tk);
     };
 
-    const inFlightCount = () => {
-      let count = 0;
+    const inFlightCounts = (source, targetKey) => {
+      let targetInFlight = 0;
+      let globalInFlight = 0;
       for (const entry of getStore().values()) {
-        if (entry?.inFlight) count += 1;
+        if (!entry?.inFlight) continue;
+        globalInFlight += 1;
+        if (entry.source === source && entry.targetKey === targetKey) targetInFlight += 1;
       }
-      return count;
+      return { targetInFlight, globalInFlight };
     };
 
     const ensureRuneStarterItems = (data = state.live) => {
@@ -1197,7 +1228,7 @@
 
       const pendingLaunch = [];
       for (const { row, ordinal, visible } of candidates) {
-        const entry = ensureEntry(source, target, row, ordinal);
+        const entry = ensureEntry(source, target, row, ordinal, visible);
         const returning = entry.leftViewReported;
         entry.leftViewReported = false;
 
@@ -1236,26 +1267,20 @@
         if (entry.inFlight) continue;
 
         if (entry.nextRetryAt > now) {
-          if (!entry.retryTimer) {
-            entry.retryTimer = setTimer(() => {
-              entry.retryTimer = 0;
-              if (!disposed && !state.destroyed && entry.generation === Number(state.liveGameGeneration || 0) && isViewActive(entry.source, entry.targetKey)) {
-                void ensureRuneStarterItems(state.live);
-              }
-            }, entry.nextRetryAt - now);
-          }
+          if (!entry.retryTimer) scheduleRetryTimer(entry, entry.nextRetryAt - now);
           continue;
         }
         pendingLaunch.push(entry);
       }
 
-      // 手动重试优先于普通队列。
+      // 手动重试优先于普通队列；当前来源+目标并发上限 3，全局在途上限 6。
       pendingLaunch.sort((a, b) => Number(b.manualPriority) - Number(a.manualPriority));
       const flights = [];
-      let active = inFlightCount();
+      let { targetInFlight, globalInFlight } = inFlightCounts(source, target.key);
       for (const entry of pendingLaunch) {
-        if (active >= ROW_FILL_MAX_CONCURRENT) break;
-        active += 1;
+        if (targetInFlight >= ROW_FILL_MAX_CONCURRENT || globalInFlight >= ROW_FILL_GLOBAL_MAX_CONCURRENT) break;
+        targetInFlight += 1;
+        globalInFlight += 1;
         const p = launchRowRequest(entry);
         if (p) flights.push(p);
       }
