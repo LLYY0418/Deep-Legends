@@ -5,12 +5,49 @@ const { spawnSync } = require("node:child_process");
 const root = path.resolve(__dirname, "..");
 const requiredWindowsBackendNames = ["TestR204KeySaveAndClear", "TestR204KeyRuntime401AndPrivacy", "TestSplitRegistryPathSupportsNativeTencentKeys"];
 
+const go_tests_cache = new Map();
+
+// 与 ci-test-inventory.go 保持一致的目录遍历规则，生成 *_test.go 路径/大小/mtime 指纹。
+function go_tests_cache_key(directory, project) {
+  const abs_project = path.resolve(project);
+  const abs_root = path.resolve(abs_project, directory);
+  const entries = [];
+  function walk(current_dir) {
+    const dirents = fs.readdirSync(current_dir, { withFileTypes: true });
+    for (const entry of dirents) {
+      const full_path = path.join(current_dir, entry.name);
+      if (entry.isDirectory()) {
+        if (entry.name.startsWith(".") || entry.name.startsWith("_") || entry.name === "node_modules" || entry.name === "vendor" || entry.name === "testdata") continue;
+        if (fs.existsSync(path.join(full_path, "go.mod"))) continue;
+        walk(full_path);
+        continue;
+      }
+      if (!entry.name.endsWith("_test.go")) continue;
+      const stat = fs.statSync(full_path);
+      entries.push(`${path.relative(abs_root, full_path)}:${stat.size}:${stat.mtimeMs}`);
+    }
+  }
+  try {
+    walk(abs_root);
+  } catch {
+    return null;
+  }
+  entries.sort();
+  return `${abs_project}\0${directory}\0${entries.join("\n")}`;
+}
+
 function goTests(directory, project = root) {
+  const cache_key = go_tests_cache_key(directory, project);
+  if (cache_key !== null && go_tests_cache.has(cache_key)) {
+    return structuredClone(go_tests_cache.get(cache_key));
+  }
   const result = spawnSync("go", ["run", path.join(__dirname, "ci-test-inventory.go"), directory], {
     cwd: project, encoding: "utf8", timeout: 60000, maxBuffer: 16 * 1024 * 1024,
   });
   if (result.error || result.status !== 0) throw new Error(result.error?.message || result.stderr);
-  return JSON.parse(result.stdout);
+  const parsed = JSON.parse(result.stdout);
+  if (cache_key !== null) go_tests_cache.set(cache_key, structuredClone(parsed));
+  return parsed;
 }
 
 function nodeTests(file, project = root) {

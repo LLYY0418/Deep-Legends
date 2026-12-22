@@ -7,30 +7,44 @@ const web = __dirname;
 const extractedSources = new Map();
 function read(name, directory = web) { const source=fs.readFileSync(path.join(directory,name),'utf8');return name==='gameplay.js'?require('./r277-deferred-fixture.cjs').join(source):source; }
 function extract(source, name) {
-  if(source.includes('R277 deferred detail renderer: '+name)||source.includes('R309 deferred history renderer: '+name)||source.includes('R309 deferred live renderer: '+name))source=require('./r277-deferred-fixture.cjs').join(source);
-  let functions = extractedSources.get(source);
+  // 先按原始 source 命中缓存，避免每次调用都对约 1MB 源码做三次全量 includes 扫描。
+  const raw_source = source;
+  const cached_functions = extractedSources.get(raw_source);
+  if (cached_functions && cached_functions.has(name)) return cached_functions.get(name);
+  let target_source = raw_source;
+  if (target_source.includes('R277 deferred detail renderer: ' + name) || target_source.includes('R309 deferred history renderer: ' + name) || target_source.includes('R309 deferred live renderer: ' + name)) {
+    target_source = require('./r277-deferred-fixture.cjs').join(target_source);
+  }
+  const target_cached = target_source !== raw_source ? extractedSources.get(target_source) : null;
+  let body_text;
+  if (target_cached && target_cached.has(name)) {
+    body_text = target_cached.get(name);
+  } else {
+    let start = target_source.indexOf(`function ${name}(`);
+    if (start < 0) throw Error(`Missing function ${name}`);
+    if (target_source.slice(start - 6, start) === 'async ') start -= 6;
+    const body = target_source.indexOf(') {', start) + 2;
+    let depth = 0, quote = '', escaped = false;
+    for (let i = body; i < target_source.length; i++) {
+      const c = target_source[i];
+      if (quote) { if (escaped) escaped = false; else if (c === '\\') escaped = true; else if (c === quote) quote = ''; continue; }
+      if (c === '"' || c === "'" || c === '`') { quote = c; continue; }
+      if (c === '{') depth++;
+      if (c === '}' && --depth === 0) {
+        body_text = target_source.slice(start, i + 1);
+        break;
+      }
+    }
+    if (body_text === undefined) throw Error(`Unbalanced function ${name}`);
+  }
+  let functions = extractedSources.get(raw_source);
   if (!functions) {
     if (extractedSources.size >= 8) extractedSources.delete(extractedSources.keys().next().value);
-    extractedSources.set(source, functions = new Map());
+    extractedSources.set(raw_source, functions = new Map());
   }
-  if (functions.has(name)) return functions.get(name);
-  let start = source.indexOf(`function ${name}(`);
-  if (start < 0) throw Error(`Missing function ${name}`);
-  if (source.slice(start - 6, start) === 'async ') start -= 6;
-  const body = source.indexOf(') {', start) + 2;
-  let depth = 0, quote = '', escaped = false;
-  for (let i = body; i < source.length; i++) {
-    const c = source[i];
-    if (quote) { if (escaped) escaped = false; else if (c === '\\') escaped = true; else if (c === quote) quote = ''; continue; }
-    if (c === '"' || c === "'" || c === '`') { quote = c; continue; }
-    if (c === '{') depth++;
-    if (c === '}' && --depth === 0) {
-      const body = source.slice(start, i + 1);
-      functions.set(name, body);
-      return body;
-    }
-  }
-  throw Error(`Unbalanced function ${name}`);
+  functions.set(name, body_text);
+  if (target_cached) target_cached.set(name, body_text);
+  return body_text;
 }
 function compile(source, names, dependencies = {}) {
   dependencies=require("./r211-harness-support.cjs").environment(dependencies);
