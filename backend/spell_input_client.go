@@ -198,6 +198,7 @@ func startLocalSpellInputSource(ctx context.Context, deps spellinput.PollDeps, c
 				cleanup()
 			}
 		}()
+		defer recoverPanic("spell_input.local_poller")
 		_ = spellinput.RunPoller(run_ctx, deps, func(ev spellinput.Event) {
 			bus.publish(spellInputEvent{
 				Kind:     ev.Kind,
@@ -251,6 +252,7 @@ func startPipeSpellInputSession(ctx context.Context, conn io.ReadWriteCloser, o 
 	// 限时等待助手发送 ready（或 reject）。
 	hello_done := make(chan struct{})
 	go func() {
+		defer recoverPanic("spell_input.pipe_handshake")
 		timer := time.NewTimer(spellInputHandshakeReadTimeout)
 		defer timer.Stop()
 		select {
@@ -307,6 +309,7 @@ func startPipeSpellInputSession(ctx context.Context, conn io.ReadWriteCloser, o 
 	}
 
 	go func() {
+		defer recoverPanic("spell_input.pipe_cancel")
 		select {
 		case <-run_ctx.Done():
 			close_pipe()
@@ -318,6 +321,7 @@ func startPipeSpellInputSession(ctx context.Context, conn io.ReadWriteCloser, o 
 		defer close(done)
 		defer bus.closeWithEvent()
 		defer close_pipe()
+		defer recoverPanic("spell_input.pipe_reader")
 		for {
 			msg, rerr := spellinput.ReadPipeMessage(br)
 			if rerr != nil {

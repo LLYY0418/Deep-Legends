@@ -258,24 +258,54 @@ func (a *app) stopSpellTimer(reason string) {
 	}
 }
 
+func (a *app) currentSpellTimerClient() *LCUClient {
+	if a == nil {
+		return nil
+	}
+	a.mu.RLock()
+	client := a.lcu
+	if client != nil && a.shutdownClient == client {
+		client = nil
+	}
+	a.mu.RUnlock()
+	return client
+}
+
+// refreshSpellTimerClientContext 在设置打开/确认或已开时查询状态时按需判断一次区服（platformInfo 自带缓存），
+// 非对局阶段与关闭开关时不触发任何 LCU 请求。
+func (a *app) refreshSpellTimerClientContext() {
+	client := a.currentSpellTimerClient()
+	if client == nil {
+		return
+	}
+	mgr := a.ensureSpellTimerManager()
+	isForeign := !isTencentClient(client)
+	mgr.SetClientContext(true, isForeign)
+}
+
 func (a *app) notifySpellTimerPhase(client *LCUClient, phase string) {
 	mgr := a.ensureSpellTimerManager()
 	if client == nil {
 		mgr.SetClientContext(false, false)
 		return
 	}
-	isForeign := !isTencentClient(client)
-	mgr.SetClientContext(true, isForeign)
 
 	phase = strings.TrimSpace(phase)
 	epoch := mgr.NextPhaseEpoch()
-	if !isSpellTimerActivePhase(phase) {
+	// 仅标记已连接，保留已知区服判断；非活动阶段或开关关闭时绝不发任何 LCU 请求。
+	mgr.MarkConnected()
+	if !isSpellTimerActivePhase(phase) || !mgr.IsEnabled() {
 		mgr.HandlePhaseWithEpoch(epoch, phase, nil)
 		return
 	}
 
-	// 读取 LCU gameflow session 判断队列/地图/模式，返回后校验单调代次未变更才生效
+	// 开关已开且处于 InProgress/Reconnect：在后台协程里先判断区服再读 session，每步均核对单调代次。
 	go func() {
+		defer a.recoverPanic("spell_timer.phase")
+		isForeign := !isTencentClient(client)
+		if !mgr.SetClientContextWithEpoch(epoch, true, isForeign) {
+			return
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 		defer cancel()
 		meta := a.buildSpellTimerSessionMeta(ctx, client)
@@ -590,6 +620,9 @@ func formatInt64(v int64) string {
 
 func (a *app) handleSpellTimerStatus(w http.ResponseWriter, r *http.Request) {
 	mgr := a.ensureSpellTimerManager()
+	if mgr.IsEnabled() {
+		a.refreshSpellTimerClientContext()
+	}
 	w.Header().Set("Cache-Control", "no-store")
 	respondJSON(w, mgr.Status())
 }
@@ -609,12 +642,23 @@ func (a *app) handleSpellTimerEnabled(w http.ResponseWriter, r *http.Request) {
 	}
 
 	mgr := a.ensureSpellTimerManager()
+	if req.Enabled {
+		a.refreshSpellTimerClientContext()
+	}
 	resp, statusCode := mgr.SetEnabled(r.Context(), req.Enabled, func(enabled bool) error {
 		if a.storage == nil {
 			return nil
 		}
 		return a.storage.setSpellTimerEnabled(enabled)
 	})
+	// 对局中途打开开关：关着时没查过 session，若当前已在 InProgress/Reconnect 且尚无活动会话，立即补一次阶段通知。
+	if req.Enabled && statusCode == http.StatusOK && !resp.Declined && resp.Enabled {
+		if phase := mgr.CurrentPhase(); isSpellTimerActivePhase(phase) && !mgr.HasActiveSession() {
+			if client := a.currentSpellTimerClient(); client != nil {
+				a.notifySpellTimerPhase(client, phase)
+			}
+		}
+	}
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(statusCode)
@@ -623,6 +667,7 @@ func (a *app) handleSpellTimerEnabled(w http.ResponseWriter, r *http.Request) {
 
 func (a *app) handleSpellTimerConfirm(w http.ResponseWriter, r *http.Request) {
 	mgr := a.ensureSpellTimerManager()
+	a.refreshSpellTimerClientContext()
 	resp, statusCode := mgr.Confirm(r.Context())
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")

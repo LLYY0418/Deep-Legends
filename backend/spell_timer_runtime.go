@@ -225,6 +225,30 @@ func (m *spellTimerManager) NextPhaseEpoch() uint64 {
 	return m.phaseEpoch
 }
 
+func (m *spellTimerManager) MarkConnected() {
+	m.mu.Lock()
+	m.connected = true
+	m.mu.Unlock()
+}
+
+func (m *spellTimerManager) HasActiveSession() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.active != nil
+}
+
+// SetClientContextWithEpoch 仅在代次未变更且仍处于连接状态时写入区服判断，防止迟到结果覆盖已断开状态。
+func (m *spellTimerManager) SetClientContextWithEpoch(epoch uint64, connected, isForeign bool) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if epoch != m.phaseEpoch || !m.connected {
+		return false
+	}
+	m.connected = connected
+	m.isForeignClient = isForeign
+	return true
+}
+
 func (m *spellTimerManager) SetClientContext(connected, isForeign bool) {
 	m.mu.Lock()
 	m.connected = connected
@@ -373,7 +397,10 @@ func (m *spellTimerManager) Stop(reason string) {
 func (m *spellTimerManager) stopSessionLocked(reason string) {
 	s := m.detachSessionLocked()
 	if s != nil {
-		go s.stop(reason)
+		go func(sess *spellTimerSession, stopReason string) {
+			defer recoverPanic("spell_timer.session_stop")
+			sess.stop(stopReason)
+		}(s, reason)
 	}
 }
 
@@ -385,7 +412,10 @@ func (m *spellTimerManager) detachSessionLocked() *spellTimerSession {
 
 func (m *spellTimerManager) startSessionLocked(meta spellTimerSessionMeta) {
 	if old := m.active; old != nil {
-		go old.stop("replaced")
+		go func(prev *spellTimerSession) {
+			defer recoverPanic("spell_timer.session_replace_stop")
+			prev.stop("replaced")
+		}(old)
 	}
 	m.nextSessionSeq++
 	ctx, cancel := context.WithCancel(context.Background())
@@ -404,7 +434,10 @@ func (m *spellTimerManager) startSessionLocked(meta spellTimerSessionMeta) {
 		missingIcons:    make(map[string]bool),
 	}
 	m.active = s
-	go s.run()
+	go func() {
+		defer recoverPanic("spell_timer.session_run")
+		s.run()
+	}()
 }
 
 // spellTimerSession 代表单场召唤师峡谷/训练模式对局的完整计时会话。
@@ -491,19 +524,50 @@ func (s *spellTimerSession) stop(reason string) {
 }
 
 func (s *spellTimerSession) run() {
+	completed := false
 	defer close(s.done)
-
-	// 启动单一有序点击处理协程（会话结束时必退出）
-	go s.runClickWorker()
 	defer s.cleanup()
+	defer func() {
+		if !completed {
+			s.mu.Lock()
+			s.failureExit = true
+			if s.stopReason == "" {
+				s.stopReason = "panic"
+			}
+			s.mu.Unlock()
+		}
+	}()
+	defer recoverPanic("spell_timer.session_run")
+
+	// 启动单一有序点击处理协程（会话结束时必退出；异常时取消会话 ctx 让主循环收尾）
+	go func() {
+		workerCompleted := false
+		defer close(s.clickWorkerDone)
+		defer func() {
+			if !workerCompleted {
+				s.mu.Lock()
+				s.failureExit = true
+				if s.stopReason == "" {
+					s.stopReason = "click-worker-panic"
+				}
+				s.mu.Unlock()
+				s.cancel()
+			}
+		}()
+		defer recoverPanic("spell_timer.click_worker")
+		s.runClickWorker()
+		workerCompleted = true
+	}()
 
 	if s.deps.LiveClient == nil {
+		completed = true
 		return
 	}
 
 	// 1. 轮询 /liveclientdata/playerlist 直到成功（加载画面期间静默重试，不刷错误日志）
 	selfTeam, enemies, ok := s.waitForEnemyRoster()
 	if !ok {
+		completed = true
 		return
 	}
 	s.mu.Lock()
@@ -514,24 +578,32 @@ func (s *spellTimerSession) run() {
 	// 2. 启动星界洞悉来源查询（外服一次 spectator-v5；国服只读内存缓存）
 	s.resolveInitialCosmic(enemies)
 
-	// 3. 建立截图器与浮层对象（浮层窗口直到第一次有记录时才实际创建）
-	s.mu.Lock()
-	s.capturer = s.deps.NewCapturer()
-	s.overlay = s.deps.NewOverlay()
-	s.rasterizer = s.deps.NewRasterizer()
-	_, s.qpcFreq = s.deps.QPC()
-	if s.qpcFreq <= 0 {
-		s.qpcFreq = 1_000_000
+	// 3. 在锁外建立截图器与浮层对象，避免外部回调异常时持锁导致恢复清理死锁
+	capr := s.deps.NewCapturer()
+	ov := s.deps.NewOverlay()
+	rast := s.deps.NewRasterizer()
+	_, freq := s.deps.QPC()
+	if freq <= 0 {
+		freq = 1_000_000
 	}
+	s.mu.Lock()
+	s.capturer = capr
+	s.overlay = ov
+	s.rasterizer = rast
+	s.qpcFreq = freq
 	s.mu.Unlock()
 
 	// 4. 启动按键源（先等待有效游戏窗口句柄；意外断开按 1/2/4s 退避最多重启 2 次）
 	if !s.startInputSource() {
+		completed = true
 		return
 	}
 
 	// 5. 启动后台定时维护协程（每秒重画可见浮层、10 秒校对局时间、15 秒查鞋子）
-	go s.runPeriodicMaintenance()
+	go func() {
+		defer recoverPanic("spell_timer.maintenance")
+		s.runPeriodicMaintenance()
+	}()
 
 	// 6. 主事件循环：消费按键事件
 	for {
@@ -539,17 +611,21 @@ func (s *spellTimerSession) run() {
 		inp := s.input
 		s.mu.Unlock()
 		if inp == nil {
+			completed = true
 			return
 		}
 		select {
 		case <-s.ctx.Done():
+			completed = true
 			return
 		case ev, open := <-inp.Events():
 			if !open || ev.Kind == "closed" {
 				if s.ctx.Err() != nil {
+					completed = true
 					return
 				}
 				if !s.handleHelperDisconnected() {
+					completed = true
 					return
 				}
 				continue
@@ -774,6 +850,7 @@ func (s *spellTimerSession) resolveInitialCosmic(enemies []spellTimerLivePlayer)
 	// 外服：后台请求一次 spectator-v5，失败静默不重试
 	if !s.meta.Elevated && s.deps.FetchSpectatorCosmic != nil && s.meta.Region != "" && s.meta.SelfPUUID != "" {
 		go func() {
+			defer recoverPanic("spell_timer.spectator_cosmic")
 			reqCtx, cancel := context.WithTimeout(s.ctx, 6*time.Second)
 			defer cancel()
 			byChamp := s.deps.FetchSpectatorCosmic(reqCtx, s.meta.Region, s.meta.SelfPUUID, s.meta.SelfTeamID)
@@ -979,7 +1056,15 @@ func (s *spellTimerSession) onTabDown() {
 		}
 		s.locating = true
 		s.mu.Unlock()
-		go s.runInitialLocate(seq)
+		go func(startSeq uint64) {
+			defer func() {
+				s.mu.Lock()
+				s.locating = false
+				s.mu.Unlock()
+			}()
+			defer recoverPanic("spell_timer.initial_locate")
+			s.runInitialLocate(startSeq)
+		}(seq)
 		return
 	}
 
@@ -990,7 +1075,10 @@ func (s *spellTimerSession) onTabDown() {
 
 	// 有记录：立刻按已校准位置显示浮层，并启动 30/80/160ms 三次缺口小图确认
 	s.renderAndShowOverlay()
-	go s.runNotchConfirmation(seq)
+	go func(confirmSeq uint64) {
+		defer recoverPanic("spell_timer.notch_confirm")
+		s.runNotchConfirmation(confirmSeq)
+	}(seq)
 }
 
 func (s *spellTimerSession) onTabUp() {
@@ -1288,8 +1376,6 @@ func (s *spellTimerSession) onClick(ev spellInputEvent) {
 
 // runClickWorker 单 goroutine 顺序消费 clickQueue，保证左键/右键及连续点击提交到 tracker 严格有序。
 func (s *spellTimerSession) runClickWorker() {
-	defer close(s.clickWorkerDone)
-
 	for {
 		s.mu.Lock()
 		if len(s.clickQueue) > 0 {
@@ -1353,15 +1439,16 @@ func (s *spellTimerSession) processClickQueued(ev spellInputEvent) {
 func (s *spellTimerSession) processHitClick(ev spellInputEvent, layout spellTimerLayout, clientRC MayhemWindowRect, row, slot int) {
 	apiStart := s.deps.Now()
 
-	// 并行请求 gamestats、playerlist 并截这一行头像小图核对是否换行
+	// 并行请求 gamestats、playerlist 并截这一行头像小图核对是否换行。
+	// 预先将 statsErr / playersErr 置为未完成错误，保证协程异常恢复时绝不把零值当成功写入记录。
 	var (
 		wg            sync.WaitGroup
 		stats         spellTimerGameStats
 		statsSentQPC  int64
 		statsRecvQPC  int64
-		statsErr      error
+		statsErr      = errors.New("gamestats unfinished")
 		players       []spellTimerLivePlayer
-		playersErr    error
+		playersErr    = errors.New("playerlist unfinished")
 		faceCaptureMs int64
 		matchedEnemy  = -1
 	)
@@ -1369,6 +1456,7 @@ func (s *spellTimerSession) processHitClick(ev spellInputEvent, layout spellTime
 	wg.Add(3)
 	go func() {
 		defer wg.Done()
+		defer recoverPanic("spell_timer.click_stats")
 		for attempt := 0; attempt < 2; attempt++ {
 			ctx, cancel := context.WithTimeout(s.ctx, s.deps.ClickAPITimeout)
 			sent, _ := s.deps.QPC()
@@ -1388,6 +1476,7 @@ func (s *spellTimerSession) processHitClick(ev spellInputEvent, layout spellTime
 
 	go func() {
 		defer wg.Done()
+		defer recoverPanic("spell_timer.click_players")
 		for attempt := 0; attempt < 2; attempt++ {
 			ctx, cancel := context.WithTimeout(s.ctx, s.deps.ClickAPITimeout)
 			pl, err := s.deps.LiveClient.FetchPlayerList(ctx)
@@ -1405,6 +1494,7 @@ func (s *spellTimerSession) processHitClick(ev spellInputEvent, layout spellTime
 
 	go func() {
 		defer wg.Done()
+		defer recoverPanic("spell_timer.click_face")
 		s.mu.Lock()
 		capr := s.capturer
 		templates := s.enemyTemplates
