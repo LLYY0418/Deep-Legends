@@ -25,6 +25,15 @@ test('R275 early Chrome exit fails immediately without retry',async t=>{
 test('R275 Chrome spawn error fails immediately without retry',async t=>{
  const opts=options(t,'exit');opts.executable=path.join(opts.directory,'missing-chrome');await assert.rejects(launchChrome(opts),/spawn-error attempt 1/);assert.equal(attempts(opts).length,1);
 });
+test('launchChrome passes the keychain-free flags to the real child process',async t=>{
+ const opts=options(t,'recover'),script=path.join(opts.directory,'argv.cjs'),output=path.join(opts.directory,'argv.json');
+ fs.writeFileSync(script,"require('node:fs').writeFileSync(process.argv[2],JSON.stringify(process.argv.slice(2)));setInterval(()=>{},60000);process.stderr.write('DevTools listening on ws://127.0.0.1:1234/devtools/browser/fake\\n');");
+ opts.args=[script,output,'about:blank'];
+ const {child}=await launchChrome(opts),closed=new Promise(resolve=>child.once('close',resolve));child.kill();await closed;
+ const received=JSON.parse(fs.readFileSync(output,'utf8'));
+ assert.deepEqual(received.slice(0,2),[output,'about:blank']);
+ for(const flag of ['--use-mock-keychain','--password-store=basic'])assert.equal(received.filter(arg=>arg===flag).length,1,flag);
+});
 test('R275 all eleven browser entry points share startup and retain page waits',()=>{
  for(const file of ['desktop/r100-browser.cjs','desktop/r117-browser.cjs','desktop/current-game-layout.cjs','desktop/overview-banner-layout.cjs','desktop/pro-players-layout.cjs','scripts/r258-browser.cjs','scripts/r264-browser.cjs','scripts/r265-browser.cjs','scripts/r266-browser.cjs','scripts/r267-browser.cjs','scripts/r269-geometry.cjs']){
   const source=fs.readFileSync(path.join(__dirname,'..',file),'utf8');assert.match(source,/await launchChrome\(/,file);assert.doesNotMatch(source,/DevTools listening on/,file);

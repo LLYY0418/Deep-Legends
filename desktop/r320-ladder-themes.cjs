@@ -76,6 +76,7 @@ test("R320 Chromium renders distinct theme colors, accessible light names and fi
     fs.writeFileSync(fixture, `<!doctype html><meta charset="UTF-8"><style>${css}\n${style}</style><div id="color-probe"></div><pre id="measurements"></pre>${ladder.replace(" data-ladder-style-pending", "").replace(" hidden>", ">").replace("</tbody>", mockRow + "</tbody>")}${overview}<script>document.getElementById('measurements').textContent=JSON.stringify((${measure})())</script>`);
     const result = execFileSync(chrome, [
       "--headless=new", "--no-sandbox", "--disable-background-networking", "--no-first-run", "--no-default-browser-check",
+      "--use-mock-keychain", "--password-store=basic", // 测试用 Chrome 不访问系统钥匙串，避免反复弹窗
       "--window-size=720,900", `--user-data-dir=${path.join(root, "profile")}`, "--dump-dom", pathToFileURL(fixture).href,
     ], { timeout: 25000, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
     const match = result.match(/<pre id="measurements">(.+?)<\/pre>/);
