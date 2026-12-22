@@ -2,12 +2,19 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const vm = require("node:vm");
 const { JSDOM } = require("../../desktop/node_modules/jsdom");
 const { read, compile: compileFromSource, escapeHTML } = require("./r188-harness.cjs");
 const runtime = compileFromSource(read("runtime.js"), ["skillPriority"], {});
 
 const gameplaySource = read("gameplay.js");
 const compile = (names, deps) => compileFromSource(gameplaySource, names, deps);
+
+function loadSpecialistRunesModule() {
+  const ctx = { window: { deepLegendsSections: { register() {} } }, setTimeout, clearTimeout, Date, URLSearchParams, Map, Set, Number, String, Array, Object, Math, Promise, JSON, Error, RegExp };
+  vm.runInNewContext(read("live-specialist-runes.js"), ctx);
+  return ctx.window.deepLegendsSpecialistRunes;
+}
 
 test("R332 T19 预览行不再被排除在补全之外，出门装与加点同一次回填一起出现", async () => {
   const dom = new JSDOM(`
@@ -39,42 +46,51 @@ test("R332 T19 预览行不再被排除在补全之外，出门装与加点同�
       controllers: new Map(),
     };
     const apiCalls = [];
-    const fn = compile(
-      ["retainRuneStarterItems", "clearRuneStarterRetries", "runeStarterTargetActive", "ensureRuneStarterItems", "patchRuneStarterEquipment", "renderRuneEquipment", "renderRuneSpellIcons", "renderProSkillOrder"],
-      {
-        state,
-        document: doc,
-        window: { deepLegendsRuntime: runtime },
-        nodes: { liveContent },
-        escapeHTML,
-        setTimeout: () => 0,
-        clearTimeout: () => {},
-        specialistRequestTarget: () => ({ key: "64:mid", championId: 64, position: "mid" }),
-        specialistRunesFor: () => runes,
-        proRequestTarget: () => null,
-        proRunesFor: () => [],
-        renderItemIcon: (id) => `<item>${id}</item>`,
-        renderSummonerSpellIcon: (id) => `<spell>${id}</spell>`,
-        prepareImages: () => {},
-        rememberLiveRecommendationMarkup: () => {},
-        api: async (_url, opts) => {
-          const payload = JSON.parse(opts.body);
-          apiCalls.push(payload);
-          return {
-            starters: [
-              {
-                key: "specialist-preview-0-0",
-                playedAt: 1700000001000,
-                starterItemIds: [1055, 2003],
-                skillOrder: ["Q", "W", "E", "R"],
-              },
-            ],
-          };
-        },
-      }
-    );
+    const mod = loadSpecialistRunesModule();
+    const renderers = compile(["renderRuneEquipment", "renderRuneSpellIcons", "renderProSkillOrder"], {
+      state,
+      document: doc,
+      window: { deepLegendsRuntime: runtime },
+      escapeHTML,
+      renderItemIcon: (id) => `<item>${id}</item>`,
+      renderSummonerSpellIcon: (id) => `<spell>${id}</spell>`,
+    });
+    const fn = mod.createRuneRowFill({
+      state,
+      document: doc,
+      window: dom.window,
+      nodes: { liveContent },
+      escapeHTML,
+      setTimeout: () => 0,
+      clearTimeout: () => {},
+      fetch: () => Promise.resolve({ ok: true }),
+      specialistRequestTarget: () => ({ key: "64:mid", championId: 64, position: "mid" }),
+      specialistRunesFor: () => runes,
+      proRequestTarget: () => null,
+      proRunesFor: () => [],
+      renderRuneEquipment: renderers.renderRuneEquipment,
+      renderProSkillOrder: renderers.renderProSkillOrder,
+      prepareImages: () => {},
+      rememberLiveRecommendationMarkup: () => {},
+      api: async (_url, opts) => {
+        const payload = JSON.parse(opts.body);
+        apiCalls.push(payload);
+        return {
+          starters: [
+            {
+              key: "specialist-preview-0-0",
+              playedAt: 1700000001000,
+              starterItemIds: [1055, 2003],
+              skillOrder: ["Q", "W", "E", "R"],
+            },
+          ],
+          failed: [],
+        };
+      },
+    });
 
     await fn.ensureRuneStarterItems(state.live);
+    fn.dispose();
     assert.equal(apiCalls.length, 1, "预览行应发起补全请求");
     assert.deepEqual(apiCalls[0].rows, [{ key: "specialist-preview-0-0", playedAt: 1700000001000 }]);
 
@@ -90,7 +106,7 @@ test("R332 T19 预览行不再被排除在补全之外，出门装与加点同�
 });
 
 test("R332 T19 预览行替换为正式行时保留已显示的出门装与加点不丢失", () => {
-  const { retainRuneStarterItems } = compile(["retainRuneStarterItems"], {});
+  const { retainRuneStarterItems } = loadSpecialistRunesModule();
   const previewRows = [
     {
       key: "specialist-preview-0-0",
@@ -145,39 +161,49 @@ test("R332 T19 预览补全在途时正式行到达：按 title+playedAt 回填�
     };
     const apiCalls = [];
     let releasePreview;
-    const fn = compile(
-      ["retainRuneStarterItems", "clearRuneStarterRetries", "runeStarterTargetActive", "ensureRuneStarterItems", "patchRuneStarterEquipment", "renderRuneEquipment", "renderRuneSpellIcons", "renderProSkillOrder"],
-      {
-        state,
-        document: doc,
-        window: { deepLegendsRuntime: runtime },
-        nodes: { liveContent },
-        escapeHTML,
-        setTimeout: () => 0,
-        clearTimeout: () => {},
-        specialistRequestTarget: () => target,
-        specialistRunesFor: () => runes,
-        proRequestTarget: () => null,
-        proRunesFor: () => [],
-        renderItemIcon: (id) => `<item>${id}</item>`,
-        renderSummonerSpellIcon: (id) => `<spell>${id}</spell>`,
-        prepareImages: () => {},
-        rememberLiveRecommendationMarkup: () => {},
-        api: (_url, opts) => {
-          const payload = JSON.parse(opts.body);
-          apiCalls.push(payload);
-          if (apiCalls.length === 1) {
-            return new Promise((resolve) => { releasePreview = resolve; });
-          }
-          // 第 2 次补拉：specialist-1 成功，specialist-2 故意省略（模拟失败）
+    const mod = loadSpecialistRunesModule();
+    const renderers = compile(["renderRuneEquipment", "renderRuneSpellIcons", "renderProSkillOrder"], {
+      state,
+      document: doc,
+      window: { deepLegendsRuntime: runtime },
+      escapeHTML,
+      renderItemIcon: (id) => `<item>${id}</item>`,
+      renderSummonerSpellIcon: (id) => `<spell>${id}</spell>`,
+    });
+    const fn = mod.createRuneRowFill({
+      state,
+      document: doc,
+      window: dom.window,
+      nodes: { liveContent },
+      escapeHTML,
+      setTimeout: () => 0,
+      clearTimeout: () => {},
+      fetch: () => Promise.resolve({ ok: true }),
+      specialistRequestTarget: () => target,
+      specialistRunesFor: () => runes,
+      proRequestTarget: () => null,
+      proRunesFor: () => [],
+      renderRuneEquipment: renderers.renderRuneEquipment,
+      renderProSkillOrder: renderers.renderProSkillOrder,
+      prepareImages: () => {},
+      rememberLiveRecommendationMarkup: () => {},
+      api: (_url, opts) => {
+        const payload = JSON.parse(opts.body);
+        apiCalls.push(payload);
+        const key = payload.rows[0]?.key;
+        if (key === "specialist-preview-0-0") {
+          return new Promise((resolve) => { releasePreview = resolve; });
+        }
+        if (key === "specialist-1") {
           return Promise.resolve({
-            starters: [
-              { key: "specialist-1", playedAt: 1700000002000, starterItemIds: [1056], skillOrder: ["W", "Q"] },
-            ],
+            starters: [{ key: "specialist-1", playedAt: 1700000002000, starterItemIds: [1056], skillOrder: ["W", "Q"] }],
+            failed: [],
           });
-        },
-      }
-    );
+        }
+        // specialist-2 故意省略（模拟失败）
+        return Promise.resolve({ starters: [], failed: [] });
+      },
+    });
 
     // 1. 发出预览行补全（尚未返回）
     const previewFlight = fn.ensureRuneStarterItems(state.live);
@@ -194,23 +220,26 @@ test("R332 T19 预览补全在途时正式行到达：按 title+playedAt 回填�
       `<div class="specialist-game-row" data-rune-choice="${r.key}"><div class="specialist-game-runes"><div class="specialist-game-footer"></div></div></div>`
     ).join("");
     await fn.ensureRuneStarterItems(state.live);
-    assert.equal(apiCalls.length, 1, "预览在途时同目标不应并发重复发请求");
+    // T24 逐行并发：specialist-0 延续预览行在途状态不重复发，specialist-1 与 specialist-2 立即各自发 1 个单行请求。
+    assert.equal(apiCalls.length, 3, "预览行不重复发请求，其余两行立即各自单行补拉");
+    assert.deepEqual(apiCalls.slice(1).map((c) => c.rows.map((r) => r.key)), [["specialist-1"], ["specialist-2"]]);
 
-    // 3. 预览响应回来：应按 title+playedAt 填到 specialist-0，且自动补拉未请求过的 specialist-1/2
+    // 3. 预览响应回来：应按 title+playedAt 填到 specialist-0，失败行进入退避冷却不立即循环
     releasePreview({
       starters: [
         { key: "specialist-preview-0-0", playedAt: 1700000001000, starterItemIds: [1055, 2003], skillOrder: ["Q", "W", "E", "R"] },
       ],
+      failed: [],
     });
     await previewFlight;
     for (let i = 0; i < 6; i++) await Promise.resolve();
 
     assert.deepEqual(runes[0].starterItemIds, [1055, 2003], "预览响应应回填到对应正式行 specialist-0");
     assert.deepEqual(runes[0].build?.skillOrder, ["Q", "W", "E", "R"]);
-    assert.equal(apiCalls.length, 2, "预览结束后应自动补拉剩余未请求过的正式行");
-    assert.deepEqual(apiCalls[1].rows.map((r) => r.key), ["specialist-1", "specialist-2"]);
+    assert.equal(apiCalls.length, 3, "失败行遵守退避冷却，不得立即循环请求");
     assert.deepEqual(runes[1].starterItemIds, [1056]);
     assert.equal(runes[2].starterItemIds, undefined, "失败行遵守冷却，不得形成循环请求");
+    fn.dispose();
 
     // 4. 切换英雄后旧在途响应不得写入新英雄
     target = { key: "103:mid", championId: 103, position: "mid" };
@@ -218,34 +247,33 @@ test("R332 T19 预览补全在途时正式行到达：按 title+playedAt 回填�
     runes = newHeroRunes;
     liveContent.innerHTML = `<div class="specialist-game-row" data-rune-choice="specialist-0"><div class="specialist-game-runes"><div class="specialist-game-footer"></div></div></div>`;
     let releaseOld;
-    const fn2 = compile(
-      ["retainRuneStarterItems", "clearRuneStarterRetries", "runeStarterTargetActive", "ensureRuneStarterItems", "patchRuneStarterEquipment", "renderRuneEquipment", "renderRuneSpellIcons", "renderProSkillOrder"],
-      {
-        state,
-        document: doc,
-        window: { deepLegendsRuntime: runtime },
-        nodes: { liveContent },
-        escapeHTML,
-        setTimeout: () => 0,
-        clearTimeout: () => {},
-        specialistRequestTarget: () => target,
-        specialistRunesFor: () => runes,
-        proRequestTarget: () => null,
-        proRunesFor: () => [],
-        renderItemIcon: (id) => `<item>${id}</item>`,
-        renderSummonerSpellIcon: (id) => `<spell>${id}</spell>`,
-        prepareImages: () => {},
-        rememberLiveRecommendationMarkup: () => {},
-        api: () => new Promise((resolve) => { releaseOld = resolve; }),
-      }
-    );
+    const fn2 = mod.createRuneRowFill({
+      state,
+      document: doc,
+      window: dom.window,
+      nodes: { liveContent },
+      escapeHTML,
+      setTimeout: () => 0,
+      clearTimeout: () => {},
+      fetch: () => Promise.resolve({ ok: true }),
+      specialistRequestTarget: () => target,
+      specialistRunesFor: () => runes,
+      proRequestTarget: () => null,
+      proRunesFor: () => [],
+      renderRuneEquipment: renderers.renderRuneEquipment,
+      renderProSkillOrder: renderers.renderProSkillOrder,
+      prepareImages: () => {},
+      rememberLiveRecommendationMarkup: () => {},
+      api: () => new Promise((resolve) => { releaseOld = resolve; }),
+    });
     const oldFlight = fn2.ensureRuneStarterItems(state.live);
     target = { key: "157:mid", championId: 157, position: "mid" };
     const switchedRunes = [{ key: "specialist-0", title: "AhriMain#KR1", playedAt: 1700000009000, itemIds: [3006] }];
     runes = switchedRunes;
-    releaseOld({ starters: [{ key: "specialist-0", playedAt: 1700000009000, starterItemIds: [1055], skillOrder: ["Q"] }] });
+    releaseOld({ starters: [{ key: "specialist-0", playedAt: 1700000009000, starterItemIds: [1055], skillOrder: ["Q"] }], failed: [] });
     await oldFlight;
     assert.equal(switchedRunes[0].starterItemIds, undefined, "切换英雄后旧响应不得写入新英雄");
+    fn2.dispose();
   } finally {
     dom.window.close();
   }

@@ -2,6 +2,7 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
+const vm = require("node:vm");
 const { JSDOM } = require("../../desktop/node_modules/jsdom");
 const { read, compile: compileFromSource, escapeHTML } = require("./r188-harness.cjs");
 const runtime = compileFromSource(read("runtime.js"), ["skillPriority"], {});
@@ -9,6 +10,12 @@ const announcementsAPI = require("./announcements.js");
 
 const gameplaySource = read("gameplay.js");
 const compile = (names, deps) => compileFromSource(gameplaySource, names, deps);
+
+function loadSpecialistRunesModule() {
+  const ctx = { window: { deepLegendsSections: { register() {} } }, setTimeout, clearTimeout, Date, URLSearchParams, Map, Set, Number, String, Array, Object, Math, Promise, JSON, Error, RegExp };
+  vm.runInNewContext(read("live-specialist-runes.js"), ctx);
+  return ctx.window.deepLegendsSpecialistRunes;
+}
 
 test("R331 T15 绝活哥行与职业选手共用 renderProSkillOrder，无加点时不渲染空块", () => {
   const state = {
@@ -123,41 +130,56 @@ test("R331 T15 绝活哥异步补取加点：局部更新不跳动选中态、�
       controllers: new Map(),
     };
     const apiCalls = [];
-    const fn = compile(
-      ["retainRuneStarterItems", "clearRuneStarterRetries", "runeStarterTargetActive", "ensureRuneStarterItems", "patchRuneStarterEquipment", "renderRuneEquipment", "renderRuneSpellIcons", "renderProSkillOrder"],
+    const mod = loadSpecialistRunesModule();
+    const renderers = compile(
+      ["renderRuneEquipment", "renderRuneSpellIcons", "renderProSkillOrder"],
       {
         state,
         document: doc,
         window: { deepLegendsRuntime: runtime },
-        nodes: { liveContent },
         escapeHTML,
-        setTimeout: () => 0,
-        clearTimeout: () => {},
-        specialistRequestTarget: () => ({ key: "64:mid", championId: 64, position: "mid" }),
-        specialistRunesFor: () => runes,
-        proRequestTarget: () => null,
-        proRunesFor: () => [],
         renderItemIcon: (id) => `<item>${id}</item>`,
         renderSummonerSpellIcon: (id) => `<spell>${id}</spell>`,
-        prepareImages: () => {},
-        rememberLiveRecommendationMarkup: () => {},
-        api: async (_url, opts) => {
-          const payload = JSON.parse(opts.body);
-          apiCalls.push(payload);
-          return {
-            starters: [
-              { key: "spec-1", playedAt: 1700000001000, starterItemIds: [1055, 2003], skillOrder: ["Q", "W", "E", "Q", "Q", "R"] },
-              // spec-2 后端明确省略 skillOrder（表示该局无加点）
-              { key: "spec-2", playedAt: 1700000002000, starterItemIds: [1055] },
-            ],
-          };
-        },
       }
     );
+    const fn = mod.createRuneRowFill({
+      state,
+      document: doc,
+      window: dom.window,
+      nodes: { liveContent },
+      escapeHTML,
+      setTimeout: () => 0,
+      clearTimeout: () => {},
+      fetch: () => Promise.resolve({ ok: true }),
+      specialistRequestTarget: () => ({ key: "64:mid", championId: 64, position: "mid" }),
+      specialistRunesFor: () => runes,
+      proRequestTarget: () => null,
+      proRunesFor: () => [],
+      renderRuneEquipment: renderers.renderRuneEquipment,
+      renderProSkillOrder: renderers.renderProSkillOrder,
+      prepareImages: () => {},
+      rememberLiveRecommendationMarkup: () => {},
+      api: async (_url, opts) => {
+        const payload = JSON.parse(opts.body);
+        apiCalls.push(payload);
+        const key = payload.rows[0]?.key;
+        if (key === "spec-1") {
+          return {
+            starters: [{ key: "spec-1", playedAt: 1700000001000, starterItemIds: [1055, 2003], skillOrder: ["Q", "W", "E", "Q", "Q", "R"] }],
+            failed: [],
+          };
+        }
+        // spec-2 后端明确省略 skillOrder（表示该局无加点）
+        return {
+          starters: [{ key: "spec-2", playedAt: 1700000002000, starterItemIds: [1055] }],
+          failed: [],
+        };
+      },
+    });
 
     await fn.ensureRuneStarterItems(state.live);
-    assert.equal(apiCalls.length, 1);
-    assert.deepEqual(apiCalls[0].rows.map((r) => r.key), ["spec-1", "spec-2"]);
+    assert.equal(apiCalls.length, 2, "T24 改为逐行请求，两行各发 1 次请求");
+    assert.deepEqual(apiCalls.map((c) => c.rows.map((r) => r.key)), [["spec-1"], ["spec-2"]]);
 
     // spec-1 局部补上出门装和技能加点，节点未重建、选中状态不变。
     const firstRowAfter = doc.querySelector('[data-rune-choice="spec-1"]');
@@ -177,14 +199,15 @@ test("R331 T15 绝活哥异步补取加点：局部更新不跳动选中态、�
 
     // 再次触发补取：两条均已完成，不再发任何请求。
     await fn.ensureRuneStarterItems(state.live);
-    assert.equal(apiCalls.length, 1);
+    assert.equal(apiCalls.length, 2);
 
     // retainRuneStarterItems 同步保留出门装与加点（包括 spec-2 的空数组 []）。
     const refreshed = [
       { key: "spec-1", playedAt: 1700000001000 },
       { key: "spec-2", playedAt: 1700000002000 },
     ];
-    fn.retainRuneStarterItems(refreshed, runes);
+    mod.retainRuneStarterItems(refreshed, runes);
+    fn.dispose();
     assert.deepEqual(refreshed[0].starterItemIds, [1055, 2003]);
     assert.deepEqual(refreshed[0].build.skillOrder, ["Q", "W", "E", "Q", "Q", "R"]);
     assert.deepEqual(refreshed[1].starterItemIds, [1055]);
@@ -209,23 +232,31 @@ test("R331 T15 职业选手出门装补取不受绝活哥加点条件影响", as
       controllers: new Map(),
     };
     let calls = 0;
-    const fn = compile(["clearRuneStarterRetries", "runeStarterTargetActive", "ensureRuneStarterItems"], {
+    const mod = loadSpecialistRunesModule();
+    const fn = mod.createRuneRowFill({
       state,
       document: doc,
+      window: dom.window,
       nodes: { liveContent: doc.getElementById("live") },
       setTimeout: () => 0,
       clearTimeout: () => {},
+      fetch: () => Promise.resolve({ ok: true }),
       proRequestTarget: () => ({ key: "64:mid", championId: 64, position: "mid" }),
       proRunesFor: () => proRunes,
       specialistRequestTarget: () => null,
       specialistRunesFor: () => [],
-      patchRuneStarterEquipment: () => {},
+      renderRuneEquipment: () => "",
+      renderProSkillOrder: () => "",
+      prepareImages: () => {},
+      rememberLiveRecommendationMarkup: () => {},
+      escapeHTML,
       api: async () => {
         calls++;
-        return { starters: [] };
+        return { starters: [], failed: [] };
       },
     });
     await fn.ensureRuneStarterItems(state.live);
+    fn.dispose();
     assert.equal(calls, 0, "职业选手已有出门装时不应因无 skillOrder 触发补取");
   } finally {
     dom.window.close();

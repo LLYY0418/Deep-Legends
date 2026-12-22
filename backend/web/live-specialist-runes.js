@@ -401,6 +401,7 @@
       clearTimeout(state.specialistRankTimer);
       state.specialistRankTimer = 0;
       state.specialistRankToken = Number(state.specialistRankToken || 0) + 1;
+      state._runeRowFill?.dispose?.();
     }
     const flights = state?.liveRecommendationSupplementFlights;
     if (flights?.entries) {
@@ -513,6 +514,787 @@
     }
   }
 
-  window.deepLegendsSpecialistRunes = Object.freeze({ create, createPro, mergeRecommendationSupplement, supplementRecommendation, cancelAll });
+  // 保留已有出门装与加点数据，避免刷新或预览换正式行时丢失。
+  function retainRuneStarterItems(runes, prev) {
+    const map = new Map();
+    for (const row of prev || []) {
+      if (!Array.isArray(row.starterItemIds) && !Array.isArray(row.build?.skillOrder)) continue;
+      map.set(String(row.key), row);
+      const playedAt = Number(row.playedAt);
+      if (row.title && playedAt > 0) map.set(`${row.title}\0${playedAt}`, row);
+    }
+    for (const row of runes || []) {
+      const playedAt = Number(row.playedAt);
+      const cached = map.get(String(row.key)) || (row.title && playedAt > 0 && map.get(`${row.title}\0${playedAt}`));
+      if (!cached || Number(cached.playedAt) !== playedAt) continue;
+      if (row.starterItemIds === undefined && Array.isArray(cached.starterItemIds)) row.starterItemIds = [...cached.starterItemIds];
+      if (!Array.isArray(row.build?.skillOrder) && Array.isArray(cached.build?.skillOrder)) row.build = { ...row.build, skillOrder: [...cached.build.skillOrder] };
+    }
+  }
+
+  const ROW_FILL_MAX_CONCURRENT = 3;
+  const ROW_FILL_MAX_ATTEMPTS = 6;
+  const ROW_FILL_BACKOFF_MS = [2000, 4000, 8000, 16000, 30000];
+  const ROW_FILL_TIMEOUT_MS = 25000;
+  const ROW_FILL_REVEAL_WAIT_MS = 1500;
+  const ROW_FILL_MAX_RETRY_AFTER_MS = 60000;
+  const ROW_FILL_TERMINAL_RECOVER_MS = 60000;
+  const ROW_FILL_ERROR_ENUM = new Set([
+    "rate-limit", "timeout", "canceled", "not-found", "forbidden", "upstream",
+    "parse", "network", "row-missing", "unavailable", "no-key", "other",
+    "client-timeout", "client-network",
+  ]);
+
+  function normalizeRowFillError(reason) {
+    const value = String(reason || "").trim();
+    return ROW_FILL_ERROR_ENUM.has(value) ? value : "other";
+  }
+
+  function rowIdentityOf(row) {
+    const playedAt = Number(row?.playedAt || 0);
+    if (row?.title && playedAt > 0) return `${row.title}\0${playedAt}`;
+    return `${String(row?.key || "")}\0${playedAt}`;
+  }
+
+  function rowDataComplete(row, source) {
+    if (!row) return true;
+    return row.starterItemIds !== undefined && (source === "pro" || Array.isArray(row.build?.skillOrder));
+  }
+
+  // T24：逐行补全、逐行重试、绝活哥整行一起出现与诊断上报状态机。
+  function createRuneRowFill(deps) {
+    const {
+      state, nodes, api, specialistRequestTarget, specialistRunesFor, proRequestTarget, proRunesFor,
+      renderRuneEquipment, renderProSkillOrder, prepareImages, rememberLiveRecommendationMarkup,
+      escapeHTML,
+    } = deps;
+    const doc = deps.document || (typeof document !== "undefined" ? document : null);
+    const win = deps.window || (typeof window !== "undefined" ? window : null);
+    const nowFn = typeof deps.now === "function" ? deps.now : () => Date.now();
+    const setTimer = typeof deps.setTimeout === "function" ? deps.setTimeout : (...args) => setTimeout(...args);
+    const clearTimer = typeof deps.clearTimeout === "function" ? deps.clearTimeout : (id) => clearTimeout(id);
+    const fetchFn = typeof deps.fetch === "function" ? deps.fetch : (typeof fetch === "function" ? (...args) => fetch(...args) : null);
+
+    let lastGeneration = Number(state.liveGameGeneration || 0);
+    let visibilityBound = false;
+    let disposed = false;
+
+    const getStore = () => (state.runeStarterRequests ||= new Map());
+
+    const currentTargetFor = (source, data = state.live) => (
+      source === "pro" ? proRequestTarget(data) : source === "specialist" ? specialistRequestTarget(data) : null
+    );
+
+    const visibleRowKeys = () => {
+      const root = nodes?.liveContent;
+      if (!root?.querySelectorAll) return new Set();
+      return new Set([...root.querySelectorAll(".specialist-game-row[data-rune-choice]")].map((el) => el.dataset.runeChoice));
+    };
+
+    const isViewActive = (source, targetKey) => {
+      if (disposed || state.destroyed) return false;
+      if (state.section !== "live" || !["ChampSelect", "InProgress"].includes(state.live?.phase)) return false;
+      if (doc?.hidden) return false;
+      if (source && state.runeSourceTab !== source) return false;
+      if (targetKey) {
+        const current = currentTargetFor(source, state.live);
+        if (!current || current.key !== targetKey) return false;
+      }
+      return true;
+    };
+
+    const isRowVisible = (entry) => {
+      if (!isViewActive(entry.source, entry.targetKey)) return false;
+      return visibleRowKeys().has(String(entry.rowKey));
+    };
+
+    // 按约定上报 rune_row_fill，严格限制字段集合，失败静默。
+    const reportDiagnostic = (entry, reason, lastErrorOverride) => {
+      if (!fetchFn || !entry) return;
+      const now = nowFn();
+      const rawError = lastErrorOverride !== undefined ? lastErrorOverride : (entry.lastError || "");
+      const payload = {
+        event: "rune_row_fill",
+        reason,
+        source: entry.source === "pro" ? "pro" : "specialist",
+        rowOrdinal: Math.min(9, Math.max(1, Math.round(Number(entry.rowOrdinal) || 1))),
+        attempts: Math.min(20, Math.max(0, Math.round(Number(entry.attempts) || 0))),
+        elapsedMs: Math.min(600000, Math.max(0, Math.round(now - (entry.firstSeenAt || now)))),
+        lastError: rawError ? normalizeRowFillError(rawError) : "",
+        visible: Boolean(isRowVisible(entry)),
+      };
+      try {
+        Promise.resolve(fetchFn("/api/diagnostics/client", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        })).catch(() => {});
+      } catch (_) {
+        // 诊断上报静默失败，不影响主流程。
+      }
+    };
+
+    const clearEntryTimers = (entry) => {
+      if (!entry) return;
+      if (entry.retryTimer) { clearTimer(entry.retryTimer); entry.retryTimer = 0; }
+      if (entry.revealTimer) { clearTimer(entry.revealTimer); entry.revealTimer = 0; }
+    };
+
+    // 清空所有状态并中止在途请求（用于对局重置、代次变化、销毁）。
+    const resetAllEntries = () => {
+      const store = getStore();
+      for (const [key, entry] of [...store.entries()]) {
+        clearEntryTimers(entry);
+        entry.cancelled = true;
+        if (entry.inFlight) {
+          state.controllers?.get?.(`live-rune-starters:${key}`)?.abort?.();
+        }
+      }
+      store.clear();
+      lastGeneration = Number(state.liveGameGeneration || 0);
+    };
+
+    const syncGeneration = () => {
+      const currentGen = Number(state.liveGameGeneration || 0);
+      if (currentGen !== lastGeneration) {
+        resetAllEntries();
+      }
+      return currentGen;
+    };
+
+    // 暂停非当前视图的调度和定时器，但不中断已在途请求，并对未完成行上报 left-view。
+    const pauseInactive = (activeSource = "", activeTargetKey = "") => {
+      const store = getStore();
+      for (const entry of store.values()) {
+        if (!entry || typeof entry !== "object") continue;
+        if (activeSource && activeTargetKey && entry.source === activeSource && entry.targetKey === activeTargetKey && !doc?.hidden) continue;
+        clearEntryTimers(entry);
+        if (!entry.done && !entry.terminal && !entry.leftViewReported) {
+          entry.leftViewReported = true;
+          reportDiagnostic(entry, "left-view");
+        }
+      }
+    };
+
+    // 按目标键找到当时的列表，确保页签切走或窗口隐藏期间返回的数据也能写回。
+    const candidateListsFor = (source, targetKey, championId) => {
+      const lists = [];
+      const addList = (list) => {
+        if (Array.isArray(list) && !lists.includes(list)) lists.push(list);
+      };
+      const current = currentTargetFor(source, state.live);
+      const sameChampion = !current || Number(current.championId) === Number(championId);
+      if (source === "pro") {
+        addList(state.proRunes?.get?.(targetKey)?.pros);
+        if (sameChampion) {
+          addList(proRunesFor(state.live));
+          if (current?.key && current.key !== targetKey) addList(state.proRunes?.get?.(current.key)?.pros);
+        }
+      } else {
+        addList(state.specialistRunes?.get?.(targetKey));
+        if (sameChampion) {
+          addList(specialistRunesFor(state.live));
+          if (current?.key && current.key !== targetKey) addList(state.specialistRunes?.get?.(current.key));
+        }
+      }
+      return lists;
+    };
+
+    const matchesEntryRow = (row, entry, requestedKey = "") => {
+      if (!row) return false;
+      const playedAt = Number(row.playedAt || 0);
+      if (playedAt !== entry.playedAt) return false;
+      if (rowIdentityOf(row) === entry.rowId) return true;
+      const rk = String(row.key || "");
+      return rk === entry.rowKey || (requestedKey && rk === requestedKey);
+    };
+
+    const findConfigInLists = (source, targetKey, championId, entry) => {
+      for (const list of candidateListsFor(source, targetKey, championId)) {
+        const found = list.find((row) => matchesEntryRow(row, entry));
+        if (found) return found;
+      }
+      return null;
+    };
+
+    // 获取或创建行状态；预览行换正式行时通过 rowId 延续首次出现时间与重试状态。
+    const ensureEntry = (source, target, row, ordinal) => {
+      syncGeneration();
+      const store = getStore();
+      const id = rowIdentityOf(row);
+      const stateKey = `${source}:${target.key}:${id}`;
+      let entry = store.get(stateKey);
+      const now = nowFn();
+      if (!entry) {
+        entry = {
+          stateKey,
+          source,
+          targetKey: target.key,
+          rowId: id,
+          rowKey: String(row.key || ""),
+          playedAt: Number(row.playedAt || 0),
+          title: String(row.title || ""),
+          championId: Number(target.championId || 0),
+          position: String(target.position || ""),
+          generation: Number(state.liveGameGeneration || 0),
+          firstSeenAt: now,
+          attempts: 0,
+          inFlight: false,
+          nextRetryAt: 0,
+          rateLimitUntil: 0,
+          lastAttemptAt: 0,
+          lastError: "",
+          terminal: false,
+          terminalReason: "",
+          done: rowDataComplete(row, source),
+          reportedSuccess: rowDataComplete(row, source),
+          leftViewReported: false,
+          revealTimer: 0,
+          revealExpired: false,
+          retryTimer: 0,
+          manualPriority: false,
+          cancelled: false,
+          rowOrdinal: Math.min(9, Math.max(1, ordinal || 1)),
+        };
+        store.set(stateKey, entry);
+      } else {
+        entry.rowKey = String(row.key || entry.rowKey);
+        if (row.title && !entry.title) entry.title = String(row.title);
+        if (ordinal >= 1) entry.rowOrdinal = Math.min(9, Math.max(1, ordinal));
+        if (rowDataComplete(row, source)) {
+          entry.done = true;
+          entry.terminal = false;
+          entry.terminalReason = "";
+        }
+      }
+      return entry;
+    };
+
+    // 渲染绝活哥页脚（含 1500ms 整行占位、超时加载中、终态重试按钮）；职业选手保持原样。
+    const renderSpecialistRowFooter = (config, source = "specialist", targetKey = "") => {
+      const skillsHtml = source === "pro" || source === "specialist" ? renderProSkillOrder(config.build) : "";
+      if (source !== "specialist") {
+        return { html: renderRuneEquipment(config, skillsHtml, false), hasSkills: Boolean(skillsHtml) };
+      }
+      if (rowDataComplete(config, "specialist") || Array.isArray(config.build?.skillOrder)) {
+        return { html: renderRuneEquipment(config, skillsHtml, false), hasSkills: Boolean(skillsHtml) };
+      }
+      const target = targetKey ? { key: targetKey, championId: config.championId || 0, position: config.position || "" } : currentTargetFor("specialist", state.live);
+      const entry = target?.key ? ensureEntry("specialist", target, config, 0) : null;
+      const now = nowFn();
+      if (entry?.terminal) {
+        const choiceKey = String(config.key || entry.rowKey || "");
+        const retryBlock = `<div class="sg-skills is-fill-status"><button type="button" class="sg-fill-retry" data-retry-rune-row="${escapeHTML(choiceKey)}">暂时没取到，点此重试</button></div>`;
+        return { html: renderRuneEquipment(config, retryBlock, false), hasSkills: true };
+      }
+      if (entry && (entry.revealExpired || now - entry.firstSeenAt >= ROW_FILL_REVEAL_WAIT_MS)) {
+        entry.revealExpired = true;
+        const loadingBlock = '<div class="sg-skills is-fill-status"><span class="sg-fill-status" role="status">加载中</span></div>';
+        return { html: renderRuneEquipment(config, loadingBlock, false), hasSkills: true };
+      }
+      return {
+        html: '<div class="specialist-game-footer is-row-fill-placeholder"><span class="sg-fill-placeholder" role="status">装备与加点加载中</span></div>',
+        hasSkills: false,
+      };
+    };
+
+    const findDomRow = (rowKey) => {
+      const root = nodes?.liveContent;
+      if (!root?.querySelectorAll) return null;
+      for (const el of root.querySelectorAll(".specialist-game-row[data-rune-choice]")) {
+        if (el.dataset.runeChoice === String(rowKey)) return el;
+      }
+      return null;
+    };
+
+    // 绑定手动重试按钮的点击与键盘 Enter/空格事件，阻止冒泡以避免选中行或写入客户端配置。
+    const bindRetryButtons = (root) => {
+      if (!root?.querySelectorAll) return;
+      for (const button of root.querySelectorAll("[data-retry-rune-row]")) {
+        if (button._runeRowRetryBound) continue;
+        button._runeRowRetryBound = true;
+        const trigger = (event) => {
+          event.stopPropagation();
+          event.preventDefault();
+          manualRetryRow(button.dataset.retryRuneRow);
+        };
+        button.addEventListener("click", trigger);
+        button.addEventListener("keydown", (event) => {
+          if (event.key === "Enter" || event.key === " ") trigger(event);
+        });
+      }
+    };
+
+    // 仅局部更新单行页脚 DOM，保留 [data-card-spells] 与 .sg-spells 位置并维持现有布局契约。
+    const patchSingleRowDOM = (config, source, targetKey) => {
+      if (!config || !doc) return false;
+      const rowNode = findDomRow(config.key);
+      if (!rowNode) return false;
+      const host = rowNode.querySelector(".specialist-game-runes");
+
+      const oldFooter = rowNode.querySelector(".specialist-game-footer");
+      const hasPlaceholderOrStatus = Boolean(
+        oldFooter?.classList.contains("is-row-fill-placeholder")
+        || oldFooter?.querySelector(".is-fill-status")
+      );
+      const needsStatusFooter = source === "specialist" && !rowDataComplete(config, "specialist") && !Array.isArray(config.build?.skillOrder);
+
+      if (source === "pro" || !host || (oldFooter && !hasPlaceholderOrStatus && !needsStatusFooter)) {
+        const addSkills = Boolean(config?.build?.skillOrder?.length) && !rowNode.querySelector(".sg-skills");
+        if (!addSkills && !config?.starterItemIds?.length) return false;
+        const tmp = doc.createElement("div");
+        tmp.innerHTML = renderRuneEquipment(config, addSkills ? renderProSkillOrder(config.build) : "");
+        const st = tmp.querySelector(".sg-starters");
+        const sk = tmp.querySelector(".sg-skills");
+        const cur = rowNode.querySelector(".sg-starters");
+        const fin = rowNode.querySelector(".sg-items");
+        let ft = oldFooter;
+        if (!ft && host) {
+          ft = doc.createElement("div");
+          ft.className = "specialist-game-footer";
+          host.insertBefore(ft, host.querySelector(".pro-rune-status"));
+        }
+        if (st) {
+          if (cur) cur.replaceWith(st);
+          else if (fin) fin.before(st);
+          else ft?.prepend(st);
+          prepareImages?.(st);
+        }
+        if (sk && ft) {
+          ft.insertBefore(sk, ft.querySelector(":scope > [data-card-spells], :scope > .sg-spells"));
+          host?.classList.add("has-skills");
+        }
+        rememberLiveRecommendationMarkup?.();
+        return true;
+      }
+
+      const movedSpells = oldFooter?.querySelector(":scope > [data-card-spells]") || oldFooter?.querySelector(":scope > .sg-spells") || null;
+      const { html, hasSkills } = renderSpecialistRowFooter(config, "specialist", targetKey);
+      const tmp = doc.createElement("div");
+      tmp.innerHTML = html;
+      const nextFooter = tmp.querySelector(".specialist-game-footer");
+      if (nextFooter) {
+        if (movedSpells) nextFooter.append(movedSpells);
+        if (oldFooter) oldFooter.replaceWith(nextFooter);
+        else host.insertBefore(nextFooter, host.querySelector(".pro-rune-status"));
+        prepareImages?.(nextFooter);
+        bindRetryButtons(nextFooter);
+      } else if (oldFooter) {
+        if (movedSpells) {
+          oldFooter.className = "specialist-game-footer";
+          oldFooter.replaceChildren(movedSpells);
+        } else {
+          oldFooter.remove();
+        }
+      }
+      host.classList.toggle("has-skills", hasSkills);
+      rememberLiveRecommendationMarkup?.();
+      return true;
+    };
+
+    const patchRuneStarterEquipment = (configs) => {
+      const source = state.runeSourceTab === "pro" ? "pro" : "specialist";
+      const targetKey = currentTargetFor(source, state.live)?.key || "";
+      let patched = false;
+      for (const config of configs || []) {
+        if (patchSingleRowDOM(config, source, targetKey)) patched = true;
+      }
+      if (!patched) rememberLiveRecommendationMarkup?.();
+    };
+
+    // 为绝活哥等待中的行设置 1500ms 整行显示窗口定时器。
+    const scheduleRevealTimer = (entry) => {
+      if (entry.source !== "specialist" || entry.done || entry.terminal || entry.revealExpired || entry.revealTimer) return;
+      if (!isViewActive(entry.source, entry.targetKey)) return;
+      const remaining = ROW_FILL_REVEAL_WAIT_MS - (nowFn() - entry.firstSeenAt);
+      if (remaining <= 0) {
+        entry.revealExpired = true;
+        const config = findConfigInLists(entry.source, entry.targetKey, entry.championId, entry);
+        if (config) patchSingleRowDOM(config, entry.source, entry.targetKey);
+        return;
+      }
+      entry.revealTimer = setTimer(() => {
+        entry.revealTimer = 0;
+        if (disposed || state.destroyed || entry.cancelled || entry.done || entry.terminal) return;
+        if (entry.generation !== Number(state.liveGameGeneration || 0)) return;
+        entry.revealExpired = true;
+        if (!isViewActive(entry.source, entry.targetKey)) return;
+        const config = findConfigInLists(entry.source, entry.targetKey, entry.championId, entry);
+        if (config) patchSingleRowDOM(config, entry.source, entry.targetKey);
+      }, remaining);
+    };
+
+    const classifyClientError = (error) => {
+      if (!error) return { cancelled: false, reason: "other", retryAfterSeconds: 0 };
+      if (error.name === "RequestCancelled" || error.name === "AbortError" || error.errorKind === "canceled") {
+        return { cancelled: true, reason: "canceled", retryAfterSeconds: 0 };
+      }
+      if (error.name === "TimeoutError" || error.errorKind === "timeout") {
+        return { cancelled: false, reason: "client-timeout", retryAfterSeconds: 0 };
+      }
+      if (Number(error.status) === 429 || error.errorKind === "rate-limited") {
+        return { cancelled: false, reason: "rate-limit", retryAfterSeconds: Number(error.retryAfter || 0) };
+      }
+      if (Number(error.status) === 403 || Number(error.status) === 401) {
+        return { cancelled: false, reason: "forbidden", retryAfterSeconds: 0 };
+      }
+      if (Number(error.status) === 404) {
+        return { cancelled: false, reason: "not-found", retryAfterSeconds: 0 };
+      }
+      if (Number(error.status) >= 500) {
+        return { cancelled: false, reason: "upstream", retryAfterSeconds: 0 };
+      }
+      if (error.errorKind === "network" || error.name === "TypeError") {
+        return { cancelled: false, reason: "client-network", retryAfterSeconds: 0 };
+      }
+      return { cancelled: false, reason: "other", retryAfterSeconds: 0 };
+    };
+
+    const handleRowFailure = (entry, reason, retryable, retryAfterSeconds) => {
+      const now = nowFn();
+      const normalized = normalizeRowFillError(reason);
+      entry.lastAttemptAt = now;
+      entry.lastError = normalized;
+      if (!retryable) {
+        entry.terminal = true;
+        entry.terminalReason = "not-retryable";
+        entry.revealExpired = true;
+        clearEntryTimers(entry);
+        reportDiagnostic(entry, "not-retryable", normalized);
+        if (entry.source === "specialist" && isViewActive(entry.source, entry.targetKey)) {
+          const config = findConfigInLists(entry.source, entry.targetKey, entry.championId, entry);
+          if (config) patchSingleRowDOM(config, entry.source, entry.targetKey);
+        }
+        return;
+      }
+      if (entry.attempts >= ROW_FILL_MAX_ATTEMPTS) {
+        entry.terminal = true;
+        entry.terminalReason = "exhausted";
+        entry.revealExpired = true;
+        clearEntryTimers(entry);
+        reportDiagnostic(entry, "exhausted", normalized);
+        if (entry.source === "specialist" && isViewActive(entry.source, entry.targetKey)) {
+          const config = findConfigInLists(entry.source, entry.targetKey, entry.championId, entry);
+          if (config) patchSingleRowDOM(config, entry.source, entry.targetKey);
+        }
+        return;
+      }
+      const backoffMs = ROW_FILL_BACKOFF_MS[Math.min(Math.max(0, entry.attempts - 1), ROW_FILL_BACKOFF_MS.length - 1)];
+      const raMs = Number(retryAfterSeconds) > 0 ? Math.min(ROW_FILL_MAX_RETRY_AFTER_MS, Math.round(Number(retryAfterSeconds) * 1000)) : 0;
+      const delayMs = Math.min(ROW_FILL_MAX_RETRY_AFTER_MS, Math.max(backoffMs, raMs));
+      entry.nextRetryAt = now + delayMs;
+      if (raMs > 0) entry.rateLimitUntil = Math.max(entry.rateLimitUntil || 0, now + raMs);
+      reportDiagnostic(entry, "retrying", normalized);
+      if (isViewActive(entry.source, entry.targetKey)) {
+        if (entry.retryTimer) clearTimer(entry.retryTimer);
+        entry.retryTimer = setTimer(() => {
+          entry.retryTimer = 0;
+          if (!disposed && !state.destroyed && isViewActive(entry.source, entry.targetKey)) {
+            void ensureRuneStarterItems(state.live);
+          }
+        }, delayMs);
+      }
+    };
+
+    const launchRowRequest = (entry) => {
+      if (entry.inFlight || entry.done || entry.terminal) return;
+      entry.inFlight = true;
+      entry.manualPriority = false;
+      entry.leftViewReported = false;
+      entry.attempts += 1;
+      if (entry.retryTimer) { clearTimer(entry.retryTimer); entry.retryTimer = 0; }
+      const requestKey = entry.rowKey;
+      const requestGen = entry.generation;
+      const body = JSON.stringify({
+        source: entry.source,
+        championId: entry.championId,
+        position: entry.position,
+        rows: [{ key: requestKey, playedAt: entry.playedAt }],
+      });
+      const promise = Promise.resolve().then(() => api(
+        "/api/gameplay/rune-starters",
+        { method: "POST", body },
+        `live-rune-starters:${entry.stateKey}`,
+        ROW_FILL_TIMEOUT_MS,
+      ));
+      return promise.then((res) => {
+        if (disposed || state.destroyed || entry.cancelled) return;
+        if (requestGen !== Number(state.liveGameGeneration || 0)) return;
+        const currentTarget = currentTargetFor(entry.source, state.live);
+        if (currentTarget && Number(currentTarget.championId) !== Number(entry.championId)) return;
+
+        const starters = Array.isArray(res?.starters) ? res.starters : [];
+        const failedList = Array.isArray(res?.failed) ? res.failed : [];
+        const matchResponseRow = (item) => item && Number(item.playedAt) === entry.playedAt && (String(item.key) === requestKey || String(item.key) === entry.rowKey);
+        const hit = starters.find(matchResponseRow);
+        if (hit) {
+          const starterIDs = Array.isArray(hit.starterItemIds)
+            ? hit.starterItemIds.map(Number).filter((id) => Number.isInteger(id) && id > 0).slice(0, 6)
+            : [];
+          const skillOrder = entry.source === "specialist"
+            ? (Array.isArray(hit.skillOrder) ? hit.skillOrder.filter((k) => /^[QWER]$/.test(k)).slice(0, 18) : [])
+            : null;
+          const lists = candidateListsFor(entry.source, entry.targetKey, entry.championId);
+          let matchedConfig = null;
+          for (const list of lists) {
+            for (const row of list) {
+              if (!matchesEntryRow(row, entry, requestKey)) continue;
+              row.starterItemIds = [...starterIDs];
+              if (entry.source === "specialist") {
+                row.build = { ...row.build, skillOrder: [...skillOrder] };
+              }
+              matchedConfig = row;
+            }
+          }
+          entry.done = true;
+          entry.terminal = false;
+          entry.terminalReason = "";
+          entry.lastError = "";
+          entry.lastAttemptAt = nowFn();
+          clearEntryTimers(entry);
+          if (!entry.reportedSuccess) {
+            entry.reportedSuccess = true;
+            const elapsed = nowFn() - (entry.firstSeenAt || nowFn());
+            reportDiagnostic(entry, elapsed <= ROW_FILL_REVEAL_WAIT_MS ? "filled" : "filled-late", "");
+          }
+          // 页签切走或窗口隐藏时只写入数据、不碰 DOM；视图激活时立刻局部更新该行。
+          if (matchedConfig && isViewActive(entry.source, entry.targetKey)) {
+            patchSingleRowDOM(matchedConfig, entry.source, entry.targetKey);
+          }
+          return;
+        }
+
+        const failedItem = failedList.find(matchResponseRow);
+        if (failedItem) {
+          handleRowFailure(
+            entry,
+            failedItem.reason || "other",
+            failedItem.retryable !== false,
+            Number(failedItem.retryAfterSeconds || res?.retryAfterSeconds || 0),
+          );
+          return;
+        }
+
+        // 响应里两边都没有：按 row-missing 可重试失败处理。
+        handleRowFailure(entry, "row-missing", true, Number(res?.retryAfterSeconds || 0));
+      }, (error) => {
+        if (disposed || state.destroyed || entry.cancelled) {
+          entry.attempts = Math.max(0, entry.attempts - 1);
+          return;
+        }
+        if (requestGen !== Number(state.liveGameGeneration || 0)) {
+          entry.attempts = Math.max(0, entry.attempts - 1);
+          return;
+        }
+        const currentTarget = currentTargetFor(entry.source, state.live);
+        if (currentTarget && Number(currentTarget.championId) !== Number(entry.championId)) {
+          entry.attempts = Math.max(0, entry.attempts - 1);
+          return;
+        }
+        const classified = classifyClientError(error);
+        if (classified.cancelled) {
+          // 主动取消不算失败次数。
+          entry.attempts = Math.max(0, entry.attempts - 1);
+          return;
+        }
+        handleRowFailure(entry, classified.reason, true, classified.retryAfterSeconds);
+      }).finally(() => {
+        entry.inFlight = false;
+        if (!disposed && !state.destroyed && isViewActive(entry.source, entry.targetKey)) {
+          void ensureRuneStarterItems(state.live);
+        }
+      });
+    };
+
+    // 手动重试单行：清零次数并立即请求，显示回「加载中」。
+    const manualRetryRow = (choiceKey) => {
+      if (!choiceKey || disposed || state.destroyed) return;
+      syncGeneration();
+      const source = state.runeSourceTab === "pro" ? "pro" : "specialist";
+      const target = currentTargetFor(source, state.live);
+      if (!target) return;
+      const list = source === "pro" ? proRunesFor(state.live) : specialistRunesFor(state.live);
+      const index = (list || []).findIndex((row) => String(row.key) === String(choiceKey));
+      if (index < 0) return;
+      const config = list[index];
+      const entry = ensureEntry(source, target, config, index + 1);
+      clearEntryTimers(entry);
+      entry.attempts = 0;
+      entry.terminal = false;
+      entry.terminalReason = "";
+      entry.done = false;
+      entry.nextRetryAt = 0;
+      entry.rateLimitUntil = 0;
+      entry.revealExpired = true;
+      entry.manualPriority = true;
+      reportDiagnostic(entry, "manual-retry");
+      if (source === "specialist" && isViewActive(source, target.key)) {
+        patchSingleRowDOM(config, source, target.key);
+      }
+      if (!entry.inFlight) {
+        void launchRowRequest(entry);
+      }
+    };
+
+    // 取消或暂停：对局代次变化时全部清空并中止；否则仅暂停非激活目标。
+    const clearRuneStarterRetries = (src = "", tk = "") => {
+      const currentGen = Number(state.liveGameGeneration || 0);
+      if (currentGen !== lastGeneration) {
+        resetAllEntries();
+        return;
+      }
+      pauseInactive(src, tk);
+    };
+
+    const inFlightCount = () => {
+      let count = 0;
+      for (const entry of getStore().values()) {
+        if (entry?.inFlight) count += 1;
+      }
+      return count;
+    };
+
+    const ensureRuneStarterItems = (data = state.live) => {
+      if (disposed || state.destroyed) return;
+      syncGeneration();
+      ensureVisibilityListener();
+      const source = state.runeSourceTab;
+      const isPro = source === "pro";
+      const target = currentTargetFor(source, data);
+      if (!target || !isViewActive(source, target.key)) {
+        pauseInactive(source, target?.key || "");
+        return;
+      }
+      pauseInactive(source, target.key);
+      const runes = isPro ? proRunesFor(data) : specialistRunesFor(data);
+      if (!Array.isArray(runes) || !runes.length) return;
+
+      const vis = visibleRowKeys();
+      const now = nowFn();
+      const candidates = isPro
+        ? runes.filter((r) => vis.has(String(r.key))).slice(0, 5).map((row, idx) => ({ row, ordinal: idx + 1, visible: true }))
+        : runes.slice(0, 9).map((row, idx) => ({ row, ordinal: idx + 1, visible: vis.has(String(row.key)) }));
+
+      // 绝活哥：当前显示的选手行优先，其余随后。
+      if (!isPro) {
+        candidates.sort((a, b) => Number(b.visible) - Number(a.visible) || a.ordinal - b.ordinal);
+      }
+
+      const pendingLaunch = [];
+      for (const { row, ordinal, visible } of candidates) {
+        const entry = ensureEntry(source, target, row, ordinal);
+        const returning = entry.leftViewReported;
+        entry.leftViewReported = false;
+
+        // 离开期间已完成的数据：回到视图时立刻同步 DOM。
+        if (entry.done || rowDataComplete(row, source)) {
+          entry.done = true;
+          if (visible && isViewActive(source, target.key)) {
+            const domRow = findDomRow(row.key);
+            if (domRow && (domRow.querySelector(".is-row-fill-placeholder") || domRow.querySelector(".is-fill-status") || (isPro && row.starterItemIds?.length && !domRow.querySelector(".sg-starters")))) {
+              patchSingleRowDOM(row, source, target.key);
+            }
+          }
+          continue;
+        }
+
+        // 终态行距最后一次尝试超过 60 秒，回来时给一轮新的尝试。
+        if (entry.terminal) {
+          if (entry.lastAttemptAt > 0 && now - entry.lastAttemptAt >= ROW_FILL_TERMINAL_RECOVER_MS) {
+            entry.terminal = false;
+            entry.terminalReason = "";
+            entry.attempts = 0;
+            entry.nextRetryAt = Math.max(0, entry.rateLimitUntil || 0);
+            entry.revealExpired = true;
+            if (visible && source === "specialist") patchSingleRowDOM(row, source, target.key);
+          } else {
+            continue;
+          }
+        }
+
+        // 切回恢复时不等旧退避定时器，但仍遵守限流时间。
+        if (returning && !entry.inFlight) {
+          entry.nextRetryAt = Math.max(0, entry.rateLimitUntil || 0);
+        }
+
+        if (!isPro && visible) scheduleRevealTimer(entry);
+        if (entry.inFlight) continue;
+
+        if (entry.nextRetryAt > now) {
+          if (!entry.retryTimer) {
+            entry.retryTimer = setTimer(() => {
+              entry.retryTimer = 0;
+              if (!disposed && !state.destroyed && isViewActive(entry.source, entry.targetKey)) {
+                void ensureRuneStarterItems(state.live);
+              }
+            }, entry.nextRetryAt - now);
+          }
+          continue;
+        }
+        pendingLaunch.push(entry);
+      }
+
+      // 手动重试优先于普通队列。
+      pendingLaunch.sort((a, b) => Number(b.manualPriority) - Number(a.manualPriority));
+      const flights = [];
+      let active = inFlightCount();
+      for (const entry of pendingLaunch) {
+        if (active >= ROW_FILL_MAX_CONCURRENT) break;
+        active += 1;
+        const p = launchRowRequest(entry);
+        if (p) flights.push(p);
+      }
+      if (flights.length) return Promise.all(flights);
+    };
+
+    const onVisibilityChange = () => {
+      if (disposed || state.destroyed) return;
+      if (doc?.hidden) {
+        pauseInactive("", "");
+      } else if (state.section === "live" && ["ChampSelect", "InProgress"].includes(state.live?.phase) && ["specialist", "pro"].includes(state.runeSourceTab)) {
+        void ensureRuneStarterItems(state.live);
+      }
+    };
+
+    const ensureVisibilityListener = () => {
+      if (visibilityBound || !doc?.addEventListener) return;
+      visibilityBound = true;
+      doc.addEventListener("visibilitychange", onVisibilityChange);
+      win?.addEventListener?.("deep-legends:dispose", dispose, { once: true });
+    };
+
+    const dispose = () => {
+      if (disposed) return;
+      disposed = true;
+      resetAllEntries();
+      if (visibilityBound && doc?.removeEventListener) {
+        doc.removeEventListener("visibilitychange", onVisibilityChange);
+        visibilityBound = false;
+      }
+    };
+
+    ensureVisibilityListener();
+
+    return {
+      ensureRuneStarterItems,
+      clearRuneStarterRetries,
+      patchRuneStarterEquipment,
+      renderSpecialistRowFooter,
+      bindRetryButtons,
+      manualRetryRow,
+      dispose,
+    };
+  }
+
+  window.deepLegendsSpecialistRunes = Object.freeze({
+    create,
+    createPro,
+    createRuneRowFill,
+    retainRuneStarterItems,
+    mergeRecommendationSupplement,
+    supplementRecommendation,
+    cancelAll,
+  });
   window.deepLegendsSections.register("live-specialist-runes", () => {});
 })();

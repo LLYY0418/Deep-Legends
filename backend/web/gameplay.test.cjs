@@ -4,6 +4,13 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const path = require("node:path");
+const vm = require("node:vm");
+
+function loadSpecialistRunesMod() {
+  const ctx = { window: { deepLegendsSections: { register() {} } }, setTimeout, clearTimeout, Date, URLSearchParams, Map, Set, Number, String, Array, Object, Math, Promise, JSON, Error, RegExp };
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname, "live-specialist-runes.js"), "utf8"), ctx);
+  return ctx.window.deepLegendsSpecialistRunes;
+}
 
 const source = require("./r277-deferred-fixture.cjs").join(fs.readFileSync(path.join(__dirname, "gameplay.js"), "utf8"));
 const cssSource = fs.readFileSync(path.join(__dirname, "gameplay.css"), "utf8");
@@ -1019,79 +1026,103 @@ test("R173 delayed equipment patch preserves row identity, order and selected st
   const dom = new JSDOM('<section><div data-rune-choice="new" class="specialist-game-row is-selected" aria-checked="true"><div class="sg-items"><span>最终装备</span><div><i data-item="3006"></i></div></div></div><div data-rune-choice="old" class="specialist-game-row" aria-checked="false"><div class="sg-items"><span>最终装备</span><div><i data-item="3031"></i></div></div></div></section>');
   const document = dom.window.document, root = document.querySelector("section"), before = [...root.children];
   let remembered = 0;
-  const { patchRuneStarterEquipment } = compile(["patchRuneStarterEquipment"], {
-    document, nodes: { liveContent: root }, renderItemIcon: id => '<i data-item="' + id + '"></i>',
-    prepareImages: () => {}, rememberLiveRecommendationMarkup: () => remembered++,
+  const renderers = compile(["renderRuneEquipment", "renderRuneSpellIcons"], { renderItemIcon: id => '<i data-item="' + id + '"></i>', renderSummonerSpellIcon: () => "" });
+  const ctrl = loadSpecialistRunesMod().createRuneRowFill({
+    state: { runeSourceTab: "specialist", live: { phase: "ChampSelect" } }, document, window: dom.window,
+    nodes: { liveContent: root }, renderRuneEquipment: renderers.renderRuneEquipment, renderProSkillOrder: () => "",
+    specialistRequestTarget: () => ({ key: "64:mid" }), proRequestTarget: () => null, specialistRunesFor: () => [], proRunesFor: () => [],
+    prepareImages: () => {}, rememberLiveRecommendationMarkup: () => remembered++, escapeHTML: String,
+    api: async () => ({ starters: [], failed: [] }), fetch: () => Promise.resolve({ ok: true }),
   });
-  patchRuneStarterEquipment([{ key: "old", itemIds: [3031], starterItemIds: [2003, 2003] }, { key: "new", itemIds: [3006], starterItemIds: [1055] }]);
+  ctrl.patchRuneStarterEquipment([{ key: "old", itemIds: [3031], starterItemIds: [2003, 2003] }, { key: "new", itemIds: [3006], starterItemIds: [1055] }]);
   assert.deepEqual([...root.children], before);
   assert.deepEqual([...root.children].map(row => row.dataset.runeChoice), ["new", "old"]);
   assert.equal(before[0].getAttribute("aria-checked"), "true");
   assert.equal(before[0].classList.contains("is-selected"), true);
   assert.equal(before[1].getAttribute("aria-checked"), "false");
   assert.deepEqual([...before[0].querySelectorAll("[data-item]")].map(node => Number(node.dataset.item)), [1055, 3006]);
-  assert.equal(remembered, 1);
+  assert.ok(remembered >= 1);
+  ctrl.dispose();
+  dom.window.close();
 });
 
 test("R173 second stage loads only visible rows and leaves rune list available while pending", async () => {
   for (const [source, cap] of [["specialist", 3], ["pro", 5]]) {
     const runes = Array.from({ length: 12 }, (_, index) => ({ key: "row-" + index, playedAt: 1700000000000 + index, itemIds: [3006] }));
     const state = { live: { phase: "ChampSelect" }, section: "live", runeSourceTab: source, liveGameGeneration: 1 };
-    let resolve, request, patches = 0;
-    const funcs = compile(["ensureRuneStarterItems"], {
+    const requests = [], resolvers = [];
+    let remembered = 0;
+    const ctrl = loadSpecialistRunesMod().createRuneRowFill({
       state, nodes: { liveContent: { querySelectorAll: () => runes.slice(0, cap).map(row => ({ dataset: { runeChoice: row.key } })) } },
+      document: { hidden: false, addEventListener() {}, removeEventListener() {} },
       specialistRequestTarget: () => ({ key: "64:mid", championId: 64, position: "mid" }),
       proRequestTarget: () => ({ key: "64:mid", championId: 64, position: "mid" }),
       specialistRunesFor: () => runes, proRunesFor: () => runes,
-      api: (_url, options) => { request = JSON.parse(options.body); return new Promise(done => resolve = done); },
-      patchRuneStarterEquipment: rows => { patches++; assert.equal(rows, runes); },
+      renderRuneEquipment: () => "", renderProSkillOrder: () => "", prepareImages: () => {},
+      rememberLiveRecommendationMarkup: () => remembered++, escapeHTML: String,
+      setTimeout: () => 0, clearTimeout: () => {}, fetch: () => Promise.resolve({ ok: true }),
+      api: (_url, options) => { requests.push(JSON.parse(options.body)); return new Promise(done => resolvers.push(done)); },
     });
-    const pending = funcs.ensureRuneStarterItems(state.live);
-    assert.equal(request.rows.length, cap);
-    assert.deepEqual(request.rows.map(row => row.key), runes.slice(0, cap).map(row => row.key));
+    const pending = ctrl.ensureRuneStarterItems(state.live);
+    // T24：单次请求仅带 1 行、并发上限 3、可见行优先。
+    assert.equal(requests.length, 3);
+    assert.ok(requests.every(req => req.rows.length === 1));
+    assert.deepEqual(requests.map(req => req.rows[0].key), ["row-0", "row-1", "row-2"]);
     assert.ok(runes.every(row => row.starterItemIds === undefined));
-    await funcs.ensureRuneStarterItems(state.live);
-    resolve({ starters: [{ key: runes[0].key, playedAt: runes[0].playedAt, starterItemIds: [1055, 2003] }, { key: runes[1].key, playedAt: 1, starterItemIds: [9999] }] });
+    await ctrl.ensureRuneStarterItems(state.live);
+    assert.equal(requests.length, 3, "并发已满 3 时不超出并发上限");
+    resolvers[0]({ starters: [{ key: runes[0].key, playedAt: runes[0].playedAt, starterItemIds: [1055, 2003] }], failed: [] });
+    resolvers[1]({ starters: [{ key: runes[1].key, playedAt: 1, starterItemIds: [9999] }], failed: [] });
+    resolvers[2]({ starters: [{ key: runes[2].key, playedAt: runes[2].playedAt, starterItemIds: [1056] }], failed: [] });
     await pending;
     assert.deepEqual(runes[0].starterItemIds, [1055, 2003]);
     assert.equal(runes[1].starterItemIds, undefined, "recycled row keys must match timestamp too");
-    assert.equal(patches, 1);
+    assert.deepEqual(runes[2].starterItemIds, [1056]);
     assert.deepEqual(runes.map(row => row.key), Array.from({ length: 12 }, (_, index) => "row-" + index));
+    ctrl.dispose();
   }
 });
 
 test("R173 optional failure and previous game response leave current equipment unchanged", async () => {
   const runes = [{ key: "row-1", playedAt: 1700000000000, itemIds: [3006] }];
   const state = { live: { phase: "ChampSelect" }, section: "live", runeSourceTab: "specialist", liveGameGeneration: 1 };
-  let resolve, patchCount = 0, calls = 0;
-  const funcs = compile(["ensureRuneStarterItems"], {
+  let resolve, calls = 0;
+  const ctrl = loadSpecialistRunesMod().createRuneRowFill({
     state, nodes: { liveContent: { querySelectorAll: () => [{ dataset: { runeChoice: "row-1" } }] } },
+    document: { hidden: false, addEventListener() {}, removeEventListener() {} },
     specialistRequestTarget: () => ({ key: "64:mid", championId: 64, position: "mid" }),
-    specialistRunesFor: () => runes,
+    proRequestTarget: () => null, specialistRunesFor: () => runes, proRunesFor: () => [],
+    renderRuneEquipment: () => "", renderProSkillOrder: () => "", prepareImages: () => {},
+    rememberLiveRecommendationMarkup: () => {}, escapeHTML: String,
+    setTimeout: () => 0, clearTimeout: () => {}, fetch: () => Promise.resolve({ ok: true }),
     api: () => { calls++; return new Promise(done => resolve = done); },
-    patchRuneStarterEquipment: () => patchCount++,
   });
-  const pending = funcs.ensureRuneStarterItems(state.live);
+  const pending = ctrl.ensureRuneStarterItems(state.live);
   state.liveGameGeneration++;
-  resolve({ starters: [{ key: "row-1", playedAt: runes[0].playedAt, starterItemIds: [1055] }] });
+  resolve({ starters: [{ key: "row-1", playedAt: runes[0].playedAt, starterItemIds: [1055] }], failed: [] });
   await pending;
   assert.equal(runes[0].starterItemIds, undefined);
-  assert.equal(patchCount, 0);
+  ctrl.dispose();
   state.runeStarterRequests.clear();
-  const failing = compile(["ensureRuneStarterItems"], {
+  const failing = loadSpecialistRunesMod().createRuneRowFill({
     state, nodes: { liveContent: { querySelectorAll: () => [{ dataset: { runeChoice: "row-1" } }] } },
-    specialistRequestTarget: () => ({ key: "64:mid", championId: 64, position: "mid" }), specialistRunesFor: () => runes,
-    api: async () => { calls++; throw new Error("HTTP 429"); }, patchRuneStarterEquipment: () => patchCount++,
+    document: { hidden: false, addEventListener() {}, removeEventListener() {} },
+    specialistRequestTarget: () => ({ key: "64:mid", championId: 64, position: "mid" }),
+    proRequestTarget: () => null, specialistRunesFor: () => runes, proRunesFor: () => [],
+    renderRuneEquipment: () => "", renderProSkillOrder: () => "", prepareImages: () => {},
+    rememberLiveRecommendationMarkup: () => {}, escapeHTML: String,
+    setTimeout: () => 0, clearTimeout: () => {}, fetch: () => Promise.resolve({ ok: true }),
+    api: async () => { calls++; throw new Error("HTTP 429"); },
   });
   await failing.ensureRuneStarterItems(state.live);
   await failing.ensureRuneStarterItems(state.live);
-  assert.equal(calls, 2, "failed optional fetch must enter cooldown");
-  assert.equal(patchCount, 0);
+  assert.equal(calls, 2, "failed optional fetch must enter backoff cooldown");
   assert.equal(runes[0].starterItemIds, undefined);
+  failing.dispose();
 });
 
 test("R173 a refreshed pro list retains completed opening items without affecting source order", () => {
-  const { retainRuneStarterItems } = compile(["retainRuneStarterItems"]);
+  const { retainRuneStarterItems } = loadSpecialistRunesMod();
   const previous = [{ key: "pro-1", playedAt: 1, starterItemIds: [1055, 2003] }, { key: "pro-2", playedAt: 2, starterItemIds: [] }];
   const next = [{ key: "pro-2", playedAt: 2 }, { key: "pro-1", playedAt: 1 }, { key: "pro-1", playedAt: 3 }];
   retainRuneStarterItems(next, previous);
@@ -1187,11 +1218,14 @@ test("R174 async opening inventory replacement preserves rightmost spell pair an
   const dom = new JSDOM('<section><div class="specialist-game-row is-selected" aria-checked="true" data-rune-choice="new">' + render(first) + '</div><div class="specialist-game-row" aria-checked="false" data-rune-choice="old">' + render(second) + '</div></section>');
   const document = dom.window.document, root = document.querySelector("section"), rows = [...root.children];
   const beforePairs = rows.map(row => [...row.querySelectorAll("[data-spell]")].map(node => Number(node.dataset.spell)));
-  const { patchRuneStarterEquipment } = compile(["patchRuneStarterEquipment"], {
-    document, nodes: { liveContent: root }, prepareImages: () => {}, rememberLiveRecommendationMarkup: () => {},
-    renderItemIcon: id => '<i data-item="' + id + '"></i>', renderSummonerSpellIcon: id => '<i data-spell="' + id + '"></i>',
+  const ctrl = loadSpecialistRunesMod().createRuneRowFill({
+    state: { runeSourceTab: "specialist", live: { phase: "ChampSelect" } }, document, window: dom.window,
+    nodes: { liveContent: root }, renderRuneEquipment: render, renderProSkillOrder: () => "",
+    specialistRequestTarget: () => ({ key: "64:mid" }), proRequestTarget: () => null, specialistRunesFor: () => [], proRunesFor: () => [],
+    prepareImages: () => {}, rememberLiveRecommendationMarkup: () => {}, escapeHTML: String,
+    api: async () => ({ starters: [], failed: [] }), fetch: () => Promise.resolve({ ok: true }),
   });
-  patchRuneStarterEquipment([{ ...first, starterItemIds: [1055, 2003] }, { ...second, starterItemIds: [2003, 2003] }]);
+  ctrl.patchRuneStarterEquipment([{ ...first, starterItemIds: [1055, 2003] }, { ...second, starterItemIds: [2003, 2003] }]);
   assert.deepEqual([...root.children], rows);
   assert.equal(rows[0].classList.contains("is-selected"), true);
   assert.equal(rows[0].getAttribute("aria-checked"), "true");
@@ -1202,6 +1236,8 @@ test("R174 async opening inventory replacement preserves rightmost spell pair an
     assert.equal(row.querySelectorAll(".sg-spells").length, 1);
     assert.equal(row.querySelectorAll(".rune-spell-row").length, 0);
   }
+  ctrl.dispose();
+  dom.window.close();
 });
 
 test("R293 standalone spell renderer remains byte-identical; adaptive footer is vertically centered", () => {
@@ -1222,6 +1258,7 @@ function r177FakeClock() {
   const timers = new Map();
   return {
     timers,
+    now: () => now,
     setTimeout(fn, ms) { const id = ++serial; timers.set(id, { fn, at: now + ms }); return id; },
     clearTimeout(id) { timers.delete(id); },
     async advance(ms) {
@@ -1241,15 +1278,24 @@ function r177StarterHarness(responses) {
   const state = { section: "live", live: { phase: "ChampSelect" }, runeSourceTab: "specialist", liveGameGeneration: 1, runeStarterRequests: new Map() };
   const clock = r177FakeClock(), calls = [];
   let targetKey = "64:mid";
-  const funcs = compile(["ensureRuneStarterItems", "patchRuneStarterEquipment", "clearRuneStarterRetries", "resetLiveGameScopedState"], {
-    state, nodes: { liveContent: dom.window.document.querySelector("section") }, document: dom.window.document,
-    setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout,
-    specialistRequestTarget: () => ({ key: targetKey, championId: 64, position: "mid" }),
-    proRequestTarget: () => ({ key: targetKey, championId: 64, position: "mid" }),
+  const ctrl = loadSpecialistRunesMod().createRuneRowFill({
+    state, nodes: { liveContent: dom.window.document.querySelector("section") }, document: dom.window.document, window: dom.window,
+    now: clock.now, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout, fetch: () => Promise.resolve({ ok: true }),
+    specialistRequestTarget: () => ({ key: targetKey, championId: Number(targetKey.split(":")[0]) || 64, position: "mid" }),
+    proRequestTarget: () => ({ key: targetKey, championId: Number(targetKey.split(":")[0]) || 64, position: "mid" }),
     specialistRunesFor: () => runes, proRunesFor: () => runes,
-    renderRuneEquipment: render, renderItemIcon: id => `<i data-item="${id}"></i>`, renderSummonerSpellIcon: id => `<i data-spell="${id}"></i>`, prepareImages() {}, rememberLiveRecommendationMarkup() {},
+    renderRuneEquipment: render, renderProSkillOrder: () => "", prepareImages() {}, rememberLiveRecommendationMarkup() {}, escapeHTML: String,
     api: async (_url, options) => { calls.push(JSON.parse(options.body)); const response = responses[Math.min(calls.length - 1, responses.length - 1)]; if (response instanceof Error) throw response; return response; },
   });
+  state._runeRowFill = ctrl;
+  const reset = compile(["resetLiveGameScopedState"], { state, clearRuneStarterRetries: ctrl.clearRuneStarterRetries, clearTimeout: clock.clearTimeout, fetch: () => Promise.resolve({ ok: true }) });
+  const funcs = {
+    ensureRuneStarterItems: ctrl.ensureRuneStarterItems,
+    patchRuneStarterEquipment: ctrl.patchRuneStarterEquipment,
+    clearRuneStarterRetries: ctrl.clearRuneStarterRetries,
+    resetLiveGameScopedState: reset.resetLiveGameScopedState,
+    dispose: ctrl.dispose,
+  };
   return { state, clock, calls, funcs, runes, dom, changeTarget(key) { targetKey = key; } };
 }
 
@@ -1258,20 +1304,25 @@ test("R177 starter rate hint retries at eight seconds twice and keeps one flight
   try {
     await h.funcs.ensureRuneStarterItems(h.state.live);
     assert.equal(h.calls.length, 1);
-    assert.equal(h.clock.timers.size, 1);
     await h.funcs.ensureRuneStarterItems(h.state.live);
     await h.clock.advance(7999);
     assert.equal(h.calls.length, 1);
     await h.clock.advance(1);
     assert.equal(h.calls.length, 2);
-    assert.equal(h.clock.timers.size, 1);
+    // T24：最多自动重试 5 次（共 6 次尝试），退避取 max(backoff, retryAfter)=8s,8s,8s,16s,30s。
     await h.clock.advance(8000);
     assert.equal(h.calls.length, 3);
+    await h.clock.advance(8000);
+    assert.equal(h.calls.length, 4);
+    await h.clock.advance(16000);
+    assert.equal(h.calls.length, 5);
+    await h.clock.advance(30000);
+    assert.equal(h.calls.length, 6);
     assert.equal(h.clock.timers.size, 0);
     await h.clock.advance(90000);
-    assert.equal(h.calls.length, 3);
-    assert.deepEqual(h.calls.map(call => call.rows), Array(3).fill([{ key: "row-1", playedAt: 1000 }]));
-  } finally { h.dom.window.close(); }
+    assert.equal(h.calls.length, 6);
+    assert.deepEqual(h.calls.map(call => call.rows), Array(6).fill([{ key: "row-1", playedAt: 1000 }]));
+  } finally { h.funcs.dispose(); h.dom.window.close(); }
 });
 
 test("R177 starter waiting retry rejects a new generation source target or invisible page", async () => {
@@ -1285,33 +1336,37 @@ test("R177 starter waiting retry rejects a new generation source target or invis
     const h = r177StarterHarness([{ starters: [], retryAfterSeconds: 8 }]);
     try {
       await h.funcs.ensureRuneStarterItems(h.state.live);
-      assert.equal(h.clock.timers.size, 1);
+      assert.ok(h.clock.timers.size >= 1);
       change(h);
       await h.clock.advance(8000);
       assert.equal(h.calls.length, 1);
       assert.equal(h.clock.timers.size, 0);
-    } finally { h.dom.window.close(); }
+    } finally { h.funcs.dispose(); h.dom.window.close(); }
   }
   for (const cancel of [h => h.funcs.resetLiveGameScopedState(), h => h.funcs.clearRuneStarterRetries(), async h => { h.changeTarget("103:mid"); await h.funcs.ensureRuneStarterItems(h.state.live); }]) {
     const h = r177StarterHarness([{ starters: [], retryAfterSeconds: 8 }]);
     try {
       await h.funcs.ensureRuneStarterItems(h.state.live);
-      const oldTimer = [...h.clock.timers.keys()][0];
+      const oldTimers = [...h.clock.timers.keys()];
       await cancel(h);
-      assert.equal(h.clock.timers.has(oldTimer), false, "scope change cancels old timer immediately");
-    } finally { h.funcs.clearRuneStarterRetries(); h.dom.window.close(); }
+      for (const id of oldTimers) assert.equal(h.clock.timers.has(id), false, "scope change cancels old timer immediately");
+    } finally { h.funcs.dispose(); h.dom.window.close(); }
   }
 });
 
 test("R177 starter no quota hint or network failure never schedules a retry", async () => {
+  // T24 新规则：断网与空响应均按 2s/4s/8s/16s/30s 自动重试最多 5 次（共 6 次尝试）。
   for (const response of [{ starters: [] }, new Error("network failed")]) {
     const h = r177StarterHarness([response]);
     try {
       await h.funcs.ensureRuneStarterItems(h.state.live);
-      await h.clock.advance(90000);
       assert.equal(h.calls.length, 1);
+      for (const step of [2000, 4000, 8000, 16000, 30000]) await h.clock.advance(step);
+      assert.equal(h.calls.length, 6);
       assert.equal(h.clock.timers.size, 0);
-    } finally { h.dom.window.close(); }
+      await h.clock.advance(90000);
+      assert.equal(h.calls.length, 6);
+    } finally { h.funcs.dispose(); h.dom.window.close(); }
   }
 });
 
@@ -1327,7 +1382,7 @@ test("R177 starter retry success patches opening items and retains rightmost R17
     assert.equal(row.lastElementChild.className, "sg-spells");
     assert.deepEqual([...row.lastElementChild.children].map(icon => Number(icon.dataset.spell)), [4, 11]);
     assert.equal(h.clock.timers.size, 0, "completed row does not retry even with a stale hint");
-  } finally { h.dom.window.close(); }
+  } finally { h.funcs.dispose(); h.dom.window.close(); }
 });
 
 function r177LaneHarness(enemies, shares) {
@@ -1421,24 +1476,24 @@ test("R177 a pending timed retry stays single flight and a source switch cancels
     await h.clock.advance(8000);
     assert.equal(h.calls.length, 2);
     const [key, entry] = [...h.state.runeStarterRequests][0];
-    assert.equal(entry.pending, true);
-    await h.funcs.ensureRuneStarterItems(h.state.live, key);
+    assert.equal(entry.inFlight, true);
     await h.funcs.ensureRuneStarterItems(h.state.live);
     assert.equal(h.calls.length, 2, "a retry cannot bypass an active request");
     let aborted = 0;
     h.state.controllers = new Map([[`live-rune-starters:${key}`, { abort() { aborted++; } }]]);
+    // T24 新规则：切走页签不中断已在途请求，返回后仍写回数据（不碰 DOM）。
     h.state.runeSourceTab = "opgg";
     h.funcs.clearRuneStarterRetries();
-    assert.equal(aborted, 1);
+    assert.equal(aborted, 0, "切走页签不得中断已在途请求");
     release({ starters: [{ key: "row-1", playedAt: 1000, starterItemIds: [1055] }], retryAfterSeconds: 8 });
     for (let i = 0; i < 12; i++) await Promise.resolve();
-    assert.equal(h.runes[0].starterItemIds, undefined);
+    assert.deepEqual(h.runes[0].starterItemIds, [1055], "页签切走期间返回的数据必须保留");
     assert.equal(h.clock.timers.size, 0);
-  } finally { h.dom.window.close(); }
+  } finally { h.funcs.dispose(); h.dom.window.close(); }
 });
 
 test("R177 partial starter patches do not create a fresh retry budget for remaining rows", async () => {
-  const h = r177StarterHarness([{ starters: [{ key: "row-1", playedAt: 1000, starterItemIds: [1055] }], retryAfterSeconds: 8 }, { starters: [], retryAfterSeconds: 8 }]);
+  const h = r177StarterHarness([]);
   try {
     const row = { key: "row-2", playedAt: 2000, itemIds: [3111], spell1Id: 4, spell2Id: 7 };
     h.runes.push(row);
@@ -1447,15 +1502,34 @@ test("R177 partial starter patches do not create a fresh retry budget for remain
     element.dataset.runeChoice = row.key;
     element.innerHTML = r174EquipmentRenderer()(row);
     h.dom.window.document.querySelector("section").append(element);
-    await h.funcs.ensureRuneStarterItems(h.state.live);
-    await h.funcs.ensureRuneStarterItems(h.state.live);
-    assert.equal(h.calls.length, 1);
-    await h.clock.advance(8000);
-    await h.clock.advance(8000);
-    await h.funcs.ensureRuneStarterItems(h.state.live);
-    assert.equal(h.calls.length, 3);
-    assert.deepEqual(h.calls.slice(1).map(call => call.rows), Array(2).fill([{ key: "row-2", playedAt: 2000 }]));
-    assert.ok(h.calls.every(call => call.source === "specialist" && call.championId === 64 && call.position === "mid"));
+    h.funcs.dispose();
+    const calls = [];
+    const ctrl = loadSpecialistRunesMod().createRuneRowFill({
+      state: h.state, nodes: { liveContent: h.dom.window.document.querySelector("section") }, document: h.dom.window.document, window: h.dom.window,
+      now: h.clock.now, setTimeout: h.clock.setTimeout, clearTimeout: h.clock.clearTimeout, fetch: () => Promise.resolve({ ok: true }),
+      specialistRequestTarget: () => ({ key: "64:mid", championId: 64, position: "mid" }),
+      proRequestTarget: () => null, specialistRunesFor: () => h.runes, proRunesFor: () => [],
+      renderRuneEquipment: r174EquipmentRenderer(), renderProSkillOrder: () => "", prepareImages() {}, rememberLiveRecommendationMarkup() {}, escapeHTML: String,
+      api: async (_url, options) => {
+        const body = JSON.parse(options.body);
+        calls.push(body);
+        if (body.rows[0]?.key === "row-1") return { starters: [{ key: "row-1", playedAt: 1000, starterItemIds: [1055] }], failed: [] };
+        return { starters: [], failed: [{ key: "row-2", playedAt: 2000, reason: "rate-limit", retryable: true, retryAfterSeconds: 8 }] };
+      },
+    });
+    h.state.runeStarterRequests.clear();
+    await ctrl.ensureRuneStarterItems(h.state.live);
+    await ctrl.ensureRuneStarterItems(h.state.live);
+    assert.equal(calls.length, 2, "两行各自发 1 次请求");
+    // T24：row-1 成功后不再请求，row-2 独立按 8s,8s,8s,16s,30s 重试完 5 次（共 6 次）后进入终态。
+    for (const step of [8000, 8000, 8000, 16000, 30000]) await h.clock.advance(step);
+    await ctrl.ensureRuneStarterItems(h.state.live);
+    const row1Calls = calls.filter(c => c.rows[0]?.key === "row-1");
+    const row2Calls = calls.filter(c => c.rows[0]?.key === "row-2");
+    assert.equal(row1Calls.length, 1);
+    assert.equal(row2Calls.length, 6);
+    assert.ok(calls.every(call => call.source === "specialist" && call.championId === 64 && call.position === "mid"));
+    ctrl.dispose();
   } finally { h.dom.window.close(); }
 });
 

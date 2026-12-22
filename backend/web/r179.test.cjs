@@ -21,12 +21,18 @@ test('R179 enemy placeholder is champ-select only and keeps R193 live hidden ide
  assert.equal(live,baseline);assert.match(live,/隐藏玩家/);assert.match(live,/隐藏身份/);assert.doesNotMatch(live,/暂无玩家信息，进入游戏后显示/);
  h.state.live.phase='ChampSelect';assert.match(h.renderLivePlayer({...players[1],teamId:100},1,false,0,players),/隐藏身份/);
 });
+function loadSpecialistRunesMod(){
+ const ctx={window:{deepLegendsSections:{register(){}}},setTimeout,clearTimeout,Date,URLSearchParams,Map,Set,Number,String,Array,Object,Math,Promise,JSON,Error,RegExp};
+ vm.runInNewContext(fs.readFileSync(path.join(__dirname,'live-specialist-runes.js'),'utf8'),ctx);
+ return ctx.window.deepLegendsSpecialistRunes;
+}
 function runeHarness(){
+ const mod=loadSpecialistRunesMod();
  const state={section:'live',live:{phase:'ChampSelect',spell1Id:4,spell2Id:12},runeSourceTab:'specialist',liveGameGeneration:1,specialistRunes:new Map(),specialistRuneFlights:new Map(),specialistRuneFailures:new Map(),runeStarterRequests:new Map()};
  let calls=0,reply=[{key:'row',playedAt:1000,itemIds:[1001],starterItemIds:[1055],build:{skillOrder:['Q','W','E']}}],release;
- const deps={state,liveRecommendationTarget:d=>({championId:61,position:'mid',clientPosition:'mid',gameMode:'CLASSIC',mapId:11,tier:'all',spellKey:d.phase==='ChampSelect'?`${d.spell1Id}-${d.spell2Id}`:'none'}),liveRecommendationsFor:()=>null,recommendationQueueHasTopPlayers:()=>true,recordSpecialistRuneClientSkip:()=>{},specialistRuneFailure:()=>null,renderLive:()=>{},ensurePerks:()=>{},api:async()=>{calls++;if(release)await new Promise(resolve=>release=resolve);return structuredClone(reply);}};
- const functions=compile(['specialistPosition','specialistRequestTarget','ensureSpecialistRunes','specialistRuneFlightActive','retainRuneStarterItems','renderRuneEquipment'],{renderSummonerSpellIcon:()=>'',renderItemIcon:id=>`<img src="item-${id}">`,...deps});
- return {state,...functions,calls:()=>calls,setReply:r=>reply=r,deps};
+ const deps={state,retainRuneStarterItems:mod.retainRuneStarterItems,liveRecommendationTarget:d=>({championId:61,position:'mid',clientPosition:'mid',gameMode:'CLASSIC',mapId:11,tier:'all',spellKey:d.phase==='ChampSelect'?`${d.spell1Id}-${d.spell2Id}`:'none'}),liveRecommendationsFor:()=>null,recommendationQueueHasTopPlayers:()=>true,recordSpecialistRuneClientSkip:()=>{},specialistRuneFailure:()=>null,renderLive:()=>{},ensurePerks:()=>{},api:async()=>{calls++;if(release)await new Promise(resolve=>release=resolve);return structuredClone(reply);}};
+ const functions=compile(['specialistPosition','specialistRequestTarget','ensureSpecialistRunes','specialistRuneFlightActive','renderRuneEquipment'],{renderSummonerSpellIcon:()=>'',renderItemIcon:id=>`<img src="item-${id}">`,...deps});
+ return {state,mod,...functions,retainRuneStarterItems:mod.retainRuneStarterItems,calls:()=>calls,setReply:r=>reply=r,deps};
 }
 test('R179 specialist key survives four skill changes and phase; concurrent entries send one request',async()=>{
  const h=runeHarness();let resolve;h.deps.api=()=>{return new Promise(r=>resolve=r)};
@@ -43,12 +49,12 @@ test('R179 specialist refresh retains starter items and cached response renders 
  const h=runeHarness();await h.ensureSpecialistRunes(h.state.live);const row=h.state.specialistRunes.get('61:mid')[0];
  h.state.specialistRunes.delete('61:mid');h.setReply([{key:'row',playedAt:1000,itemIds:[1001]}]);
  // A cache update arriving while a refresh is in flight must be retained by the real writer.
- let done;const f=compile(['specialistPosition','specialistRequestTarget','ensureSpecialistRunes','specialistRuneFlightActive','retainRuneStarterItems'],{...h.deps,api:()=>new Promise(r=>done=r)});
+ let done;const f=compile(['specialistPosition','specialistRequestTarget','ensureSpecialistRunes','specialistRuneFlightActive'],{...h.deps,api:()=>new Promise(r=>done=r)});
  const pending=f.ensureSpecialistRunes(h.state.live);h.state.specialistRunes.set('61:mid',[row]);done([{key:'row',playedAt:1000,itemIds:[1001]}]);await pending;
  assert.deepEqual(h.state.specialistRunes.get('61:mid')[0].starterItemIds,[1055]);assert.match(h.renderRuneEquipment(row),/出门装.*item-1055.*最终装备.*item-1001/);
  const dom=new JSDOM('<div class="specialist-game-row" data-rune-choice="row"></div>');let requests=0;
- const g=compile(['ensureRuneStarterItems','clearRuneStarterRetries','runeStarterTargetActive'],{state:h.state,document:dom.window.document,nodes:{liveContent:dom.window.document.body},specialistRequestTarget:f.specialistRequestTarget,specialistRunesFor:()=>h.state.specialistRunes.get('61:mid'),proRequestTarget:()=>null,proRunesFor:()=>[],clearTimeout:()=>{},api:async()=>{requests++;return {starters:[]}},patchRuneStarterEquipment:()=>{},setTimeout:()=>0});
- await g.ensureRuneStarterItems(h.state.live);assert.equal(requests,0);delete h.state.specialistRunes.get('61:mid')[0].starterItemIds;await g.ensureRuneStarterItems(h.state.live);assert.equal(requests,1);dom.window.close();
+ const g=h.mod.createRuneRowFill({state:h.state,document:dom.window.document,window:dom.window,nodes:{liveContent:dom.window.document.body},specialistRequestTarget:f.specialistRequestTarget,specialistRunesFor:()=>h.state.specialistRunes.get('61:mid'),proRequestTarget:()=>null,proRunesFor:()=>[],clearTimeout:()=>{},api:async()=>{requests++;return {starters:[],failed:[]}},renderRuneEquipment:h.renderRuneEquipment,renderProSkillOrder:()=>'',prepareImages:()=>{},rememberLiveRecommendationMarkup:()=>{},escapeHTML:String,setTimeout:()=>0,fetch:()=>Promise.resolve({ok:true})});
+ await g.ensureRuneStarterItems(h.state.live);assert.equal(requests,0);delete h.state.specialistRunes.get('61:mid')[0].starterItemIds;await g.ensureRuneStarterItems(h.state.live);assert.equal(requests,1);g.dispose();dom.window.close();
 });
 function rosterMarkup(changed=-1,iteration=0){return `<section id="recommendation-panel-insight" class="recommendation-panel"><div class="live-teams"><section class="live-team"><header>team</header><div class="live-player-list">${Array.from({length:10},(_,i)=>`<article data-live-player-row="card:p${i}"><img src="hero-${i}"><span>${i===changed?'changed'+iteration:'same'}</span></article><div data-live-player-row="history:p${i}"><img src="history-${i}"></div>`).join('')}</div></section></div></section><section id="recommendation-panel-runes" class="recommendation-panel"><div class="specialist-game-row" data-rune-choice="r"><div class="sg-items"><img src="starter"></div></div></section>`;}
 test('R179 three minute roster polling preserves nine rows/images and skill changes retain rune DOM',()=>{
