@@ -717,6 +717,9 @@ func main() {
 	a.startMayhemRecognizerSupervisor(runtimeContext)
 	defer a.stopMayhemRecognizerSupervisor("server-exit")
 	defer a.stopSpellTimer("server-exit")
+	if a.riot != nil {
+		defer a.riot.closeSpecialistState()
+	}
 	a.goSafe("backend_runtime_metrics", func() {
 		defer close(a.runtimeMetricsDone)
 		a.runBackendRuntimeMetrics(runtimeContext, nil, nil)

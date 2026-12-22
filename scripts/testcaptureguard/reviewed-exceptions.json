@@ -1212,9 +1212,9 @@
   },
   {
     "file": "backend/r173_test.go",
-    "line": 173,
+    "line": 184,
     "target": "events",
-    "source_sha256": "face149b851451d0dd062fb15a97d60eecf3eaf4dd56b443584969b5f0743ad4",
+    "source_sha256": "24b107c8e47574b96361c06d4fcb702c67ebeb25b811afcb5ded01d0e59a7b1d",
     "comment": "r276-capture-safe: TestR173ProOpeningCacheAndRawShapePrivacy: this test calls supplement/openingDetails sequentially, not starterRows or background preparation; gameResource invokes its loader inline and fetch calls recordDetailsShape/diag before returning; events is inspected only after those calls"
   },
   {
@@ -1928,98 +1928,98 @@
     "file": "backend/r266_test.go",
     "line": 24,
     "target": "events",
-    "source_sha256": "4eb45b4c292e55c23165ac68b9fd11208830a7292bce24a426ffa92b22587b4f",
+    "source_sha256": "90e66b2ad09b3008b94bcddfbbfadd6e64d1a47c6bdd67fe80859cea75d52e39",
     "comment": "r276-capture-safe: r266Embedded: the fixture constructs its relay configuration synchronously before the caller starts requests"
   },
   {
     "file": "backend/r266_test.go",
     "line": 32,
     "target": "relay",
-    "source_sha256": "4eb45b4c292e55c23165ac68b9fd11208830a7292bce24a426ffa92b22587b4f",
+    "source_sha256": "90e66b2ad09b3008b94bcddfbbfadd6e64d1a47c6bdd67fe80859cea75d52e39",
     "comment": "r276-capture-safe: TestR266EmbeddedSourceAndBackgroundLocalAdmission: the audited fixture operations in this test invoke this callback serially and return before relay is asserted; this source-bound exception does not permit a concurrent fixture caller"
   },
   {
     "file": "backend/r266_test.go",
     "line": 37,
     "target": "direct",
-    "source_sha256": "4eb45b4c292e55c23165ac68b9fd11208830a7292bce24a426ffa92b22587b4f",
+    "source_sha256": "90e66b2ad09b3008b94bcddfbbfadd6e64d1a47c6bdd67fe80859cea75d52e39",
     "comment": "r276-capture-safe: TestR266EmbeddedSourceAndBackgroundLocalAdmission: the audited fixture operations in this test invoke this callback serially and return before direct is asserted; this source-bound exception does not permit a concurrent fixture caller"
   },
   {
     "file": "backend/r266_test.go",
     "line": 76,
     "target": "relay",
-    "source_sha256": "4eb45b4c292e55c23165ac68b9fd11208830a7292bce24a426ffa92b22587b4f",
+    "source_sha256": "90e66b2ad09b3008b94bcddfbbfadd6e64d1a47c6bdd67fe80859cea75d52e39",
     "comment": "r276-capture-safe: TestR266EmbeddedNetworkCircuitAndProbe: the audited fixture operations in this test invoke this callback serially and return before relay is asserted; this source-bound exception does not permit a concurrent fixture caller"
   },
   {
     "file": "backend/r266_test.go",
     "line": 78,
     "target": "direct",
-    "source_sha256": "4eb45b4c292e55c23165ac68b9fd11208830a7292bce24a426ffa92b22587b4f",
+    "source_sha256": "90e66b2ad09b3008b94bcddfbbfadd6e64d1a47c6bdd67fe80859cea75d52e39",
     "comment": "r276-capture-safe: TestR266EmbeddedNetworkCircuitAndProbe: the audited fixture operations in this test invoke this callback serially and return before direct is asserted; this source-bound exception does not permit a concurrent fixture caller"
   },
   {
     "file": "backend/r266_test.go",
-    "line": 113,
+    "line": 118,
     "target": "relay",
-    "source_sha256": "4eb45b4c292e55c23165ac68b9fd11208830a7292bce24a426ffa92b22587b4f",
+    "source_sha256": "90e66b2ad09b3008b94bcddfbbfadd6e64d1a47c6bdd67fe80859cea75d52e39",
     "comment": "r276-capture-safe: TestR266EmbeddedRejectedAndQuota: the audited fixture operations in this test invoke this callback serially and return before relay is asserted; this source-bound exception does not permit a concurrent fixture caller"
   },
   {
     "file": "backend/r266_test.go",
-    "line": 115,
+    "line": 120,
     "target": "direct",
-    "source_sha256": "4eb45b4c292e55c23165ac68b9fd11208830a7292bce24a426ffa92b22587b4f",
+    "source_sha256": "90e66b2ad09b3008b94bcddfbbfadd6e64d1a47c6bdd67fe80859cea75d52e39",
     "comment": "r276-capture-safe: TestR266EmbeddedRejectedAndQuota: the audited fixture operations in this test invoke this callback serially and return before direct is asserted; this source-bound exception does not permit a concurrent fixture caller"
   },
   {
     "file": "backend/r266_test.go",
-    "line": 153,
+    "line": 158,
     "target": "event",
-    "source_sha256": "4eb45b4c292e55c23165ac68b9fd11208830a7292bce24a426ffa92b22587b4f",
+    "source_sha256": "90e66b2ad09b3008b94bcddfbbfadd6e64d1a47c6bdd67fe80859cea75d52e39",
     "comment": "r276-capture-safe: TestR266RelayAttemptTimeoutIsDiagnosed: the audited fixture operations in this test invoke this callback serially and return before event is asserted; this source-bound exception does not permit a concurrent fixture caller"
   },
   {
     "file": "backend/r266_test.go",
-    "line": 173,
+    "line": 178,
     "target": "relay",
-    "source_sha256": "4eb45b4c292e55c23165ac68b9fd11208830a7292bce24a426ffa92b22587b4f",
+    "source_sha256": "90e66b2ad09b3008b94bcddfbbfadd6e64d1a47c6bdd67fe80859cea75d52e39",
     "comment": "r276-capture-safe: TestR266EmbeddedFallbackIsOneAdditionalRequest: the audited fixture operations in this test invoke this callback serially and return before relay is asserted; this source-bound exception does not permit a concurrent fixture caller"
   },
   {
     "file": "backend/r266_test.go",
-    "line": 175,
+    "line": 180,
     "target": "direct",
-    "source_sha256": "4eb45b4c292e55c23165ac68b9fd11208830a7292bce24a426ffa92b22587b4f",
+    "source_sha256": "90e66b2ad09b3008b94bcddfbbfadd6e64d1a47c6bdd67fe80859cea75d52e39",
     "comment": "r276-capture-safe: TestR266EmbeddedFallbackIsOneAdditionalRequest: the audited fixture operations in this test invoke this callback serially and return before direct is asserted; this source-bound exception does not permit a concurrent fixture caller"
   },
   {
     "file": "backend/r266_test.go",
-    "line": 269,
+    "line": 274,
     "target": "events",
-    "source_sha256": "4eb45b4c292e55c23165ac68b9fd11208830a7292bce24a426ffa92b22587b4f",
+    "source_sha256": "90e66b2ad09b3008b94bcddfbbfadd6e64d1a47c6bdd67fe80859cea75d52e39",
     "comment": "r276-capture-safe: TestR266PartialSummaryAndBoundedScoreDiagnostics: the audited fixture operations in this test invoke this callback serially and return before events is asserted; this source-bound exception does not permit a concurrent fixture caller"
   },
   {
     "file": "backend/r266_test.go",
-    "line": 270,
+    "line": 275,
     "target": "events",
-    "source_sha256": "4eb45b4c292e55c23165ac68b9fd11208830a7292bce24a426ffa92b22587b4f",
+    "source_sha256": "90e66b2ad09b3008b94bcddfbbfadd6e64d1a47c6bdd67fe80859cea75d52e39",
     "comment": "r276-capture-safe: TestR266PartialSummaryAndBoundedScoreDiagnostics: the audited fixture operations in this test invoke this callback serially and return before events is asserted; this source-bound exception does not permit a concurrent fixture caller"
   },
   {
     "file": "backend/r266_test.go",
-    "line": 333,
+    "line": 338,
     "target": "event",
-    "source_sha256": "4eb45b4c292e55c23165ac68b9fd11208830a7292bce24a426ffa92b22587b4f",
+    "source_sha256": "90e66b2ad09b3008b94bcddfbbfadd6e64d1a47c6bdd67fe80859cea75d52e39",
     "comment": "r276-capture-safe: TestR266CompactRequestAndSpecialEventSizes: the audited fixture operations in this test invoke this callback serially and return before event is asserted; this source-bound exception does not permit a concurrent fixture caller"
   },
   {
     "file": "backend/r266_test.go",
-    "line": 442,
+    "line": 447,
     "target": "calls",
-    "source_sha256": "4eb45b4c292e55c23165ac68b9fd11208830a7292bce24a426ffa92b22587b4f",
+    "source_sha256": "90e66b2ad09b3008b94bcddfbbfadd6e64d1a47c6bdd67fe80859cea75d52e39",
     "comment": "r276-capture-safe: TestR266IDsTimeoutHasBoundedRetry: the audited fixture operations in this test invoke this callback serially and return before calls is asserted; this source-bound exception does not permit a concurrent fixture caller"
   },
   {

@@ -106,6 +106,11 @@ func TestR266EmbeddedRejectedAndQuota(t *testing.T) {
 	for _, status := range []int{401, 403, 429, 200} {
 		t.Run(http.StatusText(status), func(t *testing.T) {
 			s, p, events := r266Embedded(t)
+			if status == 429 {
+				for _, d := range []time.Duration{300 * time.Millisecond, 400 * time.Millisecond, 500 * time.Millisecond} {
+					riotRelays.recordTTFB(d)
+				}
+			}
 			direct, relay := 0, 0
 			p.champions.client = &http.Client{Transport: r196RoundTrip(func(r *http.Request) (*http.Response, error) {
 				code := 200

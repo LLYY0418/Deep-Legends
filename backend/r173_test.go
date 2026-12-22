@@ -76,11 +76,11 @@ func TestR173SpecialistListNeverWaitsForStarterTimeline(t *testing.T) {
 	p.champions.championMeta = map[int]championMetadata{64: {ID: 64, Key: "LeeSin", Slug: "lee-sin", NameZH: "盲僧"}}
 	store := trackTestStore(t, &localStore{root: t.TempDir()})
 	p.champions.cache = newChampionDataCache(store)
-	var budget atomic.Int64
+	var scanBudget atomic.Int64
 	p.champions.diag = func(event map[string]any) {
-		if event["event"] == "specialist_runes_done" {
-			if used, ok := event["budget_used"].(int); ok {
-				budget.Store(int64(used))
+		if event["event"] == "specialist_quota_summary" {
+			if used, ok := event["requests_used"].(int64); ok {
+				scanBudget.Store(used)
 			}
 		}
 	}
@@ -108,7 +108,11 @@ func TestR173SpecialistListNeverWaitsForStarterTimeline(t *testing.T) {
 	}) {
 		t.Fatal("timeline not requested during scan")
 	}
-	// 放行时间线后，complete=1 返回带出门装的完整行，且 rune-starters 命中缓存不重复请求上游。
+	// 同一对局时间线最多请求一次。
+	if timelineCalls.Load() != 1 {
+		t.Fatalf("duplicate opening timeline request: %d", timelineCalls.Load())
+	}
+	// 放行时间线后，complete=1 返回带出门装的完整行，且 rune-starters 命中缓存不重复请求上游、不额外占用扫描预算。
 	releaseTimeline()
 	recDone := httptest.NewRecorder()
 	a.handleGameplaySpecialistRunes(recDone, httptest.NewRequest("GET", "/api/gameplay/specialist-runes?championId=64&position=mid&progressive=1&complete=1", nil))
@@ -121,10 +125,17 @@ func TestR173SpecialistListNeverWaitsForStarterTimeline(t *testing.T) {
 	if err := json.Unmarshal(recDone.Body.Bytes(), &doneResp); err != nil || len(doneResp.Runes) != 1 {
 		t.Fatalf("missing rune fixture: %s", recDone.Body.String())
 	}
+	originalBudget := scanBudget.Load()
+	if specialistRuneRequestBudget != 36 || originalBudget <= 0 {
+		t.Fatalf("unexpected scan budget=%d const=%d", originalBudget, specialistRuneRequestBudget)
+	}
 	rows := doneResp.Runes
 	body, _ := json.Marshal(runeStarterRequest{Source: "specialist", ChampionID: 64, Position: "mid", Rows: []runeStarterRowRequest{{rows[0].Key, rows[0].PlayedAt}}})
 	rec := httptest.NewRecorder()
 	a.handleGameplayRuneStarters(rec, httptest.NewRequest("POST", "/api/gameplay/rune-starters", strings.NewReader(string(body))))
+	if scanBudget.Load() != originalBudget {
+		t.Fatalf("opening consumed specialist scan budget: %d -> %d", originalBudget, scanBudget.Load())
+	}
 	done := make(chan struct{})
 	close(done)
 	if !r287WaitSelect(t, "backend/r173_test.go:140 wait", 2*time.Second, func(r287Deadline <-chan time.Time) bool {
