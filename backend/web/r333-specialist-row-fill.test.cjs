@@ -741,3 +741,303 @@ test("R333 场景⑬：对局代次变化时清空状态、取消在途并丢弃
     h2.cleanup();
   }
 });
+
+test("R333 返工①：3 槽被旧英雄/旧来源占满时切英雄或切职业选手，新视图立即发请求并全部补齐", async () => {
+  // 1A：切英雄
+  const heroARunes = makeRows(3, "heroA");
+  const heroBRunes = makeRows(3, "heroB");
+  const resolvers = new Map();
+  const h = createRowFillHarness({
+    runes: heroARunes,
+    visibleCount: 3,
+    target: { key: "64:mid", championId: 64, position: "mid" },
+    apiHandler: (payload) => {
+      const key = payload.rows[0].key;
+      return new Promise((resolve) => resolvers.set(key, resolve));
+    },
+  });
+  try {
+    void h.ctrl.ensureRuneStarterItems(h.state.live);
+    await h.clock.flush();
+    assert.equal(h.apiCalls.length, 3, "旧英雄占满 3 个槽位");
+
+    // 切到英雄 B（同对局代次）
+    h.setTarget({ key: "103:mid", championId: 103, position: "mid" });
+    h.setRunes(heroBRunes);
+    h.mountRows(heroBRunes);
+    void h.ctrl.ensureRuneStarterItems(h.state.live);
+    await h.clock.flush();
+    const heroBCalls = h.apiCalls.filter((c) => c.payload.championId === 103);
+    assert.equal(heroBCalls.length, 3, "切到新英雄后应立即发出 3 个请求，不被旧英雄占槽拖住");
+
+    // 释放英雄 B 响应
+    for (const row of heroBRunes) {
+      resolvers.get(row.key)({ starters: [{ key: row.key, playedAt: row.playedAt, starterItemIds: [1056], skillOrder: ["Q", "W"] }], failed: [] });
+    }
+    await h.clock.flush();
+    for (const row of heroBRunes) assert.deepEqual(row.starterItemIds, [1056]);
+  } finally {
+    h.cleanup();
+  }
+
+  // 1B：切到「职业选手」且全局 6 槽被占满后再释放时，finally 仍重新调度当前激活视图
+  const specRunes = makeRows(3, "spec");
+  const proRunes = makeRows(3, "pro");
+  const resolvers2 = new Map();
+  const h2 = createRowFillHarness({
+    runes: specRunes,
+    visibleCount: 3,
+    source: "specialist",
+    target: { key: "64:mid", championId: 64, position: "mid" },
+    apiHandler: (payload) => {
+      const key = payload.rows[0].key;
+      return new Promise((resolve) => resolvers2.set(key, resolve));
+    },
+  });
+  try {
+    void h2.ctrl.ensureRuneStarterItems(h2.state.live);
+    await h2.clock.flush();
+    assert.equal(h2.apiCalls.length, 3);
+
+    // 切到职业选手页签
+    h2.state.runeSourceTab = "pro";
+    h2.state.proRunes.set("64:mid", { pros: proRunes });
+    h2.setRunes(proRunes);
+    h2.mountRows(proRunes);
+    void h2.ctrl.ensureRuneStarterItems(h2.state.live);
+    await h2.clock.flush();
+    const proCalls = h2.apiCalls.filter((c) => c.payload.source === "pro");
+    assert.equal(proCalls.length, 3, "切到职业选手后应立即发出 3 个请求");
+    for (const row of proRunes) {
+      resolvers2.get(row.key)({ starters: [{ key: row.key, playedAt: row.playedAt, starterItemIds: [1055] }], failed: [] });
+    }
+    await h2.clock.flush();
+    for (const row of proRunes) assert.deepEqual(row.starterItemIds, [1055]);
+  } finally {
+    h2.cleanup();
+  }
+});
+
+test("R333 返工②：InProgress 离开对局页再切回（走真实 activateSection），重建定时器并补齐", async () => {
+  const runes = makeRows(1);
+  let calls = 0;
+  const h = createRowFillHarness({
+    runes,
+    visibleCount: 1,
+    apiHandler: async (payload) => {
+      calls += 1;
+      const r = payload.rows[0];
+      if (calls === 1) {
+        return { starters: [], failed: [{ key: r.key, playedAt: r.playedAt, reason: "upstream", retryable: true, retryAfterSeconds: 0 }] };
+      }
+      return { starters: [{ key: r.key, playedAt: r.playedAt, starterItemIds: [1055], skillOrder: ["Q", "E"] }], failed: [] };
+    },
+  });
+  try {
+    h.state.live = { phase: "InProgress", available: true };
+    h.state.beacon = { phase: "InProgress" };
+    const { activateSection } = compileFromSource(gameplaySource, ["activateSection"], {
+      state: h.state,
+      clearRuneStarterRetries: h.ctrl.clearRuneStarterRetries,
+      ensureRuneStarterItems: h.ctrl.ensureRuneStarterItems,
+      clearTimeout: h.clock.clearTimeout,
+      setPlayerGroupMenu: () => {},
+      closeOverlay: () => {},
+      renderBeacon: () => {},
+      connected: () => true,
+      renderLive: () => {}, // 模拟标记相同直接 return，不重绑
+      liveSnapshotComplete: () => true,
+      loadLive: () => {},
+      ensureLiveRecommendations: () => {},
+      scheduleLiveRefresh: () => {},
+      overviewGroupForSection: () => "cn",
+      activeTab: () => null,
+      renderOverview: () => {},
+    });
+
+    // 首次失败进入 2s 退避与 1500ms 占位
+    await h.ctrl.ensureRuneStarterItems(h.state.live);
+    assert.equal(calls, 1);
+
+    // 切去总览页（清除所有定时器）
+    activateSection("overview");
+    assert.equal(h.clock.timers.size, 0, "离开对局页应清除定时器");
+
+    // 推进 1600ms（已超过 1500ms 揭示窗口）后切回对局页
+    await h.clock.advance(1600);
+    activateSection("live");
+    await h.clock.flush();
+    assert.equal(calls, 2, "切回对局页后应立即恢复调度并补齐");
+    assert.deepEqual(runes[0].starterItemIds, [1055]);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("R333 返工③：manualRetryRow 遵守 3 并发上限并排在队首，真正发出后清标记", async () => {
+  const runes = makeRows(5);
+  const resolvers = new Map();
+  let inFlight = 0;
+  let maxInFlight = 0;
+  let failRow0 = true;
+  const order = [];
+  const h = createRowFillHarness({
+    runes,
+    visibleCount: 5,
+    apiHandler: (payload) => {
+      const r = payload.rows[0];
+      order.push(r.key);
+      if (r.key === "spec-0" && failRow0) {
+        return Promise.resolve({ starters: [], failed: [{ key: r.key, playedAt: r.playedAt, reason: "forbidden", retryable: false, retryAfterSeconds: 0 }] });
+      }
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      return new Promise((resolve) => {
+        resolvers.set(`${r.key}:${order.length}`, (val) => {
+          inFlight -= 1;
+          resolve(val);
+        });
+      });
+    },
+  });
+  try {
+    // 启动：spec-0 立刻进入终态，spec-1/2/3 占满 3 个并发槽，spec-4 排队
+    void h.ctrl.ensureRuneStarterItems(h.state.live);
+    await h.clock.flush();
+    assert.equal(inFlight, 3, "应有 3 个在途请求");
+    assert.equal(maxInFlight, 3);
+
+    // 点击 spec-0 重试按钮：不得超过 3 并发
+    failRow0 = false;
+    const retryBtn = h.liveContent.querySelector('[data-rune-choice="spec-0"] [data-retry-rune-row]');
+    assert.ok(retryBtn);
+    retryBtn.click();
+    await h.clock.flush();
+    assert.equal(maxInFlight, 3, "手动重试不得突破 3 并发上限");
+
+    // 释放 1 个槽位：下一个发出的必须是手动重试的 spec-0（优先于排队的 spec-4）
+    const firstKey = [...resolvers.keys()][0];
+    resolvers.get(firstKey)({ starters: [{ key: "spec-1", playedAt: runes[1].playedAt, starterItemIds: [1055], skillOrder: ["Q"] }], failed: [] });
+    await h.clock.flush();
+    assert.equal(order.at(-1), "spec-0", "手动重试行应排在队首优先发出");
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("R333 返工④：非可见行入队不计 firstSeenAt，首次切到第 2 位选手仍享有 1500ms 整行等待", async () => {
+  const runes = makeRows(6);
+  const resolvers = new Map();
+  const h = createRowFillHarness({
+    runes,
+    visibleCount: 3, // 仅选手 1 的 0,1,2 可见
+    apiHandler: (payload) => {
+      const key = payload.rows[0].key;
+      return new Promise((resolve) => resolvers.set(key, resolve));
+    },
+  });
+  try {
+    void h.ctrl.ensureRuneStarterItems(h.state.live);
+    // 等待 2000ms（超过 1500ms）后再首次切到选手 2（行 3,4,5）
+    await h.clock.advance(2000);
+    h.mountRows(runes.slice(3, 6));
+    const row3 = h.liveContent.querySelector('[data-rune-choice="spec-3"]');
+    assert.equal(row3.querySelector(".sg-fill-placeholder")?.textContent, "装备与加点加载中", "首次切到第 2 位选手应从此刻开始 1500ms 整行等待");
+
+    // 1000ms 后仍在等待窗口内
+    await h.clock.advance(1000);
+    assert.ok(row3.querySelector(".sg-fill-placeholder"));
+    // 再过 500ms（累计 1500ms）才切到「加载中」
+    void h.ctrl.ensureRuneStarterItems(h.state.live);
+    await h.clock.advance(500);
+    assert.equal(row3.querySelector(".sg-fill-status")?.textContent, "加载中");
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("R333 返工⑤：局部补全同步 _livePanelMarkup 与 _liveMarkup，后续无变化 updateLivePanels 不重建行节点", async () => {
+  const runes = makeRows(1);
+  const h = createRowFillHarness({
+    runes,
+    visibleCount: 1,
+    apiHandler: async (payload) => {
+      const r = payload.rows[0];
+      return { starters: [{ key: r.key, playedAt: r.playedAt, starterItemIds: [1055], skillOrder: ["Q", "W"] }], failed: [] };
+    },
+  });
+  try {
+    // 构造带 data-live-body 与 #recommendation-panel-runes 的真实面板壳
+    const buildMarkup = () => {
+      const footer = h.ctrl.renderSpecialistRowFooter(runes[0], "specialist", "64:mid");
+      return `<div class="recommendation-area"><section id="recommendation-panel-runes" class="recommendation-panel"><div class="specialist-game-row" role="radio" aria-checked="false" tabindex="0" data-rune-choice="spec-0"><div class="specialist-game-runes${footer.hasSkills ? " has-skills" : ""}"><div class="unified-rune-board"></div>${footer.html}</div></div></section></div>`;
+    };
+    h.liveContent.innerHTML = `<div data-live-body>${buildMarkup()}</div>`;
+    const liveFns = compileFromSource(gameplaySource, ["liveBodyChrome", "stampLiveRows", "preserveLiveImages", "patchLiveRosterPanel", "updateLivePanels"], {
+      document: h.doc,
+      nodes: { liveContent: h.liveContent },
+      captureLiveScroll: () => [],
+      restoreLiveScroll: () => {},
+      bindLivePanelScope: () => {},
+      applyRenderedMetricStyles: () => {},
+      prepareImages: () => {},
+      recordLiveRenderRebuild: () => {},
+    });
+    liveFns.stampLiveRows(h.liveContent);
+    const rowBefore = h.liveContent.querySelector('[data-rune-choice="spec-0"]');
+
+    // 执行局部补全
+    await h.ctrl.ensureRuneStarterItems(h.state.live);
+    await h.clock.flush();
+    assert.ok(rowBefore.querySelector(".sg-starters"));
+
+    // 触发一次无内容变化的 updateLivePanels：行节点必须是同一个 DOM 对象
+    liveFns.updateLivePanels(buildMarkup());
+    const rowAfter = h.liveContent.querySelector('[data-rune-choice="spec-0"]');
+    assert.equal(rowAfter, rowBefore, "局部补全后 updateLivePanels 不应重建行节点");
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("R333 返工⑥：同代次在途时换英雄，原英雄响应写回其缓存且不串写新英雄，换回直接可用", async () => {
+  const heroARunes = makeRows(1, "heroA");
+  const heroBRunes = makeRows(1, "heroB");
+  let releaseA;
+  const h = createRowFillHarness({
+    runes: heroARunes,
+    visibleCount: 1,
+    target: { key: "64:mid", championId: 64, position: "mid" },
+    apiHandler: (payload) => {
+      if (payload.championId === 64) return new Promise((resolve) => { releaseA = resolve; });
+      return new Promise(() => {});
+    },
+  });
+  try {
+    void h.ctrl.ensureRuneStarterItems(h.state.live);
+    await h.clock.flush();
+    assert.equal(h.apiCalls.length, 1);
+
+    // 切换到英雄 B
+    h.setTarget({ key: "103:mid", championId: 103, position: "mid" });
+    h.state.specialistRunes.set("103:mid", heroBRunes);
+    h.setRunes(heroBRunes);
+    h.mountRows(heroBRunes);
+
+    // 英雄 A 的在途响应到达：应写回 heroARunes 缓存，绝不污染 heroBRunes
+    releaseA({ starters: [{ key: "heroA-0", playedAt: heroARunes[0].playedAt, starterItemIds: [1055], skillOrder: ["Q", "W"] }], failed: [] });
+    await h.clock.flush();
+    assert.deepEqual(heroARunes[0].starterItemIds, [1055], "同代次原英雄响应应写回其自身缓存");
+    assert.equal(heroBRunes[0].starterItemIds, undefined, "不得污染新英雄");
+
+    // 换回英雄 A：数据已齐，不再重复发请求
+    const callsBeforeBack = h.apiCalls.length;
+    h.setTarget({ key: "64:mid", championId: 64, position: "mid" });
+    h.setRunes(heroARunes);
+    h.mountRows(heroARunes);
+    await h.ctrl.ensureRuneStarterItems(h.state.live);
+    assert.equal(h.apiCalls.length, callsBeforeBack, "换回原英雄后数据已就绪，无需重复请求");
+  } finally {
+    h.cleanup();
+  }
+});

@@ -530,7 +530,7 @@
       if (connected()) {
         renderLive("navigation");
         if (!liveSnapshotComplete(state.live) || state.live?.phase !== state.beacon.phase || state.beacon.phase === "ChampSelect") loadLive();
-        else { ensureLiveRecommendations(state.live); scheduleLiveRefresh(); }
+        else { ensureLiveRecommendations(state.live); scheduleLiveRefresh(); if (state.live?.available) void ensureRuneStarterItems(state.live); }
       }
       else renderLive("navigation");
     }
@@ -6786,7 +6786,7 @@
     return (state._runeRowFill = mod.createRuneRowFill({
       state, nodes, api, specialistRequestTarget, specialistRunesFor, proRequestTarget, proRunesFor,
       renderRuneEquipment, renderProSkillOrder, prepareImages, rememberLiveRecommendationMarkup,
-      escapeHTML, document: typeof document !== "undefined" ? document : null, window: typeof window !== "undefined" ? window : null,
+      renderRecommendationArea, escapeHTML, document: typeof document !== "undefined" ? document : null, window: typeof window !== "undefined" ? window : null,
     }));
   }
 
