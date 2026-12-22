@@ -147,3 +147,51 @@ func TestLegacyLoginTaskCleanupDeletesWhenPresentAndSkipsWhenAbsent(t *testing.T
 		t.Fatal("expected no task calls when SID lookup fails")
 	}
 }
+
+func TestLegacyLoginCleanupNeverDeletesSpellInputTaskOrSession(t *testing.T) {
+	const test_sid = "S-1-5-21-100-200-300-1001"
+	const new_spell_task = "DeepLegendsSpellInputHelper-" + test_sid
+
+	// 护栏 1：旧任务清理前缀绝不命中新的召唤师技能计时助手任务名。
+	var mu sync.Mutex
+	var queried []string
+	var deleted []string
+	cleanup_legacy_login_task_with(
+		func() (string, error) { return test_sid, nil },
+		func(task_name string) bool {
+			mu.Lock()
+			queried = append(queried, task_name)
+			mu.Unlock()
+			return task_name == new_spell_task
+		},
+		func(task_name string) error {
+			mu.Lock()
+			deleted = append(deleted, task_name)
+			mu.Unlock()
+			return nil
+		},
+	)
+	for _, name := range queried {
+		if name == new_spell_task {
+			t.Fatalf("legacy cleanup must never query new spell input task: %s", name)
+		}
+	}
+	if len(deleted) != 0 {
+		t.Fatalf("legacy cleanup must never delete new spell input task, deleted=%v", deleted)
+	}
+
+	// 护栏 2：旧文件清理绝不删除新的 spell-input-helper-session.json。
+	local_app_data := t.TempDir()
+	session_dir := filepath.Join(local_app_data, legacy_login_session_dir)
+	if err := os.MkdirAll(session_dir, 0o700); err != nil {
+		t.Fatalf("mkdir session dir: %v", err)
+	}
+	new_session := filepath.Join(session_dir, "spell-input-helper-session.json")
+	if err := os.WriteFile(new_session, []byte(`{"v":1}`), 0o600); err != nil {
+		t.Fatalf("write new session: %v", err)
+	}
+	cleanup_legacy_login_files("", local_app_data)
+	if _, err := os.Lstat(new_session); err != nil {
+		t.Fatalf("legacy cleanup must not delete new spell input session file: %v", err)
+	}
+}
