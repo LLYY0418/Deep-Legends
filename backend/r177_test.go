@@ -115,14 +115,14 @@ func TestR177StarterFullQuotaHasRetryWithoutFailureCooldown(t *testing.T) {
 		}
 		var retry int
 		_ = json.Unmarshal(response["retryAfterSeconds"], &retry)
-		if retry != 60 || calls.Load() != 0 {
+		if retry != 120 || calls.Load() != 0 {
 			t.Fatalf("retry=%d calls=%d response=%s", retry, calls.Load(), response)
 		}
 		if len(a.riot.starterFailures) != 0 {
 			t.Fatal("rate limit entered match failure cooldown", a.riot.starterFailures)
 		}
 		events := r175Events(t, a, "rune_starter_batch")
-		if len(events) != 1 || events[0]["rows_requested"] != float64(2) || events[0]["success"] != float64(0) || events[0]["rate_limit"] != float64(2) || events[0]["other_failed"] != float64(0) || events[0]["retry_after_s"] != float64(60) {
+		if len(events) != 1 || events[0]["rows_requested"] != float64(2) || events[0]["success"] != float64(0) || events[0]["rate_limit"] != float64(2) || events[0]["other_failed"] != float64(0) || events[0]["retry_after_s"] != float64(120) {
 			t.Fatal("batch counts", events)
 		}
 	})
@@ -169,7 +169,7 @@ func TestR177StarterBatchMixedCountsAndPrivacy(t *testing.T) {
 		t.Fatal(events)
 	}
 	event := events[0]
-	for key, want := range map[string]float64{"rows_requested": 3, "success": 1, "rate_limit": 1, "other_failed": 1, "retry_after_s": 60, "queue_wait_ms": 0} {
+	for key, want := range map[string]float64{"rows_requested": 3, "success": 1, "rate_limit": 1, "other_failed": 1, "retry_after_s": 120, "queue_wait_ms": 0} {
 		if event[key] != want {
 			t.Fatalf("%s: %v", key, event)
 		}
@@ -295,7 +295,7 @@ func TestR177StarterUpstream429IsNotMatchFailure(t *testing.T) {
 	response := r177StarterRequest(t, a, 1)
 	var retry int
 	_ = json.Unmarshal(response["retryAfterSeconds"], &retry)
-	if retry != 60 || len(a.riot.starterFailures) != 0 {
+	if retry != 80 || len(a.riot.starterFailures) != 0 {
 		t.Fatal("upstream throttle cached as match failure", response, a.riot.starterFailures)
 	}
 }

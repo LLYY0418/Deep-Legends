@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"sort"
@@ -64,7 +65,7 @@ func (p *riotProvider) tryRiotQuotaOverflow(ctx context.Context) bool {
 		}
 	}
 	p.limitMu.Unlock()
-	if until.IsZero() || !riotRelayRecentlyHealthy() {
+	if until.IsZero() || !riotRelayRecentlyHealthy() || !riotRelayMedianFastEnough() {
 		return false
 	}
 	p.limitMu.Lock()
@@ -96,6 +97,35 @@ func riotRelayRecentlyHealthy() bool {
 	}
 	origins := configuredRiotRelays()
 	return s.config == strings.Join(origins, "\n") && len(origins) > 0
+}
+
+// 仅当中转近期已有足够样本（>=3）且中位 TTFB 严格低于 1.5 秒时，才允许额度溢出改走中转。
+func riotRelayMedianFastEnough() bool {
+	const (
+		minSamples    = 3
+		maxMedianCost = 1500 * time.Millisecond
+	)
+	riotRelays.mu.Lock()
+	defer riotRelays.mu.Unlock()
+	var samples []float64
+	if entry := riotRelays.entrySummaries["A"]; entry != nil && len(entry.TTFBMillis) >= minSamples {
+		samples = entry.TTFBMillis
+	} else {
+		for label, entry := range riotRelays.entrySummaries {
+			if label == "direct" || entry == nil || len(entry.TTFBMillis) < minSamples {
+				continue
+			}
+			samples = entry.TTFBMillis
+			break
+		}
+	}
+	if len(samples) < minSamples {
+		return false
+	}
+	recent := append([]float64(nil), samples[max(0, len(samples)-20):]...)
+	sort.Float64s(recent)
+	median := time.Duration(recent[len(recent)/2] * float64(time.Millisecond))
+	return median < maxMedianCost
 }
 
 type riotForegroundState struct {
@@ -315,6 +345,9 @@ func (p *riotProvider) getLimited(ctx context.Context, host, path string, query 
 			s.mu.Lock()
 			s.routeUntil = time.Now().Add(time.Duration(status.retryAfter) * time.Second)
 			s.mu.Unlock()
+			if !riotRelayRecentlyHealthy() || !riotRelayMedianFastEnough() {
+				return fmt.Errorf("%w: %w", errThrottled, status)
+			}
 			p.routeRecord(map[string]any{"event": "riot_quota_guard", "priority": riotPriority(ctx), "action": "relay", "window_s": status.retryAfter})
 			return p.relayFallback(ctx, host, path, query, out, max)
 		}

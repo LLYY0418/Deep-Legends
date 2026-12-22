@@ -118,6 +118,118 @@ var errThrottled = errors.New("riot: throttled")
 
 type riotQueueDeadlineKey struct{}
 
+// 允许调用方指定账号 puuid 缓存 TTL（例如绝活哥存盘 7 天）。
+type riotAccountTTLKey struct{}
+
+// 用于统计单次绝活哥会话实际发出的上游 Riot 请求次数（命中缓存不计入）。
+type specialistQuotaCounterKey struct{}
+type specialistQuotaCounter struct {
+	requests atomic.Int64
+}
+
+func withSpecialistQuotaCounter(ctx context.Context, counter *specialistQuotaCounter) context.Context {
+	if counter == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, specialistQuotaCounterKey{}, counter)
+}
+
+func specialistQuotaCounterFromContext(ctx context.Context) *specialistQuotaCounter {
+	counter, _ := ctx.Value(specialistQuotaCounterKey{}).(*specialistQuotaCounter)
+	return counter
+}
+
+func withRiotAccountTTL(ctx context.Context, ttl time.Duration) context.Context {
+	if ttl <= 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, riotAccountTTLKey{}, ttl)
+}
+
+func riotAccountTTLFromContext(ctx context.Context) time.Duration {
+	if ttl, ok := ctx.Value(riotAccountTTLKey{}).(time.Duration); ok && ttl > 0 {
+		return ttl
+	}
+	return 24 * time.Hour
+}
+
+type riotQuotaSnapshot struct {
+	used      int
+	limit     int
+	remaining int
+	resetAt   time.Time
+}
+
+// riotAppQuotaSnapshot 返回指定 host 在长窗口（>=60s，通常 120s）下的已用/上限/剩余额度与恢复时刻。
+func (p *riotProvider) riotAppQuotaSnapshot(host string, now time.Time) riotQuotaSnapshot {
+	if p == nil {
+		return riotQuotaSnapshot{limit: 100, remaining: 100}
+	}
+	p.limitMu.Lock()
+	defer p.limitMu.Unlock()
+	if now.IsZero() {
+		now = p.riotRateNow()
+	}
+	if hr := p.rateHosts[host]; hr != nil {
+		var chosen *riotRateWindow
+		var chosenPeriod time.Duration
+		for period, w := range hr.app.windows {
+			if period >= time.Minute && period > chosenPeriod {
+				chosenPeriod = period
+				chosen = w
+			}
+		}
+		if chosen == nil {
+			for period, w := range hr.app.windows {
+				if period > time.Second && period > chosenPeriod {
+					chosenPeriod = period
+					chosen = w
+				}
+			}
+		}
+		if chosen == nil {
+			for period, w := range hr.app.windows {
+				if period > chosenPeriod {
+					chosenPeriod = period
+					chosen = w
+				}
+			}
+		}
+		if chosen != nil {
+			used := chosen.used
+			reset := chosen.reset
+			if !now.Before(reset) {
+				used = 0
+				reset = now.Add(chosenPeriod)
+			}
+			remaining := max(0, chosen.limit-used)
+			if now.Before(hr.app.cooldown) {
+				if hr.app.cooldown.After(reset) {
+					reset = hr.app.cooldown
+				}
+				remaining = 0
+			}
+			return riotQuotaSnapshot{used: used, limit: chosen.limit, remaining: remaining, resetAt: reset}
+		}
+		if now.Before(hr.app.cooldown) {
+			return riotQuotaSnapshot{used: 100, limit: 100, remaining: 0, resetAt: hr.app.cooldown}
+		}
+	}
+	p.longWindow = pruneTimestamps(p.longWindow, now.Add(-2*time.Minute))
+	used := len(p.longWindow)
+	const defaultLimit = 90
+	reset := now.Add(2 * time.Minute)
+	if len(p.longWindow) > 0 {
+		reset = p.longWindow[0].Add(2 * time.Minute)
+	}
+	return riotQuotaSnapshot{
+		used:      used,
+		limit:     defaultLimit,
+		remaining: max(0, defaultLimit-used),
+		resetAt:   reset,
+	}
+}
+
 type riotAccountCacheEntry struct {
 	account   riotAccount
 	err       error
@@ -173,17 +285,22 @@ type riotProvider struct {
 	accountCache     map[string]riotAccountCacheEntry
 	accountFlights   map[string]*riotAccountFlight
 
-	specialistMu      sync.Mutex
-	specialistCache   map[string]specialistRuneCacheEntry
-	specialistFlights map[string]*specialistRuneFlight
-	specialistRecent  map[string]specialistRecentSummaryCacheEntry
-	specialistSlots   chan struct{}
-	specialistBoards  specialistLeaderboardCache
-	opponentRankScore func(context.Context, string) rankScoreEntry
-	starterCache      *championDataCache
-	starterFailures   map[string]starterFailureRecord
-	starterPrefetches map[string]specialistStarterPrefetch
-	starterNow        func() time.Time
+	specialistMu           sync.Mutex
+	specialistCache        map[string]specialistRuneCacheEntry
+	specialistFlights      map[string]*specialistRuneFlight
+	specialistTargets      map[string]*specialistTargetState
+	specialistRecent       map[string]specialistRecentSummaryCacheEntry
+	specialistSlots        chan struct{}
+	specialistBoards       specialistLeaderboardCache
+	specialistMatchIdx     *championDataCache
+	specialistActiveMu     sync.Mutex
+	specialistActiveKey    string
+	specialistActiveCancel context.CancelFunc
+	opponentRankScore      func(context.Context, string) rankScoreEntry
+	starterCache           *championDataCache
+	starterFailures        map[string]starterFailureRecord
+	starterPrefetches      map[string]specialistStarterPrefetch
+	starterNow             func() time.Time
 }
 
 type riotOverviewCostTrackerKey struct{}
@@ -285,7 +402,7 @@ func newRiotProviderWithCaches(champions *championProvider, matchDisk, identityD
 	return &riotProvider{
 		puuidState: &riotPUUIDState{recoveries: make(map[string]*riotPUUIDRecovery)}, foreground: &riotForegroundState{}, matchConcurrency: configuredRiotMatchConcurrency(), matchDisk: matchDisk, identityDisk: identityDisk,
 		champions: champions, matchCache: make(map[string]*riotMatch), accountCache: make(map[string]riotAccountCacheEntry), accountFlights: make(map[string]*riotAccountFlight),
-		specialistCache: make(map[string]specialistRuneCacheEntry), specialistFlights: make(map[string]*specialistRuneFlight), specialistRecent: make(map[string]specialistRecentSummaryCacheEntry), specialistSlots: make(chan struct{}, specialistRunePlayerLimit),
+		specialistCache: make(map[string]specialistRuneCacheEntry), specialistFlights: make(map[string]*specialistRuneFlight), specialistTargets: make(map[string]*specialistTargetState), specialistRecent: make(map[string]specialistRecentSummaryCacheEntry), specialistSlots: make(chan struct{}, specialistRunePlayerLimit),
 	}
 }
 
@@ -546,6 +663,9 @@ func (p *riotProvider) getLimitedRoute(ctx context.Context, host, requestPath st
 		}
 		if cost := proRefreshCostFromContext(ctx); cost != nil {
 			cost.requests.Add(1)
+		}
+		if counter := specialistQuotaCounterFromContext(ctx); counter != nil {
+			counter.requests.Add(1)
 		}
 		p.beginRiotRateRequest(scope)
 		requestedAt := time.Now()
@@ -964,7 +1084,7 @@ func (p *riotProvider) accountByRiotID(ctx context.Context, gameName, tagLine st
 			riotUserKeys.mu.Lock()
 			rejected := riotUserKeys.embeddedRejected
 			riotUserKeys.mu.Unlock()
-			fallback = (status.status == 401 || status.status == 403) && rejected || status.status == 429
+			fallback = (status.status == 401 || status.status == 403) && rejected || (status.status == 429 && riotRelayRecentlyHealthy() && riotRelayMedianFastEnough())
 			riotUserKeys.mu.Lock()
 
 			if status.status == 429 {
@@ -1032,7 +1152,7 @@ func (p *riotProvider) loadRiotAccountFlight(ctx context.Context, gameName, tagL
 	entry := riotAccountCacheEntry{account: account, err: err}
 	completedAt := time.Now()
 	if err == nil {
-		entry.expiresAt = completedAt.Add(24 * time.Hour)
+		entry.expiresAt = completedAt.Add(riotAccountTTLFromContext(ctx))
 	} else if errors.Is(err, errRiotNotFound) {
 		entry.failures = previousFailures + 1
 		backoff := 30 * time.Second
@@ -1067,7 +1187,7 @@ func (p *riotProvider) fetchAccountByRiotID(ctx context.Context, gameName, tagLi
 		}
 	}
 	path := "/riot/account/v1/accounts/by-riot-id/" + url.PathEscape(gameName) + "/" + url.PathEscape(tagLine)
-	err := p.cachedPublicIdentity(ctx, "account:"+strings.ToLower(gameName+"#"+tagLine), 24*time.Hour, &account, func(ctx context.Context) error {
+	err := p.cachedPublicIdentity(ctx, "account:"+strings.ToLower(gameName+"#"+tagLine), riotAccountTTLFromContext(ctx), &account, func(ctx context.Context) error {
 		if err := p.get(ctx, p.accountHost(), path, nil, &account); err != nil {
 			return err
 		}

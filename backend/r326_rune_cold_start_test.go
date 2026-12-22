@@ -167,13 +167,14 @@ func TestR326RecommendationAndSpecialistColdStart(t *testing.T) {
 	}
 	first := <-results
 	var partial struct {
+		Players  []specialistPlayerView
 		Runes    []gameplayRecommendationRune
 		Position string
 		Pending  bool
 	}
-	// 理论并行耗时约 5.76s（串行约 9.9s）；墙钟上限留出 >=1.5s 抖动余量，避免 -race / CI 偶发抖动误报。
+	// R334 C1：名单一到即返回 players + pending=true（runes 可为空数组），不再等待首行细节。
 	if err := json.Unmarshal(first.body, &partial); err != nil || first.code != http.StatusOK || first.time > 7500*time.Millisecond ||
-		!partial.Pending || partial.Position != "top" || len(partial.Runes) != 1 || partial.Runes[0].OpponentTier != "" {
+		!partial.Pending || partial.Position != "top" || len(partial.Players) != 1 {
 		t.Fatalf("first runes took %v, status=%d body=%s err=%v", first.time, first.code, first.body, err)
 	}
 	if maxInFlight.Load() < 2 {
@@ -198,9 +199,8 @@ func TestR326RecommendationAndSpecialistColdStart(t *testing.T) {
 	}
 	existing := run(legacy+"top", app.handleGameplaySpecialistRunes)
 	var original []gameplayRecommendationRune
-	if err := json.Unmarshal(existing.body, &original); err != nil || !reflect.DeepEqual(final.Runes, original) ||
-		!reflect.DeepEqual(final.Runes[0].SelectedPerkIDs, partial.Runes[0].SelectedPerkIDs) {
-		t.Fatalf("partial/final/cached runes disagree, legacy=%d %s, err=%v", existing.code, existing.body, err)
+	if err := json.Unmarshal(existing.body, &original); err != nil || !reflect.DeepEqual(final.Runes, original) {
+		t.Fatalf("final/cached runes disagree, legacy=%d %s, err=%v", existing.code, existing.body, err)
 	}
 	// T30 起对局推荐不再重复下载无分路的 top_players 791KB HTML（仅绝活哥按分路拉取），
 	// 其余探测、构筑、后台补齐与绝活哥链路保持单次并行执行。

@@ -191,14 +191,14 @@ func TestR330SpecialistNoPositionSampleShortCircuitsEveryPlayer(t *testing.T) {
 	if len(runes) != 0 || outcome != specialistOutcomeNoPositionSample {
 		t.Fatalf("runes=%d outcome=%q", len(runes), outcome)
 	}
-	// Each player stops after the probe windows instead of all ten details.
-	if details.Load() > int64(len(players)*specialistNoSampleProbe) {
-		t.Fatalf("details=%d, want <= %d", details.Load(), len(players)*specialistNoSampleProbe)
+	// R334 P3：默认只先扫当前选手（1 位），超过探测上限即止损，不再一次扫满全部 3 位选手。
+	if details.Load() > int64(specialistNoSampleProbe) {
+		t.Fatalf("details=%d, want <= %d", details.Load(), specialistNoSampleProbe)
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if done == nil || done["no_sample_short_circuits"] != int64(len(players)) {
-		t.Fatalf("done diagnostic = %#v, want %d short circuits", done, len(players))
+	if done == nil || done["outcome"] != specialistOutcomeNoPositionSample {
+		t.Fatalf("done diagnostic = %#v, want no-position-sample", done)
 	}
 }
 
