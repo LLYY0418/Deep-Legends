@@ -19,11 +19,20 @@ var (
 
 const stThreadPriorityBelowNormal = ^uintptr(0) // -1 (THREAD_PRIORITY_BELOW_NORMAL)
 
-// withSpellTimerLowPriorityThread 在锁定 OS 线程并将优先级降为 BELOW_NORMAL 后执行 fn，
-// 避免首次开 Tab 截面板与模板匹配影响游戏或按键采集线程。
+// withSpellTimerLowPriorityThread 在锁定 OS 线程、设置 PER_MONITOR_AWARE_V2 并将优先级降为 BELOW_NORMAL 后执行 fn，
+// 避免首次开 Tab 截面板与模板匹配影响游戏或按键采集线程，并保证物理像素坐标一致。
 func withSpellTimerLowPriorityThread(fn func()) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
+	if mayhemSetThDPI.Find() == nil {
+		prev, _, _ := mayhemSetThDPI.Call(mayhemDPIContextPerMonitorAwareV2)
+		if prev == 0 {
+			prev, _, _ = mayhemSetThDPI.Call(mayhemDPIContextPerMonitorAware)
+		}
+		if prev != 0 {
+			defer mayhemSetThDPI.Call(prev)
+		}
+	}
 	hThread, _, _ := stCapGetCurrentThread.Call()
 	if hThread != 0 {
 		stCapSetThreadPriority.Call(hThread, stThreadPriorityBelowNormal)
