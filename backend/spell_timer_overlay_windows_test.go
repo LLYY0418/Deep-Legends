@@ -4,6 +4,7 @@ package main
 
 import (
 	"image"
+	"runtime"
 	"testing"
 	"time"
 
@@ -14,6 +15,10 @@ const (
 	grGDIObjects  = 0
 	grUserObjects = 1
 )
+
+// Go 的主线程退不掉，窗口协程碰巧落在上面时会永久留下一个 USER 对象（全进程最多一个，不随开关次数增长）。
+// 把主协程钉在主线程上，窗口协程就只会用到能真正退出的线程，下面才能要求「一个都不许多」。
+func init() { runtime.LockOSThread() }
 
 var stGetGuiResources = mayhemUser32.NewProc("GetGuiResources")
 
@@ -37,6 +42,10 @@ func settledProcessGUIHandles(wantGDI, wantUser uint32) (gdi, user uint32) {
 }
 
 func TestSpellTimerWindowsOverlayHandleLeak(t *testing.T) {
+	// 每个碰过 user32 的系统线程都会带一个 USER 对象；测试协程换线程会让计数跟着涨，所以固定在一个线程上量。
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
 	rasterizer := newNativeSpellTimerTextRasterizer()
 	if closer, ok := rasterizer.(interface{ Close() }); ok {
 		defer closer.Close()
@@ -66,7 +75,7 @@ func TestSpellTimerWindowsOverlayHandleLeak(t *testing.T) {
 
 	baseGDI, baseUser := settledProcessGUIHandles(0, 0)
 
-	for i := 0; i < 5; i++ {
+	for i := 0; i < 30; i++ {
 		ov := newNativeSpellTimerOverlay()
 		ov.Show(image.Pt(0, 0), frame)
 		time.Sleep(20 * time.Millisecond)
