@@ -20,12 +20,12 @@ type spellTimerOverlay interface {
 }
 
 const (
-	stWSExLayered    = 0x00080000
+	stWSExLayered     = 0x00080000
 	stWSExTransparent = 0x00000020
-	stWSExNoActivate = 0x08000000
-	stWSExToolWindow = 0x00000080
-	stWSExTopMost    = 0x00000008
-	stWSPopup        = 0x80000000
+	stWSExNoActivate  = 0x08000000
+	stWSExToolWindow  = 0x00000080
+	stWSExTopMost     = 0x00000008
+	stWSPopup         = 0x80000000
 
 	stSWHide           = 0
 	stSWShowNoActivate = 4

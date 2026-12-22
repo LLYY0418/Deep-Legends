@@ -370,8 +370,8 @@ func (a *app) fetchSpellTimerSpectatorCosmic(ctx context.Context, region, selfPU
 	}
 	var payload struct {
 		Participants []struct {
-			TeamID     int64 `json:"teamId"`
-			ChampionID int64 `json:"championId"`
+			TeamID     int64  `json:"teamId"`
+			ChampionID int64  `json:"championId"`
 			PUUID      string `json:"puuid"`
 			Perks      struct {
 				PerkIDs []int64 `json:"perkIds"`

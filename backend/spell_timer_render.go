@@ -399,7 +399,7 @@ func blendSpellTimerAlphaMask(buf []byte, bufW, bufH, x0, y0, mw, mh int, mask [
 			if ma == 0 {
 				continue
 			}
-			a := uint8((int(ma) * int(col.A) + 127) / 255)
+			a := uint8((int(ma)*int(col.A) + 127) / 255)
 			blendPremulBGRA(buf, (y*bufW+x)*4, col.R, col.G, col.B, a)
 		}
 	}
