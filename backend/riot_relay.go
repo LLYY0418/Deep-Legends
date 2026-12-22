@@ -529,6 +529,8 @@ func (s *riotRelayState) ensureForce(ctx context.Context, client *http.Client, r
 		s.paths = nil
 		s.failures = 0
 		s.networkFailures = 0
+		s.recentTTFB = nil
+		s.recentTTFBOrigin = ""
 	}
 	if err := s.requestErrorLocked(); err != nil {
 		s.mu.Unlock()

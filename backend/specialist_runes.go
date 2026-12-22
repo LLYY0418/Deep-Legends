@@ -126,12 +126,15 @@ func (f *specialistRuneFlight) snapshotPartial() []gameplayRecommendationRune {
 }
 
 type specialistPlayerFlight struct {
-	done       chan struct{}
-	isRetry    bool
-	background atomic.Bool
-	keepAlive  bool
-	waiters    int
-	cancel     context.CancelFunc
+	done             chan struct{}
+	isRetry          bool
+	background       atomic.Bool
+	keepAlive        bool
+	waiters          int
+	abandoned        bool
+	restartRequested bool
+	continuedTo      *specialistPlayerFlight
+	cancel           context.CancelFunc
 }
 
 type specialistPlayerSlot struct {
@@ -381,7 +384,7 @@ func (p *riotProvider) activateSpecialistTarget(key string) {
 }
 
 func (p *riotProvider) isSpecialistTargetActive(key string) bool {
-	if p == nil {
+	if p == nil || p.specialistClosed.Load() {
 		return false
 	}
 	p.specialistActiveMu.Lock()
@@ -394,6 +397,7 @@ func (p *riotProvider) closeSpecialistState() {
 	if p == nil {
 		return
 	}
+	p.specialistClosed.Store(true)
 	p.specialistActiveMu.Lock()
 	p.specialistActiveKey = ""
 	p.specialistActiveMu.Unlock()
@@ -654,7 +658,7 @@ func (p *riotProvider) requestSpecialistRunes(ctx context.Context, championID in
 }
 
 func (p *riotProvider) requestSpecialistRunesWithOptions(ctx context.Context, championID int64, championSlug, championName, position string, opts specialistRunesRequestOptions) specialistRunesResult {
-	if p == nil || p.champions == nil || !riotKeyConfigured() || championID <= 0 || strings.TrimSpace(championSlug) == "" {
+	if p == nil || p.champions == nil || p.specialistClosed.Load() || !riotKeyConfigured() || championID <= 0 || strings.TrimSpace(championSlug) == "" {
 		return specialistRunesResult{
 			Players: []specialistPlayerView{},
 			Runes:   []gameplayRecommendationRune{},
@@ -720,145 +724,204 @@ func (p *riotProvider) requestSpecialistRunesWithOptions(ctx context.Context, ch
 		}
 	}
 
-	target.mu.Lock()
-	if len(target.players) == 0 {
-		res := target.snapshotLocked(opts.PlayerIndex, p.nowTime())
-		target.mu.Unlock()
-		return res
-	}
-	playerIndex := opts.PlayerIndex
-	if playerIndex < 0 {
-		playerIndex = 0
-	}
-	if playerIndex >= len(target.players) {
-		res := target.snapshotLocked(playerIndex, p.nowTime())
-		target.mu.Unlock()
-		p.attachReadySpecialistStarters(res.Runes)
-		return res
-	}
-
-	slot := target.players[playerIndex]
-	now = p.nowTime()
-	var waitFlight *specialistPlayerFlight
-
-	if slot.flight != nil {
-		// 同一目标同一选手进行中的扫描/重试合并成一次；若原为后台预取，原子提升为前台策略。
-		slot.flight.background.Store(false)
-		if opts.Progressive && !opts.Complete {
-			slot.flight.keepAlive = true
+	// 最多 4 轮有限循环：处理 abandoned flight 等待结束重判，以及后台提升衔接新一轮前台扫描。
+	for attempt := 0; attempt < 4; attempt++ {
+		if p.specialistClosed.Load() {
+			return specialistRunesResult{
+				Players: []specialistPlayerView{},
+				Runes:   []gameplayRecommendationRune{},
+				Outcome: specialistOutcomeError,
+			}
 		}
-		waitFlight = slot.flight
-	} else {
-		needScan := false
-		switch slot.state {
-		case specialistPlayerStateReady:
-			if now.After(slot.expiresAt) {
-				needScan = true
-			} else if opts.Retry && (len(slot.runes) == 0 || slot.ranksPending) {
-				needScan = true
-			} else if slot.ranksPending {
-				p.triggerMissingRanksRetryLocked(target, playerIndex, slot)
-			}
-		case specialistPlayerStateEmpty, specialistPlayerStateFailed:
-			if opts.Retry || now.After(slot.expiresAt) {
-				needScan = true
-			}
-		case specialistPlayerStateWaiting:
-			if opts.Retry || !now.Before(slot.waitUntil) {
-				needScan = true
-			} else {
-				p.scheduleSpecialistAutoResumeLocked(target, slot.waitUntil)
-			}
-		default:
-			needScan = true
-		}
-
-		if needScan {
-			activeCtx := target.ensureActiveContextLocked()
-			scanCtx, scanCancel := context.WithCancel(activeCtx)
-			flight := &specialistPlayerFlight{
-				done:      make(chan struct{}),
-				isRetry:   opts.Retry,
-				keepAlive: opts.Progressive && !opts.Complete,
-				cancel:    scanCancel,
-			}
-			flight.background.Store(false)
-			slot.flight = flight
-			slot.state = specialistPlayerStateScanning
-			slot.waitUntil = time.Time{}
-			if opts.Retry {
-				slot.expiresAt = time.Time{}
-				slot.outcome = specialistOutcomeSuccess
-			}
-			waitFlight = flight
-			goSafe("specialist-player-scan", func() {
-				defer scanCancel()
-				p.runSpecialistPlayerScan(scanCtx, target, playerIndex, flight)
-			})
-		} else if slot.state == specialistPlayerStateReady {
-			// 当前选手已就绪，满足窗口阈值时在后台一位一位预取其他选手。
-			p.maybeStartSpecialistBackgroundPrefetchLocked(target)
-		}
-	}
-
-	// progressive 且未要求 complete：名单一到（或当前已在扫/等额度）立刻返回快照。
-	if opts.Progressive && !opts.Complete {
-		res := target.snapshotLocked(playerIndex, p.nowTime())
-		target.mu.Unlock()
-		p.attachReadySpecialistStarters(res.Runes)
-		return res
-	}
-	if waitFlight != nil {
-		waitFlight.waiters++
-	}
-	target.mu.Unlock()
-
-	// 非 progressive 或 complete=1：等待本次扫描完成或请求取消；
-	// 仅当所有同步等待者都退出（waiters 归零）且非 keepAlive 时才取消共享扫描。
-	if waitFlight != nil {
-		select {
-		case <-waitFlight.done:
-			target.mu.Lock()
-			if waitFlight.waiters > 0 {
-				waitFlight.waiters--
-			}
+		target.mu.Lock()
+		if len(target.players) == 0 {
+			res := target.snapshotLocked(opts.PlayerIndex, p.nowTime())
 			target.mu.Unlock()
-		case <-ctx.Done():
-			shouldCancel := false
-			target.mu.Lock()
-			if waitFlight.waiters > 0 {
-				waitFlight.waiters--
-			}
-			if waitFlight.waiters == 0 && !waitFlight.keepAlive && waitFlight.cancel != nil {
-				shouldCancel = true
-			}
-			target.mu.Unlock()
-			if shouldCancel {
-				waitFlight.cancel()
-				// 若非 progressive，短等扫描收尾（让已完成的部分行和对手段位软等待落盘）。
-				if !opts.Progressive {
-					select {
-					case <-waitFlight.done:
-					case <-time.After(specialistOpponentRankSoftWait + 150*time.Millisecond):
-					}
-				}
-			}
-			target.mu.Lock()
+			return res
+		}
+		playerIndex := opts.PlayerIndex
+		if playerIndex < 0 {
+			playerIndex = 0
+		}
+		if playerIndex >= len(target.players) {
 			res := target.snapshotLocked(playerIndex, p.nowTime())
 			target.mu.Unlock()
 			p.attachReadySpecialistStarters(res.Runes)
-			if len(res.Runes) == 0 && !opts.Progressive {
-				res.Pending = false
-				if res.Outcome == "" {
-					res.Outcome = specialistOutcomeTimeout
-				}
-			}
 			return res
 		}
+
+		slot := target.players[playerIndex]
+		now = p.nowTime()
+		var waitFlight *specialistPlayerFlight
+
+		if slot.flight != nil && slot.flight.abandoned {
+			// 旧 flight 已被上一个等待者取消，不得并入。
+			if opts.Progressive && !opts.Complete {
+				// progressive 不阻塞等待，登记收尾后立即开一轮前台扫描并返回快照。
+				slot.flight.restartRequested = true
+				slot.state = specialistPlayerStateScanning
+				res := target.snapshotLocked(playerIndex, p.nowTime())
+				target.mu.Unlock()
+				p.attachReadySpecialistStarters(res.Runes)
+				return res
+			}
+			abandonedDone := slot.flight.done
+			target.mu.Unlock()
+			select {
+			case <-abandonedDone:
+				continue
+			case <-ctx.Done():
+				target.mu.Lock()
+				res := target.snapshotLocked(playerIndex, p.nowTime())
+				target.mu.Unlock()
+				p.attachReadySpecialistStarters(res.Runes)
+				if len(res.Runes) == 0 && !opts.Progressive {
+					res.Pending = false
+					if res.Outcome == "" {
+						res.Outcome = specialistOutcomeTimeout
+					}
+				}
+				return res
+			}
+		}
+
+		if slot.flight != nil {
+			// 同一目标同一选手进行中的扫描/重试合并成一次；若原为后台预取，原子提升为前台策略。
+			slot.flight.background.Store(false)
+			if opts.Progressive && !opts.Complete {
+				slot.flight.keepAlive = true
+			}
+			waitFlight = slot.flight
+		} else {
+			needScan := false
+			switch slot.state {
+			case specialistPlayerStateReady:
+				if now.After(slot.expiresAt) {
+					needScan = true
+				} else if opts.Retry && (len(slot.runes) == 0 || slot.ranksPending) {
+					needScan = true
+				} else if slot.ranksPending {
+					p.triggerMissingRanksRetryLocked(target, playerIndex, slot)
+				}
+			case specialistPlayerStateEmpty, specialistPlayerStateFailed:
+				if opts.Retry || now.After(slot.expiresAt) {
+					needScan = true
+				}
+			case specialistPlayerStateWaiting:
+				if opts.Retry || !now.Before(slot.waitUntil) {
+					needScan = true
+				} else {
+					p.scheduleSpecialistAutoResumeLocked(target, slot.waitUntil)
+				}
+			default:
+				needScan = true
+			}
+
+			if needScan {
+				if p.specialistClosed.Load() {
+					res := target.snapshotLocked(playerIndex, p.nowTime())
+					target.mu.Unlock()
+					p.attachReadySpecialistStarters(res.Runes)
+					return res
+				}
+				activeCtx := target.ensureActiveContextLocked()
+				scanCtx, scanCancel := context.WithCancel(activeCtx)
+				flight := &specialistPlayerFlight{
+					done:      make(chan struct{}),
+					isRetry:   opts.Retry,
+					keepAlive: opts.Progressive && !opts.Complete,
+					cancel:    scanCancel,
+				}
+				flight.background.Store(false)
+				slot.flight = flight
+				slot.state = specialistPlayerStateScanning
+				slot.waitUntil = time.Time{}
+				if opts.Retry {
+					slot.expiresAt = time.Time{}
+					slot.outcome = specialistOutcomeSuccess
+				}
+				waitFlight = flight
+				goSafe("specialist-player-scan", func() {
+					defer scanCancel()
+					p.runSpecialistPlayerScan(scanCtx, target, playerIndex, flight)
+				})
+			} else if slot.state == specialistPlayerStateReady {
+				// 当前选手已就绪，满足窗口阈值时在后台一位一位预取其他选手。
+				p.maybeStartSpecialistBackgroundPrefetchLocked(target)
+			}
+		}
+
+		// progressive 且未要求 complete：名单一到（或当前已在扫/等额度）立刻返回快照。
+		if opts.Progressive && !opts.Complete {
+			res := target.snapshotLocked(playerIndex, p.nowTime())
+			target.mu.Unlock()
+			p.attachReadySpecialistStarters(res.Runes)
+			return res
+		}
+		if waitFlight != nil {
+			waitFlight.waiters++
+		}
+		target.mu.Unlock()
+
+		// 非 progressive 或 complete=1：等待本次扫描完成或请求取消；
+		// 仅当所有同步等待者都退出（waiters 归零）且非 keepAlive 时才置 abandoned 并取消共享扫描。
+		if waitFlight != nil {
+			select {
+			case <-waitFlight.done:
+				target.mu.Lock()
+				if waitFlight.waiters > 0 {
+					waitFlight.waiters--
+				}
+				continued := waitFlight.continuedTo != nil
+				target.mu.Unlock()
+				if continued {
+					// 原后台扫描被前台提升并在收尾时无缝衔接到了新一轮前台扫描，重新判断并等待新一轮结果。
+					continue
+				}
+			case <-ctx.Done():
+				shouldCancel := false
+				target.mu.Lock()
+				if waitFlight.waiters > 0 {
+					waitFlight.waiters--
+				}
+				if waitFlight.waiters == 0 && !waitFlight.keepAlive && !waitFlight.abandoned && waitFlight.cancel != nil {
+					waitFlight.abandoned = true
+					shouldCancel = true
+				}
+				target.mu.Unlock()
+				if shouldCancel {
+					waitFlight.cancel()
+					// 若非 progressive，短等扫描收尾（让已完成的部分行和对手段位软等待落盘）。
+					if !opts.Progressive {
+						select {
+						case <-waitFlight.done:
+						case <-time.After(specialistOpponentRankSoftWait + 150*time.Millisecond):
+						}
+					}
+				}
+				target.mu.Lock()
+				res := target.snapshotLocked(playerIndex, p.nowTime())
+				target.mu.Unlock()
+				p.attachReadySpecialistStarters(res.Runes)
+				if len(res.Runes) == 0 && !opts.Progressive {
+					res.Pending = false
+					if res.Outcome == "" {
+						res.Outcome = specialistOutcomeTimeout
+					}
+				}
+				return res
+			}
+		}
+
+		target.mu.Lock()
+		res := target.snapshotLocked(playerIndex, p.nowTime())
+		target.mu.Unlock()
+		p.attachReadySpecialistStarters(res.Runes)
+		return res
 	}
 
 	target.mu.Lock()
-	res := target.snapshotLocked(playerIndex, p.nowTime())
+	res := target.snapshotLocked(opts.PlayerIndex, p.nowTime())
 	target.mu.Unlock()
 	p.attachReadySpecialistStarters(res.Runes)
 	return res
@@ -1005,6 +1068,9 @@ func (p *riotProvider) runSpecialistPlayerScan(scanCtx context.Context, target *
 
 	// 收尾逻辑：写回 slot、同步兼容缓存、触发段位补取/自动续扫/后台预取、记录汇总诊断。
 	defer func() {
+		if hook := p.specialistScanBeforeFinishHook; hook != nil {
+			hook()
+		}
 		now := p.nowTime()
 		ranksPending := false
 		if len(matches) > 0 {
@@ -1022,8 +1088,40 @@ func (p *riotProvider) runSpecialistPlayerScan(scanCtx context.Context, target *
 		var needAutoResume bool
 		var autoResumeAt time.Time
 		var finalOutcome specialistOutcome
+		var nextFlight *specialistPlayerFlight
+		var nextScanCtx context.Context
+		var nextScanCancel context.CancelFunc
 
 		target.mu.Lock()
+		promotedAfterBgStop := bgStoppedByQuota && !flight.background.Load() && !flight.abandoned && scanCtx.Err() == nil && !p.specialistClosed.Load()
+		restartAfterAbandoned := !promotedAfterBgStop && flight.restartRequested && !p.specialistClosed.Load()
+		if promotedAfterBgStop || restartAfterAbandoned {
+			// 在同一临界区内无缝衔接到新一轮前台扫描：保留已扫到的行，不落 idle 也不交空结果。
+			if len(matches) > 0 {
+				slot.runes = cloneSpecialistRunes(matches)
+			}
+			activeCtx := target.ensureActiveContextLocked()
+			nextScanCtx, nextScanCancel = context.WithCancel(activeCtx)
+			nextFlight = &specialistPlayerFlight{
+				done:      make(chan struct{}),
+				keepAlive: flight.keepAlive || restartAfterAbandoned,
+				cancel:    nextScanCancel,
+			}
+			nextFlight.background.Store(false)
+			slot.flight = nextFlight
+			slot.state = specialistPlayerStateScanning
+			slot.waitUntil = time.Time{}
+			if promotedAfterBgStop {
+				flight.continuedTo = nextFlight
+			}
+			target.mu.Unlock()
+			goSafe("specialist-player-scan-continue", func() {
+				defer nextScanCancel()
+				p.runSpecialistPlayerScan(nextScanCtx, target, playerIndex, nextFlight)
+			})
+			close(flight.done)
+			return
+		}
 		if slot.flight == flight {
 			slot.flight = nil
 		}
@@ -1441,7 +1539,7 @@ func (p *riotProvider) hasCachedSpecialistMatch(matchID string) bool {
 // maybeStartSpecialistBackgroundPrefetchLocked 在 120s 窗口已用 < 60 时，
 // 启动单协程按顺序一位一位后台预取当前目标尚未扫描的选手，达到 70 立即停止。
 func (p *riotProvider) maybeStartSpecialistBackgroundPrefetchLocked(target *specialistTargetState) {
-	if target.bgRunning {
+	if p.specialistClosed.Load() || target.bgRunning {
 		return
 	}
 	hasIdle := false
@@ -1467,7 +1565,7 @@ func (p *riotProvider) maybeStartSpecialistBackgroundPrefetchLocked(target *spec
 			target.mu.Unlock()
 		}()
 		for {
-			if activeCtx.Err() != nil || !p.isSpecialistTargetActive(target.key) {
+			if p.specialistClosed.Load() || activeCtx.Err() != nil || !p.isSpecialistTargetActive(target.key) {
 				return
 			}
 			snap := p.riotAppQuotaSnapshot(p.clusterHost(), p.nowTime())
@@ -1510,6 +1608,9 @@ func (p *riotProvider) maybeStartSpecialistBackgroundPrefetchLocked(target *spec
 
 // scheduleSpecialistAutoResumeLocked 安排额度恢复时刻自动续扫，不需要用户手动点重试。
 func (p *riotProvider) scheduleSpecialistAutoResumeLocked(target *specialistTargetState, resumeAt time.Time) {
+	if p.specialistClosed.Load() {
+		return
+	}
 	now := p.nowTime()
 	if !resumeAt.After(now) {
 		resumeAt = now.Add(50 * time.Millisecond)
@@ -1527,12 +1628,16 @@ func (p *riotProvider) scheduleSpecialistAutoResumeLocked(target *specialistTarg
 	target.resumeAt = resumeAt
 	target.resumeTimer = time.AfterFunc(delay, func() {
 		defer recoverPanic("specialist_runes.autoResume")
-		if !p.isSpecialistTargetActive(target.key) {
+		if p.specialistClosed.Load() || !p.isSpecialistTargetActive(target.key) {
 			return
 		}
 		target.mu.Lock()
 		target.resumeTimer = nil
 		target.resumeAt = time.Time{}
+		if p.specialistClosed.Load() {
+			target.mu.Unlock()
+			return
+		}
 		activeCtx := target.ensureActiveContextLocked()
 		for idx, s := range target.players {
 			if s.state == specialistPlayerStateWaiting && s.flight == nil {
@@ -1561,7 +1666,7 @@ func (p *riotProvider) scheduleSpecialistAutoResumeLocked(target *specialistTarg
 
 // triggerMissingRanksRetryLocked 当命中缓存但仍有行缺段位时，触发一次异步补取。
 func (p *riotProvider) triggerMissingRanksRetryLocked(target *specialistTargetState, playerIndex int, slot *specialistPlayerSlot) {
-	if slot.rankRetryOn || !slot.ranksPending || p.opponentRankScore == nil {
+	if p.specialistClosed.Load() || slot.rankRetryOn || !slot.ranksPending || p.opponentRankScore == nil {
 		return
 	}
 	slot.rankRetryOn = true
@@ -1624,7 +1729,7 @@ func (p *riotProvider) finishAndRetryOpponentRanks(target *specialistTargetState
 	}
 
 	missing := applyAndCheck(batch)
-	if len(missing) > 0 && p.opponentRankScore != nil {
+	if len(missing) > 0 && p.opponentRankScore != nil && !p.specialistClosed.Load() {
 		retryBatch := newSpecialistOpponentRankBatch(context.Background(), p.opponentRankScore)
 		for _, puuid := range missing {
 			retryBatch.add(puuid)

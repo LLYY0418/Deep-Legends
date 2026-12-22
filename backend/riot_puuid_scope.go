@@ -59,11 +59,19 @@ func riotPinnedIdentityContext(ctx context.Context) context.Context {
 		route = "relay"
 	}
 	if source == "embedded" {
-		riotUserKeys.mu.Lock()
-		cooling := !riotUserKeys.routeUntil.IsZero() && riotUserKeys.routeUntil.After(time.Now())
-		riotUserKeys.mu.Unlock()
-		if isRiotBackground(ctx) || cooling {
+		if isRiotBackground(ctx) {
 			route = "relay"
+		} else {
+			riotUserKeys.mu.Lock()
+			cooling, reason, _ := embeddedRouteCooldownLocked(riotUserKeys, time.Now())
+			riotUserKeys.mu.Unlock()
+			if cooling {
+				// 网络故障冷却照旧走中转；429 冷却仅在中转健康且够快时走中转，
+				// 否则保持 direct 交由 getLimited 本地直接拒绝（绝不打上游也不走慢中转）。
+				if reason == riotRouteReasonNetwork || (riotRelayRecentlyHealthy() && riotRelayMedianFastEnough()) {
+					route = "relay"
+				}
+			}
 		}
 	}
 	return context.WithValue(ctx, riotRouteKey{}, route)

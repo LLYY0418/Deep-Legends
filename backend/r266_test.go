@@ -226,6 +226,9 @@ func TestR266EmbeddedMultiEntryFallbackIsOneAdditionalRequest(t *testing.T) {
 
 func TestR266EmbeddedHTTPDateRetryAfter(t *testing.T) {
 	s, p, _ := r266Embedded(t)
+	for _, d := range []time.Duration{300 * time.Millisecond, 400 * time.Millisecond, 500 * time.Millisecond} {
+		riotRelays.recordTTFB(d)
+	}
 	now := time.Now()
 	p.champions.client = &http.Client{Transport: r196RoundTrip(func(r *http.Request) (*http.Response, error) {
 		if r.URL.Host == "relay.example" {
@@ -244,6 +247,42 @@ func TestR266EmbeddedHTTPDateRetryAfter(t *testing.T) {
 	s.mu.Unlock()
 	if delay < 58*time.Second || delay > 61*time.Second {
 		t.Fatalf("HTTP-date cooldown ignored: %s", delay)
+	}
+}
+
+func TestR266EmbeddedHTTPDateRetryAfterSlowRelay(t *testing.T) {
+	s, p, _ := r266Embedded(t)
+	for _, d := range []time.Duration{1800 * time.Millisecond, 2100 * time.Millisecond, 2400 * time.Millisecond} {
+		riotRelays.recordTTFB(d)
+	}
+	now := time.Now()
+	var relayCalls atomic.Int32
+	p.champions.client = &http.Client{Transport: r196RoundTrip(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host == "relay.example" {
+			relayCalls.Add(1)
+			return r206RelayResponse(200, []byte(`{}`)), nil
+		}
+		response := r206RelayResponse(429, []byte(`{}`))
+		response.Header.Set("Retry-After", now.Add(time.Minute).UTC().Format(http.TimeFormat))
+		return response, nil
+	})}
+	var out any
+	err := p.get(t.Context(), p.platformHost(), "/lol/status/v4/platform-data", nil, &out)
+	if !errors.Is(err, errThrottled) {
+		t.Fatalf("slow relay HTTP-date 429 expected errThrottled, got %v", err)
+	}
+	var statusErr *riotStatusError
+	if !errors.As(err, &statusErr) || statusErr.retryAfter < 58 || statusErr.retryAfter > 61 {
+		t.Fatalf("slow relay HTTP-date retryAfter=%v, want 58..61", err)
+	}
+	if relayCalls.Load() != 0 {
+		t.Fatalf("slow relay must not be called on 429, calls=%d", relayCalls.Load())
+	}
+	s.mu.Lock()
+	routeUntil := s.routeUntil
+	s.mu.Unlock()
+	if time.Now().Before(routeUntil) {
+		t.Fatalf("slow relay HTTP-date 429 must not set routeUntil: %v", routeUntil)
 	}
 }
 func TestR266ForegroundResumesAfterFiveSeconds(t *testing.T) {
