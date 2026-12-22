@@ -1,0 +1,587 @@
+package main
+
+// 敌方召唤师技能计时：Tab 面板定位（纯函数，不含任何 Win32 调用）。
+//
+// 单位 u：客户区高 1440 时的 1 像素；实际像素 = u * s，s 初值 = 客户区高 / 1440。
+// 「看缺口判断面板是否打开」的思路来自 Farmy（https://github.com/JamyH/farmy，MIT，Copyright (c) 2026 Jamy Haas）；
+// 缺口模板、亚像素匹配、图标自校准和头像认行是重新写的，没有沿用它的颜色采样查找。
+
+import (
+	"image"
+	"math"
+	"sort"
+)
+
+// 单位: 客户区高 1440 时的像素
+const (
+	spellTimerRefH                                                                 = 1440.0
+	spellTimerLineY                                                                = 406.4 // 金线上沿默认 y
+	spellTimerNotchDX                                                              = 0.7   // 面板中线 = 缺口匹配中心 + 0.7
+	spellTimerNotchHalfW, spellTimerNotchTop, spellTimerNotchBottom                = 37.0, -4.0, 19.0
+	spellTimerIconSize, spellTimerIconRightX, spellTimerIconLeftX                  = 33.6, 12.0, -707.2
+	spellTimerRowPitch, spellTimerIconTopY, spellTimerIconLowY                     = 100.8, 24.0, 60.0
+	spellTimerFaceRightX, spellTimerFaceLeftX, spellTimerFaceY, spellTimerFaceSize = 124.8, -594.4, 55.2, 59.2
+	spellTimerNotchMin, spellTimerIconMin, spellTimerFaceMin, spellTimerFaceLead   = 0.80, 0.75, 0.80, 0.15
+)
+
+type spellTimerPlane struct { // 单通道浮点图, 原点为截屏左上角(客户区坐标)
+	x0, y0, w, h int
+	p            []float32
+}
+
+func spellTimerRGB(im MayhemPixelView, x, y int) (float64, float64, float64) {
+	r, g, b, _ := im.PixelRGB(x, y)
+	return float64(r), float64(g), float64(b)
+}
+func newSpellTimerPlane(im MayhemPixelView, r image.Rectangle, f func(r, g, b float64) float64, div int) spellTimerPlane {
+	r = r.Intersect(im.Bounds)
+	pl := spellTimerPlane{r.Min.X, r.Min.Y, r.Dx() / div, r.Dy() / div, nil}
+	if pl.w < 1 || pl.h < 1 {
+		pl.w, pl.h = 0, 0
+		return pl
+	}
+	pl.p = make([]float32, pl.w*pl.h)
+	for y := 0; y < pl.h; y++ {
+		for x := 0; x < pl.w; x++ {
+			var s float64
+			for yy := 0; yy < div; yy++ {
+				for xx := 0; xx < div; xx++ {
+					a, b, c := spellTimerRGB(im, r.Min.X+x*div+xx, r.Min.Y+y*div+yy)
+					s += f(a, b, c)
+				}
+			}
+			pl.p[y*pl.w+x] = float32(s / float64(div*div))
+		}
+	}
+	return pl
+}
+func spellTimerGold(r, g, b float64) float64 { return math.Max(0, r-b) }
+func spellTimerLuma(r, g, b float64) float64 { return .299*r + .587*g + .114*b }
+
+func spellTimerNotchValue(u, v float64) float64 { // u=|x|, v=y, 相对缺口
+	m := 0.0
+	if v >= 0 && v <= 4.6 && u >= 11 {
+		m = .70
+	}
+	if v >= 1.5 && v <= 24 && u <= .75*(24-v)+1 && u <= 15 {
+		m = 1
+	}
+	if v >= 0 && v <= 15 && u <= .8*(15-v) {
+		m = .35
+	}
+	return m
+}
+
+type spellTimerTemplate struct {
+	w, h int
+	p    []float32
+}
+
+func (t *spellTimerTemplate) normalize() {
+	var m, n float64
+	for _, v := range t.p {
+		m += float64(v)
+	}
+	m /= float64(len(t.p))
+	for i := range t.p {
+		d := float64(t.p[i]) - m
+		t.p[i] = float32(d)
+		n += d * d
+	}
+	n = math.Sqrt(n)
+	for i := range t.p {
+		t.p[i] = float32(float64(t.p[i]) / n)
+	}
+}
+func newSpellTimerNotchTemplate(s float64) *spellTimerTemplate {
+	const ss = 4
+	w, h := int(math.Round(2*spellTimerNotchHalfW*s)), int(math.Round((spellTimerNotchBottom-spellTimerNotchTop)*s))
+	t := &spellTimerTemplate{w, h, make([]float32, w*h)}
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			var a float64
+			for j := 0; j < ss; j++ {
+				for i := 0; i < ss; i++ {
+					a += spellTimerNotchValue(math.Abs(float64(x)+(float64(i)+.5)/ss-float64(w)/2)/s, (float64(y)+(float64(j)+.5)/ss)/s+spellTimerNotchTop)
+				}
+			}
+			t.p[y*w+x] = float32(a / ss / ss)
+		}
+	}
+	t.normalize()
+	return t
+}
+
+// matchSpellTimer 返回最高 NCC 及亚像素左上角(pl 坐标)
+func matchSpellTimer(pl spellTimerPlane, t *spellTimerTemplate) (best, bx, by float64) {
+	W, H := pl.w-t.w+1, pl.h-t.h+1
+	if W < 1 || H < 1 {
+		return -1, 0, 0
+	}
+	sc := make([]float64, W*H)
+	best = -1
+	bi, bj := 0, 0
+	n := float64(t.w * t.h)
+	for j := 0; j < H; j++ {
+		for i := 0; i < W; i++ {
+			var c, s1, s2 float32
+			for y := 0; y < t.h; y++ {
+				a := pl.p[(j+y)*pl.w+i : (j+y)*pl.w+i+t.w]
+				b := t.p[y*t.w : (y+1)*t.w]
+				for k, v := range a {
+					c += v * b[k]
+					s1 += v
+					s2 += v * v
+				}
+			}
+			va := float64(s2) - float64(s1)*float64(s1)/n
+			if va > 1 {
+				sc[j*W+i] = float64(c) / math.Sqrt(va)
+			}
+			if sc[j*W+i] > best {
+				best, bi, bj = sc[j*W+i], i, j
+			}
+		}
+	}
+	peak := func(a, b, c float64) float64 {
+		d := a - 2*b + c
+		if d == 0 {
+			return 0
+		}
+		return math.Max(-.5, math.Min(.5, .5*(a-c)/d))
+	}
+	bx, by = float64(bi), float64(bj)
+	if bi > 0 && bi < W-1 {
+		bx += peak(sc[bj*W+bi-1], best, sc[bj*W+bi+1])
+	}
+	if bj > 0 && bj < H-1 {
+		by += peak(sc[(bj-1)*W+bi], best, sc[(bj+1)*W+bi])
+	}
+	return
+}
+
+// spellTimerPanel 是面板在客户区里的位置：中线 x、金线上沿 y、缩放。
+type spellTimerPanel struct{ cx, line, s float64 }
+
+// findSpellTimerPanelNear: 在 (cx,line) 附近 ±r 单位内找缺口
+func findSpellTimerPanelNear(im MayhemPixelView, t *spellTimerTemplate, cx, line, s, r float64) (float64, spellTimerPanel) {
+	x0, y0 := int(math.Floor(cx-spellTimerNotchDX*s-float64(t.w)/2-r*s)), int(math.Floor(line+spellTimerNotchTop*s-r*s))
+	pl := newSpellTimerPlane(im, image.Rect(x0, y0, x0+t.w+int(2*r*s)+2, y0+t.h+int(2*r*s)+2), spellTimerGold, 1)
+	b, x, y := matchSpellTimer(pl, t)
+	return b, spellTimerPanel{float64(pl.x0) + x + float64(t.w)/2 + spellTimerNotchDX*s, float64(pl.y0) + y - spellTimerNotchTop*s, s}
+}
+
+// findSpellTimerPanelWide: 1/4 图粗找, 再原图精找; 可多档缩放
+func findSpellTimerPanelWide(im MayhemPixelView, r image.Rectangle, scales []float64) (float64, spellTimerPanel) {
+	div := int(math.Max(1, math.Min(6, math.Round(3*scales[len(scales)/2]))))
+	pl := newSpellTimerPlane(im, r, spellTimerGold, div)
+	d := float64(div)
+	type cand struct{ b, x, y, s float64 }
+	var cs []cand
+	for _, s := range scales {
+		t := newSpellTimerNotchTemplate(s / d)
+		b, x, y := matchSpellTimer(pl, t)
+		cs = append(cs, cand{b, float64(pl.x0) + d*(x+float64(t.w)/2) + spellTimerNotchDX*s, float64(pl.y0) + d*y - spellTimerNotchTop*s, s})
+	}
+	sort.Slice(cs, func(i, j int) bool { return cs[i].b > cs[j].b })
+	best := -1.0
+	var bp spellTimerPanel
+	for i := 0; i < len(cs) && i < 3; i++ {
+		b, p := findSpellTimerPanelNear(im, newSpellTimerNotchTemplate(cs[i].s), cs[i].x, cs[i].y, cs[i].s, 2+d/cs[i].s)
+		if b > best {
+			best, bp = b, p
+		}
+	}
+	return best, bp
+}
+
+func resizeSpellTimer(src MayhemPixelView, b image.Rectangle, n int, f func(r, g, b float64) float64) []float32 {
+	out := make([]float32, n*n)
+	fw := float64(b.Dx()) / float64(n)
+	for y := 0; y < n; y++ {
+		for x := 0; x < n; x++ {
+			// 面积平均(按覆盖比例)
+			ax, bx := float64(b.Min.X)+float64(x)*fw, float64(b.Min.X)+float64(x+1)*fw
+			ay, by := float64(b.Min.Y)+float64(y)*fw, float64(b.Min.Y)+float64(y+1)*fw
+			var s, w float64
+			for yy := int(ay); yy < int(math.Ceil(by-1e-9)); yy++ {
+				wy := math.Min(by, float64(yy+1)) - math.Max(ay, float64(yy))
+				for xx := int(ax); xx < int(math.Ceil(bx-1e-9)); xx++ {
+					wx := math.Min(bx, float64(xx+1)) - math.Max(ax, float64(xx))
+					r, g, bl := spellTimerRGB(src, xx, yy)
+					s += wx * wy * f(r, g, bl)
+					w += wx * wy
+				}
+			}
+			out[y*n+x] = float32(s / w)
+		}
+	}
+	return out
+}
+
+func spellTimerIconXY(p spellTimerPanel, left bool, row, slot int) (float64, float64) {
+	x, y := spellTimerIconRightX, spellTimerIconTopY
+	if left {
+		x = spellTimerIconLeftX
+	}
+	if slot == 1 {
+		y = spellTimerIconLowY
+	}
+	return p.cx + x*p.s, p.line + (y+spellTimerRowPitch*float64(row))*p.s
+}
+
+// calibrateSpellTimerPanel: 10 个图标亚像素匹配 -> 最小二乘求 cx,line,s
+func calibrateSpellTimerPanel(im MayhemPixelView, p spellTimerPanel, left bool, want [5][2]*MayhemPixelView, r float64) (spellTimerPanel, int, float64) {
+	n := int(math.Round(spellTimerIconSize * p.s))
+	half := (float64(n) - spellTimerIconSize*p.s) / 2
+	type pt struct{ v, u, x, y float64 }
+	var ps []pt
+	cache := map[*MayhemPixelView]*spellTimerTemplate{}
+	pad := int(math.Ceil(r * p.s))
+	for row := 0; row < 5; row++ {
+		for k := 0; k < 2; k++ {
+			src := want[row][k]
+			if src == nil {
+				continue
+			}
+			t := cache[src]
+			if t == nil {
+				t = &spellTimerTemplate{n, n, resizeSpellTimer(*src, src.Bounds, n, spellTimerLuma)}
+				t.normalize()
+				cache[src] = t
+			}
+			x, y := spellTimerIconXY(p, left, row, k)
+			x0, y0 := int(math.Round(x))-pad, int(math.Round(y))-pad
+			pl := newSpellTimerPlane(im, image.Rect(x0, y0, x0+n+2*pad+1, y0+n+2*pad+1), spellTimerLuma, 1)
+			b, bx, by := matchSpellTimer(pl, t)
+			if b < spellTimerIconMin {
+				continue
+			}
+			u, v := spellTimerIconRightX, spellTimerIconTopY
+			if left {
+				u = spellTimerIconLeftX
+			}
+			if k == 1 {
+				v = spellTimerIconLowY
+			}
+			ps = append(ps, pt{v + spellTimerRowPitch*float64(row), u, float64(pl.x0) + bx + half, float64(pl.y0) + by + half})
+		}
+	}
+	if len(ps) >= 2 && len(ps) < 6 { // 训练模式敌人不足 5 个：图标太少，只修正平移，不解缩放
+		xs, ys := make([]float64, 0, len(ps)), make([]float64, 0, len(ps))
+		for _, q := range ps {
+			xs, ys = append(xs, q.x-q.u*p.s), append(ys, q.y-q.v*p.s)
+		}
+		sort.Float64s(xs)
+		sort.Float64s(ys)
+		return spellTimerPanel{xs[len(xs)/2], ys[len(ys)/2], p.s}, len(ps), 0
+	}
+	for iter := 0; iter < 4 && len(ps) >= 6; iter++ {
+		var sv, sy, svv, svy, m float64
+		for _, q := range ps {
+			sv += q.v
+			sy += q.y
+			svv += q.v * q.v
+			svy += q.v * q.y
+			m++
+		}
+		s := (m*svy - sv*sy) / (m*svv - sv*sv)
+		line := (sy - s*sv) / m
+		xs := make([]float64, 0, len(ps))
+		for _, q := range ps {
+			xs = append(xs, q.x-q.u*s)
+		}
+		sort.Float64s(xs)
+		cx := xs[len(xs)/2]
+		worst, wi := 0.0, -1
+		for i, q := range ps {
+			e := math.Max(math.Abs(q.x-q.u*s-cx), math.Abs(q.y-line-q.v*s))
+			if e > worst {
+				worst, wi = e, i
+			}
+		}
+		if worst <= 1.0*math.Max(1, p.s) {
+			return spellTimerPanel{cx, line, s}, len(ps), worst
+		}
+		ps = append(ps[:wi], ps[wi+1:]...)
+	}
+	return p, 0, 99
+}
+
+const spellTimerFaceN = 24
+
+var spellTimerFaceMask = func() (m []bool) {
+	for y := 0; y < spellTimerFaceN; y++ {
+		for x := 0; x < spellTimerFaceN; x++ {
+			X, Y := (float64(x)-11.5)/12, (float64(y)-11.5)/12
+			ok := math.Hypot(X, Y) < .88 && !(math.Abs(X) < .46 && math.Abs(Y) < .52) &&
+				math.Hypot(X+.8, Y-.8) > .62 && math.Hypot(X-.8, Y-.8) > .62
+			m = append(m, ok)
+		}
+	}
+	return
+}()
+
+func newSpellTimerFace(v []float32) []float32 {
+	var o []float32
+	for i, k := range spellTimerFaceMask {
+		if k {
+			o = append(o, v[i])
+		}
+	}
+	t := spellTimerTemplate{len(o), 1, o}
+	t.normalize()
+	return o
+}
+
+// faceTable[row][cand] 为该行头像与每个候选英雄的最高相似度
+func spellTimerFaceScores(im MayhemPixelView, p spellTimerPanel, left bool, row int, cands [][]float32) []float64 {
+	x := spellTimerFaceRightX
+	if left {
+		x = spellTimerFaceLeftX
+	}
+	fx, fy, n := p.cx+x*p.s, p.line+(spellTimerFaceY+spellTimerRowPitch*float64(row))*p.s, int(math.Round(spellTimerFaceSize*p.s))
+	q := int(math.Max(2, math.Round(1.6*p.s)))
+	out := make([]float64, len(cands))
+	for i := range out {
+		out[i] = -1
+	}
+	for dy := -q; dy <= q; dy++ {
+		for dx := -q; dx <= q; dx++ {
+			x0, y0 := int(math.Round(fx-float64(n)/2))+dx, int(math.Round(fy-float64(n)/2))+dy
+			r := image.Rect(x0, y0, x0+n, y0+n)
+			if !r.In(im.Bounds) {
+				continue
+			}
+			g := newSpellTimerFace(resizeSpellTimer(im, r, spellTimerFaceN, spellTimerLuma))
+			for i, c := range cands {
+				var d float64
+				for k := range c {
+					d += float64(c[k]) * float64(g[k])
+				}
+				out[i] = math.Max(out[i], d)
+			}
+		}
+	}
+	return out
+}
+
+// assignSpellTimerRows: 每行选唯一英雄; 分数够且领先够才认; 恰好剩一行一人时按排除法补
+func assignSpellTimerRows(tab [5][]float64) (rows [5]int, sure int) {
+	used := map[int]bool{}
+	for i := range rows {
+		rows[i] = -1
+	}
+	for r, sc := range tab {
+		b, s := -1, -1
+		for i := range sc {
+			if b < 0 || sc[i] > sc[b] {
+				b, s = i, b
+			} else if s < 0 || sc[i] > sc[s] {
+				s = i
+			}
+		}
+		if b >= 0 && sc[b] >= spellTimerFaceMin && (s < 0 || sc[b]-sc[s] >= spellTimerFaceLead) && !used[b] {
+			rows[r], used[b] = b, true
+			sure++
+		}
+	}
+	return
+}
+
+// hitSpellTimerIcon 把点击位置换成行和技能格。左右和外侧放宽 2u；上下两格之间只有 2.4u 空隙，按中线划分。
+func hitSpellTimerIcon(p spellTimerPanel, left bool, x, y float64) (row, slot int, ok bool) {
+	ix := spellTimerIconRightX
+	if left {
+		ix = spellTimerIconLeftX
+	}
+	u := (x-p.cx)/p.s - ix
+	v := (y-p.line)/p.s - spellTimerIconTopY
+	if u < -2 || u >= spellTimerIconSize+2 {
+		return 0, 0, false
+	}
+	row = int(math.Floor((v + 2) / spellTimerRowPitch))
+	if row < 0 || row > 4 {
+		return 0, 0, false
+	}
+	d := v - float64(row)*spellTimerRowPitch
+	mid := (spellTimerIconSize + spellTimerIconLowY - spellTimerIconTopY) / 2 // 34.8u
+	switch {
+	case d < mid:
+		return row, 0, true
+	case d < spellTimerIconLowY-spellTimerIconTopY+spellTimerIconSize+2:
+		return row, 1, true
+	}
+	return 0, 0, false
+}
+
+// spellTimerEnemy 是一个敌人用来对照的头像和两个技能图标（上、下）。
+type spellTimerEnemy struct {
+	face  []float32
+	icons [2]*MayhemPixelView
+}
+
+// spellTimerLayout 是一局里固定下来的面板布局。rows[行] = 敌人下标，-1 表示这一行没有认出来。
+type spellTimerLayout struct {
+	panel spellTimerPanel
+	left  bool
+	rows  [5]int
+}
+
+// spellTimerLocateStats 记录一次面板定位的诊断摘要，由定位函数直接返回，避免重复跑匹配。
+type spellTimerLocateStats struct {
+	NotchScore float64
+	Icons      int
+	Residual   float64
+	FaceMin    float64
+}
+
+// locateSpellTimerPanel 每局第一次打开面板时调用一次：找缺口 → 用头像认左右侧和每一行是谁 → 用技能图标自校准。
+// hint 是上一次的位置，没有时传 nil。view 必须覆盖面板；ok=false 时这次不计时，下次打开再试。
+func locateSpellTimerPanel(view MayhemPixelView, clientW, clientH int, hint *spellTimerPanel, enemies []spellTimerEnemy) (out spellTimerLayout, ok bool) {
+	out, _, ok = locateSpellTimerPanelWithStats(view, clientW, clientH, hint, enemies)
+	return out, ok
+}
+
+// locateSpellTimerPanelWithStats 与 locateSpellTimerPanel 算法完全一致，额外直接返回缺口分、匹配图标数、最大残差与头像最低分。
+func locateSpellTimerPanelWithStats(view MayhemPixelView, clientW, clientH int, hint *spellTimerPanel, enemies []spellTimerEnemy) (out spellTimerLayout, stats spellTimerLocateStats, ok bool) {
+	if len(enemies) == 0 || len(enemies) > 5 || clientH <= 0 {
+		return out, stats, false
+	}
+	s0 := float64(clientH) / spellTimerRefH
+	start := spellTimerPanel{float64(clientW) / 2, spellTimerLineY * s0, s0}
+	if hint != nil {
+		start = *hint
+	}
+	cands := make([][]float32, len(enemies))
+	for i := range enemies {
+		cands[i] = enemies[i].face
+	}
+	var all []float64
+	for q := 0.70; q < 1.305; q += 0.05 {
+		all = append(all, s0*q)
+	}
+	// 依次放宽：默认位置附近 → 整个画面 → 整个画面加多档缩放。后两步只在前一步不成时才跑。
+	for _, find := range []func() (float64, spellTimerPanel){
+		func() (float64, spellTimerPanel) {
+			return findSpellTimerPanelNear(view, newSpellTimerNotchTemplate(start.s), start.cx, start.line, start.s, 6)
+		},
+		func() (float64, spellTimerPanel) {
+			return findSpellTimerPanelWide(view, view.Bounds, []float64{s0})
+		},
+		func() (float64, spellTimerPanel) { return findSpellTimerPanelWide(view, view.Bounds, all) },
+	} {
+		if score, p := find(); score >= spellTimerNotchMin {
+			if out, stats, ok = layoutSpellTimerPanelWithStats(view, p, enemies, cands); ok {
+				stats.NotchScore = score
+				return out, stats, true
+			}
+		}
+	}
+	return out, stats, false
+}
+
+// layoutSpellTimerPanel 在已找到的缺口上认左右侧、认行，再用图标自校准。
+func layoutSpellTimerPanel(view MayhemPixelView, p spellTimerPanel, enemies []spellTimerEnemy, cands [][]float32) (out spellTimerLayout, ok bool) {
+	out, _, ok = layoutSpellTimerPanelWithStats(view, p, enemies, cands)
+	return out, ok
+}
+
+func layoutSpellTimerPanelWithStats(view MayhemPixelView, p spellTimerPanel, enemies []spellTimerEnemy, cands [][]float32) (out spellTimerLayout, stats spellTimerLocateStats, ok bool) {
+	need := (len(enemies)*3 + 4) / 5 // 至少六成
+	for _, group := range [][]float64{{1}, {0.98, 1.02, 0.96, 1.04, 0.94, 1.06, 0.92, 1.08}} {
+		bestSure, bestSum := 0, 0.0
+		var bestTab [5][]float64
+		for _, m := range group {
+			for _, left := range []bool{false, true} {
+				q := spellTimerPanel{p.cx, p.line, p.s * m}
+				var tab [5][]float64
+				sum := 0.0
+				for r := range tab {
+					tab[r] = spellTimerFaceScores(view, q, left, r, cands)
+					top := 0.0
+					for _, v := range tab[r] {
+						top = math.Max(top, v)
+					}
+					sum += top
+				}
+				rows, sure := assignSpellTimerRows(tab)
+				if sure > bestSure || sure == bestSure && sum > bestSum {
+					bestSure, bestSum = sure, sum
+					bestTab = tab
+					out = spellTimerLayout{q, left, rows}
+				}
+			}
+		}
+		if bestSure < need {
+			continue
+		}
+		fillSpellTimerLastRow(&out.rows, len(enemies))
+		var want [5][2]*MayhemPixelView
+		total := 0
+		for r, e := range out.rows {
+			if e >= 0 {
+				want[r] = enemies[e].icons
+				total += 2
+			}
+		}
+		c, n, worst := calibrateSpellTimerPanel(view, out.panel, out.left, want, 5)
+		if n*5 < total*4 {
+			continue
+		}
+		if c2, n2, worst2 := calibrateSpellTimerPanel(view, c, out.left, want, 3); n2 >= n {
+			c, n, worst = c2, n2, worst2 // 缩放变了以后再收敛一次
+		}
+		out.panel = c
+		finalTab := bestTab
+		if math.Abs(c.s-p.s) > 0.005*p.s { // 缩放修正过：用准确的缩放重认一遍，补上刚才没认出来的行
+			var tab [5][]float64
+			for r := range tab {
+				tab[r] = spellTimerFaceScores(view, c, out.left, r, cands)
+			}
+			if rows, sure := assignSpellTimerRows(tab); sure >= bestSure {
+				out.rows = rows
+				finalTab = tab
+				fillSpellTimerLastRow(&out.rows, len(enemies))
+			}
+		}
+		faceMin := 1.0
+		hasFace := false
+		for r, e := range out.rows {
+			if e >= 0 && e < len(finalTab[r]) {
+				if !hasFace || finalTab[r][e] < faceMin {
+					faceMin = finalTab[r][e]
+					hasFace = true
+				}
+			}
+		}
+		if !hasFace {
+			faceMin = 0
+		}
+		stats = spellTimerLocateStats{
+			Icons:    n,
+			Residual: worst,
+			FaceMin:  faceMin,
+		}
+		return out, stats, true
+	}
+	return out, stats, false
+}
+
+// fillSpellTimerLastRow：恰好只剩一个敌人和一行没对上时按排除法补（头像被皮肤换掉的情况）。只在满 5 人时用。
+func fillSpellTimerLastRow(rows *[5]int, enemies int) {
+	if enemies != 5 {
+		return
+	}
+	row, sum, miss := -1, 0, 0
+	for r, e := range rows {
+		if e < 0 {
+			row, miss = r, miss+1
+		} else {
+			sum += e
+		}
+	}
+	if miss == 1 {
+		rows[row] = 10 - sum
+	}
+}

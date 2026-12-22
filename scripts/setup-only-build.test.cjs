@@ -29,6 +29,7 @@ function fixture(t) {
     const record = value => fs.appendFileSync(path.join(root, "calls.jsonl"), JSON.stringify(value) + "\\n");
     const artifact = path.join(root, "dist/desktop/Deep Legends Setup ${packageVersion}-public.exe");
     const backend = path.join(root, "desktop/backend/loot-service.exe");
+    const spellHelper = path.join(root, "desktop/backend/spell-input-helper.exe");
     const uninstall = path.join(root, "desktop/uninstall-shell.exe");
   `;
   const writeScript = (name, code) => {
@@ -56,6 +57,10 @@ function fixture(t) {
     if (args[0] === 'run' && args.includes('-encrypt-riot-key')) { process.stdout.write(encoded); return; }
     if (args[0] === "vet") return;
     if (args[0] !== "build") throw new Error("Unexpected synthetic Go command: " + args[0]);
+    if (args.includes("./spellinput/helper")) {
+      fs.writeFileSync(spellHelper, "MZ synthetic spell-input-helper");
+      return;
+    }
     record("backend"); fs.writeFileSync(backend, "MZ synthetic backend abcdef012345 " + encoded);
   `);
   writeScript("bin/npm", `

@@ -181,7 +181,7 @@ func TestSpecialistRunesUsesThirdMatchingGame(t *testing.T) {
 	if rune.opponentPUUID != "opponent-puuid" || rune.OpponentTier != "master" || rune.OpponentDivision != "I" || rune.OpponentWinRate == nil || *rune.OpponentWinRate != 57 {
 		t.Fatalf("specialist opponent rank = %#v", rune)
 	}
-	if rune.PrimaryStyleID != 8000 || rune.SubStyleID != 8100 || len(rune.SelectedPerkIDs) != 9 || detailRequests.Load() != specialistRuneMatchScanMax || riotRequests.Load() != 2+specialistRuneMatchScanMax {
+	if rune.PrimaryStyleID != 8000 || rune.SubStyleID != 8100 || len(rune.SelectedPerkIDs) != 9 || detailRequests.Load() != 5 || riotRequests.Load() != 7 {
 		t.Fatalf("rune=%#v detailRequests=%d riotRequests=%d", rune, detailRequests.Load(), riotRequests.Load())
 	}
 }
@@ -229,28 +229,19 @@ func TestSpecialistRunesScansTopPlayersConcurrently(t *testing.T) {
 			return specialistTestResponse(request, http.StatusNotFound, `{}`)
 		}
 	}))
-	result := make(chan []gameplayRecommendationRune, 1)
-	go func() {
-		runes, _ := provider.specialistRunes(context.Background(), 64, "leesin", "李青", "mid")
-		result <- runes
-	}()
-	for range players {
-		if !r287WaitSelect(t, "backend/specialist_runes_test.go:238 wait", time.Second, func(r287Deadline <-chan time.Time) bool {
-			select {
-			case <-started:
-				return true
-			case <-r287Deadline:
-				return false
-			}
-		}) {
-			close(release)
-			t.Fatal("top-player scans did not run concurrently")
-		}
-	}
+	// R334 P3：默认只先扫当前选手（player=0），不并发同时扫全部 3 位选手。
 	close(release)
-	runes := <-result
-	if len(runes) != len(players) {
-		t.Fatalf("specialist runes = %d, want %d: %#v", len(runes), len(players), runes)
+	res0 := provider.requestSpecialistRunesWithOptions(context.Background(), 64, "leesin", "李青", "mid", specialistRunesRequestOptions{PlayerIndex: 0, Complete: true})
+	if len(res0.Runes) != 1 || res0.Runes[0].PlayerIndex != 0 || len(res0.Players) != 3 {
+		t.Fatalf("player 0 scan = %+v", res0)
+	}
+	res1 := provider.requestSpecialistRunesWithOptions(context.Background(), 64, "leesin", "李青", "mid", specialistRunesRequestOptions{PlayerIndex: 1, Complete: true})
+	if len(res1.Runes) < 2 {
+		t.Fatalf("player 1 scan expected >=2 total runes, got %d", len(res1.Runes))
+	}
+	res2 := provider.requestSpecialistRunesWithOptions(context.Background(), 64, "leesin", "李青", "mid", specialistRunesRequestOptions{PlayerIndex: 2, Complete: true})
+	if len(res2.Runes) != len(players) {
+		t.Fatalf("specialist runes = %d, want %d: %#v", len(res2.Runes), len(players), res2.Runes)
 	}
 }
 
@@ -288,9 +279,10 @@ func TestSpecialistRunesBoundsDetailConcurrencyAndPreservesMatchOrder(t *testing
 			return specialistTestResponse(request, http.StatusNotFound, `{}`)
 		}
 	}))
+	// R334 P3：加点优先逐场扫描（并发度 1，命中 3 场立刻停止），并严格保持对局顺序。
 	runes, outcome := provider.specialistRunes(context.Background(), 64, "leesin", "李青", "mid")
-	if outcome != specialistOutcomeSuccess || maximum.Load() != specialistMatchConcurrency {
-		t.Fatalf("outcome=%q detail concurrency=%d, want %d", outcome, maximum.Load(), specialistMatchConcurrency)
+	if outcome != specialistOutcomeSuccess || maximum.Load() != 1 {
+		t.Fatalf("outcome=%q detail concurrency=%d, want 1", outcome, maximum.Load())
 	}
 	if len(runes) != 3 || runes[0].PlayedAt != 1_720_000_000_001 || runes[1].PlayedAt != 1_720_000_000_002 || runes[2].PlayedAt != 1_720_000_000_003 {
 		t.Fatalf("detail completion order leaked into recommendations: %#v", runes)
@@ -688,7 +680,6 @@ func TestSpecialistRunesTimeoutReturnsCompletedPartialResults(t *testing.T) {
 		}
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		secondStarted := make(chan struct{})
 		players := []championTopPlayer{{Name: "First", Tagline: "KR1"}, {Name: "Second", Tagline: "KR1"}}
 		provider := specialistTestProvider(gameplayRoundTripFunc(func(request *http.Request) (*http.Response, error) {
 			switch {
@@ -696,22 +687,15 @@ func TestSpecialistRunesTimeoutReturnsCompletedPartialResults(t *testing.T) {
 				return specialistTestResponse(request, http.StatusOK, specialistLeaderboardBody(players...))
 			case strings.Contains(request.URL.Path, "/accounts/by-riot-id/First/"):
 				return specialistTestResponse(request, http.StatusOK, `{"puuid":"first-puuid"}`)
-			case strings.Contains(request.URL.Path, "/accounts/by-riot-id/Second/"):
-				close(secondStarted)
+			case strings.Contains(request.URL.Path, "/by-puuid/first-puuid/ids"):
+				return specialistTestResponse(request, http.StatusOK, `["KR_1","KR_2"]`)
+			case strings.Contains(request.URL.Path, "/lol/match/v5/matches/KR_1"):
+				return specialistTestResponse(request, http.StatusOK, specialistMatchBodyAtPosition("KR_1", "first-puuid", 64, "complete", "MIDDLE", true, false))
+			case strings.Contains(request.URL.Path, "/lol/match/v5/matches/KR_2"):
+				// 第 1 场已完成，在第 2 场请求时取消 ctx，验证立即返回已完成的部分结果。
+				cancel()
 				<-request.Context().Done()
 				return nil, request.Context().Err()
-			case strings.Contains(request.URL.Path, "/by-puuid/first-puuid/ids"):
-				return specialistTestResponse(request, http.StatusOK, `["KR_1"]`)
-			case strings.Contains(request.URL.Path, "/lol/match/v5/matches/KR_1"):
-				select {
-				case <-secondStarted:
-				case <-ctx.Done():
-					return nil, ctx.Err()
-				}
-				response, err := specialistTestResponse(request, http.StatusOK, specialistMatchBodyAtPosition("KR_1", "first-puuid", 64, "complete", "MIDDLE", true, false))
-
-				response.Body = specialistCancelOnClose{ReadCloser: response.Body, cancel: cancel}
-				return response, err
 			default:
 				return specialistTestResponse(request, http.StatusNotFound, `{}`)
 			}
@@ -940,13 +924,18 @@ func TestSpecialistRunesConcurrentCallsShareOneFlight(t *testing.T) {
 	}()
 	r281RequireProgress(t, "second call did not join the specialist singleflight", func() (bool, int, string) {
 		provider.specialistMu.Lock()
-		flight := provider.specialistFlights[specialistRuneKey(64, "mid")]
-		waiters := 0
-		if flight != nil {
-			waiters = flight.waiters
-		}
+		target := provider.specialistTargets[specialistRuneKey(64, "mid")]
 		provider.specialistMu.Unlock()
-		return waiters == 1, 1, fmt.Sprint(waiters)
+		if target == nil {
+			return false, 0, "no-target"
+		}
+		target.mu.Lock()
+		waiters := 0
+		if len(target.players) > 0 && target.players[0].flight != nil {
+			waiters = target.players[0].flight.waiters
+		}
+		target.mu.Unlock()
+		return waiters == 2, waiters, fmt.Sprint(waiters)
 	})
 	close(releaseAccount)
 	first, second := <-results, <-results

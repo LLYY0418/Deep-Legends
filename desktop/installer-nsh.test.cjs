@@ -201,3 +201,20 @@ test('R212 mutation rejects unconditional PowerShell and updated uninstaller che
  assert.throws(()=>r212FastPathGuard(source.replace('!macro customCheckAppRunning','!macro customCheckAppRunning\n  !insertmacro IS_POWERSHELL_AVAILABLE')),assert.AssertionError);
  assert.throws(()=>r212FastPathGuard(source.replace('    ${If} ${isUpdated}','    ${If} $R1 == "never"')),assert.AssertionError);
 });
+
+test('R334 customUnInstall cleans spell-input-helper only on real uninstall when present, never aborts on UAC cancel',()=>{
+ const block = source.match(/!macro customUnInstall\r?\n([\s\S]*?)!macroend/)?.[1];
+ assert.ok(block, 'expected !macro customUnInstall');
+ // 必须受 !isUpdated 保护，升级覆盖安装绝不触发提权清理。
+ assert.match(block, /\$\{IfNot\} \$\{isUpdated\}/);
+ // 先非提权探测 --needs-uninstall，仅存在任务或目录时才经 runas 运行 --uninstall 并等待。
+ const probeIdx = block.indexOf('--needs-uninstall');
+ const runasIdx = block.indexOf('ShellExecuteExW');
+ const waitIdx = block.indexOf('WaitForSingleObject');
+ assert.ok(probeIdx >= 0 && runasIdx > probeIdx && waitIdx > runasIdx);
+ assert.match(block, /spell-input-helper\.exe/);
+ assert.match(block, /"runas"/);
+ assert.match(block, /"--uninstall"/);
+ // 用户在 UAC 点「否」时绝不能 Abort 中断卸载流程。
+ assert.doesNotMatch(block, /\bAbort\b/);
+});

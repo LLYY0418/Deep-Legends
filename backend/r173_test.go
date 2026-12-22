@@ -76,62 +76,28 @@ func TestR173SpecialistListNeverWaitsForStarterTimeline(t *testing.T) {
 	p.champions.championMeta = map[int]championMetadata{64: {ID: 64, Key: "LeeSin", Slug: "lee-sin", NameZH: "盲僧"}}
 	store := trackTestStore(t, &localStore{root: t.TempDir()})
 	p.champions.cache = newChampionDataCache(store)
-	var budget atomic.Int64
+	var scanBudget atomic.Int64
 	p.champions.diag = func(event map[string]any) {
-		if event["event"] == "specialist_runes_done" {
-			if used, ok := event["budget_used"].(int); ok {
-				budget.Store(int64(used))
+		if event["event"] == "specialist_quota_summary" {
+			if used, ok := event["requests_used"].(int64); ok {
+				scanBudget.Store(used)
 			}
 		}
 	}
 	a := &app{riot: p, champions: p.champions}
-	list := func() []gameplayRecommendationRune {
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		rec := httptest.NewRecorder()
-		done := make(chan struct{})
-		go func() {
-			a.handleGameplaySpecialistRunes(rec, httptest.NewRequest("GET", "/api/gameplay/specialist-runes?championId=64&position=mid", nil).WithContext(ctx))
-			close(done)
-		}()
-		if !r287WaitSelect(t, "backend/r173_test.go:97 wait", 2*time.Second, func(r287Deadline <-chan time.Time) bool {
-			select {
-			case <-done:
-				return true
-			case <-r287Deadline:
-				return false
-			}
-		}) {
-			t.Fatal("rune list waited for opening timeline")
-		}
-		if rec.Code != 200 {
-			t.Fatal(rec.Code, rec.Body.String())
-		}
-		var rows []gameplayRecommendationRune
-		if err := json.Unmarshal(rec.Body.Bytes(), &rows); err != nil {
-			t.Fatal(err)
-		}
-		if len(rows) != 1 {
-			t.Fatal("missing rune fixture", rec.Body.String())
-		}
-		return rows
+	// R334 P3/C1：progressive=1 名单一到立即返回（不等待慢时间线），同时后台扫描会优先拉取合格对局的时间线。
+	recFirst := httptest.NewRecorder()
+	a.handleGameplaySpecialistRunes(recFirst, httptest.NewRequest("GET", "/api/gameplay/specialist-runes?championId=64&position=mid&progressive=1", nil))
+	if recFirst.Code != 200 {
+		t.Fatal(recFirst.Code, recFirst.Body.String())
 	}
-	rows := list()
-	// R179 may start one detached prefetch while this response completes.
-	if timelineCalls.Load() > 1 {
-		t.Fatal("duplicate opening timeline prefetch")
+	var firstResp struct {
+		Players []specialistPlayerView `json:"players"`
+		Pending bool                   `json:"pending"`
 	}
-	originalBudget := budget.Load()
-	if originalBudget != 3 || specialistRuneRequestBudget != 36 {
-		t.Fatal("unexpected first-stage budget", originalBudget)
+	if err := json.Unmarshal(recFirst.Body.Bytes(), &firstResp); err != nil || len(firstResp.Players) != 1 || !firstResp.Pending {
+		t.Fatalf("unexpected progressive response: %s", recFirst.Body.String())
 	}
-	body, _ := json.Marshal(runeStarterRequest{Source: "specialist", ChampionID: 64, Position: "mid", Rows: []runeStarterRowRequest{{rows[0].Key, rows[0].PlayedAt}}})
-	rec := httptest.NewRecorder()
-	done := make(chan struct{})
-	go func() {
-		a.handleGameplayRuneStarters(rec, httptest.NewRequest("POST", "/api/gameplay/rune-starters", strings.NewReader(string(body))))
-		close(done)
-	}()
 	if !r287WaitSelect(t, "backend/r173_test.go:130 wait", 2*time.Second, func(r287Deadline <-chan time.Time) bool {
 		select {
 		case <-started:
@@ -140,13 +106,38 @@ func TestR173SpecialistListNeverWaitsForStarterTimeline(t *testing.T) {
 			return false
 		}
 	}) {
-		t.Fatal("second-stage timeline not requested")
+		t.Fatal("timeline not requested during scan")
 	}
-	list()
-	if budget.Load() != originalBudget {
-		t.Fatal("opening consumed specialist list budget", budget.Load())
+	// 同一对局时间线最多请求一次。
+	if timelineCalls.Load() != 1 {
+		t.Fatalf("duplicate opening timeline request: %d", timelineCalls.Load())
 	}
+	// 放行时间线后，complete=1 返回带出门装的完整行，且 rune-starters 命中缓存不重复请求上游、不额外占用扫描预算。
 	releaseTimeline()
+	recDone := httptest.NewRecorder()
+	a.handleGameplaySpecialistRunes(recDone, httptest.NewRequest("GET", "/api/gameplay/specialist-runes?championId=64&position=mid&progressive=1&complete=1", nil))
+	if recDone.Code != 200 {
+		t.Fatal(recDone.Code, recDone.Body.String())
+	}
+	var doneResp struct {
+		Runes []gameplayRecommendationRune `json:"runes"`
+	}
+	if err := json.Unmarshal(recDone.Body.Bytes(), &doneResp); err != nil || len(doneResp.Runes) != 1 {
+		t.Fatalf("missing rune fixture: %s", recDone.Body.String())
+	}
+	originalBudget := scanBudget.Load()
+	if specialistRuneRequestBudget != 36 || originalBudget <= 0 {
+		t.Fatalf("unexpected scan budget=%d const=%d", originalBudget, specialistRuneRequestBudget)
+	}
+	rows := doneResp.Runes
+	body, _ := json.Marshal(runeStarterRequest{Source: "specialist", ChampionID: 64, Position: "mid", Rows: []runeStarterRowRequest{{rows[0].Key, rows[0].PlayedAt}}})
+	rec := httptest.NewRecorder()
+	a.handleGameplayRuneStarters(rec, httptest.NewRequest("POST", "/api/gameplay/rune-starters", strings.NewReader(string(body))))
+	if scanBudget.Load() != originalBudget {
+		t.Fatalf("opening consumed specialist scan budget: %d -> %d", originalBudget, scanBudget.Load())
+	}
+	done := make(chan struct{})
+	close(done)
 	if !r287WaitSelect(t, "backend/r173_test.go:140 wait", 2*time.Second, func(r287Deadline <-chan time.Time) bool {
 		select {
 		case <-done:
@@ -161,14 +152,6 @@ func TestR173SpecialistListNeverWaitsForStarterTimeline(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil || len(result.Starters) != 1 || !reflect.DeepEqual(result.Starters[0].StarterItemIDs, []int64{1055}) {
 		t.Fatal("starter response", rec.Body.String(), err)
 	}
-	// A joined cache flight can return before its prefetch owner writes disk.
-	// Worker completion confirms persistence before testing a fresh provider.
-	r281WaitUntil(t, "opening prefetch did not finish persisting cache", func() bool {
-		p.specialistMu.Lock()
-		prefetchDone := p.starterPrefetches["KR_1"].done
-		p.specialistMu.Unlock()
-		return prefetchDone
-	})
 	r274Flush(t, p.starterCache)
 	reloaded := newRiotProvider(p.champions)
 	if items, err := reloaded.specialistMatchStarters(context.Background(), "KR_1", 1); err != nil || !reflect.DeepEqual(items, []int64{1055}) {

@@ -158,6 +158,43 @@ Var pid
   !insertmacro DLRepairInstallRegistration
 !macroend
 
+; 真正卸载时（非升级覆盖）若当前用户安装了召唤师技能计时助手任务或副本目录，
+; 以管理员方式运行一次 spell-input-helper.exe --uninstall 并等待完成；
+; 升级覆盖安装绝不触发，用户拒绝系统确认（点「否」）时卸载照常完成。
+!macro customUnInstall
+  ${IfNot} ${isUpdated}
+    Push $R0
+    Push $R1
+    Push $R2
+    Push $R3
+    StrCpy $R1 "$INSTDIR\resources\app.asar.unpacked\backend\spell-input-helper.exe"
+    ${If} ${FileExists} "$R1"
+      ClearErrors
+      ExecWait '"$R1" --needs-uninstall' $R0
+      ${IfNot} ${Errors}
+      ${AndIf} $R0 == 0
+        ; 32-bit SHELLEXECUTEINFOW (cbSize=60, fMask=SEE_MASK_NOCLOSEPROCESS=0x40, SW_HIDE=0)
+        System::Call '*(i 60, i 0x40, p 0, w "runas", w R1, w "--uninstall", p 0, i 0, p 0, p 0, p 0, p 0, i 0, p 0, p 0)p.R2'
+        ${If} $R2 != 0
+          System::Call 'shell32::ShellExecuteExW(p R2)i.R0'
+          ${If} $R0 != 0
+            System::Call '*$R2(i, i, p, p, p, p, p, i, p, p, p, p, i, p, p.R3)'
+            ${If} $R3 != 0
+              System::Call 'kernel32::WaitForSingleObject(p R3, i 30000)'
+              System::Call 'kernel32::CloseHandle(p R3)'
+            ${EndIf}
+          ${EndIf}
+          System::Free $R2
+        ${EndIf}
+      ${EndIf}
+    ${EndIf}
+    Pop $R3
+    Pop $R2
+    Pop $R1
+    Pop $R0
+  ${EndIf}
+!macroend
+
 !macro customInstallMode
   !ifndef BUILD_UNINSTALLER
     ; Honor updater mode flags, then reuse an existing installation. If both

@@ -1,0 +1,513 @@
+[
+ {
+  "file": "open-08-before.jpg",
+  "kind": "open",
+  "clientHeight": 1800,
+  "origin": [
+   1327,
+   493
+  ],
+  "expect": {
+   "cx": 1440.0,
+   "line": 508.0,
+   "scale": 1.25
+  },
+  "rows": [
+   {
+    "champion": "Seraphine",
+    "spells": [
+     "SummonerFlash",
+     "SummonerHeal"
+    ]
+   },
+   {
+    "champion": "Vayne",
+    "spells": [
+     "SummonerBarrier",
+     "SummonerFlash"
+    ]
+   },
+   {
+    "champion": "Kassadin",
+    "spells": [
+     "SummonerFlash",
+     "SummonerTeleport"
+    ]
+   },
+   {
+    "champion": "Amumu",
+    "spells": [
+     "SummonerFlash",
+     "SummonerSmite"
+    ]
+   },
+   {
+    "champion": "Chogath",
+    "spells": [
+     "SummonerFlash",
+     "SummonerTeleport"
+    ]
+   }
+  ]
+ },
+ {
+  "file": "open-09-after.jpg",
+  "kind": "open",
+  "clientHeight": 1800,
+  "origin": [
+   1327,
+   493
+  ],
+  "expect": {
+   "cx": 1440.0,
+   "line": 508.0,
+   "scale": 1.25
+  },
+  "rows": [
+   {
+    "champion": "Seraphine",
+    "spells": [
+     "SummonerFlash",
+     "SummonerHeal"
+    ]
+   },
+   {
+    "champion": "Vayne",
+    "spells": [
+     "SummonerBarrier",
+     "SummonerFlash"
+    ]
+   },
+   {
+    "champion": "Kassadin",
+    "spells": [
+     "SummonerFlash",
+     "SummonerTeleport"
+    ]
+   },
+   {
+    "champion": "Amumu",
+    "spells": [
+     "SummonerFlash",
+     "SummonerSmite"
+    ]
+   },
+   {
+    "champion": "Chogath",
+    "spells": [
+     "SummonerFlash",
+     "SummonerTeleport"
+    ]
+   }
+  ]
+ },
+ {
+  "file": "open-10-after.jpg",
+  "kind": "open",
+  "clientHeight": 1800,
+  "origin": [
+   1327,
+   493
+  ],
+  "expect": {
+   "cx": 1440.0,
+   "line": 508.0,
+   "scale": 1.25
+  },
+  "rows": [
+   {
+    "champion": "Seraphine",
+    "spells": [
+     "SummonerFlash",
+     "SummonerHeal"
+    ]
+   },
+   {
+    "champion": "Vayne",
+    "spells": [
+     "SummonerBarrier",
+     "SummonerFlash"
+    ]
+   },
+   {
+    "champion": "Kassadin",
+    "spells": [
+     "SummonerFlash",
+     "SummonerTeleport"
+    ]
+   },
+   {
+    "champion": "Amumu",
+    "spells": [
+     "SummonerFlash",
+     "SummonerSmite"
+    ]
+   },
+   {
+    "champion": "Chogath",
+    "spells": [
+     "SummonerFlash",
+     "SummonerTeleport"
+    ]
+   }
+  ]
+ },
+ {
+  "file": "open-12-before.jpg",
+  "kind": "open",
+  "clientHeight": 1800,
+  "origin": [
+   1327,
+   493
+  ],
+  "expect": {
+   "cx": 1440.0,
+   "line": 508.0,
+   "scale": 1.25
+  },
+  "rows": [
+   {
+    "champion": "Seraphine",
+    "spells": [
+     "SummonerFlash",
+     "SummonerHeal"
+    ]
+   },
+   {
+    "champion": "Vayne",
+    "spells": [
+     "SummonerBarrier",
+     "SummonerFlash"
+    ]
+   },
+   {
+    "champion": "Kassadin",
+    "spells": [
+     "SummonerFlash",
+     "SummonerTeleport"
+    ]
+   },
+   {
+    "champion": "Amumu",
+    "spells": [
+     "SummonerFlash",
+     "SummonerSmite"
+    ]
+   },
+   {
+    "champion": "Chogath",
+    "spells": [
+     "SummonerFlash",
+     "SummonerTeleport"
+    ]
+   }
+  ]
+ },
+ {
+  "file": "open-second.jpg",
+  "kind": "open",
+  "clientHeight": 1513,
+  "origin": [
+   1331,
+   380
+  ],
+  "expect": {
+   "cx": 1434.2,
+   "line": 394.3,
+   "scale": 1.1411
+  },
+  "rows": [
+   {
+    "champion": "Annie",
+    "spells": [
+     "SummonerFlash",
+     "SummonerDot"
+    ]
+   },
+   {
+    "champion": "Ziggs",
+    "spells": [
+     "SummonerFlash",
+     "SummonerTeleport"
+    ]
+   },
+   {
+    "champion": "Amumu",
+    "spells": [
+     "SummonerFlash",
+     "SummonerSmite"
+    ]
+   },
+   {
+    "champion": "Lux",
+    "spells": [
+     "SummonerFlash",
+     "SummonerDot"
+    ]
+   },
+   {
+    "champion": "Milio",
+    "spells": [
+     "SummonerFlash",
+     "SummonerHeal"
+    ]
+   }
+  ]
+ },
+ {
+  "file": "ally-viktor.jpg",
+  "kind": "ally",
+  "clientHeight": 1800,
+  "origin": [
+   533,
+   500
+  ],
+  "expect": {
+   "cx": 1440.0,
+   "line": 508.0,
+   "scale": 1.25
+  },
+  "rows": [
+   {
+    "champion": "Viktor",
+    "spells": [
+     "SummonerHaste",
+     "SummonerFlash"
+    ]
+   }
+  ]
+ },
+ {
+  "file": "ally-katarina.jpg",
+  "kind": "ally",
+  "clientHeight": 1513,
+  "origin": [
+   606,
+   387
+  ],
+  "expect": {
+   "cx": 1434.2,
+   "line": 394.3,
+   "scale": 1.1411
+  },
+  "rows": [
+   {
+    "champion": "Katarina",
+    "spells": [
+     "SummonerSmite",
+     "SummonerFlash"
+    ]
+   }
+  ]
+ },
+ {
+  "file": "closed-01-after.jpg",
+  "kind": "closed",
+  "clientHeight": 1800,
+  "origin": [
+   1190,
+   283
+  ],
+  "expect": {
+   "cx": 1440.0,
+   "line": 508.0,
+   "scale": 1.25
+  }
+ },
+ {
+  "file": "closed-01-before.jpg",
+  "kind": "closed",
+  "clientHeight": 1800,
+  "origin": [
+   1190,
+   283
+  ],
+  "expect": {
+   "cx": 1440.0,
+   "line": 508.0,
+   "scale": 1.25
+  }
+ },
+ {
+  "file": "closed-02-after.jpg",
+  "kind": "closed",
+  "clientHeight": 1800,
+  "origin": [
+   1190,
+   283
+  ],
+  "expect": {
+   "cx": 1440.0,
+   "line": 508.0,
+   "scale": 1.25
+  }
+ },
+ {
+  "file": "closed-02-before.jpg",
+  "kind": "closed",
+  "clientHeight": 1800,
+  "origin": [
+   1190,
+   283
+  ],
+  "expect": {
+   "cx": 1440.0,
+   "line": 508.0,
+   "scale": 1.25
+  }
+ },
+ {
+  "file": "closed-03-after.jpg",
+  "kind": "closed",
+  "clientHeight": 1800,
+  "origin": [
+   1190,
+   283
+  ],
+  "expect": {
+   "cx": 1440.0,
+   "line": 508.0,
+   "scale": 1.25
+  }
+ },
+ {
+  "file": "closed-03-before.jpg",
+  "kind": "closed",
+  "clientHeight": 1800,
+  "origin": [
+   1190,
+   283
+  ],
+  "expect": {
+   "cx": 1440.0,
+   "line": 508.0,
+   "scale": 1.25
+  }
+ },
+ {
+  "file": "closed-04-after.jpg",
+  "kind": "closed",
+  "clientHeight": 1800,
+  "origin": [
+   1190,
+   283
+  ],
+  "expect": {
+   "cx": 1440.0,
+   "line": 508.0,
+   "scale": 1.25
+  }
+ },
+ {
+  "file": "closed-04-before.jpg",
+  "kind": "closed",
+  "clientHeight": 1800,
+  "origin": [
+   1190,
+   283
+  ],
+  "expect": {
+   "cx": 1440.0,
+   "line": 508.0,
+   "scale": 1.25
+  }
+ },
+ {
+  "file": "closed-05-after.jpg",
+  "kind": "closed",
+  "clientHeight": 1800,
+  "origin": [
+   1190,
+   283
+  ],
+  "expect": {
+   "cx": 1440.0,
+   "line": 508.0,
+   "scale": 1.25
+  }
+ },
+ {
+  "file": "closed-05-before.jpg",
+  "kind": "closed",
+  "clientHeight": 1800,
+  "origin": [
+   1190,
+   283
+  ],
+  "expect": {
+   "cx": 1440.0,
+   "line": 508.0,
+   "scale": 1.25
+  }
+ },
+ {
+  "file": "closed-06-after.jpg",
+  "kind": "closed",
+  "clientHeight": 1800,
+  "origin": [
+   1190,
+   283
+  ],
+  "expect": {
+   "cx": 1440.0,
+   "line": 508.0,
+   "scale": 1.25
+  }
+ },
+ {
+  "file": "closed-06-before.jpg",
+  "kind": "closed",
+  "clientHeight": 1800,
+  "origin": [
+   1190,
+   283
+  ],
+  "expect": {
+   "cx": 1440.0,
+   "line": 508.0,
+   "scale": 1.25
+  }
+ },
+ {
+  "file": "closed-07-after.jpg",
+  "kind": "closed",
+  "clientHeight": 1800,
+  "origin": [
+   1190,
+   283
+  ],
+  "expect": {
+   "cx": 1440.0,
+   "line": 508.0,
+   "scale": 1.25
+  }
+ },
+ {
+  "file": "closed-07-before.jpg",
+  "kind": "closed",
+  "clientHeight": 1800,
+  "origin": [
+   1190,
+   283
+  ],
+  "expect": {
+   "cx": 1440.0,
+   "line": 508.0,
+   "scale": 1.25
+  }
+ },
+ {
+  "file": "closed-08-after.jpg",
+  "kind": "closed",
+  "clientHeight": 1800,
+  "origin": [
+   1190,
+   283
+  ],
+  "expect": {
+   "cx": 1440.0,
+   "line": 508.0,
+   "scale": 1.25
+  }
+ }
+]

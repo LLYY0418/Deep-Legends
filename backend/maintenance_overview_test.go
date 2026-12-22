@@ -16,9 +16,36 @@ import (
 const coldOverviewPoster = "/lol-game-data/assets/ASSETS/Characters/Ahri/Skins/Skin86/Images/ahri_splash_centered_86.jpg"
 const coldOverviewVideo = "/lol-game-data/assets/ASSETS/Characters/Ahri/Skins/Skin86/Images/ahri_splash_centered_86.webm"
 
+func overviewWithBroadcastBackground(t *testing.T, events <-chan string, player gameplayPlayer) gameplayPlayer {
+	t.Helper()
+	deadline := time.After(10 * time.Second)
+	for {
+		select {
+		case raw := <-events:
+			var message struct {
+				Type       string          `json:"type"`
+				Background json.RawMessage `json:"background"`
+			}
+			if json.Unmarshal([]byte(raw), &message) != nil || message.Type != "overview-incremental" || len(message.Background) == 0 {
+				continue
+			}
+			if err := json.Unmarshal(message.Background, &player); err != nil {
+				t.Fatal(err)
+			}
+			return player
+		case <-deadline:
+			t.Fatal("overview background was never sent")
+		}
+	}
+}
+
 func TestOverviewColdBackgroundBeforeCollectionAndStatus(t *testing.T) {
 	a, _, _ := newGameplayOverviewSGPFixture(t, false)
 	a.summoner.SummonerID = 7
+	events := make(chan string, 64)
+	a.eventMu.Lock()
+	a.eventSubscribers = map[chan string]struct{}{events: {}}
+	a.eventMu.Unlock()
 	var catalogReads atomic.Int32
 	catalog := []map[string]any{}
 	for champion := 1; champion <= 110; champion++ {
@@ -52,6 +79,8 @@ func TestOverviewColdBackgroundBeforeCollectionAndStatus(t *testing.T) {
 	})
 	// Exercise the real first overview assembly, with no collection or career load.
 	got := a.loadGameplayOverview(context.Background(), a.lcu, a.summoner, gameplayReference{}, 0, 20, "all", false)
+	// 总览不等背景：最新背景由后台单独补发，补发内容必须是客户端选中的这张图。
+	got.Player = overviewWithBroadcastBackground(t, events, got.Player)
 	if got.Player.BackgroundSkinID != 103086 || got.Player.BackgroundPosterPath != coldOverviewPoster || got.Player.BackgroundVideoPath != coldOverviewVideo {
 		t.Fatalf("cold art missing: %+v", got.Player)
 	}

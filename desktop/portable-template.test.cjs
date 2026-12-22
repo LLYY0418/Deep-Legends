@@ -16,6 +16,7 @@ const runtimeVerifier = require("./verify-packaged-runtime.cjs");
 // Other test files run in separate Node processes; restore our wrappers on exit.
 const protectedBuildFiles = new Set([
   path.join(__dirname, "backend", "loot-service.exe"),
+  path.join(__dirname, "backend", "spell-input-helper.exe"),
   path.join(__dirname, "node_modules", "app-builder-lib", "templates", "nsis", "portable.nsi"),
 ]);
 const writeMethods = { writeFileSync: 0, appendFileSync: 0, copyFileSync: 1 };
@@ -78,10 +79,11 @@ test("定制便携版模板存在且保留缓存秒开的关键行为", () => {
 
 test("打包配置与模板配套：asarUnpack 后端、不再使用解压期启动图", () => {
   const config = JSON.parse(fs.readFileSync(path.join(__dirname, "package.json"), "utf8"));
-  assert.deepEqual(config.build.asarUnpack, ["native/*.node", "backend/loot-service.exe"]);
+  assert.deepEqual(config.build.asarUnpack, ["native/*.node", "backend/loot-service.exe", "backend/spell-input-helper.exe"]);
   assert.ok(config.build.files.includes("native/resize-border.node"));
   assert.ok(!("splashImage" in (config.build.portable || {})));
   assert.ok(config.build.files.includes("backend/loot-service.exe"));
+  assert.ok(config.build.files.includes("backend/spell-input-helper.exe"));
   assert.ok(config.build.files.includes("window-bounds-store.cjs"));
   assert.ok(!config.build.files.includes("runtime-backend.cjs"));
 });

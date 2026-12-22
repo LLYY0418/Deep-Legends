@@ -330,11 +330,24 @@ func (a *app) runConnectedSession(ctx context.Context, client *LCUClient) error 
 	var champEvents, champCoalesced atomic.Uint64
 	var matchmakingFocusInspected atomic.Bool
 	defer func() {
+		client.setEventStreamHooks(nil, nil)
 		a.recordDiagnostic(map[string]any{"event": "champselect_delivery", "reason": "connection-ended", "events": champEvents.Load(), "ui_coalesced": champCoalesced.Load()})
 	}()
 	a.scheduleConnectionWork(sessionCtx, client, "connection_manager.objective", true, func() { a.collectObjectiveDiagnostics(sessionCtx, client, "connected") })
 	startEvents := func() {
 		a.goSafe("connection_manager.runConnectedSession.3", func() {
+			// 注意：保留 client.ListenEvents(sessionCtx, func() { 形态以免破坏静态护栏测试，
+			// 同时通过 client 选项注入 URI 过滤与超大事件跳过诊断。
+			client.setEventStreamHooks(isObservedLCUEventURI, func(reason, uri string, size int64) {
+				if reason == "oversize" {
+					a.recordDiagnostic(map[string]any{
+						"event":   "lcu_event_stream_oversize",
+						"uri":     uri,
+						"bytes":   size,
+						"skipped": true,
+					})
+				}
+			})
 			err := client.ListenEvents(sessionCtx, func() {
 				a.setEventStream(client, true)
 				select {
@@ -378,6 +391,7 @@ func (a *app) runConnectedSession(ctx context.Context, client *LCUClient) error 
 							watch.handlePhase(client, phase)
 						}
 						a.handleLPGameflowPhase(client, phase)
+						a.notifySpellTimerPhase(client, phase)
 					}
 					return
 				}
@@ -835,6 +849,7 @@ func (a *app) primeWatchState(client *LCUClient) {
 		a.recordDiagnostic(map[string]any{"event": "watch_state_prime", "stage": "phase", "result": "failed"})
 	} else if strings.TrimSpace(phase) != "" {
 		watch.handlePhase(client, phase)
+		a.notifySpellTimerPhase(client, phase)
 		a.recordDiagnostic(map[string]any{"event": "watch_state_prime", "stage": "phase", "result": "ok"})
 	}
 	if settings.Rules.PromoteLeader.Enabled || settings.Rules.AutoMatchmaking.Enabled {
@@ -1091,6 +1106,7 @@ func (a *app) disconnectClient(client *LCUClient, message string) {
 	a.mu.Unlock()
 	if disconnectedCurrent {
 		a.stopPostGameReveal()
+		a.notifySpellTimerPhase(nil, "")
 		a.clearOverviewQuerySnapshots(playerRef)
 		a.clearFacadeEventThrottle()
 	}

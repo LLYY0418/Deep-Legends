@@ -22,8 +22,8 @@ function build(args = process.argv.slice(2)) {
   };
   const digest = file => crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex");
   try {
-    for (const name of ["go.mod", "go.sum", "release_notes.go", "CHANGELOG.md", "backend", "installer", "scripts", "build-desktop.sh", "build-desktop-windows.ps1", "build-windows.ps1", "desktop"]) {
-      fs.cpSync(path.join(root, name), path.join(snapshot, name), { recursive: true, filter: file => !file.includes(path.sep + "node_modules") && !file.includes(path.sep + "payload" + path.sep + "files") && !file.includes(path.sep + "_shots") && !file.endsWith(path.sep + "loot-service.exe") && !file.endsWith(path.sep + "backend-digest.cjs") && !file.endsWith(path.sep + "uninstall-shell.exe") });
+    for (const name of ["go.mod", "go.sum", "release_notes.go", "CHANGELOG.md", "backend", "spellinput", "installer", "scripts", "build-desktop.sh", "build-desktop-windows.ps1", "build-windows.ps1", "desktop"]) {
+      fs.cpSync(path.join(root, name), path.join(snapshot, name), { recursive: true, filter: file => !file.includes(path.sep + "node_modules") && !file.includes(path.sep + "payload" + path.sep + "files") && !file.includes(path.sep + "_shots") && !file.endsWith(path.sep + "loot-service.exe") && !file.endsWith(path.sep + "spell-input-helper.exe") && !file.endsWith(path.sep + "backend-digest.cjs") && !file.endsWith(path.sep + "uninstall-shell.exe") });
     }
     const desktop = path.join(snapshot, "desktop"), packed = path.join(snapshot, "dist/desktop");
     fs.symlinkSync(path.join(root, "desktop/node_modules"), path.join(desktop, "node_modules"), process.platform === "win32" ? "junction" : "dir");
@@ -32,8 +32,11 @@ function build(args = process.argv.slice(2)) {
     fs.writeFileSync(path.join(desktop, "license-build.cjs"), '"use strict";\nmodule.exports = Object.freeze({ enabled: true });\n');
     const version = require(path.join(root, "desktop/package.json")).version;
     const fingerprint = require(path.join(root, "desktop/source-fingerprint.cjs")).sourceFingerprint(snapshot);
+    const helper = path.join(desktop, "backend/spell-input-helper.exe");
+    run("go", ["build", "-tags=", "-buildvcs=false", "-trimpath", "-ldflags", "-s -w -H=windowsgui -buildid=", "-o", helper, "./spellinput/helper"]);
+    const helperSha256 = digest(helper);
     const backend = path.join(desktop, "backend/loot-service.exe");
-    run("go", ["build", "-tags=license,license_staging", "-buildvcs=false", "-trimpath", "-ldflags", `-s -w -H=windowsgui -buildid= -X main.version=${version} -X main.buildFingerprint=${fingerprint} -X main.riotAPIKey= -X main.riotAPIKeyCipher=`, "-o", backend, "./backend"]);
+    run("go", ["build", "-tags=license,license_staging", "-buildvcs=false", "-trimpath", "-ldflags", `-s -w -H=windowsgui -buildid= -X main.version=${version} -X main.buildFingerprint=${fingerprint} -X main.spellInputHelperSHA256=${helperSha256} -X main.riotAPIKey= -X main.riotAPIKeyCipher=`, "-o", backend, "./backend"]);
     run(process.execPath, [path.join(snapshot, "installer/build-shell.cjs"), "--uninstall", version]);
     // Keep the existing install shell's executable/folder contract; the window,
     // shortcut, uninstall display name, appId and final artifacts identify staging.

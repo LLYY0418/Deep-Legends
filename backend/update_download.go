@@ -96,29 +96,36 @@ func (u *updateManager) download(background bool) error {
 	if !licenseOnlineUpdates {
 		return errors.New("当前构建不支持更新")
 	}
+	// 先拿 downloadDirMu 再拿 u.mu，待状态切为 downloading 后立即放开 downloadDirMu，
+	// 防止与并发目录清理竞态误删新 .part 或安装包。
+	u.downloadDirMu.Lock()
 	u.mu.Lock()
+	unlockEntry := func() {
+		u.mu.Unlock()
+		u.downloadDirMu.Unlock()
+	}
 	if u.manifest != nil {
 		if err := verifyUpdateManifestTrust(*u.manifest, u.trustKeys); err != nil {
-			u.mu.Unlock()
+			unlockEntry()
 			return err
 		}
 	}
 	if u.status.InstallTargetBlocked {
-		u.mu.Unlock()
+		unlockEntry()
 		return errors.New("安装位置无法确认，请下载完整安装包")
 	}
 	if !u.status.Supported {
-		u.mu.Unlock()
+		unlockEntry()
 		return errors.New("请从发布页下载完整安装包")
 	}
 	if !background && (u.predownloading || u.status.State == "ready") {
 		u.predownloading = false
 		u.signalUpdateGameChangeLocked()
-		u.mu.Unlock()
+		unlockEntry()
 		return nil
 	}
 	if u.busyLocked() || u.manifest == nil || compareVersions(u.manifest.Version, u.status.Current) <= 0 {
-		u.mu.Unlock()
+		unlockEntry()
 		return errors.New("当前没有可下载的更新")
 	}
 	manifest := *u.manifest
@@ -129,7 +136,7 @@ func (u *updateManager) download(background bool) error {
 	if err != nil {
 		u.status.State = "failed"
 		u.status.Error = err.Error()
-		u.mu.Unlock()
+		unlockEntry()
 		u.publish()
 		return err
 	}
@@ -139,7 +146,7 @@ func (u *updateManager) download(background bool) error {
 	u.downloadCancel, u.downloadDone = cancel, done
 	u.status.State, u.status.Error, u.status.Progress = "downloading", "", updateProgress{TotalBytes: manifest.Asset.Size, SelectingSource: true}
 	mirrors := u.sourcesLocked()
-	u.mu.Unlock()
+	unlockEntry()
 	u.publish()
 	go func() {
 		defer recoverPanic("update_download.Download.1")
@@ -507,29 +514,35 @@ func (u *updateManager) apply(async bool, success func()) error {
 	if !licenseOnlineUpdates {
 		return errors.New("当前构建不支持更新")
 	}
+	// 先拿 downloadDirMu 再拿 u.mu，状态切为 applying 后立即放开 downloadDirMu。
+	u.downloadDirMu.Lock()
 	u.mu.Lock()
-	if u.status.InstallTargetBlocked {
+	unlockEntry := func() {
 		u.mu.Unlock()
+		u.downloadDirMu.Unlock()
+	}
+	if u.status.InstallTargetBlocked {
+		unlockEntry()
 		return errors.New("安装位置无法确认，请下载完整安装包")
 	}
 	if !u.status.Supported {
-		u.mu.Unlock()
+		unlockEntry()
 		return errors.New("当前构建不支持更新")
 	}
 	if u.status.State != "ready" || u.manifest == nil || compareVersions(u.manifest.Version, u.status.Current) <= 0 {
-		u.mu.Unlock()
+		unlockEntry()
 		return errors.New("安装包尚未就绪")
 	}
 	asset, dest, portable := u.manifest.Asset, u.installDir, u.status.Portable
 	if err := verifyUpdateManifestTrust(*u.manifest, u.trustKeys); err != nil {
-		u.mu.Unlock()
+		unlockEntry()
 		return err
 	}
 
 	u.ensureApplyTiming()
 	u.status.State = "applying"
 	u.status.Error = ""
-	u.mu.Unlock()
+	unlockEntry()
 	u.publish()
 	path := filepath.Join(u.directory, asset.Name)
 	fail := func(err error) error {

@@ -43,6 +43,7 @@ class Proof:
             for name in ['go.mod', 'go.sum', 'release_notes.go', 'CHANGELOG.md']:
                 shutil.copy2(ROOT / name, self.root / name)
             shutil.copytree(ROOT / 'backend', self.root / 'backend', ignore=shutil.ignore_patterns('node_modules', '__pycache__'))
+            shutil.copytree(ROOT / 'spellinput', self.root / 'spellinput')
             # Fail closed on empty filtered selections, including newly added R277 tests.
             self.tests = sorted(set(re.findall(r'^func (Test\w+)\(t \*testing\.T\)', '\n'.join(
                 p.read_text(encoding="utf-8") for p in (self.root / 'backend').glob('*_test.go')), re.MULTILINE)))

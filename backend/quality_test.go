@@ -495,14 +495,15 @@ var privacyStoreDirectoryCoverage = map[string][]string{
 	"prestige-artwork": {"原画"},
 	"champion-data":    {"英雄统计数据的公开信封"},
 	// storage.go 之外由 newPublicBinaryCache / MkdirAll 创建
-	"champion-images":  {"英雄与皮肤图标"},
-	"community-images": {"英雄与皮肤图标"},
-	"profile-icons":    {"玩家头像"},
-	"perk-catalog":     {"符文与海克斯目录"},
-	"client-history":   {"本人最近战绩快照", "PUUID"},
-	"riot-identities":  {"锚点", "Riot ID"},
-	"riot-matches":     {"对局内容", "PUUID"},
-	"rune-starters":    {"出门装净购买缓存", "600 条", "128 MiB"},
+	"champion-images":        {"英雄与皮肤图标"},
+	"community-images":       {"英雄与皮肤图标"},
+	"profile-icons":          {"玩家头像"},
+	"perk-catalog":           {"符文与海克斯目录"},
+	"client-history":         {"本人最近战绩快照", "PUUID"},
+	"riot-identities":        {"锚点", "Riot ID"},
+	"riot-matches":           {"对局内容", "PUUID"},
+	"rune-starters":          {"出门装净购买缓存", "600 条", "128 MiB"},
+	"specialist-match-index": {"绝活哥对局小索引", "2048 条", "不外发"},
 	// R127 P1-c.3：按 gameId 落盘的韩服每场平均段位（7 天）。
 	"match-tiers":   {"韩服每场平均段位", "4000 条"},
 	"pro-runes-v1":  {"职业选手的符文与装备明细"},
@@ -711,6 +712,7 @@ var privacyStoreWriteCallPins = map[string]int{
 	"game_camera_mode.go":             1, // 根级 game-settings-sync.json：stores 的镜头模式偏好；沿用旧文件名以保留升级前的选择。
 	"rank_split_state.go":             1, // R316: root rank-split-windows.json; only server/queue and public season id/start/end/next, no account data.
 	"arena_self_fame.go":              1, // R318: root arena-self-fame.json; only self fame/level/thresholds/observedAt, no account or player identity.
+	"overview_art.go":                 1, // R334: root overview-backgrounds.json; hashed player key + last background skin/art paths, 64 entries; declared in stores.
 	"season_stats.go":                 1, // season-stats/<source>/<hash>-<season>.json（source 子目录由 writeLocalStoreFile 隐式创建）
 	"update.go":                       3, // 根级 update-settings.json ×1、update-manifest.json ×2
 	"update_sources.go":               1, // 根级 update-settings.json 的成功线路偏好；既有 stores 自动更新设置，不含账号数据。

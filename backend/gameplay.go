@@ -1485,20 +1485,28 @@ func (a *app) loadGameplayOverview(ctx context.Context, client *LCUClient, curre
 	if begIndex == 0 && isRiotRegion(reference.Region) && !strings.EqualFold(strings.TrimSpace(reference.Privacy), "PRIVATE") {
 		a.startOPGGHistoricalRanks(reference, player.GameName, player.TagLine, playerRef, reference.Privacy)
 	}
-	backgroundCh := make(chan gameplayPlayer, 1)
-	go func() {
-		defer a.recoverPanic("gameplay.overview-background")
-		defer close(backgroundCh)
-		if begIndex == 0 {
-			backgroundCh <- a.loadOverviewBackground(ctx, client, current, isCurrent)
-		} else {
-			background := gameplayPlayer{}
-			if isCurrent {
-				background.BackgroundSkinID, background.BackgroundSkinName, background.BackgroundSource, background.BackgroundPath = a.currentProfileBackground()
+	// 首屏立即使用内存或本地按 PUUID 保存的上次背景，后台异步拉取最新背景并单独下发，不阻塞任何卡片。
+	initialBackground := a.initialOverviewBackground(playerRef, isCurrent)
+	var backgroundCh chan gameplayPlayer
+	if begIndex == 0 {
+		backgroundCh = make(chan gameplayPlayer, 1)
+		bgCtx := context.WithoutCancel(ctx)
+		bgRef := mergeGameplayReferences(reference, gameplayReference{PlayerRef: playerRef})
+		go func() {
+			defer a.recoverPanic("gameplay.overview-background")
+			defer close(backgroundCh)
+			loaded := a.loadOverviewBackground(bgCtx, client, current, isCurrent)
+			if loaded.BackgroundPath != "" || loaded.BackgroundPosterPath != "" {
+				a.applyOverviewSkinMedia(&loaded)
+				a.saveCachedOverviewBackground(playerRef, loaded)
 			}
-			backgroundCh <- background
-		}
-	}()
+			backgroundCh <- loaded
+			if overviewBackgroundChanged(initialBackground, loaded) {
+				account := a.registerGameplayReferenceDetails(bgRef)
+				a.broadcastOverviewBackground(account, loaded)
+			}
+		}()
+	}
 	phases := overviewPhasesFromContext(ctx)
 	type queueResult struct {
 		value             map[int64]string
@@ -1664,6 +1672,9 @@ func (a *app) loadGameplayOverview(ctx context.Context, client *LCUClient, curre
 		PlayerRef: playerRef, DisplayName: gameplayDisplayName(player), GameName: player.GameName,
 		TagLine: player.TagLine, ProfileIconID: player.ProfileIconID, SummonerLevel: player.SummonerLevel,
 		Region: reference.Region, ServerID: reference.ServerID, ServerName: tencentServerName(reference.ServerID),
+		BackgroundSkinID: initialBackground.BackgroundSkinID, BackgroundSkinName: initialBackground.BackgroundSkinName,
+		BackgroundSource: initialBackground.BackgroundSource, BackgroundPath: initialBackground.BackgroundPath,
+		BackgroundPosterPath: initialBackground.BackgroundPosterPath, BackgroundVideoPath: initialBackground.BackgroundVideoPath,
 		Hidden: profileHidden, PrivateHistory: strings.EqualFold(strings.TrimSpace(reference.Privacy), "PRIVATE"),
 		IsCurrent: isCurrent, reference: reference,
 	}
@@ -1676,20 +1687,16 @@ func (a *app) loadGameplayOverview(ctx context.Context, client *LCUClient, curre
 	if isCurrent && begIndex == 0 {
 		a.startOverviewRankedSupplement(client, reference, playerRef, matches, names, queueLabels)
 	}
-	select {
-	case background, ok := <-backgroundCh:
-		if !ok {
-			if isCurrent {
-				playerData.BackgroundSkinID, playerData.BackgroundSkinName, playerData.BackgroundSource, playerData.BackgroundPath = a.currentProfileBackground()
+	// 非阻塞读取后台背景结果：已就绪则直接采用，未就绪则不等待，由后台通过 overview-incremental 补发。
+	if backgroundCh != nil {
+		select {
+		case background, ok := <-backgroundCh:
+			if ok && (background.BackgroundPath != "" || background.BackgroundPosterPath != "") {
+				playerData.BackgroundSkinID, playerData.BackgroundSkinName = background.BackgroundSkinID, background.BackgroundSkinName
+				playerData.BackgroundSource, playerData.BackgroundPath = background.BackgroundSource, background.BackgroundPath
+				playerData.BackgroundPosterPath, playerData.BackgroundVideoPath = background.BackgroundPosterPath, background.BackgroundVideoPath
 			}
-			break
-		}
-		playerData.BackgroundSkinID, playerData.BackgroundSkinName = background.BackgroundSkinID, background.BackgroundSkinName
-		playerData.BackgroundSource, playerData.BackgroundPath = background.BackgroundSource, background.BackgroundPath
-		playerData.BackgroundPosterPath, playerData.BackgroundVideoPath = background.BackgroundPosterPath, background.BackgroundVideoPath
-	case <-ctx.Done():
-		if isCurrent {
-			playerData.BackgroundSkinID, playerData.BackgroundSkinName, playerData.BackgroundSource, playerData.BackgroundPath = a.currentProfileBackground()
+		default:
 		}
 	}
 	response := gameplayOverview{
@@ -4816,6 +4823,7 @@ type gameplayRecommendationRune struct {
 	StarterItemIDs       []int64                     `json:"starterItemIds,omitempty"`
 	Stats                gameplayRecommendationStats `json:"stats"`
 	PlayerName           string                      `json:"playerName,omitempty"`
+	PlayerIndex          int                         `json:"playerIndex"`
 	TagLine              string                      `json:"tagLine,omitempty"`
 	Tier                 string                      `json:"tier,omitempty"`
 	Division             string                      `json:"division,omitempty"`

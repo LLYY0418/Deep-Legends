@@ -1756,7 +1756,23 @@
     if (detail?.type === "overview-incremental") {
       if (!connected() || state.destroyed || !detail.account) return false;
       const tab = state.tabs.find(item => !item.closed && item.data && String(item.data.player?.playerRef || item.playerRef || "") === String(detail.account));
-      if (!tab || !detail.rankedQueues || !Number(detail.recentRanked?.games)) return false;
+      if (!tab) return false;
+      // 单独下发的总览背景更新：直接合并到玩家资料并局部刷新召唤师条，不等战绩或其他卡片。
+      if (detail.background && typeof detail.background === "object") {
+        const bg = detail.background;
+        if (!bg.backgroundPath && !bg.backgroundPosterPath) return false;
+        const player = tab.data.player || {};
+        const next = { ...player };
+        for (const f of ["backgroundSkinId", "backgroundSkinName", "backgroundSource", "backgroundPath", "backgroundPosterPath", "backgroundVideoPath"]) {
+          if (Object.prototype.hasOwnProperty.call(bg, f)) next[f] = f === "backgroundSkinId" ? Number(bg[f]) || 0 : String(bg[f] || "");
+        }
+        const changed = ["backgroundSkinId", "backgroundSkinName", "backgroundSource", "backgroundPath", "backgroundPosterPath", "backgroundVideoPath"].some(f => player[f] !== next[f]);
+        if (!changed) return false;
+        tab.data = { ...tab.data, player: next };
+        if (batched) scheduleOverviewBatch(tab, "identity", "overview_background"); else rerenderTab(tab, "overview_background");
+        return true;
+      }
+      if (!detail.rankedQueues || !Number(detail.recentRanked?.games)) return false;
       if (String(detail.headGameId || "0") !== String(tab.data.matches?.[0]?.gameId || "0")) return false;
       if (tab.loading || tab.loadingMore) { tab.pendingHistoricalRanks = detail; return false; }
       const queues = {...tab.data.rankedQueues};

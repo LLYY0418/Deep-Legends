@@ -102,6 +102,9 @@ func TestR277InternalWaitTimeoutNotNetwork(t *testing.T) {
 
 func r277OverflowFixture(t *testing.T, source string) (*riotProvider, *time.Time, *[]*http.Request, *[]map[string]any) {
 	store := r206RelayFixture(t)
+	for _, d := range []time.Duration{300 * time.Millisecond, 400 * time.Millisecond, 500 * time.Millisecond} {
+		riotRelays.recordTTFB(d)
+	}
 	t.Setenv("DEEP_LEGENDS_RELAY_ENTRIES", "")
 	if source == "user" {
 		store.key = "RGAPI-r277-local-user"

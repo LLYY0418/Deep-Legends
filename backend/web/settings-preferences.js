@@ -156,6 +156,65 @@
     });
     void api("/api/update/settings").then(syncUpdate).catch(()=>{get("setting-auto-update").disabled=true;get("setting-auto-download").disabled=true;});
     void api("/api/client-autostart").then(value=>{get("setting-block-autostart").checked=value.block!==false;}).catch(()=>{get("setting-block-autostart").disabled=true;});
+    const spellTimerInput=get("setting-spell-timer"),spellTimerConfirm=get("setting-spell-timer-confirm"),spellTimerRow=get("setting-spell-timer-row");
+    if(spellTimerInput && spellTimerConfirm){
+      let spellTimerBusy=false;
+      let spellTimerState={supported:false,enabled:false,state:"unsupported",busy:false};
+      const syncSpellTimer=status=>{
+        if(status && typeof status==="object")spellTimerState={supported:Boolean(status.supported),enabled:Boolean(status.enabled),state:String(status.state||"unsupported"),busy:Boolean(status.busy)};
+        const unsupported=!spellTimerState.supported || spellTimerState.state==="unsupported";
+        const busy=spellTimerBusy || spellTimerState.busy;
+        spellTimerInput.checked=!unsupported && spellTimerState.enabled;
+        spellTimerInput.disabled=unsupported || busy;
+        spellTimerConfirm.hidden=unsupported || spellTimerState.state!=="needs-confirm";
+        spellTimerConfirm.disabled=busy;
+        if(spellTimerRow)spellTimerRow.classList.toggle("is-disabled",unsupported);
+      };
+      const spellTimerPost=async(url,body)=>{
+        const response=await fetch(url,{method:"POST",headers:{"Accept":"application/json","Content-Type":"application/json"},...(body===undefined?{}:{body:JSON.stringify(body)})});
+        let payload={};
+        try{payload=await response.json();}catch(_){}
+        return {ok:response.ok,payload};
+      };
+      const refreshSpellTimer=()=>void api("/api/spell-timer/status").then(syncSpellTimer).catch(()=>syncSpellTimer({supported:false,enabled:false,state:"unsupported",busy:false}));
+      spellTimerInput.addEventListener("change",async()=>{
+        if(spellTimerBusy)return;
+        const targetEnabled=spellTimerInput.checked;
+        spellTimerBusy=true;syncSpellTimer();
+        try{
+          const {ok,payload}=await spellTimerPost("/api/spell-timer/enabled",{enabled:targetEnabled});
+          spellTimerBusy=false;
+          if(payload && typeof payload.state==="string")syncSpellTimer(payload);
+          else syncSpellTimer();
+          if(payload?.declined){
+            spellTimerInput.checked=false;
+            return;
+          }
+          if(!ok){
+            toast(payload?.error || "设置保存失败");
+          }
+        }catch(error){
+          spellTimerBusy=false;syncSpellTimer();toast(error.message || "设置保存失败");
+        }
+      });
+      spellTimerConfirm.addEventListener("click",async()=>{
+        if(spellTimerBusy)return;
+        spellTimerBusy=true;syncSpellTimer();
+        try{
+          const {ok,payload}=await spellTimerPost("/api/spell-timer/confirm");
+          spellTimerBusy=false;
+          if(payload && typeof payload.state==="string")syncSpellTimer(payload);
+          else syncSpellTimer();
+          if(!ok && !payload?.declined){
+            toast(payload?.error || "操作失败");
+          }
+        }catch(error){
+          spellTimerBusy=false;syncSpellTimer();toast(error.message || "操作失败");
+        }
+      });
+      refreshSpellTimer();
+      window.addEventListener("deep-legends:section",e=>{if(e.detail?.name==="settings")refreshSpellTimer();});
+    }
     const defaultMayhemAssist = {enabled:true,augmentCards:true,recommendBadge:true,styleFitHint:true,champSelectRoster:true,champSelectPanel:true,liveStyles:true,autoWriteItemSets:false};
     const mayhemAssistSubKeys = new Set(Object.keys(defaultMayhemAssist).filter(key=>key!=="enabled"));
     let fallbackMayhemAssist = {...defaultMayhemAssist};

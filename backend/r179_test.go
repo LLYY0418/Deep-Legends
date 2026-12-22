@@ -61,25 +61,34 @@ func TestR179SpecialistPrefetchCoalescesVisibleRows(t *testing.T) {
 	a := r175App(t)
 	a.riot = p
 	p.champions.diag = a.recordDiagnostic
-	rows, outcome := p.specialistRunes(context.Background(), 64, "leesin", "李青", "mid")
-	if outcome != specialistOutcomeSuccess || len(rows) != 6 {
-		t.Fatalf("rows=%d outcome=%s", len(rows), outcome)
+	// R334 P3：启动 progressive=1 扫描，第一场合格对局进入时间线请求并阻塞。
+	firstRes := p.requestSpecialistRunesWithOptions(context.Background(), 64, "leesin", "李青", "mid", specialistRunesRequestOptions{
+		PlayerIndex: 0,
+		Progressive: true,
+	})
+	if !firstRes.Pending || len(firstRes.Players) != 2 {
+		t.Fatalf("unexpected progressive start: %+v", firstRes)
 	}
-	for i := 0; i < specialistStarterPrefetchConcurrency; i++ {
-		if !r287WaitSelect(t, "backend/r179_test.go:69 wait", time.Second, func(r287Deadline <-chan time.Time) bool {
-			select {
-			case <-started:
-				return true
-			case <-r287Deadline:
-				return false
-			}
-		}) {
-			t.Fatal("initial prefetch workers not started")
+	if !r287WaitSelect(t, "backend/r179_test.go:69 wait", time.Second, func(r287Deadline <-chan time.Time) bool {
+		select {
+		case <-started:
+			return true
+		case <-r287Deadline:
+			return false
 		}
+	}) {
+		t.Fatal("initial timeline request not started")
 	}
-	// The async timeline calls remain blocked; the response cache lookup must return.
+	// 时间线尚未完成时，读当前快照应立即返回且不编造出门装。
+	inflightRes := p.requestSpecialistRunesWithOptions(context.Background(), 64, "leesin", "李青", "mid", specialistRunesRequestOptions{
+		PlayerIndex: 0,
+		Progressive: true,
+	})
+	if len(inflightRes.Runes) != 1 {
+		t.Fatalf("expected 1 scanned row while timeline is blocked, got %d", len(inflightRes.Runes))
+	}
 	returned := make(chan struct{})
-	go func() { p.attachReadySpecialistStarters(rows); close(returned) }()
+	go func() { p.attachReadySpecialistStarters(inflightRes.Runes); close(returned) }()
 	if !r287WaitSelect(t, "backend/r179_test.go:78 wait", 200*time.Millisecond, func(r287Deadline <-chan time.Time) bool {
 		select {
 		case <-returned:
@@ -90,29 +99,23 @@ func TestR179SpecialistPrefetchCoalescesVisibleRows(t *testing.T) {
 	}) {
 		t.Fatal("response waited for unfinished timeline")
 	}
-	for _, row := range rows {
-		if len(row.StarterItemIDs) > 0 {
-			t.Fatal("uncached starter fabricated")
-		}
+	if len(inflightRes.Runes[0].StarterItemIDs) > 0 {
+		t.Fatal("uncached starter fabricated")
 	}
-	wanted := map[string]int64{}
-	for _, row := range rows[:3] {
-		wanted[row.Key] = row.PlayedAt
-	}
+	// 在时间线仍阻塞时调用 specialistStarterRows，必须与进行中的时间线请求合并，不重复请求。
+	wanted := map[string]int64{inflightRes.Runes[0].Key: inflightRes.Runes[0].PlayedAt}
 	got := make(chan []runeStarterRow, 1)
 	go func() { got <- p.specialistStarterRows(context.Background(), 64, "mid", wanted) }()
-	// Observe absence of duplicate requests while the original flights remain
-	// deliberately blocked; the real joined result is checked after unblock.
-	time.Sleep(20 * time.Millisecond)
-	if timelines.Load() != int32(specialistStarterPrefetchConcurrency) {
-		t.Fatalf("preflight/visible duplicate calls=%d", timelines.Load())
-	}
+	r281WaitUntil(t, "starterRows joined inflight timeline without duplicate request", func() bool {
+		return timelines.Load() == 1
+	})
+	// 放行时间线后，合并请求立即返回出门装，且不产生重复时间线请求。
 	unblock()
 	if !r287WaitSelect(t, "backend/r179_test.go:101 wait", 2*time.Second, func(r287Deadline <-chan time.Time) bool {
 		select {
 		case result := <-got:
-			if len(result) != 3 {
-				t.Fatal(result)
+			if len(result) != 1 || !reflect.DeepEqual(result[0].StarterItemIDs, []int64{1055}) {
+				t.Fatalf("unexpected coalesced starter result: %+v", result)
 			}
 			return true
 		case <-r287Deadline:
@@ -121,35 +124,29 @@ func TestR179SpecialistPrefetchCoalescesVisibleRows(t *testing.T) {
 	}) {
 		t.Fatal("merged request blocked")
 	}
-	r281WaitUntil(t, "all 6 specialist prefetches completed", func() bool {
-		p.specialistMu.Lock()
-		defer p.specialistMu.Unlock()
-		for _, row := range rows {
-			state, ok := p.starterPrefetches[row.runeMatchID]
-			if !ok || !state.done {
-				return false
-			}
-		}
-		return true
+	doneRes := p.requestSpecialistRunesWithOptions(context.Background(), 64, "leesin", "李青", "mid", specialistRunesRequestOptions{
+		PlayerIndex: 0,
+		Progressive: true,
+		Complete:    true,
 	})
-	p.attachReadySpecialistStarters(rows)
-	for _, row := range rows {
+	rows := doneRes.Runes
+	if doneRes.Outcome != specialistOutcomeSuccess || len(rows) < 3 {
+		t.Fatalf("rows=%d outcome=%s", len(rows), doneRes.Outcome)
+	}
+	for _, row := range rows[:3] {
 		if !reflect.DeepEqual(row.StarterItemIDs, []int64{1055}) {
-			t.Fatal("prefetch cache not attached", row)
+			t.Fatal("expected starters ready during scan", row)
 		}
 	}
-	if timelines.Load() != 6 {
-		t.Fatal("expected all six rows prefetched once", timelines.Load())
-	}
-	done := r175Events(t, a, "specialist_runes_done")
-	if len(done) != 1 || done[0]["prefetch_started"] != float64(6) {
-		t.Fatal(done)
-	}
+	// 后台按阈值一位一位预取第 2 位选手完成后，总共只请求 6 次时间线（每场 1 次，无重复）。
+	r281WaitUntil(t, "all 6 specialist timelines fetched once", func() bool {
+		return timelines.Load() == 6
+	})
 	encoded, _ := json.Marshal(runeStarterRequest{Source: "specialist", ChampionID: 64, Position: "mid", Rows: []runeStarterRowRequest{{Key: rows[0].Key, PlayedAt: rows[0].PlayedAt}}})
 	w := httptest.NewRecorder()
 	a.handleGameplayRuneStarters(w, httptest.NewRequest(http.MethodPost, "/api/gameplay/rune-starters", strings.NewReader(string(encoded))))
 	batch := r175Events(t, a, "rune_starter_batch")
-	if w.Code != 200 || len(batch) != 1 || batch[0]["prefetched"] != float64(1) || batch[0]["duration_ms"] == nil {
+	if w.Code != 200 || len(batch) != 1 || batch[0]["success"] != float64(1) || batch[0]["duration_ms"] == nil {
 		t.Fatal(w.Code, batch)
 	}
 }
