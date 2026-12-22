@@ -1536,3 +1536,29 @@ test("R334 T05 返工2-3：失败冷却按选手隔离，选手 0 rate-limited �
     h.cleanup();
   }
 });
+
+test("R334 换局清空绝活哥选手状态，但行内补全控制器留给下一局继续用", () => {
+  const fs = require("node:fs"), path = require("node:path");
+  const src = fs.readFileSync(path.join(__dirname, "gameplay.js"), "utf8");
+  const start = src.indexOf("  function resetLiveGameScopedState(");
+  const body = src.slice(start, src.indexOf("\n  }\n", start) + 4);
+  const win = { deepLegendsSections: { register() {} } };
+  new Function("window", "globalThis", fs.readFileSync(path.join(__dirname, "live-specialist-runes.js"), "utf8"))(win, win);
+  const mod = win.deepLegendsSpecialistRunes;
+  let disposed = 0, clearedTimers = 0;
+  const names = ["specialistPending", "specialistPlayers", "specialistRuneFlightPlayers", "specialistPlayerFailures"];
+  const fill = (state) => { for (const name of names) state[name] = new Map([["64:jungle", 1]]); state.specialistWaitTimers = new Map([["64:jungle", 0]]); return state; };
+  const state = fill({ controllers: new Map(), _runeRowFill: { dispose: () => { disposed++; } } });
+  const stubs = new Proxy({ state, globalThis: { deepLegendsSpecialistRunes: mod }, fetch: undefined, clearTimeout: () => { clearedTimers++; } }, {
+    has: (_, key) => typeof key === "string",
+    get: (t, key) => key === Symbol.unscopables ? undefined : key in t ? t[key] : key in globalThis ? globalThis[key] : () => {},
+  });
+  const reset = new Function("scope", `with (scope) { ${body}; return resetLiveGameScopedState; }`)(stubs);
+  reset(false, { reason: "game_changed", previous: { gameId: 1 }, next: { gameId: 2 } });
+  for (const name of [...names, "specialistWaitTimers"]) assert.equal(state[name].size, 0, name);
+  assert.ok(clearedTimers > 0);
+  assert.equal(disposed, 0, "换局不得停掉行内补全控制器，否则第二局起不再补出装和加点");
+  mod.cancelAll(fill(state));
+  assert.equal(disposed, 1, "页面销毁仍须停掉控制器");
+  assert.equal(state.specialistPlayers.size, 0);
+});

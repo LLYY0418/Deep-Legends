@@ -6362,7 +6362,7 @@
     state.laneMatchupUnavailableCount = 0;
     for (const [key, entry] of state.laneMatchupLanes || []) if (entry.status === "pending") { state.controllers?.get?.(entry.controllerKey)?.abort?.(); state.laneMatchupLanes.delete(key); }
     clearTimeout(state.proRuneTimer);
-    globalThis.deepLegendsSpecialistRunes?.cancelAll?.(state);
+    globalThis.deepLegendsSpecialistRunes?.resetPlayers?.(state);
     for (const collection of [state.champSelectReadyVersions, state.clientRuneCache, state.clientRuneFlights, state.clientRuneFailures, state.runeStarterRequests, state.liveRecommendationScopes, state.liveRecommendationSpells, state.proRunes, state.proRuneFlights, state.liveRecommendations, state.liveRecommendationTraces, state.specialistRunes, state.liveRecommendationFailures, state.liveRecommendationFlights, state.liveRecommendationSupplementFlights, state.specialistRuneFailures, state.specialistRuneFlights, state.specialistRuneFlightTokens, state.livePositionOverride, state.liveRecommendationSkipDiagnostics, state.specialistRuneSkipDiagnostics, state.liveRosterRenderDiagnostics, state.specialistPlayerTabs, state.liveRecommendationRosters, state.laneMatchupCandidates, state.laneMatchupPairs, state.laneMatchupCardDiagnostics, state.laneMatchupDiagnosticSkips]) collection?.clear?.();
     state.recommendationTab = "runes";
     state.recommendationTabTouched = false;
@@ -9445,7 +9445,7 @@
 	for (const key of state.specialistRuneFlights.keys()) state.controllers?.get?.(`live-specialist-runes:${key}`)?.abort?.();
 	state.specialistRuneFlights.clear();
 	state.specialistRuneFlightTokens?.clear();
-    globalThis.deepLegendsSpecialistRunes?.cancelAll?.(state);
+    globalThis.deepLegendsSpecialistRunes?.resetPlayers?.(state);
     state.specialistRunes.clear(); state.specialistRuneFailures.clear();
     if (state.live) void ensureSpecialistRunes(state.live);
   });

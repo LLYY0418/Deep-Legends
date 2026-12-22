@@ -615,6 +615,12 @@
     });
   }
 
+  // 换局或更换 Key 时只清绝活哥选手状态；行内补全控制器要留给下一局继续用，不能走 cancelAll 的 dispose。
+  function resetPlayers(state) {
+    for (const timerId of state.specialistWaitTimers?.values?.() || []) clearTimeout(timerId);
+    for (const key of ["specialistWaitTimers", "specialistPending", "specialistPlayers", "specialistRuneFlightPlayers", "specialistPlayerFailures"]) state[key]?.clear?.();
+  }
+
   // 清理挂起的 supplement 重试定时器与 flight 记账；传入 targetKey 时仅清该目标并中止其在途请求。
   function cancelAll(state, targetKey) {
     if (!targetKey && state) {
@@ -624,12 +630,7 @@
       clearTimeout(state.specialistRankTimer);
       state.specialistRankTimer = 0;
       state.specialistRankToken = Number(state.specialistRankToken || 0) + 1;
-      for (const timerId of state.specialistWaitTimers?.values?.() || []) clearTimeout(timerId);
-      state.specialistWaitTimers?.clear?.();
-      state.specialistPending?.clear?.();
-      state.specialistPlayers?.clear?.();
-      state.specialistRuneFlightPlayers?.clear?.();
-      state.specialistPlayerFailures?.clear?.();
+      resetPlayers(state);
       state._runeRowFill?.dispose?.();
     } else if (targetKey && state) {
       const timerId = state.specialistWaitTimers?.get?.(targetKey);
@@ -1580,6 +1581,7 @@
     mergeRecommendationSupplement,
     supplementRecommendation,
     cancelAll,
+    resetPlayers,
     groupRoster,
     skeletonMarkup,
     emptyPanel,
