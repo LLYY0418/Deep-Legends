@@ -1277,6 +1277,16 @@
       pendingLaunch.sort((a, b) => Number(b.manualPriority) - Number(a.manualPriority));
       const flights = [];
       let { targetInFlight, globalInFlight } = inFlightCounts(source, target.key);
+      // 全局槽被旧视图占满时，中止最早的旧视图请求让位（取消不计失败）；其 finally 会按当前视图重新调度。
+      const slotsShort = Math.min(ROW_FILL_MAX_CONCURRENT - targetInFlight, pendingLaunch.length) - (ROW_FILL_GLOBAL_MAX_CONCURRENT - globalInFlight);
+      if (slotsShort > 0) {
+        const stale = [...getStore().values()]
+          .filter((entry) => entry.inFlight && (entry.source !== source || entry.targetKey !== target.key))
+          .sort((a, b) => a.firstRequestedAt - b.firstRequestedAt);
+        for (const entry of stale.slice(0, slotsShort)) {
+          state.controllers?.get?.(`live-rune-starters:${entry.stateKey}`)?.abort?.();
+        }
+      }
       for (const entry of pendingLaunch) {
         if (targetInFlight >= ROW_FILL_MAX_CONCURRENT || globalInFlight >= ROW_FILL_GLOBAL_MAX_CONCURRENT) break;
         targetInFlight += 1;

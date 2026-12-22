@@ -1041,3 +1041,41 @@ test("R333 返工⑥：同代次在途时换英雄，原英雄响应写回其缓
     h.cleanup();
   }
 });
+
+test("R333 复审：全局 6 槽被两个旧英雄占满时，切到第三个英雄立即让位取数，换回旧英雄仍能补齐", async () => {
+  const heroes = [64, 103, 7].map((championId) => ({ championId, target: { key: `${championId}:mid`, championId, position: "mid" }, runes: makeRows(3, `hero${championId}`) }));
+  let stuck = true;
+  const h = createRowFillHarness({
+    runes: heroes[0].runes,
+    visibleCount: 3,
+    target: heroes[0].target,
+    apiHandler: (payload, ctx) => {
+      const [row] = payload.rows;
+      if (stuck && payload.championId !== 7) {
+        return new Promise((_resolve, reject) => h.state.controllers.set(ctx.key, {
+          abort() { const error = new Error("请求已取消"); error.name = "RequestCancelled"; reject(error); },
+        }));
+      }
+      return Promise.resolve({ starters: [{ key: row.key, playedAt: row.playedAt, starterItemIds: [1056], skillOrder: ["Q", "W"] }], failed: [] });
+    },
+  });
+  const show = async (hero) => {
+    h.setTarget(hero.target);
+    h.setRunes(hero.runes);
+    h.mountRows(hero.runes);
+    void h.ctrl.ensureRuneStarterItems(h.state.live);
+    await h.clock.flush();
+  };
+  try {
+    await show(heroes[0]);
+    await show(heroes[1]);
+    assert.equal(h.apiCalls.length, 6, "两个旧英雄占满全局 6 槽");
+    await show(heroes[2]);
+    for (const row of heroes[2].runes) assert.deepEqual(row.starterItemIds, [1056], "第三个英雄不必等旧请求超时");
+    stuck = false;
+    await show(heroes[0]);
+    for (const row of heroes[0].runes) assert.deepEqual(row.starterItemIds, [1056], "被让位的旧英雄换回后重新取到");
+  } finally {
+    h.cleanup();
+  }
+});
