@@ -10,7 +10,7 @@
     "file": "backend/aramkit_rating_test.go",
     "line": 230,
     "target": "events",
-    "source_sha256": "26a1838153ad766067666de31b81107af53b9e615b7a92120d04e2050849b9b2",
+    "source_sha256": "485828d2963278543b6e3fd5a406a4cab0d1863b1bbe8fd5ca23868c1f95a2b7",
     "comment": "r276-capture-safe: TestAramkitDiagnosticsContainOnlyHashedIdentity: the audited fixture operations in this test invoke this callback serially and return before events is asserted; this source-bound exception does not permit a concurrent fixture caller"
   },
   {
@@ -505,30 +505,30 @@
   },
   {
     "file": "backend/lcu_events_test.go",
-    "line": 206,
+    "line": 270,
     "target": "accountRefreshes",
-    "source_sha256": "bc33ab0867c9f29f7c589e9704712e5751ef0f7b2b9226fa45bc4d1f9962297c",
+    "source_sha256": "ea1e352ff5a22cb74573e01589e5b4c3fb7630cea2bec88c35271ce1422e042a",
     "comment": "r276-capture-safe: TestCollectionDebounceOnlyMarksDirty: ListenEvents invokes callbacks serially; channels carry each completed event and the canceled reader result back to the test"
   },
   {
     "file": "backend/lcu_events_test.go",
-    "line": 207,
+    "line": 271,
     "target": "fullRefreshes",
-    "source_sha256": "bc33ab0867c9f29f7c589e9704712e5751ef0f7b2b9226fa45bc4d1f9962297c",
+    "source_sha256": "ea1e352ff5a22cb74573e01589e5b4c3fb7630cea2bec88c35271ce1422e042a",
     "comment": "r276-capture-safe: TestCollectionDebounceOnlyMarksDirty: ListenEvents invokes callbacks serially; channels carry each completed event and the canceled reader result back to the test"
   },
   {
     "file": "backend/lcu_events_test.go",
-    "line": 246,
+    "line": 310,
     "target": "accountRefreshes",
-    "source_sha256": "bc33ab0867c9f29f7c589e9704712e5751ef0f7b2b9226fa45bc4d1f9962297c",
+    "source_sha256": "ea1e352ff5a22cb74573e01589e5b4c3fb7630cea2bec88c35271ce1422e042a",
     "comment": "r276-capture-safe: TestDebouncedAccountAndCollectionScopesPreserveBothActions: ListenEvents invokes callbacks serially; channels carry each completed event and the canceled reader result back to the test"
   },
   {
     "file": "backend/lcu_events_test.go",
-    "line": 247,
+    "line": 311,
     "target": "fullRefreshes",
-    "source_sha256": "bc33ab0867c9f29f7c589e9704712e5751ef0f7b2b9226fa45bc4d1f9962297c",
+    "source_sha256": "ea1e352ff5a22cb74573e01589e5b4c3fb7630cea2bec88c35271ce1422e042a",
     "comment": "r276-capture-safe: TestDebouncedAccountAndCollectionScopesPreserveBothActions: ListenEvents invokes callbacks serially; channels carry each completed event and the canceled reader result back to the test"
   },
   {
