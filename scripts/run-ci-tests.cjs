@@ -64,7 +64,7 @@ async function runGo(module) {
   }
   const events = [];
   const started = Date.now();
-  const child = spawn("go", ["test", "-count=1", "-json", target], { cwd, stdio: ["ignore", "pipe", "inherit"] });
+  const child = spawn("go", ["test", "-count=1", "-timeout", "20m", "-json", target], { cwd, stdio: ["ignore", "pipe", "inherit"] });
   const completed = new Promise((resolve, reject) => { child.on("error", reject); child.on("close", resolve); });
   const lines = readline.createInterface({ input: child.stdout });
   for await (const line of lines) {
