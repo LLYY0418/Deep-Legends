@@ -183,6 +183,7 @@ func startWindowsLocalSpellInputSource(ctx context.Context, deps spellinput.Poll
 				cleanup()
 			}
 		}()
+		defer recoverPanic("spell_input.win_local_poller")
 		withPerMonitorDPIContext(func() {
 			_ = spellinput.RunPoller(run_ctx, deps, func(ev spellinput.Event) {
 				bus.publish(spellInputEvent{

@@ -187,7 +187,20 @@ func (o *windowsSpellTimerOverlay) ensureStartedLocked() bool {
 	o.started = true
 	o.done = done
 
-	go o.runWindowThread(ready, done)
+	go func() {
+		sentReady := false
+		defer close(done)
+		defer func() {
+			if !sentReady {
+				select {
+				case ready <- 0:
+				default:
+				}
+			}
+		}()
+		defer recoverPanic("spell_timer.overlay_window")
+		o.runWindowThread(ready, &sentReady)
+	}()
 	hwnd := <-ready
 	o.hwnd = hwnd
 	if hwnd == 0 {
@@ -199,10 +212,9 @@ func (o *windowsSpellTimerOverlay) ensureStartedLocked() bool {
 	return true
 }
 
-func (o *windowsSpellTimerOverlay) runWindowThread(ready chan<- uintptr, done chan<- struct{}) {
+func (o *windowsSpellTimerOverlay) runWindowThread(ready chan<- uintptr, sentReady *bool) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	defer close(done)
 
 	// 在创建窗口或执行任何坐标/分层绘制调用前切换为 PER_MONITOR_AWARE_V2（API 不存在时静默降级）。
 	if mayhemSetThDPI.Find() == nil {
@@ -226,6 +238,7 @@ func (o *windowsSpellTimerOverlay) runWindowThread(ready chan<- uintptr, done ch
 		0, 0, hInst, 0,
 	)
 	ready <- hwnd
+	*sentReady = true
 	if hwnd == 0 {
 		return
 	}
