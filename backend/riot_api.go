@@ -181,8 +181,9 @@ type riotProvider struct {
 	specialistBoards  specialistLeaderboardCache
 	opponentRankScore func(context.Context, string) rankScoreEntry
 	starterCache      *championDataCache
-	starterFailures   map[string]time.Time
+	starterFailures   map[string]starterFailureRecord
 	starterPrefetches map[string]specialistStarterPrefetch
+	starterNow        func() time.Time
 }
 
 type riotOverviewCostTrackerKey struct{}

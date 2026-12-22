@@ -402,7 +402,9 @@ func TestR332T19ContextCancelStopsPrefetchWithoutDiskWrite(t *testing.T) {
 	rows := []gameplayRecommendationRune{
 		{Key: "specialist-0", PlayedAt: 1700000001000, runeMatchID: "KR_401", runeParticipantID: 1},
 	}
-	started := p.prefetchSpecialistStarters(ctx, rows)
+	q := p.newSpecialistStarterPrefetchQueue(ctx, specialistStarterPrefetchConcurrency)
+	defer q.close()
+	started := q.enqueue(rows...)
 	if started != 1 {
 		t.Fatalf("started=%d want 1", started)
 	}
