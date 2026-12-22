@@ -22,9 +22,9 @@ test('R179 enemy placeholder is champ-select only and keeps R193 live hidden ide
  h.state.live.phase='ChampSelect';assert.match(h.renderLivePlayer({...players[1],teamId:100},1,false,0,players),/隐藏身份/);
 });
 function loadSpecialistRunesMod(){
- const ctx={window:{deepLegendsSections:{register(){}}},setTimeout,clearTimeout,Date,URLSearchParams,Map,Set,Number,String,Array,Object,Math,Promise,JSON,Error,RegExp};
- vm.runInNewContext(fs.readFileSync(path.join(__dirname,'live-specialist-runes.js'),'utf8'),ctx);
- return ctx.window.deepLegendsSpecialistRunes;
+ const win={deepLegendsSections:{register(){}}};
+ new Function('window',fs.readFileSync(path.join(__dirname,'live-specialist-runes.js'),'utf8'))(win);
+ return win.deepLegendsSpecialistRunes;
 }
 function runeHarness(){
  const mod=loadSpecialistRunesMod();
@@ -52,7 +52,7 @@ test('R179 specialist refresh retains starter items and cached response renders 
  let done;const f=compile(['specialistPosition','specialistRequestTarget','ensureSpecialistRunes','specialistRuneFlightActive'],{...h.deps,api:()=>new Promise(r=>done=r)});
  const pending=f.ensureSpecialistRunes(h.state.live);h.state.specialistRunes.set('61:mid',[row]);done([{key:'row',playedAt:1000,itemIds:[1001]}]);await pending;
  assert.deepEqual(h.state.specialistRunes.get('61:mid')[0].starterItemIds,[1055]);assert.match(h.renderRuneEquipment(row),/出门装.*item-1055.*最终装备.*item-1001/);
- const dom=new JSDOM('<div class="specialist-game-row" data-rune-choice="row"></div>');let requests=0;
+ const dom=new JSDOM('<div class="specialist-game-row" data-rune-choice="row"></div>',{pretendToBeVisual:true});let requests=0;
  const g=h.mod.createRuneRowFill({state:h.state,document:dom.window.document,window:dom.window,nodes:{liveContent:dom.window.document.body},specialistRequestTarget:f.specialistRequestTarget,specialistRunesFor:()=>h.state.specialistRunes.get('61:mid'),proRequestTarget:()=>null,proRunesFor:()=>[],clearTimeout:()=>{},api:async()=>{requests++;return {starters:[],failed:[]}},renderRuneEquipment:h.renderRuneEquipment,renderProSkillOrder:()=>'',prepareImages:()=>{},rememberLiveRecommendationMarkup:()=>{},escapeHTML:String,setTimeout:()=>0,fetch:()=>Promise.resolve({ok:true})});
  await g.ensureRuneStarterItems(h.state.live);assert.equal(requests,0);delete h.state.specialistRunes.get('61:mid')[0].starterItemIds;await g.ensureRuneStarterItems(h.state.live);assert.equal(requests,1);g.dispose();dom.window.close();
 });

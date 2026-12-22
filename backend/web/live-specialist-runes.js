@@ -761,11 +761,15 @@
       } else {
         entry.rowKey = String(row.key || entry.rowKey);
         if (row.title && !entry.title) entry.title = String(row.title);
+        if (Number(target.championId) > 0) entry.championId = Number(target.championId);
+        if (target.position) entry.position = String(target.position);
         if (ordinal >= 1) entry.rowOrdinal = Math.min(9, Math.max(1, ordinal));
         if (rowDataComplete(row, source)) {
           entry.done = true;
           entry.terminal = false;
           entry.terminalReason = "";
+        } else if (entry.done) {
+          entry.done = false;
         }
       }
       return entry;
@@ -780,7 +784,12 @@
       if (rowDataComplete(config, "specialist") || Array.isArray(config.build?.skillOrder)) {
         return { html: renderRuneEquipment(config, skillsHtml, false), hasSkills: Boolean(skillsHtml) };
       }
-      const target = targetKey ? { key: targetKey, championId: config.championId || 0, position: config.position || "" } : currentTargetFor("specialist", state.live);
+      const current = currentTargetFor("specialist", state.live);
+      const target = current && (!targetKey || current.key === targetKey)
+        ? current
+        : targetKey
+          ? { key: targetKey, championId: Number(config.championId || current?.championId || 0), position: config.position || current?.position || "" }
+          : current;
       const entry = target?.key ? ensureEntry("specialist", target, config, 0) : null;
       const now = nowFn();
       if (entry?.terminal) {
@@ -830,7 +839,7 @@
     const patchSingleRowDOM = (config, source, targetKey) => {
       if (!config || !doc) return false;
       const rowNode = findDomRow(config.key);
-      if (!rowNode) return false;
+      if (!rowNode || typeof rowNode.querySelector !== "function") return false;
       const host = rowNode.querySelector(".specialist-game-runes");
 
       const oldFooter = rowNode.querySelector(".specialist-game-footer");
@@ -990,7 +999,7 @@
         if (entry.retryTimer) clearTimer(entry.retryTimer);
         entry.retryTimer = setTimer(() => {
           entry.retryTimer = 0;
-          if (!disposed && !state.destroyed && isViewActive(entry.source, entry.targetKey)) {
+          if (!disposed && !state.destroyed && entry.generation === Number(state.liveGameGeneration || 0) && isViewActive(entry.source, entry.targetKey)) {
             void ensureRuneStarterItems(state.live);
           }
         }, delayMs);
@@ -1012,12 +1021,17 @@
         position: entry.position,
         rows: [{ key: requestKey, playedAt: entry.playedAt }],
       });
-      const promise = Promise.resolve().then(() => api(
-        "/api/gameplay/rune-starters",
-        { method: "POST", body },
-        `live-rune-starters:${entry.stateKey}`,
-        ROW_FILL_TIMEOUT_MS,
-      ));
+      let promise;
+      try {
+        promise = Promise.resolve(api(
+          "/api/gameplay/rune-starters",
+          { method: "POST", body },
+          `live-rune-starters:${entry.stateKey}`,
+          ROW_FILL_TIMEOUT_MS,
+        ));
+      } catch (syncError) {
+        promise = Promise.reject(syncError);
+      }
       return promise.then((res) => {
         if (disposed || state.destroyed || entry.cancelled) return;
         if (requestGen !== Number(state.liveGameGeneration || 0)) return;
@@ -1101,7 +1115,7 @@
         handleRowFailure(entry, classified.reason, true, classified.retryAfterSeconds);
       }).finally(() => {
         entry.inFlight = false;
-        if (!disposed && !state.destroyed && isViewActive(entry.source, entry.targetKey)) {
+        if (!disposed && !state.destroyed && requestGen === Number(state.liveGameGeneration || 0) && isViewActive(entry.source, entry.targetKey)) {
           void ensureRuneStarterItems(state.live);
         }
       });
@@ -1192,7 +1206,7 @@
           entry.done = true;
           if (visible && isViewActive(source, target.key)) {
             const domRow = findDomRow(row.key);
-            if (domRow && (domRow.querySelector(".is-row-fill-placeholder") || domRow.querySelector(".is-fill-status") || (isPro && row.starterItemIds?.length && !domRow.querySelector(".sg-starters")))) {
+            if (domRow?.querySelector && (domRow.querySelector(".is-row-fill-placeholder") || domRow.querySelector(".is-fill-status") || (isPro && row.starterItemIds?.length && !domRow.querySelector(".sg-starters")))) {
               patchSingleRowDOM(row, source, target.key);
             }
           }
@@ -1225,7 +1239,7 @@
           if (!entry.retryTimer) {
             entry.retryTimer = setTimer(() => {
               entry.retryTimer = 0;
-              if (!disposed && !state.destroyed && isViewActive(entry.source, entry.targetKey)) {
+              if (!disposed && !state.destroyed && entry.generation === Number(state.liveGameGeneration || 0) && isViewActive(entry.source, entry.targetKey)) {
                 void ensureRuneStarterItems(state.live);
               }
             }, entry.nextRetryAt - now);

@@ -7,9 +7,9 @@ const path = require("node:path");
 const vm = require("node:vm");
 
 function loadSpecialistRunesMod() {
-  const ctx = { window: { deepLegendsSections: { register() {} } }, setTimeout, clearTimeout, Date, URLSearchParams, Map, Set, Number, String, Array, Object, Math, Promise, JSON, Error, RegExp };
-  vm.runInNewContext(fs.readFileSync(path.join(__dirname, "live-specialist-runes.js"), "utf8"), ctx);
-  return ctx.window.deepLegendsSpecialistRunes;
+  const win = { deepLegendsSections: { register() {} } };
+  new Function("window", fs.readFileSync(path.join(__dirname, "live-specialist-runes.js"), "utf8"))(win);
+  return win.deepLegendsSpecialistRunes;
 }
 
 const source = require("./r277-deferred-fixture.cjs").join(fs.readFileSync(path.join(__dirname, "gameplay.js"), "utf8"));

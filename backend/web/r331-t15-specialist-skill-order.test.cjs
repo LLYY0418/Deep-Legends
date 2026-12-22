@@ -12,9 +12,9 @@ const gameplaySource = read("gameplay.js");
 const compile = (names, deps) => compileFromSource(gameplaySource, names, deps);
 
 function loadSpecialistRunesModule() {
-  const ctx = { window: { deepLegendsSections: { register() {} } }, setTimeout, clearTimeout, Date, URLSearchParams, Map, Set, Number, String, Array, Object, Math, Promise, JSON, Error, RegExp };
-  vm.runInNewContext(read("live-specialist-runes.js"), ctx);
-  return ctx.window.deepLegendsSpecialistRunes;
+  const win = { deepLegendsSections: { register() {} } };
+  new Function("window", read("live-specialist-runes.js"))(win);
+  return win.deepLegendsSpecialistRunes;
 }
 
 test("R331 T15 绝活哥行与职业选手共用 renderProSkillOrder，无加点时不渲染空块", () => {

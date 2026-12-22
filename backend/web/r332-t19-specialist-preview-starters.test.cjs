@@ -11,9 +11,9 @@ const gameplaySource = read("gameplay.js");
 const compile = (names, deps) => compileFromSource(gameplaySource, names, deps);
 
 function loadSpecialistRunesModule() {
-  const ctx = { window: { deepLegendsSections: { register() {} } }, setTimeout, clearTimeout, Date, URLSearchParams, Map, Set, Number, String, Array, Object, Math, Promise, JSON, Error, RegExp };
-  vm.runInNewContext(read("live-specialist-runes.js"), ctx);
-  return ctx.window.deepLegendsSpecialistRunes;
+  const win = { deepLegendsSections: { register() {} } };
+  new Function("window", read("live-specialist-runes.js"))(win);
+  return win.deepLegendsSpecialistRunes;
 }
 
 test("R332 T19 预览行不再被排除在补全之外，出门装与加点同一次回填一起出现", async () => {
