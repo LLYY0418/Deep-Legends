@@ -173,5 +173,20 @@ func updateRecoveryCommandLine(command, destination string) string {
 }
 
 func updateFileBusy(err error) bool {
-	return errors.Is(err, windows.ERROR_SHARING_VIOLATION) || errors.Is(err, windows.ERROR_LOCK_VIOLATION)
+	return errors.Is(err, windows.ERROR_SHARING_VIOLATION) ||
+		errors.Is(err, windows.ERROR_LOCK_VIOLATION) ||
+		errors.Is(err, windows.ERROR_ACCESS_DENIED)
+}
+
+// 提取 Windows 系统错误码（数值），用于更新清理诊断。
+func updateOSErrorCode(err error) (uint32, bool) {
+	var winErr windows.Errno
+	if errors.As(err, &winErr) {
+		return uint32(winErr), true
+	}
+	var sysErr syscall.Errno
+	if errors.As(err, &sysErr) {
+		return uint32(sysErr), true
+	}
+	return 0, false
 }

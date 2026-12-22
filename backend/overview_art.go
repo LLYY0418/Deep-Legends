@@ -2,12 +2,176 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
+
+const (
+	overviewBackgroundStoreFile = "overview-backgrounds.json"
+	overviewBackgroundStoreCap  = 64
+)
+
+type overviewBackgroundRecord struct {
+	BackgroundSkinID     int64  `json:"backgroundSkinId,omitempty"`
+	BackgroundSkinName   string `json:"backgroundSkinName,omitempty"`
+	BackgroundSource     string `json:"backgroundSource,omitempty"`
+	BackgroundPath       string `json:"backgroundPath,omitempty"`
+	BackgroundPosterPath string `json:"backgroundPosterPath,omitempty"`
+	BackgroundVideoPath  string `json:"backgroundVideoPath,omitempty"`
+	UpdatedAt            int64  `json:"updatedAt,omitempty"`
+}
+
+var overviewBackgroundStoreMu sync.Mutex
+
+// 按 PUUID 哈希生成本地背景缓存键，避免明文落盘玩家标识。
+func overviewBackgroundStoreKey(puuid string) string {
+	trimmed := strings.TrimSpace(puuid)
+	if trimmed == "" {
+		return ""
+	}
+	return riotIdentityKey("overview-bg:" + trimmed)
+}
+
+func (a *app) loadCachedOverviewBackground(puuid string) (gameplayPlayer, bool) {
+	if a == nil || a.storage == nil {
+		return gameplayPlayer{}, false
+	}
+	key := overviewBackgroundStoreKey(puuid)
+	if key == "" {
+		return gameplayPlayer{}, false
+	}
+	overviewBackgroundStoreMu.Lock()
+	raw, err := readLocalStoreFile(a.storage, overviewBackgroundStoreFile)
+	overviewBackgroundStoreMu.Unlock()
+	if err != nil || len(raw) == 0 {
+		return gameplayPlayer{}, false
+	}
+	var records map[string]overviewBackgroundRecord
+	if json.Unmarshal(raw, &records) != nil {
+		return gameplayPlayer{}, false
+	}
+	rec, ok := records[key]
+	if !ok || (rec.BackgroundPath == "" && rec.BackgroundPosterPath == "") {
+		return gameplayPlayer{}, false
+	}
+	return gameplayPlayer{
+		BackgroundSkinID:     rec.BackgroundSkinID,
+		BackgroundSkinName:   rec.BackgroundSkinName,
+		BackgroundSource:     rec.BackgroundSource,
+		BackgroundPath:       rec.BackgroundPath,
+		BackgroundPosterPath: rec.BackgroundPosterPath,
+		BackgroundVideoPath:  rec.BackgroundVideoPath,
+	}, true
+}
+
+func (a *app) saveCachedOverviewBackground(puuid string, bg gameplayPlayer) {
+	if a == nil || a.storage == nil {
+		return
+	}
+	if bg.BackgroundPath == "" && bg.BackgroundPosterPath == "" {
+		return
+	}
+	key := overviewBackgroundStoreKey(puuid)
+	if key == "" {
+		return
+	}
+	overviewBackgroundStoreMu.Lock()
+	defer overviewBackgroundStoreMu.Unlock()
+	records := map[string]overviewBackgroundRecord{}
+	if raw, err := readLocalStoreFile(a.storage, overviewBackgroundStoreFile); err == nil && len(raw) > 0 {
+		_ = json.Unmarshal(raw, &records)
+	}
+	records[key] = overviewBackgroundRecord{
+		BackgroundSkinID:     bg.BackgroundSkinID,
+		BackgroundSkinName:   bg.BackgroundSkinName,
+		BackgroundSource:     bg.BackgroundSource,
+		BackgroundPath:       bg.BackgroundPath,
+		BackgroundPosterPath: bg.BackgroundPosterPath,
+		BackgroundVideoPath:  bg.BackgroundVideoPath,
+		UpdatedAt:            time.Now().UnixMilli(),
+	}
+	if len(records) > overviewBackgroundStoreCap {
+		type item struct {
+			key string
+			at  int64
+		}
+		list := make([]item, 0, len(records))
+		for k, v := range records {
+			list = append(list, item{key: k, at: v.UpdatedAt})
+		}
+		sort.Slice(list, func(i, j int) bool { return list[i].at < list[j].at })
+		for i := 0; i < len(list)-overviewBackgroundStoreCap; i++ {
+			delete(records, list[i].key)
+		}
+	}
+	if data, err := json.Marshal(records); err == nil {
+		_ = writeLocalStoreFile(a.storage, overviewBackgroundStoreFile, data)
+	}
+}
+
+// 构造总览首屏立即可用的初始背景：优先内存当前背景，其次本地按 PUUID 保存的上次背景。
+func (a *app) initialOverviewBackground(puuid string, isCurrent bool) gameplayPlayer {
+	cached, hasCached := a.loadCachedOverviewBackground(puuid)
+	bg := gameplayPlayer{}
+	if isCurrent {
+		bg.BackgroundSkinID, bg.BackgroundSkinName, bg.BackgroundSource, bg.BackgroundPath = a.currentProfileBackground()
+	}
+	if bg.BackgroundPath != "" {
+		if hasCached && cached.BackgroundSkinID == bg.BackgroundSkinID {
+			if bg.BackgroundPosterPath == "" {
+				bg.BackgroundPosterPath = cached.BackgroundPosterPath
+			}
+			if bg.BackgroundVideoPath == "" {
+				bg.BackgroundVideoPath = cached.BackgroundVideoPath
+			}
+		}
+		return bg
+	}
+	if hasCached {
+		return cached
+	}
+	return bg
+}
+
+func overviewBackgroundChanged(before, after gameplayPlayer) bool {
+	if after.BackgroundPath == "" && after.BackgroundPosterPath == "" {
+		return false
+	}
+	return before.BackgroundSkinID != after.BackgroundSkinID ||
+		before.BackgroundSkinName != after.BackgroundSkinName ||
+		before.BackgroundSource != after.BackgroundSource ||
+		before.BackgroundPath != after.BackgroundPath ||
+		before.BackgroundPosterPath != after.BackgroundPosterPath ||
+		before.BackgroundVideoPath != after.BackgroundVideoPath
+}
+
+// 后台读取到最新背景后，复用 overview-incremental 事件单独下发给前端。
+func (a *app) broadcastOverviewBackground(account string, bg gameplayPlayer) {
+	if a == nil || account == "" || (bg.BackgroundPath == "" && bg.BackgroundPosterPath == "") {
+		return
+	}
+	payload := map[string]any{
+		"type":    "overview-incremental",
+		"account": account,
+		"background": map[string]any{
+			"backgroundSkinId":     bg.BackgroundSkinID,
+			"backgroundSkinName":   bg.BackgroundSkinName,
+			"backgroundSource":     bg.BackgroundSource,
+			"backgroundPath":       bg.BackgroundPath,
+			"backgroundPosterPath": bg.BackgroundPosterPath,
+			"backgroundVideoPath":  bg.BackgroundVideoPath,
+		},
+	}
+	if event, err := json.Marshal(payload); err == nil {
+		a.broadcastEvent(string(event))
+	}
+}
 
 // Remote profiles do not expose their selected client background, and some
 // servers do not expose mastery. Reuse this player's latest loaded match as a

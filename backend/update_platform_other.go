@@ -26,3 +26,5 @@ func updateDiskFreeBytes(directory string) (int64, error) {
 }
 
 func updateFileBusy(error) bool { return false }
+
+func updateOSErrorCode(error) (uint32, bool) { return 0, false }
