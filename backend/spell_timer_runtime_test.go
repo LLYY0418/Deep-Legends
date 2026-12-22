@@ -597,12 +597,14 @@ func TestSpellTimerDiscardLateResponseAfterGameSwitch(t *testing.T) {
 	var startCount atomic.Int32
 
 	mgr := newSpellTimerManager(spellTimerRuntimeDeps{
-		Supported:   func() bool { return true },
-		Now:         clk.Now,
-		QPC:         clk.QPC,
-		LiveClient:  live,
-		NewCapturer: func() spellTimerCapturer { return &fakeSpellTimerCapturer{winInfo: spellTimerWindowInfo{Found: true, ClientRect: MayhemWindowRect{W: 1920, H: 1080}}} },
-		NewOverlay:  func() spellTimerOverlay { return &fakeSpellTimerOverlay{} },
+		Supported:  func() bool { return true },
+		Now:        clk.Now,
+		QPC:        clk.QPC,
+		LiveClient: live,
+		NewCapturer: func() spellTimerCapturer {
+			return &fakeSpellTimerCapturer{winInfo: spellTimerWindowInfo{Found: true, ClientRect: MayhemWindowRect{W: 1920, H: 1080}}}
+		},
+		NewOverlay: func() spellTimerOverlay { return &fakeSpellTimerOverlay{} },
 		StartInput: func(ctx context.Context, o spellInputOptions) (spellInputSource, error) {
 			if startCount.Add(1) == 1 {
 				return inp1, nil
@@ -617,8 +619,14 @@ func TestSpellTimerDiscardLateResponseAfterGameSwitch(t *testing.T) {
 	mgr.HandlePhase("InProgress", &spellTimerSessionMeta{GameID: 4001, QueueID: 420, MapID: 11, GameMode: "CLASSIC", SelfIdentityCandidates: []string{"Me#KR1"}})
 	waitSpellTimerCondition(t, 2*time.Second, "game 1 ready", func() bool {
 		mgr.mu.Lock()
-		defer mgr.mu.Unlock()
-		return mgr.active != nil && mgr.active.tracker != nil && mgr.active.input != nil
+		s := mgr.active
+		mgr.mu.Unlock()
+		if s == nil {
+			return false
+		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.tracker != nil && s.input != nil
 	})
 
 	// 人工置 calibrated 触发一次正在飞行的点击
@@ -644,15 +652,24 @@ func TestSpellTimerDiscardLateResponseAfterGameSwitch(t *testing.T) {
 	close(releaseSlow)
 	waitSpellTimerCondition(t, 2*time.Second, "game 2 ready", func() bool {
 		mgr.mu.Lock()
-		defer mgr.mu.Unlock()
-		return mgr.active != nil && mgr.active.meta.GameID == 4002 && mgr.active.tracker != nil
+		s := mgr.active
+		mgr.mu.Unlock()
+		if s == nil || s.meta.GameID != 4002 {
+			return false
+		}
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.tracker != nil
 	})
 	time.Sleep(30 * time.Millisecond)
 
 	mgr.mu.Lock()
 	s2 := mgr.active
 	mgr.mu.Unlock()
-	if s2.tracker.HasAny() {
+	s2.mu.Lock()
+	s2Tracker := s2.tracker
+	s2.mu.Unlock()
+	if s2Tracker.HasAny() {
 		t.Fatalf("late response from previous game must not pollute new game")
 	}
 	mgr.Stop("test-done")
@@ -690,27 +707,38 @@ func TestSpellTimerSettingsPersistenceAndAPI(t *testing.T) {
 
 	// 3. API 测试：declined 返回 200 + declined:true + enabled:false；对局中拒绝；并发只弹一次
 	var installCalls atomic.Int32
+	var stateMu sync.Mutex
 	installGate := make(chan struct{})
 	var installErr error
 	var taskState spellInputTaskState = spellInputTaskMissing
 
 	mgr := newSpellTimerManager(spellTimerRuntimeDeps{
-		Supported:      func() bool { return true },
-		QueryTaskState: func() spellInputTaskState { return taskState },
+		Supported: func() bool { return true },
+		QueryTaskState: func() spellInputTaskState {
+			stateMu.Lock()
+			defer stateMu.Unlock()
+			return taskState
+		},
 		InstallTask: func(ctx context.Context) error {
 			installCalls.Add(1)
-			if installGate != nil {
-				<-installGate
+			stateMu.Lock()
+			gate := installGate
+			err := installErr
+			stateMu.Unlock()
+			if gate != nil {
+				<-gate
 			}
-			return installErr
+			return err
 		},
 	})
 	a.spellTimer = mgr
 
 	// 3a. 用户点「否」
 	close(installGate)
+	stateMu.Lock()
 	installGate = nil
 	installErr = errSpellInputDeclined
+	stateMu.Unlock()
 	rec = httptest.NewRecorder()
 	a.handleSpellTimerEnabled(rec, httptest.NewRequest(http.MethodPost, "/api/spell-timer/enabled", bytes.NewBufferString(`{"enabled":true}`)))
 	if rec.Code != http.StatusOK {
@@ -740,8 +768,11 @@ func TestSpellTimerSettingsPersistenceAndAPI(t *testing.T) {
 	// 3c. 离开对局后并发点击只弹一次确认
 	mgr.HandlePhase("Lobby", nil)
 	installCalls.Store(0)
+	gate2 := make(chan struct{})
+	stateMu.Lock()
 	installErr = nil
-	installGate = make(chan struct{})
+	installGate = gate2
+	stateMu.Unlock()
 	var wg sync.WaitGroup
 	codes := make([]int, 2)
 	for i := 0; i < 2; i++ {
@@ -750,15 +781,19 @@ func TestSpellTimerSettingsPersistenceAndAPI(t *testing.T) {
 			defer wg.Done()
 			r := httptest.NewRecorder()
 			a.handleSpellTimerEnabled(r, httptest.NewRequest(http.MethodPost, "/api/spell-timer/enabled", bytes.NewBufferString(`{"enabled":true}`)))
+			stateMu.Lock()
 			codes[idx] = r.Code
+			stateMu.Unlock()
 		}(i)
 	}
 	waitSpellTimerCondition(t, 2*time.Second, "first install started", func() bool {
 		return installCalls.Load() == 1
 	})
 	time.Sleep(20 * time.Millisecond)
+	stateMu.Lock()
 	taskState = spellInputTaskReady
-	close(installGate)
+	stateMu.Unlock()
+	close(gate2)
 	wg.Wait()
 	if installCalls.Load() != 1 {
 		t.Fatalf("concurrent enable calls must only prompt once, got %d", installCalls.Load())
@@ -766,7 +801,9 @@ func TestSpellTimerSettingsPersistenceAndAPI(t *testing.T) {
 
 	// 3d. 外服客户端打开不需要助手，也不弹确认
 	mgr.SetEnabledFlag(false)
+	stateMu.Lock()
 	taskState = spellInputTaskMissing
+	stateMu.Unlock()
 	mgr.SetClientContext(true, true)
 	installCalls.Store(0)
 	rec = httptest.NewRecorder()

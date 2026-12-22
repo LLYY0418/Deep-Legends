@@ -321,6 +321,7 @@ type spellTimerSession struct {
 	startedAt time.Time
 
 	mu              sync.Mutex
+	overlayMu       sync.Mutex
 	stopReason      string
 	capturer        spellTimerCapturer
 	overlay         spellTimerOverlay
@@ -350,6 +351,15 @@ type spellTimerSession struct {
 	clickCanceled   int
 }
 
+func (s *spellTimerSession) hideOverlayLockedOrSafe(ov spellTimerOverlay) {
+	if ov == nil {
+		return
+	}
+	s.overlayMu.Lock()
+	ov.Hide()
+	s.overlayMu.Unlock()
+}
+
 func (s *spellTimerSession) stop(reason string) {
 	s.stopOnce.Do(func() {
 		s.mu.Lock()
@@ -361,9 +371,7 @@ func (s *spellTimerSession) stop(reason string) {
 		s.tabSeq++
 		s.mu.Unlock()
 
-		if ov != nil {
-			ov.Hide()
-		}
+		s.hideOverlayLockedOrSafe(ov)
 		s.cancel()
 		if inp != nil {
 			_ = inp.Close()
@@ -770,9 +778,7 @@ func (s *spellTimerSession) onTabUp() {
 	ov := s.overlay
 	s.mu.Unlock()
 
-	if ov != nil {
-		ov.Hide()
-	}
+	s.hideOverlayLockedOrSafe(ov)
 }
 
 // panelCaptureRect 计算首次开 Tab 截面板的客户区矩形（覆盖面板中线、左右两队头像与技能图标）。
@@ -976,9 +982,7 @@ func (s *spellTimerSession) runNotchConfirmation(seq uint64) {
 			s.overlayVisible = false
 			ov := s.overlay
 			s.mu.Unlock()
-			if ov != nil {
-				ov.Hide()
-			}
+			s.hideOverlayLockedOrSafe(ov)
 			return
 		}
 		s.mu.Unlock()
@@ -1350,16 +1354,17 @@ func (s *spellTimerSession) renderAndShowOverlay() {
 		return
 	}
 
+	s.overlayMu.Lock()
 	s.mu.Lock()
-	stillDown := s.tabDown
-	if stillDown {
+	stillValid := s.tabDown && s.calibrated && s.overlay == ov
+	if stillValid {
 		s.overlayVisible = true
 	}
 	s.mu.Unlock()
-
-	if stillDown {
+	if stillValid {
 		ov.Show(image.Pt(clientRC.X, clientRC.Y), frame)
 	}
+	s.overlayMu.Unlock()
 }
 
 func (s *spellTimerSession) runPeriodicMaintenance() {
