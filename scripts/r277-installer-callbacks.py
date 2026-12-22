@@ -29,6 +29,7 @@ CALLBACKS = {
     "tools/window-focus-probe/main_windows.go": ("inline", ["uintptr", "uintptr", "uintptr", "uintptr"], "Win32 WNDPROC handles, message and WPARAM/LPARAM all scalar"),
     "tools/window-focus-probe/actor_windows.go": ("inline", ["uintptr", "uintptr", "uintptr", "uintptr"], "Win32 WNDPROC handles, message and WPARAM/LPARAM all scalar"),
     "backend/riot_launcher_focus_windows.go": ("inline", ["uintptr", "uintptr"], "EnumWindows HWND plus unused LPARAM; both scalar"),
+    "backend/spell_timer_overlay_windows.go": ("spellTimerOverlayWndProc", ["uintptr", "uint32", "uintptr", "uintptr"], "Win32 WNDPROC: HWND, UINT, WPARAM and LPARAM stay scalar and are only forwarded to DefWindowProcW; never dereferenced"),
 }
 
 
@@ -48,7 +49,7 @@ def audit(out):
                 raise RuntimeError("unaudited callback: %s:%d" % (relative, number))
             function, types, proof = CALLBACKS[relative]
             signature = line.strip()
-            if function in {"shellWndProc", "inspectApplicationWindow"}:
+            if function in {"shellWndProc", "inspectApplicationWindow", "spellTimerOverlayWndProc"}:
                 signature = next(s for s in source.splitlines() if s.startswith("func " + function + "("))
             bindings = []
             if relative == "installer/internal/p11callbacktest/fixture_windows.go":
@@ -68,8 +69,8 @@ def audit(out):
                              sha256=hashlib.sha256(source.encode()).hexdigest()))
     rows.sort(key=lambda r: (r["path"], r["line"]))
     (out / "callback-audit.json").write_text(json.dumps(dict(callback_count=len(rows), callbacks=rows), indent=2) + "\n", encoding="utf-8")
-    if len(rows) != 15:
-        raise RuntimeError("callback inventory changed: expected 15, got %d" % len(rows))
+    if len(rows) != 16:
+        raise RuntimeError("callback inventory changed: expected 16, got %d" % len(rows))
 
 
 def main():

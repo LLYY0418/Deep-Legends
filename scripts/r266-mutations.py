@@ -62,6 +62,7 @@ with tempfile.TemporaryDirectory(prefix="r266-mutations-") as temporary:
     go_root = temp / "go"
     go_root.mkdir()
     shutil.copytree(ROOT / "backend", go_root / "backend")
+    shutil.copytree(ROOT / "spellinput", go_root / "spellinput")
     for file in ("go.mod", "go.sum", "release_notes.go", "CHANGELOG.md"):
         shutil.copy2(ROOT / file, go_root / file)
     go_cases = [
