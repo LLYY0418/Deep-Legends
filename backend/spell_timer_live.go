@@ -379,7 +379,7 @@ func (a *app) fetchSpellTimerSpectatorCosmic(ctx context.Context, region, selfPU
 		} `json:"participants"`
 	}
 	path := "/lol/spectator/v5/active-games/by-summoner/" + url.PathEscape(strings.TrimSpace(selfPUUID))
-	if err := provider.get(ctx, riotPlatformHost, path, nil, &payload); err != nil {
+	if err := provider.get(ctx, provider.platformHost(), path, nil, &payload); err != nil {
 		return nil
 	}
 	if selfTeamID == 0 {
