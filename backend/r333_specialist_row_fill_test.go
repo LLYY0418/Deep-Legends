@@ -91,24 +91,19 @@ func TestR333PrefetchAllNineRowsFirstPlayerPriority(t *testing.T) {
 	a.riot = p
 	p.champions.diag = a.recordDiagnostic
 
+	// R334 P3：默认只先扫当前选手（3 行）并立即优先取其时间线，窗口已用 <60 时后台一位一位预取其余选手。
 	rows, outcome := p.specialistRunes(context.Background(), 64, "leesin", "李青", "mid")
-	if outcome != specialistOutcomeSuccess || len(rows) != 9 {
+	if outcome != specialistOutcomeSuccess || len(rows) != 3 {
 		t.Fatalf("rows=%d outcome=%s", len(rows), outcome)
 	}
-	r281WaitUntil(t, "all 9 specialist prefetches finished", func() bool {
-		p.specialistMu.Lock()
-		defer p.specialistMu.Unlock()
-		for _, row := range rows {
-			state, ok := p.starterPrefetches[row.runeMatchID]
-			if !ok || !state.done || !state.success {
-				return false
-			}
+	for _, row := range rows {
+		if row.PlayerIndex != 0 || len(row.StarterItemIDs) == 0 {
+			t.Fatalf("expected player 0 row with starters ready, got %+v", row)
 		}
-		return true
-	})
-	if timelines.Load() != 9 {
-		t.Fatalf("expected 9 prefetched timelines, got %d", timelines.Load())
 	}
+	r281WaitUntil(t, "background prefetch finishes remaining players", func() bool {
+		return timelines.Load() == 9
+	})
 	orderMu.Lock()
 	firstThree := append([]string(nil), order[:3]...)
 	orderMu.Unlock()
@@ -116,10 +111,6 @@ func TestR333PrefetchAllNineRowsFirstPlayerPriority(t *testing.T) {
 		if id != "KR_1" && id != "KR_2" && id != "KR_3" {
 			t.Fatalf("first player rows should prefetch first, got order=%v", order)
 		}
-	}
-	done := r175Events(t, a, "specialist_runes_done")
-	if len(done) != 1 || done[0]["prefetch_started"] != float64(9) {
-		t.Fatalf("expected prefetch_started=9, got %v", done)
 	}
 }
 
@@ -526,8 +517,8 @@ func TestR333StarterErrorReasonClassification(t *testing.T) {
 		err  error
 		want string
 	}{
-		{name: "rate-limit throttled", err: errThrottled, want: "rate-limit"},
-		{name: "rate-limit 429", err: &riotStatusError{status: http.StatusTooManyRequests, message: "429"}, want: "rate-limit"},
+		{name: "rate-limit throttled", err: errThrottled, want: "rate-limited"},
+		{name: "rate-limit 429", err: &riotStatusError{status: http.StatusTooManyRequests, message: "429"}, want: "rate-limited"},
 		{name: "canceled", err: context.Canceled, want: "canceled"},
 		{name: "timeout deadline", err: context.DeadlineExceeded, want: "timeout"},
 		{name: "timeout net.Error", err: &url.Error{Op: "Get", URL: "https://example.invalid", Err: r333TimeoutNetErr{}}, want: "timeout"},
@@ -634,7 +625,7 @@ func TestR333MixedBatchStartersAndFailedCoverage(t *testing.T) {
 	if f := byKey["row-timeout"]; f.Reason != "timeout" || !f.Retryable || f.RetryAfterSeconds != 0 {
 		t.Fatalf("row-timeout mismatch: %+v", f)
 	}
-	if f := byKey["row-429"]; f.Reason != "rate-limit" || !f.Retryable || f.RetryAfterSeconds != 12 {
+	if f := byKey["row-429"]; f.Reason != "rate-limited" || !f.Retryable || f.RetryAfterSeconds != 12 {
 		t.Fatalf("row-429 mismatch: %+v", f)
 	}
 	if f := byKey["row-cool"]; f.Reason != "upstream" || !f.Retryable || f.RetryAfterSeconds < 1 || f.RetryAfterSeconds > 2 {
@@ -653,7 +644,7 @@ func TestR333MixedBatchStartersAndFailedCoverage(t *testing.T) {
 		t.Fatalf("batches=%v", batches)
 	}
 	failedReasons, _ := batches[0]["failed_reasons"].(map[string]any)
-	wantCounts := map[string]float64{"not-found": 1, "timeout": 1, "rate-limit": 1, "upstream": 1, "row-missing": 1}
+	wantCounts := map[string]float64{"not-found": 1, "timeout": 1, "rate-limited": 1, "upstream": 1, "row-missing": 1}
 	for k, want := range wantCounts {
 		if failedReasons[k] != want {
 			t.Fatalf("failed_reasons[%s]=%v, want %v (all=%v)", k, failedReasons[k], want, failedReasons)
@@ -770,8 +761,8 @@ func TestR333ProSourceFailedRowsAndNoKeyBatch(t *testing.T) {
 			t.Fatalf("unexpected pro rate-limit response: %+v", rlResp)
 		}
 		for _, f := range rlResp.Failed {
-			if f.Reason != "rate-limit" || !f.Retryable || f.RetryAfterSeconds != rlResp.RetryAfterSeconds {
-				t.Fatalf("expected rate-limit failed item, got %+v", f)
+			if f.Reason != "rate-limited" || !f.Retryable || f.RetryAfterSeconds != rlResp.RetryAfterSeconds {
+				t.Fatalf("expected rate-limited failed item, got %+v", f)
 			}
 		}
 	})

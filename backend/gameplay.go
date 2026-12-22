@@ -4816,6 +4816,7 @@ type gameplayRecommendationRune struct {
 	StarterItemIDs       []int64                     `json:"starterItemIds,omitempty"`
 	Stats                gameplayRecommendationStats `json:"stats"`
 	PlayerName           string                      `json:"playerName,omitempty"`
+	PlayerIndex          int                         `json:"playerIndex"`
 	TagLine              string                      `json:"tagLine,omitempty"`
 	Tier                 string                      `json:"tier,omitempty"`
 	Division             string                      `json:"division,omitempty"`

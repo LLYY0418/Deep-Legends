@@ -137,25 +137,37 @@ func TestR332T19FirstRowStartersAndSkillOrderReadyWithoutWaitingOthersOrRanks(t 
 		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
 	}
 	var resp struct {
+		Players []specialistPlayerView       `json:"players"`
 		Runes   []gameplayRecommendationRune `json:"runes"`
 		Pending bool                         `json:"pending"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
 		t.Fatal(err)
 	}
-	if !resp.Pending || len(resp.Runes) != 1 {
-		t.Fatalf("expected 1 pending preview rune, got pending=%v len=%d", resp.Pending, len(resp.Runes))
+	// R334 C1：名单一到即返回 players + pending=true（不等待其他选手和段位）。
+	if !resp.Pending || len(resp.Players) < 1 {
+		t.Fatalf("expected pending response with players, got pending=%v players=%d", resp.Pending, len(resp.Players))
 	}
-	// 首条响应必须在短时间内返回，不等其他选手(3s)和段位(5s)。
 	if elapsed > 2*time.Second {
 		t.Fatalf("first partial took too long: %v", elapsed)
 	}
-	// 出门装与加点在同一次首条响应里一起出现。
+	// 随后 complete=1 返回当前选手带出门装与加点的行（不等其他选手 3s 与段位 5s）。
+	rec2 := httptest.NewRecorder()
+	a.handleGameplaySpecialistRunes(rec2, httptest.NewRequest(http.MethodGet, "/api/gameplay/specialist-runes?championId=64&position=mid&progressive=1&complete=1", nil))
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("complete status=%d body=%s", rec2.Code, rec2.Body.String())
+	}
+	if err := json.Unmarshal(rec2.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Runes) == 0 {
+		t.Fatalf("expected at least 1 rune after complete, got %+v", resp)
+	}
 	if !reflect.DeepEqual(resp.Runes[0].StarterItemIDs, []int64{1055, 2003}) {
-		t.Fatalf("first partial missing starters: %+v", resp.Runes[0].StarterItemIDs)
+		t.Fatalf("first row missing starters: %+v", resp.Runes[0].StarterItemIDs)
 	}
 	if resp.Runes[0].Build == nil || !reflect.DeepEqual(resp.Runes[0].Build.SkillOrder, []string{"Q", "W", "E", "R"}) {
-		t.Fatalf("first partial missing skillOrder: %+v", resp.Runes[0].Build)
+		t.Fatalf("first row missing skillOrder: %+v", resp.Runes[0].Build)
 	}
 	// 同一对局时间线请求数 = 1。
 	timelineMu.Lock()
@@ -265,15 +277,22 @@ func TestR332T19SlowTimelineDoesNotBlockFirstPartialAndPreviewCanFetch(t *testin
 		t.Fatal("prefetch timeline did not enter before preview starter request")
 	}
 	var resp struct {
+		Players []specialistPlayerView       `json:"players"`
 		Runes   []gameplayRecommendationRune `json:"runes"`
 		Pending bool                         `json:"pending"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
 		t.Fatal(err)
 	}
-	if !resp.Pending || len(resp.Runes) != 1 || !strings.HasPrefix(resp.Runes[0].Key, "specialist-preview-") {
+	if !resp.Pending || len(resp.Players) < 1 {
 		t.Fatalf("unexpected partial response: %+v", resp)
 	}
+	// 此时第一场对局已扫出并进入慢时间线请求，轮询快照即可拿到已扫出的行键，再发 rune-starters 复用在途 singleflight。
+	r281WaitUntil(t, "first scanned row visible while timeline is in flight", func() bool {
+		pollRec := httptest.NewRecorder()
+		a.handleGameplaySpecialistRunes(pollRec, httptest.NewRequest(http.MethodGet, "/api/gameplay/specialist-runes?championId=64&position=mid&progressive=1", nil))
+		return json.Unmarshal(pollRec.Body.Bytes(), &resp) == nil && len(resp.Runes) == 1
+	})
 
 	// 预览阶段发 /api/gameplay/rune-starters，复用在途 singleflight，释放时间线后立刻同时返回出门装与加点。
 	reqBody, _ := json.Marshal(runeStarterRequest{
@@ -448,7 +467,7 @@ func TestR332T19RateLimit429BackoffUnchanged(t *testing.T) {
 	response := r177StarterRequest(t, a, 1)
 	var retry int
 	_ = json.Unmarshal(response["retryAfterSeconds"], &retry)
-	if retry != 60 || calls.Load() != 1 {
+	if retry != 80 || calls.Load() != 1 {
 		t.Fatalf("429 backoff changed: retry=%d calls=%d resp=%s", retry, calls.Load(), fmt.Sprint(response))
 	}
 }

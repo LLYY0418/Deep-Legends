@@ -214,7 +214,10 @@ type runeStarterRequest struct {
 	ChampionID int                     `json:"championId"`
 	Position   string                  `json:"position"`
 	Rows       []runeStarterRowRequest `json:"rows"`
+	Retry      bool                    `json:"retry,omitempty"`
 }
+
+type specialistStarterRetryKey struct{}
 
 type runeStarterRow struct {
 	Key            string   `json:"key"`
@@ -240,12 +243,11 @@ type runeStarterBatchStats struct {
 }
 
 func riotRateLimitRetryAfter(err error) int {
-	retry := 5
 	var status *riotStatusError
-	if errors.As(err, &status) {
-		retry = min(60, max(5, status.retryAfter))
+	if errors.As(err, &status) && status.retryAfter > 0 {
+		return status.retryAfter
 	}
-	return retry
+	return 5
 }
 
 func recordRuneStarterBatchError(ctx context.Context, err error) {
@@ -304,7 +306,7 @@ func runeStarterErrorReason(err error) string {
 		return cooldownErr.reason
 	}
 	if errors.Is(err, errThrottled) {
-		return "rate-limit"
+		return "rate-limited"
 	}
 	if errors.Is(err, context.Canceled) {
 		return "canceled"
@@ -323,7 +325,7 @@ func runeStarterErrorReason(err error) string {
 	if errors.As(err, &statusErr) {
 		switch {
 		case statusErr.status == http.StatusTooManyRequests:
-			return "rate-limit"
+			return "rate-limited"
 		case statusErr.status == http.StatusNotFound:
 			return "not-found"
 		case statusErr.status == http.StatusUnauthorized || statusErr.status == http.StatusForbidden:
@@ -337,7 +339,7 @@ func runeStarterErrorReason(err error) string {
 	}
 	switch specialistErrorKind(err) {
 	case "rate-limit":
-		return "rate-limit"
+		return "rate-limited"
 	case "timeout":
 		return "timeout"
 	case "canceled":
@@ -368,7 +370,7 @@ func runeStarterRetryable(reason string) bool {
 }
 
 func runeStarterRowRetryAfter(err error, reason string) int {
-	if reason == "rate-limit" || errors.Is(err, errThrottled) {
+	if reason == "rate-limited" || reason == "rate-limit" || errors.Is(err, errThrottled) {
 		return riotRateLimitRetryAfter(err)
 	}
 	var cooldownErr *starterCooldownError
@@ -435,6 +437,9 @@ func (a *app) handleGameplayRuneStarters(w http.ResponseWriter, r *http.Request)
 	defer cancel()
 	ctx = context.WithValue(ctx, runeStarterBatchKey{}, batch)
 	ctx = context.WithValue(ctx, riotOverviewCostTrackerKey{}, cost)
+	if request.Retry {
+		ctx = context.WithValue(ctx, specialistStarterRetryKey{}, true)
+	}
 	if request.Source == "specialist" {
 		if a.riot != nil && riotKeyConfigured() {
 			result, failed = a.riot.specialistStarterRowsWithFailures(withRiotQueueLimit(ctx, 6*time.Second), int64(request.ChampionID), position, request.Rows)
@@ -474,7 +479,7 @@ func (a *app) handleGameplayRuneStarters(w http.ResponseWriter, r *http.Request)
 			reason := "unavailable"
 			retryAfter := 0
 			if hasRateLimit {
-				reason = "rate-limit"
+				reason = "rate-limited"
 				retryAfter = batchRetry
 			}
 			failed = append(failed, runeStarterFailedRow{
@@ -517,7 +522,11 @@ func (p *riotProvider) specialistStarterRowsWithFailures(ctx context.Context, ch
 		// 预览阶段结果尚未进入正式缓存，同时从在途 flight 匹配预览行并复用 singleflight 预取。
 		rows = append(rows, flight.snapshotPartial()...)
 	}
+	target := p.specialistTargets[key]
 	p.specialistMu.Unlock()
+	if target != nil {
+		rows = append(rows, target.snapshotAllRunes()...)
+	}
 
 	byKey := make(map[string]gameplayRecommendationRune, len(rows))
 	for _, row := range rows {
@@ -663,10 +672,14 @@ func (p *riotProvider) specialistMatchTimeline(ctx context.Context, matchID stri
 		p.specialistMu.Unlock()
 	}
 	now := p.nowTime()
+	skipFailureCache, _ := ctx.Value(specialistStarterRetryKey{}).(bool)
 	p.specialistMu.Lock()
+	if skipFailureCache {
+		p.clearStarterFailureLocked(matchID)
+	}
 	failureRec, hasFailure := p.lookupStarterFailureLocked(matchID, now)
 	p.specialistMu.Unlock()
-	if hasFailure {
+	if hasFailure && !skipFailureCache {
 		cooldown := starterFailureCooldownDuration(failureRec.count)
 		remaining := cooldown - now.Sub(failureRec.at)
 		if remaining > 0 {
@@ -694,7 +707,7 @@ func (p *riotProvider) specialistMatchTimeline(ctx context.Context, matchID stri
 			}
 			// 仅在真正发起上游请求的 loader 闭包里记一次失败，避免合并请求的多个等待者重复累加退避计数。
 			reason := runeStarterErrorReason(err)
-			if !errors.Is(err, errThrottled) && !errors.Is(err, context.Canceled) && reason != "rate-limit" && reason != "canceled" {
+			if !errors.Is(err, errThrottled) && !errors.Is(err, context.Canceled) && reason != "rate-limited" && reason != "rate-limit" && reason != "canceled" {
 				p.specialistMu.Lock()
 				p.recordStarterFailureLocked(matchID, reason, p.nowTime())
 				p.specialistMu.Unlock()
