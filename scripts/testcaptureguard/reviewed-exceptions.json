@@ -1214,7 +1214,7 @@
     "file": "backend/r173_test.go",
     "line": 201,
     "target": "events",
-    "source_sha256": "d2a2e4e81db31bf89ce0f5aae5b39ba7dc892abe2bd473cc86010f26ecb0b059",
+    "source_sha256": "aa8eecd528cda146f7d796ebcdd6321eb21474cb127bb7999a41ceb91d218018",
     "comment": "r276-capture-safe: TestR173ProOpeningCacheAndRawShapePrivacy: this test calls supplement/openingDetails sequentially, not starterRows or background preparation; gameResource invokes its loader inline and fetch calls recordDetailsShape/diag before returning; events is inspected only after those calls"
   },
   {
@@ -1249,7 +1249,7 @@
     "file": "backend/r177_test.go",
     "line": 278,
     "target": "now",
-    "source_sha256": "a2e51413ab1b002f0d3cacc468779a981a42a3de6db61e9f840a33eec4fa2d20",
+    "source_sha256": "029a53c8d9178449af7c0a77d5d19d8bed2c2e92cd3fb90bf73a376ba223e683",
     "comment": "r276-capture-safe: TestR177StarterShortQueueWaitIsObserved: the audited fixture operations in this test invoke this callback serially and return before now is asserted; this source-bound exception does not permit a concurrent fixture caller"
   },
   {

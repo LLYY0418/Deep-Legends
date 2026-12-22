@@ -116,6 +116,7 @@ func TestR332T19FirstRowStartersAndSkillOrderReadyWithoutWaitingOthersOrRanks(t 
 		if flight != nil {
 			<-flight.done
 		}
+		r333WaitPrefetches(t, p)
 		p.specialistMu.Lock()
 		sc := p.starterCache
 		p.specialistMu.Unlock()
@@ -235,6 +236,7 @@ func TestR332T19SlowTimelineDoesNotBlockFirstPartialAndPreviewCanFetch(t *testin
 		if flight != nil {
 			<-flight.done
 		}
+		r333WaitPrefetches(t, p)
 		p.specialistMu.Lock()
 		sc := p.starterCache
 		p.specialistMu.Unlock()
@@ -345,6 +347,7 @@ func TestR332T19OpponentRankDoesNotBlockCompleteResponse(t *testing.T) {
 		}
 	}
 	t.Cleanup(func() {
+		r333WaitPrefetches(t, p)
 		p.specialistMu.Lock()
 		sc := p.starterCache
 		p.specialistMu.Unlock()
@@ -419,6 +422,7 @@ func TestR332T19ContextCancelStopsPrefetchWithoutDiskWrite(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("prefetch goroutine did not cancel after context cancellation")
 	}
+	r333WaitPrefetches(t, p)
 	p.specialistMu.Lock()
 	sc := p.starterCache
 	p.specialistMu.Unlock()
@@ -486,6 +490,7 @@ func TestR332T19OpponentRankTimeoutBackfillsCacheWithoutMutatingPreviousResponse
 		}
 	}
 	t.Cleanup(func() {
+		r333WaitPrefetches(t, p)
 		p.specialistMu.Lock()
 		sc := p.starterCache
 		p.specialistMu.Unlock()
@@ -627,6 +632,7 @@ func TestR332T19ScanCancelImmediatelyStopsPrefetchQueueWithoutDiskWrite(t *testi
 		t.Fatal("prefetch queue did not immediately cancel when scan ctx was canceled")
 	}
 
+	r333WaitPrefetches(t, p)
 	p.specialistMu.Lock()
 	sc := p.starterCache
 	p.specialistMu.Unlock()
@@ -681,6 +687,7 @@ func TestR332T19ReadyRowsAttachedEvenWhenThirdRowTimelineIsSlow(t *testing.T) {
 	p.champions.cache = newPublicBinaryCache(store, "champions", 64, 8<<20)
 	t.Cleanup(func() {
 		releaseThird()
+		r333WaitPrefetches(t, p)
 		p.specialistMu.Lock()
 		sc := p.starterCache
 		p.specialistMu.Unlock()
@@ -706,5 +713,21 @@ func TestR332T19ReadyRowsAttachedEvenWhenThirdRowTimelineIsSlow(t *testing.T) {
 		!reflect.DeepEqual(probe[1].StarterItemIDs, []int64{1055, 2003}) ||
 		len(probe[2].StarterItemIDs) != 0 {
 		t.Fatalf("ready rows should attach independently of slow third row: %+v", probe)
+	}
+}
+
+// r333WaitPrefetches 等后台预取全部收尾后才允许刷盘和删临时目录，避免清理时仍有写入。
+func r333WaitPrefetches(t *testing.T, p *riotProvider) {
+	t.Helper()
+	p.specialistMu.Lock()
+	var pending []chan struct{}
+	for _, state := range p.starterPrefetches {
+		if !state.done && state.ready != nil {
+			pending = append(pending, state.ready)
+		}
+	}
+	p.specialistMu.Unlock()
+	for _, ready := range pending {
+		<-ready
 	}
 }

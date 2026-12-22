@@ -67,9 +67,11 @@ func TestR333PrefetchAllNineRowsFirstPlayerPriority(t *testing.T) {
 		case strings.HasSuffix(r.URL.Path, "/timeline"):
 			parts := strings.Split(strings.TrimSuffix(r.URL.Path, "/timeline"), "/")
 			matchID := parts[len(parts)-1]
-			orderMu.Lock()
-			order = append(order, matchID)
-			orderMu.Unlock()
+			func() {
+				orderMu.Lock()
+				defer orderMu.Unlock()
+				order = append(order, matchID)
+			}()
 			timelines.Add(1)
 			return specialistTestResponse(r, 200, r177Timeline)
 		case strings.Contains(r.URL.Path, "/matches/KR_"):

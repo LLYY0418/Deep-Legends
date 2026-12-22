@@ -95,6 +95,7 @@ func TestR331T15SpecialistStartersReturnSkillOrderWithoutExtraRequests(t *testin
 	p.champions.cache = newPublicBinaryCache(store, "champions", 64, 8<<20)
 	// 等待后台缓存写盘收尾，避免 t.TempDir() 清理时因并发写文件偶发失败。
 	t.Cleanup(func() {
+		r333WaitPrefetches(t, p)
 		p.specialistMu.Lock()
 		sc := p.starterCache
 		p.specialistMu.Unlock()
@@ -205,6 +206,7 @@ func TestR331T15LegacyStarterCacheUpgradesToIncludeSkillOrder(t *testing.T) {
 	p.champions.cache = newPublicBinaryCache(store, "champions", 64, 8<<20)
 	// 等待后台缓存写盘收尾，避免 t.TempDir() 清理时因并发写文件偶发失败。
 	t.Cleanup(func() {
+		r333WaitPrefetches(t, p)
 		p.specialistMu.Lock()
 		sc := p.starterCache
 		p.specialistMu.Unlock()
