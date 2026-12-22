@@ -32,6 +32,7 @@ function withBrowser(files) {
     for (const [name, source] of Object.entries(files)) fs.writeFileSync(path.join(dir, name), source);
     const html = execFileSync(chrome, [
       "--headless=new", "--no-sandbox", "--disable-background-networking", "--no-first-run", "--no-default-browser-check",
+      "--use-mock-keychain", "--password-store=basic", // 测试用 Chrome 不访问系统钥匙串，避免反复弹窗
       "--window-size=1440,960", "--virtual-time-budget=8000", `--user-data-dir=${path.join(dir, "profile")}`,
       "--dump-dom", pathToFileURL(path.join(dir, "run.html")).href,
     ], { timeout: 30000, maxBuffer: 8 * 1024 * 1024, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
