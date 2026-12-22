@@ -213,8 +213,9 @@ func (o *windowsSpellTimerOverlay) ensureStartedLocked() bool {
 }
 
 func (o *windowsSpellTimerOverlay) runWindowThread(ready chan<- uintptr, sentReady *bool) {
+	// 故意不解锁：协程结束时 Go 会连同系统线程一起退出，线程名下的 USER 对象随之释放，
+	// 不会留在线程池里随每局开关浮层累积。
 	runtime.LockOSThread()
-	defer runtime.UnlockOSThread()
 
 	// 在创建窗口或执行任何坐标/分层绘制调用前切换为 PER_MONITOR_AWARE_V2（API 不存在时静默降级）。
 	if mayhemSetThDPI.Find() == nil {

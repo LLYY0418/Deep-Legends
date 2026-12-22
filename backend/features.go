@@ -352,7 +352,7 @@ var specialistRuneClientReasons = map[string]bool{
 	"no-target": true, "no-top-players": true, "embedded": true,
 	"cached": true, "cached-empty": true, "in-flight": true,
 	"riot-key-missing-cooldown": true, "recent-failure-cooldown": true,
-	"module-load-failed": true, "enrichment-failed": true,
+	"module-load-failed": true, "enrichment-failed": true, "waiting-quota": true,
 }
 
 var clientDiagnosticEvents = map[string]map[string]bool{

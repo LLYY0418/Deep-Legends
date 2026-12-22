@@ -24,6 +24,18 @@ func currentProcessGUIHandles() (gdi, user uint32) {
 	return uint32(g), uint32(u)
 }
 
+// settledProcessGUIHandles 等窗口线程真正退出后再取数：Close 返回时线程可能还差最后一步没退。
+// 取窗口期内的最小值；真正的泄漏不会自己降回去，断言仍是「一个都不许多」。
+func settledProcessGUIHandles(wantGDI, wantUser uint32) (gdi, user uint32) {
+	gdi, user = currentProcessGUIHandles()
+	for deadline := time.Now().Add(time.Second); time.Now().Before(deadline) && (gdi > wantGDI || user > wantUser); {
+		time.Sleep(20 * time.Millisecond)
+		g, u := currentProcessGUIHandles()
+		gdi, user = min(gdi, g), min(user, u)
+	}
+	return gdi, user
+}
+
 func TestSpellTimerWindowsOverlayHandleLeak(t *testing.T) {
 	rasterizer := newNativeSpellTimerTextRasterizer()
 	if closer, ok := rasterizer.(interface{ Close() }); ok {
@@ -52,7 +64,7 @@ func TestSpellTimerWindowsOverlayHandleLeak(t *testing.T) {
 	warm.Hide()
 	warm.Close()
 
-	baseGDI, baseUser := currentProcessGUIHandles()
+	baseGDI, baseUser := settledProcessGUIHandles(0, 0)
 
 	for i := 0; i < 5; i++ {
 		ov := newNativeSpellTimerOverlay()
@@ -63,7 +75,7 @@ func TestSpellTimerWindowsOverlayHandleLeak(t *testing.T) {
 		ov.Close()
 	}
 
-	afterGDI, afterUser := currentProcessGUIHandles()
+	afterGDI, afterUser := settledProcessGUIHandles(baseGDI, baseUser)
 	if afterGDI > baseGDI {
 		t.Fatalf("GDI handles leaked: before=%d after=%d", baseGDI, afterGDI)
 	}
