@@ -4719,16 +4719,17 @@ window.deepLegendsFloatingLayers=createFloatingLayerLifecycle();
     const paused = busy && current.predownloadPaused === true;
     const ready = current.state === "ready" || current.state === "applying";
     const failed = current.state === "failed";
-    el.updateNotes.parentElement.hidden = failed && !manual;
+    const notesText = String(current.notes || "").trim();
+    const notesHtml = notesText ? renderUpdateNotes(current.notes) : "";
+    const notesKey = `${String(current.latest || "")}\0${String(current.notes || "")}`;
+    el.updateNotes.parentElement.hidden = (failed && !manual) || !notesHtml;
     el.updateDialogTitle.textContent = manual ? "发现新版本" : (current.state === "applying" || updateUI.startingInstaller) ? "正在启动升级程序…" : ready ? "准备就绪" : current.state === "verifying" ? "正在校验安装包" : busy ? "正在下载新版本" : failed ? "升级未完成" : "发现新版本";
     el.updateDialog.querySelector(".from").textContent = `当前 ${current.current || ""}`;
     el.updateDialog.querySelector(".to").textContent = current.latest || "";
-    if (busy) {
-      el.updateNotes.innerHTML = '<p class="muted">可以点「后台下载」继续使用软件，下载完成后右下角会提示你。</p>';
-    } else if (ready) {
-      el.updateNotes.innerHTML = '<p>安装包已下载并通过校验。点「立即升级」后，Deep Legends 会关闭，安装界面接管并显示进度，装完自动重新打开。</p>';
-    } else {
-      el.updateNotes.innerHTML = renderUpdateNotes(current.notes);
+    // 仅当目标版本或更新内容变化时才重写节点，避免下载进度刷新重置滚动位置。
+    if (updateUI.renderedNotesKey !== notesKey) {
+      updateUI.renderedNotesKey = notesKey;
+      el.updateNotes.innerHTML = notesHtml;
     }
     const date = new Date(current.publishedAt);
     const published = Number.isNaN(date.getTime()) ? "—" : date.toLocaleDateString("zh-CN", { year: "numeric", month: "2-digit", day: "2-digit" }).replaceAll("/", "-");

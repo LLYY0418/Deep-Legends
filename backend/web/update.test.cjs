@@ -270,3 +270,47 @@ test("R297 unknown install target offers full installer and cannot upgrade",()=>
   }
  }finally{h.close()}
 });
+
+test("R334 P2 update dialog keeps release notes across downloading/verifying/ready without resetting scroll and hides empty notes", () => {
+ const h = harness();
+ try {
+  h.probe.renderUpdateStatus(available);
+  h.get("update-button").click();
+  const body = h.get("update-notes").parentElement;
+  const heading = h.get("update-notes").querySelector("h3");
+  assert.equal(body.hidden, false);
+  assert.equal(heading.textContent, "新增");
+  body.scrollTop = 128;
+
+  // 下载中、多次进度刷新、校验中、准备就绪都应保留原更新内容节点和滚动位置
+  h.streams[0].emit("update:status", { ...available, state: "downloading" });
+  h.streams[0].emit("update:progress", { receivedBytes: 30, totalBytes: 100, bytesPerSecond: 10, etaSeconds: 7 });
+  h.streams[0].emit("update:progress", { receivedBytes: 75, totalBytes: 100, bytesPerSecond: 15, etaSeconds: 2 });
+  assert.strictEqual(h.get("update-notes").querySelector("h3"), heading, "进度刷新不得重写更新内容节点");
+  assert.equal(body.scrollTop, 128, "进度刷新不得重置滚动位置");
+  assert.doesNotMatch(h.get("update-notes").textContent, /可以点「后台下载」|安装包已下载并通过校验/);
+
+  h.streams[0].emit("update:status", { ...available, state: "verifying" });
+  assert.strictEqual(h.get("update-notes").querySelector("h3"), heading);
+  assert.equal(body.scrollTop, 128);
+
+  h.streams[0].emit("update:status", { ...available, state: "ready" });
+  assert.strictEqual(h.get("update-notes").querySelector("h3"), heading);
+  assert.equal(body.scrollTop, 128);
+  assert.doesNotMatch(h.get("update-notes").textContent, /安装包已下载并通过校验/);
+
+  // 版本或内容变化时应更新节点
+  h.probe.renderUpdateStatus({ ...available, latest: "0.12.1", notes: "### 修复\n- 新的修复说明" });
+  assert.notStrictEqual(h.get("update-notes").querySelector("h3"), heading);
+  assert.equal(h.get("update-notes").querySelector("h3").textContent, "修复");
+
+  // 没有更新内容时隐藏容器，不留空白、不放提示语
+  for (const emptyNotes of ["", "   \n\t  ", null, undefined]) {
+   h.probe.renderUpdateStatus({ ...available, state: "downloading", notes: emptyNotes });
+   assert.equal(body.hidden, true);
+   assert.equal(h.get("update-notes").textContent, "");
+  }
+ } finally {
+  h.close();
+ }
+});
