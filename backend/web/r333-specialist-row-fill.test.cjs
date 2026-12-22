@@ -1074,6 +1074,7 @@ test("R333 复审：全局 6 槽被两个旧英雄占满时，切到第三个英
 
 test("R334 T05 C1：名单一到即渲染三位选手页签，切选手带 player=N，切英雄中止旧请求，waitSeconds 自动继续，retry=1 合并且失败提示只留一句", async () => {
   const mod = loadSpecialistRunesModule();
+  const clock = createFakeClock();
   const requests = [];
   const aborted = [];
   let renderCount = 0;
@@ -1109,6 +1110,7 @@ test("R334 T05 C1：名单一到即渲染三位选手页签，切选手带 playe
     "renderProSkillOrder",
   ], {
     state,
+    globalThis: { deepLegendsSpecialistRunes: mod },
     window: { deepLegendsRuntime: runtime, deepLegendsAutoConfigLive: null },
     escapeHTML,
     privacyName: ({ gameName, tagLine }) => (tagLine ? `${gameName}#${tagLine}` : gameName),
@@ -1152,6 +1154,8 @@ test("R334 T05 C1：名单一到即渲染三位选手页签，切选手带 playe
     },
     retainRuneStarterItems: mod.retainRuneStarterItems,
     ensurePerks: () => {},
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
   });
 
   const roster = [
@@ -1219,9 +1223,11 @@ test("R334 T05 C1：名单一到即渲染三位选手页签，切选手带 playe
     assert.match(waitingHtml, /specialist-player-skeleton/);
     assert.doesNotMatch(waitingHtml, /data-retry-specialist-runes|超时|失败/);
 
-    // 等待自动重试定时器触发
-    await new Promise((r) => setTimeout(r, 1150));
-    assert.equal(requests.length, 4, "waitSeconds 到点后自动重新请求");
+    // 使用假时钟推进到 waitSeconds 到点：到点前不请求，到点后恰好请求一次
+    await clock.advance(999);
+    assert.equal(requests.length, 3, "waitSeconds 到点前不得提前重新请求");
+    await clock.advance(1);
+    assert.equal(requests.length, 4, "waitSeconds 到点后自动重新请求一次");
     assert.equal(requests[3].url.searchParams.get("player"), "1");
 
     // 4. 切英雄时中止旧英雄的在途 HTTP 请求
@@ -1287,6 +1293,245 @@ test("R334 T05：职业选手（pro）行内填充与 renderSpecialistRowFooter 
     await h.clock.flush();
     assert.deepEqual(proRows[0].starterItemIds, [1056, 2003]);
     assert.ok(rowEl.querySelector(".sg-starters"));
+  } finally {
+    h.cleanup();
+  }
+});
+
+function createSpecialistControllerHarness({ target: initialTarget, hidden: initialHidden = false } = {}) {
+  const mod = loadSpecialistRunesModule();
+  const clock = createFakeClock();
+  const requests = [];
+  const aborted = [];
+  let hidden = initialHidden;
+  let target = initialTarget || { key: "64:jungle", championId: 64, position: "jungle", clientPosition: "jungle", tier: "emerald_plus", gameMode: "CLASSIC" };
+  const fakeDoc = { get hidden() { return hidden; } };
+  const state = {
+    section: "live",
+    runeSourceTab: "specialist",
+    liveGameGeneration: 1,
+    riotKeyGeneration: 1,
+    live: { phase: "ChampSelect", queueId: 420, gameMode: "CLASSIC", mapId: 11 },
+    specialistRunes: new Map(),
+    specialistRuneFlights: new Map(),
+    specialistRuneFailures: new Map(),
+    specialistPlayerTabs: new Map(),
+    controllers: new Map(),
+    settings: {},
+  };
+  const compiled = compileFromSource(gameplaySource, [
+    "specialistRuneFailure",
+    "specialistRuneFlightActive",
+    "specialistRuneTargetFlightActive",
+    "renderRuneRecommendations",
+    "renderRuneSourceSection",
+    "renderSpecialistPlayers",
+    "renderRuneEquipment",
+    "renderRuneSpellIcons",
+    "renderProSkillOrder",
+  ], {
+    state,
+    globalThis: { deepLegendsSpecialistRunes: mod },
+    window: { deepLegendsRuntime: runtime, deepLegendsAutoConfigLive: null },
+    escapeHTML,
+    privacyName: ({ gameName, tagLine }) => (tagLine ? `${gameName}#${tagLine}` : gameName),
+    positionLabel: (p) => p,
+    livePositionDisplay: (p) => p,
+    recommendationQueueHasTopPlayers: () => true,
+    liveRecommendationTarget: () => target,
+    liveRecommendationsFor: () => ({ hasTopPlayers: true, runes: { opgg: [] } }),
+    proRequestTarget: () => null,
+    proRunesFor: () => [],
+    specialistRequestTarget: () => target,
+    specialistRunesFor: () => state.specialistRunes.get(target.key) || [],
+    renderRuneChoice: () => "",
+    recommendedRuneSpellIDs: () => [],
+    renderRuneSpellPair: () => "",
+    iconFigure: () => "<i></i>",
+    championDisplayName: () => "盲僧",
+    runeConfigurationTitle: (c) => c.title || "绝活哥",
+    rankTitle: () => "",
+    rankCrestIcon: () => "",
+    renderUnifiedRuneBoard: () => '<div class="unified-rune-board"></div>',
+    renderItemIcon: (id) => `<i data-item="${id}"></i>`,
+    renderSummonerSpellIcon: (id) => `<i data-spell="${id}"></i>`,
+    runeRowFill: () => null,
+  });
+  const ensureSpecialistRunes = mod.create({
+    state,
+    specialistRequestTarget: () => target,
+    recommendationQueueHasTopPlayers: () => true,
+    recordSpecialistRuneClientSkip: () => {},
+    liveRecommendationsFor: () => ({ hasTopPlayers: true, runes: { opgg: [] } }),
+    noteChampSelectReady: () => {},
+    specialistRuneFlightActive: compiled.specialistRuneFlightActive,
+    specialistRuneTargetFlightActive: compiled.specialistRuneTargetFlightActive,
+    specialistRuneFailure: compiled.specialistRuneFailure,
+    renderLive: () => {},
+    api: (url, _opts, controllerKey) => {
+      state.controllers.set(controllerKey, { abort: () => aborted.push(controllerKey) });
+      return new Promise((resolve, reject) => requests.push({ url: new URL(url, "http://fixture.invalid"), controllerKey, resolve, reject }));
+    },
+    retainRuneStarterItems: mod.retainRuneStarterItems,
+    ensurePerks: () => {},
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
+    document: fakeDoc,
+  });
+  return {
+    mod, clock, requests, aborted, state, compiled, ensureSpecialistRunes,
+    setHidden(v) { hidden = Boolean(v); },
+    setTarget(t) { target = t; },
+    cleanup() { mod.cancelAll(state); },
+  };
+}
+
+test("R334 T05 返工2-1：等待额度定时器在窗口隐藏或离开对局页时不发请求不重排，恢复后自动继续，OPGG页签后台预取保留", async () => {
+  for (const mode of ["hidden", "left-live"]) {
+    const h = createSpecialistControllerHarness();
+    try {
+      const req = h.ensureSpecialistRunes(h.state.live);
+      await h.clock.flush();
+      assert.equal(h.requests.length, 1);
+      h.requests[0].resolve({
+        players: [{ index: 0, playerName: "A", tagLine: "KR1", region: "kr", state: "waiting" }],
+        runes: [],
+        position: "jungle",
+        pending: true,
+        waitSeconds: 2,
+        reason: "",
+      });
+      await req;
+      assert.equal(h.clock.timers.size, 1);
+
+      if (mode === "hidden") h.setHidden(true);
+      else h.state.section = "overview";
+
+      // 到点时先清 waitTimers 和 pending，不发请求也不重新排定时器
+      await h.clock.advance(2000);
+      assert.equal(h.requests.length, 1, `${mode} 到点时不得发请求`);
+      assert.equal(h.clock.timers.size, 0, `${mode} 到点后不得重排定时器`);
+      assert.equal(h.state.specialistPending?.has("64:jungle"), false);
+
+      // 恢复后由对局刷新再次调用 ensureSpecialistRunes，恰好发 1 次
+      h.setHidden(false);
+      h.state.section = "live";
+      const resumeReq = h.ensureSpecialistRunes(h.state.live);
+      await h.clock.flush();
+      assert.equal(h.requests.length, 2, `${mode} 恢复后调用应恰好发 1 次`);
+      h.requests[1].resolve({ players: [{ index: 0, playerName: "A", tagLine: "KR1", region: "kr", state: "ready" }], runes: [{ key: "r0", playerIndex: 0, title: "A#KR1", playedAt: 1001 }], position: "jungle", pending: false, waitSeconds: 0, reason: "" });
+      await resumeReq;
+    } finally {
+      h.cleanup();
+    }
+  }
+
+  // OPGG 页签下在 live 页面且未隐藏时，到点照常后台预取
+  const h = createSpecialistControllerHarness();
+  try {
+    h.state.runeSourceTab = "opgg";
+    const req = h.ensureSpecialistRunes(h.state.live);
+    await h.clock.flush();
+    h.requests[0].resolve({
+      players: [{ index: 0, playerName: "A", tagLine: "KR1", region: "kr", state: "waiting" }],
+      runes: [],
+      position: "jungle",
+      pending: true,
+      waitSeconds: 2,
+      reason: "",
+    });
+    await req;
+    await h.clock.advance(2000);
+    assert.equal(h.requests.length, 2, "OPGG 页签下后台预取等待到点仍应自动继续");
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("R334 T05 返工2-2：切到别的选手清掉旧选手等待定时器与 pending；选手 2 failed 显示重试按钮而非骨架", async () => {
+  const h = createSpecialistControllerHarness();
+  try {
+    const roster = [
+      { index: 0, playerName: "P0", tagLine: "KR1", region: "kr", state: "ready" },
+      { index: 1, playerName: "P1", tagLine: "KR1", region: "kr", state: "waiting" },
+      { index: 2, playerName: "P2", tagLine: "KR1", region: "kr", state: "failed" },
+    ];
+    const p0Row = { key: "spec-p0", playerIndex: 0, playerName: "P0", tagLine: "KR1", region: "kr", title: "P0#KR1", playedAt: 1001, itemIds: [3071] };
+    // 先让选手 1 进入等待额度状态
+    h.state.specialistPlayers = new Map([["64:jungle", roster]]);
+    h.state.specialistRunes.set("64:jungle", [p0Row]);
+    h.state.specialistPlayerTabs.set("64:jungle", "P1#KR1");
+    const waitReq = h.ensureSpecialistRunes(h.state.live, { playerIndex: 1 });
+    await h.clock.flush();
+    assert.equal(h.requests.length, 1);
+    h.requests[0].resolve({ players: roster, runes: [p0Row], position: "jungle", pending: true, waitSeconds: 3, reason: "" });
+    await waitReq;
+    assert.equal(h.clock.timers.size, 1);
+
+    // 1. 还在等待选手 1 时切到选手 2（failed）：渲染应看到重试按钮而不是骨架
+    h.state.specialistPlayerTabs.set("64:jungle", "P2#KR1");
+    const p2Html = h.compiled.renderRuneRecommendations(h.state.live, true);
+    assert.match(p2Html, /data-retry-specialist-runes/, "选手 2 failed 应显示重试按钮");
+    assert.doesNotMatch(p2Html, /specialist-player-skeleton/, "选手 2 failed 不应误显选手 1 的骨架");
+
+    // 2. 从选手 1 切回选手 0（ready）：清掉选手 1 的等待定时器和 pending，到点不再请求 player=1
+    h.state.specialistPlayerTabs.set("64:jungle", "P0#KR1");
+    await h.ensureSpecialistRunes(h.state.live, { playerIndex: 0 });
+    assert.equal(h.clock.timers.size, 0, "切回选手 0 应清掉选手 1 的等待定时器");
+    assert.equal(h.state.specialistPending?.has("64:jungle"), false);
+    await h.clock.advance(5000);
+    assert.equal(h.requests.length, 1, "到点后不得再请求 player=1");
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("R334 T05 返工2-3：失败冷却按选手隔离，选手 0 rate-limited 后 60 秒内点选手 1 照常请求，点回选手 0 不发请求", async () => {
+  const h = createSpecialistControllerHarness();
+  try {
+    const rosterFailed0 = [
+      { index: 0, playerName: "P0", tagLine: "KR1", region: "kr", state: "failed" },
+      { index: 1, playerName: "P1", tagLine: "KR1", region: "kr", state: "idle" },
+    ];
+    // 选手 0 失败（rate-limited）
+    const req0 = h.ensureSpecialistRunes(h.state.live, { playerIndex: 0 });
+    await h.clock.flush();
+    assert.equal(h.requests.length, 1);
+    h.requests[0].resolve({ players: rosterFailed0, runes: [], position: "jungle", pending: false, waitSeconds: 0, reason: "rate-limited" });
+    await req0;
+
+    // 60 秒内点选手 1：不拦截，发出 player=1
+    h.state.specialistPlayerTabs.set("64:jungle", "P1#KR1");
+    const req1 = h.ensureSpecialistRunes(h.state.live, { playerIndex: 1 });
+    await h.clock.flush();
+    assert.equal(h.requests.length, 2, "选手 0 失败不得拦截 60 秒内切到选手 1");
+    assert.equal(h.requests[1].url.searchParams.get("player"), "1");
+    h.requests[1].resolve({
+      players: [
+        { index: 0, playerName: "P0", tagLine: "KR1", region: "kr", state: "failed" },
+        { index: 1, playerName: "P1", tagLine: "KR1", region: "kr", state: "ready" },
+      ],
+      runes: [{ key: "spec-p1", playerIndex: 1, playerName: "P1", tagLine: "KR1", region: "kr", title: "P1#KR1", playedAt: 2001, itemIds: [3071] }],
+      position: "jungle",
+      pending: false,
+      waitSeconds: 0,
+      reason: "",
+    });
+    await req1;
+
+    // 再点回选手 0（仍在 60 秒内）：应被选手 0 自己的冷却拦截，不发请求
+    h.state.specialistPlayerTabs.set("64:jungle", "P0#KR1");
+    await h.ensureSpecialistRunes(h.state.live, { playerIndex: 0 });
+    assert.equal(h.requests.length, 2, "60 秒内点回已失败的选手 0 不得重复发请求");
+
+    // 全局错误（riot-key-missing）仍拦截所有选手
+    h.state.specialistRuneFailures.set("64:jungle", { reason: "riot-key-missing", at: Date.now(), playerIndex: 0 });
+    h.state.specialistPlayers.set("64:jungle", [
+      { index: 0, playerName: "P0", tagLine: "KR1", region: "kr", state: "failed" },
+      { index: 1, playerName: "P1", tagLine: "KR1", region: "kr", state: "idle" },
+    ]);
+    await h.ensureSpecialistRunes(h.state.live, { playerIndex: 1 });
+    assert.equal(h.requests.length, 2, "riot-key-missing 必须继续拦截其他选手");
   } finally {
     h.cleanup();
   }

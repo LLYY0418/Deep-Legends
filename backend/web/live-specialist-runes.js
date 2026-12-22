@@ -5,9 +5,13 @@
     state, specialistRequestTarget, recommendationQueueHasTopPlayers, recordSpecialistRuneClientSkip,
     liveRecommendationsFor, noteChampSelectReady, specialistRuneFlightActive, specialistRuneTargetFlightActive,
     specialistRuneFailure, renderLive, api, retainRuneStarterItems, ensurePerks,
+    setTimeout: setTimerFn, clearTimeout: clearTimerFn, document: docOverride,
   }) {
     async function ensureSpecialistRunes(data) {
       const options = arguments[1] || {};
+      const _setTimer = typeof setTimerFn === "function" ? setTimerFn : (...args) => setTimeout(...args);
+      const _clearTimer = typeof clearTimerFn === "function" ? clearTimerFn : (id) => clearTimeout(id);
+      const _doc = typeof docOverride !== "undefined" && docOverride ? docOverride : (typeof document !== "undefined" ? document : null);
       const target = specialistRequestTarget(data);
       if (!target) { recordSpecialistRuneClientSkip("no-target", null, data); return; }
       if (!recommendationQueueHasTopPlayers(data)) { recordSpecialistRuneClientSkip("no-top-players", target, data); return; }
@@ -20,11 +24,12 @@
       const pendingStore = (state.specialistPending ||= new Map());
       const waitTimers = (state.specialistWaitTimers ||= new Map());
       const flightPlayers = (state.specialistRuneFlightPlayers ||= new Map());
+      const playerFailures = (state.specialistPlayerFailures ||= new Map());
 
       const clearWaitTimer = (key) => {
         if (!key) return;
         const id = waitTimers.get(key);
-        if (id) { clearTimeout(id); waitTimers.delete(key); }
+        if (id) { _clearTimer(id); waitTimers.delete(key); }
       };
       const playerTabKeyOf = (p) => {
         if (!p) return "";
@@ -78,11 +83,42 @@
         state.controllers?.get?.(`live-specialist-runes:${target.key}`)?.abort?.();
       }
 
+      // 切到别的选手时，在任何提前 return 之前清掉另一位选手遗留的等待定时器与 pending 状态。
+      const relatedKeys = new Set([target.key]);
+      if (recommendation?.resolvedPosition && !target.positionOverride && target.championId != null) {
+        relatedKeys.add(`${target.championId}:${recommendation.resolvedPosition}`);
+      }
+      if (!target.positionOverride && target.championId != null) {
+        const cp = target.clientPosition;
+        const ak = !cp || /^(other|none)$/i.test(cp)
+          ? (target.tier === undefined ? "" : `${target.championId}:auto:${target.tier}`)
+          : `${target.championId}:${cp}`;
+        if (ak) relatedKeys.add(ak);
+      }
+      for (const relKey of relatedKeys) {
+        const prevPending = pendingStore.get(relKey);
+        if (prevPending && prevPending.playerIndex != null && Number(prevPending.playerIndex) !== requestedPlayerIndex) {
+          clearWaitTimer(relKey);
+          pendingStore.delete(relKey);
+        }
+      }
+
+      const hasRoster = Array.isArray(cachedPlayers) && cachedPlayers.length > 0;
+      const parseRawFailure = (raw) => {
+        if (!raw) return null;
+        const parsed = specialistRuneFailure(raw);
+        if (!parsed) return null;
+        const playerIdx = typeof raw === "object" && raw !== null && raw.playerIndex != null && Number.isInteger(Number(raw.playerIndex))
+          ? Number(raw.playerIndex)
+          : null;
+        return { ...parsed, playerIndex: playerIdx };
+      };
+
       if (!isManualRetry) {
-        if (Array.isArray(cachedPlayers) && cachedPlayers.length) {
+        if (hasRoster) {
           const currentPlayer = cachedPlayers.find((p) => Number(p?.index) === requestedPlayerIndex);
           const pendingInfo = pendingStore.get(target.key);
-          const waitingForCurrent = pendingInfo && pendingInfo.playerIndex === requestedPlayerIndex && pendingInfo.waitSeconds > 0;
+          const waitingForCurrent = pendingInfo && Number(pendingInfo.playerIndex) === requestedPlayerIndex && pendingInfo.waitSeconds > 0;
           if (waitingForCurrent) {
             recordSpecialistRuneClientSkip("waiting-quota", target, data);
             return;
@@ -97,14 +133,33 @@
           recordSpecialistRuneClientSkip(cached.length ? "cached" : "cached-empty", target, data);
           return;
         }
-        const specialistFailure = specialistRuneFailure(state.specialistRuneFailures.get(target.key));
-        if (specialistFailure && now - specialistFailure.at < 60_000) {
-          recordSpecialistRuneClientSkip(specialistFailure.reason === "riot-key-missing" ? "riot-key-missing-cooldown" : "recent-failure-cooldown", target, data);
+        // 失败冷却按选手隔离：全局原因仍拦截所有选手，非全局原因在已有选手名册时仅拦截同一选手。
+        const rawTargetFailure = parseRawFailure(state.specialistRuneFailures.get(target.key));
+        const rawPlayerFailure = hasRoster ? parseRawFailure(playerFailures.get(`${target.key}#${requestedPlayerIndex}`)) : null;
+        const activeFailure = (() => {
+          if (rawTargetFailure && ["riot-key-missing", "riot-key-invalid", "riot-relay-unavailable"].includes(rawTargetFailure.reason)) return rawTargetFailure;
+          if (hasRoster) {
+            if (rawPlayerFailure) return rawPlayerFailure;
+            if (rawTargetFailure && (rawTargetFailure.playerIndex === null || rawTargetFailure.playerIndex === requestedPlayerIndex)) return rawTargetFailure;
+            return null;
+          }
+          return rawTargetFailure;
+        })();
+        if (activeFailure && now - activeFailure.at < 60_000) {
+          recordSpecialistRuneClientSkip(activeFailure.reason === "riot-key-missing" ? "riot-key-missing-cooldown" : "recent-failure-cooldown", target, data);
           return;
         }
       }
 
-      state.specialistRuneFailures.delete(target.key);
+      if (isManualRetry || !hasRoster) {
+        state.specialistRuneFailures.delete(target.key);
+      } else {
+        const curRaw = parseRawFailure(state.specialistRuneFailures.get(target.key));
+        if (curRaw && (curRaw.playerIndex === null || curRaw.playerIndex === requestedPlayerIndex)) {
+          state.specialistRuneFailures.delete(target.key);
+        }
+      }
+      playerFailures.delete(`${target.key}#${requestedPlayerIndex}`);
       clearWaitTimer(target.key);
       // 切英雄或发出明确位置请求时，中止其他目标的旧在途请求并清理其等待定时器。
       for (const flightKey of [...state.specialistRuneFlights.keys()]) {
@@ -149,12 +204,17 @@
       };
       // 响应未携带分路时，把失败状态同步写入借用本次 auto 请求的当前分路 key，确保退出 loading 且可重试。
       const recordFailure = (failure, syncInherited) => {
-        if (!hasCompleteRunes(target.key)) state.specialistRuneFailures.set(target.key, failure);
-        if (resolvedKey !== target.key && !hasCompleteRunes(resolvedKey)) state.specialistRuneFailures.set(resolvedKey, failure);
+        const tagged = failure && typeof failure === "object" ? { ...failure, playerIndex: requestedPlayerIndex } : failure;
+        if (!hasCompleteRunes(target.key)) state.specialistRuneFailures.set(target.key, tagged);
+        if (resolvedKey !== target.key && !hasCompleteRunes(resolvedKey)) state.specialistRuneFailures.set(resolvedKey, tagged);
+        if (tagged && typeof tagged === "object") {
+          playerFailures.set(`${target.key}#${requestedPlayerIndex}`, tagged);
+          if (resolvedKey !== target.key) playerFailures.set(`${resolvedKey}#${requestedPlayerIndex}`, tagged);
+        }
         if (!syncInherited) return;
         const inherited = inheritedActiveTarget();
         if (inherited && inherited.key !== target.key && inherited.key !== resolvedKey && !hasCompleteRunes(inherited.key)) {
-          state.specialistRuneFailures.set(inherited.key, failure);
+          state.specialistRuneFailures.set(inherited.key, tagged);
         }
       };
       const savePlayers = (list) => {
@@ -179,10 +239,12 @@
         clearWaitTimer(resolvedKey);
         clearWaitTimer(target.key);
         const timerKey = resolvedKey;
-        const timerId = setTimeout(() => {
+        const timerId = _setTimer(() => {
           waitTimers.delete(timerKey);
-          if (state.destroyed || !currentGeneration()) return;
           setPendingState(null);
+          if (state.destroyed || !currentGeneration()) return;
+          // 窗口隐藏或不在对局页时不发请求也不重排，待回到对局页或窗口恢复由对局刷新自动继续。
+          if (_doc?.hidden || state.section !== "live") return;
           if (activeTarget()) {
             void ensureSpecialistRunes(state.live, { playerIndex: requestedPlayerIndex });
           }
@@ -565,6 +627,9 @@
       for (const timerId of state.specialistWaitTimers?.values?.() || []) clearTimeout(timerId);
       state.specialistWaitTimers?.clear?.();
       state.specialistPending?.clear?.();
+      state.specialistPlayers?.clear?.();
+      state.specialistRuneFlightPlayers?.clear?.();
+      state.specialistPlayerFailures?.clear?.();
       state._runeRowFill?.dispose?.();
     } else if (targetKey && state) {
       const timerId = state.specialistWaitTimers?.get?.(targetKey);
@@ -1438,6 +1503,75 @@
     };
   }
 
+  // 按后端名册（players）为绝活哥对局行分组，最多保留前 3 位选手。
+  function groupRoster(players, items) {
+    if (!Array.isArray(players) || !players.length) return null;
+    const groups = [];
+    const byPlayer = new Map();
+    const byIndex = new Map();
+    for (const p of players.slice(0, 3)) {
+      const idx = Number.isInteger(Number(p?.index)) ? Number(p.index) : groups.length;
+      const key = p?.playerName && p?.tagLine ? `${p.playerName}#${p.tagLine}` : p?.playerName || `绝活哥 ${idx + 1}`;
+      const entry = { key, games: [], player: { ...p, index: idx } };
+      groups.push(entry);
+      byPlayer.set(key, entry);
+      byIndex.set(idx, entry);
+    }
+    for (const [index, item] of (items || []).entries()) {
+      const idx = item.playerIndex != null && Number.isInteger(Number(item.playerIndex)) ? Number(item.playerIndex) : -1;
+      const fallbackKey = item.playerName && item.tagLine ? `${item.playerName}#${item.tagLine}` : item.playerName || item.title || "绝活哥";
+      const targetEntry = (idx >= 0 ? byIndex.get(idx) : null) || byPlayer.get(fallbackKey);
+      if (targetEntry) {
+        targetEntry.games.push({ config: item, choiceKey: String(item.key || `specialist-${index}`) });
+      }
+    }
+    return groups;
+  }
+
+  // 绝活哥等待额度恢复或扫描中的骨架占位，与选手空态共用同一份标记。
+  function skeletonMarkup(label = "正在加载选手符文") {
+    return `<div class="specialist-player-skeleton" role="status" aria-label="${label}"><div class="specialist-player-skeleton-row"></div><div class="specialist-player-skeleton-row"></div></div>`;
+  }
+
+  // 渲染无对局行时当前选中选手的空态（按选手精确判断加载中、失败提示或骨架占位）。
+  function emptyPanel(player, meta) {
+    if (!player) return "";
+    const playerIndex = Number(player.index);
+    const hasIndex = Number.isInteger(playerIndex) && playerIndex >= 0;
+    const playerState = String(player.state || "");
+    const pendingMatches = Boolean(
+      meta?.pendingInfo
+      && (meta.pendingInfo.pending || Number(meta.pendingInfo.waitSeconds) > 0)
+      && (!hasIndex || meta.pendingInfo.playerIndex == null || Number(meta.pendingInfo.playerIndex) === playerIndex)
+    );
+    const flightMatches = Boolean(
+      meta?.flightActive
+      && (!hasIndex || meta.flightPlayer == null || Number(meta.flightPlayer) === playerIndex)
+    );
+    if (playerState === "failed" && !pendingMatches && !flightMatches) {
+      return `<div class="recommendation-empty"><strong>韩服绝活哥符文读取失败，请稍后重试。</strong><button class="text-button" type="button" data-retry-specialist-runes${flightMatches ? ' disabled aria-busy="true"' : ""}>重试</button></div>`;
+    }
+    const isPlayerLoading = Boolean(
+      pendingMatches
+      || flightMatches
+      || (!hasIndex && meta?.loading)
+      || ["idle", "scanning", "waiting"].includes(playerState)
+    );
+    if (isPlayerLoading) return skeletonMarkup("正在加载选手符文");
+    return "";
+  }
+
+  // 计算绝活哥页签在渲染时的名册、等待、加载与失败状态，减少首屏 gameplay.js 体积。
+  function sectionState(state, target, hasTopPlayers, flightActive, failureInfo) {
+    const players = target ? (state.specialistPlayers?.get(target.key) || []) : [];
+    const pendingInfo = target ? state.specialistPending?.get(target.key) : null;
+    const activeFlight = Boolean(hasTopPlayers && flightActive);
+    const loading = Boolean(activeFlight || (hasTopPlayers && (pendingInfo?.pending || Number(pendingInfo?.waitSeconds) > 0)));
+    const failed = Boolean(target && !loading && failureInfo && !state.specialistRunes.has(target.key) && !players.length);
+    const flightPlayer = activeFlight && target ? state.specialistRuneFlightPlayers?.get?.(target.key) : undefined;
+    return { players: hasTopPlayers ? players : [], pendingInfo, loading, failed, flightActive: activeFlight, flightPlayer };
+  }
+
   window.deepLegendsSpecialistRunes = Object.freeze({
     create,
     createPro,
@@ -1446,6 +1580,10 @@
     mergeRecommendationSupplement,
     supplementRecommendation,
     cancelAll,
+    groupRoster,
+    skeletonMarkup,
+    emptyPanel,
+    sectionState,
   });
   window.deepLegendsSections.register("live-specialist-runes", () => {});
 })();

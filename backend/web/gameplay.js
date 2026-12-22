@@ -91,11 +91,7 @@
     proRuneFlights: new Map(),
     proRuneTimer: 0,
     specialistRunes: new Map(),
-    specialistPlayers: new Map(),
-    specialistPending: new Map(),
-    specialistWaitTimers: new Map(),
     specialistRuneFlights: new Map(),
-    specialistRuneFlightPlayers: new Map(),
     specialistRuneFailures: new Map(),
     runeStarterRequests: new Map(),
 	seasonProgressRefreshes: window.deepLegendsRuntime?.createCache({ max: 32, ttl: 3600000, dispose: (entry) => clearTimeout(entry.timer) }) || new Map(),
@@ -1761,12 +1757,13 @@
       if (detail.background && typeof detail.background === "object") {
         const bg = detail.background;
         if (!bg.backgroundPath && !bg.backgroundPosterPath) return false;
-        const player = tab.data.player || {};
-        const next = { ...player };
+        const player = tab.data.player || {}, next = { ...player };
+        let changed = false;
         for (const f of ["backgroundSkinId", "backgroundSkinName", "backgroundSource", "backgroundPath", "backgroundPosterPath", "backgroundVideoPath"]) {
-          if (Object.prototype.hasOwnProperty.call(bg, f)) next[f] = f === "backgroundSkinId" ? Number(bg[f]) || 0 : String(bg[f] || "");
+          if (!Object.prototype.hasOwnProperty.call(bg, f)) continue;
+          next[f] = f === "backgroundSkinId" ? Number(bg[f]) || 0 : String(bg[f] || "");
+          if (player[f] !== next[f]) changed = true;
         }
-        const changed = ["backgroundSkinId", "backgroundSkinName", "backgroundSource", "backgroundPath", "backgroundPosterPath", "backgroundVideoPath"].some(f => player[f] !== next[f]);
         if (!changed) return false;
         tab.data = { ...tab.data, player: next };
         if (batched) scheduleOverviewBatch(tab, "identity", "overview_background"); else rerenderTab(tab, "overview_background");
@@ -6365,8 +6362,8 @@
     state.laneMatchupUnavailableCount = 0;
     for (const [key, entry] of state.laneMatchupLanes || []) if (entry.status === "pending") { state.controllers?.get?.(entry.controllerKey)?.abort?.(); state.laneMatchupLanes.delete(key); }
     clearTimeout(state.proRuneTimer);
-    for (const timerId of state.specialistWaitTimers?.values?.() || []) clearTimeout(timerId);
-    for (const collection of [state.champSelectReadyVersions, state.clientRuneCache, state.clientRuneFlights, state.clientRuneFailures, state.runeStarterRequests, state.liveRecommendationScopes, state.liveRecommendationSpells, state.proRunes, state.proRuneFlights, state.liveRecommendations, state.liveRecommendationTraces, state.specialistRunes, state.specialistPlayers, state.specialistPending, state.specialistWaitTimers, state.liveRecommendationFailures, state.liveRecommendationFlights, state.liveRecommendationSupplementFlights, state.specialistRuneFailures, state.specialistRuneFlights, state.specialistRuneFlightTokens, state.specialistRuneFlightPlayers, state.livePositionOverride, state.liveRecommendationSkipDiagnostics, state.specialistRuneSkipDiagnostics, state.liveRosterRenderDiagnostics, state.specialistPlayerTabs, state.liveRecommendationRosters, state.laneMatchupCandidates, state.laneMatchupPairs, state.laneMatchupCardDiagnostics, state.laneMatchupDiagnosticSkips]) collection?.clear?.();
+    globalThis.deepLegendsSpecialistRunes?.cancelAll?.(state);
+    for (const collection of [state.champSelectReadyVersions, state.clientRuneCache, state.clientRuneFlights, state.clientRuneFailures, state.runeStarterRequests, state.liveRecommendationScopes, state.liveRecommendationSpells, state.proRunes, state.proRuneFlights, state.liveRecommendations, state.liveRecommendationTraces, state.specialistRunes, state.liveRecommendationFailures, state.liveRecommendationFlights, state.liveRecommendationSupplementFlights, state.specialistRuneFailures, state.specialistRuneFlights, state.specialistRuneFlightTokens, state.livePositionOverride, state.liveRecommendationSkipDiagnostics, state.specialistRuneSkipDiagnostics, state.liveRosterRenderDiagnostics, state.specialistPlayerTabs, state.liveRecommendationRosters, state.laneMatchupCandidates, state.laneMatchupPairs, state.laneMatchupCardDiagnostics, state.laneMatchupDiagnosticSkips]) collection?.clear?.();
     state.recommendationTab = "runes";
     state.recommendationTabTouched = false;
     state.runeSourceTab = "opgg";
@@ -7976,10 +7973,10 @@
     const target = liveRecommendationTarget(data);
 		const hasTopPlayers = recommendationQueueHasTopPlayers(data);
 		const specialistTarget = specialistRequestTarget(data);
-		const specialistPlayers = specialistTarget ? (state.specialistPlayers?.get(specialistTarget.key) || []) : [];
-		const specialistPending = specialistTarget ? state.specialistPending?.get(specialistTarget.key) : null;
-		const specialistLoading = Boolean(hasTopPlayers && (specialistRuneTargetFlightActive(specialistTarget, payload) || specialistPending?.pending || Number(specialistPending?.waitSeconds) > 0));
-		const specialistFailed = Boolean(specialistTarget && !specialistLoading && specialistRuneFailure(state.specialistRuneFailures.get(specialistTarget.key)) && !state.specialistRunes.has(specialistTarget.key) && !specialistPlayers.length);
+		const specialistFlight = specialistRuneTargetFlightActive(specialistTarget, payload);
+		const specialistFailInfo = specialistTarget ? specialistRuneFailure(state.specialistRuneFailures.get(specialistTarget.key)) : null;
+		const specState = globalThis.deepLegendsSpecialistRunes?.sectionState?.(state, specialistTarget, hasTopPlayers, specialistFlight, specialistFailInfo)
+		  || { players: [], pendingInfo: null, loading: Boolean(hasTopPlayers && specialistFlight), failed: Boolean(specialistTarget && specialistFailInfo && !state.specialistRunes.has(specialistTarget.key)) };
     const opggItems = Array.isArray(runes.opgg) ? runes.opgg : runes.opgg ? [runes.opgg] : [];
     const positions = Array.isArray(payload.positions) ? payload.positions : [];
     const opggFallback = opggItems.length ? opggItems : !positions.length && data.clientRecommendation ? [{ ...data.clientRecommendation, key: "opgg", title: "客户端内置（备用）" }] : [];
@@ -7987,7 +7984,7 @@
     const sections = [custom ? {key:"custom",title:"自配置",items:[custom]} : { key: "opgg", title: "OPGG", items: opggFallback }];
 	const proTarget = proRequestTarget(data);
 	if (!target?.augmentSource) sections.push({ key: "pro", title: "职业选手", items: proTarget ? proRunesFor(data) : [], proStatus: proTarget && state.proRunes?.get(proTarget.key), loading: Boolean(proTarget && state.proRuneFlights?.has(proTarget.key)) });
-	sections.push({ key: "specialist", title: "绝活哥", items: hasTopPlayers ? specialistRunesFor(data) : [], players: hasTopPlayers ? specialistPlayers : [], pendingInfo: specialistPending, loading: specialistLoading, failed: specialistFailed, unsupported: !hasTopPlayers });
+	sections.push({ key: "specialist", title: "绝活哥", items: hasTopPlayers ? specialistRunesFor(data) : [], ...specState, unsupported: !hasTopPlayers });
     const activeKey = sections.some((section) => section.key === state.runeSourceTab) ? state.runeSourceTab : sections[0]?.key || "opgg";
     if (state.runeSourceTab !== activeKey) state.runeSourceTab = activeKey;
     const sourceTabs = sections.map((section) => `<button type="button" class="rune-source-tab${section.key === activeKey ? " is-active" : ""}" data-rune-source="${section.key}" role="tab" aria-selected="${section.key === activeKey}">${escapeHTML(section.title)}</button>`).join("");
@@ -8050,39 +8047,22 @@
 		const emptyTitle = !championSelected ? "请先选定英雄" : section.unsupported ? "当前队列没有可用的绝活哥榜单" : section.loading ? "正在读取韩服绝活哥符文" : specialistRelayUnavailable ? "战绩服务暂时不可用" : specialistKeyInvalid ? "Riot Key 无效" : specialistKeyMissing ? "未配置 Riot Key" : specialistNoPositionSample ? "最近 10 局没有该位置样本" : specialistTimeout ? "韩服接口响应超时，请稍后重试。" : specialistThrottled ? "请求过于频繁，约 1 分钟后可重试。" : specialistRateLimited ? "请求额度已达上限，请稍后重试。" : specialistUpstreamError ? "上游数据异常，请稍后重试。" : section.failed ? "韩服绝活哥符文读取失败，请稍后重试。" : section.key === "opgg" ? "等待完整符文数据" : section.key === "specialist" ? "暂无可核验的韩服绝活哥符文" : "暂无可核验数据源";
     const specialistWaitingQuota = section.key === "specialist" && Number(section.pendingInfo?.waitSeconds) > 0;
     const content = section.key === "specialist" && (section.items.length || section.players?.length)
-      ? renderSpecialistPlayers(section.items, "specialist", { players: section.players, loading: section.loading, pendingInfo: section.pendingInfo, failure: specialistFailureInfo })
+      ? renderSpecialistPlayers(section.items, "specialist", section)
       : section.items.length
       ? `<div class="rune-choice-list" role="radiogroup" aria-label="${escapeHTML(section.title)}符文">${section.items.map((config, index) => renderRuneChoice({ ...config, sourceKey: section.key, key: config.key || (section.key === "opgg" && index === 0 ? "opgg" : `${section.key}-${index}`) })).join("")}</div>`
       : specialistWaitingQuota
-      ? '<div class="specialist-player-skeleton" role="status" aria-label="正在等待绝活哥符文"><div class="specialist-player-skeleton-row"></div><div class="specialist-player-skeleton-row"></div></div>'
+      ? (globalThis.deepLegendsSpecialistRunes?.skeletonMarkup?.("正在等待绝活哥符文") || "")
 	  : `<div class="recommendation-empty"><strong>${emptyTitle}</strong>${specialistKeyUnavailable || specialistRetryable ? "" : `<p>${section.loading ? "正在核对专家榜玩家最近对局中的完整符文，通常需要 5-15 秒。" : specialistNoPositionSample ? unavailableReason.specialist : unavailableReason[section.key] || "OPGG 返回完整主系、副系与属性碎片后即可选择。"}</p>`}${specialistKeyUnavailable ? '<button class="text-button" type="button" data-open-riot-settings>去设置</button>' : specialistRetryable ? `<button class="text-button" type="button" data-retry-specialist-runes${section.loading ? ' disabled aria-busy="true"' : ""}>重试</button>` : ""}</div>`;
     const opggSpells = section.key === "opgg" && section.items.length ? renderRuneSpellPair(recommendedRuneSpellIDs(state.live, { sourceLabel: "OPGG" })) : "";
     return `<section class="rune-source-section">${opggSpells}${content}</section>`;
   }
 
   function renderSpecialistPlayers(items, source = "specialist", meta = null) {
-    const groups = [];
-    const byPlayer = new Map();
-    const roster = source === "specialist" && Array.isArray(meta?.players) && meta.players.length ? meta.players.slice(0, 3) : null;
-    if (roster) {
-      const byIndex = new Map();
-      for (const p of roster) {
-        const idx = Number.isInteger(Number(p?.index)) ? Number(p.index) : groups.length;
-        const key = p?.playerName && p?.tagLine ? `${p.playerName}#${p.tagLine}` : p?.playerName || `绝活哥 ${idx + 1}`;
-        const entry = { key, games: [], player: { ...p, index: idx } };
-        groups.push(entry);
-        byPlayer.set(key, entry);
-        byIndex.set(idx, entry);
-      }
-      for (const [index, item] of (items || []).entries()) {
-        const idx = item.playerIndex != null && Number.isInteger(Number(item.playerIndex)) ? Number(item.playerIndex) : -1;
-        const fallbackKey = item.playerName && item.tagLine ? `${item.playerName}#${item.tagLine}` : item.playerName || item.title || "绝活哥";
-        const targetEntry = (idx >= 0 ? byIndex.get(idx) : null) || byPlayer.get(fallbackKey);
-        if (targetEntry) {
-          targetEntry.games.push({ config: item, choiceKey: String(item.key || `specialist-${index}`) });
-        }
-      }
-    } else {
+    const mod = globalThis.deepLegendsSpecialistRunes;
+    const rosterGroups = source === "specialist" ? mod?.groupRoster?.(meta?.players, items) : null;
+    const groups = rosterGroups || [];
+    if (!rosterGroups) {
+      const byPlayer = new Map();
       for (const [index, item] of (items || []).entries()) {
         const key = source === "pro" ? item.title || item.playerName || "职业选手"
           : item.playerName && item.tagLine ? `${item.playerName}#${item.tagLine}` : item.playerName || item.title || "绝活哥";
@@ -8154,16 +8134,7 @@
       const cornerSpells = renderRuneSpellIcons(config);
 	      return `<div class="specialist-game-row ${tone}${selected ? " is-selected" : ""}" role="radio" aria-checked="${selected}" tabindex="0" data-rune-choice="${escapeHTML(choiceKey)}"><div class="specialist-game-head"><span class="specialist-game-choice"><span class="radio-mark" aria-hidden="true"></span>${championIcon}<span class="specialist-game-title"><strong>${escapeHTML(title)}</strong><span class="specialist-game-meta">${position ? `<span class="rune-position-tag">${escapeHTML(position)}</span>` : ""}${config.eventLabel ? `<span class="pro-event-label">${escapeHTML(config.eventLabel)}</span>` : ""}${config.winKnown === false ? '<span data-tooltip="该局胜负未获官方确认">胜负未确认</span>' : ""}</span></span></span><span class="specialist-opponent is-${tone.slice(3)}"><span class="specialist-result-dot" aria-hidden="true"></span>${config.opponentChampionId ? iconFigure("champion", config.opponentChampionId, opponentName, "small") : ""}<span class="specialist-opponent-copy"><b>${escapeHTML(opponentName)}</b><small>${escapeHTML(opponentPlayer)}</small></span>${opponentRank}</span></div><div class="specialist-game-content"><div class="specialist-game-runes${hasSkills ? " has-skills" : ""}">${renderUnifiedRuneBoard(config, cornerSpells)}${items}${config.selectedComplete === false ? '<p class="pro-rune-status">属性碎片：上游未提供完整槽位；这套数据尚不完整，暂时不能应用。</p>' : ""}</div></div></div>`;
     }).join("");
-    let emptyPanel = '<p class="section-empty">暂无最近对局符文数据</p>';
-    if (!rows && source === "specialist" && activePlayer) {
-      const playerState = String(activePlayer.state || "");
-      const isPlayerLoading = Boolean(meta?.loading || Number(meta?.pendingInfo?.waitSeconds) > 0 || ["idle", "scanning", "waiting"].includes(playerState));
-      if (playerState === "failed" && !isPlayerLoading) {
-        emptyPanel = `<div class="recommendation-empty"><strong>韩服绝活哥符文读取失败，请稍后重试。</strong><button class="text-button" type="button" data-retry-specialist-runes${meta?.loading ? ' disabled aria-busy="true"' : ""}>重试</button></div>`;
-      } else if (isPlayerLoading) {
-        emptyPanel = '<div class="specialist-player-skeleton" role="status" aria-label="正在加载选手符文"><div class="specialist-player-skeleton-row"></div><div class="specialist-player-skeleton-row"></div></div>';
-      }
-    }
+    const emptyPanel = (!rows && source === "specialist" && mod?.emptyPanel?.(activePlayer, meta)) || '<p class="section-empty">暂无最近对局符文数据</p>';
     return `<div class="specialist-player-tabs" role="tablist" aria-label="${source === "pro" ? "职业选手" : "绝活哥玩家"}">${tabs}</div><div class="specialist-player-games" role="radiogroup" aria-label="${source === "pro" ? "职业比赛符文" : "绝活哥最近对局符文"}">${rows || emptyPanel}</div>`;
   }
 
@@ -9474,8 +9445,8 @@
 	for (const key of state.specialistRuneFlights.keys()) state.controllers?.get?.(`live-specialist-runes:${key}`)?.abort?.();
 	state.specialistRuneFlights.clear();
 	state.specialistRuneFlightTokens?.clear();
-    for (const timerId of state.specialistWaitTimers?.values?.() || []) clearTimeout(timerId);
-    state.specialistRunes.clear(); state.specialistPlayers?.clear?.(); state.specialistPending?.clear?.(); state.specialistWaitTimers?.clear?.(); state.specialistRuneFailures.clear();
+    globalThis.deepLegendsSpecialistRunes?.cancelAll?.(state);
+    state.specialistRunes.clear(); state.specialistRuneFailures.clear();
     if (state.live) void ensureSpecialistRunes(state.live);
   });
   window.addEventListener("deep-legends:hard-refresh", (event) => {
