@@ -237,3 +237,86 @@ func TestAramkitDiagnosticsContainOnlyHashedIdentity(t *testing.T) {
 		t.Fatalf("diagnostics identity boundary = %s", encoded)
 	}
 }
+
+func TestAramkitNotRecordedReturnsImmediatelyWithoutFallbackAndCaches30Min(t *testing.T) {
+	var primaryCalls, fallbackCalls atomic.Int32
+	var clockMu sync.Mutex
+	now := time.Date(2026, 12, 23, 0, 0, 0, 0, time.UTC)
+
+	client := newAramkitTestClient(aramkitRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Host {
+		case "primary.test":
+			primaryCalls.Add(1)
+			return aramkitJSONResponse(http.StatusOK, `{"code":400,"message":"not found"}`), nil
+		case "fallback.test":
+			fallbackCalls.Add(1)
+			return aramkitJSONResponse(http.StatusOK, `{"code":200,"data":{"rating":1999}}`), nil
+		default:
+			return nil, errors.New("unexpected host: " + r.URL.Host)
+		}
+	}))
+	client.baseURL = "https://primary.test"
+	client.fallbackURL = "https://fallback.test"
+	client.hedgeDelay = 5 * time.Second
+	client.now = func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+
+	got := client.lookup(t.Context(), "未收录玩家", "1001")
+	if got.Available || got.UnavailableReason != "未收录" {
+		t.Fatalf("first lookup = %+v, want unavailable 未收录", got)
+	}
+	if primaryCalls.Load() != 1 || fallbackCalls.Load() != 0 {
+		t.Fatalf("calls primary=%d fallback=%d, want 1 and 0", primaryCalls.Load(), fallbackCalls.Load())
+	}
+
+	// 20 分钟后仍应命中 30 分钟缓存，不再请求上游。
+	clockMu.Lock()
+	now = now.Add(20 * time.Minute)
+	clockMu.Unlock()
+	cached := client.lookup(t.Context(), "未收录玩家", "1001")
+	if cached.Available || cached.UnavailableReason != "未收录" {
+		t.Fatalf("cached lookup = %+v, want unavailable 未收录", cached)
+	}
+	if primaryCalls.Load() != 1 || fallbackCalls.Load() != 0 {
+		t.Fatalf("after 20m cache miss: primary=%d fallback=%d", primaryCalls.Load(), fallbackCalls.Load())
+	}
+
+	// 超过 30 分钟后缓存失效，重新请求主线路。
+	clockMu.Lock()
+	now = now.Add(11 * time.Minute)
+	clockMu.Unlock()
+	_ = client.lookup(t.Context(), "未收录玩家", "1001")
+	if primaryCalls.Load() != 2 || fallbackCalls.Load() != 0 {
+		t.Fatalf("after 31m calls primary=%d fallback=%d, want 2 and 0", primaryCalls.Load(), fallbackCalls.Load())
+	}
+}
+
+func TestAramkitNetworkFailureStillSwitchesToFallback(t *testing.T) {
+	var primaryCalls, fallbackCalls atomic.Int32
+	client := newAramkitTestClient(aramkitRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Host {
+		case "primary.test":
+			primaryCalls.Add(1)
+			return nil, errors.New("connection refused")
+		case "fallback.test":
+			fallbackCalls.Add(1)
+			return aramkitJSONResponse(http.StatusOK, `{"code":200,"data":{"rating":2150}}`), nil
+		default:
+			return nil, errors.New("unexpected host: " + r.URL.Host)
+		}
+	}))
+	client.baseURL = "https://primary.test"
+	client.fallbackURL = "https://fallback.test"
+	client.hedgeDelay = 5 * time.Second
+
+	got := client.lookup(t.Context(), "网络失败玩家", "2002")
+	if !got.Available || got.Rating != 2150 {
+		t.Fatalf("fallback lookup = %+v, want rating 2150", got)
+	}
+	if primaryCalls.Load() != 1 || fallbackCalls.Load() != 1 {
+		t.Fatalf("calls primary=%d fallback=%d, want 1 and 1", primaryCalls.Load(), fallbackCalls.Load())
+	}
+}

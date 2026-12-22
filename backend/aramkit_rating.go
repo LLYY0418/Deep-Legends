@@ -23,19 +23,20 @@ import (
 )
 
 const (
-	aramkitRatingHost          = "api.aramkit.com"
-	aramkitRatingCNHost        = "api.aramkit.cn"
-	aramkitRatingPath          = "/rating"
-	aramkitRatingResponseMax   = 2 << 20
-	aramkitRatingCacheLimit    = 128
-	aramkitRatingSuccessTTL    = 24 * time.Hour
-	aramkitRatingFailureTTL    = 2 * time.Minute
-	aramkitRatingRequestDelay  = 300 * time.Millisecond
-	aramkitRatingRequestJitter = 100 * time.Millisecond
-	aramkitRatingTimeout       = 25 * time.Second
-	aramkitRatingBodyTimeout   = 8 * time.Second
-	aramkitRatingTotalTimeout  = 25 * time.Second
-	aramkitDiagnosticDomain    = "aramkit-rating-player-v1"
+	aramkitRatingHost           = "api.aramkit.com"
+	aramkitRatingCNHost         = "api.aramkit.cn"
+	aramkitRatingPath           = "/rating"
+	aramkitRatingResponseMax    = 2 << 20
+	aramkitRatingCacheLimit     = 128
+	aramkitRatingSuccessTTL     = 24 * time.Hour
+	aramkitRatingNotRecordedTTL = 30 * time.Minute
+	aramkitRatingFailureTTL     = 2 * time.Minute
+	aramkitRatingRequestDelay   = 300 * time.Millisecond
+	aramkitRatingRequestJitter  = 100 * time.Millisecond
+	aramkitRatingTimeout        = 25 * time.Second
+	aramkitRatingBodyTimeout    = 8 * time.Second
+	aramkitRatingTotalTimeout   = 25 * time.Second
+	aramkitDiagnosticDomain     = "aramkit-rating-player-v1"
 )
 
 type aramkitRatingEnvelope struct {
@@ -305,9 +306,11 @@ func (c *aramkitRatingClient) lookup(ctx context.Context, gameName, tagLine stri
 	ttl := aramkitRatingFailureTTL
 	if outcome.reason == "cancelled" {
 		ttl = 0
-	}
-	if outcome.response.Available {
+	} else if outcome.response.Available {
 		ttl = aramkitRatingSuccessTTL
+	} else if outcome.reason == "not-recorded" || outcome.response.UnavailableReason == "未收录" {
+		// 明确「未收录」属于最终业务结果，缓存 30 分钟。
+		ttl = aramkitRatingNotRecordedTTL
 	}
 	c.mu.Lock()
 	delete(c.flights, key)
@@ -669,6 +672,8 @@ func (c *aramkitRatingClient) fetch(ctx context.Context, gameName, tagLine strin
 		result.otherResult = "失败"
 		if other.response.Available {
 			result.otherResult = "成功"
+		} else if other.reason == "not-recorded" {
+			result.otherResult = "未收录"
 		} else if other.reason == "cancelled" {
 			result.otherResult = "被取消"
 		}
@@ -687,7 +692,8 @@ func (c *aramkitRatingClient) fetch(ctx context.Context, gameName, tagLine strin
 		select {
 		case result := <-results:
 			completed++
-			if result.response.Available {
+			// 拿到可用分数或明确「未收录」即视为最终结果，立即返回不再换备用线路。
+			if result.response.Available || result.reason == "not-recorded" {
 				cancel()
 				other := failure
 				if completed == 1 && alternate {

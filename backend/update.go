@@ -23,6 +23,7 @@ const updateReleasePage = "https://github.com/" + updateRepo + "/releases"
 const updateManifestPath = updateReleasePage + "/latest/download/latest.json"
 const updateCacheTTL = 6 * time.Hour
 const updateSourceTimeout = 8 * time.Second
+const updateCleanupRetryDelay = 30 * time.Second
 
 var updateMirrors = []string{"", "https://ghfast.top/", "https://gh-proxy.com/", "https://ghproxy.net/"}
 var updateVersionPattern = regexp.MustCompile(`^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$`)
@@ -207,6 +208,11 @@ type updateManager struct {
 	downloadCancel       context.CancelFunc
 	downloadDone         chan struct{}
 	checkDone            chan struct{}
+	cleanupRetryDelay    time.Duration
+	cleanupRetryTimer    *time.Timer
+	removeDownload       func(string) error
+	fileBusy             func(error) bool
+	osErrorCode          func(error) (uint32, bool)
 }
 
 type updateCheckFailure struct {
@@ -347,6 +353,12 @@ func (u *updateManager) Start() {
 
 func (u *updateManager) Close() {
 	if u != nil {
+		u.mu.Lock()
+		if u.cleanupRetryTimer != nil {
+			u.cleanupRetryTimer.Stop()
+			u.cleanupRetryTimer = nil
+		}
+		u.mu.Unlock()
 		u.stopStandby()
 		u.stop()
 	}
@@ -478,15 +490,14 @@ func (u *updateManager) Check(force bool) bool {
 		var err error
 		checkedSource := "cached"
 		// Reserve the check before cleanup so a manual download cannot race it.
+		// 清理旧安装包失败不中断检查更新，延后 30 秒再尝试清理一次。
 		if upgraded {
-			err = u.cleanDownloads("")
-			if err == nil {
-				u.mu.Lock()
-				u.cache.Current = u.status.Current
-				data, _ := json.Marshal(u.cache)
-				_ = writeLocalStoreFile(u.store, "update-manifest.json", data)
-				u.mu.Unlock()
-			}
+			u.cleanDownloadsNonBlocking("")
+			u.mu.Lock()
+			u.cache.Current = u.status.Current
+			data, _ := json.Marshal(u.cache)
+			_ = writeLocalStoreFile(u.store, "update-manifest.json", data)
+			u.mu.Unlock()
 		}
 		if err == nil && !cached {
 			manifest, checkedSource, err = u.fetchManifest(u.ctx, mirrors)
@@ -496,7 +507,7 @@ func (u *updateManager) Check(force bool) bool {
 			if compareVersions(manifest.Version, u.status.Current) > 0 {
 				keep = manifest.Asset.Name
 			}
-			err = u.cleanDownloads(keep)
+			u.cleanDownloadsNonBlocking(keep)
 		}
 		ready := false
 		if err == nil && u.ctx.Err() == nil && compareVersions(manifest.Version, u.status.Current) > 0 {
@@ -634,24 +645,97 @@ func (u *updateManager) fetchManifestSource(ctx context.Context, target string) 
 }
 
 func (u *updateManager) cleanDownloads(keep string) error {
+	_, err := u.cleanDownloadsDetail(keep)
+	return err
+}
+
+// cleanDownloadsDetail 保持原有删除范围不变，额外返回是否有文件因占用被延后，
+// 并在诊断事件中记录 Windows 错误码（数值）。
+func (u *updateManager) cleanDownloadsDetail(keep string) (bool, error) {
 	entries, err := os.ReadDir(u.directory)
 	if os.IsNotExist(err) {
-		return os.MkdirAll(u.directory, 0700)
+		return false, os.MkdirAll(u.directory, 0700)
 	}
 	if err != nil {
-		return err
+		u.recordCleanupDiagnostic("update_cleanup_deferred", "local-cleanup-failed", err)
+		return false, err
 	}
+	remove := u.removeDownload
+	if remove == nil {
+		remove = os.RemoveAll
+	}
+	busy := u.fileBusy
+	if busy == nil {
+		busy = updateFileBusy
+	}
+	deferred := false
+	var firstErr error
 	for _, entry := range entries {
 		if keep != "" && (entry.Name() == keep || entry.Name() == keep+".part") {
 			continue
 		}
-		if err := os.RemoveAll(filepath.Join(u.directory, entry.Name())); err != nil {
-			if updateFileBusy(err) {
-				u.recordUpdateCheck(map[string]any{"event": "update_cleanup_deferred", "error_kind": "local_file"})
+		if err := remove(filepath.Join(u.directory, entry.Name())); err != nil {
+			if busy(err) {
+				u.recordCleanupDiagnostic("update_cleanup_deferred", "", err)
+				deferred = true
 				continue
 			}
-			return err
+			u.recordCleanupDiagnostic("update_cleanup_deferred", "local-cleanup-failed", err)
+			if firstErr == nil {
+				firstErr = err
+			}
 		}
 	}
-	return nil
+	return deferred, firstErr
+}
+
+func (u *updateManager) recordCleanupDiagnostic(event, codeText string, err error) {
+	fields := map[string]any{"event": event, "error_kind": "local_file"}
+	if codeText != "" {
+		fields["error"] = codeText
+	}
+	codeFn := u.osErrorCode
+	if codeFn == nil {
+		codeFn = updateOSErrorCode
+	}
+	if code, ok := codeFn(err); ok {
+		fields["win_error_code"] = code
+	}
+	u.recordUpdateCheck(fields)
+}
+
+// cleanDownloadsNonBlocking 在检查更新路径下执行清理：失败或文件被占用时
+// 不中断检查更新，安排 30 秒后再清理一次。
+func (u *updateManager) cleanDownloadsNonBlocking(keep string) {
+	deferred, err := u.cleanDownloadsDetail(keep)
+	if deferred || err != nil {
+		u.scheduleCleanupRetry()
+	}
+}
+
+func (u *updateManager) scheduleCleanupRetry() {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.ctx == nil || u.ctx.Err() != nil || u.cleanupRetryTimer != nil {
+		return
+	}
+	delay := u.cleanupRetryDelay
+	if delay <= 0 {
+		delay = updateCleanupRetryDelay
+	}
+	u.cleanupRetryTimer = time.AfterFunc(delay, func() {
+		defer recoverPanic("update.cleanupRetry")
+		u.mu.Lock()
+		u.cleanupRetryTimer = nil
+		if u.ctx == nil || u.ctx.Err() != nil || u.busyLocked() {
+			u.mu.Unlock()
+			return
+		}
+		keep := ""
+		if u.manifest != nil && compareVersions(u.manifest.Version, u.status.Current) > 0 {
+			keep = u.manifest.Asset.Name
+		}
+		u.mu.Unlock()
+		_, _ = u.cleanDownloadsDetail(keep)
+	})
 }

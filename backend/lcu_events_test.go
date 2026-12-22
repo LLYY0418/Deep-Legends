@@ -141,7 +141,14 @@ func TestLCUEventStreamReadLimitReportsRecentTopURIs(t *testing.T) {
 			return
 		}
 		oversize := map[string]any{"uri": "/lol-test/v1/oversize", "eventType": "Update", "data": map[string]string{"payload": strings.Repeat("y", 9*1024*1024)}}
-		_ = conn.WriteJSON([]any{8, "OnJsonApiEvent", oversize})
+		if err := conn.WriteJSON([]any{8, "OnJsonApiEvent", oversize}); err != nil {
+			return
+		}
+		after := map[string]any{"uri": "/lol-test/v1/after-oversize", "eventType": "Update", "data": map[string]any{"ok": true}}
+		if err := conn.WriteJSON([]any{8, "OnJsonApiEvent", after}); err != nil {
+			return
+		}
+		_, _, _ = conn.ReadMessage()
 	}))
 	t.Cleanup(server.Close)
 
@@ -154,44 +161,101 @@ func TestLCUEventStreamReadLimitReportsRecentTopURIs(t *testing.T) {
 		t.Fatal(err)
 	}
 	client := &LCUClient{port: port, token: "test-token"}
-	events := make(chan LCUEvent, 1)
+	type skipInfo struct {
+		reason string
+		uri    string
+		size   int64
+	}
+	skipped := make(chan skipInfo, 4)
+	client.setEventStreamHooks(nil, func(reason, uri string, size int64) {
+		skipped <- skipInfo{reason: reason, uri: uri, size: size}
+	})
+	defer client.setEventStreamHooks(nil, nil)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	events := make(chan LCUEvent, 4)
 	errorsSeen := make(chan error, 1)
 	go func() {
-		errorsSeen <- client.ListenEvents(t.Context(), nil, func(event LCUEvent) { events <- event })
+		errorsSeen <- client.ListenEvents(ctx, nil, func(event LCUEvent) { events <- event })
 	}()
-	if !r287WaitSelect(t, "backend/lcu_events_test.go:145 wait", 5*time.Second, func(r287Deadline <-chan time.Time) bool {
-		select {
-		case event := <-events:
-			if event.URI != "/lol-test/v1/recent-large" {
-				t.Fatalf("first event URI = %q", event.URI)
+	for _, want := range []string{"/lol-test/v1/recent-large", "/lol-test/v1/after-oversize"} {
+		if !r287WaitSelect(t, "backend/lcu_events_test.go:145 wait", 5*time.Second, func(r287Deadline <-chan time.Time) bool {
+			select {
+			case event := <-events:
+				if event.URI != want {
+					t.Fatalf("event URI = %q, want %q", event.URI, want)
+				}
+				return true
+			case err := <-errorsSeen:
+				t.Fatalf("stream dropped instead of skipping oversize message: %v", err)
+				return true
+			case <-r287Deadline:
+				return false
 			}
-			return true
-		case err := <-errorsSeen:
-			t.Fatalf("stream failed before recording recent URI: %v", err)
-			return true
-		case <-r287Deadline:
-			return false
+		}) {
+			t.Fatalf("timed out waiting for %q", want)
 		}
-	}) {
-		t.Fatal("large event was not delivered")
 	}
-	if !r287WaitSelect(t, "backend/lcu_events_test.go:155 wait", 5*time.Second, func(r287Deadline <-chan time.Time) bool {
+	if !r287WaitSelect(t, "backend/lcu_events_test.go:155 wait", 3*time.Second, func(r287Deadline <-chan time.Time) bool {
 		select {
-		case err := <-errorsSeen:
-			dropped, oversize := eventStreamDropDiagnostics(err)
-			top, ok := dropped["top_uris"].([]lcuEventURIStat)
-			if eventStreamDropReason(err) != "read-limit" || !ok || len(top) == 0 || top[0].URI != "/lol-test/v1/recent-large" || top[0].LastBytes <= 1024*1024 {
-				t.Fatalf("read-limit diagnostics = dropped:%#v oversize:%#v err:%v", dropped, oversize, err)
-			}
-			if oversize == nil || oversize["event"] != "lcu_event_stream_oversize" {
-				t.Fatalf("missing oversize event: %#v", oversize)
+		case info := <-skipped:
+			if info.reason != "oversize" || info.uri != "/lol-test/v1/oversize" || info.size <= 9*1024*1024 {
+				t.Fatalf("unexpected skip diagnostic: %+v", info)
 			}
 			return true
 		case <-r287Deadline:
 			return false
 		}
 	}) {
-		t.Fatal("oversized event did not trip the 8 MiB read limit")
+		t.Fatal("oversized event skip diagnostic was not recorded")
+	}
+	cancel()
+}
+
+func TestLCUEventStreamFiltersUnusedURIWithoutBuffering(t *testing.T) {
+	// 构造 uri 在前的 512KB 无关事件，验证流式读取在开头识别后直接丢弃且不返回 payload。
+	raw := `[8,"OnJsonApiEvent",{"uri":"/lol-unused/v1/blob","eventType":"Update","data":"` + strings.Repeat("a", 512*1024) + `"}]`
+	data, skipped, reason, uri, total, err := readLCUEventFrame(strings.NewReader(raw), 64*1024, 2*1024*1024, isObservedLCUEventURI)
+	if err != nil {
+		t.Fatalf("readLCUEventFrame err = %v", err)
+	}
+	if !skipped || reason != "filtered" || uri != "/lol-unused/v1/blob" || len(data) != 0 || total != int64(len(raw)) {
+		t.Fatalf("unexpected filtered result: skipped=%v reason=%q uri=%q len=%d total=%d", skipped, reason, uri, len(data), total)
+	}
+}
+
+func TestLCUEventStreamDisconnectsAboveDiscardLimit(t *testing.T) {
+	upgrader := websocket.Upgrader{CheckOrigin: func(*http.Request) bool { return true }}
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		if _, _, err := conn.ReadMessage(); err != nil {
+			return
+		}
+		huge := map[string]any{"uri": "/lol-test/v1/huge", "eventType": "Update", "data": map[string]string{"payload": strings.Repeat("z", 300*1024)}}
+		_ = conn.WriteJSON([]any{8, "OnJsonApiEvent", huge})
+	}))
+	t.Cleanup(server.Close)
+
+	_, portText, err := net.SplitHostPort(strings.TrimPrefix(server.URL, "https://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	port, err := strconv.Atoi(portText)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &LCUClient{port: port, token: "test-token"}
+	err = client.listenEventsWithOptions(t.Context(), nil, nil, lcuEventStreamOptions{
+		maxBytes:     64 * 1024,
+		discardLimit: 256 * 1024,
+	})
+	if eventStreamDropReason(err) != "read-limit" {
+		t.Fatalf("expected read-limit drop above discardLimit, got err=%v reason=%q", err, eventStreamDropReason(err))
 	}
 }
 
