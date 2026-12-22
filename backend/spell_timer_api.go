@@ -229,6 +229,9 @@ func (a *app) ensureSpellTimerManager() *spellTimerManager {
 		LoadSpellBaseCooldowns: func(ctx context.Context) map[string]float64 {
 			return a.loadSpellTimerBaseCooldowns(ctx)
 		},
+		LookupChampionID: func(championKey string) int64 {
+			return a.lookupSpellTimerChampionIDByKey(championKey)
+		},
 		FetchSpectatorCosmic: func(ctx context.Context, region, selfPUUID string, selfTeamID int64) map[int64]spellTimerCosmic {
 			return a.fetchSpellTimerSpectatorCosmic(ctx, region, selfPUUID, selfTeamID)
 		},
@@ -265,17 +268,18 @@ func (a *app) notifySpellTimerPhase(client *LCUClient, phase string) {
 	mgr.SetClientContext(true, isForeign)
 
 	phase = strings.TrimSpace(phase)
+	epoch := mgr.NextPhaseEpoch()
 	if !isSpellTimerActivePhase(phase) {
-		mgr.HandlePhase(phase, nil)
+		mgr.HandlePhaseWithEpoch(epoch, phase, nil)
 		return
 	}
 
-	// 读取 LCU gameflow session 判断队列/地图/模式，避免在范围外对局产生任何副作用
+	// 读取 LCU gameflow session 判断队列/地图/模式，返回后校验单调代次未变更才生效
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 		defer cancel()
 		meta := a.buildSpellTimerSessionMeta(ctx, client)
-		mgr.HandlePhase(phase, meta)
+		mgr.HandlePhaseWithEpoch(epoch, phase, meta)
 	}()
 }
 
@@ -292,14 +296,16 @@ func (a *app) buildSpellTimerSessionMeta(ctx context.Context, client *LCUClient)
 				GameMode string `json:"gameMode"`
 			} `json:"queue"`
 			TeamOne []struct {
-				ChampionID int64  `json:"championId"`
-				PUUID      string `json:"puuid"`
-				SummonerID int64  `json:"summonerId"`
+				ChampionID      int64  `json:"championId"`
+				PUUID           string `json:"puuid"`
+				ObfuscatedPUUID string `json:"obfuscatedPuuid"`
+				SummonerID      int64  `json:"summonerId"`
 			} `json:"teamOne"`
 			TeamTwo []struct {
-				ChampionID int64  `json:"championId"`
-				PUUID      string `json:"puuid"`
-				SummonerID int64  `json:"summonerId"`
+				ChampionID      int64  `json:"championId"`
+				PUUID           string `json:"puuid"`
+				ObfuscatedPUUID string `json:"obfuscatedPuuid"`
+				SummonerID      int64  `json:"summonerId"`
 			} `json:"teamTwo"`
 		} `json:"gameData"`
 		Map struct {
@@ -347,11 +353,11 @@ func (a *app) buildSpellTimerSessionMeta(ctx context.Context, client *LCUClient)
 		EnemyPlayerRefs:        make(map[string][]string),
 	}
 
-	// 判断己方队伍，收集敌方英雄 ID 与 playerRef（仅用于国服内存缓存查询）
+	// 判断己方队伍，收集敌方原始 championId 与 puuid/obfuscatedPuuid（仅用于国服内存缓存查询，绝不进诊断）
 	inTeamOne := false
 	inTeamTwo := false
 	for _, p := range session.GameData.TeamOne {
-		if meta.SelfPUUID != "" && strings.EqualFold(p.PUUID, meta.SelfPUUID) {
+		if meta.SelfPUUID != "" && (strings.EqualFold(p.PUUID, meta.SelfPUUID) || strings.EqualFold(p.ObfuscatedPUUID, meta.SelfPUUID)) {
 			inTeamOne = true
 			meta.SelfTeamID = 100
 			break
@@ -359,7 +365,7 @@ func (a *app) buildSpellTimerSessionMeta(ctx context.Context, client *LCUClient)
 	}
 	if !inTeamOne {
 		for _, p := range session.GameData.TeamTwo {
-			if meta.SelfPUUID != "" && strings.EqualFold(p.PUUID, meta.SelfPUUID) {
+			if meta.SelfPUUID != "" && (strings.EqualFold(p.PUUID, meta.SelfPUUID) || strings.EqualFold(p.ObfuscatedPUUID, meta.SelfPUUID)) {
 				inTeamTwo = true
 				meta.SelfTeamID = 200
 				break
@@ -375,11 +381,23 @@ func (a *app) buildSpellTimerSessionMeta(ctx context.Context, client *LCUClient)
 			if p.ChampionID <= 0 {
 				continue
 			}
+			var refs []string
+			if ref := strings.TrimSpace(p.PUUID); ref != "" {
+				refs = append(refs, ref)
+			}
+			if obf := strings.TrimSpace(p.ObfuscatedPUUID); obf != "" && obf != strings.TrimSpace(p.PUUID) {
+				refs = append(refs, obf)
+			}
+			// 无论英雄目录是否已热身，始终保留原始 championId 与 playerRefs
+			meta.EnemyRosterMeta = append(meta.EnemyRosterMeta, spellTimerEnemyRef{
+				ChampionID: p.ChampionID,
+				PlayerRefs: refs,
+			})
 			key := strings.ToLower(a.lookupSpellTimerChampionKeyByID(p.ChampionID))
 			if key != "" {
 				meta.EnemyChampionIDs[key] = p.ChampionID
-				if ref := strings.TrimSpace(p.PUUID); ref != "" {
-					meta.EnemyPlayerRefs[key] = append(meta.EnemyPlayerRefs[key], ref)
+				if len(refs) > 0 {
+					meta.EnemyPlayerRefs[key] = append(meta.EnemyPlayerRefs[key], refs...)
 				}
 			}
 		}
@@ -446,6 +464,55 @@ func (a *app) loadSpellTimerChampionFace(championKey string, championID int64) (
 	return nil, false
 }
 
+// spellTimerSpellCatalogEntry 为客户端 summoner-spells.json 的精简条目。
+type spellTimerSpellCatalogEntry struct {
+	ID       int64   `json:"id"`
+	Name     string  `json:"name"`
+	Cooldown float64 `json:"cooldown"`
+	IconPath string  `json:"iconPath"`
+}
+
+// spellTimerIDToKey 精确映射召唤师技能 ID 到标准技能键（避免字符串猜测漏掉 14=点燃 SummonerIgnite.png 等）。
+var spellTimerIDToKey = map[int64]string{
+	1:  "SummonerBoost",
+	3:  "SummonerExhaust",
+	4:  "SummonerFlash",
+	6:  "SummonerHaste",
+	7:  "SummonerHeal",
+	11: "SummonerSmite",
+	12: "SummonerTeleport",
+	14: "SummonerDot",
+	21: "SummonerBarrier",
+}
+
+// resolveSpellTimerSpellIconPath 先按召唤师技能 ID 精确查找 iconPath，仅在 ID 未命中时用字符串兜底。
+func resolveSpellTimerSpellIconPath(spells []spellTimerSpellCatalogEntry, spellKey string) (string, bool) {
+	key := strings.TrimSpace(spellKey)
+	if key == "" {
+		return "", false
+	}
+	for _, sp := range spells {
+		if mapped, ok := spellTimerIDToKey[sp.ID]; ok && mapped == key && strings.TrimSpace(sp.IconPath) != "" {
+			return strings.TrimSpace(sp.IconPath), true
+		}
+	}
+	// 兜底：字符串匹配（兼容 SummonerDot -> ignite）
+	wantLower := strings.ToLower(strings.TrimPrefix(key, "Summoner"))
+	for _, sp := range spells {
+		iconPath := strings.TrimSpace(sp.IconPath)
+		if iconPath == "" {
+			continue
+		}
+		lowerPath := strings.ToLower(iconPath)
+		if strings.Contains(lowerPath, strings.ToLower(key)) ||
+			(wantLower != "" && strings.Contains(lowerPath, "summoner_"+wantLower)) ||
+			(key == "SummonerDot" && strings.Contains(lowerPath, "ignite")) {
+			return iconPath, true
+		}
+	}
+	return "", false
+}
+
 func (a *app) loadSpellTimerSpellIcon(spellKey string) (*MayhemPixelView, bool) {
 	a.mu.RLock()
 	client := a.lcu
@@ -456,26 +523,23 @@ func (a *app) loadSpellTimerSpellIcon(spellKey string) (*MayhemPixelView, bool) 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 
-	var spells []struct {
-		ID       int64  `json:"id"`
-		Name     string `json:"name"`
-		IconPath string `json:"iconPath"`
-	}
+	var spells []spellTimerSpellCatalogEntry
 	if err := a.clientCatalogJSON(ctx, client, "/lol-game-data/assets/v1/summoner-spells.json", &spells); err != nil {
 		return nil, false
 	}
-	wantLower := strings.ToLower(strings.TrimPrefix(spellKey, "Summoner"))
-	for _, sp := range spells {
-		lowerPath := strings.ToLower(sp.IconPath)
-		if strings.Contains(lowerPath, strings.ToLower(spellKey)) || (wantLower != "" && strings.Contains(lowerPath, "summoner_"+wantLower)) {
-			if data, err := client.GetBytesContext(ctx, sp.IconPath); err == nil {
-				if view, err := decodeSpellTimerIconView(data); err == nil {
-					return view, true
-				}
-			}
-		}
+	iconPath, ok := resolveSpellTimerSpellIconPath(spells, spellKey)
+	if !ok {
+		return nil, false
 	}
-	return nil, false
+	data, err := client.GetBytesContext(ctx, iconPath)
+	if err != nil {
+		return nil, false
+	}
+	view, err := decodeSpellTimerIconView(data)
+	if err != nil {
+		return nil, false
+	}
+	return view, true
 }
 
 func (a *app) loadSpellTimerBaseCooldowns(ctx context.Context) map[string]float64 {
@@ -487,28 +551,13 @@ func (a *app) loadSpellTimerBaseCooldowns(ctx context.Context) map[string]float6
 	}
 	reqCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	var spells []struct {
-		ID       int64   `json:"id"`
-		Name     string  `json:"name"`
-		Cooldown float64 `json:"cooldown"`
-		IconPath string  `json:"iconPath"`
-	}
+	var spells []spellTimerSpellCatalogEntry
 	if err := a.clientCatalogJSON(reqCtx, client, "/lol-game-data/assets/v1/summoner-spells.json", &spells); err != nil {
 		return nil
 	}
-	idToKey := map[int64]string{
-		4:  "SummonerFlash",
-		12: "SummonerTeleport",
-		1:  "SummonerBoost",
-		3:  "SummonerExhaust",
-		6:  "SummonerHaste",
-		7:  "SummonerHeal",
-		21: "SummonerBarrier",
-		14: "SummonerDot",
-	}
 	out := make(map[string]float64)
 	for _, sp := range spells {
-		if key, ok := idToKey[sp.ID]; ok && sp.Cooldown > 0 {
+		if key, ok := spellTimerIDToKey[sp.ID]; ok && key != "SummonerSmite" && sp.Cooldown > 0 {
 			out[key] = sp.Cooldown
 		}
 	}

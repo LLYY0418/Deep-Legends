@@ -163,7 +163,47 @@ func startSpellInput(ctx context.Context, o spellInputOptions) (spellInputSource
 		if err != nil {
 			return nil, err
 		}
-		return startLocalSpellInputSource(ctx, deps, deps.Close), nil
+		return startWindowsLocalSpellInputSource(ctx, deps, deps.Close), nil
 	}
 	return startElevatedSpellInputWith(ctx, &windowsSpellInputTaskBackend{}, o)
+}
+
+// startWindowsLocalSpellInputSource 在独立锁定线程并切换为 PER_MONITOR_AWARE_V2 后运行外服直采轮询，
+// 确保 GetCursorPos 返回物理像素坐标，与高 DPI 下的截图和面板坐标系一致。
+func startWindowsLocalSpellInputSource(ctx context.Context, deps spellinput.PollDeps, cleanup func()) spellInputSource {
+	bus := newSpellInputEventBus(spellInputEventBufferSize)
+	run_ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+		defer bus.closeWithEvent()
+		defer func() {
+			if cleanup != nil {
+				cleanup()
+			}
+		}()
+		withPerMonitorDPIContext(func() {
+			_ = spellinput.RunPoller(run_ctx, deps, func(ev spellinput.Event) {
+				bus.publish(spellInputEvent{
+					Kind:     ev.Kind,
+					Down:     ev.Down,
+					Button:   ev.Button,
+					X:        ev.X,
+					Y:        ev.Y,
+					ClickQPC: ev.ClickQPC,
+					TabQPC:   ev.TabQPC,
+				})
+			})
+		})
+	}()
+
+	return &funcSpellInputSource{
+		bus: bus,
+		closeFn: func() error {
+			cancel()
+			<-done
+			return nil
+		},
+	}
 }

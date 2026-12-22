@@ -204,6 +204,17 @@ func (o *windowsSpellTimerOverlay) runWindowThread(ready chan<- uintptr, done ch
 	defer runtime.UnlockOSThread()
 	defer close(done)
 
+	// 在创建窗口或执行任何坐标/分层绘制调用前切换为 PER_MONITOR_AWARE_V2（API 不存在时静默降级）。
+	if mayhemSetThDPI.Find() == nil {
+		prev, _, _ := mayhemSetThDPI.Call(mayhemDPIContextPerMonitorAwareV2)
+		if prev == 0 {
+			prev, _, _ = mayhemSetThDPI.Call(mayhemDPIContextPerMonitorAware)
+		}
+		if prev != 0 {
+			defer mayhemSetThDPI.Call(prev)
+		}
+	}
+
 	hInst, _, _ := stGetModuleHandleW.Call(0)
 	exStyle := uintptr(stWSExLayered | stWSExTransparent | stWSExNoActivate | stWSExToolWindow | stWSExTopMost)
 	hwnd, _, _ := stCreateWindowExW.Call(

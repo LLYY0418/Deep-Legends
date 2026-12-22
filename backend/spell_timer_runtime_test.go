@@ -120,18 +120,20 @@ func (c *fakeSpellTimerCapturer) SetView(v MayhemPixelView) {
 }
 
 type fakeSpellTimerOverlay struct {
-	mu        sync.Mutex
-	visible   bool
-	showCount int
-	hideCount int
-	closed    bool
-	lastFrame *spellTimerOverlayFrame
+	mu         sync.Mutex
+	visible    bool
+	showCount  int
+	hideCount  int
+	closed     bool
+	lastOrigin image.Point
+	lastFrame  *spellTimerOverlayFrame
 }
 
-func (o *fakeSpellTimerOverlay) Show(_ image.Point, frame *spellTimerOverlayFrame) {
+func (o *fakeSpellTimerOverlay) Show(origin image.Point, frame *spellTimerOverlayFrame) {
 	o.mu.Lock()
 	o.visible = true
 	o.showCount++
+	o.lastOrigin = origin
 	o.lastFrame = frame
 	o.mu.Unlock()
 }
@@ -277,7 +279,7 @@ func TestSpellTimerHelperMissingNoPopupAndNeedsConfirm(t *testing.T) {
 		Supported:  func() bool { return true },
 		LiveClient: live,
 		NewCapturer: func() spellTimerCapturer {
-			return &fakeSpellTimerCapturer{winInfo: spellTimerWindowInfo{Found: true, ClientRect: MayhemWindowRect{W: 1920, H: 1080}}}
+			return &fakeSpellTimerCapturer{winInfo: spellTimerWindowInfo{Found: true, HWND: 101, ClientRect: MayhemWindowRect{W: 1920, H: 1080}}}
 		},
 		NewOverlay: func() spellTimerOverlay { return &fakeSpellTimerOverlay{} },
 		StartInput: func(ctx context.Context, o spellInputOptions) (spellInputSource, error) {
@@ -350,11 +352,13 @@ func TestSpellTimerFullSessionWithRealFixture(t *testing.T) {
 		players: enemies,
 		clock:   clk,
 	}
+	const originX, originY = 320, 180
 	capr := &fakeSpellTimerCapturer{
 		winInfo: spellTimerWindowInfo{
 			Found:      true,
 			Foreground: true,
-			ClientRect: MayhemWindowRect{X: 0, Y: 0, W: clientW, H: fx.ClientHeight},
+			HWND:       202,
+			ClientRect: MayhemWindowRect{X: originX, Y: originY, W: clientW, H: fx.ClientHeight},
 		},
 		view: openView,
 	}
@@ -393,9 +397,11 @@ func TestSpellTimerFullSessionWithRealFixture(t *testing.T) {
 		},
 		RunLowPriority:          func(fn func()) { fn() },
 		PlayerListRetryInterval: 5 * time.Millisecond,
+		WindowProbeInterval:     5 * time.Millisecond,
 		RedrawInterval:          500 * time.Millisecond,
 		ClockSyncInterval:       5 * time.Second,
 		BootsPollInterval:       5 * time.Second,
+		InitialLocateDelays:     []time.Duration{0, 10 * time.Millisecond, 20 * time.Millisecond, 30 * time.Millisecond},
 		NotchConfirmDelays:      []time.Duration{5 * time.Millisecond, 10 * time.Millisecond, 15 * time.Millisecond},
 	})
 
@@ -455,7 +461,8 @@ func TestSpellTimerFullSessionWithRealFixture(t *testing.T) {
 	sess.mu.Unlock()
 
 	ix, iy := spellTimerIconXY(panel, leftSide, 0, 0)
-	clickX, clickY := int(math.Round(ix+10*panel.s)), int(math.Round(iy+10*panel.s))
+	// 点击事件上报的是全局屏幕物理坐标（客户区原点 + 客户区局部坐标）
+	clickX, clickY := originX+int(math.Round(ix+10*panel.s)), originY+int(math.Round(iy+10*panel.s))
 
 	live.mu.Lock()
 	live.stats = spellTimerGameStats{GameTime: 400.0, GameMode: "CLASSIC", MapNumber: 11}
@@ -468,6 +475,12 @@ func TestSpellTimerFullSessionWithRealFixture(t *testing.T) {
 		vis, _, _, _, frame := ov.SnapshotState()
 		return vis && frame != nil && len(frame.Cards) == 1
 	})
+	ov.mu.Lock()
+	gotOrigin := ov.lastOrigin
+	ov.mu.Unlock()
+	if gotOrigin != image.Pt(originX, originY) {
+		t.Fatalf("overlay clientOrigin = %v, want (%d,%d)", gotOrigin, originX, originY)
+	}
 	// 验证 10 秒内重复点击被忽略
 	clk.Advance(3 * time.Second)
 	clickQPC2, _ := clk.QPC()
@@ -553,17 +566,31 @@ func TestSpellTimerFullSessionWithRealFixture(t *testing.T) {
 		return ovClosed && cClosed
 	})
 
-	// 9. 验证诊断事件完整且绝对不包含玩家名 / 召唤师 ID
+	// 9. 验证诊断事件完整、locate 含 icons 与 residual、且绝对不包含玩家名 / 召唤师 ID
 	diagMu.Lock()
 	rawDiag, _ := json.Marshal(diags)
 	diagStr := string(rawDiag)
 	seenEvents := map[string]bool{}
+	var locateOKDiag map[string]any
 	for _, d := range diags {
 		if ev, ok := d["event"].(string); ok {
 			seenEvents[ev] = true
+			if ev == "spell_timer_locate" && d["ok"] == true && locateOKDiag == nil {
+				locateOKDiag = d
+			}
 		}
 	}
 	diagMu.Unlock()
+
+	if locateOKDiag == nil {
+		t.Fatalf("expected ok spell_timer_locate diagnostic")
+	}
+	if iconsVal, ok := locateOKDiag["icons"].(int); !ok || iconsVal <= 0 {
+		t.Fatalf("spell_timer_locate missing valid icons count: %+v", locateOKDiag)
+	}
+	if _, ok := locateOKDiag["residual"].(float64); !ok {
+		t.Fatalf("spell_timer_locate missing residual: %+v", locateOKDiag)
+	}
 
 	for _, must := range []string{"spell_timer_helper", "spell_timer_locate", "spell_timer_click", "spell_timer_ready", "spell_timer_summary"} {
 		if !seenEvents[must] {
@@ -602,7 +629,7 @@ func TestSpellTimerDiscardLateResponseAfterGameSwitch(t *testing.T) {
 		QPC:        clk.QPC,
 		LiveClient: live,
 		NewCapturer: func() spellTimerCapturer {
-			return &fakeSpellTimerCapturer{winInfo: spellTimerWindowInfo{Found: true, ClientRect: MayhemWindowRect{W: 1920, H: 1080}}}
+			return &fakeSpellTimerCapturer{winInfo: spellTimerWindowInfo{Found: true, HWND: 101, ClientRect: MayhemWindowRect{W: 1920, H: 1080}}}
 		},
 		NewOverlay: func() spellTimerOverlay { return &fakeSpellTimerOverlay{} },
 		StartInput: func(ctx context.Context, o spellInputOptions) (spellInputSource, error) {
