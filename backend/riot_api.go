@@ -285,22 +285,21 @@ type riotProvider struct {
 	accountCache     map[string]riotAccountCacheEntry
 	accountFlights   map[string]*riotAccountFlight
 
-	specialistMu           sync.Mutex
-	specialistCache        map[string]specialistRuneCacheEntry
-	specialistFlights      map[string]*specialistRuneFlight
-	specialistTargets      map[string]*specialistTargetState
-	specialistRecent       map[string]specialistRecentSummaryCacheEntry
-	specialistSlots        chan struct{}
-	specialistBoards       specialistLeaderboardCache
-	specialistMatchIdx     *championDataCache
-	specialistActiveMu     sync.Mutex
-	specialistActiveKey    string
-	specialistActiveCancel context.CancelFunc
-	opponentRankScore      func(context.Context, string) rankScoreEntry
-	starterCache           *championDataCache
-	starterFailures        map[string]starterFailureRecord
-	starterPrefetches      map[string]specialistStarterPrefetch
-	starterNow             func() time.Time
+	specialistMu        sync.Mutex
+	specialistCache     map[string]specialistRuneCacheEntry
+	specialistFlights   map[string]*specialistRuneFlight
+	specialistTargets   map[string]*specialistTargetState
+	specialistRecent    map[string]specialistRecentSummaryCacheEntry
+	specialistSlots     chan struct{}
+	specialistBoards    specialistLeaderboardCache
+	specialistMatchIdx  *championDataCache
+	specialistActiveMu  sync.Mutex
+	specialistActiveKey string
+	opponentRankScore   func(context.Context, string) rankScoreEntry
+	starterCache        *championDataCache
+	starterFailures     map[string]starterFailureRecord
+	starterPrefetches   map[string]specialistStarterPrefetch
+	starterNow          func() time.Time
 }
 
 type riotOverviewCostTrackerKey struct{}
@@ -1084,13 +1083,21 @@ func (p *riotProvider) accountByRiotID(ctx context.Context, gameName, tagLine st
 			riotUserKeys.mu.Lock()
 			rejected := riotUserKeys.embeddedRejected
 			riotUserKeys.mu.Unlock()
-			fallback = (status.status == 401 || status.status == 403) && rejected || (status.status == 429 && riotRelayRecentlyHealthy() && riotRelayMedianFastEnough())
-			riotUserKeys.mu.Lock()
-
 			if status.status == 429 {
-				riotUserKeys.routeUntil = time.Now().Add(time.Duration(status.retryAfter) * time.Second)
+				if riotRelayRecentlyHealthy() && riotRelayMedianFastEnough() {
+					fallback = true
+					riotUserKeys.mu.Lock()
+					riotUserKeys.routeUntil = time.Now().Add(time.Duration(status.retryAfter) * time.Second)
+					riotUserKeys.mu.Unlock()
+				} else {
+					fallback = false
+					if !errors.Is(err, errThrottled) {
+						err = fmt.Errorf("%w: %w", errThrottled, status)
+					}
+				}
+			} else {
+				fallback = (status.status == 401 || status.status == 403) && rejected
 			}
-			riotUserKeys.mu.Unlock()
 		}
 		if fallback {
 			ctx = context.WithValue(ctx, riotRouteKey{}, "relay")

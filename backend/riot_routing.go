@@ -99,7 +99,8 @@ func riotRelayRecentlyHealthy() bool {
 	return s.config == strings.Join(origins, "\n") && len(origins) > 0
 }
 
-// 仅当中转近期已有足够样本（>=3）且中位 TTFB 严格低于 1.5 秒时，才允许额度溢出改走中转。
+// 仅当中转独立近期滚动窗口（10 分钟内、最多 20 个样本）已有至少 3 个样本
+// 且中位首字节耗时严格低于 1.5 秒时，才允许额度溢出改走中转。
 func riotRelayMedianFastEnough() bool {
 	const (
 		minSamples    = 3
@@ -107,22 +108,15 @@ func riotRelayMedianFastEnough() bool {
 	)
 	riotRelays.mu.Lock()
 	defer riotRelays.mu.Unlock()
-	var samples []float64
-	if entry := riotRelays.entrySummaries["A"]; entry != nil && len(entry.TTFBMillis) >= minSamples {
-		samples = entry.TTFBMillis
-	} else {
-		for label, entry := range riotRelays.entrySummaries {
-			if label == "direct" || entry == nil || len(entry.TTFBMillis) < minSamples {
-				continue
-			}
-			samples = entry.TTFBMillis
-			break
-		}
-	}
-	if len(samples) < minSamples {
+	now := riotRelays.nowLocked()
+	riotRelays.pruneRecentRelayTTFBLocked(now)
+	if len(riotRelays.recentTTFB) < minSamples {
 		return false
 	}
-	recent := append([]float64(nil), samples[max(0, len(samples)-20):]...)
+	recent := make([]float64, len(riotRelays.recentTTFB))
+	for i, sample := range riotRelays.recentTTFB {
+		recent[i] = sample.ttfbMS
+	}
 	sort.Float64s(recent)
 	median := time.Duration(recent[len(recent)/2] * float64(time.Millisecond))
 	return median < maxMedianCost
@@ -342,12 +336,12 @@ func (p *riotProvider) getLimited(ctx context.Context, host, path string, query 
 			return p.relayFallback(ctx, host, path, query, out, max)
 		}
 		if status.status == 429 {
-			s.mu.Lock()
-			s.routeUntil = time.Now().Add(time.Duration(status.retryAfter) * time.Second)
-			s.mu.Unlock()
 			if !riotRelayRecentlyHealthy() || !riotRelayMedianFastEnough() {
 				return fmt.Errorf("%w: %w", errThrottled, status)
 			}
+			s.mu.Lock()
+			s.routeUntil = time.Now().Add(time.Duration(status.retryAfter) * time.Second)
+			s.mu.Unlock()
 			p.routeRecord(map[string]any{"event": "riot_quota_guard", "priority": riotPriority(ctx), "action": "relay", "window_s": status.retryAfter})
 			return p.relayFallback(ctx, host, path, query, out, max)
 		}

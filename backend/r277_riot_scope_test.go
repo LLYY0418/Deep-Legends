@@ -26,9 +26,9 @@ type r277ScopeFixture struct {
 func r277NewScopeFixture(t *testing.T, source string, disk bool) *r277ScopeFixture {
 	t.Helper()
 	store := r206RelayFixture(t)
-	riotRelays.mu.Lock()
-	riotRelays.entrySummaries = map[string]*riotRelayRequestSummary{"A": {TTFBMillis: []float64{300, 400, 500}}}
-	riotRelays.mu.Unlock()
+	for _, d := range []time.Duration{300 * time.Millisecond, 400 * time.Millisecond, 500 * time.Millisecond} {
+		riotRelays.recordTTFB(d)
+	}
 	t.Setenv("DEEP_LEGENDS_RELAY_ENTRIES", "")
 	if source == "user" {
 		store.key = "RGAPI-r277-scope-direct-user"

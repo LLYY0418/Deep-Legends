@@ -930,11 +930,13 @@ func TestSpecialistRunesConcurrentCallsShareOneFlight(t *testing.T) {
 			return false, 0, "no-target"
 		}
 		target.mu.Lock()
-		inFlight := len(target.players) > 0 && target.players[0].flight != nil
+		waiters := 0
+		if len(target.players) > 0 && target.players[0].flight != nil {
+			waiters = target.players[0].flight.waiters
+		}
 		target.mu.Unlock()
-		return inFlight, 1, fmt.Sprint(inFlight)
+		return waiters == 2, waiters, fmt.Sprint(waiters)
 	})
-	time.Sleep(25 * time.Millisecond)
 	close(releaseAccount)
 	first, second := <-results, <-results
 	if len(first) != 1 || len(second) != 1 || requests.Load() != 4 {

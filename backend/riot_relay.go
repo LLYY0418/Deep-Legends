@@ -45,6 +45,14 @@ type riotRelayState struct {
 	summaryTimer    *time.Timer
 	paths           map[string]riotRelayPathCooldown
 	applications    map[string]time.Time
+	// 独立于 10 分钟诊断摘要的近期中转首字节耗时滚动窗口（最多 20 条、保留 10 分钟，换地址清空）。
+	recentTTFBOrigin string
+	recentTTFB       []riotRelayLatencySample
+}
+
+type riotRelayLatencySample struct {
+	at     time.Time
+	ttfbMS float64
 }
 
 type riotRelayPathCooldown struct {
@@ -335,6 +343,9 @@ func (s *riotRelayState) recordTTFB(elapsed time.Duration, labels ...string) {
 	if len(labels) > 0 {
 		label = labels[0]
 	}
+	if label != "direct" {
+		s.recordRecentRelayTTFBLocked(s.active, elapsed)
+	}
 	if s.entrySummaries == nil {
 		s.entrySummaries = map[string]*riotRelayRequestSummary{}
 	}
@@ -345,6 +356,44 @@ func (s *riotRelayState) recordTTFB(elapsed time.Duration, labels ...string) {
 	if len(per.TTFBMillis) < 10000 {
 		per.TTFBMillis = append(per.TTFBMillis, float64(elapsed)/float64(time.Millisecond))
 	}
+}
+
+const (
+	riotRelayRecentTTFBMaxSamples = 20
+	riotRelayRecentTTFBWindow     = 10 * time.Minute
+)
+
+// recordRecentRelayTTFBLocked 必须在持有 s.mu 时调用。
+func (s *riotRelayState) recordRecentRelayTTFBLocked(origin string, elapsed time.Duration) {
+	if elapsed < 0 {
+		return
+	}
+	if origin != "" && s.recentTTFBOrigin != "" && origin != s.recentTTFBOrigin {
+		s.recentTTFB = nil
+	}
+	if origin != "" {
+		s.recentTTFBOrigin = origin
+	}
+	now := s.nowLocked()
+	s.pruneRecentRelayTTFBLocked(now)
+	s.recentTTFB = append(s.recentTTFB, riotRelayLatencySample{
+		at:     now,
+		ttfbMS: float64(elapsed) / float64(time.Millisecond),
+	})
+	if len(s.recentTTFB) > riotRelayRecentTTFBMaxSamples {
+		s.recentTTFB = append([]riotRelayLatencySample(nil), s.recentTTFB[len(s.recentTTFB)-riotRelayRecentTTFBMaxSamples:]...)
+	}
+}
+
+func (s *riotRelayState) pruneRecentRelayTTFBLocked(now time.Time) {
+	cutoff := now.Add(-riotRelayRecentTTFBWindow)
+	kept := s.recentTTFB[:0]
+	for _, sample := range s.recentTTFB {
+		if !sample.at.Before(cutoff) {
+			kept = append(kept, sample)
+		}
+	}
+	s.recentTTFB = kept
 }
 
 func (s *riotRelayState) hedgeSummaryLocked(label string) *riotRelayRequestSummary {
@@ -634,6 +683,13 @@ func (s *riotRelayState) probe(origins []string, config string, flight chan stru
 			record(map[string]any{"event": "riot_relay_probe", "result": result, "duration_ms": time.Since(started).Milliseconds(), "http_status": status, "failure_stage": failureStage, "timeout": probeTimeout, "connect_ms": cm, "ttfb_ms": tm, "bytes": bytesReceived, "backoff_s": int(backoff.Seconds())})
 		}
 		if active != "" {
+			probeTTFB := time.Duration(tm) * time.Millisecond
+			if probeTTFB <= 0 {
+				probeTTFB = time.Since(started)
+			}
+			s.mu.Lock()
+			s.recordRecentRelayTTFBLocked(active, probeTTFB)
+			s.mu.Unlock()
 			break
 		}
 	}
@@ -644,6 +700,10 @@ func (s *riotRelayState) probe(origins []string, config string, flight chan stru
 		}
 		if active == "" && !s.lastSuccess.IsZero() && s.nowLocked().Sub(s.lastSuccess) < 10*time.Minute {
 			active = s.active
+		}
+		if active != "" && s.recentTTFBOrigin != "" && active != s.recentTTFBOrigin {
+			s.recentTTFB = nil
+			s.recentTTFBOrigin = active
 		}
 		s.active, s.flight = active, nil
 		if active == "" {
@@ -673,6 +733,10 @@ func (s *riotRelayState) succeeded(origin string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.nowLocked().Before(s.quotaUntil) {
+		if origin != "" && s.recentTTFBOrigin != "" && origin != s.recentTTFBOrigin {
+			s.recentTTFB = nil
+			s.recentTTFBOrigin = origin
+		}
 		s.active = origin
 		s.lastSuccess = s.nowLocked()
 		s.networkFailures = 0

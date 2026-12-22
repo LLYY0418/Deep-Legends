@@ -715,6 +715,9 @@ func main() {
 	a.runtimeMetricsDone = make(chan struct{})
 	a.startMayhemRecognizerSupervisor(runtimeContext)
 	defer a.stopMayhemRecognizerSupervisor("server-exit")
+	if a.riot != nil {
+		defer a.riot.closeSpecialistState()
+	}
 	a.goSafe("backend_runtime_metrics", func() {
 		defer close(a.runtimeMetricsDone)
 		a.runBackendRuntimeMetrics(runtimeContext, nil, nil)

@@ -177,9 +177,10 @@ func (a *app) closePublicCacheDisks(ctx context.Context) {
 	if a.riot != nil {
 		providers, unlock := a.riot.lockCacheProviders()
 		for _, p := range providers {
+			p.closeSpecialistState()
 			add(p.matchDisk, p.identityDisk)
 			p.specialistMu.Lock()
-			add(p.starterCache)
+			add(p.starterCache, p.specialistMatchIdx)
 			p.specialistMu.Unlock()
 		}
 		unlock()
