@@ -26,6 +26,14 @@ import (
 var bundledPatchNotes []byte
 
 const patchNotesLimit = 512 << 10
+const patchNotesMirrorFile = "patch-notes-mirror.json"
+const patchNotesMirrorLimit = 1024
+
+var patchNotesAttemptTimeout = 4 * time.Second
+
+type patchNotesMirrorPreference struct {
+	PreferredMirror string `json:"preferredMirror"`
+}
 
 var errPatchNotesOfficialUnchecked = errors.New("official patch notes not checked")
 
@@ -77,16 +85,18 @@ type patchNoteFeed struct {
 	Versions []patchNoteDocument `json:"versions"`
 }
 type patchNotesCache struct {
-	mu                sync.Mutex
-	documents         []patchNoteDocument
-	started           bool
-	fetching          bool
-	checkedAt         time.Time
-	failed            bool
-	attemptedAt       time.Time
-	successfulAt      time.Time
-	officialCheckedAt time.Time
-	fallback          bool
+	mu                 sync.Mutex
+	documents          []patchNoteDocument
+	started            bool
+	fetching           bool
+	checkedAt          time.Time
+	failed             bool
+	attemptedAt        time.Time
+	successfulAt       time.Time
+	officialCheckedAt  time.Time
+	fallback           bool
+	preferredMirror    string
+	hasPreferredMirror bool
 }
 
 func validPatchSource(value string) bool {
@@ -229,6 +239,79 @@ func mergePatchNotes(bundled, remote []patchNoteDocument) []patchNoteDocument {
 	}
 	return out
 }
+func loadPatchNotesMirrorPreference(storage *localStore) (string, bool) {
+	if storage == nil {
+		return "", false
+	}
+	file, err := os.Open(filepath.Join(storage.root, patchNotesMirrorFile))
+	if err != nil {
+		return "", false
+	}
+	raw, err := readLimited(file, patchNotesMirrorLimit)
+	file.Close()
+	if err != nil {
+		return "", false
+	}
+	var pref patchNotesMirrorPreference
+	if err := json.Unmarshal(raw, &pref); err != nil {
+		return "", false
+	}
+	if !updateSourcePresent(updateMirrors, pref.PreferredMirror) {
+		return "", false
+	}
+	return pref.PreferredMirror, true
+}
+
+func patchNotesMirrorOrder(preferred string, hasPreferred bool) []int {
+	order := make([]int, 0, len(updateMirrors))
+	preferredIndex := -1
+	if hasPreferred {
+		for index, prefix := range updateMirrors {
+			if prefix == preferred {
+				preferredIndex = index
+				order = append(order, index)
+				break
+			}
+		}
+	}
+	for index := range updateMirrors {
+		if index != preferredIndex {
+			order = append(order, index)
+		}
+	}
+	return order
+}
+
+func (a *app) writePatchNotesStoreFile(name string, raw []byte) error {
+	if a.storage == nil {
+		return nil
+	}
+	return writeLocalStoreFile(a.storage, name, raw)
+}
+
+func (a *app) rememberPatchNotesMirror(prefix string) {
+	if !updateSourcePresent(updateMirrors, prefix) {
+		return
+	}
+	c := a.patchNotesState()
+	c.mu.Lock()
+	if c.hasPreferredMirror && c.preferredMirror == prefix {
+		c.mu.Unlock()
+		return
+	}
+	c.preferredMirror = prefix
+	c.hasPreferredMirror = true
+	c.mu.Unlock()
+	raw, err := json.Marshal(patchNotesMirrorPreference{PreferredMirror: prefix})
+	if err != nil {
+		a.recordDiagnostic(map[string]any{"event": "patch_notes_mirror_preference_failed", "error_kind": diagnosticErrorKind(err)})
+		return
+	}
+	if err := a.writePatchNotesStoreFile(patchNotesMirrorFile, raw); err != nil {
+		a.recordDiagnostic(map[string]any{"event": "patch_notes_mirror_preference_failed", "error_kind": diagnosticErrorKind(err)})
+	}
+}
+
 func (a *app) patchNotesState() *patchNotesCache {
 	a.patchNotesOnce.Do(func() {
 		documents, _ := decodePatchNotes(bundledPatchNotes)
@@ -243,7 +326,12 @@ func (a *app) patchNotesState() *patchNotesCache {
 				}
 			}
 		}
-		a.patchNotes = &patchNotesCache{documents: documents}
+		preferred, hasPreferred := loadPatchNotesMirrorPreference(a.storage)
+		a.patchNotes = &patchNotesCache{
+			documents:          documents,
+			preferredMirror:    preferred,
+			hasPreferredMirror: hasPreferred,
+		}
 	})
 	return a.patchNotes
 }
@@ -266,9 +354,15 @@ func fetchOutcome(ctx context.Context, status int, err error) string {
 	return "ok"
 }
 func fetchPatchNotesDocument(ctx context.Context, client *http.Client, report ...func(int, string, string, time.Duration)) ([]byte, []patchNoteDocument, error) {
-	for index, prefix := range updateMirrors {
+	raw, documents, _, err := fetchPatchNotesDocumentWithPreferred(ctx, client, "", false, report...)
+	return raw, documents, err
+}
+
+func fetchPatchNotesDocumentWithPreferred(ctx context.Context, client *http.Client, preferred string, hasPreferred bool, report ...func(int, string, string, time.Duration)) ([]byte, []patchNoteDocument, string, error) {
+	for _, index := range patchNotesMirrorOrder(preferred, hasPreferred) {
+		prefix := updateMirrors[index]
 		started := time.Now()
-		attemptCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+		attemptCtx, cancel := context.WithTimeout(ctx, patchNotesAttemptTimeout)
 		req, err := http.NewRequestWithContext(attemptCtx, http.MethodGet, prefix+announcementBranchURL+"patch-notes.json", nil)
 		status := 0
 		var raw []byte
@@ -295,13 +389,13 @@ func fetchPatchNotesDocument(ctx context.Context, client *http.Client, report ..
 		}
 		cancel()
 		if outcome == "ok" && len(documents) > 0 {
-			return raw, documents, nil
+			return raw, documents, prefix, nil
 		}
 		if ctx.Err() != nil {
 			break
 		}
 	}
-	return nil, nil, errors.New("patch notes fetch failed")
+	return nil, nil, "", errors.New("patch notes fetch failed")
 }
 func (a *app) startPatchNotes(ctx context.Context) {
 	cache := a.patchNotesState()
@@ -374,6 +468,7 @@ func (a *app) refreshPatchNotesWithClient(ctx context.Context, client *http.Clie
 	if len(c.documents) > 0 {
 		version = c.documents[0].Version
 	}
+	preferredMirror, hasPreferredMirror := c.preferredMirror, c.hasPreferredMirror
 	c.mu.Unlock()
 	report := func(source string, index int, outcome, latest string, duration time.Duration) {
 		a.recordDiagnostic(map[string]any{"event": "patch_notes_refresh", "trigger": trigger, "source": source, "mirror_index": index, "outcome": outcome, "latest_version": latest, "duration_ms": duration.Milliseconds()})
@@ -394,7 +489,8 @@ func (a *app) refreshPatchNotesWithClient(ctx context.Context, client *http.Clie
 	}
 	report("official", 0, fetchOutcome(ctx, int(status.Load()), err), latest, time.Since(started))
 	if err != nil || len(remote) == 0 {
-		_, remote, err = fetchPatchNotesDocument(ctx, client, func(index int, outcome, latest string, duration time.Duration) {
+		var usedMirror string
+		_, remote, usedMirror, err = fetchPatchNotesDocumentWithPreferred(ctx, client, preferredMirror, hasPreferredMirror, func(index int, outcome, latest string, duration time.Duration) {
 			report("notices", index, outcome, latest, duration)
 		})
 		if err != nil {
@@ -403,6 +499,7 @@ func (a *app) refreshPatchNotesWithClient(ctx context.Context, client *http.Clie
 			}
 			return err
 		}
+		a.rememberPatchNotesMirror(usedMirror)
 	}
 	if len(remote) == 0 {
 		return nil
@@ -414,10 +511,8 @@ func (a *app) refreshPatchNotesWithClient(ctx context.Context, client *http.Clie
 	if encodeErr != nil {
 		return encodeErr
 	}
-	if a.storage != nil {
-		if err := writeLocalStoreFile(a.storage, "patch-notes.json", raw); err != nil {
-			return err
-		}
+	if err := a.writePatchNotesStoreFile("patch-notes.json", raw); err != nil {
+		return err
 	}
 	if officialErr != nil {
 		return errors.Join(errPatchNotesOfficialUnchecked, officialErr)
