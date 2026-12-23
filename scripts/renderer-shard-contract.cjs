@@ -8,6 +8,11 @@ function approvedWorkflow(baseline) {
   const race_test_step = expected.jobs['quality-go'].steps.find(step => step.name === 'Test with race detector');
   assert.equal(race_test_step?.run, 'node scripts/r276-offline.cjs -- go test -count=1 -race ./...', 'approved baseline must retain the race detector test step');
   race_test_step.run = 'node scripts/r276-offline.cjs -- go test -count=1 -race -timeout 20m ./...';
+  // R335: Windows 流水线补跑计时助手测试（命名管道等代码只在 Windows 编译），只新增一步，不改原有步骤
+  const windowsSteps = expected.jobs['windows-tests'].steps;
+  const installerSuite = windowsSteps.findIndex(step => step.name === 'Test full Windows installer suite');
+  assert(installerSuite >= 0, 'approved baseline must retain the Windows installer suite');
+  windowsSteps.splice(installerSuite, 0, {name: 'Test Windows spell input helper', if: '${{ !cancelled() }}', run: 'go test ./spellinput/... -count=1 -v'});
   job.permissions = {contents:'read', actions:'read'};
   job.strategy = {'fail-fast': false, matrix: {shard: [1, 2]}};
   const once = '${{ !cancelled() && matrix.shard == 1 }}';
