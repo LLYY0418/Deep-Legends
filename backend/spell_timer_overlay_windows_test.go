@@ -3,6 +3,8 @@
 package main
 
 import (
+	"bytes"
+	"fmt"
 	"image"
 	"runtime"
 	"testing"
@@ -92,5 +94,70 @@ func TestSpellTimerWindowsOverlayHandleLeak(t *testing.T) {
 	}
 	if afterUser > baseUser {
 		t.Fatalf("USER handles leaked: before=%d after=%d", baseUser, afterUser)
+	}
+}
+
+func TestSpellTimerWindowsRasterizerCacheAndClose(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	// 预热一次静态 GDI 初始化
+	warm := newNativeSpellTimerTextRasterizer().(*windowsSpellTimerTextRasterizer)
+	_, _, _ = warm.Rasterize("08:40", spellTimerTextStyle{SizePx: 18, Bold: true, Monospace: true})
+	warm.Close()
+
+	baseGDI, baseUser := settledProcessGUIHandles(0, 0)
+
+	rast := newNativeSpellTimerTextRasterizer().(*windowsSpellTimerTextRasterizer)
+	style := spellTimerTextStyle{SizePx: 18, Bold: true, Monospace: true}
+
+	tCold := time.Now()
+	a1, w1, h1 := rast.Rasterize("08:40", style)
+	coldDur := time.Since(tCold)
+	if len(a1) == 0 || w1 <= 0 || h1 <= 0 {
+		t.Fatalf("expected non-empty rasterized alpha: w=%d h=%d len=%d", w1, h1, len(a1))
+	}
+
+	tWarm := time.Now()
+	a2, w2, h2 := rast.Rasterize("08:40", style)
+	warmDur := time.Since(tWarm)
+	if w1 != w2 || h1 != h2 || !bytes.Equal(a1, a2) {
+		t.Fatalf("cached rasterize mismatch: (%d,%d) vs (%d,%d)", w1, h1, w2, h2)
+	}
+	mw, mh := rast.Measure("08:40", style)
+	if mw != w1 || mh != h1 {
+		t.Fatalf("measure mismatch after rasterize: (%d,%d) vs (%d,%d)", mw, mh, w1, h1)
+	}
+	t.Logf("GDI Rasterize 冷=%s 热=%s", coldDur, warmDur)
+
+	// 验证字体与光栅缓存有界淘汰不越界且不泄漏句柄
+	for i := 0; i < spellTimerGDIMaxFontCache+4; i++ {
+		st := spellTimerTextStyle{SizePx: 10 + i, Bold: i%2 == 0, Monospace: false}
+		_, _, _ = rast.Rasterize(fmt.Sprintf("T%d", i), st)
+	}
+	rast.mu.Lock()
+	fontCount := len(rast.fonts)
+	rasterCount := len(rast.rasterCache)
+	rast.mu.Unlock()
+	if fontCount > spellTimerGDIMaxFontCache {
+		t.Fatalf("font cache exceeded bound: %d > %d", fontCount, spellTimerGDIMaxFontCache)
+	}
+	if rasterCount > spellTimerGDIMaxRasterCache {
+		t.Fatalf("raster cache exceeded bound: %d > %d", rasterCount, spellTimerGDIMaxRasterCache)
+	}
+
+	// 幂等 Close 且 Close 后调用不再分配 GDI 句柄
+	rast.Close()
+	rast.Close()
+	if a, w, h := rast.Rasterize("08:40", style); a != nil || w != 0 || h != 0 {
+		t.Fatalf("closed rasterizer should return empty result")
+	}
+
+	afterGDI, afterUser := settledProcessGUIHandles(baseGDI, baseUser)
+	if afterGDI > baseGDI {
+		t.Fatalf("GDI handles leaked after rasterizer Close: before=%d after=%d", baseGDI, afterGDI)
+	}
+	if afterUser > baseUser {
+		t.Fatalf("USER handles leaked after rasterizer Close: before=%d after=%d", baseUser, afterUser)
 	}
 }

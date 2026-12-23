@@ -7170,12 +7170,19 @@
       current._livePanelMarkup = next.innerHTML;
       let stats = { imagesRecreated: 0, rowsReplaced: 0 };
       if (key === "insight" && patchLiveRosterPanel(current, next, stats)) {
+      } else if (key === "runes" && globalThis.deepLegendsSpecialistRunes?.patch_specialist_games_panel?.(current, next, preserveLiveImages, stampLiveRows, stats)) {
       } else {
         stampLiveRows(next);
         const oldRows = new Map([...current.querySelectorAll(".specialist-game-row[data-rune-choice]")].map(row => [row.dataset.runeChoice, row]));
         for (const row of next.querySelectorAll(".specialist-game-row[data-rune-choice]")) {
           const old = oldRows.get(row.dataset.runeChoice);
           if (old && (old._liveMarkup || old.outerHTML) === row.outerHTML) row.replaceWith(old);
+        }
+        // 非原位替换路径也按稳定键复用骨架行，尽量避免动画重置。
+        const oldSkeletons = new Map([...current.querySelectorAll(".specialist-player-skeleton-row[data-skeleton-row-key]")].map(row => [row.dataset.skeletonRowKey, row]));
+        for (const row of next.querySelectorAll(".specialist-player-skeleton-row[data-skeleton-row-key]")) {
+          const old = oldSkeletons.get(row.dataset.skeletonRowKey);
+          if (old) row.replaceWith(old);
         }
         preserveLiveImages(current, next, stats);
         current.replaceChildren(...next.childNodes);
@@ -8051,7 +8058,7 @@
       : section.items.length
       ? `<div class="rune-choice-list" role="radiogroup" aria-label="${escapeHTML(section.title)}符文">${section.items.map((config, index) => renderRuneChoice({ ...config, sourceKey: section.key, key: config.key || (section.key === "opgg" && index === 0 ? "opgg" : `${section.key}-${index}`) })).join("")}</div>`
       : specialistWaitingQuota
-      ? (globalThis.deepLegendsSpecialistRunes?.skeletonMarkup?.("正在等待绝活哥符文") || "")
+      ? (globalThis.deepLegendsSpecialistRunes?.skeletonMarkup?.("正在等待绝活哥符文", 2, `${specialistTarget?.key || "specialist"}:wait`) || "")
 	  : `<div class="recommendation-empty"><strong>${emptyTitle}</strong>${specialistKeyUnavailable || specialistRetryable ? "" : `<p>${section.loading ? "正在核对专家榜玩家最近对局中的完整符文，通常需要 5-15 秒。" : specialistNoPositionSample ? unavailableReason.specialist : unavailableReason[section.key] || "OPGG 返回完整主系、副系与属性碎片后即可选择。"}</p>`}${specialistKeyUnavailable ? '<button class="text-button" type="button" data-open-riot-settings>去设置</button>' : specialistRetryable ? `<button class="text-button" type="button" data-retry-specialist-runes${section.loading ? ' disabled aria-busy="true"' : ""}>重试</button>` : ""}</div>`;
     const opggSpells = section.key === "opgg" && section.items.length ? renderRuneSpellPair(recommendedRuneSpellIDs(state.live, { sourceLabel: "OPGG" })) : "";
     return `<section class="rune-source-section">${opggSpells}${content}</section>`;
@@ -8134,8 +8141,10 @@
       const cornerSpells = renderRuneSpellIcons(config);
 	      return `<div class="specialist-game-row ${tone}${selected ? " is-selected" : ""}" role="radio" aria-checked="${selected}" tabindex="0" data-rune-choice="${escapeHTML(choiceKey)}"><div class="specialist-game-head"><span class="specialist-game-choice"><span class="radio-mark" aria-hidden="true"></span>${championIcon}<span class="specialist-game-title"><strong>${escapeHTML(title)}</strong><span class="specialist-game-meta">${position ? `<span class="rune-position-tag">${escapeHTML(position)}</span>` : ""}${config.eventLabel ? `<span class="pro-event-label">${escapeHTML(config.eventLabel)}</span>` : ""}${config.winKnown === false ? '<span data-tooltip="该局胜负未获官方确认">胜负未确认</span>' : ""}</span></span></span><span class="specialist-opponent is-${tone.slice(3)}"><span class="specialist-result-dot" aria-hidden="true"></span>${config.opponentChampionId ? iconFigure("champion", config.opponentChampionId, opponentName, "small") : ""}<span class="specialist-opponent-copy"><b>${escapeHTML(opponentName)}</b><small>${escapeHTML(opponentPlayer)}</small></span>${opponentRank}</span></div><div class="specialist-game-content"><div class="specialist-game-runes${hasSkills ? " has-skills" : ""}">${renderUnifiedRuneBoard(config, cornerSpells)}${items}${config.selectedComplete === false ? '<p class="pro-rune-status">属性碎片：上游未提供完整槽位；这套数据尚不完整，暂时不能应用。</p>' : ""}</div></div></div>`;
     }).join("");
-    const emptyPanel = (!rows && source === "specialist" && mod?.emptyPanel?.(activePlayer, meta)) || '<p class="section-empty">暂无最近对局符文数据</p>';
-    return `<div class="specialist-player-tabs" role="tablist" aria-label="${source === "pro" ? "职业选手" : "绝活哥玩家"}">${tabs}</div><div class="specialist-player-games" role="radiogroup" aria-label="${source === "pro" ? "职业比赛符文" : "绝活哥最近对局符文"}">${rows || emptyPanel}</div>`;
+    const skeleton_scope = `${tabKey || "specialist"}:${activePlayer ? `p${activePlayer.index}` : activeKey || "0"}`;
+    const emptyPanel = (!rows && source === "specialist" && mod?.emptyPanel?.(activePlayer, meta, skeleton_scope)) || '<p class="section-empty">暂无最近对局符文数据</p>';
+    const trailing_skeleton = rows && source === "specialist" ? (mod?.trailingSkeleton?.(activePlayer, meta, skeleton_scope) || "") : "";
+    return `<div class="specialist-player-tabs" role="tablist" aria-label="${source === "pro" ? "职业选手" : "绝活哥玩家"}">${tabs}</div><div class="specialist-player-games" role="radiogroup" aria-label="${source === "pro" ? "职业比赛符文" : "绝活哥最近对局符文"}">${rows ? `${rows}${trailing_skeleton}` : emptyPanel}</div>`;
   }
 
   function renderRuneSpellIcons(config) {
