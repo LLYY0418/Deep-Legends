@@ -7,8 +7,10 @@ import (
 )
 
 const (
-	// 同一技能 10 秒内重复点击视为误触忽略；超过 10 秒视为重新计时。
-	spellTimerRepeatIgnoreWindow = 10.0
+	// 同一技能 0.3 秒内重复点击视为手抖双击忽略；超过 0.3 秒一律重新计时。
+	spellTimerRepeatIgnoreWindow = 0.3
+	// 距上一次点击不足 10 秒的重复点击视为修正，不触发新的星界洞悉推断并保留撤回链。
+	spellTimerCorrectionWindow = 10.0
 	// 通过对局内两次点击间隔推断出星界洞悉时的来源标识。
 	spellTimerCosmicSourceInferred = "inferred"
 )
@@ -80,8 +82,9 @@ type spellTimerRecord struct {
 }
 
 type spellTimerEnemyState struct {
-	info    spellTimerTrackedEnemy
-	records map[string]*spellTimerRecord
+	info       spellTimerTrackedEnemy
+	records    map[string]*spellTimerRecord
+	lastTabQPC map[string]int64 // 按技能归并键记录最近一次操作（左键或右键）所属的 Tab 按下标识
 }
 
 type spellTimerTracker struct {
@@ -100,8 +103,9 @@ func newSpellTimerTracker(enemies []spellTimerTrackedEnemy) *spellTimerTracker {
 	}
 	for _, e := range enemies {
 		t.enemies[e.ID] = &spellTimerEnemyState{
-			info:    cloneSpellTimerEnemy(e),
-			records: make(map[string]*spellTimerRecord),
+			info:       cloneSpellTimerEnemy(e),
+			records:    make(map[string]*spellTimerRecord),
+			lastTabQPC: make(map[string]int64),
 		}
 	}
 	return t
@@ -177,8 +181,9 @@ func (t *spellTimerTracker) UpdateEnemy(now float64, e spellTimerTrackedEnemy) {
 	st, ok := t.enemies[e.ID]
 	if !ok {
 		t.enemies[e.ID] = &spellTimerEnemyState{
-			info:    cloneSpellTimerEnemy(e),
-			records: make(map[string]*spellTimerRecord),
+			info:       cloneSpellTimerEnemy(e),
+			records:    make(map[string]*spellTimerRecord),
+			lastTabQPC: make(map[string]int64),
 		}
 		return
 	}
@@ -222,8 +227,9 @@ func (t *spellTimerTracker) SetCosmic(enemyID int, c spellTimerCosmic, source st
 	}
 }
 
-// Record 记录敌人某技能被点击使用；10 秒内重复忽略，超过 10 秒重新计时并尝试推断星界洞悉。
-func (t *spellTimerTracker) Record(enemyID int, rawSpell string, tTab, tClick float64) spellTimerClickOutcome {
+// Record 记录敌人某技能被点击使用：0.3 秒内双击防抖忽略，超过 0.3 秒立即重新计时；
+// 同一次按住 Tab 期间同一敌人同一技能已有操作时改用点击时刻；距上次不足 10 秒视为修正，不触发新推断并保留撤回链。
+func (t *spellTimerTracker) Record(enemyID int, rawSpell string, tTab, tClick float64, tabQPC int64) spellTimerClickOutcome {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
@@ -236,11 +242,21 @@ func (t *spellTimerTracker) Record(enemyID int, rawSpell string, tTab, tClick fl
 		return spellTimerOutcomeUnsupported
 	}
 
+	// 同一次按住 Tab 期间，同一敌人的同一技能已有过左键或右键操作，再次左键一律用点击时刻。
 	at := spellTimerCastTime(tTab, tClick)
+	if tabQPC != 0 && st.lastTabQPC[key] == tabQPC {
+		at = tClick
+	}
+
 	prev, hasPrev := st.records[key]
+	isCorrection := false
 	if hasPrev {
-		if diff := tClick - prev.clickAt; diff >= 0 && diff <= spellTimerRepeatIgnoreWindow {
+		diff := tClick - prev.clickAt
+		if diff >= 0 && diff <= spellTimerRepeatIgnoreWindow {
 			return spellTimerOutcomeRepeatIgnored
+		}
+		if diff >= 0 && diff < spellTimerCorrectionWindow {
+			isCorrection = true
 		}
 	}
 
@@ -248,7 +264,12 @@ func (t *spellTimerTracker) Record(enemyID int, rawSpell string, tTab, tClick fl
 	var prevCosmic spellTimerCosmic
 	var prevSource string
 
-	if hasPrev && st.info.Cosmic == spellTimerCosmicUnknown && !st.info.Unsealed {
+	if isCorrection {
+		// 修正点击继承上一条记录的推断撤回链，不触发新的星界洞悉推断。
+		inferred = prev.inferredCosmic
+		prevCosmic = prev.prevCosmic
+		prevSource = prev.prevCosmicSource
+	} else if hasPrev && st.info.Cosmic == spellTimerCosmicUnknown && !st.info.Unsealed {
 		bootsNow := math.Max(prev.maxBoots, spellTimerBoots(st.info.Items))
 		if confirmsSpellTimerCosmic(prev.cast, prev.ready, at, bootsNow) {
 			inferred = true
@@ -285,6 +306,9 @@ func (t *spellTimerTracker) Record(enemyID int, rawSpell string, tTab, tClick fl
 		prevCosmic:       prevCosmic,
 		prevCosmicSource: prevSource,
 	}
+	if tabQPC != 0 {
+		st.lastTabQPC[key] = tabQPC
+	}
 
 	if hasPrev {
 		return spellTimerOutcomeRestarted
@@ -293,7 +317,8 @@ func (t *spellTimerTracker) Record(enemyID int, rawSpell string, tTab, tClick fl
 }
 
 // Cancel 取消敌人某技能的计时记录；若该次点击曾触发星界洞悉推断，则一并撤回并重算其他技能。
-func (t *spellTimerTracker) Cancel(enemyID int, rawSpell string) spellTimerClickOutcome {
+// 取消不清除本次 Tab 操作标识，并记录当前 TabQPC，确保同一次 Tab 内再左键使用点击时刻。
+func (t *spellTimerTracker) Cancel(enemyID int, rawSpell string, tabQPC int64) spellTimerClickOutcome {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
@@ -311,6 +336,9 @@ func (t *spellTimerTracker) Cancel(enemyID int, rawSpell string) spellTimerClick
 	}
 
 	delete(st.records, key)
+	if tabQPC != 0 {
+		st.lastTabQPC[key] = tabQPC
+	}
 
 	if rec.inferredCosmic && st.info.CosmicSource == spellTimerCosmicSourceInferred {
 		st.info.Cosmic = rec.prevCosmic

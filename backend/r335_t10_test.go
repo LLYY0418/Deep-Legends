@@ -180,7 +180,7 @@ func TestR335T10RetryAfterMaxRestartsPreservesTracker(t *testing.T) {
 	mgr.mu.Lock()
 	oldSess := mgr.active
 	mgr.mu.Unlock()
-	if out := oldSess.tracker.Record(0, "SummonerFlash", 200, 200.5); out != spellTimerOutcomeRecorded {
+	if out := oldSess.tracker.Record(0, "SummonerFlash", 200, 200.5, 1000); out != spellTimerOutcomeRecorded {
 		t.Fatalf("record flash on old session = %q", out)
 	}
 	oldSnap := oldSess.tracker.Snapshot(210)
@@ -585,7 +585,7 @@ func TestR335T10BootsMidCooldownUnchangedAndNoFalseCosmic(t *testing.T) {
 	})
 
 	// t=100 无鞋放闪现：Earliest=100+300/1.18, Latest=400
-	tr.Record(0, "SummonerFlash", 100, 100.5)
+	tr.Record(0, "SummonerFlash", 100, 100.5, 1000)
 	before := tr.Snapshot(150)[0].Spells[0]
 	wantEarliest := 100 + 300/1.18
 	wantLatest := 400.0
@@ -611,7 +611,7 @@ func TestR335T10BootsMidCooldownUnchangedAndNoFalseCosmic(t *testing.T) {
 
 	// t=360 再次用闪现（gap=260）：因为期间出现过 3171（+20，300/1.2=250），不能误认成星界洞悉；
 	// 且这次新放的闪现必须按当前 3171 急速（+20）计算。
-	if out := tr.Record(0, "SummonerFlash", 360, 360.5); out != spellTimerOutcomeRestarted {
+	if out := tr.Record(0, "SummonerFlash", 360, 360.5, 2000); out != spellTimerOutcomeRestarted {
 		t.Fatalf("second flash = %q", out)
 	}
 	snap2 := tr.Snapshot(365)[0]

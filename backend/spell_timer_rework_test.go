@@ -749,7 +749,7 @@ func TestSpellTimerReworkConcurrentHideShowEndsHidden(t *testing.T) {
 	tracker := newSpellTimerTracker([]spellTimerTrackedEnemy{
 		{ID: 0, Champion: "Lux", Level: 9, Spells: [2]string{"SummonerFlash", "SummonerDot"}},
 	})
-	tracker.Record(0, "SummonerFlash", 100, 100)
+	tracker.Record(0, "SummonerFlash", 100, 100, 1000)
 
 	s := &spellTimerSession{
 		deps:           spellTimerRuntimeDeps{QPC: func() (int64, int64) { return 10_000_000, 1_000_000 }},
@@ -836,7 +836,7 @@ func TestSpellTimerReworkColdCatalogCosmicLookupAndNoLeak(t *testing.T) {
 	s.resolveInitialCosmic([]spellTimerLivePlayer{
 		{ChampionKey: "Lux", PrimaryRuneTree: 8200, SecondaryTree: 8300},
 	})
-	tracker.Record(0, "SummonerFlash", 100, 100)
+	tracker.Record(0, "SummonerFlash", 100, 100, 1000)
 	views := tracker.Snapshot(100)
 	mu.Lock()
 	gotRefs := append([]string(nil), seenRefs...)
