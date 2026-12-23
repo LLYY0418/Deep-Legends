@@ -9,22 +9,39 @@ import (
 )
 
 type gameplayFlowState struct {
-	pollClient  *LCUClient
-	pollChanges chan struct{}
-	mu          sync.Mutex
-	client      *LCUClient
-	phase       string
-	ended       bool
-	ctx         context.Context
-	cancel      context.CancelFunc
+	pollClient         *LCUClient
+	pollChanges        chan struct{}
+	mu                 sync.Mutex
+	client             *LCUClient
+	phase              string
+	ended              bool
+	ctx                context.Context
+	cancel             context.CancelFunc
+	spellTimerPhaseSeq uint64
+}
+
+// currentSpellTimerPhaseSeq 返回当前已收到的计时阶段通知代次，用于识别首次读取期间是否已有新阶段事件到达。
+func (a *app) currentSpellTimerPhaseSeq() uint64 {
+	a.gameplayFlow.mu.Lock()
+	seq := a.gameplayFlow.spellTimerPhaseSeq
+	a.gameplayFlow.mu.Unlock()
+	return seq
 }
 
 func (a *app) primeGameplayState(ctx context.Context, client *LCUClient) {
+	a.primeGameplayStateWithSeq(ctx, client, a.currentSpellTimerPhaseSeq())
+}
+
+// primeGameplayStateWithSeq 在连接就绪后首次读取当前对局阶段，并在仍为当前连接且期间未收到阶段事件时通知计时功能。
+func (a *app) primeGameplayStateWithSeq(ctx context.Context, client *LCUClient, eventSeqBefore uint64) {
 	probeCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	var phase string
 	if client.RequestJSON(probeCtx, http.MethodGet, "/lol-gameflow/v1/gameflow-phase", nil, &phase) == nil {
 		a.observeGameplayPhase(ctx, client, phase)
+		if strings.TrimSpace(phase) != "" && client != nil && a.currentSpellTimerClient() == client {
+			a.notifySpellTimerPhaseIfUnchanged(client, phase, eventSeqBefore)
+		}
 	}
 }
 
