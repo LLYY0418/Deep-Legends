@@ -809,8 +809,20 @@ func (c *OverlappedPipeConn) Close() error {
 
 	if h != windows.InvalidHandle && h != 0 {
 		// 先取消在途异步 I/O，等所有 Read/Write 的 GetOverlappedResult 返回后再关闭句柄。
-		_, _, _ = procCancelIoEx.Call(uintptr(h), 0)
-		c.ioWG.Wait()
+		// Read/Write 可能刚取到句柄、还没发起 I/O，单次取消会漏掉它，所以要反复取消直到全部返回。
+		idle := make(chan struct{})
+		go func() {
+			c.ioWG.Wait()
+			close(idle)
+		}()
+		for waiting := true; waiting; {
+			_, _, _ = procCancelIoEx.Call(uintptr(h), 0)
+			select {
+			case <-idle:
+				waiting = false
+			case <-time.After(5 * time.Millisecond):
+			}
+		}
 		return windows.CloseHandle(h)
 	}
 	return nil

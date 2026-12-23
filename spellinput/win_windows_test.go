@@ -5,6 +5,7 @@ package spellinput
 import (
 	"bufio"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -62,6 +63,61 @@ func TestWindowsNamedPipeRoundTripAndPIDCheck(t *testing.T) {
 	}
 	if cerr := <-client_err_ch; cerr != nil {
 		t.Fatalf("client error: %v", cerr)
+	}
+}
+
+// 关闭要能取消在途的读取并及时返回，包括读取刚拿到句柄、还没发起 I/O 的时刻。
+func TestWindowsNamedPipeCloseCancelsConcurrentRead(t *testing.T) {
+	for i := 0; i < 20; i++ {
+		pipe_name, err := GeneratePipeName()
+		if err != nil {
+			t.Fatalf("GeneratePipeName: %v", err)
+		}
+		server_h, err := CreateNamedPipeServer(pipe_name)
+		if err != nil {
+			t.Fatalf("CreateNamedPipeServer: %v", err)
+		}
+		client_ch := make(chan *OverlappedPipeConn, 1)
+		go func() {
+			ch, cerr := ConnectNamedPipeClient(pipe_name)
+			if cerr != nil {
+				client_ch <- nil
+				return
+			}
+			client_ch <- NewOverlappedPipeConn(ch)
+		}()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		err = WaitNamedPipeConnected(ctx, server_h, 3*time.Second)
+		cancel()
+		sconn := NewOverlappedPipeConn(server_h)
+		cconn := <-client_ch
+		if err != nil || cconn == nil {
+			t.Fatalf("连接失败: %v", err)
+		}
+
+		read_done := make(chan error, 1)
+		go func() {
+			_, rerr := sconn.Read(make([]byte, 64))
+			read_done <- rerr
+		}()
+		// 一半轮次立即关闭，一半等读取挂起后再关闭。
+		if i%2 == 1 {
+			time.Sleep(10 * time.Millisecond)
+		}
+		close_done := make(chan struct{})
+		go func() {
+			_ = sconn.Close()
+			close(close_done)
+		}()
+		select {
+		case <-close_done:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("第 %d 轮 Close 没有返回", i)
+		}
+		if rerr := <-read_done; !errors.Is(rerr, os.ErrClosed) {
+			t.Fatalf("第 %d 轮读取应以已关闭结束: %v", i, rerr)
+		}
+		_ = cconn.Close()
 	}
 }
 
