@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -412,7 +413,9 @@ func TestR327ClearItemSetsClientUnavailableErrors(t *testing.T) {
 		fake.itemSetStatus = http.StatusInternalServerError
 		fake.mu.Unlock()
 		storeDir := t.TempDir()
-		a := r327NewApp(t, fake.client(), storeDir, Summoner{SummonerID: 331, AccountID: 7005})
+		// 编号要足够长：日志里有随机的 run_id 和时间戳，短数字会碰巧出现而被误判为泄露。
+		const summonerID = 903310472915
+		a := r327NewApp(t, fake.client(), storeDir, Summoner{SummonerID: summonerID, AccountID: 7005})
 
 		resolvedRecDir, err := filepath.EvalSymlinks(recDir)
 		if err != nil {
@@ -432,7 +435,7 @@ func TestR327ClearItemSetsClientUnavailableErrors(t *testing.T) {
 		if rec.Code != http.StatusBadGateway {
 			t.Fatalf("status=%d body=%s, want 502", rec.Code, rec.Body.String())
 		}
-		if !strings.Contains(rec.Body.String(), "客户端出装方案读取失败") || strings.Contains(rec.Body.String(), "LCU GET") || strings.Contains(rec.Body.String(), "331") {
+		if !strings.Contains(rec.Body.String(), "客户端出装方案读取失败") || strings.Contains(rec.Body.String(), "LCU GET") || strings.Contains(rec.Body.String(), strconv.Itoa(summonerID)) {
 			t.Fatalf("LCU 500 响应应返回脱敏中文错误，实际 body=%q", rec.Body.String())
 		}
 		if r326Exists(orphan) {
@@ -451,7 +454,7 @@ func TestR327ClearItemSetsClientUnavailableErrors(t *testing.T) {
 				t.Fatalf("失败诊断日志缺少 %s: %s", want, logText)
 			}
 		}
-		for _, forbidden := range []string{"/lol-item-sets/", "331", installRoot} {
+		for _, forbidden := range []string{"/lol-item-sets/", strconv.Itoa(summonerID), installRoot} {
 			if strings.Contains(logText, forbidden) {
 				t.Fatalf("失败诊断日志泄露 %q: %s", forbidden, logText)
 			}
