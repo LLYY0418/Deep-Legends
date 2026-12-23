@@ -1288,14 +1288,14 @@ body.overview-share-document::-webkit-scrollbar { display: none; }
 .recommendation-empty.is-panel p { margin: 0; }
 
 
-.live-beacon { position: absolute; top: 50%; right: 9px; width: 9px; height: 9px; background: var(--primary); border-radius: 50%; box-shadow: 0 0 0 0 color-mix(in oklab,var(--primary) 55%,transparent); animation: beacon-breathe 1.8s ease-in-out infinite; pointer-events: none; transform: translateY(-50%); }
+.live-beacon { position: absolute; top: 50%; right: 9px; width: 9px; height: 9px; background: var(--primary); border-radius: 50%; pointer-events: none; transform: translateY(-50%); }
+.live-beacon::after { content: ""; position: absolute; inset: 0; border-radius: 50%; background: var(--primary); opacity: 0; animation: beacon-breathe 1.8s ease-in-out infinite; }
 :root[data-sidebar="collapsed"] #section-live { overflow: visible; }
 :root[data-sidebar="collapsed"] #section-live .live-beacon { right: 7px; }
-@keyframes beacon-breathe {
-  0%, 100% { opacity: .55; box-shadow: 0 0 0 0 color-mix(in oklab,var(--primary) 50%,transparent); }
-  50% { opacity: 1; box-shadow: 0 0 0 5px color-mix(in oklab,var(--primary) 18%,transparent); }
-}
-@media (prefers-reduced-motion: reduce) { .live-beacon { animation: none; } }
+@keyframes beacon-breathe { 0%, 100% { opacity: .5; transform: scale(1); } 50% { opacity: .18; transform: scale(2.11); } }
+@media (prefers-reduced-motion: reduce) { .live-beacon::after { animation: none; } }
+:root[data-in-game] .live-beacon::after,:root[data-in-game] .summoner-streak svg *,:root[data-in-game] .is-mk-4::before,:root[data-in-game] .is-mk-5::after{animation:none}
+:root[data-in-game] .live-beacon::after,:root[data-in-game] .is-mk-5::after{opacity:0}
 
 
 .match-replay.is-busy svg { opacity: .35; }
