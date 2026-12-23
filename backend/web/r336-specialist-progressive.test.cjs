@@ -604,3 +604,93 @@ test("R336 P4：DOM 按稳定键原位复用已有行与骨架节点，保留选
   assert.match(skel_block, /var\(--skeleton-base\)/, "应复用项目骨架底色变量兼容深浅主题");
   assert.match(skel_block, /var\(--skeleton-glint\)/, "应复用项目骨架高光变量兼容深浅主题");
 });
+
+test("R336 回归：ensureSpecialistRunes 独立抽取不依赖外层辅助函数，且不触发原生 title 正则", async () => {
+  const src = read("live-specialist-runes.js");
+  // 按旧测试方式单独抽取 ensureSpecialistRunes（作用域内无 rowIdentityOf / rowDataComplete）。
+  const start = src.indexOf("async function ensureSpecialistRunes(data)");
+  assert.ok(start >= 0);
+  let depth = 0, end = -1;
+  for (let i = src.indexOf("{", start); i < src.length; i += 1) {
+    if (src[i] === "{") depth += 1;
+    else if (src[i] === "}") {
+      depth -= 1;
+      if (depth === 0) { end = i + 1; break; }
+    }
+  }
+  const fn_src = src.slice(start, end);
+  assert.doesNotMatch(fn_src, /\stitle="|\.title\s*=/, "ensureSpecialistRunes 不得触发原生 title 属性正则");
+  const state = make_base_state(157, "mid");
+  state.specialistRunes.set("157:mid", [{ key: "specialist-preview-0", title: "AceOne#KR1", playedAt: 1700000300000, position: "mid" }]);
+  state.selectedRecommendation = "specialist-preview-0";
+  const ensure = new Function("deps", `with (deps) { ${fn_src} return ensureSpecialistRunes; }`)({
+    state,
+    specialistRequestTarget: (d) => ({ key: `${d.championId}:${d.position}`, championId: d.championId, position: d.position }),
+    recommendationQueueHasTopPlayers: () => true,
+    recordSpecialistRuneClientSkip: () => {},
+    liveRecommendationsFor: () => null,
+    noteChampSelectReady: () => {},
+    specialistRuneFlightActive: (k) => state.specialistRuneFlights.has(k),
+    specialistRuneTargetFlightActive: (t) => Boolean(t && state.specialistRuneFlights.has(t.key)),
+    specialistRuneFailure: () => null,
+    renderLive: () => {},
+    api: async () => ({
+      position: "mid",
+      players: [{ index: 0, playerName: "AceOne", tagLine: "KR1", region: "kr", state: "ready" }],
+      runes: [make_complete_row("spec-formal-0", 0, 1700000300000)],
+      pending: false,
+    }),
+    retainRuneStarterItems: () => {},
+    ensurePerks: () => {},
+    setTimerFn: undefined,
+    clearTimerFn: undefined,
+    docOverride: undefined,
+  });
+
+  await ensure(state.live);
+  assert.equal(state.specialistRunes.get("157:mid")?.[0]?.key, "spec-formal-0");
+  assert.equal(state.selectedRecommendation, "spec-formal-0");
+});
+
+test("R336 回归：patch_specialist_games_panel 仅用于绝活哥，职业选手页及外层状态变化走完整路径", () => {
+  const mod = load_specialist_module();
+  const make_pro_panel = (with_retry) => {
+    const section_children = [
+      make_mini_node("div", { class: "specialist-player-tabs", "aria-label": "职业选手" }, [
+        make_mini_node("button", { class: "specialist-player-tab pro-player-tab is-active" }),
+      ]),
+      make_mini_node("div", { class: "specialist-player-games", "aria-label": "职业比赛符文" }, [
+        make_mini_node("div", { class: "specialist-game-row is-win", "data-rune-choice": "pro-0" }),
+      ]),
+    ];
+    if (with_retry) section_children.push(make_mini_node("button", { class: "text-button", "data-retry-pro-runes": "" }));
+    return make_mini_node("div", { id: "recommendation-panel-runes" }, [
+      make_mini_node("div", { class: "rune-source-tabs" }, [
+        make_mini_node("button", { class: "rune-source-tab is-active", "data-rune-source": "pro" }),
+      ]),
+      make_mini_node("section", { class: "rune-source-section" }, section_children),
+    ]);
+  };
+
+  assert.equal(mod.patch_specialist_games_panel(make_pro_panel(false), make_pro_panel(true)), false, "职业选手页 offline 重试出现不得被局部补丁截获");
+
+  // 绝活哥外层状态（如 rune-source-section 内新增提示节点）变化时回退完整路径。
+  const make_spec_panel = (extra_outer) => {
+    const section_children = [
+      make_mini_node("div", { class: "specialist-player-tabs", "aria-label": "绝活哥玩家" }),
+      make_mini_node("div", { class: "specialist-player-games", "aria-label": "绝活哥最近对局符文" }, [
+        make_mini_node("div", { class: "specialist-game-row is-win is-selected", "data-rune-choice": "spec-0" }),
+      ]),
+    ];
+    if (extra_outer) section_children.unshift(make_mini_node("p", { class: "pro-rune-status" }));
+    return make_mini_node("div", { id: "recommendation-panel-runes" }, [
+      make_mini_node("div", { class: "rune-source-tabs" }, [
+        make_mini_node("button", { class: "rune-source-tab is-active", "data-rune-source": "specialist" }),
+      ]),
+      make_mini_node("section", { class: "rune-source-section" }, section_children),
+    ]);
+  };
+
+  assert.equal(mod.patch_specialist_games_panel(make_spec_panel(false), make_spec_panel(true)), false, "外层状态变化应走完整路径");
+  assert.equal(mod.patch_specialist_games_panel(make_spec_panel(false), make_spec_panel(false)), true, "绝活哥仅对局列表更新应走局部补丁");
+});

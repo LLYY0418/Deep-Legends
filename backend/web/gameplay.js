@@ -6781,7 +6781,7 @@
       try {
         if (!window.deepLegendsSpecialistRunes) await window.deepLegendsSections.load("live-specialist-runes");
         if (gameGeneration !== state.liveGameGeneration || keyGeneration !== state.riotKeyGeneration) return;
-        // 按需加载期间同局换英雄不会递增 liveGameGeneration，醒来后需核对当前仍是原英雄。
+        // 按需加载期间换英雄后跳过过时回调。
         const currentTarget = specialistRequestTarget(state.live);
         if (!currentTarget || Number(currentTarget.championId) !== Number(target.championId)) return;
         requestSpecialistRunes ||= window.deepLegendsSpecialistRunes.create({
@@ -6797,7 +6797,7 @@
     return requestSpecialistRunes(data, options);
   }
 
-  // T24：逐行补全、重试与页脚状态机位于按需模块 live-specialist-runes.js，此处保留薄转发以守住首屏体积。
+  // T24：逐行补全转发至按需模块 live-specialist-runes.js。
   function runeRowFill() {
     if (state._runeRowFill) return state._runeRowFill;
     const mod = globalThis.deepLegendsSpecialistRunes;
@@ -6849,7 +6849,7 @@
 	  return false;
 	}
 
-	// 同时检查当前目标 key 与推荐解析分路前的 autoKey，避免空窗期误显空态。
+	// 同时检查目标 key 与解析前 autoKey。
 	function specialistRuneTargetFlightActive(target, recommendation, now = Date.now()) {
 	  if (!target) return false;
 	  if (specialistRuneFlightActive(target.key, now)) return true;
@@ -6946,11 +6946,10 @@
     return `<div data-live-notice="squad">${data?.arenaMySquadNotice ? `<p class="arena-my-squad-notice">${escapeHTML(data.arenaMySquadNotice)}</p>` : ""}</div>${renderRecommendationArea(data)}`;
   }
 
-  // R129 P1：参与 markup 比较与增量替换的 HTML 只能由快照数据和用户选择决定，
-  // 不能包含 state.liveLoading；瞬时加载状态只更新工具栏的 data-live-status。
+  // R129：markup 仅依赖快照与选择，瞬时加载态只更新 data-live-status。
   function renderLive(source = "direct") {
     if (state.destroyed || (state.section && state.section !== "live")) return;
-    // R318 P1：对局页样式（共享卡片 + 对局页按需样式）未就绪时先画骨架，绝不渲染无样式的一帧。
+    // R318：样式未就绪时先渲染骨架。
     if (!state.liveCardStylesReady && globalThis.deepLegendsSections?.loadStyle) {
       state.liveCardStyleFlight ||= Promise.race([Promise.all(["shared-cards", "match-detail", "live-arena"].map((name) => globalThis.deepLegendsSections.loadStyle(name))), new Promise((resolve) => setTimeout(resolve, 60))]).then(() => { state.liveCardStylesReady = true; if (state.live) renderLive("live-card-styles"); });
       nodes.liveContent.innerHTML = `<div class="panel-loading" role="status" aria-live="polite"><div class="panel-loading-content"><span class="panel-spinner" aria-hidden="true"></span><strong>${state.liveCardStylesFailed ? "对局页样式加载失败" : "正在准备对局页"}</strong></div></div>${state.liveCardStylesFailed ? '<button class="text-button" type="button" data-live-card-style-retry>重试</button>' : ""}</div>`;
@@ -7178,12 +7177,7 @@
           const old = oldRows.get(row.dataset.runeChoice);
           if (old && (old._liveMarkup || old.outerHTML) === row.outerHTML) row.replaceWith(old);
         }
-        // 非原位替换路径也按稳定键复用骨架行，尽量避免动画重置。
-        const oldSkeletons = new Map([...current.querySelectorAll(".specialist-player-skeleton-row[data-skeleton-row-key]")].map(row => [row.dataset.skeletonRowKey, row]));
-        for (const row of next.querySelectorAll(".specialist-player-skeleton-row[data-skeleton-row-key]")) {
-          const old = oldSkeletons.get(row.dataset.skeletonRowKey);
-          if (old) row.replaceWith(old);
-        }
+        globalThis.deepLegendsSpecialistRunes?.reuse_skeleton_rows?.(current, next);
         preserveLiveImages(current, next, stats);
         current.replaceChildren(...next.childNodes);
       }
@@ -8341,8 +8335,7 @@
 	    ].filter(Boolean).join("");
     const itemSet = buildItemSetPayload(build, self, data);
 	    const canApply = itemSet.blocks.length > 0 && data?.phase === "ChampSelect";
-	// R116-B P0-3-2：这个 `capabilities.hasAugments ? "" : <footer>` 是有意设计，
-	// 海斗/斗魂的海克斯局不支持写入客户端装备方案。
+	// R116：海克斯局不支持写入客户端装备方案。
 	    const action = capabilities.hasAugments ? "" : `<footer class="recommendation-action item-set-action"><div><strong>游戏装备方案</strong><span>${itemSet.blocks.length ? `${itemSet.blocks.length} 个推荐分组` : "当前没有可应用的装备推荐"}</span></div><button class="button button-primary apply-item-set" type="button" data-apply-item-set ${canApply ? "" : "disabled"}>${data?.phase === "ChampSelect" ? "应用装备方案" : "仅英雄选择阶段可应用"}</button></footer>`;
     const chainStatus = String(build.itemChainStatus || "");
     const hasChainStatus = chainStatus === "ready" || chainStatus === "unavailable" || chainStatus === "pending";
@@ -8433,7 +8426,7 @@
     const summary = mainSkills.length >= 2 ? `<strong class="skill-priority-summary">主${mainSkills[0]}副${mainSkills[1]}</strong>` : "";
     const order = build.skillOrder || [];
     const orderGrid = order.length ? `<div class="skill-order" data-skill-count="${Math.max(1, order.length)}" aria-label="技能升级顺序">${order.map((key, index) => `<span class="is-${String(key).toLowerCase()}"><b>${escapeHTML(key)}</b><small>${index + 1}</small></span>`).join("")}</div>` : "";
-    // 选取率/胜率/场次与技能图标同一行，垂直居中对齐（而不是贴在标题那一行）。
+    // 统计数据与技能图标同行居中对齐。
     return `<div class="skill-priority-row"><div class="skill-priority">${priority}${summary}</div>${statsHTML}</div>${orderGrid}`;
   }
 
@@ -8481,8 +8474,7 @@
     return `<dl class="option-stats"><div class="is-pick"><dt>选取率</dt><dd>${rate(pickRate)}</dd></div><div class="is-win"><dt>胜率</dt><dd class="win-rate-value">${rate(winRate)}</dd></div><div class="is-games"><dt>场次</dt><dd>${compactNumber(games)}</dd></div></dl>`;
   }
 
-  // 核心装是三件套路线，一行要放下 3 个图标 + 2 个箭头。去掉选取率只留胜率与场次，
-  // 把宽度让给图标，避免图标被压到最小值。
+  // 核心三件套仅展示胜率与场次以留出图标宽度。
   function renderCoreStats(stats) {
     const games = stats?.games ?? stats?.play;
     const derivedWinRate = stats?.win != null && games ? stats.win * 100 / games : null;
@@ -8678,12 +8670,10 @@
     void ensureRuneStarterItems(state.live);
   }
 
-  // R129 P2：面板内的交互绑定与 chrome（页签行、刷新按钮）分开。外科式替换单个
-  // 面板时只重绑这一个面板，不会给没被替换的节点重复挂监听。
+  // R129：面板绑定与 chrome 分离，局部替换只重绑目标面板。
   function bindLivePanelScope(scope) {
     if (!scope) return;
-    // 对局页里点击玩家名称：在当前页面上以覆盖层打开该玩家的总览，
-    // 不再跳转到总览页；对局数据来自本机客户端，使用当前客户端的实际平台。
+    // 点击玩家名以覆盖层打开总览，使用客户端当前平台。
     for (const button of scope.querySelectorAll("[data-player-ref]")) button.onclick = () => {
       openPlayerOverlay({ playerRef: button.dataset.playerRef, region: clientRegion(), serverId: clientRegion() ? "" : state.status?.serverId || "", label: playerButtonLabel(button), ...proContextFromButton(button) });
     };
@@ -8950,7 +8940,7 @@
   function phaseLabel(value) { return ({ None: "大厅", Lobby: "大厅", Matchmaking: "匹配中", ReadyCheck: "等待接受", ChampSelect: "英雄选择", GameStart: "游戏启动", InProgress: "游戏进行中", Reconnect: "等待重连", EndOfGame: "游戏结束", PreEndOfGame: "结算中", WaitingForStats: "等待结算", Unavailable: "接口不可用" })[value] || value || "大厅"; }
   function matchSubject(match, playerRef) { return (match.participants || []).find((player) => Number(player.participantId) === Number(match.subjectParticipantId)) || (match.participants || []).find((player) => player.playerRef && player.playerRef === playerRef) || (match.participants || [])[0]; }
   function formatDuration(seconds) { const value = Number(seconds || 0); if (!value) return "时长未知"; return `${Math.floor(value / 60)}分${String(Math.floor(value % 60)).padStart(2, "0")}秒`; }
-  // 时间戳解析：兼容毫秒数字与 ISO 字符串；无效时返回 null，界面直接不展示时间。
+  // 兼容毫秒数与 ISO 时间戳。
   function parseGameTime(value) {
     if (value == null || value === "" || value === 0) return null;
     const numeric = Number(value);
@@ -8984,8 +8974,7 @@
 
   function proxyAsset(path) {
     if (!path) return "/image-unavailable.svg";
-    // "ddragon:" 前缀表示后端目录来自 Data Dragon（未连接客户端时的兜底），
-    // 通过联网资源代理加载而不是本机客户端。
+    // ddragon: 前缀经联网代理加载，其余走本机客户端。
     if (path.startsWith("ddragon:")) return `/api/champion-asset?source=ddragon&path=${encodeURIComponent(path.slice(8))}`;
     if (path.startsWith("builtin:")) return `/api/champion-asset?source=builtin&path=${encodeURIComponent(path.slice(8))}`;
     return `/api/image?path=${encodeURIComponent(path)}${/\/augments\/icons\//i.test(path) ? "&art=2" : ""}`;
@@ -9003,8 +8992,7 @@
   function maskedProfileIcon(size = "") { return `<span class="game-icon${size ? ` is-${size}` : ""}" data-tooltip="身份已遮罩" data-tooltip-size="compact"><span aria-hidden="true">◉</span></span>`; }
   // Use catalog icon paths; never guess URLs before catalog hydration.
   function pendingCatalogIcon(label, size = "", withTooltip = true) { return `<span class="game-icon is-pending${size ? ` is-${size}` : ""}"${withTooltip ? ` data-tooltip="${escapeHTML(label)}" data-tooltip-size="compact"` : ""}><span aria-hidden="true"> </span></span>`; }
-  // 装备/召唤师技能/符文图标一律使用目录里的 iconPath 与真实名称；
-  // 目录未加载完成时先显示占位，加载完成后自动重绘。
+  // 图标使用目录 iconPath，未就绪时先占位。
   function itemIconFigure(id, size = "") {
     if (!state.items) return pendingCatalogIcon(`装备 ${id}`, size, false);
     const item = (state.items.items || []).find((candidate) => Number(candidate.id) === Number(id));

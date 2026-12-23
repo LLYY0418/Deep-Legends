@@ -54,6 +54,11 @@
       };
       const requestedPlayerIndex = resolveSelectedPlayerIndex(target.key);
 
+      const rowId = (row) => {
+        const t = Number(row?.playedAt || 0);
+        return `${row?.title && t > 0 ? row.title : String(row?.key || "")}\0${t}`;
+      };
+      const rowReady = (row) => !row || row.timelineSettled === true || (row.starterItemIds !== undefined && Array.isArray(row.build?.skillOrder));
       const isPreviewRunes = (rows) => Array.isArray(rows) && rows.some(row => String(row?.key || "").startsWith("specialist-preview-"));
       const hasCompleteRunes = (key) => {
         const existing = state.specialistRunes.get(key);
@@ -317,8 +322,8 @@
             if (activeTarget() && Array.isArray(previous) && previous.length && state.selectedRecommendation) {
               const selected = previous.find((row) => String(row?.key || "") === String(state.selectedRecommendation));
               if (selected && !runes.some((row) => String(row?.key || "") === String(state.selectedRecommendation))) {
-                const selected_id = rowIdentityOf(selected);
-                const updated = runes.find((row) => rowIdentityOf(row) === selected_id || (row.title === selected.title && Number(row.playedAt) === Number(selected.playedAt)));
+                const selected_id = rowId(selected);
+                const updated = runes.find((row) => rowId(row) === selected_id || ((row?.title ?? "") === (selected?.title ?? "") && Number(row?.playedAt) === Number(selected?.playedAt)));
                 if (updated?.key) state.selectedRecommendation = String(updated.key);
               }
             }
@@ -384,7 +389,7 @@
             return !roster.length;
           };
           const row_sig = (row) => {
-            const id = rowIdentityOf(row);
+            const id = rowId(row);
             return id !== "\u00000" ? id : String(row?.key || "");
           };
 
@@ -400,7 +405,7 @@
           if (is_streaming_pending) {
             usable_target = [];
             for (const row of incoming_target) {
-              if (!rowDataComplete(row, "specialist")) break;
+              if (!rowReady(row)) break;
               usable_target.push(row);
             }
           }
@@ -455,55 +460,63 @@
           return [...merged_others, ...merged_target];
         };
 
-        savePlayers(response?.players);
-        const runes = Array.isArray(response) ? response : Array.isArray(response?.runes) ? response.runes : null;
-        if (!runes) throw new Error("绝活哥符文数据不完整");
-        const reason = String(response?.reason || "");
-        const waitSec = Math.max(0, Math.round(Number(response?.waitSeconds) || 0));
-        const initial_rev = read_revision(response);
-        const initial_pending = is_target_pending(response);
-        if (waitSec > 0) {
-          // 已有正式行但仍在等额度续扫时，保留并原位更新正式行，不按预览行丢弃。
-          if (runes.length) {
-            const merged_wait = merge_specialist_runes(state.specialistRunes.get(resolvedKey), runes, true, response?.players);
-            if (merged_wait.length) update(merged_wait, isPreviewRunes(merged_wait));
+        // 统一处理首包与 complete=1 轮询响应，消除重复分支。
+        const apply_poll_response = (response, is_complete_round) => {
+          if (response?.position) {
+            resolvedPosition = response.position;
+            resolvedKey = `${target.championId}:${response.position}`;
           }
-          scheduleQuotaWait(waitSec);
-          return;
-        }
-        if (partial && !runes.length && !hasPlayersRoster(response) && !(initial_pending && initial_rev !== null)) {
-          throw new Error("绝活哥符文补全失败");
-        }
-        if (isFailureReason(reason)) {
-          // 失败结果不能删除或覆盖已有缓存；若其他选手有行则先保留其他选手的行。
-          if (runes.length && hasPlayersRoster(response)) {
-            const merged_fail = merge_specialist_runes(state.specialistRunes.get(resolvedKey), runes, false, response?.players);
-            if (merged_fail.length) update(merged_fail, isPreviewRunes(merged_fail));
+          savePlayers(response?.players);
+          const list = !is_complete_round && Array.isArray(response) ? response : Array.isArray(response?.runes) ? response.runes : null;
+          const wait_sec = Math.max(0, Math.round(Number(response?.waitSeconds) || 0));
+          const rev = read_revision(response);
+          const pending = is_target_pending(response);
+          const resp_reason = String(response?.reason || "");
+          if (wait_sec > 0) {
+            if (list?.length) {
+              const merged_wait = merge_specialist_runes(state.specialistRunes.get(resolvedKey), list, true, response?.players);
+              if (merged_wait.length) update(merged_wait, isPreviewRunes(merged_wait));
+            }
+            scheduleQuotaWait(wait_sec);
+            return { action: "return" };
           }
-          const failureReason = reason === "position-source-unavailable" ? "upstream-error" : reason;
-          setPendingState(null);
-          recordFailure({ reason: failureReason, at: Date.now() }, !response?.position);
-        } else if (reason === "no-position-sample" && !runes.length) {
-          setPendingState(null);
-          write_empty_sample(response);
-        } else {
-          if (initial_pending) {
-            setPendingState({ playerIndex: requestedPlayerIndex, pending: true, waitSeconds: 0 });
-            const merged_init = runes.length ? merge_specialist_runes(state.specialistRunes.get(resolvedKey), runes, true, response?.players) : [];
-            if (merged_init.length) update(merged_init, isPreviewRunes(merged_init));
-            else if (hasPlayersRoster(response) && activeTarget()) renderLive("rune");
-          } else {
+          if (isFailureReason(resp_reason)) {
+            if (list?.length && hasPlayersRoster(response)) {
+              const merged_fail = merge_specialist_runes(state.specialistRunes.get(resolvedKey), list, false, response?.players);
+              if (merged_fail.length) update(merged_fail, isPreviewRunes(merged_fail));
+            }
             setPendingState(null);
-            const merged_init = runes.length ? merge_specialist_runes(state.specialistRunes.get(resolvedKey), runes, false, response?.players) : [];
-            update(merged_init, isPreviewRunes(merged_init));
+            recordFailure({ reason: resp_reason === "position-source-unavailable" ? "upstream-error" : resp_reason, at: Date.now() }, !response?.position);
+            return { action: is_complete_round ? "return" : "stop", rev, pending, list, reason: resp_reason };
           }
-        }
+          if (resp_reason === "no-position-sample" && (!list || !list.length)) {
+            setPendingState(null);
+            write_empty_sample(response);
+            return { action: is_complete_round ? "return" : "stop", rev, pending, list, reason: resp_reason };
+          }
+          if (!list) throw new Error(is_complete_round ? "绝活哥符文补全失败" : "绝活哥符文数据不完整");
+          if ((is_complete_round || partial) && !list.length && !hasPlayersRoster(response) && !(pending && rev !== null)) {
+            throw new Error("绝活哥符文补全失败");
+          }
+          const keep_pending = is_complete_round ? Boolean(pending && rev !== null) : pending;
+          setPendingState(keep_pending ? { playerIndex: requestedPlayerIndex, pending: true, waitSeconds: 0 } : null);
+          const merged = list.length ? merge_specialist_runes(state.specialistRunes.get(resolvedKey), list, keep_pending, response?.players) : [];
+          if (merged.length || (!keep_pending && !is_complete_round)) {
+            update(merged, isPreviewRunes(merged));
+          } else if (hasPlayersRoster(response) && activeTarget()) {
+            renderLive("rune");
+          }
+          return { action: keep_pending ? "continue" : "stop", rev, pending, list, reason: resp_reason };
+        };
 
-        const needs_complete = initial_pending
-          && (runes.length > 0 || hasPlayersRoster(response) || initial_rev !== null)
-          && (!partial || initial_rev !== null);
-        if (needs_complete && !isFailureReason(reason)) {
-          let since_rev = initial_rev !== null ? initial_rev : 0;
+        const init_res = apply_poll_response(response, false);
+        if (init_res.action === "return") return;
+
+        const needs_complete = init_res.action === "continue"
+          && (init_res.list.length > 0 || hasPlayersRoster(response) || init_res.rev !== null)
+          && (!partial || init_res.rev !== null);
+        if (needs_complete && !isFailureReason(init_res.reason)) {
+          let since_rev = init_res.rev !== null ? init_res.rev : 0;
           const max_complete_rounds = 12;
           let complete_rounds = 0;
           let stalled_rounds = 0;
@@ -520,60 +533,11 @@
             });
             response = await api(`/api/gameplay/specialist-runes?${complete}`, {}, `live-specialist-runes:${target.key}`, 30000);
             if (!isActiveFlight()) return;
-            if (response?.position) {
-              resolvedPosition = response.position;
-              resolvedKey = `${target.championId}:${response.position}`;
-            }
-            savePlayers(response?.players);
-            const complete_wait = Math.max(0, Math.round(Number(response?.waitSeconds) || 0));
-            const complete_runes = Array.isArray(response?.runes) ? response.runes : null;
-            const complete_rev = read_revision(response);
-            const complete_pending = is_target_pending(response);
-            if (complete_wait > 0) {
-              if (complete_runes?.length) {
-                const merged_wait = merge_specialist_runes(state.specialistRunes.get(resolvedKey), complete_runes, true, response?.players);
-                if (merged_wait.length) update(merged_wait, isPreviewRunes(merged_wait));
-              }
-              scheduleQuotaWait(complete_wait);
-              return;
-            }
-            const complete_reason = String(response?.reason || "");
-            if (isFailureReason(complete_reason)) {
-              if (complete_runes?.length && hasPlayersRoster(response)) {
-                const merged_fail = merge_specialist_runes(state.specialistRunes.get(resolvedKey), complete_runes, false, response?.players);
-                if (merged_fail.length) update(merged_fail, isPreviewRunes(merged_fail));
-              }
-              setPendingState(null);
-              recordFailure({ reason: complete_reason === "position-source-unavailable" ? "upstream-error" : complete_reason, at: Date.now() }, !response?.position);
-              return;
-            }
-            if (complete_reason === "no-position-sample" && (!complete_runes || !complete_runes.length)) {
-              setPendingState(null);
-              write_empty_sample(response);
-              return;
-            }
-            if (!complete_runes) throw new Error("绝活哥符文补全失败");
-            if (!complete_runes.length && !hasPlayersRoster(response) && !(complete_pending && complete_rev !== null)) {
-              throw new Error("绝活哥符文补全失败");
-            }
-            // 兼容旧响应：complete=1 未返回数字 revision 时只执行一轮，防止死循环。
-            const should_continue = Boolean(complete_pending && complete_rev !== null);
-            if (should_continue) {
-              setPendingState({ playerIndex: requestedPlayerIndex, pending: true, waitSeconds: 0 });
-            } else {
-              setPendingState(null);
-            }
-            const merged = complete_runes.length
-              ? merge_specialist_runes(state.specialistRunes.get(resolvedKey), complete_runes, should_continue, response?.players)
-              : [];
-            if (merged.length) {
-              update(merged, isPreviewRunes(merged));
-            } else if (hasPlayersRoster(response) && activeTarget()) {
-              renderLive("rune");
-            }
-            if (!should_continue) break;
-            if (complete_rev > since_rev) {
-              since_rev = complete_rev;
+            const step_res = apply_poll_response(response, true);
+            if (step_res.action === "return") return;
+            if (step_res.action !== "continue") break;
+            if (step_res.rev > since_rev) {
+              since_rev = step_res.rev;
               stalled_rounds = 0;
             } else {
               stalled_rounds += 1;
@@ -1719,7 +1683,9 @@
 
   // 生成贴近真实对局行形状的单行骨架（标题行、三列符文图标、装备与加点行），不含任何可见文字。
   function skeleton_row_markup(row_key) {
-    return `<div class="specialist-player-skeleton-row" data-skeleton-row-key="${escape_skeleton_attr(row_key)}" aria-hidden="true"><div class="specialist-skeleton-head"><span class="specialist-skeleton-choice"><span class="specialist-skeleton-dot"></span><span class="specialist-skeleton-avatar"></span><span class="specialist-skeleton-bar is-title"></span></span><span class="specialist-skeleton-opponent"><span class="specialist-skeleton-avatar"></span><span class="specialist-skeleton-bar is-meta"></span></span></div><div class="specialist-skeleton-board"><div class="specialist-skeleton-col"><span class="specialist-skeleton-keystone"></span><span class="specialist-skeleton-dots"><i></i><i></i><i></i></span><span class="specialist-skeleton-dots"><i></i><i></i><i></i></span><span class="specialist-skeleton-dots"><i></i><i></i><i></i></span></div><div class="specialist-skeleton-col"><span class="specialist-skeleton-keystone"></span><span class="specialist-skeleton-dots"><i></i><i></i><i></i></span><span class="specialist-skeleton-dots"><i></i><i></i><i></i></span><span class="specialist-skeleton-dots"><i></i><i></i><i></i></span></div><div class="specialist-skeleton-col"><span class="specialist-skeleton-keystone"></span><span class="specialist-skeleton-dots is-shards"><i></i><i></i><i></i></span><span class="specialist-skeleton-dots is-shards"><i></i><i></i><i></i></span><span class="specialist-skeleton-dots is-shards"><i></i><i></i><i></i></span></div></div><div class="specialist-skeleton-footer"><span class="specialist-skeleton-items"><i></i><i></i><i></i><i></i><i></i><i></i></span><span class="specialist-skeleton-skills"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></span></div></div>`;
+    const dots = "<p><i></i><i></i><i></i></p>".repeat(3);
+    const col = `<div><b></b>${dots}</div>`;
+    return `<div class="specialist-player-skeleton-row" data-skeleton-row-key="${escape_skeleton_attr(row_key)}" aria-hidden="true"><div class="specialist-skeleton-head"><span><i></i><u></u><b></b></span><span><u></u><b></b></span></div><div class="specialist-skeleton-board">${col}${col}<div class="is-shards"><b></b>${dots}</div></div><div class="specialist-skeleton-footer"><span>${"<i></i>".repeat(6)}</span><p>${"<i></i>".repeat(8)}</p></div></div>`;
   }
 
   // 绝活哥等待额度恢复或扫描中的骨架占位，支持指定行数与稳定复用键。
@@ -1782,20 +1748,51 @@
     return skeletonMarkup("正在加载更多选手符文", 1, key);
   }
 
-  // 原位更新绝活哥对局列表 DOM：按稳定键复用已有对局行与骨架节点，避免重渲染打断选中态或重置动画寿命。
+  // 仅原位更新绝活哥对局列表：职业选手页或外层状态变化时返回 false，回退完整更新路径。
   function patch_specialist_games_panel(current, next, preserve_images, stamp_rows, stats) {
     if (!current || !next) return false;
     const cur_games = current.querySelector?.(".specialist-player-games");
     const next_games = next.querySelector?.(".specialist-player-games");
     if (!cur_games || !next_games) return false;
-    const cur_source_tabs = current.querySelector?.(".rune-source-tabs");
-    const next_source_tabs = next.querySelector?.(".rune-source-tabs");
-    if ((cur_source_tabs?.outerHTML || "") !== (next_source_tabs?.outerHTML || "")) return false;
+    const cur_tab = current.querySelector?.(".rune-source-tabs")?.querySelector?.(".is-active");
+    const next_tab = next.querySelector?.(".rune-source-tabs")?.querySelector?.(".is-active");
+    if ((cur_tab && cur_tab.dataset?.runeSource !== "specialist") || (next_tab && next_tab.dataset?.runeSource !== "specialist")) {
+      return false;
+    }
     const cur_player_tabs = current.querySelector?.(".specialist-player-tabs");
     const next_player_tabs = next.querySelector?.(".specialist-player-tabs");
-    if ((cur_player_tabs?.outerHTML || "") !== (next_player_tabs?.outerHTML || "")) return false;
-    const header = ".recommendation-champion-summary";
-    if (current.querySelector?.(header)?.outerHTML !== next.querySelector?.(header)?.outerHTML) return false;
+    if (
+      cur_games.getAttribute?.("aria-label") === "职业比赛符文"
+      || next_games.getAttribute?.("aria-label") === "职业比赛符文"
+      || cur_player_tabs?.getAttribute?.("aria-label") === "职业选手"
+      || next_player_tabs?.getAttribute?.("aria-label") === "职业选手"
+      || current.querySelector?.(".pro-player-tab")
+      || next.querySelector?.(".pro-player-tab")
+    ) {
+      return false;
+    }
+    // 沿祖先链核对除对局列表与底部操作栏之外的全部同级节点，外层状态任一变化均走完整路径。
+    let cur_branch = cur_games;
+    let next_branch = next_games;
+    while (cur_branch && next_branch && cur_branch !== current && next_branch !== next) {
+      const cur_parent = cur_branch.parentNode;
+      const next_parent = next_branch.parentNode;
+      if (!cur_parent || !next_parent) return false;
+      const cur_kids = [...cur_parent.children];
+      const next_kids = [...next_parent.children];
+      if (cur_kids.length !== next_kids.length) return false;
+      for (let i = 0; i < cur_kids.length; i += 1) {
+        const c = cur_kids[i];
+        const n = next_kids[i];
+        if (c === cur_branch && n === next_branch) continue;
+        if (c === cur_branch || n === next_branch) return false;
+        if (c.classList?.contains("recommendation-action") && n.classList?.contains("recommendation-action")) continue;
+        if (c.outerHTML !== n.outerHTML) return false;
+      }
+      cur_branch = cur_parent;
+      next_branch = next_parent;
+    }
+    if (cur_branch !== current || next_branch !== next) return false;
 
     if (typeof stamp_rows === "function") stamp_rows(next_games);
     const old_rows = new Map();
@@ -1868,6 +1865,15 @@
     return true;
   }
 
+  // 完整替换路径按稳定键复用骨架行，保留动画寿命。
+  function reuse_skeleton_rows(current, next) {
+    const old_rows = new Map([...current.querySelectorAll(".specialist-player-skeleton-row[data-skeleton-row-key]")].map((row) => [row.dataset.skeletonRowKey, row]));
+    for (const row of next.querySelectorAll(".specialist-player-skeleton-row[data-skeleton-row-key]")) {
+      const old = old_rows.get(row.dataset.skeletonRowKey);
+      if (old) row.replaceWith(old);
+    }
+  }
+
   // 计算绝活哥页签在渲染时的名册、等待、加载与失败状态，减少首屏 gameplay.js 体积。
   function sectionState(state, target, hasTopPlayers, flightActive, failureInfo) {
     const players = target ? (state.specialistPlayers?.get(target.key) || []) : [];
@@ -1893,6 +1899,7 @@
     emptyPanel,
     trailingSkeleton,
     patch_specialist_games_panel,
+    reuse_skeleton_rows,
     sectionState,
   });
   window.deepLegendsSections.register("live-specialist-runes", () => {});
