@@ -284,33 +284,95 @@ func TestR332T19SlowTimelineDoesNotBlockFirstPartialAndPreviewCanFetch(t *testin
 	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
 		t.Fatal(err)
 	}
-	if !resp.Pending || len(resp.Players) < 1 {
-		t.Fatalf("unexpected partial response: %+v", resp)
+	if !resp.Pending || len(resp.Players) < 1 || len(resp.Runes) != 0 {
+		t.Fatalf("unexpected partial response while timeline in flight: %+v", resp)
 	}
-	// 此时第一场对局已扫出并进入慢时间线请求，轮询快照即可拿到已扫出的行键，再发 rune-starters 复用在途 singleflight。
-	r281WaitUntil(t, "first scanned row visible while timeline is in flight", func() bool {
-		pollRec := httptest.NewRecorder()
-		a.handleGameplaySpecialistRunes(pollRec, httptest.NewRequest(http.MethodGet, "/api/gameplay/specialist-runes?championId=64&position=mid&progressive=1", nil))
-		return json.Unmarshal(pollRec.Body.Bytes(), &resp) == nil && len(resp.Runes) == 1
-	})
+	// 新契约下仅完整行可见：时间线仍在途时轮询仍应处于 pending 且不暴露半行。
+	poll_rec := httptest.NewRecorder()
+	a.handleGameplaySpecialistRunes(poll_rec, httptest.NewRequest(http.MethodGet, "/api/gameplay/specialist-runes?championId=64&position=mid&progressive=1", nil))
+	var poll_resp struct {
+		Players []specialistPlayerView       `json:"players"`
+		Runes   []gameplayRecommendationRune `json:"runes"`
+		Pending bool                         `json:"pending"`
+	}
+	if err := json.Unmarshal(poll_rec.Body.Bytes(), &poll_resp); err != nil {
+		t.Fatal(err)
+	}
+	if !poll_resp.Pending || len(poll_resp.Runes) != 0 {
+		t.Fatalf("expected pending with no incomplete row while timeline is in flight, got %+v", poll_resp)
+	}
 
-	// 预览阶段发 /api/gameplay/rune-starters，复用在途 singleflight，释放时间线后立刻同时返回出门装与加点。
+	// 保留在途 singleflight 的并发覆盖：同时发起并发完整行等待者与同对局时间线请求，释放时间线后共用同一次上游请求。
+	complete_done := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		w := httptest.NewRecorder()
+		a.handleGameplaySpecialistRunes(w, httptest.NewRequest(http.MethodGet, "/api/gameplay/specialist-runes?championId=64&position=mid&progressive=1&complete=1", nil))
+		complete_done <- w
+	}()
+	type timeline_wait_result struct {
+		data specialistMatchTimelineData
+		err  error
+	}
+	timeline_done := make(chan timeline_wait_result, 1)
+	go func() {
+		data, err := p.specialistMatchTimeline(context.Background(), "KR_102", 1)
+		timeline_done <- timeline_wait_result{data: data, err: err}
+	}()
+
+	releaseTimeline()
+
+	var complete_rec *httptest.ResponseRecorder
+	select {
+	case complete_rec = <-complete_done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("concurrent complete waiter timed out after releasing timeline")
+	}
+	if complete_rec.Code != http.StatusOK {
+		t.Fatalf("complete response status=%d body=%s", complete_rec.Code, complete_rec.Body.String())
+	}
+	var complete_resp struct {
+		Players []specialistPlayerView       `json:"players"`
+		Runes   []gameplayRecommendationRune `json:"runes"`
+		Pending bool                         `json:"pending"`
+	}
+	if err := json.Unmarshal(complete_rec.Body.Bytes(), &complete_resp); err != nil {
+		t.Fatal(err)
+	}
+	if complete_resp.Pending || len(complete_resp.Runes) != 1 {
+		t.Fatalf("expected 1 complete row after releasing timeline, got %+v", complete_resp)
+	}
+	if !reflect.DeepEqual(complete_resp.Runes[0].StarterItemIDs, []int64{1055, 2003}) {
+		t.Fatalf("complete row starters mismatch: %+v", complete_resp.Runes[0].StarterItemIDs)
+	}
+	if complete_resp.Runes[0].Build == nil || !reflect.DeepEqual(complete_resp.Runes[0].Build.SkillOrder, []string{"Q", "W", "E", "R"}) {
+		t.Fatalf("complete row skillOrder mismatch: %+v", complete_resp.Runes[0].Build)
+	}
+
+	var timeline_res timeline_wait_result
+	select {
+	case timeline_res = <-timeline_done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("concurrent singleflight timeline waiter timed out after releasing timeline")
+	}
+	if timeline_res.err != nil {
+		t.Fatalf("concurrent timeline waiter error: %v", timeline_res.err)
+	}
+	if !reflect.DeepEqual(timeline_res.data.StarterItemIDs, []int64{1055, 2003}) ||
+		!reflect.DeepEqual(timeline_res.data.SkillOrder, []string{"Q", "W", "E", "R"}) {
+		t.Fatalf("concurrent timeline waiter mismatch: %+v", timeline_res.data)
+	}
+
+	// 完整行返回后再请求 /api/gameplay/rune-starters，应直接复用缓存，不产生额外时间线请求。
 	reqBody, _ := json.Marshal(runeStarterRequest{
 		Source:     "specialist",
 		ChampionID: 64,
 		Position:   "mid",
-		Rows:       []runeStarterRowRequest{{Key: resp.Runes[0].Key, PlayedAt: resp.Runes[0].PlayedAt}},
+		Rows:       []runeStarterRowRequest{{Key: complete_resp.Runes[0].Key, PlayedAt: complete_resp.Runes[0].PlayedAt}},
 	})
-	done := make(chan *httptest.ResponseRecorder, 1)
-	go func() {
-		w := httptest.NewRecorder()
-		a.handleGameplayRuneStarters(w, httptest.NewRequest(http.MethodPost, "/api/gameplay/rune-starters", strings.NewReader(string(reqBody))))
-		done <- w
-	}()
-	releaseTimeline()
-	w := <-done
+	w := httptest.NewRecorder()
+	a.handleGameplayRuneStarters(w, httptest.NewRequest(http.MethodPost, "/api/gameplay/rune-starters", strings.NewReader(string(reqBody))))
 	if w.Code != http.StatusOK {
-		t.Fatalf("preview starters status=%d body=%s", w.Code, w.Body.String())
+		t.Fatalf("rune-starters status=%d body=%s", w.Code, w.Body.String())
 	}
 	var starterResp struct {
 		Starters []runeStarterRow `json:"starters"`
@@ -319,14 +381,14 @@ func TestR332T19SlowTimelineDoesNotBlockFirstPartialAndPreviewCanFetch(t *testin
 		t.Fatal(err)
 	}
 	if len(starterResp.Starters) != 1 {
-		t.Fatalf("preview starters len=%d, want 1: %s", len(starterResp.Starters), w.Body.String())
+		t.Fatalf("rune-starters len=%d, want 1: %s", len(starterResp.Starters), w.Body.String())
 	}
 	if !reflect.DeepEqual(starterResp.Starters[0].StarterItemIDs, []int64{1055, 2003}) ||
 		!reflect.DeepEqual(starterResp.Starters[0].SkillOrder, []string{"Q", "W", "E", "R"}) {
-		t.Fatalf("preview starter row mismatch: %+v", starterResp.Starters[0])
+		t.Fatalf("rune-starters row mismatch: %+v", starterResp.Starters[0])
 	}
 	if timelineCalls.Load() != 1 {
-		t.Fatalf("expected singleflight reuse with 1 timeline call, got %d", timelineCalls.Load())
+		t.Fatalf("expected singleflight and cache reuse with 1 timeline call, got %d", timelineCalls.Load())
 	}
 }
 

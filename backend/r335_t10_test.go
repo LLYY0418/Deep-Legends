@@ -720,7 +720,14 @@ func TestR335T10SummaryCaptureAndRedrawStats(t *testing.T) {
 		return ov.showCount.Load() >= 1
 	})
 
-	// 再手动触发一次重画（5ms），总共 2 次重画
+	// 相同帧应跳过重画，保持 1 次 Show
+	sess.renderAndShowOverlay()
+	if ov.showCount.Load() != 1 {
+		t.Fatalf("expected unchanged frame redraw to be skipped, got %d", ov.showCount.Load())
+	}
+
+	// 推进时钟使倒计时变化，再手动触发一次重画（5ms），总共 2 次重画
+	clk.Advance(2 * time.Second)
 	sess.renderAndShowOverlay()
 	if ov.showCount.Load() != 2 {
 		t.Fatalf("expected 2 redraws, got %d", ov.showCount.Load())

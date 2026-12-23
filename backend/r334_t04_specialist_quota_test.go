@@ -546,10 +546,13 @@ func TestR334T04RetrySkipsNegativeCacheAndCoalesces(t *testing.T) {
 
 // 验收项 4：切到新英雄时，取消旧英雄尚未开始的请求。
 func TestR334T04SwitchChampionCancelsPendingOfPrevious(t *testing.T) {
-	firstDetailEntered := make(chan struct{})
-	releaseFirstDetail := make(chan struct{})
-	var firstOnce sync.Once
-	var champADetails atomic.Int32
+	// 首批对局详情并发数为 specialistMatchConcurrency（3），用通道等待首批 3 条全部进入并阻塞。
+	first_batch_entered := make(chan struct{}, specialistMatchConcurrency)
+	release_first_batch := make(chan struct{})
+	var release_once sync.Once
+	release_batch := func() { release_once.Do(func() { close(release_first_batch) }) }
+	var champ_a_details atomic.Int32
+	var fourth_match_requested atomic.Bool
 
 	rt := newFakeQuotaRiotTransport(100, 120*time.Second)
 	rt.boards["zed"] = []championTopPlayer{{Name: "ZedP0", Tagline: "KR1"}}
@@ -565,38 +568,48 @@ func TestR334T04SwitchChampionCancelsPendingOfPrevious(t *testing.T) {
 	rt.matchChamps["KR_4101"] = 157
 	rt.onRequest = func(r *http.Request) (*http.Response, error) {
 		if strings.Contains(r.URL.Path, "/matches/KR_400") && !strings.HasSuffix(r.URL.Path, "/timeline") {
-			n := champADetails.Add(1)
-			if n == 1 {
-				firstOnce.Do(func() { close(firstDetailEntered) })
-				<-releaseFirstDetail
+			if strings.HasSuffix(r.URL.Path, "/matches/KR_4004") {
+				fourth_match_requested.Store(true)
+			}
+			n := champ_a_details.Add(1)
+			if n <= specialistMatchConcurrency {
+				first_batch_entered <- struct{}{}
+				<-release_first_batch
 			}
 		}
 		return nil, nil
 	}
 
 	a, p := r334SpecialistApp(t, rt)
+	// 在测试结束或失败路径上确保释放首批阻塞，避免后台协程泄漏。
+	t.Cleanup(release_batch)
 	p.champions.mu.Lock()
 	p.champions.championMeta[238] = championMetadata{ID: 238, Slug: "zed", NameZH: "劫"}
 	p.champions.championMeta[157] = championMetadata{ID: 157, Slug: "yasuo", NameZH: "亚索"}
 	p.champions.mu.Unlock()
 
-	// 启动劫的扫描（progressive=1 立刻返回，后台正在扫描第 1 场对局）。
+	// 启动劫的扫描（progressive=1 立刻返回，后台并发扫描首批 3 场对局）。
 	recA := httptest.NewRecorder()
 	a.handleGameplaySpecialistRunes(recA, httptest.NewRequest("GET", "/api/gameplay/specialist-runes?championId=238&position=mid&progressive=1&player=0", nil))
-	select {
-	case <-firstDetailEntered:
-	case <-time.After(2 * time.Second):
-		t.Fatal("Zed first match detail never started")
+	for i := 0; i < specialistMatchConcurrency; i++ {
+		select {
+		case <-first_batch_entered:
+		case <-time.After(2 * time.Second):
+			t.Fatalf("Zed first batch match detail %d/%d never started", i+1, specialistMatchConcurrency)
+		}
 	}
 
-	// 切换到亚索：应立刻取消劫的未开始请求。
+	// 切换到亚索：应立刻取消劫的未开始请求，切英雄完成后再释放首批阻塞。
 	recB := httptest.NewRecorder()
 	a.handleGameplaySpecialistRunes(recB, httptest.NewRequest("GET", "/api/gameplay/specialist-runes?championId=157&position=mid&progressive=1&complete=1&player=0", nil))
-	close(releaseFirstDetail)
+	release_batch()
 	time.Sleep(100 * time.Millisecond)
 
-	if got := champADetails.Load(); got != 1 {
-		t.Fatalf("expected Zed pending details to be canceled after switching to Yasuo, got %d detail calls", got)
+	if got := champ_a_details.Load(); got != specialistMatchConcurrency {
+		t.Fatalf("expected only Zed first batch (%d) details to be requested after switching to Yasuo, got %d", specialistMatchConcurrency, got)
+	}
+	if fourth_match_requested.Load() {
+		t.Fatal("expected Zed 4th match detail KR_4004 never to be requested after switching to Yasuo")
 	}
 }
 
