@@ -127,7 +127,7 @@ func TestSpellTimerTrackerUpdateEnemyBootsAndStoredBySpellKey(t *testing.T) {
 	// t=100 放闪现（基础 300s -> Earliest=400, Latest=400）
 	tr.Record(1, "SummonerFlash", 100, 100.5)
 
-	// t=200 买了明朗之靴（3158，+10），只提前最早时间，最晚时间不动
+	// t=200 买了明朗之靴（3158，+10），正在走的冷却最早和最晚时间都不变
 	tr.UpdateEnemy(200, spellTimerTrackedEnemy{
 		ID:       1,
 		Champion: "Kassadin",
@@ -140,18 +140,28 @@ func TestSpellTimerTrackerUpdateEnemyBootsAndStoredBySpellKey(t *testing.T) {
 
 	snap := tr.Snapshot(200)
 	sv := snap[0].Spells[0]
-	spellTimerNear(t, "买鞋后 Earliest", sv.Earliest, 200+200/1.1)
-	spellTimerNear(t, "买鞋后 Latest 不变", sv.Latest, 400)
-	spellTimerNear(t, "买鞋后 Haste", sv.Haste, 10)
+	spellTimerNear(t, "买 3158 后 Earliest 不变", sv.Earliest, 400)
+	spellTimerNear(t, "买 3158 后 Latest 不变", sv.Latest, 400)
+	spellTimerNear(t, "买 3158 后旧记录 Haste 不变", sv.Haste, 0)
 
-	// 在 Earliest 与 Latest 之间状态应为 maybe
-	snapMaybe := tr.Snapshot(390)
-	if snapMaybe[0].Spells[0].State != spellTimerMaybe {
-		t.Errorf("t=390 状态应为 maybe，实际 %q", snapMaybe[0].Spells[0].State)
+	// t=205 升级到 3171（+20），正在走的冷却仍不变
+	tr.UpdateEnemy(205, spellTimerTrackedEnemy{
+		ID:       1,
+		Champion: "Kassadin",
+		Level:    10,
+		Items:    []int{3171},
+		Cosmic:   spellTimerCosmicNo,
+		Unsealed: true,
+		Spells:   [2]string{"SummonerFlash", "SummonerDot"},
+	})
+	snapUpgrade := tr.Snapshot(205)
+	spellTimerNear(t, "升级 3171 后 Earliest 不变", snapUpgrade[0].Spells[0].Earliest, 400)
+	spellTimerNear(t, "升级 3171 后 Latest 不变", snapUpgrade[0].Spells[0].Latest, 400)
+	if snapUpgrade[0].Spells[0].State != spellTimerCooling {
+		t.Errorf("t=205 状态应为 cooling，实际 %q", snapUpgrade[0].Spells[0].State)
 	}
-	spellTimerNear(t, "maybe 态 Remaining", snapMaybe[0].Spells[0].Remaining, 10)
 
-	// 按「敌人 + 技能」存：换技能后记录点燃，原有闪现记录仍在
+	// 按「敌人 + 技能」存：换技能后记录点燃，新技能按当前鞋子急速（+20）计算，原有闪现记录仍在
 	if out := tr.Record(1, "SummonerDot", 210, 210.5); out != spellTimerOutcomeRecorded {
 		t.Fatalf("记录换来的点燃失败：%q", out)
 	}
@@ -159,6 +169,8 @@ func TestSpellTimerTrackerUpdateEnemyBootsAndStoredBySpellKey(t *testing.T) {
 	if len(snap2[0].Spells) != 2 || snap2[0].Spells[0].Key != "SummonerFlash" || snap2[0].Spells[1].Key != "SummonerDot" {
 		t.Fatalf("应同时保留闪现和点燃记录：%+v", snap2[0].Spells)
 	}
+	spellTimerNear(t, "买鞋后新放点燃按 3171 急速计算", snap2[0].Spells[1].Earliest, 210+180/1.2)
+	spellTimerNear(t, "买鞋后新放点燃 Latest", snap2[0].Spells[1].Latest, 210+180/1.2)
 }
 
 func TestSpellTimerTrackerSetCosmicRecomputesRunningSpells(t *testing.T) {

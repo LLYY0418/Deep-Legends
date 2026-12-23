@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -687,6 +688,7 @@ type OverlappedPipeConn struct {
 	mu     sync.Mutex
 	handle windows.Handle
 	closed bool
+	ioWG   sync.WaitGroup
 }
 
 // NewOverlappedPipeConn 包装异步命名管道句柄。
@@ -694,69 +696,102 @@ func NewOverlappedPipeConn(h windows.Handle) *OverlappedPipeConn {
 	return &OverlappedPipeConn{handle: h}
 }
 
-func (c *OverlappedPipeConn) currentHandle() (windows.Handle, error) {
+func (c *OverlappedPipeConn) acquireHandle() (windows.Handle, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closed || c.handle == windows.InvalidHandle || c.handle == 0 {
 		return windows.InvalidHandle, os.ErrClosed
 	}
+	c.ioWG.Add(1)
 	return c.handle, nil
 }
 
 func (c *OverlappedPipeConn) Read(p []byte) (int, error) {
-	h, err := c.currentHandle()
+	h, err := c.acquireHandle()
 	if err != nil {
 		return 0, err
 	}
+	defer c.ioWG.Done()
+
 	ev, err := windows.CreateEvent(nil, 1, 0, nil)
 	if err != nil {
 		return 0, err
 	}
 	defer windows.CloseHandle(ev)
 
-	ov := windows.Overlapped{HEvent: ev}
-	var done uint32
-	read_err := windows.ReadFile(h, p, &done, &ov)
+	// Overlapped 与 done 在堆上分配，并在内核完成异步 I/O 前保持 p、ov、done 存活。
+	ov := new(windows.Overlapped)
+	ov.HEvent = ev
+	done := new(uint32)
+	defer func() {
+		runtime.KeepAlive(p)
+		runtime.KeepAlive(ov)
+		runtime.KeepAlive(done)
+	}()
+
+	read_err := windows.ReadFile(h, p, done, ov)
 	if read_err == nil {
-		return int(done), nil
+		return int(*done), nil
 	}
 	if errors.Is(read_err, windows.ERROR_IO_PENDING) {
-		if ov_err := windows.GetOverlappedResult(h, &ov, &done, true); ov_err != nil {
-			if errors.Is(ov_err, windows.ERROR_BROKEN_PIPE) || errors.Is(ov_err, windows.ERROR_PIPE_NOT_CONNECTED) {
+		// 阻塞等待内核真正完成（包括 Close 触发 CancelIoEx 后的中止完成）再返回。
+		if ov_err := windows.GetOverlappedResult(h, ov, done, true); ov_err != nil {
+			if errors.Is(ov_err, windows.ERROR_BROKEN_PIPE) ||
+				errors.Is(ov_err, windows.ERROR_PIPE_NOT_CONNECTED) ||
+				errors.Is(ov_err, windows.ERROR_OPERATION_ABORTED) {
 				return 0, os.ErrClosed
 			}
 			return 0, ov_err
 		}
-		return int(done), nil
+		return int(*done), nil
 	}
-	if errors.Is(read_err, windows.ERROR_BROKEN_PIPE) || errors.Is(read_err, windows.ERROR_PIPE_NOT_CONNECTED) {
+	if errors.Is(read_err, windows.ERROR_BROKEN_PIPE) ||
+		errors.Is(read_err, windows.ERROR_PIPE_NOT_CONNECTED) ||
+		errors.Is(read_err, windows.ERROR_OPERATION_ABORTED) {
 		return 0, os.ErrClosed
 	}
 	return 0, read_err
 }
 
 func (c *OverlappedPipeConn) Write(p []byte) (int, error) {
-	h, err := c.currentHandle()
+	h, err := c.acquireHandle()
 	if err != nil {
 		return 0, err
 	}
+	defer c.ioWG.Done()
+
 	ev, err := windows.CreateEvent(nil, 1, 0, nil)
 	if err != nil {
 		return 0, err
 	}
 	defer windows.CloseHandle(ev)
 
-	ov := windows.Overlapped{HEvent: ev}
-	var done uint32
-	write_err := windows.WriteFile(h, p, &done, &ov)
+	// Overlapped 与 done 在堆上分配，并在内核完成异步 I/O 前保持 p、ov、done 存活。
+	ov := new(windows.Overlapped)
+	ov.HEvent = ev
+	done := new(uint32)
+	defer func() {
+		runtime.KeepAlive(p)
+		runtime.KeepAlive(ov)
+		runtime.KeepAlive(done)
+	}()
+
+	write_err := windows.WriteFile(h, p, done, ov)
 	if write_err == nil {
-		return int(done), nil
+		return int(*done), nil
 	}
 	if errors.Is(write_err, windows.ERROR_IO_PENDING) {
-		if ov_err := windows.GetOverlappedResult(h, &ov, &done, true); ov_err != nil {
+		// 阻塞等待内核真正完成（包括 Close 触发 CancelIoEx 后的中止完成）再返回。
+		if ov_err := windows.GetOverlappedResult(h, ov, done, true); ov_err != nil {
+			if errors.Is(ov_err, windows.ERROR_OPERATION_ABORTED) {
+				return 0, os.ErrClosed
+			}
 			return 0, ov_err
 		}
-		return int(done), nil
+		return int(*done), nil
+	}
+	if errors.Is(write_err, windows.ERROR_OPERATION_ABORTED) {
+		return 0, os.ErrClosed
 	}
 	return 0, write_err
 }
@@ -773,7 +808,9 @@ func (c *OverlappedPipeConn) Close() error {
 	c.mu.Unlock()
 
 	if h != windows.InvalidHandle && h != 0 {
+		// 先取消在途异步 I/O，等所有 Read/Write 的 GetOverlappedResult 返回后再关闭句柄。
 		_, _, _ = procCancelIoEx.Call(uintptr(h), 0)
+		c.ioWG.Wait()
 		return windows.CloseHandle(h)
 	}
 	return nil

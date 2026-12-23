@@ -220,6 +220,13 @@ func (a *app) ensureSpellTimerManager() *spellTimerManager {
 	}
 	mgr := newSpellTimerManager(spellTimerRuntimeDeps{
 		LiveClient: &defaultSpellTimerLiveClient{app: a},
+		FetchSessionMeta: func(ctx context.Context) *spellTimerSessionMeta {
+			client := a.currentSpellTimerClient()
+			if client == nil {
+				return nil
+			}
+			return a.buildSpellTimerSessionMeta(ctx, client)
+		},
 		LoadChampionFace: func(championKey string, championID int64) ([]float32, bool) {
 			return a.loadSpellTimerChampionFace(championKey, championID)
 		},

@@ -68,18 +68,12 @@ type spellTimerEnemyView struct {
 	Spells       []spellTimerSpellView
 }
 
-type spellTimerBootsUpgrade struct {
-	at    float64
-	boots float64
-}
-
 type spellTimerRecord struct {
 	key              string
 	clickAt          float64
 	cast             spellTimerCast
 	ready            spellTimerReady
 	maxBoots         float64 // 记录期间出现过的最大鞋子急速，用于星界洞悉推断
-	bootsUpgrades    []spellTimerBootsUpgrade
 	inferredCosmic   bool
 	prevCosmic       spellTimerCosmic
 	prevCosmicSource string
@@ -172,13 +166,10 @@ func recomputeSpellTimerRecord(rec *spellTimerRecord, cosmic spellTimerCosmic) {
 	if !ok {
 		return
 	}
-	for _, up := range rec.bootsUpgrades {
-		ready = ready.withLaterBoots(up.at, up.boots)
-	}
 	rec.ready = ready
 }
 
-// UpdateEnemy 更新敌人的等级、装备、技能等信息；鞋子变好时只提前最早时间。
+// UpdateEnemy 更新敌人的等级、装备、技能等信息；正在走的冷却不因买鞋变化，只记录期间最大鞋子急速用于星界洞悉推断。
 func (t *spellTimerTracker) UpdateEnemy(now float64, e spellTimerTrackedEnemy) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -211,10 +202,6 @@ func (t *spellTimerTracker) UpdateEnemy(now float64, e spellTimerTrackedEnemy) {
 	for _, rec := range st.records {
 		if newBoots > rec.maxBoots {
 			rec.maxBoots = newBoots
-		}
-		if newBoots > rec.ready.BootsHaste {
-			rec.bootsUpgrades = append(rec.bootsUpgrades, spellTimerBootsUpgrade{at: now, boots: newBoots})
-			rec.ready = rec.ready.withLaterBoots(now, newBoots)
 		}
 	}
 }

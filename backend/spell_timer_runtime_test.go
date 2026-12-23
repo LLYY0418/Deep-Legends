@@ -400,7 +400,6 @@ func TestSpellTimerFullSessionWithRealFixture(t *testing.T) {
 		WindowProbeInterval:     5 * time.Millisecond,
 		RedrawInterval:          500 * time.Millisecond,
 		ClockSyncInterval:       5 * time.Second,
-		BootsPollInterval:       5 * time.Second,
 		InitialLocateDelays:     []time.Duration{0, 10 * time.Millisecond, 20 * time.Millisecond, 30 * time.Millisecond},
 		NotchConfirmDelays:      []time.Duration{5 * time.Millisecond, 10 * time.Millisecond, 15 * time.Millisecond},
 	})
