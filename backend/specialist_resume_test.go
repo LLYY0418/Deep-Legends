@@ -579,3 +579,50 @@ func TestSpecialistCredentialChangeDropsWaitingTargets(t *testing.T) {
 		t.Fatal("换 Key 后仍沿用旧的等待状态")
 	}
 }
+
+// 续扫时加点仍因额度取不到，就不再往下扫新对局，即使下一局已在缓存里。
+func TestSpecialistResumeStopsWhenTimelineStillBlocked(t *testing.T) {
+	rt := newSpecialistResumeFakeRiot(67, 120, 120*time.Second)
+	const champID int64 = 238
+	player := championTopPlayer{Name: "Blocked", Tagline: "KR1", Tier: "CHALLENGER 1", LP: "1100 LP", Games: "220", WinRate: 63}
+	ids := []string{"KR_900012", "KR_900011"}
+	rt.playerGames["puuid-Blocked"] = ids
+	for _, id := range ids {
+		rt.matchOwners[id] = "puuid-Blocked"
+		rt.matchChamps[id] = champID
+	}
+	_, p := r334SpecialistApp(t, rt)
+	defer p.closeSpecialistState()
+	seedRiotAppWindow(p, 100, 67, 120*time.Second, rt.resetAt)
+
+	target := p.getOrCreateSpecialistTarget(specialistRuneKey(champID, "mid"), champID, "zed", "劫", "mid")
+	scan := func() (rows int, resume *specialistPlayerScanResume) {
+		target.mu.Lock()
+		scanCtx, scanCancel := context.WithCancel(target.ensureActiveContextLocked())
+		defer scanCancel()
+		flight := &specialistPlayerFlight{done: make(chan struct{}), keepAlive: true, cancel: scanCancel}
+		flight.background.Store(true)
+		if len(target.players) == 0 {
+			target.boardLoaded = true
+			target.boardExpires = time.Now().Add(time.Hour)
+			target.players = []*specialistPlayerSlot{{meta: player}}
+		}
+		slot := target.players[0]
+		slot.state, slot.flight = specialistPlayerStateScanning, flight
+		target.mu.Unlock()
+		p.runSpecialistPlayerScan(scanCtx, target, 0, flight)
+		target.mu.Lock()
+		defer target.mu.Unlock()
+		return len(slot.runes), slot.resume
+	}
+	rows, resume := scan()
+	if rows != 1 || resume == nil || resume.nextMatchIdx != 1 {
+		t.Fatalf("前置条件：应停在第 1 局的加点之前: rows=%d resume=%+v", rows, resume)
+	}
+	if _, err := p.matchByID(context.Background(), ids[1]); err != nil {
+		t.Fatal(err)
+	}
+	if rows, resume = scan(); rows != 1 || resume == nil || resume.nextMatchIdx != 1 {
+		t.Fatalf("加点没补上时不应继续扫下一局: rows=%d resume=%+v", rows, resume)
+	}
+}

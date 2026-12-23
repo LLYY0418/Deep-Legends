@@ -1498,6 +1498,13 @@ func (p *riotProvider) runSpecialistPlayerScan(scanCtx context.Context, target *
 					break
 				}
 			}
+			// 加点因额度或取消没补上时不再往下扫新对局；期间被提升为前台则立刻重来。
+			if timelineMissed {
+				if bgStoppedByQuota && !flight.background.Load() {
+					continue
+				}
+				return
+			}
 		}
 		if !accountLoaded {
 			// 步骤 1：获取账号 puuid（7 天磁盘缓存命中时不消耗额度）。

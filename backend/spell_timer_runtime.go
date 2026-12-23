@@ -336,6 +336,11 @@ func (m *spellTimerManager) onRetryTimer(seq uint64, attempt int, reason string,
 	if m.preservedState != nil && m.preservedState.gameID == m.lastMeta.GameID {
 		preserved = m.preservedState
 	}
+	// 本次重试交给会话上报结果，管理器不再保留，避免同一次重试记两条诊断。
+	m.retryAttempt = 0
+	m.retryReason = ""
+	m.retryGameID = 0
+	m.retryEpoch = 0
 	m.startSessionLocked(*m.lastMeta, attempt, reason, preserved)
 	m.mu.Unlock()
 }
@@ -1167,7 +1172,9 @@ func (s *spellTimerSession) prepareEnemyAssets(enemies []spellTimerLivePlayer) {
 			byChamp[strings.ToLower(p.ChampionKey)] = p
 		}
 		aligned := make([]spellTimerLivePlayer, len(enemies))
-		matchedAll := true
+		// 英雄名为空或重复时无法确认谁是谁，不沿用旧编号。
+		_, hasEmpty := byChamp[""]
+		matchedAll := !hasEmpty && len(byChamp) == len(enemies)
 		for i, oldEnemy := range s.preserved.enemies {
 			updated, ok := byChamp[strings.ToLower(oldEnemy.ChampionKey)]
 			if !ok {

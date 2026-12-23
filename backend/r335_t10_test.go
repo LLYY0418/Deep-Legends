@@ -781,3 +781,106 @@ func (o *r335T10TimingOverlay) Show(clientOrigin image.Point, frame *spellTimerO
 
 func (o *r335T10TimingOverlay) Hide()  {}
 func (o *r335T10TimingOverlay) Close() {}
+
+// TestR335T10RetryResultReportedOnce 验证重试会话还没启动成功就被关闭时，同一次重试只记一条结果。
+func TestR335T10RetryResultReportedOnce(t *testing.T) {
+	clk := newFakeSpellTimerClock()
+	var startCalls atomic.Int32
+	var diagMu sync.Mutex
+	results := map[int][]string{}
+	blocked := make(chan struct{})
+	mgr := newSpellTimerManager(spellTimerRuntimeDeps{
+		Supported: func() bool { return true },
+		Now:       clk.Now,
+		QPC:       clk.QPC,
+		LiveClient: &fakeSpellTimerLiveClient{
+			stats: spellTimerGameStats{GameTime: 120},
+			players: []spellTimerLivePlayer{
+				{RiotID: "Me#KR1", Team: "ORDER", ChampionKey: "Ahri"},
+				{RiotID: "E1#KR1", Team: "CHAOS", ChampionKey: "Lux"},
+			},
+			clock: clk,
+		},
+		NewCapturer: func() spellTimerCapturer {
+			return &fakeSpellTimerCapturer{winInfo: spellTimerWindowInfo{Found: true, HWND: 9001, ClientRect: MayhemWindowRect{W: 1920, H: 1080}}}
+		},
+		NewOverlay: func() spellTimerOverlay { return &fakeSpellTimerOverlay{} },
+		StartInput: func(ctx context.Context, _ spellInputOptions) (spellInputSource, error) {
+			if startCalls.Add(1) == 1 {
+				return nil, errors.New("helper start timeout")
+			}
+			close(blocked)
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+		QueryTaskState: func() spellInputTaskState { return spellInputTaskReady },
+		RecordDiagnostic: func(event map[string]any) {
+			if event["event"] != "spell_timer_retry" {
+				return
+			}
+			diagMu.Lock()
+			defer diagMu.Unlock()
+			attempt := event["attempt"].(int)
+			results[attempt] = append(results[attempt], event["result"].(string))
+		},
+		PlayerListRetryInterval: 5 * time.Millisecond,
+		WindowProbeInterval:     5 * time.Millisecond,
+		RetryIntervals:          []time.Duration{10 * time.Millisecond},
+	})
+	mgr.SetEnabledFlag(true)
+	mgr.HandlePhase("InProgress", &spellTimerSessionMeta{GameID: 91002, QueueID: 420, MapID: 11, GameMode: "CLASSIC", SelfIdentityCandidates: []string{"Me#KR1"}})
+	select {
+	case <-blocked:
+	case <-time.After(3 * time.Second):
+		t.Fatal("重试没有启动")
+	}
+	mgr.mu.Lock()
+	s := mgr.active
+	mgr.mu.Unlock()
+	if s == nil {
+		t.Fatal("重试会话不存在")
+	}
+	mgr.SetEnabledFlag(false)
+	waitSpellTimerCondition(t, 3*time.Second, "retry result reported", func() bool {
+		diagMu.Lock()
+		defer diagMu.Unlock()
+		return len(results[1]) > 0
+	})
+	<-s.done
+	mgr.Stop("test-done")
+	diagMu.Lock()
+	defer diagMu.Unlock()
+	if len(results) != 1 || len(results[1]) != 1 || results[1][0] != "canceled" {
+		t.Fatalf("同一次重试应只记一条 canceled: %v", results)
+	}
+}
+
+// TestR335T10AmbiguousEnemiesDoNotReuseTracker 验证敌方英雄名为空或重复时不沿用旧计时编号。
+func TestR335T10AmbiguousEnemiesDoNotReuseTracker(t *testing.T) {
+	for name, tc := range map[string]struct {
+		keys  [2]string
+		reuse bool
+	}{
+		"各不相同": {[2]string{"Lux", "Vayne"}, true},
+		"重复":   {[2]string{"Lux", "Lux"}, false},
+		"为空":   {[2]string{"Lux", ""}, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			enemies := []spellTimerLivePlayer{{ChampionKey: tc.keys[0]}, {ChampionKey: tc.keys[1]}}
+			deps := spellTimerRuntimeDeps{}
+			deps.fillDefaults()
+			old := newSpellTimerTracker([]spellTimerTrackedEnemy{{}, {}})
+			s := &spellTimerSession{
+				ctx:          context.Background(),
+				deps:         deps,
+				spellIcons:   map[string]*MayhemPixelView{},
+				missingIcons: map[string]bool{},
+				preserved:    &spellTimerPreservedState{tracker: old, enemies: enemies},
+			}
+			s.prepareEnemyAssets(append([]spellTimerLivePlayer(nil), enemies...))
+			if got := s.tracker == old; got != tc.reuse {
+				t.Fatalf("沿用旧计时=%v，期望 %v", got, tc.reuse)
+			}
+		})
+	}
+}
