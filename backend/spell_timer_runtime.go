@@ -875,6 +875,9 @@ type spellTimerSession struct {
 	tabDown          bool
 	tabSeq           uint64
 	overlayVisible   bool
+	renderer         *spellTimerRenderer
+	lastShownFrame   *spellTimerOverlayFrame
+	lastShownOrigin  image.Point
 	pendingClicks    []spellInputEvent
 	clickQueue       []spellInputEvent
 	baseGameTime     float64
@@ -1055,6 +1058,10 @@ func (s *spellTimerSession) cleanup() {
 	s.capturer = nil
 	rast := s.rasterizer
 	s.rasterizer = nil
+	rend := s.renderer
+	s.renderer = nil
+	s.lastShownFrame = nil
+	s.lastShownOrigin = image.Point{}
 	reason := s.stopReason
 	if reason == "" {
 		reason = "ended"
@@ -1103,6 +1110,9 @@ func (s *spellTimerSession) cleanup() {
 	}
 	if closer, ok := rast.(interface{ Close() }); ok && rast != nil {
 		closer.Close()
+	}
+	if rend != nil {
+		rend.Reset()
 	}
 
 	// 不持 s.mu，通知 manager 仅当 m.active == s 时释放占位并按结束原因决定是否重试
@@ -2518,6 +2528,10 @@ func (s *spellTimerSession) renderAndShowOverlay() {
 	clientRC := s.lastClientRect
 	icons := s.spellIcons
 	rasterizer := s.rasterizer
+	if s.renderer == nil {
+		s.renderer = newSpellTimerRenderer()
+	}
+	renderer := s.renderer
 	ov := s.overlay
 	tracker := s.tracker
 	s.mu.Unlock()
@@ -2550,7 +2564,7 @@ func (s *spellTimerSession) renderAndShowOverlay() {
 	}
 
 	t0 := s.now()
-	frame := renderSpellTimerOverlay(layout.panel, layout.left, clientRC.W, clientRC.H, cards, icons, rasterizer)
+	frame, reused := renderer.Render(layout.panel, layout.left, clientRC.W, clientRC.H, cards, icons, rasterizer)
 	if frame == nil {
 		return
 	}
@@ -2558,13 +2572,23 @@ func (s *spellTimerSession) renderAndShowOverlay() {
 	s.overlayMu.Lock()
 	s.mu.Lock()
 	stillValid := s.tabDown && s.calibrated && s.overlay == ov
+	wasVisible := s.overlayVisible
+	lastFrame := s.lastShownFrame
+	lastOrigin := s.lastShownOrigin
 	if stillValid {
-		s.overlayVisible = true
 		clientRC = s.lastClientRect
 	}
+	origin := image.Pt(clientRC.X, clientRC.Y)
+	// 仅在浮层当前可见、坐标未变且复用同一帧位图时跳过 Show；隐藏再显示或坐标变更仍须重新 Show。
+	skipShow := stillValid && wasVisible && reused && lastFrame == frame && lastOrigin == origin
+	if stillValid && !skipShow {
+		s.overlayVisible = true
+		s.lastShownFrame = frame
+		s.lastShownOrigin = origin
+	}
 	s.mu.Unlock()
-	if stillValid {
-		ov.Show(image.Pt(clientRC.X, clientRC.Y), frame)
+	if stillValid && !skipShow {
+		ov.Show(origin, frame)
 		elapsedMs := s.now().Sub(t0).Milliseconds()
 		if elapsedMs < 0 {
 			elapsedMs = 0

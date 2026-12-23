@@ -377,27 +377,86 @@ func (o *windowsSpellTimerOverlay) Close() {
 	}
 }
 
+const (
+	spellTimerGDIMaxFontCache    = 32
+	spellTimerGDIMaxMeasureCache = 512
+	spellTimerGDIMaxRasterCache  = 256
+)
+
+type spellTimerGDIFontKey struct {
+	sizePx int
+	bold   bool
+}
+
+type spellTimerGDITextKey struct {
+	text      string
+	sizePx    int
+	bold      bool
+	monospace bool
+}
+
+type spellTimerGDIMeasureEntry struct {
+	w int
+	h int
+}
+
+type spellTimerGDIRasterEntry struct {
+	alpha []byte
+	w     int
+	h     int
+}
+
 // windowsSpellTimerTextRasterizer 使用 GDI Microsoft YaHei UI 在白字黑底 DIB 上绘制文字并提取亮度作为 alpha。
+// 会话内按字号/字重缓存 HFONT，按「文字+样式」缓存测量与 alpha 结果，并设上限；Close 时释放全部 GDI 对象。
 type windowsSpellTimerTextRasterizer struct {
-	mu  sync.Mutex
-	dib mayhemWindowsDIB
+	mu           sync.Mutex
+	closed       bool
+	dib          mayhemWindowsDIB
+	measureDC    uintptr
+	fonts        map[spellTimerGDIFontKey]uintptr
+	fontOrder    []spellTimerGDIFontKey
+	measureCache map[spellTimerGDITextKey]spellTimerGDIMeasureEntry
+	measureOrder []spellTimerGDITextKey
+	rasterCache  map[spellTimerGDITextKey]spellTimerGDIRasterEntry
+	rasterOrder  []spellTimerGDITextKey
 }
 
 func newNativeSpellTimerTextRasterizer() spellTimerTextRasterizer {
 	return &windowsSpellTimerTextRasterizer{}
 }
 
+func normalizeSpellTimerTextStyle(style spellTimerTextStyle) spellTimerTextStyle {
+	if style.SizePx < 8 {
+		style.SizePx = 8
+	}
+	return style
+}
+
 func (r *windowsSpellTimerTextRasterizer) Close() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	r.closed = true
 	r.dib.release()
+	if r.measureDC != 0 {
+		mayhemDeleteDC.Call(r.measureDC)
+		r.measureDC = 0
+	}
+	for _, font := range r.fonts {
+		if font != 0 {
+			mayhemDeleteObject.Call(font)
+		}
+	}
+	r.fonts = nil
+	r.fontOrder = nil
+	r.measureCache = nil
+	r.measureOrder = nil
+	r.rasterCache = nil
+	r.rasterOrder = nil
 }
 
 func createSpellTimerGDIFont(style spellTimerTextStyle) uintptr {
+	style = normalizeSpellTimerTextStyle(style)
 	size := style.SizePx
-	if size < 8 {
-		size = 8
-	}
 	weight := uintptr(stFWNormal)
 	if style.Bold {
 		weight = uintptr(stFWBold)
@@ -418,6 +477,78 @@ func createSpellTimerGDIFont(style spellTimerTextStyle) uintptr {
 	return font
 }
 
+func (r *windowsSpellTimerTextRasterizer) getOrCreateFontLocked(style spellTimerTextStyle) uintptr {
+	key := spellTimerGDIFontKey{sizePx: style.SizePx, bold: style.Bold}
+	if r.fonts != nil {
+		if font, ok := r.fonts[key]; ok && font != 0 {
+			return font
+		}
+	}
+	font := createSpellTimerGDIFont(style)
+	if font == 0 {
+		return 0
+	}
+	if r.fonts == nil {
+		r.fonts = make(map[spellTimerGDIFontKey]uintptr, 8)
+	}
+	for len(r.fonts) >= spellTimerGDIMaxFontCache && len(r.fontOrder) > 0 {
+		evictKey := r.fontOrder[0]
+		r.fontOrder = r.fontOrder[1:]
+		if oldFont, ok := r.fonts[evictKey]; ok {
+			if oldFont != 0 {
+				mayhemDeleteObject.Call(oldFont)
+			}
+			delete(r.fonts, evictKey)
+		}
+	}
+	r.fonts[key] = font
+	r.fontOrder = append(r.fontOrder, key)
+	return font
+}
+
+func (r *windowsSpellTimerTextRasterizer) ensureMeasureDCLocked(screenDC uintptr) uintptr {
+	if r.measureDC != 0 {
+		return r.measureDC
+	}
+	dc, _, _ := mayhemCreateCompatDC.Call(screenDC)
+	r.measureDC = dc
+	return dc
+}
+
+func (r *windowsSpellTimerTextRasterizer) putMeasureCacheLocked(key spellTimerGDITextKey, w, h int) {
+	if r.measureCache == nil {
+		r.measureCache = make(map[spellTimerGDITextKey]spellTimerGDIMeasureEntry, 64)
+	}
+	if _, exists := r.measureCache[key]; exists {
+		r.measureCache[key] = spellTimerGDIMeasureEntry{w: w, h: h}
+		return
+	}
+	for len(r.measureCache) >= spellTimerGDIMaxMeasureCache && len(r.measureOrder) > 0 {
+		evictKey := r.measureOrder[0]
+		r.measureOrder = r.measureOrder[1:]
+		delete(r.measureCache, evictKey)
+	}
+	r.measureCache[key] = spellTimerGDIMeasureEntry{w: w, h: h}
+	r.measureOrder = append(r.measureOrder, key)
+}
+
+func (r *windowsSpellTimerTextRasterizer) putRasterCacheLocked(key spellTimerGDITextKey, alpha []byte, w, h int) {
+	if r.rasterCache == nil {
+		r.rasterCache = make(map[spellTimerGDITextKey]spellTimerGDIRasterEntry, 64)
+	}
+	if _, exists := r.rasterCache[key]; exists {
+		r.rasterCache[key] = spellTimerGDIRasterEntry{alpha: alpha, w: w, h: h}
+		return
+	}
+	for len(r.rasterCache) >= spellTimerGDIMaxRasterCache && len(r.rasterOrder) > 0 {
+		evictKey := r.rasterOrder[0]
+		r.rasterOrder = r.rasterOrder[1:]
+		delete(r.rasterCache, evictKey)
+	}
+	r.rasterCache[key] = spellTimerGDIRasterEntry{alpha: alpha, w: w, h: h}
+	r.rasterOrder = append(r.rasterOrder, key)
+}
+
 func measureSpellTimerGDIText(dc uintptr, text string) (int, int) {
 	u16, err := windows.UTF16FromString(text)
 	if err != nil || len(u16) <= 1 {
@@ -428,41 +559,15 @@ func measureSpellTimerGDIText(dc uintptr, text string) (int, int) {
 	return int(sz.CX), int(sz.CY)
 }
 
-func (r *windowsSpellTimerTextRasterizer) Measure(text string, style spellTimerTextStyle) (int, int) {
-	if text == "" {
-		return 0, 0
-	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	screenDC, _, _ := mayhemGetDC.Call(0)
-	if screenDC == 0 {
-		return 0, 0
-	}
-	defer mayhemReleaseDC.Call(0, screenDC)
-
-	memDC, _, _ := mayhemCreateCompatDC.Call(screenDC)
-	if memDC == 0 {
-		return 0, 0
-	}
-	defer mayhemDeleteDC.Call(memDC)
-
-	font := createSpellTimerGDIFont(style)
-	if font == 0 {
-		return 0, 0
-	}
-	defer mayhemDeleteObject.Call(font)
-
-	prevFont, _, _ := mayhemSelectObject.Call(memDC, font)
-	defer mayhemSelectObject.Call(memDC, prevFont)
-
+func measureSpellTimerGDITextWithStyle(dc uintptr, text string, style spellTimerTextStyle) (w, h, digitW int) {
 	if !style.Monospace {
-		return measureSpellTimerGDIText(memDC, text)
+		w, h = measureSpellTimerGDIText(dc, text)
+		return w, h, 0
 	}
-	digitW, maxH := measureSpellTimerGDIText(memDC, "8")
+	digitW, maxH := measureSpellTimerGDIText(dc, "8")
 	totalW := 0
 	for _, ch := range text {
-		cw, chH := measureSpellTimerGDIText(memDC, string(ch))
+		cw, chH := measureSpellTimerGDIText(dc, string(ch))
 		if ch >= '0' && ch <= '9' && cw < digitW {
 			cw = digitW
 		}
@@ -471,15 +576,73 @@ func (r *windowsSpellTimerTextRasterizer) Measure(text string, style spellTimerT
 			maxH = chH
 		}
 	}
-	return totalW, maxH
+	return totalW, maxH, digitW
+}
+
+func (r *windowsSpellTimerTextRasterizer) Measure(text string, style spellTimerTextStyle) (int, int) {
+	if text == "" {
+		return 0, 0
+	}
+	style = normalizeSpellTimerTextStyle(style)
+	key := spellTimerGDITextKey{
+		text:      text,
+		sizePx:    style.SizePx,
+		bold:      style.Bold,
+		monospace: style.Monospace,
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return 0, 0
+	}
+	if entry, ok := r.measureCache[key]; ok {
+		return entry.w, entry.h
+	}
+
+	screenDC, _, _ := mayhemGetDC.Call(0)
+	if screenDC == 0 {
+		return 0, 0
+	}
+	defer mayhemReleaseDC.Call(0, screenDC)
+
+	memDC := r.ensureMeasureDCLocked(screenDC)
+	if memDC == 0 {
+		return 0, 0
+	}
+	font := r.getOrCreateFontLocked(style)
+	if font == 0 {
+		return 0, 0
+	}
+
+	prevFont, _, _ := mayhemSelectObject.Call(memDC, font)
+	defer mayhemSelectObject.Call(memDC, prevFont)
+
+	w, h, _ := measureSpellTimerGDITextWithStyle(memDC, text, style)
+	r.putMeasureCacheLocked(key, w, h)
+	return w, h
 }
 
 func (r *windowsSpellTimerTextRasterizer) Rasterize(text string, style spellTimerTextStyle) ([]byte, int, int) {
 	if text == "" {
 		return nil, 0, 0
 	}
+	style = normalizeSpellTimerTextStyle(style)
+	key := spellTimerGDITextKey{
+		text:      text,
+		sizePx:    style.SizePx,
+		bold:      style.Bold,
+		monospace: style.Monospace,
+	}
+
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.closed {
+		return nil, 0, 0
+	}
+	if entry, ok := r.rasterCache[key]; ok {
+		return entry.alpha, entry.w, entry.h
+	}
 
 	screenDC, _, _ := mayhemGetDC.Call(0)
 	if screenDC == 0 {
@@ -487,47 +650,38 @@ func (r *windowsSpellTimerTextRasterizer) Rasterize(text string, style spellTime
 	}
 	defer mayhemReleaseDC.Call(0, screenDC)
 
-	font := createSpellTimerGDIFont(style)
+	font := r.getOrCreateFontLocked(style)
 	if font == 0 {
 		return nil, 0, 0
 	}
-	defer mayhemDeleteObject.Call(font)
 
-	// 先在 1x1 或现有 DIB DC 上量尺寸
-	if !r.dib.ensure(screenDC, max(r.dib.dibW, 1), max(r.dib.dibH, 1)) {
+	memDC := r.ensureMeasureDCLocked(screenDC)
+	if memDC == 0 {
 		return nil, 0, 0
 	}
-	prevFont, _, _ := mayhemSelectObject.Call(r.dib.memDC, font)
-	digitW, maxH := measureSpellTimerGDIText(r.dib.memDC, "8")
-	var w, h int
-	if !style.Monospace {
-		w, h = measureSpellTimerGDIText(r.dib.memDC, text)
-	} else {
-		h = maxH
-		for _, ch := range text {
-			cw, chH := measureSpellTimerGDIText(r.dib.memDC, string(ch))
-			if ch >= '0' && ch <= '9' && cw < digitW {
-				cw = digitW
-			}
-			w += cw
-			if chH > h {
-				h = chH
-			}
-		}
-	}
-	mayhemSelectObject.Call(r.dib.memDC, prevFont)
+	prevMeasureFont, _, _ := mayhemSelectObject.Call(memDC, font)
+	w, h, digitW := measureSpellTimerGDITextWithStyle(memDC, text, style)
+	mayhemSelectObject.Call(memDC, prevMeasureFont)
+	r.putMeasureCacheLocked(key, w, h)
 
 	if w <= 0 || h <= 0 {
 		return nil, 0, 0
 	}
-	if !r.dib.ensure(screenDC, w, h) {
+
+	// DIB 按最大所需宽高递增复用，避免每次文字尺寸变化重建位图，读取时按 dibW stride 逐像素对齐。
+	needW := max(r.dib.dibW, w)
+	needH := max(r.dib.dibH, h)
+	if !r.dib.ensure(screenDC, needW, needH) {
 		return nil, 0, 0
 	}
-	// 清黑底
-	bits := unsafe.Slice((*byte)(r.dib.dibBits), w*h*4)
-	clear(bits)
+	dibW := r.dib.dibW
+	bits := unsafe.Slice((*byte)(r.dib.dibBits), dibW*r.dib.dibH*4)
+	for y := 0; y < h; y++ {
+		rowStart := y * dibW * 4
+		clear(bits[rowStart : rowStart+w*4])
+	}
 
-	prevFont, _, _ = mayhemSelectObject.Call(r.dib.memDC, font)
+	prevFont, _, _ := mayhemSelectObject.Call(r.dib.memDC, font)
 	defer mayhemSelectObject.Call(r.dib.memDC, prevFont)
 
 	stSetBkMode.Call(r.dib.memDC, stTransparentBkMode)
@@ -560,11 +714,16 @@ func (r *windowsSpellTimerTextRasterizer) Rasterize(text string, style spellTime
 	}
 
 	alpha := make([]byte, w*h)
-	for i := 0; i < w*h; i++ {
-		off := i * 4
-		// 白字黑底取亮度作 alpha
-		v := (int(bits[off]) + int(bits[off+1]) + int(bits[off+2])) / 3
-		alpha[i] = uint8(v)
+	for y := 0; y < h; y++ {
+		rowOff := y * dibW * 4
+		alphaOff := y * w
+		for x := 0; x < w; x++ {
+			off := rowOff + x*4
+			// 白字黑底取亮度作 alpha
+			v := (int(bits[off]) + int(bits[off+1]) + int(bits[off+2])) / 3
+			alpha[alphaOff+x] = uint8(v)
+		}
 	}
+	r.putRasterCacheLocked(key, alpha, w, h)
 	return alpha, w, h
 }

@@ -5,6 +5,8 @@ import (
 	"image"
 	"image/color"
 	"math"
+	"reflect"
+	"sync"
 )
 
 // 工单第 6 节浮层几何与配色常量（单位 u：1440p 下 1 像素）。
@@ -63,6 +65,501 @@ type spellTimerOverlayFrame struct {
 	Height int
 	BGRA   []byte // 预乘 alpha 的 32bpp top-down BGRA
 	Cards  []spellTimerCardPlacement
+}
+
+const (
+	spellTimerMaxCardCache = 32
+	spellTimerMaxIconCache = 64
+)
+
+type spellTimerCardCacheKey struct {
+	w          int
+	h          int
+	radiusBits uint64
+}
+
+type spellTimerIconCacheKey struct {
+	icon        *MayhemPixelView
+	bounds      image.Rectangle
+	w           int
+	h           int
+	cornerRBits uint64
+}
+
+type spellTimerCachedIcon struct {
+	w      int
+	h      int
+	bright []byte // 非预乘 RGBA，长度 w*h*4，cov<=0 时 A=0
+	dark   []byte // 非预乘 RGBA（暗态 0.36 亮度），长度 w*h*4，cov<=0 时 A=0
+}
+
+type spellTimerVisibleSpellSig struct {
+	icon           *MayhemPixelView
+	iconBounds     image.Rectangle
+	darkRows       int
+	primaryText    string
+	primaryColor   color.RGBA
+	primaryMono    bool
+	secondaryText  string
+	secondaryColor color.RGBA
+}
+
+type spellTimerVisibleCardSig struct {
+	row    int
+	rect   image.Rectangle
+	spells []spellTimerVisibleSpellSig
+}
+
+type spellTimerVisibleFrameSig struct {
+	panel         spellTimerPanel
+	left          bool
+	clientW       int
+	clientH       int
+	hasRasterizer bool
+	cards         []spellTimerVisibleCardSig
+}
+
+// spellTimerRenderer 缓存静态层（卡片底板与图标底图）并按实际可见内容跳过重复绘制，并发安全。
+type spellTimerRenderer struct {
+	mu             sync.Mutex
+	cardCache      map[spellTimerCardCacheKey][]byte
+	cardOrder      []spellTimerCardCacheKey
+	iconCache      map[spellTimerIconCacheKey]*spellTimerCachedIcon
+	iconOrder      []spellTimerIconCacheKey
+	lastSig        *spellTimerVisibleFrameSig
+	lastRasterizer spellTimerTextRasterizer
+	lastFrame      *spellTimerOverlayFrame
+}
+
+func newSpellTimerRenderer() *spellTimerRenderer {
+	return &spellTimerRenderer{}
+}
+
+// Reset 清空静态层缓存与上一帧快照，用于会话结束时释放引用。
+func (r *spellTimerRenderer) Reset() {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.cardCache = nil
+	r.cardOrder = nil
+	r.iconCache = nil
+	r.iconOrder = nil
+	r.lastSig = nil
+	r.lastRasterizer = nil
+	r.lastFrame = nil
+}
+
+func sameSpellTimerRasterizer(a, b spellTimerTextRasterizer) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	ta := reflect.TypeOf(a)
+	tb := reflect.TypeOf(b)
+	if ta != tb || !ta.Comparable() {
+		return false
+	}
+	return a == b
+}
+
+func sameSpellTimerVisibleFrameSig(a, b *spellTimerVisibleFrameSig) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	if a.panel != b.panel || a.left != b.left || a.clientW != b.clientW || a.clientH != b.clientH || a.hasRasterizer != b.hasRasterizer {
+		return false
+	}
+	if len(a.cards) != len(b.cards) {
+		return false
+	}
+	for i := range a.cards {
+		ca, cb := a.cards[i], b.cards[i]
+		if ca.row != cb.row || ca.rect != cb.rect || len(ca.spells) != len(cb.spells) {
+			return false
+		}
+		for j := range ca.spells {
+			if ca.spells[j] != cb.spells[j] {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// spellTimerIconDarkRows 计算技能图标顶部暗区的实际像素行数，与 drawSpellTimerIcon 的逐行判定完全一致。
+func spellTimerIconDarkRows(rect image.Rectangle, state spellTimerState, progress float64) int {
+	if rect.Empty() || state != spellTimerCooling {
+		return 0
+	}
+	if progress < 0 {
+		progress = 0
+	} else if progress > 1 {
+		progress = 1
+	}
+	splitY := float64(rect.Max.Y) - progress*float64(rect.Dy())
+	darkRows := 0
+	for y := rect.Min.Y; y < rect.Max.Y; y++ {
+		if float64(y)+0.5 < splitY {
+			darkRows++
+		} else {
+			break
+		}
+	}
+	return darkRows
+}
+
+func (r *spellTimerRenderer) getCardTemplateLocked(w, h int, radius float64) []byte {
+	key := spellTimerCardCacheKey{w: w, h: h, radiusBits: math.Float64bits(radius)}
+	if r.cardCache != nil {
+		if tmpl, ok := r.cardCache[key]; ok {
+			return tmpl
+		}
+	}
+	tmpl := make([]byte, w*h*4)
+	drawSpellTimerRoundedCard(tmpl, w, h, image.Rect(0, 0, w, h), radius)
+	if r.cardCache == nil {
+		r.cardCache = make(map[spellTimerCardCacheKey][]byte, 8)
+	}
+	for len(r.cardCache) >= spellTimerMaxCardCache && len(r.cardOrder) > 0 {
+		evictKey := r.cardOrder[0]
+		r.cardOrder = r.cardOrder[1:]
+		delete(r.cardCache, evictKey)
+	}
+	r.cardCache[key] = tmpl
+	r.cardOrder = append(r.cardOrder, key)
+	return tmpl
+}
+
+func buildSpellTimerIconTemplate(w, h int, icon *MayhemPixelView, cornerR float64) *spellTimerCachedIcon {
+	maxR := math.Min(float64(w), float64(h)) / 2
+	if cornerR > maxR {
+		cornerR = maxR
+	}
+	bright := make([]byte, w*h*4)
+	dark := make([]byte, w*h*4)
+	for ly := 0; ly < h; ly++ {
+		v := (float64(ly) + 0.5) / float64(h)
+		for lx := 0; lx < w; lx++ {
+			dist := signedDistRoundedRect(float64(lx)+0.5, float64(ly)+0.5, float64(w), float64(h), cornerR)
+			cov := spellTimerClamp01(0.5 - dist)
+			if cov <= 0 {
+				continue
+			}
+			var sr, sg, sb uint8
+			if icon != nil && !icon.Bounds.Empty() {
+				u := (float64(lx) + 0.5) / float64(w)
+				sx := icon.Bounds.Min.X + int(u*float64(icon.Bounds.Dx()))
+				sy := icon.Bounds.Min.Y + int(v*float64(icon.Bounds.Dy()))
+				if sx >= icon.Bounds.Max.X {
+					sx = icon.Bounds.Max.X - 1
+				}
+				if sy >= icon.Bounds.Max.Y {
+					sy = icon.Bounds.Max.Y - 1
+				}
+				sr, sg, sb, _ = icon.PixelRGB(sx, sy)
+			} else {
+				sr, sg, sb = 0x4b, 0x5c, 0x7a
+			}
+			a := uint8(math.Round(255.0 * cov))
+			off := (ly*w + lx) * 4
+			bright[off] = sr
+			bright[off+1] = sg
+			bright[off+2] = sb
+			bright[off+3] = a
+
+			dark[off] = uint8(math.Round(float64(sr) * 0.36))
+			dark[off+1] = uint8(math.Round(float64(sg) * 0.36))
+			dark[off+2] = uint8(math.Round(float64(sb) * 0.36))
+			dark[off+3] = a
+		}
+	}
+	return &spellTimerCachedIcon{w: w, h: h, bright: bright, dark: dark}
+}
+
+func (r *spellTimerRenderer) getIconTemplateLocked(w, h int, icon *MayhemPixelView, cornerR float64) *spellTimerCachedIcon {
+	var b image.Rectangle
+	if icon != nil {
+		b = icon.Bounds
+	}
+	key := spellTimerIconCacheKey{
+		icon:        icon,
+		bounds:      b,
+		w:           w,
+		h:           h,
+		cornerRBits: math.Float64bits(cornerR),
+	}
+	if r.iconCache != nil {
+		if tmpl, ok := r.iconCache[key]; ok {
+			return tmpl
+		}
+	}
+	tmpl := buildSpellTimerIconTemplate(w, h, icon, cornerR)
+	if r.iconCache == nil {
+		r.iconCache = make(map[spellTimerIconCacheKey]*spellTimerCachedIcon, 16)
+	}
+	for len(r.iconCache) >= spellTimerMaxIconCache && len(r.iconOrder) > 0 {
+		evictKey := r.iconOrder[0]
+		r.iconOrder = r.iconOrder[1:]
+		delete(r.iconCache, evictKey)
+	}
+	r.iconCache[key] = tmpl
+	r.iconOrder = append(r.iconOrder, key)
+	return tmpl
+}
+
+func blitSpellTimerCardTemplate(buf []byte, bufW, bufH int, rect image.Rectangle, tmpl []byte, tmplW, tmplH int) {
+	if rect.Empty() || tmplW <= 0 || tmplH <= 0 {
+		return
+	}
+	for ly := 0; ly < tmplH; ly++ {
+		y := rect.Min.Y + ly
+		if y < 0 || y >= bufH {
+			continue
+		}
+		xStart := 0
+		if rect.Min.X < 0 {
+			xStart = -rect.Min.X
+		}
+		xEnd := tmplW
+		if rect.Min.X+xEnd > bufW {
+			xEnd = bufW - rect.Min.X
+		}
+		if xStart >= xEnd {
+			continue
+		}
+		srcOff := (ly*tmplW + xStart) * 4
+		dstOff := (y*bufW + rect.Min.X + xStart) * 4
+		copy(buf[dstOff:dstOff+(xEnd-xStart)*4], tmpl[srcOff:srcOff+(xEnd-xStart)*4])
+	}
+}
+
+func blitSpellTimerIconTemplate(buf []byte, bufW, bufH int, rect image.Rectangle, tmpl *spellTimerCachedIcon, darkRows int) {
+	if rect.Empty() || tmpl == nil {
+		return
+	}
+	for ly := 0; ly < tmpl.h; ly++ {
+		y := rect.Min.Y + ly
+		if y < 0 || y >= bufH {
+			continue
+		}
+		src := tmpl.bright
+		if ly < darkRows {
+			src = tmpl.dark
+		}
+		rowSrc := ly * tmpl.w * 4
+		rowDst := y * bufW
+		for lx := 0; lx < tmpl.w; lx++ {
+			x := rect.Min.X + lx
+			if x < 0 || x >= bufW {
+				continue
+			}
+			sOff := rowSrc + lx*4
+			a := src[sOff+3]
+			if a == 0 {
+				continue
+			}
+			blendPremulBGRA(buf, (rowDst+x)*4, src[sOff], src[sOff+1], src[sOff+2], a)
+		}
+	}
+}
+
+// Render 使用静态层缓存渲染浮层；当实际可见内容与上一帧完全一致时直接复用上一帧并返回 reused=true。
+func (r *spellTimerRenderer) Render(
+	panel spellTimerPanel,
+	left bool,
+	clientW, clientH int,
+	cards []spellTimerRowCard,
+	icons map[string]*MayhemPixelView,
+	rasterizer spellTimerTextRasterizer,
+) (*spellTimerOverlayFrame, bool) {
+	if r == nil {
+		return renderSpellTimerOverlay(panel, left, clientW, clientH, cards, icons, rasterizer), false
+	}
+
+	placements := computeSpellTimerCardRects(panel, left, clientW, clientH, cards)
+	if len(placements) == 0 {
+		r.mu.Lock()
+		r.lastSig = nil
+		r.lastRasterizer = nil
+		r.lastFrame = nil
+		r.mu.Unlock()
+		return nil, false
+	}
+
+	var bounds image.Rectangle
+	for i, pl := range placements {
+		if i == 0 {
+			bounds = pl.Rect
+		} else {
+			bounds = bounds.Union(pl.Rect)
+		}
+	}
+	w, h := bounds.Dx(), bounds.Dy()
+	if w <= 0 || h <= 0 {
+		r.mu.Lock()
+		r.lastSig = nil
+		r.lastRasterizer = nil
+		r.lastFrame = nil
+		r.mu.Unlock()
+		return nil, false
+	}
+
+	cardByRow := make(map[int]spellTimerRowCard, len(cards))
+	for _, c := range cards {
+		if len(c.Spells) > 0 {
+			cardByRow[c.Row] = c
+		}
+	}
+
+	s := panel.s
+	radius := spellTimerCardRadiusU * s
+	iconSize := int(math.Round(spellTimerCardIconSizeU * s))
+	if iconSize < 8 {
+		iconSize = 8
+	}
+	padX := int(math.Round(9.0 * s))
+	if padX < 4 {
+		padX = 4
+	}
+	padY := int(math.Round(8.5 * s))
+	if padY < 3 {
+		padY = 3
+	}
+	rowStep := int(math.Round(spellTimerCardRowStepU * s))
+	if rowStep < iconSize+2 {
+		rowStep = iconSize + 2
+	}
+	primaryFontPx := int(math.Round(18.0 * s))
+	if primaryFontPx < 10 {
+		primaryFontPx = 10
+	}
+	secondaryFontPx := int(math.Round(13.0 * s))
+	if secondaryFontPx < 9 {
+		secondaryFontPx = 9
+	}
+
+	sig := spellTimerVisibleFrameSig{
+		panel:         panel,
+		left:          left,
+		clientW:       clientW,
+		clientH:       clientH,
+		hasRasterizer: rasterizer != nil,
+		cards:         make([]spellTimerVisibleCardSig, len(placements)),
+	}
+	for i, pl := range placements {
+		localRect := pl.Rect.Sub(bounds.Min)
+		card := cardByRow[pl.Row]
+		spellSigs := make([]spellTimerVisibleSpellSig, len(card.Spells))
+		for idx, sp := range card.Spells {
+			slotY := localRect.Min.Y + padY + idx*rowStep
+			if len(card.Spells) == 1 {
+				slotY = localRect.Min.Y + (localRect.Dy()-iconSize)/2
+			}
+			iconRect := image.Rect(localRect.Min.X+padX, slotY, localRect.Min.X+padX+iconSize, slotY+iconSize)
+			icon := icons[sp.Key]
+			var iconBounds image.Rectangle
+			if icon != nil {
+				iconBounds = icon.Bounds
+			}
+			primaryText, primaryColor, secondaryText, secondaryColor := spellTimerCardTexts(sp)
+			spellSigs[idx] = spellTimerVisibleSpellSig{
+				icon:           icon,
+				iconBounds:     iconBounds,
+				darkRows:       spellTimerIconDarkRows(iconRect, sp.State, sp.Progress),
+				primaryText:    primaryText,
+				primaryColor:   primaryColor,
+				primaryMono:    sp.State == spellTimerCooling,
+				secondaryText:  secondaryText,
+				secondaryColor: secondaryColor,
+			}
+		}
+		sig.cards[i] = spellTimerVisibleCardSig{
+			row:    pl.Row,
+			rect:   pl.Rect,
+			spells: spellSigs,
+		}
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if r.lastFrame != nil && r.lastSig != nil && sameSpellTimerRasterizer(r.lastRasterizer, rasterizer) && sameSpellTimerVisibleFrameSig(r.lastSig, &sig) {
+		return r.lastFrame, true
+	}
+
+	buf := make([]byte, w*h*4)
+	drawnRects := make([]image.Rectangle, 0, len(placements))
+	for i, pl := range placements {
+		localRect := pl.Rect.Sub(bounds.Min)
+		overlaps := false
+		for _, prev := range drawnRects {
+			if localRect.Overlaps(prev) {
+				overlaps = true
+				break
+			}
+		}
+		if overlaps {
+			drawSpellTimerRoundedCard(buf, w, h, localRect, radius)
+		} else {
+			tmpl := r.getCardTemplateLocked(localRect.Dx(), localRect.Dy(), radius)
+			blitSpellTimerCardTemplate(buf, w, h, localRect, tmpl, localRect.Dx(), localRect.Dy())
+		}
+		drawnRects = append(drawnRects, localRect)
+
+		card := cardByRow[pl.Row]
+		spellSigs := sig.cards[i].spells
+		for idx, sp := range card.Spells {
+			slotY := localRect.Min.Y + padY + idx*rowStep
+			if len(card.Spells) == 1 {
+				slotY = localRect.Min.Y + (localRect.Dy()-iconSize)/2
+			}
+			iconRect := image.Rect(localRect.Min.X+padX, slotY, localRect.Min.X+padX+iconSize, slotY+iconSize)
+			spSig := spellSigs[idx]
+			iconTmpl := r.getIconTemplateLocked(iconRect.Dx(), iconRect.Dy(), spSig.icon, 4.0*s)
+			blitSpellTimerIconTemplate(buf, w, h, iconRect, iconTmpl, spSig.darkRows)
+
+			textLeft := iconRect.Max.X + int(math.Round(8.0*s))
+			textRight := localRect.Max.X - padX
+			slotCenterY := iconRect.Min.Y + iconRect.Dy()/2
+
+			if rasterizer != nil {
+				pStyle := spellTimerTextStyle{SizePx: primaryFontPx, Bold: true, Monospace: sp.State == spellTimerCooling}
+				if alpha, tw, th := rasterizer.Rasterize(spSig.primaryText, pStyle); tw > 0 && th > 0 {
+					tx := textLeft
+					ty := slotCenterY - th/2
+					blendSpellTimerAlphaMask(buf, w, h, tx, ty, tw, th, alpha, spSig.primaryColor, localRect)
+				}
+				if spSig.secondaryText != "" {
+					sStyle := spellTimerTextStyle{SizePx: secondaryFontPx, Bold: false, Monospace: true}
+					if alpha, tw, th := rasterizer.Rasterize(spSig.secondaryText, sStyle); tw > 0 && th > 0 {
+						tx := textRight - tw
+						if tx < textLeft {
+							tx = textLeft
+						}
+						ty := slotCenterY - th/2
+						blendSpellTimerAlphaMask(buf, w, h, tx, ty, tw, th, alpha, spSig.secondaryColor, localRect)
+					}
+				}
+			}
+		}
+	}
+
+	frame := &spellTimerOverlayFrame{
+		Rect:   bounds,
+		Width:  w,
+		Height: h,
+		BGRA:   buf,
+		Cards:  placements,
+	}
+	sigCopy := sig
+	r.lastSig = &sigCopy
+	r.lastRasterizer = rasterizer
+	r.lastFrame = frame
+	return frame, false
 }
 
 // formatSpellTimerGameClock 按向上取整格式化游戏时间 mm:ss。
