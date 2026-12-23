@@ -279,10 +279,10 @@ func TestSpecialistRunesBoundsDetailConcurrencyAndPreservesMatchOrder(t *testing
 			return specialistTestResponse(request, http.StatusNotFound, `{}`)
 		}
 	}))
-	// R334 P3：加点优先逐场扫描（并发度 1，命中 3 场立刻停止），并严格保持对局顺序。
+	// R336 P3：分批并行读取（每批不超过 specialistMatchConcurrency=3），并严格保持对局顺序。
 	runes, outcome := provider.specialistRunes(context.Background(), 64, "leesin", "李青", "mid")
-	if outcome != specialistOutcomeSuccess || maximum.Load() != 1 {
-		t.Fatalf("outcome=%q detail concurrency=%d, want 1", outcome, maximum.Load())
+	if outcome != specialistOutcomeSuccess || maximum.Load() < 1 || maximum.Load() > specialistMatchConcurrency {
+		t.Fatalf("outcome=%q detail concurrency=%d, want 1..%d", outcome, maximum.Load(), specialistMatchConcurrency)
 	}
 	if len(runes) != 3 || runes[0].PlayedAt != 1_720_000_000_001 || runes[1].PlayedAt != 1_720_000_000_002 || runes[2].PlayedAt != 1_720_000_000_003 {
 		t.Fatalf("detail completion order leaked into recommendations: %#v", runes)
@@ -680,6 +680,8 @@ func TestSpecialistRunesTimeoutReturnsCompletedPartialResults(t *testing.T) {
 		}
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
+		kr1Done := make(chan struct{})
+		var kr1Once sync.Once
 		players := []championTopPlayer{{Name: "First", Tagline: "KR1"}, {Name: "Second", Tagline: "KR1"}}
 		provider := specialistTestProvider(gameplayRoundTripFunc(func(request *http.Request) (*http.Response, error) {
 			switch {
@@ -690,9 +692,15 @@ func TestSpecialistRunesTimeoutReturnsCompletedPartialResults(t *testing.T) {
 			case strings.Contains(request.URL.Path, "/by-puuid/first-puuid/ids"):
 				return specialistTestResponse(request, http.StatusOK, `["KR_1","KR_2"]`)
 			case strings.Contains(request.URL.Path, "/lol/match/v5/matches/KR_1"):
+				defer kr1Once.Do(func() { close(kr1Done) })
 				return specialistTestResponse(request, http.StatusOK, specialistMatchBodyAtPosition("KR_1", "first-puuid", 64, "complete", "MIDDLE", true, false))
 			case strings.Contains(request.URL.Path, "/lol/match/v5/matches/KR_2"):
-				// 第 1 场已完成，在第 2 场请求时取消 ctx，验证立即返回已完成的部分结果。
+				// 等第 1 场详情返回后再取消 ctx，验证并行批次下也能立即返回已完成的部分结果。
+				select {
+				case <-kr1Done:
+				case <-request.Context().Done():
+					return nil, request.Context().Err()
+				}
 				cancel()
 				<-request.Context().Done()
 				return nil, request.Context().Err()
@@ -700,6 +708,7 @@ func TestSpecialistRunesTimeoutReturnsCompletedPartialResults(t *testing.T) {
 				return specialistTestResponse(request, http.StatusNotFound, `{}`)
 			}
 		}))
+		defer provider.closeSpecialistState()
 
 		started := time.Now()
 		type result struct {

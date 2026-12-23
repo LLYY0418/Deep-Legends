@@ -60,6 +60,7 @@ func TestR179SpecialistPrefetchCoalescesVisibleRows(t *testing.T) {
 	}))
 	a := r175App(t)
 	a.riot = p
+	t.Cleanup(p.closeSpecialistState)
 	p.champions.diag = a.recordDiagnostic
 	// R334 P3：启动 progressive=1 扫描，第一场合格对局进入时间线请求并阻塞。
 	firstRes := p.requestSpecialistRunesWithOptions(context.Background(), 64, "leesin", "李青", "mid", specialistRunesRequestOptions{
@@ -79,42 +80,26 @@ func TestR179SpecialistPrefetchCoalescesVisibleRows(t *testing.T) {
 	}) {
 		t.Fatal("initial timeline request not started")
 	}
-	// 时间线尚未完成时，读当前快照应立即返回且不编造出门装。
+	// R336 P2：时间线尚未完成时不得提前暴露不完整行，读当前快照立即返回空行且保持 pending=true。
 	inflightRes := p.requestSpecialistRunesWithOptions(context.Background(), 64, "leesin", "李青", "mid", specialistRunesRequestOptions{
 		PlayerIndex: 0,
 		Progressive: true,
 	})
-	if len(inflightRes.Runes) != 1 {
-		t.Fatalf("expected 1 scanned row while timeline is blocked, got %d", len(inflightRes.Runes))
+	if len(inflightRes.Runes) != 0 || !inflightRes.Pending {
+		t.Fatalf("expected 0 complete rows and pending=true while timeline is blocked, got rows=%d pending=%v", len(inflightRes.Runes), inflightRes.Pending)
 	}
-	returned := make(chan struct{})
-	go func() { p.attachReadySpecialistStarters(inflightRes.Runes); close(returned) }()
-	if !r287WaitSelect(t, "backend/r179_test.go:78 wait", 200*time.Millisecond, func(r287Deadline <-chan time.Time) bool {
-		select {
-		case <-returned:
-			return true
-		case <-r287Deadline:
-			return false
-		}
-	}) {
-		t.Fatal("response waited for unfinished timeline")
-	}
-	if len(inflightRes.Runes[0].StarterItemIDs) > 0 {
-		t.Fatal("uncached starter fabricated")
-	}
-	// 在时间线仍阻塞时调用 specialistStarterRows，必须与进行中的时间线请求合并，不重复请求。
-	wanted := map[string]int64{inflightRes.Runes[0].Key: inflightRes.Runes[0].PlayedAt}
-	got := make(chan []runeStarterRow, 1)
-	go func() { got <- p.specialistStarterRows(context.Background(), 64, "mid", wanted) }()
-	r281WaitUntil(t, "starterRows joined inflight timeline without duplicate request", func() bool {
-		return timelines.Load() == 1
-	})
+	// 在时间线仍阻塞时并发调用 specialistMatchStarters，必须与进行中的时间线请求合并，不重复请求。
+	got := make(chan []int64, 1)
+	go func() {
+		starters, _ := p.specialistMatchStarters(context.Background(), "KR_1", 1)
+		got <- starters
+	}()
 	// 放行时间线后，合并请求立即返回出门装，且不产生重复时间线请求。
 	unblock()
 	if !r287WaitSelect(t, "backend/r179_test.go:101 wait", 2*time.Second, func(r287Deadline <-chan time.Time) bool {
 		select {
 		case result := <-got:
-			if len(result) != 1 || !reflect.DeepEqual(result[0].StarterItemIDs, []int64{1055}) {
+			if !reflect.DeepEqual(result, []int64{1055}) {
 				t.Fatalf("unexpected coalesced starter result: %+v", result)
 			}
 			return true

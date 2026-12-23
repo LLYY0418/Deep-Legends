@@ -167,6 +167,10 @@ func (p *riotProvider) riotAppQuotaSnapshot(host string, now time.Time) riotQuot
 	}
 	p.limitMu.Lock()
 	defer p.limitMu.Unlock()
+	return p.riotAppQuotaSnapshotLocked(host, now)
+}
+
+func (p *riotProvider) riotAppQuotaSnapshotLocked(host string, now time.Time) riotQuotaSnapshot {
 	if now.IsZero() {
 		now = p.riotRateNow()
 	}
@@ -230,6 +234,64 @@ func (p *riotProvider) riotAppQuotaSnapshot(host string, now time.Time) riotQuot
 	}
 }
 
+// reserveSpecialistScanQuota 在并行发起对局详情前预占额度，确保不突破前台预留 10 次与后台 70 次停止边界。
+func (p *riotProvider) reserveSpecialistScanQuota(host string, now time.Time, want int, background bool) (int, riotQuotaSnapshot) {
+	if p == nil || want <= 0 {
+		return 0, riotQuotaSnapshot{limit: 100, remaining: 100}
+	}
+	p.limitMu.Lock()
+	defer p.limitMu.Unlock()
+	snap := p.riotAppQuotaSnapshotLocked(host, now)
+	effectiveUsed := snap.used + p.specialistReserved
+	effectiveRemaining := max(0, snap.remaining-p.specialistReserved)
+	var granted int
+	if background {
+		avail := max(0, specialistBgPrefetchStopAt-effectiveUsed)
+		if avail > 0 {
+			// 后台无独立时间线预留额度，按可用额度的一半（至少 1）控制单批详情数，保证命中后有额度立刻取时间线。
+			detailAvail := 1
+			if avail > 1 {
+				detailAvail = avail / 2
+			}
+			granted = min(want, detailAvail)
+		}
+	} else if snap.limit > specialistVisibleSkillReserve && (!riotRelayRecentlyHealthy() || !riotRelayMedianFastEnough()) {
+		avail := max(0, effectiveRemaining-specialistVisibleSkillReserve)
+		granted = min(want, avail)
+	} else {
+		granted = want
+	}
+	if granted > 0 {
+		p.specialistReserved += granted
+	}
+	return granted, snap
+}
+
+// reserveSpecialistTimelineQuota 为时间线请求预占 1 次额度（前台允许使用预留的 10 次，后台遵守 70 次上限）。
+func (p *riotProvider) reserveSpecialistTimelineQuota(host string, now time.Time, background bool) (bool, riotQuotaSnapshot) {
+	if p == nil {
+		return false, riotQuotaSnapshot{}
+	}
+	p.limitMu.Lock()
+	defer p.limitMu.Unlock()
+	snap := p.riotAppQuotaSnapshotLocked(host, now)
+	if background && snap.used+p.specialistReserved >= specialistBgPrefetchStopAt {
+		return false, snap
+	}
+	p.specialistReserved++
+	return true, snap
+}
+
+// releaseSpecialistQuota 释放已完成的绝活哥并行预占额度。
+func (p *riotProvider) releaseSpecialistQuota(count int) {
+	if p == nil || count <= 0 {
+		return
+	}
+	p.limitMu.Lock()
+	p.specialistReserved = max(0, p.specialistReserved-count)
+	p.limitMu.Unlock()
+}
+
 type riotAccountCacheEntry struct {
 	account   riotAccount
 	err       error
@@ -267,6 +329,7 @@ type riotProvider struct {
 	champions        *championProvider
 
 	pageReserved         int
+	specialistReserved   int
 	limitMu              sync.Mutex
 	limitQueue           []*riotLimitWaiter
 	shortWindow          []time.Time

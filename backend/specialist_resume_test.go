@@ -510,8 +510,14 @@ func TestSpecialistResumeBackfillsLastTimelineAfterQuota(t *testing.T) {
 	target.players = []*specialistPlayerSlot{{meta: player, state: specialistPlayerStateScanning, flight: flight}}
 	target.mu.Unlock()
 	p.runSpecialistPlayerScan(scanCtx, target, 0, flight)
-	if state, rows, skills, resume := read(); state != specialistPlayerStateIdle || rows != 1 || skills != 0 || !resume {
-		t.Fatalf("后台停下后应保留 1 行并可续扫: state=%q rows=%d skills=%d resume=%v", state, rows, skills, resume)
+	target.mu.Lock()
+	pendingCandidates := 0
+	if target.players[0].resume != nil {
+		pendingCandidates = len(target.players[0].resume.candidates)
+	}
+	target.mu.Unlock()
+	if state, rows, skills, resume := read(); state != specialistPlayerStateIdle || rows != 0 || skills != 0 || !resume || pendingCandidates != 1 {
+		t.Fatalf("后台停下后不得发布缺加点行，应保留 1 条待补时间线候选并可续扫: state=%q rows=%d skills=%d resume=%v pendingCandidates=%d", state, rows, skills, resume, pendingCandidates)
 	}
 
 	// 用户点开时窗口已满，9 秒后恢复（更短的等待会在请求内直接等完，走不到续扫）。
@@ -528,8 +534,8 @@ func TestSpecialistResumeBackfillsLastTimelineAfterQuota(t *testing.T) {
 	p.limitMu.Unlock()
 	seedRiotAppWindow(p, 100, 100, 9*time.Second, reset)
 	res := p.requestSpecialistRunesWithOptions(context.Background(), champID, "zed", "劫", "mid", specialistRunesRequestOptions{Progressive: true, Complete: true})
-	if state, rows, skills, resume := read(); state != specialistPlayerStateWaiting || rows != 1 || !resume || !res.Pending {
-		t.Fatalf("限流时缺加点的行不能标为完成: state=%q rows=%d skills=%d resume=%v pending=%v", state, rows, skills, resume, res.Pending)
+	if state, rows, skills, resume := read(); state != specialistPlayerStateWaiting || rows != 0 || !resume || !res.Pending {
+		t.Fatalf("限流时缺加点的行不能标为完成或提前发布: state=%q rows=%d skills=%d resume=%v pending=%v", state, rows, skills, resume, res.Pending)
 	}
 	deadline := time.Now().Add(20 * time.Second)
 	for time.Now().Before(deadline) {
@@ -616,13 +622,13 @@ func TestSpecialistResumeStopsWhenTimelineStillBlocked(t *testing.T) {
 		return len(slot.runes), slot.resume
 	}
 	rows, resume := scan()
-	if rows != 1 || resume == nil || resume.nextMatchIdx != 1 {
-		t.Fatalf("前置条件：应停在第 1 局的加点之前: rows=%d resume=%+v", rows, resume)
+	if rows != 0 || resume == nil || len(resume.candidates) != 1 || resume.nextMatchIdx != 1 {
+		t.Fatalf("前置条件：应停在第 1 局的加点之前且不发布缺加点行: rows=%d resume=%+v", rows, resume)
 	}
 	if _, err := p.matchByID(context.Background(), ids[1]); err != nil {
 		t.Fatal(err)
 	}
-	if rows, resume = scan(); rows != 1 || resume == nil || resume.nextMatchIdx != 1 {
+	if rows, resume = scan(); rows != 0 || resume == nil || len(resume.candidates) != 1 || resume.nextMatchIdx != 1 {
 		t.Fatalf("加点没补上时不应继续扫下一局: rows=%d resume=%+v", rows, resume)
 	}
 }

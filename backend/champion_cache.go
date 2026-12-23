@@ -702,7 +702,7 @@ func championCacheDiskAllowed(key string) bool {
 	if strings.HasPrefix(key, "client-catalog-v1|lcu-versioned|") {
 		return true
 	}
-	if strings.HasPrefix(key, "rune-starters-v1|KR_") || strings.HasPrefix(key, "rune-starters-v2|KR_") || strings.HasPrefix(key, "specialist-match-index-v1|") {
+	if strings.HasPrefix(key, "rune-starters-v1|KR_") || strings.HasPrefix(key, "rune-starters-v2|KR_") || strings.HasPrefix(key, "specialist-match-index-v1|") || strings.HasPrefix(key, "specialist-leaderboard-v1|") {
 		return true
 	}
 	if strings.HasPrefix(key, "public-profile-icon|") || strings.HasPrefix(key, "pro-profile-v1|") || strings.HasPrefix(key, "pro-profile-v2|") {
