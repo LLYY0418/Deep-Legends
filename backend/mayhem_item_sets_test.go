@@ -81,11 +81,15 @@ func waitR325MayhemIdle(t *testing.T, application *app) {
 	t.Helper()
 	state := application.mayhemAutoState()
 	deadline := time.Now().Add(3 * time.Second)
+	// 上一轮收尾到排队的下一轮登记之间会短暂显示空闲，必须连续空闲才算真正结束。
+	idle := 0
 	for time.Now().Before(deadline) {
 		state.mu.Lock()
 		busy := state.processingSeq != 0
 		state.mu.Unlock()
-		if !busy {
+		if busy {
+			idle = 0
+		} else if idle++; idle >= 10 {
 			state.cleanupWG.Wait()
 			return
 		}

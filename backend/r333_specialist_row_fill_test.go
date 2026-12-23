@@ -547,6 +547,9 @@ func TestR333StarterErrorReasonClassification(t *testing.T) {
 func TestR333MixedBatchStartersAndFailedCoverage(t *testing.T) {
 	t.Setenv("RIOT_API_KEY", "fixture-only")
 	a := r175App(t)
+	// 两路并发补取：429 会让全局限流进入等待，必须等超时那行的请求先发出，否则它会先被限流而不是超时。
+	timeoutSent := make(chan struct{})
+	var timeoutOnce sync.Once
 	p := specialistTestProvider(gameplayRoundTripFunc(func(r *http.Request) (*http.Response, error) {
 		switch {
 		case strings.Contains(r.URL.Path, "KR_1/timeline"):
@@ -554,8 +557,14 @@ func TestR333MixedBatchStartersAndFailedCoverage(t *testing.T) {
 		case strings.Contains(r.URL.Path, "KR_2/timeline"):
 			return specialistTestResponse(r, 404, `{}`)
 		case strings.Contains(r.URL.Path, "KR_3/timeline"):
+			timeoutOnce.Do(func() { close(timeoutSent) })
 			return nil, context.DeadlineExceeded
 		case strings.Contains(r.URL.Path, "KR_4/timeline"):
+			select {
+			case <-timeoutSent:
+			case <-r.Context().Done():
+				return nil, r.Context().Err()
+			}
 			resp := specialistTestResponseNoErr(r, 429, `{}`)
 			resp.Header.Set("Retry-After", "12")
 			return resp, nil

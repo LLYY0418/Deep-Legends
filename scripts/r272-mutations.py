@@ -15,6 +15,8 @@ def run(name,command,env=None,negative=False):
 with tempfile.TemporaryDirectory(prefix='r272-mutants-') as temp:
  temp=Path(temp)
  go=['go','test','./backend','-run','^TestR272','-count=1'];js=['node','--test','backend/web/r272-lp.test.cjs','backend/web/r272-history.test.cjs','backend/web/r272-career.test.cjs','backend/web/r272-collection.test.cjs','backend/web/r272-score-tags.test.cjs']
+ # 首次编译单独计时：CI 上编译就要约 80 秒，不能占用下面每项 120 秒的测试时限。
+ subprocess.run(['go','test','./backend','-run','^$','-count=1'],cwd=ROOT,check=True,timeout=300)
  run('baseline-go',go);run('baseline-js',js)
  def overlay(name,changes,pattern="^TestR272(LP|Synthetic|Shape)"):
   mapping={}

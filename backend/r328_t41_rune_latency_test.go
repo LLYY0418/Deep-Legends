@@ -645,6 +645,19 @@ func TestR328T41VersionsSWRAndColdStartNonBlocking(t *testing.T) {
 			got, _ := second.loadOPGGLatestVersion(context.Background(), opggModeSpecs["ranked"])
 			return got == "16.25"
 		})
+		// 内存先更新、随后才写盘：等新值落盘并排空写入，避免清理临时目录时后台仍在写文件。
+		r328WaitUntil(t, 5*time.Second, "disk SWR refresh persisted", func() bool {
+			paths, _ := filepath.Glob(filepath.Join(second.cache.dir, "*.json"))
+			for _, path := range paths {
+				raw, err := second.cache.readCacheFile(path)
+				var entry championCacheEnvelope
+				if err == nil && json.Unmarshal(raw, &entry) == nil && strings.Contains(string(entry.Data), "16.25") {
+					return true
+				}
+			}
+			return false
+		})
+		r274Flush(t, second.cache)
 	})
 
 	// P4：命中未过期磁盘缓存时必须沿用原始 fetchedAt，重启不能把 4h TTL 重新续满。
