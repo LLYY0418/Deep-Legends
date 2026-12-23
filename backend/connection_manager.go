@@ -339,14 +339,7 @@ func (a *app) runConnectedSession(ctx context.Context, client *LCUClient) error 
 			// 注意：保留 client.ListenEvents(sessionCtx, func() { 形态以免破坏静态护栏测试，
 			// 同时通过 client 选项注入 URI 过滤与超大事件跳过诊断。
 			client.setEventStreamHooks(isObservedLCUEventURI, func(reason, uri string, size int64) {
-				if reason == "oversize" {
-					a.recordDiagnostic(map[string]any{
-						"event":   "lcu_event_stream_oversize",
-						"uri":     uri,
-						"bytes":   size,
-						"skipped": true,
-					})
-				}
+				a.handleSkippedLCUEvent(client, reason, uri, size)
 			})
 			err := client.ListenEvents(sessionCtx, func() {
 				a.setEventStream(client, true)
@@ -354,7 +347,8 @@ func (a *app) runConnectedSession(ctx context.Context, client *LCUClient) error 
 				case eventReady <- struct{}{}:
 				default:
 				}
-				a.goSafe("connection_manager.runConnectedSession.4", func() { a.primeGameplayState(sessionCtx, client) })
+				primeEventSeq := a.currentSpellTimerPhaseSeq()
+				a.goSafe("connection_manager.runConnectedSession.4", func() { a.primeGameplayStateWithSeq(sessionCtx, client, primeEventSeq) })
 				a.triggerMayhemAutoItemSet(sessionCtx, client)
 				a.triggerMayhemStartupSweep(sessionCtx, client)
 				a.scheduleConnectionWork(sessionCtx, client, "connection_manager.watch", false, func() { a.primeWatchState(client) })
@@ -452,9 +446,7 @@ func (a *app) runConnectedSession(ctx context.Context, client *LCUClient) error 
 					a.handleSummonerProfileEvent(client, event.Data)
 					return
 				}
-				if scope == "collection" || scope == "account+collection" {
-					a.markCollectionDirty(collectionURIKind(event.URI))
-				}
+				a.markCollectionDirtyForRefreshScope(scope, event.URI)
 				if scope == "collection" {
 					return
 				}
@@ -849,7 +841,6 @@ func (a *app) primeWatchState(client *LCUClient) {
 		a.recordDiagnostic(map[string]any{"event": "watch_state_prime", "stage": "phase", "result": "failed"})
 	} else if strings.TrimSpace(phase) != "" {
 		watch.handlePhase(client, phase)
-		a.notifySpellTimerPhase(client, phase)
 		a.recordDiagnostic(map[string]any{"event": "watch_state_prime", "stage": "phase", "result": "ok"})
 	}
 	if settings.Rules.PromoteLeader.Enabled || settings.Rules.AutoMatchmaking.Enabled {
@@ -927,6 +918,38 @@ func collectionURIKind(uri string) string {
 
 func (a *app) markCollectionDirty(kinds ...string) bool {
 	return a.markCollectionDirtyAt(time.Now(), kinds...)
+}
+
+// markCollectionDirtyForRefreshScope 按刷新范围标记收藏数据为脏，仅依赖 scope 与 URI。
+func (a *app) markCollectionDirtyForRefreshScope(scope, uri string) bool {
+	if scope != "collection" && scope != "account+collection" {
+		return false
+	}
+	return a.markCollectionDirty(collectionURIKind(uri))
+}
+
+// handleSkippedLCUEvent 处理事件流跳过的消息：记录超大事件诊断，并在仅依赖 URI 的收藏范围下照常标记收藏刷新。
+func (a *app) handleSkippedLCUEvent(client *LCUClient, reason, uri string, size int64) {
+	if reason != "oversize" {
+		return
+	}
+	a.recordDiagnostic(map[string]any{
+		"event":   "lcu_event_stream_oversize",
+		"uri":     uri,
+		"bytes":   size,
+		"skipped": true,
+	})
+	if strings.TrimSpace(uri) == "" || client == nil {
+		return
+	}
+	a.mu.RLock()
+	current := a.lcu == client && a.shutdownClient != client
+	a.mu.RUnlock()
+	if !current {
+		return
+	}
+	scope := lcuEventRefreshScope(LCUEvent{URI: uri})
+	a.markCollectionDirtyForRefreshScope(scope, uri)
 }
 
 func (a *app) markCollectionDirtyAt(now time.Time, kinds ...string) bool {

@@ -284,14 +284,36 @@ func (a *app) refreshSpellTimerClientContext() {
 }
 
 func (a *app) notifySpellTimerPhase(client *LCUClient, phase string) {
+	a.notifySpellTimerPhaseInternal(client, phase, false, 0)
+}
+
+// notifySpellTimerPhaseIfUnchanged 仅在阶段事件代次未变化时通知计时器，防止首次读取的旧阶段覆盖事件推来的新阶段。
+func (a *app) notifySpellTimerPhaseIfUnchanged(client *LCUClient, phase string, expectedSeq uint64) {
+	a.notifySpellTimerPhaseInternal(client, phase, true, expectedSeq)
+}
+
+func (a *app) notifySpellTimerPhaseInternal(client *LCUClient, phase string, onlyIfSeqMatch bool, expectedSeq uint64) {
 	mgr := a.ensureSpellTimerManager()
 	if client == nil {
+		a.gameplayFlow.mu.Lock()
+		a.gameplayFlow.spellTimerPhaseSeq++
+		a.gameplayFlow.mu.Unlock()
 		mgr.SetClientContext(false, false)
 		return
 	}
 
 	phase = strings.TrimSpace(phase)
+	a.gameplayFlow.mu.Lock()
+	if onlyIfSeqMatch && a.gameplayFlow.spellTimerPhaseSeq != expectedSeq {
+		a.gameplayFlow.mu.Unlock()
+		return
+	}
+	if !onlyIfSeqMatch {
+		a.gameplayFlow.spellTimerPhaseSeq++
+	}
 	epoch := mgr.NextPhaseEpoch()
+	a.gameplayFlow.mu.Unlock()
+
 	// 仅标记已连接，保留已知区服判断；非活动阶段或开关关闭时绝不发任何 LCU 请求。
 	mgr.MarkConnected()
 	if !isSpellTimerActivePhase(phase) || !mgr.IsEnabled() {
