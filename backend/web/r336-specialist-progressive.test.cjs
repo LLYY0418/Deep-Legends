@@ -158,6 +158,7 @@ test("R336 P2：since=0->1->2 逐局增量显示，尾部保留 1 个骨架行�
 
   const row_newest = make_complete_row("spec-0", 0, 1700000300000);
   const row_mid = make_complete_row("spec-1", 0, 1700000200000);
+  Object.assign(row_mid, { timelineSettled: true, starterItemIds: undefined, build: undefined }); // 时间线 404 仍应立即追加
   const row_oldest = make_complete_row("spec-2", 0, 1700000100000);
   const base_roster = [
     { index: 0, playerName: "AceOne", tagLine: "KR1", region: "kr", state: "scanning" },
@@ -583,6 +584,11 @@ test("R336 P4：DOM 按稳定键原位复用已有行与骨架节点，保留选
   assert.equal(games_el.children[0], row0_node);
   assert.equal(games_el.children[1], row1_node);
   assert.equal(current.querySelector(".specialist-player-skeleton"), null, "完成后应移除骨架");
+  const changed = make_panel([], null);
+  changed.children.push(make_mini_node("section", { class: "recommendation-champion-summary" }));
+  assert.equal(mod.patch_specialist_games_panel(current, changed), false, "英雄头部更新不能被局部补丁吞掉");
+  const waitLine = read("gameplay.js").split("\n").find(line => line.includes(":wait`"));
+  assert.match(waitLine, /target\?\.key/, "等额度时使用当前函数的目标");
 
   // 3) 校验 gameplay.css 骨架动画规范：仅 opacity/transform、无 background-position、约 15s 上限、减弱动画、主题变量。
   const css = read("gameplay.css");

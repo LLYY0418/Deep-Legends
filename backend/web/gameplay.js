@@ -8057,8 +8057,8 @@
       ? renderSpecialistPlayers(section.items, "specialist", section)
       : section.items.length
       ? `<div class="rune-choice-list" role="radiogroup" aria-label="${escapeHTML(section.title)}符文">${section.items.map((config, index) => renderRuneChoice({ ...config, sourceKey: section.key, key: config.key || (section.key === "opgg" && index === 0 ? "opgg" : `${section.key}-${index}`) })).join("")}</div>`
-      : specialistWaitingQuota
-      ? (globalThis.deepLegendsSpecialistRunes?.skeletonMarkup?.("正在等待绝活哥符文", 2, `${specialistTarget?.key || "specialist"}:wait`) || "")
+      : specialistWaitingQuota || (section.key === "specialist" && section.loading && !specialistRetryable && !specialistKeyUnavailable && !section.unsupported && championSelected)
+      ? (globalThis.deepLegendsSpecialistRunes?.skeletonMarkup?.("正在等待绝活哥符文", 2, `${target?.key || "specialist"}:wait`) || "")
 	  : `<div class="recommendation-empty"><strong>${emptyTitle}</strong>${specialistKeyUnavailable || specialistRetryable ? "" : `<p>${section.loading ? "正在核对专家榜玩家最近对局中的完整符文，通常需要 5-15 秒。" : specialistNoPositionSample ? unavailableReason.specialist : unavailableReason[section.key] || "OPGG 返回完整主系、副系与属性碎片后即可选择。"}</p>`}${specialistKeyUnavailable ? '<button class="text-button" type="button" data-open-riot-settings>去设置</button>' : specialistRetryable ? `<button class="text-button" type="button" data-retry-specialist-runes${section.loading ? ' disabled aria-busy="true"' : ""}>重试</button>` : ""}</div>`;
     const opggSpells = section.key === "opgg" && section.items.length ? renderRuneSpellPair(recommendedRuneSpellIDs(state.live, { sourceLabel: "OPGG" })) : "";
     return `<section class="rune-source-section">${opggSpells}${content}</section>`;

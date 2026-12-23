@@ -503,6 +503,7 @@ var privacyStoreDirectoryCoverage = map[string][]string{
 	"riot-identities":        {"锚点", "Riot ID"},
 	"riot-matches":           {"对局内容", "PUUID"},
 	"rune-starters":          {"出门装净购买缓存", "600 条", "128 MiB"},
+	"specialist-leaderboard": {"绝活哥公开选手名单", "128 条", "不外发"},
 	"specialist-match-index": {"绝活哥对局小索引", "2048 条", "不外发"},
 	// R127 P1-c.3：按 gameId 落盘的韩服每场平均段位（7 天）。
 	"match-tiers":   {"韩服每场平均段位", "4000 条"},

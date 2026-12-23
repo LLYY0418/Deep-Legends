@@ -212,6 +212,9 @@ func TestR336SpecialistSinceLongPollIncrementalAndCompletePrefix(t *testing.T) {
 	if r2.Revision != 3 || len(r2.Runes) != 3 {
 		t.Fatalf("round 2 want revision=3 runes=3, got rev=%d runes=%d pending=%v", r2.Revision, len(r2.Runes), r2.Pending)
 	}
+	if !r2.Runes[2].TimelineSettled {
+		t.Fatal("404 timeline must be marked settled in JSON")
+	}
 	// 如本轮返回时仍在收尾，再拉一次 since=3 立即拿到 pending=false。
 	if r2.Pending {
 		r3 := doReq("championId=157&position=mid&progressive=1&complete=1&player=0&since=3")

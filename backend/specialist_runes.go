@@ -1285,6 +1285,7 @@ func (p *riotProvider) runSpecialistPlayerScan(scanCtx context.Context, target *
 		out := make([]gameplayRecommendationRune, prefixLen)
 		for i := 0; i < prefixLen; i++ {
 			out[i] = cloneSpecialistRunes([]gameplayRecommendationRune{candidates[i].row})[0]
+			out[i].TimelineSettled = true
 			out[i].PlayerIndex = playerIndex
 			out[i].Key = fmt.Sprintf("specialist-%d", playerIndex*specialistRunePerPlayerMax+i)
 		}
@@ -1292,7 +1293,10 @@ func (p *riotProvider) runSpecialistPlayerScan(scanCtx context.Context, target *
 	}
 
 	// publishCompletePrefix 在 slot 锁下发布连续完整前缀、递增修订号并轮换通知 channel。
+	var publishMu sync.Mutex
 	publishCompletePrefix := func() {
+		publishMu.Lock()
+		defer publishMu.Unlock()
 		rowsMu.Lock()
 		prefixLen := 0
 		for prefixLen < len(candidates) && candidates[prefixLen].complete {
@@ -1306,6 +1310,7 @@ func (p *riotProvider) runSpecialistPlayerScan(scanCtx context.Context, target *
 		published := make([]gameplayRecommendationRune, prefixLen)
 		for i := 0; i < prefixLen; i++ {
 			published[i] = cloneSpecialistRunes([]gameplayRecommendationRune{candidates[i].row})[0]
+			published[i].TimelineSettled = true
 			published[i].PlayerIndex = playerIndex
 			published[i].Key = fmt.Sprintf("specialist-%d", playerIndex*specialistRunePerPlayerMax+i)
 		}

@@ -484,7 +484,7 @@ func TestSpellTimerSessionSkipRedrawHideShowAndMove(t *testing.T) {
 		ID:     0,
 		Spells: [2]string{"SummonerFlash", "SummonerDot"},
 	})
-	tracker.Record(0, "SummonerFlash", 100, 100)
+	tracker.Record(0, "SummonerFlash", 100, 100, 100_000_000)
 
 	nowSec := 402.0
 	sess := &spellTimerSession{

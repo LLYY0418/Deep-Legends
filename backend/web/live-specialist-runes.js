@@ -977,6 +977,7 @@
 
   function rowDataComplete(row, source) {
     if (!row) return true;
+    if (source === "specialist" && row.timelineSettled === true) return true;
     return row.starterItemIds !== undefined && (source === "pro" || Array.isArray(row.build?.skillOrder));
   }
 
@@ -1793,6 +1794,8 @@
     const cur_player_tabs = current.querySelector?.(".specialist-player-tabs");
     const next_player_tabs = next.querySelector?.(".specialist-player-tabs");
     if ((cur_player_tabs?.outerHTML || "") !== (next_player_tabs?.outerHTML || "")) return false;
+    const header = ".recommendation-champion-summary";
+    if (current.querySelector?.(header)?.outerHTML !== next.querySelector?.(header)?.outerHTML) return false;
 
     if (typeof stamp_rows === "function") stamp_rows(next_games);
     const old_rows = new Map();

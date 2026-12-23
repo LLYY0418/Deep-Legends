@@ -4821,6 +4821,7 @@ type gameplayRecommendationRune struct {
 	ShardResolution      string                      `json:"shardResolution,omitempty"`
 	ItemIDs              []int64                     `json:"itemIds,omitempty"`
 	StarterItemIDs       []int64                     `json:"starterItemIds,omitempty"`
+	TimelineSettled      bool                        `json:"timelineSettled,omitempty"`
 	Stats                gameplayRecommendationStats `json:"stats"`
 	PlayerName           string                      `json:"playerName,omitempty"`
 	PlayerIndex          int                         `json:"playerIndex"`
