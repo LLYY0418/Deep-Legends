@@ -2378,9 +2378,9 @@ func (s *spellTimerSession) processHitClick(ev spellInputEvent, layout spellTime
 
 	var outcome spellTimerClickOutcome
 	if ev.Button == "right" {
-		outcome = tracker.Cancel(enemyID, rawSpell)
+		outcome = tracker.Cancel(enemyID, rawSpell, ev.TabQPC)
 	} else {
-		outcome = tracker.Record(enemyID, rawSpell, tTab, tClick)
+		outcome = tracker.Record(enemyID, rawSpell, tTab, tClick, ev.TabQPC)
 	}
 
 	spellKey, _ := canonicalSpellTimerKey(rawSpell)
@@ -2399,7 +2399,7 @@ func (s *spellTimerSession) processHitClick(ev spellInputEvent, layout spellTime
 	tabStillDown := s.tabDown
 	s.mu.Unlock()
 
-	s.deps.RecordDiagnostic(map[string]any{
+	clickDiag := map[string]any{
 		"event":           "spell_timer_click",
 		"row":             row,
 		"slot":            slot,
@@ -2411,7 +2411,11 @@ func (s *spellTimerSession) processHitClick(ev spellInputEvent, layout spellTime
 		"api_ms":          apiMs,
 		"capture_ms":      faceCaptureMs,
 		"result":          string(outcome),
-	})
+	}
+	if outcome == spellTimerOutcomeUnsupported {
+		clickDiag["raw_spell"] = truncateSpellTimerRawSpell(rawSpell, 60)
+	}
+	s.deps.RecordDiagnostic(clickDiag)
 
 	if outcome == spellTimerOutcomeRecorded || outcome == spellTimerOutcomeRestarted {
 		for _, view := range tracker.Snapshot(tClick) {
@@ -2441,6 +2445,18 @@ func (s *spellTimerSession) processHitClick(ev spellInputEvent, layout spellTime
 			s.hideOverlay()
 		}
 	}
+}
+
+// truncateSpellTimerRawSpell 按字符数截断原始技能名，避免诊断日志写入过长或非法 UTF-8 片段。
+func truncateSpellTimerRawSpell(raw string, maxRunes int) string {
+	if maxRunes <= 0 || len(raw) <= maxRunes {
+		return raw
+	}
+	runes := []rune(raw)
+	if len(runes) <= maxRunes {
+		return raw
+	}
+	return string(runes[:maxRunes])
 }
 
 func (s *spellTimerSession) syncEnemiesFromPlayerList(now float64, players []spellTimerLivePlayer) {

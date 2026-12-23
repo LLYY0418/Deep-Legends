@@ -480,19 +480,37 @@ func TestSpellTimerFullSessionWithRealFixture(t *testing.T) {
 	if gotOrigin != image.Pt(originX, originY) {
 		t.Fatalf("overlay clientOrigin = %v, want (%d,%d)", gotOrigin, originX, originY)
 	}
-	// 验证 10 秒内重复点击被忽略
-	clk.Advance(3 * time.Second)
+	// 验证 0.3 秒内手抖双击被忽略
+	clk.Advance(150 * time.Millisecond)
 	clickQPC2, _ := clk.QPC()
 	live.mu.Lock()
-	live.stats.GameTime = 403.0
+	live.stats.GameTime = 400.15
 	live.statsDelay = 0
 	live.mu.Unlock()
-	inp.Send(spellInputEvent{Kind: "click", Button: "left", X: clickX, Y: clickY, ClickQPC: clickQPC2, TabQPC: clickQPC2})
+	inp.Send(spellInputEvent{Kind: "click", Button: "left", X: clickX, Y: clickY, ClickQPC: clickQPC2, TabQPC: clickQPC})
 	waitSpellTimerCondition(t, 2*time.Second, "repeat click diagnostic", func() bool {
 		diagMu.Lock()
 		defer diagMu.Unlock()
 		for _, d := range diags {
 			if d["event"] == "spell_timer_click" && d["result"] == "repeat-ignored" {
+				return true
+			}
+		}
+		return false
+	})
+
+	// 超过 0.3 秒（同一次 Tab 3 秒后）再次左键应立即重新计时（restarted）
+	clk.Advance(3 * time.Second)
+	clickQPC2b, _ := clk.QPC()
+	live.mu.Lock()
+	live.stats.GameTime = 403.15
+	live.mu.Unlock()
+	inp.Send(spellInputEvent{Kind: "click", Button: "left", X: clickX, Y: clickY, ClickQPC: clickQPC2b, TabQPC: clickQPC})
+	waitSpellTimerCondition(t, 2*time.Second, "restarted click diagnostic", func() bool {
+		diagMu.Lock()
+		defer diagMu.Unlock()
+		for _, d := range diags {
+			if d["event"] == "spell_timer_click" && d["result"] == "restarted" {
 				return true
 			}
 		}
@@ -839,6 +857,83 @@ func TestSpellTimerSettingsPersistenceAndAPI(t *testing.T) {
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil || !resp.Enabled || resp.State != "ready" {
 		t.Fatalf("foreign client status = %+v", resp)
+	}
+}
+
+// TestSpellTimerRuntimeUnsupportedRawSpellDiagnostic 验证 result=unsupported 时诊断携带按字符截断到 60 字符的 raw_spell。
+func TestSpellTimerRuntimeUnsupportedRawSpellDiagnostic(t *testing.T) {
+	// 1. 单元测试截断辅助函数：ASCII 与多字节 UTF-8 均按字符（rune）截断
+	longASCII := strings.Repeat("A", 80)
+	if got := truncateSpellTimerRawSpell(longASCII, 60); len([]rune(got)) != 60 || got != strings.Repeat("A", 60) {
+		t.Fatalf("ASCII 截断错误：len=%d got=%q", len([]rune(got)), got)
+	}
+	longUTF8 := strings.Repeat("闪现未知技能名", 12) // 84 个汉字
+	gotUTF8 := truncateSpellTimerRawSpell(longUTF8, 60)
+	if len([]rune(gotUTF8)) != 60 {
+		t.Fatalf("UTF-8 按字符截断长度错误：got=%d want=60", len([]rune(gotUTF8)))
+	}
+	if !strings.HasPrefix(longUTF8, gotUTF8) {
+		t.Fatalf("UTF-8 截断内容不匹配：got=%q", gotUTF8)
+	}
+
+	// 2. 端到端验证 processHitClick 遇到 unsupported 技能时写出截断后的 raw_spell
+	var diagMu sync.Mutex
+	var diags []map[string]any
+	clk := newFakeSpellTimerClock()
+	rawLong := "GeneratedTip_SummonerSpell_UnknownCustomSpell_" + strings.Repeat("海", 30)
+	wantTrunc := truncateSpellTimerRawSpell(rawLong, 60)
+
+	live := &fakeSpellTimerLiveClient{
+		stats: spellTimerGameStats{GameTime: 300.0, GameMode: "CLASSIC", MapNumber: 11},
+		players: []spellTimerLivePlayer{
+			{Team: "ORDER", ChampionKey: "Ezreal", SummonerName: "Self#0001"},
+			{Team: "CHAOS", ChampionKey: "Lux", Level: 9, RawSpells: [2]string{rawLong, "SummonerFlash"}},
+		},
+	}
+	tracker := newSpellTimerTracker([]spellTimerTrackedEnemy{
+		{ID: 0, Champion: "Lux", Level: 9, Spells: [2]string{"", "SummonerFlash"}},
+	})
+	sess := &spellTimerSession{
+		ctx: context.Background(),
+		deps: spellTimerRuntimeDeps{
+			LiveClient:       live,
+			QPC:              clk.QPC,
+			Now:              time.Now,
+			ClickAPITimeout:  time.Second,
+			RunLowPriority:   func(fn func()) { fn() },
+			RecordDiagnostic: func(ev map[string]any) { diagMu.Lock(); diags = append(diags, ev); diagMu.Unlock() },
+		},
+		qpcFreq:          1_000_000,
+		selfTeam:         "ORDER",
+		enemies:          []spellTimerLivePlayer{{Team: "CHAOS", ChampionKey: "Lux", Level: 9, RawSpells: [2]string{rawLong, "SummonerFlash"}}},
+		enemyChampionIDs: []int64{99},
+		tracker:          tracker,
+		layout:           spellTimerLayout{panel: spellTimerPanel{cx: 960, line: 300, s: 1.0}, rows: [5]int{0, -1, -1, -1, -1}},
+	}
+
+	clickQPC, _ := clk.QPC()
+	sess.processHitClick(
+		spellInputEvent{Kind: "click", Button: "left", ClickQPC: clickQPC, TabQPC: clickQPC},
+		sess.layout,
+		MayhemWindowRect{W: 1920, H: 1080},
+		0, 0,
+	)
+
+	diagMu.Lock()
+	defer diagMu.Unlock()
+	var found map[string]any
+	for _, d := range diags {
+		if d["event"] == "spell_timer_click" && d["result"] == "unsupported" {
+			found = d
+			break
+		}
+	}
+	if found == nil {
+		t.Fatalf("未收到 unsupported 诊断：%+v", diags)
+	}
+	gotRaw, ok := found["raw_spell"].(string)
+	if !ok || gotRaw != wantTrunc || len([]rune(gotRaw)) != 60 {
+		t.Fatalf("raw_spell 诊断字段不对：got=%q (runes=%d) want=%q", gotRaw, len([]rune(gotRaw)), wantTrunc)
 	}
 }
 
