@@ -415,7 +415,6 @@ func TestSpellTimerReworkActivePlayerNameFallbackBootsUpdate(t *testing.T) {
 		QueryTaskState:          func() spellInputTaskState { return spellInputTaskReady },
 		PlayerListRetryInterval: 5 * time.Millisecond,
 		WindowProbeInterval:     5 * time.Millisecond,
-		BootsPollInterval:       15 * time.Millisecond,
 	})
 	defer mgr.Stop("test-done")
 
@@ -451,16 +450,27 @@ func TestSpellTimerReworkActivePlayerNameFallbackBootsUpdate(t *testing.T) {
 	waitSpellTimerCondition(t, 2*time.Second, "flash recorded", func() bool {
 		return sess.tracker.HasAny()
 	})
-	beforeEarliest := sess.tracker.Snapshot(300.0)[0].Spells[0].Earliest
+	beforeSnap := sess.tracker.Snapshot(300.0)[0].Spells[0]
 
-	// 敌方买了明朗之靴 3158，定时轮询应通过缓存的 selfTeam 更新装备并提前 Earliest
+	// 敌方冷却途中买了明朗之靴 3158：正在走的闪现最早和最晚时间都不变
 	live.mu.Lock()
 	live.players[1].Items = []int{3158}
 	live.mu.Unlock()
+	time.Sleep(30 * time.Millisecond)
+	midSnap := sess.tracker.Snapshot(300.0)[0].Spells[0]
+	spellTimerNear(t, "冷却途中买鞋 Earliest 不变", midSnap.Earliest, beforeSnap.Earliest)
+	spellTimerNear(t, "冷却途中买鞋 Latest 不变", midSnap.Latest, beforeSnap.Latest)
 
-	waitSpellTimerCondition(t, 2*time.Second, "boots haste applied to earliest", func() bool {
-		snaps := sess.tracker.Snapshot(300.0)
-		return len(snaps) > 0 && len(snaps[0].Spells) > 0 && snaps[0].Spells[0].Earliest < beforeEarliest-1.0
+	// 买鞋后再次点击（通过缓存的 selfTeam 同步 playerlist）：新放技能按 3158 急速计算
+	live.mu.Lock()
+	live.stats.GameTime = 350.0
+	live.mu.Unlock()
+	clk.Advance(50 * time.Second)
+	qpc2, _ := clk.QPC()
+	inp.Send(spellInputEvent{Kind: "click", Button: "left", X: int(ix + 10), Y: int(iy + 10), ClickQPC: qpc2, TabQPC: qpc2})
+	waitSpellTimerCondition(t, 2*time.Second, "flash restarted with boots haste", func() bool {
+		snaps := sess.tracker.Snapshot(350.0)
+		return len(snaps) > 0 && len(snaps[0].Spells) > 0 && snaps[0].Spells[0].Haste == 10
 	})
 }
 

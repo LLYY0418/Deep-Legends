@@ -250,11 +250,8 @@ func TestSpellTimerTimeAndBoots(t *testing.T) {
 	spellTimerNear(t, "点击换算游戏时间", spellTimerClickGameTime(500.40, 10.010, 10.018, 10.000), 500.386)
 	spellTimerNear(t, "Tab 后 1.2 秒点", spellTimerCastTime(100, 101.2), 100)
 	spellTimerNear(t, "Tab 后 8 秒点", spellTimerCastTime(100, 108), 108)
-	r := spellTimerReady{Earliest: 400, Latest: 400}
-	b := r.withLaterBoots(200, 10)
-	spellTimerNear(t, "中途买鞋最早", b.Earliest, 200+200/1.1)
-	spellTimerNear(t, "中途买鞋最晚", b.Latest, 400)
-	if b.state(390) != spellTimerMaybe || b.state(400) != spellTimerUp || b.state(300) != spellTimerCooling {
+	r := spellTimerReady{Earliest: 350, Latest: 400}
+	if r.state(390) != spellTimerMaybe || r.state(400) != spellTimerUp || r.state(300) != spellTimerCooling {
 		t.Error("状态不对")
 	}
 	if m, s := spellTimerClock(491.2); m != 8 || s != 12 {

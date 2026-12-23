@@ -17,7 +17,6 @@ const (
 	spellTimerClickAPITimeout         = 800 * time.Millisecond
 	spellTimerRedrawInterval          = 1 * time.Second
 	spellTimerClockSyncInterval       = 10 * time.Second
-	spellTimerBootsPollInterval       = 15 * time.Second
 	spellTimerRestartCooldown         = 5 * time.Second
 	spellTimerMaxHelperRestarts       = 2
 	spellTimerFaceRetryInterval       = 5 * time.Second
@@ -40,6 +39,12 @@ var (
 		1 * time.Second,
 		2 * time.Second,
 		4 * time.Second,
+	}
+	spellTimerDefaultRetryIntervals = [4]time.Duration{
+		5 * time.Second,
+		15 * time.Second,
+		30 * time.Second,
+		60 * time.Second,
 	}
 )
 
@@ -72,6 +77,7 @@ type spellTimerRuntimeDeps struct {
 	Now                    func() time.Time
 	QPC                    func() (int64, int64)
 	LiveClient             spellTimerLiveClient
+	FetchSessionMeta       func(ctx context.Context) *spellTimerSessionMeta
 	NewCapturer            func() spellTimerCapturer
 	NewOverlay             func() spellTimerOverlay
 	NewRasterizer          func() spellTimerTextRasterizer
@@ -94,12 +100,12 @@ type spellTimerRuntimeDeps struct {
 	ClickAPITimeout         time.Duration
 	RedrawInterval          time.Duration
 	ClockSyncInterval       time.Duration
-	BootsPollInterval       time.Duration
 	RestartCooldown         time.Duration
 	FaceRetryInterval       time.Duration
 	NotchConfirmDelays      []time.Duration
 	InitialLocateDelays     []time.Duration
 	HelperRestartBackoffs   []time.Duration
+	RetryIntervals          []time.Duration
 }
 
 func (d *spellTimerRuntimeDeps) fillDefaults() {
@@ -151,9 +157,6 @@ func (d *spellTimerRuntimeDeps) fillDefaults() {
 	if d.ClockSyncInterval <= 0 {
 		d.ClockSyncInterval = spellTimerClockSyncInterval
 	}
-	if d.BootsPollInterval <= 0 {
-		d.BootsPollInterval = spellTimerBootsPollInterval
-	}
 	if d.RestartCooldown <= 0 {
 		d.RestartCooldown = spellTimerRestartCooldown
 	}
@@ -169,6 +172,9 @@ func (d *spellTimerRuntimeDeps) fillDefaults() {
 	if len(d.HelperRestartBackoffs) == 0 {
 		d.HelperRestartBackoffs = spellTimerHelperRestartBackoffs[:]
 	}
+	if len(d.RetryIntervals) == 0 {
+		d.RetryIntervals = spellTimerDefaultRetryIntervals[:]
+	}
 }
 
 // spellTimerScreenToClient 将全局屏幕物理坐标转换为游戏客户区相对物理坐标（支持非零原点与副屏负坐标）。
@@ -176,7 +182,16 @@ func spellTimerScreenToClient(screenX, screenY int, clientRC MayhemWindowRect) (
 	return float64(screenX - clientRC.X), float64(screenY - clientRC.Y)
 }
 
-// spellTimerManager 管理敌方技能计时开关、对局阶段状态、活动会话与管理员确认单飞锁。
+// spellTimerPreservedState 在同一局因 max-restarts-reached 退出后暂存已记录的计时器与敌人编号，供重试成功后沿用。
+type spellTimerPreservedState struct {
+	gameID           int64
+	tracker          *spellTimerTracker
+	selfTeam         string
+	enemies          []spellTimerLivePlayer
+	enemyChampionIDs []int64
+}
+
+// spellTimerManager 管理敌方技能计时开关、对局阶段状态、活动会话、定时重试与管理员确认单飞锁。
 type spellTimerManager struct {
 	deps spellTimerRuntimeDeps
 
@@ -194,6 +209,14 @@ type spellTimerManager struct {
 	cooldownUntil      time.Time
 	cooldownGameID     int64
 
+	retryTimer     *time.Timer
+	retrySeq       uint64
+	retryAttempt   int
+	retryReason    string
+	retryGameID    int64
+	retryEpoch     uint64
+	preservedState *spellTimerPreservedState
+
 	installMu sync.Mutex
 }
 
@@ -204,13 +227,221 @@ func newSpellTimerManager(deps spellTimerRuntimeDeps) *spellTimerManager {
 	}
 }
 
+func (m *spellTimerManager) emitRetryDiag(attempt int, reason, result string) {
+	if attempt <= 0 || reason == "" {
+		return
+	}
+	m.deps.RecordDiagnostic(map[string]any{
+		"event":   "spell_timer_retry",
+		"attempt": attempt,
+		"reason":  reason,
+		"result":  result,
+	})
+}
+
+func (m *spellTimerManager) retryDelayLocked(attempt int) time.Duration {
+	intervals := m.deps.RetryIntervals
+	if len(intervals) == 0 {
+		intervals = spellTimerDefaultRetryIntervals[:]
+	}
+	idx := attempt - 1
+	if idx < 0 {
+		idx = 0
+	}
+	if idx >= len(intervals) {
+		idx = len(intervals) - 1
+	}
+	if intervals[idx] < 0 {
+		return 0
+	}
+	return intervals[idx]
+}
+
+// cancelRetryLocked 取消已排程的重试定时器；若 recordCanceled 为 true 且有进行中的重试，返回待记录的 canceled 诊断事件。
+func (m *spellTimerManager) cancelRetryLocked(recordCanceled bool) map[string]any {
+	var diag map[string]any
+	if m.retryTimer != nil {
+		m.retryTimer.Stop()
+		m.retryTimer = nil
+	}
+	if recordCanceled && m.retryAttempt > 0 && m.retryReason != "" {
+		diag = map[string]any{
+			"event":   "spell_timer_retry",
+			"attempt": m.retryAttempt,
+			"reason":  m.retryReason,
+			"result":  "canceled",
+		}
+	}
+	m.retrySeq++
+	m.retryAttempt = 0
+	m.retryReason = ""
+	m.retryGameID = 0
+	m.retryEpoch = 0
+	return diag
+}
+
+func (m *spellTimerManager) scheduleRetryLocked(attempt int, reason string, gameID int64, epoch uint64) {
+	if m.retryTimer != nil {
+		m.retryTimer.Stop()
+		m.retryTimer = nil
+	}
+	m.retrySeq++
+	seq := m.retrySeq
+	m.retryAttempt = attempt
+	m.retryReason = reason
+	m.retryGameID = gameID
+	m.retryEpoch = epoch
+	delay := m.retryDelayLocked(attempt)
+	m.retryTimer = time.AfterFunc(delay, func() {
+		defer recoverPanic("spell_timer.retry_timer")
+		m.onRetryTimer(seq, attempt, reason, gameID, epoch)
+	})
+}
+
+func (m *spellTimerManager) onRetryTimer(seq uint64, attempt int, reason string, gameID int64, epoch uint64) {
+	if reason == "session-meta-failed" {
+		m.onSessionMetaRetryTimer(seq, attempt, reason, epoch)
+		return
+	}
+
+	m.mu.Lock()
+	if seq != m.retrySeq {
+		m.mu.Unlock()
+		return
+	}
+	m.retryTimer = nil
+	m.retrySeq++
+	canStart := epoch == m.retryEpoch &&
+		m.enabled &&
+		m.deps.Supported() &&
+		isSpellTimerActivePhase(m.phase) &&
+		m.active == nil &&
+		m.lastMeta != nil &&
+		m.lastMeta.GameID == gameID &&
+		!m.helperNeedsConfirm &&
+		spellTimerQueueAllowed(m.lastMeta.QueueID, m.lastMeta.MapID, m.lastMeta.GameMode)
+	if !canStart {
+		m.retryAttempt = 0
+		m.retryReason = ""
+		m.retryGameID = 0
+		m.retryEpoch = 0
+		m.mu.Unlock()
+		m.emitRetryDiag(attempt, reason, "canceled")
+		return
+	}
+	// 重试到点必须能真正启动，不被旧的 RestartCooldown 挡住。
+	m.cooldownUntil = time.Time{}
+	m.cooldownGameID = 0
+	var preserved *spellTimerPreservedState
+	if m.preservedState != nil && m.preservedState.gameID == m.lastMeta.GameID {
+		preserved = m.preservedState
+	}
+	m.startSessionLocked(*m.lastMeta, attempt, reason, preserved)
+	m.mu.Unlock()
+}
+
+func (m *spellTimerManager) onSessionMetaRetryTimer(seq uint64, attempt int, reason string, epoch uint64) {
+	m.mu.Lock()
+	if seq != m.retrySeq {
+		m.mu.Unlock()
+		return
+	}
+	m.retryTimer = nil
+	canFetch := epoch == m.retryEpoch &&
+		m.enabled &&
+		m.deps.Supported() &&
+		isSpellTimerActivePhase(m.phase) &&
+		m.active == nil &&
+		m.lastMeta == nil &&
+		!m.helperNeedsConfirm
+	if !canFetch {
+		m.retrySeq++
+		m.retryAttempt = 0
+		m.retryReason = ""
+		m.retryGameID = 0
+		m.retryEpoch = 0
+		m.mu.Unlock()
+		m.emitRetryDiag(attempt, reason, "canceled")
+		return
+	}
+	fetchMeta := m.deps.FetchSessionMeta
+	m.mu.Unlock()
+
+	var meta *spellTimerSessionMeta
+	if fetchMeta != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		meta = fetchMeta(ctx)
+		cancel()
+	}
+
+	m.mu.Lock()
+	if seq != m.retrySeq {
+		m.mu.Unlock()
+		return
+	}
+	stillValid := epoch == m.retryEpoch &&
+		m.enabled &&
+		m.deps.Supported() &&
+		isSpellTimerActivePhase(m.phase) &&
+		m.active == nil &&
+		!m.helperNeedsConfirm
+	if !stillValid {
+		m.retrySeq++
+		m.retryAttempt = 0
+		m.retryReason = ""
+		m.retryGameID = 0
+		m.retryEpoch = 0
+		m.mu.Unlock()
+		m.emitRetryDiag(attempt, reason, "canceled")
+		return
+	}
+	if meta == nil {
+		m.scheduleRetryLocked(attempt+1, reason, 0, epoch)
+		m.mu.Unlock()
+		m.emitRetryDiag(attempt, reason, "failed")
+		return
+	}
+	copied := *meta
+	m.lastMeta = &copied
+	if !spellTimerQueueAllowed(m.lastMeta.QueueID, m.lastMeta.MapID, m.lastMeta.GameMode) {
+		m.retrySeq++
+		m.retryAttempt = 0
+		m.retryReason = ""
+		m.retryGameID = 0
+		m.retryEpoch = 0
+		m.mu.Unlock()
+		m.emitRetryDiag(attempt, reason, "canceled")
+		return
+	}
+	m.retrySeq++
+	m.retryAttempt = 0
+	m.retryReason = ""
+	m.retryGameID = 0
+	m.retryEpoch = 0
+	m.cooldownUntil = time.Time{}
+	m.cooldownGameID = 0
+	var preserved *spellTimerPreservedState
+	if m.preservedState != nil && m.preservedState.gameID == m.lastMeta.GameID {
+		preserved = m.preservedState
+	}
+	m.startSessionLocked(*m.lastMeta, 0, "", preserved)
+	m.mu.Unlock()
+	m.emitRetryDiag(attempt, reason, "started")
+}
+
 func (m *spellTimerManager) SetEnabledFlag(enabled bool) {
+	var cancelDiag map[string]any
 	m.mu.Lock()
 	m.enabled = enabled
 	if !enabled {
+		cancelDiag = m.cancelRetryLocked(true)
+		m.preservedState = nil
 		m.stopSessionLocked("disabled")
 	}
 	m.mu.Unlock()
+	if cancelDiag != nil {
+		m.deps.RecordDiagnostic(cancelDiag)
+	}
 }
 
 func (m *spellTimerManager) IsEnabled() bool {
@@ -257,6 +488,7 @@ func (m *spellTimerManager) SetClientContextWithEpoch(epoch uint64, connected, i
 }
 
 func (m *spellTimerManager) SetClientContext(connected, isForeign bool) {
+	var cancelDiag map[string]any
 	m.mu.Lock()
 	m.connected = connected
 	m.isForeignClient = isForeign
@@ -266,15 +498,25 @@ func (m *spellTimerManager) SetClientContext(connected, isForeign bool) {
 		m.lastMeta = nil
 		m.cooldownUntil = time.Time{}
 		m.cooldownGameID = 0
+		m.preservedState = nil
+		cancelDiag = m.cancelRetryLocked(true)
 		m.stopSessionLocked("disconnected")
 	}
 	m.mu.Unlock()
+	if cancelDiag != nil {
+		m.deps.RecordDiagnostic(cancelDiag)
+	}
 }
 
 func (m *spellTimerManager) MarkNeedsConfirm() {
+	var cancelDiag map[string]any
 	m.mu.Lock()
 	m.helperNeedsConfirm = true
+	cancelDiag = m.cancelRetryLocked(true)
 	m.mu.Unlock()
+	if cancelDiag != nil {
+		m.deps.RecordDiagnostic(cancelDiag)
+	}
 }
 
 func (m *spellTimerManager) ClearNeedsConfirm() {
@@ -307,8 +549,11 @@ func (m *spellTimerManager) HandlePhase(phase string, meta *spellTimerSessionMet
 	m.mu.Lock()
 	m.phaseEpoch++
 	epoch := m.phaseEpoch
-	m.handlePhaseLocked(epoch, phase, meta)
+	diag := m.handlePhaseLocked(epoch, phase, meta)
 	m.mu.Unlock()
+	if diag != nil {
+		m.deps.RecordDiagnostic(diag)
+	}
 }
 
 // HandlePhaseWithEpoch 按单调代次更新对局阶段；若异步查询期间代次已变化则直接丢弃。
@@ -318,84 +563,215 @@ func (m *spellTimerManager) HandlePhaseWithEpoch(epoch uint64, phase string, met
 		m.mu.Unlock()
 		return
 	}
-	m.handlePhaseLocked(epoch, phase, meta)
+	diag := m.handlePhaseLocked(epoch, phase, meta)
 	m.mu.Unlock()
+	if diag != nil {
+		m.deps.RecordDiagnostic(diag)
+	}
 }
 
-func (m *spellTimerManager) handlePhaseLocked(_ uint64, phase string, meta *spellTimerSessionMeta) {
+func (m *spellTimerManager) handlePhaseLocked(epoch uint64, phase string, meta *spellTimerSessionMeta) map[string]any {
 	m.phase = strings.TrimSpace(phase)
 	if !isSpellTimerActivePhase(m.phase) {
 		m.lastMeta = nil
 		m.cooldownUntil = time.Time{}
 		m.cooldownGameID = 0
+		m.preservedState = nil
+		diag := m.cancelRetryLocked(true)
 		m.stopSessionLocked("phase-left:" + m.phase)
-		return
+		return diag
 	}
+	var cancelDiag map[string]any
 	if meta != nil {
+		if m.lastMeta != nil && meta.GameID != 0 && m.lastMeta.GameID != 0 && meta.GameID != m.lastMeta.GameID {
+			// 换局：取消旧局重试并清空旧局保留状态
+			cancelDiag = m.cancelRetryLocked(true)
+			m.preservedState = nil
+			m.cooldownUntil = time.Time{}
+			m.cooldownGameID = 0
+		} else if m.preservedState != nil && meta.GameID != 0 && m.preservedState.gameID != meta.GameID {
+			m.preservedState = nil
+		}
 		copied := *meta
 		m.lastMeta = &copied
 	}
 	if !m.enabled || !m.deps.Supported() {
-		return
+		if d := m.cancelRetryLocked(true); d != nil && cancelDiag == nil {
+			cancelDiag = d
+		}
+		return cancelDiag
 	}
 	if m.lastMeta == nil {
-		return
+		// session 读取失败（meta 为 nil）：按同样重试节奏重读，直到成功或离开对局
+		if m.active == nil && !m.helperNeedsConfirm {
+			m.scheduleRetryLocked(1, "session-meta-failed", 0, epoch)
+		}
+		return cancelDiag
 	}
 	if !spellTimerQueueAllowed(m.lastMeta.QueueID, m.lastMeta.MapID, m.lastMeta.GameMode) {
+		if d := m.cancelRetryLocked(true); d != nil && cancelDiag == nil {
+			cancelDiag = d
+		}
+		m.preservedState = nil
 		m.stopSessionLocked("queue-not-allowed")
-		return
+		return cancelDiag
 	}
 	// 同一 gameId 已有运行中的会话时不重复重启
 	if m.active != nil && m.active.meta.GameID == m.lastMeta.GameID && m.lastMeta.GameID != 0 {
-		return
+		if d := m.cancelRetryLocked(true); d != nil && cancelDiag == nil {
+			cancelDiag = d
+		}
+		return cancelDiag
 	}
 	if m.active != nil && m.lastMeta.GameID == 0 {
-		return
+		if d := m.cancelRetryLocked(true); d != nil && cancelDiag == nil {
+			cancelDiag = d
+		}
+		return cancelDiag
 	}
-	// 若同局刚因异常退出处于冷却期，跳过快速重开
+	// 若同局刚因异常退出处于冷却期，跳过阶段事件触发的快速重开（定时重试不受冷却期限制）
 	if m.cooldownGameID == m.lastMeta.GameID && !m.cooldownUntil.IsZero() && m.deps.Now().Before(m.cooldownUntil) {
-		return
+		return cancelDiag
 	}
-	m.startSessionLocked(*m.lastMeta)
+	if d := m.cancelRetryLocked(true); d != nil && cancelDiag == nil {
+		cancelDiag = d
+	}
+	var preserved *spellTimerPreservedState
+	if m.preservedState != nil && m.preservedState.gameID == m.lastMeta.GameID {
+		preserved = m.preservedState
+	}
+	m.startSessionLocked(*m.lastMeta, 0, "", preserved)
+	return cancelDiag
 }
 
 // TryStartIfInGame 在 InProgress 期间中途打开开关或补确认后尝试立即建立会话（前提：允许队列且无需弹窗）。
 func (m *spellTimerManager) TryStartIfInGame() {
+	var cancelDiag map[string]any
 	m.mu.Lock()
-	defer m.mu.Unlock()
-
 	if !m.enabled || !m.deps.Supported() || !isSpellTimerActivePhase(m.phase) || m.lastMeta == nil {
+		m.mu.Unlock()
 		return
 	}
 	if !spellTimerQueueAllowed(m.lastMeta.QueueID, m.lastMeta.MapID, m.lastMeta.GameMode) {
+		m.mu.Unlock()
 		return
 	}
 	if m.active != nil {
+		m.mu.Unlock()
 		return
 	}
 	if m.cooldownGameID == m.lastMeta.GameID && !m.cooldownUntil.IsZero() && m.deps.Now().Before(m.cooldownUntil) {
+		m.mu.Unlock()
 		return
 	}
-	m.startSessionLocked(*m.lastMeta)
+	cancelDiag = m.cancelRetryLocked(true)
+	var preserved *spellTimerPreservedState
+	if m.preservedState != nil && m.preservedState.gameID == m.lastMeta.GameID {
+		preserved = m.preservedState
+	}
+	m.startSessionLocked(*m.lastMeta, 0, "", preserved)
+	m.mu.Unlock()
+	if cancelDiag != nil {
+		m.deps.RecordDiagnostic(cancelDiag)
+	}
 }
 
-// onSessionFinished 由会话 cleanup 调用（不得持 s.mu），仅当 m.active == s 时置空并按需设置冷却。
-func (m *spellTimerManager) onSessionFinished(s *spellTimerSession, failureExit bool) {
+// onSessionInputStarted 在会话成功建立按键源后由会话回调（不得持 s.mu），清除重试和暂存状态并上报重试成功诊断。
+func (m *spellTimerManager) onSessionInputStarted(s *spellTimerSession) {
+	var retryDiag map[string]any
 	m.mu.Lock()
+	if m.active == s {
+		s.inputStarted = true
+		m.cooldownUntil = time.Time{}
+		m.cooldownGameID = 0
+		m.preservedState = nil
+		if s.fromRetryAttempt > 0 && !s.retryReported {
+			s.retryReported = true
+			retryDiag = map[string]any{
+				"event":   "spell_timer_retry",
+				"attempt": s.fromRetryAttempt,
+				"reason":  s.fromRetryReason,
+				"result":  "started",
+			}
+			if m.retryTimer == nil {
+				m.retryAttempt = 0
+				m.retryReason = ""
+				m.retryGameID = 0
+				m.retryEpoch = 0
+			}
+		}
+	}
+	m.mu.Unlock()
+	if retryDiag != nil {
+		m.deps.RecordDiagnostic(retryDiag)
+	}
+}
+
+// onSessionFinished 由会话 cleanup 调用（不得持 s.mu），仅当 m.active == s 时置空并按结束原因决定是否进入定时重试。
+func (m *spellTimerManager) onSessionFinished(s *spellTimerSession, reason string, failureExit bool, preserved *spellTimerPreservedState) {
+	var diags []map[string]any
+	m.mu.Lock()
+	if s.fromRetryAttempt > 0 && !s.retryReported {
+		s.retryReported = true
+		result := "canceled"
+		if reason == "start-failed" || reason == "max-restarts-reached" || reason == "not-installed" {
+			result = "failed"
+		}
+		diags = append(diags, map[string]any{
+			"event":   "spell_timer_retry",
+			"attempt": s.fromRetryAttempt,
+			"reason":  s.fromRetryReason,
+			"result":  result,
+		})
+	}
 	if m.active == s {
 		m.active = nil
 		if failureExit {
 			m.cooldownGameID = s.meta.GameID
 			m.cooldownUntil = m.deps.Now().Add(m.deps.RestartCooldown)
 		}
+		if reason == "max-restarts-reached" && preserved != nil && preserved.tracker != nil {
+			m.preservedState = preserved
+		}
+		retryable := reason == "start-failed" || reason == "max-restarts-reached"
+		canRetry := retryable &&
+			m.enabled &&
+			m.deps.Supported() &&
+			isSpellTimerActivePhase(m.phase) &&
+			m.lastMeta != nil &&
+			m.lastMeta.GameID == s.meta.GameID &&
+			!m.helperNeedsConfirm &&
+			spellTimerQueueAllowed(m.lastMeta.QueueID, m.lastMeta.MapID, m.lastMeta.GameMode)
+		if canRetry {
+			nextAttempt := 1
+			if s.fromRetryAttempt > 0 && !s.inputStarted {
+				nextAttempt = s.fromRetryAttempt + 1
+			}
+			m.scheduleRetryLocked(nextAttempt, reason, s.meta.GameID, m.phaseEpoch)
+		} else {
+			if d := m.cancelRetryLocked(true); d != nil {
+				diags = append(diags, d)
+			}
+			if reason != "max-restarts-reached" {
+				m.preservedState = nil
+			}
+		}
 	}
 	m.mu.Unlock()
+	for _, d := range diags {
+		m.deps.RecordDiagnostic(d)
+	}
 }
 
 func (m *spellTimerManager) Stop(reason string) {
 	m.mu.Lock()
+	cancelDiag := m.cancelRetryLocked(true)
+	m.preservedState = nil
 	s := m.detachSessionLocked()
 	m.mu.Unlock()
+	if cancelDiag != nil {
+		m.deps.RecordDiagnostic(cancelDiag)
+	}
 	if s != nil {
 		s.stop(reason)
 	}
@@ -417,7 +793,7 @@ func (m *spellTimerManager) detachSessionLocked() *spellTimerSession {
 	return s
 }
 
-func (m *spellTimerManager) startSessionLocked(meta spellTimerSessionMeta) {
+func (m *spellTimerManager) startSessionLocked(meta spellTimerSessionMeta, retryAttempt int, retryReason string, preserved *spellTimerPreservedState) {
 	if old := m.active; old != nil {
 		go func(prev *spellTimerSession) {
 			defer recoverPanic("spell_timer.session_replace_stop")
@@ -427,18 +803,21 @@ func (m *spellTimerManager) startSessionLocked(meta spellTimerSessionMeta) {
 	m.nextSessionSeq++
 	ctx, cancel := context.WithCancel(context.Background())
 	s := &spellTimerSession{
-		seq:             m.nextSessionSeq,
-		manager:         m,
-		deps:            m.deps,
-		meta:            meta,
-		ctx:             ctx,
-		cancel:          cancel,
-		done:            make(chan struct{}),
-		clickWorkerDone: make(chan struct{}),
-		clickNotify:     make(chan struct{}, 1),
-		startedAt:       m.deps.Now(),
-		spellIcons:      make(map[string]*MayhemPixelView),
-		missingIcons:    make(map[string]bool),
+		seq:              m.nextSessionSeq,
+		manager:          m,
+		deps:             m.deps,
+		meta:             meta,
+		fromRetryAttempt: retryAttempt,
+		fromRetryReason:  retryReason,
+		preserved:        preserved,
+		ctx:              ctx,
+		cancel:           cancel,
+		done:             make(chan struct{}),
+		clickWorkerDone:  make(chan struct{}),
+		clickNotify:      make(chan struct{}, 1),
+		startedAt:        m.deps.Now(),
+		spellIcons:       make(map[string]*MayhemPixelView),
+		missingIcons:     make(map[string]bool),
 	}
 	m.active = s
 	go func() {
@@ -450,18 +829,23 @@ func (m *spellTimerManager) startSessionLocked(meta spellTimerSessionMeta) {
 // spellTimerSession 代表单场召唤师峡谷/训练模式对局的完整计时会话。
 // 锁顺序规范：overlayMu 永远先于 mu；manager.mu 永远不与 mu 嵌套持有。
 type spellTimerSession struct {
-	seq             uint64
-	manager         *spellTimerManager
-	deps            spellTimerRuntimeDeps
-	meta            spellTimerSessionMeta
-	ctx             context.Context
-	cancel          context.CancelFunc
-	done            chan struct{}
-	clickWorkerDone chan struct{}
-	clickNotify     chan struct{}
-	faceRetryWG     sync.WaitGroup
-	stopOnce        sync.Once
-	startedAt       time.Time
+	seq              uint64
+	manager          *spellTimerManager
+	deps             spellTimerRuntimeDeps
+	meta             spellTimerSessionMeta
+	fromRetryAttempt int                       // >0 表示由管理器第几次重试启动
+	fromRetryReason  string                    // 触发本次重试的原因
+	preserved        *spellTimerPreservedState // 同局 max-restarts-reached 后沿用的计时状态
+	inputStarted     bool                      // 仅在 manager.mu 下读写：本次会话是否已成功建立按键源
+	retryReported    bool                      // 仅在 manager.mu 下读写：本次重试结果是否已上报诊断
+	ctx              context.Context
+	cancel           context.CancelFunc
+	done             chan struct{}
+	clickWorkerDone  chan struct{}
+	clickNotify      chan struct{}
+	faceRetryWG      sync.WaitGroup
+	stopOnce         sync.Once
+	startedAt        time.Time
 
 	overlayMu sync.Mutex
 	mu        sync.Mutex
@@ -498,6 +882,10 @@ type spellTimerSession struct {
 	clickTotal       int
 	clickRecorded    int
 	clickCanceled    int
+	captureCount     int
+	captureTotalMs   int64
+	redrawCount      int
+	redrawTotalMs    int64
 }
 
 // hideOverlay 统一持 overlayMu -> mu 隐藏浮层并同步更新 overlayVisible，防止 Tab 松开后迟到 Show 残留。
@@ -608,7 +996,7 @@ func (s *spellTimerSession) run() {
 		return
 	}
 
-	// 5. 启动后台定时维护协程（每秒重画可见浮层、10 秒校对局时间、15 秒查鞋子）
+	// 5. 启动后台定时维护协程（每秒重画可见浮层、10 秒校对局时间）
 	go func() {
 		defer recoverPanic("spell_timer.maintenance")
 		s.runPeriodicMaintenance()
@@ -667,6 +1055,16 @@ func (s *spellTimerSession) cleanup() {
 		reason = "ended"
 	}
 	failureExit := s.failureExit
+	var preserved *spellTimerPreservedState
+	if reason == "max-restarts-reached" && s.tracker != nil && len(s.enemies) > 0 {
+		preserved = &spellTimerPreservedState{
+			gameID:           s.meta.GameID,
+			tracker:          s.tracker,
+			selfTeam:         s.selfTeam,
+			enemies:          append([]spellTimerLivePlayer(nil), s.enemies...),
+			enemyChampionIDs: append([]int64(nil), s.enemyChampionIDs...),
+		}
+	}
 	summary := map[string]any{
 		"event":            "spell_timer_summary",
 		"queue_id":         s.meta.QueueID,
@@ -679,6 +1077,10 @@ func (s *spellTimerSession) cleanup() {
 		"recorded":         s.clickRecorded,
 		"canceled":         s.clickCanceled,
 		"helper_restarts":  s.helperRestarts,
+		"captures":         s.captureCount,
+		"capture_total_ms": s.captureTotalMs,
+		"redraws":          s.redrawCount,
+		"redraw_total_ms":  s.redrawTotalMs,
 		"reason":           reason,
 	}
 	s.mu.Unlock()
@@ -698,9 +1100,9 @@ func (s *spellTimerSession) cleanup() {
 		closer.Close()
 	}
 
-	// 不持 s.mu，通知 manager 仅当 m.active == s 时释放占位并按需进入重开冷却
+	// 不持 s.mu，通知 manager 仅当 m.active == s 时释放占位并按结束原因决定是否重试
 	if s.manager != nil {
-		s.manager.onSessionFinished(s, failureExit)
+		s.manager.onSessionFinished(s, reason, failureExit, preserved)
 	}
 
 	s.deps.RecordDiagnostic(summary)
@@ -757,6 +1159,29 @@ func (s *spellTimerSession) waitForValidGameWindow() (spellTimerWindowInfo, bool
 }
 
 func (s *spellTimerSession) prepareEnemyAssets(enemies []spellTimerLivePlayer) {
+	// 同局 max-restarts-reached 后重试：若能与旧会话的敌方英雄列表对齐，沿用旧 tracker 与敌人编号，保留已有计时。
+	var reusedTracker *spellTimerTracker
+	if s.preserved != nil && s.preserved.tracker != nil && len(s.preserved.enemies) == len(enemies) && len(enemies) > 0 {
+		byChamp := make(map[string]spellTimerLivePlayer, len(enemies))
+		for _, p := range enemies {
+			byChamp[strings.ToLower(p.ChampionKey)] = p
+		}
+		aligned := make([]spellTimerLivePlayer, len(enemies))
+		matchedAll := true
+		for i, oldEnemy := range s.preserved.enemies {
+			updated, ok := byChamp[strings.ToLower(oldEnemy.ChampionKey)]
+			if !ok {
+				matchedAll = false
+				break
+			}
+			aligned[i] = updated
+		}
+		if matchedAll {
+			enemies = aligned
+			reusedTracker = s.preserved.tracker
+		}
+	}
+
 	tracked := make([]spellTimerTrackedEnemy, len(enemies))
 	templates := make([]spellTimerEnemy, len(enemies))
 	iconCache := make(map[string]*MayhemPixelView)
@@ -812,7 +1237,15 @@ func (s *spellTimerSession) prepareEnemyAssets(enemies []spellTimerLivePlayer) {
 		templates[i].icons[1] = getSpellIcon(p.RawSpells[1])
 	}
 
-	tracker := newSpellTimerTracker(tracked)
+	var tracker *spellTimerTracker
+	if reusedTracker != nil {
+		tracker = reusedTracker
+		for i := range tracked {
+			tracker.UpdateEnemy(0, tracked[i])
+		}
+	} else {
+		tracker = newSpellTimerTracker(tracked)
+	}
 	if s.deps.LoadSpellBaseCooldowns != nil {
 		if base := s.deps.LoadSpellBaseCooldowns(s.ctx); len(base) > 0 {
 			tracker.SetBaseCooldowns(base)
@@ -1112,6 +1545,9 @@ func (s *spellTimerSession) startInputSource() bool {
 	src, err := s.deps.StartInput(s.ctx, opts)
 	elapsedMs := s.deps.Now().Sub(t0).Milliseconds()
 	if err != nil {
+		if s.ctx.Err() != nil {
+			return false
+		}
 		reason := "start-failed"
 		if errors.Is(err, errSpellInputNotInstalled) {
 			reason = "not-installed"
@@ -1141,6 +1577,9 @@ func (s *spellTimerSession) startInputSource() bool {
 	s.mu.Lock()
 	s.input = src
 	s.mu.Unlock()
+	if s.manager != nil {
+		s.manager.onSessionInputStarted(s)
+	}
 	return true
 }
 
@@ -1290,6 +1729,28 @@ func (s *spellTimerSession) onTabUp() {
 	s.mu.Unlock()
 
 	s.hideOverlay()
+}
+
+func (s *spellTimerSession) now() time.Time {
+	if s.deps.Now != nil {
+		return s.deps.Now()
+	}
+	return time.Now()
+}
+
+// captureClientRect 统一包装截图调用并累计截图次数与总耗时（毫秒）。
+func (s *spellTimerSession) captureClientRect(capr spellTimerCapturer, rect image.Rectangle) (MayhemPixelView, MayhemWindowRect, bool, int64) {
+	t0 := s.now()
+	view, clientRC, ok := capr.CaptureClientRect(rect)
+	elapsedMs := s.now().Sub(t0).Milliseconds()
+	if elapsedMs < 0 {
+		elapsedMs = 0
+	}
+	s.mu.Lock()
+	s.captureCount++
+	s.captureTotalMs += elapsedMs
+	s.mu.Unlock()
+	return view, clientRC, ok, elapsedMs
 }
 
 // spellTimerPanelCaptureRect 计算首次开 Tab 截面板的客户区矩形（覆盖面板中线、左右两队头像与技能图标）。
@@ -1453,9 +1914,8 @@ func (s *spellTimerSession) runInitialLocate(initialSeq uint64) {
 					continue
 				}
 				capRect := spellTimerPanelCaptureRect(winInfo.ClientRect.W, winInfo.ClientRect.H)
-				t0 := s.deps.Now()
-				view, clientRC, capOK := capr.CaptureClientRect(capRect)
-				lastCapMs = s.deps.Now().Sub(t0).Milliseconds()
+				view, clientRC, capOK, capMs := s.captureClientRect(capr, capRect)
+				lastCapMs = capMs
 				if !capOK || view.Empty() {
 					lastReason = "capture-failed"
 					continue
@@ -1582,7 +2042,7 @@ func (s *spellTimerSession) runNotchConfirmation(seq uint64) {
 				return
 			}
 			rect := spellTimerNotchConfirmRect(panel, lastRC.W, lastRC.H)
-			view, clientRC, ok := capr.CaptureClientRect(rect)
+			view, clientRC, ok, _ := s.captureClientRect(capr, rect)
 			if !ok || view.Empty() || clientRC.W != lastRC.W || clientRC.H != lastRC.H {
 				continue
 			}
@@ -1626,7 +2086,7 @@ func (s *spellTimerSession) tryFillUnknownRowsAfterNotch(seq uint64) {
 		return
 	}
 	rect := spellTimerEnemyStripCaptureRect(panel, left, lastRC.W, lastRC.H)
-	view, clientRC, ok := capr.CaptureClientRect(rect)
+	view, clientRC, ok, _ := s.captureClientRect(capr, rect)
 	if !ok || view.Empty() || clientRC.W != lastRC.W || clientRC.H != lastRC.H {
 		return
 	}
@@ -1802,10 +2262,9 @@ func (s *spellTimerSession) processHitClick(ev spellInputEvent, layout spellTime
 			if capr == nil || len(templates) == 0 {
 				return
 			}
-			t0 := s.deps.Now()
 			rect := spellTimerEnemyStripCaptureRect(layout.panel, layout.left, clientRC.W, clientRC.H)
-			view, _, ok := capr.CaptureClientRect(rect)
-			faceCaptureMs = s.deps.Now().Sub(t0).Milliseconds()
+			view, _, ok, capMs := s.captureClientRect(capr, rect)
+			faceCaptureMs = capMs
 			if !ok || view.Empty() {
 				return
 			}
@@ -2083,6 +2542,7 @@ func (s *spellTimerSession) renderAndShowOverlay() {
 		return
 	}
 
+	t0 := s.now()
 	frame := renderSpellTimerOverlay(layout.panel, layout.left, clientRC.W, clientRC.H, cards, icons, rasterizer)
 	if frame == nil {
 		return
@@ -2098,6 +2558,14 @@ func (s *spellTimerSession) renderAndShowOverlay() {
 	s.mu.Unlock()
 	if stillValid {
 		ov.Show(image.Pt(clientRC.X, clientRC.Y), frame)
+		elapsedMs := s.now().Sub(t0).Milliseconds()
+		if elapsedMs < 0 {
+			elapsedMs = 0
+		}
+		s.mu.Lock()
+		s.redrawCount++
+		s.redrawTotalMs += elapsedMs
+		s.mu.Unlock()
 	}
 	s.overlayMu.Unlock()
 }
@@ -2105,10 +2573,8 @@ func (s *spellTimerSession) renderAndShowOverlay() {
 func (s *spellTimerSession) runPeriodicMaintenance() {
 	redrawTicker := time.NewTicker(s.deps.RedrawInterval)
 	clockTicker := time.NewTicker(s.deps.ClockSyncInterval)
-	bootsTicker := time.NewTicker(s.deps.BootsPollInterval)
 	defer redrawTicker.Stop()
 	defer clockTicker.Stop()
-	defer bootsTicker.Stop()
 
 	for {
 		select {
@@ -2139,19 +2605,6 @@ func (s *spellTimerSession) runPeriodicMaintenance() {
 					s.baseQPC = (sent + recv) / 2
 					s.hasBaseTime = true
 					s.mu.Unlock()
-				}
-			}
-		case <-bootsTicker.C:
-			s.mu.Lock()
-			hasAny := s.tracker != nil && s.tracker.HasAny()
-			now := s.currentGameTimeLocked()
-			s.mu.Unlock()
-			if hasAny {
-				ctx, cancel := context.WithTimeout(s.ctx, s.deps.ClickAPITimeout)
-				players, err := s.deps.LiveClient.FetchPlayerList(ctx)
-				cancel()
-				if err == nil && s.ctx.Err() == nil {
-					s.syncEnemiesFromPlayerList(now, players)
 				}
 			}
 		}

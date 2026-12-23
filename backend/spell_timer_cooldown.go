@@ -147,19 +147,6 @@ func confirmsSpellTimerCosmic(prev spellTimerCast, prevReady spellTimerReady, ne
 		gap >= spellTimerHasted(prev.BaseSeconds, h+spellTimerCosmicHaste)-spellTimerInferMargin
 }
 
-// withLaterBoots：冷却中途买了鞋。剩余冷却会不会跟着缩短还没有实测，所以只提前最早时间，最晚时间不动。
-func (r spellTimerReady) withLaterBoots(now, boots float64) spellTimerReady {
-	if boots <= r.BootsHaste {
-		return r
-	}
-	d := boots - r.BootsHaste
-	if now < r.Earliest {
-		r.Earliest = now + (r.Earliest-now)*(100+r.HasteFast)/(100+r.HasteFast+d)
-	}
-	r.HasteFast, r.BootsHaste = r.HasteFast+d, boots
-	return r
-}
-
 type spellTimerState string
 
 const (
