@@ -232,6 +232,9 @@ func (a *app) ensureSpellTimerManager() *spellTimerManager {
 		LookupChampionID: func(championKey string) int64 {
 			return a.lookupSpellTimerChampionIDByKey(championKey)
 		},
+		LookupChampionIDByName: func(championName string) int64 {
+			return a.lookupSpellTimerChampionIDByName(championName)
+		},
 		FetchSpectatorCosmic: func(ctx context.Context, region, selfPUUID string, selfTeamID int64) map[int64]spellTimerCosmic {
 			return a.fetchSpellTimerSpectatorCosmic(ctx, region, selfPUUID, selfTeamID)
 		},
@@ -463,6 +466,27 @@ func (a *app) lookupSpellTimerChampionIDByKey(championKey string) int64 {
 		}
 	}
 	return 0
+}
+
+// lookupSpellTimerChampionIDByName 按中文名、称号或英文名查找英雄 ID；英雄目录未加载时回退内置中文名表。
+func (a *app) lookupSpellTimerChampionIDByName(championName string) int64 {
+	want := strings.TrimSpace(championName)
+	if want == "" {
+		return 0
+	}
+	if a != nil && a.champions != nil {
+		a.champions.mu.Lock()
+		for id, meta := range a.champions.championMeta {
+			if strings.EqualFold(strings.TrimSpace(meta.NameZH), want) ||
+				strings.EqualFold(strings.TrimSpace(meta.TitleZH), want) ||
+				strings.EqualFold(strings.TrimSpace(meta.NameEN), want) {
+				a.champions.mu.Unlock()
+				return int64(id)
+			}
+		}
+		a.champions.mu.Unlock()
+	}
+	return lookupBundledChampionIDByName(want)
 }
 
 func (a *app) loadSpellTimerChampionFace(championKey string, championID int64) ([]float32, bool) {

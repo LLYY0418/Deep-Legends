@@ -20,6 +20,8 @@ const (
 	spellTimerBootsPollInterval       = 15 * time.Second
 	spellTimerRestartCooldown         = 5 * time.Second
 	spellTimerMaxHelperRestarts       = 2
+	spellTimerFaceRetryInterval       = 5 * time.Second
+	spellTimerFaceRetryMax            = 3
 )
 
 var (
@@ -80,6 +82,7 @@ type spellTimerRuntimeDeps struct {
 	LoadSpellIcon          func(spellKey string) (*MayhemPixelView, bool)
 	LoadSpellBaseCooldowns func(ctx context.Context) map[string]float64
 	LookupChampionID       func(championKey string) int64
+	LookupChampionIDByName func(championName string) int64
 	FetchSpectatorCosmic   func(ctx context.Context, region, selfPUUID string, selfTeamID int64) map[int64]spellTimerCosmic
 	LookupCachedCosmic     func(playerRefs []string, championID, primaryStyleID, subStyleID int64) (spellTimerCosmic, string)
 	RecordDiagnostic       func(event map[string]any)
@@ -93,6 +96,7 @@ type spellTimerRuntimeDeps struct {
 	ClockSyncInterval       time.Duration
 	BootsPollInterval       time.Duration
 	RestartCooldown         time.Duration
+	FaceRetryInterval       time.Duration
 	NotchConfirmDelays      []time.Duration
 	InitialLocateDelays     []time.Duration
 	HelperRestartBackoffs   []time.Duration
@@ -152,6 +156,9 @@ func (d *spellTimerRuntimeDeps) fillDefaults() {
 	}
 	if d.RestartCooldown <= 0 {
 		d.RestartCooldown = spellTimerRestartCooldown
+	}
+	if d.FaceRetryInterval <= 0 {
+		d.FaceRetryInterval = spellTimerFaceRetryInterval
 	}
 	if len(d.NotchConfirmDelays) == 0 {
 		d.NotchConfirmDelays = spellTimerNotchConfirmDelays[:]
@@ -452,43 +459,45 @@ type spellTimerSession struct {
 	done            chan struct{}
 	clickWorkerDone chan struct{}
 	clickNotify     chan struct{}
+	faceRetryWG     sync.WaitGroup
 	stopOnce        sync.Once
 	startedAt       time.Time
 
 	overlayMu sync.Mutex
 	mu        sync.Mutex
 
-	stopReason      string
-	failureExit     bool
-	capturer        spellTimerCapturer
-	overlay         spellTimerOverlay
-	rasterizer      spellTimerTextRasterizer
-	input           spellInputSource
-	tracker         *spellTimerTracker
-	selfTeam        string
-	enemies         []spellTimerLivePlayer
-	enemyTemplates  []spellTimerEnemy
-	spellIcons      map[string]*MayhemPixelView
-	missingIcons    map[string]bool
-	layout          spellTimerLayout
-	calibrated      bool
-	locating        bool
-	lastClientRect  MayhemWindowRect
-	tabDown         bool
-	tabSeq          uint64
-	overlayVisible  bool
-	pendingClicks   []spellInputEvent
-	clickQueue      []spellInputEvent
-	baseGameTime    float64
-	baseQPC         int64
-	qpcFreq         int64
-	hasBaseTime     bool
-	helperRestarts  int
-	locateAttempts  int
-	locateSuccesses int
-	clickTotal      int
-	clickRecorded   int
-	clickCanceled   int
+	stopReason       string
+	failureExit      bool
+	capturer         spellTimerCapturer
+	overlay          spellTimerOverlay
+	rasterizer       spellTimerTextRasterizer
+	input            spellInputSource
+	tracker          *spellTimerTracker
+	selfTeam         string
+	enemies          []spellTimerLivePlayer
+	enemyChampionIDs []int64
+	enemyTemplates   []spellTimerEnemy
+	spellIcons       map[string]*MayhemPixelView
+	missingIcons     map[string]bool
+	layout           spellTimerLayout
+	calibrated       bool
+	locating         bool
+	lastClientRect   MayhemWindowRect
+	tabDown          bool
+	tabSeq           uint64
+	overlayVisible   bool
+	pendingClicks    []spellInputEvent
+	clickQueue       []spellInputEvent
+	baseGameTime     float64
+	baseQPC          int64
+	qpcFreq          int64
+	hasBaseTime      bool
+	helperRestarts   int
+	locateAttempts   int
+	locateSuccesses  int
+	clickTotal       int
+	clickRecorded    int
+	clickCanceled    int
 }
 
 // hideOverlay 统一持 overlayMu -> mu 隐藏浮层并同步更新 overlayVisible，防止 Tab 松开后迟到 Show 残留。
@@ -636,9 +645,10 @@ func (s *spellTimerSession) run() {
 }
 
 func (s *spellTimerSession) cleanup() {
-	// 确保 ctx 取消，等待点击处理协程退出后再释放所有资源
+	// 确保 ctx 取消，等待点击处理协程与头像模板重试协程退出后再释放所有资源
 	s.cancel()
 	<-s.clickWorkerDone
+	s.faceRetryWG.Wait()
 
 	// 统一在 overlayMu 保护下隐藏并释放浮层，再释放输入源、截图器与光栅器
 	s.overlayMu.Lock()
@@ -776,13 +786,27 @@ func (s *spellTimerSession) prepareEnemyAssets(enemies []spellTimerLivePlayer) {
 		return nil
 	}
 
+	resolutions := resolveSpellTimerEnemyChampionIDs(enemies, s.meta, s.deps.LookupChampionID, s.deps.LookupChampionIDByName)
+	champIDs := make([]int64, len(enemies))
+	var missingIndices []int
+
 	for i, p := range enemies {
 		tracked[i] = toSpellTimerTrackedEnemy(i, p)
-		champID := s.resolveEnemyChampionID(p.ChampionKey)
-		if s.deps.LoadChampionFace != nil {
-			if face, ok := s.deps.LoadChampionFace(p.ChampionKey, champID); ok {
-				templates[i].face = face
-			}
+		champID := resolutions[i].ID
+		champIDs[i] = champID
+		failStep := ""
+		if s.deps.LoadChampionFace == nil {
+			failStep = "no_loader"
+		} else if face, ok := s.deps.LoadChampionFace(p.ChampionKey, champID); ok && len(face) > 0 {
+			templates[i].face = face
+		} else if champID <= 0 {
+			failStep = "resolve_id"
+		} else {
+			failStep = "load_face"
+		}
+		if len(templates[i].face) == 0 {
+			missingIndices = append(missingIndices, i)
+			s.recordFaceMissingDiag(champID, p, failStep, false, 0)
 		}
 		templates[i].icons[0] = getSpellIcon(p.RawSpells[0])
 		templates[i].icons[1] = getSpellIcon(p.RawSpells[1])
@@ -797,27 +821,169 @@ func (s *spellTimerSession) prepareEnemyAssets(enemies []spellTimerLivePlayer) {
 
 	s.mu.Lock()
 	s.enemies = enemies
+	s.enemyChampionIDs = champIDs
 	s.enemyTemplates = templates
 	s.tracker = tracker
 	s.spellIcons = iconCache
 	s.missingIcons = missingReported
 	s.mu.Unlock()
+
+	if len(missingIndices) > 0 && s.deps.LoadChampionFace != nil {
+		s.faceRetryWG.Add(1)
+		go func(indices []int) {
+			defer s.faceRetryWG.Done()
+			defer recoverPanic("spell_timer.face_retry")
+			s.retryMissingEnemyFaces(indices)
+		}(missingIndices)
+	}
 }
 
-func (s *spellTimerSession) resolveEnemyChampionID(championKey string) int64 {
-	key := strings.ToLower(strings.TrimSpace(championKey))
-	if key == "" {
-		return 0
+func (s *spellTimerSession) recordFaceMissingDiag(champID int64, p spellTimerLivePlayer, step string, final bool, retries int) {
+	s.deps.RecordDiagnostic(map[string]any{
+		"event":             "spell_timer_face_missing",
+		"champion_id":       champID,
+		"raw_champion_name": truncateSpellTimerDiagString(p.RawChampionName, 80),
+		"champion_name":     truncateSpellTimerDiagString(p.ChampionName, 80),
+		"step":              step,
+		"final":             final,
+		"retries":           retries,
+	})
+}
+
+// retryMissingEnemyFaces 开局后对缺失头像模板的敌人按间隔重试 3 次，成功后复制切片替换对应项。
+func (s *spellTimerSession) retryMissingEnemyFaces(initialMissing []int) {
+	pending := make(map[int]bool, len(initialMissing))
+	for _, idx := range initialMissing {
+		pending[idx] = true
 	}
-	if id := s.meta.EnemyChampionIDs[key]; id > 0 {
-		return id
-	}
-	if s.deps.LookupChampionID != nil {
-		if id := s.deps.LookupChampionID(championKey); id > 0 {
-			return id
+	lastStep := make(map[int]string, len(initialMissing))
+
+	for attempt := 1; attempt <= spellTimerFaceRetryMax; attempt++ {
+		timer := time.NewTimer(s.deps.FaceRetryInterval)
+		select {
+		case <-s.ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+
+		s.mu.Lock()
+		enemies := append([]spellTimerLivePlayer(nil), s.enemies...)
+		champIDs := append([]int64(nil), s.enemyChampionIDs...)
+		templates := append([]spellTimerEnemy(nil), s.enemyTemplates...)
+		s.mu.Unlock()
+
+		if len(enemies) == 0 {
+			return
+		}
+
+		// 若存在尚未解析出 ID 的敌人，重新跑一次统一解析（保留已有 ID 不变，且不重复分配）
+		needResolve := false
+		for idx := range pending {
+			if idx < len(champIDs) && champIDs[idx] <= 0 {
+				needResolve = true
+				break
+			}
+		}
+		updatedIDs := make(map[int]int64)
+		if needResolve {
+			resolutions := resolveSpellTimerEnemyChampionIDs(enemies, s.meta, s.deps.LookupChampionID, s.deps.LookupChampionIDByName)
+			used := make(map[int64]bool, len(champIDs))
+			for _, id := range champIDs {
+				if id > 0 {
+					used[id] = true
+				}
+			}
+			for idx := range pending {
+				if idx < len(champIDs) && champIDs[idx] <= 0 && idx < len(resolutions) {
+					if cand := resolutions[idx].ID; cand > 0 && !used[cand] {
+						used[cand] = true
+						champIDs[idx] = cand
+						updatedIDs[idx] = cand
+					}
+				}
+			}
+		}
+
+		loadedFaces := make(map[int][]float32)
+		for idx := range pending {
+			if idx < 0 || idx >= len(enemies) || idx >= len(templates) {
+				delete(pending, idx)
+				continue
+			}
+			if len(templates[idx].face) > 0 {
+				delete(pending, idx)
+				continue
+			}
+			cid := int64(0)
+			if idx < len(champIDs) {
+				cid = champIDs[idx]
+			}
+			if face, ok := s.deps.LoadChampionFace(enemies[idx].ChampionKey, cid); ok && len(face) > 0 {
+				loadedFaces[idx] = face
+				delete(pending, idx)
+			} else if cid <= 0 {
+				lastStep[idx] = "resolve_id"
+			} else {
+				lastStep[idx] = "load_face"
+			}
+		}
+
+		if len(loadedFaces) > 0 || len(updatedIDs) > 0 {
+			s.mu.Lock()
+			if len(loadedFaces) > 0 && len(s.enemyTemplates) > 0 {
+				// 复制切片再替换对应项，避免与并发读取旧切片的协程产生数据竞争
+				nextTemplates := append([]spellTimerEnemy(nil), s.enemyTemplates...)
+				for idx, face := range loadedFaces {
+					if idx >= 0 && idx < len(nextTemplates) {
+						nextTemplates[idx].face = face
+					}
+				}
+				s.enemyTemplates = nextTemplates
+			}
+			if len(updatedIDs) > 0 && len(s.enemyChampionIDs) > 0 {
+				nextIDs := append([]int64(nil), s.enemyChampionIDs...)
+				for idx, cid := range updatedIDs {
+					if idx >= 0 && idx < len(nextIDs) {
+						nextIDs[idx] = cid
+					}
+				}
+				s.enemyChampionIDs = nextIDs
+			}
+			s.mu.Unlock()
+		}
+
+		if len(pending) == 0 {
+			return
 		}
 	}
-	return 0
+
+	if s.ctx.Err() != nil {
+		return
+	}
+
+	s.mu.Lock()
+	enemies := append([]spellTimerLivePlayer(nil), s.enemies...)
+	champIDs := append([]int64(nil), s.enemyChampionIDs...)
+	s.mu.Unlock()
+	for idx := range pending {
+		if idx < 0 || idx >= len(enemies) {
+			continue
+		}
+		cid := int64(0)
+		if idx < len(champIDs) {
+			cid = champIDs[idx]
+		}
+		step := lastStep[idx]
+		if step == "" {
+			if cid <= 0 {
+				step = "resolve_id"
+			} else {
+				step = "load_face"
+			}
+		}
+		s.recordFaceMissingDiag(cid, enemies[idx], step, true, spellTimerFaceRetryMax)
+	}
 }
 
 func (s *spellTimerSession) resolveEnemyPlayerRefs(championKey string, champID int64) []string {
@@ -846,10 +1012,37 @@ func (s *spellTimerSession) resolveEnemyPlayerRefs(championKey string, champID i
 	return refs
 }
 
+// ensureEnemyChampionIDs 返回与 prepareEnemyAssets 共用的英雄 ID 解析结果；若尚未解析则用同一流程解析并缓存。
+func (s *spellTimerSession) ensureEnemyChampionIDs(enemies []spellTimerLivePlayer) []int64 {
+	s.mu.Lock()
+	if len(s.enemyChampionIDs) == len(enemies) && len(enemies) > 0 {
+		out := append([]int64(nil), s.enemyChampionIDs...)
+		s.mu.Unlock()
+		return out
+	}
+	s.mu.Unlock()
+
+	resolutions := resolveSpellTimerEnemyChampionIDs(enemies, s.meta, s.deps.LookupChampionID, s.deps.LookupChampionIDByName)
+	ids := make([]int64, len(resolutions))
+	for i, r := range resolutions {
+		ids[i] = r.ID
+	}
+	s.mu.Lock()
+	if len(s.enemyChampionIDs) != len(enemies) {
+		s.enemyChampionIDs = append([]int64(nil), ids...)
+	} else {
+		ids = append([]int64(nil), s.enemyChampionIDs...)
+	}
+	s.mu.Unlock()
+	return ids
+}
+
 func (s *spellTimerSession) resolveInitialCosmic(enemies []spellTimerLivePlayer) {
+	champIDs := s.ensureEnemyChampionIDs(enemies)
+
 	// 外服：后台请求一次 spectator-v5，失败静默不重试
 	if !s.meta.Elevated && s.deps.FetchSpectatorCosmic != nil && s.meta.Region != "" && s.meta.SelfPUUID != "" {
-		go func() {
+		go func(ids []int64) {
 			defer recoverPanic("spell_timer.spectator_cosmic")
 			reqCtx, cancel := context.WithTimeout(s.ctx, 6*time.Second)
 			defer cancel()
@@ -863,16 +1056,15 @@ func (s *spellTimerSession) resolveInitialCosmic(enemies []spellTimerLivePlayer)
 			if tracker == nil {
 				return
 			}
-			for i, p := range enemies {
-				champID := s.resolveEnemyChampionID(p.ChampionKey)
-				if champID <= 0 {
+			for i := range enemies {
+				if i >= len(ids) || ids[i] <= 0 {
 					continue
 				}
-				if c, ok := byChamp[champID]; ok && c != spellTimerCosmicUnknown {
+				if c, ok := byChamp[ids[i]]; ok && c != spellTimerCosmicUnknown {
 					tracker.SetCosmic(i, c, "spectator")
 				}
 			}
-		}()
+		}(champIDs)
 		return
 	}
 
@@ -885,9 +1077,12 @@ func (s *spellTimerSession) resolveInitialCosmic(enemies []spellTimerLivePlayer)
 			return
 		}
 		for i, p := range enemies {
-			champID := s.resolveEnemyChampionID(p.ChampionKey)
+			if i >= len(champIDs) || champIDs[i] <= 0 {
+				continue
+			}
+			champID := champIDs[i]
 			refs := s.resolveEnemyPlayerRefs(p.ChampionKey, champID)
-			if champID <= 0 || len(refs) == 0 {
+			if len(refs) == 0 {
 				continue
 			}
 			if c, src := s.deps.LookupCachedCosmic(refs, champID, int64(p.PrimaryRuneTree), int64(p.SecondaryTree)); c == spellTimerCosmicYes {
@@ -1068,13 +1263,19 @@ func (s *spellTimerSession) onTabDown() {
 		return
 	}
 
-	// 已校准后再次开 Tab：没有任何记录时什么都不做、不截图
-	if !tracker.HasAny() {
+	// 已校准后再次开 Tab：没有任何记录且没有未认出行时什么都不做、不截图
+	s.mu.Lock()
+	hasUnknown := countSpellTimerKnownRows(s.layout.rows) < len(s.enemies)
+	s.mu.Unlock()
+	hasAny := tracker.HasAny()
+	if !hasAny && !hasUnknown {
 		return
 	}
 
-	// 有记录：立刻按已校准位置显示浮层，并启动 30/80/160ms 三次缺口小图确认
-	s.renderAndShowOverlay()
+	// 有记录时立刻按已校准位置显示浮层；有记录或有未认出行时启动 30/80/160ms 三次缺口小图确认
+	if hasAny {
+		s.renderAndShowOverlay()
+	}
 	go func(confirmSeq uint64) {
 		defer recoverPanic("spell_timer.notch_confirm")
 		s.runNotchConfirmation(confirmSeq)
@@ -1115,21 +1316,73 @@ func spellTimerNotchConfirmRect(p spellTimerPanel, clientW, clientH int) image.R
 	return image.Rect(x0, y0, x1, y1).Intersect(image.Rect(0, 0, clientW, clientH))
 }
 
-// spellTimerRowFaceCaptureRect 计算点击时单行头像核对的小图区域。
-func spellTimerRowFaceCaptureRect(p spellTimerPanel, left bool, row, clientW, clientH int) image.Rectangle {
-	x := spellTimerFaceRightX
-	if left {
-		x = spellTimerFaceLeftX
+// spellTimerEnemyStripCaptureRect 计算敌方 5 行「技能图标 + 头像」竖条的客户区截图矩形（左右侧通用，四周至少留 5u 且满足图标 3px 比对余量，再裁到客户区）。
+func spellTimerEnemyStripCaptureRect(p spellTimerPanel, left bool, clientW, clientH int) image.Rectangle {
+	if clientW <= 0 || clientH <= 0 || p.s <= 0 {
+		return image.Rectangle{}
 	}
-	fx := p.cx + x*p.s
-	fy := p.line + (spellTimerFaceY+spellTimerRowPitch*float64(row))*p.s
-	half := (spellTimerFaceSize/2 + 6) * p.s
-	return image.Rect(
-		int(math.Floor(fx-half)),
-		int(math.Floor(fy-half)),
-		int(math.Ceil(fx+half)),
-		int(math.Ceil(fy+half)),
-	).Intersect(image.Rect(0, 0, clientW, clientH))
+	minU := spellTimerIconRightX
+	maxU := spellTimerFaceRightX + spellTimerFaceSize/2
+	if left {
+		minU = spellTimerIconLeftX
+		maxU = spellTimerFaceLeftX + spellTimerFaceSize/2
+	}
+	minV := math.Min(spellTimerIconTopY, spellTimerFaceY-spellTimerFaceSize/2)
+	maxV := math.Max(spellTimerIconLowY+spellTimerIconSize, spellTimerFaceY+spellTimerFaceSize/2) + 4*spellTimerRowPitch
+	padPx := math.Max(5*p.s, spellTimerAssignIconPad+2)
+	x0 := int(math.Floor(p.cx + minU*p.s - padPx))
+	x1 := int(math.Ceil(p.cx + maxU*p.s + padPx))
+	y0 := int(math.Floor(p.line + minV*p.s - padPx))
+	y1 := int(math.Ceil(p.line + maxV*p.s + padPx))
+	return image.Rect(x0, y0, x1, y1).Intersect(image.Rect(0, 0, clientW, clientH))
+}
+
+// countSpellTimerKnownRows 统计已认出的行数（非 -1）。
+func countSpellTimerKnownRows(rows [5]int) int {
+	n := 0
+	for _, e := range rows {
+		if e >= 0 {
+			n++
+		}
+	}
+	return n
+}
+
+// fillSpellTimerUnknownRows 仅在联合结果与已认出行完全无矛盾时，将 -1 行补填，已认出的行绝不改动。
+func fillSpellTimerUnknownRows(cur [5]int, joint [5]int) ([5]int, bool) {
+	knownEnemyRow := make(map[int]int, 5)
+	for r, e := range cur {
+		if e >= 0 {
+			knownEnemyRow[e] = r
+		}
+	}
+	for r, e := range joint {
+		if e < 0 {
+			continue
+		}
+		if cur[r] >= 0 && cur[r] != e {
+			return cur, false
+		}
+		if prevRow, exists := knownEnemyRow[e]; exists && prevRow != r {
+			return cur, false
+		}
+	}
+	next := cur
+	changed := false
+	for r, e := range joint {
+		if cur[r] < 0 && e >= 0 {
+			if _, exists := knownEnemyRow[e]; exists {
+				return cur, false
+			}
+			next[r] = e
+			knownEnemyRow[e] = r
+			changed = true
+		}
+	}
+	if !changed {
+		return cur, false
+	}
+	return next, true
 }
 
 // runInitialLocate 在低优先级锁定线程里按 50/150/350/700ms 尝试定位面板：
@@ -1244,15 +1497,16 @@ func (s *spellTimerSession) runInitialLocate(initialSeq uint64) {
 				s.mu.Unlock()
 
 				s.deps.RecordDiagnostic(map[string]any{
-					"event":       "spell_timer_locate",
-					"ok":          true,
-					"notch_score": math.Round(stats.NotchScore*1000) / 1000,
-					"scale":       math.Round(layout.panel.s*1000) / 1000,
-					"icons":       stats.Icons,
-					"residual":    math.Round(stats.Residual*1000) / 1000,
-					"side":        side,
-					"face_min":    math.Round(stats.FaceMin*1000) / 1000,
-					"capture_ms":  lastCapMs,
+					"event":         "spell_timer_locate",
+					"ok":            true,
+					"notch_score":   math.Round(stats.NotchScore*1000) / 1000,
+					"scale":         math.Round(layout.panel.s*1000) / 1000,
+					"icons":         stats.Icons,
+					"residual":      math.Round(stats.Residual*1000) / 1000,
+					"side":          side,
+					"face_min":      math.Round(stats.FaceMin*1000) / 1000,
+					"missing_faces": stats.MissingFaces,
+					"capture_ms":    lastCapMs,
 				})
 
 				if sameTab && hasAny {
@@ -1334,7 +1588,8 @@ func (s *spellTimerSession) runNotchConfirmation(seq uint64) {
 			}
 			score, _ := findSpellTimerPanelNear(view, newSpellTimerNotchTemplate(panel.s), panel.cx, panel.line, panel.s, 4)
 			if score >= spellTimerNotchMin {
-				// 一次通过即停
+				// 一次通过即停；若仍有未认出的 -1 行则顺便截一次竖条补认（仅填 -1 行，不动已认出行）
+				s.tryFillUnknownRowsAfterNotch(seq)
 				return
 			}
 		}
@@ -1350,6 +1605,49 @@ func (s *spellTimerSession) runNotchConfirmation(seq uint64) {
 			s.hideOverlay()
 		}
 	})
+}
+
+// tryFillUnknownRowsAfterNotch 在缺口确认通过后，若存在未认出的敌人行，截一次竖条补认（只填 -1 行，不改动已认出的行）。
+func (s *spellTimerSession) tryFillUnknownRowsAfterNotch(seq uint64) {
+	s.mu.Lock()
+	if !s.tabDown || s.tabSeq != seq || !s.calibrated || countSpellTimerKnownRows(s.layout.rows) >= len(s.enemies) {
+		s.mu.Unlock()
+		return
+	}
+	panel := s.layout.panel
+	left := s.layout.left
+	lastRC := s.lastClientRect
+	capr := s.capturer
+	templates := s.enemyTemplates
+	enemyCount := len(s.enemies)
+	s.mu.Unlock()
+
+	if capr == nil || len(templates) == 0 || enemyCount == 0 {
+		return
+	}
+	rect := spellTimerEnemyStripCaptureRect(panel, left, lastRC.W, lastRC.H)
+	view, clientRC, ok := capr.CaptureClientRect(rect)
+	if !ok || view.Empty() || clientRC.W != lastRC.W || clientRC.H != lastRC.H {
+		return
+	}
+	scores := scoreSpellTimerRows(view, panel, left, templates)
+	jointRows, _ := assignSpellTimerRowsJoint(scores, enemyCount)
+
+	s.mu.Lock()
+	if !s.calibrated || s.layout.panel != panel || s.layout.left != left {
+		s.mu.Unlock()
+		return
+	}
+	nextRows, changed := fillSpellTimerUnknownRows(s.layout.rows, jointRows)
+	if changed {
+		s.layout.rows = nextRows
+	}
+	shouldRender := changed && s.tabDown && s.tabSeq == seq && s.tracker != nil && s.tracker.HasAny()
+	s.mu.Unlock()
+
+	if shouldRender {
+		s.renderAndShowOverlay()
+	}
 }
 
 func (s *spellTimerSession) signalClickWorkerLocked() {
@@ -1439,7 +1737,7 @@ func (s *spellTimerSession) processClickQueued(ev spellInputEvent) {
 func (s *spellTimerSession) processHitClick(ev spellInputEvent, layout spellTimerLayout, clientRC MayhemWindowRect, row, slot int) {
 	apiStart := s.deps.Now()
 
-	// 并行请求 gamestats、playerlist 并截这一行头像小图核对是否换行。
+	// 并行请求 gamestats、playerlist，并在低优先级线程截敌方 5 行「技能图标 + 头像」竖条计算整张得分表。
 	// 预先将 statsErr / playersErr 置为未完成错误，保证协程异常恢复时绝不把零值当成功写入记录。
 	var (
 		wg            sync.WaitGroup
@@ -1450,7 +1748,8 @@ func (s *spellTimerSession) processHitClick(ev spellInputEvent, layout spellTime
 		players       []spellTimerLivePlayer
 		playersErr    = errors.New("playerlist unfinished")
 		faceCaptureMs int64
-		matchedEnemy  = -1
+		stripScores   spellTimerRowScores
+		hasStripScore bool
 	)
 
 	wg.Add(3)
@@ -1494,37 +1793,25 @@ func (s *spellTimerSession) processHitClick(ev spellInputEvent, layout spellTime
 
 	go func() {
 		defer wg.Done()
-		defer recoverPanic("spell_timer.click_face")
-		s.mu.Lock()
-		capr := s.capturer
-		templates := s.enemyTemplates
-		s.mu.Unlock()
-		if capr == nil || len(templates) == 0 {
-			return
-		}
-		t0 := s.deps.Now()
-		rect := spellTimerRowFaceCaptureRect(layout.panel, layout.left, row, clientRC.W, clientRC.H)
-		view, _, ok := capr.CaptureClientRect(rect)
-		faceCaptureMs = s.deps.Now().Sub(t0).Milliseconds()
-		if !ok || view.Empty() {
-			return
-		}
-		cands := make([][]float32, len(templates))
-		for i := range templates {
-			cands[i] = templates[i].face
-		}
-		scores := spellTimerFaceScores(view, layout.panel, layout.left, row, cands)
-		best, second := -1, -1
-		for i := range scores {
-			if best < 0 || scores[i] > scores[best] {
-				best, second = i, best
-			} else if second < 0 || scores[i] > scores[second] {
-				second = i
+		defer recoverPanic("spell_timer.click_strip")
+		s.deps.RunLowPriority(func() {
+			s.mu.Lock()
+			capr := s.capturer
+			templates := s.enemyTemplates
+			s.mu.Unlock()
+			if capr == nil || len(templates) == 0 {
+				return
 			}
-		}
-		if best >= 0 && scores[best] >= spellTimerFaceMin && (second < 0 || scores[best]-scores[second] >= spellTimerFaceLead) {
-			matchedEnemy = best
-		}
+			t0 := s.deps.Now()
+			rect := spellTimerEnemyStripCaptureRect(layout.panel, layout.left, clientRC.W, clientRC.H)
+			view, _, ok := capr.CaptureClientRect(rect)
+			faceCaptureMs = s.deps.Now().Sub(t0).Milliseconds()
+			if !ok || view.Empty() {
+				return
+			}
+			stripScores = scoreSpellTimerRows(view, layout.panel, layout.left, templates)
+			hasStripScore = true
+		})
 	}()
 
 	wg.Wait()
@@ -1535,13 +1822,25 @@ func (s *spellTimerSession) processHitClick(ev spellInputEvent, layout spellTime
 		return
 	}
 	if statsErr != nil || playersErr != nil {
+		s.mu.Lock()
+		knownRows := countSpellTimerKnownRows(s.layout.rows)
+		champID := int64(0)
+		if row >= 0 && row < len(s.layout.rows) {
+			if eid := s.layout.rows[row]; eid >= 0 && eid < len(s.enemyChampionIDs) {
+				champID = s.enemyChampionIDs[eid]
+			}
+		}
+		s.mu.Unlock()
 		s.deps.RecordDiagnostic(map[string]any{
-			"event":      "spell_timer_click",
-			"row":        row,
-			"slot":       slot,
-			"api_ms":     apiMs,
-			"capture_ms": faceCaptureMs,
-			"result":     "api-failed",
+			"event":        "spell_timer_click",
+			"row":          row,
+			"slot":         slot,
+			"champion_id":  champID,
+			"rows_changed": false,
+			"known_rows":   knownRows,
+			"api_ms":       apiMs,
+			"capture_ms":   faceCaptureMs,
+			"result":       "api-failed",
 		})
 		return
 	}
@@ -1567,23 +1866,37 @@ func (s *spellTimerSession) processHitClick(ev spellInputEvent, layout spellTime
 	s.baseQPC = (statsSentQPC + statsRecvQPC) / 2
 	s.hasBaseTime = true
 
-	// 决定这一行对应的敌人下标：若头像明确识别为另一个敌人则更新行映射，否则沿用原行映射
-	enemyID := s.layout.rows[row]
-	if matchedEnemy >= 0 && matchedEnemy < len(s.enemies) {
-		if matchedEnemy != enemyID {
-			for r := range s.layout.rows {
-				if s.layout.rows[r] == matchedEnemy {
-					s.layout.rows[r] = enemyID
-				}
-			}
-			s.layout.rows[row] = matchedEnemy
+	// 先通过联合分配更新行映射（仅在全部认清且待改行未被遮挡时生效），再决定点的是哪个敌人；绝不只改被点的那一行
+	rowsChanged := false
+	if hasStripScore && len(s.enemies) > 0 {
+		if nextRows, changed := updateSpellTimerRowsOnClick(s.layout.rows, stripScores, len(s.enemies)); changed {
+			s.layout.rows = nextRows
+			rowsChanged = true
 		}
-		enemyID = matchedEnemy
+	}
+	knownRows := countSpellTimerKnownRows(s.layout.rows)
+	enemyID := s.layout.rows[row]
+	champID := int64(0)
+	if enemyID >= 0 && enemyID < len(s.enemyChampionIDs) {
+		champID = s.enemyChampionIDs[enemyID]
 	}
 	tracker := s.tracker
 	s.mu.Unlock()
 
 	if tracker == nil || enemyID < 0 {
+		if enemyID < 0 {
+			s.deps.RecordDiagnostic(map[string]any{
+				"event":        "spell_timer_click",
+				"row":          row,
+				"slot":         slot,
+				"champion_id":  int64(0),
+				"rows_changed": rowsChanged,
+				"known_rows":   knownRows,
+				"api_ms":       apiMs,
+				"capture_ms":   faceCaptureMs,
+				"result":       "row-unknown",
+			})
+		}
 		return
 	}
 
@@ -1624,6 +1937,9 @@ func (s *spellTimerSession) processHitClick(ev spellInputEvent, layout spellTime
 		"event":           "spell_timer_click",
 		"row":             row,
 		"slot":            slot,
+		"champion_id":     champID,
+		"rows_changed":    rowsChanged,
+		"known_rows":      knownRows,
 		"spell":           spellKey,
 		"tab_to_click_ms": tabToClickMs,
 		"api_ms":          apiMs,
