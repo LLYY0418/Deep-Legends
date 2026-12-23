@@ -92,6 +92,7 @@
 .friends-skeleton span:nth-child(3) { animation-delay: .32s; }
 @keyframes friends-pulse { 0%, 100% { opacity: .22; } 50% { opacity: .42; } }
 @media (prefers-reduced-motion: reduce) { .friends-skeleton span { animation: none; } }
+:root[data-in-game] .friends-skeleton span { animation: none; }
 
 .friends-foot { padding: 8px 16px 10px; border-top: 1px solid var(--line); color: var(--muted); font-size: 10.5px; }
 

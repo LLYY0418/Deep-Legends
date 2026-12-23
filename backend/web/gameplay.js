@@ -9572,6 +9572,7 @@
       state.beacon.active = false;
       state.beacon.acked = false;
     }
+    globalThis.document?.documentElement?.toggleAttribute?.("data-in-game", active && normalizedPhase !== "ChampSelect");
     renderBeacon();
   }
   function renderBeacon() {

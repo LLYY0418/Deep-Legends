@@ -65,6 +65,8 @@
 @keyframes pn-pulse { to { opacity:.4; } }
 @media(max-width:1000px){.champion-page-head{flex-wrap:wrap;gap:12px}.champion-head-title{gap:8px}.pn-head{flex-wrap:wrap;gap:8px}.pn-date{margin-left:0}.pn-close{margin-left:auto}.pn-scrim{padding:16px}}
 @media(prefers-reduced-motion:reduce){.pn-loading i{animation:none}}
+/* 对局中停掉版本说明脉冲动画 */
+:root[data-in-game] .pn-loading i{animation:none}
 
 .pn-line .to.is-buff, .pn-direction.is-buff { color:var(--success); }
 .pn-line .to.is-nerf, .pn-direction.is-nerf { color:var(--danger); }
