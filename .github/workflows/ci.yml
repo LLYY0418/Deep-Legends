@@ -751,6 +751,10 @@ jobs:
           $env:R276_OFFLINE_OUTPUT="$env:RUNNER_TEMP/r276-backend-offline.json"
           node scripts/r276-offline.cjs -- node scripts/run-ci-tests.cjs go backend
           if ($LASTEXITCODE -ne 0) { throw "Windows backend tests or pass inventory failed" }
+      # 命名管道、受限会话文件等只在 Windows 编译的测试，后端套件不包含这个目录。
+      - name: Test Windows spell input helper
+        if: ${{ !cancelled() }}
+        run: go test ./spellinput/... -count=1 -v
       - name: Test full Windows installer suite
         if: ${{ !cancelled() }}
         shell: pwsh
