@@ -1169,8 +1169,32 @@ body.overview-share-document::-webkit-scrollbar { display: none; }
 /* 加点空白等高占位，避免行高跳动 */
 .sg-skills.is-fill-empty { min-height: 34px; }
 .sg-skills.is-fill-empty::before { content: ""; display: block; height: 34px; }
-.specialist-player-skeleton { display: flex; flex-direction: column; gap: 10px; padding: 12px 0; }
-.specialist-player-skeleton-row { height: 118px; border: 1px solid var(--line); border-radius: 10px; background: color-mix(in oklab, var(--surface-strong) 65%, transparent); }
+/* 绝活哥骨架屏：贴近真实对局行结构与高度，仅使用 opacity/transform 动画，最多播放约 15 秒后静止 */
+@keyframes specialist-skeleton-breathe { 0%, 100% { opacity: 1; } 50% { opacity: .58; } }
+@keyframes specialist-skeleton-shimmer { 0% { transform: translateX(-100%); opacity: 0; } 20%, 80% { opacity: .72; } 100% { transform: translateX(100%); opacity: 0; } }
+.specialist-player-skeleton { display: grid; gap: 8px; padding: 0; }
+.specialist-player-skeleton-row { position: relative; min-width: 0; overflow: hidden; background: color-mix(in oklab, var(--bg) 58%, transparent); border: 1px solid var(--line); border-radius: 8px; animation: specialist-skeleton-breathe 1.5s ease-in-out 10 forwards; }
+.specialist-player-skeleton-row::after { content: ""; position: absolute; inset: 0; pointer-events: none; background: linear-gradient(100deg, transparent 22%, var(--skeleton-glint) 50%, transparent 78%); opacity: 0; transform: translateX(-100%); animation: specialist-skeleton-shimmer 1.5s ease-in-out 10 forwards; }
+.specialist-skeleton-head { display: flex; min-height: 48px; align-items: center; justify-content: space-between; gap: 12px; padding: 6px 10px; border-bottom: 1px solid var(--line); }
+.specialist-skeleton-choice, .specialist-skeleton-opponent { display: inline-flex; min-width: 0; align-items: center; gap: 8px; }
+.specialist-skeleton-dot { display: block; width: 16px; height: 16px; flex: 0 0 16px; border-radius: 50%; background: var(--skeleton-base); }
+.specialist-skeleton-avatar { display: block; width: 26px; height: 26px; flex: 0 0 26px; border-radius: 6px; background: var(--skeleton-base); }
+.specialist-skeleton-bar { display: block; height: 12px; border-radius: 4px; background: var(--skeleton-base); }
+.specialist-skeleton-bar.is-title { width: min(148px, 34vw); }
+.specialist-skeleton-bar.is-meta { width: min(112px, 24vw); }
+.specialist-skeleton-board { display: grid; grid-template-columns: minmax(0,1.08fr) minmax(0,1fr) minmax(0,.86fr); min-height: 252px; }
+.specialist-skeleton-col { display: grid; min-width: 0; grid-template-rows: 46px repeat(3, 46px); align-content: center; justify-items: center; padding: 10px 12px 12px; }
+.specialist-skeleton-col + .specialist-skeleton-col { border-left: 1px solid var(--line); }
+.specialist-skeleton-keystone { display: block; width: 34px; height: 34px; border-radius: 50%; background: var(--skeleton-base); }
+.specialist-skeleton-dots { display: flex; align-items: center; justify-content: center; gap: 8px; }
+.specialist-skeleton-dots i { display: block; width: 32px; height: 32px; border-radius: 50%; background: var(--skeleton-base); font-style: normal; }
+.specialist-skeleton-dots.is-shards i { width: 22px; height: 22px; }
+.specialist-skeleton-footer { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 18px; min-height: 58px; padding: 11px 14px 12px; border-top: 1px solid var(--line); background: linear-gradient(180deg, color-mix(in oklab, var(--surface-strong) 46%, transparent), transparent); }
+.specialist-skeleton-items { display: flex; flex: 0 0 auto; gap: 5px; }
+.specialist-skeleton-items i { display: block; width: 32px; height: 32px; border-radius: 8px; background: var(--skeleton-base); font-style: normal; }
+.specialist-skeleton-skills { display: flex; min-width: 0; flex: 1 1 220px; gap: 3px; }
+.specialist-skeleton-skills i { display: block; min-width: 0; max-width: 30px; height: 34px; flex: 1 1 0; border-radius: 6px; background: var(--skeleton-base); font-style: normal; }
+@media (prefers-reduced-motion: reduce) { .specialist-player-skeleton-row { animation: none; opacity: 1; } .specialist-player-skeleton-row::after { display: none; animation: none; } }
 .sg-skills .skill-priority-summary { flex: 0 0 auto; margin: 0; font-size: 15px; letter-spacing: .12em; }
 .sg-skills .skill-priority-summary b { font-weight: 800; }
 .sg-skills .skill-priority-summary b.is-q { color: var(--skill-q); }
