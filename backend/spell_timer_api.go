@@ -305,6 +305,14 @@ func (a *app) notifySpellTimerPhaseInternal(client *LCUClient, phase string, onl
 		return
 	}
 
+	// 旧连接晚到的阶段事件不能推进代次、停掉新连接的会话，也不能把已断开的状态改回已连接。
+	a.mu.RLock()
+	current := a.lcu == client
+	a.mu.RUnlock()
+	if !current {
+		return
+	}
+
 	phase = strings.TrimSpace(phase)
 	a.gameplayFlow.mu.Lock()
 	if onlyIfSeqMatch && a.gameplayFlow.spellTimerPhaseSeq != expectedSeq {

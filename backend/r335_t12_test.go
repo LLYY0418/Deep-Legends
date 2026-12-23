@@ -301,6 +301,30 @@ func TestR335T12SpellTimerPrimeIgnoresStaleClient(t *testing.T) {
 	}
 }
 
+// 旧连接晚到的阶段事件不能停掉新连接的会话、推进代次，断开后也不能把状态改回已连接。
+func TestR335T12SpellTimerIgnoresLateEventFromOldClient(t *testing.T) {
+	var startCalls atomic.Int32
+	mgr := newR335T12SpellTimerManager(&startCalls)
+	defer mgr.Stop("test-done")
+	oldClient, newClient := &LCUClient{token: "old"}, &LCUClient{token: "new"}
+	a := &app{lcu: newClient, connected: true, spellTimer: mgr}
+	a.notifySpellTimerPhase(newClient, "ChampSelect")
+	seq := a.currentSpellTimerPhaseSeq()
+	a.notifySpellTimerPhase(oldClient, "EndOfGame")
+	if got := a.currentSpellTimerPhaseSeq(); got != seq || mgr.CurrentPhase() != "ChampSelect" {
+		t.Fatalf("旧连接事件生效了: seq %d→%d phase=%q", seq, got, mgr.CurrentPhase())
+	}
+	a.mu.Lock()
+	a.lcu = nil
+	a.mu.Unlock()
+	a.notifySpellTimerPhase(nil, "")
+	seq, phase := a.currentSpellTimerPhaseSeq(), mgr.CurrentPhase()
+	a.notifySpellTimerPhase(newClient, "InProgress")
+	if a.currentSpellTimerPhaseSeq() != seq || mgr.CurrentPhase() != phase || startCalls.Load() != 0 {
+		t.Fatal("断开后晚到的事件重新激活了计时")
+	}
+}
+
 // TestR335T12LCUEventOversizeCollectionMarksDirty 验证 AC3：
 // 超大的 /lol-champions/v1/inventories/{id}/champions 事件被跳过后照常标记收藏刷新；
 // 其他超大事件（无关 URI、空 URI、仅 account 范围、非当前连接、非 oversize）不触发多余刷新。

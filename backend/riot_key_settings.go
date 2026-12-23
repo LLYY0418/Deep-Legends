@@ -344,7 +344,19 @@ func (a *app) clearRiotCredentialFailures() {
 		p.specialistCache = make(map[string]specialistRuneCacheEntry)
 		p.specialistFlights = make(map[string]*specialistRuneFlight)
 		p.specialistRecent = make(map[string]specialistRecentSummaryCacheEntry)
+		targets := p.specialistTargets
+		p.specialistTargets = make(map[string]*specialistTargetState)
 		p.specialistMu.Unlock()
+		// 旧 Key 的等待状态、续扫位置和自动续扫定时器一并作废，新 Key 从头取数。
+		for _, target := range targets {
+			if target == nil {
+				continue
+			}
+			target.mu.Lock()
+			target.retired = true
+			target.cancelPendingLocked()
+			target.mu.Unlock()
+		}
 	}
 }
 

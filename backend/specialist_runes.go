@@ -179,6 +179,7 @@ type specialistTargetState struct {
 	activeCtx    context.Context
 	activeCancel context.CancelFunc
 	bgRunning    bool
+	retired      bool // 更换 Riot Key 后作废：不再续扫、不再预取
 	resumeTimer  *time.Timer
 	resumeAt     time.Time
 
@@ -1079,6 +1080,7 @@ func (p *riotProvider) runSpecialistPlayerScan(scanCtx context.Context, target *
 	}
 	failures := &specialistFailureTracker{}
 	var bgStoppedByQuota bool
+	var timelineMissed bool // 有行因额度或取消没取到时间线，续扫时要补
 	var rateLimitedReset time.Time
 
 	buildResume := func() *specialistPlayerScanResume {
@@ -1131,6 +1133,25 @@ func (p *riotProvider) runSpecialistPlayerScan(scanCtx context.Context, target *
 		})
 	}
 
+	// noteTimelineFailure 记录时间线失败；因额度或取消停下时返回 true，这一行留到续扫时补。
+	// 其他失败（如该局没有时间线）维持原样，不反复重试。
+	noteTimelineFailure := func(err error) bool {
+		if scanCtx.Err() != nil {
+			timelineMissed = true
+			return true
+		}
+		if !errors.Is(err, errThrottled) && specialistErrorKind(err) != "rate-limit" {
+			return false
+		}
+		timelineMissed = true
+		if flight.background.Load() {
+			bgStoppedByQuota = true
+		} else {
+			recordFailure("timeline", err)
+		}
+		return true
+	}
+
 	// 收尾逻辑：写回 slot、同步兼容缓存、触发段位补取/自动续扫/后台预取、记录汇总诊断。
 	defer func() {
 		if hook := p.specialistScanBeforeFinishHook; hook != nil {
@@ -1158,15 +1179,16 @@ func (p *riotProvider) runSpecialistPlayerScan(scanCtx context.Context, target *
 		var nextScanCancel context.CancelFunc
 
 		target.mu.Lock()
-		hasRemainingMatches := !matchIDsLoaded || nextMatchIdx < len(matchIDs)
-		promotedAfterBgStop := bgStoppedByQuota && !flight.background.Load() && !flight.abandoned && scanCtx.Err() == nil && !p.specialistClosed.Load()
-		restartAfterAbandoned := !promotedAfterBgStop && flight.restartRequested && !p.specialistClosed.Load()
+		// 还有对局没扫，或已扫到的行因额度或取消缺时间线，都算没扫完。
+		hasRemainingWork := timelineMissed || (len(matches) < specialistRunePerPlayerMax && (!matchIDsLoaded || nextMatchIdx < len(matchIDs)))
+		promotedAfterBgStop := bgStoppedByQuota && !target.retired && !flight.background.Load() && !flight.abandoned && scanCtx.Err() == nil && !p.specialistClosed.Load()
+		restartAfterAbandoned := !promotedAfterBgStop && !target.retired && flight.restartRequested && !p.specialistClosed.Load()
 		if promotedAfterBgStop || restartAfterAbandoned {
 			// 在同一临界区内无缝衔接到新一轮前台扫描：保留已扫到的行和续扫位置，不落 idle 也不重复请求已扫对局。
 			if len(matches) > 0 {
 				slot.runes = cloneSpecialistRunes(matches)
 			}
-			if len(matches) < specialistRunePerPlayerMax && hasRemainingMatches {
+			if hasRemainingWork {
 				slot.resume = buildResume()
 			} else {
 				slot.resume = nil
@@ -1197,8 +1219,8 @@ func (p *riotProvider) runSpecialistPlayerScan(scanCtx context.Context, target *
 			slot.flight = nil
 		}
 		// 收尾优先判断「因额度停下且没扫完且不足上限」，避免把只扫到一部分的结果误标成 ready 并缓存 30 分钟。
-		incompleteByQuota := (bgStoppedByQuota || failures.isRateLimited()) && len(matches) < specialistRunePerPlayerMax && hasRemainingMatches
-		incompleteByCancel := scanCtx.Err() != nil && len(matches) < specialistRunePerPlayerMax && hasRemainingMatches
+		incompleteByQuota := (bgStoppedByQuota || failures.isRateLimited()) && hasRemainingWork
+		incompleteByCancel := scanCtx.Err() != nil && hasRemainingWork
 		if incompleteByQuota && bgStoppedByQuota {
 			// 后台预取达到 70 次上限停下：保留已有行和续扫位置，保持 idle（不能标为 ready），用户点开立即续扫。
 			if len(matches) > 0 {
@@ -1433,17 +1455,24 @@ func (p *riotProvider) runSpecialistPlayerScan(scanCtx context.Context, target *
 	// 外层循环：若扫描因后台 70 阈值暂停，但期间被前台请求并入提升为前台策略，则继续扫完剩余步骤。
 	for {
 		bgStoppedByQuota = false
-		// 续扫时若已有行在上轮停在时间线之前，前台优先补齐该行加点（不重复请求对局详情）。
-		if !flight.background.Load() && len(matches) > 0 && scanCtx.Err() == nil {
+		timelineMissed = false
+		// 续扫时若已有行在上轮停在时间线之前，优先补齐该行加点（不重复请求对局详情）。
+		if len(matches) > 0 {
 			for rowPos := range matches {
-				if scanCtx.Err() != nil {
-					break
-				}
 				if matches[rowPos].Build != nil && len(matches[rowPos].Build.SkillOrder) > 0 {
 					continue
 				}
 				if !validRiotMatchID(matches[rowPos].runeMatchID) || matches[rowPos].runeParticipantID <= 0 {
 					continue
+				}
+				if scanCtx.Err() != nil {
+					timelineMissed = true
+					break
+				}
+				if flight.background.Load() && p.riotAppQuotaSnapshot(p.clusterHost(), p.nowTime()).used >= specialistBgPrefetchStopAt {
+					bgStoppedByQuota = true
+					timelineMissed = true
+					break
 				}
 				tlCtx, tlCancel := context.WithTimeout(scanCtx, specialistTimelineTimeout)
 				tlCtx = withRiotQueueLimit(tlCtx, specialistTimelineTimeout)
@@ -1465,6 +1494,8 @@ func (p *riotProvider) runSpecialistPlayerScan(scanCtx context.Context, target *
 					target.mu.Lock()
 					slot.runes = cloneSpecialistRunes(matches)
 					target.mu.Unlock()
+				} else if noteTimelineFailure(tlErr) {
+					break
 				}
 			}
 		}
@@ -1640,18 +1671,18 @@ func (p *riotProvider) runSpecialistPlayerScan(scanCtx context.Context, target *
 					target.mu.Lock()
 					slot.runes = cloneSpecialistRunes(matches)
 					target.mu.Unlock()
-				} else if flight.background.Load() && (errors.Is(tlErr, errThrottled) || specialistErrorKind(tlErr) == "rate-limit") {
-					bgStoppedByQuota = true
+				} else if noteTimelineFailure(tlErr) {
 					break
 				}
 			} else {
 				bgStoppedByQuota = true
+				timelineMissed = true
 				break
 			}
 		}
 
 		// 若刚因后台 70 阈值停下，但此时已被前台并入提升为前台，则继续扫完剩余对局。
-		if bgStoppedByQuota && !flight.background.Load() && scanCtx.Err() == nil && len(matches) < specialistRunePerPlayerMax && nextMatchIdx < len(matchIDs) {
+		if bgStoppedByQuota && !flight.background.Load() && scanCtx.Err() == nil && (timelineMissed || (len(matches) < specialistRunePerPlayerMax && nextMatchIdx < len(matchIDs))) {
 			scanComplete = true
 			continue
 		}
@@ -1705,7 +1736,7 @@ func (p *riotProvider) hasCachedSpecialistMatch(matchID string) bool {
 // maybeStartSpecialistBackgroundPrefetchLocked 在 120s 窗口已用 < 60 时，
 // 启动单协程按顺序一位一位后台预取当前目标尚未扫描的选手，达到 70 立即停止。
 func (p *riotProvider) maybeStartSpecialistBackgroundPrefetchLocked(target *specialistTargetState) {
-	if p.specialistClosed.Load() || target.bgRunning {
+	if p.specialistClosed.Load() || target.retired || target.bgRunning {
 		return
 	}
 	hasIdle := false
@@ -1774,7 +1805,7 @@ func (p *riotProvider) maybeStartSpecialistBackgroundPrefetchLocked(target *spec
 
 // scheduleSpecialistAutoResumeLocked 安排额度恢复时刻自动续扫，不需要用户手动点重试。
 func (p *riotProvider) scheduleSpecialistAutoResumeLocked(target *specialistTargetState, resumeAt time.Time) {
-	if p.specialistClosed.Load() {
+	if p.specialistClosed.Load() || target.retired {
 		return
 	}
 	now := p.nowTime()

@@ -470,3 +470,112 @@ func TestSpecialistCompletedLessThan3StillCached30Minutes(t *testing.T) {
 		t.Fatalf("expected 0 new upstream calls within 30m cache, got %d", callsAfter-callsBefore)
 	}
 }
+
+// 最后一局的时间线因额度没取到时不能算完成：后台停下保持可续扫，前台遇限流进入等待，恢复后自动补上加点。
+func TestSpecialistResumeBackfillsLastTimelineAfterQuota(t *testing.T) {
+	rt := newSpecialistResumeFakeRiot(67, 120, 120*time.Second)
+	const champID int64 = 238
+	player := championTopPlayer{Name: "LastTL", Tagline: "KR1", Tier: "CHALLENGER 1", LP: "1100 LP", Games: "220", WinRate: 63}
+	rt.boards["zed"] = []championTopPlayer{player}
+	rt.playerGames["puuid-LastTL"] = []string{"KR_900001"}
+	rt.matchOwners["KR_900001"] = "puuid-LastTL"
+	rt.matchChamps["KR_900001"] = champID
+
+	_, p := r334SpecialistApp(t, rt)
+	defer p.closeSpecialistState()
+	p.opponentRankScore = func(_ context.Context, _ string) rankScoreEntry {
+		return rankScoreEntry{known: true, tier: "emerald", division: "I", winRate: 55, winRateKnown: true}
+	}
+	seedRiotAppWindow(p, 100, 67, 120*time.Second, rt.resetAt)
+
+	target := p.getOrCreateSpecialistTarget(specialistRuneKey(champID, "mid"), champID, "zed", "劫", "mid")
+	read := func() (state string, rows, skills int, resume bool) {
+		target.mu.Lock()
+		defer target.mu.Unlock()
+		slot := target.players[0]
+		for _, row := range slot.runes {
+			if row.Build != nil && len(row.Build.SkillOrder) > 0 {
+				skills++
+			}
+		}
+		return slot.state, len(slot.runes), skills, slot.resume != nil
+	}
+	target.mu.Lock()
+	target.boardLoaded = true
+	target.boardExpires = time.Now().Add(time.Hour)
+	scanCtx, scanCancel := context.WithCancel(target.ensureActiveContextLocked())
+	defer scanCancel()
+	flight := &specialistPlayerFlight{done: make(chan struct{}), keepAlive: true, cancel: scanCancel}
+	flight.background.Store(true)
+	target.players = []*specialistPlayerSlot{{meta: player, state: specialistPlayerStateScanning, flight: flight}}
+	target.mu.Unlock()
+	p.runSpecialistPlayerScan(scanCtx, target, 0, flight)
+	if state, rows, skills, resume := read(); state != specialistPlayerStateIdle || rows != 1 || skills != 0 || !resume {
+		t.Fatalf("后台停下后应保留 1 行并可续扫: state=%q rows=%d skills=%d resume=%v", state, rows, skills, resume)
+	}
+
+	// 用户点开时窗口已满，9 秒后恢复（更短的等待会在请求内直接等完，走不到续扫）。
+	rt.mu.Lock()
+	reset := time.Now().Add(9 * time.Second)
+	rt.headerSec = 9
+	rt.timestamps = nil
+	for i := 0; i < rt.limit; i++ {
+		rt.timestamps = append(rt.timestamps, reset.Add(-rt.window))
+	}
+	rt.mu.Unlock()
+	p.limitMu.Lock()
+	p.rateHosts = nil
+	p.limitMu.Unlock()
+	seedRiotAppWindow(p, 100, 100, 9*time.Second, reset)
+	res := p.requestSpecialistRunesWithOptions(context.Background(), champID, "zed", "劫", "mid", specialistRunesRequestOptions{Progressive: true, Complete: true})
+	if state, rows, skills, resume := read(); state != specialistPlayerStateWaiting || rows != 1 || !resume || !res.Pending {
+		t.Fatalf("限流时缺加点的行不能标为完成: state=%q rows=%d skills=%d resume=%v pending=%v", state, rows, skills, resume, res.Pending)
+	}
+	deadline := time.Now().Add(20 * time.Second)
+	for time.Now().Before(deadline) {
+		if state, _, skills, _ := read(); state == specialistPlayerStateReady && skills == 1 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if state, rows, skills, resume := read(); state != specialistPlayerStateReady || rows != 1 || skills != 1 || resume {
+		t.Fatalf("恢复后应自动补上加点: state=%q rows=%d skills=%d resume=%v", state, rows, skills, resume)
+	}
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	for path, count := range rt.pathCounts {
+		if count > 1 {
+			t.Fatalf("重复请求 %s: %d", path, count)
+		}
+	}
+}
+
+// 更换 Riot Key 后，旧 Key 留下的等待状态、续扫位置和定时器全部作废，也不能再重新排队。
+func TestSpecialistCredentialChangeDropsWaitingTargets(t *testing.T) {
+	p := newRiotProvider(newChampionProvider())
+	defer p.closeSpecialistState()
+	key := specialistRuneKey(238, "mid")
+	old := p.getOrCreateSpecialistTarget(key, 238, "zed", "劫", "mid")
+	old.mu.Lock()
+	ctx := old.ensureActiveContextLocked()
+	until := time.Now().Add(time.Hour)
+	old.players = []*specialistPlayerSlot{{state: specialistPlayerStateWaiting, waitUntil: until, resume: &specialistPlayerScanResume{}}}
+	p.scheduleSpecialistAutoResumeLocked(old, until)
+	if old.resumeTimer == nil {
+		t.Fatal("前置条件：应已排定自动续扫")
+	}
+	old.mu.Unlock()
+
+	(&app{riot: p}).clearRiotCredentialFailures()
+
+	old.mu.Lock()
+	p.scheduleSpecialistAutoResumeLocked(old, until)
+	timer := old.resumeTimer
+	old.mu.Unlock()
+	if ctx.Err() == nil || timer != nil {
+		t.Fatalf("旧目标仍在工作: ctx=%v timer=%v", ctx.Err(), timer != nil)
+	}
+	if fresh := p.getOrCreateSpecialistTarget(key, 238, "zed", "劫", "mid"); fresh == old || len(fresh.players) != 0 {
+		t.Fatal("换 Key 后仍沿用旧的等待状态")
+	}
+}
