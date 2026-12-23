@@ -430,10 +430,11 @@ type spellTimerLayout struct {
 
 // spellTimerLocateStats 记录一次面板定位的诊断摘要，由定位函数直接返回，避免重复跑匹配。
 type spellTimerLocateStats struct {
-	NotchScore float64
-	Icons      int
-	Residual   float64
-	FaceMin    float64
+	NotchScore   float64
+	Icons        int
+	Residual     float64
+	FaceMin      float64
+	MissingFaces int
 }
 
 // locateSpellTimerPanel 每局第一次打开面板时调用一次：找缺口 → 用头像认左右侧和每一行是谁 → 用技能图标自校准。
@@ -489,9 +490,14 @@ func layoutSpellTimerPanel(view MayhemPixelView, p spellTimerPanel, enemies []sp
 
 func layoutSpellTimerPanelWithStats(view MayhemPixelView, p spellTimerPanel, enemies []spellTimerEnemy, cands [][]float32) (out spellTimerLayout, stats spellTimerLocateStats, ok bool) {
 	need := (len(enemies)*3 + 4) / 5 // 至少六成
+	missingFaces := 0
+	for _, en := range enemies {
+		if len(en.face) == 0 {
+			missingFaces++
+		}
+	}
 	for _, group := range [][]float64{{1}, {0.98, 1.02, 0.96, 1.04, 0.94, 1.06, 0.92, 1.08}} {
 		bestSure, bestSum := 0, 0.0
-		var bestTab [5][]float64
 		for _, m := range group {
 			for _, left := range []bool{false, true} {
 				q := spellTimerPanel{p.cx, p.line, p.s * m}
@@ -508,7 +514,6 @@ func layoutSpellTimerPanelWithStats(view MayhemPixelView, p spellTimerPanel, ene
 				rows, sure := assignSpellTimerRows(tab)
 				if sure > bestSure || sure == bestSure && sum > bestSum {
 					bestSure, bestSum = sure, sum
-					bestTab = tab
 					out = spellTimerLayout{q, left, rows}
 				}
 			}
@@ -516,7 +521,6 @@ func layoutSpellTimerPanelWithStats(view MayhemPixelView, p spellTimerPanel, ene
 		if bestSure < need {
 			continue
 		}
-		fillSpellTimerLastRow(&out.rows, len(enemies))
 		var want [5][2]*MayhemPixelView
 		total := 0
 		for r, e := range out.rows {
@@ -533,24 +537,20 @@ func layoutSpellTimerPanelWithStats(view MayhemPixelView, p spellTimerPanel, ene
 			c, n, worst = c2, n2, worst2 // 缩放变了以后再收敛一次
 		}
 		out.panel = c
-		finalTab := bestTab
-		if math.Abs(c.s-p.s) > 0.005*p.s { // 缩放修正过：用准确的缩放重认一遍，补上刚才没认出来的行
-			var tab [5][]float64
-			for r := range tab {
-				tab[r] = spellTimerFaceScores(view, c, out.left, r, cands)
-			}
-			if rows, sure := assignSpellTimerRows(tab); sure >= bestSure {
-				out.rows = rows
-				finalTab = tab
-				fillSpellTimerLastRow(&out.rows, len(enemies))
-			}
+		// 自校准完成后，用联合分配（头像 + 技能图标）决定最终每行归属；分不清的行保持 -1
+		scores := scoreSpellTimerRows(view, out.panel, out.left, enemies)
+		rows, sure := assignSpellTimerRowsJoint(scores, len(enemies))
+		if sure < need {
+			continue
 		}
+		out.rows = rows
+
 		faceMin := 1.0
 		hasFace := false
 		for r, e := range out.rows {
-			if e >= 0 && e < len(finalTab[r]) {
-				if !hasFace || finalTab[r][e] < faceMin {
-					faceMin = finalTab[r][e]
+			if e >= 0 && e < len(enemies) && len(enemies[e].face) > 0 && e < len(scores.face[r]) {
+				if !hasFace || scores.face[r][e] < faceMin {
+					faceMin = scores.face[r][e]
 					hasFace = true
 				}
 			}
@@ -559,29 +559,12 @@ func layoutSpellTimerPanelWithStats(view MayhemPixelView, p spellTimerPanel, ene
 			faceMin = 0
 		}
 		stats = spellTimerLocateStats{
-			Icons:    n,
-			Residual: worst,
-			FaceMin:  faceMin,
+			Icons:        n,
+			Residual:     worst,
+			FaceMin:      faceMin,
+			MissingFaces: missingFaces,
 		}
 		return out, stats, true
 	}
 	return out, stats, false
-}
-
-// fillSpellTimerLastRow：恰好只剩一个敌人和一行没对上时按排除法补（头像被皮肤换掉的情况）。只在满 5 人时用。
-func fillSpellTimerLastRow(rows *[5]int, enemies int) {
-	if enemies != 5 {
-		return
-	}
-	row, sum, miss := -1, 0, 0
-	for r, e := range rows {
-		if e < 0 {
-			row, miss = r, miss+1
-		} else {
-			sum += e
-		}
-	}
-	if miss == 1 {
-		rows[row] = 10 - sum
-	}
 }

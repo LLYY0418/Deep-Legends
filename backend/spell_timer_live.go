@@ -35,6 +35,7 @@ type spellTimerLivePlayer struct {
 	RiotIDTagLine   string
 	SummonerName    string
 	Team            string
+	RawChampionName string
 	ChampionKey     string
 	ChampionName    string
 	Level           int
@@ -203,6 +204,7 @@ func parseSpellTimerPlayerList(raw []byte) ([]spellTimerLivePlayer, error) {
 			RiotIDTagLine:   strings.TrimSpace(entry.RiotIDTagLine),
 			SummonerName:    strings.TrimSpace(entry.SummonerName),
 			Team:            strings.ToUpper(strings.TrimSpace(entry.Team)),
+			RawChampionName: strings.TrimSpace(entry.RawChampionName),
 			ChampionKey:     champKey,
 			ChampionName:    strings.TrimSpace(entry.ChampionName),
 			Level:           entry.Level,
@@ -229,12 +231,139 @@ func extractSpellTimerChampionKey(raw string) string {
 		"game_character_displayname_",
 		"game_character_name_",
 		"character_displayname_",
+		"character_name_",
 	} {
 		if strings.HasPrefix(lower, prefix) {
 			return strings.TrimSpace(s[len(prefix):])
 		}
 	}
+	if idx := strings.Index(lower, "_displayname_"); idx >= 0 {
+		if rest := strings.TrimSpace(s[idx+len("_displayname_"):]); rest != "" {
+			return rest
+		}
+	}
 	return s
+}
+
+// lookupBundledChampionIDByName 在内置 173 英雄中文名映射中按名称/称号查找英雄 ID（不依赖外部目录热身）。
+func lookupBundledChampionIDByName(championName string) int64 {
+	want := strings.TrimSpace(championName)
+	if want == "" {
+		return 0
+	}
+	state := readBundledChampionNames()
+	for id, name := range state.names {
+		if strings.EqualFold(strings.TrimSpace(name), want) {
+			return id
+		}
+	}
+	return 0
+}
+
+// spellTimerChampionIDResolution 记录单个敌人的英雄 ID 解析结果与命中步骤。
+type spellTimerChampionIDResolution struct {
+	ID   int64
+	Step string
+}
+
+// resolveSpellTimerEnemyChampionIDs 按固定顺序为全体敌人解析唯一英雄 ID：
+// a. LCU session 的英雄 ID 对应的英雄键
+// b. rawChampionName 提取的键
+// c. championName 与 NameZH、TitleZH、NameEN（及内置中文名表）比对
+// d. 仅剩一个敌人未对上且 session 敌方列表仅剩一个未用 ID 时，用该剩余 ID 补齐
+// 一个 ID 绝不分配给两个敌人。
+func resolveSpellTimerEnemyChampionIDs(
+	enemies []spellTimerLivePlayer,
+	meta spellTimerSessionMeta,
+	lookupByKey func(string) int64,
+	lookupByName func(string) int64,
+) []spellTimerChampionIDResolution {
+	out := make([]spellTimerChampionIDResolution, len(enemies))
+	used := make(map[int64]bool, len(enemies))
+
+	claim := func(i int, id int64, step string) bool {
+		if id <= 0 || used[id] {
+			return false
+		}
+		used[id] = true
+		out[i] = spellTimerChampionIDResolution{ID: id, Step: step}
+		return true
+	}
+
+	for i, p := range enemies {
+		// a. LCU session 的英雄 ID 对应的英雄键
+		if key := strings.ToLower(strings.TrimSpace(p.ChampionKey)); key != "" {
+			if claim(i, meta.EnemyChampionIDs[key], "session_key") {
+				continue
+			}
+		}
+		if rawKey := strings.ToLower(extractSpellTimerChampionKey(p.RawChampionName)); rawKey != "" {
+			if claim(i, meta.EnemyChampionIDs[rawKey], "session_key") {
+				continue
+			}
+		}
+
+		// b. rawChampionName 提取的键
+		rawKey := extractSpellTimerChampionKey(p.RawChampionName)
+		if rawKey == "" {
+			rawKey = strings.TrimSpace(p.ChampionKey)
+		}
+		if rawKey != "" && lookupByKey != nil {
+			if claim(i, lookupByKey(rawKey), "raw_key") {
+				continue
+			}
+		}
+
+		// c. championName 与 NameZH、TitleZH、NameEN 比对（championMeta 未加载时回退内置表）
+		if name := strings.TrimSpace(p.ChampionName); name != "" {
+			var id int64
+			if lookupByName != nil {
+				id = lookupByName(name)
+			}
+			if id <= 0 {
+				id = lookupBundledChampionIDByName(name)
+			}
+			if claim(i, id, "champion_name") {
+				continue
+			}
+		}
+	}
+
+	// d. 只剩一个敌人没对上时，用 session 里剩下的那个敌方英雄 ID
+	var unresolved []int
+	for i := range out {
+		if out[i].ID <= 0 {
+			unresolved = append(unresolved, i)
+		}
+	}
+	if len(unresolved) == 1 {
+		var remaining []int64
+		seenRem := make(map[int64]bool)
+		for _, ref := range meta.EnemyRosterMeta {
+			if ref.ChampionID > 0 && !used[ref.ChampionID] && !seenRem[ref.ChampionID] {
+				seenRem[ref.ChampionID] = true
+				remaining = append(remaining, ref.ChampionID)
+			}
+		}
+		if len(remaining) == 1 {
+			claim(unresolved[0], remaining[0], "session_remaining")
+		}
+	}
+
+	return out
+}
+
+// truncateSpellTimerDiagString 截断诊断字符串至最大 rune 长度，避免日志过长。
+func truncateSpellTimerDiagString(s string, maxRunes int) string {
+	s = strings.TrimSpace(s)
+	if maxRunes <= 0 || len(s) == 0 {
+		return ""
+	}
+	r := []rune(s)
+	if len(r) <= maxRunes {
+		return s
+	}
+	return string(r[:maxRunes])
 }
 
 // extractSpellTimerSpellAssetKey 从 rawDisplayName 中提取用于查找技能图标的标准键（含惩戒等未计时技能）。
