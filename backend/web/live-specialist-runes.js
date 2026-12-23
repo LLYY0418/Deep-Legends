@@ -12,25 +12,30 @@
       const _setTimer = typeof setTimerFn === "function" ? setTimerFn : (...args) => setTimeout(...args);
       const _clearTimer = typeof clearTimerFn === "function" ? clearTimerFn : (id) => clearTimeout(id);
       const _doc = typeof docOverride !== "undefined" && docOverride ? docOverride : (typeof document !== "undefined" ? document : null);
-      const target = specialistRequestTarget(data);
-      if (!target) { recordSpecialistRuneClientSkip("no-target", null, data); return; }
-      if (!recommendationQueueHasTopPlayers(data)) { recordSpecialistRuneClientSkip("no-top-players", target, data); return; }
-      const recommendation = liveRecommendationsFor(data);
-      const embedded = recommendation?.runes?.specialists;
-      if (Array.isArray(embedded) && embedded.length) { noteChampSelectReady("specialists_ready", specialistRequestTarget(state.live)?.key === target.key); recordSpecialistRuneClientSkip("embedded", target, data); return; }
-
-      const isManualRetry = options?.retry === true;
-      const playersStore = (state.specialistPlayers ||= new Map());
-      const pendingStore = (state.specialistPending ||= new Map());
+      state._clearSpecialistWaitTimer = _clearTimer;
       const waitTimers = (state.specialistWaitTimers ||= new Map());
-      const flightPlayers = (state.specialistRuneFlightPlayers ||= new Map());
-      const playerFailures = (state.specialistPlayerFailures ||= new Map());
-
       const clearWaitTimer = (key) => {
         if (!key) return;
         const id = waitTimers.get(key);
         if (id) { _clearTimer(id); waitTimers.delete(key); }
       };
+      const clearOtherWaitTimers = (keepKeys) => {
+        for (const waitKey of [...waitTimers.keys()]) {
+          if (!keepKeys || !keepKeys.has(waitKey)) clearWaitTimer(waitKey);
+        }
+      };
+      const target = specialistRequestTarget(data);
+      if (!target) { clearOtherWaitTimers(null); recordSpecialistRuneClientSkip("no-target", null, data); return; }
+      if (!recommendationQueueHasTopPlayers(data)) { clearOtherWaitTimers(null); recordSpecialistRuneClientSkip("no-top-players", target, data); return; }
+      const recommendation = liveRecommendationsFor(data);
+      const embedded = recommendation?.runes?.specialists;
+      if (Array.isArray(embedded) && embedded.length) { clearOtherWaitTimers(null); noteChampSelectReady("specialists_ready", specialistRequestTarget(state.live)?.key === target.key); recordSpecialistRuneClientSkip("embedded", target, data); return; }
+
+      const isManualRetry = options?.retry === true;
+      const playersStore = (state.specialistPlayers ||= new Map());
+      const pendingStore = (state.specialistPending ||= new Map());
+      const flightPlayers = (state.specialistRuneFlightPlayers ||= new Map());
+      const playerFailures = (state.specialistPlayerFailures ||= new Map());
       const playerTabKeyOf = (p) => {
         if (!p) return "";
         return p.playerName && p.tagLine ? `${p.playerName}#${p.tagLine}` : String(p.playerName || "");
@@ -95,6 +100,8 @@
           : `${target.championId}:${cp}`;
         if (ak) relatedKeys.add(ak);
       }
+      // 切到别的英雄时，在任何提前 return（含命中缓存）之前清掉其他目标遗留的等待定时器。
+      clearOtherWaitTimers(relatedKeys);
       for (const relKey of relatedKeys) {
         const prevPending = pendingStore.get(relKey);
         if (prevPending && prevPending.playerIndex != null && Number(prevPending.playerIndex) !== requestedPlayerIndex) {
@@ -330,7 +337,8 @@
         const reason = String(response?.reason || "");
         const waitSec = Math.max(0, Math.round(Number(response?.waitSeconds) || 0));
         if (waitSec > 0) {
-          if (runes.length) update(runes, true);
+          // 已有正式行但仍在等额度续扫时，保留并原位更新正式行，不按预览行丢弃。
+          if (runes.length) update(runes, isPreviewRunes(runes));
           scheduleQuotaWait(waitSec);
           return;
         }
@@ -358,7 +366,7 @@
         } else {
           if (response?.pending === true) {
             setPendingState({ playerIndex: requestedPlayerIndex, pending: true, waitSeconds: 0 });
-            if (runes.length) update(runes, true);
+            if (runes.length) update(runes, isPreviewRunes(runes));
             else if (hasPlayersRoster(response) && activeTarget()) renderLive("rune");
           } else {
             setPendingState(null);
@@ -388,7 +396,7 @@
           const completeWait = Math.max(0, Math.round(Number(response?.waitSeconds) || 0));
           const completeRunes = Array.isArray(response?.runes) ? response.runes : null;
           if (completeWait > 0) {
-            if (completeRunes?.length) update(completeRunes, true);
+            if (completeRunes?.length) update(completeRunes, isPreviewRunes(completeRunes));
             scheduleQuotaWait(completeWait);
             return;
           }
@@ -617,7 +625,8 @@
 
   // 换局或更换 Key 时只清绝活哥选手状态；行内补全控制器要留给下一局继续用，不能走 cancelAll 的 dispose。
   function resetPlayers(state) {
-    for (const timerId of state.specialistWaitTimers?.values?.() || []) clearTimeout(timerId);
+    const clearFn = typeof state?._clearSpecialistWaitTimer === "function" ? state._clearSpecialistWaitTimer : clearTimeout;
+    for (const timerId of state.specialistWaitTimers?.values?.() || []) clearFn(timerId);
     for (const key of ["specialistWaitTimers", "specialistPending", "specialistPlayers", "specialistRuneFlightPlayers", "specialistPlayerFailures"]) state[key]?.clear?.();
   }
 
@@ -633,9 +642,10 @@
       resetPlayers(state);
       state._runeRowFill?.dispose?.();
     } else if (targetKey && state) {
+      const clearFn = typeof state._clearSpecialistWaitTimer === "function" ? state._clearSpecialistWaitTimer : clearTimeout;
       const timerId = state.specialistWaitTimers?.get?.(targetKey);
       if (timerId) {
-        clearTimeout(timerId);
+        clearFn(timerId);
         state.specialistWaitTimers.delete(targetKey);
       }
       state.specialistPending?.delete?.(targetKey);
