@@ -53,6 +53,7 @@ func TestSpellTimerWindowsOverlayHandleLeak(t *testing.T) {
 
 	// 预热一次窗口类注册与 GDI 初始化，避免首次静态初始化计入句柄增长
 	warm := newNativeSpellTimerOverlay()
+	firstRender := time.Now()
 	frame := renderSpellTimerOverlay(
 		spellTimerPanel{cx: 1280, line: 406.4, s: 1.0},
 		false, 2560, 1440,
@@ -68,6 +69,7 @@ func TestSpellTimerWindowsOverlayHandleLeak(t *testing.T) {
 	if frame == nil {
 		t.Fatalf("expected non-nil frame")
 	}
+	t.Logf("首次 GDI 绘制耗时 %s", time.Since(firstRender))
 	warm.Show(image.Pt(0, 0), frame)
 	time.Sleep(30 * time.Millisecond)
 	warm.Hide()

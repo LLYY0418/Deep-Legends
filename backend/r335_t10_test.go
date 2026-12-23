@@ -655,6 +655,8 @@ func TestR335T10SummaryCaptureAndRedrawStats(t *testing.T) {
 		LiveClient:  live,
 		NewCapturer: func() spellTimerCapturer { return capr },
 		NewOverlay:  func() spellTimerOverlay { return ov },
+		// 这里只核对截图与重画的统计；GDI 首次加载字体的耗时由 Windows 浮层测试负责
+		NewRasterizer: func() spellTimerTextRasterizer { return spellTimerFakeRasterizer{} },
 		StartInput: func(ctx context.Context, o spellInputOptions) (spellInputSource, error) {
 			return inp, nil
 		},
