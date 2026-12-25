@@ -6745,7 +6745,7 @@
       prepareImages(currentSlot);
       replaced = true;
     }
-    for (const key of ["runes", "build", "insight"]) {
+    for (const key of ["runes", "tactics", "build", "insight"]) {
       const current = body.querySelector(`#recommendation-panel-${key}`);
       const next = holder.querySelector(`#recommendation-panel-${key}`);
       if (!current || !next || (current._livePanelMarkup ?? current.innerHTML) === next.innerHTML) continue;
@@ -6897,9 +6897,13 @@
   function recommendationCapabilities(data, payload) {
     payload = payload || {};
 	const augmentSource = liveAugmentRecommendationSource(data);
+	const hasAugments = Boolean(augmentSource) || payload.hasAugments === true;
+	const qid = Number(data?.queueId || 0), mid = Number(data?.mapId || 0), gm = String(data?.gameMode || "").trim().toUpperCase();
+	const hasTactics = !hasAugments && mid !== 12 && mid !== 30 && ([400, 420, 430, 440, 480, 490].includes(qid) || ((qid === 3140 || gm === "PRACTICETOOL") && (mid === 11 || mid === 0)) || ((qid === 0 || qid === 3130) && (mid === 11 || (mid === 0 && gm === "CLASSIC")) && (!gm || gm === "CLASSIC")));
 	return {
 	  hasRunes: augmentSource ? false : typeof payload.hasRunes === "boolean" ? payload.hasRunes : true,
-	  hasAugments: Boolean(augmentSource) || payload.hasAugments === true,
+	  hasAugments,
+	  hasTactics,
 	  hasCounters: payload.hasCounters !== false,
 	  hasBanRate: payload.hasBanRate !== false,
 	  hasTopPlayers: typeof payload.hasTopPlayers === "boolean" ? payload.hasTopPlayers : recommendationQueueHasTopPlayers(data),
@@ -6910,7 +6914,8 @@
     const tabs = [];
 	if (capabilities.hasRunes) tabs.push(["runes", "符文"]);
 	if (capabilities.hasAugments) tabs.push(["build", "海克斯与出装"], ["insight", "详情"]);
-	else tabs.push(["insight", "对位与战术"], ["build", "出装与技能"]);
+	else if (capabilities.hasTactics) tabs.push(["tactics", "战术"], ["insight", "详情"], ["build", "出装与技能"]);
+	else tabs.push(["insight", "详情"], ["build", "出装与技能"]);
     return tabs;
   }
   function recommendationActiveTab(tabKeys, capabilities) {
@@ -7214,6 +7219,7 @@
     const tab = (key, label) => `<button type="button" role="tab" id="recommendation-tab-${key}" aria-controls="recommendation-panel-${key}" aria-selected="${activeTab === key}" tabindex="${activeTab === key ? "0" : "-1"}" class="${activeTab === key ? "is-active" : ""}" data-recommendation-tab="${key}">${label}</button>`;
     const loadingCopy = {
       runes: ["正在读取符文推荐", "从 OP.GG 拉取当前英雄与位置的符文分布"],
+      tactics: ["正在读取本局战术分析", "汇总双方阵容、反制选人与对位针对方案"],
       build: ["正在读取海克斯、出装与技能", "按当前模式整理海克斯、鞋子、核心装备与技能加点"],
       insight: ["正在读取双方玩家战绩", "逐个查询十名玩家的段位与最近对局"],
     };
@@ -7226,13 +7232,12 @@
     const content = {};
     if (waiting) {
       content.runes = recommendationEmptyPanel("等待进入对局", "进入英雄选择或游戏后，这里会展示对应模式的符文推荐。");
+      content.tactics = recommendationEmptyPanel("等待进入对局", "进入召唤师峡谷对局后，这里会展示双方阵容、反制选人与对位战术。");
       content.insight = recommendationEmptyPanel("等待进入对局", "进入英雄选择或游戏后，这里会展示双方玩家与最新战绩。");
       content.build = recommendationEmptyPanel("等待进入对局", "进入英雄选择或游戏后，这里会展示召唤师技能、技能加点与装备分布。");
     } else {
-      const tactics = !capabilities.hasAugments && Number(data?.mapId) !== 12 && Number(data?.mapId) !== 30
-        ? (globalThis.deepLegendsLiveTactics?.render?.(data) ?? (globalThis.deepLegendsSections?.load?.("live-tactics")?.catch?.(() => {}), ""))
-        : "";
-      content.insight = `${tactics}${renderLiveInsights(data, payload)}`;
+      content.tactics = capabilities.hasTactics ? (globalThis.deepLegendsLiveTactics?.render?.(data) ?? (globalThis.deepLegendsSections?.load?.("live-tactics")?.catch?.(() => {}), "")) : "";
+      content.insight = renderLiveInsights(data, payload);
       const m=()=>window.deepLegendsMayhemLive?.render(data,target)??(window.deepLegendsSections?.load("mayhem-live")?.catch(()=>{}),"");
       if(noChampion){
         content.runes=content.build=recommendationEmptyPanel(randomPending?"随机待定":"请先选定英雄",randomPending?"英雄尚未确定，锁定后自动加载。":"点击预选或锁定英雄后自动读取推荐数据。");
@@ -8191,7 +8196,7 @@
       state.recommendationTab = button.dataset.recommendationTab;
       state.recommendationTabTouched = true;
       if (state.recommendationTab === "build") { ensureItems(); ensureSummonerSpells(); }
-      if (state.recommendationTab === "insight") globalThis.deepLegendsLiveTactics?.onTabActivate?.(state.live);
+      if (state.recommendationTab === "tactics") { if (globalThis.deepLegendsLiveTactics) globalThis.deepLegendsLiveTactics.onTabActivate?.(state.live); else globalThis.deepLegendsSections?.load?.("live-tactics")?.catch?.(() => {}); }
       activateLiveRecommendationTab(state.recommendationTab);
     });
     bindLiveNode(nodes.liveContent.querySelector(".recommendation-tabs"), "keydown", "recommendation-tabs", (event) => {

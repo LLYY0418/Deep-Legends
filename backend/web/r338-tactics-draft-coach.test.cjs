@@ -737,12 +737,13 @@ test("R338 P3：未锁定连换 8 个我方预选英雄 /api/gameplay/draft-coac
 // 4. P4 「对位与战术」页签命名兼容、四大模块完整渲染、0 inline style、手动点击应用符文与懒加载边界
 // ---------------------------------------------------------------------------
 
-test("R338 P4：海斗/斗魂保留「详情」页签，峡谷升级为「对位与战术」（key 仍为 insight）且资源不进首屏", () => {
+test("R338 P4：海斗/斗魂保留「详情」页签，峡谷开启独立「战术」4 页签且「详情」统一复名，资源不进首屏", () => {
   const { recommendationTabSpecs } = compile_from_source(gameplay_source, ["recommendationTabSpecs"], {});
   assert.deepEqual(recommendationTabSpecs({ hasRunes: false, hasAugments: true }), [["build", "海克斯与出装"], ["insight", "详情"]]);
   assert.deepEqual(recommendationTabSpecs({ hasRunes: true, hasAugments: true }), [["runes", "符文"], ["build", "海克斯与出装"], ["insight", "详情"]]);
-  assert.deepEqual(recommendationTabSpecs({ hasRunes: true, hasAugments: false }), [["runes", "符文"], ["insight", "对位与战术"], ["build", "出装与技能"]]);
-  assert.deepEqual(recommendationTabSpecs({ hasRunes: false, hasAugments: false }), [["insight", "对位与战术"], ["build", "出装与技能"]]);
+  assert.deepEqual(recommendationTabSpecs({ hasRunes: true, hasAugments: false }), [["runes", "符文"], ["insight", "详情"], ["build", "出装与技能"]]);
+  assert.deepEqual(recommendationTabSpecs({ hasRunes: true, hasAugments: false, hasTactics: true }), [["runes", "符文"], ["tactics", "战术"], ["insight", "详情"], ["build", "出装与技能"]]);
+  assert.deepEqual(recommendationTabSpecs({ hasRunes: false, hasAugments: false }), [["insight", "详情"], ["build", "出装与技能"]]);
 
   assert.equal(index_html.includes("live-tactics.js"), false, "live-tactics.js 不得进入首屏 index.html");
   assert.equal(index_html.includes("live-tactics.css"), false, "live-tactics.css 不得进入首屏 index.html");
@@ -760,7 +761,7 @@ test("R338 P4：「对位与战术」四大模块完整渲染（SVG 伤害条/�
   const state = {
     destroyed: false,
     liveGameGeneration: 1,
-    recommendationTab: "insight",
+    recommendationTab: "tactics",
     applyRuneSpells: true,
     live: data,
     perks: {
@@ -930,7 +931,7 @@ test("R338 联调契约：严格按 backend/draft_coach.go 真实 JSON 结构渲
   const state = {
     live: null,
     section: "live",
-    recommendationTab: "insight",
+    recommendationTab: "tactics",
     liveGameGeneration: 1,
     manualLaneOpponent: new Map(),
     livePositionOverride: new Map(),

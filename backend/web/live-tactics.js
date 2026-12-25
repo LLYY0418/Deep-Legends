@@ -1,10 +1,11 @@
-/* R338 P3/P4：峡谷「对位与战术」与五维反制选人按需模块。
- * 仅在非海克斯的召唤师峡谷对局中由 section-loader 按需加载（0 字节进首屏），
+/* R339 P4：召唤师峡谷独立「战术」页签与五维反制选人按需模块。
+ * 仅在非海克斯的召唤师峡谷五路对抗模式中由 section-loader 按需加载（0 字节进首屏），
  * 负责：
  *  1. 五维反制选人请求（/api/gameplay/draft-coach，签名不含未锁定预选英雄，防乱点）与顶栏胶囊；
- *  2. 「对位与战术」页签四大模块：5v5 阵容对抗横评（SVG 伤害比例条）、Top 5 反制推荐、
- *     1v1 对位深度战术（对线态势 + 时长走势 SVG + 差异高亮 9 符文与手动点击应用 + 针对装）、
- *     对位敌方技能冷却窗口与 26.24 版本改动折叠摘要。 */
+ *  2. 独立「战术」页签六大标准 .recommendation-section 模块 + 联动协同与防抓重点卡 + 版本改动折叠：
+ *     双方阵容分析、反制选人推荐、对位核心态势（三栏横排仪表带）、对位专属符文与加点（含 1~15 级加点）、
+ *     对位出装与针对散件（单行竖线分隔）、敌方技能冷却窗口（含敌方常用主副升与大招 3 级校准）、
+ *     联动协同与防抓重点（我方核心搭档 + 敌方威胁防抓）。 */
 (function (root, factory) {
   "use strict";
   const module_api = factory(root);
@@ -12,19 +13,25 @@
     module.exports = module_api;
   } else {
     root.deepLegendsLiveTactics = module_api;
-    root.deepLegendsSections?.register?.("live-tactics", () => {
+    const boot_live_tactics = () => {
       const live_data = root.deepLegendsGameAutoConfig?.state?.live;
       if (live_data?.available) {
         module_api.sync(live_data);
         root.deepLegendsGameAutoConfig?.renderLive?.("tactics");
       }
-    });
+    };
+    root.deepLegendsSections?.register?.("live-tactics", boot_live_tactics);
+    // section-loader.load() 加载完成后不自动执行 register 回调，通过微任务触发首次同步与重绘。
+    if (root.deepLegendsGameAutoConfig?.state?.live?.available) {
+      queueMicrotask(boot_live_tactics);
+    }
   }
 })(typeof window === "undefined" ? globalThis : window, function create_live_tactics_factory(default_root) {
   "use strict";
 
   const VALID_POSITIONS = new Set(["top", "jungle", "mid", "adc", "support"]);
   const ACTIVE_PHASES = new Set(["ChampSelect", "GameStart", "InProgress", "Reconnect"]);
+  const RIFT_STANDARD_QUEUES = new Set([400, 420, 430, 440, 480, 490]);
   const FAILURE_BACKOFF_MS = 30_000;
   const POSITION_NAMES = Object.freeze({
     top: "上路",
@@ -32,6 +39,12 @@
     mid: "中路",
     adc: "下路",
     support: "辅助",
+  });
+  const SKILL_TONE_CLASSES = Object.freeze({
+    Q: "is-skill-q",
+    W: "is-skill-w",
+    E: "is-skill-e",
+    R: "is-skill-r",
   });
   const NUMBER_FORMAT = new Intl.NumberFormat("zh-CN");
 
@@ -56,6 +69,7 @@
       return ({ middle: "mid", bottom: "adc", utility: "support" })[raw] || raw;
     }
 
+    // 与 gameplay.js 中 capabilities.hasTactics 保持完全一致的召唤师峡谷五路对抗判定。
     function is_rift_mode(data) {
       if (!data || !ACTIVE_PHASES.has(String(data.phase || ""))) return false;
       const host = get_host();
@@ -66,7 +80,13 @@
       if (map_id === 12 || map_id === 30) return false;
       const mode = String(data.gameMode || "").trim().toUpperCase();
       if (["ARAM", "KIWI", "CHERRY", "ARENA"].includes(mode)) return false;
-      return true;
+      const queue_id = Number(data.queueId || 0);
+      if (RIFT_STANDARD_QUEUES.has(queue_id)) return true;
+      if ((queue_id === 3140 || mode === "PRACTICETOOL") && (map_id === 11 || map_id === 0)) return true;
+      if ((queue_id === 0 || queue_id === 3130) && (map_id === 11 || (map_id === 0 && mode === "CLASSIC")) && (!mode || mode === "CLASSIC")) {
+        return true;
+      }
+      return false;
     }
 
     function find_self(data) {
@@ -333,7 +353,7 @@
         tier: params.tier,
       });
       flights.set(params.signature, Date.now());
-      if (state.recommendationTab === "insight") host.renderLive?.("tactics");
+      if (state.recommendationTab === "tactics") host.renderLive?.("tactics");
       try {
         const res = await host.api(
           `/api/gameplay/tactics?${query}`,
@@ -355,7 +375,7 @@
         if (!state.destroyed && gen === Number(state.liveGameGeneration || 0)) {
           const is_cancelled = error?.name === "RequestCancelled" || error?.name === "AbortError";
           if (!is_cancelled) failures.set(params.signature, Date.now());
-          if (state.recommendationTab === "insight") host.renderLive?.("tactics");
+          if (state.recommendationTab === "tactics") host.renderLive?.("tactics");
         }
       } finally {
         flights.delete(params.signature);
@@ -369,11 +389,11 @@
       const self = find_self(data);
       const locked = is_own_locked(data, self);
       const { enemy_locked } = collect_locked_sides(data, self);
-      // 未锁人且敌方已锁定英雄，或用户正在查看「对位与战术」页签时拉取反制/阵容数据。
-      if ((!locked && enemy_locked.length > 0) || state?.recommendationTab === "insight") {
+      // 未锁人且敌方已锁定英雄，或用户正在查看独立「战术」页签时拉取反制/阵容数据。
+      if ((!locked && enemy_locked.length > 0) || state?.recommendationTab === "tactics") {
         void ensure_draft_coach(data);
       }
-      if (state?.recommendationTab === "insight") {
+      if (state?.recommendationTab === "tactics") {
         void ensure_tactics(data);
       }
     }
@@ -417,6 +437,15 @@
       return num > 0 ? `${NUMBER_FORMAT.format(num)} 场` : "";
     }
 
+    function is_clean_chinese_copy(text) {
+      const trimmed = String(text || "").trim();
+      if (!trimmed) return false;
+      // 严守 R128 红线：过滤纯英文长句及任何统计口径/免责声明文字。
+      if (/统计口径|贝叶斯收缩|仅描述关联|样本估算|免责声明|不构成因果/.test(trimmed)) return false;
+      if (!/[\u4e00-\u9fff]/.test(trimmed) && /[A-Za-z]{4,}\s+[A-Za-z]{3,}/.test(trimmed)) return false;
+      return true;
+    }
+
     function champion_name(id, fallback = "") {
       if (fallback) return String(fallback);
       const host = get_host();
@@ -447,17 +476,33 @@
 
     function normalize_rec_tags(rec) {
       if (Array.isArray(rec?.tags) && rec.tags.length) {
-        return rec.tags.map((t) => String(t || "").trim()).filter(Boolean);
+        return rec.tags.map((t) => String(t || "").trim()).filter(is_clean_chinese_copy);
       }
       const list = [];
       const delta = Number(rec?.counterDelta);
       if (Number.isFinite(delta) && delta !== 0) list.push(`克制 ${format_delta(delta)}`);
-      const pro_games = Number(rec?.proGames || 0);
-      const pro_wins = Number(rec?.proWins || 0);
+      const pro_games = Number(rec?.pro?.games ?? rec?.proGames ?? 0);
+      const pro_wins = Number(rec?.pro?.wins ?? rec?.proWins ?? 0);
       if (pro_games > 0) list.push(`职业 ${pro_wins}胜${Math.max(0, pro_games - pro_wins)}负`);
-      if (rec?.synergyPartnerName) list.push(`搭 ${rec.synergyPartnerName}`);
+      const syn_name = rec?.synergy?.allyChampionName || rec?.synergyPartnerName || "";
+      if (syn_name) list.push(`搭 ${syn_name}`);
       if (Number(rec?.masteryLevel || 0) >= 5) list.push("熟练");
       return list;
+    }
+
+    // 按语义为阵容特征标签分配专属色系类（类名均显式字面量，便于样式表引用审计）。
+    function classify_comp_tag(text) {
+      const raw = String(text || "").trim();
+      if (/均衡/.test(raw)) return "is-tag-balanced";
+      if (/真伤|真实伤害/.test(raw)) return "is-tag-true";
+      if (/物伤|物理/.test(raw)) return "is-tag-ad";
+      if (/法伤|法术/.test(raw)) return "is-tag-ap";
+      if (/突进|爆发|刺客/.test(raw)) return "is-tag-dive";
+      if (/回复|吸血|治疗|续航/.test(raw)) return "is-tag-heal";
+      if (/硬控|开团|控制|反手/.test(raw)) return "is-tag-cc";
+      if (!/缺/.test(raw) && /前排|重装|坦克/.test(raw)) return "is-tag-tank";
+      if (/脆皮|消耗|拉扯|长手|缺/.test(raw)) return "is-tag-poke";
+      return "";
     }
 
     // 顶栏右上角反制推荐胶囊（我方未锁人、敌方已锁 >= 1 人且 draft-coach 已返回推荐）。
@@ -508,41 +553,80 @@
 
     function read_tag_list(raw) {
       if (!Array.isArray(raw)) return [];
-      return raw.map((item) => (typeof item === "string" ? item : item?.label || item?.text || "")).map((s) => String(s || "").trim()).filter(Boolean);
+      return raw
+        .map((item) => (typeof item === "string" ? item : item?.label || item?.text || ""))
+        .map((s) => String(s || "").trim())
+        .filter(is_clean_chinese_copy);
     }
 
-    // 模块 1：双方 5v5 阵容对抗横评卡（纯 SVG 三色条，0 内联 style）。
-    function render_comp_card(team_analysis) {
+    // 板块一：双方阵容分析（标题栏干净无孤立黄块，伤害胶囊与应对建议左右同行分布，特征标签按语义着色）。
+    function render_comp_section(team_analysis) {
       if (!team_analysis || typeof team_analysis !== "object") return "";
       const ally = team_analysis.ally;
       const enemy = team_analysis.enemy;
       const ally_split = normalize_damage_split(ally);
       const enemy_split = normalize_damage_split(enemy);
-      const ally_tags = read_tag_list(ally?.tags || ally?.labels || ally?.traits);
+      const raw_ally_tags = read_tag_list(ally?.tags || ally?.labels || ally?.traits);
       const enemy_tags = read_tag_list(enemy?.tags || enemy?.labels || enemy?.traits);
-      const tips = read_tag_list(team_analysis.counterTips || team_analysis.tips || team_analysis.advice);
-      if (!ally_split && !enemy_split && !ally_tags.length && !enemy_tags.length && !tips.length) return "";
+      const enemy_tips = read_tag_list(team_analysis.counterTips || team_analysis.tips || team_analysis.advice);
 
-      const render_side = (label, tone, split, tags) => {
+      // 我方阵容缺口提示放入我方栏第 3 行右侧，与敌方应对建议左右呼应且不与第 4 行重复。
+      const ally_gap_tips = [];
+      const ally_tags = [];
+      for (const tag of raw_ally_tags) {
+        if (/^缺/.test(tag)) {
+          if (!ally_gap_tips.includes(tag)) ally_gap_tips.push(tag);
+        } else {
+          ally_tags.push(tag);
+        }
+      }
+      const ally_count = Number(ally?.championCount || 0);
+      if (ally_count >= 3 && Number(ally?.tankCount || 0) === 0 && !ally_gap_tips.includes("缺前排")) {
+        ally_gap_tips.push("缺前排");
+      }
+      if (ally_count >= 3 && ally_split && ally_split.ap_pct <= 15 && ally_split.ad_pct >= 75 && !ally_gap_tips.includes("缺法伤")) {
+        ally_gap_tips.push("缺法伤");
+      }
+      if (ally_count >= 3 && ally_split && ally_split.ad_pct <= 15 && ally_split.ap_pct >= 75 && !ally_gap_tips.includes("缺物伤")) {
+        ally_gap_tips.push("缺物伤");
+      }
+
+      if (!ally_split && !enemy_split && !ally_tags.length && !enemy_tags.length && !enemy_tips.length && !ally_gap_tips.length) {
+        return "";
+      }
+
+      const render_side = (label, tone, split, side_tips, tags) => {
         const bar_svg = split
-          ? `<svg class="tactics-dmg-svg" viewBox="0 0 100 8" preserveAspectRatio="none" role="img" aria-label="${escape_html(`${label}物理 ${split.ad_pct}% · 法术 ${split.ap_pct}% · 真实 ${split.tr_pct}%`)}">${split.ad_pct > 0 ? `<rect class="tactics-dmg-ad" x="0" y="0" width="${split.ad_pct}" height="8"></rect>` : ""}${split.ap_pct > 0 ? `<rect class="tactics-dmg-ap" x="${split.ad_pct}" y="0" width="${split.ap_pct}" height="8"></rect>` : ""}${split.tr_pct > 0 ? `<rect class="tactics-dmg-true" x="${split.ad_pct + split.ap_pct}" y="0" width="${split.tr_pct}" height="8"></rect>` : ""}</svg><div class="tactics-dmg-legend"><span class="is-ad">物理 ${split.ad_pct}%</span><span class="is-ap">法术 ${split.ap_pct}%</span><span class="is-true">真实 ${split.tr_pct}%</span></div>`
+          ? `<svg class="tactics-dmg-svg" viewBox="0 0 100 8" preserveAspectRatio="none" role="img" aria-label="${escape_html(`${label}物理 ${split.ad_pct}% · 法术 ${split.ap_pct}% · 真实 ${split.tr_pct}%`)}">${split.ad_pct > 0 ? `<rect class="tactics-dmg-ad" x="0" y="0" width="${split.ad_pct}" height="8"></rect>` : ""}${split.ap_pct > 0 ? `<rect class="tactics-dmg-ap" x="${split.ad_pct}" y="0" width="${split.ap_pct}" height="8"></rect>` : ""}${split.tr_pct > 0 ? `<rect class="tactics-dmg-true" x="${split.ad_pct + split.ap_pct}" y="0" width="${split.tr_pct}" height="8"></rect>` : ""}</svg>`
           : "";
-        const tag_html = tags.length ? `<div class="tactics-tag-row">${tags.slice(0, 5).map((t) => `<span class="tactics-tag">${escape_html(t)}</span>`).join("")}</div>` : "";
-        return `<div class="tactics-comp-side is-${tone}"><div class="tactics-side-head"><strong>${escape_html(label)}</strong></div>${bar_svg}${tag_html}</div>`;
+        const dmg_pills = split
+          ? `<div class="tactics-dmg-pills"><span class="tactics-dmg-pill is-ad">物理 ${split.ad_pct}%</span><span class="tactics-dmg-pill is-ap">法术 ${split.ap_pct}%</span><span class="tactics-dmg-pill is-true">真实 ${split.tr_pct}%</span></div>`
+          : "";
+        const tip_cls = tone === "ally" ? "tactics-tip-chip is-gap" : "tactics-tip-chip";
+        const tips_box = side_tips.length
+          ? `<div class="tactics-side-tips" aria-label="${tone === "ally" ? "我方阵容缺口提示" : "本局应对建议"}">${side_tips.slice(0, 4).map((t) => `<span class="${tip_cls}">${escape_html(t)}</span>`).join("")}</div>`
+          : "";
+        const bar_meta_row = (dmg_pills || tips_box)
+          ? `<div class="tactics-dmg-bar-row">${dmg_pills}${tips_box}</div>`
+          : "";
+        const tag_html = tags.length
+          ? `<div class="tactics-tag-row">${tags.slice(0, 5).map((t) => {
+              const cls = classify_comp_tag(t);
+              return `<span class="tactics-tag${cls ? ` ${cls}` : ""}">${escape_html(t)}</span>`;
+            }).join("")}</div>`
+          : "";
+        return `<div class="tactics-comp-side is-${tone}"><div class="tactics-side-head"><strong>${escape_html(label)}</strong></div>${bar_svg}${bar_meta_row}${tag_html}</div>`;
       };
 
-      const tips_html = tips.length
-        ? `<div class="tactics-tips" aria-label="本局应对建议">${tips.slice(0, 5).map((t) => `<span class="tactics-tip-chip">${escape_html(t)}</span>`).join("")}</div>`
-        : "";
-
-      return `<section class="tactics-card tactics-comp-card" data-tactics-section="comp"><header class="tactics-card-head"><h3>双方阵容对抗</h3>${tips_html}</header><div class="tactics-comp-grid">${render_side("我方阵容", "ally", ally_split, ally_tags)}${render_side("敌方阵容", "enemy", enemy_split, enemy_tags)}</div></section>`;
+      return `<section class="recommendation-section tactics-section tactics-comp-section" data-tactics-section="comp"><header><h3>双方阵容分析</h3></header><div class="tactics-section-body tactics-comp-grid">${render_side("我方阵容", "ally", ally_split, ally_gap_tips, ally_tags)}${render_side("敌方阵容", "enemy", enemy_split, enemy_tips, enemy_tags)}</div></section>`;
     }
 
-    // 模块 2：未锁人 Top 5 反制选人推荐卡（锁定后自动收起为折叠条）。
-    function render_draft_card(data, coach, own_locked) {
-      if (String(data?.phase || "") !== "ChampSelect") return "";
+    // 板块二：反制选人推荐（未锁人展开 Top 5，右侧副标题优先展示「对位 XX.X% · N 场」；已锁人或局内收起为单行折叠条）。
+    function render_draft_section(data, coach, own_locked) {
+      const phase = String(data?.phase || "");
       const recs = Array.isArray(coach?.recommendations) ? coach.recommendations.filter((r) => Number(r?.championId) > 0).slice(0, 5) : [];
       if (!recs.length) return "";
+      const is_collapsed = own_locked || phase !== "ChampSelect";
 
       const rows_html = recs.map((rec, idx) => {
         const cid = Number(rec.championId);
@@ -554,15 +638,19 @@
         const delta_tone = delta > 0 ? "is-strong" : delta < 0 ? "is-weak" : "is-even";
         const pro_list = Array.isArray(rec.proPlayers) ? rec.proPlayers : (Array.isArray(rec.pro?.players) ? rec.pro.players : []);
         const pro_players = pro_list.length ? pro_list.slice(0, 3).join(" / ") : "";
-        const games_copy = format_games(rec.games ?? rec.counterGames);
-        return `<article class="tactics-draft-row" data-draft-rec="${cid}"><b class="tactics-draft-rank">${idx + 1}</b>${champion_icon(cid, name, "small")}<div class="tactics-draft-copy"><div class="tactics-draft-name"><strong>${escape_html(name)}</strong>${pro_players ? `<small class="tactics-pro-names">${escape_html(pro_players)}</small>` : ""}</div><div class="tactics-tag-row">${tags.slice(0, 4).map((t) => `<span class="tactics-tag">${escape_html(t)}</span>`).join("")}</div></div><div class="tactics-draft-metrics"><strong class="tactics-delta ${delta_tone}">${escape_html(format_delta(delta))}</strong><small>${escape_html(format_pct(rec.winRate))}${games_copy ? ` · ${escape_html(games_copy)}` : ""}</small></div></article>`;
+        const counter_wr = Number(rec.counterWinRate);
+        const counter_games = Number(rec.counterGames || 0);
+        const sub_copy = Number.isFinite(counter_wr) && counter_wr > 0
+          ? `对位 ${format_pct(counter_wr)}${format_games(counter_games) ? ` · ${format_games(counter_games)}` : ""}`
+          : `${format_pct(rec.winRate)}${format_games(rec.games ?? counter_games) ? ` · ${format_games(rec.games ?? counter_games)}` : ""}`;
+        return `<article class="tactics-draft-row" data-draft-rec="${cid}"><b class="tactics-draft-rank">${idx + 1}</b>${champion_icon(cid, name, "small")}<div class="tactics-draft-copy"><div class="tactics-draft-name"><strong>${escape_html(name)}</strong>${pro_players ? `<small class="tactics-pro-names">${escape_html(pro_players)}</small>` : ""}</div><div class="tactics-tag-row">${tags.slice(0, 4).map((t) => `<span class="tactics-tag">${escape_html(t)}</span>`).join("")}</div></div><div class="tactics-draft-metrics"><strong class="tactics-delta ${delta_tone}">${escape_html(format_delta(delta))}</strong><small>${escape_html(sub_copy)}</small></div></article>`;
       }).join("");
 
-      if (own_locked) {
-        return `<section class="tactics-card tactics-draft-card is-collapsed" data-tactics-section="draft"><details class="tactics-draft-collapse"><summary>已锁定英雄 · 展开反制选人参考（前 ${recs.length} 位）</summary><div class="tactics-draft-list">${rows_html}</div></details></section>`;
+      if (is_collapsed) {
+        return `<section class="recommendation-section tactics-section tactics-draft-section is-collapsed" data-tactics-section="draft"><details class="tactics-draft-collapse"><summary><span>反制选人推荐</span><small>已锁定英雄 · 展开反制选人参考（前 ${recs.length} 位）</small></summary><div class="tactics-section-body"><div class="tactics-draft-list">${rows_html}</div></div></details></section>`;
       }
       const pos_label = POSITION_NAMES[norm_pos(coach?.position)] || "";
-      return `<section class="tactics-card tactics-draft-card" data-tactics-section="draft"><header class="tactics-card-head"><h3>反制选人推荐${pos_label ? ` · ${escape_html(pos_label)}` : ""}</h3><span class="tactics-head-meta">前 ${recs.length} 位</span></header><div class="tactics-draft-list">${rows_html}</div></section>`;
+      return `<section class="recommendation-section tactics-section tactics-draft-section" data-tactics-section="draft"><header><h3>反制选人推荐${pos_label ? ` · ${escape_html(pos_label)}` : ""}</h3><span class="tactics-head-meta">前 ${recs.length} 位</span></header><div class="tactics-section-body"><div class="tactics-draft-list">${rows_html}</div></div></section>`;
     }
 
     function format_advantage_badge(label, value) {
@@ -582,27 +670,40 @@
       return `<span class="tactics-adv-badge ${tone}">${escape_html(label)} ${escape_html(format_delta(num))}</span>`;
     }
 
-    // 前/中/后期时长胜率走势 SVG 柱状+折线图（0 inline style）。
+    function format_play_style_badge(label) {
+      const text = String(label || "").trim();
+      if (!is_clean_chinese_copy(text)) return "";
+      const tone = /主动|换血|压制|进攻/.test(text)
+        ? "is-style-aggressive"
+        : /游走|推线|支援/.test(text)
+          ? "is-style-roam"
+          : /稳健|发育|防守|抗压/.test(text)
+            ? "is-style-defensive"
+            : "is-even";
+      return `<span class="tactics-adv-badge ${tone}" data-tactics-playstyle>${escape_html(text)}</span>`;
+    }
+
+    // 前/中/后期时长胜率走势 SVG 柱状+折线图（紧凑 5 段，0 inline style）。
     function render_game_lengths_svg(lengths) {
-      const valid = (Array.isArray(lengths) ? lengths : []).filter((row) => Number.isFinite(Number(row?.winRate)) && Number(row.winRate) > 0).slice(0, 6);
+      const valid = (Array.isArray(lengths) ? lengths : []).filter((row) => Number.isFinite(Number(row?.winRate)) && Number(row.winRate) > 0).slice(0, 5);
       if (!valid.length) return "";
       const count = valid.length;
       const width = 220;
-      const height = 56;
+      const height = 46;
       const pad_x = 16;
       const usable_w = width - pad_x * 2;
       const step = count > 1 ? usable_w / (count - 1) : 0;
-      const bar_w = Math.min(24, Math.max(12, Math.floor(usable_w / Math.max(count, 1) * 0.55)));
+      const bar_w = Math.min(22, Math.max(11, Math.floor(usable_w / Math.max(count, 1) * 0.52)));
       const y_of = (wr) => {
         const clamped = Math.max(35, Math.min(65, Number(wr)));
-        return Math.round(height - 6 - ((clamped - 35) / 30) * (height - 14));
+        return Math.round(height - 5 - ((clamped - 35) / 30) * (height - 12));
       };
       const mid_y = y_of(50);
       const points = [];
       const bars = valid.map((row, idx) => {
         const cx = count === 1 ? Math.round(width / 2) : Math.round(pad_x + idx * step);
         const cy = y_of(row.winRate);
-        const h = Math.max(4, height - 6 - cy);
+        const h = Math.max(4, height - 5 - cy);
         const tone = Number(row.winRate) >= 50 ? "is-strong" : "is-weak";
         points.push(`${cx},${cy}`);
         return `<rect class="tactics-length-bar ${tone}" x="${Math.round(cx - bar_w / 2)}" y="${cy}" width="${bar_w}" height="${h}" rx="2"></rect>`;
@@ -620,6 +721,78 @@
         return `<div class="tactics-length-cell"><b class="${tone}">${escape_html(format_pct(wr))}</b><small>${escape_html(label)}</small></div>`;
       }).join("");
       return `<div class="tactics-length-wrap"><svg class="tactics-length-svg" viewBox="0 0 ${width} ${height}" role="img" aria-label="对局时长胜率走势"><line class="tactics-length-midline" x1="4" y1="${mid_y}" x2="${width - 4}" y2="${mid_y}"></line>${bars}${line}${dots}</svg><div class="tactics-length-labels">${labels}</div></div>`;
+    }
+
+    function render_summoner_spell_combos(raw_spells) {
+      const list = (Array.isArray(raw_spells) ? raw_spells : [])
+        .map((entry) => {
+          const ids = (Array.isArray(entry?.spellIds) ? entry.spellIds : []).map(Number).filter((id) => id > 0);
+          return {
+            ids: ids.slice(0, 2),
+            win_rate: Number(entry?.winRate),
+            pick_rate: Number(entry?.pickRate),
+            games: Number(entry?.games || 0),
+          };
+        })
+        .filter((entry) => entry.ids.length >= 2)
+        .slice(0, 2);
+      if (!list.length) return "";
+      return `<div class="tactics-spell-combos" data-tactics-spell-combos>${list.map((combo) => {
+        const wr_tone = Number.isFinite(combo.win_rate) ? (combo.win_rate >= 50 ? "is-strong" : "is-weak") : "is-even";
+        const sub = Number.isFinite(combo.pick_rate) && combo.pick_rate > 0
+          ? `选用 ${format_pct(combo.pick_rate)}`
+          : format_games(combo.games);
+        return `<div class="tactics-spell-combo"><div class="tactics-combo-icons">${spell_icons(combo.ids[0], combo.ids[1])}</div><div class="tactics-combo-meta">${Number.isFinite(combo.win_rate) && combo.win_rate > 0 ? `<b class="${wr_tone}">${escape_html(format_pct(combo.win_rate))}</b>` : ""}${sub ? `<small>${escape_html(sub)}</small>` : ""}</div></div>`;
+      }).join("")}</div>`;
+    }
+
+    // 板块三：对位核心态势（紧凑三栏横排仪表带：胜率与线权 | 对线博弈要点 | 发力期走势）。
+    function render_matchup_overview_section(params, tactics) {
+      if (!params) return "";
+      const own_name = champion_name(params.champion_id, params.self?.championName);
+      const enemy_name = champion_name(params.enemy_id, params.enemy_player?.championName);
+      const pos_label = POSITION_NAMES[params.position] || "";
+      const switch_btn = `<button type="button" class="rune-matchup-switch" data-lane-matchup-switch aria-haspopup="menu" aria-label="切换本局对位英雄">${champion_icon(params.enemy_id, enemy_name, "small")}<span>切换对位</span></button>`;
+      const header = `<header><div class="tactics-vs-title">${champion_icon(params.champion_id, own_name, "small")}<h3>${escape_html(own_name)}<span class="tactics-vs-sep">vs</span>${champion_icon(params.enemy_id, enemy_name, "small")}${escape_html(enemy_name)}</h3>${pos_label ? `<span class="tactics-pos-badge">${escape_html(pos_label)}</span>` : ""}</div>${switch_btn}</header>`;
+
+      const state = get_host().state;
+      const loading = Boolean(state?.tacticsFlights?.has?.(params.signature));
+      if (!tactics) {
+        const copy = loading ? "正在读取本局对位战术与针对构筑…" : "暂无本局对位战术数据";
+        return `<section class="recommendation-section tactics-section tactics-matchup-section" data-tactics-section="matchup">${header}<div class="tactics-section-body"><p class="tactics-empty-copy">${escape_html(copy)}</p></div></section>`;
+      }
+
+      const matchup = tactics.matchup || {};
+      if (matchup.available === false) {
+        return `<section class="recommendation-section tactics-section tactics-matchup-section" data-tactics-section="matchup">${header}<div class="tactics-section-body"><p class="tactics-empty-copy">当前对位暂无足够样本</p></div></section>`;
+      }
+
+      const wr = Number(matchup.winRate);
+      const wr_tone = Number.isFinite(wr) ? (wr > 50 ? "is-strong" : wr < 50 ? "is-weak" : "is-even") : "is-even";
+      const games_copy = format_games(matchup.games);
+      const lane_badge = format_advantage_badge("线权", matchup.laneAdvantage);
+      const solo_badge = format_advantage_badge("单杀", matchup.soloKillAdvantage);
+      const style_badge = format_play_style_badge(matchup.playStyleLabel);
+      const col_left = `<div class="tactics-strip-col is-primary">${Number.isFinite(wr) && wr > 0 ? `<div class="tactics-wr-block"><strong class="${wr_tone}">${escape_html(format_pct(wr))}</strong><span>对位胜率${games_copy ? ` · ${escape_html(games_copy)}` : ""}</span></div>` : ""}<div class="tactics-adv-row">${lane_badge}${solo_badge}${style_badge}</div></div>`;
+
+      const spells_html = render_summoner_spell_combos(matchup.summonerSpells);
+      const combat_tips = (Array.isArray(matchup.combatTips) ? matchup.combatTips : [])
+        .map((t) => String(t || "").trim())
+        .filter(is_clean_chinese_copy)
+        .slice(0, 3);
+      const tips_html = combat_tips.length
+        ? `<div class="tactics-combat-tips" data-tactics-combat-tips>${combat_tips.map((tip) => `<span class="tactics-combat-tip">${escape_html(tip)}</span>`).join("")}</div>`
+        : "";
+      const has_middle = Boolean(spells_html || tips_html);
+      const col_middle = has_middle ? `<div class="tactics-strip-col is-combat">${spells_html}${tips_html}</div>` : "";
+
+      const lengths_html = render_game_lengths_svg(matchup.gameLengths);
+      const has_right = Boolean(lengths_html);
+      const col_right = has_right ? `<div class="tactics-strip-col is-curve">${lengths_html}</div>` : "";
+
+      const cols = [col_left, col_middle, col_right].filter(Boolean);
+      const col_cls = cols.length === 3 ? "is-cols-3" : cols.length === 2 ? "is-cols-2" : "is-cols-1";
+      return `<section class="recommendation-section tactics-section tactics-matchup-section" data-tactics-section="matchup">${header}<div class="tactics-section-body tactics-matchup-strip ${col_cls}">${cols.join("")}</div></section>`;
     }
 
     function lookup_perk_meta(perk_id) {
@@ -643,7 +816,7 @@
       const icon = meta?.iconPath && typeof host.assetIcon === "function"
         ? host.assetIcon(meta.iconPath, name, "rune", false)
         : (typeof host.iconFigure === "function" ? host.iconFigure("perk", id, name, "rune", false) : `<span class="game-icon is-rune"><span>${id}</span></span>`);
-      return `<span class="tactics-perk${is_diff ? " is-diff" : ""}" data-tactics-perk="${id}" data-tooltip="${escape_html(tip)}" aria-label="${escape_html(tip)}">${icon}${is_diff ? '<i class="tactics-perk-diff-badge">换</i>' : ""}</span>`;
+      return `<span class="tactics-perk${is_diff ? " is-diff" : ""}" data-tactics-perk="${id}" data-tooltip="${escape_html(tip)}" aria-label="${escape_html(tip)}">${icon}${is_diff ? '<i class="tactics-perk-diff-badge">改</i>' : ""}</span>`;
     }
 
     function style_icon_html(style_id) {
@@ -654,6 +827,118 @@
       const label = labels[id] || "符文系";
       if (!file) return `<span class="tactics-style-label">${escape_html(label)}</span>`;
       return `<span class="game-icon is-rune-style" data-tooltip="${escape_html(label)}"><img src="/rune-styles/${file}.svg" alt="${escape_html(label)}" loading="lazy" decoding="async"></span>`;
+    }
+
+    function normalize_skill_order(raw_order) {
+      return (Array.isArray(raw_order) ? raw_order : [])
+        .map((s) => String(s || "").trim().toUpperCase())
+        .filter((s) => s === "Q" || s === "W" || s === "E" || s === "R")
+        .slice(0, 15);
+    }
+
+    function normalize_skill_priority(raw_priority, order) {
+      const picked = [];
+      for (const item of Array.isArray(raw_priority) ? raw_priority : []) {
+        const key = String(item || "").trim().toUpperCase();
+        if ((key === "Q" || key === "W" || key === "E") && !picked.includes(key)) picked.push(key);
+      }
+      if (picked.length >= 2) return picked.slice(0, 3);
+      if (order.length >= 4) {
+        const counts = { Q: 0, W: 0, E: 0 };
+        const first_max = [];
+        for (const key of order) {
+          if (key === "Q" || key === "W" || key === "E") {
+            counts[key] += 1;
+            if (counts[key] === 5 && !first_max.includes(key)) first_max.push(key);
+          }
+        }
+        const by_count = ["Q", "W", "E"].sort((a, b) => counts[b] - counts[a]);
+        for (const key of [...first_max, ...by_count]) {
+          if (counts[key] > 0 && !picked.includes(key)) picked.push(key);
+        }
+      }
+      return picked.slice(0, 3);
+    }
+
+    function render_priority_pill_html(priority) {
+      if (!priority.length) return "";
+      const primary = priority[0];
+      const secondary = priority[1];
+      const p_cls = SKILL_TONE_CLASSES[primary] || "";
+      const s_cls = SKILL_TONE_CLASSES[secondary] || "";
+      const inner = secondary
+        ? `主 <b class="${p_cls}">${escape_html(primary)}</b> 副 <b class="${s_cls}">${escape_html(secondary)}</b>`
+        : `主 <b class="${p_cls}">${escape_html(primary)}</b>`;
+      return `<span class="tactics-skill-pill" data-tactics-skill-priority>${inner}</span>`;
+    }
+
+    function render_inline_skill_text(raw_text) {
+      const text = String(raw_text || "").trim();
+      if (!text) return "";
+      const match = text.match(/主\s*([QWE])\s*副\s*([QWE])/i);
+      if (!match) return escape_html(text);
+      const first = match[1].toUpperCase();
+      const second = match[2].toUpperCase();
+      return `主 <b class="${SKILL_TONE_CLASSES[first] || ""}">${first}</b> 副 <b class="${SKILL_TONE_CLASSES[second] || ""}">${second}</b>`;
+    }
+
+    // 板块四：对位专属符文与加点（上半区 9 符文差异金圈+「改」角标与一键应用，下半区主副升胶囊+1~15 级加点格）。
+    function render_runes_and_skills_section(data, params, tactics) {
+      if (!params || !tactics) return "";
+      const matchup = tactics.matchup || {};
+      if (matchup.available === false) return "";
+
+      const rp = matchup.runePage;
+      const perks_list = Array.isArray(rp?.selectedPerkIds) ? rp.selectedPerkIds.map(Number).filter((id) => id > 0) : [];
+      const has_runes = Boolean(rp && perks_list.length >= 6);
+      const skill_order = normalize_skill_order(matchup.skillOrder);
+      const skill_priority = normalize_skill_priority(matchup.skillPriority, skill_order);
+      const has_skills = skill_order.length > 0 || skill_priority.length > 0;
+      if (!has_runes && !has_skills) return "";
+
+      const diff_set = new Set((rp?.diffPerkIds || []).map(Number).filter((id) => id > 0));
+      const rune_meta_parts = [];
+      if (has_runes) {
+        if (Number(rp.winRate) > 0) rune_meta_parts.push(`胜率 ${format_pct(rp.winRate)}`);
+        if (Number(rp.pickRate) > 0) rune_meta_parts.push(`选用 ${format_pct(rp.pickRate)}`);
+        const games_str = format_games(rp.games);
+        if (games_str) rune_meta_parts.push(games_str);
+      }
+      const meta_html = rune_meta_parts.length ? `<span class="tactics-head-meta">${escape_html(rune_meta_parts.join(" · "))}</span>` : "";
+      const diff_html = diff_set.size > 0 ? `<span class="tactics-diff-count">针对调整 ${diff_set.size} 处</span>` : "";
+
+      let apply_btn = "";
+      if (has_runes) {
+        const can_apply = String(data?.phase || "") === "ChampSelect" && Number(rp.primaryStyleId) > 0 && Number(rp.subStyleId) > 0;
+        apply_btn = `<button type="button" class="button button-primary tactics-apply-runes" data-tactics-apply-runes="${escape_html(params.signature)}"${can_apply ? "" : " disabled"}>${can_apply ? "应用此符文" : "仅英雄选择阶段可应用"}</button>`;
+      }
+
+      let rune_strip_html = "";
+      if (has_runes) {
+        const stat_mods = Array.isArray(rp.statModIds) && rp.statModIds.length === 3
+          ? rp.statModIds.map(Number)
+          : (perks_list.length >= 9 ? perks_list.slice(-3) : []);
+        const primary_perks = perks_list.slice(0, 4);
+        const sub_perks = perks_list.slice(4, 6);
+        const spells_html = spell_icons(rp.spell1Id, rp.spell2Id);
+        rune_strip_html = `<div class="tactics-rune-strip" data-tactics-rune-block><div class="tactics-rune-group">${style_icon_html(rp.primaryStyleId)}${primary_perks.map((id) => perk_icon_html(id, diff_set.has(id))).join("")}</div><div class="tactics-rune-group">${style_icon_html(rp.subStyleId)}${sub_perks.map((id) => perk_icon_html(id, diff_set.has(id))).join("")}</div>${stat_mods.length ? `<div class="tactics-rune-group is-shards">${stat_mods.map((id) => perk_icon_html(id, diff_set.has(id))).join("")}</div>` : ""}${spells_html ? `<div class="tactics-rune-spells">${spells_html}</div>` : ""}</div>`;
+      }
+
+      let skill_html = "";
+      if (has_skills) {
+        const skill_meta_parts = [];
+        if (Number(matchup.skillWinRate) > 0) skill_meta_parts.push(`胜率 ${format_pct(matchup.skillWinRate)}`);
+        if (Number(matchup.skillPickRate) > 0) skill_meta_parts.push(`选用 ${format_pct(matchup.skillPickRate)}`);
+        const s_games = format_games(matchup.skillGames);
+        if (s_games) skill_meta_parts.push(s_games);
+        const priority_box = `<div class="tactics-skill-summary">${render_priority_pill_html(skill_priority)}${skill_meta_parts.length ? `<small class="tactics-skill-meta">${escape_html(skill_meta_parts.join(" · "))}</small>` : ""}</div>`;
+        const grid_box = skill_order.length
+          ? `<div class="tactics-skill-grid" data-tactics-skill-order aria-label="1至15级技能加点顺序">${skill_order.map((letter, idx) => `<span class="tactics-skill-cell ${SKILL_TONE_CLASSES[letter] || ""}" data-skill-level="${idx + 1}"><b>${escape_html(letter)}</b><small>${idx + 1}</small></span>`).join("")}</div>`
+          : "";
+        skill_html = `<div class="tactics-skill-block${has_runes ? " has-divider" : ""}" data-tactics-skill-block>${priority_box}${grid_box}</div>`;
+      }
+
+      return `<section class="recommendation-section tactics-section tactics-runes-section" data-tactics-section="runes"><header><div class="tactics-section-head-copy"><h3>对位专属符文与加点</h3>${meta_html}${diff_html}</div>${apply_btn}</header><div class="tactics-section-body tactics-runes-body">${rune_strip_html}${skill_html}</div></section>`;
     }
 
     function extract_item_ids(list, first_bundle_only = true) {
@@ -676,59 +961,12 @@
       return ids;
     }
 
-    // 模块 3：本局 1v1 对位深度战术与针对构筑卡。
-    function render_matchup_card(data, params, tactics) {
-      if (!params) return "";
-      const own_name = champion_name(params.champion_id, params.self?.championName);
-      const enemy_name = champion_name(params.enemy_id, params.enemy_player?.championName);
-      const pos_label = POSITION_NAMES[params.position] || "";
-      const switch_btn = `<button type="button" class="rune-matchup-switch" data-lane-matchup-switch aria-haspopup="menu" aria-label="切换本局对位英雄">${champion_icon(params.enemy_id, enemy_name, "small")}<span>切换对位</span></button>`;
-      const header = `<header class="tactics-card-head"><div class="tactics-vs-title">${champion_icon(params.champion_id, own_name, "small")}<strong>${escape_html(own_name)}</strong><span class="tactics-vs-sep">vs</span>${champion_icon(params.enemy_id, enemy_name, "small")}<strong>${escape_html(enemy_name)}</strong>${pos_label ? `<span class="tactics-tag">${escape_html(pos_label)}</span>` : ""}</div>${switch_btn}</header>`;
-
-      const state = get_host().state;
-      const loading = Boolean(state?.tacticsFlights?.has?.(params.signature));
-      if (!tactics) {
-        const copy = loading ? "正在读取本局对位战术与针对构筑…" : "暂无本局对位战术数据";
-        return `<section class="tactics-card tactics-matchup-card" data-tactics-section="matchup">${header}<p class="tactics-empty-copy">${escape_html(copy)}</p></section>`;
-      }
-
+    // 板块五：对位出装与针对散件（出门装 | 鞋子 | 核心装 | 针对散件四组单行排布 + 1px 竖向分割线）。
+    function render_items_section(tactics) {
+      if (!tactics) return "";
       const matchup = tactics.matchup || {};
-      if (matchup.available === false) {
-        return `<section class="tactics-card tactics-matchup-card" data-tactics-section="matchup">${header}<p class="tactics-empty-copy">当前对位暂无足够样本</p></section>`;
-      }
+      if (matchup.available === false) return "";
 
-      // (a) 对线态势速览 + 时长走势
-      const wr = Number(matchup.winRate);
-      const wr_tone = Number.isFinite(wr) ? (wr > 50 ? "is-strong" : wr < 50 ? "is-weak" : "is-even") : "is-even";
-      const games_copy = format_games(matchup.games);
-      const lane_badge = format_advantage_badge("线权", matchup.laneAdvantage);
-      const solo_badge = format_advantage_badge("单杀", matchup.soloKillAdvantage);
-      const lengths_html = render_game_lengths_svg(matchup.gameLengths);
-      const overview_html = `<div class="tactics-matchup-overview"><div class="tactics-overview-stats">${Number.isFinite(wr) && wr > 0 ? `<div class="tactics-wr-block"><strong class="${wr_tone}">${escape_html(format_pct(wr))}</strong><span>对位胜率${games_copy ? ` · ${escape_html(games_copy)}` : ""}</span></div>` : ""}<div class="tactics-adv-row">${lane_badge}${solo_badge}</div></div>${lengths_html}</div>`;
-
-      // (b) 对位专属 9 符文方案 + 差异高亮 + 一键应用按钮（严格仅用户点击写入）
-      let rune_html = "";
-      const rp = matchup.runePage;
-      const perks_list = Array.isArray(rp?.selectedPerkIds) ? rp.selectedPerkIds.map(Number).filter((id) => id > 0) : [];
-      if (rp && perks_list.length >= 6) {
-        const diff_set = new Set((rp.diffPerkIds || []).map(Number).filter((id) => id > 0));
-        const stat_mods = Array.isArray(rp.statModIds) && rp.statModIds.length === 3
-          ? rp.statModIds.map(Number)
-          : (perks_list.length >= 9 ? perks_list.slice(-3) : []);
-        const primary_perks = perks_list.slice(0, 4);
-        const sub_perks = perks_list.slice(4, 6);
-        const can_apply = String(data?.phase || "") === "ChampSelect" && Number(rp.primaryStyleId) > 0 && Number(rp.subStyleId) > 0;
-        const spells_html = spell_icons(rp.spell1Id, rp.spell2Id);
-        const rune_meta = [
-          Number(rp.winRate) > 0 ? `胜率 ${format_pct(rp.winRate)}` : "",
-          Number(rp.pickRate) > 0 ? `选用 ${format_pct(rp.pickRate)}` : "",
-          format_games(rp.games),
-        ].filter(Boolean).join(" · ");
-        const diff_hint = diff_set.size > 0 ? `<span class="tactics-diff-count">已标出 ${diff_set.size} 处对位微调</span>` : "";
-        rune_html = `<div class="tactics-rune-block" data-tactics-rune-block><div class="tactics-subhead"><div><strong>对位专属符文</strong>${rp.title ? `<small>${escape_html(rp.title)}</small>` : ""}${rune_meta ? `<small>${escape_html(rune_meta)}</small>` : ""}${diff_hint}</div><button type="button" class="button button-primary tactics-apply-runes" data-tactics-apply-runes="${escape_html(params.signature)}"${can_apply ? "" : " disabled"}>${can_apply ? "应用此符文" : "仅英雄选择阶段可应用"}</button></div><div class="tactics-rune-strip"><div class="tactics-rune-group">${style_icon_html(rp.primaryStyleId)}${primary_perks.map((id) => perk_icon_html(id, diff_set.has(id))).join("")}</div><div class="tactics-rune-group">${style_icon_html(rp.subStyleId)}${sub_perks.map((id) => perk_icon_html(id, diff_set.has(id))).join("")}</div>${stat_mods.length ? `<div class="tactics-rune-group is-shards">${stat_mods.map((id) => perk_icon_html(id, diff_set.has(id))).join("")}</div>` : ""}${spells_html ? `<div class="tactics-rune-spells">${spells_html}</div>` : ""}</div></div>`;
-      }
-
-      // (c) 针对装建议：出门装、鞋子、核心装、功能针对散件
       const starter_ids = extract_item_ids(matchup.starterItems, true).slice(0, 4);
       const boot_ids = extract_item_ids(matchup.boots, false).slice(0, 3);
       const core_ids = extract_item_ids(matchup.coreItems, true).slice(0, 5);
@@ -741,29 +979,97 @@
           reason: String(item?.reason || item?.tag || item?.label || "").trim(),
         }))
         .filter((item) => item.item_id > 0)
-        .slice(0, 5);
+        .slice(0, 4);
 
-      const group_html = (title, ids) => ids.length
-        ? `<div class="tactics-item-group"><span class="tactics-item-label">${escape_html(title)}</span><div class="tactics-item-icons">${ids.map((id) => item_icon(id)).join("")}</div></div>`
-        : "";
-      const sit_html = sit_rows.length
-        ? `<div class="tactics-situational"><span class="tactics-item-label">针对散件</span><div class="tactics-sit-list">${sit_rows.map((row) => `<div class="tactics-sit-chip">${item_icon(row.item_id)}${row.reason ? `<span>${escape_html(row.reason)}</span>` : ""}</div>`).join("")}</div></div>`
-        : "";
-      const items_html = (starter_ids.length || boot_ids.length || core_ids.length || sit_rows.length)
-        ? `<div class="tactics-items-block" data-tactics-items><div class="tactics-items-row">${group_html("出门装", starter_ids)}${group_html("鞋子", boot_ids)}${group_html("核心装", core_ids)}</div>${sit_html}</div>`
-        : "";
+      const cols = [];
+      if (starter_ids.length) {
+        cols.push(`<div class="tactics-item-col" data-tactics-item-group="starter"><span class="tactics-item-label">出门装</span><div class="tactics-item-icons">${starter_ids.map((id) => item_icon(id)).join("")}</div></div>`);
+      }
+      if (boot_ids.length) {
+        cols.push(`<div class="tactics-item-col" data-tactics-item-group="boots"><span class="tactics-item-label">鞋子</span><div class="tactics-item-icons">${boot_ids.map((id) => item_icon(id)).join("")}</div></div>`);
+      }
+      if (core_ids.length) {
+        cols.push(`<div class="tactics-item-col" data-tactics-item-group="core"><span class="tactics-item-label">核心装</span><div class="tactics-item-icons">${core_ids.map((id) => item_icon(id)).join("")}</div></div>`);
+      }
+      if (sit_rows.length) {
+        cols.push(`<div class="tactics-item-col is-situational" data-tactics-item-group="situational"><span class="tactics-item-label">针对散件</span><div class="tactics-sit-list">${sit_rows.map((row) => `<div class="tactics-sit-chip">${item_icon(row.item_id)}${row.reason && is_clean_chinese_copy(row.reason) ? `<span>${escape_html(row.reason)}</span>` : ""}</div>`).join("")}</div></div>`);
+      }
+      if (!cols.length) return "";
 
-      return `<section class="tactics-card tactics-matchup-card" data-tactics-section="matchup">${header}${overview_html}${rune_html}${items_html}</section>`;
+      return `<section class="recommendation-section tactics-section tactics-items-section" data-tactics-section="items"><header><h3>对位出装与针对散件</h3></header><div class="tactics-section-body"><div class="tactics-items-single-row" data-tactics-items>${cols.join("")}</div></div></section>`;
     }
 
-    function format_cooldowns(values) {
+    // 格式化技能冷却：对大招 R 防御性截断尾部重复值并最多显示 3 级，常规技能最多 5 级。
+    function format_cooldowns(values, slot = "") {
       const nums = (Array.isArray(values) ? values : []).map(Number).filter((n) => Number.isFinite(n) && n > 0);
-      while (nums.length > 5 && nums[nums.length - 1] === nums[nums.length - 2]) nums.pop();
-      const sliced = nums.slice(0, 5);
+      const is_ult = String(slot || "").trim().toUpperCase() === "R";
+      const max_ranks = is_ult ? 3 : 5;
+      while (nums.length > max_ranks && nums[nums.length - 1] === nums[nums.length - 2]) nums.pop();
+      const sliced = nums.slice(0, max_ranks);
       if (!sliced.length) return "—";
       const fmt = (n) => (Number.isInteger(n) ? String(n) : n.toFixed(1).replace(/\.0$/, ""));
       if (sliced.every((n) => n === sliced[0])) return `${fmt(sliced[0])}s`;
       return `${sliced.map(fmt).join("/")}s`;
+    }
+
+    // 板块六：敌方技能冷却窗口（标题栏右侧带敌方常用主副升，主体 4 列展示 Q/W/E/R 真实各级冷却）。
+    function render_abilities_section(tactics) {
+      if (!tactics) return "";
+      const abilities = (Array.isArray(tactics.enemyAbilities) ? tactics.enemyAbilities : [])
+        .filter((ab) => ab && (ab.slot || ab.name))
+        .slice(0, 4);
+      if (!abilities.length) return "";
+
+      const host = get_host();
+      const enemy_priority = String(tactics.enemySkillPriority || "").trim();
+      const priority_html = enemy_priority && is_clean_chinese_copy(enemy_priority)
+        ? `<span class="tactics-enemy-priority" data-tactics-enemy-priority>敌方常用：${render_inline_skill_text(enemy_priority)}</span>`
+        : "";
+
+      const grid_html = abilities.map((ab) => {
+        const slot = String(ab.slot || "").toUpperCase();
+        const name = String(ab.name || `${slot} 技能`);
+        const cd_text = format_cooldowns(ab.cooldowns, slot);
+        const icon = ab.iconPath && typeof host.assetIcon === "function"
+          ? host.assetIcon(ab.iconPath, name, "small", false)
+          : `<span class="tactics-skill-slot">${escape_html(slot)}</span>`;
+        return `<article class="tactics-ability-item" data-ability-slot="${escape_html(slot)}">${icon}<div class="tactics-ability-copy"><div class="tactics-ability-head"><b>${escape_html(slot)}</b><span>${escape_html(name)}</span></div><small class="tactics-ability-cd">${escape_html(cd_text)}</small></div></article>`;
+      }).join("");
+
+      return `<section class="recommendation-section tactics-section tactics-abilities-section" data-tactics-section="intel"><header><h3>敌方技能冷却窗口</h3>${priority_html}</header><div class="tactics-section-body"><div class="tactics-abilities-grid">${grid_html}</div></div></section>`;
+    }
+
+    // 板块七：联动协同与防抓重点（左栏我方核心搭档 2v2 协同，右栏敌方打野/游走核心威胁与防抓；仅渲染已识别侧，双空则隐藏）。
+    function render_synergy_and_threat_section(tactics) {
+      const data = tactics?.synergyAndThreat;
+      if (!data || typeof data !== "object") return "";
+      const ally = data.allyPartner && Number(data.allyPartner.championId) > 0 ? data.allyPartner : null;
+      const threat = data.enemyThreat && Number(data.enemyThreat.championId) > 0 ? data.enemyThreat : null;
+      if (!ally && !threat) return "";
+
+      const cols = [];
+      if (ally) {
+        const cid = Number(ally.championId);
+        const name = champion_name(cid, ally.championName);
+        const pos = POSITION_NAMES[norm_pos(ally.position)] || "";
+        const wr = Number(ally.winRate);
+        const wr_tone = Number.isFinite(wr) ? (wr >= 50 ? "is-strong" : "is-weak") : "is-even";
+        const games_copy = format_games(ally.games);
+        const combo_tags = read_tag_list(ally.comboTags).slice(0, 4);
+        cols.push(`<div class="tactics-synergy-col is-ally" data-tactics-ally-partner="${cid}"><div class="tactics-synergy-subhead"><span>我方核心搭档</span>${pos ? `<small>${escape_html(pos)}</small>` : ""}</div><div class="tactics-synergy-hero">${champion_icon(cid, name, "small")}<div class="tactics-synergy-hero-name"><strong>${escape_html(name)}</strong>${combo_tags.length ? `<div class="tactics-tag-row">${combo_tags.map((t) => `<span class="tactics-tag is-tag-ally">${escape_html(t)}</span>`).join("")}</div>` : ""}</div>${Number.isFinite(wr) && wr > 0 ? `<div class="tactics-synergy-metric"><strong class="${wr_tone}">${escape_html(format_pct(wr))}</strong><small>协同${games_copy ? ` · ${escape_html(games_copy)}` : ""}</small></div>` : ""}</div></div>`);
+      }
+
+      if (threat) {
+        const cid = Number(threat.championId);
+        const name = champion_name(cid, threat.championName);
+        const pos = POSITION_NAMES[norm_pos(threat.position)] || "";
+        const threat_tags = read_tag_list(threat.threatTags).slice(0, 4);
+        const response_tips = read_tag_list(threat.responseTips).slice(0, 4);
+        cols.push(`<div class="tactics-synergy-col is-threat" data-tactics-enemy-threat="${cid}"><div class="tactics-synergy-subhead"><span>敌方威胁与防抓</span>${pos ? `<small>${escape_html(pos)}</small>` : ""}</div><div class="tactics-synergy-hero">${champion_icon(cid, name, "small")}<div class="tactics-synergy-hero-name"><strong>${escape_html(name)}</strong>${threat_tags.length ? `<div class="tactics-tag-row">${threat_tags.map((t) => `<span class="tactics-tag is-tag-dive">${escape_html(t)}</span>`).join("")}</div>` : ""}</div></div>${response_tips.length ? `<div class="tactics-response-tips">${response_tips.map((tip) => `<span class="tactics-tip-chip">${escape_html(tip)}</span>`).join("")}</div>` : ""}</div>`);
+      }
+
+      const grid_cls = cols.length === 1 ? "tactics-synergy-grid is-single" : "tactics-synergy-grid";
+      return `<section class="recommendation-section tactics-section tactics-synergy-section" data-tactics-section="synergy"><header><h3>联动协同与防抓重点</h3></header><div class="tactics-section-body ${grid_cls}">${cols.join("")}</div></section>`;
     }
 
     function normalize_patch_entry(entry, fallback_role) {
@@ -799,12 +1105,9 @@
       return null;
     }
 
-    // 模块 4：对位敌人技能冷却窗口 & 26.24 版本改动提醒。
-    function render_intel_card(tactics) {
+    // 底部折叠版本改动提醒（双方均未命中版本改动时完全隐藏）。
+    function render_patch_details(tactics) {
       if (!tactics) return "";
-      const abilities = (Array.isArray(tactics.enemyAbilities) ? tactics.enemyAbilities : [])
-        .filter((ab) => ab && (ab.slot || ab.name))
-        .slice(0, 4);
       const pc = tactics.patchChanges || null;
       let self_patch = null;
       let enemy_patch = null;
@@ -821,39 +1124,20 @@
         self_patch = normalize_patch_entry(pc.self, "我方英雄");
         enemy_patch = normalize_patch_entry(pc.enemy, "对位敌方");
       }
-      if (!abilities.length && !self_patch && !enemy_patch) return "";
-
-      const host = get_host();
-      const abilities_html = abilities.length
-        ? `<div class="tactics-abilities-block"><header class="tactics-card-head"><h3>敌方技能冷却窗口</h3></header><div class="tactics-abilities-grid">${abilities.map((ab) => {
-            const slot = String(ab.slot || "").toUpperCase();
-            const name = String(ab.name || `${slot} 技能`);
-            const cd_text = format_cooldowns(ab.cooldowns);
-            const icon = ab.iconPath && typeof host.assetIcon === "function"
-              ? host.assetIcon(ab.iconPath, name, "small", false)
-              : `<span class="tactics-skill-slot">${escape_html(slot)}</span>`;
-            return `<article class="tactics-ability-item" data-ability-slot="${escape_html(slot)}">${icon}<div class="tactics-ability-copy"><div class="tactics-ability-head"><b>${escape_html(slot)}</b><span>${escape_html(name)}</span></div><small class="tactics-ability-cd">${escape_html(cd_text)}</small></div></article>`;
-          }).join("")}</div></div>`
-        : "";
-
-      let patch_html = "";
       const hits = [self_patch, enemy_patch].filter(Boolean);
-      if (hits.length) {
-        const version = patch_version;
-        const hit_names = hits.map((h) => h.title).join(" / ");
-        const trend_label = (t) => (t === "buff" ? "加强" : t === "nerf" ? "削弱" : t === "adjust" || t === "adjusted" ? "调整" : "");
-        const body_html = hits.map((h) => {
-          const tl = trend_label(h.trend);
-          const tone = h.trend === "buff" ? "is-strong" : h.trend === "nerf" ? "is-weak" : "is-even";
-          return `<div class="tactics-patch-hero"><div class="tactics-patch-hero-head"><strong>${escape_html(h.title)}</strong>${tl ? `<span class="tactics-adv-badge ${tone}">${escape_html(tl)}</span>` : ""}</div><ul>${h.lines.slice(0, 6).map((line) => `<li>${escape_html(line)}</li>`).join("")}</ul></div>`;
-        }).join("");
-        patch_html = `<details class="tactics-patch-details" data-tactics-patch><summary>${escape_html(version)} 版本改动提醒 · ${escape_html(hit_names)}</summary><div class="tactics-patch-body">${body_html}</div></details>`;
-      }
+      if (!hits.length) return "";
 
-      return `<section class="tactics-card tactics-intel-card" data-tactics-section="intel">${abilities_html}${patch_html}</section>`;
+      const hit_names = hits.map((h) => h.title).join(" / ");
+      const trend_label = (t) => (t === "buff" ? "加强" : t === "nerf" ? "削弱" : t === "adjust" || t === "adjusted" ? "调整" : "");
+      const body_html = hits.map((h) => {
+        const tl = trend_label(h.trend);
+        const tone = h.trend === "buff" ? "is-strong" : h.trend === "nerf" ? "is-weak" : "is-even";
+        return `<div class="tactics-patch-hero"><div class="tactics-patch-hero-head"><strong>${escape_html(h.title)}</strong>${tl ? `<span class="tactics-adv-badge ${tone}">${escape_html(tl)}</span>` : ""}</div><ul>${h.lines.slice(0, 6).map((line) => `<li>${escape_html(line)}</li>`).join("")}</ul></div>`;
+      }).join("");
+      return `<details class="tactics-patch-details" data-tactics-patch><summary>${escape_html(patch_version)} 版本改动提醒 · ${escape_html(hit_names)}</summary><div class="tactics-patch-body">${body_html}</div></details>`;
     }
 
-    // 渲染完整「对位与战术」面板顶部四大模块（位于队伍战绩列表上方）。
+    // 渲染完整独立「战术」页签。
     function render(data) {
       if (!is_rift_mode(data)) return "";
       const state = get_host().state;
@@ -865,23 +1149,35 @@
       const coach = draft_params ? state.draftCoachCache?.get?.(draft_params.signature) || null : null;
       const tactics = tactics_params ? state.tacticsCache?.get?.(tactics_params.signature) || null : null;
 
-      // 在选人未锁定时按防乱点签名确保已拉取反制推荐；查看页签时按需拉取 1v1 对位战术。
-      if (draft_params && !coach && ((!locked && draft_params.enemy_locked.length > 0) || state.recommendationTab === "insight")) {
+      // 在选人未锁定时按防乱点签名确保已拉取反制推荐；查看「战术」页签时按需拉取 1v1 对位战术。
+      if (draft_params && !coach && ((!locked && draft_params.enemy_locked.length > 0) || state.recommendationTab === "tactics")) {
         void ensure_draft_coach(data);
       }
-      if (tactics_params && !tactics && state.recommendationTab === "insight") {
+      if (tactics_params && !tactics && state.recommendationTab === "tactics") {
         void ensure_tactics(data);
       }
 
       const team_analysis = tactics?.teamAnalysis || coach?.teamAnalysis || null;
       const sections = [
-        render_comp_card(team_analysis),
-        render_draft_card(data, coach, locked),
-        render_matchup_card(data, tactics_params, tactics),
-        render_intel_card(tactics),
+        render_comp_section(team_analysis),
+        render_draft_section(data, coach, locked),
+        render_matchup_overview_section(tactics_params, tactics),
+        render_runes_and_skills_section(data, tactics_params, tactics),
+        render_items_section(tactics),
+        render_abilities_section(tactics),
+        render_synergy_and_threat_section(tactics),
+        render_patch_details(tactics),
       ].filter(Boolean);
 
-      if (!sections.length) return "";
+      if (!sections.length) {
+        const loading = Boolean(
+          (draft_params && state.draftCoachFlights?.has?.(draft_params.signature))
+          || (tactics_params && state.tacticsFlights?.has?.(tactics_params.signature)),
+        );
+        const title = loading ? "正在读取本局战术分析" : "等待双方选定英雄";
+        const copy = loading ? "正在汇总双方阵容、反制选人与对位针对方案。" : "双方选定英雄后，这里会展示阵容分析、反制选人与对位战术方案。";
+        return `<div class="recommendation-empty is-panel" data-tactics-empty><span aria-hidden="true">⬡</span><strong>${escape_html(title)}</strong><p>${escape_html(copy)}</p></div>`;
+      }
       return `<div class="live-tactics-board" data-live-tactics-board>${sections.join("")}</div>`;
     }
 
