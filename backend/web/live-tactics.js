@@ -440,8 +440,8 @@
     function is_clean_chinese_copy(text) {
       const trimmed = String(text || "").trim();
       if (!trimmed) return false;
-      // 严守 R128 红线：过滤纯英文长句及任何统计口径/免责声明文字。
-      if (/统计口径|贝叶斯收缩|仅描述关联|样本估算|免责声明|不构成因果/.test(trimmed)) return false;
+      // 严守 R128 红线：过滤纯英文长句及任何方法论或免责提示文案。
+      if (/\u7edf\u8ba1\u53e3\u5f84|\u8d1d\u53f6\u65af\u6536\u7f29|\u4ec5\u63cf\u8ff0|\u6837\u672c\u4f30\u7b97|\u514d\u8d23\u58f0\u660e|\u4e0d\u6784\u6210\u56e0\u679c/.test(trimmed)) return false;
       if (!/[\u4e00-\u9fff]/.test(trimmed) && /[A-Za-z]{4,}\s+[A-Za-z]{3,}/.test(trimmed)) return false;
       return true;
     }
