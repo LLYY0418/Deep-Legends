@@ -64,7 +64,6 @@ window.deepLegendsFloatingLayers=createFloatingLayerLifecycle();
 
   const STATUS_INTERVAL = 60 * 60 * 1000;
   const CLIENT_INSTALLATION_TTL = 30_000;
-  // Image watchdog releases tasks that never produce load/error within the configured budget.
   const CARD_IMAGE_STALL_MS = 45_000;
   const CARD_IMAGE_STALL_REPORT_INTERVAL_MS = 10_000;
 	const LIVE_UPDATE_STATE_SLICES = Object.freeze({
@@ -181,7 +180,6 @@ window.deepLegendsFloatingLayers=createFloatingLayerLifecycle();
     settingsPage: "appearance",
   };
 
-  // Late-loaded consumers bootstrap from the committed state, without a new pull.
   function readCommittedClientStatus() {
     return state.status || state.clientView ? {...state.status, clientView:state.clientView} : null;
   }
@@ -362,7 +360,6 @@ window.deepLegendsFloatingLayers=createFloatingLayerLifecycle();
 		const pageScrollTop = pageScrollRoot?.scrollTop;
 		const pageScrollLeft = pageScrollRoot?.scrollLeft;
 		if (selected) {
-			// Large lists such as the champion picker should open at the current value.
 			optionsRoot.scrollTop = Math.max(0, selected.offsetTop - optionsRoot.offsetTop - (optionsRoot.clientHeight - selected.offsetHeight) / 2);
 			selected.scrollIntoView?.({ block: "nearest" });
 		}
@@ -505,10 +502,6 @@ window.deepLegendsFloatingLayers=createFloatingLayerLifecycle();
       state.status = nextStatus;
       state.statusFailures = 0;
       window.deepLegendsStatusRecovery?.(false);
-	  // A changed lastAttempt means the accepted scan started; it is not proof that
-	  // the scan finished. Keep the gate until a clean snapshot arrives or the
-	  // bounded recovery timeout expires, otherwise every status event can enqueue
-	  // the same collection rescan again.
 	  if (!state.status.connected || (!state.status.syncing && ((state.status.snapshotReady && !state.status.collectionDirty) || Date.now() - state.collectionRequestAt > 30000))) {
         state.collectionRescanInFlight = false;
         state.collectionEnsureInFlight = false;
@@ -531,7 +524,6 @@ window.deepLegendsFloatingLayers=createFloatingLayerLifecycle();
         if (!state.status.snapshotReady) void ensureCollection();
         else triggerCollectionRescanIfDirty();
       }
-      // Scan start/dirty/status messages do not change the collection payload.
       const snapshotChanged = !previous || previous.lastSync !== state.status.lastSync || previous.collectionAccount !== state.status.collectionAccount || previous.poolId !== state.status.poolId || previous.connected !== state.status.connected || previous.clientRegion !== state.status.clientRegion || previous.serverId !== state.status.serverId || previous.snapshotReady !== state.status.snapshotReady || previous.snapshotFallback !== state.status.snapshotFallback;
       if (loadItems || snapshotChanged) {
         state.skinsCache?.clear();
@@ -558,8 +550,6 @@ window.deepLegendsFloatingLayers=createFloatingLayerLifecycle();
     const types = ["Error", "TypeError", "ReferenceError", "RangeError", "SyntaxError", "URIError", "EvalError", "AggregateError"];
     const functions = ["refreshStatus", "renderStatus", "renderLaunchpad", "acceptClientView", "renderClientConnection", "updateReadingOverlay", "renderNotice", "updateWorkspaceAvailability", "renderUpdateStatus", "loadClientInstallations", "loadSkins", "loadAccount", "loadPools"];
     const errorType = types.includes(error?.name) ? error.name : "Error";
-    // Only fixed function names may leave this process, never the stack,
-    // message, file location or arbitrary error name.
     const frames = String(error?.stack || "").matchAll(/\bat (?:[A-Za-z0-9_]+\.)?([A-Za-z0-9_]+)\b/g);
     let functionName = functions.includes(fallbackFunction) ? fallbackFunction : "other";
     for (const frame of frames) if (functions.includes(frame[1])) { functionName = frame[1]; break; }
@@ -600,7 +590,6 @@ window.deepLegendsFloatingLayers=createFloatingLayerLifecycle();
     return `已重试 ${count} 次，耗时 ${duration}，${data?.snapshotRetryExhausted ? "将每 60 秒继续尝试" : "稍后自动重试"}`;
   }
 
-  // Client discovery never blocks the application. Authorization owns inert.
   function updateReadingOverlay() {
     el.startupLoading.hidden = true;
   }
@@ -756,7 +745,6 @@ window.deepLegendsFloatingLayers=createFloatingLayerLifecycle();
       renderItems();
       return;
     }
-    // Keep mounted cards for identical refreshes; redraw connection placeholders.
     const keepVisible = collectionIsRendered(collectionRenderSignature());
     state.loading = !keepVisible;
     if (state.loading) renderItems();
@@ -777,8 +765,6 @@ window.deepLegendsFloatingLayers=createFloatingLayerLifecycle();
       shouldRender ||= !unchanged;
     } catch (error) {
       if (generation !== state.skinLoadGeneration || collectionAccount!==[state.status?.clientRegion,state.status?.serverId,state.status?.collectionAccount].join("|") || error.name === "RequestCancelled" || state.destroyed) return;
-      // 保留已经渲染的实时/历史列表，避免一次瞬时请求失败把可用内容清空。
-      // 只有没有任何旧内容时才进入空态错误页。
       const hadItems = state.items.length > 0;
       if (!hadItems) {
         state.items = [];
@@ -861,8 +847,6 @@ window.deepLegendsFloatingLayers=createFloatingLayerLifecycle();
     reportClientView(view,'applied','new-generation');
     const previous = state.clientView;
     state.clientView = view;
-    // Legacy business consumers receive the same committed presentation state;
-    // this notification never fetches status or decides tab visibility itself.
     if (state.status) state.status = {...state.status, clientView:view, connected:view.state === "ready", identityReady:view.state === "ready", sgpReady:view.sgpReady, clientRegion:view.region || "", serverId:view.serverId || "", summoner:view.summoner || {}};
     if (view.state !== "ready") clearDisconnectedClientState();
     if (state.status) {
@@ -907,7 +891,6 @@ window.deepLegendsFloatingLayers=createFloatingLayerLifecycle();
     el.connection.dataset.tooltipSize = "compact";
   }
 
-  // Disconnected collections and pools show their connection card.
   const workspaceControls = {
     collectionToolbar: document.querySelector(".collection-toolbar"),
     listRow: document.querySelector(".list-row"),
@@ -924,7 +907,6 @@ window.deepLegendsFloatingLayers=createFloatingLayerLifecycle();
     for (const element of Object.values(workspaceControls)) if (element) element.hidden = waiting;
     if (el.poolListMeta) el.poolListMeta.hidden = waiting;
     if (waiting) {
-      // 断开时收起清单上传 / 本地历史，只保留奖池目录里的提示卡。
       const catalogTab = el.poolPageTabs.find((tab) => tab.dataset.poolPage === "catalog");
       if (catalogTab && !catalogTab.classList.contains("is-active")) catalogTab.click();
     }
@@ -1005,7 +987,6 @@ window.deepLegendsFloatingLayers=createFloatingLayerLifecycle();
   }
 
   function renderLaunchpad(view = state.clientView) {
-    // Only the current-summoner tab shows the launchpad.
     const selfReady = view?.state === "ready";
     if (selfReady) {
       state.clientLaunchInFlight = "";
@@ -1228,7 +1209,6 @@ window.deepLegendsFloatingLayers=createFloatingLayerLifecycle();
     return chronological || localeCompare(left.name, right.name) || Number(left.id) - Number(right.id);
   }
 
-  // Build summary text and themed numbers with DOM nodes.
   function renderListMeta(...segments) {
     const nodes = [];
     const push = (segment) => {
@@ -1551,7 +1531,6 @@ window.deepLegendsFloatingLayers=createFloatingLayerLifecycle();
       const started = performance.now();
       let completed = 0, cards = 0;
       const first = index === 0 && firstCards > 0;
-      // Count cards, not group headings or empty stack containers.
       while (index < tasks.length && (first ? cards < firstCards : completed < 1 || performance.now() - started < 7)) {
         cards += Number(tasks[index++]()) || 0;
         completed += 1;
@@ -1739,7 +1718,6 @@ window.deepLegendsFloatingLayers=createFloatingLayerLifecycle();
   function openChromaDetails(chroma, candidates = null, options = {}) {
     const generation = ++state.detailGeneration;
     clearTimeout(state.detailMediaTimer);
-    // Opening the dialog must release all card hover-video connections.
     stopHoverVideo();
     state.selectedSkin = chroma;
     state.detailKind = "chroma";
@@ -1853,14 +1831,11 @@ window.deepLegendsFloatingLayers=createFloatingLayerLifecycle();
     return sources;
   }
   function skinVideoPath(skin) { return skin.collectionVideoPath || skin.splashVideoPath || skin.cardHoverVideoPath; }
-  // Hover video is independent from the image queue and must stop on navigation or hidden state.
   function stopHoverVideo() {
     const current = state.hoverVideo;
     if (!current) return;
     state.hoverVideo = null;
-    // Remove src and load to release the connection; pause alone retains it.
     resetVideo(current.video);
-    // Restore the current image state, never the snapshot from before video playback.
     const loaded = current.image.classList.contains("is-loaded");
     current.image.hidden = false;
     current.fallback.hidden = loaded;
@@ -1907,7 +1882,6 @@ window.deepLegendsFloatingLayers=createFloatingLayerLifecycle();
     clearTimeout(timer);
     state.cardImageWatchdogs.delete(image);
   }
-  // Bound watchdog diagnostics to one sample per ten seconds; never include item identity.
   function reportCardImageStall(sourceIndex, url) {
     const now = Date.now();
     if (now - state.lastCardImageStallReportAt < CARD_IMAGE_STALL_REPORT_INTERVAL_MS) return;
@@ -1916,7 +1890,6 @@ window.deepLegendsFloatingLayers=createFloatingLayerLifecycle();
       activeCardImages: state.activeCardImages,
       queued: state.cardImageQueue.length,
       sourceIndex,
-      // Unknown sources remain absent instead of guessing LCU.
       imageSource: window.deepLegendsImageSourceLabel?.(url),
     });
   }
@@ -1941,12 +1914,9 @@ window.deepLegendsFloatingLayers=createFloatingLayerLifecycle();
       const sourceIndex = index;
       const source = sources[index++];
       image.setAttribute("data-queued-src", source);
-      // Once every queue candidate is exhausted, remove src and release its observer slot.
       if (typeof setTimeout !== "function") return;
       const timer = setTimeout(() => {
         state.cardImageWatchdogs.delete(image);
-        // 只有卡片任务才上报：loadImageSources 也被皮肤/炫彩详情弹窗复用，弹窗图
-        // 不占第一层名额，把它报成 card_image_stalled 会污染「名额是否泄漏」这个判据。
         if (state.cardImageJobs.has(image)) reportCardImageStall(sourceIndex, source);
         next();
       }, CARD_IMAGE_STALL_MS);
@@ -1958,7 +1928,6 @@ window.deepLegendsFloatingLayers=createFloatingLayerLifecycle();
       clearCardImageWatchdog(image);
       image.classList.add("is-loaded"); fallback.hidden = true; complete();
     };
-    // Late errors cannot advance a source already advanced by the watchdog.
     image.onerror = () => {
       if (completed) return;
       if (index > 0 && sources[index - 1] !== image.getAttribute("data-queued-src")) return;
@@ -1987,12 +1956,10 @@ window.deepLegendsFloatingLayers=createFloatingLayerLifecycle();
         if (job?.observer && job.observer !== observer) continue;
         if (entry.isIntersecting) {
           if (job && !job.cancelled) enqueueCardImageJob(job);
-          // Observe queued images until admission.
           const current = state.cardImageJobs.get(entry.target);
           if (!current || current.active || current.done || current.cancelled) observer.unobserve(entry.target);
           continue;
         }
-        // 已排队但未拿到名额的卡片离开预取范围时撤回，避免挤占当前屏幕的队列。
         if (!job || job.cancelled || job.done || job.active) continue;
         if (!withdrawCardImageJob(job)) continue;
         observer.observe(entry.target);
@@ -2167,7 +2134,6 @@ window.deepLegendsFloatingLayers=createFloatingLayerLifecycle();
       state.activeCardImages += 1;
       if (job.remote) state.activePrestigeCardImages += 1;
       job.image.dataset.cardImage = "loading";
-      // Admitted images load eagerly.
       job.image.loading = "eager";
       loadImageSources(job.image, job.fallback, job.sources, () => finishCardImageJob(job));
     }
@@ -2210,7 +2176,6 @@ window.deepLegendsFloatingLayers=createFloatingLayerLifecycle();
 
   function resetDialogImage(message) {
     loadDialogBackdrop("");
-    // Cancel the previous artwork watchdog before rebuilding its image.
     clearCardImageWatchdog(el.skinDialogImage);
     el.skinDialogImage.onload = null;
     el.skinDialogImage.onerror = null;
@@ -2225,7 +2190,6 @@ window.deepLegendsFloatingLayers=createFloatingLayerLifecycle();
   async function openSkinDetails(skin, candidates = null) {
     const generation = ++state.detailGeneration;
     clearTimeout(state.detailMediaTimer);
-    // Dialogs interrupt hover ownership.
     stopHoverVideo();
     state.selectedSkin = skin;
     state.detailKind = "skin";
@@ -2753,7 +2717,6 @@ window.deepLegendsFloatingLayers=createFloatingLayerLifecycle();
     });
   }
 
-  // Restore scroll repeatedly while async content grows, within the bounded restore budget.
   function restoreSectionScroll(name) {
     if (name === "overview") return; // player workspace owns its scroll
     const sectionScrollRestoreBudget = 2000;
@@ -2778,7 +2741,6 @@ window.deepLegendsFloatingLayers=createFloatingLayerLifecycle();
     for (const type of events) window.addEventListener(type, stop, { once: true, passive: true });
     if ("ResizeObserver" in window) {
       observer = new ResizeObserver(apply);
-      // Observe content, not the fixed-height viewport, to see skeleton growth.
       for (const child of el.appScroll.children) observer.observe(child);
     }
     timer = setTimeout(stop, sectionScrollRestoreBudget);
@@ -2815,7 +2777,6 @@ window.deepLegendsFloatingLayers=createFloatingLayerLifecycle();
       state.renderGeneration += 1;
       state.poolRenderGeneration += 1;
       cancelDeferredImages(el.grid);
-      // Cancel hidden pool images with collection requests.
       cancelDeferredImages(el.poolSkinGrid);
       stopHoverVideo();
     }
@@ -2843,8 +2804,6 @@ window.deepLegendsFloatingLayers=createFloatingLayerLifecycle();
       if (previousSection !== name) restoreSectionScroll(name);
       window.dispatchEvent(new CustomEvent("deep-legends:section", { detail: { name } }));
     };
-    // Snapshotting a large collection/match DOM delays the navigation callback
-    // itself. Switch panels synchronously; never photograph the outgoing page.
     applyPanels();
     void window.deepLegendsSections?.activate(name);
     if (name === "favorites") {
@@ -2863,8 +2822,8 @@ window.deepLegendsFloatingLayers=createFloatingLayerLifecycle();
     if (state.status) renderLaunchpad();
   }
 
-  // 游戏中心
-  const gc_toggle = (back) => activateSection(state.section === "game-center" ? state.gc_prev || "overview" : back ? "" : "game-center");
+  // 游戏中心：仅处于游戏中心页时允许返回，非游戏中心页忽略 back 事件避免隐藏全部面板
+  const gc_toggle = (back) => (state.section === "game-center" ? activateSection(state.gc_prev || "overview") : (!back && activateSection("game-center")));
   window.addEventListener("deep-legends:navigate", (event) => {
     if (event.detail?.action === "back-from-game-center") return gc_toggle(1);
     const name = event.detail?.section;
@@ -2875,7 +2834,6 @@ window.deepLegendsFloatingLayers=createFloatingLayerLifecycle();
 	}
   });
 
-  // Links from collection must work before the tools module has ever loaded.
   document.addEventListener("click", (event) => {
     const link = event.target.closest("[data-navigate-suite]");
     if (link) window.dispatchEvent(new CustomEvent("deep-legends:navigate", { detail: { section: "suite", tab: link.dataset.navigateSuite || "watch" } }));
@@ -2932,7 +2890,6 @@ window.deepLegendsFloatingLayers=createFloatingLayerLifecycle();
     void api("/api/client-launch-overview-ready", { method: "POST" }, "launch-overview-ready").catch(() => {});
   });
 
-  // 离开收藏页后还原奖池子页的全部页签与筛选项（不触发数据加载）。
   function resetPoolControls() {
     state.poolView = "owned";
     state.poolQuery = "";
@@ -2963,7 +2920,6 @@ window.deepLegendsFloatingLayers=createFloatingLayerLifecycle();
       state.renderGeneration += 1;
       state.poolRenderGeneration += 1;
       cancelDeferredImages(el.grid);
-      // Cancel pool requests on collection subpage changes.
       cancelDeferredImages(el.poolSkinGrid);
       stopHoverVideo();
     }
@@ -3078,12 +3034,9 @@ window.deepLegendsFloatingLayers=createFloatingLayerLifecycle();
     return ["acquired", "rarity", "mastery", "skinCount", "chromaCount"].includes(sort);
   }
 
-  // 可选主题：除自动与浅色外都是深色系配色，颜色全部由 CSS 变量控制。
-  // 背景保持中性深色，主题色只体现在主色与选中态上。
   const THEME_OPTIONS = ["auto", "light", "dark", "azure", "emerald", "violet", "crimson", "aurora", "oled"];
   const THEME_BACKGROUNDS = { light: "#ffffff", dark: "#0B0E14", azure: "#0A0F16", emerald: "#0B0E12", violet: "#0C0D14", crimson: "#0E0C0D", aurora: "#0A0F12", oled: "#000000" };
 
-  // Auto zoom uses 1920×900, quantized to 1% within 1–2.
   const UI_SCALE_STEPS = [0.9, 1, 1.1, 1.25, 1.4, 1.5, 1.75, 2];
   const UI_SCALE_BASE_WIDTH = 1920;
   const UI_SCALE_BASE_HEIGHT = 900;
@@ -3129,7 +3082,6 @@ window.deepLegendsFloatingLayers=createFloatingLayerLifecycle();
   function scheduleUiScale() {
     clearTimeout(uiScaleResizeTimer);
     if (!preferredUiScale()) {
-      // Settle automatic zoom after resizing.
       uiScaleResizeTimer = setTimeout(() => { uiScaleResizeTimer = 0; applyUiScale(); }, 150);
       return;
     }
@@ -3157,8 +3109,6 @@ window.deepLegendsFloatingLayers=createFloatingLayerLifecycle();
     if (uiScaleReady) window.desktopScale?.set?.(select.value === "auto" ? "auto" : "fixed", select.value === "auto" ? undefined : Number(select.value));
   }
 
-  // 桌面外壳持久化的档位优先于 localStorage：后端端口每次启动都变，
-  // localStorage 跟着 origin 一起丢，只靠它会把用户锁定的固定档退回自动。
   function receiveUiScale(payload) {
     const select = el.settingUiScale;
     if (!select || !payload || !["auto", "fixed"].includes(payload.mode)) return;
@@ -3172,8 +3122,6 @@ window.deepLegendsFloatingLayers=createFloatingLayerLifecycle();
   }
 
   async function setupUiScaleSetting() {
-    // The desktop file owns migration in the shell. Direct browser previews
-    // have an independent origin preference and migrate that preference once.
     if (!window.desktopScale && preference("ui-scale-default-auto", "") !== "1") {
       savePreference("ui-scale", "auto");
       savePreference("ui-scale-default-auto", "1");
@@ -3203,7 +3151,6 @@ window.deepLegendsFloatingLayers=createFloatingLayerLifecycle();
     document.documentElement.dataset.theme = effectiveTheme;
     try { localStorage.setItem("deep-legends-appearance-v1", JSON.stringify({theme:effectiveTheme,density})); } catch (_) {}
     document.querySelector('meta[name="theme-color"]')?.setAttribute("content", THEME_BACKGROUNDS[effectiveTheme] || "#0B0E14");
-    // 桌面外壳只区分明暗两种标题栏。
     window.desktopTheme?.setTheme?.(effectiveTheme === "light" ? "light" : "dark");
     clearTimeout(state.themeTimer);
     if (theme === "auto") {
@@ -3377,7 +3324,6 @@ window.deepLegendsFloatingLayers=createFloatingLayerLifecycle();
       window.deepLegendsStatusRecovery?.(false);
       showFatal("本地数据服务已退出，自动重试无法恢复。请重启软件；收藏与设置不会丢失。", true);
     };
-    // Subscribe before reading the snapshot, covering exit during page startup.
     const unsubscribe = bridge.onStateChanged?.(receive);
     Promise.resolve().then(() => bridge.getState?.()).then(receive).catch(() => {});
     const dispose = () => {
@@ -3390,7 +3336,6 @@ window.deepLegendsFloatingLayers=createFloatingLayerLifecycle();
     window.addEventListener("beforeunload", dispose, { once: true });
   }
 
-  // Full-page failure is driven by confirmed shell process exit, not poll counts.
   function showFatal(message, backendExited = false) {
     el.connection.className = "connection is-error";
     el.connection.lastElementChild.textContent = "本地助手无响应";
@@ -3501,7 +3446,6 @@ window.deepLegendsFloatingLayers=createFloatingLayerLifecycle();
     };
     return [...new Set([fixed[token], item.tilePath, item.asset, item.splashPath].filter(Boolean))];
   }
-  // Normalize loot artwork by visible-pixel bounds, using blue essence as the reference.
   const LOOT_ICON_BOX = 70;
   const LOOT_ICON_TARGET = 60;
   const LOOT_ICON_MAX_SIDE = 78;
@@ -3519,7 +3463,6 @@ window.deepLegendsFloatingLayers=createFloatingLayerLifecycle();
     }
     if (maxX < 0) return null;
     const width = maxX - minX + 1, height = maxY - minY + 1;
-    // 外框铺满整张图说明图片自带不透明底，量不出主体，保持原样。
     if (width >= size - 1 && height >= size - 1) return null;
     const byMean = LOOT_ICON_TARGET / (Math.sqrt(width * height) / size * LOOT_ICON_BOX);
     const byMaxSide = LOOT_ICON_MAX_SIDE / (Math.max(width, height) / size * LOOT_ICON_BOX);
@@ -3604,7 +3547,6 @@ window.deepLegendsFloatingLayers=createFloatingLayerLifecycle();
     const content = el.accountContent;
     const reward = content.querySelector(".account-section:not(.loot-category)");
     const tasks = [];
-    // Walk backwards so a category added later goes in front of its successor.
     let next = content.querySelector("[data-account-empty]") || reward;
     for (const [category, group] of [...groups].reverse()) {
       const slug = lootCategorySlug(category);
@@ -3727,7 +3669,6 @@ window.deepLegendsFloatingLayers=createFloatingLayerLifecycle();
   function formatNumber(value) { const number = Number(value); return Number.isFinite(number) ? integerFormatter.format(number) : "—"; }
   function formatFileSize(value) { const bytes = Math.max(0, Number(value) || 0); if (bytes < 1024) return `${formatNumber(bytes)} B`; if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(bytes < 10 * 1024 ? 1 : 0)} KiB`; return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`; }
   function formatDateTime(value) { const date = new Date(value); return Number.isNaN(date.valueOf()) ? "时间未知" : new Intl.DateTimeFormat("zh-CN", { year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit" }).format(date); }
-  // Timestamped diagnostic names prevent file collisions.
   function diagnosticExportFilename() {
     const date = new Date();
     const pad = (value) => String(value).padStart(2, "0");
@@ -3741,7 +3682,6 @@ window.deepLegendsFloatingLayers=createFloatingLayerLifecycle();
     for (const controller of state.controllers.values()) controller.abort();
     state.controllers.clear();
     updateReadingOverlay();
-    // Manual reads preserve the live channel; genuine reconnects still resync.
     clearTimeout(state.statusTimer);
     clearTimeout(state.liveUpdateTimer);
     state.liveUpdateSlices.clear();
@@ -3821,8 +3761,6 @@ window.deepLegendsFloatingLayers=createFloatingLayerLifecycle();
     el.playerSearchName.value = parts.name;
     if (parts.tag || input === el.playerSearchTag) el.playerSearchTag.value = parts.tag;
     el.playerSearchTag.focus();
-    // 粘贴完整 Riot ID 后保留编号输入框的焦点，但不要选中内容；
-    // 选中态会让用户继续输入时意外覆盖刚粘贴的编号。
     const caret = el.playerSearchTag.value.length;
     el.playerSearchTag.setSelectionRange?.(caret, caret);
     return true;
@@ -3842,7 +3780,6 @@ window.deepLegendsFloatingLayers=createFloatingLayerLifecycle();
     const gameName = el.playerSearchName.value.trim();
     const tagLine = el.playerSearchTag.value.replace(/#/g, "").trim();
     if (!gameName) { showToast("请填写玩家名称"); el.playerSearchName.focus(); return; }
-    // 韩服允许只填名称：后端会用 OP.GG 自动补全出当前编号再查询。
     if (!tagLine && !region) { showToast("请填写 # 后的编号，例如 12345"); el.playerSearchTag.focus(); return; }
     if (!region && state.status?.connected && state.status?.clientRegion !== "TENCENT") { showToast("当前客户端服务器未提供国服查询"); return; }
     if (!region && !serverId && !state.status?.connected) {
@@ -3860,7 +3797,6 @@ window.deepLegendsFloatingLayers=createFloatingLayerLifecycle();
       return;
     }
     window.dispatchEvent(new CustomEvent("deep-legends:open-player", { detail: { gameName, tagLine, region, serverId, source: "search" } }));
-    // Clear only the submitted query, synchronously; a later response must not erase new input.
     el.playerSearchName.value = "";
     el.playerSearchTag.value = "";
     updateSearchClear();
@@ -4140,7 +4076,6 @@ window.deepLegendsFloatingLayers=createFloatingLayerLifecycle();
     updateSearchClear();
     el.playerSearchName.focus();
   });
-  // 粘贴时直接覆盖旧内容：无论输入框里是否还留着上一次查询的名称。
   el.playerSearchName.addEventListener("paste", (event) => {
     const text = (event.clipboardData || window.clipboardData)?.getData("text");
     if (!text) return;
@@ -4343,9 +4278,7 @@ window.deepLegendsFloatingLayers=createFloatingLayerLifecycle();
   async function closeSkinDialog() {
     ++state.detailGeneration;
     clearTimeout(state.detailMediaTimer);
-    // Closing dialogs must clear their image watchdogs.
     clearCardImageWatchdog(el.skinDialogImage);
-    // Hidden dialogs remain connected; release exhausted image tasks explicitly.
     el.skinDialogImage.onload = null;
     el.skinDialogImage.onerror = null;
     el.skinDialogImage.removeAttribute("data-queued-src");
@@ -4516,6 +4449,7 @@ window.deepLegendsFloatingLayers=createFloatingLayerLifecycle();
           if(detail?.type==='mayhem-assist-changed'){window.deepLegendsMayhemAssist?.apply(detail.mayhemAssist);return;}
           if (detail?.type === "ladder-updated") { window.dispatchEvent(new CustomEvent("deep-legends:ladder-updated", { detail })); return; }
           if(detail?.type==='announcements-changed'){window.dispatchEvent(new CustomEvent('deep-legends:announcements-changed'));return;}
+          if(detail?.type==="overview:match-ready"){window.dispatchEvent(new CustomEvent("deep-legends:overview-match-ready",{detail:{gameId:Number(detail.gameId)||0}}));return;}
 		  const slices = LIVE_UPDATE_STATE_SLICES[detail?.type] || [];
 		  if (slices.includes("riot-relay-recovered")) window.dispatchEvent(new CustomEvent("deep-legends:riot-relay-recovered", {detail}));
           if (slices.includes("lp-recorded")) window.dispatchEvent(new CustomEvent("deep-legends:lp-recorded", {detail}));
@@ -4542,7 +4476,11 @@ window.deepLegendsFloatingLayers=createFloatingLayerLifecycle();
         window.dispatchEvent(new CustomEvent("deep-legends:post-game-reveal"));
         return;
       }
-      // 对局阶段事件只转发给对局模块（“对局”页签的新对局提示灯），不触发全量刷新。
+      // 赛后轻量探针检测到新对局入库时立即派发总览秒刷事件
+      if (event.data === "overview:match-ready" || (typeof event.data === "string" && event.data.startsWith("overview:match-ready:"))) {
+        window.dispatchEvent(new CustomEvent("deep-legends:overview-match-ready", { detail: { gameId: Number(event.data.slice(21)) || 0 } }));
+        return;
+      }
       if (typeof event.data === "string" && (event.data.startsWith("gameflow:") || event.data === "champselect:changed")) {
         const detail = gameplayEventDetail(event.data);
         if (!detail) return;
@@ -4554,7 +4492,6 @@ window.deepLegendsFloatingLayers=createFloatingLayerLifecycle();
         if (messages[event.data]) showToast(messages[event.data]);
         return;
       }
-      // 好友状态事件只转发给好友面板模块，不触发全量状态刷新。
 	  const slices = LIVE_UPDATE_STATE_SLICES[event.data] || [];
 	  if (slices.includes("friends")) {
         window.dispatchEvent(new CustomEvent("deep-legends:friends-updated"));
@@ -4562,8 +4499,6 @@ window.deepLegendsFloatingLayers=createFloatingLayerLifecycle();
       }
 	  if (!slices.length) return;
 	  if (slices.includes("account")) state.accountLoaded = false;
-      // 只在首次连接（快照尚未就绪）时展示全屏读取遮罩；客户端事件触发的
-      // 后台刷新静默进行，避免总览等页面每隔几秒被遮罩闪一下。
       if (event.data === "refresh-started" && state.status?.connected && !(state.status?.identityReady ?? state.status?.snapshotReady)) {
         updateReadingOverlay();
       }
@@ -4694,8 +4629,6 @@ window.deepLegendsFloatingLayers=createFloatingLayerLifecycle();
     if (el.updateDialog.open) renderUpdateDialog();
     try {
       const result = await api("/api/update/check", { method: "POST" }, "update-check", 30000);
-      // Check() starts asynchronously. SSE may finish before this HTTP response;
-      // never replace that newer result with a late 'checking' acknowledgement.
       if (result && updateUI.statusEventRevision === revision) renderUpdateStatus(result);
     } catch (error) {
       updateUI.checkPending = false;
@@ -4734,7 +4667,6 @@ window.deepLegendsFloatingLayers=createFloatingLayerLifecycle();
     el.updateDialogTitle.textContent = manual ? "发现新版本" : (current.state === "applying" || updateUI.startingInstaller) ? "正在启动升级程序…" : ready ? "准备就绪" : current.state === "verifying" ? "正在校验安装包" : busy ? "正在下载新版本" : failed ? "升级未完成" : "发现新版本";
     el.updateDialog.querySelector(".from").textContent = `当前 ${current.current || ""}`;
     el.updateDialog.querySelector(".to").textContent = current.latest || "";
-    // 仅当目标版本或更新内容变化时才重写节点，避免下载进度刷新重置滚动位置。
     if (updateUI.renderedNotesKey !== notesKey) {
       updateUI.renderedNotesKey = notesKey;
       el.updateNotes.innerHTML = notesHtml;
@@ -4801,8 +4733,6 @@ window.deepLegendsFloatingLayers=createFloatingLayerLifecycle();
         try {
           const phase = await api("/api/gameplay/phase", {}, "update-gameflow", 300);
           updateUI.phase = phase.phase;
-          // If a game started since opening the dialog, expose the warning
-          // before the user confirms again. The button remains enabled.
           if ((fromToast || !wasInGame) && ["InProgress", "ChampSelect"].includes(updateUI.phase)) { openUpdateDialog(); return; }
         } catch (_) {
           if ((fromToast || !wasInGame) && ["InProgress", "ChampSelect"].includes(updateUI.phase)) { openUpdateDialog(); return; }
@@ -5083,9 +5013,6 @@ window.deepLegendsFloatingLayers=createFloatingLayerLifecycle();
     document.addEventListener("scroll", () => { if (anchor && !frame) frame = requestAnimationFrame(position); }, { passive: true, capture: true });
   }
 
-  // 顶栏右侧为 Windows 桌面壳的系统窗口按钮（最小化/最大化/关闭）预留空间：
-  // 仅当窗口控件覆盖层真实存在时按其几何信息计算占位，浏览器与 macOS 壳
-  // 中保持 CSS 默认的 10px；全屏时覆盖层隐藏，占位自动归零。
   function setupTitlebarInset() {
     const overlay = navigator.windowControlsOverlay;
     if (!overlay) return;
@@ -5104,7 +5031,6 @@ window.deepLegendsFloatingLayers=createFloatingLayerLifecycle();
     update();
   }
 
-  // One-time theme migration preserves subsequent user choices.
   if (!preference("theme-migrated-dark-vault", "")) {
     savePreference("theme", "dark");
     savePreference("theme-migrated-dark-vault", "1");
@@ -5132,8 +5058,6 @@ window.deepLegendsFloatingLayers=createFloatingLayerLifecycle();
       state.controllers.clear();
       clearDisconnectedClientState(); state.status = null; state.items = [];
       state.skinDetailCache.clear(); state.artworkPrefetchCache.clear();
-      // Recreate the document to discard every page module's identity, caches
-      // and timers. This preserves user preferences and the Go authorization lock.
       window.location.reload();
     }
   });

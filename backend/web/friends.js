@@ -350,13 +350,26 @@
   }
 
   /* ---------- 对局时长每秒原位刷新，避免整列表重绘 ---------- */
+  function tick_suppressed() {
+    return Boolean(document.hidden || document.documentElement?.hasAttribute?.("data-in-game"));
+  }
   function updateDurations() {
     for (const node of el.list.querySelectorAll("[data-started]")) {
       node.textContent = formatDuration(Date.now() - Number(node.dataset.started));
     }
   }
-  function startTick() { stopTick(); state.tickTimer = setInterval(updateDurations, 1_000); }
+  // 后台或对局中暂停每秒刷新，恢复可见且离开对局后立即补刷并重启
+  function startTick() {
+    stopTick();
+    if (!state.open || state.destroyed || tick_suppressed()) return;
+    state.tickTimer = setInterval(updateDurations, 1_000);
+  }
   function stopTick() { clearInterval(state.tickTimer); state.tickTimer = 0; }
+  function sync_tick() {
+    if (state.destroyed) return;
+    if (!state.open || tick_suppressed()) { stopTick(); return; }
+    if (!state.tickTimer) { updateDurations(); startTick(); }
+  }
 
   /* ---------- 打开 / 收起 ---------- */
   function setOpen(open) {
@@ -467,9 +480,20 @@
     state.refreshTimer = setTimeout(() => { state.refreshTimer = 0; state.stale = true; if (state.open) render(); void loadFriends("event"); }, 300);
   });
 
+  // 监听窗口可见性、对局阶段与 :root[data-in-game] 属性变化，即时启停时长定时器
+  document.addEventListener("visibilitychange", sync_tick);
+  window.addEventListener("deep-legends:gameflow", sync_tick);
+  const in_game_observer = typeof MutationObserver === "function" && document.documentElement
+    ? new MutationObserver(sync_tick)
+    : null;
+  in_game_observer?.observe(document.documentElement, { attributes: true, attributeFilter: ["data-in-game"] });
+
   function disposeFriends() {
     state.destroyed = true;
     stopTick();
+    document.removeEventListener("visibilitychange", sync_tick);
+    window.removeEventListener("deep-legends:gameflow", sync_tick);
+    in_game_observer?.disconnect();
     state.requestGeneration = Number(state.requestGeneration || 0) + 1;
     state.controller?.abort();
     clearTimeout(state.refreshTimer);
