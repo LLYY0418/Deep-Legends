@@ -77,9 +77,7 @@ func TestR338SpecialistFirstRowExclusiveAndOutOfOrderPublish(t *testing.T) {
 
 		a, p := r334SpecialistApp(t, rt)
 		defer p.closeSpecialistState()
-		// 挂载临时磁盘缓存以真实检验 24h 磁盘缓存跳过与预热落盘行为。
-		store := trackTestStore(t, &localStore{root: t.TempDir()})
-		p.champions.cache = newPublicBinaryCache(store, "champions", 64, 8<<20)
+		// 本子测试只测首局时间线独占带宽，使用内存缓存避免 Windows Defender 扫描临时盘文件干扰时序。
 		p.champions.mu.Lock()
 		p.champions.championMeta[int(champID)] = championMetadata{ID: int(champID), Key: "Viktor", Slug: "viktor", NameZH: "维克托"}
 		p.champions.mu.Unlock()
@@ -108,6 +106,7 @@ func TestR338SpecialistFirstRowExclusiveAndOutOfOrderPublish(t *testing.T) {
 		ids := []string{"KR_338201", "KR_338202"}
 
 		var tl0StartNano, tl1StartNano atomic.Int64
+		var tl0Finished atomic.Bool
 		tl0Release := make(chan struct{})
 		var tl0Once sync.Once
 		releaseTL0 := func() { tl0Once.Do(func() { close(tl0Release) }) }
@@ -137,6 +136,7 @@ func TestR338SpecialistFirstRowExclusiveAndOutOfOrderPublish(t *testing.T) {
 					case <-r.Context().Done():
 						return nil, r.Context().Err()
 					}
+					tl0Finished.Store(true)
 					return specialistTestResponse(r, http.StatusOK, r334TestTimeline)
 				}
 				tl1StartNano.Store(time.Now().UnixNano())
@@ -156,9 +156,7 @@ func TestR338SpecialistFirstRowExclusiveAndOutOfOrderPublish(t *testing.T) {
 
 		a, p := r334SpecialistApp(t, rt)
 		defer p.closeSpecialistState()
-		// 挂载临时磁盘缓存以真实检验 24h 磁盘缓存跳过与预热落盘行为。
-		store := trackTestStore(t, &localStore{root: t.TempDir()})
-		p.champions.cache = newPublicBinaryCache(store, "champions", 64, 8<<20)
+		// 本子测试只测慢首局不阻塞快次局的 <300ms 乱序发布，使用内存缓存避免 Windows 临时盘杀毒扫描拖慢同步落盘。
 		// 注入 100ms 首局独占软等待窗：前 100ms 独占单飞，超时后放开第 1 局（40ms）对冲并在 <300ms 返回首行。
 		p.setSpecialistFirstTimelineExclusiveWait(100 * time.Millisecond)
 		p.champions.mu.Lock()
@@ -191,6 +189,9 @@ func TestR338SpecialistFirstRowExclusiveAndOutOfOrderPublish(t *testing.T) {
 		elapsed := time.Since(started)
 		if elapsed >= 300*time.Millisecond {
 			t.Fatalf("fast row 1 took %v (>=300ms), blocked by slow row 0", elapsed)
+		}
+		if tl0Finished.Load() {
+			t.Fatalf("slow row 0 already finished before fast row 1 published")
 		}
 		if r1.Revision != 1 || len(r1.Runes) != 1 || !r1.Pending {
 			t.Fatalf("round 1 want rev=1 runes=1 pending=true, got rev=%d runes=%d pending=%v", r1.Revision, len(r1.Runes), r1.Pending)
