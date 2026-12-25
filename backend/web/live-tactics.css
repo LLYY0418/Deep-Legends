@@ -1,0 +1,134 @@
+/* R338 P3/P4：峡谷「对位与战术」按需样式表。
+ * 严格复用 app.css 既有语义令牌、圆角、内边距与间距，不引入新 hex 颜色与内联 style。 */
+.live-tactics-board { display: grid; gap: 10px; margin-bottom: 12px; }
+.tactics-card { display: grid; gap: 10px; padding: 12px 14px; background: var(--surface); border: 1px solid var(--hex-line); border-radius: var(--radius-md); }
+.tactics-card-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.tactics-card-head h3 { margin: 0; color: var(--primary-strong); font-size: 13px; font-weight: 750; }
+.tactics-head-meta { color: var(--muted); font-size: 11px; }
+.tactics-empty-copy { margin: 0; color: var(--muted); font-size: 12px; }
+
+/* 模块 1：双方 5v5 阵容对抗横评与三色 SVG 伤害比例条 */
+.tactics-comp-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.tactics-comp-side { display: grid; gap: 6px; padding: 8px 10px; background: var(--surface-strong); border: 1px solid var(--line); border-radius: var(--radius-sm); }
+.tactics-comp-side.is-ally { box-shadow: inset 3px 0 0 var(--accent); }
+.tactics-comp-side.is-enemy { box-shadow: inset 3px 0 0 var(--danger); }
+.tactics-side-head strong { color: var(--ink); font-size: 12px; font-weight: 700; }
+.tactics-dmg-svg { display: block; width: 100%; height: 8px; overflow: hidden; background: var(--bg); border-radius: 4px; }
+.tactics-dmg-ad { fill: var(--yield-damage); }
+.tactics-dmg-ap { fill: var(--accent); }
+.tactics-dmg-true { fill: var(--ink); }
+.tactics-dmg-legend { display: flex; flex-wrap: wrap; gap: 10px; font-size: 11px; font-variant-numeric: tabular-nums; }
+.tactics-dmg-legend .is-ad { color: var(--yield-damage); }
+.tactics-dmg-legend .is-ap { color: var(--accent); }
+.tactics-dmg-legend .is-true { color: var(--muted); }
+.tactics-tag-row { display: flex; flex-wrap: wrap; gap: 5px; }
+.tactics-tag { display: inline-flex; align-items: center; padding: 2px 7px; color: var(--ink); background: var(--bg); border: 1px solid var(--line); border-radius: 5px; font-size: 10.5px; font-weight: 600; line-height: 1.3; white-space: nowrap; }
+.tactics-tips { display: flex; flex-wrap: wrap; gap: 6px; }
+.tactics-tip-chip { display: inline-flex; align-items: center; padding: 2px 7px; color: var(--primary-strong); background: var(--primary-soft); border: 1px solid var(--primary); border-radius: 5px; font-size: 11px; font-weight: 700; white-space: nowrap; }
+
+/* 模块 2：Top 5 反制选人推荐卡与锁定后折叠条 */
+.tactics-draft-card.is-collapsed { padding: 8px 12px; }
+.tactics-draft-collapse summary { color: var(--primary-strong); font-size: 12px; font-weight: 700; cursor: pointer; }
+.tactics-draft-collapse .tactics-draft-list { margin-top: 8px; }
+.tactics-draft-list { display: grid; gap: 6px; }
+.tactics-draft-row { display: grid; grid-template-columns: 20px 30px minmax(0, 1fr) auto; align-items: center; gap: 8px; padding: 6px 10px; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; }
+.tactics-draft-row .game-icon { width: 30px; height: 30px; flex: 0 0 30px; border-radius: 50%; }
+.tactics-draft-rank { color: var(--primary-strong); font-size: 12px; font-weight: 800; text-align: center; font-variant-numeric: tabular-nums; }
+.tactics-draft-copy { display: grid; min-width: 0; gap: 4px; }
+.tactics-draft-name { display: flex; align-items: baseline; gap: 6px; min-width: 0; }
+.tactics-draft-name strong { color: var(--ink); font-size: 12px; font-weight: 700; white-space: nowrap; }
+.tactics-pro-names { color: var(--muted); font-size: 10.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tactics-draft-metrics { display: grid; justify-items: end; gap: 2px; font-variant-numeric: tabular-nums; }
+.tactics-delta { font-size: 12px; font-weight: 800; }
+.tactics-delta.is-strong { color: var(--success); }
+.tactics-delta.is-weak { color: var(--danger); }
+.tactics-delta.is-even { color: var(--ink); }
+.tactics-draft-metrics small { color: var(--muted); font-size: 10.5px; white-space: nowrap; }
+
+/* 模块 3：1v1 对位深度战术、时长走势 SVG、差异符文与针对装 */
+.tactics-vs-title { display: flex; align-items: center; gap: 6px; }
+.tactics-vs-title .game-icon { width: 24px; height: 24px; flex: 0 0 24px; border-radius: 50%; }
+.tactics-vs-title strong { color: var(--ink); font-size: 13px; font-weight: 750; }
+.tactics-vs-sep { color: var(--muted); font-size: 11px; font-weight: 700; }
+.tactics-matchup-overview { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 10px; background: var(--surface-strong); border: 1px solid var(--line); border-radius: var(--radius-sm); }
+.tactics-overview-stats { display: grid; gap: 6px; }
+.tactics-wr-block { display: flex; align-items: baseline; gap: 8px; }
+.tactics-wr-block strong { font-size: 18px; font-weight: 800; font-variant-numeric: tabular-nums; }
+.tactics-wr-block strong.is-strong { color: var(--success); }
+.tactics-wr-block strong.is-weak { color: var(--danger); }
+.tactics-wr-block strong.is-even { color: var(--ink); }
+.tactics-wr-block span { color: var(--muted); font-size: 11px; }
+.tactics-adv-row { display: flex; flex-wrap: wrap; gap: 6px; }
+.tactics-adv-badge { display: inline-flex; align-items: center; padding: 2px 7px; border-radius: 5px; font-size: 10.5px; font-weight: 700; white-space: nowrap; }
+.tactics-adv-badge.is-strong { color: var(--success); background: var(--success-soft); border: 1px solid color-mix(in oklab, var(--success) 45%, var(--line)); }
+.tactics-adv-badge.is-weak { color: var(--danger); background: var(--danger-soft); border: 1px solid color-mix(in oklab, var(--danger) 45%, var(--line)); }
+.tactics-adv-badge.is-even { color: var(--ink); background: var(--bg); border: 1px solid var(--line); }
+.tactics-length-wrap { display: grid; gap: 4px; min-width: 190px; }
+.tactics-length-svg { display: block; width: 220px; height: 56px; overflow: visible; }
+.tactics-length-midline { stroke: var(--line); stroke-dasharray: 3 3; stroke-width: 1; }
+.tactics-length-bar.is-strong { fill: color-mix(in oklab, var(--success) 45%, transparent); }
+.tactics-length-bar.is-weak { fill: color-mix(in oklab, var(--danger) 45%, transparent); }
+.tactics-length-line { stroke: var(--primary-strong); stroke-width: 1.5; }
+.tactics-length-dot { fill: var(--primary); }
+.tactics-length-labels { display: flex; justify-content: space-between; gap: 4px; }
+.tactics-length-cell { display: grid; justify-items: center; font-variant-numeric: tabular-nums; }
+.tactics-length-cell b { font-size: 10.5px; }
+.tactics-length-cell b.is-strong { color: var(--success); }
+.tactics-length-cell b.is-weak { color: var(--danger); }
+.tactics-length-cell small { color: var(--muted); font-size: 10px; }
+
+.tactics-rune-block { display: grid; gap: 8px; padding: 8px 10px; background: var(--bg); border: 1px solid var(--line); border-radius: var(--radius-sm); }
+.tactics-subhead { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.tactics-subhead > div { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; }
+.tactics-subhead strong { color: var(--ink); font-size: 12px; font-weight: 700; }
+.tactics-subhead small { color: var(--muted); font-size: 11px; }
+.tactics-diff-count { color: var(--primary-strong); font-size: 10.5px; font-weight: 700; }
+.tactics-apply-runes { min-height: 30px; padding: 4px 11px; font-size: 11.5px; }
+.tactics-rune-strip { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.tactics-rune-group { display: inline-flex; align-items: center; gap: 6px; padding-right: 10px; border-right: 1px solid var(--line); }
+.tactics-rune-group:last-child { padding-right: 0; border-right: 0; }
+.tactics-rune-group .game-icon.is-rune-style { width: 22px; height: 26px; flex: 0 0 22px; }
+.tactics-style-label { color: var(--muted); font-size: 10.5px; font-weight: 700; }
+.tactics-perk { position: relative; display: inline-flex; align-items: center; justify-content: center; width: 30px; height: 30px; border-radius: 50%; }
+.tactics-perk .game-icon { width: 28px; height: 28px; flex: 0 0 28px; border-radius: 50%; }
+.tactics-rune-group.is-shards .tactics-perk { width: 24px; height: 24px; }
+.tactics-rune-group.is-shards .tactics-perk .game-icon { width: 22px; height: 22px; flex: 0 0 22px; }
+.tactics-perk.is-diff { box-shadow: 0 0 0 2px var(--primary-strong); background: var(--primary-soft); }
+.tactics-perk-diff-badge { position: absolute; right: -3px; bottom: -3px; padding: 0 3px; color: var(--on-primary); background: var(--primary); border-radius: 4px; font-size: 9px; font-style: normal; font-weight: 800; line-height: 1.3; }
+.tactics-rune-spells { display: inline-flex; align-items: center; gap: 5px; margin-left: auto; }
+.tactics-rune-spells .item-option-button, .tactics-rune-spells .game-icon { width: 28px; height: 28px; flex: 0 0 28px; padding: 0; border-radius: 7px; }
+
+.tactics-items-block { display: grid; gap: 8px; padding: 8px 10px; background: var(--bg); border: 1px solid var(--line); border-radius: var(--radius-sm); }
+.tactics-items-row { display: flex; flex-wrap: wrap; align-items: center; gap: 14px; }
+.tactics-item-group { display: flex; align-items: center; gap: 6px; }
+.tactics-item-label { color: var(--muted); font-size: 11px; font-weight: 600; white-space: nowrap; }
+.tactics-item-icons { display: inline-flex; align-items: center; gap: 4px; }
+.tactics-item-icons .item-option-button, .tactics-item-icons .game-icon, .tactics-sit-chip .item-option-button, .tactics-sit-chip .game-icon { width: 28px; height: 28px; flex: 0 0 28px; padding: 0; border-radius: 6px; }
+.tactics-situational { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding-top: 8px; border-top: 1px solid var(--line); }
+.tactics-sit-list { display: flex; flex-wrap: wrap; gap: 6px; }
+.tactics-sit-chip { display: inline-flex; align-items: center; gap: 5px; padding: 3px 8px; background: var(--surface); border: 1px solid var(--line); border-radius: 6px; font-size: 11px; color: var(--ink); }
+
+/* 模块 4：敌方技能冷却窗口与 26.24 版本改动折叠摘要 */
+.tactics-abilities-block { display: grid; gap: 8px; }
+.tactics-abilities-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+.tactics-ability-item { display: flex; min-width: 0; align-items: center; gap: 8px; padding: 6px 8px; background: var(--bg); border: 1px solid var(--line); border-radius: 8px; }
+.tactics-ability-item .game-icon { width: 28px; height: 28px; flex: 0 0 28px; border-radius: 6px; }
+.tactics-skill-slot { display: inline-flex; width: 28px; height: 28px; flex: 0 0 28px; align-items: center; justify-content: center; color: var(--primary-strong); background: var(--primary-soft); border-radius: 6px; font-size: 12px; font-weight: 800; }
+.tactics-ability-copy { display: grid; min-width: 0; gap: 2px; }
+.tactics-ability-head { display: flex; align-items: baseline; gap: 4px; min-width: 0; }
+.tactics-ability-head b { color: var(--primary-strong); font-size: 11px; font-weight: 800; }
+.tactics-ability-head span { overflow: hidden; color: var(--ink); font-size: 11px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+.tactics-ability-cd { color: var(--muted); font-size: 10.5px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+
+.tactics-patch-details { padding: 8px 10px; background: var(--surface-strong); border: 1px solid var(--line); border-radius: var(--radius-sm); }
+.tactics-patch-details summary { color: var(--primary-strong); font-size: 12px; font-weight: 700; cursor: pointer; }
+.tactics-patch-body { display: grid; gap: 8px; margin-top: 8px; }
+.tactics-patch-hero { display: grid; gap: 4px; }
+.tactics-patch-hero-head { display: flex; align-items: center; gap: 6px; }
+.tactics-patch-hero-head strong { color: var(--ink); font-size: 12px; font-weight: 700; }
+.tactics-patch-hero ul { margin: 0; padding-left: 16px; color: var(--muted); font-size: 11.5px; line-height: 1.5; }
+
+@container recommendation-area (max-width: 700px) {
+  .tactics-comp-grid { grid-template-columns: 1fr; }
+  .tactics-abilities-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}

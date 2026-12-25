@@ -291,15 +291,19 @@ test("R337 P3：未锁定 1 秒内连切 8 英雄 0 外部请求；350ms 触发�
   assert.equal(fast_calls.length, 8, "每次预选切换应 0ms 触发本机快速推荐");
   assert.equal(external_calls().length, 0, "连切 8 个英雄期间外部请求必须为 0");
 
-  // 2) 停稳 349ms 时仍为 0；满 350ms 才发常规、职业、对位，绝活哥仍未发。
+  // 2) 停稳 349ms 时仍为 0；满 350ms 发常规、职业、对位及 0 Riot 额度名单预热(warmOnly=1)，绝活哥正式轻扫仍未发。
   await clock.advance(349);
   assert.equal(external_calls().length, 0, "349ms 时不得提前发外部请求");
   await clock.advance(1);
   const at_350 = external_calls().map((u) => u.pathname);
+  const formal_spec_calls = () => external_calls().filter((u) => u.pathname === "/api/gameplay/specialist-runes" && u.searchParams.get("warmOnly") !== "1");
+  const warm_spec_calls = () => external_calls().filter((u) => u.pathname === "/api/gameplay/specialist-runes" && u.searchParams.get("warmOnly") === "1");
   assert.ok(at_350.includes("/api/gameplay/recommendations"), "350ms 后应发常规推荐");
   assert.ok(at_350.includes("/api/gameplay/pro-runes"), "350ms 后应发职业符文");
   assert.ok(at_350.includes("/api/gameplay/lane-matchup"), "350ms 后应发对位查询");
-  assert.equal(at_350.includes("/api/gameplay/specialist-runes"), false, "350ms 时绝活哥不得提前触发");
+  assert.equal(warm_spec_calls().length, 1, "350ms 后应发 1 次 warmOnly=1 名单预热（0 Riot 额度）");
+  assert.equal(warm_spec_calls()[0].searchParams.get("complete"), "0");
+  assert.equal(formal_spec_calls().length, 0, "350ms 时绝活哥正式轻扫不得提前触发");
 
   // 校验防抖诊断仅汇总上报 1 次，计数为 7（前 7 次预选被取消）。
   const deb_diags_350 = diag_events.filter((e) => e.event === "champselect_hover_debounced");
@@ -309,15 +313,15 @@ test("R337 P3：未锁定 1 秒内连切 8 英雄 0 外部请求；350ms 触发�
   assert.equal(deb_diags_350[0].championId, 157);
   assert.equal(deb_diags_350[0].gameId, 33701);
 
-  // 3) 停稳 699ms 时绝活哥仍未发；满 700ms 才发绝活哥且携带 locked=0 与 enemy=103。
-  await clock.advance(349);
-  assert.equal(external_calls().filter((u) => u.pathname === "/api/gameplay/specialist-runes").length, 0);
+  // 3) 停稳 549ms 时绝活哥正式轻扫仍未发；满 550ms 才发正式绝活哥轻扫且携带 locked=0 与 enemy=103。
+  await clock.advance(199);
+  assert.equal(formal_spec_calls().length, 0, "549ms 时绝活哥正式轻扫不得提前触发");
   await clock.advance(1);
-  const spec_hover = external_calls().filter((u) => u.pathname === "/api/gameplay/specialist-runes");
-  assert.equal(spec_hover.length, 1, "700ms 后应发绝活哥轻扫请求");
+  const spec_hover = formal_spec_calls();
+  assert.equal(spec_hover.length, 1, "550ms 后应发绝活哥轻扫请求");
   assert.equal(spec_hover[0].searchParams.get("locked"), "0");
   assert.equal(spec_hover[0].searchParams.get("enemy"), "103");
-  assert.equal(diag_events.filter((e) => e.event === "champselect_hover_debounced").length, 1, "700ms 时不应重复刷屏上报诊断");
+  assert.equal(diag_events.filter((e) => e.event === "champselect_hover_debounced").length, 1, "550ms 时不应重复刷屏上报诊断");
 
   // 4) 命中内存缓存的英雄（157 已缓存）：先短暂预选 238 再立即切回 157，157 0ms 直显且不发外部请求。
   const calls_before_cached = external_calls().length;
