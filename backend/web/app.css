@@ -1009,7 +1009,8 @@ img[data-queued-src]:not([data-image-ready]) { visibility: hidden; }
 .toast{z-index:2147483646}.match-virtual-skeleton{display:flex;gap:16px;padding:20px}.match-virtual-skeleton span{height:48px;flex:1}
 
 
-#announcements-button{position:relative;flex:0 0 auto}
+#game-center-button,#announcements-button{position:relative;flex:0 0 auto}
+#game-center-button.is-active{color:var(--primary-strong);border-color:color-mix(in oklab,var(--primary) 55%,var(--line));background:var(--primary-soft)}
 #announcements-button.has-announcement-unread:after,.update-icon-button .dot{content:'';position:absolute;top:-1px;right:-1px;width:min(6px,20%);height:min(6px,20%);border-radius:50%;background:var(--danger);pointer-events:none}
 
 @media (prefers-reduced-motion: reduce) { .player-search-query { scroll-behavior: auto; } }
@@ -1021,7 +1022,7 @@ img[data-queued-src]:not([data-image-ready]) { visibility: hidden; }
 .topbar .player-search-fields{padding:0 3px 0 10px}
 .topbar .player-search-fields input{min-height:0;height:32px}
 .topbar .player-search-button{width:34px;height:34px;min-height:34px;margin:0}
-.topbar :is(#announcements-button,#update-open){width:var(--topbar-control-size);padding:0;display:inline-flex;align-items:center;justify-content:center;background:var(--surface-strong);border:1px solid var(--line);border-radius:10px}
+.topbar :is(#game-center-button,#announcements-button,#update-open){width:var(--topbar-control-size);padding:0;display:inline-flex;align-items:center;justify-content:center;background:var(--surface-strong);border:1px solid var(--line);border-radius:10px}
 
 .dialog-close-button{display:inline-flex;align-items:center;justify-content:center;width:32px;height:32px;padding:0;color:var(--ink);background:var(--surface-strong);border:1px solid var(--line);border-radius:8px}
 .topbar #update-button{min-width:0;width:var(--topbar-control-size);background:var(--surface-strong);border:0;border-radius:10px}
@@ -1039,15 +1040,15 @@ img[data-queued-src]:not([data-image-ready]) { visibility: hidden; }
 [data-theme="light"] .game-icon.is-summoner-avatar {box-shadow:0 2px 6px rgb(0 0 0 / .15);}
 .topbar[data-topbar-compact="3"] #player-search-region-label {display:none;}
 .topbar[data-topbar-compact="3"] #player-search-region-short {display:inline;text-overflow:clip;}
-@container topbar (max-width:380px) {
+@container topbar (max-width:455px) {
  .topbar[data-topbar-compact="3"] .window-drag {margin-right:6px;}
  .topbar[data-topbar-compact="3"] :is(.button,.icon-button,.friends-toggle,.player-search-region>button,.player-search-fields) {height:32px;min-height:32px;max-height:32px;}
- .topbar[data-topbar-compact="3"] :is(#refresh,#announcements-button,#update-button) {width:32px;flex-basis:32px;}
+ .topbar[data-topbar-compact="3"] :is(#refresh,#game-center-button,#announcements-button,#update-button) {width:32px;flex-basis:32px;}
  .topbar[data-topbar-compact="3"] :is(.control-icon,.friends-toggle>svg,.player-search-region>button>svg) {--topbar-icon-size:16px;width:var(--topbar-icon-size);height:var(--topbar-icon-size);}
  .topbar[data-topbar-compact="3"] .player-search-button {width:26px;height:26px;min-height:26px;}
  .topbar[data-topbar-compact="3"] .friends-toggle {gap:4px;padding-inline:4px;}
  .topbar[data-topbar-compact="3"] .player-search-region>button {padding-inline:4px;gap:2px;}
- .topbar[data-topbar-compact="3"] .topbar-actions {gap:4px;}
+ .topbar[data-topbar-compact="3"] .topbar-actions {gap:3px;}
  .topbar[data-topbar-compact="3"] .player-search {min-width:108px;gap:4px;margin-right:4px;}
  .topbar[data-topbar-compact="3"] .player-search-fields {padding-left:4px;}
 }
@@ -1068,25 +1069,25 @@ img[data-queued-src]:not([data-image-ready]) { visibility: hidden; }
 
 .collection-skeleton .champion-heading .skeleton-line{width:100px;height:20px;margin:0}.collection-skeleton .skin-art.skeleton{border-radius:0}
 
-@container topbar (max-width:300px) {
+@container topbar (max-width:310px) {
  .topbar[data-topbar-compact="3"] .window-drag {margin-right:0;}
  .topbar[data-topbar-compact="3"] .window-drag strong {font-size:11px;}
- .topbar[data-topbar-compact="3"] :is(.button,.icon-button,.friends-toggle,.player-search-region>button,.player-search-fields) {height:28px;min-height:28px;max-height:28px;}
- .topbar[data-topbar-compact="3"] :is(#refresh,#announcements-button,#update-button) {width:28px;flex-basis:28px;}
- .topbar[data-topbar-compact="3"] :is(.control-icon,.friends-toggle>svg,.player-search-region>button>svg,.player-search-button svg) {--topbar-icon-size:14px;width:var(--topbar-icon-size);height:var(--topbar-icon-size);}
- .topbar[data-topbar-compact="3"] .player-search-button {width:22px;height:22px;min-height:22px;}
+ .topbar[data-topbar-compact="3"] :is(.button,.icon-button,.friends-toggle,.player-search-region>button,.player-search-fields) {height:24px;min-height:24px;max-height:24px;}
+ .topbar[data-topbar-compact="3"] :is(#refresh,#game-center-button,#announcements-button,#update-button) {width:24px;flex-basis:24px;}
+ .topbar[data-topbar-compact="3"] :is(.control-icon,.friends-toggle>svg,.player-search-region>button>svg,.player-search-button svg) {--topbar-icon-size:12px;width:var(--topbar-icon-size);height:var(--topbar-icon-size);}
+ .topbar[data-topbar-compact="3"] .player-search-button {width:18px;height:18px;min-height:18px;}
+ .topbar[data-topbar-compact="3"] .topbar-actions {gap:2px;}
  .topbar[data-topbar-compact="3"] .player-search {min-width:96px;gap:2px;margin-right:2px;}
- .topbar[data-topbar-compact="3"] .player-search-query {min-width:2px;}
+ .topbar[data-topbar-compact="3"] .player-search-query {min-width:24px;}
  .topbar[data-topbar-compact="3"] .player-search-fields {padding-inline:1px;}
- .topbar[data-topbar-compact="3"] .player-search-region>button {font-size:10px;padding-inline:2px;gap:2px;}
- .topbar[data-topbar-compact="3"] .friends-toggle {gap:2px;padding-inline:2px;}
- .topbar[data-topbar-compact="3"] .friends-count {min-width:12px;padding-block:0;padding-inline:1px;font-size:9px;}
+ .topbar[data-topbar-compact="3"] .player-search-region>button {font-size:10px;padding-inline:2px;gap:1px;}
+ .topbar[data-topbar-compact="3"] .friends-toggle {gap:1px;padding-inline:2px;}
+ .topbar[data-topbar-compact="3"] .friends-count {min-width:11px;padding-block:0;padding-inline:1px;font-size:9px;}
 }
 @container topbar (max-width:250px) {
  .topbar[data-topbar-compact="3"] .window-drag strong {font-size:10px;}
  .topbar[data-topbar-compact="3"] :is(.button,.icon-button,.friends-toggle,.player-search-region>button,.player-search-fields) {height:22px;min-height:22px;max-height:22px;}
- .topbar[data-topbar-compact="3"] :is(#refresh,#announcements-button,#update-button) {width:22px;flex-basis:22px;}
- .topbar[data-topbar-compact="3"] :is(.control-icon,.friends-toggle>svg,.player-search-region>button>svg,.player-search-button svg) {--topbar-icon-size:12px;width:var(--topbar-icon-size);height:var(--topbar-icon-size);}
+ .topbar[data-topbar-compact="3"] :is(#refresh,#game-center-button,#announcements-button,#update-button) {width:22px;flex-basis:22px;}
  .topbar[data-topbar-compact="3"] .player-search-button {width:17px;height:17px;min-height:17px;}
  .topbar[data-topbar-compact="3"] .player-search {min-width:82px;}
 }
