@@ -811,6 +811,9 @@ func (a *app) newLocalUIMux(webFS fs.FS) *http.ServeMux {
 	mux.HandleFunc("POST /api/gameplay/rune-starters", a.authorized(a.handleGameplayRuneStarters))
 	mux.HandleFunc("GET /api/gameplay/champion-lanes", a.authorized(a.handleGameplayChampionLanes))
 	mux.HandleFunc("GET /api/gameplay/lane-matchup", a.authorized(a.handleGameplayLaneMatchup))
+	// R338 P3/P4：五维反制选人推荐与峡谷对位战术聚合接口（0 Riot API 额度）。
+	mux.HandleFunc("GET /api/gameplay/draft-coach", a.authorized(a.handleGameplayDraftCoach))
+	mux.HandleFunc("GET /api/gameplay/tactics", a.authorized(a.handleGameplayTactics))
 	mux.HandleFunc("GET /api/gameplay/pro-runes", a.authorized(a.handleGameplayProRunes))
 	mux.HandleFunc("POST /api/gameplay/match-tiers", a.authorized(a.handleGameplayMatchTiers))
 	mux.HandleFunc("POST /api/gameplay/current-game", a.authorized(a.handleOverviewCurrentGame))
