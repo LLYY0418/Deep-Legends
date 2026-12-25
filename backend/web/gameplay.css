@@ -2057,3 +2057,10 @@ body.overview-share-document::-webkit-scrollbar { display: none; }
 .recent-casual-heading > h3 { line-height:var(--rank-mmr-size); }
 .recent-casual-heading > .rank-mmr-control { align-self:center; }
 .recent-casual-header > .career-section-tools { align-self:center; }
+/* R338 P3：顶栏未锁定反制选人胶囊，复用既有令牌与尺寸预算。 */
+.lane-matchup-card.is-draft-coach { gap: 6px; }
+.draft-coach-pills { display: flex; align-items: center; gap: 6px; }
+.draft-coach-pill { display: inline-flex; align-items: center; gap: 4px; padding: 2px 7px; background: var(--bg); border: 1px solid var(--line); border-radius: 7px; font-size: 11px; white-space: nowrap; }
+.draft-coach-pill-metric { color: var(--success); font-weight: 700; font-variant-numeric: tabular-nums; }
+.draft-coach-pill-tag { color: var(--primary-strong); font-size: 10px; font-weight: 700; }
+@container recommendation-area (max-width: 700px) { .draft-coach-pill:nth-child(n+4) { display: none; } }
