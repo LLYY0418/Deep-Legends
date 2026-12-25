@@ -5781,12 +5781,19 @@ type liveClientSnapshot struct {
 }
 
 type liveClientRosterPlayer struct {
-	GameName     string
-	TagLine      string
+	GameName string
+	TagLine  string
+	// SummonerName 记录 2999 playerlist 中的显示名，供训练模式与自定义电脑名称展示。
+	SummonerName string
 	Team         string
 	Position     string
 	ChampionName string
-	IsBot        bool
+	// RawChampionName 记录 2999 playerlist 的原始英雄键（如 game_character_displayname_Varus）。
+	RawChampionName string
+	// Spell1ID 与 Spell2ID 记录由 2999 summonerSpells 解析得到的召唤师技能 ID。
+	Spell1ID int64
+	Spell2ID int64
+	IsBot    bool
 }
 
 type liveClientProbeState struct {
@@ -6112,8 +6119,11 @@ func parseLiveClientPlayerList(raw []byte, sizes ...int) (liveClientSnapshot, li
 				}
 			}
 		}
+		rosterPlayer.SummonerName, _ = liveClientMapValueString(entry, "summonerName")
 		rosterPlayer.Team, _ = liveClientMapValueString(entry, "team")
 		rosterPlayer.ChampionName, _ = liveClientMapValueString(entry, "championName")
+		rosterPlayer.RawChampionName, _ = liveClientMapValueString(entry, "rawChampionName")
+		rosterPlayer.Spell1ID, rosterPlayer.Spell2ID = parse_live_client_summoner_spell_ids(entry)
 		rosterPlayer.IsBot, _ = liveClientItemBool(entry, "isBot")
 		snapshot.RosterPlayers = append(snapshot.RosterPlayers, rosterPlayer)
 		// R116-D P1-4 阶段一：读 items。必须放在 position 的 continue 之前——
@@ -6345,6 +6355,13 @@ func (a *app) clearLiveClientProbe() {
 }
 
 func (a *app) liveClientSnapshotForGame(ctx context.Context, gameID int64, phase string, expectedArenaPlayers int, queues ...int64) (liveClientSnapshot, bool) {
+	allow_bot_roster := len(queues) > 0 && (queues[0] == 3140 || queues[0] == 3130)
+	return a.live_client_snapshot_for_game_with_options(ctx, gameID, phase, expectedArenaPlayers, queues, allow_bot_roster, 0)
+}
+
+// live_client_snapshot_for_game_with_options 按对局模式执行 2999 playerlist 探测与缓存。
+// 在保持排位/匹配/斗魂原有 usable 判定不变的前提下，允许训练模式与自定义房间在人数超过 LCU 原始名单或含电脑条目时放行快照。
+func (a *app) live_client_snapshot_for_game_with_options(ctx context.Context, gameID int64, phase string, expectedArenaPlayers int, queues []int64, allow_bot_roster bool, raw_player_count int) (liveClientSnapshot, bool) {
 	if a == nil {
 		return liveClientSnapshot{}, false
 	}
@@ -6397,6 +6414,13 @@ func (a *app) liveClientSnapshotForGame(ctx context.Context, gameID int64, phase
 		// ARAM positions are OTHER, so identity-based position keys can be absent
 		// even when its playerlist is complete. Keep probing until all ten arrive.
 		usable = shape.PlayerCount == 10
+	}
+	if allow_bot_roster && !usable {
+		// 训练模式与自定义房间中，电脑可能没有 Riot ID 或分路为 OTHER；
+		// 只要 2999 返回人数多于 LCU 原始名单，或包含任意 isBot 条目，即视为可用快照。
+		if (raw_player_count > 0 && shape.PlayerCount > raw_player_count) || live_client_snapshot_has_bot(snapshot) {
+			usable = true
+		}
 	}
 	if expectedArenaPlayers > 0 {
 		usable = shape.PlayerCount >= expectedArenaPlayers
@@ -7247,7 +7271,9 @@ func recommendationStats(pickRate, winRate float64, games int) gameplayRecommend
 type gameplayLivePlayer struct {
 	CellID *int64 `json:"cellId,omitempty"`
 	gameplayPlayer
-	IdentityUnresolved   bool   `json:"identityUnresolved,omitempty"`
+	IdentityUnresolved bool `json:"identityUnresolved,omitempty"`
+	// IsBot 标识训练模式或自定义房间中由选人快照或 2999 实时接口回填的 AI 电脑玩家。
+	IsBot                bool   `json:"isBot,omitempty"`
 	TeamID               int64  `json:"teamId"`
 	ArenaGroup           string `json:"arenaGroup,omitempty"`
 	champSelectSquad     bool
@@ -7411,7 +7437,9 @@ type lcuGameflowSession struct {
 	Phase    string `json:"phase"`
 	GameData struct {
 		GameID int64 `json:"gameId"`
-		Queue  struct {
+		// IsCustomGame 用于识别自定义对局，供电脑名单回填作用域精确判断。
+		IsCustomGame bool `json:"isCustomGame"`
+		Queue        struct {
 			ID        int64  `json:"id"`
 			Name      string `json:"name"`
 			ShortName string `json:"shortName"`
@@ -7501,6 +7529,8 @@ type lcuLobby struct {
 		QueueID  int64  `json:"queueId"`
 		MapID    int64  `json:"mapId"`
 		GameMode string `json:"gameMode"`
+		// IsCustom 标识选人期大厅是否为自定义房间。
+		IsCustom bool `json:"isCustom"`
 	} `json:"gameConfig"`
 }
 
@@ -7511,12 +7541,15 @@ type lcuChampSelectPlayer struct {
 	// 12 distinct values (5/1/1/1/1/1/2/1/1/1/2/1), not six groups of three.
 	// Arena squads therefore cannot be recovered during champion select; the
 	// established client projects cannot recover them either. Do not retry.
-	AssignedPosition     string `json:"assignedPosition"`
+	AssignedPosition string `json:"assignedPosition"`
+	// BotDifficulty 用于识别训练模式或自定义房间选人期的 AI 电脑槽位。
+	BotDifficulty        string `json:"botDifficulty"`
 	IsAutofilled         bool   `json:"isAutofilled"`
 	CellID               *int64 `json:"cellId"`
 	ChampionID           int64  `json:"championId"`
 	ChampionPickIntent   int64  `json:"championPickIntent"`
 	GameName             string `json:"gameName"`
+	SummonerName         string `json:"summonerName"`
 	TagLine              string `json:"tagLine"`
 	PUUID                string `json:"puuid"`
 	ObfuscatedPUUID      string `json:"obfuscatedPuuid"`
@@ -7673,6 +7706,7 @@ func (a *app) loadGameplayLive(ctx context.Context, client *LCUClient, current S
 		a.clearLiveClientProbe()
 		a.clearLivePositionSnapshot()
 		a.clearLiveAutofillSnapshot()
+		a.clear_practice_bot_snapshot()
 		a.clearLiveHistoryFreshness()
 		a.clearLiveRosterRecovery()
 		return response
@@ -7766,10 +7800,12 @@ func (a *app) loadGameplayLive(ctx context.Context, client *LCUClient, current S
 			if response.QueueID == 0 {
 				response.QueueID = champSelect.QueueID
 			}
+			lobby_is_custom := false
 			{
 				var lobby lcuLobby
 				if err := client.RequestJSON(ctx, http.MethodGet, "/lol-lobby/v2/lobby", nil, &lobby); err == nil {
 					lobbyMembers = lobby.Members
+					lobby_is_custom = lobby.GameConfig.IsCustom
 					if response.QueueID == 0 {
 						response.QueueID = lobby.GameConfig.QueueID
 					}
@@ -7783,6 +7819,12 @@ func (a *app) loadGameplayLive(ctx context.Context, client *LCUClient, current S
 				} else if response.QueueID == 0 || response.MapID == 0 || response.GameMode == "" {
 					response.Capabilities = append(response.Capabilities, gameplayCapabilityError("lobby", "/lol-lobby/v2/lobby", err))
 				}
+			}
+			if is_practice_or_custom_bot_scope(response.QueueID, response.MapID, response.GameMode, lobby_is_custom) {
+				// 训练模式与自定义房间选人期按 gameID 缓存电脑槽位，供进入对局但 2999 尚未就绪的载入期回填。
+				a.remember_practice_bot_snapshot(response.GameID, extract_champ_select_practice_bots(champSelect, current))
+			} else {
+				a.clear_practice_bot_snapshot()
 			}
 			if response.QueueLabel == "" {
 				response.QueueLabel = queueLabel(response.QueueID, response.GameMode, nil)
@@ -7893,6 +7935,7 @@ func (a *app) loadGameplayLive(ctx context.Context, client *LCUClient, current S
 			a.persistArenaSquad(response.GameID)
 		}
 	}
+	practice_bot_scope := phase != "ChampSelect" && is_practice_or_custom_bot_scope(response.QueueID, response.MapID, response.GameMode, session.GameData.IsCustomGame)
 	var liveClientSnapshotValue liveClientSnapshot
 	if phase == "InProgress" || phase == "Reconnect" {
 		expectedArenaPlayers := 0
@@ -7902,7 +7945,7 @@ func (a *app) loadGameplayLive(ctx context.Context, client *LCUClient, current S
 				expectedArenaPlayers = max(6, len(rawPlayers))
 			}
 		}
-		liveClientSnapshotValue, _ = a.liveClientSnapshotForGame(ctx, response.GameID, phase, expectedArenaPlayers, response.QueueID)
+		liveClientSnapshotValue, _ = a.live_client_snapshot_for_game_with_options(ctx, response.GameID, phase, expectedArenaPlayers, []int64{response.QueueID}, practice_bot_scope, len(rawPlayers))
 	}
 
 	if phase == "InProgress" || phase == "Reconnect" || phase == "GameStart" {
@@ -8233,15 +8276,38 @@ func (a *app) loadGameplayLive(ctx context.Context, client *LCUClient, current S
 			}
 		}
 	}
+	if practice_bot_scope {
+		// 独立通道：仅对训练模式与自定义对局回填缺失的 AI 电脑，绝不触碰 recoverClassicLiveRoster 的排位匿名逻辑。
+		bot_appended := 0
+		if phase == "InProgress" || phase == "Reconnect" {
+			bot_appended = a.append_practice_live_client_bots(&response, current, rawPlayers, liveClientSnapshotValue, names)
+			if bot_appended == 0 && !live_client_snapshot_has_bot(liveClientSnapshotValue) {
+				// 2999 尚未启动或未返回电脑名单的载入期内，使用同 gameID 选人期电脑快照补齐。
+				bot_appended = a.append_practice_champ_select_snapshot_bots(&response, names)
+			}
+		} else if phase == "GameStart" {
+			bot_appended = a.append_practice_champ_select_snapshot_bots(&response, names)
+		}
+		response.MergeAppended += bot_appended
+	}
 	if shouldInferEnemyLanes(phase, response.MapID, response.QueueID, response.GameMode) {
-		inferEnemyLanePositions(phase, response.Players, a.cachedChampionLaneSharesLookup())
+		lane_shares_lookup := a.cachedChampionLaneSharesLookup()
+		inferEnemyLanePositions(phase, response.Players, lane_shares_lookup)
+		if practice_bot_scope {
+			infer_practice_ally_bot_lanes(phase, response.Players, lane_shares_lookup)
+		}
 	}
 	if !aramMode && !arenaMode && (response.MapID == 11 || response.GameMode == "CLASSIC") && (phase == "InProgress" || phase == "Reconnect") && len(response.Players) > 0 {
 		positionsReady := true
-		for _, player := range response.Players {
-			if player.positionSource != "liveclient" || !isStandardLivePosition(player.Position) {
-				positionsReady = false
-				break
+		if practice_bot_scope && len(liveClientSnapshotValue.RosterPlayers) > 0 && (is_practice_tool_mode(response.QueueID, response.GameMode) || live_client_snapshot_has_bot(liveClientSnapshotValue)) {
+			// 训练模式与含电脑自定义对局里真人位置通常为 OTHER，一旦 2999 已返回名单即保持探测结果稳定。
+			positionsReady = true
+		} else {
+			for _, player := range response.Players {
+				if player.positionSource != "liveclient" || !isStandardLivePosition(player.Position) {
+					positionsReady = false
+					break
+				}
 			}
 		}
 		if !positionsReady {
@@ -8322,7 +8388,8 @@ func (a *app) loadGameplayLive(ctx context.Context, client *LCUClient, current S
 			}
 		}
 		slowestPlayerMS = max(slowestPlayerMS, playerMS[i])
-		if len(response.Players[i].RecentGames) > 0 && !playersPublishedAt[i].IsZero() {
+		// deduplicateLiveResponse 去重后 response.Players 长度可能小于 historyResults，需做下标边界保护。
+		if i < len(response.Players) && len(response.Players[i].RecentGames) > 0 && !playersPublishedAt[i].IsZero() {
 			elapsed := playersPublishedAt[i].Sub(liveLoadStarted).Milliseconds()
 			if firstPlayerMS == 0 || elapsed < firstPlayerMS {
 				firstPlayerMS = elapsed
@@ -11377,4 +11444,842 @@ func livePreferredRank(solo, flex *gameplayRank) *gameplayRank {
 		}
 	}
 	return nil
+}
+
+// --- R339 P2：训练模式与自定义房间局内 AI 电脑名单独立回填通道 ---
+
+// practice_bot_snapshot_entry 记录选人阶段捕获的单个电脑玩家槽位，用于进入对局但 2999 尚未就绪时的载入期回填。
+type practice_bot_snapshot_entry struct {
+	team_id           int64
+	is_ally           bool
+	champion_id       int64
+	assigned_position string
+	spell_1_id        int64
+	spell_2_id        int64
+	summoner_name     string
+}
+
+type practice_bot_snapshot_state struct {
+	game_id    int64
+	bots       []practice_bot_snapshot_entry
+	updated_at time.Time
+}
+
+const practice_bot_snapshot_store_max = 64
+
+var (
+	practice_bot_snapshot_mu    sync.Mutex
+	practice_bot_snapshot_store = make(map[*app]practice_bot_snapshot_state)
+)
+
+// is_practice_tool_mode 判断当前对局是否属于训练模式（queueId=3140 或 gameMode=PRACTICETOOL）。
+func is_practice_tool_mode(queue_id int64, game_mode string) bool {
+	return queue_id == 3140 || strings.EqualFold(strings.TrimSpace(game_mode), "PRACTICETOOL")
+}
+
+// is_practice_or_custom_bot_scope 限定电脑回填通道仅在训练模式与自定义召唤师峡谷生效，
+// 严格排除排位、匹配、人机（820~890）、末日人机、大乱斗、海斗、斗魂与云顶之弈。
+func is_practice_or_custom_bot_scope(queue_id, map_id int64, game_mode string, is_custom_game bool) bool {
+	mode := strings.ToUpper(strings.TrimSpace(game_mode))
+	if isArenaQueue(queue_id, mode) || map_id == 30 {
+		return false
+	}
+	if isARAMFamilyGameMode(mode) || map_id == 12 {
+		return false
+	}
+	if map_id == 21 || mode == "TFT" || mode == "NEXUSBLITZ" {
+		return false
+	}
+	if (queue_id >= 820 && queue_id <= 890) || queue_id == 950 || queue_id == 960 {
+		return false
+	}
+	if is_practice_tool_mode(queue_id, mode) {
+		return true
+	}
+	if queue_id > 0 {
+		if def, ok := supportedQueueDefinition(queue_id); ok && def.ModeGroup != "custom" {
+			return false
+		}
+	}
+	return queue_id == 0 || queue_id == 3130 || is_custom_game
+}
+
+// live_client_snapshot_has_bot 判断 2999 playerlist 快照中是否包含至少一名电脑玩家。
+func live_client_snapshot_has_bot(snapshot liveClientSnapshot) bool {
+	for _, entry := range snapshot.RosterPlayers {
+		if entry.IsBot {
+			return true
+		}
+	}
+	return false
+}
+
+// clear_practice_bot_snapshot 清空当前应用实例缓存的选人期电脑快照。
+func (a *app) clear_practice_bot_snapshot() {
+	if a == nil {
+		return
+	}
+	practice_bot_snapshot_mu.Lock()
+	delete(practice_bot_snapshot_store, a)
+	practice_bot_snapshot_mu.Unlock()
+}
+
+// remember_practice_bot_snapshot 按 gameID 绑定并覆盖缓存选人期电脑列表，内存有界且换局自动清空。
+func (a *app) remember_practice_bot_snapshot(game_id int64, bots []practice_bot_snapshot_entry) {
+	if a == nil || game_id <= 0 {
+		return
+	}
+	practice_bot_snapshot_mu.Lock()
+	defer practice_bot_snapshot_mu.Unlock()
+	if len(bots) == 0 {
+		if prev, ok := practice_bot_snapshot_store[a]; ok && prev.game_id != game_id {
+			delete(practice_bot_snapshot_store, a)
+		}
+		return
+	}
+	if _, exists := practice_bot_snapshot_store[a]; !exists && len(practice_bot_snapshot_store) >= practice_bot_snapshot_store_max {
+		// 达到有界上限时淘汰最早更新的条目，防止长期运行或并发测试下内存无界增长。
+		var oldest_app *app
+		var oldest_at time.Time
+		for candidate_app, candidate_state := range practice_bot_snapshot_store {
+			if oldest_app == nil || candidate_state.updated_at.Before(oldest_at) {
+				oldest_app = candidate_app
+				oldest_at = candidate_state.updated_at
+			}
+		}
+		if oldest_app != nil {
+			delete(practice_bot_snapshot_store, oldest_app)
+		}
+	}
+	copied := append([]practice_bot_snapshot_entry(nil), bots...)
+	practice_bot_snapshot_store[a] = practice_bot_snapshot_state{
+		game_id:    game_id,
+		bots:       copied,
+		updated_at: time.Now(),
+	}
+}
+
+// read_practice_bot_snapshot 读取同 gameID 的选人期电脑快照；若已换局则清空旧快照并返回 nil。
+func (a *app) read_practice_bot_snapshot(game_id int64) []practice_bot_snapshot_entry {
+	if a == nil {
+		return nil
+	}
+	practice_bot_snapshot_mu.Lock()
+	defer practice_bot_snapshot_mu.Unlock()
+	state, ok := practice_bot_snapshot_store[a]
+	if !ok {
+		return nil
+	}
+	if game_id <= 0 || state.game_id != game_id {
+		delete(practice_bot_snapshot_store, a)
+		return nil
+	}
+	return append([]practice_bot_snapshot_entry(nil), state.bots...)
+}
+
+// name_indicates_practice_bot 判断选人期或实时接口的玩家名是否显式包含电脑标识。
+func name_indicates_practice_bot(name string) bool {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" {
+		return false
+	}
+	if strings.Contains(trimmed, "电脑") {
+		return true
+	}
+	lower := strings.ToLower(trimmed)
+	return strings.HasSuffix(lower, " bot") || strings.Contains(lower, "(bot)") || strings.Contains(lower, "（bot）")
+}
+
+// is_champ_select_bot_player 判定训练模式或自定义房间选人会话中的槽位是否为 AI 电脑。
+func is_champ_select_bot_player(player lcuChampSelectPlayer) bool {
+	difficulty := strings.TrimSpace(player.BotDifficulty)
+	if difficulty != "" && !strings.EqualFold(difficulty, "NONE") {
+		return true
+	}
+	if name_indicates_practice_bot(player.SummonerName) || name_indicates_practice_bot(player.GameName) {
+		return true
+	}
+	visible_ref := strings.TrimSpace(visibleChampSelectPlayerReference(player))
+	empty_puuid := visible_ref == "" || strings.EqualFold(visible_ref, emptyLCUPlayerPUUID)
+	empty_obfuscated := strings.TrimSpace(player.ObfuscatedPUUID) == "" || strings.EqualFold(strings.TrimSpace(player.ObfuscatedPUUID), emptyLCUPlayerPUUID)
+	return player.SummonerID == 0 && player.ObfuscatedSummonerID == 0 && empty_puuid && empty_obfuscated
+}
+
+// extract_champ_select_practice_bots 从 ChampSelect 会话的 myTeam 与 theirTeam 提取带有效英雄 ID 的电脑槽位。
+func extract_champ_select_practice_bots(session lcuChampSelectSession, current Summoner) []practice_bot_snapshot_entry {
+	result := make([]practice_bot_snapshot_entry, 0, len(session.MyTeam)+len(session.TheirTeam))
+	collect := func(members []lcuChampSelectPlayer, team_id int64, is_ally bool) {
+		for _, member := range members {
+			if session.LocalPlayerCellID != nil && member.CellID != nil && *session.LocalPlayerCellID == *member.CellID {
+				continue
+			}
+			visible_ref := strings.TrimSpace(visibleChampSelectPlayerReference(member))
+			if current.PUUID != "" && visible_ref != "" && strings.EqualFold(visible_ref, current.PUUID) {
+				continue
+			}
+			champion_id := member.ChampionID
+			if champion_id <= 0 && !is_ally {
+				if resolved_id, locked, _ := resolveEnemyChampSelectPick(member, session.Actions); locked && resolved_id > 0 {
+					champion_id = resolved_id
+				}
+			}
+			if champion_id <= 0 || !is_champ_select_bot_player(member) {
+				continue
+			}
+			bot_name := strings.TrimSpace(member.SummonerName)
+			if bot_name == "" {
+				bot_name = strings.TrimSpace(member.GameName)
+			}
+			result = append(result, practice_bot_snapshot_entry{
+				team_id:           team_id,
+				is_ally:           is_ally,
+				champion_id:       champion_id,
+				assigned_position: normalizeCanonicalLane(member.AssignedPosition),
+				spell_1_id:        member.Spell1ID,
+				spell_2_id:        member.Spell2ID,
+				summoner_name:     bot_name,
+			})
+		}
+	}
+	collect(session.MyTeam, 100, true)
+	collect(session.TheirTeam, 200, false)
+	return result
+}
+
+// normalize_champion_lookup_token 将英文英雄键或英文名归一化为纯小写字母数字串，便于兼容标点与空格差异。
+func normalize_champion_lookup_token(value string) string {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" {
+		return ""
+	}
+	var builder strings.Builder
+	builder.Grow(len(trimmed))
+	for _, r := range strings.ToLower(trimmed) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			builder.WriteRune(r)
+		}
+	}
+	return builder.String()
+}
+
+// extract_live_client_champion_key 从 2999 rawChampionName 提取英雄键，
+// 兼容 game_character_displayname_Varus、Character_Varus_Name、character_name_Varus 等格式。
+func extract_live_client_champion_key(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	lower := strings.ToLower(trimmed)
+	for _, prefix := range []string{
+		"game_character_displayname_",
+		"game_character_name_",
+		"character_displayname_",
+		"character_name_",
+	} {
+		if strings.HasPrefix(lower, prefix) {
+			rest := strings.TrimSpace(trimmed[len(prefix):])
+			return trim_champion_key_suffix(rest)
+		}
+	}
+	if idx := strings.Index(lower, "_displayname_"); idx >= 0 {
+		if rest := strings.TrimSpace(trimmed[idx+len("_displayname_"):]); rest != "" {
+			return trim_champion_key_suffix(rest)
+		}
+	}
+	if strings.HasPrefix(lower, "character_") {
+		rest := strings.TrimSpace(trimmed[len("character_"):])
+		return trim_champion_key_suffix(rest)
+	}
+	return trim_champion_key_suffix(trimmed)
+}
+
+func trim_champion_key_suffix(value string) string {
+	trimmed := strings.TrimSpace(value)
+	lower := strings.ToLower(trimmed)
+	for _, suffix := range []string{"_displayname", "_name"} {
+		if strings.HasSuffix(lower, suffix) && len(trimmed) > len(suffix) {
+			return strings.TrimSpace(trimmed[:len(trimmed)-len(suffix)])
+		}
+	}
+	return trimmed
+}
+
+var bundled_champion_key_lookup = sync.OnceValue(func() map[string]int64 {
+	index := make(map[string]int64, len(bundledChampionDataDragonKeys)*2+8)
+	for champion_id, dd_key := range bundledChampionDataDragonKeys {
+		lower_key := strings.ToLower(strings.TrimSpace(dd_key))
+		if lower_key != "" {
+			index[lower_key] = champion_id
+		}
+		if token := normalize_champion_lookup_token(dd_key); token != "" {
+			index[token] = champion_id
+		}
+	}
+	// 补充常见英文展示名别名，避免 2999 返回英文名时漏匹配。
+	for alias, champion_id := range map[string]int64{
+		"wukong":         62,
+		"nunuwillump":    20,
+		"nunuandwillump": 20,
+		"renataglasc":    888,
+	} {
+		if _, exists := index[alias]; !exists {
+			index[alias] = champion_id
+		}
+	}
+	return index
+})
+
+// resolve_live_client_bot_champion_id 依次按 rawChampionName 与 championName（中英文名/称号）离线解析准确英雄 ID。
+func (a *app) resolve_live_client_bot_champion_id(raw_champion_name, champ_name string, names map[int64]string) int64 {
+	key_index := bundled_champion_key_lookup()
+	if extracted := extract_live_client_champion_key(raw_champion_name); extracted != "" {
+		if id := key_index[strings.ToLower(extracted)]; id > 0 {
+			return id
+		}
+		if id := key_index[normalize_champion_lookup_token(extracted)]; id > 0 {
+			return id
+		}
+		if id := a.lookup_champion_id_in_catalog(extracted); id > 0 {
+			return id
+		}
+	}
+	trimmed_name := strings.TrimSpace(champ_name)
+	if trimmed_name == "" {
+		return 0
+	}
+	if id := key_index[strings.ToLower(trimmed_name)]; id > 0 {
+		return id
+	}
+	if token := normalize_champion_lookup_token(trimmed_name); token != "" {
+		if id := key_index[token]; id > 0 {
+			return id
+		}
+	}
+	if id := lookup_champion_id_in_name_map(names, trimmed_name); id > 0 {
+		return id
+	}
+	if id := lookup_champion_id_in_name_map(bundledChampionNames(), trimmed_name); id > 0 {
+		return id
+	}
+	return a.lookup_champion_id_in_catalog(trimmed_name)
+}
+
+func lookup_champion_id_in_name_map(names map[int64]string, want string) int64 {
+	if len(names) == 0 || want == "" {
+		return 0
+	}
+	var matched int64
+	for id, candidate := range names {
+		if id <= 0 {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(candidate), want) {
+			if matched != 0 && matched != id {
+				return 0
+			}
+			matched = id
+		}
+	}
+	return matched
+}
+
+// lookup_champion_id_in_catalog 仅读取进程内存已有英雄目录元数据，不发起任何网络请求。
+func (a *app) lookup_champion_id_in_catalog(want string) int64 {
+	if a == nil || a.champions == nil || strings.TrimSpace(want) == "" {
+		return 0
+	}
+	want_trimmed := strings.TrimSpace(want)
+	want_token := normalize_champion_lookup_token(want_trimmed)
+	a.champions.mu.Lock()
+	defer a.champions.mu.Unlock()
+	for id, meta := range a.champions.championMeta {
+		if id <= 0 {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(meta.Key), want_trimmed) ||
+			strings.EqualFold(strings.TrimSpace(meta.NameZH), want_trimmed) ||
+			strings.EqualFold(strings.TrimSpace(meta.TitleZH), want_trimmed) ||
+			strings.EqualFold(strings.TrimSpace(meta.NameEN), want_trimmed) {
+			return int64(id)
+		}
+		if meta.TitleZH != "" && meta.NameZH != "" {
+			if strings.EqualFold(strings.TrimSpace(meta.TitleZH+" "+meta.NameZH), want_trimmed) ||
+				strings.EqualFold(strings.TrimSpace(meta.NameZH+" "+meta.TitleZH), want_trimmed) {
+				return int64(id)
+			}
+		}
+		if want_token != "" {
+			if normalize_champion_lookup_token(meta.Key) == want_token ||
+				normalize_champion_lookup_token(meta.NameEN) == want_token {
+				return int64(id)
+			}
+		}
+	}
+	return 0
+}
+
+// parse_live_client_summoner_spell_ids 从 2999 playerlist 单条玩家的 summonerSpells 对象解析两个召唤师技能 ID。
+func parse_live_client_summoner_spell_ids(entry map[string]any) (int64, int64) {
+	raw_spells, ok := liveClientMapValue(entry, "summonerSpells")
+	if !ok {
+		return 0, 0
+	}
+	spells_map, ok := raw_spells.(map[string]any)
+	if !ok || len(spells_map) == 0 {
+		return 0, 0
+	}
+	var spell_1_id, spell_2_id int64
+	if one, exists := liveClientMapValue(spells_map, "summonerSpellOne"); exists {
+		if one_map, ok := one.(map[string]any); ok {
+			spell_1_id = parse_live_client_summoner_spell_id(one_map)
+		}
+	}
+	if two, exists := liveClientMapValue(spells_map, "summonerSpellTwo"); exists {
+		if two_map, ok := two.(map[string]any); ok {
+			spell_2_id = parse_live_client_summoner_spell_id(two_map)
+		}
+	}
+	return spell_1_id, spell_2_id
+}
+
+func parse_live_client_summoner_spell_id(spell_map map[string]any) int64 {
+	if id, ok := liveClientItemInt(spell_map, "id"); ok && id > 0 {
+		return int64(id)
+	}
+	raw_display_name, _ := liveClientMapValueString(spell_map, "rawDisplayName")
+	if id := match_summoner_spell_key(raw_display_name); id > 0 {
+		return id
+	}
+	display_name, _ := liveClientMapValueString(spell_map, "displayName")
+	if id := match_summoner_spell_display_name(display_name); id > 0 {
+		return id
+	}
+	raw_description, _ := liveClientMapValueString(spell_map, "rawDescription")
+	return match_summoner_spell_key(raw_description)
+}
+
+func match_summoner_spell_key(raw string) int64 {
+	lower := strings.ToLower(strings.TrimSpace(raw))
+	if lower == "" {
+		return 0
+	}
+	switch {
+	case strings.Contains(lower, "summonerflash") || strings.Contains(lower, "hextechflashtraption"):
+		return 4
+	case strings.Contains(lower, "summonersmite") || strings.Contains(lower, "smite"):
+		return 11
+	case strings.Contains(lower, "summonerteleport") || strings.Contains(lower, "unleashedteleport"):
+		return 12
+	case strings.Contains(lower, "summonerdot"):
+		return 14
+	case strings.Contains(lower, "summonerheal"):
+		return 7
+	case strings.Contains(lower, "summonerbarrier"):
+		return 21
+	case strings.Contains(lower, "summonerexhaust"):
+		return 3
+	case strings.Contains(lower, "summonerhaste"):
+		return 6
+	case strings.Contains(lower, "summonerboost"):
+		return 1
+	case strings.Contains(lower, "summonermana"):
+		return 13
+	case strings.Contains(lower, "summonersnowball"):
+		return 32
+	default:
+		return 0
+	}
+}
+
+func match_summoner_spell_display_name(name string) int64 {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" {
+		return 0
+	}
+	if id := match_summoner_spell_key(trimmed); id > 0 {
+		return id
+	}
+	lower := strings.ToLower(trimmed)
+	switch {
+	case strings.Contains(trimmed, "闪现") || lower == "flash":
+		return 4
+	case strings.Contains(trimmed, "惩戒") || lower == "smite":
+		return 11
+	case strings.Contains(trimmed, "传送") || strings.Contains(lower, "teleport"):
+		return 12
+	case strings.Contains(trimmed, "引燃") || strings.Contains(trimmed, "点燃") || lower == "ignite":
+		return 14
+	case strings.Contains(trimmed, "治疗") || lower == "heal":
+		return 7
+	case strings.Contains(trimmed, "屏障") || lower == "barrier":
+		return 21
+	case strings.Contains(trimmed, "虚弱") || lower == "exhaust":
+		return 3
+	case strings.Contains(trimmed, "幽灵疾步") || strings.Contains(trimmed, "疾跑") || lower == "ghost":
+		return 6
+	case strings.Contains(trimmed, "净化") || lower == "cleanse":
+		return 1
+	case strings.Contains(trimmed, "清晰") || lower == "clarity":
+		return 13
+	case strings.Contains(trimmed, "标记") || strings.Contains(trimmed, "雪球") || lower == "mark":
+		return 32
+	default:
+		return 0
+	}
+}
+
+func opposite_live_team_id(team_id int64) int64 {
+	switch team_id {
+	case 100:
+		return 200
+	case 200:
+		return 100
+	default:
+		return 0
+	}
+}
+
+func live_client_roster_entry_identity_keys(entry liveClientRosterPlayer) []string {
+	set := make(map[string]struct{})
+	add := func(value string) {
+		for _, key := range normalizeLiveClientPlayerName(value) {
+			set[key] = struct{}{}
+		}
+	}
+	add(entry.SummonerName)
+	add(entry.GameName)
+	if strings.TrimSpace(entry.GameName) != "" && strings.TrimSpace(entry.TagLine) != "" {
+		add(strings.TrimSpace(entry.GameName) + "#" + strings.TrimSpace(entry.TagLine))
+	}
+	keys := make([]string, 0, len(set))
+	for key := range set {
+		keys = append(keys, key)
+	}
+	return keys
+}
+
+func resolve_practice_bot_champion_display_name(names map[int64]string, champion_id int64, fallback_name string) string {
+	if champion_id > 0 {
+		if value := strings.TrimSpace(names[champion_id]); value != "" {
+			return value
+		}
+		if value := strings.TrimSpace(bundledChampionNames()[champion_id]); value != "" {
+			return value
+		}
+	}
+	if value := strings.TrimSpace(fallback_name); value != "" {
+		return value
+	}
+	if champion_id > 0 {
+		return championName(names, champion_id)
+	}
+	return ""
+}
+
+func format_practice_bot_display_name(summoner_name, game_name, champ_display_name string) string {
+	if value := strings.TrimSpace(summoner_name); value != "" {
+		return value
+	}
+	if value := strings.TrimSpace(game_name); value != "" {
+		return value
+	}
+	if value := strings.TrimSpace(champ_display_name); value != "" {
+		return "电脑 · " + value
+	}
+	return "电脑"
+}
+
+// append_practice_live_client_bots 在训练模式或自定义房间中，利用 2999 playerlist 精确回填缺失的 AI 电脑玩家。
+// 队伍映射以本机真人所在 ORDER/CHAOS 与 self.TeamID 为锚点；无真人锚点时回退 ORDER→100、CHAOS→200。
+func (a *app) append_practice_live_client_bots(response *gameplayLiveResponse, current Summoner, raw_players []liveRosterEntry, snapshot liveClientSnapshot, names map[int64]string) int {
+	if response == nil || len(snapshot.RosterPlayers) == 0 {
+		return 0
+	}
+	var self_team_id int64
+	var self_champion_id int64
+	self_identity_set := make(map[string]struct{})
+	add_identity := func(target map[string]struct{}, values ...string) {
+		for _, value := range values {
+			for _, key := range normalizeLiveClientPlayerName(value) {
+				target[key] = struct{}{}
+			}
+		}
+	}
+	if strings.TrimSpace(current.GameName) != "" && strings.TrimSpace(current.TagLine) != "" {
+		add_identity(self_identity_set, strings.TrimSpace(current.GameName)+"#"+strings.TrimSpace(current.TagLine))
+	}
+	add_identity(self_identity_set, current.GameName, current.DisplayName)
+
+	existing_identities := make(map[string]struct{})
+	existing_team_champs := map[int64]map[int64]bool{100: {}, 200: {}}
+	team_counts := map[int64]int{}
+	for idx, player := range response.Players {
+		team_counts[player.TeamID]++
+		if player.ChampionID > 0 && (player.TeamID == 100 || player.TeamID == 200) {
+			existing_team_champs[player.TeamID][player.ChampionID] = true
+		}
+		var raw_player lcuLivePlayer
+		if idx < len(raw_players) {
+			raw_player = raw_players[idx].player
+		}
+		summoner_names, riot_ids := livePlayerIdentityValues(raw_player, player)
+		add_identity(existing_identities, summoner_names...)
+		add_identity(existing_identities, riot_ids...)
+		if player.IsCurrent && (player.TeamID == 100 || player.TeamID == 200) {
+			self_team_id = player.TeamID
+			self_champion_id = player.ChampionID
+			add_identity(self_identity_set, summoner_names...)
+			add_identity(self_identity_set, riot_ids...)
+		}
+	}
+
+	// 定位本机真人在 2999 中的 ORDER/CHAOS 侧作为队伍映射锚点。
+	self_live_team := ""
+	if self_team_id != 0 {
+		for _, entry := range snapshot.RosterPlayers {
+			if entry.IsBot {
+				continue
+			}
+			live_team := strings.ToUpper(strings.TrimSpace(entry.Team))
+			if live_team != "ORDER" && live_team != "CHAOS" {
+				continue
+			}
+			matched := false
+			for _, key := range live_client_roster_entry_identity_keys(entry) {
+				if _, ok := self_identity_set[key]; ok {
+					matched = true
+					break
+				}
+			}
+			if matched {
+				self_live_team = live_team
+				break
+			}
+		}
+		if self_live_team == "" && self_champion_id > 0 {
+			// 若名称格式不一致，仅当 2999 中恰好只有一名真人且其英雄与本人一致时采用该侧作为锚点。
+			candidate_team := ""
+			human_count := 0
+			for _, entry := range snapshot.RosterPlayers {
+				if entry.IsBot {
+					continue
+				}
+				live_team := strings.ToUpper(strings.TrimSpace(entry.Team))
+				if live_team != "ORDER" && live_team != "CHAOS" {
+					continue
+				}
+				human_count++
+				if a.resolve_live_client_bot_champion_id(entry.RawChampionName, entry.ChampionName, names) == self_champion_id {
+					candidate_team = live_team
+				}
+			}
+			if human_count == 1 && candidate_team != "" {
+				self_live_team = candidate_team
+			}
+		}
+	}
+
+	map_live_team := func(raw_team string) int64 {
+		live_team := strings.ToUpper(strings.TrimSpace(raw_team))
+		if live_team != "ORDER" && live_team != "CHAOS" {
+			return 0
+		}
+		if self_team_id != 0 && (self_live_team == "ORDER" || self_live_team == "CHAOS") {
+			if live_team == self_live_team {
+				return self_team_id
+			}
+			return opposite_live_team_id(self_team_id)
+		}
+		if live_team == "ORDER" {
+			return 100
+		}
+		return 200
+	}
+
+	appended := 0
+	for _, entry := range snapshot.RosterPlayers {
+		team_id := map_live_team(entry.Team)
+		if team_id != 100 && team_id != 200 {
+			continue
+		}
+		champ_id := a.resolve_live_client_bot_champion_id(entry.RawChampionName, entry.ChampionName, names)
+		if !entry.IsBot {
+			already_present := false
+			for _, key := range live_client_roster_entry_identity_keys(entry) {
+				if _, ok := existing_identities[key]; ok {
+					already_present = true
+					break
+				}
+			}
+			if already_present || (champ_id > 0 && existing_team_champs[team_id][champ_id]) {
+				continue
+			}
+		} else if champ_id > 0 && existing_team_champs[team_id][champ_id] {
+			continue
+		}
+		if team_counts[team_id] >= 5 {
+			continue
+		}
+		champ_display_name := resolve_practice_bot_champion_display_name(names, champ_id, entry.ChampionName)
+		bot_name := format_practice_bot_display_name(entry.SummonerName, entry.GameName, champ_display_name)
+		position := normalizeCanonicalLane(entry.Position)
+		bot_player := gameplayLivePlayer{
+			gameplayPlayer: gameplayPlayer{
+				DisplayName: bot_name,
+				Hidden:      false,
+				IsCurrent:   false,
+				Taggable:    false,
+			},
+			IdentityUnresolved: false,
+			IsBot:              true,
+			TeamID:             team_id,
+			IsAlly:             self_team_id > 0 && team_id == self_team_id,
+			ChampionID:         champ_id,
+			ChampionLocked:     true,
+			ChampionName:       champ_display_name,
+			Position:           position,
+			Spell1ID:           entry.Spell1ID,
+			Spell2ID:           entry.Spell2ID,
+			HistoryState:       "unavailable",
+		}
+		if position != "" {
+			bot_player.positionSource = "liveclient"
+		}
+		response.Players = append(response.Players, bot_player)
+		team_counts[team_id]++
+		if champ_id > 0 {
+			existing_team_champs[team_id][champ_id] = true
+		}
+		appended++
+	}
+	return appended
+}
+
+// append_practice_champ_select_snapshot_bots 在 2999 playerlist 尚未就绪的载入期，
+// 使用同 gameID 的选人期电脑快照回填缺失的电脑玩家，消除载入期阵容空白。
+func (a *app) append_practice_champ_select_snapshot_bots(response *gameplayLiveResponse, names map[int64]string) int {
+	if response == nil || response.GameID <= 0 {
+		return 0
+	}
+	bots := a.read_practice_bot_snapshot(response.GameID)
+	if len(bots) == 0 {
+		return 0
+	}
+	var self_team_id int64
+	existing_team_champs := map[int64]map[int64]bool{100: {}, 200: {}}
+	team_counts := map[int64]int{}
+	for _, player := range response.Players {
+		team_counts[player.TeamID]++
+		if player.ChampionID > 0 && (player.TeamID == 100 || player.TeamID == 200) {
+			existing_team_champs[player.TeamID][player.ChampionID] = true
+		}
+		if player.IsCurrent && (player.TeamID == 100 || player.TeamID == 200) {
+			self_team_id = player.TeamID
+		}
+	}
+	appended := 0
+	for _, bot := range bots {
+		team_id := bot.team_id
+		if self_team_id == 100 || self_team_id == 200 {
+			if bot.is_ally {
+				team_id = self_team_id
+			} else {
+				team_id = opposite_live_team_id(self_team_id)
+			}
+		}
+		if team_id != 100 && team_id != 200 {
+			continue
+		}
+		if team_counts[team_id] >= 5 {
+			continue
+		}
+		if bot.champion_id > 0 && existing_team_champs[team_id][bot.champion_id] {
+			continue
+		}
+		champ_display_name := resolve_practice_bot_champion_display_name(names, bot.champion_id, "")
+		bot_name := format_practice_bot_display_name(bot.summoner_name, "", champ_display_name)
+		position := normalizeCanonicalLane(bot.assigned_position)
+		bot_player := gameplayLivePlayer{
+			gameplayPlayer: gameplayPlayer{
+				DisplayName: bot_name,
+				Hidden:      false,
+				IsCurrent:   false,
+				Taggable:    false,
+			},
+			IdentityUnresolved: false,
+			IsBot:              true,
+			TeamID:             team_id,
+			IsAlly:             self_team_id > 0 && team_id == self_team_id,
+			ChampionID:         bot.champion_id,
+			ChampionLocked:     true,
+			ChampionName:       champ_display_name,
+			Position:           position,
+			Spell1ID:           bot.spell_1_id,
+			Spell2ID:           bot.spell_2_id,
+			HistoryState:       "unavailable",
+		}
+		if position != "" {
+			bot_player.positionSource = "snapshot"
+		}
+		response.Players = append(response.Players, bot_player)
+		team_counts[team_id]++
+		if bot.champion_id > 0 {
+			existing_team_champs[team_id][bot.champion_id] = true
+		}
+		appended++
+	}
+	return appended
+}
+
+// infer_practice_ally_bot_lanes 复用 R337 的 solveEnemyLaneAssignments，对训练模式或自定义房间中
+// 缺少显式分路的我方电脑玩家补充无冲突五分路推断（不修改真人队友的 InferredPosition）。
+func infer_practice_ally_bot_lanes(phase string, players []gameplayLivePlayer, lookup_cached_shares func(championID int64) (map[string]float64, bool)) {
+	if len(players) == 0 {
+		return
+	}
+	var my_team int64
+	for _, player := range players {
+		if player.IsCurrent && (player.TeamID == 100 || player.TeamID == 200) {
+			my_team = player.TeamID
+			break
+		}
+	}
+	if my_team == 0 {
+		for _, player := range players {
+			if player.IsAlly && (player.TeamID == 100 || player.TeamID == 200) {
+				my_team = player.TeamID
+				break
+			}
+		}
+	}
+	if my_team == 0 {
+		return
+	}
+	has_unknown_ally_bot := false
+	ally_slots := make([]laneInferenceSlot, 0, 5)
+	for idx, player := range players {
+		if player.TeamID != my_team {
+			continue
+		}
+		explicit_lane := canonicalLaneIndex(normalizeCanonicalLane(player.Position))
+		if player.IsBot && player.ChampionLocked && player.ChampionID > 0 && explicit_lane < 0 {
+			has_unknown_ally_bot = true
+		}
+		ally_slots = append(ally_slots, laneInferenceSlot{
+			index:        idx,
+			championID:   player.ChampionID,
+			locked:       player.ChampionLocked && player.ChampionID > 0,
+			explicitLane: explicit_lane,
+			hasSmite:     player.Spell1ID == smiteSpellID || player.Spell2ID == smiteSpellID,
+		})
+	}
+	if !has_unknown_ally_bot {
+		return
+	}
+	inferred := solveEnemyLaneAssignments(phase, ally_slots, lookup_cached_shares)
+	for idx, lane := range inferred {
+		if players[idx].IsBot && normalizeCanonicalLane(players[idx].Position) == "" {
+			players[idx].InferredPosition = lane
+		}
+	}
 }
