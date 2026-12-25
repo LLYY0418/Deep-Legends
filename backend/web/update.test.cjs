@@ -7,7 +7,8 @@ const { JSDOM } = require(require.resolve("jsdom", { paths: [path.join(__dirname
 const {source,ids,available,harness,renderScenarios}=require("./update-harness.cjs");
 test("real app bootstrap registers every updater element and renders every state", () => {
  const h=harness();try {
-  assert.equal(h.get("refresh").nextElementSibling.id,"announcements-button");assert.equal(h.get("announcements-button").nextElementSibling.id,"update-button");
+  // R340 在 #refresh 与 #announcements-button 之间新增了极轻量游戏中心入口按钮
+  assert.equal(h.get("refresh").nextElementSibling.id,"game-center-button");assert.equal(h.get("game-center-button").nextElementSibling.id,"announcements-button");assert.equal(h.get("announcements-button").nextElementSibling.id,"update-button");
   assert.equal(h.get("update-button").nextElementSibling.id,"quit");
   assert.equal(h.get("update-button").hidden,true);
   renderScenarios(h);
