@@ -192,9 +192,10 @@ func TestR326RecommendationAndSpecialistColdStart(t *testing.T) {
 		Runes   []gameplayRecommendationRune
 		Pending bool
 	}
+	// R338 起废除连续前缀阻塞，已发布完整行严格按 PlayedAt 从新到旧排序。
 	if err := json.Unmarshal(complete.body, &final); err != nil || complete.code != http.StatusOK ||
 		final.Pending || len(final.Runes) != 3 || final.Runes[0].OpponentTier != "DIAMOND" ||
-		final.Runes[0].PlayedAt != 1720000000001 || final.Runes[1].PlayedAt != 1720000000002 || final.Runes[2].PlayedAt != 1720000000003 {
+		final.Runes[0].PlayedAt != 1720000000003 || final.Runes[1].PlayedAt != 1720000000002 || final.Runes[2].PlayedAt != 1720000000001 {
 		t.Fatalf("final status %d: %s, %v", complete.code, complete.body, err)
 	}
 	existing := run(legacy+"top", app.handleGameplaySpecialistRunes)
