@@ -1078,7 +1078,7 @@ img[data-queued-src]:not([data-image-ready]) { visibility: hidden; }
  .topbar[data-topbar-compact="3"] .player-search-button {width:18px;height:18px;min-height:18px;}
  .topbar[data-topbar-compact="3"] .topbar-actions {gap:2px;}
  .topbar[data-topbar-compact="3"] .player-search {min-width:96px;gap:2px;margin-right:2px;}
- .topbar[data-topbar-compact="3"] .player-search-query {min-width:24px;}
+ .topbar[data-topbar-compact="3"] .player-search-query {min-width:2px;}
  .topbar[data-topbar-compact="3"] .player-search-fields {padding-inline:1px;}
  .topbar[data-topbar-compact="3"] .player-search-region>button {font-size:10px;padding-inline:2px;gap:1px;}
  .topbar[data-topbar-compact="3"] .friends-toggle {gap:1px;padding-inline:2px;}
