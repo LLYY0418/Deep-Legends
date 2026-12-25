@@ -417,6 +417,7 @@ type draftCoachSynergy struct {
 	WinRate          float64 `json:"winRate"`
 	Games            int     `json:"games"`
 	Delta            float64 `json:"delta"`
+	priority         int
 }
 
 // draftCoachScoreBreakdown 拆解五维打分结果，便于前端展示与测试验证。
@@ -624,8 +625,9 @@ func (a *app) buildDraftCoachResponse(ctx context.Context, position string, enem
 
 	// 3. 选取至多 2 位优先搭档分路的已锁队友，并行查询 OP.GG MCP 2v2 真实协同。
 	synergyAllies := selectPrioritySynergyAllies(position, allyIDs)
-	for _, ally := range synergyAllies {
+	for allyPriority, ally := range synergyAllies {
 		allyCopy := ally
+		priorityCopy := allyPriority
 		wg.Add(1)
 		go func() {
 			defer a.recoverPanic("draft_coach.fetchSynergies")
@@ -648,6 +650,7 @@ func (a *app) buildDraftCoachResponse(ctx context.Context, position string, enem
 					WinRate:          round1(wr),
 					Games:            row.Play,
 					Delta:            round2(delta),
+					priority:         priorityCopy,
 				})
 			}
 			synergyMu.Unlock()
@@ -819,7 +822,10 @@ func scoreDraftCandidate(
 			s := synergies[i]
 			if s.Games >= 30 && s.Delta > 0 {
 				totalSynScore += clampFloat(s.Delta*4.0, 0, 14.0)
-				if best == nil || s.Delta > best.Delta || (s.Delta == best.Delta && s.Games > best.Games) {
+				if best == nil || s.Delta > best.Delta ||
+					(s.Delta == best.Delta && s.Games > best.Games) ||
+					(s.Delta == best.Delta && s.Games == best.Games && s.priority < best.priority) ||
+					(s.Delta == best.Delta && s.Games == best.Games && s.priority == best.priority && s.AllyChampionID < best.AllyChampionID) {
 					copied := s
 					best = &copied
 				}

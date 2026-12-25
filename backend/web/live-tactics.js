@@ -487,12 +487,13 @@
       return `<div class="draft-coach-pills" data-draft-coach-pills aria-label="反制推荐">${pills}</div>`;
     }
 
-    // 归一化三色伤害占比为 0..100 整数（总和 100）。
+    // 归一化三色伤害占比为 0..100 整数（总和 100），兼容扁平与嵌套 damage 对象。
     function normalize_damage_split(side) {
       if (!side || typeof side !== "object") return null;
-      let phys = Number(side.physicalPct ?? side.physicalShare ?? side.physical ?? side.adPct ?? side.ad ?? 0);
-      let magic = Number(side.magicPct ?? side.magicShare ?? side.magic ?? side.apPct ?? side.ap ?? 0);
-      let true_dmg = Number(side.truePct ?? side.trueShare ?? side.true ?? side.trueDamagePct ?? 0);
+      const src = side.damage && typeof side.damage === "object" ? side.damage : side;
+      let phys = Number(src.physicalPct ?? src.physicalShare ?? src.physical ?? src.adPct ?? src.ad ?? 0);
+      let magic = Number(src.magicPct ?? src.magicShare ?? src.magic ?? src.apPct ?? src.ap ?? 0);
+      let true_dmg = Number(src.truePct ?? src.trueShare ?? src.true ?? src.trueDamagePct ?? 0);
       if (!Number.isFinite(phys)) phys = 0;
       if (!Number.isFinite(magic)) magic = 0;
       if (!Number.isFinite(true_dmg)) true_dmg = 0;
@@ -551,8 +552,9 @@
           ? Number(rec.counterDelta)
           : (Number.isFinite(Number(rec.winRate)) ? Number(rec.winRate) - 50 : 0);
         const delta_tone = delta > 0 ? "is-strong" : delta < 0 ? "is-weak" : "is-even";
-        const pro_players = Array.isArray(rec.proPlayers) && rec.proPlayers.length ? rec.proPlayers.slice(0, 3).join(" / ") : "";
-        const games_copy = format_games(rec.games);
+        const pro_list = Array.isArray(rec.proPlayers) ? rec.proPlayers : (Array.isArray(rec.pro?.players) ? rec.pro.players : []);
+        const pro_players = pro_list.length ? pro_list.slice(0, 3).join(" / ") : "";
+        const games_copy = format_games(rec.games ?? rec.counterGames);
         return `<article class="tactics-draft-row" data-draft-rec="${cid}"><b class="tactics-draft-rank">${idx + 1}</b>${champion_icon(cid, name, "small")}<div class="tactics-draft-copy"><div class="tactics-draft-name"><strong>${escape_html(name)}</strong>${pro_players ? `<small class="tactics-pro-names">${escape_html(pro_players)}</small>` : ""}</div><div class="tactics-tag-row">${tags.slice(0, 4).map((t) => `<span class="tactics-tag">${escape_html(t)}</span>`).join("")}</div></div><div class="tactics-draft-metrics"><strong class="tactics-delta ${delta_tone}">${escape_html(format_delta(delta))}</strong><small>${escape_html(format_pct(rec.winRate))}${games_copy ? ` · ${escape_html(games_copy)}` : ""}</small></div></article>`;
       }).join("");
 
@@ -565,6 +567,10 @@
 
     function format_advantage_badge(label, value) {
       if (value === null || value === undefined || value === "") return "";
+      const text = String(value).trim().toLowerCase();
+      if (text === "self" || text === "advantage") return `<span class="tactics-adv-badge is-strong">${escape_html(label)}优势</span>`;
+      if (text === "enemy" || text === "disadvantage") return `<span class="tactics-adv-badge is-weak">${escape_html(label)}劣势</span>`;
+      if (text === "even") return `<span class="tactics-adv-badge is-even">${escape_html(label)}均势</span>`;
       const num = Number(value);
       if (!Number.isFinite(num)) return "";
       if (num >= 25 && num <= 100) {
@@ -607,7 +613,8 @@
         return `<circle class="tactics-length-dot" cx="${x}" cy="${y}" r="2.5"></circle>`;
       }).join("");
       const labels = valid.map((row) => {
-        const label = row.label || (Number(row.minutes) > 0 ? `${Number(row.minutes)}分` : "");
+        const mins = Number(row.minutes ?? row.gameLength ?? 0);
+        const label = row.label || (mins > 0 ? `${mins}分` : "前期");
         const wr = Number(row.winRate);
         const tone = wr >= 50 ? "is-strong" : "is-weak";
         return `<div class="tactics-length-cell"><b class="${tone}">${escape_html(format_pct(wr))}</b><small>${escape_html(label)}</small></div>`;
@@ -649,18 +656,18 @@
       return `<span class="game-icon is-rune-style" data-tooltip="${escape_html(label)}"><img src="/rune-styles/${file}.svg" alt="${escape_html(label)}" loading="lazy" decoding="async"></span>`;
     }
 
-    function extract_item_ids(list) {
+    function extract_item_ids(list, first_bundle_only = true) {
       const ids = [];
       for (const entry of Array.isArray(list) ? list : []) {
         if (typeof entry === "number" || typeof entry === "string") {
           const n = Number(entry);
           if (Number.isInteger(n) && n > 0 && !ids.includes(n)) ids.push(n);
-        } else if (entry && Array.isArray(entry.ids)) {
-          for (const raw of entry.ids) {
+        } else if (entry && (Array.isArray(entry.itemIds) || Array.isArray(entry.ids))) {
+          for (const raw of (Array.isArray(entry.itemIds) ? entry.itemIds : entry.ids)) {
             const n = Number(raw);
             if (Number.isInteger(n) && n > 0 && !ids.includes(n)) ids.push(n);
           }
-          break;
+          if (first_bundle_only) break;
         } else if (entry && typeof entry === "object") {
           const n = Number(entry.itemId || entry.id || 0);
           if (Number.isInteger(n) && n > 0 && !ids.includes(n)) ids.push(n);
@@ -722,11 +729,17 @@
       }
 
       // (c) 针对装建议：出门装、鞋子、核心装、功能针对散件
-      const starter_ids = extract_item_ids(matchup.starterItems).slice(0, 4);
-      const boot_ids = extract_item_ids(matchup.boots).slice(0, 3);
-      const core_ids = extract_item_ids(matchup.coreItems).slice(0, 5);
-      const sit_rows = (Array.isArray(matchup.situationalItems) ? matchup.situationalItems : [])
-        .map((item) => ({ item_id: Number(item?.itemId || item?.id || 0), reason: String(item?.reason || item?.label || "").trim() }))
+      const starter_ids = extract_item_ids(matchup.starterItems, true).slice(0, 4);
+      const boot_ids = extract_item_ids(matchup.boots, false).slice(0, 3);
+      const core_ids = extract_item_ids(matchup.coreItems, true).slice(0, 5);
+      const raw_sit = Array.isArray(matchup.situationalItems) && matchup.situationalItems.length
+        ? matchup.situationalItems
+        : (Array.isArray(tactics.situationalItems) ? tactics.situationalItems : []);
+      const sit_rows = raw_sit
+        .map((item) => ({
+          item_id: Number(item?.itemId || item?.id || (Array.isArray(item?.itemIds) ? item.itemIds[0] : 0) || 0),
+          reason: String(item?.reason || item?.tag || item?.label || "").trim(),
+        }))
         .filter((item) => item.item_id > 0)
         .slice(0, 5);
 
@@ -767,7 +780,11 @@
         const title = String(entry.championName || entry.name || fallback_role).trim();
         const trend = String(entry.trend || entry.direction || entry.type || "").trim().toLowerCase();
         const lines = [];
-        if (entry.summary) lines.push(String(entry.summary).trim());
+        if (Array.isArray(entry.summary)) {
+          for (const s of entry.summary) if (String(s || "").trim()) lines.push(String(s).trim());
+        } else if (entry.summary) {
+          lines.push(String(entry.summary).trim());
+        }
         for (const list of [entry.changes, entry.details, entry.lines, entry.items]) {
           if (!Array.isArray(list)) continue;
           for (const item of list) {
@@ -789,8 +806,21 @@
         .filter((ab) => ab && (ab.slot || ab.name))
         .slice(0, 4);
       const pc = tactics.patchChanges || null;
-      const self_patch = normalize_patch_entry(pc?.self, "我方英雄");
-      const enemy_patch = normalize_patch_entry(pc?.enemy, "对位敌方");
+      let self_patch = null;
+      let enemy_patch = null;
+      let patch_version = "26.24";
+      if (Array.isArray(pc)) {
+        for (const item of pc) {
+          if (!item || typeof item !== "object") continue;
+          if (item.version) patch_version = String(item.version);
+          if (String(item.side || "").toLowerCase() === "self" && !self_patch) self_patch = normalize_patch_entry(item, "我方英雄");
+          else if (String(item.side || "").toLowerCase() === "enemy" && !enemy_patch) enemy_patch = normalize_patch_entry(item, "对位敌方");
+        }
+      } else if (pc && typeof pc === "object") {
+        if (pc.version) patch_version = String(pc.version);
+        self_patch = normalize_patch_entry(pc.self, "我方英雄");
+        enemy_patch = normalize_patch_entry(pc.enemy, "对位敌方");
+      }
       if (!abilities.length && !self_patch && !enemy_patch) return "";
 
       const host = get_host();
@@ -809,7 +839,7 @@
       let patch_html = "";
       const hits = [self_patch, enemy_patch].filter(Boolean);
       if (hits.length) {
-        const version = String(pc?.version || "26.24");
+        const version = patch_version;
         const hit_names = hits.map((h) => h.title).join(" / ");
         const trend_label = (t) => (t === "buff" ? "加强" : t === "nerf" ? "削弱" : t === "adjust" || t === "adjusted" ? "调整" : "");
         const body_html = hits.map((h) => {
@@ -877,7 +907,7 @@
       const champ_name = String(self?.championName || champion_name(cid)).trim();
       const payload = {
         championName: champ_name,
-        source: String(rp.sourceLabel || "对位方案"),
+        source: String(rp.source || rp.sourceLabel || "OPGG"),
         championId: cid,
         primaryStyleId: Number(rp.primaryStyleId),
         subStyleId: Number(rp.subStyleId),

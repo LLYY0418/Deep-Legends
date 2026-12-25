@@ -924,3 +924,126 @@ test("R338 P4：「对位与战术」四大模块完整渲染（SVG 伤害条/�
   const html_no_patch = tactics.render(data);
   assert.doesNotMatch(html_no_patch, /data-tactics-patch/, "双方均无版本改动时不得渲染空折叠块");
 });
+
+test("R338 联调契约：严格按 backend/draft_coach.go 真实 JSON 结构渲染全部四大模块并提交 OPGG 来源符文", async () => {
+  const mod = load_tactics_factory();
+  const state = {
+    live: null,
+    section: "live",
+    recommendationTab: "insight",
+    liveGameGeneration: 1,
+    manualLaneOpponent: new Map(),
+    livePositionOverride: new Map(),
+    draftCoachCache: new Map(),
+    draftCoachFlights: new Map(),
+    tacticsCache: new Map(),
+    tacticsFlights: new Map(),
+    applyRuneSpells: true,
+    perks: { perks: [{ id: 8473, name: "骸骨镀层" }], styles: [], statModSlots: [] },
+  };
+  const post_calls = [];
+  const data = {
+    phase: "ChampSelect",
+    available: true,
+    gameId: 33899,
+    queueId: 420,
+    gameMode: "CLASSIC",
+    mapId: 11,
+    players: [
+      { isCurrent: true, teamId: 100, position: "middle", championId: 112, championLocked: true, championName: "维克托" },
+      { teamId: 200, position: "middle", championId: 103, championLocked: true, championName: "阿狸" },
+    ],
+  };
+  state.live = data;
+  const backend_tactics = {
+    championId: 112,
+    enemyChampionId: 103,
+    position: "mid",
+    tier: "emerald_plus",
+    teamAnalysis: {
+      ally: { championCount: 2, damage: { physical: 30, magic: 65, true: 5 }, tags: ["偏重法伤 65%"] },
+      enemy: { championCount: 2, damage: { physical: 82, magic: 14, true: 4 }, tags: ["偏重物伤 82%", "强回复"] },
+      counterTips: ["宜护甲鞋", "早做重伤"],
+    },
+    matchup: {
+      source: "opgg-mcp",
+      championId: 112,
+      enemyChampionId: 103,
+      position: "mid",
+      winRate: 51.8,
+      games: 4007,
+      laneAdvantage: "self",
+      soloKillAdvantage: "even",
+      gameLengths: [
+        { gameLength: 0, label: "前期", winRate: 48.0, average: 50 },
+        { gameLength: 25, label: "中期", winRate: 52.4, average: 50 },
+      ],
+      runePage: {
+        championId: 112,
+        championName: "维克托",
+        source: "OPGG",
+        primaryStyleId: 8200,
+        subStyleId: 8400,
+        selectedPerkIds: [8229, 8226, 8210, 8237, 8401, 8473, 5005, 5008, 5001],
+        statModIds: [5005, 5008, 5001],
+        spell1Id: 4,
+        spell2Id: 12,
+        winRate: 51.2,
+        pickRate: 47.2,
+        games: 2352,
+        diffPerkIds: [8473],
+      },
+      starterItems: [{ itemIds: [1056, 2003, 2003], winRate: 49.5, games: 96 }],
+      boots: [{ itemIds: [3047], tag: "对抗重物伤" }, { itemIds: [3020] }],
+      coreItems: [{ itemIds: [2503, 3100, 3157], winRate: 54.7, games: 318 }],
+      situationalItems: [{ itemIds: [3916], reason: "重伤" }],
+    },
+    enemyAbilities: [{ slot: "E", name: "魅惑妖术", cooldowns: [14, 13, 12, 11, 10] }],
+    patchChanges: [
+      { version: "26.24", championId: 103, championName: "阿狸", side: "enemy", direction: "nerf", summary: ["E 冷却时间上调"] },
+    ],
+  };
+  const tactics = mod.create({
+    state,
+    escapeHTML: (s) => String(s ?? ""),
+    championDisplayName: (id) => ({ 112: "维克托", 103: "阿狸" })[id] || `英雄 ${id}`,
+    iconFigure: (kind, id) => `<span data-kind="${kind}" data-id="${id}"></span>`,
+    renderItemIcon: (id) => `<span data-item-id="${id}"></span>`,
+    livePositionValue: (v) => ({ middle: "mid", bottom: "adc", utility: "support" })[String(v || "").toLowerCase()] || String(v || "").toLowerCase(),
+    liveRecommendationTier: () => "emerald_plus",
+    liveAugmentRecommendationSource: () => "",
+    renderLive: () => {},
+    showToast: () => {},
+    api: async (url, init) => {
+      if (init?.method === "POST") {
+        post_calls.push(JSON.parse(init.body));
+        return { ok: true, spellApplied: true };
+      }
+      if (url.startsWith("/api/gameplay/tactics")) return backend_tactics;
+      return { recommendations: [] };
+    },
+  });
+
+  await tactics.ensureTactics(data);
+  const html = tactics.render(data);
+  assert.doesNotMatch(html, /\sstyle\s*=/i, "真实后端结构渲染也不得包含 inline style");
+  const dom = new JSDOM(`<body><div id="root">${html}</div></body>`);
+  try {
+    const root = dom.window.document.getElementById("root");
+    assert.match(root.textContent, /物理 82%/, "嵌套 damage 对象应正确渲染三色条");
+    assert.match(root.textContent, /线权优势/, "字符串 laneAdvantage=self 应渲染线权优势徽章");
+    assert.match(root.textContent, /单杀均势/, "字符串 soloKillAdvantage=even 应渲染单杀均势徽章");
+    assert.ok(root.querySelector('[data-item-id="1056"]'), "itemIds 出门装应渲染");
+    assert.ok(root.querySelector('[data-item-id="3047"]') && root.querySelector('[data-item-id="3020"]'), "多双鞋子 itemIds 应全部渲染");
+    assert.ok(root.querySelector('[data-item-id="3916"]'), "situationalItems[].itemIds 应渲染重伤散件");
+    assert.match(root.textContent, /26\.24 版本改动提醒/, "patchChanges 数组结构应渲染版本改动折叠摘要");
+    assert.match(root.textContent, /E 冷却时间上调/);
+    tactics.bind(root);
+    root.querySelector("[data-tactics-apply-runes]").click();
+    await new Promise(setImmediate);
+    assert.equal(post_calls.length, 1);
+    assert.equal(post_calls[0].source, "OPGG", "应透传后端校验通过的 runePage.source=OPGG");
+  } finally {
+    dom.window.close();
+  }
+});
