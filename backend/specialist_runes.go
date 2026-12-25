@@ -1,11 +1,16 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
 	"net/http"
+	"net/url"
+	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -46,6 +51,20 @@ const (
 	specialistVisibleSkillReserve = 10
 	specialistBgPrefetchStartMax  = 60
 	specialistBgPrefetchStopAt    = 70
+
+	// R337 P2：同对位扩展查找通道常量（仅 locked=true && enemy>0 时启用）
+	specialistRuneSameMatchupIDCount      = 50
+	specialistSameMatchupCandidateLimit   = 5
+	specialistSameMatchupPerPlayerMax     = 2
+	specialistSameMatchupTargetMax        = 3
+	specialistSameMatchupVisibleMaxRows   = 4
+	specialistSameMatchupBgStartMax       = 55
+	specialistSameMatchupBgStopAt         = 65
+	specialistSameMatchupProbeMaxPerEntry = 8
+	specialistOPGGPreScreenTimeout        = 5 * time.Second
+	specialistOPGGPreScreenMaxPages       = 2
+	specialistOPGGPreScreenCacheTTL       = 5 * time.Minute
+	specialistOPGGPreScreenCacheMax       = 128
 )
 
 type specialistOutcome string
@@ -69,25 +88,35 @@ const (
 )
 
 type specialistPlayerView struct {
-	Index         int    `json:"index"`
-	PlayerName    string `json:"playerName"`
-	TagLine       string `json:"tagLine"`
-	Region        string `json:"region"`
-	Tier          string `json:"tier"`
-	Division      string `json:"division"`
-	LeaguePoints  string `json:"leaguePoints"`
-	ChampionGames int    `json:"championGames"`
-	State         string `json:"state"`
+	Index            int    `json:"index"`
+	PlayerName       string `json:"playerName"`
+	TagLine          string `json:"tagLine"`
+	Region           string `json:"region"`
+	Tier             string `json:"tier"`
+	Division         string `json:"division"`
+	LeaguePoints     string `json:"leaguePoints"`
+	ChampionGames    int    `json:"championGames"`
+	State            string `json:"state"`
+	HasSameMatchup   bool   `json:"hasSameMatchup,omitempty"`
+	SameMatchupCount int    `json:"sameMatchupCount,omitempty"`
 }
 
 type specialistRunesRequestOptions struct {
-	PlayerIndex int
-	Progressive bool
-	Complete    bool
-	Retry       bool
-	HasSince    bool
-	Since       int64
-	StartedAt   time.Time
+	PlayerIndex     int
+	Progressive     bool
+	Complete        bool
+	Retry           bool
+	HasSince        bool
+	Since           int64
+	StartedAt       time.Time
+	EnemyChampionID int64
+	HasLocked       bool
+	Locked          bool
+}
+
+// isLocked 返回本次请求是否处于已锁定完整模式；省略 locked 参数时默认视同已锁定以兼容旧调用方。
+func (o specialistRunesRequestOptions) isLocked() bool {
+	return !o.HasLocked || o.Locked
 }
 
 type specialistRunesResult struct {
@@ -133,6 +162,9 @@ type specialistPlayerFlight struct {
 	done             chan struct{}
 	isRetry          bool
 	background       atomic.Bool
+	locked           atomic.Bool  // true=已锁定完整模式；false=未锁定轻扫模式
+	stopAfterBatch   atomic.Bool  // 未锁定轻扫在客户端断开且无等待者时，当前批次结束后立即止损
+	enemyChampionID  atomic.Int64 // 已锁定且指定敌方英雄时，启用 count=50 与本地同对位索引优先
 	keepAlive        bool
 	waiters          int
 	abandoned        bool
@@ -164,19 +196,24 @@ type specialistPlayerScanResume struct {
 }
 
 type specialistPlayerSlot struct {
-	meta         championTopPlayer
-	state        string
-	runes        []gameplayRecommendationRune
-	revision     int64
-	notifyCh     chan struct{}
-	firstRowAt   time.Time
-	outcome      specialistOutcome
-	expiresAt    time.Time
-	waitUntil    time.Time
-	flight       *specialistPlayerFlight
-	ranksPending bool
-	rankRetryOn  bool
-	resume       *specialistPlayerScanResume
+	meta               championTopPlayer
+	state              string
+	runes              []gameplayRecommendationRune
+	sameMatchupRunes   map[int64][]gameplayRecommendationRune // 按敌方英雄 ID 缓存通过同对位通道补拉到的完整行
+	puuid              string
+	knownMatchIDs      []string
+	knownMatchIDsCount int
+	knownMatchIDsAt    time.Time
+	revision           int64
+	notifyCh           chan struct{}
+	firstRowAt         time.Time
+	outcome            specialistOutcome
+	expiresAt          time.Time
+	waitUntil          time.Time
+	flight             *specialistPlayerFlight
+	ranksPending       bool
+	rankRetryOn        bool
+	resume             *specialistPlayerScanResume
 }
 
 // notifyChanLocked 返回当前轮次的通知 channel，必须在 target.mu 锁下调用。
@@ -195,13 +232,30 @@ func (s *specialistPlayerSlot) broadcastLocked() {
 	}
 }
 
+// specialistSameMatchupState 记录目标英雄/分路针对指定敌方英雄的后台同对位查找进度。
+type specialistSameMatchupState struct {
+	enemyChampionID int64
+	running         bool
+	done            bool
+	waitUntil       time.Time
+	resumeTimer     *time.Timer
+	fetchedTotal    int
+	fetchedByPlayer map[int]int
+	opggChecked     map[int]bool
+	opggSummaries   map[int][]specialistOPGGMatchSummary
+	probedMatches   map[int]map[string]bool
+}
+
 type specialistTargetState struct {
-	mu           sync.Mutex
-	key          string
-	championID   int64
-	championSlug string
-	championName string
-	position     string
+	mu               sync.Mutex
+	key              string
+	championID       int64
+	championSlug     string
+	championName     string
+	position         string
+	activeEnemy      int64
+	sameMatchup      map[int64]*specialistSameMatchupState
+	boardFullPlayers []championTopPlayer
 
 	boardLoaded  bool
 	boardExpires time.Time
@@ -225,10 +279,11 @@ type specialistTargetState struct {
 }
 
 type specialistMatchSummary struct {
-	matchID     string
-	championID  int64
-	position    string
-	gameCreated int64
+	matchID            string
+	championID         int64
+	position           string
+	opponentChampionID int64
+	gameCreated        int64
 }
 
 type specialistRecentSummaryCacheEntry struct {
@@ -313,25 +368,126 @@ func (t *specialistTargetState) snapshotAllRunes() []gameplayRecommendationRune 
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	var all []gameplayRecommendationRune
+	seenKey := make(map[string]struct{}, len(t.players)*specialistSameMatchupVisibleMaxRows)
+	appendRows := func(rows []gameplayRecommendationRune) {
+		for _, row := range cloneSpecialistRunes(rows) {
+			if row.Key != "" {
+				if _, exists := seenKey[row.Key]; exists {
+					continue
+				}
+				seenKey[row.Key] = struct{}{}
+			}
+			all = append(all, row)
+		}
+	}
 	for _, slot := range t.players {
 		if len(slot.runes) > 0 {
-			all = append(all, cloneSpecialistRunes(slot.runes)...)
+			appendRows(slot.runes)
+		}
+		for _, smRows := range slot.sameMatchupRunes {
+			if len(smRows) > 0 {
+				appendRows(smRows)
+			}
 		}
 	}
 	return all
 }
 
+// mergedSlotRunesForEnemy 按敌方英雄过滤并合并单名选手的常规行与同对位补拉行：
+//  1. enemyChampionID <= 0 时保持原顺序与原数量不变；
+//  2. enemyChampionID > 0 时将同对位完整行（OpponentChampionID == enemyChampionID）按对局时间倒序置顶，
+//     后接非同对位最新完整行，单选手最多返回 specialistSameMatchupVisibleMaxRows（4）行，并返回同对位完整局数。
+func mergedSlotRunesForEnemy(slot *specialistPlayerSlot, playerIndex int, enemyChampionID int64) ([]gameplayRecommendationRune, int) {
+	if slot == nil {
+		return nil, 0
+	}
+	if enemyChampionID <= 0 {
+		if len(slot.runes) == 0 {
+			return nil, 0
+		}
+		rows := cloneSpecialistRunes(slot.runes)
+		for i := range rows {
+			rows[i].PlayerIndex = playerIndex
+		}
+		return rows, 0
+	}
+	// 先收集所有完整行并按 matchID 去重，优先保留常规扫描与同对位扫描中信息更完整的一份。
+	type dedupRow struct {
+		row gameplayRecommendationRune
+	}
+	ordered := make([]dedupRow, 0, len(slot.runes)+len(slot.sameMatchupRunes[enemyChampionID]))
+	byMatch := make(map[string]int, len(slot.runes)+len(slot.sameMatchupRunes[enemyChampionID]))
+	addRow := func(row gameplayRecommendationRune) {
+		row.PlayerIndex = playerIndex
+		dedupKey := strings.TrimSpace(row.runeMatchID)
+		if dedupKey == "" {
+			dedupKey = fmt.Sprintf("%s|%d|%d", row.Key, row.PlayedAt, row.OpponentChampionID)
+		}
+		if prevIdx, exists := byMatch[dedupKey]; exists {
+			prev := ordered[prevIdx].row
+			// 若已有记录缺段位或加点而新记录齐全，则用新记录补全展示信息。
+			prevHasSkill := prev.Build != nil && len(prev.Build.SkillOrder) > 0
+			newHasSkill := row.Build != nil && len(row.Build.SkillOrder) > 0
+			if (!prevHasSkill && newHasSkill) || (strings.TrimSpace(prev.OpponentTier) == "" && strings.TrimSpace(row.OpponentTier) != "") {
+				ordered[prevIdx].row = row
+			}
+			return
+		}
+		byMatch[dedupKey] = len(ordered)
+		ordered = append(ordered, dedupRow{row: row})
+	}
+	for _, row := range cloneSpecialistRunes(slot.sameMatchupRunes[enemyChampionID]) {
+		addRow(row)
+	}
+	for _, row := range cloneSpecialistRunes(slot.runes) {
+		addRow(row)
+	}
+	if len(ordered) == 0 {
+		return nil, 0
+	}
+	sameRows := make([]gameplayRecommendationRune, 0, len(ordered))
+	otherRows := make([]gameplayRecommendationRune, 0, len(ordered))
+	for _, item := range ordered {
+		if item.row.OpponentChampionID == enemyChampionID {
+			sameRows = append(sameRows, item.row)
+		} else {
+			otherRows = append(otherRows, item.row)
+		}
+	}
+	// 同对位行与常规行各自按对局时间倒序排列（同时间戳保持既有相对顺序）。
+	sort.SliceStable(sameRows, func(i, j int) bool {
+		return sameRows[i].PlayedAt > sameRows[j].PlayedAt
+	})
+	sort.SliceStable(otherRows, func(i, j int) bool {
+		return otherRows[i].PlayedAt > otherRows[j].PlayedAt
+	})
+	sameCount := len(sameRows)
+	merged := make([]gameplayRecommendationRune, 0, min(specialistSameMatchupVisibleMaxRows, len(sameRows)+len(otherRows)))
+	merged = append(merged, sameRows...)
+	merged = append(merged, otherRows...)
+	if len(merged) > specialistSameMatchupVisibleMaxRows {
+		merged = merged[:specialistSameMatchupVisibleMaxRows]
+	}
+	return merged, sameCount
+}
+
 func (t *specialistTargetState) snapshotLocked(playerIndex int, now time.Time) specialistRunesResult {
+	return t.snapshotForEnemyLocked(playerIndex, now, 0)
+}
+
+func (t *specialistTargetState) snapshotForEnemyLocked(playerIndex int, now time.Time, enemyChampionID int64) specialistRunesResult {
 	players := make([]specialistPlayerView, 0, len(t.players))
-	runes := make([]gameplayRecommendationRune, 0, len(t.players)*specialistRunePerPlayerMax)
+	runes := make([]gameplayRecommendationRune, 0, len(t.players)*specialistSameMatchupVisibleMaxRows)
 	anyRanksPending := false
 	for idx, slot := range t.players {
-		players = append(players, specialistPlayerViewFromSlot(idx, slot))
-		if len(slot.runes) > 0 {
-			rows := cloneSpecialistRunes(slot.runes)
-			for i := range rows {
-				rows[i].PlayerIndex = idx
-			}
+		view := specialistPlayerViewFromSlot(idx, slot)
+		rows, sameCount := mergedSlotRunesForEnemy(slot, idx, enemyChampionID)
+		if enemyChampionID > 0 && sameCount > 0 {
+			view.HasSameMatchup = true
+			view.SameMatchupCount = sameCount
+		}
+		players = append(players, view)
+		if len(rows) > 0 {
 			runes = append(runes, rows...)
 		}
 		if slot.ranksPending {
@@ -393,6 +549,16 @@ func (t *specialistTargetState) cancelPendingLocked() {
 		t.resumeAt = time.Time{}
 	}
 	t.bgRunning = false
+	for _, sm := range t.sameMatchup {
+		if sm == nil {
+			continue
+		}
+		if sm.resumeTimer != nil {
+			sm.resumeTimer.Stop()
+			sm.resumeTimer = nil
+		}
+		sm.running = false
+	}
 	for _, slot := range t.players {
 		if slot.flight != nil && slot.flight.cancel != nil {
 			slot.flight.cancel()
@@ -446,6 +612,8 @@ func (p *riotProvider) closeSpecialistState() {
 		return
 	}
 	p.specialistClosed.Store(true)
+	specialistOPGGPreScreenHooks.Delete(p)
+	clearSpecialistOPGGPreScreenCache(p)
 	p.specialistActiveMu.Lock()
 	p.specialistActiveKey = ""
 	p.specialistActiveMu.Unlock()
@@ -537,6 +705,22 @@ func (a *app) handleGameplaySpecialistRunes(w http.ResponseWriter, r *http.Reque
 		playerIndex = parsed
 	}
 	retry := query.Get("retry") == "1"
+	var enemyChampionID int64
+	if rawEnemy := strings.TrimSpace(query.Get("enemy")); rawEnemy != "" {
+		// 可选对位敌方英雄 ID：正整数生效，<=0 或非法值忽略为 0，绝不阻断常规推荐。
+		if parsedEnemy, parseErr := strconv.ParseInt(rawEnemy, 10, 64); parseErr == nil && parsedEnemy > 0 && parsedEnemy <= 1000000 {
+			enemyChampionID = parsedEnemy
+		}
+	}
+	hasLocked := false
+	locked := true
+	if rawLocked := strings.TrimSpace(query.Get("locked")); rawLocked != "" {
+		// 省略 locked 参数时保持旧行为（视同 locked=true）；显式传 0/false 时进入未锁定轻扫模式。
+		hasLocked = true
+		if rawLocked == "0" || strings.EqualFold(rawLocked, "false") {
+			locked = false
+		}
+	}
 	var sinceRevision int64
 	hasSince := false
 	if rawSince := strings.TrimSpace(query.Get("since")); rawSince != "" {
@@ -556,7 +740,7 @@ func (a *app) handleGameplaySpecialistRunes(w http.ResponseWriter, r *http.Reque
 	recordHandler := func(outcome, reason string) {
 		if provider.diag != nil {
 			provider.diag(map[string]any{"event": "specialist_runes_handler", "champion_id": championID, "position": canonicalSpecialistPosition(position), "outcome": outcome, "reason": reason,
-				"duration_ms": time.Since(started).Milliseconds(), "progressive": progressive, "resolve_position": autoPosition, "player": playerIndex, "retry": retry})
+				"duration_ms": time.Since(started).Milliseconds(), "progressive": progressive, "resolve_position": autoPosition, "player": playerIndex, "retry": retry, "enemy": enemyChampionID, "locked": locked})
 		}
 	}
 	if !riotKeyConfigured() || a.riot == nil {
@@ -624,13 +808,16 @@ func (a *app) handleGameplaySpecialistRunes(w http.ResponseWriter, r *http.Reque
 		}
 	}
 	res := a.riot.requestSpecialistRunesWithOptions(ctx, championID, metadata.Slug, metadata.NameZH, position, specialistRunesRequestOptions{
-		PlayerIndex: playerIndex,
-		Progressive: progressive,
-		Complete:    complete,
-		Retry:       retry,
-		HasSince:    hasSince,
-		Since:       sinceRevision,
-		StartedAt:   started,
+		PlayerIndex:     playerIndex,
+		Progressive:     progressive,
+		Complete:        complete,
+		Retry:           retry,
+		HasSince:        hasSince,
+		Since:           sinceRevision,
+		StartedAt:       started,
+		EnemyChampionID: enemyChampionID,
+		HasLocked:       hasLocked,
+		Locked:          locked,
 	})
 	a.riot.attachReadySpecialistStarters(res.Runes)
 	if res.Runes == nil {
@@ -778,9 +965,16 @@ func (p *riotProvider) requestSpecialistRunesWithOptions(ctx context.Context, ch
 	}
 
 	target := p.getOrCreateSpecialistTarget(key, championID, championSlug, championName, position)
+	locked := opts.isLocked()
+	enemyID := opts.EnemyChampionID
+	maxBoardPlayers := specialistRunePlayerLimit
+	if locked && enemyID > 0 {
+		// 已锁定且已知对位敌方英雄时，将候选榜单扩展至前 5 名以覆盖同对位扩展查找。
+		maxBoardPlayers = specialistSameMatchupCandidateLimit
+	}
 
 	// 第一步：确保榜单已加载（名单一到即可展示所有选手页签）。
-	if err := p.ensureSpecialistLeaderboard(ctx, target, opts.Retry); err != nil {
+	if err := p.ensureSpecialistLeaderboard(ctx, target, opts.Retry, maxBoardPlayers); err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 			return specialistRunesResult{
 				Players: []specialistPlayerView{},
@@ -801,16 +995,19 @@ func (p *riotProvider) requestSpecialistRunesWithOptions(ctx context.Context, ch
 		}
 		target.mu.Lock()
 		if len(target.players) == 0 {
-			res := target.snapshotLocked(opts.PlayerIndex, p.nowTime())
+			res := target.snapshotForEnemyLocked(opts.PlayerIndex, p.nowTime(), enemyID)
 			target.mu.Unlock()
 			return res
+		}
+		if locked && enemyID > 0 {
+			target.activeEnemy = enemyID
 		}
 		playerIndex := opts.PlayerIndex
 		if playerIndex < 0 {
 			playerIndex = 0
 		}
 		if playerIndex >= len(target.players) {
-			res := target.snapshotLocked(playerIndex, p.nowTime())
+			res := target.snapshotForEnemyLocked(playerIndex, p.nowTime(), enemyID)
 			target.mu.Unlock()
 			p.attachReadySpecialistStarters(res.Runes)
 			return res
@@ -826,7 +1023,7 @@ func (p *riotProvider) requestSpecialistRunesWithOptions(ctx context.Context, ch
 				// progressive 不阻塞等待，登记收尾后立即开一轮前台扫描并返回快照。
 				slot.flight.restartRequested = true
 				slot.state = specialistPlayerStateScanning
-				res := target.snapshotLocked(playerIndex, p.nowTime())
+				res := target.snapshotForEnemyLocked(playerIndex, p.nowTime(), enemyID)
 				target.mu.Unlock()
 				p.attachReadySpecialistStarters(res.Runes)
 				return res
@@ -838,7 +1035,7 @@ func (p *riotProvider) requestSpecialistRunesWithOptions(ctx context.Context, ch
 				continue
 			case <-ctx.Done():
 				target.mu.Lock()
-				res := target.snapshotLocked(playerIndex, p.nowTime())
+				res := target.snapshotForEnemyLocked(playerIndex, p.nowTime(), enemyID)
 				target.mu.Unlock()
 				p.attachReadySpecialistStarters(res.Runes)
 				if len(res.Runes) == 0 && !opts.Progressive {
@@ -854,6 +1051,13 @@ func (p *riotProvider) requestSpecialistRunesWithOptions(ctx context.Context, ch
 		if slot.flight != nil {
 			// 同一目标同一选手进行中的扫描/重试合并成一次；若原为后台预取，原子提升为前台策略。
 			slot.flight.background.Store(false)
+			if locked {
+				// 从未锁定轻扫升级到已锁定完整模式时，同步开启完整扫描、预取与同对位能力。
+				slot.flight.locked.Store(true)
+				if enemyID > 0 {
+					slot.flight.enemyChampionID.Store(enemyID)
+				}
+			}
 			if opts.Progressive && !opts.Complete {
 				slot.flight.keepAlive = true
 			}
@@ -889,7 +1093,7 @@ func (p *riotProvider) requestSpecialistRunesWithOptions(ctx context.Context, ch
 
 			if needScan {
 				if p.specialistClosed.Load() {
-					res := target.snapshotLocked(playerIndex, p.nowTime())
+					res := target.snapshotForEnemyLocked(playerIndex, p.nowTime(), enemyID)
 					target.mu.Unlock()
 					p.attachReadySpecialistStarters(res.Runes)
 					return res
@@ -908,6 +1112,10 @@ func (p *riotProvider) requestSpecialistRunesWithOptions(ctx context.Context, ch
 					requestStartedAt: opts.StartedAt,
 				}
 				flight.background.Store(false)
+				flight.locked.Store(locked)
+				if locked && enemyID > 0 {
+					flight.enemyChampionID.Store(enemyID)
+				}
 				slot.flight = flight
 				slot.state = specialistPlayerStateScanning
 				slot.waitUntil = time.Time{}
@@ -920,22 +1128,27 @@ func (p *riotProvider) requestSpecialistRunesWithOptions(ctx context.Context, ch
 					defer scanCancel()
 					p.runSpecialistPlayerScan(scanCtx, target, playerIndex, flight)
 				})
-			} else if slot.state == specialistPlayerStateReady {
-				// 当前选手已就绪，满足窗口阈值时在后台一位一位预取其他选手。
+			} else if slot.state == specialistPlayerStateReady && locked {
+				// 仅在已锁定完整模式下才后台预取其他选手；未锁定轻扫绝不启动后台预取。
 				p.maybeStartSpecialistBackgroundPrefetchLocked(target)
 			}
 		}
 
+		// 仅在已锁定且指定敌方英雄时异步启动同对位扩展查找通道，绝不阻塞首屏第一行返回。
+		if locked && enemyID > 0 {
+			p.maybeStartSpecialistSameMatchupScanLocked(target, enemyID, playerIndex)
+		}
+
 		// progressive 且未要求 complete：名单一到（或当前已在扫/等额度）立刻返回快照。
 		if opts.Progressive && !opts.Complete {
-			res := target.snapshotLocked(playerIndex, p.nowTime())
+			res := target.snapshotForEnemyLocked(playerIndex, p.nowTime(), enemyID)
 			target.mu.Unlock()
 			p.attachReadySpecialistStarters(res.Runes)
 			return res
 		}
 		// complete=1 且带 since：若当前修订号已大于 since，或已无在途扫描，立即返回快照。
 		if opts.Complete && opts.HasSince && (slot.revision > opts.Since || waitFlight == nil) {
-			res := target.snapshotLocked(playerIndex, p.nowTime())
+			res := target.snapshotForEnemyLocked(playerIndex, p.nowTime(), enemyID)
 			target.mu.Unlock()
 			p.attachReadySpecialistStarters(res.Runes)
 			return res
@@ -951,7 +1164,7 @@ func (p *riotProvider) requestSpecialistRunesWithOptions(ctx context.Context, ch
 
 		// 非 progressive 或 complete=1：
 		// - 带 since 的长轮询监听 notifyCh，在修订号变大时正常换轮返回（不触发 abandoned/cancel）；
-		// - 仅当请求因 ctx.Done() 取消且 waiters 归零且非 keepAlive 时才置 abandoned 并取消共享扫描。
+		// - 当请求因 ctx.Done() 取消且 waiters 归零时：非 keepAlive 或未锁定轻扫（locked==false）均立即止损取消共享扫描。
 		if waitFlight != nil {
 			if opts.Complete && opts.HasSince {
 				continued := false
@@ -964,7 +1177,7 @@ func (p *riotProvider) requestSpecialistRunesWithOptions(ctx context.Context, ch
 							if waitFlight.waiters > 0 {
 								waitFlight.waiters--
 							}
-							res := target.snapshotLocked(playerIndex, p.nowTime())
+							res := target.snapshotForEnemyLocked(playerIndex, p.nowTime(), enemyID)
 							target.mu.Unlock()
 							p.attachReadySpecialistStarters(res.Runes)
 							return res
@@ -993,8 +1206,12 @@ func (p *riotProvider) requestSpecialistRunesWithOptions(ctx context.Context, ch
 						if waitFlight.waiters > 0 {
 							waitFlight.waiters--
 						}
-						if waitFlight.waiters == 0 && !waitFlight.keepAlive && !waitFlight.abandoned && waitFlight.cancel != nil {
+						stopUnlocked := !waitFlight.locked.Load() && waitFlight.waiters == 0
+						if ((waitFlight.waiters == 0 && !waitFlight.keepAlive) || stopUnlocked) && !waitFlight.abandoned && waitFlight.cancel != nil {
 							waitFlight.abandoned = true
+							if stopUnlocked {
+								waitFlight.stopAfterBatch.Store(true)
+							}
 							shouldCancel = true
 						}
 						target.mu.Unlock()
@@ -1008,7 +1225,7 @@ func (p *riotProvider) requestSpecialistRunesWithOptions(ctx context.Context, ch
 							}
 						}
 						target.mu.Lock()
-						res := target.snapshotLocked(playerIndex, p.nowTime())
+						res := target.snapshotForEnemyLocked(playerIndex, p.nowTime(), enemyID)
 						target.mu.Unlock()
 						p.attachReadySpecialistStarters(res.Runes)
 						if len(res.Runes) == 0 && !opts.Progressive {
@@ -1043,8 +1260,12 @@ func (p *riotProvider) requestSpecialistRunesWithOptions(ctx context.Context, ch
 					if waitFlight.waiters > 0 {
 						waitFlight.waiters--
 					}
-					if waitFlight.waiters == 0 && !waitFlight.keepAlive && !waitFlight.abandoned && waitFlight.cancel != nil {
+					stopUnlocked := !waitFlight.locked.Load() && waitFlight.waiters == 0
+					if ((waitFlight.waiters == 0 && !waitFlight.keepAlive) || stopUnlocked) && !waitFlight.abandoned && waitFlight.cancel != nil {
 						waitFlight.abandoned = true
+						if stopUnlocked {
+							waitFlight.stopAfterBatch.Store(true)
+						}
 						shouldCancel = true
 					}
 					target.mu.Unlock()
@@ -1059,7 +1280,7 @@ func (p *riotProvider) requestSpecialistRunesWithOptions(ctx context.Context, ch
 						}
 					}
 					target.mu.Lock()
-					res := target.snapshotLocked(playerIndex, p.nowTime())
+					res := target.snapshotForEnemyLocked(playerIndex, p.nowTime(), enemyID)
 					target.mu.Unlock()
 					p.attachReadySpecialistStarters(res.Runes)
 					if len(res.Runes) == 0 && !opts.Progressive {
@@ -1074,23 +1295,47 @@ func (p *riotProvider) requestSpecialistRunesWithOptions(ctx context.Context, ch
 		}
 
 		target.mu.Lock()
-		res := target.snapshotLocked(playerIndex, p.nowTime())
+		res := target.snapshotForEnemyLocked(playerIndex, p.nowTime(), enemyID)
 		target.mu.Unlock()
 		p.attachReadySpecialistStarters(res.Runes)
 		return res
 	}
 
 	target.mu.Lock()
-	res := target.snapshotLocked(opts.PlayerIndex, p.nowTime())
+	res := target.snapshotForEnemyLocked(opts.PlayerIndex, p.nowTime(), enemyID)
 	target.mu.Unlock()
 	p.attachReadySpecialistStarters(res.Runes)
 	return res
 }
 
-func (p *riotProvider) ensureSpecialistLeaderboard(ctx context.Context, target *specialistTargetState, retry bool) error {
+func (p *riotProvider) ensureSpecialistLeaderboard(ctx context.Context, target *specialistTargetState, retry bool, maxPlayers int) error {
+	if maxPlayers <= 0 {
+		maxPlayers = specialistRunePlayerLimit
+	}
 	now := p.nowTime()
 	target.mu.Lock()
 	if !retry && target.boardLoaded && now.Before(target.boardExpires) {
+		// 若已有榜单缓存且本次需要扩展到更多候选选手（如锁定且含 enemy 时由 3 名扩至 5 名），原地补齐槽位而不重置既有选手状态。
+		if len(target.players) < maxPlayers && len(target.boardFullPlayers) > len(target.players) {
+			existing := make(map[string]struct{}, len(target.players))
+			for _, s := range target.players {
+				existing[strings.ToLower(strings.TrimSpace(s.meta.Name)+"#"+strings.TrimSpace(s.meta.Tagline))] = struct{}{}
+			}
+			for _, meta := range target.boardFullPlayers {
+				if len(target.players) >= maxPlayers {
+					break
+				}
+				id := strings.ToLower(strings.TrimSpace(meta.Name) + "#" + strings.TrimSpace(meta.Tagline))
+				if _, exists := existing[id]; exists {
+					continue
+				}
+				existing[id] = struct{}{}
+				target.players = append(target.players, &specialistPlayerSlot{
+					meta:  meta,
+					state: specialistPlayerStateIdle,
+				})
+			}
+		}
 		target.mu.Unlock()
 		return nil
 	}
@@ -1098,18 +1343,20 @@ func (p *riotProvider) ensureSpecialistLeaderboard(ctx context.Context, target *
 	target.mu.Unlock()
 
 	started := p.nowTime()
-	players, lookup := p.specialistLeaderboard(ctx, slug, pos, false)
-	if len(players) > specialistRunePlayerLimit {
-		players = players[:specialistRunePlayerLimit]
+	allPlayers, lookup := p.specialistLeaderboard(ctx, slug, pos, false)
+	players := allPlayers
+	if len(players) > maxPlayers {
+		players = players[:maxPlayers]
 	}
 	leaderboardMS := p.nowTime().Sub(started).Milliseconds()
 
 	target.mu.Lock()
 	defer target.mu.Unlock()
-	if len(players) == 0 {
+	if len(allPlayers) == 0 {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		target.boardFullPlayers = nil
 		target.players = nil
 		target.boardLoaded = true
 		target.boardExpires = p.nowTime().Add(specialistRuneEmptyCacheTTL)
@@ -1117,6 +1364,7 @@ func (p *riotProvider) ensureSpecialistLeaderboard(ctx context.Context, target *
 		return nil
 	}
 	if !target.boardLoaded || p.nowTime().After(target.boardExpires) || len(target.players) == 0 {
+		target.boardFullPlayers = cloneChampionTopPlayers(allPlayers)
 		existing := make(map[string]*specialistPlayerSlot, len(target.players))
 		for _, s := range target.players {
 			existing[strings.ToLower(strings.TrimSpace(s.meta.Name)+"#"+strings.TrimSpace(s.meta.Tagline))] = s
@@ -1524,6 +1772,8 @@ func (p *riotProvider) runSpecialistPlayerScan(scanCtx context.Context, target *
 				requestStartedAt: reqStart,
 			}
 			nextFlight.background.Store(false)
+			nextFlight.locked.Store(flight.locked.Load())
+			nextFlight.enemyChampionID.Store(flight.enemyChampionID.Load())
 			slot.flight = nextFlight
 			slot.state = specialistPlayerStateScanning
 			slot.waitUntil = time.Time{}
@@ -1544,7 +1794,7 @@ func (p *riotProvider) runSpecialistPlayerScan(scanCtx context.Context, target *
 		}
 		// 收尾优先判断「因额度停下且没扫完且不足上限」，避免把只扫到一部分的结果误标成 ready 并缓存 30 分钟。
 		incompleteByQuota := (finalBgStopped || failures.isRateLimited()) && hasRemainingWork
-		incompleteByCancel := scanCtx.Err() != nil && hasRemainingWork
+		incompleteByCancel := (scanCtx.Err() != nil || flight.stopAfterBatch.Load()) && hasRemainingWork
 		if incompleteByQuota && finalBgStopped {
 			// 后台预取达到 70 次上限停下：仅保留已发布的完整行，并保存续扫位置，保持 idle（不能标为 ready），用户点开立即续扫。
 			if len(matches) > 0 {
@@ -1709,7 +1959,8 @@ func (p *riotProvider) runSpecialistPlayerScan(scanCtx context.Context, target *
 		if needAutoResume {
 			p.scheduleSpecialistAutoResumeLocked(target, autoResumeAt)
 		}
-		if !flight.background.Load() && slot.state == specialistPlayerStateReady && p.isSpecialistTargetActive(target.key) {
+		// 仅在已锁定完整模式下后台预取其他选手；未锁定轻扫绝不触发其他选手预取。
+		if !flight.background.Load() && flight.locked.Load() && slot.state == specialistPlayerStateReady && p.isSpecialistTargetActive(target.key) {
 			p.maybeStartSpecialistBackgroundPrefetchLocked(target)
 		}
 
@@ -1864,6 +2115,9 @@ func (p *riotProvider) runSpecialistPlayerScan(scanCtx context.Context, target *
 				return
 			}
 			accountLoaded = true
+			target.mu.Lock()
+			slot.puuid = account.PUUID
+			target.mu.Unlock()
 		}
 
 		if !matchIDsLoaded {
@@ -1871,6 +2125,8 @@ func (p *riotProvider) runSpecialistPlayerScan(scanCtx context.Context, target *
 			var summaries []specialistMatchSummary
 			summaries, summaryHit = p.specialistRecentSummaries(account.PUUID, p.nowTime())
 			matchIDs = specialistSummaryCandidates(summaries, championID, position)
+			focusEnemy := flight.enemyChampionID.Load()
+			useExpandedIDs := flight.locked.Load() && focusEnemy > 0
 			if !summaryHit {
 				if !checkScanQuota() {
 					rowsMu.Lock()
@@ -1881,16 +2137,52 @@ func (p *riotProvider) runSpecialistPlayerScan(scanCtx context.Context, target *
 					}
 					return
 				}
+				wantIDCount := specialistRuneMatchIDCount
+				if useExpandedIDs {
+					// 已锁定且已知敌方英雄时将单次 /ids 拉取上限提升至 50（仍只占 1 次请求）。
+					wantIDCount = specialistRuneSameMatchupIDCount
+				}
 				idsCtx, idsCancel := specialistStepContext(scanCtx, specialistMatchIDsTimeout)
 				var err error
-				matchIDs, err = p.matchIDsFiltered(idsCtx, account.PUUID, 0, specialistRuneMatchIDCount, 420, "ranked")
+				rawMatchIDs, err := p.matchIDsFiltered(idsCtx, account.PUUID, 0, wantIDCount, 420, "ranked")
 				idsCancel()
 				if err != nil {
 					recordFailure("match_ids", err)
 					return
 				}
+				target.mu.Lock()
+				slot.knownMatchIDs = append([]string(nil), rawMatchIDs...)
+				slot.knownMatchIDsCount = wantIDCount
+				slot.knownMatchIDsAt = p.nowTime()
+				target.mu.Unlock()
+				matchIDs = append([]string(nil), rawMatchIDs...)
 				if len(matchIDs) > specialistRuneMatchScanMax {
 					matchIDs = matchIDs[:specialistRuneMatchScanMax]
+				}
+				if useExpandedIDs {
+					// 先从 50 场对局中反查本地小索引命中的同对位场次并置前（最多 2 场），不阻塞首行且优先出同对位。
+					indexedSame := p.findSpecialistIndexedSameMatchupMatches(rawMatchIDs, account.PUUID, championID, position, focusEnemy)
+					if len(indexedSame) > specialistSameMatchupPerPlayerMax {
+						indexedSame = indexedSame[:specialistSameMatchupPerPlayerMax]
+					}
+					if len(indexedSame) > 0 {
+						matchIDs = prependUniqueMatchIDs(indexedSame, matchIDs)
+					}
+				}
+			} else if useExpandedIDs {
+				// 即使命中 30 分钟常规摘要缓存，也优先把本地已知同对位索引置前。
+				target.mu.Lock()
+				knownIDs := append([]string(nil), slot.knownMatchIDs...)
+				target.mu.Unlock()
+				if len(knownIDs) == 0 {
+					knownIDs = matchIDs
+				}
+				indexedSame := p.findSpecialistIndexedSameMatchupMatches(knownIDs, account.PUUID, championID, position, focusEnemy)
+				if len(indexedSame) > specialistSameMatchupPerPlayerMax {
+					indexedSame = indexedSame[:specialistSameMatchupPerPlayerMax]
+				}
+				if len(indexedSame) > 0 {
+					matchIDs = prependUniqueMatchIDs(indexedSame, matchIDs)
 				}
 			}
 			freshSummaries = make([]specialistMatchSummary, 0, len(matchIDs))
@@ -1920,7 +2212,7 @@ func (p *riotProvider) runSpecialistPlayerScan(scanCtx context.Context, target *
 			if foundCount >= specialistRunePerPlayerMax {
 				break
 			}
-			if scanCtx.Err() != nil || stoppedBg || missedTL || failures.isRateLimited() {
+			if scanCtx.Err() != nil || flight.stopAfterBatch.Load() || stoppedBg || missedTL || failures.isRateLimited() {
 				scanComplete = false
 				break
 			}
@@ -2125,13 +2417,15 @@ func (p *riotProvider) runSpecialistPlayerScan(scanCtx context.Context, target *
 					continue
 				}
 				positionKey := canonicalSpecialistPosition(riotPositionKey(participant))
-				// 写入对局小索引（有条数上限），下次切换英雄/分路直接过滤。
-				p.storeSpecialistMatchIndex(item.matchID, account.PUUID, participant.ChampionID, positionKey)
+				opponent := specialistOpponent(match, participant, positionKey)
+				// 写入对局小索引（含对位英雄 ID，有条数上限），供下次切换英雄过滤与同对位反查。
+				p.storeSpecialistMatchIndexWithOpponent(item.matchID, account.PUUID, participant.ChampionID, positionKey, opponent.ChampionID)
 				freshSummaries = append(freshSummaries, specialistMatchSummary{
-					matchID:     item.matchID,
-					championID:  participant.ChampionID,
-					position:    positionKey,
-					gameCreated: match.Info.GameCreation,
+					matchID:            item.matchID,
+					championID:         participant.ChampionID,
+					position:           positionKey,
+					opponentChampionID: opponent.ChampionID,
+					gameCreated:        match.Info.GameCreation,
 				})
 				if participant.ChampionID != championID || positionKey != position {
 					probedWithoutMatch++
@@ -2156,7 +2450,7 @@ func (p *riotProvider) runSpecialistPlayerScan(scanCtx context.Context, target *
 				runeRow.PlayerIndex = playerIndex
 				runeRow.Position = positionKey
 				runeRow.Key = fmt.Sprintf("specialist-%d", playerIndex*specialistRunePerPlayerMax+rowPos)
-				if opponent := specialistOpponent(match, participant, positionKey); opponent.ChampionID > 0 {
+				if opponent.ChampionID > 0 {
 					runeRow.OpponentChampionID = opponent.ChampionID
 					runeRow.OpponentChampionName = p.specialistChampionName(opponent.ChampionID)
 					runeRow.OpponentPlayerName = firstNonEmpty(strings.TrimSpace(opponent.RiotIDGameName), strings.TrimSpace(opponent.SummonerName))
@@ -2168,6 +2462,13 @@ func (p *riotProvider) runSpecialistPlayerScan(scanCtx context.Context, target *
 				candidates = append(candidates, &specialistRowState{row: runeRow, complete: false})
 				rowsMu.Unlock()
 				opponentRanks.add(runeRow.opponentPUUID)
+
+				// 未锁定轻扫在客户端断开后，不再发起新的网络时间线请求，当前批次结束即止损。
+				if flight.stopAfterBatch.Load() && validRiotMatchID(item.matchID) && participant.ParticipantID > 0 {
+					scanComplete = false
+					stopLoop = true
+					break
+				}
 
 				// 时间线优先：找到合格局后立刻取时间线，与下一批对局详情并行执行。
 				tlBg := flight.background.Load()
@@ -2275,7 +2576,9 @@ func (p *riotProvider) maybeStartSpecialistBackgroundPrefetchLocked(target *spec
 		return
 	}
 	hasIdle := false
-	for _, s := range target.players {
+	prefetchCap := min(specialistRunePlayerLimit, len(target.players))
+	for i := 0; i < prefetchCap; i++ {
+		s := target.players[i]
 		if s.state == specialistPlayerStateIdle && s.flight == nil {
 			hasIdle = true
 			break
@@ -2313,7 +2616,9 @@ func (p *riotProvider) maybeStartSpecialistBackgroundPrefetchLocked(target *spec
 				target.mu.Unlock()
 				return
 			}
-			for i, s := range target.players {
+			limit := min(specialistRunePlayerLimit, len(target.players))
+			for i := 0; i < limit; i++ {
+				s := target.players[i]
 				if s.state == specialistPlayerStateIdle && s.flight == nil {
 					nextIdx = i
 					scanCtx, scanCancel = context.WithCancel(activeCtx)
@@ -2323,6 +2628,8 @@ func (p *riotProvider) maybeStartSpecialistBackgroundPrefetchLocked(target *spec
 						cancel:    scanCancel,
 					}
 					flight.background.Store(true)
+					flight.locked.Store(true)
+					flight.enemyChampionID.Store(target.activeEnemy)
 					s.flight = flight
 					s.state = specialistPlayerStateScanning
 					break
@@ -2380,6 +2687,8 @@ func (p *riotProvider) scheduleSpecialistAutoResumeLocked(target *specialistTarg
 					cancel:    scanCancel,
 				}
 				flight.background.Store(false)
+				flight.locked.Store(true)
+				flight.enemyChampionID.Store(target.activeEnemy)
 				s.flight = flight
 				s.state = specialistPlayerStateScanning
 				s.waitUntil = time.Time{}
@@ -3044,4 +3353,1524 @@ func cloneSpecialistRunes(source []gameplayRecommendationRune) []gameplayRecomme
 		}
 	}
 	return result
+}
+
+// prependUniqueMatchIDs 将优先对局 ID（如本地小索引直接命中的同对位场次）置前并与后续列表去重合并。
+func prependUniqueMatchIDs(front, rest []string) []string {
+	out := make([]string, 0, len(front)+len(rest))
+	seen := make(map[string]struct{}, len(front)+len(rest))
+	appendUnique := func(ids []string) {
+		for _, raw := range ids {
+			id := strings.TrimSpace(raw)
+			if id == "" {
+				continue
+			}
+			if _, exists := seen[id]; exists {
+				continue
+			}
+			seen[id] = struct{}{}
+			out = append(out, id)
+		}
+	}
+	appendUnique(front)
+	appendUnique(rest)
+	return out
+}
+
+// specialistOPGGMatchSummary 表示从 OP.GG 公开对局摘要提取出的最小预筛结构（不消耗 Riot 额度）。
+type specialistOPGGMatchSummary struct {
+	CreatedAtMS       int64
+	EndedAtMS         int64
+	GameLengthSeconds int64
+	ChampionID        int64
+	Position          string
+	OpponentChampID   int64
+	EnemyChampionIDs  []int64
+	HasRankedOrdinal  bool
+	RankedOrdinal     int
+}
+
+// specialistOPGGPreScreenFunc 允许单测在 riotProvider 上注入自定义 OP.GG 预筛实现以隔离外网并验证闭环。
+type specialistOPGGPreScreenFunc func(ctx context.Context, player championTopPlayer, championID int64, position string) ([]specialistOPGGMatchSummary, error)
+
+var specialistOPGGPreScreenHooks sync.Map // map[*riotProvider]specialistOPGGPreScreenFunc
+
+// setSpecialistOPGGPreScreenFetcher 为指定 riotProvider 注入（或传入 nil 清除）OP.GG 零额度预筛测试 hook。
+func (p *riotProvider) setSpecialistOPGGPreScreenFetcher(fn specialistOPGGPreScreenFunc) {
+	if p == nil {
+		return
+	}
+	if fn == nil {
+		specialistOPGGPreScreenHooks.Delete(p)
+		return
+	}
+	specialistOPGGPreScreenHooks.Store(p, fn)
+}
+
+type specialistOPGGPreScreenCacheEntry struct {
+	fetchedAt time.Time
+	summaries []specialistOPGGMatchSummary
+}
+
+var (
+	specialistOPGGCacheMu sync.Mutex
+	specialistOPGGCache   = map[*riotProvider]map[string]specialistOPGGPreScreenCacheEntry{}
+)
+
+func clearSpecialistOPGGPreScreenCache(p *riotProvider) {
+	if p == nil {
+		return
+	}
+	specialistOPGGCacheMu.Lock()
+	delete(specialistOPGGCache, p)
+	specialistOPGGCacheMu.Unlock()
+}
+
+func (p *riotProvider) lookupCachedSpecialistOPGGSummaries(playerKey string, now time.Time) ([]specialistOPGGMatchSummary, bool) {
+	if p == nil || playerKey == "" {
+		return nil, false
+	}
+	specialistOPGGCacheMu.Lock()
+	defer specialistOPGGCacheMu.Unlock()
+	bucket := specialistOPGGCache[p]
+	if bucket == nil {
+		return nil, false
+	}
+	entry, ok := bucket[playerKey]
+	if !ok || now.Sub(entry.fetchedAt) >= specialistOPGGPreScreenCacheTTL {
+		if ok {
+			delete(bucket, playerKey)
+		}
+		return nil, false
+	}
+	return cloneSpecialistOPGGSummaries(entry.summaries), true
+}
+
+func (p *riotProvider) storeCachedSpecialistOPGGSummaries(playerKey string, summaries []specialistOPGGMatchSummary, now time.Time) {
+	if p == nil || playerKey == "" {
+		return
+	}
+	specialistOPGGCacheMu.Lock()
+	defer specialistOPGGCacheMu.Unlock()
+	bucket := specialistOPGGCache[p]
+	if bucket == nil {
+		bucket = make(map[string]specialistOPGGPreScreenCacheEntry)
+		specialistOPGGCache[p] = bucket
+	}
+	if _, exists := bucket[playerKey]; !exists && len(bucket) >= specialistOPGGPreScreenCacheMax {
+		oldestKey := ""
+		oldestAt := now
+		for k, v := range bucket {
+			if oldestKey == "" || v.fetchedAt.Before(oldestAt) {
+				oldestKey = k
+				oldestAt = v.fetchedAt
+			}
+		}
+		if oldestKey != "" {
+			delete(bucket, oldestKey)
+		}
+	}
+	bucket[playerKey] = specialistOPGGPreScreenCacheEntry{
+		fetchedAt: now,
+		summaries: cloneSpecialistOPGGSummaries(summaries),
+	}
+}
+
+func cloneSpecialistOPGGSummaries(src []specialistOPGGMatchSummary) []specialistOPGGMatchSummary {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make([]specialistOPGGMatchSummary, len(src))
+	copy(out, src)
+	for i := range out {
+		if len(src[i].EnemyChampionIDs) > 0 {
+			out[i].EnemyChampionIDs = append([]int64(nil), src[i].EnemyChampionIDs...)
+		}
+	}
+	return out
+}
+
+// readSpecialistOPGGPlayerPage 复用 championProvider 的公开 HTTP 通道读取 OP.GG 公开召唤师页与对局摘要：
+// 严格不携带 Cookie、不跟随跳转、不发送任何本机账号凭据，并受 featureGateOPGG 与离线测试 Transport 约束。
+func (p *riotProvider) readSpecialistOPGGPlayerPage(ctx context.Context, gameName, tagLine, method, action string, body []byte) ([]byte, error) {
+	if p == nil || p.champions == nil || !p.champions.featureGates.enabled(featureGateOPGG) {
+		return nil, errors.New("opgg-prescreen-disabled")
+	}
+	baseClient := p.champions.httpClient()
+	if baseClient == nil {
+		return nil, errors.New("opgg-prescreen-no-client")
+	}
+	endpoint := "https://" + opggPageHost + "/zh-cn/lol/summoners/kr/" + url.PathEscape(strings.TrimSpace(gameName)+"-"+strings.TrimSpace(tagLine))
+	req, err := http.NewRequestWithContext(ctx, method, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0")
+	req.Header.Set("Accept", "text/html")
+	req.Header.Set("Cache-Control", "no-cache")
+	if action != "" {
+		req.Header.Set("Next-Action", action)
+		req.Header.Set("Accept", "text/x-component")
+		req.Header.Set("Content-Type", "text/plain;charset=UTF-8")
+	}
+	client := *baseClient
+	client.Jar = nil
+	client.CheckRedirect = func(_ *http.Request, _ []*http.Request) error { return errors.New("opgg-profile-redirect") }
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, &riotStatusError{message: fmt.Sprintf("OP.GG profile HTTP %d", resp.StatusCode), status: resp.StatusCode}
+	}
+	return readLimited(resp.Body, opggGamesResponseMax)
+}
+
+func opggAnyInt64(value any) int64 {
+	switch v := value.(type) {
+	case float64:
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return 0
+		}
+		return int64(v)
+	case int64:
+		return v
+	case int:
+		return int64(v)
+	case json.Number:
+		if n, err := v.Int64(); err == nil {
+			return n
+		}
+		if f, err := v.Float64(); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
+			return int64(f)
+		}
+	case string:
+		if n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64); err == nil {
+			return n
+		}
+	}
+	return 0
+}
+
+func opggAnyString(value any) string {
+	s, _ := value.(string)
+	return strings.TrimSpace(s)
+}
+
+func opggParseTimestampMS(value any) (int64, string) {
+	switch v := value.(type) {
+	case string:
+		raw := strings.TrimSpace(v)
+		if raw == "" {
+			return 0, ""
+		}
+		if parsed, err := time.Parse(time.RFC3339, raw); err == nil {
+			return parsed.UnixMilli(), raw
+		}
+		if parsed, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+			return parsed.UnixMilli(), raw
+		}
+		if n, err := strconv.ParseInt(raw, 10, 64); err == nil && n > 0 {
+			return normalizeEpochMillis(n), ""
+		}
+	default:
+		if n := opggAnyInt64(value); n > 0 {
+			return normalizeEpochMillis(n), ""
+		}
+	}
+	return 0, ""
+}
+
+func opggTeamIdentity(node map[string]any) string {
+	if node == nil {
+		return ""
+	}
+	if key := opggAnyString(node["team_key"]); key != "" {
+		return strings.ToUpper(key)
+	}
+	if key := opggAnyString(node["teamKey"]); key != "" {
+		return strings.ToUpper(key)
+	}
+	if id := opggAnyInt64(node["team_id"]); id > 0 {
+		return strconv.FormatInt(id, 10)
+	}
+	if id := opggAnyInt64(node["teamId"]); id > 0 {
+		return strconv.FormatInt(id, 10)
+	}
+	return ""
+}
+
+func opggParticipantChampionID(node map[string]any) int64 {
+	if node == nil {
+		return 0
+	}
+	if id := opggAnyInt64(node["champion_id"]); id > 0 {
+		return id
+	}
+	return opggAnyInt64(node["championId"])
+}
+
+func opggParticipantPosition(node map[string]any) string {
+	if node == nil {
+		return ""
+	}
+	pos := opggAnyString(node["position"])
+	if pos == "" {
+		pos = opggAnyString(node["lane"])
+	}
+	return canonicalSpecialistPosition(pos)
+}
+
+func opggParticipantPUUID(node map[string]any) string {
+	if node == nil {
+		return ""
+	}
+	if id := opggAnyString(node["puuid"]); id != "" {
+		return id
+	}
+	if summoner, ok := node["summoner"].(map[string]any); ok {
+		if id := opggAnyString(summoner["puuid"]); id != "" {
+			return id
+		}
+	}
+	return ""
+}
+
+// parseOPGGMatchSummaries 兼容解析 OP.GG Next.js Flight 流与纯 JSON 格式的对局列表，
+// 提取每场单双排的开局/结束时间、时长、己方英雄/分路及敌方对位/阵容英雄；格式异常时返回错误供静默降级。
+func parseOPGGMatchSummaries(data []byte, profileID string, startOrdinal int) ([]specialistOPGGMatchSummary, string, int, error) {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 {
+		return nil, "", startOrdinal, errors.New("opgg-summaries-empty")
+	}
+	var (
+		rows     []any
+		flight   *opggPlayerPage
+		usePlane bool
+	)
+	if trimmed[0] == '{' || trimmed[0] == '[' {
+		var plain any
+		if err := json.Unmarshal(trimmed, &plain); err != nil {
+			return nil, "", startOrdinal, err
+		}
+		switch v := plain.(type) {
+		case map[string]any:
+			rawRows, ok := v["data"].([]any)
+			if !ok {
+				return nil, "", startOrdinal, errors.New("opgg-summaries-json-data")
+			}
+			rows = rawRows
+			usePlane = true
+		case []any:
+			rows = v
+			usePlane = true
+		default:
+			return nil, "", startOrdinal, errors.New("opgg-summaries-json-shape")
+		}
+	} else {
+		flight = &opggPlayerPage{rows: map[string]any{}}
+		for _, line := range bytes.Split(trimmed, []byte("\n")) {
+			id, raw, ok := bytes.Cut(line, []byte(":"))
+			var value any
+			if ok && json.Unmarshal(raw, &value) == nil {
+				flight.rows[string(id)] = value
+			}
+		}
+		root, _ := flight.rows["0"].(map[string]any)
+		action, _ := root["a"].(string)
+		if !strings.HasPrefix(action, "$@") {
+			return nil, "", startOrdinal, errors.New("opgg-summaries-action")
+		}
+		payload, _ := flight.rows[strings.TrimPrefix(action, "$@")].(map[string]any)
+		rawRows, ok := payload["data"].([]any)
+		if !ok || len(rawRows) > 100 {
+			return nil, "", startOrdinal, errors.New("opgg-summaries-data")
+		}
+		rows = rawRows
+	}
+	if len(rows) > 100 {
+		return nil, "", startOrdinal, errors.New("opgg-summaries-too-many")
+	}
+
+	summaries := make([]specialistOPGGMatchSummary, 0, len(rows))
+	cursor := ""
+	ordinal := startOrdinal
+	for _, rawValue := range rows {
+		node, ok := rawValue.(map[string]any)
+		if !ok {
+			continue
+		}
+		resolvedNode := node
+		if !usePlane && flight != nil {
+			selected := map[string]any{
+				"created_at":           node["created_at"],
+				"ended_at":             node["ended_at"],
+				"game_length":          node["game_length"],
+				"game_length_second":   node["game_length_second"],
+				"game_type":            node["game_type"],
+				"queue_id":             node["queue_id"],
+				"queue_info":           node["queue_info"],
+				"myData":               node["myData"],
+				"my_data":              node["my_data"],
+				"champion_id":          node["champion_id"],
+				"championId":           node["championId"],
+				"position":             node["position"],
+				"opponent_champion_id": node["opponent_champion_id"],
+				"opponentChampionId":   node["opponentChampionId"],
+				"enemy_champion_ids":   node["enemy_champion_ids"],
+				"enemyChampionIds":     node["enemyChampionIds"],
+				"participants":         node["participants"],
+			}
+			budget := 4000
+			resolved, err := flight.resolve(selected, 0, &budget)
+			if err != nil {
+				continue
+			}
+			resolvedMap, ok := resolved.(map[string]any)
+			if !ok {
+				continue
+			}
+			resolvedNode = resolvedMap
+		}
+
+		createdMS, createdCursor := opggParseTimestampMS(resolvedNode["created_at"])
+		endedMS, endedCursor := opggParseTimestampMS(resolvedNode["ended_at"])
+		if createdCursor != "" {
+			cursor = createdCursor
+		} else if endedCursor != "" {
+			cursor = endedCursor
+		}
+		durationSec := opggAnyInt64(resolvedNode["game_length_second"])
+		if durationSec <= 0 {
+			durationSec = opggAnyInt64(resolvedNode["game_length"])
+		}
+		if (createdMS <= 0 && endedMS <= 0) || durationSec <= 0 {
+			continue
+		}
+
+		// 若显式标明非单双排队列（如大乱斗/灵活组排/斗魂），跳过不计入单双排顺位。
+		gameType := strings.ToUpper(opggAnyString(resolvedNode["game_type"]))
+		if gameType == "" {
+			if qi, ok := resolvedNode["queue_info"].(map[string]any); ok {
+				gameType = strings.ToUpper(opggAnyString(qi["game_type"]))
+			}
+		}
+		if gameType != "" && gameType != "SOLORANKED" && gameType != "TOTAL" {
+			continue
+		}
+		if qid := opggAnyInt64(resolvedNode["queue_id"]); qid > 0 && qid != 420 {
+			continue
+		}
+
+		var subjectMap map[string]any
+		if m, ok := resolvedNode["myData"].(map[string]any); ok {
+			subjectMap = m
+		} else if m, ok := resolvedNode["my_data"].(map[string]any); ok {
+			subjectMap = m
+		}
+		subjectChamp := opggParticipantChampionID(subjectMap)
+		if subjectChamp <= 0 {
+			subjectChamp = opggParticipantChampionID(resolvedNode)
+		}
+		subjectPos := opggParticipantPosition(subjectMap)
+		if subjectPos == "" {
+			subjectPos = opggParticipantPosition(resolvedNode)
+		}
+		subjectTeam := opggTeamIdentity(subjectMap)
+
+		opponentChamp := opggAnyInt64(resolvedNode["opponent_champion_id"])
+		if opponentChamp <= 0 {
+			opponentChamp = opggAnyInt64(resolvedNode["opponentChampionId"])
+		}
+		enemySet := map[int64]struct{}{}
+		enemyIDs := make([]int64, 0, 5)
+		addEnemy := func(cid int64) {
+			if cid <= 0 {
+				return
+			}
+			if _, exists := enemySet[cid]; exists {
+				return
+			}
+			enemySet[cid] = struct{}{}
+			enemyIDs = append(enemyIDs, cid)
+		}
+		for _, field := range []string{"enemy_champion_ids", "enemyChampionIds"} {
+			if rawList, ok := resolvedNode[field].([]any); ok {
+				for _, item := range rawList {
+					addEnemy(opggAnyInt64(item))
+				}
+			}
+		}
+
+		if parts, ok := resolvedNode["participants"].([]any); ok && len(parts) > 0 {
+			partMaps := make([]map[string]any, 0, len(parts))
+			for _, rawPart := range parts {
+				if pm, ok := rawPart.(map[string]any); ok {
+					partMaps = append(partMaps, pm)
+				}
+			}
+			// 若 myData 未给出主体信息，优先按 OP.GG profileID 反查主体参与者。
+			if subjectChamp <= 0 || subjectTeam == "" {
+				for _, pm := range partMaps {
+					if profileID != "" && opggParticipantPUUID(pm) == profileID {
+						if subjectChamp <= 0 {
+							subjectChamp = opggParticipantChampionID(pm)
+						}
+						if subjectPos == "" {
+							subjectPos = opggParticipantPosition(pm)
+						}
+						if subjectTeam == "" {
+							subjectTeam = opggTeamIdentity(pm)
+						}
+						break
+					}
+				}
+			}
+			if subjectTeam == "" && subjectChamp > 0 {
+				for _, pm := range partMaps {
+					if opggParticipantChampionID(pm) == subjectChamp {
+						if subjectPos == "" {
+							subjectPos = opggParticipantPosition(pm)
+						}
+						subjectTeam = opggTeamIdentity(pm)
+						break
+					}
+				}
+			}
+			if subjectTeam != "" {
+				for _, pm := range partMaps {
+					team := opggTeamIdentity(pm)
+					if team == "" || team == subjectTeam {
+						continue
+					}
+					cid := opggParticipantChampionID(pm)
+					addEnemy(cid)
+					if opponentChamp <= 0 && subjectPos != "" && opggParticipantPosition(pm) == subjectPos && cid > 0 {
+						opponentChamp = cid
+					}
+				}
+			}
+		}
+
+		if opponentChamp > 0 {
+			addEnemy(opponentChamp)
+		}
+		summaries = append(summaries, specialistOPGGMatchSummary{
+			CreatedAtMS:       createdMS,
+			EndedAtMS:         endedMS,
+			GameLengthSeconds: durationSec,
+			ChampionID:        subjectChamp,
+			Position:          subjectPos,
+			OpponentChampID:   opponentChamp,
+			EnemyChampionIDs:  enemyIDs,
+			HasRankedOrdinal:  true,
+			RankedOrdinal:     ordinal,
+		})
+		ordinal++
+	}
+	if len(rows) < opggGamesPageSize {
+		cursor = ""
+	}
+	return summaries, cursor, ordinal, nil
+}
+
+// fetchSpecialistOPGGMatchSummaries 通过零 Riot 额度的 OP.GG 公开通道（或单测注入 hook）拉取候选绝活哥对局摘要；
+// 任何网络失败、离线限制或格式变化均静默返回 nil，绝不阻塞主流程。
+func (p *riotProvider) fetchSpecialistOPGGMatchSummaries(ctx context.Context, player championTopPlayer, championID int64, position string) []specialistOPGGMatchSummary {
+	if p == nil || p.specialistClosed.Load() || ctx.Err() != nil {
+		return nil
+	}
+	if strings.TrimSpace(player.Name) == "" || strings.TrimSpace(player.Tagline) == "" {
+		return nil
+	}
+	if rawHook, ok := specialistOPGGPreScreenHooks.Load(p); ok {
+		if fn, valid := rawHook.(specialistOPGGPreScreenFunc); valid && fn != nil {
+			rows, err := fn(ctx, player, championID, canonicalSpecialistPosition(position))
+			if err != nil {
+				return nil
+			}
+			return cloneSpecialistOPGGSummaries(rows)
+		}
+	}
+	playerKey := strings.ToLower(strings.TrimSpace(player.Name) + "#" + strings.TrimSpace(player.Tagline))
+	now := p.nowTime()
+	if cached, ok := p.lookupCachedSpecialistOPGGSummaries(playerKey, now); ok {
+		return cached
+	}
+	if p.champions == nil || !p.champions.featureGates.enabled(featureGateOPGG) {
+		return nil
+	}
+
+	opggCtx, cancel := context.WithTimeout(ctx, specialistOPGGPreScreenTimeout)
+	defer cancel()
+	ref := gameplayReference{Region: riotRegionKR, GameName: strings.TrimSpace(player.Name), TagLine: strings.TrimSpace(player.Tagline)}
+	pageData, err := p.readSpecialistOPGGPlayerPage(opggCtx, ref.GameName, ref.TagLine, http.MethodGet, "", nil)
+	if err != nil {
+		return nil
+	}
+	profile, err := parseOPGGPlayerPage(pageData, ref)
+	if err != nil || strings.TrimSpace(profile.puuid) == "" {
+		return nil
+	}
+
+	allSummaries := make([]specialistOPGGMatchSummary, 0, opggGamesPageSize*specialistOPGGPreScreenMaxPages)
+	cursor := ""
+	ordinal := 0
+	for page := 0; page < specialistOPGGPreScreenMaxPages; page++ {
+		if opggCtx.Err() != nil {
+			break
+		}
+		body, _ := json.Marshal([]opggGamesRequest{{
+			Locale:   "zh-cn",
+			Region:   opggPlatform(riotRegionKR),
+			PUUID:    profile.puuid,
+			GameType: "TOTAL",
+			EndedAt:  cursor,
+			Champion: "",
+		}})
+		gamesData, fetchErr := p.readSpecialistOPGGPlayerPage(opggCtx, ref.GameName, ref.TagLine, http.MethodPost, opggGamesAction, body)
+		if fetchErr != nil {
+			break
+		}
+		parsed, nextCursor, nextOrdinal, parseErr := parseOPGGMatchSummaries(gamesData, profile.puuid, ordinal)
+		if parseErr != nil {
+			break
+		}
+		allSummaries = append(allSummaries, parsed...)
+		ordinal = nextOrdinal
+		if nextCursor == "" || nextCursor == cursor {
+			break
+		}
+		cursor = nextCursor
+	}
+	if len(allSummaries) == 0 {
+		return nil
+	}
+	p.storeCachedSpecialistOPGGSummaries(playerKey, allSummaries, p.nowTime())
+	return allSummaries
+}
+
+// opggSummaryMatchesTarget 判断一条 OP.GG 公开摘要是否满足「使用目标英雄（与分路）且敌方对位或敌方阵容包含 enemy」。
+func opggSummaryMatchesTarget(summary specialistOPGGMatchSummary, championID int64, position string, enemyChampionID int64) bool {
+	if championID <= 0 || enemyChampionID <= 0 {
+		return false
+	}
+	if summary.ChampionID != championID {
+		return false
+	}
+	canonicalPos := canonicalSpecialistPosition(position)
+	if canonicalPos != "" && summary.Position != "" && canonicalSpecialistPosition(summary.Position) != canonicalPos {
+		return false
+	}
+	if summary.CreatedAtMS <= 0 && summary.EndedAtMS <= 0 {
+		return false
+	}
+	if summary.GameLengthSeconds <= 0 {
+		return false
+	}
+	if summary.OpponentChampID == enemyChampionID {
+		return true
+	}
+	return slices.Contains(summary.EnemyChampionIDs, enemyChampionID)
+}
+
+// riotMatchMatchesOPGGSummary 将一条 Riot 对局的时间戳与时长与 OP.GG 预筛窗口比对：
+// 返回 matched=true 表示命中该窗口；否则 cmp > 0 表示 Riot 对局更新（需向更老下标搜索），cmp < 0 表示 Riot 对局更老。
+func riotMatchMatchesOPGGSummary(match *riotMatch, summary specialistOPGGMatchSummary) (bool, int) {
+	if match == nil {
+		return false, 0
+	}
+	durSec := match.Info.GameDuration
+	if durSec > 100000 {
+		durSec /= 1000
+	}
+	createMS := normalizeEpochMillis(match.Info.GameCreation)
+	startMS := normalizeEpochMillis(match.Info.GameStartTimestamp)
+	endMS := normalizeEpochMillis(match.Info.GameEndTimestamp)
+	if endMS == 0 && startMS > 0 && durSec > 0 {
+		endMS = startMS + durSec*1000
+	} else if endMS == 0 && createMS > 0 && durSec > 0 {
+		endMS = createMS + durSec*1000
+	}
+	riotTimes := make([]int64, 0, 3)
+	for _, t := range []int64{endMS, startMS, createMS} {
+		if t > 0 {
+			riotTimes = append(riotTimes, t)
+		}
+	}
+	opggTimes := make([]int64, 0, 2)
+	if summary.EndedAtMS > 0 {
+		opggTimes = append(opggTimes, normalizeEpochMillis(summary.EndedAtMS))
+	}
+	if summary.CreatedAtMS > 0 {
+		opggTimes = append(opggTimes, normalizeEpochMillis(summary.CreatedAtMS))
+	}
+	if len(riotTimes) == 0 || len(opggTimes) == 0 {
+		return false, 0
+	}
+
+	minGap := int64(math.MaxInt64)
+	bestDiff := int64(0)
+	for _, rt := range riotTimes {
+		for _, ot := range opggTimes {
+			diff := rt - ot
+			absDiff := diff
+			if absDiff < 0 {
+				absDiff = -absDiff
+			}
+			if absDiff < minGap {
+				minGap = absDiff
+				bestDiff = diff
+			}
+		}
+	}
+
+	durationOK := true
+	if summary.GameLengthSeconds > 0 && durSec > 0 {
+		spanGap := durSec - summary.GameLengthSeconds
+		if spanGap < 0 {
+			spanGap = -spanGap
+		}
+		durationOK = spanGap <= opggGamesSpanSlack
+	}
+	if minGap <= opggGamesTimeSlack && durationOK {
+		return true, 0
+	}
+	if minGap <= opggGamesTimeSlack {
+		return false, 0
+	}
+	if bestDiff > 0 {
+		return false, 1
+	}
+	return false, -1
+}
+
+// lookupCachedSpecialistMatch 仅查询本机内存与磁盘已缓存的 Riot 对局，绝不发起任何外部请求。
+func (p *riotProvider) lookupCachedSpecialistMatch(matchID string) *riotMatch {
+	matchID = strings.TrimSpace(matchID)
+	if p == nil || matchID == "" {
+		return nil
+	}
+	p.cacheMu.Lock()
+	cached := p.matchCache[matchID]
+	p.cacheMu.Unlock()
+	if cached != nil {
+		return cached
+	}
+	if p.matchDisk != nil && validRiotMatchID(matchID) {
+		if entry, err := p.matchDisk.readDisk("riot-match-v4|" + matchID); err == nil {
+			var m riotMatch
+			if json.Unmarshal(entry.Data, &m) == nil && validRiotMatchContents(&m, matchID) {
+				return &m
+			}
+		}
+	}
+	return nil
+}
+
+// canStartSameMatchupBgScan 检查 120 秒窗口是否允许启动/继续后台同对位深扫（已用 < 55 且不挤占可见行预留 10 次额度）。
+func (p *riotProvider) canStartSameMatchupBgScan(host string, now time.Time) (bool, riotQuotaSnapshot) {
+	if p == nil {
+		return false, riotQuotaSnapshot{}
+	}
+	p.limitMu.Lock()
+	defer p.limitMu.Unlock()
+	snap := p.riotAppQuotaSnapshotLocked(host, now)
+	effectiveUsed := snap.used + p.specialistReserved
+	effectiveRemaining := max(0, snap.remaining-p.specialistReserved)
+	if effectiveUsed >= specialistSameMatchupBgStartMax {
+		return false, snap
+	}
+	if snap.limit > specialistVisibleSkillReserve && effectiveRemaining <= specialistVisibleSkillReserve {
+		return false, snap
+	}
+	return true, snap
+}
+
+// reserveSameMatchupBgQuota 为后台同对位深扫预占 1 次额度：
+// 严格遵守窗口已用 < 65 上限，且始终保留 10 次可见行预留额度。
+func (p *riotProvider) reserveSameMatchupBgQuota(host string, now time.Time) (bool, riotQuotaSnapshot) {
+	if p == nil {
+		return false, riotQuotaSnapshot{}
+	}
+	p.limitMu.Lock()
+	defer p.limitMu.Unlock()
+	snap := p.riotAppQuotaSnapshotLocked(host, now)
+	effectiveUsed := snap.used + p.specialistReserved
+	effectiveRemaining := max(0, snap.remaining-p.specialistReserved)
+	if effectiveUsed >= specialistSameMatchupBgStopAt {
+		return false, snap
+	}
+	if snap.limit > specialistVisibleSkillReserve && effectiveRemaining <= specialistVisibleSkillReserve {
+		return false, snap
+	}
+	p.specialistReserved++
+	return true, snap
+}
+
+func countSlotSameMatchupLocked(slot *specialistPlayerSlot, enemyChampionID int64) int {
+	if slot == nil || enemyChampionID <= 0 {
+		return 0
+	}
+	seen := make(map[string]struct{}, len(slot.runes)+len(slot.sameMatchupRunes[enemyChampionID]))
+	add := func(row gameplayRecommendationRune) {
+		if row.OpponentChampionID != enemyChampionID {
+			return
+		}
+		id := strings.TrimSpace(row.runeMatchID)
+		if id == "" {
+			id = fmt.Sprintf("%s|%d", row.Key, row.PlayedAt)
+		}
+		seen[id] = struct{}{}
+	}
+	for _, r := range slot.runes {
+		add(r)
+	}
+	for _, r := range slot.sameMatchupRunes[enemyChampionID] {
+		add(r)
+	}
+	return len(seen)
+}
+
+func slotHasMatchLocked(slot *specialistPlayerSlot, matchID string, enemyChampionID int64) bool {
+	if slot == nil || strings.TrimSpace(matchID) == "" {
+		return false
+	}
+	for _, r := range slot.runes {
+		if r.runeMatchID == matchID {
+			return true
+		}
+	}
+	for _, r := range slot.sameMatchupRunes[enemyChampionID] {
+		if r.runeMatchID == matchID {
+			return true
+		}
+	}
+	return false
+}
+
+// maybeStartSpecialistSameMatchupScanLocked 在 locked=true && enemy>0 时异步启动同对位扩展查找通道。
+// 严格遵守 120s 窗口已用 < 55 启动阈值，超阈值时仅登记恢复时刻自动续扫而不消耗任何额度。
+func (p *riotProvider) maybeStartSpecialistSameMatchupScanLocked(target *specialistTargetState, enemyChampionID int64, focusPlayerIdx int) {
+	if p == nil || target == nil || p.specialistClosed.Load() || target.retired || enemyChampionID <= 0 {
+		return
+	}
+	if len(target.players) == 0 {
+		return
+	}
+	if target.sameMatchup == nil {
+		target.sameMatchup = make(map[int64]*specialistSameMatchupState)
+	}
+	sm := target.sameMatchup[enemyChampionID]
+	if sm == nil {
+		sm = &specialistSameMatchupState{
+			enemyChampionID: enemyChampionID,
+			fetchedByPlayer: make(map[int]int),
+			opggChecked:     make(map[int]bool),
+			opggSummaries:   make(map[int][]specialistOPGGMatchSummary),
+			probedMatches:   make(map[int]map[string]bool),
+		}
+		target.sameMatchup[enemyChampionID] = sm
+	}
+	if sm.running || sm.done {
+		return
+	}
+	if sm.fetchedTotal >= specialistSameMatchupTargetMax {
+		sm.done = true
+		return
+	}
+	canStart, snap := p.canStartSameMatchupBgScan(p.clusterHost(), p.nowTime())
+	if !canStart {
+		p.scheduleSameMatchupAutoResumeLocked(target, sm, snap.resetAt, focusPlayerIdx)
+		return
+	}
+	activeCtx := target.ensureActiveContextLocked()
+	sm.running = true
+	sm.waitUntil = time.Time{}
+	if sm.resumeTimer != nil {
+		sm.resumeTimer.Stop()
+		sm.resumeTimer = nil
+	}
+	goSafe("specialist-same-matchup-scan", func() {
+		p.runSpecialistSameMatchupScan(activeCtx, target, sm, focusPlayerIdx)
+	})
+}
+
+func (p *riotProvider) scheduleSameMatchupAutoResumeLocked(target *specialistTargetState, sm *specialistSameMatchupState, resumeAt time.Time, focusPlayerIdx int) {
+	if p == nil || target == nil || sm == nil || p.specialistClosed.Load() || target.retired || sm.done {
+		return
+	}
+	now := p.nowTime()
+	if !resumeAt.After(now) {
+		resumeAt = now.Add(50 * time.Millisecond)
+	}
+	if sm.resumeTimer != nil && !sm.waitUntil.IsZero() && !resumeAt.Before(sm.waitUntil) {
+		return
+	}
+	if sm.resumeTimer != nil {
+		sm.resumeTimer.Stop()
+	}
+	delay := resumeAt.Sub(now)
+	if delay < 20*time.Millisecond {
+		delay = 20 * time.Millisecond
+	}
+	sm.waitUntil = resumeAt
+	enemyID := sm.enemyChampionID
+	sm.resumeTimer = time.AfterFunc(delay, func() {
+		defer recoverPanic("specialist_runes.sameMatchupAutoResume")
+		if p.specialistClosed.Load() || !p.isSpecialistTargetActive(target.key) {
+			return
+		}
+		target.mu.Lock()
+		sm.resumeTimer = nil
+		sm.waitUntil = time.Time{}
+		if !target.retired && target.activeEnemy == enemyID {
+			p.maybeStartSpecialistSameMatchupScanLocked(target, enemyID, focusPlayerIdx)
+		}
+		target.mu.Unlock()
+	})
+}
+
+// runSpecialistSameMatchupScan 执行后台同对位扩展查找：
+//  1. 零 Riot 额度 OP.GG 预筛可与前台常规扫描并行，绝不阻塞或争抢首屏第一行返回；
+//  2. 等待当前选中选手至少发布首行或结束本轮扫描后，再依次对榜单前 min(5, len(players)) 名候选选手执行：
+//     a. 本地 specialist_match_index 直接命中反查；
+//     b. 本地已缓存 Riot 对局检查；
+//     c. OP.GG 预筛时间/时长窗口 + 序号对齐与单调二分定位 KR_matchId；
+//  3. 严守每选手最多补拉 2 局、全目标最多补拉 3 局，以及 120s 窗口 < 65 暂停与 10 次可见行预留护栏。
+func (p *riotProvider) runSpecialistSameMatchupScan(scanCtx context.Context, target *specialistTargetState, sm *specialistSameMatchupState, focusPlayerIdx int) {
+	pausedByQuota := false
+	var pauseResetAt time.Time
+	completedAll := false
+	enemyID := sm.enemyChampionID
+
+	defer func() {
+		target.mu.Lock()
+		sm.running = false
+		if completedAll || sm.fetchedTotal >= specialistSameMatchupTargetMax {
+			sm.done = true
+		} else if pausedByQuota && scanCtx.Err() == nil && !target.retired && !p.specialistClosed.Load() && p.isSpecialistTargetActive(target.key) {
+			p.scheduleSameMatchupAutoResumeLocked(target, sm, pauseResetAt, focusPlayerIdx)
+		}
+		target.mu.Unlock()
+	}()
+
+	target.mu.Lock()
+	championID := target.championID
+	championName := target.championName
+	position := target.position
+	counter := target.counter
+	if counter == nil {
+		counter = &specialistQuotaCounter{}
+		target.counter = counter
+	}
+	candidateLimit := min(specialistSameMatchupCandidateLimit, len(target.players))
+	candidateMetas := make([]championTopPlayer, candidateLimit)
+	for i := 0; i < candidateLimit; i++ {
+		candidateMetas[i] = target.players[i].meta
+	}
+	target.mu.Unlock()
+
+	if candidateLimit == 0 || championID <= 0 || enemyID <= 0 {
+		completedAll = true
+		return
+	}
+	scanCtx = withSpecialistQuotaCounter(scanCtx, counter)
+
+	// 按「当前选中选手优先，其余按榜单顺序」排列候选选手。
+	playerOrder := make([]int, 0, candidateLimit)
+	if focusPlayerIdx >= 0 && focusPlayerIdx < candidateLimit {
+		playerOrder = append(playerOrder, focusPlayerIdx)
+	}
+	for i := 0; i < candidateLimit; i++ {
+		if i != focusPlayerIdx {
+			playerOrder = append(playerOrder, i)
+		}
+	}
+
+	// 阶段 1：零 Riot 额度 OP.GG 预筛先为当前选中选手跑完，与前台扫描并行，完全不争抢 Riot 额度。
+	preScreenPlayer := func(idx int) []specialistOPGGMatchSummary {
+		target.mu.Lock()
+		checked := sm.opggChecked[idx]
+		cached := cloneSpecialistOPGGSummaries(sm.opggSummaries[idx])
+		target.mu.Unlock()
+		if checked {
+			return cached
+		}
+		summaries := p.fetchSpecialistOPGGMatchSummaries(scanCtx, candidateMetas[idx], championID, position)
+		target.mu.Lock()
+		if scanCtx.Err() == nil {
+			sm.opggChecked[idx] = true
+			sm.opggSummaries[idx] = cloneSpecialistOPGGSummaries(summaries)
+		}
+		target.mu.Unlock()
+		return summaries
+	}
+	if len(playerOrder) > 0 {
+		_ = preScreenPlayer(playerOrder[0])
+	}
+
+	// 阶段 2：等待前台选中选手至少发布首行或完成扫描，确保同对位 Riot 请求绝不阻塞首屏第一行。
+	for {
+		target.mu.Lock()
+		if target.retired || p.specialistClosed.Load() {
+			target.mu.Unlock()
+			return
+		}
+		if focusPlayerIdx < 0 || focusPlayerIdx >= len(target.players) {
+			target.mu.Unlock()
+			break
+		}
+		focusSlot := target.players[focusPlayerIdx]
+		if focusSlot.flight == nil || !focusSlot.firstRowAt.IsZero() || len(focusSlot.runes) > 0 {
+			target.mu.Unlock()
+			break
+		}
+		notifyCh := focusSlot.notifyChanLocked()
+		flightDone := focusSlot.flight.done
+		target.mu.Unlock()
+		select {
+		case <-notifyCh:
+		case <-flightDone:
+		case <-scanCtx.Done():
+			return
+		}
+	}
+
+	// commitMatch 校验并补齐时间线后将同对位完整行写入 slot.sameMatchupRunes，同时更新索引与修订号。
+	commitMatch := func(idx int, slot *specialistPlayerSlot, puuid string, matchID string, match *riotMatch) (added bool, quotaPause bool, resetAt time.Time) {
+		if match == nil {
+			return false, false, time.Time{}
+		}
+		participant, found := specialistParticipant(match, puuid)
+		if !found {
+			return false, false, time.Time{}
+		}
+		posKey := canonicalSpecialistPosition(riotPositionKey(participant))
+		opp := specialistOpponent(match, participant, posKey)
+		// 无论是否命中同对位，都把对位英雄 ID 写入本地小索引供后续直接命中。
+		p.storeSpecialistMatchIndexWithOpponent(matchID, puuid, participant.ChampionID, posKey, opp.ChampionID)
+		if participant.ChampionID != championID || posKey != position || opp.ChampionID != enemyID {
+			return false, false, time.Time{}
+		}
+
+		target.mu.Lock()
+		if slotHasMatchLocked(slot, matchID, enemyID) {
+			target.mu.Unlock()
+			return false, false, time.Time{}
+		}
+		if sm.fetchedTotal >= specialistSameMatchupTargetMax || sm.fetchedByPlayer[idx] >= specialistSameMatchupPerPlayerMax {
+			target.mu.Unlock()
+			return false, false, time.Time{}
+		}
+		meta := slot.meta
+		rowSeq := len(slot.sameMatchupRunes[enemyID])
+		target.mu.Unlock()
+
+		runeRow, ok := specialistRuneFromParticipant(championID, championName, meta, match, participant, rowSeq)
+		if !ok {
+			return false, false, time.Time{}
+		}
+		runeRow.PlayerIndex = idx
+		runeRow.Position = posKey
+		runeRow.Key = fmt.Sprintf("specialist-sm-%d-%d-%d", idx, enemyID, rowSeq)
+		runeRow.OpponentChampionID = opp.ChampionID
+		runeRow.OpponentChampionName = p.specialistChampionName(opp.ChampionID)
+		runeRow.OpponentPlayerName = firstNonEmpty(strings.TrimSpace(opp.RiotIDGameName), strings.TrimSpace(opp.SummonerName))
+		runeRow.OpponentTagLine = strings.TrimSpace(opp.RiotIDTagline)
+		runeRow.opponentPUUID = strings.TrimSpace(opp.PUUID)
+
+		// 拉取时间线以保证同对位行带齐出门装与加点（遵守 65 停止护栏）。
+		if validRiotMatchID(matchID) && participant.ParticipantID > 0 {
+			okQuota, snap := p.reserveSameMatchupBgQuota(p.clusterHost(), p.nowTime())
+			if !okQuota {
+				return false, true, snap.resetAt
+			}
+			tlCtx, tlCancel := context.WithTimeout(scanCtx, specialistTimelineTimeout)
+			tlCtx = withRiotQueueLimit(tlCtx, specialistTimelineTimeout)
+			tlData, tlErr := p.specialistMatchTimeline(tlCtx, matchID, participant.ParticipantID)
+			tlCancel()
+			p.releaseSpecialistQuota(1)
+			if tlErr != nil {
+				if scanCtx.Err() != nil {
+					return false, false, time.Time{}
+				}
+				if errors.Is(tlErr, errThrottled) || specialistErrorKind(tlErr) == "rate-limit" {
+					return false, true, p.extractQuotaResetAt(tlErr, p.nowTime())
+				}
+				// 明确无时间线/404 时按既有规范标 TimelineSettled=true 发布。
+			} else {
+				runeRow.StarterItemIDs = append([]int64{}, tlData.StarterItemIDs...)
+				if len(tlData.SkillOrder) > 0 {
+					if runeRow.Build == nil {
+						runeRow.Build = &gameplayRecommendationBuild{}
+					}
+					runeRow.Build.SkillOrder = append([]string{}, tlData.SkillOrder...)
+				}
+			}
+		}
+		runeRow.TimelineSettled = true
+
+		// 尽力在短超时内补全对手段位，失败不阻塞同对位发布。
+		if p.opponentRankScore != nil && runeRow.opponentPUUID != "" {
+			rankCtx, rankCancel := context.WithTimeout(scanCtx, specialistOpponentRankSoftWait)
+			entry := p.opponentRankScore(rankCtx, runeRow.opponentPUUID)
+			rankCancel()
+			if entry.known {
+				runeRow.OpponentTier = entry.tier
+				runeRow.OpponentDivision = entry.division
+				if entry.winRateKnown {
+					wr := entry.winRate
+					runeRow.OpponentWinRate = &wr
+				}
+			}
+		}
+
+		target.mu.Lock()
+		if slotHasMatchLocked(slot, matchID, enemyID) || sm.fetchedTotal >= specialistSameMatchupTargetMax || sm.fetchedByPlayer[idx] >= specialistSameMatchupPerPlayerMax {
+			target.mu.Unlock()
+			return false, false, time.Time{}
+		}
+		if slot.sameMatchupRunes == nil {
+			slot.sameMatchupRunes = make(map[int64][]gameplayRecommendationRune)
+		}
+		slot.sameMatchupRunes[enemyID] = append(slot.sameMatchupRunes[enemyID], runeRow)
+		sm.fetchedByPlayer[idx]++
+		sm.fetchedTotal++
+		slot.revision++
+		slot.broadcastLocked()
+		target.mu.Unlock()
+		return true, false, time.Time{}
+	}
+
+	// fetchMatchWithGuard 按缓存优先 + 65 额度护栏读取单场对局详情。
+	fetchMatchWithGuard := func(matchID string) (*riotMatch, bool, time.Time, error) {
+		if cached := p.lookupCachedSpecialistMatch(matchID); cached != nil {
+			return cached, false, time.Time{}, nil
+		}
+		okQuota, snap := p.reserveSameMatchupBgQuota(p.clusterHost(), p.nowTime())
+		if !okQuota {
+			return nil, true, snap.resetAt, nil
+		}
+		stepCtx, cancelStep := specialistStepContext(scanCtx, specialistMatchDetailTimeout)
+		m, err := p.matchByID(stepCtx, matchID)
+		cancelStep()
+		p.releaseSpecialistQuota(1)
+		if err != nil {
+			if errors.Is(err, errThrottled) || specialistErrorKind(err) == "rate-limit" {
+				return nil, true, p.extractQuotaResetAt(err, p.nowTime()), err
+			}
+			return nil, false, time.Time{}, err
+		}
+		return m, false, time.Time{}, nil
+	}
+
+	// 阶段 3：逐位检查候选选手，遵守每选手最多 2 局、全目标最多 3 局。
+	for _, idx := range playerOrder {
+		if scanCtx.Err() != nil || p.specialistClosed.Load() || !p.isSpecialistTargetActive(target.key) {
+			return
+		}
+		target.mu.Lock()
+		if target.retired || idx >= len(target.players) {
+			target.mu.Unlock()
+			return
+		}
+		slot := target.players[idx]
+		totalFetched := sm.fetchedTotal
+		playerFetched := sm.fetchedByPlayer[idx]
+		existingSame := countSlotSameMatchupLocked(slot, enemyID)
+		puuid := slot.puuid
+		knownIDs := append([]string(nil), slot.knownMatchIDs...)
+		knownCount := slot.knownMatchIDsCount
+		knownAt := slot.knownMatchIDsAt
+		meta := slot.meta
+		target.mu.Unlock()
+
+		if totalFetched >= specialistSameMatchupTargetMax {
+			completedAll = true
+			return
+		}
+		playerCapLeft := specialistSameMatchupPerPlayerMax - max(playerFetched, existingSame)
+		targetCapLeft := specialistSameMatchupTargetMax - totalFetched
+		needForPlayer := min(playerCapLeft, targetCapLeft)
+		if needForPlayer <= 0 {
+			continue
+		}
+		if strings.TrimSpace(meta.Name) == "" || strings.TrimSpace(meta.Tagline) == "" {
+			continue
+		}
+
+		// 3.1 获取账号 PUUID（优先复用已有 slot.puuid 或 7 天缓存）。
+		if puuid == "" {
+			cachedAcc := p.hasCachedSpecialistAccount(scanCtx, meta.Name, meta.Tagline)
+			if !cachedAcc {
+				okQuota, snap := p.reserveSameMatchupBgQuota(p.clusterHost(), p.nowTime())
+				if !okQuota {
+					pausedByQuota = true
+					pauseResetAt = snap.resetAt
+					return
+				}
+			}
+			accCtx, accCancel := specialistStepContext(scanCtx, specialistAccountTimeout)
+			accCtx = withRiotAccountTTL(accCtx, specialistAccountCacheTTL)
+			accCtx = context.WithValue(accCtx, riotPassiveAccountLookupKey{}, true)
+			acc, accErr := p.accountByRiotID(accCtx, meta.Name, meta.Tagline)
+			accCancel()
+			if !cachedAcc {
+				p.releaseSpecialistQuota(1)
+			}
+			if accErr != nil {
+				if scanCtx.Err() != nil {
+					return
+				}
+				if errors.Is(accErr, errThrottled) || specialistErrorKind(accErr) == "rate-limit" {
+					pausedByQuota = true
+					pauseResetAt = p.extractQuotaResetAt(accErr, p.nowTime())
+					return
+				}
+				continue
+			}
+			puuid = acc.PUUID
+			target.mu.Lock()
+			slot.puuid = puuid
+			target.mu.Unlock()
+		}
+
+		// 3.2 获取近期 50 场排位 matchIDs（若前台已按 count=50 拉取且在有效期内则直接复用，0 重复请求）。
+		now := p.nowTime()
+		if len(knownIDs) == 0 || knownCount < specialistRuneSameMatchupIDCount || now.Sub(knownAt) >= specialistRecentSummaryTTL {
+			okQuota, snap := p.reserveSameMatchupBgQuota(p.clusterHost(), now)
+			if !okQuota {
+				pausedByQuota = true
+				pauseResetAt = snap.resetAt
+				return
+			}
+			idsCtx, idsCancel := specialistStepContext(scanCtx, specialistMatchIDsTimeout)
+			fetchedIDs, idsErr := p.matchIDsFiltered(idsCtx, puuid, 0, specialistRuneSameMatchupIDCount, 420, "ranked")
+			idsCancel()
+			p.releaseSpecialistQuota(1)
+			if idsErr != nil {
+				if scanCtx.Err() != nil {
+					return
+				}
+				if errors.Is(idsErr, errThrottled) || specialistErrorKind(idsErr) == "rate-limit" {
+					pausedByQuota = true
+					pauseResetAt = p.extractQuotaResetAt(idsErr, p.nowTime())
+					return
+				}
+				continue
+			}
+			knownIDs = fetchedIDs
+			target.mu.Lock()
+			slot.knownMatchIDs = append([]string(nil), fetchedIDs...)
+			slot.knownMatchIDsCount = specialistRuneSameMatchupIDCount
+			slot.knownMatchIDsAt = p.nowTime()
+			target.mu.Unlock()
+		}
+		if len(knownIDs) == 0 {
+			continue
+		}
+
+		// 3.3 优先消费本地 specialist_match_index 直接命中的同对位 matchID。
+		indexedHits := p.findSpecialistIndexedSameMatchupMatches(knownIDs, puuid, championID, position, enemyID)
+		for _, mid := range indexedHits {
+			if needForPlayer <= 0 || scanCtx.Err() != nil {
+				break
+			}
+			target.mu.Lock()
+			already := slotHasMatchLocked(slot, mid, enemyID)
+			target.mu.Unlock()
+			if already {
+				continue
+			}
+			m, qPause, resetAt, fetchErr := fetchMatchWithGuard(mid)
+			if qPause {
+				pausedByQuota = true
+				pauseResetAt = resetAt
+				return
+			}
+			if fetchErr != nil || m == nil {
+				continue
+			}
+			added, tlPause, tlReset := commitMatch(idx, slot, puuid, mid, m)
+			if tlPause {
+				pausedByQuota = true
+				pauseResetAt = tlReset
+				return
+			}
+			if added {
+				needForPlayer--
+			}
+		}
+		if needForPlayer <= 0 {
+			continue
+		}
+
+		// 3.4 零额度扫描本地已缓存 Riot 对局（内存/磁盘），直接补全漏记索引的同对位局。
+		cachedByID := make(map[string]*riotMatch, 16)
+		for _, mid := range knownIDs {
+			m := p.lookupCachedSpecialistMatch(mid)
+			if m == nil {
+				continue
+			}
+			cachedByID[mid] = m
+			if needForPlayer <= 0 {
+				continue
+			}
+			target.mu.Lock()
+			already := slotHasMatchLocked(slot, mid, enemyID)
+			target.mu.Unlock()
+			if already {
+				continue
+			}
+			part, ok := specialistParticipant(m, puuid)
+			if !ok {
+				continue
+			}
+			posKey := canonicalSpecialistPosition(riotPositionKey(part))
+			opp := specialistOpponent(m, part, posKey)
+			p.storeSpecialistMatchIndexWithOpponent(mid, puuid, part.ChampionID, posKey, opp.ChampionID)
+			if part.ChampionID == championID && posKey == position && opp.ChampionID == enemyID {
+				added, tlPause, tlReset := commitMatch(idx, slot, puuid, mid, m)
+				if tlPause {
+					pausedByQuota = true
+					pauseResetAt = tlReset
+					return
+				}
+				if added {
+					needForPlayer--
+				}
+			}
+		}
+		if needForPlayer <= 0 {
+			continue
+		}
+
+		// 3.5 零 Riot 额度 OP.GG 预筛 → 通过序号对齐与单调二分定位目标 KR_matchId 并精准补拉。
+		allOPGG := preScreenPlayer(idx)
+		if len(allOPGG) == 0 {
+			continue
+		}
+		// 借助已缓存的锚点对局估算 OP.GG 单双排列表与 Riot /ids 列表的下标偏移，力争首探命中。
+		ordinalOffset := 0
+		hasOrdinalOffset := false
+		for j := 0; j < len(knownIDs) && !hasOrdinalOffset; j++ {
+			anchorMatch := cachedByID[knownIDs[j]]
+			if anchorMatch == nil {
+				continue
+			}
+			for _, g := range allOPGG {
+				if !g.HasRankedOrdinal {
+					continue
+				}
+				if matched, _ := riotMatchMatchesOPGGSummary(anchorMatch, g); matched {
+					ordinalOffset = j - g.RankedOrdinal
+					hasOrdinalOffset = true
+					break
+				}
+			}
+		}
+
+		opggTargets := make([]specialistOPGGMatchSummary, 0, 4)
+		for _, g := range allOPGG {
+			if opggSummaryMatchesTarget(g, championID, position, enemyID) {
+				opggTargets = append(opggTargets, g)
+			}
+		}
+		if len(opggTargets) == 0 {
+			continue
+		}
+
+		for _, opggTarget := range opggTargets {
+			if needForPlayer <= 0 || scanCtx.Err() != nil {
+				break
+			}
+			lo, hi := 0, len(knownIDs)-1
+			var directMatchID string
+			var directMatch *riotMatch
+
+			// 先用全部已知缓存锚点收紧 [lo, hi] 搜索区间，不消耗任何额度。
+			for i, mid := range knownIDs {
+				m := cachedByID[mid]
+				if m == nil {
+					continue
+				}
+				matched, cmp := riotMatchMatchesOPGGSummary(m, opggTarget)
+				if matched {
+					directMatchID = mid
+					directMatch = m
+					break
+				}
+				if cmp > 0 && i+1 > lo {
+					lo = i + 1
+				} else if cmp < 0 && i-1 < hi {
+					hi = i - 1
+				}
+			}
+
+			if directMatch != nil {
+				added, tlPause, tlReset := commitMatch(idx, slot, puuid, directMatchID, directMatch)
+				if tlPause {
+					pausedByQuota = true
+					pauseResetAt = tlReset
+					return
+				}
+				if added {
+					needForPlayer--
+				}
+				continue
+			}
+
+			// 有序二分探测：优先尝试 OP.GG 序号偏移猜测位，未命中再按时间单调性二分缩小范围。
+			guessIdx := -1
+			if opggTarget.HasRankedOrdinal {
+				candidate := opggTarget.RankedOrdinal
+				if hasOrdinalOffset {
+					candidate += ordinalOffset
+				}
+				if candidate >= lo && candidate <= hi {
+					guessIdx = candidate
+				}
+			}
+
+			probeVisited := make(map[int]bool, specialistSameMatchupProbeMaxPerEntry)
+			fetchErrors := 0
+			for probe := 0; probe < specialistSameMatchupProbeMaxPerEntry && lo <= hi && needForPlayer > 0 && scanCtx.Err() == nil; probe++ {
+				probeIdx := (lo + hi) / 2
+				if probe == 0 && guessIdx >= lo && guessIdx <= hi {
+					probeIdx = guessIdx
+				}
+				if probeVisited[probeIdx] {
+					break
+				}
+				probeVisited[probeIdx] = true
+
+				mid := knownIDs[probeIdx]
+				target.mu.Lock()
+				if sm.probedMatches[idx] == nil {
+					sm.probedMatches[idx] = make(map[string]bool)
+				}
+				alreadyProbed := sm.probedMatches[idx][mid]
+				target.mu.Unlock()
+
+				m := cachedByID[mid]
+				if m == nil {
+					if alreadyProbed {
+						m = p.lookupCachedSpecialistMatch(mid)
+					}
+				}
+				if m == nil {
+					var qPause bool
+					var resetAt time.Time
+					var fetchErr error
+					m, qPause, resetAt, fetchErr = fetchMatchWithGuard(mid)
+					if qPause {
+						pausedByQuota = true
+						pauseResetAt = resetAt
+						return
+					}
+					if fetchErr != nil || m == nil {
+						fetchErrors++
+						if fetchErrors >= 2 {
+							break
+						}
+						lo = probeIdx + 1
+						continue
+					}
+					cachedByID[mid] = m
+					target.mu.Lock()
+					sm.probedMatches[idx][mid] = true
+					target.mu.Unlock()
+				}
+
+				// 每拉取一场详情都立刻记录其对位英雄到小索引，若恰好本身就是同对位则顺带收录。
+				if part, ok := specialistParticipant(m, puuid); ok {
+					posKey := canonicalSpecialistPosition(riotPositionKey(part))
+					opp := specialistOpponent(m, part, posKey)
+					p.storeSpecialistMatchIndexWithOpponent(mid, puuid, part.ChampionID, posKey, opp.ChampionID)
+				}
+
+				matched, cmp := riotMatchMatchesOPGGSummary(m, opggTarget)
+				if matched {
+					added, tlPause, tlReset := commitMatch(idx, slot, puuid, mid, m)
+					if tlPause {
+						pausedByQuota = true
+						pauseResetAt = tlReset
+						return
+					}
+					if added {
+						needForPlayer--
+					}
+					break
+				}
+
+				// 若探测途中意外命中真实同对位对局，顺手收录以免浪费本次 Riot 详情额度。
+				if part, ok := specialistParticipant(m, puuid); ok {
+					posKey := canonicalSpecialistPosition(riotPositionKey(part))
+					opp := specialistOpponent(m, part, posKey)
+					if part.ChampionID == championID && posKey == position && opp.ChampionID == enemyID {
+						added, tlPause, tlReset := commitMatch(idx, slot, puuid, mid, m)
+						if tlPause {
+							pausedByQuota = true
+							pauseResetAt = tlReset
+							return
+						}
+						if added {
+							needForPlayer--
+						}
+					}
+				}
+
+				if cmp > 0 {
+					lo = probeIdx + 1
+				} else if cmp < 0 {
+					hi = probeIdx - 1
+				} else {
+					// 时间戳落入同一 180 秒容差窗但时长不匹配：检查相邻两场后结束本次定位。
+					for _, neighbor := range []int{probeIdx - 1, probeIdx + 1} {
+						if neighbor < lo || neighbor > hi || probeVisited[neighbor] || needForPlayer <= 0 {
+							continue
+						}
+						probeVisited[neighbor] = true
+						nMid := knownIDs[neighbor]
+						nm := cachedByID[nMid]
+						if nm == nil {
+							var qPause bool
+							var resetAt time.Time
+							var fetchErr error
+							nm, qPause, resetAt, fetchErr = fetchMatchWithGuard(nMid)
+							if qPause {
+								pausedByQuota = true
+								pauseResetAt = resetAt
+								return
+							}
+							if fetchErr != nil || nm == nil {
+								continue
+							}
+							cachedByID[nMid] = nm
+							target.mu.Lock()
+							sm.probedMatches[idx][nMid] = true
+							target.mu.Unlock()
+						}
+						if nMatched, _ := riotMatchMatchesOPGGSummary(nm, opggTarget); nMatched {
+							added, tlPause, tlReset := commitMatch(idx, slot, puuid, nMid, nm)
+							if tlPause {
+								pausedByQuota = true
+								pauseResetAt = tlReset
+								return
+							}
+							if added {
+								needForPlayer--
+							}
+							break
+						}
+					}
+					break
+				}
+			}
+		}
+	}
+
+	completedAll = true
 }
