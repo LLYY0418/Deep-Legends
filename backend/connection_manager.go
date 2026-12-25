@@ -267,6 +267,8 @@ func (a *app) runConnectedSession(ctx context.Context, client *LCUClient) error 
 	a.goSafe("summoner-keys-connect", func() { a.refreshSummonerKeys(sessionCtx, client) })
 	defer a.resetAutoConfig()
 	defer a.cancelMayhemAutoItemSetSession()
+	defer a.stopPostGameOverviewProbe(client)
+	defer clearLCUTimelineUnsupportedQueues(client)
 	a.prefetchSelfMayhemRating(client)
 	a.goSafe("connection_manager.platform", func() { a.recordDiagnostic(clientPlatformDiagnostic(client)) })
 	a.scheduleConnectionWork(sessionCtx, client, "connection_manager.settings-watch", false, func() { a.beginGameSettingsWatch(sessionCtx, client) })
@@ -348,7 +350,16 @@ func (a *app) runConnectedSession(ctx context.Context, client *LCUClient) error 
 				default:
 				}
 				primeEventSeq := a.currentSpellTimerPhaseSeq()
-				a.goSafe("connection_manager.runConnectedSession.4", func() { a.primeGameplayStateWithSeq(sessionCtx, client, primeEventSeq) })
+				a.goSafe("connection_manager.runConnectedSession.4", func() {
+					baseline_game_id := a.cachedSelfLatestMatchID(client)
+					a.primeGameplayStateWithSeq(sessionCtx, client, primeEventSeq)
+					a.gameplayFlow.mu.Lock()
+					primed_phase, primed_client := a.gameplayFlow.phase, a.gameplayFlow.client
+					a.gameplayFlow.mu.Unlock()
+					if primed_client == client && primed_phase != "" {
+						a.observePostGameOverviewProbe(sessionCtx, client, primed_phase, baseline_game_id)
+					}
+				})
 				a.triggerMayhemAutoItemSet(sessionCtx, client)
 				a.triggerMayhemStartupSweep(sessionCtx, client)
 				a.scheduleConnectionWork(sessionCtx, client, "connection_manager.watch", false, func() { a.primeWatchState(client) })
@@ -379,7 +390,9 @@ func (a *app) runConnectedSession(ctx context.Context, client *LCUClient) error 
 						if phase == "Matchmaking" {
 							a.triggerMatchmakingAcceptFocusInspection(sessionCtx, client, &matchmakingFocusInspected)
 						}
+						baseline_game_id := a.cachedSelfLatestMatchID(client)
 						a.observeGameplayPhase(sessionCtx, client, phase)
+						a.observePostGameOverviewProbe(sessionCtx, client, phase, baseline_game_id)
 						a.broadcastEvent("gameflow:" + phase)
 						if watch := a.activeWatch(); watch != nil {
 							watch.handlePhase(client, phase)
@@ -509,7 +522,10 @@ func (a *app) runConnectedSession(ctx context.Context, client *LCUClient) error 
 		case <-sessionCtx.Done():
 			return sessionCtx.Err()
 		case <-viewRecovery.C:
-			a.recoverStuckClientView(client, time.Now())
+			// 未处于卡住计时态且连接视图已满足就绪/无需恢复条件时快速早退，避免每秒扫描皮肤目录与序列化视图。
+			if a.shouldCheckStuckClientView(client) {
+				a.recoverStuckClientView(client, time.Now())
+			}
 		case ok := <-collectionResults:
 			collectionRunning = false
 			if !ok {
@@ -593,7 +609,8 @@ func (a *app) runConnectedSession(ctx context.Context, client *LCUClient) error 
 				return errors.New("LCU inventory refresh failed")
 			}
 		case <-fallback.C:
-			if a.clientShutdownPending(client) {
+			// 对局进行中跳过非必要的周期性藏品全量兜底重刷，降低游戏期间后端 CPU 与客户端 I/O 占用。
+			if a.clientShutdownPending(client) || a.isClientInActiveGame(client) {
 				continue
 			}
 			a.mu.RLock()
@@ -605,7 +622,7 @@ func (a *app) runConnectedSession(ctx context.Context, client *LCUClient) error 
 				a.recordDiagnostic(map[string]any{"event": "summoner_identity_fallback_failed", "reason": safeDiagnosticReason(err)})
 			}
 		case <-identityFallback.C:
-			if a.clientShutdownPending(client) {
+			if a.clientShutdownPending(client) || a.isClientInActiveGame(client) {
 				continue
 			}
 			if _, err := a.refreshSummonerIdentity(client); err != nil {
@@ -617,6 +634,12 @@ func (a *app) runConnectedSession(ctx context.Context, client *LCUClient) error 
 			a.mu.RUnlock()
 			if !collectionRequested {
 				snapshotRetry = nil
+				continue
+			}
+			if a.isClientInActiveGame(client) {
+				// 对局进行中顺延周期性藏品快照重试，待对局结束后再继续补齐。
+				snapshotRetryTimer.Reset(snapshotRetryMaxInterval)
+				snapshotRetry = snapshotRetryTimer.C
 				continue
 			}
 			if a.snapshotReadyForClient(client) {
@@ -1106,6 +1129,8 @@ func (a *app) markDisconnected(message string) {
 	a.clearSnapshotLocked(message)
 	a.connectionState = "disconnected"
 	a.mu.Unlock()
+	a.stopPostGameOverviewProbe(oldClient)
+	clearLCUTimelineUnsupportedQueues(oldClient)
 	a.clearOverviewQuerySnapshots(playerRef)
 	a.clearFacadeEventThrottle()
 	a.clearFacadeChallengeCatalog(oldClient)
@@ -1127,6 +1152,8 @@ func (a *app) disconnectClient(client *LCUClient, message string) {
 		a.connectionState = "disconnected"
 	}
 	a.mu.Unlock()
+	a.stopPostGameOverviewProbe(client)
+	clearLCUTimelineUnsupportedQueues(client)
 	if disconnectedCurrent {
 		a.stopPostGameReveal()
 		a.notifySpellTimerPhase(nil, "")
@@ -1136,6 +1163,47 @@ func (a *app) disconnectClient(client *LCUClient, message string) {
 	a.clearFacadeChallengeCatalog(client)
 	client.Close()
 	a.publishClientView()
+}
+
+// isClientInActiveGame 判断指定连接当前是否正处于实际对局中（GameStart/InProgress/Reconnect）。
+func (a *app) isClientInActiveGame(client *LCUClient) bool {
+	if a == nil || client == nil {
+		return false
+	}
+	a.gameplayFlow.mu.Lock()
+	phase, phase_client := a.gameplayFlow.phase, a.gameplayFlow.client
+	a.gameplayFlow.mu.Unlock()
+	return phase_client == client && (phase == "GameStart" || phase == "InProgress" || phase == "Reconnect")
+}
+
+// shouldCheckStuckClientView 在未进入卡住计时态（clientViewStuckSince 为零值）且连接已满足 ready
+// 或无需恢复条件时快速早退，避免每秒无条件调用 currentClientView() 扫描皮肤列表与序列化。
+func (a *app) shouldCheckStuckClientView(client *LCUClient) bool {
+	if a == nil || client == nil {
+		return false
+	}
+	a.mu.RLock()
+	if !a.clientViewStuckSince.IsZero() {
+		a.mu.RUnlock()
+		return true
+	}
+	if a.lcu != client || !a.identityReady || !a.eventStream || a.shutdownClient != nil {
+		a.mu.RUnlock()
+		return false
+	}
+	client.mu.RLock()
+	region, platform := client.region, client.rsoPlatform
+	client.mu.RUnlock()
+	view_ready := false
+	if strings.EqualFold(region, "TENCENT") {
+		server_id, _ := normalizeTencentServerID(platform)
+		sgp_ready := a.selfReadinessClient == client && a.selfReadinessAccount == a.summoner.PUUID && a.selfSGPReady
+		view_ready = server_id != "" && sgp_ready
+	} else {
+		view_ready = riotPlatformFromClientRegion(platform) != "" || riotPlatformFromClientRegion(region) != ""
+	}
+	a.mu.RUnlock()
+	return !view_ready
 }
 
 // Both game-start and settlement use this uncached, identical rank loader.

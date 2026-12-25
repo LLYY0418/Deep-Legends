@@ -12283,3 +12283,390 @@ func infer_practice_ally_bot_lanes(phase string, players []gameplayLivePlayer, l
 		}
 	}
 }
+
+// R341 P2-1：赛后轻量战绩头探针，在对局进入结算阶段后按短间隔探测最新战绩入库，
+// 命中后立刻失效本机玩家短期 overview 缓存并广播 SSE 事件 `overview:match-ready`，
+// 缩短赛后总览刷新延迟，同时保持前端原有兜底退避逻辑不变。
+
+var default_post_game_overview_probe_delays = []time.Duration{
+	1500 * time.Millisecond,
+	3000 * time.Millisecond,
+	5000 * time.Millisecond,
+	8000 * time.Millisecond,
+	12000 * time.Millisecond,
+	18000 * time.Millisecond,
+}
+
+type post_game_overview_probe_state struct {
+	mu               sync.Mutex
+	client           *LCUClient
+	active           bool
+	ended            bool
+	generation       uint64
+	cancel           context.CancelFunc
+	expected_game_id int64
+	baseline_game_id int64
+	delays           []time.Duration
+}
+
+type post_game_match_head_payload struct {
+	Games struct {
+		Games []struct {
+			GameID int64 `json:"gameId"`
+		} `json:"games"`
+	} `json:"games"`
+}
+
+var (
+	post_game_overview_probes_mu sync.Mutex
+	post_game_overview_probes    = map[*app]*post_game_overview_probe_state{}
+)
+
+// get_or_create_post_game_probe 获取或初始化当前 app 对应的赛后探针状态（避免修改 app 结构体）。
+func (a *app) get_or_create_post_game_probe() *post_game_overview_probe_state {
+	post_game_overview_probes_mu.Lock()
+	defer post_game_overview_probes_mu.Unlock()
+	state := post_game_overview_probes[a]
+	if state == nil {
+		state = &post_game_overview_probe_state{}
+		post_game_overview_probes[a] = state
+	}
+	return state
+}
+
+// setPostGameOverviewProbeDelaysForTest 仅用于单元测试注入更短的探测退避间隔。
+func (a *app) setPostGameOverviewProbeDelaysForTest(delays []time.Duration) {
+	if a == nil {
+		return
+	}
+	state := a.get_or_create_post_game_probe()
+	state.mu.Lock()
+	state.delays = append([]time.Duration(nil), delays...)
+	state.mu.Unlock()
+}
+
+// cachedSelfLatestMatchID 从短期 overview 缓存读取本机当前玩家最近一场对局 ID，作为无 expectedGameId 时的基线。
+func (a *app) cachedSelfLatestMatchID(client *LCUClient) int64 {
+	if a == nil || a.overviewQueries == nil {
+		return 0
+	}
+	player_ref := a.currentPlayerRef()
+	if player_ref == "" {
+		return 0
+	}
+	var latest_at time.Time
+	var latest_game_id int64
+	a.overviewQueries.mu.Lock()
+	for key, element := range a.overviewQueries.entries {
+		_, body, _ := strings.Cut(key, ":")
+		parts := strings.Split(body, "|")
+		matches_player := (len(parts) > 1 && parts[1] == player_ref) || (strings.HasPrefix(key, "riot:") && parts[0] == player_ref)
+		if !matches_player {
+			continue
+		}
+		item := element.Value.(overviewQueryCacheItem)
+		if len(item.entry.response.Matches) == 0 {
+			continue
+		}
+		game_id := item.entry.response.Matches[0].GameID
+		if game_id > 0 && (latest_at.IsZero() || item.entry.at.After(latest_at)) {
+			latest_at = item.entry.at
+			latest_game_id = game_id
+		}
+	}
+	a.overviewQueries.mu.Unlock()
+	_ = client
+	return latest_game_id
+}
+
+// stopPostGameOverviewProbe 取消正在运行的赛后探针，并在连接断开时清理包级注册表项防止内存泄漏。
+func (a *app) stopPostGameOverviewProbe(client *LCUClient) {
+	if a == nil {
+		return
+	}
+	post_game_overview_probes_mu.Lock()
+	state := post_game_overview_probes[a]
+	if state == nil {
+		post_game_overview_probes_mu.Unlock()
+		return
+	}
+	state.mu.Lock()
+	if client != nil && state.client != nil && state.client != client {
+		state.mu.Unlock()
+		post_game_overview_probes_mu.Unlock()
+		return
+	}
+	if state.cancel != nil {
+		state.cancel()
+		state.cancel = nil
+	}
+	state.active = false
+	state.ended = false
+	state.client = nil
+	state.expected_game_id = 0
+	state.baseline_game_id = 0
+	state.generation++
+	delete(post_game_overview_probes, a)
+	state.mu.Unlock()
+	post_game_overview_probes_mu.Unlock()
+}
+
+// observePostGameOverviewProbe 监听游戏阶段变化：进入新选人/对局时立即取消旧探针，
+// 进入结算阶段时单飞启动赛后轻量战绩头探针。
+func (a *app) observePostGameOverviewProbe(parent context.Context, client *LCUClient, phase string, baseline_hint ...int64) {
+	if a == nil || client == nil {
+		return
+	}
+	if parent == nil {
+		parent = context.Background()
+	}
+	if phase == "ChampSelect" || phase == "GameStart" || phase == "InProgress" || phase == "Reconnect" {
+		post_game_overview_probes_mu.Lock()
+		state := post_game_overview_probes[a]
+		post_game_overview_probes_mu.Unlock()
+		if state == nil {
+			return
+		}
+		state.mu.Lock()
+		if state.cancel != nil {
+			state.cancel()
+			state.cancel = nil
+		}
+		state.active = false
+		state.ended = false
+		state.expected_game_id = 0
+		state.baseline_game_id = 0
+		state.client = client
+		state.generation++
+		state.mu.Unlock()
+		return
+	}
+	if !isEndOfGamePhase(phase) {
+		return
+	}
+
+	var expected_game_id int64
+	a.liveSnapshots.mu.Lock()
+	if a.liveSnapshots.client == client && a.liveSnapshots.response.GameID > 0 {
+		expected_game_id = a.liveSnapshots.response.GameID
+	}
+	a.liveSnapshots.mu.Unlock()
+	if expected_game_id <= 0 {
+		a.postGameReveal.mu.Lock()
+		if a.postGameReveal.client == client && a.postGameReveal.snapshot.GameID > 0 {
+			expected_game_id = a.postGameReveal.snapshot.GameID
+		}
+		a.postGameReveal.mu.Unlock()
+	}
+
+	var baseline_game_id int64
+	if len(baseline_hint) > 0 && baseline_hint[0] > 0 {
+		baseline_game_id = baseline_hint[0]
+	} else {
+		baseline_game_id = a.cachedSelfLatestMatchID(client)
+	}
+
+	state := a.get_or_create_post_game_probe()
+	state.mu.Lock()
+	if state.client != client {
+		if state.cancel != nil {
+			state.cancel()
+			state.cancel = nil
+		}
+		state.active = false
+		state.ended = false
+		state.client = client
+		state.generation++
+	}
+	if state.ended || state.active {
+		state.mu.Unlock()
+		return
+	}
+	probe_ctx, cancel := context.WithCancel(parent)
+	state.ended = true
+	state.active = true
+	state.cancel = cancel
+	state.expected_game_id = expected_game_id
+	state.baseline_game_id = baseline_game_id
+	state.generation++
+	generation := state.generation
+	delays := state.delays
+	if len(delays) == 0 {
+		delays = default_post_game_overview_probe_delays
+	} else {
+		delays = append([]time.Duration(nil), delays...)
+	}
+	state.mu.Unlock()
+
+	a.goSafe("gameplay.post_game_overview_probe", func() {
+		a.run_post_game_overview_probe(probe_ctx, cancel, state, client, generation, expected_game_id, baseline_game_id, delays)
+	})
+}
+
+// run_post_game_overview_probe 按既定短退避序列拉取 1 条极轻战绩头，命中后清短期缓存并广播 SSE。
+func (a *app) run_post_game_overview_probe(
+	ctx context.Context,
+	cancel context.CancelFunc,
+	state *post_game_overview_probe_state,
+	client *LCUClient,
+	generation uint64,
+	expected_game_id int64,
+	baseline_game_id int64,
+	delays []time.Duration,
+) {
+	defer func() {
+		cancel()
+		state.mu.Lock()
+		if state.generation == generation && state.client == client {
+			state.active = false
+			state.cancel = nil
+		}
+		state.mu.Unlock()
+	}()
+
+	is_current := func() bool {
+		if ctx.Err() != nil {
+			return false
+		}
+		state.mu.Lock()
+		same_gen := state.generation == generation && state.client == client
+		state.mu.Unlock()
+		if !same_gen {
+			return false
+		}
+		a.mu.RLock()
+		connected := a.lcu == client && a.shutdownClient != client
+		a.mu.RUnlock()
+		return connected
+	}
+
+	if !is_current() {
+		return
+	}
+
+	// 若进入结算时内存 live 快照无 gameId，则先轻查一次当前对局会话获取期望 gameId；
+	// 仍不可得且无基线时，再轻查一次当前首条战绩作为进入前的基线 ID。
+	if expected_game_id <= 0 {
+		session_ctx, session_cancel := context.WithTimeout(ctx, 3*time.Second)
+		var session lcuGameflowSession
+		if client.RequestJSON(session_ctx, http.MethodGet, "/lol-gameflow/v1/session", nil, &session) == nil && session.GameData.GameID > 0 {
+			expected_game_id = session.GameData.GameID
+		}
+		session_cancel()
+	}
+	if !is_current() {
+		return
+	}
+	if expected_game_id <= 0 && baseline_game_id <= 0 {
+		head_ctx, head_cancel := context.WithTimeout(ctx, 4*time.Second)
+		if ids := probe_lcu_latest_match_ids(head_ctx, client); len(ids) > 0 {
+			baseline_game_id = ids[0]
+		}
+		head_cancel()
+	}
+
+	for _, delay := range delays {
+		if !is_current() {
+			return
+		}
+		if delay > 0 {
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
+			}
+		}
+		if !is_current() {
+			return
+		}
+		matched_game_id, matched := a.probe_post_game_match_ready_once(ctx, client, expected_game_id, baseline_game_id)
+		if !matched || !is_current() {
+			continue
+		}
+		player_ref := a.currentPlayerRef()
+		a.invalidateOverviewPlayer(player_ref)
+		a.invalidateRankPlayer(player_ref)
+		if a.sgp != nil && player_ref != "" {
+			if server_id := clientTencentServerID(client); server_id != "" {
+				a.sgp.invalidatePlayerHistory(server_id, player_ref)
+			}
+		}
+		if matched_game_id > 0 {
+			a.broadcastEvent("overview:match-ready:" + strconv.FormatInt(matched_game_id, 10))
+		} else {
+			a.broadcastEvent("overview:match-ready")
+		}
+		return
+	}
+}
+
+// probe_post_game_match_ready_once 执行单轮极轻战绩头探测：优先查 LCU 1 条头，未命中且国服 SGP 可用时回退查 SGP 1 条摘要。
+func (a *app) probe_post_game_match_ready_once(ctx context.Context, client *LCUClient, expected_game_id, baseline_game_id int64) (int64, bool) {
+	attempt_ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	if ids := probe_lcu_latest_match_ids(attempt_ctx, client); len(ids) > 0 {
+		if matched_id, ok := match_post_game_head(ids, expected_game_id, baseline_game_id); ok {
+			return matched_id, true
+		}
+	}
+
+	if ctx.Err() != nil || a.sgp == nil {
+		return 0, false
+	}
+	server_id := clientTencentServerID(client)
+	player_ref := a.currentPlayerRef()
+	if server_id == "" || player_ref == "" {
+		return 0, false
+	}
+	infos, _, _, err := a.sgp.matchHistoryFilteredOn(attempt_ctx, client, server_id, player_ref, 0, 1, nil, false)
+	if err != nil || len(infos) == 0 {
+		return 0, false
+	}
+	sgp_ids := make([]int64, 0, len(infos))
+	for _, info := range infos {
+		if info != nil && info.GameID > 0 {
+			sgp_ids = append(sgp_ids, info.GameID)
+		}
+	}
+	return match_post_game_head(sgp_ids, expected_game_id, baseline_game_id)
+}
+
+// probe_lcu_latest_match_ids 仅拉取本机玩家最新 1 条 LCU 战绩头（begIndex=0&endIndex=0）并只反序列化 gameId。
+func probe_lcu_latest_match_ids(ctx context.Context, client *LCUClient) []int64 {
+	if client == nil {
+		return nil
+	}
+	var payload post_game_match_head_payload
+	if err := client.RequestJSON(ctx, http.MethodGet, "/lol-match-history/v1/products/lol/current-summoner/matches?begIndex=0&endIndex=0", nil, &payload); err != nil {
+		return nil
+	}
+	ids := make([]int64, 0, len(payload.Games.Games))
+	for _, game := range payload.Games.Games {
+		if game.GameID > 0 {
+			ids = append(ids, game.GameID)
+		}
+	}
+	return ids
+}
+
+// match_post_game_head 判断最新战绩头是否已出现期望对局或相较进入结算前产生了新对局。
+func match_post_game_head(ids []int64, expected_game_id, baseline_game_id int64) (int64, bool) {
+	if len(ids) == 0 {
+		return 0, false
+	}
+	if expected_game_id > 0 {
+		for _, id := range ids {
+			if id == expected_game_id {
+				return id, true
+			}
+		}
+		return 0, false
+	}
+	if ids[0] > 0 && ids[0] != baseline_game_id {
+		return ids[0], true
+	}
+	return 0, false
+}

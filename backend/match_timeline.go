@@ -359,9 +359,106 @@ func parseTimelineFrames(data []byte) ([]timelineFrame, error) {
 	return nil, fmt.Errorf("时间线响应没有 frames")
 }
 
+// lcu_timeline_unsupported_queue_store 按 LCUClient 会话记忆已实测触发 mode-unsupported 的队列，
+// 避免同连接下斗魂/海斗等模式反复下载并解析无效 LCU 时间线；断连时确定性清空。
+type lcu_timeline_unsupported_queue_store struct {
+	mu      sync.RWMutex
+	by_conn map[*LCUClient]map[int64]bool
+}
+
+var timeline_unsupported_lcu_queues = &lcu_timeline_unsupported_queue_store{
+	by_conn: make(map[*LCUClient]map[int64]bool),
+}
+
+// isLCUTimelineQueueUnsupported 查询指定 LCU 会话是否已记住该队列不支持 LCU 时间线。
+func isLCUTimelineQueueUnsupported(client *LCUClient, queueID int64) bool {
+	if client == nil || queueID <= 0 {
+		return false
+	}
+	timeline_unsupported_lcu_queues.mu.RLock()
+	queues := timeline_unsupported_lcu_queues.by_conn[client]
+	unsupported := queues != nil && queues[queueID]
+	timeline_unsupported_lcu_queues.mu.RUnlock()
+	return unsupported
+}
+
+// markLCUTimelineQueueUnsupported 在当前 LCU 会话内记录不支持 LCU 时间线的队列 ID。
+func markLCUTimelineQueueUnsupported(client *LCUClient, queueID int64) {
+	if client == nil || queueID <= 0 {
+		return
+	}
+	timeline_unsupported_lcu_queues.mu.Lock()
+	queues := timeline_unsupported_lcu_queues.by_conn[client]
+	if queues == nil {
+		queues = make(map[int64]bool)
+		timeline_unsupported_lcu_queues.by_conn[client] = queues
+	}
+	queues[queueID] = true
+	timeline_unsupported_lcu_queues.mu.Unlock()
+}
+
+// clearLCUTimelineUnsupportedQueues 在 LCU 断连或会话结束时清理对应连接的不支持队列记忆。
+func clearLCUTimelineUnsupportedQueues(client *LCUClient) {
+	if client == nil {
+		return
+	}
+	timeline_unsupported_lcu_queues.mu.Lock()
+	delete(timeline_unsupported_lcu_queues.by_conn, client)
+	timeline_unsupported_lcu_queues.mu.Unlock()
+}
+
+// lookup_timeline_queue_id 按请求显式传入 -> 已缓存战绩标签输入 -> 历史对局缓存的顺序解析对局 queueId。
+func (a *app) lookup_timeline_queue_id(client *LCUClient, serverID string, gameID, hintQueueID int64) int64 {
+	if hintQueueID > 0 {
+		return hintQueueID
+	}
+	if gameID <= 0 {
+		return 0
+	}
+	target_server := strings.ToUpper(strings.TrimSpace(serverID))
+	if target_server == "" && client != nil {
+		target_server = strings.ToUpper(strings.TrimSpace(clientTencentServerID(client)))
+	}
+	if a != nil {
+		game_id_text := strconv.FormatInt(gameID, 10)
+		a.matchTagsMu.Lock()
+		if a.matchTagInputs != nil {
+			if target_server != "" {
+				if input, ok := a.matchTagInputs["cn:"+target_server+"|"+game_id_text]; ok && input.Match.QueueID > 0 {
+					a.matchTagsMu.Unlock()
+					return input.Match.QueueID
+				}
+			}
+			if input, ok := a.matchTagInputs["cn|"+game_id_text]; ok && input.Match.QueueID > 0 {
+				a.matchTagsMu.Unlock()
+				return input.Match.QueueID
+			}
+		}
+		a.matchTagsMu.Unlock()
+	}
+	if client != nil {
+		cache, scope := client.historyGameStore()
+		if cache != nil {
+			if target_server != "" {
+				if game, ok := cache.sgp(target_server, gameID, false); ok && game != nil && game.QueueID > 0 {
+					return game.QueueID
+				}
+			}
+			if game, ok := cache.lcu(scope, gameID, false); ok && game.QueueID > 0 {
+				return game.QueueID
+			}
+		}
+	}
+	return 0
+}
+
 // loadMatchTimelineCNDecision keeps LCU-to-SGP replacement explicit because
 // the two endpoints are compatible timeline datasets, not interchangeable HTTP retries.
 func (a *app) loadMatchTimelineCNDecision(ctx context.Context, client *LCUClient, serverID string, gameID int64) ([]timelineFrame, string, []DataSourceAttempt, string, error) {
+	return a.load_match_timeline_cn_decision_with_queue(ctx, client, serverID, gameID, 0)
+}
+
+func (a *app) load_match_timeline_cn_decision_with_queue(ctx context.Context, client *LCUClient, serverID string, gameID, hintQueueID int64) ([]timelineFrame, string, []DataSourceAttempt, string, error) {
 	decision := resolveTimelineDataSources(timelineDataSourceInput{
 		LCUConnected: client != nil,
 		RemoteServer: isRemoteTencentServer(client, serverID),
@@ -376,34 +473,44 @@ func (a *app) loadMatchTimelineCNDecision(ctx context.Context, client *LCUClient
 	// 仅目标服务器就是当前客户端服务器时尝试 LCU；跨服对局绝不能用
 	// 当前大区相同 gameId 的时间线冒充目标数据。
 	if len(decision.Sources) > 0 && decision.Sources[0] == dataSourceLCU {
-		var data []byte
-		data, lcuErr = client.GetBytesContext(ctx, fmt.Sprintf("/lol-match-history/v1/game-timelines/%d", gameID))
-		if isCancellation(lcuErr) {
-			return nil, "", attempts, fallbackReason, lcuErr
-		}
-		if lcuErr == nil {
-			var frames []timelineFrame
-			frames, lcuErr = parseTimelineFrames(data)
-			if lcuErr == nil {
-				if timelineHasParticipantEvents(frames) {
-					attempts = append(attempts, DataSourceAttempt{Source: dataSourceLCU, Outcome: dataSourceSuccess})
-					return frames, dataSourceLCU, attempts, fallbackReason, nil
-				}
-				eventCount, eventTypes := summarizeTimelineEventTypes(frames)
-				a.recordTimelineDiagnostic(ctx, map[string]any{
-					"event": "match_timeline_lcu_incomplete", "source": "lcu",
-					"frames": len(frames), "events": eventCount,
-					"event_types": eventTypes, "event_key_samples": sampleTimelineEventKeys(frames, 3),
-				})
-				lcuErr = fmt.Errorf("时间线事件缺少 participantId，改用 SGP 回退")
+		queue_id := a.lookup_timeline_queue_id(client, serverID, gameID, hintQueueID)
+		if queue_id > 0 && a.sgp != nil && isLCUTimelineQueueUnsupported(client, queue_id) {
+			// 当前连接已实测该队列 LCU 时间线缺少 participantId/frames，直接跳过无效 LCU 下载与解析直走 SGP。
+			attempts = append(attempts, DataSourceAttempt{Source: dataSourceLCU, Outcome: dataSourceModeUnsupported, Message: "当前连接已知该模式 LCU 时间线不受支持，跳过直走 SGP"})
+			fallbackReason = "lcu-mode-unsupported"
+		} else {
+			var data []byte
+			data, lcuErr = client.GetBytesContext(ctx, fmt.Sprintf("/lol-match-history/v1/game-timelines/%d", gameID))
+			if isCancellation(lcuErr) {
+				return nil, "", attempts, fallbackReason, lcuErr
 			}
+			if lcuErr == nil {
+				var frames []timelineFrame
+				frames, lcuErr = parseTimelineFrames(data)
+				if lcuErr == nil {
+					if timelineHasParticipantEvents(frames) {
+						attempts = append(attempts, DataSourceAttempt{Source: dataSourceLCU, Outcome: dataSourceSuccess})
+						return frames, dataSourceLCU, attempts, fallbackReason, nil
+					}
+					eventCount, eventTypes := summarizeTimelineEventTypes(frames)
+					a.recordTimelineDiagnostic(ctx, map[string]any{
+						"event": "match_timeline_lcu_incomplete", "source": "lcu",
+						"frames": len(frames), "events": eventCount,
+						"event_types": eventTypes, "event_key_samples": sampleTimelineEventKeys(frames, 3),
+					})
+					lcuErr = fmt.Errorf("时间线事件缺少 participantId，改用 SGP 回退")
+				}
+			}
+			outcome := dataSourceFailed
+			if strings.Contains(safeDiagnosticReason(lcuErr), "participantId") || strings.Contains(safeDiagnosticReason(lcuErr), "frames") {
+				outcome = dataSourceModeUnsupported
+				if queue_id > 0 && a.sgp != nil {
+					markLCUTimelineQueueUnsupported(client, queue_id)
+				}
+			}
+			attempts = append(attempts, DataSourceAttempt{Source: dataSourceLCU, Outcome: outcome, Message: safeDiagnosticReason(lcuErr), StatusCode: historyFailureStatus(lcuErr)})
+			fallbackReason = map[string]string{dataSourceFailed: "lcu-failed", dataSourceModeUnsupported: "lcu-mode-unsupported"}[outcome]
 		}
-		outcome := dataSourceFailed
-		if strings.Contains(safeDiagnosticReason(lcuErr), "participantId") || strings.Contains(safeDiagnosticReason(lcuErr), "frames") {
-			outcome = dataSourceModeUnsupported
-		}
-		attempts = append(attempts, DataSourceAttempt{Source: dataSourceLCU, Outcome: outcome, Message: safeDiagnosticReason(lcuErr), StatusCode: historyFailureStatus(lcuErr)})
-		fallbackReason = map[string]string{dataSourceFailed: "lcu-failed", dataSourceModeUnsupported: "lcu-mode-unsupported"}[outcome]
 	}
 	var frames []timelineFrame
 	var sgpErr error
@@ -476,6 +583,7 @@ func (c *matchTimelineCache) put(key string, value matchTimelineResponse) {
 
 type matchTimelineRequest struct {
 	GameID          int64  `json:"gameId"`
+	QueueID         int64  `json:"queueId,omitempty"`
 	ParticipantID   int64  `json:"participantId"`
 	Region          string `json:"region"`
 	ServerID        string `json:"serverId"`
@@ -603,7 +711,7 @@ func (a *app) handleGameplayMatchTimeline(w http.ResponseWriter, r *http.Request
 			http.Error(w, clientErr.Error(), http.StatusConflict)
 			return
 		}
-		frames, source, attempts, fallbackReason, err = a.loadMatchTimelineCNDecision(r.Context(), client, request.ServerID, request.GameID)
+		frames, source, attempts, fallbackReason, err = a.load_match_timeline_cn_decision_with_queue(r.Context(), client, request.ServerID, request.GameID, request.QueueID)
 	}
 	if err != nil || len(frames) == 0 {
 		if isCancellation(err) {
