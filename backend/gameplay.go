@@ -9016,15 +9016,17 @@ func mergeChampSelectPlayers(existing []struct {
 					continue
 				}
 				pickIntent := positiveChampionPickIntent(selected.ChampionPickIntent)
-				pickPending := selected.ChampionPickIntent < 0
 				if enemyUncompletedHover {
 					pickIntent = 0
-					pickPending = false
 				}
-				result = append(result, struct {
+				entry := struct {
 					player lcuLivePlayer
 					team   int64
-				}{player: lcuLivePlayer{CellID: selected.CellID, PUUID: visiblePlayerRef, ObfuscatedPUUID: selected.ObfuscatedPUUID, SummonerID: selected.SummonerID, ObfuscatedSummonerID: selected.ObfuscatedSummonerID, ChampionID: resolvedChampionID, ChampionPickIntent: pickIntent, ChampionPickPending: pickPending, Bravery: ownTeam && (braveryAction || selected.ChampionID == -3 || selected.ChampionPickIntent == -3), ChampionLocked: resolvedLocked, SummonerName: selected.GameName, GameName: selected.GameName, TagLine: selected.TagLine, NameVisibilityType: selected.NameVisibilityType, SelectedPosition: selected.AssignedPosition, Spell1ID: selected.Spell1ID, Spell2ID: selected.Spell2ID, IsAutofilled: ownTeam && selected.IsAutofilled}, team: team})
+				}{player: lcuLivePlayer{CellID: selected.CellID, PUUID: visiblePlayerRef, ObfuscatedPUUID: selected.ObfuscatedPUUID, SummonerID: selected.SummonerID, ObfuscatedSummonerID: selected.ObfuscatedSummonerID, ChampionID: resolvedChampionID, ChampionPickIntent: pickIntent, ChampionPickPending: selected.ChampionPickIntent < 0, Bravery: ownTeam && (braveryAction || selected.ChampionID == -3 || selected.ChampionPickIntent == -3), ChampionLocked: resolvedLocked, SummonerName: selected.GameName, GameName: selected.GameName, TagLine: selected.TagLine, NameVisibilityType: selected.NameVisibilityType, SelectedPosition: selected.AssignedPosition, Spell1ID: selected.Spell1ID, Spell2ID: selected.Spell2ID, IsAutofilled: ownTeam && selected.IsAutofilled}, team: team}
+				if enemyUncompletedHover {
+					entry.player.ChampionPickPending = false
+				}
+				result = append(result, entry)
 				continue
 			}
 			result[index].player.IsAutofilled = ownTeam && selected.IsAutofilled
