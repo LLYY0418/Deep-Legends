@@ -809,7 +809,8 @@ func TestR337SpecialistSameMatchupOPGGDegradesSilently(t *testing.T) {
 			if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
 				t.Fatal(err)
 			}
-			if resp.Pending || resp.Reason != "" || len(resp.Runes) != 2 {
+			// R338 契约：同对位深扫仍在运行时 Pending 可为 true，常规 2 局立即可用且无错误原因；待同对位深扫收敛后 Pending 必须归 false。
+			if resp.Reason != "" || len(resp.Runes) != 2 {
 				t.Fatalf("expected silent degrade with 2 regular rows, got pending=%v reason=%q runes=%d", resp.Pending, resp.Reason, len(resp.Runes))
 			}
 
@@ -822,6 +823,24 @@ func TestR337SpecialistSameMatchupOPGGDegradesSilently(t *testing.T) {
 				sm := target.sameMatchup[238]
 				return sm != nil && !sm.running && sm.done
 			})
+
+			recFinal := httptest.NewRecorder()
+			a.handleGameplaySpecialistRunes(recFinal, httptest.NewRequest(http.MethodGet,
+				"/api/gameplay/specialist-runes?championId=157&position=mid&progressive=1&player=0&locked=1&enemy=238", nil))
+			if recFinal.Code != http.StatusOK {
+				t.Fatalf("final status=%d body=%s", recFinal.Code, recFinal.Body.String())
+			}
+			var finalResp struct {
+				Runes   []gameplayRecommendationRune `json:"runes"`
+				Pending bool                         `json:"pending"`
+				Reason  string                       `json:"reason"`
+			}
+			if err := json.Unmarshal(recFinal.Body.Bytes(), &finalResp); err != nil {
+				t.Fatal(err)
+			}
+			if finalResp.Pending || finalResp.Reason != "" || len(finalResp.Runes) != 2 {
+				t.Fatalf("expected settled silent degrade pending=false with 2 regular rows, got pending=%v reason=%q runes=%d", finalResp.Pending, finalResp.Reason, len(finalResp.Runes))
+			}
 		})
 	}
 }

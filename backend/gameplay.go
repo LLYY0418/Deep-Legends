@@ -7588,6 +7588,8 @@ func (a *app) handleGameplayPhase(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.observeUpdateGamePhase(client, identity.Phase, revision)
+	// 客户端连接就绪进入大厅/选人时通知常用英雄专家榜静默预热状态机（闲置 3 秒后 0 Riot 额度低速预热）。
+	a.observeSpecialistIdlePrewarmPhase(identity.Phase)
 	if identity.Phase == "ChampSelect" || gameplayIdentityPhase(identity.Phase) {
 		a.stopPostGameReveal()
 	} else {
@@ -7622,6 +7624,8 @@ func (a *app) handleGameplayLive(w http.ResponseWriter, r *http.Request) {
 	if expected, _ := strconv.ParseInt(r.URL.Query().Get("gameId"), 10, 64); expected > 0 {
 		a.postGameSnapshot(client, phase, expected)
 	}
+	// 实时对局接口观测到大厅/选人或进入对局阶段时同步更新常用英雄名单静默预热状态。
+	a.observeSpecialistIdlePrewarmPhase(phase)
 	if manualRefresh {
 		a.liveSnapshots.invalidate()
 		a.clearLiveClientProbe()
