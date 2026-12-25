@@ -15,7 +15,8 @@ import (
 func r302PatchClient(mode string) *http.Client {
 	return &http.Client{Transport: updateRoundTrip(func(r *http.Request) (*http.Response, error) {
 		if r.URL.Host == "apps.game.qq.com" && mode == "official" {
-			return updateResponse(200, []byte(`callback({"data":{"result":[{"sTitle":"26.21版本更新公告","sRedirectURL":"https://lol.qq.com/gicp/news/410/37099805.html"}]}})`)), nil
+			// 与当前内置 26.24 版本保持一致。
+			return updateResponse(200, []byte(`callback({"data":{"result":[{"sTitle":"26.24版本更新公告","sRedirectURL":"https://lol.qq.com/gicp/news/410/37104441.html"}]}})`)), nil
 		}
 		if strings.HasSuffix(r.URL.Path, "patch-notes.json") && mode != "failed" {
 			return updateResponse(200, bundledPatchNotes), nil
@@ -55,7 +56,7 @@ func TestR302PatchNotesFallbackDoesNotClaimOfficialCheck(t *testing.T) {
 	}
 	a.finishPatchNotesRefreshUsing(context.Background(), client, "startup")
 	data := r302PatchStatus(t, a)
-	if data.Version != "26.21" || data.UpdateStatus != "fallback" || data.SuccessfulAt.IsZero() || !data.OfficialCheckedAt.IsZero() {
+	if data.Version != "26.24" || data.UpdateStatus != "fallback" || data.SuccessfulAt.IsZero() || !data.OfficialCheckedAt.IsZero() {
 		t.Fatal("fallback data must not masquerade as an official check", data)
 	}
 	c.mu.Lock()
@@ -84,7 +85,7 @@ func TestR302PatchNotesOfficialAndFailureStates(t *testing.T) {
 	}
 	a.finishPatchNotesRefreshUsing(context.Background(), r302PatchClient("failed"), "dialog")
 	failed := r302PatchStatus(t, a)
-	if failed.UpdateStatus != "failed" || !failed.SuccessfulAt.Equal(fallback.SuccessfulAt) || !failed.OfficialCheckedAt.Equal(official.OfficialCheckedAt) || failed.Version != "26.21" {
+	if failed.UpdateStatus != "failed" || !failed.SuccessfulAt.Equal(fallback.SuccessfulAt) || !failed.OfficialCheckedAt.Equal(official.OfficialCheckedAt) || failed.Version != "26.24" {
 		t.Fatal("total failure must retain data and successful timestamps", failed)
 	}
 }
@@ -92,7 +93,7 @@ func TestR302PatchNotesOfficialAndFailureStates(t *testing.T) {
 func TestR302PatchNotesRetryUsesAvailableDataAtTarget(t *testing.T) {
 	a := &app{storage: newFlowDiagnosticStore(t)}
 	c := a.patchNotesState()
-	now := releaseTestTime("2026-10-24 12:00:00")
+	now := releaseTestTime("2026-12-10 12:00:00")
 	rows := a.loadPatchReleaseState().Releases
 	var calls atomic.Int64
 	refresh := func(string) (string, bool) {
@@ -101,11 +102,11 @@ func TestR302PatchNotesRetryUsesAvailableDataAtTarget(t *testing.T) {
 		return c.availableVersion()
 	}
 	plan := patchNotesRetryPlan{Next: now}
-	plan.step(now, rows, "26.20", time.Time{}, refresh)
+	plan.step(now, rows, "26.23", time.Time{}, refresh)
 	if !plan.Complete || calls.Load() != 1 || r302PatchStatus(t, a).UpdateStatus != "fallback" {
 		t.Fatal("fallback at target must complete retry plan", plan, calls.Load())
 	}
-	plan.step(now.Add(time.Hour), rows, "26.21", time.Time{}, refresh)
+	plan.step(now.Add(time.Hour), rows, "26.24", time.Time{}, refresh)
 	if calls.Load() != 1 {
 		t.Fatal("fallback target retried", calls.Load())
 	}
@@ -113,7 +114,7 @@ func TestR302PatchNotesRetryUsesAvailableDataAtTarget(t *testing.T) {
 	// A later transient failure cannot erase already acquired target data.
 	a.finishPatchNotesRefreshUsing(context.Background(), r302PatchClient("failed"), "dialog")
 	version, available := c.availableVersion()
-	if version != "26.21" || !available || r302PatchStatus(t, a).UpdateStatus != "failed" {
+	if version != "26.24" || !available || r302PatchStatus(t, a).UpdateStatus != "failed" {
 		t.Fatal("available data and last fetch failure must be independent", version, available)
 	}
 	plan = patchNotesRetryPlan{Next: now}
@@ -124,7 +125,7 @@ func TestR302PatchNotesRetryUsesAvailableDataAtTarget(t *testing.T) {
 
 	// Bundled data alone is not a successful network refresh.
 	version, available = (&app{}).patchNotesState().availableVersion()
-	if version != "26.21" || available {
+	if version != "26.24" || available {
 		t.Fatal("bundled data must not count as a successful fetch", version, available)
 	}
 }
