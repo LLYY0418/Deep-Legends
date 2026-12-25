@@ -29,6 +29,7 @@ type champSelectLiteCell struct {
 	PickIntent       int64  `json:"pickIntent"`
 	Locked           bool   `json:"locked"`
 	AssignedPosition string `json:"assignedPosition"`
+	InferredPosition string `json:"inferredPosition,omitempty"`
 	Spell1ID         int64  `json:"spell1Id"`
 	Spell2ID         int64  `json:"spell2Id"`
 }
@@ -43,6 +44,8 @@ type champSelectLite struct {
 	BenchEnabled      bool                  `json:"benchEnabled"`
 	BenchChampionIDs  []int64               `json:"benchChampionIds"`
 	SubsetChampionIDs []int64               `json:"subsetChampionIds"`
+	MyTeamBans        []int64               `json:"myTeamBans,omitempty"`
+	TheirTeamBans     []int64               `json:"theirTeamBans,omitempty"`
 	Timer             *champSelectTimer     `json:"timer,omitempty"`
 	// subsetResolved 标记本次 lite 是否已完成可选子集探测，防止同步缓存校验时误清已有子集。
 	subsetResolved bool
@@ -89,7 +92,21 @@ func sameOptionalInt64(a, b *int64) bool {
 	return *a == *b
 }
 
+func cloneOptionalInt64Slice(ids []int64) []int64 {
+	if len(ids) == 0 {
+		return nil
+	}
+	return append([]int64(nil), ids...)
+}
+
 func champSelectLiteFromSession(session lcuChampSelectSession) champSelectLite {
+	return champSelectLiteFromSessionWithLookup(session, nil)
+}
+
+// champSelectLiteFromSessionWithLookup 构建选人快速通道快照，同步提取 Ban 位、敌方已完成锁定
+// 英雄及 0ms 联合分路推断结果，使 SSE 通道与 /api/gameplay/live 保持完全一致。
+func champSelectLiteFromSessionWithLookup(session lcuChampSelectSession, lookupCachedShares func(championID int64) (map[string]float64, bool)) champSelectLite {
+	myTeamBans, theirTeamBans := extractChampSelectBans(session)
 	value := champSelectLite{
 		Type:              "champselect-lite",
 		GameID:            session.GameID,
@@ -98,22 +115,48 @@ func champSelectLiteFromSession(session lcuChampSelectSession) champSelectLite {
 		BenchEnabled:      session.BenchEnabled,
 		BenchChampionIDs:  champSelectBenchIDs(session),
 		SubsetChampionIDs: []int64{},
+		MyTeamBans:        myTeamBans,
+		TheirTeamBans:     theirTeamBans,
 		Timer:             champSelectTimerFromLCU(session.Timer),
 		subsetResolved:    !session.AllowSubsetChampionPicks,
 	}
+	names := bundledChampionNames()
 	for team, players := range map[int64][]lcuChampSelectPlayer{100: session.MyTeam, 200: session.TheirTeam} {
 		for _, p := range players {
 			if p.CellID == nil {
 				continue
 			}
-			championID := p.ChampionID
-			if championID <= 0 {
-				championID = positiveChampionPickIntent(p.ChampionPickIntent)
+			champID := p.ChampionID
+			pickIntent := p.ChampionPickIntent
+			locked := p.ChampionID > 0
+			if team == 200 {
+				var uncompletedHover bool
+				champID, locked, uncompletedHover = resolveEnemyChampSelectPick(p, session.Actions)
+				if uncompletedHover {
+					pickIntent = 0
+				}
 			}
-			value.Cells = append(value.Cells, champSelectLiteCell{bundledChampionNames()[championID], *p.CellID, team, p.ChampionID, p.ChampionPickIntent, p.ChampionID > 0, p.AssignedPosition, p.Spell1ID, p.Spell2ID})
+			displayID := champID
+			if displayID <= 0 {
+				displayID = positiveChampionPickIntent(pickIntent)
+			}
+			value.Cells = append(value.Cells, champSelectLiteCell{
+				ChampionName:     names[displayID],
+				CellID:           *p.CellID,
+				Team:             team,
+				ChampionID:       champID,
+				PickIntent:       pickIntent,
+				Locked:           locked,
+				AssignedPosition: p.AssignedPosition,
+				Spell1ID:         p.Spell1ID,
+				Spell2ID:         p.Spell2ID,
+			})
 		}
 	}
 	sort.Slice(value.Cells, func(i, j int) bool { return value.Cells[i].CellID < value.Cells[j].CellID })
+	if shouldInferChampSelectLiteEnemyLanes(session) {
+		inferChampSelectLiteEnemyLanes(value.Cells, lookupCachedShares)
+	}
 	return value
 }
 
@@ -128,6 +171,8 @@ type champSelectSignaturePayload struct {
 	BenchEnabled      bool                       `json:"benchEnabled"`
 	BenchChampionIDs  []int64                    `json:"benchChampionIds"`
 	SubsetChampionIDs []int64                    `json:"subsetChampionIds"`
+	MyTeamBans        []int64                    `json:"myTeamBans,omitempty"`
+	TheirTeamBans     []int64                    `json:"theirTeamBans,omitempty"`
 	Timer             *champSelectTimerSignature `json:"timer,omitempty"`
 }
 
@@ -145,6 +190,8 @@ func (v champSelectLite) signature() string {
 		BenchEnabled:      v.BenchEnabled,
 		BenchChampionIDs:  nonNilInt64Slice(v.BenchChampionIDs),
 		SubsetChampionIDs: nonNilInt64Slice(v.SubsetChampionIDs),
+		MyTeamBans:        v.MyTeamBans,
+		TheirTeamBans:     v.TheirTeamBans,
 		Timer:             timerSig,
 	})
 	return string(raw)
@@ -155,17 +202,36 @@ func champSelectResponseSignature(v gameplayLiveResponse) string {
 		BenchEnabled:      v.BenchEnabled,
 		BenchChampionIDs:  nonNilInt64Slice(v.BenchChampionIDs),
 		SubsetChampionIDs: nonNilInt64Slice(v.SubsetChampionIDs),
+		MyTeamBans:        v.MyTeamBans,
+		TheirTeamBans:     v.TheirTeamBans,
 		Timer:             v.Timer,
 	}
 	for _, p := range v.Players {
 		if p.CellID != nil {
-			lite.Cells = append(lite.Cells, champSelectLiteCell{p.ChampionName, *p.CellID, p.TeamID, p.ChampionID, p.ChampionPickIntent, p.ChampionLocked, p.Position, p.Spell1ID, p.Spell2ID})
+			lite.Cells = append(lite.Cells, champSelectLiteCell{
+				ChampionName:     p.ChampionName,
+				CellID:           *p.CellID,
+				Team:             p.TeamID,
+				ChampionID:       p.ChampionID,
+				PickIntent:       p.ChampionPickIntent,
+				Locked:           p.ChampionLocked,
+				AssignedPosition: p.Position,
+				InferredPosition: p.InferredPosition,
+				Spell1ID:         p.Spell1ID,
+				Spell2ID:         p.Spell2ID,
+			})
 		}
 	}
 	sort.Slice(lite.Cells, func(i, j int) bool { return lite.Cells[i].CellID < lite.Cells[j].CellID })
 	return lite.signature()
 }
 func mergeChampSelectLite(v gameplayLiveResponse, lite champSelectLite) gameplayLiveResponse {
+	return mergeChampSelectLiteWithLookup(v, lite, nil)
+}
+
+// mergeChampSelectLiteWithLookup 将选人快速通道的最新锁定、Ban 位与分路信息合并到实时对局响应，
+// 并在适用 5v5 峡谷模式时同步刷新敌方联合分路推断。
+func mergeChampSelectLiteWithLookup(v gameplayLiveResponse, lite champSelectLite, lookupCachedShares func(championID int64) (map[string]float64, bool)) gameplayLiveResponse {
 	if v.Phase != "ChampSelect" || v.GameID != lite.GameID {
 		return v
 	}
@@ -176,6 +242,8 @@ func mergeChampSelectLite(v gameplayLiveResponse, lite champSelectLite) gameplay
 	} else {
 		v.SubsetChampionIDs = append([]int64{}, nonNilInt64Slice(v.SubsetChampionIDs)...)
 	}
+	v.MyTeamBans = cloneOptionalInt64Slice(lite.MyTeamBans)
+	v.TheirTeamBans = cloneOptionalInt64Slice(lite.TheirTeamBans)
 	if lite.Timer != nil {
 		timerCopy := *lite.Timer
 		v.Timer = &timerCopy
@@ -197,6 +265,7 @@ func mergeChampSelectLite(v gameplayLiveResponse, lite champSelectLite) gameplay
 			p.ChampionID, p.ChampionPickIntent, p.ChampionLocked = cell.ChampionID, positiveChampionPickIntent(cell.PickIntent), cell.Locked
 			p.ChampionPickPending = cell.PickIntent < 0
 			p.Position = normalizeGameflowPosition(cell.AssignedPosition, "")
+			p.InferredPosition = cell.InferredPosition
 			p.Spell1ID, p.Spell2ID = cell.Spell1ID, cell.Spell2ID
 			if p.IsCurrent {
 				old := v.ResolvedChampionID
@@ -214,6 +283,13 @@ func mergeChampSelectLite(v gameplayLiveResponse, lite champSelectLite) gameplay
 			break
 		}
 	}
+	if shouldInferEnemyLanes(v.Phase, v.MapID, v.QueueID, v.GameMode) {
+		inferEnemyLanePositions(v.Phase, v.Players, lookupCachedShares)
+	} else {
+		for i := range v.Players {
+			v.Players[i].InferredPosition = ""
+		}
+	}
 	return v
 }
 func (a *app) mergeLatestChampSelect(client *LCUClient, v gameplayLiveResponse) gameplayLiveResponse {
@@ -222,7 +298,7 @@ func (a *app) mergeLatestChampSelect(client *LCUClient, v gameplayLiveResponse) 
 	lite, valid := s.latest, s.client == client && s.latestAt.After(v.champSelectObservedAt)
 	s.mu.Unlock()
 	if valid {
-		return mergeChampSelectLite(v, lite)
+		return mergeChampSelectLiteWithLookup(v, lite, a.cachedChampionLaneSharesLookup())
 	}
 	return v
 }
@@ -305,7 +381,7 @@ func (a *app) publishChampSelectLite(ctx context.Context, client *LCUClient, arr
 	if client.RequestJSON(readCtx, http.MethodGet, champSelectAPI+"/session", nil, &session) != nil || ctx.Err() != nil {
 		return false
 	}
-	lite := champSelectLiteFromSession(session)
+	lite := champSelectLiteFromSessionWithLookup(session, a.cachedChampionLaneSharesLookup())
 	if session.AllowSubsetChampionPicks {
 		if ids, resolved := a.readChampSelectSubsetIDsWithStatus(readCtx, client, session); resolved {
 			lite.SubsetChampionIDs = ids
