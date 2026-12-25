@@ -496,7 +496,13 @@
       } else if (tabReady(tab)) {
         if (shouldReloadOverview(tab) && tab.loadingMore) {
           renderOverview(group);
-        } else if (tab.dirty) { renderOverview(group); scheduleDirtyOverview(tab); }
+        } else if (tab.dirty) {
+          // 切回总览且赛后脏标记已等待超 2s 时提前立即刷新一次
+          if (previous !== "overview" && tab.dirtyEndedAt && tab.dirtyFastAt !== tab.dirtyEndedAt && Date.now() - Number(tab.dirtyEndedAt) > 2000) {
+            tab.dirtyFastAt = tab.dirtyEndedAt; clearTimeout(tab.dirtyTimer); tab.dirtyTimer = 0; tab.dirtyDueAt = Date.now();
+          }
+          renderOverview(group); scheduleDirtyOverview(tab);
+        }
         else if (shouldReloadOverview(tab)) {renderOverview(group);if(tab.data)void probeOverviewHead(tab);else void loadOverview(tab);}
         else renderOverview(group);
         if(tab.historyRecoveryPending && !tab.loading)retryHistoryRegion(tab,"outage-recovery");
@@ -2012,7 +2018,12 @@
     state.activeGroup = group;
     tab.restoreScrollPending = true;
     renderPlayerTabs();
-    if (tab.dirty) { renderOverview(group); scheduleDirtyOverview(tab); }
+    if (tab.dirty) {
+      if (tab.dirtyEndedAt && tab.dirtyFastAt !== tab.dirtyEndedAt && Date.now() - Number(tab.dirtyEndedAt) > 2000) {
+        tab.dirtyFastAt = tab.dirtyEndedAt; clearTimeout(tab.dirtyTimer); tab.dirtyTimer = 0; tab.dirtyDueAt = Date.now();
+      }
+      renderOverview(group); scheduleDirtyOverview(tab);
+    }
     else if (!tab.data && !tab.loading) loadOverview(tab);
     else renderOverview(group);
   }
@@ -4100,7 +4111,7 @@
     batch(fits);
   }
   function matchTagsBackgroundAllowed(tab) {
-    return !state.destroyed && !document.hidden && !riotTab(tab) && connected() && state.section==="overview" && !tab.closed && !tab.overviewSubpage && activeTab(tabGroup(tab))===tab && !["ChampSelect","InProgress"].includes(state.beacon?.phase || state.live?.phase);
+    return !state.destroyed && !document.hidden && !document.documentElement?.hasAttribute?.("data-in-game") && !riotTab(tab) && connected() && state.section==="overview" && !tab.closed && !tab.overviewSubpage && activeTab(tabGroup(tab))===tab && !["ChampSelect","GameStart","InProgress","Reconnect"].includes(state.beacon?.phase || state.live?.phase);
   }
   function hydrateVisibleMatchTags(container, tab) {
     if(!matchTagsBackgroundAllowed(tab) || tab.matchTagsHydrating)return;
@@ -8944,6 +8955,19 @@
   window.addEventListener("deep-legends:riot-relay-recovered", () => { void handleRelayRecovered(); });
   window.addEventListener("deep-legends:season-progress", (event) => { void handleSeasonProgress(event.detail || {}); });
   window.addEventListener("deep-legends:overview-incremental", (event) => { void handleOverviewIncremental(event.detail || {}, true); });
+  // 收到后端赛后新对局就绪通知后，将全部脏页签立即提前至 0ms 触发刷新
+  window.addEventListener("deep-legends:overview-match-ready", () => {
+    if (state.destroyed) return;
+    const current_active = activeTab();
+    const now = Date.now();
+    for (const tab of state.tabs || []) {
+      if (!tab?.dirty) continue;
+      clearTimeout(tab.dirtyTimer);
+      tab.dirtyTimer = 0;
+      tab.dirtyDueAt = now;
+      if (tab.current || (state.section === "overview" && tab === current_active)) scheduleDirtyOverview(tab);
+    }
+  });
   window.addEventListener("deep-legends:live-disconnected", resetDisconnectedLive);
   window.addEventListener("deep-legends:open-player", (event) => {
     const playerRef = String(event.detail?.playerRef || "").trim();
@@ -9048,7 +9072,15 @@
       state.beacon.active = false;
       state.beacon.acked = false;
     }
-    globalThis.document?.documentElement?.toggleAttribute?.("data-in-game", active && normalizedPhase !== "ChampSelect");
+    const was_in_game = Boolean(globalThis.document?.documentElement?.hasAttribute?.("data-in-game"));
+    const in_game = active && normalizedPhase !== "ChampSelect";
+    globalThis.document?.documentElement?.toggleAttribute?.("data-in-game", in_game);
+    // 离开对局态后若停留在总览页，按需恢复可见战绩标签的后台时间线补拉
+    if (was_in_game && !in_game && state.section === "overview" && typeof activeTab === "function" && typeof overviewContainer === "function" && typeof hydrateVisibleMatchTags === "function") {
+      const tab = activeTab(typeof overviewGroupForSection === "function" ? overviewGroupForSection() : "players");
+      const container = tab && overviewContainer(tab);
+      if (container) hydrateVisibleMatchTags(container, tab);
+    }
     renderBeacon();
   }
   function renderBeacon() {
@@ -9166,7 +9198,8 @@
   }
   function handleGameplayPhase(phase, source = "sse", changed = false, gameId = 0) {
     if (state.destroyed) return;
-    const phaseChanged = Boolean(phase) && phase !== state.beacon.phase;
+    const previous_phase = state.beacon.phase;
+    const phaseChanged = Boolean(phase) && phase !== previous_phase;
     const nextId = normalizeLiveGameId(gameId);
     const previousId = normalizeLiveGameId(state.live?.gameId) || normalizeLiveGameId(state.liveExpectedGameId);
     const finishedQueueId = Number(state.live?.queueId || 0);
@@ -9181,6 +9214,19 @@
     if (phase) {
       updateBeacon(phase);
       markOverviewAfterGame(phase, nextId || previousId, finishedQueueId);
+      // 阶段从结算切回 Lobby 且赛后脏标记已等待超 2s 时提前立即刷新一次
+      if (phase === "Lobby" && ["WaitingForStats", "PreEndOfGame", "EndOfGame"].includes(previous_phase) && typeof scheduleDirtyOverview === "function") {
+        const current_active = typeof activeTab === "function" ? activeTab() : null;
+        const now = Date.now();
+        for (const tab of state.tabs || []) {
+          if (!tab?.dirty || !tab.dirtyEndedAt || tab.dirtyFastAt === tab.dirtyEndedAt || now - Number(tab.dirtyEndedAt) <= 2000) continue;
+          tab.dirtyFastAt = tab.dirtyEndedAt;
+          clearTimeout(tab.dirtyTimer);
+          tab.dirtyTimer = 0;
+          tab.dirtyDueAt = now;
+          if (tab.current || (state.section === "overview" && tab === current_active)) scheduleDirtyOverview(tab);
+        }
+      }
     } else if (!nextId) scheduleBeaconPoll(0);
     if (!liveGamePhase(phase)) { state.autoLiveEntered = false; state.autoLiveLeft = false; }
     else {
@@ -9249,11 +9295,13 @@
     scheduleLiveRefresh(); scheduleBeaconPoll(0); if (state.section === "overview" && activeTab()) scheduleOverviewCurrentGame(activeTab()); } });
   window.addEventListener("blur", () => { clearTimeout(state.currentGameTimer); });
   window.addEventListener("focus", () => { if (state.section === "overview" && activeTab()) scheduleOverviewCurrentGame(activeTab()); });
+  // 窗口隐藏、对局进行中或非总览页直接早退，避免每秒全文档查询
   const playerDurationTimer = setInterval(() => {
-    if (!document.hidden) for (const node of document.querySelectorAll("[data-player-game-start]")) {
+    if (document.hidden || document.documentElement?.hasAttribute?.("data-in-game") || state.section !== "overview") return;
+    for (const node of document.querySelectorAll("[data-player-game-start]")) {
       node.textContent = friendGameDuration(Number(node.dataset.playerGameStart));
     }
-    if (!document.hidden && state.section === "overview") for (const node of document.querySelectorAll("[data-current-game-start]")) {
+    for (const node of document.querySelectorAll("[data-current-game-start]")) {
       const seconds = Math.max(0, Math.floor((Date.now() - Date.parse(node.dataset.currentGameStart)) / 1000));
       if (Number.isFinite(seconds)) node.textContent = `已进行 ${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
     }

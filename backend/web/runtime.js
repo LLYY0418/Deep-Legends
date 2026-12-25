@@ -1,7 +1,6 @@
 (() => {
   "use strict";
 
-  // Demo calls wait for fixtures.
   if (typeof document !== "undefined" && typeof location !== "undefined" && typeof window.fetch === "function") {
     const demo = new URLSearchParams(location.search).has("demo") || location.hash.includes("demo") || (() => {
       try { return localStorage.getItem("lol-loot-demo") === "1"; } catch (_) { return false; }
@@ -10,7 +9,6 @@
       window.deepLegendsDemoNativeFetch = window.fetch.bind(window);
       let finish, fail;
       const ready = new Promise((resolve, reject) => { finish = resolve; fail = reject; });
-      // A failed demo may have no API callers yet.
       ready.catch(() => {});
       window.deepLegendsDemoReady = finish;
       window.fetch = (...args) => ready.then(() => window.fetch(...args));
@@ -21,7 +19,6 @@
     }
   }
 
-  // Bounded responses; in-flight work never expires.
   class ResponseCache extends Map {
     constructor({ max = 128, ttl = 300_000, now = Date.now, dispose } = {}) {
       super();
@@ -97,7 +94,6 @@
     const score=value=>{if(value===query)return 100;if(value.startsWith(query))return 80-Math.min(20,value.length-query.length);const index=value.indexOf(query);if(index>=0)return 60-Math.min(20,index);if(query.length<3 || value.length>Math.max(48,query.length*8))return 0;let i=0;for(const c of value)if(c===query[i])i++;return i===query.length?10:0;};
     return Math.max(0,...[label,value,meta?.key,meta?.slug,meta?.nameZh,meta?.titleZh,meta?.nameEn,meta?.titleEn,...(meta?.searchTerms || [])].map(normalize).filter(Boolean).map(score));
   }
-  // Shared by actual match timelines and recommendation skill plans.
   function skillPriority(order) {
     const counts = { Q: 0, W: 0, E: 0 }, maxedAt = {};
     (order || []).forEach((key, index) => {
@@ -117,7 +113,6 @@
   const sampledAt = new Map();
   const flowDelivery = { transportFailed: 0, transportDropped: 0, transportSuppressed: 0, transportHTTPStatus: 0, transportErrorKind: "none" };
   const increment = (key) => { flowDelivery[key] = Math.min(1000000, flowDelivery[key] + 1); };
-  // Bounded retry of diagnostics only. Never retry a game action or log raw errors.
   const sendFlowDiagnostic = async (body, encoded, attempt = 0, timeoutMs = 5000) => {
     let timer, status = 0, timedOut = false;
     const controller = typeof AbortController === "function" ? new AbortController() : null;
@@ -137,7 +132,6 @@
       increment("transportFailed");
       flowDelivery.transportHTTPStatus = status;
       flowDelivery.transportErrorKind = timedOut ? "timeout" : status ? "http" : "network";
-      // Retry only transient transport errors.
       if (attempt === 0 && (status === 0 || status >= 500 || status === 429) && typeof setTimeout === "function") {
         const retry = setTimeout(() => { void sendFlowDiagnostic(body, encoded, 1); }, 750);
         retry?.unref?.();
@@ -184,8 +178,6 @@
     void flushErrors();
   };
   for(const [name,kind] of [["error","error"],["unhandledrejection","unhandledrejection"],["securitypolicyviolation","csp"]])window.addEventListener?.(name,e=>window.reportBrowserErrorDiagnostic(kind,{message:e.message || (e.error || e.reason)?.message,stack:(e.error || e.reason)?.stack,errorType:(e.error || e.reason)?.name,filename:e.filename || e.sourceFile,line:e.lineno || e.lineNumber,column:e.colno || e.columnNumber,directive:e.effectiveDirective,blockedURI:e.blockedURI}));
-  // Keep individual phase observations (including identical polls), but send
-  // bounded batches through one slot so telemetry cannot crowd out live reads.
   const gameflowQueue = [];
   let gameflowTimer = null, gameflowSending = false;
   const flushGameflowDiagnostics = async () => {
@@ -219,7 +211,6 @@
       receivedAt: Number.isFinite(fields.receivedAt) ? Math.max(0, Math.min(1e13, Math.floor(fields.receivedAt))) : Date.now(),
     };
     if (gameflowQueue.length >= 64) {
-      // Prefer retaining new identity transitions over repeated unchanged polls.
       const unchanged = gameflowQueue.findIndex(row => !row.invalidated && row.gameIdComparison !== "different");
       gameflowQueue.splice(unchanged < 0 ? 0 : unchanged, 1);
       increment("transportDropped");
@@ -240,8 +231,6 @@
     const rankReports=[];window.dispatchEvent?.(new CustomEvent("deep-legends:diagnostic-export",{detail:rankReports}));
     await Promise.all(rankReports);
     window.deepLegendsOverviewArt?.flush();
-    // Export must not race a just-clicked filter's telemetry. Wait briefly,
-    // then record remaining pending work rather than claiming a complete drain.
     void flushGameflowDiagnostics();
     flushLocalDiagnostics();
     const deadline = Date.now() + 1000;
@@ -327,13 +316,10 @@
     if (event === "gameflow_phase_client") { queueGameflowDiagnostic(reason, fields); return; }
     if (!["client_view_client", "ui_zoom_state", "lp_chip_render", "manual_refresh_client", "match_filter_view", "overview_subpage_open", "overview_scroll_reset", "overview_reference_expired", "overview_rerender_client", "history_search_client", "current_game_client", "watch_settings_client", "champ_select_filter_client", "champselect_dialog_client", "live_refresh_client", "live_snapshot_dropped", "local_request_client", "image_queue_slow", "card_image_stalled", "collection_card_image_state", "card_image_slot_reconciled", "card_image_observer_fallback", "arena_header_source", "live_render_rebuild", "live_roster_duplicate_dropped", "stale_team_two_dropped", "live_progress_apply", "status_render_failed", "lane_matchup_candidate_fetch", "lane_matchup_card", "renderer_perf", "live_layout_shift", "blocking_state_client", "automatic_read_client", "collection_render_client", "collection_failure_state_shown", "overview_dirty_rescan", "summoner_copy", "overview_card_ready", "self_tab_client", "browser_cold_requests_client", "champselect_request_client", "mayhem_champ_select_client"].includes(event)) return;
     if(event==='browser_cold_requests_client') {
-      // Cumulative frames remain unsampled so a late body can amend the count.
       const body={event,reason,startedAt:Math.max(0,Math.min(1e13,Math.floor(fields.startedAt || 0))),count:Math.max(-1,Math.min(1000000,Math.floor(fields.count ?? -1))),resourceCount:Math.max(0,Math.min(1000000,Math.floor(fields.resourceCount || 0))),windowElapsed:fields.windowElapsed===true,timingAvailable:fields.timingAvailable===true};
       const encoded=JSON.stringify(body);if(flowPending.has(encoded) || flowSamples.has(encoded))return;
       if(flowPending.size>=32){increment("transportDropped");return;}flowPending.add(encoded);void sendFlowDiagnostic(body,encoded,0);return;
     }
-    // Sample local requests by fixed endpoint category so status polling cannot
-    // hide page timings. Delivery stays bounded and sampled events never retry.
     const sampled = event === "live_refresh_client";
     const sampleKey = event === "local_request_client" ? event + ":" + fields.endpoint : event;
     const now = Date.now();
@@ -565,8 +551,6 @@
   window.addEventListener("deep-legends:dispose",()=>{monitor.dispose();window.removeEventListener("deep-legends:section",mark);document.removeEventListener("click",mark,true);window.deepLegendsPerformance.requestMetricsInstalled=false;if(window.fetch===measured)window.fetch=original;},{once:true});
 })();
 
-// Native user dialogs are reading/editing surfaces. Keep them open until the
-// user's close/Escape; log the successful show and native close, not raw IDs.
 function installBlockingDiagnostics(win, doc) {
   if (typeof win.confirm === "function" && !win.confirm.deepLegendsTracked) {
     const nativeConfirm = win.confirm.bind(win);
@@ -612,7 +596,6 @@ function installBlockingDiagnostics(win, doc) {
 }
 if (typeof window !== "undefined" && typeof document !== "undefined") installBlockingDiagnostics(window, document);
 
-// Observe the actual startup element, including regressions that make it visible.
 function installStartupVisibilityDiagnostics(win, doc) {
   const overlay = doc.getElementById?.("startup-loading");
   if (!overlay || !win.MutationObserver) return;

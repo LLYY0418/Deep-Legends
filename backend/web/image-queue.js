@@ -1,6 +1,5 @@
 (() => {
   "use strict";
-  // src is absent until admission: waiting images cannot occupy an HTTP/1 socket.
   const IMAGE_QUEUE_LIMIT = 5;
   // R127 P1-a：远程来源单独限额。海克斯大乱斗的强化符文图标本机客户端没有
   // （LCU 返回 400），后端转去 raw.communitydragon.org，国内经常整张等满超时。
@@ -11,7 +10,6 @@
   const REMOTE_LANE_LIMIT = 2;
   const LOCAL_IMAGE_TIMEOUT_MS = 4000;
   const REMOTE_IMAGE_TIMEOUT_MS = 10000;
-  // 占着名额超过这个时长即算慢图，失败上报时带上数量，用于判断名额被谁占满。
   const SLOW_ACTIVE_MS = 3000;
   const REPORTABLE_IMAGE_SOURCES = ["lcu", "communitydragon", "ddragon", "gtimg", "builtin"];
   const limit = IMAGE_QUEUE_LIMIT, pending = new Map(), active = new Map(), failed = new Map();
@@ -23,12 +21,28 @@
   let disposed = false;
   const visible = new WeakSet(), prefetch = new WeakSet(), succeeded = new WeakMap();
   const connected = img => img.isConnected || prefetch.has(img);
-  // 分道判据：/api/image?path=… 没有 source 参数，走本机客户端；带
-  // source=communitydragon|ddragon|gtimg|opgg 的是联网资源。强化符文图标虽然
-  // 也没有 source 参数（后端要先吃一次 LCU 400 才回退到 CommunityDragon），
-  // 但前端能用 augments/icons 路径与 art=2 标记提前识别，直接归入远程道。
-  // /api/skin-art 与 /api/prestige-image 同样没有 source= 参数，后端却是去腾讯
-  // 官方图片域名取原画，也必须算远程，否则皮肤列表回退时照样能占满全部名额。
+  let was_hidden_in_game = false;
+  // 对局且窗口不可见时清理未发出的离屏/低优先级等待项，恢复后按需重扫
+  const is_hidden_in_game = () => Boolean(document.hidden && document.documentElement?.hasAttribute?.("data-in-game"));
+  const is_offscreen_low_priority = img => prefetch.has(img) || img.loading === "lazy" || img.getAttribute("fetchpriority") === "low" || !visible.has(img);
+  function sync_hidden_in_game() {
+    if (disposed) return;
+    const suppressed = is_hidden_in_game();
+    if (suppressed) {
+      was_hidden_in_game = true;
+      for (const img of [...pending.keys()]) {
+        if (!is_offscreen_low_priority(img)) continue;
+        pending.delete(img);
+        queuedAt.delete(img);
+        prefetch.delete(img);
+      }
+      return;
+    }
+    if (was_hidden_in_game) {
+      was_hidden_in_game = false;
+      scan();
+    }
+  }
   const remoteAssetPattern = /augments%2Ficons|augments\/icons|[?&]art=2|\/api\/(?:skin-art|prestige-image)\?/i;
   function imageSourceOf(url) {
     const match = /[?&]source=([^&#]*)/.exec(String(url || ""));
@@ -39,8 +53,6 @@
     const value = String(url || "");
     const source = imageSourceOf(value);
     if (source) return REPORTABLE_IMAGE_SOURCES.includes(source) ? source : "";
-    // 没有 source= 参数的不一定来自本机客户端：skin-art / prestige-image 是后端
-    // 去腾讯官方图片域名取的原画，报成 lcu 会把慢源归错类。
     if (/\/api\/(?:skin-art|prestige-image)\?/i.test(value)) return "gtimg";
     return "lcu";
   }
@@ -73,10 +85,13 @@
     if (disposed) return;
     const url = img.getAttribute("data-queued-src");
     if (!url || !connected(img) || active.has(img) || (seen.get(img) === url && !(succeeded.get(img) === url && !img.getAttribute("src")))) return;
+    if (is_hidden_in_game() && is_offscreen_low_priority(img)) {
+      was_hidden_in_game = true;
+      if (prefetch.has(img)) prefetch.delete(img);
+      else if (img.loading === "lazy" && observer) observer.observe(img);
+      return;
+    }
     if (img.loading === "lazy" && observer && !visible.has(img)) { observer.observe(img); return; }
-    // A successful URL is still admitted through the same queue. The cache only
-    // records that it succeeded recently; it is not evidence that the browser
-    // cache can satisfy a new element without opening a connection.
     if (loadedURLs.has(url) && Date.now() - loadedURLs.get(url) >= 600000) loadedURLs.delete(url);
     if (!pending.has(img)) queuedAt.set(img, Date.now());
     pending.set(img, url); pump();
@@ -92,9 +107,11 @@
   }
   function pump() {
     if (disposed) return;
+    sync_hidden_in_game();
     for (const [img, url] of pending) {
       if (active.size >= limit) break;
-      if (!connected(img)) { pending.delete(img); continue; }
+      // 出队启动前再次确认节点仍在文档树，避免快速筛选卸载旧节点后发起废图请求与解码
+      if (!connected(img)) { pending.delete(img); queuedAt.delete(img); continue; }
       if (img.getAttribute("data-queued-src") !== url) { pending.delete(img); enqueue(img); continue; }
       if (img.loading === "lazy" && observer && !visible.has(img)) { pending.delete(img); continue; }
       if ((failed.get(url) || 0) > Date.now()) { coolDown(url); continue; }
@@ -148,9 +165,6 @@
           }
         } else {
           img.dataset.imageReady = "true";
-          // The existing failure diagnostic cannot explain a correct icon that
-          // appears late. Sample successful slow admissions independently so a
-          // success observation never suppresses an image failure report.
           const reportedAt = Date.now();
           if ((queueWaitMs >= 1500 || loadMs >= 1500) && reportedAt - lastSlowSuccessReportAt >= 10000) {
             lastSlowSuccessReportAt = reportedAt;
@@ -178,17 +192,12 @@
         if (exhausted && !cancelled && wasConnected && img.getAttribute("data-queued-src") === url) {
           try { img.dispatchEvent(new Event("error")); } catch (_) {}
         }
-        // A fallback or new selection may change the URL while this request
-        // was active. Never leave that new URL waiting for an unrelated mutation.
         if (img.getAttribute("data-queued-src") !== url) {
           pending.delete(img); seen.delete(img); enqueue(img);
         }
         pump();
       };
       const loaded = () => finish(false), errored = (event) => {
-        // <img> cannot inspect response headers. Insert the remote URL as the
-        // next candidate on the first ordinary local failure, before existing
-        // card onerror handlers advance their own artwork candidates.
         if (lane === "local" && /\/api\/image\?/.test(url) && !imageSourceOf(url)) {
           event.stopImmediatePropagation();
           img.setAttribute("data-queued-src", `${url}&source=communitydragon`);
@@ -200,8 +209,6 @@
       timer = setTimeout(() => { timedOut = true; img.removeAttribute("src"); finish(true); }, lane === "local" ? LOCAL_IMAGE_TIMEOUT_MS : REMOTE_IMAGE_TIMEOUT_MS);
       delete img.dataset.imageReady;
       img.hidden = false;
-      // Visibility has already been checked by our observer. Native lazy
-      // loading must not defer an admitted request while it occupies a slot.
       img.loading = "eager";
       img.src = url;
     }
@@ -218,12 +225,15 @@
   const mutations = new MutationObserver(records => {
     prune();
     for (const record of records) {
-      if (record.type === "attributes") enqueue(record.target);
-      else for (const node of record.addedNodes) scan(node);
+      if (record.type === "attributes") {
+        if (record.attributeName === "data-in-game") sync_hidden_in_game();
+        else enqueue(record.target);
+      } else for (const node of record.addedNodes) scan(node);
     }
   });
-  mutations.observe(document.documentElement,{childList:true,subtree:true,attributes:true,attributeFilter:["data-queued-src"]});
-  const dispose = () => { disposed = true; mutations.disconnect(); observer?.disconnect(); for (const cancel of active.values()) cancel(); for (const timer of cooldowns.values()) clearTimeout(timer); cooldowns.clear(); pending.clear(); };
+  mutations.observe(document.documentElement,{childList:true,subtree:true,attributes:true,attributeFilter:["data-queued-src","data-in-game"]});
+  document.addEventListener("visibilitychange", sync_hidden_in_game);
+  const dispose = () => { disposed = true; document.removeEventListener("visibilitychange", sync_hidden_in_game); mutations.disconnect(); observer?.disconnect(); for (const cancel of active.values()) cancel(); for (const timer of cooldowns.values()) clearTimeout(timer); cooldowns.clear(); pending.clear(); };
   window.addEventListener("deep-legends:dispose", dispose, {once:true});
   window.addEventListener("beforeunload", dispose, {once:true});
   scan();
@@ -232,7 +242,8 @@
   // 分类逻辑只有这一份，避免 app.js 各写一套把慢源归错类。
   window.deepLegendsImageSourceLabel = imageSourceLabel;
   window.deepLegendsImageQueueRemoteLimit = REMOTE_LANE_LIMIT;
-  window.deepLegendsQueueImage = (img, url) => { prefetch.add(img); img.setAttribute("data-queued-src", url); enqueue(img); };
+  // 仅未挂载的离屏预取 Image 加入 prefetch，避免已挂载 DOM 节点卸载后被误保活
+  window.deepLegendsQueueImage = (img, url) => { if (!img.isConnected) prefetch.add(img); img.setAttribute("data-queued-src", url); enqueue(img); };
   window.deepLegendsStatusRecovery = unavailable => {
     let bar = document.getElementById("local-status-recovery");
     if (!bar && unavailable) { bar = document.createElement("div"); bar.id = "local-status-recovery"; bar.className = "local-status-recovery"; bar.setAttribute("role","status"); bar.textContent = "本地助手暂时响应较慢，正在自动重试；已加载内容仍可使用。"; document.body.prepend(bar); }

@@ -326,7 +326,8 @@ const leave_game=()=>{if(active_game){destroy_active_game();view="lobby";}};
 const on_section=e=>(e?.detail?.name==="game-center"?on_activate():leave_game());
 function on_gameflow(e){
   const d=e?.detail,ph=typeof d?.phase==="string"?d.phase:"";
-  if(MATCH_PHASES.has(ph)||d?.changed===true){const was=active_game!==null||view==="game";destroy_active_game();notice=PAUSE_MSG;const p=get_panel();if(p&&!p.hidden&&(was||p.childElementCount>0))render_lobby(p);return;}
+  // 仅进入选人/对局阶段或无 phase 的 champselect:changed 才销毁小游戏，避免误停大厅/排队训练
+  if(MATCH_PHASES.has(ph)||(!ph&&d?.changed===true)){const was=active_game!==null||view==="game";destroy_active_game();notice=PAUSE_MSG;const p=get_panel();if(p&&!p.hidden&&(was||p.childElementCount>0))render_lobby(p);return;}
   if(ph&&notice===PAUSE_MSG){notice="";const p=get_panel();if(p&&!p.hidden&&view==="lobby")render_lobby(p);}
 }
 const win_ev=[["deep-legends:before-section",leave_game],["deep-legends:section",on_section]];
