@@ -1781,6 +1781,7 @@ body.overview-share-document::-webkit-scrollbar { display: none; }
 .multikill-tag svg { position:absolute; inset:0; width:100%; height:100%; z-index:-1; }
 .multikill-tag > b { font-size:10px; line-height:1; color:white; text-shadow:0 1px 1px #0007; }
 .mk-plate { stroke:#ffd5a4; stroke-width:1; }
+
 .is-mk-2 .mk-stop-start { stop-color:var(--mk-2-start); }.is-mk-2 .mk-stop-end { stop-color:var(--mk-2-end); }
 .is-mk-3 .mk-stop-start { stop-color:var(--mk-3-start); }.is-mk-3 .mk-stop-end { stop-color:var(--mk-3-end); }
 .is-mk-4 .mk-stop-start { stop-color:var(--mk-4-start); }.is-mk-4 .mk-stop-end { stop-color:var(--mk-4-end); }
@@ -1793,16 +1794,23 @@ body.overview-share-document::-webkit-scrollbar { display: none; }
 .is-mk-5::after { content:""; position:absolute; width:10px; height:30px; background:linear-gradient(90deg,transparent,#fff9,transparent); transform:skewX(-22deg); animation:mk-shine 2.6s ease-in-out infinite; pointer-events:none; }
 @keyframes mk-glow { 50% { opacity:.35; } } @keyframes mk-shine { 0%,20% { transform:translateX(-48px) skewX(-22deg); opacity:0; } 45% { opacity:.7; } 70%,100% { transform:translateX(48px) skewX(-22deg); opacity:0; } }
 @media(prefers-reduced-motion:reduce) { .is-mk-4::before,.is-mk-5::after { animation:none; } .is-mk-5::after { opacity:0; } }
+
 .mk-highlight { fill:none; stroke:#ffd5a4; stroke-width:1; }
+
 .champion-data-table td[colspan] { text-align:left; }
 .champion-data-table td[colspan] button { position:sticky; left:12px; }
 
+
 .champion-data-table [data-table-more] { color:var(--ink); background:var(--surface-strong); border:1px solid var(--line); }
+
 .player-tab-region { flex: 0 0 auto; color: var(--muted); font-size: 10px; margin-left: 0; }
+
 .multikill-tag.is-mk-2 > b { color:#FFFFFF; }
 .multikill-tag.is-mk-3 > b { color:#FFE4E6; }
 .multikill-tag.is-mk-4 > b { color:#FAE8FF; font-size:11px; }
 .multikill-tag.is-mk-5 > b { color:#3B1A00; font-size:11px; font-weight:800; text-shadow:0 0 2px rgba(255,247,214,.9); }
+
+
 
 
 @media (min-width:1101px) {
@@ -1810,6 +1818,7 @@ body.overview-share-document::-webkit-scrollbar { display: none; }
     .match-main,.match-main.is-arena { grid-template-columns:minmax(0,auto) minmax(96px,1fr) minmax(188px,1.4fr); }
   }
 }
+
 
 .match-tags-collection { display:flex; flex-wrap:nowrap; align-items:center; gap:4px; width:100%; height:30px; min-width:0; overflow:hidden; white-space:nowrap; }
 .match-tags-collection > [data-match-tag] { display:inline-flex; flex:none; align-items:center; }
