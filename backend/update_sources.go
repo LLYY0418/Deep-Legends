@@ -17,7 +17,36 @@ const updateProbeBytes int64 = 1048576
 const updateProbeTimeout = 2 * time.Second
 const updateSlowSpeed = 150 * 1024
 
+// R339 P1：起步快筛、主力高速池判定、旁路测速、死线退避与单流回退熔断阈值。
+const (
+	updateRaceProbeBytes       int64   = 256 << 10
+	updateRaceScreenWindow             = 350 * time.Millisecond
+	updateFastRouteSpeed       float64 = 256 << 10
+	updateSideProbeBytes       int64   = 128 << 10
+	updateSideProbeTimeout             = 3 * time.Second
+	updateDemoteResetMinBytes  int64   = 512 << 10
+	updateDemoteResetMinSpeed  float64 = 150 << 10
+	updateFallbackSlowWindow           = 20 * time.Second
+	updateFallbackSlowSpeed    float64 = 30 * 1024
+	updateFallbackStallTimeout         = 15 * time.Second
+	updateRouteStallProgress           = 15 * time.Second
+	updateChunkMigrationCap            = 64
+)
+
 var errUpdateSourceSlow = errors.New("下载线路速度过低")
+
+// updateDemoteBackoff 按连续降级次数返回指数退避隔离时长：
+// 第 1 次 30 秒，第 2 次 90 秒，第 3 次及以上封禁本轮下载（15 分钟）。
+func updateDemoteBackoff(streak int) time.Duration {
+	switch {
+	case streak <= 1:
+		return 30 * time.Second
+	case streak == 2:
+		return 90 * time.Second
+	default:
+		return 15 * time.Minute
+	}
+}
 
 type updateSourceProbe struct {
 	prefix string
