@@ -661,8 +661,9 @@ func (u *updateManager) cleanDownloads(keep string) error {
 	return err
 }
 
-// cleanDownloadsDetail 保持原有删除范围不变，额外返回是否有文件因占用被延后，
-// 并在诊断事件中记录 Windows 错误码（数值）。调用方必须持有 u.downloadDirMu 且不得持有 u.mu。
+// cleanDownloadsDetail 保持原有删除范围并在同名 .part 存在时保留配套 .part.meta（避免跨重启续传元数据被误删），
+// 额外返回是否有文件因占用被延后，并在诊断事件中记录 Windows 错误码（数值）。
+// 调用方必须持有 u.downloadDirMu 且不得持有 u.mu。
 func (u *updateManager) cleanDownloadsDetail(keep string) (bool, error) {
 	entries, err := os.ReadDir(u.directory)
 	if os.IsNotExist(err) {
@@ -680,13 +681,26 @@ func (u *updateManager) cleanDownloadsDetail(keep string) (bool, error) {
 	if busy == nil {
 		busy = updateFileBusy
 	}
+	// 仅当目录中实际存在同名 .part 文件时才一并保留其 .part.meta，孤立 .part.meta 仍照常清理。
+	keep_part := ""
+	keep_part_meta := ""
+	if keep != "" {
+		keep_part = keep + ".part"
+		for _, entry := range entries {
+			if entry.Name() == keep_part && !entry.IsDir() {
+				keep_part_meta = updatePartMetaPath(keep_part)
+				break
+			}
+		}
+	}
 	deferred := false
 	var firstErr error
 	for _, entry := range entries {
-		if keep != "" && (entry.Name() == keep || entry.Name() == keep+".part") {
+		entry_name := entry.Name()
+		if keep != "" && (entry_name == keep || entry_name == keep_part || (keep_part_meta != "" && entry_name == keep_part_meta)) {
 			continue
 		}
-		if err := remove(filepath.Join(u.directory, entry.Name())); err != nil {
+		if err := remove(filepath.Join(u.directory, entry_name)); err != nil {
 			if busy(err) {
 				u.recordCleanupDiagnostic("update_cleanup_deferred", "", err)
 				deferred = true
