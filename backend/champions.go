@@ -28,6 +28,8 @@ const (
 	opggChampionHost                = "lol-api-champion.op.gg"
 	opggWebAPIHost                  = "lol-web-api.op.gg"
 	opggPageHost                    = "op.gg"
+	opggMCPHost                     = "mcp-api.op.gg"
+	opggSummonerHost                = "lol-api-summoner.op.gg"
 	qq101Host                       = "mlol.qt.qq.com"
 	communityDragonHost             = "raw.communitydragon.org"
 	yourGGArenaHost                 = "api.your.gg"
@@ -1102,7 +1104,7 @@ func (p *championProvider) fetchDirect(ctx context.Context, host, requestPath st
 }
 
 func allowedChampionHost(host string) bool {
-	return host == aramkitDataCN || host == aramkitDataCOM || host == opggChampionHost || host == opggWebAPIHost || host == opggPageHost || host == esportsOPGGHost || host == opggAssetHost || host == dataDragonHost || host == prestigeArtworkHost || host == communityDragonHost || host == yourGGArenaHost || host == qq101Host
+	return host == aramkitDataCN || host == aramkitDataCOM || host == opggChampionHost || host == opggWebAPIHost || host == opggPageHost || host == opggMCPHost || host == opggSummonerHost || host == esportsOPGGHost || host == opggAssetHost || host == dataDragonHost || host == prestigeArtworkHost || host == communityDragonHost || host == yourGGArenaHost || host == qq101Host
 }
 
 func (a *app) handleChampionCatalog(w http.ResponseWriter, r *http.Request) {

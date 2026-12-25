@@ -30,6 +30,7 @@ type champSelectLiteCell struct {
 	Locked           bool   `json:"locked"`
 	AssignedPosition string `json:"assignedPosition"`
 	InferredPosition string `json:"inferredPosition,omitempty"`
+	PrimaryPosition  string `json:"primaryPosition,omitempty"`
 	Spell1ID         int64  `json:"spell1Id"`
 	Spell2ID         int64  `json:"spell2Id"`
 }
@@ -148,6 +149,7 @@ func champSelectLiteFromSessionWithLookup(session lcuChampSelectSession, lookupC
 				PickIntent:       pickIntent,
 				Locked:           locked,
 				AssignedPosition: p.AssignedPosition,
+				PrimaryPosition:  championPrimaryLane(displayID),
 				Spell1ID:         p.Spell1ID,
 				Spell2ID:         p.Spell2ID,
 			})
@@ -217,6 +219,7 @@ func champSelectResponseSignature(v gameplayLiveResponse) string {
 				Locked:           p.ChampionLocked,
 				AssignedPosition: p.Position,
 				InferredPosition: p.InferredPosition,
+				PrimaryPosition:  p.PrimaryPosition,
 				Spell1ID:         p.Spell1ID,
 				Spell2ID:         p.Spell2ID,
 			})
@@ -266,6 +269,7 @@ func mergeChampSelectLiteWithLookup(v gameplayLiveResponse, lite champSelectLite
 			p.ChampionPickPending = cell.PickIntent < 0
 			p.Position = normalizeGameflowPosition(cell.AssignedPosition, "")
 			p.InferredPosition = cell.InferredPosition
+			p.PrimaryPosition = cell.PrimaryPosition
 			p.Spell1ID, p.Spell2ID = cell.Spell1ID, cell.Spell2ID
 			if p.IsCurrent {
 				old := v.ResolvedChampionID

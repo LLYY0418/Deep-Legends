@@ -397,6 +397,26 @@ func extractOPGGChampionLaneShares(raw []byte, championID int) (map[string]float
 	return shares, true
 }
 
+// championPrimaryLane 返回指定英雄在内置 173 英雄五分路先验表中概率最高的主分路（未收录返回空串）。
+func championPrimaryLane(championID int64) string {
+	prior, ok := championLanePriors[championID]
+	if !ok {
+		return ""
+	}
+	bestIdx := -1
+	bestProb := 0.0
+	for i, prob := range prior {
+		if prob > bestProb {
+			bestProb = prob
+			bestIdx = i
+		}
+	}
+	if bestIdx < 0 || bestProb <= 0 {
+		return ""
+	}
+	return canonicalInferenceLanes[bestIdx]
+}
+
 // resolveChampionLaneDistribution 获取单个英雄的五分路概率分布：
 // 优先使用进程内存缓存的 OP.GG 分路率，缺失或无效时回退至内置 173 英雄先验表；
 // 若未来新英雄尚未收录于先验表，则回退均匀分布（确保未锁满 5 人时绝不盲猜）。
@@ -599,6 +619,11 @@ func solveEnemyLaneAssignments(phase string, enemies []laneInferenceSlot, lookup
 func inferEnemyLanePositions(phase string, players []gameplayLivePlayer, lookupCachedShares func(championID int64) (map[string]float64, bool)) {
 	for i := range players {
 		players[i].InferredPosition = ""
+		champID := players[i].ChampionID
+		if champID <= 0 {
+			champID = players[i].ChampionPickIntent
+		}
+		players[i].PrimaryPosition = championPrimaryLane(champID)
 	}
 	if len(players) == 0 {
 		return

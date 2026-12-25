@@ -100,7 +100,7 @@ func (g *featureGates) refresh(ctx context.Context, client *http.Client, rawURL 
 
 func featureGateForChampionHost(host string) string {
 	switch strings.ToLower(strings.TrimSpace(host)) {
-	case opggChampionHost, opggWebAPIHost, opggPageHost, esportsOPGGHost:
+	case opggChampionHost, opggWebAPIHost, opggPageHost, opggMCPHost, opggSummonerHost, esportsOPGGHost:
 		return featureGateOPGG
 	case aramkitRatingHost, aramkitRatingCNHost, aramkitDataCN, aramkitDataCOM:
 		return featureGateAramkit

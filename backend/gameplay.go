@@ -7267,6 +7267,7 @@ type gameplayLivePlayer struct {
 	ChampionName        string `json:"championName,omitempty"`
 	Position            string `json:"position,omitempty"`
 	InferredPosition    string `json:"inferredPosition,omitempty"`
+	PrimaryPosition     string `json:"primaryPosition,omitempty"`
 	positionSource      string
 	Spell1ID            int64                  `json:"spell1Id,omitempty"`
 	Spell2ID            int64                  `json:"spell2Id,omitempty"`
