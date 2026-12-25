@@ -6,14 +6,15 @@ const feed=JSON.parse(read('../patchnotes/patch-notes.json'));
 test('R304 seven real bundled changes use the correct color and preserve official strings',()=>{
  const dom=new JSDOM('<main/>',{url:'http://fixture',runScripts:'outside-only'}),w=dom.window;
  try{w.deepLegendsRuntime={escapeHTML:String};w.deepLegendsSections={register(){}};w.fetch=()=>new Promise(()=>{});w.eval(source);
+  // 同步内置 26.24/26.23/26.22 后的 7 条真实数值方向校验，并验证辛德拉不定长冷却行不误标方向。
   for(const [version,mode,name,key,want]of [
-   ['26.21','ranked','暴食胫甲','总费用','nerf'],['26.21','arena','幻境之刃','剩余冷却返还','nerf'],['26.21','arena','月华咒刃','每次攻击的冷却返还','nerf'],
-   ['26.20','aramMayhem','斯维因','承受伤害','buff'],['26.17','arena','盖伦','非战斗状态计时器','buff'],['26.17','arena','塔姆','非战斗状态计时器','buff'],['26.21','arena','超强大脑','脱离战斗计时器','nerf']]){
+   ['26.24','ranked','齐天大圣 孙悟空','冷却时间','nerf'],['26.24','ranked','冰脉护手','技能急速','buff'],['26.23','ranked','暗黑元首 辛德拉','法力消耗','nerf'],
+   ['26.23','aramMayhem','布兰德','承受伤害','buff'],['26.23','aramMayhem','格温','承受伤害','nerf'],['26.23','aramMayhem','拯救','冷却时间','buff'],['26.23','arena','斯卡纳','冷却时间','buff']]){
    const sections=feed.versions.find(v=>v.version===version).modes[mode].sections,entry=sections.flatMap(s=>s.entries||[]).find(e=>e.name===name),line=entry?.groups.flatMap(g=>g.lines||[]).find(l=>l.k===key);assert(line,`${name}/${key}`);
    w.document.querySelector('main').innerHTML=w.deepLegendsPatchNotes.renderSections(sections);
    const article=[...w.document.querySelectorAll('.pn-entry')].find(n=>n.querySelector('.pn-entry-name').textContent===name),node=[...article.querySelectorAll('.pn-line')].find(n=>n.querySelector('.k')?.textContent===key+'：');
    assert(node.querySelector('.to').classList.contains('is-'+want),`${version}/${name}/${key}`);assert.equal(node.querySelector('.from').textContent,line.from);assert.equal(node.querySelector('.to').textContent,line.to);
-   if(name==='月华咒刃'){assert.equal(article.querySelector('.pn-direction').getAttribute('aria-label'),'削弱');assert.equal(article.querySelector('.pn-direction path').getAttribute('d'),'M6 2v8M3 7l3 3 3-3');assert.equal(article.querySelector('.pn-direction path').getAttribute('stroke-width'),'2.4');assert(![...article.querySelectorAll('.pn-line')].find(n=>n.querySelector('.k')?.textContent==='强化攻击次数：').querySelector('.to').classList.contains('is-buff'));}
+   if(name==='暗黑元首 辛德拉'){assert.equal(article.querySelector('.pn-direction').getAttribute('aria-label'),'削弱');assert.equal(article.querySelector('.pn-direction path').getAttribute('d'),'M6 2v8M3 7l3 3 3-3');assert.equal(article.querySelector('.pn-direction path').getAttribute('stroke-width'),'2.4');assert(![...article.querySelectorAll('.pn-line')].find(n=>n.querySelector('.k')?.textContent==='冷却时间：').querySelector('.to').classList.contains('is-buff'));}
   }
  }finally{w.close();}
 });
@@ -30,7 +31,7 @@ test('R304 indeterminate changes allow known directions while mixed numerical se
  assert.equal(f.entryDirection(entry([{k:'伤害',from:'1',to:'2'},{k:'生命值',from:'1/2',to:'2/1'}])), 'adjust');
  assert.equal(f.entryDirection(entry([{k:'伤害',from:'1',to:'2'},{text:'新增效果'}])), 'buff');
  assert.equal(f.entryDirection(entry([{k:'伤害',from:'1',to:'2'},{k:'护甲',from:'10',to:'10'}])), 'buff');
- const azir=feed.versions[0].modes.ranked.sections.flatMap(s=>s.entries||[]).find(e=>e.championId===268);assert.equal(f.entryDirection(azir),'buff');
+ const akshan=feed.versions[0].modes.ranked.sections.flatMap(s=>s.entries||[]).find(e=>e.championId===166);assert.equal(f.entryDirection(akshan),'buff');
 });
 test('R304 spell layout coalesces a frame and ignores unrelated live mutations and unchanged widths',()=>{
  const dom=new JSDOM('<main><article class="specialist-game-row"><header class="specialist-game-head"><strong>符文标题</strong><small role="status">状态</small></header><div class="rune-corner-spells"><span data-card-spells><img><img></span></div></article><div id="clock"></div></main>',{runScripts:'outside-only'}),w=dom.window,d=w.document;

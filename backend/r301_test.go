@@ -33,12 +33,13 @@ func TestR301NotesStartupRetryAndBroadcast(t *testing.T) {
 		return updateResponse(503, nil), nil
 	})}
 	rows := a.loadPatchReleaseState().Releases
-	now := releaseTestTime("2026-10-24 12:00:00")
+	// 内置公告同步为 26.24，对应版本计划时间点 2026-12-10。
+	now := releaseTestTime("2026-12-10 12:00:00")
 	plan := patchNotesRetryPlan{Next: now.Add(15 * time.Second)}
 	refresh := func(trigger string) (string, bool) {
 		count.Add(1)
 		if count.Load() == 1 {
-			return "26.20", false
+			return "26.23", false
 		}
 		if !a.beginPatchNotesRefresh(false) {
 			t.Fatal("first real fetch blocked")
@@ -48,19 +49,19 @@ func TestR301NotesStartupRetryAndBroadcast(t *testing.T) {
 		defer c.mu.Unlock()
 		return c.documents[0].Version, !c.failed
 	}
-	if next := plan.step(now, rows, "26.20", time.Time{}, refresh); !next.Equal(now.Add(15*time.Second)) || count.Load() != 0 {
+	if next := plan.step(now, rows, "26.23", time.Time{}, refresh); !next.Equal(now.Add(15*time.Second)) || count.Load() != 0 {
 		t.Fatal(next, count.Load())
 	}
 	first := now.Add(15 * time.Second)
-	next := plan.step(first, rows, "26.20", time.Time{}, refresh)
+	next := plan.step(first, rows, "26.23", time.Time{}, refresh)
 	if !next.Equal(first.Add(time.Minute)) || count.Load() != 1 {
 		t.Fatal(next, count.Load())
 	}
-	plan.step(next.Add(-time.Second), rows, "26.20", time.Time{}, refresh)
+	plan.step(next.Add(-time.Second), rows, "26.23", time.Time{}, refresh)
 	if count.Load() != 1 {
 		t.Fatal("tight retry")
 	}
-	plan.step(next, rows, "26.20", time.Time{}, refresh)
+	plan.step(next, rows, "26.23", time.Time{}, refresh)
 	if count.Load() != 2 || !plan.Complete {
 		t.Fatal(plan, count.Load())
 	}
@@ -78,7 +79,7 @@ func TestR301NotesStartupRetryAndBroadcast(t *testing.T) {
 	}
 	found := false
 	for _, d := range diagnostics {
-		if d["source"] == "notices" && d["outcome"] == "ok" && d["latest_version"] == "26.21" && d["trigger"] == "retry" {
+		if d["source"] == "notices" && d["outcome"] == "ok" && d["latest_version"] == "26.24" && d["trigger"] == "retry" {
 			found = true
 		}
 		raw, _ := json.Marshal(d)
@@ -89,12 +90,12 @@ func TestR301NotesStartupRetryAndBroadcast(t *testing.T) {
 	if !found {
 		t.Fatal(diagnostics)
 	}
-	plan.step(next.Add(time.Hour), rows, "26.21", time.Time{}, refresh)
+	plan.step(next.Add(time.Hour), rows, "26.24", time.Time{}, refresh)
 	if count.Load() != 2 {
 		t.Fatal("successful target retried")
 	}
 	restart := patchNotesRetryPlan{Next: next.Add(15 * time.Second)}
-	restart.step(next, rows, "26.21", time.Time{}, refresh)
+	restart.step(next, rows, "26.24", time.Time{}, refresh)
 	if restart.Started {
 		t.Fatal("startup delay lost")
 	}

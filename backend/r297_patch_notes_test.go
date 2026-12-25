@@ -14,6 +14,7 @@ import (
 	"time"
 )
 
+// 26.24 内置海克斯公告按精确名称匹配图鉴图标，已有 augmentId 与未知名称保持不映射。
 func TestPatchNoteAugmentIconsMatchExactNames(t *testing.T) {
 	docs, err := decodePatchNotes(bundledPatchNotes)
 	if err != nil {
@@ -22,12 +23,18 @@ func TestPatchNoteAugmentIconsMatchExactNames(t *testing.T) {
 	icons := patchNoteAugmentIcons(docs[0])
 	count := 0
 	for _, section := range docs[0].Modes.Mayhem.Sections {
-		if section.ID != "new-augments" {
+		if section.ID != "augments" && !strings.HasSuffix(section.ID, "-augments") {
 			continue
 		}
 		for _, entry := range section.Entries {
 			icon, ok := icons[entry.Name]
-			if entry.Name == "没法力，没问题" {
+			if entry.AugmentID != 0 {
+				if ok {
+					t.Fatalf("augment with builtin id should stay absent: %s", entry.Name)
+				}
+				continue
+			}
+			if entry.Name == "单曲红人" {
 				if ok {
 					t.Fatal("unknown artwork should stay absent")
 				}
@@ -39,8 +46,8 @@ func TestPatchNoteAugmentIconsMatchExactNames(t *testing.T) {
 			count++
 		}
 	}
-	if count != 34 {
-		t.Fatalf("matched %d new augment icons, want 34", count)
+	if count != 4 {
+		t.Fatalf("matched %d mayhem augment icons, want 4", count)
 	}
 	if err := validatePatchDocument(docs[0]); err != nil {
 		t.Fatal("artwork lookup mutated the saved document:", err)
@@ -52,7 +59,8 @@ func TestR297PatchNotesBundleStrictDecodeAndLimits(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(docs) != 3 || docs[0].Version != "26.21" || len(docs[0].Modes.Arena.Sections) == 0 {
+	// 内置公告同步为 26.24（含 26.23 斗魂改动与 26.22 共 3 个版本）。
+	if len(docs) != 3 || docs[0].Version != "26.24" || len(docs[1].Modes.Arena.Sections) == 0 {
 		t.Fatal("latest bundle or mode coverage is missing")
 	}
 	clone := func() patchNoteFeed {
@@ -77,7 +85,13 @@ func TestR297PatchNotesBundleStrictDecodeAndLimits(t *testing.T) {
 		{"duplicate", func(v *patchNoteFeed) { v.Versions[1] = v.Versions[0] }},
 		{"count", func(v *patchNoteFeed) { v.Versions[0].Modes.Ranked.Sections[0].Entries = make([]patchNoteEntry, 257) }},
 		{"mixed line", func(v *patchNoteFeed) {
-			v.Versions[0].Modes.Ranked.Sections[0].Entries[0].Groups[0].Lines[0].K = "unsafe"
+			for idx := range v.Versions[0].Modes.Ranked.Sections {
+				if len(v.Versions[0].Modes.Ranked.Sections[idx].Entries) > 0 {
+					v.Versions[0].Modes.Ranked.Sections[idx].Entries[0].Groups[0].Lines[0].K = "unsafe"
+					return
+				}
+			}
+			t.Fatal("no ranked entry available for mixed line mutation")
 		}},
 	}
 	for _, tc := range cases {
@@ -109,7 +123,7 @@ func TestR297PatchNotesCacheMergeLatestAndAPI(t *testing.T) {
 		t.Fatal("lexical compare")
 	}
 	newer := docs[0]
-	newer.Version = "26.22"
+	newer.Version = "26.25"
 	newer.Modes.Ranked.Sections = []patchNoteSection{}
 	raw, _ := json.Marshal(patchNoteFeed{Schema: 1, Versions: []patchNoteDocument{newer}})
 	store := &localStore{root: t.TempDir()}
@@ -121,7 +135,7 @@ func TestR297PatchNotesCacheMergeLatestAndAPI(t *testing.T) {
 	r := httptest.NewRequest("GET", "/api/patch-notes", nil)
 	r.Header.Set("X-Local-Token", a.token)
 	a.authorized(a.handlePatchNotes)(w, r)
-	if w.Code != 200 || !bytes.Contains(w.Body.Bytes(), []byte(`"version":"26.22"`)) {
+	if w.Code != 200 || !bytes.Contains(w.Body.Bytes(), []byte(`"version":"26.25"`)) {
 		t.Fatal(w.Code, w.Body.String())
 	}
 	if len(a.patchNotesState().documents) != 3 {
@@ -132,7 +146,7 @@ func TestR297PatchNotesCacheMergeLatestAndAPI(t *testing.T) {
 		t.Fatal(err)
 	}
 	a = &app{storage: store}
-	if a.patchNotesState().documents[0].Version != "26.21" {
+	if a.patchNotesState().documents[0].Version != "26.24" {
 		t.Fatal("offline bundle unavailable")
 	}
 	_ = os.Remove(store.root + "/patch-notes.json")

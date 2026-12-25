@@ -54,7 +54,8 @@ func TestMayhemPatchRefreshRecoversAfterFailureAndPreservesLatest(t *testing.T) 
 	if err := a.refreshPatchNotesWithClient(context.Background(), client); err != nil {
 		t.Fatal(err)
 	}
-	if a.patchNotesState().documents[0].Version != "26.21" {
+	// 内置公告已同步至 26.24，旧版官方索引不会覆盖较新的内置版本。
+	if a.patchNotesState().documents[0].Version != "26.24" {
 		t.Fatal("newer bundled patch lost")
 	}
 }
@@ -71,7 +72,7 @@ func TestMayhemOfficialFailureCannotMasqueradeAsChecked(t *testing.T) {
 	if err := a.refreshPatchNotesWithClient(context.Background(), client); err == nil {
 		t.Fatal("fallback feed was incorrectly reported as an official check")
 	}
-	if a.patchNotesState().documents[0].Version != "26.21" {
+	if a.patchNotesState().documents[0].Version != "26.24" {
 		t.Fatal("fallback erased newer bundle")
 	}
 }
