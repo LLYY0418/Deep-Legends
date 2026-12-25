@@ -27,6 +27,9 @@ const (
 	opggMCPMatchupTTL     = 6 * time.Hour
 	opggMCPMatchupStale   = 6 * time.Hour
 	opggMCPMatchupTimeout = 3500 * time.Millisecond
+	// opggMCPLeaderboardTTL 与 opggMCPLeaderboardTimeout 控制英雄专家榜 MCP 内存缓存与超时预算。
+	opggMCPLeaderboardTTL     = 30 * time.Minute
+	opggMCPLeaderboardTimeout = 2500 * time.Millisecond
 	// opggMCPParseMaxDepth 限制递归下降解析最大嵌套深度，防止畸形输入导致栈溢出。
 	opggMCPParseMaxDepth = 64
 )
@@ -83,28 +86,55 @@ type opggMCPItemGroup struct {
 	PickRate float64 `json:"pick_rate"`
 }
 
+// opggMCPSkillBuild 表示对位指南中的单条技能加点路径与胜率/选用统计。
+type opggMCPSkillBuild struct {
+	Order    []string `json:"order"`
+	Play     int      `json:"play"`
+	Win      int      `json:"win"`
+	PickRate float64  `json:"pick_rate"`
+}
+
+// opggMCPSkillMastery 表示对位指南中的技能主副升优先级及其具体加点路径。
+type opggMCPSkillMastery struct {
+	IDs      []string            `json:"ids"`
+	Play     int                 `json:"play"`
+	Win      int                 `json:"win"`
+	PickRate float64             `json:"pick_rate"`
+	Builds   []opggMCPSkillBuild `json:"builds"`
+}
+
+// opggMCPLeaderboardResult 表示 OP.GG MCP lol_list_champion_leaderboard 解析出的前 10 名专家与 summoner_id 映射。
+type opggMCPLeaderboardResult struct {
+	Players     []championTopPlayer `json:"players"`
+	SummonerIDs map[string]string   `json:"summonerIds,omitempty"`
+}
+
 // opggMCPLaneMatchupGuide 表示 OP.GG MCP lol_get_lane_matchup_guide 解析后的对位完整指南。
 type opggMCPLaneMatchupGuide struct {
-	Counters                      []opggMCPCounter    `json:"counters"`
-	LaneAdvantageChampion         string              `json:"lane_advantage_champion"`
-	LaneSoloKillAdvantageChampion string              `json:"lane_solo_kill_advantage_champion"`
-	GameLengths                   []opggMCPGameLength `json:"game_lengths"`
-	Runes                         []opggMCPRune       `json:"runes"`
-	StarterItems                  []opggMCPItemGroup  `json:"starter_items"`
-	Boots                         []opggMCPItemGroup  `json:"boots"`
-	CoreItems                     []opggMCPItemGroup  `json:"core_items"`
-	SummonerSpells                []opggMCPItemGroup  `json:"summoner_spells"`
+	Counters                      []opggMCPCounter      `json:"counters"`
+	LaneAdvantageChampion         string                `json:"lane_advantage_champion"`
+	LaneSoloKillAdvantageChampion string                `json:"lane_solo_kill_advantage_champion"`
+	GameLengths                   []opggMCPGameLength   `json:"game_lengths"`
+	Runes                         []opggMCPRune         `json:"runes"`
+	StarterItems                  []opggMCPItemGroup    `json:"starter_items"`
+	Boots                         []opggMCPItemGroup    `json:"boots"`
+	CoreItems                     []opggMCPItemGroup    `json:"core_items"`
+	SummonerSpells                []opggMCPItemGroup    `json:"summoner_spells"`
+	SkillMasteries                []opggMCPSkillMastery `json:"skill_masteries,omitempty"`
+	Skills                        []opggMCPSkillBuild   `json:"skills,omitempty"`
+	RecommendedPlayStyle          string                `json:"recommended_play_style,omitempty"`
 }
 
 // opggMCPClient 封装面向 mcp-api.op.gg 的公开只读 JSON-RPC 2.0 客户端。
 // 复用 championProvider 的安全 HTTP 客户端、域名白名单、功能开关与缓存体系，不发送任何本机凭据或 Cookie。
 type opggMCPClient struct {
-	provider       *championProvider
-	cache          *championDataCache
-	endpointURL    string       // 留空走默认 https://mcp-api.op.gg/mcp，仅限单测注入本地 httptest 地址
-	httpClient     *http.Client // 留空复用 provider.httpClient()
-	synergyTimeout time.Duration
-	matchupTimeout time.Duration
+	provider           *championProvider
+	cache              *championDataCache
+	endpointURL        string       // 留空走默认 https://mcp-api.op.gg/mcp，仅限单测注入本地 httptest 地址
+	httpClient         *http.Client // 留空复用 provider.httpClient()
+	synergyTimeout     time.Duration
+	matchupTimeout     time.Duration
+	leaderboardTimeout time.Duration
 }
 
 // 包级按 championProvider 指针隔离的懒加载客户端表，无需改动 champions.go 或 app 结构体即可保证多实例与单测隔离。
@@ -128,9 +158,11 @@ func newOPGGMCPClient(provider *championProvider) *opggMCPClient {
 	}
 }
 
-// opggMCPClientFor 返回当前 app 关联的 OP.GG MCP 客户端（按 championProvider 实例隔离）。
-func (a *app) opggMCPClientFor() *opggMCPClient {
-	provider := a.championDataProvider()
+// opggMCPClientForProvider 返回指定 championProvider 对应的懒加载 OP.GG MCP 客户端。
+func opggMCPClientForProvider(provider *championProvider) *opggMCPClient {
+	if provider == nil {
+		provider = newChampionProvider()
+	}
 	opggMCPRegistryMu.Lock()
 	defer opggMCPRegistryMu.Unlock()
 	if existing, ok := opggMCPRegistry[provider]; ok && existing != nil {
@@ -143,6 +175,11 @@ func (a *app) opggMCPClientFor() *opggMCPClient {
 	client := newOPGGMCPClient(provider)
 	opggMCPRegistry[provider] = client
 	return client
+}
+
+// opggMCPClientFor 返回当前 app 关联的 OP.GG MCP 客户端（按 championProvider 实例隔离）。
+func (a *app) opggMCPClientFor() *opggMCPClient {
+	return opggMCPClientForProvider(a.championDataProvider())
 }
 
 // bindOPGGMCPClientForProvider 仅供同包测试为指定 provider 绑定自定义 MCP 客户端并返回清理函数。
@@ -407,6 +444,540 @@ func (c *opggMCPClient) fetchLaneMatchupGuide(ctx context.Context, myChampionID,
 	return &guide, nil
 }
 
+// fetchChampionLeaderboard 调用 lol_list_champion_leaderboard 获取韩服指定英雄前 10 名专家榜与 summoner_id 映射。
+// 按英雄维度共享 30 分钟内存缓存（同一英雄切分路直接复用，避免重复请求），超时预算 2.5s；空榜单不入缓存。
+func (c *opggMCPClient) fetchChampionLeaderboard(ctx context.Context, championID int64) (opggMCPLeaderboardResult, error) {
+	champName := c.championMCPName(championID)
+	if champName == "" {
+		return opggMCPLeaderboardResult{}, errors.New("invalid champion id for opgg mcp leaderboard")
+	}
+	timeout := c.leaderboardTimeout
+	if timeout <= 0 {
+		timeout = opggMCPLeaderboardTimeout
+	}
+	cacheKey := fmt.Sprintf("v1|%s|leaderboard|KR|%d", opggMCPHost, championID)
+	load := func(loadCtx context.Context) ([]byte, error) {
+		text, err := c.callTool(loadCtx, "lol_list_champion_leaderboard", map[string]any{
+			"champion": champName,
+			"region":   "KR",
+		}, timeout)
+		if err != nil {
+			return nil, err
+		}
+		parsed, err := parseOPGGMCPText(text)
+		if err != nil {
+			return nil, err
+		}
+		res := extractOPGGMCPLeaderboard(parsed)
+		if len(res.Players) == 0 {
+			return nil, errors.New("opgg mcp leaderboard returned no players")
+		}
+		return json.Marshal(res)
+	}
+	var raw []byte
+	var err error
+	if c.cache != nil {
+		raw, err = c.cache.load(ctx, cacheKey, opggMCPLeaderboardTTL, 0, false, load)
+	} else {
+		raw, err = load(ctx)
+	}
+	if err != nil || len(raw) == 0 {
+		return opggMCPLeaderboardResult{}, err
+	}
+	var res opggMCPLeaderboardResult
+	if unmarshalErr := json.Unmarshal(raw, &res); unmarshalErr != nil {
+		return opggMCPLeaderboardResult{}, unmarshalErr
+	}
+	return res, nil
+}
+
+// extractOPGGMCPLeaderboard 将解析后的 MCP 专家榜结构（兼容嵌套 DSL、扁平 DSL 与 JSON）映射为前 10 名玩家与 summoner_id 表。
+func extractOPGGMCPLeaderboard(parsed any) opggMCPLeaderboardResult {
+	rows := findOPGGMCPLeaderboardRows(parsed)
+	if len(rows) == 0 {
+		return opggMCPLeaderboardResult{}
+	}
+	players := make([]championTopPlayer, 0, min(len(rows), specialistLeaderboardRowLimit))
+	summonerIDs := make(map[string]string, min(len(rows), specialistLeaderboardRowLimit))
+	for idx, rawItem := range rows {
+		rowMap, ok := rawItem.(map[string]any)
+		if !ok {
+			continue
+		}
+		player, summonerID, valid := decodeOPGGMCPLeaderboardRow(rowMap, idx+1)
+		if !valid {
+			continue
+		}
+		if summonerID != "" && player.Name != "" && player.Tagline != "" {
+			key := strings.ToLower(player.Name + "#" + player.Tagline)
+			if _, exists := summonerIDs[key]; !exists {
+				summonerIDs[key] = summonerID
+			}
+		}
+		players = append(players, player)
+		if len(players) >= specialistLeaderboardRowLimit {
+			break
+		}
+	}
+	return opggMCPLeaderboardResult{
+		Players:     players,
+		SummonerIDs: summonerIDs,
+	}
+}
+
+// findOPGGMCPLeaderboardRows 从任意外层包裹结构中定位专家榜条目数组。
+func findOPGGMCPLeaderboardRows(parsed any) []any {
+	switch v := parsed.(type) {
+	case []any:
+		return v
+	case map[string]any:
+		for _, key := range []string{"data", "leaderboard", "entries", "rows", "items", "_arg2", "_arg1", "_arg0"} {
+			child, ok := v[key]
+			if !ok || child == nil {
+				continue
+			}
+			if list, ok := child.([]any); ok && len(list) > 0 {
+				return list
+			}
+			if nested, ok := child.(map[string]any); ok {
+				if sub := findOPGGMCPLeaderboardRows(nested); len(sub) > 0 {
+					return sub
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// decodeOPGGMCPLeaderboardRow 解析单条专家榜记录（兼容平铺字段及嵌套 summoner / tier_info / league_stats / most_champion_stat）。
+func decodeOPGGMCPLeaderboardRow(row map[string]any, fallbackRank int) (championTopPlayer, string, bool) {
+	summonerMap, _ := row["summoner"].(map[string]any)
+	// 兼容未声明 class Leaderboard 时的位置参数（如 Leaderboard(1, Summoner(...))）。
+	if summonerMap == nil {
+		for _, val := range row {
+			if m, ok := val.(map[string]any); ok {
+				if mcpMapString(m, "game_name", "gameName") != "" || mcpMapString(m, "summoner_id", "summonerId") != "" {
+					summonerMap = m
+					break
+				}
+			}
+		}
+	}
+
+	name := firstNonEmpty(
+		mcpMapString(summonerMap, "game_name", "gameName", "name"),
+		mcpMapString(row, "game_name", "gameName", "name"),
+	)
+	if name == "" {
+		return championTopPlayer{}, "", false
+	}
+	tagline := firstNonEmpty(
+		mcpMapString(summonerMap, "tagline", "tag_line", "tagLine"),
+		mcpMapString(row, "tagline", "tag_line", "tagLine"),
+	)
+	summonerID := firstNonEmpty(
+		mcpMapString(summonerMap, "summoner_id", "summonerId"),
+		mcpMapString(row, "summoner_id", "summonerId"),
+	)
+	profileImageURL := firstNonEmpty(
+		mcpMapString(summonerMap, "profile_image_url", "profileImageUrl"),
+		mcpMapString(row, "profile_image_url", "profileImageUrl"),
+	)
+
+	rank := mcpMapInt(row, "rank", "_arg0")
+	if rank <= 0 {
+		rank = fallbackRank
+	}
+
+	// 提取段位与胜点：依次从 tier_info、league_stats.tier_info、summoner.solo_tier_info、平铺字段查找。
+	leagueStatsMap := mcpExtractSoloLeagueStats(row["league_stats"])
+	if leagueStatsMap == nil && summonerMap != nil {
+		leagueStatsMap = mcpExtractSoloLeagueStats(summonerMap["league_stats"])
+	}
+	var tierInfoMap map[string]any
+	for _, cand := range []any{
+		row["tier_info"],
+		mcpMapGet(leagueStatsMap, "tier_info"),
+		mcpMapGet(summonerMap, "solo_tier_info"),
+		mcpMapGet(summonerMap, "tier_info"),
+	} {
+		if m, ok := cand.(map[string]any); ok && len(m) > 0 {
+			tierInfoMap = m
+			break
+		}
+	}
+
+	rawTier := firstNonEmpty(
+		mcpMapString(tierInfoMap, "tier"),
+		mcpMapString(leagueStatsMap, "tier"),
+		mcpMapString(row, "tier"),
+	)
+	rawDivision := firstNonEmpty(
+		mcpMapString(tierInfoMap, "division"),
+		mcpMapString(leagueStatsMap, "division"),
+		mcpMapString(row, "division"),
+	)
+	tierStr := formatOPGGMCPTier(rawTier, rawDivision)
+
+	lpStr := formatOPGGMCPLP(firstNonEmpty(
+		mcpMapString(tierInfoMap, "lp"),
+		mcpMapString(leagueStatsMap, "lp"),
+		mcpMapString(row, "lp"),
+	))
+
+	// 提取英雄场次与胜负统计：依次检查 most_champion_stat / champion_stat / league_stats / 平铺字段。
+	var champStatMap map[string]any
+	for _, cand := range []any{row["most_champion_stat"], row["champion_stat"], row["stats"]} {
+		if m, ok := cand.(map[string]any); ok && len(m) > 0 {
+			champStatMap = m
+			break
+		}
+	}
+	play := mcpFirstPositiveInt(
+		mcpMapInt(champStatMap, "play", "games"),
+		mcpMapInt(row, "play", "games"),
+	)
+	win := mcpFirstNonNegativeInt(
+		mcpMapIntSigned(champStatMap, "win", "wins"),
+		mcpMapIntSigned(row, "win", "wins"),
+		mcpMapIntSigned(leagueStatsMap, "win", "wins"),
+	)
+	lose := mcpFirstNonNegativeInt(
+		mcpMapIntSigned(champStatMap, "lose", "losses"),
+		mcpMapIntSigned(row, "lose", "losses"),
+		mcpMapIntSigned(leagueStatsMap, "lose", "losses"),
+	)
+	if play <= 0 && win >= 0 && lose >= 0 && (win+lose) > 0 {
+		play = win + lose
+	}
+	var winRate float64
+	if win >= 0 && lose >= 0 && (win+lose) > 0 {
+		winRate = round1(float64(win) * 100.0 / float64(win+lose))
+	} else if play > 0 && win >= 0 && win <= play {
+		winRate = round1(float64(win) * 100.0 / float64(play))
+	} else {
+		rawWR := mcpFirstPositiveFloat(
+			mcpMapFloat(champStatMap, "win_rate", "win_ratio", "winRate"),
+			mcpMapFloat(row, "win_rate", "win_ratio", "winRate"),
+			mcpMapFloat(leagueStatsMap, "win_ratio", "win_rate", "winRate"),
+		)
+		if rawWR > 0 {
+			if rawWR <= 1.0 {
+				rawWR *= 100.0
+			}
+			winRate = round1(rawWR)
+		}
+	}
+
+	gamesStr := ""
+	if play > 0 {
+		gamesStr = strconv.Itoa(play)
+	}
+	player := championTopPlayer{
+		Rank:    rank,
+		Name:    name,
+		Tagline: tagline,
+		Tier:    tierStr,
+		LP:      lpStr,
+		Games:   gamesStr,
+		WinRate: winRate,
+	}
+	if parsedURL, parseErr := url.Parse(profileImageURL); parseErr == nil &&
+		strings.EqualFold(parsedURL.Scheme, "https") &&
+		strings.EqualFold(parsedURL.Hostname(), opggAssetHost) &&
+		strings.HasPrefix(parsedURL.Path, "/meta/images/") {
+		player.IconSource = "opgg"
+		player.IconPath = parsedURL.Path
+	}
+	return player, summonerID, true
+}
+
+func mcpExtractSoloLeagueStats(raw any) map[string]any {
+	switch v := raw.(type) {
+	case map[string]any:
+		return v
+	case []any:
+		var first map[string]any
+		for _, item := range v {
+			m, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			if first == nil {
+				first = m
+			}
+			gt := strings.ToUpper(mcpMapString(m, "game_type", "gameType"))
+			if gt == "SOLORANKED" || gt == "RANKED_SOLO_5X5" {
+				return m
+			}
+		}
+		return first
+	default:
+		return nil
+	}
+}
+
+func mcpMapGet(m map[string]any, key string) any {
+	if m == nil {
+		return nil
+	}
+	return m[key]
+}
+
+func mcpMapString(m map[string]any, keys ...string) string {
+	if m == nil {
+		return ""
+	}
+	for _, key := range keys {
+		raw, ok := m[key]
+		if !ok || raw == nil {
+			continue
+		}
+		switch v := raw.(type) {
+		case string:
+			if trimmed := strings.TrimSpace(v); trimmed != "" {
+				return trimmed
+			}
+		case float64:
+			if v == float64(int64(v)) {
+				return strconv.FormatInt(int64(v), 10)
+			}
+			return strconv.FormatFloat(v, 'f', -1, 64)
+		case int:
+			return strconv.Itoa(v)
+		case int64:
+			return strconv.FormatInt(v, 10)
+		}
+	}
+	return ""
+}
+
+func mcpMapInt(m map[string]any, keys ...string) int {
+	val := mcpMapIntSigned(m, keys...)
+	if val < 0 {
+		return 0
+	}
+	return val
+}
+
+func mcpMapIntSigned(m map[string]any, keys ...string) int {
+	if m == nil {
+		return -1
+	}
+	for _, key := range keys {
+		raw, ok := m[key]
+		if !ok || raw == nil {
+			continue
+		}
+		switch v := raw.(type) {
+		case float64:
+			return int(v)
+		case int:
+			return v
+		case int64:
+			return int(v)
+		case string:
+			digits := strings.Map(func(r rune) rune {
+				if r >= '0' && r <= '9' {
+					return r
+				}
+				return -1
+			}, v)
+			if digits != "" {
+				if parsed, err := strconv.Atoi(digits); err == nil {
+					return parsed
+				}
+			}
+		}
+	}
+	return -1
+}
+
+func mcpMapFloat(m map[string]any, keys ...string) float64 {
+	if m == nil {
+		return 0
+	}
+	for _, key := range keys {
+		raw, ok := m[key]
+		if !ok || raw == nil {
+			continue
+		}
+		switch v := raw.(type) {
+		case float64:
+			return v
+		case int:
+			return float64(v)
+		case int64:
+			return float64(v)
+		case string:
+			clean := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(v), "%"))
+			if parsed, err := strconv.ParseFloat(clean, 64); err == nil {
+				return parsed
+			}
+		}
+	}
+	return 0
+}
+
+func mcpFirstPositiveInt(values ...int) int {
+	for _, v := range values {
+		if v > 0 {
+			return v
+		}
+	}
+	return 0
+}
+
+func mcpFirstNonNegativeInt(values ...int) int {
+	for _, v := range values {
+		if v >= 0 {
+			return v
+		}
+	}
+	return -1
+}
+
+func mcpFirstPositiveFloat(values ...float64) float64 {
+	for _, v := range values {
+		if v > 0 {
+			return v
+		}
+	}
+	return 0
+}
+
+func formatOPGGMCPTier(tier, division string) string {
+	t := strings.ToLower(strings.TrimSpace(tier))
+	if t == "" {
+		return ""
+	}
+	d := strings.TrimSpace(division)
+	if d == "" || d == "0" {
+		return t
+	}
+	// 大师/宗师/王者段位不展示数字分段（OP.GG 常返回 division=1）。
+	if t == "challenger" || t == "grandmaster" || t == "master" {
+		return t
+	}
+	if strings.Contains(t, " ") {
+		return t
+	}
+	return t + " " + d
+}
+
+func formatOPGGMCPLP(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if strings.HasSuffix(strings.ToUpper(trimmed), "LP") {
+		return trimmed
+	}
+	if _, err := strconv.Atoi(strings.ReplaceAll(trimmed, ",", "")); err == nil {
+		return trimmed + " LP"
+	}
+	return trimmed
+}
+
+// lookupCachedOPGGMCPCounters 零网络读取进程内存中已缓存的 MCP 对位指南，提取目标英雄的克制样本作为克制页兜底。
+func lookupCachedOPGGMCPCounters(provider *championProvider, enemyChampionID int64, position string) []opggCounter {
+	if provider == nil || provider.cache == nil || enemyChampionID <= 0 {
+		return nil
+	}
+	pos := normalizeCanonicalLane(position)
+	if pos == "" {
+		return nil
+	}
+	prefix := fmt.Sprintf("v1|%s|mcp-lane-matchup|", opggPageHost)
+	enemyStr := strconv.FormatInt(enemyChampionID, 10)
+	c := provider.cache
+	now := c.cacheNow()
+
+	type cachedBlob struct {
+		myID    int64
+		oppID   int64
+		fetched time.Time
+		data    []byte
+	}
+	var blobs []cachedBlob
+	c.mu.Lock()
+	for key, entry := range c.entries {
+		if !strings.HasPrefix(key, prefix) || len(entry.Data) == 0 || !now.Before(entry.StaleUntil) {
+			continue
+		}
+		parts := strings.Split(key, "|")
+		if len(parts) != 6 || parts[5] != pos {
+			continue
+		}
+		myID, err1 := strconv.ParseInt(parts[3], 10, 64)
+		oppID, err2 := strconv.ParseInt(parts[4], 10, 64)
+		if err1 != nil || err2 != nil || myID <= 0 || oppID <= 0 {
+			continue
+		}
+		if parts[3] == enemyStr || parts[4] == enemyStr {
+			blobs = append(blobs, cachedBlob{
+				myID:    myID,
+				oppID:   oppID,
+				fetched: entry.FetchedAt,
+				data:    append([]byte(nil), entry.Data...),
+			})
+		}
+	}
+	c.mu.Unlock()
+	if len(blobs) == 0 {
+		return nil
+	}
+
+	byCand := make(map[int64]opggCounter, len(blobs)*4)
+	for _, blob := range blobs {
+		var guide opggMCPLaneMatchupGuide
+		if json.Unmarshal(blob.data, &guide) != nil || len(guide.Counters) == 0 {
+			continue
+		}
+		if blob.myID == enemyChampionID {
+			// 该缓存直接以敌方英雄为视角，counters 中 Win 即敌方对阵候选的胜场。
+			for _, row := range guide.Counters {
+				if row.ChampionID <= 0 || row.Play <= 0 {
+					continue
+				}
+				if prev, ok := byCand[row.ChampionID]; !ok || row.Play > prev.Play {
+					byCand[row.ChampionID] = opggCounter{
+						ChampionID: int(row.ChampionID),
+						Play:       row.Play,
+						Win:        row.Win,
+					}
+				}
+			}
+		} else if blob.oppID == enemyChampionID {
+			// 该缓存以候选英雄为视角，反转为敌方视角（敌方胜场 = play - 候选胜场）。
+			for _, row := range guide.Counters {
+				if row.ChampionID != enemyChampionID || row.Play <= 0 {
+					continue
+				}
+				enemyWin := row.Play - row.Win
+				if enemyWin < 0 {
+					enemyWin = 0
+				}
+				if prev, ok := byCand[blob.myID]; !ok || row.Play > prev.Play {
+					byCand[blob.myID] = opggCounter{
+						ChampionID: int(blob.myID),
+						Play:       row.Play,
+						Win:        enemyWin,
+					}
+				}
+			}
+		}
+	}
+	if len(byCand) == 0 {
+		return nil
+	}
+	out := make([]opggCounter, 0, len(byCand))
+	for _, row := range byCand {
+		out = append(out, row)
+	}
+	return out
+}
+
 // extractOPGGMCPSynergies 将解析后的任意结构转换为强类型协同切片。
 func extractOPGGMCPSynergies(parsed any) []opggMCPSynergy {
 	root, ok := parsed.(map[string]any)
@@ -449,6 +1020,12 @@ func decodeOPGGMCPLaneMatchupGuide(parsed any) (*opggMCPLaneMatchupGuide, error)
 	var guide opggMCPLaneMatchupGuide
 	if err := json.Unmarshal(encoded, &guide); err != nil {
 		return nil, err
+	}
+	// 兼容部分 MCP 载荷将 recommended_play_style 放在顶层对象的情况。
+	if strings.TrimSpace(guide.RecommendedPlayStyle) == "" {
+		if style := mcpMapString(root, "recommended_play_style"); style != "" {
+			guide.RecommendedPlayStyle = style
+		}
 	}
 	return &guide, nil
 }
@@ -835,12 +1412,22 @@ func dataDragonKeyToOPGGMCPName(key string) string {
 	if mapped, ok := opggMCPChampionNameOverrides[strings.ToLower(trimmed)]; ok {
 		return mapped
 	}
+	// 去除空格/连字符/撇号/点号/下划线后再查一次覆盖表，兼容 slug 与带分隔符名称（如 nunu-willump、K'Sante）。
+	compact := strings.Map(func(r rune) rune {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') {
+			return unicode.ToLower(r)
+		}
+		return -1
+	}, trimmed)
+	if mapped, ok := opggMCPChampionNameOverrides[compact]; ok {
+		return mapped
+	}
 	runes := []rune(trimmed)
 	var b strings.Builder
 	b.Grow(len(runes) + 4)
 	for i, r := range runes {
-		if r == ' ' || r == '-' || r == '\'' || r == '.' {
-			if b.Len() > 0 {
+		if r == ' ' || r == '-' || r == '\'' || r == '.' || r == '_' {
+			if b.Len() > 0 && b.String()[b.Len()-1] != '_' {
 				b.WriteByte('_')
 			}
 			continue
@@ -849,39 +1436,99 @@ func dataDragonKeyToOPGGMCPName(key string) string {
 			prev := runes[i-1]
 			nextLower := i+1 < len(runes) && unicode.IsLower(runes[i+1])
 			if unicode.IsLower(prev) || unicode.IsDigit(prev) || (unicode.IsUpper(prev) && nextLower) {
-				b.WriteByte('_')
+				if b.Len() > 0 && b.String()[b.Len()-1] != '_' {
+					b.WriteByte('_')
+				}
 			}
 		}
 		b.WriteRune(unicode.ToUpper(r))
 	}
-	return b.String()
+	return strings.Trim(b.String(), "_")
 }
 
-// opggMCPChampionNameOverrides 收录带撇号、别名或特殊分词的英雄 Data Dragon Key 到 OP.GG MCP 名称的显式映射。
+// championIDByOPGGSlug 通过英雄 slug（如 jinx、wukong、leesin、nunu）零网络反查英雄数字 ID。
+// 优先使用内置 173 英雄映射表，未命中时再查 championProvider 已加载的目录缓存。
+func championIDByOPGGSlug(provider *championProvider, slug string) int64 {
+	raw := strings.ToLower(strings.TrimSpace(slug))
+	if raw == "" {
+		return 0
+	}
+	compact := strings.Map(func(r rune) rune {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+			return r
+		}
+		return -1
+	}, raw)
+	if id, ok := opggSlugToChampionIDIndex[raw]; ok {
+		return id
+	}
+	if id, ok := opggSlugToChampionIDIndex[compact]; ok {
+		return id
+	}
+	if provider != nil {
+		provider.mu.Lock()
+		if id := provider.championIDs[raw]; id > 0 {
+			provider.mu.Unlock()
+			return int64(id)
+		}
+		for id, meta := range provider.championMeta {
+			if strings.EqualFold(meta.Slug, raw) || strings.EqualFold(meta.Key, raw) {
+				provider.mu.Unlock()
+				return int64(id)
+			}
+		}
+		provider.mu.Unlock()
+	}
+	return 0
+}
+
+// opggSlugToChampionIDIndex 在初始化时由 bundledChampionDataDragonKeys 反向构建，提供 O(1) 零网络 slug→ID 查找。
+var opggSlugToChampionIDIndex = func() map[string]int64 {
+	idx := make(map[string]int64, len(bundledChampionDataDragonKeys)*2+8)
+	for id, key := range bundledChampionDataDragonKeys {
+		lowerKey := strings.ToLower(key)
+		idx[lowerKey] = id
+		idx[championOPGGSlug(key)] = id
+		if mcpName := dataDragonKeyToOPGGMCPName(key); mcpName != "" {
+			idx[strings.ToLower(mcpName)] = id
+			idx[strings.ToLower(strings.ReplaceAll(mcpName, "_", ""))] = id
+		}
+	}
+	// 补充常见 OP.GG URL slug 别名。
+	idx["wukong"] = 62
+	idx["monkeyking"] = 62
+	idx["nunu"] = 20
+	idx["nunuwillump"] = 20
+	idx["renata"] = 888
+	idx["renataglasc"] = 888
+	return idx
+}()
+
+// opggMCPChampionNameOverrides 收录线上 OP.GG MCP 实探验证通过的英雄名称显式映射（R339 P3 校准）。
 var opggMCPChampionNameOverrides = map[string]string{
 	"aurelionsol":  "AURELION_SOL",
-	"belveth":      "BEL_VETH",
-	"chogath":      "CHO_GATH",
+	"belveth":      "BELVETH",
+	"chogath":      "CHOGATH",
 	"drmundo":      "DR_MUNDO",
 	"fiddlesticks": "FIDDLESTICKS",
 	"jarvaniv":     "JARVAN_IV",
-	"kaisa":        "KAI_SA",
-	"khazix":       "KHA_ZIX",
-	"kogmaw":       "KOG_MAW",
-	"ksante":       "K_SANTE",
+	"kaisa":        "KAISA",
+	"khazix":       "KHAZIX",
+	"kogmaw":       "KOGMAW",
+	"ksante":       "KSANTE",
 	"leblanc":      "LEBLANC",
 	"leesin":       "LEE_SIN",
 	"masteryi":     "MASTER_YI",
 	"missfortune":  "MISS_FORTUNE",
 	"monkeyking":   "WUKONG",
-	"nunu":         "NUNU",
-	"nunuwillump":  "NUNU",
-	"reksai":       "REK_SAI",
-	"renata":       "RENATA",
-	"renataglasc":  "RENATA",
+	"nunu":         "NUNU_WILLUMP",
+	"nunuwillump":  "NUNU_WILLUMP",
+	"reksai":       "REKSAI",
+	"renata":       "RENATA_GLASC",
+	"renataglasc":  "RENATA_GLASC",
 	"tahmkench":    "TAHM_KENCH",
 	"twistedfate":  "TWISTED_FATE",
-	"velkoz":       "VEL_KOZ",
+	"velkoz":       "VELKOZ",
 	"wukong":       "WUKONG",
 	"xinzhao":      "XIN_ZHAO",
 }

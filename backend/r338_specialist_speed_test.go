@@ -234,6 +234,10 @@ func TestR338SpecialistWarmOnlyAndCancelUpstream(t *testing.T) {
 		const champID int64 = 112
 		var opggCalls, riotCalls atomic.Int32
 		rt := gameplayRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Host == opggMCPHost {
+				// 公开 OP.GG MCP 请求不计入 Riot 请求；本桩仅模拟 HTML 榜单，返回 404 走回退。
+				return specialistTestResponse(r, http.StatusNotFound, `{}`)
+			}
 			if r.URL.Host == opggPageHost {
 				opggCalls.Add(1)
 				return specialistTestResponse(r, http.StatusOK, specialistLeaderboardBody(
@@ -416,6 +420,10 @@ func TestR338SpecialistIdleMasteryPrewarm(t *testing.T) {
 		var inFlight, maxInFlight, riotCalls atomic.Int32
 
 		rt := gameplayRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Host == opggMCPHost {
+				// 公开 OP.GG MCP 请求不计入 Riot 请求；本桩验证 HTML 顺序回退与 0 Riot 额度。
+				return specialistTestResponse(r, http.StatusNotFound, `{}`)
+			}
 			if r.URL.Host == opggPageHost {
 				cur := inFlight.Add(1)
 				for {
@@ -765,11 +773,13 @@ LolListChampionLeaderboard("KR","112",[Leaderboard(1,Summoner(93743172,"sid-p0",
 			return int64(1600 + idx*13)
 		}
 
-		mcpGate := make(chan struct{})
-		mcpEntered := make(chan struct{}, 1)
-		var mcpGateOnce sync.Once
-		releaseMCP := func() { mcpGateOnce.Do(func() { close(mcpGate) }) }
-		t.Cleanup(releaseMCP)
+		// R339 起拉榜主通道直连 MCP 并同步写入 summoner_id 缓存，因此将同对位阻塞门控放在 summonerServer：
+		// 拉榜 1 次命中 MCP（mcpCalls=1），同对位预筛 0ms 命中缓存不再二调 MCP，直接在 summonerServer 上被门控挂起验证长轮询闭环。
+		summonerGate := make(chan struct{})
+		summonerEntered := make(chan struct{}, 1)
+		var summonerGateOnce sync.Once
+		releaseSummoner := func() { summonerGateOnce.Do(func() { close(summonerGate) }) }
+		t.Cleanup(releaseSummoner)
 
 		var mcpCalls, summonerCalls, legacyPageCalls atomic.Int32
 		var credLeaked atomic.Bool
@@ -798,17 +808,12 @@ LolListChampionLeaderboard("KR","112",[Leaderboard(1,Summoner(93743172,"sid-p0",
 			seenMCPChamp, _ = reqPayload.Params.Arguments["champion"].(string)
 			seenMCPChampMu.Unlock()
 
-			select {
-			case mcpEntered <- struct{}{}:
-			default:
-			}
-			select {
-			case <-mcpGate:
-			case <-r.Context().Done():
-				return
-			}
-			dslText := `class Summoner: id,summoner_id,acct_id,puuid,game_name,tagline,level
-LolListChampionLeaderboard("KR","112",[Leaderboard(1,Summoner(1001,"sid-mcp-p0","a0","op0","McpP0","KR1",300)),Leaderboard(2,Summoner(1002,"sid-mcp-p1","a1","op1","McpP1","KR1",400)),Leaderboard(3,Summoner(1003,"sid-mcp-p2","a2","op2","McpP2","KR1",500))])`
+			dslText := `class LolListChampionLeaderboard: region,champion,data
+class Leaderboard: rank,summoner,tier_info,most_champion_stat
+class Summoner: id,summoner_id,acct_id,puuid,game_name,tagline,level
+class TierInfo: tier,division,lp
+class MostChampionStat: play,win,lose
+LolListChampionLeaderboard("KR","112",[Leaderboard(1,Summoner(1001,"sid-mcp-p0","a0","op0","McpP0","KR1",300),TierInfo("CHALLENGER",1,1400),MostChampionStat(300,189,111)),Leaderboard(2,Summoner(1002,"sid-mcp-p1","a1","op1","McpP1","KR1",400),TierInfo("CHALLENGER",1,1300),MostChampionStat(260,159,101)),Leaderboard(3,Summoner(1003,"sid-mcp-p2","a2","op2","McpP2","KR1",500),TierInfo("GRANDMASTER",1,1100),MostChampionStat(210,126,84))])`
 			resp, _ := json.Marshal(map[string]any{
 				"jsonrpc": "2.0",
 				"id":      1,
@@ -829,6 +834,15 @@ LolListChampionLeaderboard("KR","112",[Leaderboard(1,Summoner(1001,"sid-mcp-p0",
 			}
 			if r.URL.Query().Get("game_type") != "SOLORANKED" || r.URL.Query().Get("champion") != "112" {
 				http.Error(w, "bad query", http.StatusBadRequest)
+				return
+			}
+			select {
+			case summonerEntered <- struct{}{}:
+			default:
+			}
+			select {
+			case <-summonerGate:
+			case <-r.Context().Done():
 				return
 			}
 			var games []map[string]any
@@ -993,19 +1007,19 @@ LolListChampionLeaderboard("KR","112",[Leaderboard(1,Summoner(1001,"sid-mcp-p0",
 			return out
 		}
 
-		// 1. P0 常规 3 局先完成，但 MCP 门控阻塞使同对位深扫仍在运行 → 必须返回 Pending=true 且常规 3 局已就绪！
+		// 1. P0 常规 3 局先完成，但 summonerServer 门控阻塞使同对位深扫仍在运行 → 必须返回 Pending=true 且常规 3 局已就绪！
 		rInit := doReq("championId=112&position=mid&progressive=1&complete=1&player=0&locked=1&enemy=238")
 		select {
-		case <-mcpEntered:
+		case <-summonerEntered:
 		case <-time.After(3 * time.Second):
-			t.Fatal("same-matchup MCP request did not start")
+			t.Fatal("same-matchup summoner-games request did not start")
 		}
 		if len(rInit.Runes) < 3 || !rInit.Pending || rInit.Reason != "" {
 			t.Fatalf("expected >=3 regular rows with Pending=true while same-matchup runs, got runes=%d pending=%v reason=%q",
 				len(rInit.Runes), rInit.Pending, rInit.Reason)
 		}
 
-		// 2. 启动 since 长轮询等待同对位深扫产出与收口，再放行 MCP 门控。
+		// 2. 启动 since 长轮询等待同对位深扫产出与收口，再放行 summonerServer 门控。
 		pollResultCh := make(chan apiResp, 1)
 		var wokeWhilePending atomic.Bool
 		go func(startSince int64) {
@@ -1025,7 +1039,7 @@ LolListChampionLeaderboard("KR","112",[Leaderboard(1,Summoner(1001,"sid-mcp-p0",
 			}
 			pollResultCh <- last
 		}(rInit.Revision)
-		releaseMCP()
+		releaseSummoner()
 
 		var finalResp apiResp
 		select {

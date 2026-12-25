@@ -34,6 +34,10 @@ func TestR336SpecialistSinceLongPollIncrementalAndCompletePrefix(t *testing.T) {
 	var reqMu sync.Mutex
 	reqCounts := map[string]int{}
 	rt := gameplayRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host == opggMCPHost {
+			// 公开 OP.GG MCP 榜单请求不属于 Riot 上游额度请求；该桩仅模拟 HTML 榜单，返回 404 走回退。
+			return specialistTestResponse(r, http.StatusNotFound, `{}`)
+		}
 		if r.URL.Host == opggPageHost {
 			return specialistTestResponse(r, http.StatusOK, specialistLeaderboardBody(
 				championTopPlayer{Name: "R336Ace", Tagline: "KR1", Tier: "CHALLENGER 1", LP: "1200 LP", Games: "300", WinRate: 62},
@@ -495,6 +499,10 @@ func TestR336SpecialistParallelBatchPreservesSuccessAcrossRateLimit(t *testing.T
 	counts := map[string]int{}
 
 	rt := gameplayRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host == opggMCPHost {
+			// 公开 OP.GG MCP 榜单请求不属于 Riot 上游额度请求；该桩仅模拟 HTML 榜单，返回 404 走回退。
+			return specialistTestResponse(r, http.StatusNotFound, `{}`)
+		}
 		if r.URL.Host == opggPageHost {
 			return specialistTestResponse(r, http.StatusOK, specialistLeaderboardBody(
 				championTopPlayer{Name: "RLAce", Tagline: "KR1", Games: "200", WinRate: 61},

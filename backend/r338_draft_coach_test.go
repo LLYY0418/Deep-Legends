@@ -46,25 +46,30 @@ func TestR338ChampionCombatProfilesCoverage(t *testing.T) {
 		t.Errorf("bundledChampionDataDragonKeys 条目数 = %d, 与 bundledChampionNames() (%d) 不一致", len(bundledChampionDataDragonKeys), len(bundled))
 	}
 
-	// 验证典型多词/特殊别名英雄的 OP.GG MCP 名称规范转换。
+	// 验证典型多词/特殊别名英雄的 OP.GG MCP 名称规范转换（按 R339 P3 线上实探校准）。
 	wantNames := map[int64]string{
 		4:   "TWISTED_FATE",
 		5:   "XIN_ZHAO",
 		11:  "MASTER_YI",
+		20:  "NUNU_WILLUMP",
 		21:  "MISS_FORTUNE",
+		31:  "CHOGATH",
 		36:  "DR_MUNDO",
 		59:  "JARVAN_IV",
 		62:  "WUKONG",
 		64:  "LEE_SIN",
-		96:  "KOG_MAW",
+		96:  "KOGMAW",
 		103: "AHRI",
 		112: "VIKTOR",
+		121: "KHAZIX",
 		136: "AURELION_SOL",
-		145: "KAI_SA",
+		145: "KAISA",
+		161: "VELKOZ",
+		200: "BELVETH",
 		223: "TAHM_KENCH",
-		421: "REK_SAI",
-		888: "RENATA",
-		897: "K_SANTE",
+		421: "REKSAI",
+		888: "RENATA_GLASC",
+		897: "KSANTE",
 	}
 	for id, want := range wantNames {
 		if got := championIDToOPGGMCPName(id); got != want {
@@ -466,17 +471,38 @@ func makeR338ProBuild(gameID, champID, pos, league, enemyTeamID, allyTeamID, opp
 // TestR338TacticsEndpointFullAndSituational 验证 /api/gameplay/tactics 完整模块：
 // 5v5 阵容横评、1v1 对位走势、专属 9 符文与 diffPerkIds、针对鞋/重伤/穿透/保命、敌方技能冷却、26.24 版本改动及 6h 磁盘缓存。
 func TestR338TacticsEndpointFullAndSituational(t *testing.T) {
-	var mcpHitCount atomic.Int32
+	var matchupHitCount atomic.Int32
+	var synergyHitCount atomic.Int32
 	var capturedMu sync.Mutex
 	var capturedCookie, capturedAuth, capturedAccept string
 
 	mcpHandler := func(w http.ResponseWriter, r *http.Request) {
-		mcpHitCount.Add(1)
 		capturedMu.Lock()
 		capturedCookie = r.Header.Get("Cookie")
 		capturedAuth = r.Header.Get("Authorization")
 		capturedAccept = r.Header.Get("Accept")
 		capturedMu.Unlock()
+
+		var rpcReq struct {
+			Params struct {
+				Name string `json:"name"`
+			} `json:"params"`
+		}
+		bodyBytes, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(bodyBytes, &rpcReq)
+
+		if rpcReq.Params.Name == "lol_get_champion_synergies" {
+			synergyHitCount.Add(1)
+			synJSON := `{"data":{"synergies":[{"champion_id":145,"champion_name":"Kaisa","position":"ADC","synergy_champion_id":117,"synergy_champion_name":"Lulu","synergy_position":"SUPPORT","play":4200,"win":2247,"win_rate":0.535}]}}`
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      1,
+				"result":  map[string]any{"content": []map[string]any{{"type": "text", "text": synJSON}}},
+			})
+			return
+		}
+		matchupHitCount.Add(1)
 
 		guideJSON := `{
 			"data": {
@@ -689,8 +715,8 @@ func TestR338TacticsEndpointFullAndSituational(t *testing.T) {
 	}
 
 	// 5. 验证 6 小时磁盘缓存复用：清空内存后用同一 store 再次查询应命中磁盘且不增发 MCP 请求。
-	if mcpHitCount.Load() != 1 {
-		t.Fatalf("expected 1 MCP hit before disk cache check, got %d", mcpHitCount.Load())
+	if matchupHitCount.Load() != 1 || synergyHitCount.Load() > 1 {
+		t.Fatalf("expected 1 matchup MCP hit and <=1 synergy hit before disk cache check, got matchup=%d synergy=%d", matchupHitCount.Load(), synergyHitCount.Load())
 	}
 	// 等待异步磁盘队列落盘完成后模拟重启（清空内存 entries）再查询。
 	r274Flush(t, provider.cache)
@@ -707,8 +733,8 @@ func TestR338TacticsEndpointFullAndSituational(t *testing.T) {
 	if recCached.Code != http.StatusOK {
 		t.Fatalf("cached status = %d", recCached.Code)
 	}
-	if mcpHitCount.Load() != 1 {
-		t.Fatalf("expected disk cache hit without second MCP call, got hits=%d", mcpHitCount.Load())
+	if matchupHitCount.Load() != 1 {
+		t.Fatalf("expected disk cache hit without second matchup MCP call, got hits=%d", matchupHitCount.Load())
 	}
 }
 

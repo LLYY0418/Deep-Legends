@@ -58,6 +58,10 @@ func (f *fakeQuotaRiotTransport) RoundTrip(r *http.Request) (*http.Response, err
 			return resp, err
 		}
 	}
+	if r.URL.Host == opggMCPHost {
+		// 公开 OP.GG MCP 榜单请求不消耗 Riot 额度；本测试桩模拟 HTML 榜单，返回 404 走 HTML 回退。
+		return specialistTestResponse(r, http.StatusNotFound, `{}`)
+	}
 	if r.URL.Host == opggPageHost {
 		lowerPath := strings.ToLower(r.URL.Path)
 		f.mu.Lock()

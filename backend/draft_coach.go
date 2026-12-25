@@ -520,9 +520,11 @@ type draftProCounterStat struct {
 }
 
 type draftRankedMeta struct {
-	winRate float64
-	games   int
-	rank    int
+	winRate   float64
+	pickRate  float64
+	playShare float64
+	games     int
+	rank      int
 }
 
 // buildDraftCoachResponse 并行汇聚排位池、高分对位克制、职业对位实证、队友协同、阵容缺口与本机熟练度并综合打分。
@@ -561,14 +563,26 @@ func (a *app) buildDraftCoachResponse(ctx context.Context, position string, enem
 			return
 		}
 		rankedMu.Lock()
+		totalLanePlay := 0
+		for _, row := range ranking.Rows {
+			if row.ChampionID > 0 && row.Play > 0 {
+				totalLanePlay += row.Play
+			}
+		}
 		for _, row := range ranking.Rows {
 			if row.ChampionID <= 0 {
 				continue
 			}
+			var share float64
+			if totalLanePlay > 0 && row.Play > 0 {
+				share = float64(row.Play) / float64(totalLanePlay)
+			}
 			rankedPool[int64(row.ChampionID)] = draftRankedMeta{
-				winRate: row.WinRate,
-				games:   row.Play,
-				rank:    row.Rank,
+				winRate:   row.WinRate,
+				pickRate:  row.PickRate,
+				playShare: share,
+				games:     row.Play,
+				rank:      row.Rank,
 			}
 		}
 		rankedMu.Unlock()
@@ -659,10 +673,16 @@ func (a *app) buildDraftCoachResponse(ctx context.Context, position string, enem
 
 	wg.Wait()
 
-	// 合并 master_plus 与 emerald_plus 克制统计：优先 master_plus，单英雄样本 <25 时回退 emerald_plus。
+	// 合并 master_plus 与 emerald_plus 克制统计：优先 master_plus，单英雄样本 <25 时回退 emerald_plus；
+	// 若常规克制拉取均失败/超时，零网络复用进程缓存中已有的 MCP 对位指南 counters 列表作兜底。
 	fallbackTierName := "emerald_plus"
 	if tier != "" && tier != "master_plus" {
 		fallbackTierName = tier
+	}
+	if enemyChampionID > 0 && len(masterRows) == 0 && len(emeraldRows) == 0 {
+		if cachedMCP := lookupCachedOPGGMCPCounters(provider, enemyChampionID, position); len(cachedMCP) > 0 {
+			emeraldRows = cachedMCP
+		}
 	}
 	counterByCand := mergeCounterStats(masterRows, emeraldRows, fallbackTierName)
 
@@ -708,14 +728,30 @@ func (a *app) buildDraftCoachResponse(ctx context.Context, position string, enem
 		}
 	}
 
+	// 统计本分路候选最大对位样本量，供本分路主流登场率系数评估样本相对充分度。
+	maxCounterGames := 0
+	for candID := range candidates {
+		if g := counterByCand[candID].games; g > maxCounterGames {
+			maxCounterGames = g
+		}
+	}
+
 	// 纯本机读取已连接客户端的熟练度缓存（不外发）。
 	localMasteries, top10Rank := a.snapshotLocalMasteries()
 
 	scored := make([]draftCoachRecommendation, 0, len(candidates))
 	for candID := range candidates {
+		lanePrior := 0.0
+		if laneIdx >= 0 {
+			if dist, ok := championLanePriors[candID]; ok {
+				lanePrior = dist[laneIdx]
+			}
+		}
 		rec := scoreDraftCandidate(
 			provider,
 			candID,
+			lanePrior,
+			maxCounterGames,
 			teamAnalysis,
 			rankedPool[candID],
 			counterByCand[candID],
@@ -760,6 +796,8 @@ func (a *app) buildDraftCoachResponse(ctx context.Context, position string, enem
 func scoreDraftCandidate(
 	provider *championProvider,
 	candID int64,
+	lanePrior float64,
+	maxCounterGames int,
 	teamAnalysis draftTeamAnalysis,
 	meta draftRankedMeta,
 	counter draftCounterStat,
@@ -891,6 +929,40 @@ func scoreDraftCandidate(
 	// 基础版本强度微调：无明显克制差时按分路胜率自然排序
 	if meta.games >= 50 && meta.winRate > 0 {
 		breakdown.Meta = clampFloat((meta.winRate-50.0)*1.2, -4.0, 4.0)
+	}
+
+	// 本分路主流登场率系数（R339 P4-2b）：
+	// 对本分路极低登场率的非常规摇摆/黑科技（先验分路占比 <8% 或排位池登场占比显著偏低且对位样本偏小）
+	// 施加温和收缩惩罚，避免冷门黑科技仅靠少量对位样本霸榜；高熟练度绝活或大样本碾压胜率豁免。
+	isHighMastery := mastery.ChampionID > 0 && ((masteryRank > 0 && masteryRank <= 5) || mastery.ChampionLevel >= 10)
+	overwhelmingCheese := counter.games >= 400 && rawCounterDelta >= 3.0
+	if !isHighMastery && !overwhelmingCheese {
+		mainstreamCoeff := 1.0
+		offMetaPenalty := 0.0
+		// 1. 英雄自身在当前分路的先验占比极低（非常规摇摆/客串）。
+		if lanePrior > 0 && lanePrior < 0.08 {
+			mainstreamCoeff = math.Min(mainstreamCoeff, 0.62)
+			offMetaPenalty = math.Max(offMetaPenalty, 3.5)
+		} else if lanePrior > 0 && lanePrior < 0.25 && counter.games < 300 {
+			mainstreamCoeff = math.Min(mainstreamCoeff, 0.78)
+			offMetaPenalty = math.Max(offMetaPenalty, 2.0)
+		}
+		// 2. 排位池内本分路登场率/样本占比显著偏低（如低登场率法核下路对位样本远少于主流射手）。
+		lowLanePick := (meta.pickRate > 0 && meta.pickRate < 2.0) || (meta.playShare > 0 && meta.playShare < 0.015)
+		smallRelativeSample := counter.games > 0 && counter.games < 250 && (maxCounterGames == 0 || float64(counter.games) < float64(maxCounterGames)*0.30)
+		if lowLanePick && (counter.games == 0 || smallRelativeSample) {
+			mainstreamCoeff = math.Min(mainstreamCoeff, 0.72)
+			offMetaPenalty = math.Max(offMetaPenalty, 2.5)
+		} else if smallRelativeSample && lanePrior > 0 && lanePrior < 0.60 {
+			mainstreamCoeff = math.Min(mainstreamCoeff, 0.80)
+			offMetaPenalty = math.Max(offMetaPenalty, 1.8)
+		}
+		if mainstreamCoeff < 1.0 && breakdown.Counter > 0 {
+			breakdown.Counter *= mainstreamCoeff
+		}
+		if offMetaPenalty > 0 {
+			breakdown.Meta -= offMetaPenalty
+		}
 	}
 
 	breakdown.Counter = round2(breakdown.Counter)
@@ -1210,7 +1282,40 @@ type tacticsItemRecommendation struct {
 	Reason   string  `json:"reason,omitempty"`
 }
 
-// tacticsMatchupGuide 聚合 1v1 对位态势、时长走势、专属 9 符文及针对出装建议。
+// tacticsSummonerSpell 表示对位专属推荐的召唤师技能双槽组合及其统计数据。
+type tacticsSummonerSpell struct {
+	SpellIds []int64 `json:"spellIds"`
+	WinRate  float64 `json:"winRate,omitempty"`
+	PickRate float64 `json:"pickRate,omitempty"`
+	Games    int     `json:"games,omitempty"`
+}
+
+// tacticsAllyPartner 描述本局最核心我方搭档（中野/上野/下辅）的 2v2 协同胜率与配合标签。
+type tacticsAllyPartner struct {
+	ChampionID   int64    `json:"championId"`
+	ChampionName string   `json:"championName"`
+	Position     string   `json:"position,omitempty"`
+	WinRate      float64  `json:"winRate,omitempty"`
+	Games        int      `json:"games,omitempty"`
+	ComboTags    []string `json:"comboTags,omitempty"`
+}
+
+// tacticsEnemyThreat 描述敌方打野或强游走/开团核心威胁的节奏与防抓应对标签。
+type tacticsEnemyThreat struct {
+	ChampionID   int64    `json:"championId"`
+	ChampionName string   `json:"championName"`
+	Position     string   `json:"position,omitempty"`
+	ThreatTags   []string `json:"threatTags,omitempty"`
+	ResponseTips []string `json:"responseTips,omitempty"`
+}
+
+// tacticsSynergyAndThreat 聚合「联动协同与防抓重点」双栏数据。
+type tacticsSynergyAndThreat struct {
+	AllyPartner *tacticsAllyPartner `json:"allyPartner,omitempty"`
+	EnemyThreat *tacticsEnemyThreat `json:"enemyThreat,omitempty"`
+}
+
+// tacticsMatchupGuide 聚合 1v1 对位态势、时长走势、专属 9 符文、技能加点、召唤师技能与针对出装建议。
 type tacticsMatchupGuide struct {
 	Source            string                      `json:"source"`
 	ChampionID        int64                       `json:"championId"`
@@ -1226,6 +1331,14 @@ type tacticsMatchupGuide struct {
 	Boots             []tacticsItemRecommendation `json:"boots,omitempty"`
 	CoreItems         []tacticsItemRecommendation `json:"coreItems,omitempty"`
 	SituationalItems  []tacticsItemRecommendation `json:"situationalItems,omitempty"`
+	SkillOrder        []string                    `json:"skillOrder,omitempty"`
+	SkillPriority     []string                    `json:"skillPriority,omitempty"`
+	SkillWinRate      float64                     `json:"skillWinRate,omitempty"`
+	SkillPickRate     float64                     `json:"skillPickRate,omitempty"`
+	SkillGames        int                         `json:"skillGames,omitempty"`
+	SummonerSpells    []tacticsSummonerSpell      `json:"summonerSpells,omitempty"`
+	PlayStyleLabel    string                      `json:"playStyleLabel,omitempty"`
+	CombatTips        []string                    `json:"combatTips,omitempty"`
 }
 
 // tacticsPatchChange 表示内置最新版本更新中与我方或对位敌方相关的精炼改动摘要。
@@ -1240,15 +1353,17 @@ type tacticsPatchChange struct {
 
 // tacticsResponse 为 GET /api/gameplay/tactics 的完整响应。
 type tacticsResponse struct {
-	ChampionID       int64                       `json:"championId,omitempty"`
-	EnemyChampionID  int64                       `json:"enemyChampionId,omitempty"`
-	Position         string                      `json:"position,omitempty"`
-	Tier             string                      `json:"tier"`
-	TeamAnalysis     *draftTeamAnalysis          `json:"teamAnalysis,omitempty"`
-	Matchup          *tacticsMatchupGuide        `json:"matchup,omitempty"`
-	SituationalItems []tacticsItemRecommendation `json:"situationalItems,omitempty"`
-	EnemyAbilities   []gameplayChampionAbility   `json:"enemyAbilities,omitempty"`
-	PatchChanges     []tacticsPatchChange        `json:"patchChanges,omitempty"`
+	ChampionID         int64                       `json:"championId,omitempty"`
+	EnemyChampionID    int64                       `json:"enemyChampionId,omitempty"`
+	Position           string                      `json:"position,omitempty"`
+	Tier               string                      `json:"tier"`
+	TeamAnalysis       *draftTeamAnalysis          `json:"teamAnalysis,omitempty"`
+	Matchup            *tacticsMatchupGuide        `json:"matchup,omitempty"`
+	SituationalItems   []tacticsItemRecommendation `json:"situationalItems,omitempty"`
+	EnemyAbilities     []gameplayChampionAbility   `json:"enemyAbilities,omitempty"`
+	EnemySkillPriority string                      `json:"enemySkillPriority,omitempty"`
+	SynergyAndThreat   *tacticsSynergyAndThreat    `json:"synergyAndThreat,omitempty"`
+	PatchChanges       []tacticsPatchChange        `json:"patchChanges,omitempty"`
 }
 
 // handleGameplayTactics 处理 GET /api/gameplay/tactics，并行汇总阵容横评、对位战术、敌方技能冷却与版本改动。
@@ -1338,11 +1453,18 @@ func (a *app) buildTacticsResponse(ctx context.Context, championID, enemyChampio
 	// 4. 内置最新版本（26.24）我方与对位敌方改动摘要（纯内存检索，无改动返回 nil）
 	resp.PatchChanges = a.lookupLatestPatchChanges(championID, enemyChampionID)
 
+	// 零网络读取进程内存缓存中的敌方该分路常用主副升（取不到留空，不额外阻塞）。
+	provider := a.championDataProvider()
+	if enemyChampionID > 0 {
+		resp.EnemySkillPriority = lookupCachedEnemySkillPriority(provider, enemyChampionID, position)
+	}
+
 	var (
-		wg        sync.WaitGroup
-		matchup   *tacticsMatchupGuide
-		abilities []gameplayChampionAbility
-		resultMu  sync.Mutex
+		wg               sync.WaitGroup
+		matchup          *tacticsMatchupGuide
+		abilities        []gameplayChampionAbility
+		synergyAndThreat *tacticsSynergyAndThreat
+		resultMu         sync.Mutex
 	)
 
 	// 2. 1v1 对位深度指南（OP.GG MCP 优先，失败回退常规对位胜率）
@@ -1358,7 +1480,7 @@ func (a *app) buildTacticsResponse(ctx context.Context, championID, enemyChampio
 		}()
 	}
 
-	// 3. 对位敌方英雄 Q/W/E/R 技能冷却窗口（兼容未连接客户端时自动走 Data Dragon 兜底）
+	// 3. 对位敌方英雄 Q/W/E/R 技能冷却窗口（兼容未连接客户端时自动走 Data Dragon 兜底，并按真实 maxrank 截断）
 	if enemyChampionID > 0 {
 		wg.Add(1)
 		go func() {
@@ -1375,9 +1497,25 @@ func (a *app) buildTacticsResponse(ctx context.Context, championID, enemyChampio
 		}()
 	}
 
+	// 5. 联动协同与防抓重点（复用 30m MCP synergies 缓存与 173 英雄机制表，最多 1 次协同查询、0 Riot 额度）
+	if len(effectiveAllyIDs) > 0 || len(effectiveEnemyIDs) > 0 {
+		wg.Add(1)
+		go func() {
+			defer a.recoverPanic("draft_coach.buildSynergyAndThreat")
+			defer wg.Done()
+			st := a.buildTacticsSynergyAndThreat(ctx, championID, enemyChampionID, position, effectiveAllyIDs, effectiveEnemyIDs)
+			if st != nil {
+				resultMu.Lock()
+				synergyAndThreat = st
+				resultMu.Unlock()
+			}
+		}()
+	}
+
 	wg.Wait()
 	resp.Matchup = matchup
 	resp.EnemyAbilities = abilities
+	resp.SynergyAndThreat = synergyAndThreat
 	return resp
 }
 
@@ -1420,6 +1558,17 @@ func (a *app) loadTacticsMatchup(ctx context.Context, championID, enemyChampionI
 		result.StarterItems = buildTacticsItems(guide.StarterItems, 2)
 		result.Boots = overlayEnemyBootRules(buildTacticsItems(guide.Boots, 2), enemySide)
 		result.CoreItems = buildTacticsItems(guide.CoreItems, 3)
+
+		// 提取对位最优 15 级技能加点、主副升、Top 2 召唤师技能、中文打法标签与纯中文对线博弈短签。
+		skillOrder, skillPriority, skillWR, skillPR, skillGames := buildTacticsSkillPlan(provider, championID, position, guide.Skills, guide.SkillMasteries)
+		result.SkillOrder = skillOrder
+		result.SkillPriority = skillPriority
+		result.SkillWinRate = skillWR
+		result.SkillPickRate = skillPR
+		result.SkillGames = skillGames
+		result.SummonerSpells = buildTacticsSummonerSpells(guide.SummonerSpells, 2)
+		result.PlayStyleLabel = mapTacticsPlayStyleLabel(guide.RecommendedPlayStyle)
+		result.CombatTips = buildTacticsCombatTips(result.LaneAdvantage, result.SoloKillAdvantage, result.WinRate, enemyChampionID, result.GameLengths)
 		return result
 	}
 
@@ -1429,6 +1578,14 @@ func (a *app) loadTacticsMatchup(ctx context.Context, championID, enemyChampionI
 		result.WinRate = wr
 		result.Games = games
 	}
+	if skillOrder, skillPriority, skillWR, skillPR, skillGames := buildTacticsSkillPlan(provider, championID, position, nil, nil); len(skillOrder) > 0 || len(skillPriority) > 0 {
+		result.SkillOrder = skillOrder
+		result.SkillPriority = skillPriority
+		result.SkillWinRate = skillWR
+		result.SkillPickRate = skillPR
+		result.SkillGames = skillGames
+	}
+	result.CombatTips = buildTacticsCombatTips(result.LaneAdvantage, result.SoloKillAdvantage, result.WinRate, enemyChampionID, nil)
 	result.Boots = overlayEnemyBootRules(nil, enemySide)
 	return result
 }
@@ -1543,10 +1700,18 @@ func gameLengthBucketLabel(length int) string {
 	}
 }
 
-// buildTacticsRunePage 选出对位最优完整 9 符文方案，并与进程缓存中的常规 OP.GG 符文对比标出 diffPerkIds。
+// buildTacticsRunePage 按贝叶斯收缩胜率选出对位最优完整 9 符文方案，并与进程缓存中的常规 OP.GG 符文对比标出 diffPerkIds。
+// 先筛出满足样本门槛（Play >= 30 且 PickRate >= 0.05）的候选页，无达标项时放宽至全部合法 9 符文页；
+// 候选页按贝叶斯收缩胜率 (win + 40*0.50) / (play + 40) 降序择优（同分再比 Play），避免低胜率默认页盖过真反制页。
 func buildTacticsRunePage(provider *championProvider, championID int64, position string, runes []opggMCPRune, spells []opggMCPItemGroup) *tacticsRunePage {
-	bestIdx := -1
-	bestScore := -1.0
+	type validRune struct {
+		idx          int
+		rune         opggMCPRune
+		pickRateFrac float64
+		shrunkWR     float64
+	}
+	valid := make([]validRune, 0, len(runes))
+	totalPlay := 0
 	for i, r := range runes {
 		if r.PrimaryPageID <= 0 || r.SecondaryPageID <= 0 || r.PrimaryPageID == r.SecondaryPageID {
 			continue
@@ -1554,21 +1719,44 @@ func buildTacticsRunePage(provider *championProvider, championID int64, position
 		if len(r.PrimaryRuneIDs) != 4 || len(r.SecondaryRuneIDs) != 2 || len(r.StatModIDs) != 3 {
 			continue
 		}
-		wr := 50.0
 		if r.Play > 0 {
-			wr = float64(r.Win) * 100.0 / float64(r.Play)
+			totalPlay += r.Play
 		}
-		// 兼顾样本登场率与胜率，防止极小样本噪音覆盖主流对位符文。
-		score := float64(r.Play) * (0.5 + wr/100.0)
-		if score > bestScore {
-			bestScore = score
-			bestIdx = i
-		}
+		valid = append(valid, validRune{idx: i, rune: r})
 	}
-	if bestIdx < 0 {
+	if len(valid) == 0 {
 		return nil
 	}
-	chosen := runes[bestIdx]
+	eligible := make([]validRune, 0, len(valid))
+	for i := range valid {
+		r := valid[i].rune
+		pr := r.PickRate
+		if pr > 1.0 {
+			pr /= 100.0
+		}
+		if pr <= 0 && totalPlay > 0 && r.Play > 0 {
+			pr = float64(r.Play) / float64(totalPlay)
+		}
+		valid[i].pickRateFrac = pr
+		valid[i].shrunkWR = (float64(r.Win) + 40.0*0.50) / (float64(r.Play) + 40.0)
+		if r.Play >= 30 && pr >= 0.05 {
+			eligible = append(eligible, valid[i])
+		}
+	}
+	pool := eligible
+	if len(pool) == 0 {
+		pool = valid
+	}
+	sort.SliceStable(pool, func(i, j int) bool {
+		if math.Abs(pool[i].shrunkWR-pool[j].shrunkWR) > 1e-9 {
+			return pool[i].shrunkWR > pool[j].shrunkWR
+		}
+		if pool[i].rune.Play != pool[j].rune.Play {
+			return pool[i].rune.Play > pool[j].rune.Play
+		}
+		return pool[i].idx < pool[j].idx
+	})
+	chosen := pool[0].rune
 	selected := make([]int64, 0, 9)
 	selected = append(selected, chosen.PrimaryRuneIDs...)
 	selected = append(selected, chosen.SecondaryRuneIDs...)
@@ -1637,66 +1825,7 @@ func computeRuneDiffFromCachedRegular(provider *championProvider, championID int
 
 // lookupCachedRegularOPGGRunePerks 仅从 championProvider 进程内存缓存中读取指定英雄/分路的常规 OP.GG 符文（0ms 零网络）。
 func lookupCachedRegularOPGGRunePerks(provider *championProvider, championID int64, position string) []int64 {
-	if provider == nil || provider.cache == nil || championID <= 0 {
-		return nil
-	}
-	champIDStr := strconv.FormatInt(championID, 10)
-	upperPos := strings.ToUpper(normalizeCanonicalLane(position))
-	v1Marker := "/champions/ranked/" + champIDStr + "/"
-	c := provider.cache
-	now := c.cacheNow()
-
-	type candidate struct {
-		key       string
-		exactPos  bool
-		fetchedAt time.Time
-		data      []byte
-	}
-	var list []candidate
-	c.mu.Lock()
-	for key, entry := range c.entries {
-		if len(entry.Data) == 0 || !now.Before(entry.StaleUntil) {
-			continue
-		}
-		matched := false
-		exactPos := false
-		if strings.HasPrefix(key, "v3|opgg-detail|ranked|") {
-			parts := strings.Split(key, "|")
-			if len(parts) >= 8 && parts[4] == champIDStr {
-				matched = true
-				exactPos = upperPos != "" && strings.EqualFold(parts[5], upperPos)
-			}
-		} else if strings.HasPrefix(key, "v1|"+opggChampionHost+"|") && strings.Contains(key, v1Marker) {
-			matched = true
-			exactPos = upperPos != "" && strings.Contains(strings.ToUpper(key), "/"+upperPos)
-		}
-		if matched {
-			list = append(list, candidate{
-				key:       key,
-				exactPos:  exactPos,
-				fetchedAt: entry.FetchedAt,
-				data:      append([]byte(nil), entry.Data...),
-			})
-		}
-	}
-	c.mu.Unlock()
-	if len(list) == 0 {
-		return nil
-	}
-	sort.Slice(list, func(i, j int) bool {
-		if list[i].exactPos != list[j].exactPos {
-			return list[i].exactPos
-		}
-		if !list[i].fetchedAt.Equal(list[j].fetchedAt) {
-			return list[i].fetchedAt.After(list[j].fetchedAt)
-		}
-		return list[i].key < list[j].key
-	})
-	for _, cand := range list {
-		var payload opggStructuredDetail
-		if json.Unmarshal(cand.data, &payload) != nil {
-			continue
-		}
+	for _, payload := range lookupCachedRegularOPGGDetails(provider, championID, position) {
 		for _, page := range payload.Data.RunePages {
 			for _, build := range page.Builds {
 				if len(build.PrimaryRuneIDs) == 4 && len(build.SecondaryRuneIDs) == 2 {
@@ -1871,18 +2000,18 @@ func buildSituationalItems(championID int64, position string, enemy draftTeamSid
 	return out
 }
 
-// loadEnemyAbilitiesSafe 安全加载敌方英雄 Q/W/E/R 技能冷却：
+// loadEnemyAbilitiesSafe 安全加载敌方英雄 Q/W/E/R 技能冷却并按真实 maxrank 截断冗余级数：
 // 客户端已连接时直接复用 loadChampionAbilitiesWithFallback；未连接时直接走 Data Dragon 兜底避免空客户端 panic。
 func (a *app) loadEnemyAbilitiesSafe(ctx context.Context, enemyChampionID int64) []gameplayChampionAbility {
 	if a == nil || enemyChampionID <= 0 {
 		return nil
 	}
+	provider := a.championDataProvider()
 	if client, _, err := a.gameplayClient(); err == nil && client != nil {
 		if abilities, abErr := a.loadChampionAbilitiesWithFallback(ctx, client, enemyChampionID); abErr == nil && len(abilities) > 0 {
-			return abilities
+			return normalizeEnemyAbilityCooldowns(provider, enemyChampionID, abilities)
 		}
 	}
-	provider := a.championDataProvider()
 	key := ""
 	if meta, err := provider.championMetadataByID(ctx, int(enemyChampionID)); err == nil && meta.Key != "" {
 		key = meta.Key
@@ -1912,7 +2041,963 @@ func (a *app) loadEnemyAbilitiesSafe(ctx context.Context, enemyChampionID int64)
 			Ranges:      cloneNumbers(desc.Ranges),
 		})
 	}
+	return normalizeEnemyAbilityCooldowns(provider, enemyChampionID, result)
+}
+
+// nonStandardAbilityMaxRanks 记录英雄联盟中技能最高等级不遵循常规 Q5/W5/E5/R3 规则的特殊英雄。
+var nonStandardAbilityMaxRanks = map[int64]map[string]int{
+	43:  {"Q": 5, "W": 5, "E": 5, "R": 4}, // 卡尔玛
+	60:  {"Q": 5, "W": 5, "E": 5, "R": 4}, // 伊莉丝
+	76:  {"Q": 5, "W": 5, "E": 5, "R": 4}, // 奈德丽
+	77:  {"Q": 6, "W": 6, "E": 6, "R": 6}, // 乌迪尔
+	126: {"Q": 6, "W": 6, "E": 6, "R": 1}, // 杰斯
+	523: {"Q": 6, "W": 6, "E": 6, "R": 3}, // 厄斐琉斯
+}
+
+// lookupCachedDDragonMaxRanks 零网络读取进程缓存的 Data Dragon 英雄详情 JSON，提取各技能真实 maxrank。
+func lookupCachedDDragonMaxRanks(provider *championProvider, championID int64) map[string]int {
+	if provider == nil || provider.cache == nil || championID <= 0 {
+		return nil
+	}
+	key := championKeyForID(provider, championID)
+	if key == "" {
+		return nil
+	}
+	suffix := "/data/zh_cn/champion/" + strings.ToLower(key) + ".json"
+	c := provider.cache
+	now := c.cacheNow()
+	var raw []byte
+	c.mu.Lock()
+	for k, entry := range c.entries {
+		if len(entry.Data) == 0 || !now.Before(entry.StaleUntil) {
+			continue
+		}
+		if strings.Contains(strings.ToLower(k), suffix) {
+			raw = append([]byte(nil), entry.Data...)
+			break
+		}
+	}
+	c.mu.Unlock()
+	if len(raw) == 0 {
+		return nil
+	}
+	var payload struct {
+		Data map[string]struct {
+			Spells []struct {
+				MaxRank int `json:"maxrank"`
+			} `json:"spells"`
+		} `json:"data"`
+	}
+	if json.Unmarshal(raw, &payload) != nil || len(payload.Data) == 0 {
+		return nil
+	}
+	slots := []string{"Q", "W", "E", "R"}
+	for _, detail := range payload.Data {
+		if len(detail.Spells) == 0 {
+			continue
+		}
+		out := make(map[string]int, 4)
+		for i, sp := range detail.Spells {
+			if i >= len(slots) {
+				break
+			}
+			if sp.MaxRank > 0 {
+				out[slots[i]] = sp.MaxRank
+			}
+		}
+		if len(out) > 0 {
+			return out
+		}
+	}
+	return nil
+}
+
+// normalizeEnemyAbilityCooldowns 按技能真实 maxrank 截断冗余冷却级数（如 LCU 返回的 R 5 级填充 [100,80,60,60,60] → [100,80,60]）。
+func normalizeEnemyAbilityCooldowns(provider *championProvider, championID int64, abilities []gameplayChampionAbility) []gameplayChampionAbility {
+	if len(abilities) == 0 {
+		return abilities
+	}
+	ddRanks := lookupCachedDDragonMaxRanks(provider, championID)
+	specialRanks := nonStandardAbilityMaxRanks[championID]
+	out := make([]gameplayChampionAbility, len(abilities))
+	for i, ab := range abilities {
+		copied := ab
+		copied.Costs = cloneNumbers(ab.Costs)
+		copied.Cooldowns = cloneNumbers(ab.Cooldowns)
+		copied.Ranges = cloneNumbers(ab.Ranges)
+
+		slot := strings.ToUpper(strings.TrimSpace(copied.Slot))
+		maxRank := 5
+		if slot == "R" {
+			maxRank = 3
+		}
+		if r := specialRanks[slot]; r > 0 {
+			maxRank = r
+		}
+		if r := ddRanks[slot]; r > 0 {
+			maxRank = r
+		}
+		if maxRank > 0 && len(copied.Cooldowns) > maxRank {
+			copied.Cooldowns = copied.Cooldowns[:maxRank]
+		}
+		out[i] = copied
+	}
+	return out
+}
+
+// ============================================================================
+// P4-2c/2d：对位技能加点、召唤师技能、中文对线短签、敌方主副升与联动防抓数据
+// ============================================================================
+
+// buildTacticsSkillPlan 从 MCP skills / skill_masteries 按贝叶斯收缩胜率（兼顾 pick_rate >= 10%）选出最优 15 级加点，
+// 缺失或不足 15 级时零网络回退进程缓存中的常规推荐加点，并推导出主副升优先级。
+func buildTacticsSkillPlan(
+	provider *championProvider,
+	championID int64,
+	position string,
+	skills []opggMCPSkillBuild,
+	masteries []opggMCPSkillMastery,
+) (order []string, priority []string, winRate float64, pickRate float64, games int) {
+	type skillCand struct {
+		order        []string
+		priority     []string
+		play         int
+		win          int
+		pickRate     float64
+		pickRateFrac float64
+		shrunkWR     float64
+	}
+	var cands []skillCand
+	seen := make(map[string]int, len(skills)+len(masteries)*2)
+	addCand := func(rawOrder, rawPrio []string, play, win int, pr float64) {
+		cleaned := sanitizeSkillOrder(rawOrder, 15)
+		if len(cleaned) < 3 {
+			return
+		}
+		key := strings.Join(cleaned, "")
+		if idx, exists := seen[key]; exists {
+			if play > cands[idx].play {
+				cands[idx].play = play
+				cands[idx].win = win
+				cands[idx].pickRate = pr
+				if len(rawPrio) >= 2 {
+					cands[idx].priority = sanitizeSkillPriority(rawPrio)
+				}
+			}
+			return
+		}
+		seen[key] = len(cands)
+		cands = append(cands, skillCand{
+			order:    cleaned,
+			priority: sanitizeSkillPriority(rawPrio),
+			play:     play,
+			win:      win,
+			pickRate: pr,
+		})
+	}
+	for _, s := range skills {
+		addCand(s.Order, nil, s.Play, s.Win, s.PickRate)
+	}
+	for _, m := range masteries {
+		for _, b := range m.Builds {
+			pr := b.PickRate
+			if pr <= 0 {
+				pr = m.PickRate
+			}
+			addCand(b.Order, m.IDs, b.Play, b.Win, pr)
+		}
+	}
+
+	if len(cands) > 0 {
+		totalPlay := 0
+		for _, c := range cands {
+			if c.play > 0 {
+				totalPlay += c.play
+			}
+		}
+		eligible := make([]skillCand, 0, len(cands))
+		for i := range cands {
+			prFrac := cands[i].pickRate
+			if prFrac > 1.0 {
+				prFrac /= 100.0
+			}
+			if prFrac <= 0 && totalPlay > 0 && cands[i].play > 0 {
+				prFrac = float64(cands[i].play) / float64(totalPlay)
+			}
+			cands[i].pickRateFrac = prFrac
+			cands[i].shrunkWR = (float64(cands[i].win) + 40.0*0.50) / (float64(cands[i].play) + 40.0)
+			if prFrac >= 0.10 {
+				eligible = append(eligible, cands[i])
+			}
+		}
+		pool := eligible
+		if len(pool) == 0 {
+			pool = cands
+		}
+		sort.SliceStable(pool, func(i, j int) bool {
+			if math.Abs(pool[i].shrunkWR-pool[j].shrunkWR) > 1e-9 {
+				return pool[i].shrunkWR > pool[j].shrunkWR
+			}
+			return pool[i].play > pool[j].play
+		})
+		chosen := pool[0]
+		order = chosen.order
+		priority = chosen.priority
+		if len(priority) < 2 {
+			priority = deriveSkillPriorityFromOrder(order)
+		}
+		if chosen.play > 0 {
+			winRate = round1(float64(chosen.win) * 100.0 / float64(chosen.play))
+			games = chosen.play
+		}
+		if chosen.pickRate > 0 {
+			prVal := chosen.pickRate
+			if prVal <= 1.0 {
+				prVal *= 100.0
+			}
+			pickRate = round1(prVal)
+		}
+	}
+
+	// 若 MCP 对位未给出完整 15 级加点，则零网络回退进程缓存中的常规推荐加点。
+	if len(order) < 15 {
+		if fbOrder, fbPrio := lookupCachedRegularOPGGSkillBuild(provider, championID, position); len(fbOrder) > len(order) {
+			order = fbOrder
+			if len(priority) < 2 {
+				priority = fbPrio
+			}
+		}
+	}
+	if len(priority) < 2 {
+		for _, m := range masteries {
+			if p := sanitizeSkillPriority(m.IDs); len(p) >= 2 {
+				priority = p
+				break
+			}
+		}
+	}
+	if len(priority) < 2 && len(order) > 0 {
+		priority = deriveSkillPriorityFromOrder(order)
+	}
+	return order, priority, winRate, pickRate, games
+}
+
+func sanitizeSkillOrder(raw []string, limit int) []string {
+	if len(raw) == 0 || limit <= 0 {
+		return nil
+	}
+	out := make([]string, 0, min(len(raw), limit))
+	for _, s := range raw {
+		slot := strings.ToUpper(strings.TrimSpace(s))
+		if slot == "Q" || slot == "W" || slot == "E" || slot == "R" {
+			out = append(out, slot)
+			if len(out) >= limit {
+				break
+			}
+		}
+	}
+	return out
+}
+
+func sanitizeSkillPriority(raw []string) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	out := make([]string, 0, 3)
+	seen := make(map[string]bool, 3)
+	for _, s := range raw {
+		slot := strings.ToUpper(strings.TrimSpace(s))
+		if (slot == "Q" || slot == "W" || slot == "E") && !seen[slot] {
+			seen[slot] = true
+			out = append(out, slot)
+		}
+	}
+	return out
+}
+
+// deriveSkillPriorityFromOrder 根据 1~15 级加点顺序推导主副升（最先点满 5 级者居前，未满 5 级按点数与达成时机决胜）。
+func deriveSkillPriorityFromOrder(order []string) []string {
+	if len(order) == 0 {
+		return nil
+	}
+	counts := map[string]int{"Q": 0, "W": 0, "E": 0}
+	maxedAt := map[string]int{"Q": 999, "W": 999, "E": 999}
+	lastUpAt := map[string]int{"Q": 999, "W": 999, "E": 999}
+	for idx, slot := range order {
+		if slot != "Q" && slot != "W" && slot != "E" {
+			continue
+		}
+		counts[slot]++
+		lastUpAt[slot] = idx + 1
+		if counts[slot] == 5 && maxedAt[slot] == 999 {
+			maxedAt[slot] = idx + 1
+		}
+	}
+	skills := []string{"Q", "W", "E"}
+	sort.SliceStable(skills, func(i, j int) bool {
+		a, b := skills[i], skills[j]
+		if maxedAt[a] != maxedAt[b] {
+			return maxedAt[a] < maxedAt[b]
+		}
+		if counts[a] != counts[b] {
+			return counts[a] > counts[b]
+		}
+		return lastUpAt[a] < lastUpAt[b]
+	})
+	out := make([]string, 0, 3)
+	for _, s := range skills {
+		if counts[s] > 0 {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// lookupCachedRegularOPGGSkillBuild 零网络读取进程内存中指定英雄/分路的常规 OP.GG 技能加点与主副升。
+func lookupCachedRegularOPGGSkillBuild(provider *championProvider, championID int64, position string) ([]string, []string) {
+	payloads := lookupCachedRegularOPGGDetails(provider, championID, position)
+	for _, payload := range payloads {
+		for _, m := range payload.Data.SkillMasteries {
+			prio := sanitizeSkillPriority(m.IDs)
+			for _, b := range m.Builds {
+				if ord := sanitizeSkillOrder(b.Order, 15); len(ord) >= 3 {
+					if len(prio) < 2 {
+						prio = deriveSkillPriorityFromOrder(ord)
+					}
+					return ord, prio
+				}
+			}
+			if len(prio) >= 2 {
+				return nil, prio
+			}
+		}
+	}
+	return nil, nil
+}
+
+// lookupCachedEnemySkillPriority 零网络从进程缓存提取敌方英雄在该分路的常用主副升，格式化为 "主 Q 副 E"，取不到留空。
+func lookupCachedEnemySkillPriority(provider *championProvider, enemyChampionID int64, position string) string {
+	if provider == nil || enemyChampionID <= 0 {
+		return ""
+	}
+	if _, prio := lookupCachedRegularOPGGSkillBuild(provider, enemyChampionID, position); len(prio) >= 2 {
+		return fmt.Sprintf("主 %s 副 %s", prio[0], prio[1])
+	}
+	// 再检查进程内存中是否已缓存以敌方英雄为视角的 MCP 对位指南。
+	if provider.cache == nil {
+		return ""
+	}
+	prefix := fmt.Sprintf("v1|%s|mcp-lane-matchup|%d|", opggPageHost, enemyChampionID)
+	pos := normalizeCanonicalLane(position)
+	c := provider.cache
+	now := c.cacheNow()
+	var matched []byte
+	c.mu.Lock()
+	for k, entry := range c.entries {
+		if !strings.HasPrefix(k, prefix) || len(entry.Data) == 0 || !now.Before(entry.StaleUntil) {
+			continue
+		}
+		if pos != "" && !strings.HasSuffix(k, "|"+pos) {
+			continue
+		}
+		matched = append([]byte(nil), entry.Data...)
+		break
+	}
+	c.mu.Unlock()
+	if len(matched) == 0 {
+		return ""
+	}
+	var guide opggMCPLaneMatchupGuide
+	if json.Unmarshal(matched, &guide) != nil {
+		return ""
+	}
+	_, prio, _, _, _ := buildTacticsSkillPlan(nil, enemyChampionID, position, guide.Skills, guide.SkillMasteries)
+	if len(prio) >= 2 {
+		return fmt.Sprintf("主 %s 副 %s", prio[0], prio[1])
+	}
+	return ""
+}
+
+// lookupCachedRegularOPGGDetails 零网络扫描进程内缓存的 OP.GG 常规英雄详情，按分路精确匹配与新鲜度排序返回。
+func lookupCachedRegularOPGGDetails(provider *championProvider, championID int64, position string) []opggStructuredDetail {
+	if provider == nil || provider.cache == nil || championID <= 0 {
+		return nil
+	}
+	champIDStr := strconv.FormatInt(championID, 10)
+	upperPos := strings.ToUpper(normalizeCanonicalLane(position))
+	v1Marker := "/champions/ranked/" + champIDStr + "/"
+	c := provider.cache
+	now := c.cacheNow()
+
+	type candidate struct {
+		key       string
+		exactPos  bool
+		fetchedAt time.Time
+		data      []byte
+	}
+	var list []candidate
+	c.mu.Lock()
+	for key, entry := range c.entries {
+		if len(entry.Data) == 0 || !now.Before(entry.StaleUntil) {
+			continue
+		}
+		matched := false
+		exactPos := false
+		if strings.HasPrefix(key, "v3|opgg-detail|ranked|") {
+			parts := strings.Split(key, "|")
+			if len(parts) >= 8 && parts[4] == champIDStr {
+				matched = true
+				exactPos = upperPos != "" && strings.EqualFold(parts[5], upperPos)
+			}
+		} else if strings.HasPrefix(key, "v1|"+opggChampionHost+"|") && strings.Contains(key, v1Marker) {
+			matched = true
+			exactPos = upperPos != "" && strings.Contains(strings.ToUpper(key), "/"+upperPos)
+		}
+		if matched {
+			list = append(list, candidate{
+				key:       key,
+				exactPos:  exactPos,
+				fetchedAt: entry.FetchedAt,
+				data:      append([]byte(nil), entry.Data...),
+			})
+		}
+	}
+	c.mu.Unlock()
+	if len(list) == 0 {
+		return nil
+	}
+	sort.Slice(list, func(i, j int) bool {
+		if list[i].exactPos != list[j].exactPos {
+			return list[i].exactPos
+		}
+		if !list[i].fetchedAt.Equal(list[j].fetchedAt) {
+			return list[i].fetchedAt.After(list[j].fetchedAt)
+		}
+		return list[i].key < list[j].key
+	})
+	out := make([]opggStructuredDetail, 0, len(list))
+	for _, cand := range list {
+		var payload opggStructuredDetail
+		if json.Unmarshal(cand.data, &payload) == nil {
+			out = append(out, payload)
+		}
+	}
+	return out
+}
+
+// buildTacticsSummonerSpells 提取前 limit 组高选用/高胜率召唤师技能双槽组合。
+func buildTacticsSummonerSpells(raw []opggMCPItemGroup, limit int) []tacticsSummonerSpell {
+	if len(raw) == 0 || limit <= 0 {
+		return nil
+	}
+	type spellCand struct {
+		ids      []int64
+		play     int
+		win      int
+		pickRate float64
+		score    float64
+	}
+	cands := make([]spellCand, 0, len(raw))
+	seen := make(map[string]bool, len(raw))
+	for _, item := range raw {
+		if len(item.IDs) != 2 || item.IDs[0] <= 0 || item.IDs[1] <= 0 || item.IDs[0] == item.IDs[1] {
+			continue
+		}
+		a, b := item.IDs[0], item.IDs[1]
+		if a > b {
+			a, b = b, a
+		}
+		pairKey := fmt.Sprintf("%d|%d", a, b)
+		if seen[pairKey] {
+			continue
+		}
+		seen[pairKey] = true
+		shrunk := (float64(item.Win) + 30.0*0.50) / (float64(item.Play) + 30.0)
+		pr := item.PickRate
+		if pr > 1.0 {
+			pr /= 100.0
+		}
+		// 兼顾主流选用率与胜率，保证最常见与高胜率备选排在前两位。
+		score := pr*0.65 + shrunk*0.35
+		cands = append(cands, spellCand{
+			ids:      []int64{item.IDs[0], item.IDs[1]},
+			play:     item.Play,
+			win:      item.Win,
+			pickRate: item.PickRate,
+			score:    score,
+		})
+	}
+	if len(cands) == 0 {
+		return nil
+	}
+	sort.SliceStable(cands, func(i, j int) bool {
+		if math.Abs(cands[i].score-cands[j].score) > 1e-9 {
+			return cands[i].score > cands[j].score
+		}
+		return cands[i].play > cands[j].play
+	})
+	if len(cands) > limit {
+		cands = cands[:limit]
+	}
+	out := make([]tacticsSummonerSpell, 0, len(cands))
+	for _, c := range cands {
+		var wr, pr float64
+		if c.play > 0 {
+			wr = round1(float64(c.win) * 100.0 / float64(c.play))
+		}
+		if c.pickRate > 0 {
+			pr = c.pickRate
+			if pr <= 1.0 {
+				pr *= 100.0
+			}
+			pr = round1(pr)
+		}
+		out = append(out, tacticsSummonerSpell{
+			SpellIds: c.ids,
+			WinRate:  wr,
+			PickRate: pr,
+			Games:    c.play,
+		})
+	}
+	return out
+}
+
+// mapTacticsPlayStyleLabel 将 OP.GG 推荐打法枚举映射为纯中文标签，其他值一律留空。
+func mapTacticsPlayStyleLabel(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "aggressive":
+		return "宜主动换血"
+	case "defensive":
+		return "宜稳健发育"
+	case "roam", "roaming":
+		return "宜推线游走"
+	default:
+		return ""
+	}
+}
+
+// buildTacticsCombatTips 基于线权/单杀归属、敌方英雄机制标签与发力期曲线确定性合成 2~3 条纯中文对线博弈短签。
+// 严禁透传任何上游英文文本或添加统计口径说明。
+func buildTacticsCombatTips(laneAdv, soloAdv string, winRate float64, enemyChampionID int64, gameLengths []tacticsGameLengthPoint) []string {
+	tips := make([]string, 0, 3)
+	addTip := func(tip string) {
+		if tip == "" || len(tips) >= 3 {
+			return
+		}
+		for _, existing := range tips {
+			if existing == tip {
+				return
+			}
+		}
+		tips = append(tips, tip)
+	}
+
+	// 1. 线权与单杀态势
+	switch {
+	case laneAdv == "self" && soloAdv == "self":
+		addTip("前期线权占优，主动换血压刀")
+	case laneAdv == "self" && soloAdv == "enemy":
+		addTip("推线换血占优，警惕敌方单杀")
+	case laneAdv == "self":
+		addTip("前期具备线权，推线抢先支援")
+	case laneAdv == "enemy" && soloAdv == "enemy":
+		addTip("对线弱势偏难，稳健补刀防单杀")
+	case laneAdv == "enemy":
+		addTip("前期让线控兵，稳健发育防越塔")
+	case soloAdv == "self":
+		addTip("抓敌方技能空档，积极寻找单杀")
+	case soloAdv == "enemy":
+		addTip("敌方爆发单杀高，留好保命技能")
+	}
+
+	// 2. 敌方英雄核心机制应对
+	if enemyChampionID > 0 {
+		prof, ok := championCombatProfileFor(enemyChampionID)
+		if ok {
+			switch {
+			case prof.HighHeal:
+				addTip("敌方回复较强，避开长换血早出重伤")
+			case prof.Engage && prof.HardCC:
+				addTip("留位移技能防敌方先手硬控留人")
+			case prof.Dive:
+				addTip("敌方突进爆发强，留反手控制拉扯")
+			case prof.Poke:
+				addTip("走位躲远程消耗，抓技能空档反打")
+			case prof.HardCC:
+				addTip("注意规避敌方关键控制后再换血")
+			case prof.Tank:
+				addTip("前期难击杀前排，控线发育等团战")
+			}
+		}
+	}
+
+	// 3. 发力期前后走势
+	if len(gameLengths) >= 2 {
+		earlyWR := gameLengths[0].WinRate
+		lateWR := gameLengths[len(gameLengths)-1].WinRate
+		if lateWR-earlyWR >= 2.5 {
+			addTip("中后期发力更强，稳住对线发育期")
+		} else if earlyWR-lateWR >= 2.5 {
+			addTip("前期强势窗口明显，尽早滚雪球扩大优势")
+		}
+	}
+	if len(tips) < 2 {
+		if winRate >= 52.0 {
+			addTip("对位胜率占优，控好兵线扩大领先")
+		} else if winRate > 0 && winRate <= 48.0 {
+			addTip("对位偏弱势，多配合打野联动破局")
+		} else {
+			addTip("对位势均力敌，控好兵线抓失误换血")
+		}
+	}
+	if len(tips) < 2 {
+		addTip("留意敌方关键技能冷却窗口换血")
+	}
+	return tips
+}
+
+// buildTacticsSynergyAndThreat 构造「联动协同与防抓重点」双栏数据：
+// - AllyPartner：按中野/上野/下辅优先选定核心搭档，最多触发 1 次已带 30m 缓存的 MCP synergies 查询；
+// - EnemyThreat：优先识别敌方打野，次选强游走/强开团威胁最高者，生成纯中文威胁与防抓标签。
+// 任一侧暂未识别则留空，两侧均未识别返回 nil 以自动隐藏整卡。
+func (a *app) buildTacticsSynergyAndThreat(
+	ctx context.Context,
+	championID, enemyChampionID int64,
+	position string,
+	effectiveAllyIDs, effectiveEnemyIDs []int64,
+) *tacticsSynergyAndThreat {
+	provider := a.championDataProvider()
+	mcpClient := a.opggMCPClientFor()
+	myPos := normalizeCanonicalLane(position)
+	if myPos == "" && championID > 0 {
+		myPos = championPrimaryLane(championID)
+	}
+
+	allyPartner := buildTacticsAllyPartner(ctx, provider, mcpClient, championID, myPos, effectiveAllyIDs)
+	enemyThreat := buildTacticsEnemyThreat(provider, enemyChampionID, myPos, effectiveEnemyIDs)
+	if allyPartner == nil && enemyThreat == nil {
+		return nil
+	}
+	return &tacticsSynergyAndThreat{
+		AllyPartner: allyPartner,
+		EnemyThreat: enemyThreat,
+	}
+}
+
+func buildTacticsAllyPartner(
+	ctx context.Context,
+	provider *championProvider,
+	mcpClient *opggMCPClient,
+	championID int64,
+	myPos string,
+	effectiveAllyIDs []int64,
+) *tacticsAllyPartner {
+	if championID <= 0 || myPos == "" {
+		return nil
+	}
+	otherAllies := make([]int64, 0, len(effectiveAllyIDs))
+	for _, id := range dedupePositiveIDs(effectiveAllyIDs) {
+		if id > 0 && id != championID {
+			otherAllies = append(otherAllies, id)
+		}
+	}
+	if len(otherAllies) == 0 {
+		return nil
+	}
+
+	// 利用五分路联合推断为已见我方队友确定分路，确保上/中单优先配打野、下辅互配、打野配中/上/辅。
+	allyLanes := inferTeamMemberLanes(effectiveAllyIDs, championID, myPos)
+	partnerOrder := map[string][]string{
+		"top":     {"jungle", "mid", "support", "adc"},
+		"mid":     {"jungle", "support", "top", "adc"},
+		"adc":     {"support", "jungle", "mid", "top"},
+		"support": {"adc", "jungle", "mid", "top"},
+		"jungle":  {"mid", "top", "support", "adc"},
+	}[myPos]
+	laneRank := make(map[string]int, len(partnerOrder))
+	for i, lane := range partnerOrder {
+		laneRank[lane] = i + 1
+	}
+
+	type partnerCand struct {
+		id       int64
+		lane     string
+		priority int
+	}
+	cands := make([]partnerCand, 0, len(otherAllies))
+	for _, id := range otherAllies {
+		lane := allyLanes[id]
+		if lane == "" || lane == myPos {
+			lane = championPrimaryLane(id)
+		}
+		if lane == "" || lane == myPos {
+			continue
+		}
+		prio := laneRank[lane]
+		if prio == 0 {
+			prio = 99
+		}
+		cands = append(cands, partnerCand{id: id, lane: lane, priority: prio})
+	}
+	if len(cands) == 0 {
+		return nil
+	}
+	sort.SliceStable(cands, func(i, j int) bool {
+		if cands[i].priority != cands[j].priority {
+			return cands[i].priority < cands[j].priority
+		}
+		return cands[i].id < cands[j].id
+	})
+
+	chosen := cands[0]
+	var winRate float64
+	var games int
+
+	// 最多执行 1 次已带 30m 内存缓存的 MCP synergies 查询；若我方是打野且多个队友候选均有缓存则选协同分最高者。
+	if mcpClient != nil {
+		synCtx, cancel := context.WithTimeout(ctx, 2000*time.Millisecond)
+		defer cancel()
+		rows, err := mcpClient.fetchChampionSynergies(synCtx, championID, myPos, chosen.lane)
+		if err == nil && len(rows) > 0 {
+			for _, row := range rows {
+				if row.SynergyChampionID == chosen.id && row.Play > 0 {
+					winRate = round1(resolveOPGGWinRatePct(row.Win, row.Play, row.WinRate))
+					games = row.Play
+					break
+				}
+			}
+		}
+	}
+
+	return &tacticsAllyPartner{
+		ChampionID:   chosen.id,
+		ChampionName: championDisplayName(provider, chosen.id),
+		Position:     chosen.lane,
+		WinRate:      winRate,
+		Games:        games,
+		ComboTags:    buildAllyComboTags(championID, chosen.id, myPos, chosen.lane),
+	}
+}
+
+func inferTeamMemberLanes(teamIDs []int64, anchorID int64, anchorLane string) map[int64]string {
+	ids := dedupePositiveIDs(teamIDs)
+	result := make(map[int64]string, len(ids))
+	if len(ids) == 0 {
+		return result
+	}
+	if len(ids) <= 5 {
+		slots := make([]laneInferenceSlot, 0, len(ids))
+		for idx, id := range ids {
+			explicit := -1
+			if id == anchorID && anchorLane != "" {
+				explicit = canonicalLaneIndex(anchorLane)
+			}
+			slots = append(slots, laneInferenceSlot{
+				index:        idx,
+				championID:   id,
+				locked:       true,
+				explicitLane: explicit,
+			})
+		}
+		assigned := solveEnemyLaneAssignments("InProgress", slots, nil)
+		for idx, lane := range assigned {
+			if idx >= 0 && idx < len(ids) && lane != "" {
+				result[ids[idx]] = lane
+			}
+		}
+		if anchorID > 0 && anchorLane != "" {
+			result[anchorID] = anchorLane
+		}
+	}
+	for _, id := range ids {
+		if result[id] == "" {
+			result[id] = championPrimaryLane(id)
+		}
+	}
 	return result
+}
+
+func buildAllyComboTags(selfID, partnerID int64, selfPos, partnerPos string) []string {
+	selfProf, _ := championCombatProfileFor(selfID)
+	partnerProf, _ := championCombatProfileFor(partnerID)
+	tags := make([]string, 0, 3)
+	add := func(t string) {
+		if t == "" || len(tags) >= 3 {
+			return
+		}
+		for _, ex := range tags {
+			if ex == t {
+				return
+			}
+		}
+		tags = append(tags, t)
+	}
+
+	switch {
+	case (partnerProf.Engage || partnerProf.HardCC) && !selfProf.Tank:
+		add("先手留人")
+		if selfProf.HardCC {
+			add("控制链衔接")
+		} else {
+			add("爆发跟伤害")
+		}
+	case (selfProf.Engage || selfProf.HardCC) && (partnerProf.Dive || !partnerProf.Tank):
+		add("主动先手开团")
+		add("联动跟伤害")
+	case partnerProf.HighHeal || partnerProf.AntiDive:
+		add("反手保护")
+		add("拉扯持续输出")
+	case selfProf.Poke && partnerProf.Poke:
+		add("双长手消耗")
+		add("压血控资源")
+	case selfProf.Dive && partnerProf.Dive:
+		add("双突进越塔")
+		add("中野强势联动")
+	}
+
+	if (selfProf.PhysicalPct >= 65 && partnerProf.MagicPct >= 65) || (selfProf.MagicPct >= 65 && partnerProf.PhysicalPct >= 65) {
+		add("物法混伤难针对")
+	} else if partnerProf.Tank && !selfProf.Tank {
+		add("前排承伤护航")
+	}
+	if len(tags) < 2 {
+		if (selfPos == "adc" && partnerPos == "support") || (selfPos == "support" && partnerPos == "adc") {
+			add("下路协同换血")
+		} else if selfPos == "jungle" || partnerPos == "jungle" {
+			add("控河道联动支援")
+		} else {
+			add("集火配合击杀")
+		}
+	}
+	return tags
+}
+
+// 敌方打野与游走核心威胁节奏分类表（纯静态先验，0 额外网络请求）。
+var (
+	earlyGankThreatChamps = map[int64]bool{
+		5: true, 19: true, 20: true, 59: true, 60: true, 64: true, 76: true,
+		80: true, 91: true, 106: true, 200: true, 203: true, 233: true, 234: true, 421: true,
+	}
+	stealthGankThreatChamps = map[int64]bool{
+		28: true, 29: true, 35: true, 107: true,
+	}
+	level6LockEngageThreatChamps = map[int64]bool{
+		3: true, 4: true, 9: true, 32: true, 33: true, 54: true, 56: true,
+		57: true, 62: true, 72: true, 98: true, 113: true, 120: true, 131: true,
+		141: true, 154: true, 163: true, 254: true,
+	}
+	farmingScalingJunglers = map[int64]bool{
+		11: true, 30: true, 63: true, 102: true, 104: true, 143: true, 245: true, 427: true, 876: true,
+	}
+)
+
+func buildTacticsEnemyThreat(
+	provider *championProvider,
+	enemyChampionID int64,
+	myPos string,
+	effectiveEnemyIDs []int64,
+) *tacticsEnemyThreat {
+	ids := dedupePositiveIDs(effectiveEnemyIDs)
+	if len(ids) == 0 {
+		return nil
+	}
+	enemyLanes := inferTeamMemberLanes(ids, enemyChampionID, myPos)
+
+	// 1. 优先识别敌方打野（分路推断为 jungle 或打野先验 >= 0.45）。
+	var threatID int64
+	var threatPos string
+	bestJungleProb := 0.0
+	for _, id := range ids {
+		lane := enemyLanes[id]
+		jgProb := championLanePriors[id][1]
+		if lane == "jungle" || jgProb >= 0.45 {
+			if lane == "jungle" {
+				jgProb += 1.0
+			}
+			if jgProb > bestJungleProb {
+				bestJungleProb = jgProb
+				threatID = id
+				threatPos = "jungle"
+			}
+		}
+	}
+
+	// 2. 若敌方打野尚未明朗，次选游走/强开团威胁最高的非本路敌方英雄（或全局强开团/强游走威胁者）。
+	if threatID == 0 {
+		bestScore := 0
+		for _, id := range ids {
+			if id == enemyChampionID && len(ids) > 1 {
+				continue
+			}
+			prof, ok := championCombatProfileFor(id)
+			if !ok {
+				continue
+			}
+			score := 0
+			if level6LockEngageThreatChamps[id] || earlyGankThreatChamps[id] || stealthGankThreatChamps[id] {
+				score += 4
+			}
+			if prof.Engage {
+				score += 3
+			}
+			if prof.Dive {
+				score += 2
+			}
+			if prof.HardCC {
+				score += 1
+			}
+			if id == enemyChampionID {
+				// 仅见 1 名对位英雄且非打野时，只有具备显著游走/强开团特征才展示威胁卡，避免把普通静发育英雄硬凑成防抓威胁。
+				if score < 5 {
+					continue
+				}
+			}
+			if score > bestScore && score >= 3 {
+				bestScore = score
+				threatID = id
+				threatPos = enemyLanes[id]
+				if threatPos == "" {
+					threatPos = championPrimaryLane(id)
+				}
+			}
+		}
+	}
+
+	if threatID == 0 {
+		return nil
+	}
+	threatTags, responseTips := classifyEnemyThreatTags(threatID, threatPos)
+	return &tacticsEnemyThreat{
+		ChampionID:   threatID,
+		ChampionName: championDisplayName(provider, threatID),
+		Position:     threatPos,
+		ThreatTags:   threatTags,
+		ResponseTips: responseTips,
+	}
+}
+
+func classifyEnemyThreatTags(championID int64, pos string) ([]string, []string) {
+	switch {
+	case stealthGankThreatChamps[championID]:
+		return []string{"隐身绕后", "抓单爆发"}, []string{"河道早插真眼", "残血慎独行过河"}
+	case earlyGankThreatChamps[championID]:
+		return []string{"前期早抓", "野区入侵"}, []string{"河道早做视野", "前期慎压过河"}
+	case level6LockEngageThreatChamps[championID]:
+		return []string{"6级强锁头", "远距开团"}, []string{"留闪现防大招", "团战保持分散"}
+	case farmingScalingJunglers[championID]:
+		return []string{"高效刷野", "中后期团战强"}, []string{"前期控河蟹入侵", "团战优先集火限制"}
+	}
+	prof, _ := championCombatProfileFor(championID)
+	switch {
+	case prof.Engage && prof.HardCC:
+		return []string{"强开留人", "游走支援"}, []string{"河道做好视野", "保留位移防先手"}
+	case prof.Dive:
+		return []string{"强突进切入", "边路抓单"}, []string{"留意消失信号", "留反手控与保命"}
+	case pos == "jungle":
+		return []string{"野区控节奏", "抓边联动"}, []string{"河道早做视野", "兵线过河控好退路"}
+	default:
+		return []string{"支援游走", "先手控制"}, []string{"留意地图动向", "团战保持安全站位"}
+	}
 }
 
 // ============================================================================

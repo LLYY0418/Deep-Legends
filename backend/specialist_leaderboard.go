@@ -35,6 +35,9 @@ const (
 	specialistIdlePrewarmInterval = 500 * time.Millisecond
 	specialistIdlePrewarmLimit    = 6
 	specialistIdlePrewarmRepeat   = 30 * time.Minute
+
+	// 选人未锁定悬停预取去抖时长：快速滑过多个英雄时取消前序定时器与在途悬停请求，只预取最后停稳的英雄。
+	specialistHoverPrefetchDebounce = 450 * time.Millisecond
 )
 
 type specialistLeaderboardEntry struct {
@@ -83,6 +86,14 @@ type specialistLeaderboardCache struct {
 	idleLastDoneAt            time.Time
 	idleDelay                 time.Duration
 	idleInterval              time.Duration
+
+	// 选人未锁定悬停预取互斥去抖与取消控制状态。
+	hoverMu     sync.Mutex
+	hoverTimer  *time.Timer
+	hoverCancel context.CancelFunc
+	hoverSeq    uint64
+	hoverTarget string
+	hoverDelay  time.Duration
 }
 
 type specialistLeaderboardLookup struct {
@@ -269,6 +280,21 @@ func (p *riotProvider) loadSpecialistLeaderboardRows(ctx context.Context, slug, 
 	if p.champions == nil {
 		return nil
 	}
+	// 主通道优先走 OP.GG MCP lol_list_champion_leaderboard（响应 <12KB、按英雄共享 30m 内存缓存），
+	// 并顺手写入 GameName#TagLine -> SummonerID 缓存供后续 locked=1 同对位预筛 0ms 命中；
+	// 失败、空榜或超时时无缝回退原有网页抓取通道。
+	if championID := championIDByOPGGSlug(p.champions, slug); championID > 0 {
+		mcpClient := opggMCPClientForProvider(p.champions)
+		if res, err := mcpClient.fetchChampionLeaderboard(ctx, championID); err == nil && len(res.Players) > 0 {
+			if len(res.SummonerIDs) > 0 {
+				p.storeCachedOPGGMCPSummoners(championID, res.SummonerIDs, p.nowTime())
+			}
+			return capSpecialistLeaderboardRows(res.Players)
+		}
+	}
+	if ctx.Err() != nil {
+		return nil
+	}
 	return p.champions.loadTopPlayersForPosition(ctx, slug, position)
 }
 
@@ -451,7 +477,18 @@ func (p *riotProvider) specialistLeaderboard(ctx context.Context, slug, position
 // deadline. It returns false when the board is fresh, already loading, or was
 // requested within the last minute.
 func (p *riotProvider) prefetchSpecialistLeaderboard(slug, position, source string) bool {
+	return p.prefetchSpecialistLeaderboardWithContext(context.Background(), slug, position, source)
+}
+
+// prefetchSpecialistLeaderboardWithContext 在给定父上下文下异步预热专家榜，便于未锁定悬停切英雄时立即取消在途请求。
+func (p *riotProvider) prefetchSpecialistLeaderboardWithContext(parentCtx context.Context, slug, position, source string) bool {
 	if p == nil || strings.TrimSpace(slug) == "" || canonicalSpecialistPosition(position) == "" {
+		return false
+	}
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	if parentCtx.Err() != nil {
 		return false
 	}
 	c := &p.specialistBoards
@@ -476,7 +513,7 @@ func (p *riotProvider) prefetchSpecialistLeaderboard(slug, position, source stri
 	c.mu.Unlock()
 	go func() {
 		defer recoverPanic("specialist_runes.prefetchLeaderboard")
-		ctx, cancel := context.WithTimeout(context.Background(), specialistLeaderboardPrefetchTimeout)
+		ctx, cancel := context.WithTimeout(parentCtx, specialistLeaderboardPrefetchTimeout)
 		defer cancel()
 		started := time.Now()
 		rows, lookup := p.specialistLeaderboard(ctx, slug, position, true)
@@ -486,9 +523,54 @@ func (p *riotProvider) prefetchSpecialistLeaderboard(slug, position, source stri
 	return true
 }
 
-// prefetchSpecialistForChampSelect warms the local player's assigned-lane
-// leaderboard as soon as champion select shows a hovered or picked champion,
-// so the later specialist request skips the OP.GG round trip.
+// cancelSpecialistHoverPrefetch 停止未锁定悬停去抖定时器并取消上一个未锁定在途预取上下文。
+func (p *riotProvider) cancelSpecialistHoverPrefetch() {
+	if p == nil {
+		return
+	}
+	c := &p.specialistBoards
+	c.hoverMu.Lock()
+	c.hoverSeq++
+	c.hoverTarget = ""
+	if c.hoverTimer != nil {
+		c.hoverTimer.Stop()
+		c.hoverTimer = nil
+	}
+	cancel := c.hoverCancel
+	c.hoverCancel = nil
+	c.hoverMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+// isLocalChampSelectPickLocked 判断本地玩家当前选人是否已正式锁定（而非仅预选/悬停）：
+// 1. session.Actions 中本地 cellId 的 pick 动作 completed==true 且 championId>0；
+// 2. 或 timer.phase=="FINALIZATION" 且本地玩家已有 ChampionID>0。
+func isLocalChampSelectPickLocked(session lcuChampSelectSession) bool {
+	if session.LocalPlayerCellID == nil {
+		return false
+	}
+	localCell := *session.LocalPlayerCellID
+	for _, group := range session.Actions {
+		for _, action := range group {
+			if action.ActorCellID == localCell && strings.EqualFold(action.Type, "pick") && action.Completed && action.ChampionID > 0 {
+				return true
+			}
+		}
+	}
+	if strings.EqualFold(strings.TrimSpace(session.Timer.Phase), "FINALIZATION") {
+		for _, player := range session.MyTeam {
+			if player.CellID != nil && *player.CellID == localCell && player.ChampionID > 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// prefetchSpecialistForChampSelect 根据选人锁定态决定预取策略：
+// 已锁定时立即后台预取；未锁定（悬停/预选）时走 450ms 单飞互斥去抖并在切英雄时取消前序定时器与在途请求，杜绝连接池风暴。
 func (a *app) prefetchSpecialistForChampSelect(session lcuChampSelectSession) {
 	if a == nil || a.riot == nil || a.riot.champions == nil || session.LocalPlayerCellID == nil || !riotKeyConfigured() {
 		return
@@ -502,15 +584,92 @@ func (a *app) prefetchSpecialistForChampSelect(session lcuChampSelectSession) {
 	if position == "" {
 		return
 	}
-	a.goSafe("specialist.leaderboard-prefetch", func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		metadata, err := a.riot.champions.championMetadataByID(ctx, int(championID))
-		if err != nil || strings.TrimSpace(metadata.Slug) == "" {
+	if isLocalChampSelectPickLocked(session) {
+		a.riot.cancelSpecialistHoverPrefetch()
+		a.goSafe("specialist.leaderboard-prefetch", func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			metadata, err := a.riot.champions.championMetadataByID(ctx, int(championID))
+			if err != nil || strings.TrimSpace(metadata.Slug) == "" {
+				return
+			}
+			a.riot.prefetchSpecialistLeaderboard(metadata.Slug, position, "champ-select")
+		})
+		return
+	}
+
+	// 未锁定仅悬停/预选：使用单个互斥可取消定时器（450ms 去抖），换英雄立即停旧定时器并取消前序悬停在途预取。
+	c := &a.riot.specialistBoards
+	targetKey := specialistRuneKey(championID, position)
+	var prevCancel context.CancelFunc
+	c.hoverMu.Lock()
+	if c.hoverTarget == targetKey && (c.hoverTimer != nil || c.hoverCancel != nil) {
+		c.hoverMu.Unlock()
+		return
+	}
+	if c.hoverTimer != nil {
+		c.hoverTimer.Stop()
+		c.hoverTimer = nil
+	}
+	prevCancel = c.hoverCancel
+	c.hoverCancel = nil
+	c.hoverSeq++
+	seq := c.hoverSeq
+	c.hoverTarget = targetKey
+	delay := c.hoverDelay
+	if delay <= 0 {
+		delay = specialistHoverPrefetchDebounce
+	}
+	var timer *time.Timer
+	timer = time.AfterFunc(delay, func() {
+		defer recoverPanic("specialist_leaderboard.hoverPrefetchTimer")
+		if a.riot == nil || a.riot.specialistClosed.Load() {
 			return
 		}
-		a.riot.prefetchSpecialistLeaderboard(metadata.Slug, position, "champ-select")
+		c.hoverMu.Lock()
+		if c.hoverSeq != seq || c.hoverTimer != timer {
+			c.hoverMu.Unlock()
+			return
+		}
+		c.hoverTimer = nil
+		hoverCtx, hoverCancel := context.WithTimeout(context.Background(), specialistLeaderboardPrefetchTimeout)
+		c.hoverCancel = hoverCancel
+		c.hoverMu.Unlock()
+
+		a.goSafe("specialist.leaderboard-hover-prefetch", func() {
+			defer func() {
+				hoverCancel()
+				c.hoverMu.Lock()
+				if c.hoverSeq == seq {
+					c.hoverCancel = nil
+				}
+				c.hoverMu.Unlock()
+			}()
+			metaCtx, metaCancel := context.WithTimeout(hoverCtx, 3*time.Second)
+			metadata, err := a.riot.champions.championMetadataByID(metaCtx, int(championID))
+			metaCancel()
+			if err != nil || strings.TrimSpace(metadata.Slug) == "" || hoverCtx.Err() != nil {
+				return
+			}
+			started := time.Now()
+			rows, lookup := a.riot.specialistLeaderboard(hoverCtx, metadata.Slug, position, true)
+			a.riot.recordSpecialistDiagnostic(map[string]any{
+				"event":       "specialist_leaderboard_prefetch",
+				"source":      "champ-select-hover",
+				"champion":    strings.ToLower(strings.TrimSpace(metadata.Slug)),
+				"position":    canonicalSpecialistPosition(position),
+				"players":     len(rows),
+				"cache_hit":   lookup.CacheHit,
+				"joined":      lookup.Joined,
+				"duration_ms": time.Since(started).Milliseconds(),
+			})
+		})
 	})
+	c.hoverTimer = timer
+	c.hoverMu.Unlock()
+	if prevCancel != nil {
+		prevCancel()
+	}
 }
 
 // hasSpecialistLeaderboardCached24h 检查该 (slug, position) 专家榜是否已命中内存或 24 小时磁盘缓存，
@@ -539,11 +698,12 @@ func (p *riotProvider) hasSpecialistLeaderboardCached24h(slug, position string) 
 	return false
 }
 
-// stopSpecialistIdlePrewarm 停止并清理闲置预热定时器和在途上下文，供程序/测试退出时调用。
+// stopSpecialistIdlePrewarm 停止并清理闲置预热与未锁定悬停去抖定时器和在途上下文，供程序/测试退出时调用。
 func (p *riotProvider) stopSpecialistIdlePrewarm() {
 	if p == nil {
 		return
 	}
+	p.cancelSpecialistHoverPrefetch()
 	c := &p.specialistBoards
 	c.idleMu.Lock()
 	if c.idleTimer != nil {
