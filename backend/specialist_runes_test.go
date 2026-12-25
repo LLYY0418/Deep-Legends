@@ -853,6 +853,19 @@ func TestSpecialistRunesCacheAvoidsUpstreamRequests(t *testing.T) {
 	provider := specialistTestProvider(gameplayRoundTripFunc(func(request *http.Request) (*http.Response, error) {
 		requests.Add(1)
 		switch {
+		case request.URL.Host == opggMCPHost:
+			// R339 起主通道走 OP.GG MCP 榜单，1 次 MCP + 3 次 Riot 共 4 次请求。
+			mcpPayload, _ := json.Marshal(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      1,
+				"result": map[string]any{
+					"content": []map[string]any{{
+						"type": "text",
+						"text": `{"data":[{"rank":1,"summoner":{"summoner_id":"sid-expert","game_name":"Expert","tagline":"KR1"},"most_champion_stat":{"play":200,"win":120,"lose":80}}]}`,
+					}},
+				},
+			})
+			return specialistTestResponse(request, http.StatusOK, string(mcpPayload))
 		case request.URL.Host == opggPageHost:
 			return specialistTestResponse(request, http.StatusOK, specialistLeaderboardBody(player))
 		case strings.Contains(request.URL.Path, "/accounts/by-riot-id/"):
@@ -886,6 +899,10 @@ func TestSpecialistRunesConfirmedEmptyResultsAreCached(t *testing.T) {
 	t.Setenv("RIOT_API_KEY", "RGAPI-test")
 	var requests atomic.Int64
 	provider := specialistTestProvider(gameplayRoundTripFunc(func(request *http.Request) (*http.Response, error) {
+		if request.URL.Host == opggMCPHost {
+			// 模拟 MCP 榜单不可用并回退 HTML，验证确认空结果后二次调用不再重拉 HTML 榜单。
+			return specialistTestResponse(request, http.StatusNotFound, `{}`)
+		}
 		requests.Add(1)
 		return specialistTestResponse(request, http.StatusOK, specialistLeaderboardBody())
 	}))
@@ -910,6 +927,19 @@ func TestSpecialistRunesConcurrentCallsShareOneFlight(t *testing.T) {
 	provider := specialistTestProvider(gameplayRoundTripFunc(func(request *http.Request) (*http.Response, error) {
 		requests.Add(1)
 		switch {
+		case request.URL.Host == opggMCPHost:
+			// R339 起主通道走 OP.GG MCP 榜单，1 次 MCP + 3 次 Riot 共 4 次请求。
+			mcpPayload, _ := json.Marshal(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      1,
+				"result": map[string]any{
+					"content": []map[string]any{{
+						"type": "text",
+						"text": `{"data":[{"rank":1,"summoner":{"summoner_id":"sid-expert","game_name":"Expert","tagline":"KR1"},"most_champion_stat":{"play":200,"win":120,"lose":80}}]}`,
+					}},
+				},
+			})
+			return specialistTestResponse(request, http.StatusOK, string(mcpPayload))
 		case request.URL.Host == opggPageHost:
 			return specialistTestResponse(request, http.StatusOK, specialistLeaderboardBody(player))
 		case strings.Contains(request.URL.Path, "/accounts/by-riot-id/"):

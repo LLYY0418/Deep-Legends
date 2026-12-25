@@ -4191,62 +4191,25 @@ func parseOPGGMatchSummaries(data []byte, profileID string, startOrdinal int) ([
 	return summaries, cursor, ordinal, nil
 }
 
-// specialistOPGGMCPChampionKey 将英雄元数据 Key/Slug 转换为 OP.GG MCP 要求的 UPPER_SNAKE_CASE 标识（如 Viktor -> VIKTOR, LeeSin -> LEE_SIN）。
+// specialistOPGGMCPChampionKey 统一复用 opgg_mcp.go 的 173 英雄校准映射表将英雄 ID 转换为 OP.GG MCP 枚举名，
+// 消除双表漂移；若为未来新英雄则回退读取 championMeta 并走同一套规范转换。
 func (p *riotProvider) specialistOPGGMCPChampionKey(championID int64) string {
-	var raw string
+	if name := championIDToOPGGMCPName(championID); name != "" {
+		return name
+	}
 	if p != nil && p.champions != nil && championID > 0 {
 		p.champions.mu.Lock()
 		meta := p.champions.championMeta[int(championID)]
 		p.champions.mu.Unlock()
-		raw = strings.TrimSpace(meta.Key)
+		raw := strings.TrimSpace(meta.Key)
 		if raw == "" {
 			raw = strings.TrimSpace(meta.Slug)
 		}
-	}
-	if raw == "" {
-		return ""
-	}
-	switch strings.ToLower(raw) {
-	case "fiddlesticks":
-		return "FIDDLESTICKS"
-	case "wukong", "monkeyking":
-		return "MONKEY_KING"
-	}
-	runes := []rune(raw)
-	var b strings.Builder
-	b.Grow(len(runes) + 4)
-	for i, r := range runes {
-		if r == '-' || r == ' ' || r == '\'' || r == '.' {
-			if b.Len() > 0 && b.String()[b.Len()-1] != '_' {
-				b.WriteByte('_')
-			}
-			continue
-		}
-		if r == '_' {
-			if b.Len() > 0 && b.String()[b.Len()-1] != '_' {
-				b.WriteByte('_')
-			}
-			continue
-		}
-		isUpper := r >= 'A' && r <= 'Z'
-		if isUpper && i > 0 {
-			prev := runes[i-1]
-			prevLowerOrDigit := (prev >= 'a' && prev <= 'z') || (prev >= '0' && prev <= '9')
-			nextLower := i+1 < len(runes) && runes[i+1] >= 'a' && runes[i+1] <= 'z'
-			prevUpper := prev >= 'A' && prev <= 'Z'
-			if prevLowerOrDigit || (prevUpper && nextLower) {
-				if b.Len() > 0 && b.String()[b.Len()-1] != '_' {
-					b.WriteByte('_')
-				}
-			}
-		}
-		if r >= 'a' && r <= 'z' {
-			b.WriteRune(r - 'a' + 'A')
-		} else {
-			b.WriteRune(r)
+		if raw != "" {
+			return dataDragonKeyToOPGGMCPName(raw)
 		}
 	}
-	return strings.Trim(b.String(), "_")
+	return ""
 }
 
 // splitCompactDSLArgs 切分 OP.GG MCP 紧凑类构造语法中括号内的顶层逗号分隔参数，
