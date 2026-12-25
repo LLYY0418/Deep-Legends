@@ -273,18 +273,19 @@ func TestSpecialistRunesBoundsDetailConcurrencyAndPreservesMatchOrder(t *testing
 			time.Sleep(time.Duration(7-matchNumber) * 4 * time.Millisecond)
 			active.Add(-1)
 			body := specialistMatchBody(matchID, "expert-puuid", 64, "complete", true)
-			body = strings.Replace(body, `"gameCreation":1720000000000`, fmt.Sprintf(`"gameCreation":%d`, 1_720_000_000_000+int64(matchNumber)), 1)
+			// 贴近真实 Riot /ids 返回的时间倒序（KR_1 最新，KR_6 最旧）。
+			body = strings.Replace(body, `"gameCreation":1720000000000`, fmt.Sprintf(`"gameCreation":%d`, 1_720_000_000_010-int64(matchNumber)), 1)
 			return specialistTestResponse(request, http.StatusOK, body)
 		default:
 			return specialistTestResponse(request, http.StatusNotFound, `{}`)
 		}
 	}))
-	// R336 P3：分批并行读取（每批不超过 specialistMatchConcurrency=3），并严格保持对局顺序。
+	// R336 P3 / R338：分批并行读取（每批不超过 specialistMatchConcurrency=3），并按时间倒序稳定输出。
 	runes, outcome := provider.specialistRunes(context.Background(), 64, "leesin", "李青", "mid")
 	if outcome != specialistOutcomeSuccess || maximum.Load() < 1 || maximum.Load() > specialistMatchConcurrency {
 		t.Fatalf("outcome=%q detail concurrency=%d, want 1..%d", outcome, maximum.Load(), specialistMatchConcurrency)
 	}
-	if len(runes) != 3 || runes[0].PlayedAt != 1_720_000_000_001 || runes[1].PlayedAt != 1_720_000_000_002 || runes[2].PlayedAt != 1_720_000_000_003 {
+	if len(runes) != 3 || runes[0].PlayedAt != 1_720_000_000_009 || runes[1].PlayedAt != 1_720_000_000_008 || runes[2].PlayedAt != 1_720_000_000_007 {
 		t.Fatalf("detail completion order leaked into recommendations: %#v", runes)
 	}
 }
@@ -1063,8 +1064,9 @@ func TestSpecialistRunesTimeoutNegativeCacheAvoidsSecondUpstreamAttempt(t *testi
 		requests.Add(1)
 		return specialistTestResponse(request, http.StatusOK, `{}`)
 	}))
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
+	// 使用真实已过期 DeadlineExceeded 测试超时负缓存（R338 起 context.Canceled 绝不写负缓存也不判超时）。
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
 	if runes, outcome := provider.specialistRunes(ctx, 64, "leesin", "李青", "mid"); len(runes) != 0 || outcome != specialistOutcomeTimeout {
 		t.Fatalf("first timeout result = %#v, outcome=%q", runes, outcome)
 	}

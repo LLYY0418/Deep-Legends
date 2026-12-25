@@ -179,27 +179,24 @@ func TestR336SpecialistSinceLongPollIncrementalAndCompletePrefix(t *testing.T) {
 	}
 	target.mu.Unlock()
 
-	// 3. 放行第 3 局（404 明确失败）先于第 2 局：验证连续前缀规则，第 3 局不能越过第 2 局提前发布。
+	// 3. R338 乱序即发：放行第 3 局（404 明确失败）先于第 2 局，任意完整行应立即发布（rev=2, rows=2），不再被第 2 局阻塞。
 	select {
 	case <-tl3Entered:
 	case <-time.After(3 * time.Second):
 		t.Fatal("timeline 3 did not start")
 	}
 	close(tl3Gate)
-	time.Sleep(40 * time.Millisecond)
 
-	target.mu.Lock()
-	revBeforeTL2 := target.players[0].revision
-	rowsBeforeTL2 := len(target.players[0].runes)
-	target.mu.Unlock()
-	if revBeforeTL2 != 1 || rowsBeforeTL2 != 1 {
-		t.Fatalf("row 3 must not publish before row 2 completes: rev=%d rows=%d", revBeforeTL2, rowsBeforeTL2)
-	}
+	r281WaitUntil(t, "row 3 publishes immediately without waiting for row 2", func() bool {
+		target.mu.Lock()
+		defer target.mu.Unlock()
+		return target.players[0].revision == 2 && len(target.players[0].runes) == 2
+	})
 
-	// 4. 发起下一轮 complete=1&since=1，放行第 2 局时间线后，第 2 和第 3 局一起发布，revision 跳至 3。
+	// 4. 发起下一轮 complete=1&since=2，放行第 2 局时间线后，第 2 局补齐发布，revision 跳至 3。
 	secondCh := make(chan apiResp, 1)
 	go func() {
-		secondCh <- doReq("championId=157&position=mid&progressive=1&complete=1&player=0&since=1")
+		secondCh <- doReq("championId=157&position=mid&progressive=1&complete=1&player=0&since=2")
 	}()
 	select {
 	case <-tl2Entered:
