@@ -1,11 +1,20 @@
 package main
 
 import (
+	"context"
 	"net/http"
 	"net/url"
 	"os"
 	"strings"
 	"sync"
+	"time"
+)
+
+const (
+	// R341 P1-2：启动后延后 3.5s 再启动首次后台外网探测与版本拉取，避免与 LOOT_READY 争抢 CPU 和网卡。
+	startupBackgroundProbeDelay   = 3500 * time.Millisecond
+	automaticNetworkProbeInterval = 30 * time.Minute
+	aramkitVersionsPollInterval   = 3 * time.Hour
 )
 
 type hostNetworkRoute struct {
@@ -162,4 +171,103 @@ func (t *providerNetworkTransport) CloseIdleConnections() {
 	if closer, ok := route.(interface{ CloseIdleConnections() }); ok {
 		closer.CloseIdleConnections()
 	}
+}
+
+// isBackgroundNetworkQuietPhase 判断游戏阶段是否处于选人或对局期；
+// 这些阶段禁止执行非必要的后台外网测速与版本轮询，确保对局零干扰。
+func isBackgroundNetworkQuietPhase(phase string) bool {
+	switch strings.TrimSpace(phase) {
+	case "ChampSelect", "GameStart", "InProgress", "Reconnect":
+		return true
+	default:
+		return false
+	}
+}
+
+// shouldSkipBackgroundExternalTask 读取 gameplayFlow 当前阶段，判断本轮后台外网任务是否应跳过。
+func (a *app) shouldSkipBackgroundExternalTask() bool {
+	if a == nil {
+		return false
+	}
+	a.gameplayFlow.mu.Lock()
+	phase := a.gameplayFlow.phase
+	a.gameplayFlow.mu.Unlock()
+	return isBackgroundNetworkQuietPhase(phase)
+}
+
+// runDelayedPeriodicTask 在 initialDelay 后触发首次执行，随后按 interval 周期调度；
+// 每次执行前检查 shouldSkip，若处于选人或对局期则跳过本轮，ctx 取消时安全退出。
+func runDelayedPeriodicTask(ctx context.Context, initialDelay, interval time.Duration, shouldSkip func() bool, run func(context.Context)) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if initialDelay > 0 {
+		timer := time.NewTimer(initialDelay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	if shouldSkip == nil || !shouldSkip() {
+		run(ctx)
+	}
+	if interval <= 0 {
+		return
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if shouldSkip == nil || !shouldSkip() {
+				run(ctx)
+			}
+		}
+	}
+}
+
+// runAramkitVersionsLoop 负责 aramkit.versions 的延迟首次拉取与 3 小时周期刷新，对局期自动静默跳过。
+func (a *app) runAramkitVersionsLoop(ctx context.Context, initialDelay, interval time.Duration) {
+	runDelayedPeriodicTask(ctx, initialDelay, interval, a.shouldSkipBackgroundExternalTask, func(runCtx context.Context) {
+		if a == nil || a.champions == nil {
+			return
+		}
+		reqCtx, cancel := context.WithTimeout(runCtx, 25*time.Second)
+		_, _ = a.champions.aramkitClient().current(reqCtx)
+		cancel()
+	})
+}
+
+// runAutomaticNetworkMeasurementsLoop 负责 automaticNetworkMeasurements 的延迟首次探测与 30 分钟周期复测，对局期自动静默跳过。
+func (a *app) runAutomaticNetworkMeasurementsLoop(ctx context.Context, initialDelay, interval time.Duration) {
+	runDelayedPeriodicTask(ctx, initialDelay, interval, a.shouldSkipBackgroundExternalTask, func(context.Context) {
+		if a == nil || a.champions == nil {
+			return
+		}
+		client := a.champions.httpClient()
+		if rt, ok := client.Transport.(*automaticNetworkTransport); ok {
+			for group := range networkProbeURLs {
+				rt.probeGroup(group)
+			}
+		}
+	})
+}
+
+// startDelayedBackgroundExternalTasks 在 LOOT_READY 输出后异步启动外网测速与 aramkit 版本拉取协程。
+func (a *app) startDelayedBackgroundExternalTasks(ctx context.Context) {
+	go func() {
+		defer recoverPanic("aramkit.versions")
+		a.runAramkitVersionsLoop(ctx, startupBackgroundProbeDelay, aramkitVersionsPollInterval)
+	}()
+	go func() {
+		defer recoverPanic("automaticNetworkMeasurements")
+		a.runAutomaticNetworkMeasurementsLoop(ctx, startupBackgroundProbeDelay, automaticNetworkProbeInterval)
+	}()
 }

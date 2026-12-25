@@ -191,11 +191,30 @@ function projectRoot() {
   return path.resolve(__dirname, "..");
 }
 
+function packagedBackendPath() {
+  return path.join(process.resourcesPath, "app.asar.unpacked", "backend", "loot-service.exe");
+}
+
+// R341 P1-3：在启动页创建后异步预热后端二进制 SHA-256 摘要，兼容仅导出 verifyBackend 的测试替身。
+function prewarmPackagedBackend() {
+  if (!app.isPackaged) return;
+  try {
+    const command = packagedBackendPath();
+    if (!fs.existsSync(command)) return;
+    const integrity = require("./backend-integrity.cjs");
+    if (typeof integrity.prewarmBackendHash === "function") {
+      void integrity.prewarmBackendHash(command);
+    }
+  } catch (_) {
+    // 预热失败静默降级，启动后端时仍由 verifyBackend 同步重算。
+  }
+}
+
 function backendSpec() {
   if (app.isPackaged) {
     // The expected digest is generated before packing and protected inside
     // app.asar; an adjacent mutable checksum is never a trust root.
-    const command = path.join(process.resourcesPath, "app.asar.unpacked", "backend", "loot-service.exe");
+    const command = packagedBackendPath();
     if (!fs.existsSync(command)) {
       const error = new Error("内置数据服务文件缺失或不完整，请重新下载完整客户端。");
       error.diagnostics = [`missing backend executable: ${command}`];
@@ -1184,6 +1203,7 @@ app.whenReady().then(() => {
   session.defaultSession.setPermissionRequestHandler((webContents, permission, callback) => callback(allowedPermission(webContents, permission)));
   createSplashWindow();
   startupMarks.splashCreated = Date.now();
+  prewarmPackagedBackend();
   // Normally the splash's did-finish-load starts the backend a few frames from
   // now. This is the fallback for a splash that fails to render at all.
   backendStartTimer = setTimeout(startBackendOnce, 400);

@@ -164,10 +164,13 @@ func (a *uninstallerApp) uninstall(deleteData bool) {
 	go func() { finished <- cmd.Wait() }()
 	ticker := time.NewTicker(200 * time.Millisecond)
 	defer ticker.Stop()
+	// R341 P1-5：保留 200ms 进度动画不变，仅每 4 个 tick（800ms）重扫目录减少句柄争用。
+	sampler := newUninstallSnapshotSampler(baseline)
 	for {
 		select {
 		case <-ticker.C:
-			update := model.update(snapshotDirectory(a.launch.Directory), time.Since(started))
+			current := sampler.sample(func() directorySnapshot { return snapshotDirectory(a.launch.Directory) })
+			update := model.update(current, time.Since(started))
 			w.dispatch(func() { a.emit("progress", update) })
 		case err := <-finished:
 			code := exitCode(cmd, err)

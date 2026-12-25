@@ -191,6 +191,7 @@ type app struct {
 	assetFailureUntil               map[string]time.Time
 	assetHostTimeouts               map[string]int
 	assetHostBackoffUntil           map[string]time.Time
+	cdragonFastFail                 communityDragonFastFailState
 	imageCosts                      imageProxyCosts
 	matchTierCache                  *championDataCache
 	mediaSlots                      chan struct{}
@@ -537,16 +538,6 @@ func main() {
 		_ = championProvider.setNetworkSettings(defaultChampionNetworkSettings())
 	}
 
-	go func() {
-		defer recoverPanic("aramkit.versions")
-		for {
-			ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
-			_, _ = championProvider.aramkitClient().current(ctx)
-			cancel()
-			time.Sleep(3 * time.Hour)
-		}
-	}()
-
 	a := &app{
 		token:                 token,
 		startedAt:             time.Now(),
@@ -648,24 +639,9 @@ func main() {
 		}
 	}
 	if rt, ok := championProvider.httpClient().Transport.(*automaticNetworkTransport); ok {
+		// 仅上报初始代理模式状态，不发外网；首次测速与周期复测统一延后至 LOOT_READY 后 3.5s 异步启动。
 		rt.emit(map[bool]string{true: "direct", false: "ok"}[rt.proxyURL == ""])
-		for group := range networkProbeURLs {
-			rt.probeGroup(group)
-		}
 	}
-	go func() {
-		defer recoverPanic("automaticNetworkMeasurements")
-		ticker := time.NewTicker(30 * time.Minute)
-		defer ticker.Stop()
-		for range ticker.C {
-			client := championProvider.httpClient()
-			if rt, ok := client.Transport.(*automaticNetworkTransport); ok {
-				for group := range networkProbeURLs {
-					rt.probeGroup(group)
-				}
-			}
-		}
-	}()
 	// Go 内置的 MIME 表里没有 .woff2，缺省会回落到按内容嗅探出的
 	// application/octet-stream。我们对所有响应都加了 X-Content-Type-Options: nosniff，
 	// 类型不对时浏览器有权拒绝加载字体，字标就会静默掉回退字体——而且这种问题
@@ -732,6 +708,8 @@ func main() {
 		a.updates.watchDetachedGame()
 	}
 	a.startApplicationBusiness(runtimeContext)
+	// R341 P1-2：在 LOOT_READY 输出后再延迟 3.5s 异步触发外网路由探测与 aramkit 版本刷新，对局期自动跳过。
+	a.startDelayedBackgroundExternalTasks(runtimeContext)
 	a.startPatchNotes(runtimeContext)
 	a.goSafe("client-autostart-startup", a.scanClientAutostart)
 	a.updates.Start()
@@ -1423,11 +1401,21 @@ func (a *app) serveCommunityDragonImage(w http.ResponseWriter, r *http.Request, 
 	// 候选在 loadCommunityDragonAsset 里已经各自归因过主机超时了。若这里也走
 	// loadAssetFromHost，聚合错误会把内层刚建立的主机退避立刻抹掉（R127 复审）。
 	data, err := a.loadAsset(r.Context(), "cdragon-resolved:"+assetPath, 0, communityImageResolveNegativeTTL, func(ctx context.Context) ([]byte, error) {
+		// R341 P1-4：处于 CDragon 60s 快速降级窗且存在 DataDragon 精确候选时，优先直接走 DataDragon 回退。
+		if a.cdragonFastFail.isDegraded() && communityDragonPathHasDataDragonFallback(assetPath) {
+			return nil, errCommunityImageCandidatesExhausted
+		}
 		for _, remotePath := range remotePaths {
 			if a.assetHostBlocked(communityDragonHost) {
 				break
 			}
-			loaded, loadErr := a.loadCommunityDragonAsset(ctx, remotePath)
+			wasCached := a.hasCachedCommunityDragonAsset(remotePath)
+			attemptCtx, cancel, _ := a.communityDragonAttemptContext(ctx)
+			loaded, loadErr := a.loadCommunityDragonAsset(attemptCtx, remotePath)
+			cancel()
+			if !wasCached {
+				a.recordCommunityDragonFastFailResult(loadErr)
+			}
 			if loadErr == nil && strings.HasPrefix(http.DetectContentType(loaded), "image/") {
 				if strings.HasPrefix(assetPath, "/fe/lol-loot/assets/loot_item_icons/") {
 					loaded = stripSolidPNGBackground(loaded)
@@ -2056,6 +2044,7 @@ func (a *app) clearAssetCache() {
 	a.assetFailureUntil = make(map[string]time.Time)
 	a.assetHostTimeouts = make(map[string]int)
 	a.assetHostBackoffUntil = make(map[string]time.Time)
+	a.cdragonFastFail.reset()
 	a.assetCacheMu.Unlock()
 }
 

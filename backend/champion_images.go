@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"sort"
@@ -20,6 +21,157 @@ const publicImageTimeout = 8 * time.Second
 // 占住前端图片队列的名额。远程小图标收紧到 3 秒；原画/加载图这类大文件仍保留
 // 原来的 8 秒预算，避免为了图标把皮肤原画一起改坏。
 const publicRemoteImageTimeout = 3 * time.Second
+
+// R341 P1-4：CommunityDragon 图标源连续超时/5xx/网络错误短熔断参数。
+// 连续达到阈值后进入 60s 快速降级窗：有 DataDragon 候选直接快切，其余路径将单次尝试超时收敛至 1.2s，
+// 一旦任意一次真实出网请求成功立即清零计数退出降级窗。
+const (
+	cdragonFastFailThreshold = 2
+	cdragonFastFailWindow    = 60 * time.Second
+	cdragonFastFailTimeout   = 1200 * time.Millisecond
+)
+
+type communityDragonFastFailState struct {
+	mu                  sync.Mutex
+	now                 func() time.Time
+	consecutiveFailures int
+	degradedUntil       time.Time
+}
+
+func (s *communityDragonFastFailState) currentTime() time.Time {
+	if s.now != nil {
+		return s.now()
+	}
+	return time.Now()
+}
+
+// reset 清空短熔断计数与降级窗口，供缓存清理或测试重置调用。
+func (s *communityDragonFastFailState) reset() {
+	s.mu.Lock()
+	s.consecutiveFailures = 0
+	s.degradedUntil = time.Time{}
+	s.mu.Unlock()
+}
+
+// isDegraded 返回当前是否处于 CommunityDragon 60s 快速降级窗口内。
+func (s *communityDragonFastFailState) isDegraded() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.degradedUntil.IsZero() {
+		return false
+	}
+	return s.currentTime().Before(s.degradedUntil)
+}
+
+// isCommunityDragonFastFailError 判定错误是否属于可触发短熔断的超时、5xx 或传输层网络故障。
+func isCommunityDragonFastFailError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, errCachedAssetFailure) || errors.Is(err, errCommunityImageCandidatesExhausted) {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	if status := championUpstreamHTTPStatus(err); status > 0 {
+		return status >= 500 && status <= 599
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+	return strings.Contains(err.Error(), "champion provider unavailable:")
+}
+
+// observe 根据一次真实出网的 CommunityDragon 请求结果更新连续错误状态；
+// 成功一次即清零计数退出降级窗，连续达到阈值则开启或续期 60s 快速降级窗。
+func (s *communityDragonFastFailState) observe(err error) (entered bool, failures int) {
+	now := s.currentTime()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err == nil {
+		s.consecutiveFailures = 0
+		s.degradedUntil = time.Time{}
+		return false, 0
+	}
+	if !isCommunityDragonFastFailError(err) {
+		return false, s.consecutiveFailures
+	}
+	s.consecutiveFailures++
+	failures = s.consecutiveFailures
+	if failures >= cdragonFastFailThreshold {
+		wasDegraded := !s.degradedUntil.IsZero() && now.Before(s.degradedUntil)
+		s.degradedUntil = now.Add(cdragonFastFailWindow)
+		return !wasDegraded, failures
+	}
+	return false, failures
+}
+
+// communityDragonPathHasDataDragonFallback 零网络开销地判断该 CDragon 路径是否具备 DataDragon 精确映射候选。
+func communityDragonPathHasDataDragonFallback(requestPath string) bool {
+	var relative string
+	for _, prefix := range []string{"/latest/plugins/rcp-be-lol-game-data/global/default/", "/latest/game/assets/", "/lol-game-data/assets/"} {
+		if value, ok := strings.CutPrefix(requestPath, prefix); ok {
+			relative = value
+			break
+		}
+	}
+	if relative == "" {
+		return false
+	}
+	championIcon := strings.HasPrefix(relative, "v1/champion-icons/") && strings.HasSuffix(relative, ".png")
+	profileIcon := strings.HasPrefix(relative, "v1/profile-icons/") && strings.HasSuffix(relative, ".jpg")
+	itemIcon := (strings.HasPrefix(relative, "items/") || strings.HasPrefix(relative, "v1/items/")) && strings.HasSuffix(relative, ".png")
+	return championIcon || profileIcon || itemIcon
+}
+
+// communityDragonAttemptContext 在快速降级窗口内将单次 CommunityDragon 尝试超时收敛到 1.2s，
+// 避免单个慢节点阻塞整屏图标并让后续候选源更快接管。
+func (a *app) communityDragonAttemptContext(ctx context.Context) (context.Context, context.CancelFunc, bool) {
+	if a == nil || !a.cdragonFastFail.isDegraded() {
+		return ctx, func() {}, false
+	}
+	attemptCtx, cancel := context.WithTimeout(ctx, cdragonFastFailTimeout)
+	return attemptCtx, cancel, true
+}
+
+// recordCommunityDragonFastFailResult 记录一次真实出网结果，并在首次进入降级窗口时落一条脱敏诊断日志。
+func (a *app) recordCommunityDragonFastFailResult(err error) {
+	if a == nil {
+		return
+	}
+	if entered, failures := a.cdragonFastFail.observe(err); entered {
+		a.recordDiagnostic(map[string]any{
+			"event":                "cdragon_fast_fail",
+			"host":                 communityDragonHost,
+			"consecutive_failures": failures,
+			"window_seconds":       int(cdragonFastFailWindow / time.Second),
+			"timeout_ms":           int(cdragonFastFailTimeout / time.Millisecond),
+		})
+	}
+}
+
+// hasCachedCommunityDragonAsset 只读检查指定 CDragon 路径是否已命中本地内存或磁盘缓存，
+// 供外层回退链路区分本地命中与真实出网，避免缓存命中误清零熔断计数。
+func (a *app) hasCachedCommunityDragonAsset(remotePath string) bool {
+	if a == nil {
+		return false
+	}
+	a.assetCacheMu.RLock()
+	_, inMemory := a.assetCache["cdragon:"+remotePath]
+	a.assetCacheMu.RUnlock()
+	if inMemory {
+		return true
+	}
+	if a.champions != nil && a.champions.communityImageCache != nil {
+		key := championCacheKey(communityDragonHost, remotePath, "", championImageAccept)
+		if _, ok := a.champions.communityImageCache.lookupReady(key); ok {
+			return true
+		}
+	}
+	return false
+}
 
 // largeRemoteArtworkMarkers 标记体积远大于图标的原画与加载图路径。
 var largeRemoteArtworkMarkers = []string{"splash", "centered", "loadscreen", "loading/", "/skin/big", "skinanimation"}
@@ -69,6 +221,19 @@ func (a *app) loadChampionRemoteAsset(ctx context.Context, p *championProvider, 
 	ctx = context.WithValue(ctx, assetCacheObservationKey{}, observation)
 	data, err := a.loadAssetFromHost(ctx, host, "champion-asset:"+source+":"+host+":"+path, championImageMax, 5*time.Second, func(ctx context.Context) ([]byte, error) {
 		observation.state = "miss"
+		if host == communityDragonHost {
+			// R341 P1-4：处于 60s 快速降级窗时，若路径已有 DataDragon 候选映射则直接快速回退，
+			// 否则将本次 CDragon 出网尝试收敛到 1.2s 超时以便快切下一候选源。
+			if a.cdragonFastFail.isDegraded() && communityDragonPathHasDataDragonFallback(path) {
+				observation.state = "cdragon-degraded"
+				return nil, errCachedAssetFailure
+			}
+			attemptCtx, cancel, _ := a.communityDragonAttemptContext(ctx)
+			defer cancel()
+			fetched, fetchErr := p.fetch(attemptCtx, host, path, nil, championImageMax, championImageAccept)
+			a.recordCommunityDragonFastFailResult(fetchErr)
+			return fetched, fetchErr
+		}
 		return p.fetch(ctx, host, path, nil, championImageMax, championImageAccept)
 	})
 	if err != nil && observation.state == "memory" {

@@ -77,8 +77,8 @@ func (launch uninstallLaunch) showUI(launchError error) int {
 		webviewhost.ReportStartupFailure("DeepLegendsUninstall", "卸载", err)
 		return 1
 	}
-	baseline := snapshotDirectory(launch.Directory)
-	cache := snapshotDirectory(cacheDirectory())
+	// R341 P1-5：并行统计安装目录与用户缓存目录体积，缩短冷磁盘场景下卸载弹窗等待时间。
+	baseline, cache := snapshotUninstallDirectories(launch.Directory, cacheDirectory(), snapshotDirectory)
 	app := &uninstallerApp{window: w, launch: launch, initialError: launchError}
 	if err := app.embed(html, initMessage{Path: launch.Directory, SizeBytes: baseline.Bytes, CacheBytes: cache.Bytes, Version: version}); err != nil {
 		destroyWindow.Call(w.hwnd)
