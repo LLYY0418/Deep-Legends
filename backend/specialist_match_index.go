@@ -15,11 +15,12 @@ const (
 	specialistMatchIndexTTL        = 30 * 24 * time.Hour
 )
 
-// specialistMatchIndexEntry 记录某场对局中指定选手的英雄与分路，
-// 用于下次扫描同一选手时跳过非目标英雄/分路的对局详情请求。
+// specialistMatchIndexEntry 记录某场对局中指定选手的英雄、分路与对位英雄，
+// 用于下次扫描同一选手时跳过非目标英雄/分路的对局详情请求，并支持本地反查同对位对局。
 type specialistMatchIndexEntry struct {
-	ChampionID int64  `json:"championId"`
-	Position   string `json:"position"`
+	ChampionID         int64  `json:"championId"`
+	Position           string `json:"position"`
+	OpponentChampionID int64  `json:"opponentChampionId,omitempty"`
 }
 
 func specialistMatchIndexKey(matchID, puuid string) string {
@@ -51,7 +52,7 @@ func (p *riotProvider) specialistMatchIndexCache() *championDataCache {
 	return cache
 }
 
-// lookupSpecialistMatchIndex 查询 (matchID, puuid) 对应的英雄和分路小索引。
+// lookupSpecialistMatchIndex 查询 (matchID, puuid) 对应的英雄、分路与对位英雄小索引。
 func (p *riotProvider) lookupSpecialistMatchIndex(matchID, puuid string) (specialistMatchIndexEntry, bool) {
 	matchID = strings.TrimSpace(matchID)
 	puuid = strings.TrimSpace(puuid)
@@ -71,11 +72,20 @@ func (p *riotProvider) lookupSpecialistMatchIndex(matchID, puuid string) (specia
 		return specialistMatchIndexEntry{}, false
 	}
 	entry.Position = canonicalSpecialistPosition(entry.Position)
+	if entry.OpponentChampionID < 0 {
+		entry.OpponentChampionID = 0
+	}
 	return entry, true
 }
 
-// storeSpecialistMatchIndex 将 (matchID, puuid) 的英雄与分路写入本地小索引（跟随 championDataCache 条数上限与清理）。
+// storeSpecialistMatchIndex 将 (matchID, puuid) 的英雄与分路写入本地小索引（保留已记录的对位英雄 ID）。
 func (p *riotProvider) storeSpecialistMatchIndex(matchID, puuid string, championID int64, position string) {
+	p.storeSpecialistMatchIndexWithOpponent(matchID, puuid, championID, position, 0)
+}
+
+// storeSpecialistMatchIndexWithOpponent 将 (matchID, puuid) 的英雄、分路与对位英雄 ID 写入本地小索引；
+// 当本次未提供有效 opponentChampionID 时，若已有同英雄同分路的正值对位记录则予以保留，避免覆盖补写结果。
+func (p *riotProvider) storeSpecialistMatchIndexWithOpponent(matchID, puuid string, championID int64, position string, opponentChampionID int64) {
 	matchID = strings.TrimSpace(matchID)
 	puuid = strings.TrimSpace(puuid)
 	if matchID == "" || puuid == "" || championID <= 0 {
@@ -85,9 +95,23 @@ func (p *riotProvider) storeSpecialistMatchIndex(matchID, puuid string, champion
 	if cache == nil {
 		return
 	}
+	canonicalPos := canonicalSpecialistPosition(position)
+	if opponentChampionID < 0 {
+		opponentChampionID = 0
+	}
+	if opponentChampionID == 0 {
+		// 兼容旧调用方只传英雄与分路的场景：若本地已有该局同英雄同分路的对位英雄，不回退为 0。
+		if existing, ok := p.lookupSpecialistMatchIndex(matchID, puuid); ok &&
+			existing.ChampionID == championID &&
+			existing.Position == canonicalPos &&
+			existing.OpponentChampionID > 0 {
+			opponentChampionID = existing.OpponentChampionID
+		}
+	}
 	data, err := json.Marshal(specialistMatchIndexEntry{
-		ChampionID: championID,
-		Position:   canonicalSpecialistPosition(position),
+		ChampionID:         championID,
+		Position:           canonicalPos,
+		OpponentChampionID: opponentChampionID,
 	})
 	if err != nil {
 		return
@@ -110,4 +134,38 @@ func (p *riotProvider) storeSpecialistMatchIndex(matchID, puuid string, champion
 	if cache.dir != "" {
 		_ = cache.writeDisk(envelope)
 	}
+}
+
+// findSpecialistIndexedSameMatchupMatches 从给定对局 ID 列表中反查本地小索引，
+// 返回指定选手使用目标英雄与分路、且对位目标敌方英雄的对局 ID 列表（保持原序并去重）。
+func (p *riotProvider) findSpecialistIndexedSameMatchupMatches(matchIDs []string, puuid string, championID int64, position string, enemyChampionID int64) []string {
+	puuid = strings.TrimSpace(puuid)
+	if p == nil || puuid == "" || championID <= 0 || enemyChampionID <= 0 || len(matchIDs) == 0 {
+		return nil
+	}
+	canonicalPos := canonicalSpecialistPosition(position)
+	seen := make(map[string]struct{}, len(matchIDs))
+	matched := make([]string, 0, 4)
+	for _, rawID := range matchIDs {
+		mid := strings.TrimSpace(rawID)
+		if mid == "" {
+			continue
+		}
+		if _, dup := seen[mid]; dup {
+			continue
+		}
+		seen[mid] = struct{}{}
+		entry, ok := p.lookupSpecialistMatchIndex(mid, puuid)
+		if !ok {
+			continue
+		}
+		if entry.ChampionID != championID || entry.OpponentChampionID != enemyChampionID {
+			continue
+		}
+		if canonicalPos != "" && entry.Position != canonicalPos {
+			continue
+		}
+		matched = append(matched, mid)
+	}
+	return matched
 }
