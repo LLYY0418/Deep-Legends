@@ -4649,6 +4649,8 @@ type gameplayLiveResponse struct {
 	BenchEnabled             bool                      `json:"benchEnabled"`
 	BenchChampionIDs         []int64                   `json:"benchChampionIds"`
 	SubsetChampionIDs        []int64                   `json:"subsetChampionIds"`
+	MyTeamBans               []int64                   `json:"myTeamBans,omitempty"`
+	TheirTeamBans            []int64                   `json:"theirTeamBans,omitempty"`
 	Timer                    *champSelectTimer         `json:"timer,omitempty"`
 	ArenaGroupingRetryable   bool                      `json:"arenaGroupingRetryable,omitempty"`
 	ArenaGroupingUnavailable bool                      `json:"arenaGroupingUnavailable,omitempty"`
@@ -5025,18 +5027,10 @@ const (
 const gameplayTeamPortraitThresholdRatio = 1.0
 
 // gameplayRosterMatchupPhases 是允许消费「对面 5 人」的阶段白名单。
-//
-// Anti-scope 第 4 条：不在 ChampSelect 阶段展示「对面 5 人」相关的克制/协同，
-// 除非 R116-探测同时证实 their_team_length > 0 且
-// their_team_nonzero_counts.championId > 0。
-// R153 两局真机样本的 their_team_length 均为 5，但 championId 非零计数均为 0；
-// 选人阶段仍看不到对方英雄，白名单里没有 ChampSelect。
-//
-// 只有两个条件都由真机证实后，才可评估把 ChampSelect 加入白名单；前端
-// enemyChampionIds 的下发阶段也要同步核对（见 gameplay.js 的
-// ensureLiveRecommendations）。InProgress/Reconnect 的 10 人来自
+// R337 起放开 ChampSelect 与 GameStart，仅消费已锁定（championId > 0）的敌方英雄；
+// 盲选/大乱斗等敌方全 0 场景下自然为空，不猜测。InProgress/Reconnect 的 10 人来自
 // session.GameData.TeamOne/TeamTwo，是既有能力。
-var gameplayRosterMatchupPhases = []string{"InProgress", "Reconnect"}
+var gameplayRosterMatchupPhases = []string{"ChampSelect", "GameStart", "InProgress", "Reconnect"}
 
 // gameplayRosterChampionIDs 解析前端传来的逗号分隔英雄 ID 串。
 // 严格策略：任何一段不是 1..10000 的整数、或段数超过 gameplayRosterSideLimit，
@@ -7272,6 +7266,7 @@ type gameplayLivePlayer struct {
 	ChampionLocked      bool   `json:"championLocked"`
 	ChampionName        string `json:"championName,omitempty"`
 	Position            string `json:"position,omitempty"`
+	InferredPosition    string `json:"inferredPosition,omitempty"`
 	positionSource      string
 	Spell1ID            int64                  `json:"spell1Id,omitempty"`
 	Spell2ID            int64                  `json:"spell2Id,omitempty"`
@@ -7748,10 +7743,11 @@ func (a *app) loadGameplayLive(ctx context.Context, client *LCUClient, current S
 		}
 		if champSelectErr == nil {
 			response.champSelectObservedAt = time.Now()
-			// 同步选人阶段的备选席、可选子集与计时器，供前端对局页兜底消费。
+			// 同步选人阶段的备选席、可选子集、Ban 位与计时器，供前端对局页兜底消费。
 			response.BenchEnabled = champSelect.BenchEnabled
 			response.BenchChampionIDs = champSelectBenchIDs(champSelect)
 			response.SubsetChampionIDs = a.readChampSelectSubsetIDs(ctx, client, champSelect)
+			response.MyTeamBans, response.TheirTeamBans = extractChampSelectBans(champSelect)
 			response.Timer = champSelectTimerFromLCU(champSelect.Timer)
 			a.recordChampSelectAutofillShape(champSelect.GameID, champSelect)
 			localPlayerCellID = champSelect.LocalPlayerCellID
@@ -7948,7 +7944,11 @@ func (a *app) loadGameplayLive(ctx context.Context, client *LCUClient, current S
 		summoner := summonerFromGameplayReference(ref)
 		hidden, unresolved := livePlayerIdentityFlags(raw.player.NameVisibilityType, summoner.GameName, summoner.DisplayName)
 		self := gameplayLivePlayerIsCurrent(ref, current.PUUID, raw.player.CellID, localPlayerCellID)
-		progress.Players[index] = gameplayLivePlayer{CellID: raw.player.CellID, gameplayPlayer: gameplayPlayer{Taggable: !ref.TagBlocked && (ref.GameName != "" || ref.DisplayName != ""), PlayerRef: a.registerGameplayReferenceDetails(ref, tagSource), DisplayName: gameplayDisplayName(summoner), GameName: summoner.GameName, TagLine: summoner.TagLine, ProfileIconID: summoner.ProfileIconID, Hidden: hidden, IsCurrent: self, Region: ref.Region}, TeamID: raw.team, IsAlly: self || arenaMode && phase == "ChampSelect", IdentityUnresolved: unresolved, ChampionID: raw.player.ChampionID, Bravery: arenaMode && phase == "ChampSelect" && (self || raw.team == 100) && (raw.player.ChampionID == -3 || raw.player.ChampionPickIntent == -3 || raw.player.Bravery), ChampionPickPending: raw.player.ChampionPickPending, ChampionPickIntent: positiveChampionPickIntent(raw.player.ChampionPickIntent), ChampionLocked: raw.player.ChampionLocked, ChampionName: championName(names, raw.player.ChampionID), Position: normalizeGameflowPosition(raw.player.SelectedPosition, raw.player.SelectedRole), HistoryState: "pending"}
+		progressLocked := raw.player.ChampionLocked || (phase != "ChampSelect" && raw.player.ChampionID > 0)
+		progress.Players[index] = gameplayLivePlayer{CellID: raw.player.CellID, gameplayPlayer: gameplayPlayer{Taggable: !ref.TagBlocked && (ref.GameName != "" || ref.DisplayName != ""), PlayerRef: a.registerGameplayReferenceDetails(ref, tagSource), DisplayName: gameplayDisplayName(summoner), GameName: summoner.GameName, TagLine: summoner.TagLine, ProfileIconID: summoner.ProfileIconID, Hidden: hidden, IsCurrent: self, Region: ref.Region}, TeamID: raw.team, IsAlly: self || arenaMode && phase == "ChampSelect", IdentityUnresolved: unresolved, ChampionID: raw.player.ChampionID, Bravery: arenaMode && phase == "ChampSelect" && (self || raw.team == 100) && (raw.player.ChampionID == -3 || raw.player.ChampionPickIntent == -3 || raw.player.Bravery), ChampionPickPending: raw.player.ChampionPickPending, ChampionPickIntent: positiveChampionPickIntent(raw.player.ChampionPickIntent), ChampionLocked: progressLocked, ChampionName: championName(names, raw.player.ChampionID), Position: normalizeGameflowPosition(raw.player.SelectedPosition, raw.player.SelectedRole), Spell1ID: raw.player.Spell1ID, Spell2ID: raw.player.Spell2ID, HistoryState: "pending"}
+	}
+	if shouldInferEnemyLanes(phase, response.MapID, response.QueueID, response.GameMode) {
+		inferEnemyLanePositions(phase, progress.Players, a.cachedChampionLaneSharesLookup())
 	}
 	var progressMu sync.Mutex
 	publishLiveProgress(ctx, progress)
@@ -8084,7 +8084,7 @@ func (a *app) loadGameplayLive(ctx context.Context, client *LCUClient, current S
 			if raw.player.ChampionPickPending || raw.player.ChampionPickIntent < 0 {
 				displayChampionID = -3
 			}
-			locked := raw.player.ChampionLocked || raw.player.ChampionID > 0
+			locked := raw.player.ChampionLocked || (phase != "ChampSelect" && raw.player.ChampionID > 0)
 			var rankedRecord *gameplayRecentRecord
 			if response.QueueID == 420 || response.QueueID == 440 {
 				rankedRecord = recentRankedRecord(recentGames)
@@ -8115,6 +8115,7 @@ func (a *app) loadGameplayLive(ctx context.Context, client *LCUClient, current S
 			ready.PlayerRef = a.registerGameplayReferenceDetails(ready.reference, tagSource)
 			_, ready.Taggable = a.visibleTagReference(ready.PlayerRef)
 			progressMu.Lock()
+			ready.InferredPosition = progress.Players[index].InferredPosition
 			progress.Players[index] = ready
 			if playersPublishedAt[index].IsZero() {
 				playersPublishedAt[index] = time.Now()
@@ -8226,6 +8227,9 @@ func (a *app) loadGameplayLive(ctx context.Context, client *LCUClient, current S
 				response.Players[index].positionSource = "liveclient"
 			}
 		}
+	}
+	if shouldInferEnemyLanes(phase, response.MapID, response.QueueID, response.GameMode) {
+		inferEnemyLanePositions(phase, response.Players, a.cachedChampionLaneSharesLookup())
 	}
 	if !aramMode && !arenaMode && (response.MapID == 11 || response.GameMode == "CLASSIC") && (phase == "InProgress" || phase == "Reconnect") && len(response.Players) > 0 {
 		positionsReady := true
@@ -8879,6 +8883,75 @@ func (a *app) loadChampionAbilitiesWithFallback(ctx context.Context, client *LCU
 	return result, nil
 }
 
+// resolveEnemyChampSelectPick 按 CellID 从 session.Actions 中解析敌方已完成锁定的选人动作。
+// 仅当 action.Completed == true 且 action.ChampionID > 0 时标记已锁并优先补齐 ChampionID；
+// 若仅存在未完成（!Completed）的选人动作，绝不标记已锁定也不覆盖 ChampionID，防止敌方悬停预选抖动。
+func resolveEnemyChampSelectPick(selected lcuChampSelectPlayer, actions [][]lcuChampSelectAction) (championID int64, locked bool, uncompletedHover bool) {
+	var completedChampionID int64
+	if selected.CellID != nil {
+		for _, group := range actions {
+			for _, action := range group {
+				if action.ActorCellID != *selected.CellID || !strings.EqualFold(action.Type, "pick") || action.ChampionID <= 0 {
+					continue
+				}
+				if action.Completed {
+					completedChampionID = action.ChampionID
+				} else {
+					uncompletedHover = true
+				}
+			}
+		}
+	}
+	if completedChampionID > 0 {
+		return completedChampionID, true, false
+	}
+	if uncompletedHover {
+		return 0, false, true
+	}
+	if selected.ChampionID > 0 {
+		return selected.ChampionID, true, false
+	}
+	return 0, false, false
+}
+
+// extractChampSelectBans 提取选人会话中已完成（completed && championId > 0）的 Ban 动作，
+// 按 ActorCellID 归属 MyTeam / TheirTeam，并保持出现顺序去重。
+func extractChampSelectBans(session lcuChampSelectSession) (myTeamBans, theirTeamBans []int64) {
+	myCells := make(map[int64]bool, len(session.MyTeam))
+	for _, p := range session.MyTeam {
+		if p.CellID != nil {
+			myCells[*p.CellID] = true
+		}
+	}
+	theirCells := make(map[int64]bool, len(session.TheirTeam))
+	for _, p := range session.TheirTeam {
+		if p.CellID != nil {
+			theirCells[*p.CellID] = true
+		}
+	}
+	mySeen := make(map[int64]bool, 5)
+	theirSeen := make(map[int64]bool, 5)
+	for _, group := range session.Actions {
+		for _, action := range group {
+			if !strings.EqualFold(action.Type, "ban") || !action.Completed || action.ChampionID <= 0 {
+				continue
+			}
+			if myCells[action.ActorCellID] {
+				if !mySeen[action.ChampionID] {
+					mySeen[action.ChampionID] = true
+					myTeamBans = append(myTeamBans, action.ChampionID)
+				}
+			} else if theirCells[action.ActorCellID] {
+				if !theirSeen[action.ChampionID] {
+					theirSeen[action.ChampionID] = true
+					theirTeamBans = append(theirTeamBans, action.ChampionID)
+				}
+			}
+		}
+	}
+	return myTeamBans, theirTeamBans
+}
+
 func mergeChampSelectPlayers(existing []struct {
 	player lcuLivePlayer
 	team   int64
@@ -8902,6 +8975,9 @@ func mergeChampSelectPlayers(existing []struct {
 			// Keep the action marker separate from champion IDs: non-Arena
 			// modes retain their existing payload and portrait behavior.
 			braveryAction := false
+			resolvedChampionID := selected.ChampionID
+			resolvedLocked := selected.ChampionID > 0
+			enemyUncompletedHover := false
 			if ownTeam && selected.CellID != nil {
 				for _, group := range session.Actions {
 					for _, action := range group {
@@ -8910,6 +8986,10 @@ func mergeChampSelectPlayers(existing []struct {
 						}
 					}
 				}
+			} else if !ownTeam {
+				// 敌方仅认 completed==true 的 pick 动作（或无未完成动作时 theirTeam 自身正数 ChampionID），
+				// 未锁定预选绝不标为 ChampionLocked=true，避免误触发对位推荐。
+				resolvedChampionID, resolvedLocked, enemyUncompletedHover = resolveEnemyChampSelectPick(selected, session.Actions)
 			}
 			visiblePlayerRef := visibleChampSelectPlayerReference(selected)
 			selectedReference := normalizeGameplayReference(gameplayReference{PlayerRef: visiblePlayerRef, AlternatePlayerRef: selected.ObfuscatedPUUID, SummonerID: selected.SummonerID, AlternateSummonerID: selected.ObfuscatedSummonerID, GameName: selected.GameName, DisplayName: selected.GameName, TagLine: selected.TagLine})
@@ -8936,22 +9016,40 @@ func mergeChampSelectPlayers(existing []struct {
 					continue
 				}
 				pickIntent := positiveChampionPickIntent(selected.ChampionPickIntent)
+				pickPending := selected.ChampionPickIntent < 0
+				if enemyUncompletedHover {
+					pickIntent = 0
+					pickPending = false
+				}
 				result = append(result, struct {
 					player lcuLivePlayer
 					team   int64
-				}{player: lcuLivePlayer{CellID: selected.CellID, PUUID: visiblePlayerRef, ObfuscatedPUUID: selected.ObfuscatedPUUID, SummonerID: selected.SummonerID, ObfuscatedSummonerID: selected.ObfuscatedSummonerID, ChampionID: selected.ChampionID, ChampionPickIntent: pickIntent, ChampionPickPending: selected.ChampionPickIntent < 0, Bravery: ownTeam && (braveryAction || selected.ChampionID == -3 || selected.ChampionPickIntent == -3), ChampionLocked: selected.ChampionID > 0, SummonerName: selected.GameName, GameName: selected.GameName, TagLine: selected.TagLine, NameVisibilityType: selected.NameVisibilityType, SelectedPosition: selected.AssignedPosition, Spell1ID: selected.Spell1ID, Spell2ID: selected.Spell2ID, IsAutofilled: ownTeam && selected.IsAutofilled}, team: team})
+				}{player: lcuLivePlayer{CellID: selected.CellID, PUUID: visiblePlayerRef, ObfuscatedPUUID: selected.ObfuscatedPUUID, SummonerID: selected.SummonerID, ObfuscatedSummonerID: selected.ObfuscatedSummonerID, ChampionID: resolvedChampionID, ChampionPickIntent: pickIntent, ChampionPickPending: pickPending, Bravery: ownTeam && (braveryAction || selected.ChampionID == -3 || selected.ChampionPickIntent == -3), ChampionLocked: resolvedLocked, SummonerName: selected.GameName, GameName: selected.GameName, TagLine: selected.TagLine, NameVisibilityType: selected.NameVisibilityType, SelectedPosition: selected.AssignedPosition, Spell1ID: selected.Spell1ID, Spell2ID: selected.Spell2ID, IsAutofilled: ownTeam && selected.IsAutofilled}, team: team})
 				continue
 			}
 			result[index].player.IsAutofilled = ownTeam && selected.IsAutofilled
 			result[index].player.ChampionPickIntent = positiveChampionPickIntent(selected.ChampionPickIntent)
 			result[index].player.ChampionPickPending = selected.ChampionPickIntent < 0
 			result[index].player.Bravery = ownTeam && (braveryAction || selected.ChampionID == -3 || selected.ChampionPickIntent == -3)
-			if selected.ChampionID > 0 {
-				result[index].player.ChampionID = selected.ChampionID
+			if ownTeam {
+				if selected.ChampionID > 0 {
+					result[index].player.ChampionID = selected.ChampionID
+					result[index].player.ChampionLocked = true
+				} else if selected.ChampionPickIntent > 0 {
+					// Champ-select is authoritative while the player is hovering a new
+					// champion; clear a stale gameflow champion ID from the prior frame.
+					result[index].player.ChampionID = 0
+					result[index].player.ChampionLocked = false
+				}
+			} else if resolvedLocked && resolvedChampionID > 0 {
+				result[index].player.ChampionID = resolvedChampionID
 				result[index].player.ChampionLocked = true
+			} else if enemyUncompletedHover {
+				result[index].player.ChampionID = 0
+				result[index].player.ChampionLocked = false
+				result[index].player.ChampionPickIntent = 0
+				result[index].player.ChampionPickPending = false
 			} else if selected.ChampionPickIntent > 0 {
-				// Champ-select is authoritative while the player is hovering a new
-				// champion; clear a stale gameflow champion ID from the prior frame.
 				result[index].player.ChampionID = 0
 				result[index].player.ChampionLocked = false
 			}
