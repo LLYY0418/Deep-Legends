@@ -159,8 +159,8 @@ func (u *updateManager) download(background bool) error {
 		} else {
 			err = u.downloadAsset(ctx, manifest.Asset, mirrors)
 		}
-		if ctx.Err() != nil {
-			_ = os.Remove(filepath.Join(u.directory, manifest.Asset.Name+".part"))
+		if ctx.Err() != nil && !u.quickDownloads {
+			removeUpdatePartFiles(filepath.Join(u.directory, manifest.Asset.Name+".part"))
 		}
 		u.mu.Lock()
 		u.predownloading = false
@@ -258,6 +258,7 @@ func (u *updateManager) downloadAsset(ctx context.Context, asset updateAsset, mi
 			if err == nil {
 				err = os.Rename(part, filepath.Join(u.directory, asset.Name))
 				if err == nil {
+					_ = os.Remove(updatePartMetaPath(part))
 					u.rememberVerifiedUpdateFile(filepath.Join(u.directory, asset.Name), asset)
 					u.rememberUpdateSource(prefix)
 					duration := time.Since(start)
@@ -267,7 +268,7 @@ func (u *updateManager) downloadAsset(ctx context.Context, asset updateAsset, mi
 			}
 			last = err
 			if errors.Is(err, errUpdateChecksum) {
-				_ = os.Remove(part)
+				removeUpdatePartFiles(part)
 				checksumFailed = true
 				break
 			}
@@ -294,18 +295,35 @@ func (u *updateManager) downloadAsset(ctx context.Context, asset updateAsset, mi
 	return last
 }
 
+type updateSourceOptions struct {
+	canSwitch    bool
+	fallbackMode bool
+}
+
 // A single-source transfer uses the existing contiguous .part resume path.
 func (u *updateManager) downloadSource(parent context.Context, asset updateAsset, target, part string, canSwitch bool, transfer *updateSourceTransfer) error {
+	return u.downloadSourceWithOptions(parent, asset, target, part, updateSourceOptions{canSwitch: canSwitch}, transfer)
+}
+
+// downloadSourceFallback 用于多线程失败后的单流回退续传：
+// 复用 .part.meta 头部连续已完成前缀且放宽低速熔断（20s < 30KB/s 或 15s 零进展）。
+func (u *updateManager) downloadSourceFallback(parent context.Context, asset updateAsset, target, part string, canSwitch bool, transfer *updateSourceTransfer) error {
+	return u.downloadSourceWithOptions(parent, asset, target, part, updateSourceOptions{canSwitch: canSwitch, fallbackMode: true}, transfer)
+}
+
+func (u *updateManager) downloadSourceWithOptions(parent context.Context, asset updateAsset, target, part string, opts updateSourceOptions, transfer *updateSourceTransfer) error {
 	return u.withUpdateGameWork(parent, func(ctx context.Context) error {
-		return u.downloadSourceAttempt(ctx, asset, target, part, canSwitch, transfer)
+		return u.downloadSourceAttempt(ctx, asset, target, part, opts, transfer)
 	})
 }
 
 // The watchdog bounds inactivity, not the total transfer duration. A healthy
-// download may take minutes; every received chunk resets the eight-second clock.
-func (u *updateManager) downloadSourceAttempt(parent context.Context, asset updateAsset, target, part string, canSwitch bool, transfer *updateSourceTransfer) error {
+// download may take minutes; every received chunk resets the inactivity clock.
+func (u *updateManager) downloadSourceAttempt(parent context.Context, asset updateAsset, target, part string, opts updateSourceOptions, transfer *updateSourceTransfer) error {
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
+	targetVersion := u.targetVersionForAsset(asset)
+	metaOffset, partMeta, hasMeta := updatePartContiguousPrefix(part, asset, targetVersion)
 	file, err := os.OpenFile(part, os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		return err
@@ -315,14 +333,23 @@ func (u *updateManager) downloadSourceAttempt(parent context.Context, asset upda
 	if err != nil {
 		return err
 	}
-	offset := info.Size()
-	if offset > asset.Size {
-		offset = 0
+	var offset int64
+	if hasMeta {
+		// 存在分片元数据时，仅信任头部连续已完成分片的前缀偏移，避免把预分配的完整文件长度当已下载完。
+		offset = metaOffset
+		if partMeta == nil {
+			_ = os.Remove(updatePartMetaPath(part))
+		}
+	} else {
+		offset = info.Size()
+		if offset > asset.Size {
+			offset = 0
+		}
 	}
 	if offset == asset.Size {
 		return verifyUpdateFile(ctx, part, asset)
 	}
-	if offset > 0 {
+	if offset > 0 && !hasMeta {
 		probeCtx, probeCancel := context.WithTimeout(ctx, updateSourceTimeout)
 		req, reqErr := http.NewRequestWithContext(probeCtx, http.MethodHead, target, nil)
 		if reqErr != nil {
@@ -369,8 +396,11 @@ func (u *updateManager) downloadSourceAttempt(parent context.Context, asset upda
 	default:
 		return fmt.Errorf("下载线路：HTTP %d", response.StatusCode)
 	}
-	if err = file.Truncate(offset); err != nil {
-		return err
+	// 持有有效分片元数据时禁止 Truncate，避免截断并丢失更高偏移已下载好的分片。
+	if partMeta == nil {
+		if err = file.Truncate(offset); err != nil {
+			return err
+		}
 	}
 	hash := sha256.New()
 	if offset > 0 {
@@ -387,7 +417,11 @@ func (u *updateManager) downloadSourceAttempt(parent context.Context, asset upda
 	var received atomic.Int64
 	received.Store(offset)
 	var activity atomic.Int64
-	activity.Store(time.Now().UnixNano())
+	if opts.fallbackMode {
+		activity.Store(started.UnixNano())
+	} else {
+		activity.Store(time.Now().UnixNano())
+	}
 	pulses := make(chan struct{}, 1)
 	watchDone := make(chan struct{})
 	watchStopped := make(chan struct{})
@@ -399,8 +433,17 @@ func (u *updateManager) downloadSourceAttempt(parent context.Context, asset upda
 		defer close(watchStopped)
 		ticks, stopTicks := u.downloadProgressTicks()
 		defer stopTicks()
+		slowDuration := 10 * time.Second
+		slowMinElapsed := 15 * time.Second
+		slowThreshold := float64(updateSlowSpeed)
+		if opts.fallbackMode {
+			// 单流回退放宽低速熔断：连续 20s 均值 < 30 KB/s 或 15s 零字节无进展才切换下一镜像。
+			slowDuration = updateFallbackSlowWindow
+			slowMinElapsed = updateFallbackSlowWindow
+			slowThreshold = updateFallbackSlowSpeed
+		}
 		window := updateSpeedWindow{}
-		slowWindow := updateSpeedWindow{duration: 10 * time.Second}
+		slowWindow := updateSpeedWindow{duration: slowDuration}
 		window.speed(started, offset)
 		slowWindow.speed(started, offset)
 		for {
@@ -412,22 +455,34 @@ func (u *updateManager) downloadSourceAttempt(parent context.Context, asset upda
 			case <-ticks:
 			case <-pulses:
 			}
-			if time.Since(time.Unix(0, activity.Load())) >= updateSourceTimeout {
+			current := received.Load()
+			now := u.downloadTime()
+			if opts.fallbackMode {
+				if now.Sub(time.Unix(0, activity.Load())) >= updateFallbackStallTimeout {
+					slow.Store(true)
+					cancel()
+					return
+				}
+			} else if time.Since(time.Unix(0, activity.Load())) >= updateSourceTimeout {
 				cancel()
 				return
 			}
-			current := received.Load()
-			now := u.downloadTime()
 			speed := window.speed(now, current)
 			slowSpeed := slowWindow.speed(now, current)
 			transfer.speed = slowSpeed
-			if canSwitch && now.Sub(started) >= 15*time.Second && slowSpeed < updateSlowSpeed {
+			if opts.fallbackMode {
+				if now.Sub(started) >= slowMinElapsed && slowSpeed < slowThreshold {
+					slow.Store(true)
+					cancel()
+					return
+				}
+			} else if opts.canSwitch && now.Sub(started) >= slowMinElapsed && slowSpeed < slowThreshold {
 				slow.Store(true)
 				cancel()
 				return
 			}
 			eta := int64(0)
-			if speed >= 1024 && now.Sub(started) >= time.Second {
+			if speed >= 1024 && now.Sub(started) >= time.Second && asset.Size > current {
 				eta = int64(math.Ceil(float64(asset.Size-current) / speed))
 			}
 			progress := updateProgress{ReceivedBytes: current, TotalBytes: asset.Size, BytesPerSecond: speed, ETASeconds: eta}
@@ -439,11 +494,50 @@ func (u *updateManager) downloadSourceAttempt(parent context.Context, asset upda
 			}
 		}
 	})
-	writer := &updateDownloadWriter{file: file, received: &received, activity: &activity, pulses: pulses, nextPulse: offset + 512*1024}
+	metaDirty := false
+	var onAdvance func(int64)
+	if partMeta != nil && partMeta.ChunkBytes > 0 {
+		nextIdx := int(offset / partMeta.ChunkBytes)
+		onAdvance = func(current int64) {
+			updated := false
+			for nextIdx < len(partMeta.CompletedChunks) {
+				chunkEnd := min(asset.Size, int64(nextIdx+1)*partMeta.ChunkBytes)
+				if current < chunkEnd {
+					break
+				}
+				if !partMeta.CompletedChunks[nextIdx] {
+					partMeta.CompletedChunks[nextIdx] = true
+					updated = true
+				}
+				nextIdx++
+			}
+			if updated {
+				metaDirty = true
+				_ = saveUpdatePartMeta(part, *partMeta)
+			}
+		}
+	}
+	var activityClock func() time.Time
+	if opts.fallbackMode {
+		activityClock = u.downloadTime
+	}
+	writer := &updateDownloadWriter{
+		file:      file,
+		received:  &received,
+		activity:  &activity,
+		now:       activityClock,
+		pulses:    pulses,
+		nextPulse: offset + 512*1024,
+		onAdvance: onAdvance,
+	}
 	count, copyErr := io.Copy(writer, io.TeeReader(io.LimitReader(updatePredownloadReader{u, ctx, response.Body}, asset.Size-offset+1), hash))
 	close(watchDone)
 	<-watchStopped
 	transfer.received = count
+	if partMeta != nil && metaDirty && (copyErr != nil || count+offset != asset.Size) {
+		_ = file.Sync()
+		_ = saveUpdatePartMeta(part, *partMeta)
+	}
 	if parent.Err() != nil {
 		return parent.Err()
 	}
@@ -485,15 +579,24 @@ func (u *updateManager) downloadSourceAttempt(parent context.Context, asset upda
 type updateDownloadWriter struct {
 	file               *os.File
 	received, activity *atomic.Int64
+	now                func() time.Time
 	pulses             chan struct{}
 	nextPulse          int64
+	onAdvance          func(int64)
 }
 
 func (w *updateDownloadWriter) Write(p []byte) (int, error) {
 	n, err := w.file.Write(p)
 	current := w.received.Add(int64(n))
 	if n > 0 {
-		w.activity.Store(time.Now().UnixNano())
+		if w.now != nil {
+			w.activity.Store(w.now().UnixNano())
+		} else {
+			w.activity.Store(time.Now().UnixNano())
+		}
+		if w.onAdvance != nil {
+			w.onAdvance(current)
+		}
 	}
 	if current >= w.nextPulse {
 		w.nextPulse = current + 512*1024

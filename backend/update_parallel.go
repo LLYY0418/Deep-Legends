@@ -14,11 +14,12 @@ import (
 )
 
 type updateSourceRace struct {
-	mu      sync.Mutex
-	first   string
-	sources []string
-	results map[string]updateSourceProbe
-	cancel  context.CancelFunc
+	mu       sync.Mutex
+	first    string
+	sources  []string
+	results  map[string]updateSourceProbe
+	inFlight map[string]bool // 正在后台执行初始快筛探测的线路，避免调度器重复发旁路测速
+	cancel   context.CancelFunc
 }
 
 func (r *updateSourceRace) resultsReady() bool {
@@ -39,21 +40,41 @@ func (r *updateSourceRace) ordered() []string {
 }
 func (u *updateManager) startUpdateSourceRace(parent context.Context, asset updateAsset, sources []string) *updateSourceRace {
 	ctx, cancel := context.WithCancel(parent)
-	r := &updateSourceRace{sources: append([]string(nil), sources...), results: map[string]updateSourceProbe{}, cancel: cancel}
+	r := &updateSourceRace{
+		sources:  append([]string(nil), sources...),
+		results:  map[string]updateSourceProbe{},
+		inFlight: map[string]bool{},
+		cancel:   cancel,
+	}
+	if len(sources) == 0 {
+		return r
+	}
+	probeLimit := min(asset.Size, updateRaceProbeBytes)
 	first := make(chan string, len(sources))
+	probeFull := make(chan string, len(sources))
 	done := make(chan struct{}, len(sources))
 	started := time.Now()
 	for _, prefix := range sources {
 		prefix := prefix
+		r.mu.Lock()
+		r.inFlight[prefix] = true
+		r.mu.Unlock()
 		goSafe("update-first-byte", func() {
-			defer func() { done <- struct{}{} }()
+			defer func() {
+				r.mu.Lock()
+				delete(r.inFlight, prefix)
+				r.mu.Unlock()
+				done <- struct{}{}
+			}()
 			probeCtx, stop := context.WithTimeout(ctx, updateProbeTimeout)
 			defer stop()
 			req, err := http.NewRequestWithContext(probeCtx, "GET", prefix+asset.URL, nil)
 			if err != nil {
 				return
 			}
-			req.Header.Set("Range", fmt.Sprintf("bytes=0-%d", min(asset.Size, updateProbeBytes)-1))
+			if probeLimit > 0 {
+				req.Header.Set("Range", fmt.Sprintf("bytes=0-%d", probeLimit-1))
+			}
 			req.Header.Set("Accept-Encoding", "identity")
 			resp, err := u.client.Do(req)
 			if err != nil {
@@ -64,47 +85,85 @@ func (u *updateManager) startUpdateSourceRace(parent context.Context, asset upda
 				return
 			}
 			buf := make([]byte, 32<<10)
-			n, err := resp.Body.Read(buf)
+			n, readErr := resp.Body.Read(buf)
 			if n <= 0 {
 				return
 			}
 			first <- prefix
 			count := int64(n)
-			if err == nil {
-				remaining := min(asset.Size, updateProbeBytes) - count
-				more, _ := io.Copy(io.Discard, io.LimitReader(resp.Body, max(int64(0), remaining)))
+			if readErr == nil && count < probeLimit {
+				remaining := probeLimit - count
+				more, _ := io.Copy(io.Discard, io.LimitReader(updateContextReader{probeCtx, resp.Body}, max(int64(0), remaining)))
 				count += more
 			}
 			duration := time.Since(started)
-			probe := updateSourceProbe{prefix: prefix, ok: true, speed: float64(count) / max(.001, duration.Seconds())}
+			completedProbe := probeLimit <= 0 || count >= probeLimit
+			probe := updateSourceProbe{prefix: prefix, ok: completedProbe, speed: float64(count) / max(.001, duration.Seconds())}
 			r.mu.Lock()
 			r.results[prefix] = probe
 			r.mu.Unlock()
-			u.recordUpdateCheck(map[string]any{"event": "update_download_probe", "mirror_prefix": updateDiagnosticMirrorPrefix(prefix), "bytes": count, "duration_ms": duration.Milliseconds(), "speed_kbps": probe.speed / 1024, "ok": true})
+			u.recordUpdateCheck(map[string]any{"event": "update_download_probe", "mirror_prefix": updateDiagnosticMirrorPrefix(prefix), "bytes": count, "duration_ms": duration.Milliseconds(), "speed_kbps": probe.speed / 1024, "ok": completedProbe})
+			if completedProbe {
+				probeFull <- prefix
+			}
 		})
 	}
-	timer := time.NewTimer(2 * time.Second)
-	defer timer.Stop()
+	waitTimer := time.NewTimer(2 * time.Second)
+	defer waitTimer.Stop()
+	var screenTimer *time.Timer
+	var screenC <-chan time.Time
+	defer func() {
+		if screenTimer != nil {
+			screenTimer.Stop()
+		}
+	}()
+	firstSeen := false
 	completed := 0
 	for {
 		select {
-		case prefix := <-first:
+		case prefix := <-probeFull:
+			// 任一线路率先读满 256 KiB 立即返回，不等待阻塞死线。
+			if !firstSeen {
+				u.recordUpdateCheck(map[string]any{"event": "update_download_first_byte", "first_byte_ms": time.Since(started).Milliseconds(), "predownload": u.predownloadActive(), "mirror_prefix": updateDiagnosticMirrorPrefix(prefix)})
+			}
 			r.first = prefix
-			u.recordUpdateCheck(map[string]any{"event": "update_download_first_byte", "first_byte_ms": time.Since(started).Milliseconds(), "predownload": u.predownloadActive(), "mirror_prefix": updateDiagnosticMirrorPrefix(prefix)})
+			return r
+		case prefix := <-first:
+			if !firstSeen {
+				firstSeen = true
+				r.first = prefix
+				waitTimer.Stop()
+				// 收到首个响应字节后最多再给 350ms 短窗筛选吞吐，避免低速线仅靠首字节抢占全部协程。
+				screenTimer = time.NewTimer(updateRaceScreenWindow)
+				screenC = screenTimer.C
+				u.recordUpdateCheck(map[string]any{"event": "update_download_first_byte", "first_byte_ms": time.Since(started).Milliseconds(), "predownload": u.predownloadActive(), "mirror_prefix": updateDiagnosticMirrorPrefix(prefix)})
+			}
+		case <-screenC:
+			// 350ms 快筛窗到点立刻放行，并在已有探测结果中挑选最快线路作为首选。
+			r.mu.Lock()
+			bestPrefix := r.first
+			bestSpeed := r.results[bestPrefix].speed
+			for _, prefix := range sources {
+				if sp := r.results[prefix].speed; sp > bestSpeed {
+					bestPrefix, bestSpeed = prefix, sp
+				}
+			}
+			r.mu.Unlock()
+			r.first = bestPrefix
 			return r
 		case <-done:
 			completed++
 			if completed == len(sources) {
-				if len(sources) > 0 {
+				if r.first == "" {
 					r.first = sources[0]
 				}
 				return r
 			}
-		case <-timer.C:
-			if len(sources) > 0 {
+		case <-waitTimer.C:
+			if !firstSeen {
 				r.first = sources[0]
+				return r
 			}
-			return r
 		case <-parent.Done():
 			return r
 		}
@@ -204,27 +263,41 @@ func (u *updateManager) downloadAssetQuick(ctx context.Context, asset updateAsse
 	part := filepath.Join(u.directory, asset.Name+".part")
 	started := time.Now()
 	if asset.Size >= 4<<20 {
-		if err := u.downloadSegments(ctx, asset, part, race); err == nil {
+		err := u.downloadSegments(ctx, asset, part, race)
+		if err == nil {
 			if err = os.Rename(part, filepath.Join(u.directory, asset.Name)); err == nil {
+				_ = os.Remove(updatePartMetaPath(part))
 				u.rememberVerifiedUpdateFile(filepath.Join(u.directory, asset.Name), asset)
 				u.rememberUpdateSource(race.first)
 				return nil
 			}
 		}
 		if ctx.Err() != nil {
+			// 取消或超时严禁删除已下好的分片与元数据，保留给下次重试断点续传。
 			return ctx.Err()
 		}
-		_ = os.Remove(part)
-		u.recordUpdateCheck(map[string]any{"event": "update_download_segment_fallback", "segments": 4, "predownload": u.predownloadActive()})
+		if errors.Is(err, errUpdateChecksum) {
+			// 校验和不匹配必须彻底删除脏 .part 与 .part.meta，再回退单源干净重下。
+			removeUpdatePartFiles(part)
+			u.recordUpdateCheck(map[string]any{"event": "update_download_segment_fallback", "segments": 4, "reason": "checksum", "predownload": u.predownloadActive()})
+		} else {
+			// 网络断流/超时等非校验错误严禁删盘，保留 .part 与 .part.meta 供前缀续传或重试复用。
+			u.recordUpdateCheck(map[string]any{"event": "update_download_segment_fallback", "segments": 4, "reason": diagnosticErrorKind(err), "predownload": u.predownloadActive()})
+		}
 	}
 	sources := updatePreferredSources(race.ordered(), race.first)
 	var last error
 	for attempt := 0; attempt < 2; attempt++ {
-		for _, prefix := range sources {
+		checksumFailed := false
+		for i, prefix := range sources {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			transfer := updateSourceTransfer{}
-			last = u.downloadSource(ctx, asset, prefix+asset.URL, part, len(sources) > 1, &transfer)
+			last = u.downloadSourceFallback(ctx, asset, prefix+asset.URL, part, i+1 < len(sources), &transfer)
 			if last == nil {
 				if last = os.Rename(part, filepath.Join(u.directory, asset.Name)); last == nil {
+					_ = os.Remove(updatePartMetaPath(part))
 					u.rememberVerifiedUpdateFile(filepath.Join(u.directory, asset.Name), asset)
 					u.rememberUpdateSource(prefix)
 					u.recordUpdateCheck(map[string]any{"event": "update_download_finished", "duration_ms": time.Since(started).Milliseconds(), "segments": 1, "predownload": u.predownloadActive()})
@@ -232,12 +305,29 @@ func (u *updateManager) downloadAssetQuick(ctx context.Context, asset updateAsse
 				}
 			}
 			if errors.Is(last, errUpdateChecksum) {
-				_ = os.Remove(part)
+				removeUpdatePartFiles(part)
+				checksumFailed = true
 				break
 			}
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
+			if i+1 < len(sources) {
+				reason := "error"
+				if errors.Is(last, errUpdateSourceSlow) {
+					reason = "slow"
+				}
+				u.recordUpdateCheck(map[string]any{
+					"event":      "update_download_source_switched",
+					"from":       updateDiagnosticMirrorPrefix(prefix),
+					"to":         updateDiagnosticMirrorPrefix(sources[i+1]),
+					"reason":     reason,
+					"speed_kbps": transfer.speed / 1024,
+				})
+			}
+		}
+		if !checksumFailed {
+			break
 		}
 	}
 	if last == nil {
