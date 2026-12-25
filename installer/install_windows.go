@@ -185,6 +185,7 @@ func (a *installerApp) install(message uiMessage) {
 	defer ticker.Stop()
 	model := progressModel{installedBytes: a.meta.InstalledBytes}
 	upgradeModel := upgradeProgressModel{installedBytes: a.meta.InstalledBytes}
+	sampler := installByteSampler{stride: installByteSampleStride}
 	for {
 		select {
 		case <-finished:
@@ -218,12 +219,21 @@ func (a *installerApp) install(message uiMessage) {
 			return
 		case <-ticker.C:
 			a.startupWarm.Poll(time.Now(), finished)
-			extracted := extractedBytes(temporaryDir, started, finished)
-			copied := directoryBytes(dest, finished)
-			update := progressMessage{Percent: model.percent(extracted, copied, time.Since(started)), Stage: progressStage(extracted, copied)}
+			var stages map[string]int64
+			skipExtracted := false
 			if a.options.Update {
 				a.timing.importNSIS(temporaryDir)
-				stages := a.timing.snapshot()
+				stages = a.timing.snapshot()
+				skipExtracted = stages["uninstall_old_done"] > 0
+			}
+			// R341 P1-5：保持 250ms 进度发射与启动预热轮询不变，仅每 3 个 tick（750ms）重算递归目录字节数。
+			extracted, copied := sampler.sample(
+				skipExtracted,
+				func() int64 { return extractedBytes(temporaryDir, started, finished) },
+				func() int64 { return directoryBytes(dest, finished) },
+			)
+			update := progressMessage{Percent: model.percent(extracted, copied, time.Since(started)), Stage: progressStage(extracted, copied)}
+			if a.options.Update {
 				if stages["uninstall_old_done"] > 0 && stages["extract_done"] == 0 && extracted == 0 {
 					extracted = copied // Direct upgrade extraction writes into dest.
 				}

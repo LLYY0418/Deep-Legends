@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -18,6 +19,8 @@ import (
 
 const (
 	championDataCacheDirectory = "champion-data"
+	retiredYourGGCacheMarker   = "retired-yourgg-cache-v1"
+	purgeDiskHostPrefixBytes   = 512
 	championCacheSchema        = 1
 	championCacheMaxEntry      = 8 << 20
 	championCacheMaxEntries    = 256
@@ -93,7 +96,27 @@ func newChampionDataCache(store *localStore) *championDataCache {
 	if store != nil {
 		removeRetiredMayhemCache(store)
 		cache.dir = filepath.Join(store.root, championDataCacheDirectory)
+		// R341 P1-1：完成标记必须落在 store.root 而非 cacheDir 内，避免干扰纯内存缓存目录断言；
+		// 已存在标记时 O(1) 跳过全盘扫描，消除每次启动 LOOT_READY 前的高额磁盘 IO。
+		marker := ""
+		if store.root != "" {
+			marker = filepath.Join(store.root, retiredYourGGCacheMarker)
+		}
+		if marker != "" {
+			if info, err := os.Stat(marker); err == nil && info.Mode().IsRegular() {
+				return cache
+			}
+		}
 		cache.migrationErr = cache.purgeDiskHost(yourGGArenaHost)
+		if cache.migrationErr == nil && marker != "" {
+			if f, err := os.CreateTemp(store.root, ".retired-yourgg-*"); err == nil {
+				temp := f.Name()
+				_ = f.Close()
+				if os.Rename(temp, marker) != nil {
+					_ = os.Remove(temp)
+				}
+			}
+		}
 	}
 	return cache
 }
@@ -719,6 +742,9 @@ func championCacheDiskAllowed(key string) bool {
 	return false
 }
 
+// purgeDiskHost 清理磁盘缓存目录中指定 host 的历史条目。
+// R341 P1-1：利用 championCacheEnvelope.Key 位于 JSON 头部的布局，先仅读前 512 字节栈缓冲预检，
+// 未命中 host 时立即关闭跳过，避免启动期对数百个无关缓存文件做整文件读取与反序列化。
 func (c *championDataCache) purgeDiskHost(host string) error {
 	if c.dir == "" || strings.TrimSpace(host) == "" {
 		return nil
@@ -731,15 +757,55 @@ func (c *championDataCache) purgeDiskHost(host string) error {
 		return err
 	}
 	prefix := "v1|" + host + "|"
+	hostBytes := []byte(host)
 	for _, item := range entries {
 		info, infoErr := item.Info()
 		if infoErr != nil || !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 || info.Size() > championCacheMaxEntry*2 {
 			continue
 		}
 		path := filepath.Join(c.dir, item.Name())
-		data, readErr := c.readCacheFile(path)
-		if readErr != nil {
-			return readErr
+		var data []byte
+		if c.readFile != nil {
+			var readErr error
+			data, readErr = c.readCacheFile(path)
+			if readErr != nil {
+				return readErr
+			}
+			head := data
+			if len(head) > purgeDiskHostPrefixBytes {
+				head = head[:purgeDiskHostPrefixBytes]
+			}
+			if !bytes.Contains(head, hostBytes) {
+				continue
+			}
+		} else {
+			f, openErr := os.Open(path)
+			if openErr != nil {
+				return openErr
+			}
+			var head [purgeDiskHostPrefixBytes]byte
+			n, readErr := io.ReadFull(f, head[:])
+			if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
+				_ = f.Close()
+				return readErr
+			}
+			if !bytes.Contains(head[:n], hostBytes) {
+				_ = f.Close()
+				continue
+			}
+			if readErr == nil {
+				rest, restErr := io.ReadAll(io.LimitReader(f, championCacheMaxEntry*2-int64(n)+1))
+				_ = f.Close()
+				if restErr != nil {
+					return restErr
+				}
+				data = make([]byte, n+len(rest))
+				copy(data, head[:n])
+				copy(data[n:], rest)
+			} else {
+				_ = f.Close()
+				data = head[:n]
+			}
 		}
 		var header struct {
 			Key string `json:"key"`
@@ -748,8 +814,9 @@ func (c *championDataCache) purgeDiskHost(host string) error {
 			continue
 		}
 		if strings.HasPrefix(header.Key, prefix) {
-			_ = os.Remove(path)
-			continue
+			if rmErr := os.Remove(path); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+				return rmErr
+			}
 		}
 	}
 	return nil
