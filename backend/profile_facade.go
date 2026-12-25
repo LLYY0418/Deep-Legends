@@ -1,10 +1,12 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -184,6 +186,8 @@ func (a *app) loadFacadeStateParts(ctx context.Context, trigger string, includeS
 	if identityShapeDiagnostic {
 		a.recordFacadeIdentityShape(chatRaw, regaliaRaw, chatErr, regaliaErr, challengeSummaryRaw, challengeSummaryErr, challengeCatalogRaw, challengeCatalogErr)
 	}
+	// 首次身份形态诊断完成后（含后续重载路径），立即释放数 MB 原始目录字节切片，仅保留精简挑战映射。
+	a.releaseFacadeChallengeCatalogRaw(client)
 	source := "retained"
 	if includeSkins {
 		skins, skinSource, skinErr := a.loadFacadeSkins(ctx, client)
@@ -352,48 +356,285 @@ func (a *app) clearFacadeChallengeCatalog(client *LCUClient) {
 	a.facadeChallengeCatalogErr = nil
 }
 
-func parseFacadeChallengeCatalog(raw json.RawMessage) map[string]facadeChallenge {
-	result := map[string]facadeChallenge{}
-	var object map[string]json.RawMessage
-	if json.Unmarshal(raw, &object) == nil && object != nil {
-		for id, entryRaw := range object {
-			if entry, ok := parseFacadeChallenge(entryRaw, id); ok {
-				result[id] = entry
-			}
-		}
-		return result
+// releaseFacadeChallengeCatalogRaw 在锁内释放挑战目录底层原始 JSON 字节切片，保留已解析的精简挑战表。
+func (a *app) releaseFacadeChallengeCatalogRaw(client *LCUClient) {
+	if a == nil {
+		return
 	}
-	var array []json.RawMessage
-	if json.Unmarshal(raw, &array) != nil {
-		return result
+	a.facadeChallengeCatalogMu.Lock()
+	if client == nil || a.facadeChallengeCatalogClient == client {
+		a.facadeChallengeCatalogRaw = nil
 	}
-	for _, entryRaw := range array {
-		if entry, ok := parseFacadeChallenge(entryRaw, ""); ok && entry.ID != "" {
-			result[entry.ID] = entry
-		}
-	}
-	return result
+	a.facadeChallengeCatalogMu.Unlock()
 }
 
-func parseFacadeChallenge(raw json.RawMessage, fallbackID string) (facadeChallenge, bool) {
-	var value map[string]any
-	if json.Unmarshal(raw, &value) != nil {
-		return facadeChallenge{}, false
+// facadeChallengeWireID 容错解析挑战条目的字符串或非负整数 ID，避免脏值阻断整包解码。
+type facadeChallengeWireID string
+
+func (id *facadeChallengeWireID) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		*id = ""
+		return nil
 	}
-	name, _ := value["name"].(string)
-	name = strings.TrimSpace(name)
+	if trimmed[0] == '"' {
+		var text string
+		if json.Unmarshal(trimmed, &text) == nil {
+			*id = facadeChallengeWireID(strings.TrimSpace(text))
+		} else {
+			*id = ""
+		}
+		return nil
+	}
+	if value, err := strconv.ParseInt(string(trimmed), 10, 64); err == nil && value >= 0 {
+		*id = facadeChallengeWireID(strconv.FormatInt(value, 10))
+		return nil
+	}
+	if value, err := strconv.ParseFloat(string(trimmed), 64); err == nil && value >= 0 && value == float64(int64(value)) {
+		*id = facadeChallengeWireID(strconv.FormatInt(int64(value), 10))
+		return nil
+	}
+	*id = ""
+	return nil
+}
+
+// facadeChallengeWireText 容错解析字符串字段，遇到非字符串类型时置空而不中断目录解码。
+type facadeChallengeWireText string
+
+func (text *facadeChallengeWireText) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || trimmed[0] != '"' {
+		*text = ""
+		return nil
+	}
+	var value string
+	if json.Unmarshal(trimmed, &value) == nil {
+		*text = facadeChallengeWireText(strings.TrimSpace(value))
+	} else {
+		*text = ""
+	}
+	return nil
+}
+
+// facadeChallengeWireTranslation 容错解析挑战条目的 translation 嵌套对象。
+type facadeChallengeWireTranslation struct {
+	Name        facadeChallengeWireText `json:"name"`
+	Description facadeChallengeWireText `json:"description"`
+}
+
+func (t *facadeChallengeWireTranslation) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		*t = facadeChallengeWireTranslation{}
+		return nil
+	}
+	type alias facadeChallengeWireTranslation
+	var decoded alias
+	if json.Unmarshal(trimmed, &decoded) == nil {
+		*t = facadeChallengeWireTranslation(decoded)
+	}
+	return nil
+}
+
+// facadeChallengeWireIconMap 容错解析 levelToIconPath 等级图标映射表。
+type facadeChallengeWireIconMap map[string]facadeChallengeWireText
+
+func (m *facadeChallengeWireIconMap) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		*m = nil
+		return nil
+	}
+	var decoded map[string]facadeChallengeWireText
+	if json.Unmarshal(trimmed, &decoded) == nil {
+		*m = facadeChallengeWireIconMap(decoded)
+	}
+	return nil
+}
+
+// facadeChallengeWire 为名片勋章目录强类型解码载体，替代全树 map[string]any 反射以大幅降低冷启动耗时与堆分配。
+type facadeChallengeWire struct {
+	ID               facadeChallengeWireID          `json:"id"`
+	ChallengeID      facadeChallengeWireID          `json:"challengeId"`
+	ItemID           facadeChallengeWireID          `json:"itemId"`
+	Name             facadeChallengeWireText        `json:"name"`
+	Title            facadeChallengeWireText        `json:"title"`
+	Translation      facadeChallengeWireTranslation `json:"translation"`
+	Description      facadeChallengeWireText        `json:"description"`
+	ShortDescription facadeChallengeWireText        `json:"shortDescription"`
+	CurrentLevel     facadeChallengeWireText        `json:"currentLevel"`
+	Level            facadeChallengeWireText        `json:"level"`
+	Tier             facadeChallengeWireText        `json:"tier"`
+	IconPath         facadeChallengeWireText        `json:"iconPath"`
+	LevelToIconPath  facadeChallengeWireIconMap     `json:"levelToIconPath"`
+}
+
+var facade_challenge_level_fallback_order = []string{
+	"CHALLENGER", "GRANDMASTER", "MASTER", "DIAMOND", "EMERALD", "PLATINUM", "GOLD", "SILVER", "BRONZE", "IRON", "NONE",
+}
+
+// resolved_icon_path 按 iconPath -> levelToIconPath[currentLevel/level/tier] -> 稳定等级顺序回退解析勋章图标路径。
+func (w facadeChallengeWire) resolved_icon_path() string {
+	if path := string(w.IconPath); path != "" {
+		return path
+	}
+	if len(w.LevelToIconPath) == 0 {
+		return ""
+	}
+	lookup := func(level string) string {
+		if level == "" {
+			return ""
+		}
+		if path := string(w.LevelToIconPath[level]); path != "" {
+			return path
+		}
+		if path := string(w.LevelToIconPath[strings.ToUpper(level)]); path != "" {
+			return path
+		}
+		if path := string(w.LevelToIconPath[strings.ToLower(level)]); path != "" {
+			return path
+		}
+		for key, value := range w.LevelToIconPath {
+			if strings.EqualFold(key, level) && string(value) != "" {
+				return string(value)
+			}
+		}
+		return ""
+	}
+	for _, candidate := range []string{string(w.CurrentLevel), string(w.Level), string(w.Tier)} {
+		if path := lookup(candidate); path != "" {
+			return path
+		}
+	}
+	for _, level := range facade_challenge_level_fallback_order {
+		if path := lookup(level); path != "" {
+			return path
+		}
+	}
+	keys := make([]string, 0, len(w.LevelToIconPath))
+	for key := range w.LevelToIconPath {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		if path := string(w.LevelToIconPath[key]); path != "" {
+			return path
+		}
+	}
+	return ""
+}
+
+// resolved_description 按 description -> shortDescription -> translation.description 顺序提取描述文本。
+func (w facadeChallengeWire) resolved_description() string {
+	if text := string(w.Description); text != "" {
+		return text
+	}
+	if text := string(w.ShortDescription); text != "" {
+		return text
+	}
+	return string(w.Translation.Description)
+}
+
+// to_facade_challenge 将强类型解码条目按既定回退顺序转换为前端展示所需的精简勋章对象。
+func (w facadeChallengeWire) to_facade_challenge(fallbackID string) (facadeChallenge, bool) {
+	name := string(w.Name)
+	if name == "" {
+		name = string(w.Title)
+	}
+	if name == "" {
+		name = string(w.Translation.Name)
+	}
 	if name == "" {
 		return facadeChallenge{}, false
 	}
-	id := facadeChallengeID(value["id"])
+	id := string(w.ID)
 	if id == "" {
-		id = facadeChallengeID(value["challengeId"])
+		id = string(w.ChallengeID)
+	}
+	if id == "" {
+		id = string(w.ItemID)
 	}
 	if id == "" {
 		id = strings.TrimSpace(fallbackID)
 	}
-	iconPath, _ := value["iconPath"].(string)
-	return facadeChallenge{ID: id, Name: name, IconPath: strings.TrimSpace(iconPath)}, true
+	return facadeChallenge{ID: id, Name: name, IconPath: w.resolved_icon_path()}, true
+}
+
+func parseFacadeChallengeCatalog(raw json.RawMessage) map[string]facadeChallenge {
+	result := map[string]facadeChallenge{}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return result
+	}
+	switch trimmed[0] {
+	case '{':
+		// 快速路径：直接强类型反序列化对象字典，跳过 thresholds 等海量无关子树。
+		var object map[string]facadeChallengeWire
+		if json.Unmarshal(trimmed, &object) == nil && object != nil {
+			for key, wire := range object {
+				if entry, ok := wire.to_facade_challenge(key); ok {
+					result[key] = entry
+					if entry.ID != "" && entry.ID != key {
+						if _, exists := result[entry.ID]; !exists {
+							result[entry.ID] = entry
+						}
+					}
+				}
+			}
+			return result
+		}
+		// 容错回退：若个别脏元素类型异常，仍逐项按强类型结构解码，避免丢弃其余有效条目。
+		var raw_object map[string]json.RawMessage
+		if json.Unmarshal(trimmed, &raw_object) != nil {
+			return result
+		}
+		for key, entry_raw := range raw_object {
+			if entry, ok := parseFacadeChallenge(entry_raw, key); ok {
+				result[key] = entry
+				if entry.ID != "" && entry.ID != key {
+					if _, exists := result[entry.ID]; !exists {
+						result[entry.ID] = entry
+					}
+				}
+			}
+		}
+		return result
+	case '[':
+		// 快速路径：直接强类型反序列化数组形态目录。
+		var array []facadeChallengeWire
+		if json.Unmarshal(trimmed, &array) == nil {
+			for _, wire := range array {
+				if entry, ok := wire.to_facade_challenge(""); ok && entry.ID != "" {
+					result[entry.ID] = entry
+				}
+			}
+			return result
+		}
+		var raw_array []json.RawMessage
+		if json.Unmarshal(trimmed, &raw_array) != nil {
+			return result
+		}
+		for _, entry_raw := range raw_array {
+			if entry, ok := parseFacadeChallenge(entry_raw, ""); ok && entry.ID != "" {
+				result[entry.ID] = entry
+			}
+		}
+		return result
+	default:
+		return result
+	}
+}
+
+func parseFacadeChallenge(raw json.RawMessage, fallbackID string) (facadeChallenge, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return facadeChallenge{}, false
+	}
+	var wire facadeChallengeWire
+	if json.Unmarshal(trimmed, &wire) != nil {
+		return facadeChallenge{}, false
+	}
+	return wire.to_facade_challenge(fallbackID)
 }
 
 func facadeChallengeID(value any) string {
@@ -550,6 +791,8 @@ func (a *app) recordFacadeIdentityShape(chat, regalia map[string]any, chatErr, r
 		event["game_status"] = gameStatus
 	}
 	a.recordDiagnostic(event)
+	// 记录完首次 facade_identity_shape 诊断后即释放底层原始目录字节切片，避免数 MB 原始 JSON 常驻堆内存。
+	a.releaseFacadeChallengeCatalogRaw(nil)
 }
 
 func facadeSummaryFields(raw json.RawMessage) (json.RawMessage, json.RawMessage, json.RawMessage, json.RawMessage) {

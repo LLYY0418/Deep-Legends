@@ -5,8 +5,88 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
+
+// autoConfigStaticDescriptionSoftTimeout 控制自动配置目录等待远端静态描述表的软超时，
+// 避免冷 Data Dragon 阻塞工具/自动配置页首开；支持测试覆写。
+var autoConfigStaticDescriptionSoftTimeout = 350 * time.Millisecond
+
+const auto_config_static_warm_timeout = 20 * time.Second
+
+type auto_config_static_warm_flight struct {
+	done         chan struct{}
+	descriptions map[string]championAssetDescription
+	err          error
+}
+
+var (
+	auto_config_static_warm_mu      sync.Mutex
+	auto_config_static_warm_flights = map[*championProvider]*auto_config_static_warm_flight{}
+)
+
+// auto_config_items_need_static_maps 判断 LCU 返回的装备条目是否存在缺少 Maps 的项。
+func auto_config_items_need_static_maps(items []autoConfigItem) bool {
+	for i := range items {
+		if len(items[i].Maps) == 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// load_auto_config_static_descriptions 在软超时内获取静态装备地图表；若冷加载超时，
+// 后台单飞继续预热填充 p.static 缓存而不阻塞当前请求。
+func (a *app) load_auto_config_static_descriptions(ctx context.Context, provider *championProvider) (map[string]championAssetDescription, bool) {
+	if provider == nil {
+		return nil, false
+	}
+	provider.mu.Lock()
+	has_cached_static := len(provider.static) > 0
+	provider.mu.Unlock()
+	if has_cached_static {
+		descriptions, err := provider.loadStaticDescriptions(ctx)
+		return descriptions, err == nil && len(descriptions) > 0
+	}
+
+	auto_config_static_warm_mu.Lock()
+	flight := auto_config_static_warm_flights[provider]
+	if flight == nil {
+		flight = &auto_config_static_warm_flight{done: make(chan struct{})}
+		auto_config_static_warm_flights[provider] = flight
+		a.goSafe("auto_config.static_descriptions_warm", func() {
+			warm_ctx, cancel := context.WithTimeout(withDDragonBackgroundWarm(context.Background()), auto_config_static_warm_timeout)
+			defer cancel()
+			descriptions, err := provider.loadStaticDescriptions(warm_ctx)
+			flight.descriptions = descriptions
+			flight.err = err
+			auto_config_static_warm_mu.Lock()
+			if auto_config_static_warm_flights[provider] == flight {
+				delete(auto_config_static_warm_flights, provider)
+			}
+			auto_config_static_warm_mu.Unlock()
+			close(flight.done)
+		})
+	}
+	auto_config_static_warm_mu.Unlock()
+
+	budget := autoConfigStaticDescriptionSoftTimeout
+	if budget <= 0 {
+		budget = 350 * time.Millisecond
+	}
+	timer := time.NewTimer(budget)
+	defer timer.Stop()
+	select {
+	case <-flight.done:
+		return flight.descriptions, flight.err == nil && len(flight.descriptions) > 0
+	case <-timer.C:
+		// 软超时后立即返回，让后台单飞预热完成静态描述缓存以供下次请求补齐。
+		return nil, false
+	case <-ctx.Done():
+		return nil, false
+	}
+}
 
 type autoConfigItem struct {
 	ID                int64           `json:"id"`
@@ -88,16 +168,23 @@ func (a *app) loadAutoConfigCatalog(ctx context.Context) (autoConfigCatalog, err
 			out.Spells = []autoConfigSpell{}
 		}
 	}
-	if a.champions != nil {
-		descriptions, _ := a.champions.loadStaticDescriptions(ctx)
-		for i := range out.Items {
-			item := &out.Items[i]
-			if len(item.Maps) == 0 {
-				item.Maps = descriptions["item/"+strconv.FormatInt(item.ID, 10)+".png"].Maps
+	// 若 LCU items.json 全部已自带 Maps，则 0 次调用 loadStaticDescriptions；
+	// 确缺 Maps 时施加 350ms 软超时，超时先返本地且不锁死残缺长效缓存，同时后台单飞预热。
+	maps_complete := true
+	if a.champions != nil && auto_config_items_need_static_maps(out.Items) {
+		descriptions, loaded := a.load_auto_config_static_descriptions(ctx, a.champions)
+		if loaded {
+			for i := range out.Items {
+				item := &out.Items[i]
+				if len(item.Maps) == 0 {
+					item.Maps = descriptions["item/"+strconv.FormatInt(item.ID, 10)+".png"].Maps
+				}
 			}
+		} else {
+			maps_complete = false
 		}
 	}
-	if len(out.Spells) > 0 && len(out.Items) > 0 {
+	if len(out.Spells) > 0 && len(out.Items) > 0 && maps_complete {
 		a.autoConfig.Lock()
 		a.autoConfig.catalog = &out
 		a.autoConfig.catalogClient = client
