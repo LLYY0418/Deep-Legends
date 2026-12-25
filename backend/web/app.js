@@ -2798,11 +2798,13 @@ window.deepLegendsFloatingLayers=createFloatingLayerLifecycle();
     const standalonePanels = {
       "pro-players": document.getElementById("pro-players-panel"),
       ladder: document.getElementById("ladder-panel"),
+      "game-center": document.getElementById("game-center-panel"),
     };
     const standalone = standalonePanels[name] || null;
     if (!tab && !standalone) return;
     window.dispatchEvent(new CustomEvent("deep-legends:before-section"));
-    const previousSection = state.section;
+    const previousSection = state.section, gc = name === "game-center";
+    if (gc && previousSection !== name) state.gc_prev = previousSection;
     if(name==="favorites" && previousSection!==name)resetCollectionReturn();
     if (previousSection === "settings" && name !== "settings") resetDiagnosticsExport();
     if (previousSection !== name) state.sectionScroll[previousSection] = el.appScroll.scrollTop;
@@ -2819,7 +2821,7 @@ window.deepLegendsFloatingLayers=createFloatingLayerLifecycle();
     }
     state.section = name;
     applySidebar();
-    const sectionTitles = { ladder: ["天梯榜", ""], "pro-players": ["职业选手", "一队选手 · 公开韩服账号"], overview: ["总览", "召唤师生涯与最近对局"], champions: ["英雄", "韩服梯度、符文与构建推荐"], live: ["对局", "实时队伍与赛前配置"], favorites: ["收藏", "皮肤、物品与三合一奖池"], suite: ["工具", "自动 · 维护 · 生涯 · 领奖 · 征召"], settings: ["设置", "显示、对局行为与隐私"] };
+    const sectionTitles = { ladder: ["天梯榜", ""], "pro-players": ["职业选手", "一队选手 · 公开韩服账号"], "game-center": ["游戏中心", "峡谷微操与反应训练"], overview: ["总览", "召唤师生涯与最近对局"], champions: ["英雄", "韩服梯度、符文与构建推荐"], live: ["对局", "实时队伍与赛前配置"], favorites: ["收藏", "皮肤、物品与三合一奖池"], suite: ["工具", "自动 · 维护 · 生涯 · 领奖 · 征召"], settings: ["设置", "显示、对局行为与隐私"] };
     const title = sectionTitles[name] || ["Deep Legends", "战绩 · 英雄 · 对局 · 收藏"];
     el.currentSectionTitle.textContent = title[0];
     el.topbarSubtitle.textContent = title[1];
@@ -2837,6 +2839,7 @@ window.deepLegendsFloatingLayers=createFloatingLayerLifecycle();
           for (const panel of el.sectionPanels) panel.hidden = panel.id !== selected.getAttribute("aria-controls");
         });
       }
+      const b = document.getElementById("game-center-button"); b?.classList.toggle("is-active", gc); b?.setAttribute("aria-pressed", String(gc));
       if (previousSection !== name) restoreSectionScroll(name);
       window.dispatchEvent(new CustomEvent("deep-legends:section", { detail: { name } }));
     };
@@ -2860,7 +2863,10 @@ window.deepLegendsFloatingLayers=createFloatingLayerLifecycle();
     if (state.status) renderLaunchpad();
   }
 
+  // 游戏中心
+  const gc_toggle = (back) => activateSection(state.section === "game-center" ? state.gc_prev || "overview" : back ? "" : "game-center");
   window.addEventListener("deep-legends:navigate", (event) => {
+    if (event.detail?.action === "back-from-game-center") return gc_toggle(1);
     const name = event.detail?.section;
 	if (name) {
 	  activateSection(name);
@@ -2876,6 +2882,8 @@ window.deepLegendsFloatingLayers=createFloatingLayerLifecycle();
   });
   document.getElementById("pro-players-return")?.addEventListener("click", () => activateSection("pro-players"));
   document.getElementById("ladder-return")?.addEventListener("click", () => activateSection("ladder"));
+  window.addEventListener("deep-legends:game-center-back", gc_toggle);
+  document.getElementById("game-center-button")?.addEventListener("click", () => gc_toggle());
   document.addEventListener("click", (event) => {
     const section = event.target.closest("[data-kr-section]")?.dataset.krSection;
     if (section && section !== state.section) {

@@ -138,6 +138,7 @@
               <span id="friends-count" class="friends-count" hidden>0</span>
             </button>
             <button id="refresh" class="button button-primary" type="button" aria-label="重新读取" data-tooltip="重新读取"><svg class="control-icon refresh-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 7v5h-5M20 12a8 8 0 1 0-2.5 5.8M20 7l-3-3"/></svg><span>重新读取</span></button>
+            <button id="game-center-button" class="icon-button control-icon-button" type="button" aria-label="游戏中心" aria-controls="game-center-panel" aria-pressed="false" data-tooltip="游戏中心"><svg class="control-icon" viewBox="0 0 24 24" aria-hidden="true"><rect x="2.5" y="6.5" width="19" height="11" rx="4.5"/><path d="M8 10v4M6 12h4M15.5 10.8h.01M17.8 13.2h.01"/></svg></button>
             <button id="announcements-button" class="icon-button control-icon-button" type="button" aria-label="公告" aria-haspopup="dialog" data-tooltip="公告"><svg class="control-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9M9 21h6"/></svg></button>
             <button id="update-button" class="icon-button control-icon-button update-icon-button" type="button" aria-label="有新版本可升级" aria-haspopup="dialog" data-tooltip="有新版本可升级" hidden>
               <svg class="control-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5"/></svg>
@@ -239,6 +240,8 @@
             </div>
             <footer class="ladder-footer" id="ladder-footer" hidden><span id="ladder-range"></span><nav id="ladder-pages" aria-label="天梯榜分页"></nav></footer>
           </section>
+
+          <section id="game-center-panel" class="game-center-page" data-game-center-style-pending data-standalone-page role="region" aria-labelledby="game-center-title" hidden></section>
 
           <section id="overview-panel" class="panel gameplay-panel" role="tabpanel" tabindex="-1" aria-labelledby="section-overview">
             <div class="player-workspace-head">
