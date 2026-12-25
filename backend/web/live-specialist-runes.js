@@ -4,7 +4,7 @@
   function create({
     state, specialistRequestTarget, recommendationQueueHasTopPlayers, recordSpecialistRuneClientSkip,
     liveRecommendationsFor, noteChampSelectReady, specialistRuneFlightActive, specialistRuneTargetFlightActive,
-    specialistRuneFailure, renderLive, api, retainRuneStarterItems, ensurePerks,
+    specialistRuneFailure, renderLive, api, retainRuneStarterItems, ensurePerks, resolveLaneEnemyId,
     setTimeout: setTimerFn, clearTimeout: clearTimerFn, document: docOverride,
   }) {
     async function ensureSpecialistRunes(data) {
@@ -36,23 +36,89 @@
       const pendingStore = (state.specialistPending ||= new Map());
       const flightPlayers = (state.specialistRuneFlightPlayers ||= new Map());
       const playerFailures = (state.specialistPlayerFailures ||= new Map());
+      const requestMetaStore = (state.specialistRequestMeta ||= new Map());
+      const flightMetaStore = (state.specialistFlightMeta ||= new Map());
+      const skipEmptyStore = (state.specialistAutoSkipEmpty ||= new Set());
       const playerTabKeyOf = (p) => {
         if (!p) return "";
         return p.playerName && p.tagLine ? `${p.playerName}#${p.tagLine}` : String(p.playerName || "");
+      };
+      // 计算当前请求应透传的 locked 标志与已锁对位敌方英雄 ID（不依赖外层函数，保持独立抽取兼容）。
+      const locked_flag = (() => {
+        if (options?.locked !== undefined) return options.locked ? "1" : "0";
+        const phase = String(data?.phase || "");
+        if (["GameStart", "InProgress", "Reconnect"].includes(phase)) return "1";
+        const self_player = target?.self || (Array.isArray(data?.players) ? data.players.find((p) => p?.isCurrent) : null);
+        if (self_player && typeof self_player.championLocked === "boolean") {
+          return self_player.championLocked ? "1" : "0";
+        }
+        return "1";
+      })();
+      const enemy_id = (() => {
+        if (Number(options?.enemyChampionId) > 0) return Number(options.enemyChampionId);
+        if (typeof resolveLaneEnemyId === "function") return Number(resolveLaneEnemyId(data) || 0);
+        if (typeof laneMatchupContext === "function") {
+          const ctx_id = Number(laneMatchupContext(data)?.enemy?.championId || 0);
+          if (ctx_id > 0) return ctx_id;
+        }
+        if (typeof globalThis !== "undefined" && globalThis.deepLegendsSpecialistRunes?.resolve_lane_enemy) {
+          return Number(globalThis.deepLegendsSpecialistRunes.resolve_lane_enemy(state, data, typeof livePositionValue === "function" ? livePositionValue : null, typeof laneMatchupContext === "function" ? laneMatchupContext : null)?.enemy?.championId || 0);
+        }
+        return 0;
+      })();
+      const is_manual_tab = (key) => Boolean(
+        options?.manual === true
+        || state.specialistManualTabs?.has?.(key)
+        || state.specialistManualTabs?.has?.(target.key)
+      );
+      const has_same_matchup_player = (p) => Boolean(enemy_id > 0 && p && (p.hasSameMatchup === true || Number(p.sameMatchupCount || 0) > 0));
+      const pick_next_unskipped = (roster, key, exclude_idx) => {
+        if (!Array.isArray(roster) || !roster.length) return null;
+        const ordered = enemy_id > 0
+          ? [...roster].sort((a, b) => Number(has_same_matchup_player(b)) - Number(has_same_matchup_player(a)))
+          : roster;
+        return ordered.find((p) => {
+          const idx = Number(p?.index);
+          if (!Number.isInteger(idx) || idx < 0 || idx === exclude_idx) return false;
+          const st = String(p?.state || "");
+          if (st === "empty" || st === "failed") return false;
+          return !skipEmptyStore.has(`${key}#${idx}`) && !skipEmptyStore.has(`${target.key}#${idx}`);
+        }) || null;
       };
       const resolveSelectedPlayerIndex = (key) => {
         if (Number.isInteger(options?.playerIndex) && options.playerIndex >= 0) return options.playerIndex;
         const list = playersStore.get(key);
         if (!Array.isArray(list) || !list.length) return 0;
         const activeTab = state.specialistPlayerTabs?.get?.(key) || "";
+        if (!is_manual_tab(key) && enemy_id > 0) {
+          const same_hit = list.find((p) => has_same_matchup_player(p) && p.state !== "empty" && p.state !== "failed" && !skipEmptyStore.has(`${key}#${Number(p.index)}`));
+          if (same_hit && Number.isInteger(Number(same_hit.index)) && Number(same_hit.index) >= 0) {
+            state.specialistPlayerTabs?.set?.(key, playerTabKeyOf(same_hit));
+            return Number(same_hit.index);
+          }
+        }
         if (activeTab) {
           const hit = list.find((p) => playerTabKeyOf(p) === activeTab);
-          if (hit && Number.isInteger(Number(hit.index)) && Number(hit.index) >= 0) return Number(hit.index);
+          if (hit && Number.isInteger(Number(hit.index)) && Number(hit.index) >= 0) {
+            // 若未手动选定且当前缓存选手已确认空态，自动顺延到下一位候选选手。
+            if (hit.state === "empty" && !is_manual_tab(key)) {
+              const next_p = pick_next_unskipped(list, key, Number(hit.index));
+              if (next_p) {
+                state.specialistPlayerTabs?.set?.(key, playerTabKeyOf(next_p));
+                return Number(next_p.index);
+              }
+            }
+            return Number(hit.index);
+          }
         }
         const firstIdx = Number(list[0]?.index);
         return Number.isInteger(firstIdx) && firstIdx >= 0 ? firstIdx : 0;
       };
       const requestedPlayerIndex = resolveSelectedPlayerIndex(target.key);
+      const prev_meta = requestMetaStore.get(`${target.key}#${requestedPlayerIndex}`) || requestMetaStore.get(target.key) || null;
+      const upgraded_locked = Boolean(prev_meta && prev_meta.locked === "0" && locked_flag === "1");
+      const enemy_changed = Boolean(prev_meta && Number(prev_meta.enemy || 0) !== enemy_id);
+      const force_meta_refresh = upgraded_locked || enemy_changed;
 
       const rowId = (row) => {
         const t = Number(row?.playedAt || 0);
@@ -79,17 +145,20 @@
               (recommendation?.resolvedPosition && !target.positionOverride && autoKey !== target.key && specialistRuneFlightActive(autoKey, now));
           })();
 
-      // 同一目标进行中的手动重试合并成一次；非重试时若同一选手在途也直接跳过。
+      // 同一目标进行中的手动重试合并成一次；非重试时若同一选手且锁定/对位参数一致也在途跳过。
       if (flightActiveForTarget) {
         const inFlightPlayer = flightPlayers.get(target.key);
-        if (isManualRetry || inFlightPlayer === undefined || inFlightPlayer === requestedPlayerIndex) {
+        const in_flight_meta = flightMetaStore.get(target.key);
+        const same_meta = !in_flight_meta || (in_flight_meta.locked === locked_flag && Number(in_flight_meta.enemy || 0) === enemy_id);
+        if ((isManualRetry || (!force_meta_refresh && same_meta)) && (inFlightPlayer === undefined || inFlightPlayer === requestedPlayerIndex)) {
           recordSpecialistRuneClientSkip("in-flight", target, data);
           return;
         }
-        // 切到另一位选手时中止旧选手的在途请求，立即扫描当前选手。
+        // 切到另一位选手，或从预选升为锁定 / 切换对位敌方时中止旧在途请求，立即按新参数扫描。
         state.specialistRuneFlights.delete(target.key);
         state.specialistRuneFlightTokens?.delete(target.key);
         flightPlayers.delete(target.key);
+        flightMetaStore.delete(target.key);
         state.controllers?.get?.(`live-specialist-runes:${target.key}`)?.abort?.();
       }
 
@@ -126,7 +195,7 @@
         return { ...parsed, playerIndex: playerIdx };
       };
 
-      if (!isManualRetry) {
+      if (!isManualRetry && !force_meta_refresh) {
         if (hasRoster) {
           const currentPlayer = cachedPlayers.find((p) => Number(p?.index) === requestedPlayerIndex);
           const pendingInfo = pendingStore.get(target.key);
@@ -273,13 +342,19 @@
       (state.specialistRuneFlightTokens ||= new Map()).set(target.key, flightToken);
       state.specialistRuneFlights.set(target.key, now);
       flightPlayers.set(target.key, requestedPlayerIndex);
+      flightMetaStore.set(target.key, { locked: locked_flag, enemy: enemy_id });
+      const attach_matchup_params = (params) => {
+        params.set("locked", locked_flag);
+        if (enemy_id > 0) params.set("enemy", String(enemy_id));
+        return params;
+      };
       if (activeTarget()) renderLive("rune");
-      const query = new URLSearchParams({
+      const query = attach_matchup_params(new URLSearchParams({
         championId: String(target.championId),
         position: previewPosition || target.position,
         progressive: "1",
         player: String(requestedPlayerIndex),
-      });
+      }));
       if (isManualRetry) query.set("retry", "1");
       if (previewPosition) {
         query.set("complete", "1");
@@ -291,6 +366,16 @@
         if (String(target.spellKey || "").split("-").includes("11")) query.set("smite", "1");
       }
       let partial = Boolean(previewPosition);
+      let auto_next_player_index = null;
+      const save_request_meta = () => {
+        const meta = { locked: locked_flag, enemy: enemy_id };
+        requestMetaStore.set(resolvedKey, meta);
+        requestMetaStore.set(`${resolvedKey}#${requestedPlayerIndex}`, meta);
+        if (target.key !== resolvedKey) {
+          requestMetaStore.set(target.key, meta);
+          requestMetaStore.set(`${target.key}#${requestedPlayerIndex}`, meta);
+        }
+      };
       try {
         let response = await api(`/api/gameplay/specialist-runes?${query}`, {}, `live-specialist-runes:${target.key}`, 30000);
         if (!isActiveFlight()) return;
@@ -300,7 +385,7 @@
           if (inherited && inherited.key !== target.key && inherited.position && !/^(other|none)$/i.test(inherited.position) && !hasCompleteRunes(inherited.key)) {
             resolvedKey = inherited.key;
             resolvedPosition = inherited.position;
-            const retryQuery = new URLSearchParams({ championId: String(target.championId), position: inherited.position, progressive: "1", player: String(requestedPlayerIndex) });
+            const retryQuery = attach_matchup_params(new URLSearchParams({ championId: String(target.championId), position: inherited.position, progressive: "1", player: String(requestedPlayerIndex) }));
             if (isManualRetry) retryQuery.set("retry", "1");
             response = await api(`/api/gameplay/specialist-runes?${retryQuery}`, {}, `live-specialist-runes:${target.key}`, 30000);
             if (!isActiveFlight()) return;
@@ -460,6 +545,49 @@
           return [...merged_others, ...merged_target];
         };
 
+        // 检查名册是否需要自动聚焦同对位选手或空态顺延至下一位候选选手。
+        const check_auto_switch_player = (resp, is_pending, wait_sec) => {
+          if (!hasPlayersRoster(resp) || is_manual_tab(resolvedKey)) return false;
+          const roster = resp.players;
+          const cur_entry = roster.find((p) => Number(p?.index) === requestedPlayerIndex) || null;
+          // 1) 未手动选定时，若出现带同对位标记的候选选手且当前扫描选手非同对位，自动切换并拉取其完整行。
+          if (enemy_id > 0 && !has_same_matchup_player(cur_entry)) {
+            const same_candidate = roster.find((p) => {
+              const idx = Number(p?.index);
+              if (!Number.isInteger(idx) || idx < 0 || idx === requestedPlayerIndex) return false;
+              const st = String(p?.state || "");
+              if (st === "empty" || st === "failed") return false;
+              return has_same_matchup_player(p) && !skipEmptyStore.has(`${resolvedKey}#${idx}`) && !skipEmptyStore.has(`${target.key}#${idx}`);
+            });
+            if (same_candidate) {
+              const tab_val = playerTabKeyOf(same_candidate);
+              state.specialistPlayerTabs?.set?.(resolvedKey, tab_val);
+              if (target.key !== resolvedKey && target.key.includes(":auto:")) state.specialistPlayerTabs?.set?.(target.key, tab_val);
+              if (String(same_candidate.state || "") !== "ready") {
+                auto_next_player_index = Number(same_candidate.index);
+                setPendingState(null);
+                return true;
+              }
+            }
+          }
+          // 2) 当前选手确认 0 局（state === "empty"，绝非 waiting/scanning/failed）时自动顺延下一位未确认空态的选手。
+          if (!is_pending && wait_sec === 0 && String(cur_entry?.state || "") === "empty") {
+            skipEmptyStore.add(`${resolvedKey}#${requestedPlayerIndex}`);
+            if (target.key !== resolvedKey) skipEmptyStore.add(`${target.key}#${requestedPlayerIndex}`);
+            const next_candidate = pick_next_unskipped(roster, resolvedKey, requestedPlayerIndex);
+            if (next_candidate) {
+              const tab_val = playerTabKeyOf(next_candidate);
+              state.specialistPlayerTabs?.set?.(resolvedKey, tab_val);
+              if (target.key !== resolvedKey && target.key.includes(":auto:")) state.specialistPlayerTabs?.set?.(target.key, tab_val);
+              if (String(next_candidate.state || "") !== "ready") {
+                auto_next_player_index = Number(next_candidate.index);
+              }
+              return true;
+            }
+          }
+          return false;
+        };
+
         // 统一处理首包与 complete=1 轮询响应，消除重复分支。
         const apply_poll_response = (response, is_complete_round) => {
           if (response?.position) {
@@ -467,6 +595,7 @@
             resolvedKey = `${target.championId}:${response.position}`;
           }
           savePlayers(response?.players);
+          save_request_meta();
           const list = !is_complete_round && Array.isArray(response) ? response : Array.isArray(response?.runes) ? response.runes : null;
           const wait_sec = Math.max(0, Math.round(Number(response?.waitSeconds) || 0));
           const rev = read_revision(response);
@@ -491,6 +620,9 @@
           }
           if (resp_reason === "no-position-sample" && (!list || !list.length)) {
             setPendingState(null);
+            if (check_auto_switch_player(response, false, 0)) {
+              return { action: "stop", rev, pending: false, list: [], reason: "" };
+            }
             write_empty_sample(response);
             return { action: is_complete_round ? "return" : "stop", rev, pending, list, reason: resp_reason };
           }
@@ -501,10 +633,14 @@
           const keep_pending = is_complete_round ? Boolean(pending && rev !== null) : pending;
           setPendingState(keep_pending ? { playerIndex: requestedPlayerIndex, pending: true, waitSeconds: 0 } : null);
           const merged = list.length ? merge_specialist_runes(state.specialistRunes.get(resolvedKey), list, keep_pending, response?.players) : [];
-          if (merged.length || (!keep_pending && !is_complete_round)) {
+          const switched = check_auto_switch_player(response, keep_pending, 0);
+          if (merged.length || (!keep_pending && !is_complete_round && !switched)) {
             update(merged, isPreviewRunes(merged));
           } else if (hasPlayersRoster(response) && activeTarget()) {
             renderLive("rune");
+          }
+          if (switched && auto_next_player_index !== null) {
+            return { action: "stop", rev, pending: false, list, reason: resp_reason };
           }
           return { action: keep_pending ? "continue" : "stop", rev, pending, list, reason: resp_reason };
         };
@@ -523,14 +659,14 @@
           while (isActiveFlight() && complete_rounds < max_complete_rounds) {
             complete_rounds += 1;
             partial = true;
-            const complete = new URLSearchParams({
+            const complete = attach_matchup_params(new URLSearchParams({
               championId: String(target.championId),
               position: response.position || resolvedPosition || target.position,
               progressive: "1",
               complete: "1",
               player: String(requestedPlayerIndex),
               since: String(since_rev),
-            });
+            }));
             response = await api(`/api/gameplay/specialist-runes?${complete}`, {}, `live-specialist-runes:${target.key}`, 30000);
             if (!isActiveFlight()) return;
             const step_res = apply_poll_response(response, true);
@@ -563,7 +699,7 @@
               state.specialistRankTimer = 0;
               if (!rankActive()) return;
               try {
-                const q = new URLSearchParams({ championId: String(target.championId), position: resolvedPosition, progressive: "1", complete: "1", player: String(requestedPlayerIndex), since: "0" });
+                const q = attach_matchup_params(new URLSearchParams({ championId: String(target.championId), position: resolvedPosition, progressive: "1", complete: "1", player: String(requestedPlayerIndex), since: "0" }));
                 const fresh = await api(`/api/gameplay/specialist-runes?${q}`, {}, `live-specialist-ranks:${resolvedKey}`, 10000);
                 if (!rankActive() || !Array.isArray(fresh?.runes)) return;
                 const existing = state.specialistRunes.get(resolvedKey);
@@ -599,8 +735,18 @@
           state.specialistRuneFlights.delete(target.key);
           state.specialistRuneFlightTokens.delete(target.key);
           flightPlayers.delete(target.key);
+          flightMetaStore.delete(target.key);
         }
-        if (activeTarget()) renderLive("rune");
+        if (auto_next_player_index !== null && !state.destroyed && currentGeneration() && activeTarget()) {
+          void ensureSpecialistRunes(state.live, {
+            playerIndex: auto_next_player_index,
+            locked: locked_flag === "1",
+            enemyChampionId: enemy_id,
+            autoAdvance: true,
+          });
+        } else if (activeTarget()) {
+          renderLive("rune");
+        }
       }
     }
 
@@ -763,7 +909,8 @@
   function resetPlayers(state) {
     const clearFn = typeof state?._clearSpecialistWaitTimer === "function" ? state._clearSpecialistWaitTimer : clearTimeout;
     for (const timerId of state.specialistWaitTimers?.values?.() || []) clearFn(timerId);
-    for (const key of ["specialistWaitTimers", "specialistPending", "specialistPlayers", "specialistRuneFlightPlayers", "specialistPlayerFailures"]) state[key]?.clear?.();
+    for (const key of ["specialistWaitTimers", "specialistPending", "specialistPlayers", "specialistRuneFlightPlayers", "specialistPlayerFailures", "specialistAutoSkipEmpty", "specialistRequestMeta", "specialistFlightMeta"]) state[key]?.clear?.();
+    close_lane_matchup_menu();
   }
 
   // 清理挂起的 supplement 重试定时器与 flight 记账；传入 targetKey 时仅清该目标并中止其在途请求。
@@ -775,6 +922,9 @@
       clearTimeout(state.specialistRankTimer);
       state.specialistRankTimer = 0;
       state.specialistRankToken = Number(state.specialistRankToken || 0) + 1;
+      clearTimeout(state.champSelectDebounce?.timer350);
+      clearTimeout(state.champSelectDebounce?.timer700);
+      state.champSelectDebounce = null;
       resetPlayers(state);
       state._runeRowFill?.dispose?.();
     } else if (targetKey && state) {
@@ -1874,6 +2024,343 @@
     }
   }
 
+  // 常见 LPL/LCK 队伍缩写，用于在国际赛事（Worlds/MSI 等）中保持赛区优先排序。
+  const PRIORITY_PRO_TEAMS = new Set([
+    "BLG", "AL", "TES", "JDG", "WE", "LGD", "TT", "EDG", "NIP", "IG", "WB", "WBG", "LNG", "FPX", "RNG", "OMG", "RA", "UP",
+    "HLE", "T1", "GEN", "KT", "DK", "BRO", "BFX", "KRX", "DRX", "NS", "DNS", "KDF", "FOX", "OKB",
+  ]);
+  const VALID_LANE_POSITIONS = new Set(["top", "jungle", "mid", "adc", "support"]);
+
+  // 判断职业对局行是否属于 LPL/LCK 优先赛区。
+  function is_priority_pro_row(cfg) {
+    if (!cfg) return false;
+    const league = String(cfg.league || cfg.region || "").trim().toUpperCase();
+    if (league === "LPL" || league === "LCK") return true;
+    const ev = String(cfg.eventLabel || "").trim().toUpperCase();
+    if (/^(LPL|LCK)\b/.test(ev)) return true;
+    const team = String(cfg.title || "").trim().split(/\s+/)[0].toUpperCase();
+    return PRIORITY_PRO_TEAMS.has(team);
+  }
+
+  // 判断绝活哥对局行是否为可用于同对位双置顶的完整行（排除 preview 与碎片不完整行）。
+  function is_complete_matchup_row(row) {
+    if (!row) return false;
+    if (String(row.key || "").startsWith("specialist-preview-")) return false;
+    return row.selectedComplete !== false;
+  }
+
+  // 解析本局敌方已锁定英雄列表与当前生效的对位敌方（选人阶段严格仅含已锁定敌方）。
+  function resolve_lane_enemy(state, data, live_position_value, lane_matchup_context) {
+    const empty = { enemy: null, enemies: [], position: "", manual_id: 0, self_pos_known: false };
+    if (!data || !Array.isArray(data.players)) return empty;
+    const phase = String(data.phase || "");
+    const in_champ_select = phase === "ChampSelect";
+    const in_active_game = in_champ_select || ["GameStart", "InProgress", "Reconnect"].includes(phase);
+    if (!in_active_game) return empty;
+    const self = data.players.find((p) => p?.isCurrent);
+    if (!self) return empty;
+    const norm_pos = typeof live_position_value === "function" ? live_position_value : (v) => String(v || "").toLowerCase();
+    const position = norm_pos(self.position);
+    const self_pos_known = VALID_LANE_POSITIONS.has(position);
+    const self_team = Number(self.teamId || 0);
+    const enemies = data.players.filter((p) => (
+      !p?.isAlly && !p?.isCurrent
+      && self_team > 0 && Number(p?.teamId || 0) > 0 && Number(p.teamId) !== self_team
+      && Number(p?.championId || 0) > 0
+      && (!in_champ_select || p.championLocked === true)
+    ));
+    if (!self_pos_known || !enemies.length) {
+      return { enemy: null, enemies, position, manual_id: 0, self_pos_known };
+    }
+    const game_key = String(data.gameId || "");
+    const manual_id = Number(state?.manualLaneOpponent?.get?.(game_key) || 0);
+    if (in_champ_select && typeof lane_matchup_context === "function") {
+      const ctx = lane_matchup_context(data);
+      return { enemy: ctx?.enemy || null, enemies, position, manual_id, self_pos_known };
+    }
+    const manual = manual_id > 0 ? enemies.find((p) => Number(p.championId) === manual_id) : null;
+    const known = enemies.find((p) => norm_pos(p.position) === position);
+    const inferred = enemies.find((p) => !norm_pos(p.position) && norm_pos(p.inferredPosition) === position);
+    return { enemy: manual || known || inferred || null, enemies, position, manual_id, self_pos_known };
+  }
+
+  // 统一完成职业选手与绝活哥的全量分组、同对位双置顶排序、页签截断与非侵入式自动聚焦。
+  function prepare_matchup_groups({
+    state, data, items, source, meta, target, live_position_value, lane_matchup_context, champion_display_name,
+  }) {
+    const is_pro = source === "pro";
+    const lane = resolve_lane_enemy(state, data, live_position_value, lane_matchup_context);
+    const enemy_id = Number(lane.enemy?.championId || 0);
+    const enemy_name = lane.enemy?.championName || (enemy_id > 0 && typeof champion_display_name === "function" ? champion_display_name(enemy_id) : "") || "";
+
+    // 全量归组，绝不在排序前提前截断候选选手。
+    const groups = [];
+    const roster_players = !is_pro && Array.isArray(meta?.players) && meta.players.length ? meta.players : null;
+    if (roster_players) {
+      const by_player = new Map();
+      const by_index = new Map();
+      roster_players.forEach((p, orig_idx) => {
+        const idx = Number.isInteger(Number(p?.index)) ? Number(p.index) : orig_idx;
+        const key = p?.playerName && p?.tagLine ? `${p.playerName}#${p.tagLine}` : p?.playerName || `绝活哥 ${idx + 1}`;
+        const entry = { key, games: [], player: { ...p, index: idx }, orig_idx };
+        groups.push(entry);
+        by_player.set(key, entry);
+        by_index.set(idx, entry);
+      });
+      for (const [index, item] of (items || []).entries()) {
+        const idx = item.playerIndex != null && Number.isInteger(Number(item.playerIndex)) ? Number(item.playerIndex) : -1;
+        const fallback_key = item.playerName && item.tagLine ? `${item.playerName}#${item.tagLine}` : item.playerName || item.title || "绝活哥";
+        const target_entry = (idx >= 0 ? by_index.get(idx) : null) || by_player.get(fallback_key);
+        if (target_entry) {
+          target_entry.games.push({ config: item, choiceKey: String(item.key || `specialist-${index}`) });
+        }
+      }
+    } else {
+      const by_player = new Map();
+      for (const [index, item] of (items || []).entries()) {
+        const key = is_pro
+          ? (item.title || item.playerName || "职业选手")
+          : (item.playerName && item.tagLine ? `${item.playerName}#${item.tagLine}` : item.playerName || item.title || "绝活哥");
+        if (!by_player.has(key)) {
+          const entry = { key, games: [], player: null, orig_idx: groups.length };
+          by_player.set(key, entry);
+          groups.push(entry);
+        }
+        by_player.get(key).games.push({ config: item, choiceKey: String(item.key || `${is_pro ? "pro" : "specialist"}-${index}`) });
+      }
+    }
+
+    const row_is_same = (cfg) => Boolean(
+      enemy_id > 0
+      && Number(cfg?.opponentChampionId || 0) === enemy_id
+      && (is_pro || is_complete_matchup_row(cfg))
+    );
+
+    // 计算每位候选选手的同对位标记、赛区优先级与排序时间，先全量排序再截断页签上限（3 位）。
+    for (const group of groups) {
+      const same_games = enemy_id > 0 ? group.games.filter((g) => row_is_same(g.config)) : [];
+      group.has_same = Boolean(
+        enemy_id > 0
+        && (same_games.length > 0 || (!is_pro && (group.player?.hasSameMatchup === true || Number(group.player?.sameMatchupCount || 0) > 0)))
+      );
+      if (is_pro) {
+        group.is_priority = group.games.some((g) => is_priority_pro_row(g.config));
+        const latest_same = same_games.reduce((m, g) => Math.max(m, Number(g.config?.playedAt || 0)), 0);
+        const latest_all = group.games.reduce((m, g) => Math.max(m, Number(g.config?.playedAt || 0)), 0);
+        group.sort_time = same_games.length > 0 ? latest_same : latest_all;
+      }
+    }
+
+    if (enemy_id > 0) {
+      if (is_pro) {
+        groups.sort((a, b) => (
+          Number(b.has_same) - Number(a.has_same)
+          || Number(b.is_priority) - Number(a.is_priority)
+          || b.sort_time - a.sort_time
+          || a.orig_idx - b.orig_idx
+        ));
+      } else {
+        groups.sort((a, b) => Number(b.has_same) - Number(a.has_same) || a.orig_idx - b.orig_idx);
+      }
+    }
+
+    const limited = is_pro ? groups : groups.slice(0, 3);
+    const tab_key = is_pro ? `pro:${target?.key}` : target?.key;
+    const manual_tabs = is_pro ? state.proManualTabs : state.specialistManualTabs;
+    const user_picked_tab = Boolean(tab_key && manual_tabs?.has?.(tab_key));
+
+    let active_key = state.specialistPlayerTabs?.get?.(tab_key) || limited[0]?.key || "";
+    if (!user_picked_tab) {
+      // 未手动点选页签时：优先自动聚焦第 1 位同对位选手；绝活哥首位确认空态时优先落到已有数据的选手。
+      if (enemy_id > 0 && limited[0]?.has_same && limited[0]?.player?.state !== "empty") {
+        active_key = limited[0].key;
+      } else if (!is_pro) {
+        const cur_entry = limited.find((e) => e.key === active_key) || limited[0];
+        if (cur_entry?.player?.state === "empty") {
+          const non_empty = limited.find((e) => e.player?.state !== "empty" && e.player?.state !== "failed");
+          if (non_empty) active_key = non_empty.key;
+        }
+      }
+    }
+    if (target && active_key && !limited.some((entry) => entry.key === active_key)) {
+      active_key = limited[0]?.key || "";
+    }
+    if (target && active_key && state.specialistPlayerTabs?.get?.(tab_key) !== active_key) {
+      state.specialistPlayerTabs?.set?.(tab_key, active_key);
+    }
+
+    const panel = limited.find((entry) => entry.key === active_key) || limited[0] || null;
+    const raw_games = panel?.games || [];
+    let ordered_games;
+    if (is_pro) {
+      ordered_games = [...raw_games].sort((a, b) => (
+        Number(row_is_same(b.config)) - Number(row_is_same(a.config))
+        || Number(b.config?.playedAt || 0) - Number(a.config?.playedAt || 0)
+      )).slice(0, 5);
+    } else if (enemy_id > 0) {
+      ordered_games = raw_games
+        .map((g, idx) => ({ g, idx, same: row_is_same(g.config) }))
+        .sort((a, b) => (
+          Number(b.same) - Number(a.same)
+          || (a.same && b.same ? Number(b.g.config?.playedAt || 0) - Number(a.g.config?.playedAt || 0) : a.idx - b.idx)
+        ))
+        .map((x) => x.g);
+    } else {
+      ordered_games = raw_games;
+    }
+
+    // 未手动选定符文行时，自动聚焦第 1 行同对位符文，绝不抢占用户手动选定。
+    const choice_scope = `${source}:${target?.key || ""}`;
+    const user_picked_row = Boolean(state.manualRuneChoices?.has?.(choice_scope));
+    if (
+      !user_picked_row
+      && enemy_id > 0
+      && ordered_games.length > 0
+      && row_is_same(ordered_games[0].config)
+      && (!state.runeSourceTab || state.runeSourceTab === source)
+    ) {
+      state.selectedRecommendation = ordered_games[0].choiceKey;
+    }
+
+    return {
+      limited,
+      tab_key,
+      active_key,
+      panel,
+      games: ordered_games,
+      enemy_id,
+      enemy_name,
+      enemies: lane.enemies,
+      self_pos_known: lane.self_pos_known,
+      manual_id: lane.manual_id,
+      row_is_same,
+    };
+  }
+
+  // 与 renderSpecialistPlayers 保持一致的默认首选符文计算（用于底部应用栏同步显示同对位首选）。
+  function preferred_rune_choice({
+    state, data, source, items, target, meta, live_position_value, lane_matchup_context, champion_display_name,
+  }) {
+    if (!["pro", "specialist"].includes(source) || !Array.isArray(items) || !items.length) return null;
+    const choice_scope = `${source}:${target?.key || ""}`;
+    if (state.manualRuneChoices?.has?.(choice_scope)) return null;
+    const prep = prepare_matchup_groups({
+      state, data, items, source, meta, target, live_position_value, lane_matchup_context, champion_display_name,
+    });
+    if (prep.enemy_id > 0 && prep.games.length && prep.row_is_same(prep.games[0].config)) {
+      return prep.games[0].choiceKey;
+    }
+    return null;
+  }
+
+  // 在职业选手 / 绝活哥栏右侧渲染本局对位切换触发器（敌方有 ≥1 已锁定英雄且我方分路明确时展示）。
+  function render_matchup_switch({ enemy_id, enemy_name, enemies, self_pos_known, icon_figure, escape_html }) {
+    if (!self_pos_known || !Array.isArray(enemies) || !enemies.length) return "";
+    if (enemy_id > 0) {
+      const label = enemy_name || "敌方英雄";
+      return `<button type="button" class="rune-matchup-switch" data-lane-matchup-switch aria-haspopup="menu" aria-label="切换本局对位英雄">${icon_figure("champion", enemy_id, label, "small")}<span>对位 ${escape_html(label)}</span></button>`;
+    }
+    return `<button type="button" class="rune-matchup-switch is-unset" data-lane-matchup-switch aria-haspopup="menu" aria-label="选择本局对位英雄"><span>选对位</span></button>`;
+  }
+
+  let active_matchup_menu_cleanup = null;
+
+  // 关闭当前打开的手动对位英雄弹层。
+  function close_lane_matchup_menu(doc) {
+    if (typeof active_matchup_menu_cleanup === "function") {
+      const cleanup = active_matchup_menu_cleanup;
+      active_matchup_menu_cleanup = null;
+      cleanup();
+      return;
+    }
+    const target_doc = doc || (typeof document !== "undefined" ? document : null);
+    target_doc?.querySelector?.("[data-lane-matchup-menu]")?.remove?.();
+  }
+
+  // 展开当前敌方已锁定英雄小列表（含可选「自动」恢复默认），选择后即时更新对位与双置顶并刷新数据。
+  function open_lane_matchup_menu(trigger, deps) {
+    const {
+      state, live_position_value, lane_matchup_context, champion_display_name, icon_figure, escape_html,
+      render_live, ensure_lane_matchup_candidates, ensure_specialist_runes,
+      pro_request_target, specialist_request_target, document: doc_override,
+    } = deps;
+    const doc = doc_override || trigger?.ownerDocument || (typeof document !== "undefined" ? document : null);
+    if (!doc || !trigger || !state?.live) return null;
+    const existing = doc.querySelector("[data-lane-matchup-menu]");
+    const same_trigger = existing && existing._trigger === trigger;
+    close_lane_matchup_menu(doc);
+    if (same_trigger) return null;
+
+    const lane = resolve_lane_enemy(state, state.live, live_position_value, lane_matchup_context);
+    if (!lane.self_pos_known || !lane.enemies.length) return null;
+    const active_id = lane.manual_id > 0 ? lane.manual_id : Number(lane.enemy?.championId || 0);
+    const items_html = lane.enemies.map((foe) => {
+      const cid = Number(foe.championId);
+      const name = foe.championName || (typeof champion_display_name === "function" ? champion_display_name(cid) : "") || `英雄 ${cid}`;
+      const selected = cid === active_id;
+      return `<button type="button" role="menuitemradio" aria-checked="${selected}" class="lane-matchup-menu-item${selected ? " is-active" : ""}" data-lane-matchup-pick="${cid}">${icon_figure("champion", cid, name, "small")}<span>${escape_html(name)}</span></button>`;
+    }).join("")
+      + `<button type="button" role="menuitemradio" aria-checked="${lane.manual_id === 0}" class="lane-matchup-menu-item is-auto${lane.manual_id === 0 ? " is-active" : ""}" data-lane-matchup-pick="0"><span>自动</span></button>`;
+
+    const menu = doc.createElement("div");
+    menu.className = "lane-matchup-menu";
+    menu.setAttribute("role", "menu");
+    menu.setAttribute("aria-label", "选择本局对位英雄");
+    menu.setAttribute("data-lane-matchup-menu", "");
+    menu._trigger = trigger;
+    menu.innerHTML = items_html;
+    doc.body.append(menu);
+
+    const rect = trigger.getBoundingClientRect?.();
+    if (rect && (rect.width || rect.height || rect.top || rect.left)) {
+      const vw = doc.defaultView?.innerWidth || 1280;
+      const top = Math.round(rect.bottom + 6);
+      const left = Math.max(8, Math.min(Math.round(rect.left), vw - 188));
+      menu.style.top = `${top}px`;
+      menu.style.left = `${left}px`;
+    }
+
+    const on_pointer_down = (event) => {
+      if (menu.contains(event.target) || trigger.contains(event.target)) return;
+      close_lane_matchup_menu(doc);
+    };
+    const on_key_down = (event) => {
+      if (event.key === "Escape") close_lane_matchup_menu(doc);
+    };
+    const cleanup = () => {
+      doc.removeEventListener("pointerdown", on_pointer_down, true);
+      doc.removeEventListener("keydown", on_key_down, true);
+      menu.remove();
+    };
+    active_matchup_menu_cleanup = cleanup;
+    doc.addEventListener("pointerdown", on_pointer_down, true);
+    doc.addEventListener("keydown", on_key_down, true);
+
+    for (const btn of menu.querySelectorAll("[data-lane-matchup-pick]")) {
+      btn.addEventListener("click", () => {
+        const pick_id = Number(btn.dataset.laneMatchupPick || 0);
+        const game_key = String(state.live?.gameId || "");
+        const store = (state.manualLaneOpponent ||= new Map());
+        if (pick_id > 0) store.set(game_key, pick_id);
+        else store.delete(game_key);
+        close_lane_matchup_menu(doc);
+        // 若用户未手动固定选手页签，清除记忆以便新对位立即置顶聚焦。
+        const pro_target = typeof pro_request_target === "function" ? pro_request_target(state.live) : null;
+        if (pro_target && !state.proManualTabs?.has?.(`pro:${pro_target.key}`)) {
+          state.specialistPlayerTabs?.delete?.(`pro:${pro_target.key}`);
+        }
+        const spec_target = typeof specialist_request_target === "function" ? specialist_request_target(state.live) : null;
+        if (spec_target && !state.specialistManualTabs?.has?.(spec_target.key)) {
+          state.specialistPlayerTabs?.delete?.(spec_target.key);
+        }
+        render_live?.("selection");
+        void ensure_lane_matchup_candidates?.(state.live);
+        void ensure_specialist_runes?.(state.live);
+      });
+    }
+    return menu;
+  }
+
   // 计算绝活哥页签在渲染时的名册、等待、加载与失败状态，减少首屏 gameplay.js 体积。
   function sectionState(state, target, hasTopPlayers, flightActive, failureInfo) {
     const players = target ? (state.specialistPlayers?.get(target.key) || []) : [];
@@ -1901,6 +2388,12 @@
     patch_specialist_games_panel,
     reuse_skeleton_rows,
     sectionState,
+    resolve_lane_enemy,
+    prepare_matchup_groups,
+    preferred_rune_choice,
+    render_matchup_switch,
+    open_lane_matchup_menu,
+    close_lane_matchup_menu,
   });
   window.deepLegendsSections.register("live-specialist-runes", () => {});
 })();
