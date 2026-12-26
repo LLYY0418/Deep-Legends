@@ -395,6 +395,8 @@ func (c *opggMCPClient) fetchChampionSynergies(ctx context.Context, championID i
 
 // fetchLaneMatchupGuide 调用 lol_get_lane_matchup_guide 获取 1v1 对位深度战术指南。
 // 采用 6 小时内存 + 本地磁盘缓存（复用已声明的 champion-data 公开缓存目录，不含玩家身份）与 3.5s 超时预算。
+// 注（R343 P11-4）：线上实探 mcp-api.op.gg tools/list 确认 lol_get_lane_matchup_guide 的 inputSchema 不含 tier 参数，
+// 因此本接口保持按 my_champion/opponent_champion/position 缓存，战术页对位胜率与场次由上层优先叠加按 tier 区分的 OP.GG 排位对位数据。
 func (c *opggMCPClient) fetchLaneMatchupGuide(ctx context.Context, myChampionID, opponentChampionID int64, position string) (*opggMCPLaneMatchupGuide, error) {
 	pos := normalizeCanonicalLane(position)
 	myName := c.championMCPName(myChampionID)

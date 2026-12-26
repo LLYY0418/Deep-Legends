@@ -298,7 +298,7 @@ func TestR341P1CommunityDragonShortCircuitFastFailAndRecovery(t *testing.T) {
 		t.Fatal("404 or Canceled must not trigger CommunityDragon fast-fail window")
 	}
 
-	// 2. 连续 2 次 503 必须进入 60s 快速降级窗。
+	// 2. 连续 2 批独立 503 必须进入 60s 快速降级窗（R343 P11-2：同一批防抖窗内只计 1 次，需跨过合并窗才算第 2 批）。
 	mode.Store(0)
 	if _, err := a.loadChampionRemoteAsset(context.Background(), provider, "communitydragon", communityDragonHost, "/latest/game/assets/ux/kiwi/augments/icons/fail-1.png"); err == nil {
 		t.Fatal("expected first 503 failure")
@@ -306,6 +306,7 @@ func TestR341P1CommunityDragonShortCircuitFastFailAndRecovery(t *testing.T) {
 	if a.cdragonFastFail.isDegraded() {
 		t.Fatal("single failure should not enter fast-fail window yet")
 	}
+	advance(cdragonFastFailCoalesceWindow + 100*time.Millisecond)
 	if _, err := a.loadChampionRemoteAsset(context.Background(), provider, "communitydragon", communityDragonHost, "/latest/game/assets/ux/kiwi/augments/icons/fail-2.png"); err == nil {
 		t.Fatal("expected second 503 failure")
 	}
@@ -337,15 +338,15 @@ func TestR341P1CommunityDragonShortCircuitFastFailAndRecovery(t *testing.T) {
 		t.Fatalf("/api/image should skip CDragon in degraded window when DataDragon fallback exists")
 	}
 
-	// 5. 降级窗内：无 DataDragon 候选的海克斯图标单次尝试超时收敛至 1.2s，且成功一次立即清零计数退出降级窗。
+	// 5. 降级窗内：无 DataDragon 备用源的海克斯图标保持原远程小图标超时（约 3s，R343 P11-2 不再缩到 1.2s），且成功一次立即清零计数退出降级窗。
 	mode.Store(1)
 	observedRemainingMS.Store(0)
 	got, err := a.loadChampionRemoteAsset(context.Background(), provider, "communitydragon", communityDragonHost, "/latest/game/assets/ux/kiwi/augments/icons/recover.png")
 	if err != nil || !bytes.Equal(got, pngBytes) {
 		t.Fatalf("recovery request failed: err=%v len=%d", err, len(got))
 	}
-	if rem := observedRemainingMS.Load(); rem <= 0 || rem > int64(cdragonFastFailTimeout/time.Millisecond)+150 {
-		t.Fatalf("degraded CDragon timeout not tightened to ~1.2s: remaining_ms=%d", rem)
+	if rem := observedRemainingMS.Load(); rem < 2000 || rem > int64(publicRemoteImageTimeout/time.Millisecond)+150 {
+		t.Fatalf("degraded no-fallback CDragon image must keep original ~3s timeout: remaining_ms=%d", rem)
 	}
 	if a.cdragonFastFail.isDegraded() {
 		t.Fatal("single successful CDragon response must clear failures and exit degraded window")
@@ -354,6 +355,7 @@ func TestR341P1CommunityDragonShortCircuitFastFailAndRecovery(t *testing.T) {
 	// 6. 验证超时窗口到期（60s 后）自动退出降级窗。
 	mode.Store(0)
 	_, _ = a.loadChampionRemoteAsset(context.Background(), provider, "communitydragon", communityDragonHost, "/latest/game/assets/ux/kiwi/augments/icons/exp-1.png")
+	advance(cdragonFastFailCoalesceWindow + 100*time.Millisecond)
 	_, _ = a.loadChampionRemoteAsset(context.Background(), provider, "communitydragon", communityDragonHost, "/latest/game/assets/ux/kiwi/augments/icons/exp-2.png")
 	if !a.cdragonFastFail.isDegraded() {
 		t.Fatal("expected degraded window after two 5xx")

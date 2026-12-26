@@ -28,6 +28,16 @@ const (
 	draftCoachSevereCounterDelta = -2.5
 	// draftCoachTopLimit 选人推荐默认输出前 5 位英雄。
 	draftCoachTopLimit = 5
+	// championIDCassiopeia 魔蛇之拥 卡西奥佩娅（被动禁止购买任何鞋类装备）。
+	championIDCassiopeia int64 = 69
+	// tacticsMinEnemiesForBootRule 敌方已知英雄不少于 3 个时才附加护甲鞋/水银靴针对建议。
+	tacticsMinEnemiesForBootRule = 3
+	// tacticsMinSkillGames 战术页对位/常规技能加点参与排序的最低样本量（R343 P8）。
+	tacticsMinSkillGames = 30
+	// tacticsMinBuildGames 战术页出门装、鞋子、核心装与召唤师技能禁止个位数场次的最低正常样本量（R343 P8）。
+	tacticsMinBuildGames = 10
+	// tacticsPreferredBuildGames 战术页出装与召唤师技能优先采纳的充足样本门槛。
+	tacticsPreferredBuildGames = 30
 
 	// 针对装与鞋子标准装备 ID（与 Data Dragon / 客户端装备库一致）。
 	itemPlatedSteelcaps     int64 = 3047 // 铁板靴
@@ -279,11 +289,14 @@ func analyzeTeamComp(allyIDs, enemyIDs []int64) draftTeamAnalysis {
 	enemy := summarizeTeamSide(enemyIDs)
 	tips := make([]string, 0, 5)
 	if enemy.ChampionCount > 0 {
-		if enemy.Damage.Physical >= 78 {
-			tips = append(tips, "宜护甲鞋")
-		}
-		if enemy.Damage.Magic >= 65 && enemy.hardCCCount >= 2 {
-			tips = append(tips, "宜水银靴")
+		// R343 P11-1：仅在敌方已知英雄不少于 3 个时才给出护甲鞋/水银靴针对提示，避免开局 1~2 人误导。
+		if enemy.ChampionCount >= tacticsMinEnemiesForBootRule {
+			if enemy.Damage.Physical >= 78 {
+				tips = append(tips, "宜护甲鞋")
+			}
+			if enemy.Damage.Magic >= 65 && enemy.hardCCCount >= 2 {
+				tips = append(tips, "宜水银靴")
+			}
 		}
 		if enemy.HighHealCount >= 2 {
 			tips = append(tips, "早做重伤")
@@ -1012,38 +1025,63 @@ func mergeCounterStats(masterRows, fallbackRows []opggCounter, fallbackTier stri
 }
 
 // loadOPGGCounterRowsRaw 复用 OP.GG 结构化详情的精确请求与缓存键，直接提取 counters 原始切片，
-// 避免冷启动未拉取 catalog 时因 championMeta 为空而丢弃全部克制行。
-func loadOPGGCounterRowsRaw(ctx context.Context, provider *championProvider, championID int, position, tier string) ([]opggCounter, error) {
+// loadOPGGRankedDetailRaw 拉取指定英雄、分路与段位的完整 OP.GG 排位详情原始结构，
+// 供选人推荐克制统计与战术页按段位对位胜率/常规构建回退复用。
+func loadOPGGRankedDetailRaw(ctx context.Context, provider *championProvider, championID int, position, tier string) (opggStructuredDetail, error) {
 	if provider == nil || championID <= 0 {
-		return nil, errors.New("invalid champion provider")
+		return opggStructuredDetail{}, errors.New("invalid champion provider")
 	}
 	spec, requestPath, query, err := opggDetailRequest("ranked", championID, position, tier)
 	if err != nil {
-		return nil, err
+		return opggStructuredDetail{}, err
 	}
 	query, dataVersion, err := provider.applyOPGGRequestVersion(ctx, spec, query)
 	if err != nil {
-		return nil, err
+		return opggStructuredDetail{}, err
 	}
 	requestPosition := spec.requestPosition(position)
 	cacheKey := opggDetailCacheKey("ranked", spec.Region, championID, requestPosition, tier, dataVersion)
 	data, _, err := provider.fetchWithMetadataCacheKey(ctx, opggChampionHost, requestPath, query, championJSONMax, "application/json", cacheKey)
 	if err != nil {
-		return nil, err
+		return opggStructuredDetail{}, err
 	}
 	var payload opggStructuredDetail
 	if json.Unmarshal(data, &payload) != nil || (payload.Data.Summary.ID != 0 && payload.Data.Summary.ID != championID) {
-		return nil, errors.New("OP.GG champion counters response changed")
+		return opggStructuredDetail{}, errors.New("OP.GG champion counters response changed")
 	}
+	return payload, nil
+}
+
+// extractOPGGCounterRows 从 OP.GG 排位详情中提取指定分路的对位统计行。
+func extractOPGGCounterRows(payload opggStructuredDetail, position string) []opggCounter {
 	if len(payload.Data.Counters) > 0 {
-		return payload.Data.Counters, nil
+		return payload.Data.Counters
 	}
 	for _, posRow := range payload.Data.Summary.Positions {
 		if normalizeCanonicalLane(posRow.Name) == normalizeCanonicalLane(position) && len(posRow.Counters) > 0 {
-			return posRow.Counters, nil
+			return posRow.Counters
 		}
 	}
-	return nil, nil
+	return nil
+}
+
+// extractOPGGMatchupStats 从对位统计行中匹配指定敌方英雄的胜率与场次。
+func extractOPGGMatchupStats(rows []opggCounter, enemyChampionID int64) (float64, int, bool) {
+	for _, row := range rows {
+		if int64(row.ChampionID) == enemyChampionID && row.Play > 0 {
+			return round1(float64(row.Win) * 100.0 / float64(row.Play)), row.Play, true
+		}
+	}
+	return 0, 0, false
+}
+
+// 避免冷启动未拉取 catalog 时因 championMeta 为空而丢弃全部克制行。
+func loadOPGGCounterRowsRaw(ctx context.Context, provider *championProvider, championID int, position, tier string) ([]opggCounter, error) {
+	payload, err := loadOPGGRankedDetailRaw(ctx, provider, championID, position, tier)
+	if err != nil {
+		return nil, err
+	}
+	return extractOPGGCounterRows(payload, position), nil
 }
 
 // loadProMatchupAgainstEnemy 复用 proRuneProvider 读取敌方英雄最新赛段的职业比赛，
@@ -1441,6 +1479,17 @@ func (a *app) buildTacticsResponse(ctx context.Context, championID, enemyChampio
 	if len(effectiveAllyIDs) > 0 || len(effectiveEnemyIDs) > 0 {
 		teamAnalysis = analyzeTeamComp(effectiveAllyIDs, effectiveEnemyIDs)
 		copied := teamAnalysis
+		if championCannotBuyBoots(championID) && len(copied.CounterTips) > 0 {
+			// R343 P11-1：蛇女（69）无法购买鞋子，移除阵容横评中的鞋类建议短签。
+			filtered := make([]string, 0, len(copied.CounterTips))
+			for _, tip := range copied.CounterTips {
+				if tip == "宜护甲鞋" || tip == "宜水银靴" {
+					continue
+				}
+				filtered = append(filtered, tip)
+			}
+			copied.CounterTips = filtered
+		}
 		resp.TeamAnalysis = &copied
 	}
 
@@ -1519,7 +1568,12 @@ func (a *app) buildTacticsResponse(ctx context.Context, championID, enemyChampio
 	return resp
 }
 
-// loadTacticsMatchup 拉取 OP.GG MCP 对位指南并融合敌方 5 人针对鞋/散件；失败时降级到常规对位统计。
+// championCannotBuyBoots 判断指定英雄是否受被动限制不能购买任何鞋子（魔蛇之拥 卡西奥佩娅 69）。
+func championCannotBuyBoots(championID int64) bool {
+	return championID == championIDCassiopeia
+}
+
+// loadTacticsMatchup 拉取 OP.GG MCP 对位指南并融合按段位对位胜率、常规构建回退与敌方针对鞋/散件；失败时降级到常规对位统计。
 func (a *app) loadTacticsMatchup(ctx context.Context, championID, enemyChampionID int64, position, tier string, enemySide draftTeamSideSummary, situational []tacticsItemRecommendation) *tacticsMatchupGuide {
 	provider := a.championDataProvider()
 	mcpClient := a.opggMCPClientFor()
@@ -1534,39 +1588,92 @@ func (a *app) loadTacticsMatchup(ctx context.Context, championID, enemyChampionI
 		SituationalItems:  situational,
 	}
 
-	guide, err := mcpClient.fetchLaneMatchupGuide(ctx, championID, enemyChampionID, position)
-	if err == nil && guide != nil {
-		// 匹配真实对位胜率与场次
-		for _, c := range guide.Counters {
-			if c.ChampionID == enemyChampionID && c.Play > 0 {
-				result.WinRate = round1(float64(c.Win) * 100.0 / float64(c.Play))
-				result.Games = c.Play
-				break
-			}
+	// R343 P11-4：OP.GG MCP lol_get_lane_matchup_guide 不支持 tier 参数，因此并行拉取按段位区分的常规 OP.GG 排位详情：
+	// 1) 优先用按 tier 区分的真实对位胜率与场次替换 MCP 固定段位数据；
+	// 2) 同时为 P8 提供该英雄该位置的常规加点与出装/召唤师技能回退数据。
+	var (
+		wg            sync.WaitGroup
+		guide         *opggMCPLaneMatchupGuide
+		guideErr      error
+		tierDetail    opggStructuredDetail
+		hasTierDetail bool
+	)
+	wg.Add(2)
+	go func() {
+		defer a.recoverPanic("draft_coach.loadTacticsMatchup.mcp")
+		defer wg.Done()
+		guide, guideErr = mcpClient.fetchLaneMatchupGuide(ctx, championID, enemyChampionID, position)
+	}()
+	go func() {
+		defer a.recoverPanic("draft_coach.loadTacticsMatchup.tierDetail")
+		defer wg.Done()
+		detailCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+		defer cancel()
+		if loaded, err := loadOPGGRankedDetailRaw(detailCtx, provider, int(championID), position, tier); err == nil {
+			tierDetail = loaded
+			hasTierDetail = true
+			return
 		}
-		// 若 MCP 未带 counters 条目，补拉常规对位胜率
+		if cached, ok := lookupCachedRegularOPGGDetailForTier(provider, championID, position, tier); ok {
+			tierDetail = cached
+			hasTierDetail = true
+		}
+	}()
+	wg.Wait()
+
+	var tierDetailPtr *opggStructuredDetail
+	if hasTierDetail {
+		tierDetailPtr = &tierDetail
+	}
+	regularDetails := collectRegularOPGGDetails(provider, championID, position, tier, tierDetailPtr)
+
+	// 优先采用按 tier 区分的对位胜率与场次。
+	if hasTierDetail {
+		if wr, games, ok := extractOPGGMatchupStats(extractOPGGCounterRows(tierDetail, position), enemyChampionID); ok {
+			result.WinRate = wr
+			result.Games = games
+		}
+	}
+
+	if guideErr == nil && guide != nil {
+		// 按 tier 取不到对位胜率与场次时，再回退 MCP 胜率与场次。
 		if result.Games == 0 {
-			if wr, games, ok := loadFallbackLaneMatchup(ctx, provider, championID, enemyChampionID, position, tier); ok {
-				result.WinRate = wr
-				result.Games = games
+			for _, c := range guide.Counters {
+				if c.ChampionID == enemyChampionID && c.Play > 0 {
+					result.WinRate = round1(float64(c.Win) * 100.0 / float64(c.Play))
+					result.Games = c.Play
+					break
+				}
 			}
 		}
 		result.LaneAdvantage = resolveAdvantageSide(guide.LaneAdvantageChampion, provider, championID, enemyChampionID)
 		result.SoloKillAdvantage = resolveAdvantageSide(guide.LaneSoloKillAdvantageChampion, provider, championID, enemyChampionID)
 		result.GameLengths = buildTacticsGameLengths(guide.GameLengths)
-		result.RunePage = buildTacticsRunePage(provider, championID, position, guide.Runes, guide.SummonerSpells)
-		result.StarterItems = buildTacticsItems(guide.StarterItems, 2)
-		result.Boots = overlayEnemyBootRules(buildTacticsItems(guide.Boots, 2), enemySide)
-		result.CoreItems = buildTacticsItems(guide.CoreItems, 3)
 
-		// 提取对位最优 15 级技能加点、主副升、Top 2 召唤师技能、中文打法标签与纯中文对线博弈短签。
-		skillOrder, skillPriority, skillWR, skillPR, skillGames := buildTacticsSkillPlan(provider, championID, position, guide.Skills, guide.SkillMasteries)
+		// R343 P8：出装、召唤师技能与加点统一过小样本门禁，不足时回退常规构建或隐藏虚高胜率。
+		result.StarterItems = buildTacticsItemsWithFallback(guide.StarterItems, extractRegularOPGGItemGroups(regularDetails, "starter"), 2)
+		if championCannotBuyBoots(championID) {
+			result.Boots = nil
+		} else {
+			baseBoots := buildTacticsItemsWithFallback(guide.Boots, extractRegularOPGGItemGroups(regularDetails, "boots"), 2)
+			result.Boots = overlayEnemyBootRules(baseBoots, enemySide)
+		}
+		result.CoreItems = buildTacticsItemsWithFallback(guide.CoreItems, extractRegularOPGGItemGroups(regularDetails, "core"), 3)
+		result.SummonerSpells = buildTacticsSummonerSpellsWithFallback(guide.SummonerSpells, extractRegularOPGGItemGroups(regularDetails, "spells"), 2)
+
+		result.RunePage = buildTacticsRunePage(provider, championID, position, guide.Runes, guide.SummonerSpells)
+		if result.RunePage != nil && len(result.SummonerSpells) > 0 && len(result.SummonerSpells[0].SpellIds) == 2 {
+			result.RunePage.Spell1ID = result.SummonerSpells[0].SpellIds[0]
+			result.RunePage.Spell2ID = result.SummonerSpells[0].SpellIds[1]
+		}
+
+		// 提取对位最优 15 级技能加点（>= 30 场门禁 + 常规回退 + 主副升与显示顺序严格一致）。
+		skillOrder, skillPriority, skillWR, skillPR, skillGames := buildTacticsSkillPlanWithDetails(regularDetails, guide.Skills, guide.SkillMasteries)
 		result.SkillOrder = skillOrder
 		result.SkillPriority = skillPriority
 		result.SkillWinRate = skillWR
 		result.SkillPickRate = skillPR
 		result.SkillGames = skillGames
-		result.SummonerSpells = buildTacticsSummonerSpells(guide.SummonerSpells, 2)
 		result.PlayStyleLabel = mapTacticsPlayStyleLabel(guide.RecommendedPlayStyle)
 		result.CombatTips = buildTacticsCombatTips(result.LaneAdvantage, result.SoloKillAdvantage, result.WinRate, enemyChampionID, result.GameLengths)
 		return result
@@ -1574,19 +1681,23 @@ func (a *app) loadTacticsMatchup(ctx context.Context, championID, enemyChampionI
 
 	// MCP 超时或不可用时静默降级至常规 OP.GG 对位数据，确保至少返回真实胜率、场次与针对出装。
 	result.Source = "opgg-fallback"
-	if wr, games, ok := loadFallbackLaneMatchup(ctx, provider, championID, enemyChampionID, position, tier); ok {
-		result.WinRate = wr
-		result.Games = games
-	}
-	if skillOrder, skillPriority, skillWR, skillPR, skillGames := buildTacticsSkillPlan(provider, championID, position, nil, nil); len(skillOrder) > 0 || len(skillPriority) > 0 {
+	if skillOrder, skillPriority, skillWR, skillPR, skillGames := buildTacticsSkillPlanWithDetails(regularDetails, nil, nil); len(skillOrder) > 0 || len(skillPriority) > 0 {
 		result.SkillOrder = skillOrder
 		result.SkillPriority = skillPriority
 		result.SkillWinRate = skillWR
 		result.SkillPickRate = skillPR
 		result.SkillGames = skillGames
 	}
+	result.StarterItems = buildTacticsItemsWithFallback(nil, extractRegularOPGGItemGroups(regularDetails, "starter"), 2)
+	result.CoreItems = buildTacticsItemsWithFallback(nil, extractRegularOPGGItemGroups(regularDetails, "core"), 3)
+	result.SummonerSpells = buildTacticsSummonerSpellsWithFallback(nil, extractRegularOPGGItemGroups(regularDetails, "spells"), 2)
 	result.CombatTips = buildTacticsCombatTips(result.LaneAdvantage, result.SoloKillAdvantage, result.WinRate, enemyChampionID, nil)
-	result.Boots = overlayEnemyBootRules(nil, enemySide)
+	if championCannotBuyBoots(championID) {
+		result.Boots = nil
+	} else {
+		baseBoots := buildTacticsItemsWithFallback(nil, extractRegularOPGGItemGroups(regularDetails, "boots"), 2)
+		result.Boots = overlayEnemyBootRules(baseBoots, enemySide)
+	}
 	return result
 }
 
@@ -1847,44 +1958,180 @@ func lookupCachedRegularOPGGRunePerks(provider *championProvider, championID int
 	return nil
 }
 
-// buildTacticsItems 将 OP.GG 装备统计切片整理为前 limit 条标准出装项。
+// buildTacticsItems 将 OP.GG 装备统计切片过小样本门禁后整理为前 limit 条标准出装项。
+// 优先采用 >= 30 场样本，不足则采用 >= 10 场样本；若全部为个位数场次，则仅保留场次最多 1 条并清零胜率/选用率/场次。
 func buildTacticsItems(raw []opggMCPItemGroup, limit int) []tacticsItemRecommendation {
+	return buildTacticsItemsWithFallback(raw, nil, limit)
+}
+
+// buildTacticsItemsWithFallback 对位出装经小样本门禁筛选；当对位全为个位数场次（< 10 场）时，
+// 优先回退到常规构建（>= 10 场），常规也无达标项时仅选场次最多 1 条并隐藏胜率、选用率与个位数场次。
+func buildTacticsItemsWithFallback(raw, regularFallback []opggMCPItemGroup, limit int) []tacticsItemRecommendation {
+	if limit <= 0 {
+		return nil
+	}
+	if reliable := selectReliableTacticsItems(raw, limit); len(reliable) > 0 {
+		return reliable
+	}
+	if reliable := selectReliableTacticsItems(regularFallback, limit); len(reliable) > 0 {
+		return reliable
+	}
+	// 无任何 >= 10 场样本时，优先从对位候选（其次常规候选）中挑场次最多 1 条，并隐藏胜率、选用率与场次。
+	if best, ok := selectMostPlayedTacticsItemHidden(raw); ok {
+		return []tacticsItemRecommendation{best}
+	}
+	if best, ok := selectMostPlayedTacticsItemHidden(regularFallback); ok {
+		return []tacticsItemRecommendation{best}
+	}
+	return nil
+}
+
+// selectReliableTacticsItems 按充足样本（>=30 优先，否则 >=10）筛选并排序出装组合，杜绝个位数场次噪声。
+func selectReliableTacticsItems(raw []opggMCPItemGroup, limit int) []tacticsItemRecommendation {
 	if len(raw) == 0 || limit <= 0 {
 		return nil
 	}
-	out := make([]tacticsItemRecommendation, 0, min(len(raw), limit))
-	for _, item := range raw {
+	type itemCand struct {
+		ids      []int64
+		play     int
+		win      int
+		pickRate float64
+		idx      int
+		score    float64
+	}
+	cleaned := make([]itemCand, 0, len(raw))
+	seen := make(map[string]int, len(raw))
+	totalPlay := 0
+	for idx, item := range raw {
 		ids := dedupePositiveIDs(item.IDs)
 		if len(ids) == 0 {
 			continue
 		}
-		var wr, pr float64
 		if item.Play > 0 {
-			wr = round1(float64(item.Win) * 100.0 / float64(item.Play))
+			totalPlay += item.Play
 		}
-		if item.PickRate > 0 {
-			pr = item.PickRate
+		var kb strings.Builder
+		for i, id := range ids {
+			if i > 0 {
+				kb.WriteByte(',')
+			}
+			kb.WriteString(strconv.FormatInt(id, 10))
+		}
+		key := kb.String()
+		if prevIdx, exists := seen[key]; exists {
+			if item.Play > cleaned[prevIdx].play {
+				cleaned[prevIdx].play = item.Play
+				cleaned[prevIdx].win = item.Win
+				cleaned[prevIdx].pickRate = item.PickRate
+			}
+			continue
+		}
+		seen[key] = len(cleaned)
+		cleaned = append(cleaned, itemCand{
+			ids:      ids,
+			play:     item.Play,
+			win:      item.Win,
+			pickRate: item.PickRate,
+			idx:      idx,
+		})
+	}
+	if len(cleaned) == 0 {
+		return nil
+	}
+
+	preferred := make([]itemCand, 0, len(cleaned))
+	normal := make([]itemCand, 0, len(cleaned))
+	for i := range cleaned {
+		c := cleaned[i]
+		pr := c.pickRate
+		if pr > 1.0 {
+			pr /= 100.0
+		}
+		if pr <= 0 && totalPlay > 0 && c.play > 0 {
+			pr = float64(c.play) / float64(totalPlay)
+		}
+		shrunk := (float64(c.win) + 30.0*0.50) / (float64(c.play) + 30.0)
+		c.score = pr*0.65 + shrunk*0.35
+		if c.play >= tacticsPreferredBuildGames {
+			preferred = append(preferred, c)
+		}
+		if c.play >= tacticsMinBuildGames {
+			normal = append(normal, c)
+		}
+	}
+	pool := preferred
+	if len(pool) == 0 {
+		pool = normal
+	}
+	if len(pool) == 0 {
+		return nil
+	}
+	sort.SliceStable(pool, func(i, j int) bool {
+		if math.Abs(pool[i].score-pool[j].score) > 1e-9 {
+			return pool[i].score > pool[j].score
+		}
+		if pool[i].play != pool[j].play {
+			return pool[i].play > pool[j].play
+		}
+		return pool[i].idx < pool[j].idx
+	})
+	if len(pool) > limit {
+		pool = pool[:limit]
+	}
+	out := make([]tacticsItemRecommendation, 0, len(pool))
+	for _, c := range pool {
+		var wr, pr float64
+		if c.play > 0 {
+			wr = round1(float64(c.win) * 100.0 / float64(c.play))
+		}
+		if c.pickRate > 0 {
+			pr = c.pickRate
 			if pr <= 1.0 {
 				pr *= 100.0
 			}
 			pr = round1(pr)
 		}
 		out = append(out, tacticsItemRecommendation{
-			ItemIDs:  ids,
+			ItemIDs:  c.ids,
 			WinRate:  wr,
 			PickRate: pr,
-			Games:    item.Play,
+			Games:    c.play,
 		})
-		if len(out) >= limit {
-			break
-		}
 	}
 	return out
 }
 
-// overlayEnemyBootRules 结合敌方 5 人伤害/硬控特征，在鞋子列表中突出或补充铁板靴(3047)/水银之靴(3111)。
+// selectMostPlayedTacticsItemHidden 从极小样本出装列表中选场次最多 1 条并清零统计，防止个位数场次带虚假胜率展示。
+func selectMostPlayedTacticsItemHidden(raw []opggMCPItemGroup) (tacticsItemRecommendation, bool) {
+	bestPlay := -1
+	var bestIDs []int64
+	for _, item := range raw {
+		ids := dedupePositiveIDs(item.IDs)
+		if len(ids) == 0 {
+			continue
+		}
+		if item.Play > bestPlay {
+			bestPlay = item.Play
+			bestIDs = ids
+		}
+	}
+	if len(bestIDs) == 0 {
+		return tacticsItemRecommendation{}, false
+	}
+	return tacticsItemRecommendation{
+		ItemIDs:  bestIDs,
+		WinRate:  0,
+		PickRate: 0,
+		Games:    0,
+	}, true
+}
+
+// overlayEnemyBootRules 结合敌方 5 人伤害/硬控特征，在敌方已知英雄不少于 3 个时突出或补充铁板靴(3047)/水银之靴(3111)。
 func overlayEnemyBootRules(boots []tacticsItemRecommendation, enemy draftTeamSideSummary) []tacticsItemRecommendation {
 	result := append([]tacticsItemRecommendation(nil), boots...)
+	if enemy.ChampionCount < tacticsMinEnemiesForBootRule {
+		return result
+	}
 	promoteOrPrepend := func(itemID int64, tag, reason string) {
 		for i := range result {
 			if len(result[i].ItemIDs) == 1 && result[i].ItemIDs[0] == itemID {
@@ -1903,10 +2150,10 @@ func overlayEnemyBootRules(boots []tacticsItemRecommendation, enemy draftTeamSid
 			Reason:  reason,
 		}}, result...)
 	}
-	if enemy.ChampionCount > 0 && enemy.Damage.Magic >= 65 && enemy.hardCCCount >= 2 {
+	if enemy.Damage.Magic >= 65 && enemy.hardCCCount >= 2 {
 		promoteOrPrepend(itemMercurysTreads, "防法伤/控", "敌方多法伤且硬控多")
 	}
-	if enemy.ChampionCount > 0 && enemy.Damage.Physical >= 78 {
+	if enemy.Damage.Physical >= 78 {
 		promoteOrPrepend(itemPlatedSteelcaps, "对抗重物伤", "敌方物理伤害偏高")
 	}
 	return result
@@ -2149,27 +2396,21 @@ func normalizeEnemyAbilityCooldowns(provider *championProvider, championID int64
 // P4-2c/2d：对位技能加点、召唤师技能、中文对线短签、敌方主副升与联动防抓数据
 // ============================================================================
 
-// buildTacticsSkillPlan 从 MCP skills / skill_masteries 按贝叶斯收缩胜率（兼顾 pick_rate >= 10%）选出最优 15 级加点，
-// 缺失或不足 15 级时零网络回退进程缓存中的常规推荐加点，并推导出主副升优先级。
-func buildTacticsSkillPlan(
-	provider *championProvider,
-	championID int64,
-	position string,
-	skills []opggMCPSkillBuild,
-	masteries []opggMCPSkillMastery,
-) (order []string, priority []string, winRate float64, pickRate float64, games int) {
-	type skillCand struct {
-		order        []string
-		priority     []string
-		play         int
-		win          int
-		pickRate     float64
-		pickRateFrac float64
-		shrunkWR     float64
-	}
-	var cands []skillCand
+// tacticsSkillCandidate 表示归一化后的单条技能加点候选方案。
+type tacticsSkillCandidate struct {
+	order        []string
+	play         int
+	win          int
+	pickRate     float64
+	pickRateFrac float64
+	shrunkWR     float64
+}
+
+// collectTacticsSkillCandidates 从 MCP 技能加点切片中汇总去重后的有效加点序列。
+func collectTacticsSkillCandidates(skills []opggMCPSkillBuild, masteries []opggMCPSkillMastery) []tacticsSkillCandidate {
+	var cands []tacticsSkillCandidate
 	seen := make(map[string]int, len(skills)+len(masteries)*2)
-	addCand := func(rawOrder, rawPrio []string, play, win int, pr float64) {
+	addCand := func(rawOrder []string, play, win int, pr float64) {
 		cleaned := sanitizeSkillOrder(rawOrder, 15)
 		if len(cleaned) < 3 {
 			return
@@ -2180,23 +2421,19 @@ func buildTacticsSkillPlan(
 				cands[idx].play = play
 				cands[idx].win = win
 				cands[idx].pickRate = pr
-				if len(rawPrio) >= 2 {
-					cands[idx].priority = sanitizeSkillPriority(rawPrio)
-				}
 			}
 			return
 		}
 		seen[key] = len(cands)
-		cands = append(cands, skillCand{
+		cands = append(cands, tacticsSkillCandidate{
 			order:    cleaned,
-			priority: sanitizeSkillPriority(rawPrio),
 			play:     play,
 			win:      win,
 			pickRate: pr,
 		})
 	}
 	for _, s := range skills {
-		addCand(s.Order, nil, s.Play, s.Win, s.PickRate)
+		addCand(s.Order, s.Play, s.Win, s.PickRate)
 	}
 	for _, m := range masteries {
 		for _, b := range m.Builds {
@@ -2204,82 +2441,213 @@ func buildTacticsSkillPlan(
 			if pr <= 0 {
 				pr = m.PickRate
 			}
-			addCand(b.Order, m.IDs, b.Play, b.Win, pr)
+			addCand(b.Order, b.Play, b.Win, pr)
 		}
 	}
+	return cands
+}
 
-	if len(cands) > 0 {
-		totalPlay := 0
-		for _, c := range cands {
-			if c.play > 0 {
-				totalPlay += c.play
+// collectRegularSkillCandidates 从常规 OP.GG 排位详情列表中提取对应英雄/分路的技能加点候选。
+func collectRegularSkillCandidates(details []opggStructuredDetail) []tacticsSkillCandidate {
+	var cands []tacticsSkillCandidate
+	seen := make(map[string]int, 8)
+	for _, payload := range details {
+		for _, m := range payload.Data.SkillMasteries {
+			for _, b := range m.Builds {
+				cleaned := sanitizeSkillOrder(b.Order, 15)
+				if len(cleaned) < 3 {
+					continue
+				}
+				pr := b.PickRate
+				if pr <= 0 {
+					pr = m.PickRate
+				}
+				key := strings.Join(cleaned, "")
+				if idx, exists := seen[key]; exists {
+					if b.Play > cands[idx].play {
+						cands[idx].play = b.Play
+						cands[idx].win = b.Win
+						cands[idx].pickRate = pr
+					}
+					continue
+				}
+				seen[key] = len(cands)
+				cands = append(cands, tacticsSkillCandidate{
+					order:    cleaned,
+					play:     b.Play,
+					win:      b.Win,
+					pickRate: pr,
+				})
 			}
 		}
-		eligible := make([]skillCand, 0, len(cands))
-		for i := range cands {
-			prFrac := cands[i].pickRate
-			if prFrac > 1.0 {
-				prFrac /= 100.0
-			}
-			if prFrac <= 0 && totalPlay > 0 && cands[i].play > 0 {
-				prFrac = float64(cands[i].play) / float64(totalPlay)
-			}
-			cands[i].pickRateFrac = prFrac
-			cands[i].shrunkWR = (float64(cands[i].win) + 40.0*0.50) / (float64(cands[i].play) + 40.0)
-			if prFrac >= 0.10 {
-				eligible = append(eligible, cands[i])
-			}
+	}
+	return cands
+}
+
+// selectQualifiedSkillCandidate 从候选中筛选满足 play >= tacticsMinSkillGames(30) 的最优加点方案。
+// 若存在完整 15 级达标方案则优先在其中择优，并按 pick_rate >= 10% 与贝叶斯收缩胜率排序。
+func selectQualifiedSkillCandidate(cands []tacticsSkillCandidate, requireFull15 bool) (tacticsSkillCandidate, bool) {
+	if len(cands) == 0 {
+		return tacticsSkillCandidate{}, false
+	}
+	totalPlay := 0
+	for _, c := range cands {
+		if c.play > 0 {
+			totalPlay += c.play
 		}
-		pool := eligible
-		if len(pool) == 0 {
-			pool = cands
+	}
+	qualified := make([]tacticsSkillCandidate, 0, len(cands))
+	for _, c := range cands {
+		if c.play < tacticsMinSkillGames {
+			continue
 		}
-		sort.SliceStable(pool, func(i, j int) bool {
-			if math.Abs(pool[i].shrunkWR-pool[j].shrunkWR) > 1e-9 {
-				return pool[i].shrunkWR > pool[j].shrunkWR
-			}
-			return pool[i].play > pool[j].play
-		})
-		chosen := pool[0]
+		if requireFull15 && len(c.order) < 15 {
+			continue
+		}
+		prFrac := c.pickRate
+		if prFrac > 1.0 {
+			prFrac /= 100.0
+		}
+		if prFrac <= 0 && totalPlay > 0 && c.play > 0 {
+			prFrac = float64(c.play) / float64(totalPlay)
+		}
+		c.pickRateFrac = prFrac
+		c.shrunkWR = (float64(c.win) + 40.0*0.50) / (float64(c.play) + 40.0)
+		qualified = append(qualified, c)
+	}
+	if len(qualified) == 0 {
+		return tacticsSkillCandidate{}, false
+	}
+	eligible := make([]tacticsSkillCandidate, 0, len(qualified))
+	for _, c := range qualified {
+		if c.pickRateFrac >= 0.10 {
+			eligible = append(eligible, c)
+		}
+	}
+	pool := eligible
+	if len(pool) == 0 {
+		pool = qualified
+	}
+	sort.SliceStable(pool, func(i, j int) bool {
+		if math.Abs(pool[i].shrunkWR-pool[j].shrunkWR) > 1e-9 {
+			return pool[i].shrunkWR > pool[j].shrunkWR
+		}
+		return pool[i].play > pool[j].play
+	})
+	return pool[0], true
+}
+
+// selectMostPlayedSkillCandidate 在没有任何达标方案时选出场次最多的候选（同场次优先更完整的加点序列）。
+func selectMostPlayedSkillCandidate(cands []tacticsSkillCandidate) (tacticsSkillCandidate, bool) {
+	if len(cands) == 0 {
+		return tacticsSkillCandidate{}, false
+	}
+	best := cands[0]
+	for _, c := range cands[1:] {
+		if c.play > best.play || (c.play == best.play && len(c.order) > len(best.order)) {
+			best = c
+		}
+	}
+	return best, true
+}
+
+// formatSkillCandidateMetrics 提取达标加点方案的展示胜率、选用率与场次。
+func formatSkillCandidateMetrics(chosen tacticsSkillCandidate) (winRate, pickRate float64, games int) {
+	if chosen.play > 0 {
+		winRate = round1(float64(chosen.win) * 100.0 / float64(chosen.play))
+		games = chosen.play
+	}
+	if chosen.pickRate > 0 {
+		prVal := chosen.pickRate
+		if prVal <= 1.0 {
+			prVal *= 100.0
+		}
+		pickRate = round1(prVal)
+	}
+	return winRate, pickRate, games
+}
+
+// buildTacticsSkillPlan 从 MCP skills / skill_masteries 按 R343 P8 样本门禁选出最优 15 级加点：
+// 1) 对位加点必须 play >= 30 才参与排序；
+// 2) 不足 30 场（或非完整 15 级）时，回退该英雄该位置的常规加点（同样需 >= 30 场）；
+// 3) 常规加点也无达标方案时，从候选里选场次最多者并隐藏胜率与选用率（winRate=0, pickRate=0, games=0）；
+// 4) 主副升（priority）严格由最终显示的加点顺序推导，绝不与加点顺序矛盾。
+func buildTacticsSkillPlan(
+	provider *championProvider,
+	championID int64,
+	position string,
+	skills []opggMCPSkillBuild,
+	masteries []opggMCPSkillMastery,
+) (order []string, priority []string, winRate float64, pickRate float64, games int) {
+	regularDetails := lookupCachedRegularOPGGDetails(provider, championID, position)
+	return buildTacticsSkillPlanWithDetails(regularDetails, skills, masteries)
+}
+
+// buildTacticsSkillPlanWithDetails 结合预载的常规 OP.GG 详情列表执行 P8 技能加点选择与一致化主副升推导。
+func buildTacticsSkillPlanWithDetails(
+	regularDetails []opggStructuredDetail,
+	skills []opggMCPSkillBuild,
+	masteries []opggMCPSkillMastery,
+) (order []string, priority []string, winRate float64, pickRate float64, games int) {
+	mcpCands := collectTacticsSkillCandidates(skills, masteries)
+	regCands := collectRegularSkillCandidates(regularDetails)
+
+	// 1. 优先采用 >= 30 场的完整 15 级对位加点。
+	if chosen, ok := selectQualifiedSkillCandidate(mcpCands, true); ok {
 		order = chosen.order
-		priority = chosen.priority
-		if len(priority) < 2 {
-			priority = deriveSkillPriorityFromOrder(order)
-		}
-		if chosen.play > 0 {
-			winRate = round1(float64(chosen.win) * 100.0 / float64(chosen.play))
-			games = chosen.play
-		}
-		if chosen.pickRate > 0 {
-			prVal := chosen.pickRate
-			if prVal <= 1.0 {
-				prVal *= 100.0
-			}
-			pickRate = round1(prVal)
-		}
+		priority = deriveSkillPriorityFromOrder(order)
+		winRate, pickRate, games = formatSkillCandidateMetrics(chosen)
+		return order, priority, winRate, pickRate, games
 	}
 
-	// 若 MCP 对位未给出完整 15 级加点，则零网络回退进程缓存中的常规推荐加点。
-	if len(order) < 15 {
-		if fbOrder, fbPrio := lookupCachedRegularOPGGSkillBuild(provider, championID, position); len(fbOrder) > len(order) {
-			order = fbOrder
-			if len(priority) < 2 {
-				priority = fbPrio
-			}
-		}
-	}
-	if len(priority) < 2 {
-		for _, m := range masteries {
-			if p := sanitizeSkillPriority(m.IDs); len(p) >= 2 {
-				priority = p
-				break
-			}
-		}
-	}
-	if len(priority) < 2 && len(order) > 0 {
+	// 2. 对位不足 30 场或无完整 15 级时，回退至该英雄该位置的常规加点（同样需 >= 30 场）。
+	if regChosen, ok := selectQualifiedSkillCandidate(regCands, true); ok {
+		order = regChosen.order
 		priority = deriveSkillPriorityFromOrder(order)
+		winRate, pickRate, games = formatSkillCandidateMetrics(regChosen)
+		return order, priority, winRate, pickRate, games
 	}
-	return order, priority, winRate, pickRate, games
+	if regChosen, ok := selectQualifiedSkillCandidate(regCands, false); ok {
+		order = regChosen.order
+		priority = deriveSkillPriorityFromOrder(order)
+		winRate, pickRate, games = formatSkillCandidateMetrics(regChosen)
+		return order, priority, winRate, pickRate, games
+	}
+
+	// 3. 若对位有 >= 30 场的非完整加点且无常规 15 级加点，保留该达标对位加点。
+	if chosen, ok := selectQualifiedSkillCandidate(mcpCands, false); ok {
+		order = chosen.order
+		priority = deriveSkillPriorityFromOrder(order)
+		winRate, pickRate, games = formatSkillCandidateMetrics(chosen)
+		return order, priority, winRate, pickRate, games
+	}
+
+	// 4. 对位与常规均无 >= 30 场方案时：选场次最多的方案，并隐藏胜率、选用率与小样本场次。
+	if fallback, ok := selectMostPlayedSkillCandidate(mcpCands); ok {
+		order = fallback.order
+		priority = deriveSkillPriorityFromOrder(order)
+		return order, priority, 0, 0, 0
+	}
+	if fallback, ok := selectMostPlayedSkillCandidate(regCands); ok {
+		order = fallback.order
+		priority = deriveSkillPriorityFromOrder(order)
+		return order, priority, 0, 0, 0
+	}
+
+	// 5. 兜底：无任何加点序列时才退回上游主副升标签。
+	for _, m := range masteries {
+		if p := sanitizeSkillPriority(m.IDs); len(p) >= 2 {
+			return nil, p, 0, 0, 0
+		}
+	}
+	for _, payload := range regularDetails {
+		for _, m := range payload.Data.SkillMasteries {
+			if p := sanitizeSkillPriority(m.IDs); len(p) >= 2 {
+				return nil, p, 0, 0, 0
+			}
+		}
+	}
+	return nil, nil, 0, 0, 0
 }
 
 func sanitizeSkillOrder(raw []string, limit int) []string {
@@ -2485,8 +2853,141 @@ func lookupCachedRegularOPGGDetails(provider *championProvider, championID int64
 	return out
 }
 
-// buildTacticsSummonerSpells 提取前 limit 组高选用/高胜率召唤师技能双槽组合。
+// lookupCachedRegularOPGGDetailForTier 精确按英雄、分路与段位零网络查找进程缓存的 OP.GG 排位详情（绝不跨段位借用）。
+func lookupCachedRegularOPGGDetailForTier(provider *championProvider, championID int64, position, tier string) (opggStructuredDetail, bool) {
+	if provider == nil || provider.cache == nil || championID <= 0 {
+		return opggStructuredDetail{}, false
+	}
+	champIDStr := strconv.FormatInt(championID, 10)
+	upperPos := strings.ToUpper(normalizeCanonicalLane(position))
+	normTier := strings.ToLower(strings.TrimSpace(tier))
+	if normTier == "" {
+		normTier = championCounterFallbackTier
+	}
+	c := provider.cache
+	now := c.cacheNow()
+
+	var (
+		bestData []byte
+		bestAt   time.Time
+	)
+	c.mu.Lock()
+	for key, entry := range c.entries {
+		if len(entry.Data) == 0 || !now.Before(entry.StaleUntil) {
+			continue
+		}
+		if !strings.HasPrefix(key, "v3|opgg-detail|ranked|") {
+			continue
+		}
+		parts := strings.Split(key, "|")
+		if len(parts) < 8 || parts[4] != champIDStr {
+			continue
+		}
+		if upperPos != "" && !strings.EqualFold(parts[5], upperPos) {
+			continue
+		}
+		if !strings.EqualFold(parts[6], normTier) {
+			continue
+		}
+		if bestData == nil || entry.FetchedAt.After(bestAt) {
+			bestAt = entry.FetchedAt
+			bestData = append([]byte(nil), entry.Data...)
+		}
+	}
+	c.mu.Unlock()
+	if len(bestData) == 0 {
+		return opggStructuredDetail{}, false
+	}
+	var payload opggStructuredDetail
+	if json.Unmarshal(bestData, &payload) != nil {
+		return opggStructuredDetail{}, false
+	}
+	return payload, true
+}
+
+// collectRegularOPGGDetails 合并当次按段位加载的排位详情与进程缓存详情，供 P8 常规加点与出装回退按优先级检索。
+func collectRegularOPGGDetails(provider *championProvider, championID int64, position, tier string, fetched *opggStructuredDetail) []opggStructuredDetail {
+	cached := lookupCachedRegularOPGGDetails(provider, championID, position)
+	out := make([]opggStructuredDetail, 0, len(cached)+2)
+	if fetched != nil {
+		out = append(out, *fetched)
+	} else if tierCached, ok := lookupCachedRegularOPGGDetailForTier(provider, championID, position, tier); ok {
+		out = append(out, tierCached)
+	}
+	out = append(out, cached...)
+	return out
+}
+
+// extractRegularOPGGItemGroups 从常规 OP.GG 排位详情列表中提取指定分类的出装/召唤师技能统计。
+func extractRegularOPGGItemGroups(details []opggStructuredDetail, kind string) []opggMCPItemGroup {
+	var out []opggMCPItemGroup
+	for _, payload := range details {
+		var rows []opggMetric
+		switch kind {
+		case "starter":
+			rows = payload.Data.StarterItems
+		case "boots":
+			rows = payload.Data.Boots
+		case "core":
+			rows = payload.Data.CoreItems
+		case "spells":
+			rows = payload.Data.SummonerSpells
+		}
+		for _, row := range rows {
+			if len(row.IDs) == 0 {
+				continue
+			}
+			ids := make([]int64, 0, len(row.IDs))
+			for _, id := range row.IDs {
+				if id > 0 {
+					ids = append(ids, int64(id))
+				}
+			}
+			if len(ids) == 0 {
+				continue
+			}
+			out = append(out, opggMCPItemGroup{
+				IDs:      ids,
+				Play:     row.Play,
+				Win:      row.Win,
+				PickRate: row.PickRate,
+			})
+		}
+		if len(out) > 0 {
+			return out
+		}
+	}
+	return nil
+}
+
+// buildTacticsSummonerSpells 提取前 limit 组过样本门禁的高选用/高胜率召唤师技能双槽组合。
 func buildTacticsSummonerSpells(raw []opggMCPItemGroup, limit int) []tacticsSummonerSpell {
+	return buildTacticsSummonerSpellsWithFallback(raw, nil, limit)
+}
+
+// buildTacticsSummonerSpellsWithFallback 对位召唤师技能经小样本门禁（>= 30 优先，否则 >= 10）筛选；
+// 全部为个位数场次时优先回退常规构建，常规也无达标项时仅选场次最多 1 组并隐藏胜率、选用率与场次。
+func buildTacticsSummonerSpellsWithFallback(raw, regularFallback []opggMCPItemGroup, limit int) []tacticsSummonerSpell {
+	if limit <= 0 {
+		return nil
+	}
+	if reliable := selectReliableTacticsSummonerSpells(raw, limit); len(reliable) > 0 {
+		return reliable
+	}
+	if reliable := selectReliableTacticsSummonerSpells(regularFallback, limit); len(reliable) > 0 {
+		return reliable
+	}
+	if best, ok := selectMostPlayedTacticsSummonerSpellHidden(raw); ok {
+		return []tacticsSummonerSpell{best}
+	}
+	if best, ok := selectMostPlayedTacticsSummonerSpellHidden(regularFallback); ok {
+		return []tacticsSummonerSpell{best}
+	}
+	return nil
+}
+
+// selectReliableTacticsSummonerSpells 筛选满足样本门禁（>=30 优先，否则 >=10）的召唤师技能双槽组合。
+func selectReliableTacticsSummonerSpells(raw []opggMCPItemGroup, limit int) []tacticsSummonerSpell {
 	if len(raw) == 0 || limit <= 0 {
 		return nil
 	}
@@ -2497,35 +2998,65 @@ func buildTacticsSummonerSpells(raw []opggMCPItemGroup, limit int) []tacticsSumm
 		pickRate float64
 		score    float64
 	}
-	cands := make([]spellCand, 0, len(raw))
-	seen := make(map[string]bool, len(raw))
+	deduped := make([]spellCand, 0, len(raw))
+	seen := make(map[string]int, len(raw))
+	totalPlay := 0
 	for _, item := range raw {
 		if len(item.IDs) != 2 || item.IDs[0] <= 0 || item.IDs[1] <= 0 || item.IDs[0] == item.IDs[1] {
 			continue
+		}
+		if item.Play > 0 {
+			totalPlay += item.Play
 		}
 		a, b := item.IDs[0], item.IDs[1]
 		if a > b {
 			a, b = b, a
 		}
 		pairKey := fmt.Sprintf("%d|%d", a, b)
-		if seen[pairKey] {
+		if prevIdx, exists := seen[pairKey]; exists {
+			if item.Play > deduped[prevIdx].play {
+				deduped[prevIdx].ids = []int64{item.IDs[0], item.IDs[1]}
+				deduped[prevIdx].play = item.Play
+				deduped[prevIdx].win = item.Win
+				deduped[prevIdx].pickRate = item.PickRate
+			}
 			continue
 		}
-		seen[pairKey] = true
-		shrunk := (float64(item.Win) + 30.0*0.50) / (float64(item.Play) + 30.0)
-		pr := item.PickRate
-		if pr > 1.0 {
-			pr /= 100.0
-		}
-		// 兼顾主流选用率与胜率，保证最常见与高胜率备选排在前两位。
-		score := pr*0.65 + shrunk*0.35
-		cands = append(cands, spellCand{
+		seen[pairKey] = len(deduped)
+		deduped = append(deduped, spellCand{
 			ids:      []int64{item.IDs[0], item.IDs[1]},
 			play:     item.Play,
 			win:      item.Win,
 			pickRate: item.PickRate,
-			score:    score,
 		})
+	}
+	if len(deduped) == 0 {
+		return nil
+	}
+
+	preferred := make([]spellCand, 0, len(deduped))
+	normal := make([]spellCand, 0, len(deduped))
+	for _, c := range deduped {
+		shrunk := (float64(c.win) + 30.0*0.50) / (float64(c.play) + 30.0)
+		pr := c.pickRate
+		if pr > 1.0 {
+			pr /= 100.0
+		}
+		if pr <= 0 && totalPlay > 0 && c.play > 0 {
+			pr = float64(c.play) / float64(totalPlay)
+		}
+		// 兼顾主流选用率与胜率，保证最常见与高胜率备选排在前两位。
+		c.score = pr*0.65 + shrunk*0.35
+		if c.play >= tacticsPreferredBuildGames {
+			preferred = append(preferred, c)
+		}
+		if c.play >= tacticsMinBuildGames {
+			normal = append(normal, c)
+		}
+	}
+	cands := preferred
+	if len(cands) == 0 {
+		cands = normal
 	}
 	if len(cands) == 0 {
 		return nil
@@ -2560,6 +3091,30 @@ func buildTacticsSummonerSpells(raw []opggMCPItemGroup, limit int) []tacticsSumm
 		})
 	}
 	return out
+}
+
+// selectMostPlayedTacticsSummonerSpellHidden 从极小样本召唤师技能列表中选场次最多 1 组并清零统计。
+func selectMostPlayedTacticsSummonerSpellHidden(raw []opggMCPItemGroup) (tacticsSummonerSpell, bool) {
+	bestPlay := -1
+	var bestIDs []int64
+	for _, item := range raw {
+		if len(item.IDs) != 2 || item.IDs[0] <= 0 || item.IDs[1] <= 0 || item.IDs[0] == item.IDs[1] {
+			continue
+		}
+		if item.Play > bestPlay {
+			bestPlay = item.Play
+			bestIDs = []int64{item.IDs[0], item.IDs[1]}
+		}
+	}
+	if len(bestIDs) != 2 {
+		return tacticsSummonerSpell{}, false
+	}
+	return tacticsSummonerSpell{
+		SpellIds: bestIDs,
+		WinRate:  0,
+		PickRate: 0,
+		Games:    0,
+	}, true
 }
 
 // mapTacticsPlayStyleLabel 将 OP.GG 推荐打法枚举映射为纯中文标签，其他值一律留空。
