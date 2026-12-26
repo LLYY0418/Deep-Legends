@@ -560,7 +560,8 @@ func TestR344P5StagedLocateAreaAndCancelBetweenStages(t *testing.T) {
 		_, inp, readDiags := newSession(t, capr, []time.Duration{0, 5 * time.Millisecond, 10 * time.Millisecond, 15 * time.Millisecond})
 
 		inp.Send(spellInputEvent{Kind: "tab", Down: true, TabQPC: 100})
-		waitSpellTimerCondition(t, 15*time.Second, "locate failed diag emitted", func() bool {
+		// -race 下 2880x1800 四次定位加一次多档扫描可能超过 15s，给足确定性等待上限
+		waitSpellTimerCondition(t, 45*time.Second, "locate failed diag emitted", func() bool {
 			for _, d := range readDiags() {
 				if d["event"] == "spell_timer_locate" && d["ok"] == false {
 					return true
@@ -678,7 +679,7 @@ func TestR344P5StagedLocateAreaAndCancelBetweenStages(t *testing.T) {
 
 		// 第一次：位于 (500, 160)，阶段 1 偏离后由阶段 2 全画面主缩放命中，并记住本局上次成功位置
 		inp.Send(spellInputEvent{Kind: "tab", Down: true, TabQPC: 400})
-		waitSpellTimerCondition(t, 3*time.Second, "initial shifted calibrated", func() bool {
+		waitSpellTimerCondition(t, 15*time.Second, "initial shifted calibrated", func() bool {
 			sess.mu.Lock()
 			defer sess.mu.Unlock()
 			return sess.calibrated

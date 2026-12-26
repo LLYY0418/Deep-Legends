@@ -459,13 +459,16 @@ func TestR343P1RelocateInSameTabHoldLocalThenFullAndRemembered(t *testing.T) {
 	qpc1, _ := clk.QPC()
 	inp.Send(spellInputEvent{Kind: "tab", Down: true, TabQPC: qpc1})
 
-	waitSpellTimerCondition(t, 3*time.Second, "relocated locally in same tab hold", func() bool {
+	wantCards := computeSpellTimerCardRects(localPanel, false, clientW, clientH, []spellTimerRowCard{{Row: 0, Spells: []spellTimerSpellView{{Key: "SummonerFlash", State: spellTimerCooling}}}})
+	wantPos := origin.Add(wantCards[0].Rect.Min)
+	waitSpellTimerCondition(t, 4*time.Second, "relocated locally in same tab hold", func() bool {
 		sess.mu.Lock()
 		cal := sess.calibrated
 		p := sess.layout.panel
 		sess.mu.Unlock()
-		vis, _, _, _, _, _ := ov.Snapshot()
-		return cal && vis && math.Abs(p.cx-localPanel.cx) <= 3.0 && math.Abs(p.line-localPanel.line) <= 3.0
+		vis, _, _, _, pos, _ := ov.Snapshot()
+		return cal && vis && math.Abs(p.cx-localPanel.cx) <= 3.0 && math.Abs(p.line-localPanel.line) <= 3.0 &&
+			math.Abs(float64(pos.X-wantPos.X)) <= 3 && math.Abs(float64(pos.Y-wantPos.Y)) <= 3
 	})
 
 	// 核对本次查找截了扩大局部小图，且没有截整张全客户区图
@@ -490,8 +493,6 @@ func TestR343P1RelocateInSameTabHoldLocalThenFullAndRemembered(t *testing.T) {
 	if !vis {
 		t.Fatal("局部找回后浮层应保持可见")
 	}
-	wantCards := computeSpellTimerCardRects(localPanel, false, clientW, clientH, []spellTimerRowCard{{Row: 0, Spells: []spellTimerSpellView{{Key: "SummonerFlash", State: spellTimerCooling}}}})
-	wantPos := origin.Add(wantCards[0].Rect.Min)
 	if math.Abs(float64(gotPos.X-wantPos.X)) > 3 || math.Abs(float64(gotPos.Y-wantPos.Y)) > 3 {
 		t.Fatalf("局部找回后浮层位置误差超 3px：got=%v want=%v", gotPos, wantPos)
 	}
