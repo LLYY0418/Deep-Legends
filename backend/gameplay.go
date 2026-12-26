@@ -8929,6 +8929,10 @@ func liveSnapshotReusableForReconnect(snapshot gameplayLiveResponse) bool {
 	if snapshot.GameID <= 0 || !snapshot.Available || len(snapshot.Players) == 0 {
 		return false
 	}
+	// 若当前玩家尚未识别出有效英雄，说明局内快照不完整，Reconnect 时必须重新拉取恢复。
+	if snapshot.ResolvedChampionID <= 0 {
+		return false
+	}
 	if arenaLiveIdentityPending(snapshot) {
 		return false
 	}
