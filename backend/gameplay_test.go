@@ -4031,12 +4031,18 @@ func TestRuneApplySummonerSpellPatchAndPartialSuccess(t *testing.T) {
 			if err := os.MkdirAll(filepath.Join(root, "logs"), 0o700); err != nil {
 				t.Fatal(err)
 			}
+			var mockMu sync.Mutex
 			var paths []string
+			var mockSpell1, mockSpell2 int64
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mockMu.Lock()
 				paths = append(paths, r.Method+" "+r.URL.Path)
+				s1, s2 := mockSpell1, mockSpell2
+				mockMu.Unlock()
 				switch r.Method + " " + r.URL.Path {
 				case "GET /lol-champ-select/v1/session":
-					_, _ = w.Write([]byte(`{"gameId":42,"queueId":420,"localPlayerCellId":7,"myTeam":[{"cellId":7,"championId":64}]}`))
+					// R343 P7 写后读回校验会读取本地槽位实际 spell1Id/spell2Id
+					_, _ = fmt.Fprintf(w, `{"gameId":42,"queueId":420,"localPlayerCellId":7,"myTeam":[{"cellId":7,"championId":64,"spell1Id":%d,"spell2Id":%d}]}`, s1, s2)
 				case "GET /lol-perks/v1/pages":
 					_, _ = w.Write([]byte(`[]`))
 				case "GET /lol-gameflow/v1/gameflow-phase":
@@ -4054,6 +4060,11 @@ func TestRuneApplySummonerSpellPatchAndPartialSuccess(t *testing.T) {
 					}
 					if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Spell1ID != 4 || body.Spell2ID != 11 {
 						t.Errorf("spell PATCH body = %#v, err=%v", body, err)
+					}
+					if tc.patchStatus == http.StatusOK {
+						mockMu.Lock()
+						mockSpell1, mockSpell2 = body.Spell1ID, body.Spell2ID
+						mockMu.Unlock()
 					}
 					w.WriteHeader(tc.patchStatus)
 					_, _ = w.Write([]byte(`{}`))
@@ -4075,14 +4086,22 @@ func TestRuneApplySummonerSpellPatchAndPartialSuccess(t *testing.T) {
 			if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil || recorder.Code != http.StatusOK || !response.Applied || response.SpellApplied != tc.wantApplied {
 				t.Fatalf("status=%d response=%#v err=%v body=%s", recorder.Code, response, err, recorder.Body.String())
 			}
+			mockMu.Lock()
+			recordedPaths := append([]string(nil), paths...)
+			mockMu.Unlock()
 			patches := 0
-			for _, path := range paths {
+			for _, path := range recordedPaths {
 				if path == "PATCH /lol-champ-select/v1/session/my-selection" {
 					patches++
 				}
 			}
-			if (patches == 1) != tc.wantPatch || patches > 1 || (tc.wantPatch && paths[len(paths)-1] != "PATCH /lol-champ-select/v1/session/my-selection") {
-				t.Fatalf("LCU requests = %#v", paths)
+			wantLast := "PATCH /lol-champ-select/v1/session/my-selection"
+			if tc.wantApplied {
+				// P7 写入成功后必须执行一次 GET session 读回校验
+				wantLast = "GET /lol-champ-select/v1/session"
+			}
+			if (patches == 1) != tc.wantPatch || patches > 1 || (tc.wantPatch && recordedPaths[len(recordedPaths)-1] != wantLast) {
+				t.Fatalf("LCU requests = %#v", recordedPaths)
 			}
 			log, err := store.readDiagnosticLog()
 			if err != nil || !strings.Contains(string(log), `"spell_applied":`+strconv.FormatBool(tc.wantApplied)) {

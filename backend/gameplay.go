@@ -1220,6 +1220,14 @@ func (a *app) loadGameplayOverviewHeadProbe(ctx context.Context, client *LCUClie
 				if !probe.Unchanged {
 					a.mergeSGPProbeMatchesIntoRecentRanked(reference.ServerID, playerRef, matches)
 					a.invalidateOverviewPlayer(playerRef)
+					// 发现新对局时已原地合并进 SGP 首页缓存：走缓存路径零额外 SGP 大页开销重算相关卡片一并返回前端。
+					cachedCtx := context.WithValue(ctx, overviewFreshHistoryKey{}, false)
+					full := a.loadGameplayOverview(cachedCtx, client, current, reference, 0, defaultMatchCount, filter, false)
+					full.CheckedLatest = true
+					full.Unchanged = false
+					full.NewMatchesCount = probe.NewMatchesCount
+					a.publicizeOverviewReferences(&full)
+					return full
 				}
 				pagination := gameplayPagination{
 					BegIndex:       0,
