@@ -85,6 +85,52 @@ func newSpellTimerPlane(im MayhemPixelView, r image.Rectangle, f func(r, g, b fl
 	}
 	return pl
 }
+
+// newSpellTimerGoldPlane 为 spellTimerGold 通道提供无间接调用的整数累加快速降采样路径，结果与 newSpellTimerPlane(..., spellTimerGold, div) 数学等价。
+func newSpellTimerGoldPlane(im MayhemPixelView, r image.Rectangle, div int) spellTimerPlane {
+	r = r.Intersect(im.Bounds)
+	pl := spellTimerPlane{r.Min.X, r.Min.Y, r.Dx() / div, r.Dy() / div, nil}
+	if pl.w < 1 || pl.h < 1 {
+		pl.w, pl.h = 0, 0
+		return pl
+	}
+	endOff := (r.Min.Y+pl.h*div-1-im.Bounds.Min.Y)*im.Stride + (r.Min.X+pl.w*div-1-im.Bounds.Min.X)*4 + 2
+	if len(im.Pix) == 0 || im.Stride < r.Dx()*4 || endOff < 0 || endOff >= len(im.Pix) {
+		return newSpellTimerPlane(im, r, spellTimerGold, div)
+	}
+	pl.p = make([]float32, pl.w*pl.h)
+	inv := float32(1.0 / float64(div*div))
+	rOff, bOff := 0, 2
+	if im.Format == MayhemPixelBGRA {
+		rOff, bOff = 2, 0
+	}
+	pix := im.Pix
+	stride := im.Stride
+	baseX := r.Min.X - im.Bounds.Min.X
+	baseY := r.Min.Y - im.Bounds.Min.Y
+	for y := 0; y < pl.h; y++ {
+		yStart := baseY + y*div
+		rowOut := y * pl.w
+		for x := 0; x < pl.w; x++ {
+			xStart := (baseX + x*div) * 4
+			sum := 0
+			for yy := 0; yy < div; yy++ {
+				rowOff := (yStart+yy)*stride + xStart
+				for xx := 0; xx < div; xx++ {
+					off := rowOff + xx*4
+					rv := int(pix[off+rOff])
+					bv := int(pix[off+bOff])
+					if rv > bv {
+						sum += rv - bv
+					}
+				}
+			}
+			pl.p[rowOut+x] = float32(sum) * inv
+		}
+	}
+	return pl
+}
+
 func spellTimerGold(r, g, b float64) float64 { return math.Max(0, r-b) }
 func spellTimerLuma(r, g, b float64) float64 { return .299*r + .587*g + .114*b }
 
@@ -196,7 +242,7 @@ type spellTimerPanel struct{ cx, line, s float64 }
 // findSpellTimerPanelNear: 在 (cx,line) 附近 ±r 单位内找缺口
 func findSpellTimerPanelNear(im MayhemPixelView, t *spellTimerTemplate, cx, line, s, r float64) (float64, spellTimerPanel) {
 	x0, y0 := int(math.Floor(cx-spellTimerNotchDX*s-float64(t.w)/2-r*s)), int(math.Floor(line+spellTimerNotchTop*s-r*s))
-	pl := newSpellTimerPlane(im, image.Rect(x0, y0, x0+t.w+int(2*r*s)+2, y0+t.h+int(2*r*s)+2), spellTimerGold, 1)
+	pl := newSpellTimerGoldPlane(im, image.Rect(x0, y0, x0+t.w+int(2*r*s)+2, y0+t.h+int(2*r*s)+2), 1)
 	b, x, y := matchSpellTimer(pl, t)
 	return b, spellTimerPanel{float64(pl.x0) + x + float64(t.w)/2 + spellTimerNotchDX*s, float64(pl.y0) + y - spellTimerNotchTop*s, s}
 }
@@ -300,23 +346,21 @@ type spellTimerPanelCandidate struct {
 	panel spellTimerPanel
 }
 
-// findSpellTimerPanelWideCandidates: 降采样图粗找多候选峰，再在原图精找，按精找得分降序返回。
-func findSpellTimerPanelWideCandidates(im MayhemPixelView, r image.Rectangle, scales []float64, maxOut int) []spellTimerPanelCandidate {
-	if len(scales) == 0 || maxOut <= 0 {
-		return nil
+// findSpellTimerPanelWideCandidatesOnPlane 在已降采样的平面上粗找多候选峰，再回原图精找，按精找得分降序返回。
+// 每档缩放前与每个精找候选前均检查 shouldCancel，一旦取消立即停止后续计算。
+func findSpellTimerPanelWideCandidatesOnPlane(
+	im MayhemPixelView,
+	pl spellTimerPlane,
+	div int,
+	scales []float64,
+	maxOut int,
+	shouldCancel func() bool,
+) ([]spellTimerPanelCandidate, int, bool) {
+	if len(scales) == 0 || maxOut <= 0 || pl.w < 1 || pl.h < 1 {
+		return nil, 0, false
 	}
-	r = r.Intersect(im.Bounds)
-	if r.Empty() {
-		return nil
-	}
-	div := int(math.Max(1, math.Min(6, math.Round(3*scales[len(scales)/2]))))
-	// 局部小图缩小降采样倍率，提高抗偏移与精度
-	if r.Dx() <= 480 && r.Dy() <= 360 && div > 2 {
-		div = 2
-	}
-	pl := newSpellTimerPlane(im, r, spellTimerGold, div)
-	if pl.w < 1 || pl.h < 1 {
-		return nil
+	if shouldCancel != nil && shouldCancel() {
+		return nil, 0, true
 	}
 	d := float64(div)
 	type cand struct{ b, x, y, s float64 }
@@ -325,11 +369,16 @@ func findSpellTimerPanelWideCandidates(im MayhemPixelView, r image.Rectangle, sc
 		perScaleK = 1
 	}
 	var cs []cand
+	scannedScales := 0
 	for _, s := range scales {
+		if shouldCancel != nil && shouldCancel() {
+			return nil, scannedScales, true
+		}
 		t := newSpellTimerNotchTemplate(s / d)
 		if t.w < 2 || t.h < 2 {
 			continue
 		}
+		scannedScales++
 		for _, pk := range matchSpellTimerTopK(pl, t, perScaleK) {
 			cs = append(cs, cand{
 				b: pk.score,
@@ -338,6 +387,9 @@ func findSpellTimerPanelWideCandidates(im MayhemPixelView, r image.Rectangle, sc
 				s: s,
 			})
 		}
+	}
+	if shouldCancel != nil && shouldCancel() {
+		return nil, scannedScales, true
 	}
 	sort.Slice(cs, func(i, j int) bool { return cs[i].b > cs[j].b })
 
@@ -348,6 +400,9 @@ func findSpellTimerPanelWideCandidates(im MayhemPixelView, r image.Rectangle, sc
 	tplCache := make(map[float64]*spellTimerTemplate, refineLimit)
 	refined := make([]spellTimerPanelCandidate, 0, refineLimit)
 	for i := 0; i < refineLimit; i++ {
+		if shouldCancel != nil && shouldCancel() {
+			return nil, scannedScales, true
+		}
 		c := cs[i]
 		t := tplCache[c.s]
 		if t == nil {
@@ -373,7 +428,45 @@ func findSpellTimerPanelWideCandidates(im MayhemPixelView, r image.Rectangle, sc
 	if len(refined) > maxOut {
 		refined = refined[:maxOut]
 	}
-	return refined
+	return refined, scannedScales, false
+}
+
+func spellTimerWideDownsampleDiv(r image.Rectangle, refScale float64) int {
+	div := int(math.Max(1, math.Min(6, math.Round(3*refScale))))
+	// 局部小图缩小降采样倍率，提高抗偏移与精度
+	if r.Dx() <= 480 && r.Dy() <= 360 && div > 2 {
+		div = 2
+	}
+	return div
+}
+
+// findSpellTimerPanelWideCandidatesCancelable 支持实时取消的降采样多候选峰查找。
+func findSpellTimerPanelWideCandidatesCancelable(
+	im MayhemPixelView,
+	r image.Rectangle,
+	scales []float64,
+	maxOut int,
+	shouldCancel func() bool,
+) ([]spellTimerPanelCandidate, int, bool) {
+	if len(scales) == 0 || maxOut <= 0 {
+		return nil, 0, false
+	}
+	if shouldCancel != nil && shouldCancel() {
+		return nil, 0, true
+	}
+	r = r.Intersect(im.Bounds)
+	if r.Empty() {
+		return nil, 0, false
+	}
+	div := spellTimerWideDownsampleDiv(r, scales[len(scales)/2])
+	pl := newSpellTimerGoldPlane(im, r, div)
+	return findSpellTimerPanelWideCandidatesOnPlane(im, pl, div, scales, maxOut, shouldCancel)
+}
+
+// findSpellTimerPanelWideCandidates: 降采样图粗找多候选峰，再在原图精找，按精找得分降序返回。
+func findSpellTimerPanelWideCandidates(im MayhemPixelView, r image.Rectangle, scales []float64, maxOut int) []spellTimerPanelCandidate {
+	cands, _, _ := findSpellTimerPanelWideCandidatesCancelable(im, r, scales, maxOut, nil)
+	return cands
 }
 
 // findSpellTimerPanelWide: 1/4 图粗找, 再原图精找; 可多档缩放
@@ -618,13 +711,25 @@ type spellTimerLayout struct {
 	rows  [5]int
 }
 
-// spellTimerLocateStats 记录一次面板定位的诊断摘要，由定位函数直接返回，避免重复跑匹配。
+// spellTimerLocateStats 记录一次面板定位的诊断摘要与分级扫描统计，由定位函数直接返回，避免重复跑匹配。
 type spellTimerLocateStats struct {
-	NotchScore   float64
-	Icons        int
-	Residual     float64
-	FaceMin      float64
-	MissingFaces int
+	NotchScore      float64
+	Icons           int
+	Residual        float64
+	FaceMin         float64
+	MissingFaces    int
+	LocalScans      int
+	FullPrimaryScan int
+	MultiScaleCount int
+	Canceled        bool
+}
+
+// spellTimerLocateOptions 控制单次面板定位的分级范围、多档缩放开关及级间取消回调。
+type spellTimerLocateOptions struct {
+	SkipLocal       bool        // 跳过局部 ±6u 与局部主缩放（用于阶段 2 直接全画面主缩放，避免重复阶段 1）
+	AllowFullFrame  bool        // 允许执行全画面主缩放（阶段 2）
+	AllowMultiScale bool        // 允许在全画面主缩放失败后执行全画面多档缩放（阶段 3，每次按住 Tab 最多一次）
+	ShouldCancel    func() bool // 级间及多档缩放循环内取消检查，返回 true 时立即中止
 }
 
 // locateSpellTimerPanel 每局第一次打开面板时调用一次：找缺口 → 用头像认左右侧和每一行是谁 → 用技能图标自校准。
@@ -636,65 +741,184 @@ func locateSpellTimerPanel(view MayhemPixelView, clientW, clientH int, hint *spe
 
 // locateSpellTimerPanelWithStats 与 locateSpellTimerPanel 算法完全一致，额外直接返回缺口分、匹配图标数、最大残差与头像最低分。
 func locateSpellTimerPanelWithStats(view MayhemPixelView, clientW, clientH int, hint *spellTimerPanel, enemies []spellTimerEnemy) (out spellTimerLayout, stats spellTimerLocateStats, ok bool) {
-	if len(enemies) == 0 || len(enemies) > 5 || clientH <= 0 {
+	return locateSpellTimerPanelWithOptions(view, clientW, clientH, hint, enemies, spellTimerLocateOptions{
+		AllowFullFrame:  true,
+		AllowMultiScale: true,
+	})
+}
+
+// locateSpellTimerPanelWithOptions 按分级策略执行面板定位，支持局部主缩放、全画面主缩放、全画面多档缩放与级间早停。
+func locateSpellTimerPanelWithOptions(
+	view MayhemPixelView,
+	clientW, clientH int,
+	hint *spellTimerPanel,
+	enemies []spellTimerEnemy,
+	opts spellTimerLocateOptions,
+) (out spellTimerLayout, stats spellTimerLocateStats, ok bool) {
+	if len(enemies) == 0 || len(enemies) > 5 || clientH <= 0 || view.Empty() {
 		return out, stats, false
 	}
+	canceled := func() bool {
+		return opts.ShouldCancel != nil && opts.ShouldCancel()
+	}
+	if canceled() {
+		stats.Canceled = true
+		return out, stats, false
+	}
+
 	s0 := float64(clientH) / spellTimerRefH
 	start := spellTimerPanel{float64(clientW) / 2, spellTimerLineY * s0, s0}
-	if hint != nil {
+	if hint != nil && hint.s > 0 {
 		start = *hint
 	}
 	cands := make([][]float32, len(enemies))
 	for i := range enemies {
 		cands[i] = enemies[i].face
 	}
-	var all []float64
-	for q := 0.70; q < 1.305; q += 0.05 {
-		all = append(all, s0*q)
-	}
 	// 构造优先缩放列表（有 hint 时先试已校准缩放，再试默认 s0）
 	primaryScales := []float64{start.s}
 	if math.Abs(start.s-s0) > 1e-3 {
 		primaryScales = append(primaryScales, s0)
 	}
-	localRect := image.Rect(
-		int(math.Floor(start.cx-320*start.s)),
-		int(math.Floor(start.line-240*start.s)),
-		int(math.Ceil(start.cx+320*start.s)),
-		int(math.Ceil(start.line+260*start.s)),
-	).Intersect(view.Bounds)
 
-	// 依次放宽：旧位置 ±6u → 旧位置附近扩大局部 → 整个画面（优先缩放）→ 整个画面（多档缩放）。
-	// 每层只在前一层未命中时执行，并检验多候选峰以避免背景伪峰干扰。
-	stages := []func() []spellTimerPanelCandidate{
-		func() []spellTimerPanelCandidate {
-			score, p := findSpellTimerPanelNear(view, newSpellTimerNotchTemplate(start.s), start.cx, start.line, start.s, 6)
-			return []spellTimerPanelCandidate{{score: score, panel: p}}
-		},
-		func() []spellTimerPanelCandidate {
-			if localRect.Empty() {
-				return nil
+	tryCandidates := func(list []spellTimerPanelCandidate) (spellTimerLayout, spellTimerLocateStats, bool, bool) {
+		for _, cand := range list {
+			if canceled() {
+				return spellTimerLayout{}, spellTimerLocateStats{}, false, true
 			}
-			return findSpellTimerPanelWideCandidates(view, localRect, primaryScales, 3)
-		},
-		func() []spellTimerPanelCandidate {
-			return findSpellTimerPanelWideCandidates(view, view.Bounds, primaryScales, 4)
-		},
-		func() []spellTimerPanelCandidate {
-			return findSpellTimerPanelWideCandidates(view, view.Bounds, all, 4)
-		},
-	}
-	for _, stage := range stages {
-		for _, cand := range stage() {
 			if cand.score < spellTimerNotchMin {
 				continue
 			}
-			if out, stats, ok = layoutSpellTimerPanelWithStats(view, cand.panel, enemies, cands); ok {
-				stats.NotchScore = cand.score
-				return out, stats, true
+			if lo, st, matched := layoutSpellTimerPanelWithStats(view, cand.panel, enemies, cands); matched {
+				st.NotchScore = cand.score
+				return lo, st, true, false
+			}
+		}
+		return spellTimerLayout{}, spellTimerLocateStats{}, false, false
+	}
+
+	mergeStats := func(dst *spellTimerLocateStats, src spellTimerLocateStats) {
+		dst.NotchScore = src.NotchScore
+		dst.Icons = src.Icons
+		dst.Residual = src.Residual
+		dst.FaceMin = src.FaceMin
+		dst.MissingFaces = src.MissingFaces
+	}
+
+	// 阶段 1（局部主缩放）：先旧位 ±6u，再局部范围主缩放。
+	if !opts.SkipLocal {
+		if canceled() {
+			stats.Canceled = true
+			return out, stats, false
+		}
+		score, p := findSpellTimerPanelNear(view, newSpellTimerNotchTemplate(start.s), start.cx, start.line, start.s, 6)
+		if lo, st, matched, wasCanceled := tryCandidates([]spellTimerPanelCandidate{{score: score, panel: p}}); wasCanceled {
+			stats.Canceled = true
+			return out, stats, false
+		} else if matched {
+			mergeStats(&stats, st)
+			return lo, stats, true
+		}
+
+		if canceled() {
+			stats.Canceled = true
+			return out, stats, false
+		}
+		searchRect := view.Bounds
+		if opts.AllowFullFrame {
+			searchRect = image.Rect(
+				int(math.Floor(start.cx-320*start.s)),
+				int(math.Floor(start.line-240*start.s)),
+				int(math.Ceil(start.cx+320*start.s)),
+				int(math.Ceil(start.line+260*start.s)),
+			).Intersect(view.Bounds)
+		}
+		if !searchRect.Empty() {
+			stats.LocalScans++
+			localCands, _, wasCanceled := findSpellTimerPanelWideCandidatesCancelable(view, searchRect, primaryScales, 3, opts.ShouldCancel)
+			if wasCanceled {
+				stats.Canceled = true
+				return out, stats, false
+			}
+			if lo, st, matched, wasCanceled := tryCandidates(localCands); wasCanceled {
+				stats.Canceled = true
+				return out, stats, false
+			} else if matched {
+				mergeStats(&stats, st)
+				return lo, stats, true
 			}
 		}
 	}
+
+	if !opts.AllowFullFrame {
+		return out, stats, false
+	}
+
+	// 阶段 2（全画面主缩放）：复用同一张全画面降采样平面，供阶段 3 直接复用避免重复降采样。
+	if canceled() {
+		stats.Canceled = true
+		return out, stats, false
+	}
+	fullDiv := spellTimerWideDownsampleDiv(view.Bounds, primaryScales[len(primaryScales)/2])
+	fullPlane := newSpellTimerGoldPlane(view, view.Bounds, fullDiv)
+	stats.FullPrimaryScan++
+	fullPrimaryCands, _, wasCanceled := findSpellTimerPanelWideCandidatesOnPlane(view, fullPlane, fullDiv, primaryScales, 4, opts.ShouldCancel)
+	if wasCanceled {
+		stats.Canceled = true
+		return out, stats, false
+	}
+	if lo, st, matched, wasCanceled := tryCandidates(fullPrimaryCands); wasCanceled {
+		stats.Canceled = true
+		return out, stats, false
+	} else if matched {
+		mergeStats(&stats, st)
+		return lo, stats, true
+	}
+
+	// 阶段 3（全画面多档缩放）：仅在 AllowMultiScale 为 true 时执行，跳过阶段 2 已扫描过的主缩放。
+	if !opts.AllowMultiScale {
+		return out, stats, false
+	}
+	if canceled() {
+		stats.Canceled = true
+		return out, stats, false
+	}
+	var extraScales []float64
+	for q := 0.70; q < 1.305; q += 0.05 {
+		sc := s0 * q
+		alreadyScanned := false
+		for _, ps := range primaryScales {
+			if math.Abs(sc-ps) <= 1e-3 {
+				alreadyScanned = true
+				break
+			}
+		}
+		if !alreadyScanned {
+			extraScales = append(extraScales, sc)
+		}
+	}
+	if len(extraScales) == 0 {
+		return out, stats, false
+	}
+	multiDiv := spellTimerWideDownsampleDiv(view.Bounds, extraScales[len(extraScales)/2])
+	multiPlane := fullPlane
+	if multiDiv != fullDiv {
+		multiPlane = newSpellTimerGoldPlane(view, view.Bounds, multiDiv)
+	}
+	multiCands, scanned, wasCanceled := findSpellTimerPanelWideCandidatesOnPlane(view, multiPlane, multiDiv, extraScales, 4, opts.ShouldCancel)
+	stats.MultiScaleCount += scanned
+	if wasCanceled {
+		stats.Canceled = true
+		return out, stats, false
+	}
+	if lo, st, matched, wasCanceled := tryCandidates(multiCands); wasCanceled {
+		stats.Canceled = true
+		return out, stats, false
+	} else if matched {
+		mergeStats(&stats, st)
+		return lo, stats, true
+	}
+
 	return out, stats, false
 }
 
