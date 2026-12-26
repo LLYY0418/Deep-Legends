@@ -4022,6 +4022,7 @@
         const hidden=[...button.parentElement.querySelectorAll("[data-match-tag]")].filter(item=>item.hidden);
         if(!hidden.length)return close();
         close();anchor=button;panel.replaceChildren(...hidden.map(item=>{const clone=item.cloneNode(true);clone.hidden=false;clone.removeAttribute("data-match-tag");
+          // Cloned multikill gradients need distinct IDs while the source stays in the row.
           for(const node of clone.querySelectorAll("[id]")) {const old=node.id,next=`${panel.id}-${old}`;node.id=next;for(const target of clone.querySelectorAll("*"))for(const attr of [...target.attributes])if(attr.value.includes(`url(#${old})`))target.setAttribute(attr.name,attr.value.replaceAll(`url(#${old})`,`url(#${next})`));}
           if(clone.matches("[data-tooltip]"))clone.tabIndex=0;clone.querySelectorAll("[data-tooltip]").forEach(tag=>tag.tabIndex=0);return clone;}));
         panel.hidden=false;button.setAttribute("aria-expanded","true");button.setAttribute("aria-describedby",panel.id);
