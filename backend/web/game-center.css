@@ -1,5 +1,6 @@
-/* 游戏中心样式：复用 app.css 语义变量，零硬编码色值，适配深浅主题 */
-.game-center-page{min-width:0;max-width:1120px;width:100%;margin:0 auto;padding:18px 20px 14px;font-variant-numeric:tabular-nums}
+/* 游戏中心：全主题变量 */
+.shell:has(>#game-center-panel:not([hidden])){padding-top:16px;padding-bottom:16px}
+.game-center-page{min-width:0;width:100%;padding:0;font-variant-numeric:tabular-nums}
 .gc-row,.gc-toolbar,.gc-stage-bar,.gc-feedback-bar{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px}
 .gc-toolbar{gap:12px;padding:0 0 12px;border-bottom:1px solid var(--hex-line)}
 .gc-title-group{display:grid;gap:4px;min-width:0}
@@ -31,8 +32,8 @@
 .gc-metric dt{color:var(--muted);font-size:11.5px}
 .gc-metric dd{margin:4px 0 0;color:var(--ink);font-size:17px;font-weight:700}
 .gc-metric-focus dd{color:var(--primary-strong)}
-.gc-arena-shell{position:relative;overflow:hidden}
-.gc-canvas{display:block;width:100%;max-width:840px;margin:0 auto;aspect-ratio:840/440;cursor:crosshair;touch-action:none}
+.gc-arena-shell{position:relative;overflow:hidden;--gc-canvas-h:440px}
+.gc-canvas{display:block;width:100%;height:var(--gc-canvas-h,440px);cursor:crosshair;touch-action:none}
 .gc-arena-overlay{position:absolute;inset:0;display:grid;place-items:center;padding:16px;background:color-mix(in oklab,var(--bg) 68%,transparent);text-align:center}
 .gc-overlay-card{display:grid;gap:10px;max-width:400px;padding:16px 20px}
 .gc-overlay-card strong{color:var(--ink);font-size:16px}
@@ -42,4 +43,4 @@
 .gc-feedback[data-tone="success"]{color:var(--success)}
 .gc-feedback[data-tone="danger"]{color:var(--danger)}
 .gc-feedback[data-tone="warning"]{color:var(--warning)}
-@media (max-width:760px){.game-center-page{padding:12px}.gc-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media (max-width:760px){.gc-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}}
