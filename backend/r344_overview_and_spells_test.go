@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -1169,4 +1170,174 @@ func TestR344P8OverviewReturnsActualHistoryFetchedAtMs(t *testing.T) {
 			t.Fatalf("riot cached historyFetchedAtMs = %v, want %d", cached["historyFetchedAtMs"], thirtySecAgo.UnixMilli())
 		}
 	})
+}
+
+// TestR344P1RealBackendJSONFeedsFrontendProbeOverviewHead 用后端 handleGameplayHistoryHead
+// 真实返回的 JSON 直接喂给前端 gameplay.js 的 probeOverviewHead，覆盖外服有新局、国服 unchanged
+// 但页签较旧、国服兜底三种场景，端到端断言玩家名、近期排位与总计不会被覆盖为空或 0。
+func TestR344P1RealBackendJSONFeedsFrontendProbeOverviewHead(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Fatalf("node binary required for P1 Go->JS end-to-end verification: %v", err)
+	}
+
+	// 场景 1：外服玩家页已有 2 局，上游新增 1 局，取后端真实返回的 history-head JSON。
+	riotApp, _, riotRef, riotMu, riotIDs, _, _, _ := r344BuildRiotFixture(t, []string{"KR_2002", "KR_2001"}, nil)
+	recRiotInit := httptest.NewRecorder()
+	riotApp.handleGameplayOverview(recRiotInit, httptest.NewRequest(http.MethodPost, "/api/gameplay/overview",
+		strings.NewReader(fmt.Sprintf(`{"playerRef":%q,"region":"kr","count":20,"begIndex":0}`, riotRef))))
+	if recRiotInit.Code != http.StatusOK {
+		t.Fatalf("riot init status=%d body=%s", recRiotInit.Code, recRiotInit.Body.String())
+	}
+	riotMu.Lock()
+	*riotIDs = append([]string{"KR_2003"}, (*riotIDs)...)
+	riotMu.Unlock()
+	recRiotHead := httptest.NewRecorder()
+	riotApp.handleGameplayHistoryHead(recRiotHead, httptest.NewRequest(http.MethodPost, "/api/gameplay/history-head",
+		strings.NewReader(fmt.Sprintf(`{"playerRef":%q,"region":"kr","count":5,"matchFilter":"all","freshHistory":true}`, riotRef))))
+	if recRiotHead.Code != http.StatusOK {
+		t.Fatalf("riot history-head status=%d body=%s", recRiotHead.Code, recRiotHead.Body.String())
+	}
+
+	// 场景 2：国服后端缓存已含 1021（unchanged=true），但前端页签较旧仅含 1020/1019，取后端真实 JSON。
+	cnApp, _, _, cnRef, _, _, _ := r344BuildSGPFixture(t, []int64{1021, 1020, 1019}, nil)
+	recCNInit := httptest.NewRecorder()
+	cnApp.handleGameplayOverview(recCNInit, httptest.NewRequest(http.MethodPost, "/api/gameplay/overview",
+		strings.NewReader(fmt.Sprintf(`{"playerRef":%q,"serverId":"HN1","count":20,"begIndex":0,"freshHistory":false}`, cnRef))))
+	if recCNInit.Code != http.StatusOK {
+		t.Fatalf("cn init status=%d body=%s", recCNInit.Code, recCNInit.Body.String())
+	}
+	recCNUnchanged := httptest.NewRecorder()
+	cnApp.handleGameplayHistoryHead(recCNUnchanged, httptest.NewRequest(http.MethodPost, "/api/gameplay/history-head",
+		strings.NewReader(fmt.Sprintf(`{"playerRef":%q,"serverId":"HN1","count":5,"matchFilter":"all","freshHistory":true}`, cnRef))))
+	if recCNUnchanged.Code != http.StatusOK {
+		t.Fatalf("cn unchanged history-head status=%d body=%s", recCNUnchanged.Code, recCNUnchanged.Body.String())
+	}
+
+	// 场景 3：国服 SGP 不可用走 LCU 末尾兜底分支，取后端真实 JSON。
+	cnApp.sgp = nil
+	recCNFallback := httptest.NewRecorder()
+	cnApp.handleGameplayHistoryHead(recCNFallback, httptest.NewRequest(http.MethodPost, "/api/gameplay/history-head",
+		strings.NewReader(fmt.Sprintf(`{"playerRef":%q,"serverId":"HN1","count":5,"matchFilter":"all","freshHistory":true}`, cnRef))))
+	if recCNFallback.Code != http.StatusOK {
+		t.Fatalf("cn fallback history-head status=%d body=%s", recCNFallback.Code, recCNFallback.Body.String())
+	}
+
+	wireInput, err := json.Marshal(map[string]json.RawMessage{
+		"riotNewMatch":     json.RawMessage(recRiotHead.Body.Bytes()),
+		"cnUnchangedOlder": json.RawMessage(recCNUnchanged.Body.Bytes()),
+		"cnFallback":       json.RawMessage(recCNFallback.Body.Bytes()),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 通过真实 Node 编译 gameplay.js 的 probeOverviewHead 并直接喂入上述 3 份后端真实 JSON。
+	jsDriver := `
+const fs = require("node:fs");
+const path = require("node:path");
+const assert = require("node:assert/strict");
+const { compile } = require(path.resolve("web/r188-harness.cjs"));
+const gameplaySrc = fs.readFileSync(path.resolve("web/gameplay.js"), "utf8");
+const payloads = JSON.parse(fs.readFileSync(0, "utf8"));
+
+async function runCase(name, payload, initialTab) {
+  const state = { destroyed: false, overviewHeadProbeAt: new Map() };
+  const flushed = [];
+  const fn = compile(gameplaySrc, ["overviewHeadProbeKey", "probeOverviewHead"], {
+    state,
+    window: { reportFlowDiagnostic() {} },
+    document: { getElementById: () => null },
+    riotTab: (tab) => Boolean(tab.region),
+    tabServerID: (tab) => tab.serverId || "",
+    tabReady: () => true,
+    historyServiceState: () => null,
+    overviewContainer: () => null,
+    computeOverviewStreak: () => ({ kind: "win", count: 1 }),
+    flushOverviewBatch: (_tab, kinds) => flushed.push(kinds),
+    renderFilteredMatchView: () => {},
+    loadOverview: async () => true,
+    api: async (url) => {
+      assert.equal(url, "/api/gameplay/history-head");
+      return payload;
+    },
+  });
+  await fn.probeOverviewHead(initialTab, "head-probe");
+  return { tab: initialTab, flushed };
+}
+
+(async () => {
+  // 1) 外服有新局：完整概览返回，名字非空，统计重算为 3 场，插入 2003
+  const r1 = await runCase("riotNewMatch", payloads.riotNewMatch, {
+    key: "riot-tab",
+    playerRef: "p-riot",
+    region: "kr",
+    matchFilter: "all",
+    overviewRequestToken: 1,
+    data: {
+      player: { playerRef: "p-riot", region: "kr", displayName: "KRPlayer", gameName: "KRPlayer", tagLine: "KR1" },
+      recentRanked: { games: 2, wins: 1, losses: 1 },
+      overall: { games: 2, wins: 1, losses: 1 },
+      matches: [{ gameId: 2002 }, { gameId: 2001 }],
+      pagination: { begIndex: 0, count: 2, hasMore: false },
+    },
+  });
+  assert.equal(payloads.riotNewMatch.headScope, "full");
+  assert.equal(r1.tab.data.player.displayName, "KRPlayer");
+  assert.equal(r1.tab.data.recentRanked.games, 3);
+  assert.equal(r1.tab.data.overall.games, 3);
+  assert.equal(r1.tab.data.matches[0].gameId, 2003);
+  assert.equal(r1.tab.data.matches.length, 3);
+
+  // 2) 国服 unchanged=true 但页签较旧：后端 matches-only 含 1021，前端插入 1021 且绝不把名字与统计清 0
+  const r2 = await runCase("cnUnchangedOlder", payloads.cnUnchangedOlder, {
+    key: "cn-old-tab",
+    playerRef: "p-cn",
+    serverId: "HN1",
+    matchFilter: "all",
+    overviewRequestToken: 1,
+    data: {
+      player: { playerRef: "p-cn", displayName: "国服测试玩家", gameName: "国服测试玩家" },
+      recentRanked: { games: 2, wins: 1, losses: 1 },
+      overall: { games: 2, wins: 1, losses: 1 },
+      matches: [{ gameId: 1020 }, { gameId: 1019 }],
+      pagination: { begIndex: 0, count: 2, hasMore: false },
+    },
+  });
+  assert.equal(payloads.cnUnchangedOlder.headScope, "matches-only");
+  assert.equal(payloads.cnUnchangedOlder.unchanged, true);
+  assert.equal(r2.tab.data.player.displayName, "国服测试玩家");
+  assert.equal(r2.tab.data.recentRanked.games, 2);
+  assert.equal(r2.tab.data.overall.games, 2);
+  assert.equal(r2.tab.data.matches[0].gameId, 1021);
+  assert.equal(r2.tab.data.matches.length, 3);
+
+  // 3) 国服末尾兜底分支：后端 matches-only，前端绝不把名字与统计清 0
+  const r3 = await runCase("cnFallback", payloads.cnFallback, {
+    key: "cn-fallback-tab",
+    playerRef: "p-cn",
+    serverId: "HN1",
+    matchFilter: "all",
+    overviewRequestToken: 1,
+    data: {
+      player: { playerRef: "p-cn", displayName: "国服兜底玩家", gameName: "国服兜底玩家" },
+      recentRanked: { games: 2, wins: 2, losses: 0 },
+      overall: { games: 2, wins: 2, losses: 0 },
+      matches: [{ gameId: 1020 }, { gameId: 1019 }],
+      pagination: { begIndex: 0, count: 2, hasMore: false },
+    },
+  });
+  assert.equal(payloads.cnFallback.headScope, "matches-only");
+  assert.equal(r3.tab.data.player.displayName, "国服兜底玩家");
+  assert.equal(r3.tab.data.recentRanked.games, 2);
+  assert.equal(r3.tab.data.overall.games, 2);
+  console.log("R344_P1_GO_TO_JS_E2E_OK");
+})().catch((e) => { console.error(e); process.exit(1); });
+`
+	cmd := exec.Command(nodeBin, "-e", jsDriver)
+	cmd.Stdin = bytes.NewReader(wireInput)
+	out, runErr := cmd.CombinedOutput()
+	if runErr != nil || !strings.Contains(string(out), "R344_P1_GO_TO_JS_E2E_OK") {
+		t.Fatalf("P1 Go->JS end-to-end failed: err=%v out=%s\nwire=%s", runErr, string(out), string(wireInput))
+	}
 }
