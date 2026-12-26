@@ -1333,3 +1333,163 @@ func sgpPageDecodeFailures(ctx context.Context) int {
 	}
 	return 0
 }
+
+// sgpLatestProbeResult 描述轻量后台查新的结果及与本地缓存页的对比状态。
+type sgpLatestProbeResult struct {
+	Games            []*riotMatchInfo
+	Consumed         int
+	More             bool
+	HadCachedPage    bool
+	NewMatchesCount  int
+	Unchanged        bool
+	BoundaryVerified bool
+}
+
+// probeLatestHistoryOn 穿透未过期的 SGP 历史缓存，仅拉取最新少量对局，
+// 并将新增对局原地合并回同玩家已缓存的首页（如 20 场页），避免浪费额度或重复拉取整页。
+func (p *sgpProvider) probeLatestHistoryOn(ctx context.Context, client *LCUClient, serverID, puuid string, probeCount int, tags []string) (sgpLatestProbeResult, error) {
+	if probeCount <= 0 {
+		probeCount = 5
+	}
+	if probeCount > 20 {
+		probeCount = 20
+	}
+	serverID = strings.ToUpper(strings.TrimSpace(serverID))
+	tags = normalizeSGPMatchHistoryTags(tags)
+	tagStr := strings.Join(tags, ",")
+
+	p.mu.Lock()
+	generation := p.historyGeneration
+	p.mu.Unlock()
+
+	latestGames, consumed, more, err := p.matchHistoryFilteredOn(ctx, client, serverID, puuid, 0, probeCount, tags, false)
+	if err != nil {
+		return sgpLatestProbeResult{}, err
+	}
+
+	result := sgpLatestProbeResult{
+		Games:           latestGames,
+		Consumed:        consumed,
+		More:            more,
+		NewMatchesCount: len(latestGames),
+	}
+
+	prefix := sourceScopedKey(dataSourceSGP, fmt.Sprintf("%s|%s|0|", serverID, puuid))
+	now := time.Now()
+
+	p.mu.Lock()
+	type cachedPageCandidate struct {
+		key      string
+		pageSize int
+		page     sgpHistoryPage
+	}
+	candidates := make([]cachedPageCandidate, 0, 2)
+	var baseCandidate *cachedPageCandidate
+	for key, entry := range p.historyCache {
+		if !strings.HasPrefix(key, prefix) {
+			continue
+		}
+		rest := strings.TrimPrefix(key, prefix)
+		sizeText, entryTag, ok := strings.Cut(rest, "|")
+		if !ok || entryTag != tagStr {
+			continue
+		}
+		pageSize, convErr := strconv.Atoi(sizeText)
+		if convErr != nil || pageSize <= 0 {
+			continue
+		}
+		page, complete := p.materializeHistoryPageLocked(serverID, puuid, entry)
+		if !complete {
+			continue
+		}
+		candidates = append(candidates, cachedPageCandidate{key: key, pageSize: pageSize, page: page})
+	}
+	for i := range candidates {
+		if baseCandidate == nil || candidates[i].pageSize > baseCandidate.pageSize {
+			baseCandidate = &candidates[i]
+		}
+	}
+	if baseCandidate != nil {
+		result.HadCachedPage = true
+		known := make(map[int64]bool, len(baseCandidate.page.games))
+		for _, g := range baseCandidate.page.games {
+			if g != nil && g.GameID > 0 {
+				known[g.GameID] = true
+			}
+		}
+		newCount := 0
+		verified := false
+		for _, g := range latestGames {
+			if g == nil || g.GameID <= 0 {
+				continue
+			}
+			if known[g.GameID] {
+				verified = true
+				break
+			}
+			newCount++
+		}
+		result.NewMatchesCount = newCount
+		result.BoundaryVerified = verified
+		result.Unchanged = newCount == 0 && (verified || (len(latestGames) == 0 && len(baseCandidate.page.games) == 0))
+
+		if p.historyGeneration == generation {
+			store := p.historyGamesLocked()
+			for _, g := range latestGames {
+				if g != nil && g.GameID > 0 {
+					store.putSGP(serverID, g)
+				}
+			}
+			for _, candidate := range candidates {
+				seen := make(map[int64]bool, len(latestGames)+len(candidate.page.games))
+				mergedIDs := make([]int64, 0, candidate.pageSize)
+				clipped := false
+				appendGame := func(g *riotMatchInfo) {
+					if g == nil || g.GameID <= 0 || seen[g.GameID] {
+						return
+					}
+					seen[g.GameID] = true
+					if len(mergedIDs) < candidate.pageSize {
+						mergedIDs = append(mergedIDs, g.GameID)
+					} else {
+						clipped = true
+					}
+				}
+				for _, g := range latestGames {
+					appendGame(g)
+				}
+				for _, g := range candidate.page.games {
+					appendGame(g)
+				}
+				entry := sgpHistoryCacheEntry{
+					at:           now,
+					lastUsed:     p.nextHistoryLastUsed(now),
+					gameIDs:      mergedIDs,
+					consumed:     len(mergedIDs),
+					decodeFailed: 0,
+					more:         candidate.page.more || clipped || more,
+					bytes:        64 + 8*len(mergedIDs),
+				}
+				if previous, ok := p.historyCache[candidate.key]; ok {
+					p.historyBytes -= previous.bytes
+				}
+				p.historyCache[candidate.key] = entry
+				p.historyBytes += entry.bytes
+			}
+			if p.historyBytes < 0 {
+				p.historyBytes = 0
+			}
+		}
+	}
+	p.mu.Unlock()
+
+	p.recordObservation(map[string]any{
+		"event":             "sgp_latest_probe",
+		"probe_count":       probeCount,
+		"had_cached_page":   result.HadCachedPage,
+		"new_games":         result.NewMatchesCount,
+		"unchanged":         result.Unchanged,
+		"boundary_verified": result.BoundaryVerified,
+	})
+	return result, nil
+}
