@@ -167,15 +167,22 @@ type MayhemRecognizerStateEvent struct {
 }
 
 // MayhemRecognizerDiagSlot 诊断日志中的单槽脱敏摘要（严禁写入截屏像素或长文本）。
+// R343 P10-2：未识别槽位附加图标/名称最高分候选与 OCR 可读标记，均采用指针+omitempty：
+// 已识别/加载中槽位不输出冗余键，未识别槽位必定显式输出（含 0 / false），严禁保存截图。
 type MayhemRecognizerDiagSlot struct {
-	Slot           int     `json:"slot"`
-	Status         string  `json:"status,omitempty"`
-	Reason         string  `json:"reason,omitempty"`
-	Method         string  `json:"method"`
-	AugmentID      int64   `json:"augment_id"`
-	Confidence     float64 `json:"confidence"`
-	ElapsedMs      int64   `json:"elapsed_ms"`
-	TooltipBlocked bool    `json:"tooltip_blocked"`
+	Slot               int      `json:"slot"`
+	Status             string   `json:"status,omitempty"`
+	Reason             string   `json:"reason,omitempty"`
+	Method             string   `json:"method"`
+	AugmentID          int64    `json:"augment_id"`
+	Confidence         float64  `json:"confidence"`
+	ElapsedMs          int64    `json:"elapsed_ms"`
+	TooltipBlocked     bool     `json:"tooltip_blocked"`
+	TopIconScore       *float64 `json:"top_icon_score,omitempty"`
+	TopIconCandidateID *int64   `json:"top_icon_candidate_id,omitempty"`
+	OCRTextRead        *bool    `json:"ocr_text_read,omitempty"`
+	TopNameSimilarity  *float64 `json:"top_name_similarity,omitempty"`
+	TopNameCandidateID *int64   `json:"top_name_candidate_id,omitempty"`
 }
 
 // MayhemRecognizerDiagEvent 子进程输出的脱敏诊断事件（§3.1 diag）。

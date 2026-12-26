@@ -208,9 +208,23 @@ type mayhemSlotTracker struct {
 	lastForgeTitleHit     bool    // 最近一次识别 OCR 标题是否命中属性锻造器/碎片关键词
 	lastOCRNonEmpty       bool    // 最近一次识别 OCR 是否读出非空标题文字
 	lastIconBestScore     float64 // 最近一次全池图标最高匹配分
+	lastIconBestID        int64   // 最近一次全池图标最高匹配分对应的候选海克斯 ID
 	hasLastIconBestScore  bool
+	lastTopNameSim        float64   // 最近一次 OCR 名称最高相似度
+	lastTopNameID         int64     // 最近一次 OCR 名称最高相似度对应的候选海克斯 ID
 	loadingStartedAt      time.Time // 槽位进入 loading 的首次时间戳（同一次 loading 期间不顺延，用于超时强制落地）
 	lastReason            string    // 最近一次状态落地的脱敏原因码（供诊断日志追踪）
+}
+
+// resetSlotDiag 重置单槽最近一次识别的脱敏诊断证据（新轮或重随时清空，避免串帧污染）。
+func (tr *mayhemSlotTracker) resetSlotDiag() {
+	tr.lastForgeTitleHit = false
+	tr.lastOCRNonEmpty = false
+	tr.lastIconBestScore = 0
+	tr.lastIconBestID = 0
+	tr.hasLastIconBestScore = false
+	tr.lastTopNameSim = 0
+	tr.lastTopNameID = 0
 }
 
 // markLoading 将槽位标记为 loading 并记录首次进入 loading 的时间戳（同一次 loading 期间不顺延）。
@@ -1573,10 +1587,7 @@ func (e *MayhemRecognizerEngine) enterActive(in MayhemFrameInput, gate MayhemGat
 		tr.binarizedTried = false
 		tr.binarizedTriedFP = MayhemTitleFingerprint{}
 		tr.lastOCRBinarized = false
-		tr.lastForgeTitleHit = false
-		tr.lastOCRNonEmpty = false
-		tr.lastIconBestScore = 0
-		tr.hasLastIconBestScore = false
+		tr.resetSlotDiag()
 		tr.hasSettledSnap = false
 		tr.settledHasIcon = false
 		tr.settledHasTitle = false
@@ -2394,10 +2405,7 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 					tr.binarizedTried = false
 					tr.binarizedTriedFP = MayhemTitleFingerprint{}
 					tr.lastOCRBinarized = false
-					tr.lastForgeTitleHit = false
-					tr.lastOCRNonEmpty = false
-					tr.lastIconBestScore = 0
-					tr.hasLastIconBestScore = false
+					tr.resetSlotDiag()
 					tr.hasSettledSnap = false
 					tr.settledHasIcon = false
 					tr.settledHasTitle = false
@@ -2781,10 +2789,7 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 								tr.binarizedTried = false
 								tr.binarizedTriedFP = MayhemTitleFingerprint{}
 								tr.lastOCRBinarized = false
-								tr.lastForgeTitleHit = false
-								tr.lastOCRNonEmpty = false
-								tr.lastIconBestScore = 0
-								tr.hasLastIconBestScore = false
+								tr.resetSlotDiag()
 								tr.lastTitleFP = MayhemTitleFingerprint{}
 								tr.markLoading(i, tBlk, ts, "reroll_loading")
 								clearedAny = true
@@ -2942,10 +2947,7 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 				tr.binarizedTried = false
 				tr.binarizedTriedFP = MayhemTitleFingerprint{}
 				tr.lastOCRBinarized = false
-				tr.lastForgeTitleHit = false
-				tr.lastOCRNonEmpty = false
-				tr.lastIconBestScore = 0
-				tr.hasLastIconBestScore = false
+				tr.resetSlotDiag()
 				tr.lastTitleFP = MayhemTitleFingerprint{}
 				tr.markLoading(i, tBlk, ts, "reroll_loading")
 				clearedAny = true
@@ -3507,12 +3509,20 @@ func (e *MayhemRecognizerEngine) evaluateSlotCandidate(
 					return titleRec, mayhemSlotLockHard, binCalled, softVerifyOCRCalled
 				}
 				rec.OCRCalls += titleRec.OCRCalls
+				if titleRec.OCRNonEmpty {
+					rec.OCRNonEmpty = true
+				}
+				if titleRec.TopNameSimilarity > rec.TopNameSimilarity || (titleRec.TopNameSimilarity == rec.TopNameSimilarity && rec.TopNameCandidateID == 0 && titleRec.TopNameCandidateID > 0) {
+					rec.TopNameSimilarity = titleRec.TopNameSimilarity
+					rec.TopNameCandidateID = titleRec.TopNameCandidateID
+				}
 			}
 			// 与同组既有槽冲突且标题无法破除碰撞：降级 unknown，绝不产出重复 ID。
 			rec.Status = MayhemSlotStatusUnknown
 			rec.AugmentID = 0
 			rec.Method = MayhemMethodUnknown
 			rec.Confidence = 0
+			rec.Reason = "duplicate_slot_conflict"
 			return rec, mayhemSlotLockNone, binCalled, softVerifyOCRCalled
 		}
 
@@ -3549,6 +3559,10 @@ func (e *MayhemRecognizerEngine) evaluateSlotCandidate(
 					rec.OCRCalls += titleRec.OCRCalls
 					if titleRec.OCRNonEmpty {
 						rec.OCRNonEmpty = true
+					}
+					if titleRec.TopNameSimilarity > rec.TopNameSimilarity || (titleRec.TopNameSimilarity == rec.TopNameSimilarity && rec.TopNameCandidateID == 0 && titleRec.TopNameCandidateID > 0) {
+						rec.TopNameSimilarity = titleRec.TopNameSimilarity
+						rec.TopNameCandidateID = titleRec.TopNameCandidateID
 					}
 					if titleRec.ForgeTitleHit {
 						rec.ForgeTitleHit = true
@@ -3600,9 +3614,17 @@ func (e *MayhemRecognizerEngine) applySlotRecognitionResult(
 	} else if rec.TooltipBlocked {
 		tr.lastOCRNonEmpty = false
 	}
-	if rec.IconBestScore > 0 {
+	if rec.IconBestScore > 0 || rec.IconBestCandidateID > 0 {
 		tr.lastIconBestScore = rec.IconBestScore
-		tr.hasLastIconBestScore = true
+		tr.lastIconBestID = rec.IconBestCandidateID
+		tr.hasLastIconBestScore = rec.IconBestScore > 0
+	}
+	if rec.TopNameSimilarity > tr.lastTopNameSim || (rec.TopNameSimilarity == tr.lastTopNameSim && tr.lastTopNameID == 0 && rec.TopNameCandidateID > 0) {
+		tr.lastTopNameSim = rec.TopNameSimilarity
+		tr.lastTopNameID = rec.TopNameCandidateID
+	} else if rec.Status == MayhemSlotStatusReady && rec.AugmentID >= mayhemMinAugmentID {
+		tr.lastTopNameSim = rec.TopNameSimilarity
+		tr.lastTopNameID = rec.TopNameCandidateID
 	}
 	tr.state = MayhemRecognizerSlotState{
 		Slot:           slotIdx,
@@ -3864,6 +3886,7 @@ func (e *MayhemRecognizerEngine) resolveDuplicateSlotIDs(
 					ElapsedMs:      0,
 					TooltipBlocked: curTooltipBlk[idx],
 				}
+				tr.lastReason = "duplicate_slot_unresolved"
 				tr.lastRetryAt = ts
 				changed = true
 			}
@@ -3893,6 +3916,7 @@ func (e *MayhemRecognizerEngine) resolveDuplicateSlotIDs(
 				Confidence:     0,
 				TooltipBlocked: curTooltipBlk[dropIdx],
 			}
+			dtr.lastReason = "duplicate_slot_dropped"
 			dtr.lastRetryAt = ts
 			changed = true
 		} else {
@@ -4139,17 +4163,32 @@ func (e *MayhemRecognizerEngine) buildForgePageDiagEvent(cardCount int, rarity s
 func (e *MayhemRecognizerEngine) buildRoundDiagEvent(trigger string, clearMs, readyMs int64) MayhemRecognizerDiagEvent {
 	slots := make([]MayhemRecognizerDiagSlot, e.activeCardCount)
 	for i := 0; i < e.activeCardCount; i++ {
-		s := e.slots[i].state
-		slots[i] = MayhemRecognizerDiagSlot{
+		tr := &e.slots[i]
+		s := tr.state
+		diagSlot := MayhemRecognizerDiagSlot{
 			Slot:           s.Slot,
 			Status:         s.Status,
-			Reason:         e.slots[i].resolveDiagReason(),
+			Reason:         tr.resolveDiagReason(),
 			Method:         s.Method,
 			AugmentID:      s.AugmentID,
 			Confidence:     s.Confidence,
 			ElapsedMs:      s.ElapsedMs,
 			TooltipBlocked: s.TooltipBlocked,
 		}
+		// R343 P10-2：槽位未识别（unknown）时补全脱敏诊断指标（原因、图标最高分及候选 ID、OCR 是否有字、名称最高相似度及候选 ID），绝不保存截图。
+		if s.Status == MayhemSlotStatusUnknown || (s.Status != MayhemSlotStatusReady && s.Status != MayhemSlotStatusLoading) {
+			iconScore := roundConfidence(clamp01(tr.lastIconBestScore))
+			iconCandID := tr.lastIconBestID
+			ocrRead := tr.lastOCRNonEmpty
+			nameSim := roundConfidence(clamp01(tr.lastTopNameSim))
+			nameCandID := tr.lastTopNameID
+			diagSlot.TopIconScore = &iconScore
+			diagSlot.TopIconCandidateID = &iconCandID
+			diagSlot.OCRTextRead = &ocrRead
+			diagSlot.TopNameSimilarity = &nameSim
+			diagSlot.TopNameCandidateID = &nameCandID
+		}
+		slots[i] = diagSlot
 	}
 	payload := map[string]any{
 		"game_id_hash": e.gameIDHash,

@@ -876,14 +876,26 @@ func (t *mayhemRoundLogTracker) saveSlotsFromState(slots []MayhemRecognizerSlotS
 	}
 	for i := 0; i < n; i++ {
 		s := slots[i]
-		t.lastSlots[i] = MayhemRecognizerDiagSlot{
+		prev := t.lastSlots[i]
+		slotDiag := MayhemRecognizerDiagSlot{
 			Slot:           s.Slot,
+			Status:         s.Status,
 			Method:         s.Method,
 			AugmentID:      s.AugmentID,
 			Confidence:     s.Confidence,
 			ElapsedMs:      s.ElapsedMs,
 			TooltipBlocked: s.TooltipBlocked,
 		}
+		// 若槽位仍处于未识别状态，保留最近一次诊断事件记录的脱敏诊断详情，防止 disappear 补发丢失。
+		if s.Status == MayhemSlotStatusUnknown && prev.Slot == s.Slot && prev.Status == MayhemSlotStatusUnknown {
+			slotDiag.Reason = prev.Reason
+			slotDiag.TopIconScore = prev.TopIconScore
+			slotDiag.TopIconCandidateID = prev.TopIconCandidateID
+			slotDiag.OCRTextRead = prev.OCRTextRead
+			slotDiag.TopNameSimilarity = prev.TopNameSimilarity
+			slotDiag.TopNameCandidateID = prev.TopNameCandidateID
+		}
+		t.lastSlots[i] = slotDiag
 	}
 	t.lastSlotCount = n
 }
@@ -1108,6 +1120,17 @@ func (t *mayhemRoundLogTracker) enrichRoundDiag(ev MayhemRecognizerDiagEvent, no
 	payload := make(map[string]any, len(ev.Payload)+14)
 	for k, v := range ev.Payload {
 		payload[k] = v
+	}
+	// 同步引擎刚发出的槽位诊断详情（含 R343 P10-2 未识别诊断字段），供后续 disappear 补发完整保留。
+	if diagSlots, ok := payload["slots"].([]MayhemRecognizerDiagSlot); ok && len(diagSlots) > 0 {
+		n := len(diagSlots)
+		if n > len(t.lastSlots) {
+			n = len(t.lastSlots)
+		}
+		for i := 0; i < n; i++ {
+			t.lastSlots[i] = diagSlots[i]
+		}
+		t.lastSlotCount = n
 	}
 	trigger, _ := payload["trigger"].(string)
 	if trigger == MayhemTriggerAppear {

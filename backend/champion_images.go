@@ -22,13 +22,17 @@ const publicImageTimeout = 8 * time.Second
 // 原来的 8 秒预算，避免为了图标把皮肤原画一起改坏。
 const publicRemoteImageTimeout = 3 * time.Second
 
-// R341 P1-4：CommunityDragon 图标源连续超时/5xx/网络错误短熔断参数。
-// 连续达到阈值后进入 60s 快速降级窗：有 DataDragon 候选直接快切，其余路径将单次尝试超时收敛至 1.2s，
-// 一旦任意一次真实出网请求成功立即清零计数退出降级窗。
+// R341 P1-4 & R343 P11-2：CommunityDragon 图标源连续超时/5xx/网络错误短熔断参数。
+// 连续达到阈值后进入 60s 快速降级窗：
+// - 有 DataDragon 等备用源的路径直接快切或收紧超时至 1.2s；没有备用源的图片保持原有超时，不缩到 1.2s；
+// - 降级窗口内发生的失败绝不续期 degradedUntil；
+// - 同一请求（含重试/多候选）和同一批并发失败只计一次，避免一次抖动瞬间打满计数；
+// - 一旦任意一次真实出网请求成功立即清零计数退出降级窗。
 const (
-	cdragonFastFailThreshold = 2
-	cdragonFastFailWindow    = 60 * time.Second
-	cdragonFastFailTimeout   = 1200 * time.Millisecond
+	cdragonFastFailThreshold      = 2
+	cdragonFastFailWindow         = 60 * time.Second
+	cdragonFastFailTimeout        = 1200 * time.Millisecond
+	cdragonFastFailCoalesceWindow = 1500 * time.Millisecond
 )
 
 type communityDragonFastFailState struct {
@@ -36,6 +40,10 @@ type communityDragonFastFailState struct {
 	now                 func() time.Time
 	consecutiveFailures int
 	degradedUntil       time.Time
+	epoch               uint64
+	lastCountedEpoch    uint64
+	lastFailureAt       time.Time
+	countedRequestKeys  map[any]struct{}
 }
 
 func (s *communityDragonFastFailState) currentTime() time.Time {
@@ -45,12 +53,39 @@ func (s *communityDragonFastFailState) currentTime() time.Time {
 	return time.Now()
 }
 
-// reset 清空短熔断计数与降级窗口，供缓存清理或测试重置调用。
+// reset 清空短熔断计数、批次标记与降级窗口，供缓存清理或测试重置调用。
 func (s *communityDragonFastFailState) reset() {
 	s.mu.Lock()
 	s.consecutiveFailures = 0
 	s.degradedUntil = time.Time{}
+	s.epoch = 0
+	s.lastCountedEpoch = 0
+	s.lastFailureAt = time.Time{}
+	s.countedRequestKeys = nil
 	s.mu.Unlock()
+}
+
+// beginAttempt 在发起一次真实 CommunityDragon 出网尝试前分配并发批次编号，
+// 确保同一批同时在途的并发请求失败时只计入一次连续失败。
+func (s *communityDragonFastFailState) beginAttempt() uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.epoch == 0 {
+		s.epoch = 1
+	}
+	return s.epoch
+}
+
+// communityDragonRequestKey 提取同一请求作用域的去重键（共享非空 ctx.Done() 视为同一次请求含重试/多候选）。
+func communityDragonRequestKey(ctx context.Context) any {
+	if ctx == nil {
+		return nil
+	}
+	done := ctx.Done()
+	if done == nil {
+		return nil
+	}
+	return done
 }
 
 // isDegraded 返回当前是否处于 CommunityDragon 60s 快速降级窗口内。
@@ -84,26 +119,85 @@ func isCommunityDragonFastFailError(err error) bool {
 	return strings.Contains(err.Error(), "champion provider unavailable:")
 }
 
-// observe 根据一次真实出网的 CommunityDragon 请求结果更新连续错误状态；
-// 成功一次即清零计数退出降级窗，连续达到阈值则开启或续期 60s 快速降级窗。
+// observe 根据一次无批次/请求标识的 CommunityDragon 请求结果更新连续错误状态（兼容既有调用点）。
 func (s *communityDragonFastFailState) observe(err error) (entered bool, failures int) {
+	return s.observeAttempt(0, nil, err)
+}
+
+// observeAttempt 根据一次真实出网的 CommunityDragon 请求结果更新连续错误状态：
+// - 成功一次即清零计数退出降级窗；
+// - 降级窗口内发生的失败绝不续期 degradedUntil；
+// - 同一请求（reqKey）和同一批并发在途/合并窗内的失败只计一次；
+// - 连续达到阈值则开启 60s 快速降级窗。
+func (s *communityDragonFastFailState) observeAttempt(epoch uint64, reqKey any, err error) (entered bool, failures int) {
 	now := s.currentTime()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err == nil {
 		s.consecutiveFailures = 0
 		s.degradedUntil = time.Time{}
+		s.lastFailureAt = time.Time{}
+		s.countedRequestKeys = nil
+		s.lastCountedEpoch = 0
+		s.epoch++
+		if s.epoch == 0 {
+			s.epoch = 1
+		}
 		return false, 0
 	}
 	if !isCommunityDragonFastFailError(err) {
 		return false, s.consecutiveFailures
 	}
+	// R343 P11-2：已处于降级窗口内时不再累加或续期 degradedUntil。
+	if !s.degradedUntil.IsZero() {
+		if now.Before(s.degradedUntil) {
+			return false, s.consecutiveFailures
+		}
+		// 上一个降级窗口已自然过期，清空旧周期状态后重新计数。
+		s.consecutiveFailures = 0
+		s.degradedUntil = time.Time{}
+		s.lastFailureAt = time.Time{}
+		s.countedRequestKeys = nil
+	}
+	// 同一请求（含多候选扇出与重试）只计一次失败。
+	if reqKey != nil && s.countedRequestKeys != nil {
+		if _, seen := s.countedRequestKeys[reqKey]; seen {
+			return false, s.consecutiveFailures
+		}
+	}
+	// 同一批并发在途尝试只计一次失败。
+	if epoch > 0 && epoch <= s.lastCountedEpoch {
+		return false, s.consecutiveFailures
+	}
+	// 同一并发波次合并防抖窗内只计一次失败。
+	if !s.lastFailureAt.IsZero() && now.Sub(s.lastFailureAt) < cdragonFastFailCoalesceWindow {
+		return false, s.consecutiveFailures
+	}
+
 	s.consecutiveFailures++
+	s.lastFailureAt = now
+	if epoch > 0 {
+		s.lastCountedEpoch = epoch
+		if s.epoch <= epoch {
+			s.epoch = epoch + 1
+		}
+	} else {
+		if s.epoch == 0 {
+			s.epoch = 1
+		}
+		s.lastCountedEpoch = s.epoch
+		s.epoch++
+	}
+	if reqKey != nil {
+		if s.countedRequestKeys == nil || len(s.countedRequestKeys) >= 64 {
+			s.countedRequestKeys = make(map[any]struct{}, 8)
+		}
+		s.countedRequestKeys[reqKey] = struct{}{}
+	}
 	failures = s.consecutiveFailures
 	if failures >= cdragonFastFailThreshold {
-		wasDegraded := !s.degradedUntil.IsZero() && now.Before(s.degradedUntil)
 		s.degradedUntil = now.Add(cdragonFastFailWindow)
-		return !wasDegraded, failures
+		return true, failures
 	}
 	return false, failures
 }
@@ -126,22 +220,31 @@ func communityDragonPathHasDataDragonFallback(requestPath string) bool {
 	return championIcon || profileIcon || itemIcon
 }
 
-// communityDragonAttemptContext 在快速降级窗口内将单次 CommunityDragon 尝试超时收敛到 1.2s，
-// 避免单个慢节点阻塞整屏图标并让后续候选源更快接管。
-func (a *app) communityDragonAttemptContext(ctx context.Context) (context.Context, context.CancelFunc, bool) {
+// communityDragonAttemptContextForPath 仅在处于快速降级窗且该图片确实存在备用源时，
+// 才将单次 CommunityDragon 尝试超时收敛到 1.2s；没有备用源的图片保持原超时（R343 P11-2）。
+func (a *app) communityDragonAttemptContextForPath(ctx context.Context, requestPath string, hasFallback bool) (context.Context, context.CancelFunc, bool) {
 	if a == nil || !a.cdragonFastFail.isDegraded() {
+		return ctx, func() {}, false
+	}
+	if !hasFallback && !communityDragonPathHasDataDragonFallback(requestPath) {
 		return ctx, func() {}, false
 	}
 	attemptCtx, cancel := context.WithTimeout(ctx, cdragonFastFailTimeout)
 	return attemptCtx, cancel, true
 }
 
-// recordCommunityDragonFastFailResult 记录一次真实出网结果，并在首次进入降级窗口时落一条脱敏诊断日志。
-func (a *app) recordCommunityDragonFastFailResult(err error) {
+// communityDragonAttemptContext 供 serveCommunityDragonImage 等外层无备用源路径调用：
+// 有 DataDragon 备用源的路径已在外层快速回退，进入本函数的图片无备用源，保持原超时不缩到 1.2s（R343 P11-2）。
+func (a *app) communityDragonAttemptContext(ctx context.Context) (context.Context, context.CancelFunc, bool) {
+	return ctx, func() {}, false
+}
+
+// recordCommunityDragonFastFailAttempt 记录带并发批次与请求作用域的真实出网结果，首次进入降级窗时落脱敏诊断日志。
+func (a *app) recordCommunityDragonFastFailAttempt(epoch uint64, ctx context.Context, err error) {
 	if a == nil {
 		return
 	}
-	if entered, failures := a.cdragonFastFail.observe(err); entered {
+	if entered, failures := a.cdragonFastFail.observeAttempt(epoch, communityDragonRequestKey(ctx), err); entered {
 		a.recordDiagnostic(map[string]any{
 			"event":                "cdragon_fast_fail",
 			"host":                 communityDragonHost,
@@ -150,6 +253,11 @@ func (a *app) recordCommunityDragonFastFailResult(err error) {
 			"timeout_ms":           int(cdragonFastFailTimeout / time.Millisecond),
 		})
 	}
+}
+
+// recordCommunityDragonFastFailResult 记录一次真实出网结果，并在首次进入降级窗口时落一条脱敏诊断日志。
+func (a *app) recordCommunityDragonFastFailResult(err error) {
+	a.recordCommunityDragonFastFailAttempt(0, nil, err)
 }
 
 // hasCachedCommunityDragonAsset 只读检查指定 CDragon 路径是否已命中本地内存或磁盘缓存，
@@ -222,16 +330,18 @@ func (a *app) loadChampionRemoteAsset(ctx context.Context, p *championProvider, 
 	data, err := a.loadAssetFromHost(ctx, host, "champion-asset:"+source+":"+host+":"+path, championImageMax, 5*time.Second, func(ctx context.Context) ([]byte, error) {
 		observation.state = "miss"
 		if host == communityDragonHost {
-			// R341 P1-4：处于 60s 快速降级窗时，若路径已有 DataDragon 候选映射则直接快速回退，
-			// 否则将本次 CDragon 出网尝试收敛到 1.2s 超时以便快切下一候选源。
-			if a.cdragonFastFail.isDegraded() && communityDragonPathHasDataDragonFallback(path) {
+			// R341 P1-4 & R343 P11-2：处于 60s 快速降级窗时，仅对具备 DataDragon 备用源的路径快切；
+			// 没有备用源的图片保持原超时（不缩到 1.2s），同时绑定并发批次与请求作用域实现同批/同请求去重计数。
+			hasFallback := communityDragonPathHasDataDragonFallback(path)
+			if a.cdragonFastFail.isDegraded() && hasFallback {
 				observation.state = "cdragon-degraded"
 				return nil, errCachedAssetFailure
 			}
-			attemptCtx, cancel, _ := a.communityDragonAttemptContext(ctx)
+			epoch := a.cdragonFastFail.beginAttempt()
+			attemptCtx, cancel, _ := a.communityDragonAttemptContextForPath(ctx, path, hasFallback)
 			defer cancel()
 			fetched, fetchErr := p.fetch(attemptCtx, host, path, nil, championImageMax, championImageAccept)
-			a.recordCommunityDragonFastFailResult(fetchErr)
+			a.recordCommunityDragonFastFailAttempt(epoch, ctx, fetchErr)
 			return fetched, fetchErr
 		}
 		return p.fetch(ctx, host, path, nil, championImageMax, championImageAccept)

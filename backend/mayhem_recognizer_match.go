@@ -370,6 +370,7 @@ type MayhemIconMatchResult struct {
 	FullPoolRawUnique     bool    // 全池模板本身唯一高分（即使存在可能混淆的缺图条目，也允许先 SoftLock 即时出卡再异步复核）
 	UnknownHexMissingRisk bool    // 候选为无内置 IconKey 或 LCU 动态来源且同稀有度存在 16 位哈希缺图（如 3081），无法核验图标键归属
 	FullPoolBestScore     float64 // 全池最高图标匹配分（用于区分真实海克斯卡碰撞与设置面板/黑屏遮挡）
+	FullPoolBestID        int64   // 全池最高图标匹配分对应的候选海克斯 ID（供未识别诊断上报）
 	FullPoolMargin        float64 // 全池 Top1 与 Top2 的得分差
 	Best                  MayhemMatchCandidate
 	Margin                float64
@@ -770,6 +771,7 @@ func (m *MayhemCatalogMatcher) MatchIcon(vec [mayhemIconVecLen]uint8, rarity str
 	fullRes := m.matchIconPool(&iUnit, &gUnit, MayhemRarityUnknown)
 	fullRes.FullPoolMargin = fullRes.Margin
 	fullRes.FullPoolBestScore = fullRes.Best.Score
+	fullRes.FullPoolBestID = fullRes.Best.AugmentID
 	if rarity == MayhemRarityUnknown {
 		fullRes.FullPoolRawUnique = fullRes.Unique
 		fullRes.FullPoolUnique = fullRes.Unique && !m.mayCollideWithMissingIconLocked(fullRes.Best.AugmentID, MayhemRarityUnknown)
@@ -780,6 +782,7 @@ func (m *MayhemCatalogMatcher) MatchIcon(vec [mayhemIconVecLen]uint8, rarity str
 	subRes := m.matchIconPool(&iUnit, &gUnit, rarity)
 	subRes.FullPoolMargin = fullRes.Margin
 	subRes.FullPoolBestScore = fullRes.Best.Score
+	subRes.FullPoolBestID = fullRes.Best.AugmentID
 
 	// 1. 全池冲突拦截：若完整模板池中存在另一稀有度的模板得分高于当前稀有度子池最优项，
 	//    说明边框稀有度可能误判或图标跨稀有度强撞（如棱彩卡误判 silver 撞上白银 1204/1007/1069），
@@ -1932,8 +1935,11 @@ type MayhemSlotRecognitionResult struct {
 	IconFullPoolRawUnique     bool                   // 图标匹配在全池有图模板中唯一达标（存在缺图混淆风险时先 SoftLock 再异步复核）
 	IconUnknownHexMissingRisk bool                   // 无内置 IconKey 或 LCU 动态新增模板遇同稀有度哈希缺图（高危未知映射）
 	IconBestScore             float64                // 全池最高图标匹配分（用于判断偏离槽内是否为真实海克斯卡）
+	IconBestCandidateID       int64                  // 全池最高图标匹配分对应的候选海克斯 ID（未识别诊断）
 	IconFullPoolMargin        float64                // 图标匹配的全池 Top1-Top2 差值
 	OCRNonEmpty               bool                   // 本槽 OCR 是否读出非空标题文字（用于判断全槽出词典）
+	TopNameSimilarity         float64                // 本槽 OCR 名称匹配最高相似度（未识别诊断）
+	TopNameCandidateID        int64                  // 本槽 OCR 名称匹配最高相似度对应的候选海克斯 ID（未识别诊断）
 	ForgeTitleHit             bool                   // 本槽 OCR 标题是否命中属性锻造器/碎片关键词
 }
 
@@ -1977,9 +1983,18 @@ func (m *MayhemCatalogMatcher) recognizeSlotWithOCRStrategy(
 
 	// 第 1 层：图标比对（位于 y=0.22~0.35H，不受中央/底部 Tooltip 遮挡）。
 	var iconRes MayhemIconMatchResult
+	iconExtracted := false
 	if vec, ok := ExtractMayhemIconVector(view, slot.IconRect); ok {
+		iconExtracted = true
 		iconRes = m.MatchIcon(vec, rarity)
 		res.IconBestScore = iconRes.FullPoolBestScore
+		bestIconID := iconRes.FullPoolBestID
+		if bestIconID <= 0 {
+			bestIconID = iconRes.Best.AugmentID
+		}
+		if bestIconID > 0 {
+			res.IconBestCandidateID = m.CanonicalizeAugmentID(bestIconID)
+		}
 		res.IconFullPoolMargin = iconRes.FullPoolMargin
 		if iconRes.Unique {
 			iconID := m.CanonicalizeAugmentID(iconRes.Best.AugmentID)
@@ -2015,6 +2030,10 @@ func (m *MayhemCatalogMatcher) recognizeSlotWithOCRStrategy(
 					res.BinarizedTried = res.BinarizedTried || titleRec.BinarizedTried
 					if titleRec.OCRNonEmpty {
 						res.OCRNonEmpty = true
+					}
+					if titleRec.TopNameSimilarity > res.TopNameSimilarity || (titleRec.TopNameSimilarity == res.TopNameSimilarity && res.TopNameCandidateID == 0 && titleRec.TopNameCandidateID > 0) {
+						res.TopNameSimilarity = titleRec.TopNameSimilarity
+						res.TopNameCandidateID = titleRec.TopNameCandidateID
 					}
 					if titleRec.ForgeTitleHit {
 						res.ForgeTitleHit = true
@@ -2104,6 +2123,7 @@ func (m *MayhemCatalogMatcher) recognizeSlotWithOCRStrategy(
 	}
 
 	// 第 3 层：按需调用标题 OCR 并与图标候选融合匹配；根据 ocrStrategy 控制原图与二值化调用次数以守住单帧耗时预算。
+	var lastOCRRejectReason string
 	if ocr != nil && ocr.Available() {
 		tryOCR := func(ocrOut MayhemOCRResult, err error) bool {
 			if err != nil || strings.TrimSpace(ocrOut.Text) == "" {
@@ -2113,9 +2133,16 @@ func (m *MayhemCatalogMatcher) recognizeSlotWithOCRStrategy(
 			// 优先拦截属性锻造器/碎片卡名，防止「力量碎片」等文本模糊撞词典（如 3171 力量）或写入标题缓存。
 			if IsMayhemForgeTitleText(ocrOut.Text) {
 				res.ForgeTitleHit = true
+				lastOCRRejectReason = "forge_title_hit"
 				return false
 			}
 			cand, margin, textSim := m.MatchOCRText(ocrOut.Text, rarity, iconRes.Candidates)
+			candID := m.CanonicalizeAugmentID(cand.AugmentID)
+			simRounded := roundConfidence(clamp01(textSim))
+			if simRounded > res.TopNameSimilarity || (simRounded == res.TopNameSimilarity && res.TopNameCandidateID == 0 && candID > 0) {
+				res.TopNameSimilarity = simRounded
+				res.TopNameCandidateID = candID
+			}
 			ocrConf := ocrOut.Confidence
 			if ocrConf <= 0 || ocrConf > 1 {
 				ocrConf = 1.0
@@ -2134,9 +2161,19 @@ func (m *MayhemCatalogMatcher) recognizeSlotWithOCRStrategy(
 				qualified = textSim >= m.cfg.OCRGlobalMinSim && (margin >= m.cfg.OCRMinMargin || textSim >= 0.92)
 			}
 			if !qualified || cand.AugmentID < mayhemMinAugmentID {
+				switch {
+				case candID == 0:
+					lastOCRRejectReason = "ocr_text_too_short"
+				case cand.AugmentID < mayhemMinAugmentID:
+					lastOCRRejectReason = "non_mayhem_candidate"
+				case (inIconCand && textSim < m.cfg.OCRCandidateMinSim) || (!inIconCand && textSim < m.cfg.OCRGlobalMinSim):
+					lastOCRRejectReason = "ocr_low_similarity"
+				default:
+					lastOCRRejectReason = "ocr_low_margin"
+				}
 				return false
 			}
-			canonID := m.CanonicalizeAugmentID(cand.AugmentID)
+			canonID := candID
 			finalConf := clamp01(cand.Score * (0.75 + 0.25*ocrConf))
 			res.Status = MayhemSlotStatusReady
 			res.AugmentID = canonID
@@ -2218,9 +2255,22 @@ func (m *MayhemCatalogMatcher) recognizeSlotWithOCRStrategy(
 		}
 	}
 
-	// 所有层级均未达标：明确降级为 unknown，绝不猜测或沿用旧海克斯。
+	// 所有层级均未达标：明确降级为 unknown 并记录脱敏未识别原因（严禁猜测或保存截图）。
 	if res.Reason == "" {
-		res.Reason = "unrecognized"
+		switch {
+		case res.ForgeTitleHit:
+			res.Reason = "forge_title_hit"
+		case !iconExtracted:
+			res.Reason = "icon_extract_failed"
+		case ocr == nil || !ocr.Available():
+			res.Reason = "ocr_unavailable"
+		case !res.OCRNonEmpty:
+			res.Reason = "ocr_empty"
+		case lastOCRRejectReason != "":
+			res.Reason = lastOCRRejectReason
+		default:
+			res.Reason = "unrecognized"
+		}
 	}
 	return res
 }
@@ -2285,6 +2335,12 @@ func (m *MayhemCatalogMatcher) recognizeSlotByTitleOnly(
 			return false
 		}
 		cand, margin, textSim := m.MatchOCRText(ocrOut.Text, rarity, nil)
+		candID := m.CanonicalizeAugmentID(cand.AugmentID)
+		simRounded := roundConfidence(clamp01(textSim))
+		if simRounded > res.TopNameSimilarity || (simRounded == res.TopNameSimilarity && res.TopNameCandidateID == 0 && candID > 0) {
+			res.TopNameSimilarity = simRounded
+			res.TopNameCandidateID = candID
+		}
 		if cand.AugmentID < mayhemMinAugmentID || isExcluded(cand.AugmentID) {
 			return false
 		}
