@@ -328,7 +328,7 @@ test("R341 P3-3b gameplay.js 收到 overview-match-ready 时 0ms 立即触发 lo
 // 4. 对局期零唤醒与零无限动画（friends.js、gameplay.js、patch-notes.css）
 // ---------------------------------------------------------------------------
 
-test("R341 P3-5a friends.js 在 data-in-game 或 hidden 时零定时器唤醒，恢复后立即补刷时长并重启", async () => {
+test("R341 P3-5a friends.js 在对局中可见时持续每秒更新时长，仅 hidden 时暂停并在恢复后补刷重启", async () => {
   const dom = new JSDOM(
     `<button id="friends-toggle"><span id="friends-count"></span></button>
      <aside id="friends-dock"><button id="friends-close"></button><input id="friends-search-input">
@@ -382,17 +382,16 @@ test("R341 P3-5a friends.js 在 data-in-game 或 hidden 时零定时器唤醒，
     assert.equal(intervals.size, 1, "非对局可见态打开好友面板应有 1 个 1000ms 定时器");
     assert.equal(doc.querySelector("[data-started]").textContent, "1:00");
 
-    // 进入 :root[data-in-game] -> 立即 stopTick()，定时器归零
+    // R343 P11-3：进入 :root[data-in-game] 但窗口仍可见时，好友时长保持每秒更新
     doc.documentElement.setAttribute("data-in-game", "");
     await flush_microtasks();
-    assert.equal(intervals.size, 0, "进入 data-in-game 后好友面板不得保留任何定时器");
-
-    // 推进 2 分钟并离开 data-in-game -> 立即 updateDurations() 更新至 3:00 并恢复 startTick()
+    assert.equal(intervals.size, 1, "对局中窗口可见时好友面板必须继续每秒更新时长");
     now += 120_000;
+    [...intervals.values()][0].fn();
+    assert.equal(doc.querySelector("[data-started]").textContent, "3:00", "对局中窗口可见时应持续更新好友时长");
     doc.documentElement.removeAttribute("data-in-game");
     await flush_microtasks();
-    assert.equal(doc.querySelector("[data-started]").textContent, "3:00", "离开对局后应立即补刷对局时长");
-    assert.equal(intervals.size, 1, "离开对局且面板打开时应恢复定时器");
+    assert.equal(intervals.size, 1, "离开对局且面板打开时定时器保持运行");
 
     // 窗口隐藏 -> stopTick()，恢复可见 -> 立即补刷并恢复 startTick()
     hidden_flag = true;
@@ -419,7 +418,7 @@ test("R341 P3-5a friends.js 在 data-in-game 或 hidden 时零定时器唤醒，
   }
 });
 
-test("R341 P3-5b gameplay.js 在 data-in-game / hidden / 非 overview 零唤醒，后台时间线补拉在对局期暂停并在离开后恢复", () => {
+test("R341 P3-5b gameplay.js 在对局可见停总览时每秒更新时长、hidden/非 overview 早退，后台时间线补拉在对局期暂停并在离开后恢复", () => {
   const gameplay_source = read_web("gameplay.js");
 
   // 1) 提取 playerDurationTimer 回调验证零 querySelectorAll 唤醒
@@ -460,13 +459,14 @@ test("R341 P3-5b gameplay.js 在 data-in-game / hidden / 非 overview 零唤醒�
   assert.equal(start_node.textContent, "已进行 65s");
   assert.equal(live_node.textContent, "已进行 2:05");
 
-  // 对局中 data-in-game：0 次 querySelectorAll
+  // R343 P11-3：对局中 data-in-game 但窗口可见且停在总览页时继续每秒更新
   query_calls = 0;
   in_game_attr = true;
   tick_callback();
-  assert.equal(query_calls, 0, "data-in-game 时 playerDurationTimer 必须直接早退");
+  assert.equal(query_calls, 2, "对局中窗口可见且停在 overview 时 playerDurationTimer 必须更新时长");
 
   // 窗口隐藏：0 次 querySelectorAll
+  query_calls = 0;
   in_game_attr = false;
   doc_mock.hidden = true;
   tick_callback();

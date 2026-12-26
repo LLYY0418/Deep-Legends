@@ -350,15 +350,16 @@
   }
 
   /* ---------- 对局时长每秒原位刷新，避免整列表重绘 ---------- */
+  // R343 P11-3：窗口可见时即使处于对局中也保持每秒更新，仅窗口隐藏时暂停。
   function tick_suppressed() {
-    return Boolean(document.hidden || document.documentElement?.hasAttribute?.("data-in-game"));
+    return Boolean(document.hidden);
   }
   function updateDurations() {
     for (const node of el.list.querySelectorAll("[data-started]")) {
       node.textContent = formatDuration(Date.now() - Number(node.dataset.started));
     }
   }
-  // 后台或对局中暂停每秒刷新，恢复可见且离开对局后立即补刷并重启
+  // 窗口隐藏时暂停每秒刷新，恢复可见后立即补刷并重启
   function startTick() {
     stopTick();
     if (!state.open || state.destroyed || tick_suppressed()) return;
@@ -480,20 +481,13 @@
     state.refreshTimer = setTimeout(() => { state.refreshTimer = 0; state.stale = true; if (state.open) render(); void loadFriends("event"); }, 300);
   });
 
-  // 监听窗口可见性、对局阶段与 :root[data-in-game] 属性变化，即时启停时长定时器
+  // 监听窗口可见性变化，仅隐藏时暂停时长定时器，恢复可见立即补刷
   document.addEventListener("visibilitychange", sync_tick);
-  window.addEventListener("deep-legends:gameflow", sync_tick);
-  const in_game_observer = typeof MutationObserver === "function" && document.documentElement
-    ? new MutationObserver(sync_tick)
-    : null;
-  in_game_observer?.observe(document.documentElement, { attributes: true, attributeFilter: ["data-in-game"] });
 
   function disposeFriends() {
     state.destroyed = true;
     stopTick();
     document.removeEventListener("visibilitychange", sync_tick);
-    window.removeEventListener("deep-legends:gameflow", sync_tick);
-    in_game_observer?.disconnect();
     state.requestGeneration = Number(state.requestGeneration || 0) + 1;
     state.controller?.abort();
     clearTimeout(state.refreshTimer);

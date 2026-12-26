@@ -32,6 +32,7 @@
   const VALID_POSITIONS = new Set(["top", "jungle", "mid", "adc", "support"]);
   const ACTIVE_PHASES = new Set(["ChampSelect", "GameStart", "InProgress", "Reconnect"]);
   const RIFT_STANDARD_QUEUES = new Set([400, 420, 430, 440, 480, 490]);
+  const EXPLICIT_FLASH_PAIRS = new Set([14, 12, 7, 21, 1, 3, 6, 11, 32]);
   const FAILURE_BACKOFF_MS = 30_000;
   const POSITION_NAMES = Object.freeze({
     top: "上路",
@@ -280,10 +281,41 @@
       };
     }
 
-    async function ensure_draft_coach(data) {
+    // R343 P5：按对局 ID 与我方英雄同步战术作用域；仅进入新对局或换自己英雄时清空旧战术缓存。
+    function reconcile_scope(data, target_state) {
+      const state = target_state || get_host().state;
+      if (!state) return;
+      const game_id = Number(data?.gameId || 0);
+      const self = find_self(data);
+      const own_id = own_champion_id(data, self);
+      const prev = state.tacticsLastScope;
+      if (prev) {
+        if (game_id > 0 && prev.game_id > 0 && game_id !== prev.game_id) {
+          reset(state);
+        } else if (own_id > 0 && prev.champion_id > 0 && own_id !== prev.champion_id) {
+          on_champion_change(state);
+        }
+      }
+      state.tacticsLastScope = {
+        game_id: game_id || state.tacticsLastScope?.game_id || 0,
+        champion_id: own_id || state.tacticsLastScope?.champion_id || 0,
+      };
+    }
+
+    function on_champion_change(state_arg) {
+      const target_state = state_arg || get_host().state;
+      if (!target_state) return;
+      for (const key of ["tacticsCache", "tacticsFlights", "tacticsFailures"]) {
+        target_state[key]?.clear?.();
+      }
+      delete target_state.tacticsLastTactics;
+    }
+
+    async function ensure_draft_coach(data, silent_start = false) {
       const host = get_host();
       const state = host.state;
       if (!state || state.destroyed || typeof host.api !== "function") return null;
+      reconcile_scope(data, state);
       const params = build_draft_coach_params(data);
       if (!params) return null;
       const cache = (state.draftCoachCache ||= new Map());
@@ -304,6 +336,7 @@
         tier: params.tier,
       });
       flights.set(params.signature, Date.now());
+      if (!silent_start && state.recommendationTab === "tactics") host.renderLive?.("tactics");
       try {
         const res = await host.api(
           `/api/gameplay/draft-coach?${query}`,
@@ -315,6 +348,7 @@
         if (res && typeof res === "object") {
           cache.set(params.signature, res);
           failures.delete(params.signature);
+          state.tacticsLastCoach = { signature: params.signature, data: res, game_id: Number(data?.gameId || 0), locked: is_own_locked(data, params.self) };
           host.renderLive?.("tactics");
           return res;
         }
@@ -322,6 +356,7 @@
         if (!state.destroyed && gen === Number(state.liveGameGeneration || 0)) {
           const is_cancelled = error?.name === "RequestCancelled" || error?.name === "AbortError";
           if (!is_cancelled) failures.set(params.signature, Date.now());
+          if (state.recommendationTab === "tactics") host.renderLive?.("tactics");
         }
       } finally {
         flights.delete(params.signature);
@@ -329,10 +364,11 @@
       return null;
     }
 
-    async function ensure_tactics(data) {
+    async function ensure_tactics(data, silent_start = false) {
       const host = get_host();
       const state = host.state;
       if (!state || state.destroyed || typeof host.api !== "function") return null;
+      reconcile_scope(data, state);
       const params = build_tactics_params(data);
       if (!params) return null;
       const cache = (state.tacticsCache ||= new Map());
@@ -353,7 +389,7 @@
         tier: params.tier,
       });
       flights.set(params.signature, Date.now());
-      if (state.recommendationTab === "tactics") host.renderLive?.("tactics");
+      if (!silent_start && state.recommendationTab === "tactics") host.renderLive?.("tactics");
       try {
         const res = await host.api(
           `/api/gameplay/tactics?${query}`,
@@ -365,6 +401,14 @@
         if (res && typeof res === "object") {
           cache.set(params.signature, res);
           failures.delete(params.signature);
+          state.tacticsLastTactics = {
+            signature: params.signature,
+            data: res,
+            game_id: Number(data?.gameId || 0),
+            champion_id: params.champion_id,
+            enemy_id: params.enemy_id,
+            position: params.position,
+          };
           host.ensurePerks?.();
           host.ensureItems?.();
           host.ensureSummonerSpells?.();
@@ -386,6 +430,7 @@
     function sync(data) {
       if (!is_rift_mode(data)) return;
       const state = get_host().state;
+      reconcile_scope(data, state);
       const self = find_self(data);
       const locked = is_own_locked(data, self);
       const { enemy_locked } = collect_locked_sides(data, self);
@@ -417,6 +462,9 @@
       ]) {
         target_state[key]?.clear?.();
       }
+      delete target_state.tacticsLastScope;
+      delete target_state.tacticsLastCoach;
+      delete target_state.tacticsLastTactics;
     }
 
     function format_pct(value) {
@@ -465,13 +513,54 @@
       return `<span class="item-option-button" data-item-id="${Number(id) || 0}">${Number(id) || 0}</span>`;
     }
 
+    // R343 P7：与后端 T02 和 gameplay.js 共用完全一致的闪现位置排序规则（支持固定模式与按搭配模式）。
+    function reorder_flash_spells(spells) {
+      const host = get_host();
+      const settings = host.state?.summonerKeys;
+      if (typeof host.reorderFlashSpellsForSettings === "function") {
+        return host.reorderFlashSpellsForSettings(spells, settings);
+      }
+      const pair = Array.isArray(spells) ? spells.map(Number) : [];
+      if (pair.length !== 2 || pair.some((id) => !Number.isInteger(id) || id <= 0 || id > 100000) || pair[0] === pair[1]) return pair;
+      if (pair[0] !== 4 && pair[1] !== 4) return pair;
+      if (!settings || typeof settings !== "object") return pair;
+      const mode = String(settings.mode || "fixed").trim().toLowerCase();
+      let slot = null;
+      if (mode === "pair") {
+        const other_id = pair[0] === 4 ? pair[1] : pair[0];
+        const norm_id = other_id === 39 ? 32 : other_id;
+        const map = settings.pairSlots && typeof settings.pairSlots === "object" ? settings.pairSlots : null;
+        if (map) {
+          const key = EXPLICIT_FLASH_PAIRS.has(norm_id) ? String(norm_id) : "other";
+          const raw = Object.prototype.hasOwnProperty.call(map, key) ? map[key] : null;
+          if (raw === 0 || raw === 1) slot = raw;
+        }
+      } else if (settings.flashSlot === 0 || settings.flashSlot === 1) {
+        slot = settings.flashSlot;
+      }
+      if ((slot === 0 && pair[1] === 4) || (slot === 1 && pair[0] === 4)) return [pair[1], pair[0]];
+      return pair;
+    }
+
+    // R343 P8 兼容：极小样本或显式 hideRates 时隐藏胜率与选用率，避免出现「胜率 0%」或个位数场次胜率。
+    function should_hide_rates(entry, win_rate, pick_rate, games) {
+      if (entry?.hideRates === true) return true;
+      const w = Number(win_rate);
+      const p = Number(pick_rate);
+      const g = Number(games);
+      if ((!Number.isFinite(w) || w <= 0) && (!Number.isFinite(p) || p <= 0)) return true;
+      if (Number.isFinite(g) && g > 0 && g < 10) return true;
+      return false;
+    }
+
     function spell_icons(spell1_id, spell2_id) {
+      const raw = [Number(spell1_id), Number(spell2_id)].filter((id) => id > 0);
+      const ordered = raw.length === 2 ? reorder_flash_spells(raw) : raw;
       const host = get_host();
       if (typeof host.renderRuneSpellIcons === "function") {
-        return host.renderRuneSpellIcons({ spell1Id: spell1_id, spell2Id: spell2_id });
+        return host.renderRuneSpellIcons({ spell1Id: ordered[0], spell2Id: ordered[1], fromTactics: true });
       }
-      const pair = [Number(spell1_id), Number(spell2_id)].filter((id) => id > 0);
-      return pair.map((id) => `<span class="item-option-button" data-spell-id="${id}">${id}</span>`).join("");
+      return ordered.map((id) => `<span class="item-option-button" data-spell-id="${id}">${id}</span>`).join("");
     }
 
     function normalize_rec_tags(rec) {
@@ -732,17 +821,21 @@
             win_rate: Number(entry?.winRate),
             pick_rate: Number(entry?.pickRate),
             games: Number(entry?.games || 0),
+            hideRates: entry?.hideRates === true,
           };
         })
         .filter((entry) => entry.ids.length >= 2)
         .slice(0, 2);
       if (!list.length) return "";
       return `<div class="tactics-spell-combos" data-tactics-spell-combos>${list.map((combo) => {
+        const hide_rates = should_hide_rates(combo, combo.win_rate, combo.pick_rate, combo.games);
         const wr_tone = Number.isFinite(combo.win_rate) ? (combo.win_rate >= 50 ? "is-strong" : "is-weak") : "is-even";
-        const sub = Number.isFinite(combo.pick_rate) && combo.pick_rate > 0
-          ? `选用 ${format_pct(combo.pick_rate)}`
-          : format_games(combo.games);
-        return `<div class="tactics-spell-combo"><div class="tactics-combo-icons">${spell_icons(combo.ids[0], combo.ids[1])}</div><div class="tactics-combo-meta">${Number.isFinite(combo.win_rate) && combo.win_rate > 0 ? `<b class="${wr_tone}">${escape_html(format_pct(combo.win_rate))}</b>` : ""}${sub ? `<small>${escape_html(sub)}</small>` : ""}</div></div>`;
+        const sub = hide_rates
+          ? (combo.games >= 10 ? format_games(combo.games) : "")
+          : (Number.isFinite(combo.pick_rate) && combo.pick_rate > 0
+            ? `选用 ${format_pct(combo.pick_rate)}`
+            : format_games(combo.games));
+        return `<div class="tactics-spell-combo"><div class="tactics-combo-icons">${spell_icons(combo.ids[0], combo.ids[1])}</div><div class="tactics-combo-meta">${!hide_rates && Number.isFinite(combo.win_rate) && combo.win_rate > 0 ? `<b class="${wr_tone}">${escape_html(format_pct(combo.win_rate))}</b>` : ""}${sub ? `<small>${escape_html(sub)}</small>` : ""}</div></div>`;
       }).join("")}</div>`;
     }
 
@@ -768,12 +861,13 @@
       }
 
       const wr = Number(matchup.winRate);
+      const hide_matchup_wr = matchup.hideRates === true || (Number(matchup.games || 0) > 0 && Number(matchup.games || 0) < 10);
       const wr_tone = Number.isFinite(wr) ? (wr > 50 ? "is-strong" : wr < 50 ? "is-weak" : "is-even") : "is-even";
-      const games_copy = format_games(matchup.games);
+      const games_copy = hide_matchup_wr ? "" : format_games(matchup.games);
       const lane_badge = format_advantage_badge("线权", matchup.laneAdvantage);
       const solo_badge = format_advantage_badge("单杀", matchup.soloKillAdvantage);
       const style_badge = format_play_style_badge(matchup.playStyleLabel);
-      const col_left = `<div class="tactics-strip-col is-primary">${Number.isFinite(wr) && wr > 0 ? `<div class="tactics-wr-block"><strong class="${wr_tone}">${escape_html(format_pct(wr))}</strong><span>对位胜率${games_copy ? ` · ${escape_html(games_copy)}` : ""}</span></div>` : ""}<div class="tactics-adv-row">${lane_badge}${solo_badge}${style_badge}</div></div>`;
+      const col_left = `<div class="tactics-strip-col is-primary">${!hide_matchup_wr && Number.isFinite(wr) && wr > 0 ? `<div class="tactics-wr-block"><strong class="${wr_tone}">${escape_html(format_pct(wr))}</strong><span>对位胜率${games_copy ? ` · ${escape_html(games_copy)}` : ""}</span></div>` : ""}<div class="tactics-adv-row">${lane_badge}${solo_badge}${style_badge}</div></div>`;
 
       const spells_html = render_summoner_spell_combos(matchup.summonerSpells);
       const combat_tips = (Array.isArray(matchup.combatTips) ? matchup.combatTips : [])
@@ -883,7 +977,7 @@
     }
 
     // 板块四：对位专属符文与加点（上半区 9 符文差异金圈+「改」角标与一键应用，下半区主副升胶囊+1~15 级加点格）。
-    function render_runes_and_skills_section(data, params, tactics) {
+    function render_runes_and_skills_section(data, params, tactics, apply_waiting = false) {
       if (!params || !tactics) return "";
       const matchup = tactics.matchup || {};
       if (matchup.available === false) return "";
@@ -899,18 +993,24 @@
       const diff_set = new Set((rp?.diffPerkIds || []).map(Number).filter((id) => id > 0));
       const rune_meta_parts = [];
       if (has_runes) {
-        if (Number(rp.winRate) > 0) rune_meta_parts.push(`胜率 ${format_pct(rp.winRate)}`);
-        if (Number(rp.pickRate) > 0) rune_meta_parts.push(`选用 ${format_pct(rp.pickRate)}`);
-        const games_str = format_games(rp.games);
-        if (games_str) rune_meta_parts.push(games_str);
+        const hide_rune_rates = should_hide_rates(rp, rp.winRate, rp.pickRate, rp.games);
+        if (!hide_rune_rates) {
+          if (Number(rp.winRate) > 0) rune_meta_parts.push(`胜率 ${format_pct(rp.winRate)}`);
+          if (Number(rp.pickRate) > 0) rune_meta_parts.push(`选用 ${format_pct(rp.pickRate)}`);
+          const games_str = format_games(rp.games);
+          if (games_str) rune_meta_parts.push(games_str);
+        } else if (Number(rp.games || 0) >= 10) {
+          rune_meta_parts.push(format_games(rp.games));
+        }
       }
       const meta_html = rune_meta_parts.length ? `<span class="tactics-head-meta">${escape_html(rune_meta_parts.join(" · "))}</span>` : "";
       const diff_html = diff_set.size > 0 ? `<span class="tactics-diff-count">针对调整 ${diff_set.size} 处</span>` : "";
 
       let apply_btn = "";
       if (has_runes) {
-        const can_apply = String(data?.phase || "") === "ChampSelect" && Number(rp.primaryStyleId) > 0 && Number(rp.subStyleId) > 0;
-        apply_btn = `<button type="button" class="button button-primary tactics-apply-runes" data-tactics-apply-runes="${escape_html(params.signature)}"${can_apply ? "" : " disabled"}>${can_apply ? "应用此符文" : "仅英雄选择阶段可应用"}</button>`;
+        const can_apply = !apply_waiting && String(data?.phase || "") === "ChampSelect" && Number(rp.primaryStyleId) > 0 && Number(rp.subStyleId) > 0;
+        const btn_copy = apply_waiting ? "正在更新…" : (String(data?.phase || "") === "ChampSelect" ? "应用此符文" : "仅英雄选择阶段可应用");
+        apply_btn = `<button type="button" class="button button-primary tactics-apply-runes" data-tactics-apply-runes="${escape_html(params.signature)}"${can_apply ? "" : " disabled"}>${escape_html(btn_copy)}</button>`;
       }
 
       let rune_strip_html = "";
@@ -927,10 +1027,17 @@
       let skill_html = "";
       if (has_skills) {
         const skill_meta_parts = [];
-        if (Number(matchup.skillWinRate) > 0) skill_meta_parts.push(`胜率 ${format_pct(matchup.skillWinRate)}`);
-        if (Number(matchup.skillPickRate) > 0) skill_meta_parts.push(`选用 ${format_pct(matchup.skillPickRate)}`);
-        const s_games = format_games(matchup.skillGames);
-        if (s_games) skill_meta_parts.push(s_games);
+        const hide_skill_rates = matchup.skillHideRates === true
+          || matchup.hideSkillRates === true
+          || should_hide_rates(null, matchup.skillWinRate, matchup.skillPickRate, matchup.skillGames);
+        if (!hide_skill_rates) {
+          if (Number(matchup.skillWinRate) > 0) skill_meta_parts.push(`胜率 ${format_pct(matchup.skillWinRate)}`);
+          if (Number(matchup.skillPickRate) > 0) skill_meta_parts.push(`选用 ${format_pct(matchup.skillPickRate)}`);
+          const s_games = format_games(matchup.skillGames);
+          if (s_games) skill_meta_parts.push(s_games);
+        } else if (Number(matchup.skillGames || 0) >= 10) {
+          skill_meta_parts.push(format_games(matchup.skillGames));
+        }
         const priority_box = `<div class="tactics-skill-summary">${render_priority_pill_html(skill_priority)}${skill_meta_parts.length ? `<small class="tactics-skill-meta">${escape_html(skill_meta_parts.join(" · "))}</small>` : ""}</div>`;
         const grid_box = skill_order.length
           ? `<div class="tactics-skill-grid" data-tactics-skill-order aria-label="1至15级技能加点顺序">${skill_order.map((letter, idx) => `<span class="tactics-skill-cell ${SKILL_TONE_CLASSES[letter] || ""}" data-skill-level="${idx + 1}"><b>${escape_html(letter)}</b><small>${idx + 1}</small></span>`).join("")}</div>`
@@ -1137,36 +1244,113 @@
       return `<details class="tactics-patch-details" data-tactics-patch><summary>${escape_html(patch_version)} 版本改动提醒 · ${escape_html(hit_names)}</summary><div class="tactics-patch-body">${body_html}</div></details>`;
     }
 
+    // R343 P5：对位英雄切换且新数据尚未到达时，用等结构骨架占位各对位板块，保留原高度且绝不泄露旧对位数据。
+    function render_matchup_skeleton_sections(params, prev_data) {
+      if (!params) return [];
+      const own_name = champion_name(params.champion_id, params.self?.championName);
+      const enemy_name = champion_name(params.enemy_id, params.enemy_player?.championName);
+      const pos_label = POSITION_NAMES[params.position] || "";
+      const switch_btn = `<button type="button" class="rune-matchup-switch" data-lane-matchup-switch aria-haspopup="menu" aria-label="切换本局对位英雄">${champion_icon(params.enemy_id, enemy_name, "small")}<span>切换对位</span></button>`;
+      const matchup_header = `<header><div class="tactics-vs-title">${champion_icon(params.champion_id, own_name, "small")}<h3>${escape_html(own_name)}<span class="tactics-vs-sep">vs</span>${champion_icon(params.enemy_id, enemy_name, "small")}${escape_html(enemy_name)}</h3>${pos_label ? `<span class="tactics-pos-badge">${escape_html(pos_label)}</span>` : ""}</div>${switch_btn}</header>`;
+      const circles = (n) => '<span class="tactics-skel-circle" aria-hidden="true"></span>'.repeat(n);
+      const boxes = (n) => '<span class="tactics-skel-box" aria-hidden="true"></span>'.repeat(n);
+      const cells = '<span class="tactics-skel-cell" aria-hidden="true"></span>'.repeat(15);
+      const sections = [
+        `<section class="recommendation-section tactics-section tactics-matchup-section is-tactics-skeleton" data-tactics-section="matchup" aria-busy="true">${matchup_header}<div class="tactics-section-body tactics-matchup-strip is-cols-3"><div class="tactics-strip-col is-primary"><span class="tactics-skel-bar is-lg"></span><span class="tactics-skel-bar is-sm"></span></div><div class="tactics-strip-col is-combat"><span class="tactics-skel-bar"></span><span class="tactics-skel-bar is-sm"></span></div><div class="tactics-strip-col is-curve"><span class="tactics-skel-chart"></span></div></div></section>`,
+        `<section class="recommendation-section tactics-section tactics-runes-section is-tactics-skeleton" data-tactics-section="runes" aria-busy="true"><header><div class="tactics-section-head-copy"><h3>对位专属符文与加点</h3></div><button type="button" class="button button-primary tactics-apply-runes" data-tactics-apply-runes="${escape_html(params.signature)}" disabled>正在更新…</button></header><div class="tactics-section-body tactics-runes-body"><div class="tactics-rune-strip"><div class="tactics-rune-group">${circles(4)}</div><div class="tactics-rune-group">${circles(2)}</div><div class="tactics-rune-group is-shards">${circles(3)}</div></div><div class="tactics-skill-block has-divider"><div class="tactics-skill-summary"><span class="tactics-skel-bar"></span></div><div class="tactics-skill-grid">${cells}</div></div></div></section>`,
+        `<section class="recommendation-section tactics-section tactics-items-section is-tactics-skeleton" data-tactics-section="items" aria-busy="true"><header><h3>对位出装与针对散件</h3></header><div class="tactics-section-body"><div class="tactics-items-single-row"><div class="tactics-item-col"><span class="tactics-item-label">出门装</span><div class="tactics-item-icons">${boxes(2)}</div></div><div class="tactics-item-col"><span class="tactics-item-label">鞋子</span><div class="tactics-item-icons">${boxes(1)}</div></div><div class="tactics-item-col"><span class="tactics-item-label">核心装</span><div class="tactics-item-icons">${boxes(3)}</div></div><div class="tactics-item-col is-situational"><span class="tactics-item-label">针对散件</span><div class="tactics-item-icons">${boxes(2)}</div></div></div></div></section>`,
+        `<section class="recommendation-section tactics-section tactics-abilities-section is-tactics-skeleton" data-tactics-section="intel" aria-busy="true"><header><h3>敌方技能冷却窗口</h3></header><div class="tactics-section-body"><div class="tactics-abilities-grid">${'<span class="tactics-skel-card" aria-hidden="true"></span>'.repeat(4)}</div></div></section>`,
+      ];
+      if (prev_data?.synergyAndThreat?.allyPartner || prev_data?.synergyAndThreat?.enemyThreat) {
+        sections.push(`<section class="recommendation-section tactics-section tactics-synergy-section is-tactics-skeleton" data-tactics-section="synergy" aria-busy="true"><header><h3>联动协同与防抓重点</h3></header><div class="tactics-section-body tactics-synergy-grid"><div class="tactics-synergy-col"><span class="tactics-skel-bar"></span><span class="tactics-skel-bar is-sm"></span></div><div class="tactics-synergy-col"><span class="tactics-skel-bar"></span><span class="tactics-skel-bar is-sm"></span></div></div></section>`);
+      }
+      return sections;
+    }
+
     // 渲染完整独立「战术」页签。
     function render(data) {
       if (!is_rift_mode(data)) return "";
       const state = get_host().state;
       if (!state) return "";
+      reconcile_scope(data, state);
       const self = find_self(data);
       const locked = is_own_locked(data, self);
       const draft_params = build_draft_coach_params(data);
       const tactics_params = build_tactics_params(data);
-      const coach = draft_params ? state.draftCoachCache?.get?.(draft_params.signature) || null : null;
-      const tactics = tactics_params ? state.tacticsCache?.get?.(tactics_params.signature) || null : null;
+      const exact_coach = draft_params ? state.draftCoachCache?.get?.(draft_params.signature) || null : null;
+      const exact_tactics = tactics_params ? state.tacticsCache?.get?.(tactics_params.signature) || null : null;
+
+      if (exact_coach) {
+        state.tacticsLastCoach = { signature: draft_params.signature, data: exact_coach, game_id: Number(data?.gameId || 0), locked };
+      }
+      if (exact_tactics) {
+        state.tacticsLastTactics = {
+          signature: tactics_params.signature,
+          data: exact_tactics,
+          game_id: Number(data?.gameId || 0),
+          champion_id: tactics_params.champion_id,
+          enemy_id: tactics_params.enemy_id,
+          position: tactics_params.position,
+        };
+      }
 
       // 在选人未锁定时按防乱点签名确保已拉取反制推荐；查看「战术」页签时按需拉取 1v1 对位战术。
-      if (draft_params && !coach && ((!locked && draft_params.enemy_locked.length > 0) || state.recommendationTab === "tactics")) {
-        void ensure_draft_coach(data);
+      if (draft_params && !exact_coach && ((!locked && draft_params.enemy_locked.length > 0) || state.recommendationTab === "tactics")) {
+        void ensure_draft_coach(data, true);
       }
-      if (tactics_params && !tactics && state.recommendationTab === "tactics") {
-        void ensure_tactics(data);
+      if (tactics_params && !exact_tactics && state.recommendationTab === "tactics") {
+        void ensure_tactics(data, true);
       }
 
-      const team_analysis = tactics?.teamAnalysis || coach?.teamAnalysis || null;
+      const last_coach = state.tacticsLastCoach || null;
+      const display_coach = exact_coach || (last_coach && last_coach.locked === locked ? last_coach.data : null);
+      const prev_tactics = state.tacticsLastTactics || null;
+      const same_own = Boolean(prev_tactics && tactics_params && prev_tactics.champion_id === tactics_params.champion_id);
+      const opponent_changed = Boolean(same_own && prev_tactics.enemy_id !== tactics_params.enemy_id);
+      const tactics_waiting = Boolean(
+        tactics_params
+        && !exact_tactics
+        && (state.tacticsFlights?.has?.(tactics_params.signature) || !state.tacticsFailures?.has?.(tactics_params.signature)),
+      );
+
+      // 阵容分析与反制推荐：新数据到达前保留上一份内容，防止整页塌缩。
+      const team_analysis = exact_tactics?.teamAnalysis
+        || display_coach?.teamAnalysis
+        || last_coach?.data?.teamAnalysis
+        || (!opponent_changed ? prev_tactics?.data?.teamAnalysis : null)
+        || null;
+
+      let matchup_sections;
+      if (exact_tactics) {
+        matchup_sections = [
+          render_matchup_overview_section(tactics_params, exact_tactics),
+          render_runes_and_skills_section(data, tactics_params, exact_tactics, false),
+          render_items_section(exact_tactics),
+          render_abilities_section(exact_tactics),
+          render_synergy_and_threat_section(exact_tactics),
+          render_patch_details(exact_tactics),
+        ];
+      } else if (opponent_changed && tactics_waiting) {
+        // 对位英雄已变且正在拉新：禁止显示旧对位数据，改用等结构骨架维持页面高度。
+        matchup_sections = render_matchup_skeleton_sections(tactics_params, prev_tactics.data);
+      } else if (same_own && !opponent_changed && prev_tactics?.data) {
+        // 同一对位下其他阵容变化或请求失败：保留上一份内容，等待新数据期间禁用「应用此符文」。
+        matchup_sections = [
+          render_matchup_overview_section(tactics_params, prev_tactics.data),
+          render_runes_and_skills_section(data, tactics_params, prev_tactics.data, tactics_waiting),
+          render_items_section(prev_tactics.data),
+          render_abilities_section(prev_tactics.data),
+          render_synergy_and_threat_section(prev_tactics.data),
+          render_patch_details(prev_tactics.data),
+        ];
+      } else {
+        matchup_sections = [render_matchup_overview_section(tactics_params, null)];
+      }
+
       const sections = [
         render_comp_section(team_analysis),
-        render_draft_section(data, coach, locked),
-        render_matchup_overview_section(tactics_params, tactics),
-        render_runes_and_skills_section(data, tactics_params, tactics),
-        render_items_section(tactics),
-        render_abilities_section(tactics),
-        render_synergy_and_threat_section(tactics),
-        render_patch_details(tactics),
+        render_draft_section(data, display_coach, locked),
+        ...matchup_sections,
       ].filter(Boolean);
 
       if (!sections.length) {
@@ -1181,12 +1365,44 @@
       return `<div class="live-tactics-board" data-live-tactics-board>${sections.join("")}</div>`;
     }
 
+    // R343 P5：按板块原地增量替换战术页 DOM，未变更板块原节点保活，避免清空容器造成高度塌缩与跳顶。
+    function patch_panel(current, next, preserve_images, stats) {
+      if (!current || !next) return false;
+      const cur_board = current.querySelector?.("[data-live-tactics-board]");
+      const next_board = next.querySelector?.("[data-live-tactics-board]");
+      if (!cur_board || !next_board) return false;
+      const key_of = (node) => node?.dataset?.tacticsSection || (node?.hasAttribute?.("data-tactics-patch") ? "__patch__" : "");
+      const old_map = new Map();
+      for (const child of [...cur_board.children]) {
+        const k = key_of(child);
+        if (k) old_map.set(k, child);
+      }
+      const desired = [];
+      for (const child of [...next_board.children]) {
+        const k = key_of(child);
+        const old = k ? old_map.get(k) : null;
+        if (old && (old._tacticsMarkup || old.outerHTML) === child.outerHTML) {
+          desired.push(old);
+        } else {
+          child._tacticsMarkup = child.outerHTML;
+          if (typeof preserve_images === "function") preserve_images(old || cur_board, child, stats || { imagesRecreated: 0, rowsReplaced: 0 });
+          desired.push(child);
+        }
+      }
+      const keep = new Set(desired);
+      for (const child of [...cur_board.children]) if (!keep.has(child)) child.remove();
+      for (let i = 0; i < desired.length; i += 1) {
+        if (cur_board.children[i] !== desired[i]) cur_board.insertBefore(desired[i], cur_board.children[i] || null);
+      }
+      return true;
+    }
+
     // 用户点击「应用此符文」：走既有 POST /api/gameplay/runes/apply 写入通道，绝不自动写入。
     async function apply_tactics_runes(button, data_override = null) {
       const host = get_host();
       const state = host.state;
       const data = data_override || state?.live;
-      if (!button || !data || String(data.phase || "") !== "ChampSelect" || typeof host.api !== "function") return false;
+      if (!button || button.disabled || !data || String(data.phase || "") !== "ChampSelect" || typeof host.api !== "function") return false;
       const sig = String(button.dataset?.tacticsApplyRunes || "");
       const tactics = (sig && state?.tacticsCache?.get?.(sig)) || (() => {
         const params = build_tactics_params(data);
@@ -1209,8 +1425,9 @@
         subStyleId: Number(rp.subStyleId),
         selectedPerkIds: perk_ids,
       };
-      const spells = state?.applyRuneSpells === false ? [] : [Number(rp.spell1Id || 0), Number(rp.spell2Id || 0)].filter((id) => id > 0 && id <= 100000);
-      if (spells.length === 2 && spells[0] !== spells[1]) {
+      const raw_spells = state?.applyRuneSpells === false ? [] : [Number(rp.spell1Id || 0), Number(rp.spell2Id || 0)].filter((id) => id > 0 && id <= 100000);
+      const spells = raw_spells.length === 2 && raw_spells[0] !== raw_spells[1] ? reorder_flash_spells(raw_spells) : [];
+      if (spells.length === 2) {
         payload.spell1Id = spells[0];
         payload.spell2Id = spells[1];
       }
@@ -1225,7 +1442,7 @@
         );
         host.showToast?.(
           payload.spell1Id
-            ? (res?.spellApplied === true ? "对位符文和召唤师技能已应用" : "对位符文已应用，召唤师技能未能同步")
+            ? (res?.spellApplied === true ? "对位符文和召唤师技能已应用" : (res?.spellNotice || res?.spellError || res?.notice || "对位符文已应用，召唤师技能未能同步"))
             : "对位符文已应用并设为当前页",
         );
         button.textContent = "再次应用";
@@ -1260,6 +1477,8 @@
       ensureTactics: ensure_tactics,
       sync,
       onTabActivate: on_tab_activate,
+      onChampionChange: on_champion_change,
+      patch_panel,
       applyTacticsRunes: apply_tactics_runes,
       bind,
       reset,

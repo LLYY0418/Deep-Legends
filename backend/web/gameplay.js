@@ -72,8 +72,7 @@
     liveScopeLastReset: null,
     liveRecommendationFlights: new Map(),
     liveRecommendationFailures: new Map(),
-    // R116-D：推荐缓存 key 的格式被 champions.test.cjs 钉死（不含阵容），
-    // 所以「阵容变了要重取」用这张旁表记录：签名不同就当缓存失效。
+    // 旁表记录推荐阵容签名用于缓存失效
     liveRecommendationRosters: new Map(),
     laneMatchupCandidates: new Map(),
     laneMatchupPairs: new Map(),
@@ -217,13 +216,9 @@
   function kda(value) { const parsed = Number(value); return Number.isFinite(parsed) ? parsed.toFixed(2) : "—"; }
   const MAX_BROWSE_MATCHES = 1000;
   const LIVE_PREMADE_MIN_SHARED_GAMES = 5;
-  // Keep the client batch size aligned with rank_insights.go's request cap.
   const MATCH_TIERS_MAX_REFS = 24;
-  // R127 P1-b.3：同时在途的批次数。两批就能把串行等待砍掉一半，再多会和本机
-  // 客户端的段位查询抢连接。
+  // 并行批次数与韩服合并窗口
   const MATCH_TIERS_PARALLEL_BATCHES = 2;
-  // R127 P1-c.4：韩服平均位请求的合并窗口。观测器分几次回调送进来的可见对局
-  // 会在这段窗口里攒成一次请求，省掉两次只是「在等第一次」的往返。
   const MATCH_TIER_KR_COALESCE_MS = 120;
   const MATCH_TIER_RETRY_BASE_MS = 1_000;
   const MATCH_TIER_MAX_BACKOFF_MS = 60_000;
@@ -503,12 +498,14 @@
           }
           renderOverview(group); scheduleDirtyOverview(tab);
         }
-        else if (shouldReloadOverview(tab)) {renderOverview(group);if(tab.data)void probeOverviewHead(tab);else void loadOverview(tab);}
+        else if (tab.data) {renderOverview(group);if(typeof probeOverviewHead<"u")void probeOverviewHead(tab);}
+        else if (shouldReloadOverview(tab)) {renderOverview(group);void loadOverview(tab);}
         else renderOverview(group);
         if(tab.historyRecoveryPending && !tab.loading)retryHistoryRegion(tab,"outage-recovery");
       } else renderOverview(group);
     }
     if (name === "live") {
+      if (typeof ensureSummonerKeys < "u") ensureSummonerKeys();
       if (connected()) {
         renderLive("navigation");
         if (!liveSnapshotComplete(state.live) || state.live?.phase !== state.beacon.phase || state.beacon.phase === "ChampSelect") loadLive();
@@ -543,6 +540,11 @@
     const wasConnected = connected();
     const wasReady = selfTabReady(previous);
     state.status = status;
+    // 同步连接态供图片队列判本机道
+    const r = selfTabReady(status);
+    if (typeof window < "u") window.deepLegendsClientConnected = r;
+    if (typeof document < "u" && document.documentElement) document.documentElement.dataset.clientConnected = String(r);
+    if (r && typeof ensureSummonerKeys < "u") ensureSummonerKeys();
     if (status.clientVersion && state.catalogVersion && state.catalogVersion !== status.clientVersion) {
       for (const name of ["perks", "items", "summonerSpells"]) {
         state[`${name}RequestToken`] = Number(state[`${name}RequestToken`] || 0) + 1;
@@ -1301,6 +1303,8 @@
 	if (loaded && !append) {
       void loadOPGGSeasonSummary(tab);
       void loadOverviewCurrentGame(tab);
+      if (typeof overviewHeadProbeKey < "u" && (force || manual)) (state.overviewHeadProbeAt ||= new Map()).set(overviewHeadProbeKey(tab), Date.now());
+      else if (!force && !manual && !retryDetails && !tab.dirty && tab.data?.player?.privateHistory !== true && typeof probeOverviewHead < "u") void probeOverviewHead(tab, "open-cache-check");
     }
     if (loaded && !append) tab.initialPagePending = false;
     return loaded;
@@ -1350,8 +1354,6 @@
       if (!state.destroyed && overviewSupplementTarget(tab)?.key === ref) updateCareerCards(tab,"opgg_season");
     }
   }
-	// R132 P1：整季统计「完成」这一条必须让排位卡立刻拿到补全后的胜率。
-	// 页签不在前台时先记下，回到这个页签再强制刷新一次。
 	function markSeasonRefreshPending(detail) {
 	  const account = String(detail?.account || "");
 	  if (!account) return;
@@ -2025,7 +2027,7 @@
       renderOverview(group); scheduleDirtyOverview(tab);
     }
     else if (!tab.data && !tab.loading) loadOverview(tab);
-    else renderOverview(group);
+    else {renderOverview(group);if(tab.data&&!tab.loading&&typeof probeOverviewHead<"u")void probeOverviewHead(tab,"tab-switch");}
   }
   function rememberActiveTab(group) {
     delete activeTab()?.overviewDialogReturn;
@@ -2292,7 +2294,6 @@
       resetOverviewRenderCache(container);
     }
     container._overviewViewTab = tab;
-    // Keep only a few inactive player views; evicted nodes can be rebuilt normally.
     while (views.size > 4) {const key=views.keys().next().value;disposeMatchRowHeight(views.get(key).content);views.delete(key);}
   }
   const MAYHEM_QUEUE_TAB_KEY = "2300";
@@ -3842,7 +3843,6 @@
     const tone = rank <= 3 ? ` is-rank-${rank}` : "";
     return `<b class="match-rank-chip${tone}" data-tooltip="评分：全场第${number(rank)}名" data-tooltip-size="compact">${ordinalLabel(rank)}</b>`;
   }
-  // 补位标签：只认后端下发的布尔 true。R121 P1-1 起后端总开关默认关闭，正常
   function autofillChip(player) {
     if (player?.autofill !== true) return "";
     return `<b class="match-autofill-chip" data-tooltip="对局数据里没有这名玩家的个人位置（推算位置：${escapeHTML(positionLabel(player.position))}）" data-tooltip-size="compact">补位</b>`;
@@ -3884,8 +3884,6 @@
   }
   function matchTierTitle(value) {
     if (value?.unsupported) return "跨服暂不支持排位，无法计算本场平均段位";
-    // R127 P1-c.5：来源确实还没收录这场（OP.GG 不自动更新），明确说出来，
-    // 不要用一条横线让人以为查询坏了。
     if (value?.sourceStale) return "OP.GG 还没有收录这场对局的平均段位（它不会自动更新），不是查询失败";
     const base = "这场对局玩家的平均段位";
     if (!value) return `${base}\n暂时无法获取`;
@@ -4024,7 +4022,6 @@
         const hidden=[...button.parentElement.querySelectorAll("[data-match-tag]")].filter(item=>item.hidden);
         if(!hidden.length)return close();
         close();anchor=button;panel.replaceChildren(...hidden.map(item=>{const clone=item.cloneNode(true);clone.hidden=false;clone.removeAttribute("data-match-tag");
-          // Cloned multikill gradients need distinct IDs while the source stays in the row.
           for(const node of clone.querySelectorAll("[id]")) {const old=node.id,next=`${panel.id}-${old}`;node.id=next;for(const target of clone.querySelectorAll("*"))for(const attr of [...target.attributes])if(attr.value.includes(`url(#${old})`))target.setAttribute(attr.name,attr.value.replaceAll(`url(#${old})`,`url(#${next})`));}
           if(clone.matches("[data-tooltip]"))clone.tabIndex=0;clone.querySelectorAll("[data-tooltip]").forEach(tag=>tag.tabIndex=0);return clone;}));
         panel.hidden=false;button.setAttribute("aria-expanded","true");button.setAttribute("aria-describedby",panel.id);
@@ -4993,19 +4990,38 @@
     requestAnimationFrame(()=>fitMatchTags(view.list,true));
     return true;
   }
-  async function probeOverviewHead(tab) {
-    if(tab.headProbeRunning || tab.loading || tab.loadingMore || !tab.data || historyServiceState(tab) || tab.quotaRetry)return;
-    tab.headProbeRunning=true;
-    const token=tab.overviewRequestToken,filter=tab.matchFilter,before=tab.data.matches?.length || 0;
-    window.reportFlowDiagnostic?.('overview_reload_reason','section-return',{matches_before:before,matches_after:before});
+  function overviewHeadProbeKey(t){const r=riotTab(t)?String(t?.region||t?.data?.player?.region||""):tabServerID(t)||"cn";return `${r}:${String(t?.data?.player?.playerRef||t?.playerRef||(t?.riotId?.gameName?`${t.riotId.gameName}#${t.riotId.tagLine||""}`:"")||t?.key||"").toLowerCase()}`;}
+  // 后台无感查新（15s去重）
+  async function probeOverviewHead(tab,reason="section-return"){
+    if(!tab||tab.closed||state.destroyed||tab.headProbeRunning||tab.loading||tab.loadingMore||!tab.data||!tabReady(tab)||historyServiceState(tab)||tab.quotaRetry||riotTab(tab)&&Date.now()<Number(tab.detailRetryNotBefore||0))return false;
+    const k=typeof overviewHeadProbeKey<"u"?overviewHeadProbeKey(tab):String(tab.playerRef||tab.key||""),m=state.overviewHeadProbeAt||=new Map(),now=Date.now();
+    if(now-Number(m.get(k)||0)<15_000)return false;
+    const ref=tab.data.player?.playerRef||tab.playerRef||"",reg=tab.data.player?.region||tab.region||"",base={serverId:tab.serverId||"",count:5,matchFilter:tab.matchFilter,freshHistory:true};
+    const body=ref?{...base,playerRef:ref,...(reg?{region:reg}:{})}:{...base,gameName:tab.riotId?.gameName||"",tagLine:tab.riotId?.tagLine||"",region:reg};
+    if(!ref&&!body.gameName)return false;
+    m.set(k,now);tab.headProbeRunning=true;
+    const token=tab.overviewRequestToken,filter=tab.matchFilter,before=tab.data.matches?.length||0;
+    if(typeof window<"u")window.reportFlowDiagnostic?.("overview_reload_reason",reason,{matches_before:before,matches_after:before});
     try{
-      const payload=await api('/api/gameplay/history-head',{method:'POST',body:JSON.stringify({playerRef:tab.data.player?.playerRef || tab.playerRef,serverId:tab.serverId || '',count:5,matchFilter:filter,freshHistory:true})},`head-probe:${tab.key}`,25000);
-      if(tab.closed || token!==tab.overviewRequestToken || filter!==tab.matchFilter)return;
-      const seen=new Set(tab.data.matches.map(m=>String(m.gameId))),additions=(payload.matches || []).filter(m=>!seen.has(String(m.gameId)));
-      if(additions.length){tab.data={...tab.data,matches:[...additions,...tab.data.matches]};renderFilteredMatchView(tab);}
+      const p=await api("/api/gameplay/history-head",{method:"POST",body:JSON.stringify(body)},`head-probe:${tab.key}`,25000);
+      if(tab.closed||state.destroyed||token!==tab.overviewRequestToken||filter!==tab.matchFilter||!tab.data)return false;
+      const old=tab.data.matches||[],seen=new Set(old.map(x=>String(x.gameId))),add=(p.matches||[]).filter(x=>!seen.has(String(x.gameId)));
+      if(add.length){
+        const c=overviewContainer(tab),sc=c?.closest?.(".player-overlay-scroll")||document.getElementById("app-scroll"),top=sc?Number(sc.scrollTop||0):null,nd={...tab.data,matches:[...add,...old]};
+        if(p.player)nd.player={...tab.data.player,...p.player};
+        for(const f of "ranks,masteries,historicalRanks,rankMilestones".split(","))if(p[f]?.length)nd[f]=p[f];
+        for(const f of "historyRequested,historyLoaded,recentRanked,ability,positions,rankedQueues,activityHours,recentPlayers,overall,championStats".split(","))if(p[f]!=null)nd[f]=p[f];
+        tab.data=nd;
+        if((filter||"all")==="all"){tab.overviewStreak=computeOverviewStreak(nd.matches,nd.pagination?.hasMore,nd.player?.playerRef);tab.latestAllGameId=String(p.latestAllGameId??nd.matches[0]?.gameId??"");}
+        if(c&&c._overviewViewTab===tab&&!tab.overviewSubpage&&c.querySelector(".match-list"))flushOverviewBatch(tab,["matches","career",...(p.player||p.ranks?.length||p.masteries?.length?["identity"]:[])],"head-probe");
+        else renderFilteredMatchView(tab);
+        if(sc&&top!==null)sc.scrollTop=top;
+      }
       tab.loadedAt=Date.now();
-      window.reportFlowDiagnostic?.('overview_reload_reason','head-probe',{matches_before:before,matches_after:tab.data.matches.length});
-    }catch(_){}finally{tab.headProbeRunning=false;}
+      if(typeof window<"u")window.reportFlowDiagnostic?.("overview_reload_reason","head-probe",{matches_before:before,matches_after:tab.data.matches.length});
+      return add.length>0;
+    }catch(e){if(e?.errorKind==="rate-limited")tab.detailRetryNotBefore=Date.now()+Math.max(15_000,Number(e.retryAfter||15)*1000);return false;}
+    finally{tab.headProbeRunning=false;}
   }
   async function refreshMatchFilterHead(tab, filter, view) {
     if(tab.closed || view.refreshing)return;
@@ -5565,11 +5581,12 @@
     return catalog?.champions?.find(p => Number(p.id || p.championId) === Number(id))?.nameZh || "";
   }
   function noteChampSelectLatency(stage, started) {
-    if (!started) return;
-    void fetch("/api/gameplay/champselect-latency", { method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ stage, durationMs: Math.max(0, Math.round(performance.now() - started)) }) }).catch(() => {});
+    const durationMs = started ? Math.round(performance.now() - started) : -1;
+    if (!Number.isFinite(durationMs) || durationMs < 0 || durationMs > 120000) return;
+    void fetch("/api/gameplay/champselect-latency", { method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ stage, durationMs }) }).catch(() => {});
   }
   function noteChampSelectReady(stage, currentTargetMatches) {
-    const version = Number(state.champSelectLite?.version || 0);
+    const version = Number(state.champSelectPickVersion || state.champSelectLite?.version || 0);
     if (!currentTargetMatches || state.live?.phase !== "ChampSelect" || !version || !state.champSelectRecommendationStarted) return;
     const recorded = state.champSelectReadyVersions ||= new Map();
     if (recorded.get(stage) === version) return;
@@ -5627,7 +5644,7 @@
     } catch (error) {if(generation === state.liveGameGeneration && error.name !== "RequestCancelled") failures.set(target.key, Date.now());}
     finally {if(flights.get(target.key) === generation) flights.delete(target.key);}
   }
-  // P3：选人阶段未锁定预选采用 0ms/350ms(名单预热)/550ms(绝活轻扫) 分级去抖，已锁定或命中缓存 0ms 直通。
+  // 未锁定预选 350ms/550ms 分级去抖
   function scheduleChampSelectLoads(data) {
     const self = (data?.players || []).find(p => p.isCurrent), cid = liveRecommendationChampionId(self) || Number(data?.resolvedChampionId || 0);
     const unlocked = data?.phase === "ChampSelect" && Boolean(self) && (self.championLocked === false || (self.championLocked !== true && !(Number(self.championId) > 0)));
@@ -5684,20 +5701,29 @@
     if (state.beacon.phase !== "ChampSelect" || state.live && state.live.phase !== "ChampSelect") return false;
     const expected = normalizeLiveGameId(state.liveExpectedGameId || state.live?.gameId);
     if (expected && Number(detail.gameId) !== expected) return false;
-    const started = performance.now() - Math.max(0, Date.now() - Number(detail.eventAtMs || Date.now())), previous = state.live;
+    const previous = state.live, ps = (previous?.players || []).find(p => p.isCurrent);
+    const prevId = Number(state.champSelectChampionId || ps?.championId || ps?.championPickIntent || previous?.currentChampionId || previous?.resolvedChampionId || 0);
+    // 从选定或切换当前英雄起计时
+    const setPick = (cid) => {
+      if (cid > 0 && cid !== prevId) { state.champSelectChampionId = cid; state.champSelectPickVersion = Number(detail.version || 0); state.champSelectReadyVersions?.clear?.(); return (state.champSelectRecommendationStarted = performance.now()); }
+      if (cid <= 0) state.champSelectChampionId = state.champSelectRecommendationStarted = state.champSelectPickVersion = 0;
+      return 0;
+    };
     state.champSelectLite = detail;
-    state.champSelectRecommendationStarted = started;
-    if (!previous) return true;
+    if (!previous) {
+      const c = detail.localPlayerCellId != null ? detail.cells.find(x => Number(x.cellId) === Number(detail.localPlayerCellId)) : null;
+      setPick(Number(c?.championId) || Math.max(0, Number(c?.pickIntent) || 0));
+      return true;
+    }
     state.live = mergeChampSelectFields(previous);
     if (state.liveProgressSnapshot) state.liveProgressSnapshot.live = state.live;
     resetRecommendationTabsOnChampionChange(previous, state.live);
-    const has_sched = typeof scheduleChampSelectLoads === "function";
-    const curSelf = (state.live?.players || []).find(p => p.isCurrent);
+    const has_sched = typeof scheduleChampSelectLoads === "function", curSelf = (state.live?.players || []).find(p => p.isCurrent);
+    const pickStarted = setPick(Number(curSelf?.championId || curSelf?.championPickIntent || state.live?.currentChampionId || state.live?.resolvedChampionId || 0));
     const unlocked_hover = has_sched && state.live?.phase === "ChampSelect" && Boolean(curSelf) && (curSelf.championLocked === false || (curSelf.championLocked !== true && !(Number(curSelf.championId) > 0)));
    if (unlocked_hover) scheduleChampSelectLoads(state.live);
     renderLive("sse");
-    noteChampSelectLatency("card_render", started);
-    noteChampSelectLatency("recommendation_loading", started);
+    if (pickStarted) { noteChampSelectLatency("card_render", pickStarted); noteChampSelectLatency("recommendation_loading", pickStarted); }
     void ensureFastClientRecommendation(state.live);
    if (has_sched) { if (!unlocked_hover) scheduleChampSelectLoads(state.live); }
    else { void ensureLiveRecommendations(state.live); void ensureProRunes(state.live); void ensureSpecialistRunes(state.live); void ensureLaneMatchupCandidates(state.live); }
@@ -5957,6 +5983,7 @@
         clearedRecommendations: state.liveRecommendations?.size || 0 }),
     }).catch(() => {});
     state.champSelectLite = null;
+    state.champSelectChampionId = state.champSelectRecommendationStarted = state.champSelectPickVersion = 0;
     state.liveRecommendationScopeGameId = 0;
     state.liveRecommendationRenderPhase = "";
     const recommendationTab = state.recommendationTab;
@@ -6057,6 +6084,7 @@
    state.proManualTabs?.clear?.();
    state.manualRuneChoices?.clear?.();
    state.specialistAutoSkipEmpty?.clear?.();
+   globalThis.deepLegendsLiveTactics?.onChampionChange?.(state);
   }
   const R116D_MATCHUP_PHASES = ["inprogress", "reconnect"];
   const R116D_ROSTER_SIDE_LIMIT = 5;
@@ -6120,7 +6148,6 @@
   function livePositionValue(value) {
     return ({ middle: "mid", bottom: "adc", utility: "support" })[String(value || "").toLowerCase()] || String(value || "").toLowerCase();
   }
-  // R338 P2：峡谷无系统分路时的自动回退（训练模式/自定义房间：手动覆盖 > 进局惩戒打野 > 已加载推荐分路 > 英雄主分路）。
   function effectiveSelfPosition(data, self = (data?.players || []).find((player) => player.isCurrent)) {
     const valid = (v) => { const p = livePositionValue(v); return ["top", "jungle", "mid", "adc", "support"].includes(p) ? p : ""; };
     const direct = valid(self?.position);
@@ -6636,6 +6663,7 @@
     const firstShellIndex = afterShell.findIndex((node, i) => node.html !== beforeShell[i]?.html);
     const shellNode = fullReasons.includes("other") ? String((afterShell[firstShellIndex] || beforeShell[afterShell.length])?.label || "root").slice(0, 120) : "";
     const stats = { imagesRecreated: 0, rowsReplaced: fullHolder.querySelectorAll('[data-live-player-row^="card:"]').length, fullReasons, shellNode };
+    const captured = typeof captureLiveScroll < "u" ? captureLiveScroll() : null;
     preserveLiveImages(nodes.liveContent, fullHolder, stats);
     recordLiveRenderRebuild(["full"], stats);
     nodes.liveContent._recommendationMarkup = markup;
@@ -6647,6 +6675,7 @@
     bindLiveContent();
     applyRenderedMetricStyles(nodes.liveContent);
     prepareImages(nodes.liveContent);
+    if (captured && typeof restoreLiveScroll < "u") restoreLiveScroll(captured);
   }
   function liveBodyChrome(body) {
     const clone = body.cloneNode(true);
@@ -6763,6 +6792,7 @@
       current._livePanelMarkup = next.innerHTML;
       let stats = { imagesRecreated: 0, rowsReplaced: 0 };
       if (key === "insight" && patchLiveRosterPanel(current, next, stats)) {
+      } else if (key === "tactics" && globalThis.deepLegendsLiveTactics?.patch_panel?.(current, next, preserveLiveImages, stats)) {
       } else if (key === "runes" && globalThis.deepLegendsSpecialistRunes?.patch_specialist_games_panel?.(current, next, preserveLiveImages, stampLiveRows, stats)) {
       } else {
         stampLiveRows(next);
@@ -7257,7 +7287,8 @@
         if (capabilities.hasRunes) {
           const runePanel = renderRuneRecommendations(data, true);
           const spellPair = selectedComplete ? recommendedRuneSpellIDs(data, selected) : [];
-          const spellToggle = selected?.sourceLabel !== "自配置" && spellPair.length ? `<label class="rune-spell-toggle"><input type="checkbox" data-apply-rune-spells ${state.applyRuneSpells !== false ? "checked" : ""}>同时应用召唤师技能${state.summonerKeys?.flashSlot != null ? `（闪现放在 ${escapeHTML(state.summonerKeys.keys[state.summonerKeys.flashSlot])}）` : ""}</label>` : "";
+          const fk = state.summonerKeys?.keys?.[typeof resolveFlashSlotForSettings < "u" ? resolveFlashSlotForSettings(spellPair, state.summonerKeys) : state.summonerKeys?.flashSlot];
+          const spellToggle = selected?.sourceLabel !== "自配置" && spellPair.length ? `<label class="rune-spell-toggle"><input type="checkbox" data-apply-rune-spells ${state.applyRuneSpells !== false ? "checked" : ""}>同时应用召唤师技能${fk ? `（闪现放在 ${escapeHTML(fk)}）` : ""}</label>` : "";
           content.runes = `${renderChampionRecommendationHeader(payload.hero, self, data)}${runePanel}<footer class="recommendation-action"><div><strong>${selected ? `已选择：${escapeHTML(runeConfigurationTitle(selected))}` : "请选择一套完整符文"}</strong><span>${selectedComplete ? "将更新 [DL] 符文页并设为当前页" : "这套数据尚不完整，暂时不能应用"}</span>${spellToggle}</div><button class="button button-primary apply-runes" type="button" data-apply-runes="selected" ${!selectedComplete || data.phase !== "ChampSelect" ? "disabled" : ""}>${data.phase === "ChampSelect" ? "应用所选符文" : "仅英雄选择阶段可应用"}</button></footer>`;
         }
 		const recommendationHeader = renderChampionRecommendationHeader(payload.hero, self, data);
@@ -7553,6 +7584,18 @@
     const sourceNote = activeSection?.note ? `<small class="rune-source-note">${escapeHTML(activeSection.note)}</small>` : "";
     return `<div class="rune-source-tabs"><div class="rune-source-tab-buttons" role="tablist" aria-label="符文数据来源">${sourceTabs}</div>${sourceNote}</div><div class="rune-source-stack">${activeSection ? renderRuneSourceSection(activeSection, championSelected) : ""}</div>`;
   }
+  // 闪现排序（fixed/pair）
+  function resolveFlashSlotForSettings(p,s=typeof state<"u"?state.summonerKeys:null){
+    if(!Array.isArray(p)||p.length!==2||p[0]!==4&&p[1]!==4||!s)return null;
+    if(String(s.mode||"fixed").trim().toLowerCase()==="pair"){const m=s.pairSlots,o=p[0]===4?p[1]:p[0],n=o===39?32:o,v=m?.[([14,12,7,21,1,3,6,11,32].includes(n)?String(n):"other")];return v===0||v===1?v:null;}
+    return s.flashSlot===0||s.flashSlot===1?s.flashSlot:null;
+  }
+  function reorderFlashSpellsForSettings(spells,s=typeof state<"u"?state.summonerKeys:null){
+    const p=Array.isArray(spells)?spells.map(Number):[];
+    if(p.length!==2||p.some(id=>!Number.isInteger(id)||id<=0||id>1e5)||p[0]===p[1]||p[0]!==4&&p[1]!==4)return p;
+    const slot=resolveFlashSlotForSettings(p,s);
+    return slot===0&&p[1]===4||slot===1&&p[0]===4?[p[1],p[0]]:p;
+  }
   function recommendedRuneSpellIDs(data, recommendation) {
     if (!recommendation) return [];
     let ids = [];
@@ -7563,11 +7606,12 @@
       ids = [recommendation.spell1Id, recommendation.spell2Id];
     }
     const pair = Array.isArray(ids) ? ids.map(Number) : [];
-    return pair.length === 2 && pair.every((id) => Number.isInteger(id) && id > 0 && id <= 100000) && pair[0] !== pair[1] ? pair : [];
+    return pair.length === 2 && pair.every((id) => Number.isInteger(id) && id > 0 && id <= 100000) && pair[0] !== pair[1] ? (typeof reorderFlashSpellsForSettings < "u" ? reorderFlashSpellsForSettings(pair) : pair) : [];
   }
   function renderRuneSpellPair(ids) {
-    const pair = Array.isArray(ids) ? ids.map(Number) : [];
-    if (pair.length !== 2 || pair.some((id) => !Number.isInteger(id) || id <= 0 || id > 100000) || pair[0] === pair[1]) return "";
+    const raw = Array.isArray(ids) ? ids.map(Number) : [];
+    if (raw.length !== 2 || raw.some((id) => !Number.isInteger(id) || id <= 0 || id > 100000) || raw[0] === raw[1]) return "";
+    const pair = typeof reorderFlashSpellsForSettings < "u" ? reorderFlashSpellsForSettings(raw) : raw;
     const items = pair.map((id) => {
       const spell = (state.summonerSpells?.spells || []).find((item) => Number(item.id) === id);
       return `<span class="rune-spell-item">${renderSummonerSpellIcon(id)}<small>${escapeHTML(spell?.name || `召唤师技能 ${id}`)}</small></span>`;
@@ -7693,9 +7737,10 @@
    return `<div class="specialist-player-tabs" role="tablist" aria-label="${source === "pro" ? "职业选手" : "绝活哥玩家"}">${tabs}${matchupSwitch}</div><div class="specialist-player-games" role="radiogroup" aria-label="${source === "pro" ? "职业比赛符文" : "绝活哥最近对局符文"}">${rows ? `${rows}${trailing_skeleton}` : emptyPanel}</div>`;
   }
   function renderRuneSpellIcons(config) {
-    const spellIDs = [config.spell1Id, config.spell2Id].map(Number);
-    return spellIDs.every(id => Number.isInteger(id) && id > 0 && id <= 100000) && spellIDs[0] !== spellIDs[1]
-      ? spellIDs.map(id => renderSummonerSpellIcon(id)).join("") : "";
+    const raw = [config.spell1Id, config.spell2Id].map(Number);
+    if (!raw.every(id => Number.isInteger(id) && id > 0 && id <= 100000) || raw[0] === raw[1]) return "";
+    const skip = config?.sourceLabel === "自配置" || typeof state < "u" && state?.runeSourceTab === "custom" && !config?.fromTactics && !config?.primaryStyleId;
+    return (!skip && typeof reorderFlashSpellsForSettings < "u" ? reorderFlashSpellsForSettings(raw) : raw).map(id => renderSummonerSpellIcon(id)).join("");
   }
   function renderProSkillOrder(build) {
     const order = build?.skillOrder;
@@ -7784,8 +7829,8 @@
     const id = Number(perk?.id || fallbackID);
     const name = perk?.name || `符文 ${id}`;
     const explanation = runeShardDescription(id) || plainText(perk?.longDesc || perk?.shortDesc || name);
-    const shardPath = dataDragonRuneShardPath(id);
-    const icon = shardPath ? remoteStaticIcon("ddragon", shardPath, name, "rune", false) : perk?.iconPath ? assetIcon(perk.iconPath, name, "rune", false) : iconFigure("perk", id, name, "rune", false);
+    const shardPath = dataDragonRuneShardPath(id), localIcon = perk?.iconPath && !String(perk.iconPath).startsWith("ddragon:") ? perk.iconPath : "";
+    const icon = localIcon ? assetIcon(localIcon, name, "rune", false, shardPath ? `ddragon:${shardPath}` : "") : shardPath ? remoteStaticIcon("ddragon", shardPath, name, "rune", false) : perk?.iconPath ? assetIcon(perk.iconPath, name, "rune", false) : iconFigure("perk", id, name, "rune", false);
     const tooltip = explanation && explanation !== name ? `${name}\n${explanation}` : name;
 	    return `<span class="rune-option-button${selected ? " is-selected" : ""}" role="img" tabindex="-1" aria-label="${escapeHTML(`${name}：${explanation}`)}" data-perk-id="${id}" data-tooltip="${escapeHTML(tooltip)}">${icon}</span>`;
   }
@@ -7979,7 +8024,7 @@
     return limited.every((value) => value === limited[0]) ? number(limited[0]) : limited.map((value) => number(value)).join(" / ");
   }
   function renderConfigOption(option, kind, statsRenderer = null) {
-    const ids = option.ids || [];
+    const ids = kind === "spell" && typeof reorderFlashSpellsForSettings < "u" ? reorderFlashSpellsForSettings(option.ids || []) : (option.ids || []);
     const icons = ids.map((id, index) => {
       const icon = kind === "spell" ? renderSummonerSpellIcon(id) : renderItemIcon(id);
       const item = `<span class="config-item">${icon}</span>`;
@@ -8114,6 +8159,7 @@
       renderLive("rune");
       return;
     }
+    const captured = typeof captureLiveScroll < "u" ? captureLiveScroll() : null;
     currentTabs.replaceWith(nextTabs);
     currentStack.replaceWith(nextStack);
     window.reportFlowDiagnostic?.("live_ui_switch", "rune-workspace", { source: state.runeSourceTab, partial: true });
@@ -8123,6 +8169,7 @@
     applyRenderedMetricStyles(panel);
     prepareImages(nextStack);
     rememberLiveRecommendationMarkup();
+    if (captured && typeof restoreLiveScroll < "u") restoreLiveScroll(captured);
     if (focusSelector) panel.querySelector(focusSelector)?.focus({ preventScroll: true });
   }
   function bindLiveNode(node, event, role, listener) {
@@ -8268,7 +8315,7 @@
       const payload = { championName: self.championName, source: recommendation.sourceLabel, championId: recommendation.championId || championId, primaryStyleId: recommendation.primaryStyleId, subStyleId: recommendation.subStyleId, selectedPerkIds: recommendation.selectedPerkIds || recommendation.perkIds || [] };
       if (spells.length) { payload.spell1Id = spells[0]; payload.spell2Id = spells[1]; }
       const result = await api("/api/gameplay/runes/apply", { method: "POST", body: JSON.stringify(payload) }, "apply-runes", 15000);
-      showToast(spells.length ? result?.spellApplied === true ? "符文和召唤师技能已应用" : "符文已应用，召唤师技能未能同步" : "符文已应用并设为当前页");
+      showToast(spells.length ? result?.spellApplied === true ? "符文和召唤师技能已应用" : (result?.spellNotice || result?.spellError || result?.notice || "符文已应用，召唤师技能未能同步") : "符文已应用并设为当前页");
       if(state.autoConfig?.championId===championId) {state.autoConfig.yielded ||= {};state.autoConfig.yielded.runes=true;}
       button.textContent = "再次应用";
     } catch (error) { showToast(error.message); button.textContent = "应用所选符文"; }
@@ -8494,7 +8541,6 @@
     const fallback = fallbackPath ? ` data-augment-fallback="/api/champion-asset?source=${encodeURIComponent(source)}&path=${encodeURIComponent(fallbackPath)}"` : "";
     return `<span class="game-icon${size ? ` is-${size}` : ""}"${fallback}${withTooltip ? ` data-tooltip="${escapeHTML(label)}" data-tooltip-size="compact"` : ""}><span aria-hidden="true">${escapeHTML(String(label || "?").slice(0, 1))}</span><img data-queued-src="/api/champion-asset?source=${encodeURIComponent(source)}&path=${encodeURIComponent(path)}${/\/augments\/icons\//i.test(path) ? "&art=2" : ""}" alt="${escapeHTML(label)}" loading="lazy" decoding="async" data-game-image></span>`;
   }
-  // Crop only the artwork vignette; keep the portrait box geometry identical to its placeholder.
   function iconFigure(kind, id, label, size = "", withTooltip = true) { return assetIcon(assetPath(kind, id), label || `${kind} ${id || ""}`, size, withTooltip, "", kind === "champion" ? "is-champion-art" : ""); }
   function maskedProfileIcon(size = "") { return `<span class="game-icon${size ? ` is-${size}` : ""}" data-tooltip="身份已遮罩" data-tooltip-size="compact"><span aria-hidden="true">◉</span></span>`; }
   function pendingCatalogIcon(label, size = "", withTooltip = true) { return `<span class="game-icon is-pending${size ? ` is-${size}` : ""}"${withTooltip ? ` data-tooltip="${escapeHTML(label)}" data-tooltip-size="compact"` : ""}><span aria-hidden="true"> </span></span>`; }
@@ -8955,7 +9001,6 @@
   window.addEventListener("deep-legends:riot-relay-recovered", () => { void handleRelayRecovered(); });
   window.addEventListener("deep-legends:season-progress", (event) => { void handleSeasonProgress(event.detail || {}); });
   window.addEventListener("deep-legends:overview-incremental", (event) => { void handleOverviewIncremental(event.detail || {}, true); });
-  // 收到后端赛后新对局就绪通知后，将全部脏页签立即提前至 0ms 触发刷新
   window.addEventListener("deep-legends:overview-match-ready", () => {
     if (state.destroyed) return;
     const current_active = activeTab();
@@ -9075,7 +9120,6 @@
     const was_in_game = Boolean(globalThis.document?.documentElement?.hasAttribute?.("data-in-game"));
     const in_game = active && normalizedPhase !== "ChampSelect";
     globalThis.document?.documentElement?.toggleAttribute?.("data-in-game", in_game);
-    // 离开对局态后若停留在总览页，按需恢复可见战绩标签的后台时间线补拉
     if (was_in_game && !in_game && state.section === "overview" && typeof activeTab === "function" && typeof overviewContainer === "function" && typeof hydrateVisibleMatchTags === "function") {
       const tab = activeTab(typeof overviewGroupForSection === "function" ? overviewGroupForSection() : "players");
       const container = tab && overviewContainer(tab);
@@ -9214,7 +9258,6 @@
     if (phase) {
       updateBeacon(phase);
       markOverviewAfterGame(phase, nextId || previousId, finishedQueueId);
-      // 阶段从结算切回 Lobby 且赛后脏标记已等待超 2s 时提前立即刷新一次
       if (phase === "Lobby" && ["WaitingForStats", "PreEndOfGame", "EndOfGame"].includes(previous_phase) && typeof scheduleDirtyOverview === "function") {
         const current_active = typeof activeTab === "function" ? activeTab() : null;
         const now = Date.now();
@@ -9242,7 +9285,11 @@
   window.addEventListener("deep-legends:post-game-reveal", () => {
     if (state.section === "live" && state.live?.gameId && !liveGamePhase(state.beacon.phase)) queueLiveEventRefresh("event");
   });
-  window.deepLegendsGameAutoConfig = {state,renderLive,iconFigure,escapeHTML,renderItemIcon,renderRuneSpellIcons,renderUnifiedRuneBoard,runeConfigurationTitle,nodes,selectedRuneRecommendation,recommendedRuneSpellIDs,bindLiveNode,renderRecommendationArea,rememberLiveRecommendationMarkup,api,showToast,assetIcon,championDisplayName,livePositionValue,effectiveSelfPosition,liveRecommendationTarget,liveRecommendationsFor,liveRecommendationTier,laneMatchupContext,ensurePerks,ensureItems,ensureSummonerSpells,liveAugmentRecommendationSource,rate};
+  // 同步并监听闪现键位设置
+  function ensureSummonerKeys(f=false){if(!state.destroyed&&(f||!state.summonerKeys&&!state.summonerKeysFlight))state.summonerKeysFlight=api("/api/settings/summoner-keys",{},"summoner-keys",6000).then(k=>{if(!state.destroyed&&k){state.summonerKeys=k;if(state.section==="live")renderLive("settings");}}).catch(()=>{}).finally(()=>{state.summonerKeysFlight=null;});}
+  const onSummonerKeysChanged=e=>{if(e?.detail){state.summonerKeys={...(state.summonerKeys||{}),...e.detail};if(state.section==="live")renderLive("settings");}else ensureSummonerKeys(true);};
+  window.addEventListener("deep-legends:summoner-keys-changed", onSummonerKeysChanged);
+  window.deepLegendsGameAutoConfig = {state,renderLive,iconFigure,escapeHTML,renderItemIcon,renderRuneSpellIcons,reorderFlashSpellsForSettings,renderUnifiedRuneBoard,runeConfigurationTitle,nodes,selectedRuneRecommendation,recommendedRuneSpellIDs,bindLiveNode,renderRecommendationArea,rememberLiveRecommendationMarkup,api,showToast,assetIcon,championDisplayName,livePositionValue,effectiveSelfPosition,liveRecommendationTarget,liveRecommendationsFor,liveRecommendationTier,laneMatchupContext,ensurePerks,ensureItems,ensureSummonerSpells,liveAugmentRecommendationSource,rate};
   window.addEventListener("deep-legends:gameflow", (event) => {
     handleGameplayPhase(String(event.detail?.phase || ""), "sse", Boolean(event.detail?.changed), event.detail?.gameId);
   });
@@ -9295,9 +9342,9 @@
     scheduleLiveRefresh(); scheduleBeaconPoll(0); if (state.section === "overview" && activeTab()) scheduleOverviewCurrentGame(activeTab()); } });
   window.addEventListener("blur", () => { clearTimeout(state.currentGameTimer); });
   window.addEventListener("focus", () => { if (state.section === "overview" && activeTab()) scheduleOverviewCurrentGame(activeTab()); });
-  // 窗口隐藏、对局进行中或非总览页直接早退，避免每秒全文档查询
+  // 窗口可见停总览时每秒更新，隐藏或离页早退
   const playerDurationTimer = setInterval(() => {
-    if (document.hidden || document.documentElement?.hasAttribute?.("data-in-game") || state.section !== "overview") return;
+    if (document.hidden || state.section !== "overview") return;
     for (const node of document.querySelectorAll("[data-player-game-start]")) {
       node.textContent = friendGameDuration(Number(node.dataset.playerGameStart));
     }
@@ -9446,6 +9493,7 @@
       tab._batchTimer = 0; tab._batchKinds?.clear();
     }
     clearInterval(playerDurationTimer);
+    if (typeof onSummonerKeysChanged < "u") window.removeEventListener("deep-legends:summoner-keys-changed", onSummonerKeysChanged);
    clearTimeout(state.champSelectDebounce?.timer350);
    clearTimeout(state.champSelectDebounce?.timer700);
    state.champSelectDebounce = null;
