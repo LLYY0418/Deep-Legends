@@ -28,7 +28,13 @@
   const autoEntry = {runes:{primaryStyleId:integer(1,100000),subStyleId:integer(1,100000),selectedPerkIds:{array:integer(0,100000),maxLength:9}},spells:{spell1Id:integer(1,100000),spell2Id:integer(1,100000)},items:{boots:{array:integer(1,1000000),maxLength:3},starter:{array:{id:integer(1,1000000),count:integer(1,99)},maxLength:6},core:{array:integer(1,1000000),maxLength:6},situational:{array:integer(1,1000000),maxLength:6}},updatedAt:"string"};
   const autoConfigSchema = {version:integer(1,Number.MAX_SAFE_INTEGER),enabled:"boolean",runes:"boolean",spells:"boolean",items:"boolean",champions:{map:{map:autoEntry,keyPattern:/^(?:ranked(?:-(?:top|jungle|middle|bottom|utility))?|normal|aram|hextech|urf|event)$/,maxKeys:11},keyPattern:/^[1-9][0-9]{0,3}$/,maxKeys:1000}};
   const mayhemAssistSchema = {enabled:"boolean",augmentCards:"boolean",recommendBadge:"boolean",styleFitHint:"boolean",champSelectRoster:"boolean",champSelectPanel:"boolean",liveStyles:"boolean",autoWriteItemSets:"boolean"};
-  const schema = {exportDirectory:"string",renderer:rendererSchema,native:{contentProtection:"boolean",closeBehavior:enumOf("exit","tray"),disableHardwareAcceleration:"boolean"},automatic:"boolean",autoDownload:"boolean",blockAutostart:"boolean",network:{mode:enumOf("auto","direct","manual"),url:"string"},watch:watchSchema,autoConfig:autoConfigSchema,summonerKeys:{flashSlot:{nullable:integer(0,1)}},mayhemAssist:mayhemAssistSchema};
+  const summoner_keys_schema = {
+    flashSlot: { nullable: integer(0, 1) },
+    mode: enumOf("fixed", "pair"),
+    pairSlots: { map: integer(0, 1), keyPattern: /^(?:1|3|6|7|11|12|14|21|32|other)$/, maxKeys: 16 },
+    pairInitialized: "boolean",
+  };
+  const schema = {exportDirectory:"string",renderer:rendererSchema,native:{contentProtection:"boolean",closeBehavior:enumOf("exit","tray"),disableHardwareAcceleration:"boolean"},automatic:"boolean",autoDownload:"boolean",blockAutostart:"boolean",network:{mode:enumOf("auto","direct","manual"),url:"string"},watch:watchSchema,autoConfig:autoConfigSchema,summonerKeys:summoner_keys_schema,mayhemAssist:mayhemAssistSchema};
   function sanitize(value, shape = schema) {
     if (shape.nullable) return value === null ? null : sanitize(value,shape.nullable);
     if (shape === "boolean" || shape === "string") {
@@ -117,8 +123,257 @@
       node.textContent=text; node.hidden=!text;
     };
     void api("/api/github/stars").then(value=>showStars(value.count)).catch(()=>showStars(null));
+    // 闪现按搭配固定 10 项（严格顺序，39 归入 32）
+    const flash_pair_items = [
+      { key: "14", spell_id: 14, label: "闪现 + 点燃" },
+      { key: "12", spell_id: 12, label: "闪现 + 传送" },
+      { key: "7", spell_id: 7, label: "闪现 + 治疗" },
+      { key: "21", spell_id: 21, label: "闪现 + 屏障" },
+      { key: "1", spell_id: 1, label: "闪现 + 净化" },
+      { key: "3", spell_id: 3, label: "闪现 + 虚弱" },
+      { key: "6", spell_id: 6, label: "闪现 + 幽灵疾步" },
+      { key: "11", spell_id: 11, label: "闪现 + 惩戒" },
+      { key: "32", spell_id: 32, label: "闪现 + 标记（雪球）" },
+      { key: "other", spell_id: 0, label: "闪现 + 其他技能" },
+    ];
+    const flash_pair_key_set = new Set(flash_pair_items.map(item => item.key));
+    const spell_icon_paths = new Map();
+    let spell_icons_requested = false;
     let flashKeys;
-    function renderFlashKeys(value){flashKeys=value;const host=get("setting-flash-keys");if(!host)return;host.replaceChildren();for(let i=0;i<2;i++){const b=document.createElement("button"),kbd=document.createElement("kbd");kbd.className="ac-kbd";kbd.textContent=value.keys[i]||"—";b.append(kbd,document.createTextNode(i?"右侧技能":"左侧技能"));b.type="button";b.disabled=!value.keys[i];b.className=value.flashSlot===i?"is-active":"";b.setAttribute("aria-pressed",String(value.flashSlot===i));b.onclick=async()=>{try{renderFlashKeys(await putAPI("/api/settings/summoner-keys",{flashSlot:flashKeys.flashSlot===i?null:i}));}catch(e){toast(e.message);}};host.append(b);}}
+    let pair_panel_open = false;
+
+    function normalize_pair_slots(raw) {
+      const out = {};
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
+      for (const [k, v] of Object.entries(raw)) {
+        if ((v === 0 || v === 1) && flash_pair_key_set.has(k)) out[k] = v;
+      }
+      if (!Object.hasOwn(out, "32") && (raw["39"] === 0 || raw["39"] === 1)) out["32"] = raw["39"];
+      return out;
+    }
+    function spell_icon_src(spell_id) {
+      const icon_path = spell_icon_paths.get(spell_id);
+      if (icon_path) {
+        if (icon_path.startsWith("ddragon:")) return `/api/champion-asset?source=ddragon&path=${encodeURIComponent(icon_path.slice(8))}`;
+        if (icon_path.startsWith("builtin:")) return `/api/champion-asset?source=builtin&path=${encodeURIComponent(icon_path.slice(8))}`;
+        return `/api/image?path=${encodeURIComponent(icon_path)}`;
+      }
+      return `/api/image?path=${encodeURIComponent(`/lol-game-data/assets/v1/summoner-spells/${spell_id}.png`)}`;
+    }
+    function ensure_spell_icons() {
+      if (spell_icons_requested) return;
+      spell_icons_requested = true;
+      void fetch("/api/gameplay/summoner-spells", { headers: { Accept: "application/json" } })
+        .then(r => (r?.ok ? r.json() : null))
+        .then(data => {
+          const list = Array.isArray(data?.spells) ? data.spells : [];
+          let updated = false;
+          for (const item of list) {
+            const id = Number(item?.id);
+            if (id > 0 && typeof item?.iconPath === "string" && item.iconPath) {
+              spell_icon_paths.set(id, item.iconPath);
+              updated = true;
+            }
+          }
+          if (updated && flashKeys && pair_panel_open) render_flash_pair_panel(flashKeys);
+        })
+        .catch(() => {});
+    }
+    function create_spell_icon_node(spell_id, key, alt) {
+      const wrap = document.createElement("span");
+      wrap.className = "ac-flash-icon";
+      wrap.dataset.spellId = String(key);
+      if (spell_id > 0) {
+        const img = document.createElement("img");
+        img.src = spell_icon_src(spell_id);
+        img.alt = alt;
+        img.width = 28;
+        img.height = 28;
+        img.loading = "lazy";
+        img.decoding = "async";
+        img.addEventListener("error", () => { img.src = "/image-unavailable.svg"; }, { once: true });
+        wrap.append(img);
+      } else {
+        // 「其他技能」使用统一矢量占位图标，继承主题颜色变量
+        wrap.setAttribute("aria-hidden", "true");
+        wrap.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="6" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="18" cy="12" r="1.6"/></svg>';
+      }
+      return wrap;
+    }
+    function ensure_pair_panel(host) {
+      let panel = get("setting-flash-pairs");
+      if (panel) return panel;
+      const card = host.closest(".ac-setting-flash");
+      if (!card || !card.parentElement) return null;
+      panel = document.createElement("div");
+      panel.id = "setting-flash-pairs";
+      panel.className = "ac-flash-pairs";
+      panel.hidden = true;
+      card.insertAdjacentElement("afterend", panel);
+      return panel;
+    }
+    async function save_flash_keys(payload) {
+      const saved = await putAPI("/api/settings/summoner-keys", payload);
+      renderFlashKeys(saved);
+      window.dispatchEvent(new CustomEvent("deep-legends:summoner-keys-changed", { detail: saved }));
+      return saved;
+    }
+    function render_flash_pair_panel(value) {
+      const host = get("setting-flash-keys");
+      if (!host) return;
+      const panel = ensure_pair_panel(host);
+      if (!panel) return;
+      const is_pair = value?.mode === "pair";
+      const show = is_pair && pair_panel_open;
+      panel.hidden = !show;
+      if (!show) return;
+      ensure_spell_icons();
+      const keys = Array.isArray(value?.keys) ? value.keys : ["", ""];
+      const pair_slots = normalize_pair_slots(value?.pairSlots);
+      panel.replaceChildren();
+      for (const item of flash_pair_items) {
+        const chosen = Object.hasOwn(pair_slots, item.key) ? pair_slots[item.key] : null;
+        const row = document.createElement("div");
+        row.className = "ac-flash-pair-row";
+        row.dataset.pairKey = item.key;
+
+        const icons = document.createElement("div");
+        icons.className = "ac-flash-pair-icons";
+        const flash_icon = create_spell_icon_node(4, "4", "闪现");
+        const partner_icon = create_spell_icon_node(item.spell_id, item.key, item.label);
+        // 图标左右顺序严格跟随当前行选择：闪现在槽位 0 排左，在槽位 1 排右
+        if (chosen === 1) icons.append(partner_icon, flash_icon);
+        else icons.append(flash_icon, partner_icon);
+
+        const meta = document.createElement("div");
+        meta.className = "ac-flash-pair-meta";
+        const name = document.createElement("span");
+        name.className = "ac-flash-pair-name";
+        name.textContent = item.label;
+        meta.append(name);
+        if (chosen === null) {
+          const tag = document.createElement("span");
+          tag.className = "ac-flash-default-tag";
+          tag.textContent = "按推荐";
+          meta.append(tag);
+        }
+
+        const seg = document.createElement("div");
+        seg.className = "ac-flash-seg ac-flash-pair-seg";
+        seg.setAttribute("role", "group");
+        seg.setAttribute("aria-label", item.label);
+        for (let slot = 0; slot < 2; slot++) {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.dataset.pairSlot = String(slot);
+          btn.textContent = keys[slot] || "—";
+          btn.disabled = !keys[slot];
+          const active = chosen === slot;
+          btn.className = active ? "is-active" : "";
+          btn.setAttribute("aria-pressed", String(active));
+          btn.onclick = async () => {
+            try {
+              const next_pairs = normalize_pair_slots(flashKeys?.pairSlots);
+              if (next_pairs[item.key] === slot) delete next_pairs[item.key];
+              else next_pairs[item.key] = slot;
+              await save_flash_keys({
+                flashSlot: flashKeys?.flashSlot ?? null,
+                mode: "pair",
+                pairSlots: next_pairs,
+                pairInitialized: true,
+              });
+            } catch (e) {
+              toast(e.message);
+            }
+          };
+          seg.append(btn);
+        }
+        row.append(icons, meta, seg);
+        panel.append(row);
+      }
+    }
+    function renderFlashKeys(value) {
+      const first_load = flashKeys === undefined;
+      flashKeys = value;
+      const is_pair = value?.mode === "pair";
+      if (first_load) pair_panel_open = is_pair;
+      else if (!is_pair) pair_panel_open = false;
+
+      const host = get("setting-flash-keys");
+      if (!host) return;
+      const keys = Array.isArray(value?.keys) ? value.keys : ["", ""];
+      host.replaceChildren();
+      for (let i = 0; i < 2; i++) {
+        const b = document.createElement("button"), kbd = document.createElement("kbd");
+        kbd.className = "ac-kbd";
+        kbd.textContent = keys[i] || "—";
+        b.append(kbd, document.createTextNode(i ? "右侧技能" : "左侧技能"));
+        b.type = "button";
+        b.disabled = !keys[i];
+        const active = !is_pair && value?.flashSlot === i;
+        b.className = active ? "is-active" : "";
+        b.setAttribute("aria-pressed", String(active));
+        b.onclick = async () => {
+          try {
+            const was_pair = flashKeys?.mode === "pair";
+            pair_panel_open = false;
+            const next_slot = was_pair ? i : (flashKeys?.flashSlot === i ? null : i);
+            const has_pair_meta = flashKeys?.mode !== undefined || flashKeys?.pairSlots !== undefined || flashKeys?.pairInitialized !== undefined;
+            const payload = has_pair_meta
+              ? {
+                  flashSlot: next_slot,
+                  mode: "fixed",
+                  pairSlots: normalize_pair_slots(flashKeys?.pairSlots),
+                  ...(flashKeys?.pairInitialized ? { pairInitialized: true } : {}),
+                }
+              : { flashSlot: next_slot };
+            await save_flash_keys(payload);
+          } catch (e) {
+            toast(e.message);
+          }
+        };
+        host.append(b);
+      }
+      const pair_btn = document.createElement("button");
+      pair_btn.type = "button";
+      pair_btn.dataset.flashMode = "pair";
+      pair_btn.className = is_pair ? "is-active" : "";
+      pair_btn.setAttribute("aria-pressed", String(is_pair));
+      pair_btn.setAttribute("aria-expanded", String(is_pair && pair_panel_open));
+      const caret = document.createElement("span");
+      caret.className = "ac-flash-caret";
+      caret.setAttribute("aria-hidden", "true");
+      caret.textContent = "⌄";
+      pair_btn.append(document.createTextNode("按搭配"), caret);
+      pair_btn.onclick = async () => {
+        if (flashKeys?.mode === "pair") {
+          // 已在按搭配模式时，再次点击只折叠/展开面板，不取消选择
+          pair_panel_open = !pair_panel_open;
+          pair_btn.setAttribute("aria-expanded", String(pair_panel_open));
+          render_flash_pair_panel(flashKeys);
+          return;
+        }
+        try {
+          const existing = normalize_pair_slots(flashKeys?.pairSlots);
+          const first_init = !flashKeys?.pairInitialized && Object.keys(existing).length === 0;
+          const inherited_slot = flashKeys?.flashSlot === 0 || flashKeys?.flashSlot === 1 ? flashKeys.flashSlot : null;
+          const next_pairs = first_init && inherited_slot !== null
+            ? Object.fromEntries(flash_pair_items.map(item => [item.key, inherited_slot]))
+            : existing;
+          pair_panel_open = true;
+          await save_flash_keys({
+            flashSlot: flashKeys?.flashSlot ?? null,
+            mode: "pair",
+            pairSlots: next_pairs,
+            pairInitialized: true,
+          });
+        } catch (e) {
+          toast(e.message);
+        }
+      };
+      host.append(pair_btn);
+      render_flash_pair_panel(value);
+    }
     const refreshFlashKeys=()=>void api("/api/settings/summoner-keys").then(renderFlashKeys).catch(()=>{});
     refreshFlashKeys();window.addEventListener("deep-legends:section",e=>{if(e.detail?.name==="settings")refreshFlashKeys();});
     const nativeKeys={"setting-content-protection":"contentProtection","setting-close-behavior":"closeBehavior","setting-disable-hardware":"disableHardwareAcceleration"};
@@ -277,12 +532,18 @@
         if(value!==null)renderer[key]=key==="live-tags"?JSON.parse(value):value;
       }
       const [native,update,autostart,network,watch,autoConfig,summonerKeys]=await Promise.all([window.desktopPreferences?.get()||{},api("/api/update/settings"),api("/api/client-autostart"),api("/api/champions/network"),api("/api/watch/rules"),api("/api/auto-config/settings"),api("/api/settings/summoner-keys")]);
-      return sanitize({...(window.desktopShare?.getSaveDirectory ? {exportDirectory:(await window.desktopShare.getSaveDirectory()).directory||""}:{}),renderer,native,automatic:update.automatic!==false,autoDownload:update.autoDownload!==false,blockAutostart:autostart.block!==false,network:{mode:network.mode,url:exportProxyURL(network.url||"")},watch,autoConfig,summonerKeys:{flashSlot:summonerKeys.flashSlot},...(window.deepLegendsMayhemAssist?.persisted ? {mayhemAssist:window.deepLegendsMayhemAssist.get()} : {})});
+      const backup_summoner_keys = {
+        flashSlot: summonerKeys.flashSlot ?? null,
+        ...(summonerKeys.mode !== undefined ? { mode: summonerKeys.mode } : {}),
+        ...(summonerKeys.pairSlots !== undefined ? { pairSlots: normalize_pair_slots(summonerKeys.pairSlots) } : {}),
+        ...(typeof summonerKeys.pairInitialized === "boolean" ? { pairInitialized: summonerKeys.pairInitialized } : {}),
+      };
+      return sanitize({...(window.desktopShare?.getSaveDirectory ? {exportDirectory:(await window.desktopShare.getSaveDirectory()).directory||""}:{}),renderer,native,automatic:update.automatic!==false,autoDownload:update.autoDownload!==false,blockAutostart:autostart.block!==false,network:{mode:network.mode,url:exportProxyURL(network.url||"")},watch,autoConfig,summonerKeys:backup_summoner_keys,...(window.deepLegendsMayhemAssist?.persisted ? {mayhemAssist:window.deepLegendsMayhemAssist.get()} : {})});
     }
     async function applyBackupValues(data, notify=true){
       let count=0;
       if(data.autoConfig){const current=await api("/api/auto-config/settings");await putAPI("/api/auto-config/settings",{...data.autoConfig,version:current.version});count++;}
-      if(data.summonerKeys){await putAPI("/api/settings/summoner-keys",data.summonerKeys);count++;}
+      if(data.summonerKeys){await save_flash_keys(data.summonerKeys);count++;}
       if(data.mayhemAssist){await saveMayhemAssist(data.mayhemAssist);count++;}
 
       if(data.watch){
