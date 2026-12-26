@@ -86,6 +86,7 @@ type gameplayOverviewRequest struct {
 	Force        bool   `json:"force,omitempty"`
 	RetryDetails bool   `json:"retryDetails,omitempty"`
 	FreshHistory *bool  `json:"freshHistory,omitempty"`
+	CheckLatest  bool   `json:"checkLatest,omitempty"`
 	ExpectGameID string `json:"expectGameId,omitempty"`
 	// MatchFilter is normalized server-side and mapped to the documented SGP
 	// tag contract. Raw upstream query parameters are never accepted.
@@ -232,6 +233,9 @@ type participantCompletenessSummary struct {
 
 type gameplayOverview struct {
 	MatchesDelta        bool                     `json:"matchesDelta,omitempty"`
+	Unchanged           bool                     `json:"unchanged,omitempty"`
+	CheckedLatest       bool                     `json:"checkedLatest,omitempty"`
+	NewMatchesCount     int                      `json:"newMatchesCount,omitempty"`
 	SeasonStart         time.Time                `json:"seasonStart"`
 	HistoryGeneration   uint64                   `json:"historyGeneration,omitempty"`
 	HistoryRequested    int                      `json:"historyRequested,omitempty"`
@@ -838,10 +842,23 @@ func (a *app) handleGameplayOverview(w http.ResponseWriter, r *http.Request) {
 		request.MatchFilter = r.URL.Query().Get("matchFilter")
 		request.ExpectGameID = r.URL.Query().Get("expectGameId")
 		request.Force = r.URL.Query().Get("force") == "1" || strings.EqualFold(r.URL.Query().Get("force"), "true")
+		if raw := r.URL.Query().Get("checkLatest"); raw == "1" || strings.EqualFold(raw, "true") {
+			request.CheckLatest = true
+		} else if raw := r.URL.Query().Get("quickCheck"); raw == "1" || strings.EqualFold(raw, "true") {
+			request.CheckLatest = true
+		}
 	}
 	if value := r.URL.Query().Get("freshHistory"); value != "" {
 		fresh := value == "1" || strings.EqualFold(value, "true")
 		request.FreshHistory = &fresh
+	} else if value := r.URL.Query().Get("fresh"); value != "" && request.FreshHistory == nil {
+		fresh := value == "1" || strings.EqualFold(value, "true")
+		request.FreshHistory = &fresh
+	}
+	if value := r.URL.Query().Get("checkLatest"); value == "1" || strings.EqualFold(value, "true") {
+		request.CheckLatest = true
+	} else if value := r.URL.Query().Get("quickCheck"); value == "1" || strings.EqualFold(value, "true") {
+		request.CheckLatest = true
 	}
 	if request.StartTime > 0 && request.EndTime >= request.StartTime {
 		r = r.WithContext(context.WithValue(r.Context(), riotHistoryTimeRangeKey{}, riotHistoryTimeRange{request.StartTime, request.EndTime}))
@@ -979,7 +996,14 @@ func (a *app) handleGameplayOverview(w http.ResponseWriter, r *http.Request) {
 				}))
 			}
 		}
-		response, err := a.loadRiotOverviewDeduplicated(r.Context(), reference, request.BegIndex, request.Count, request.Force, request.MatchFilter)
+		var response gameplayOverview
+		var err error
+		if overviewHeadProbe(r.Context()) || (request.CheckLatest && request.BegIndex == 0) {
+			response, err = a.loadRiotOverviewCheckLatest(r.Context(), reference, request.Count, request.MatchFilter, overviewHeadProbe(r.Context()))
+		} else {
+			effectiveForce := request.Force || (request.FreshHistory != nil && *request.FreshHistory)
+			response, err = a.loadRiotOverviewDeduplicated(r.Context(), reference, request.BegIndex, request.Count, effectiveForce, request.MatchFilter)
+		}
 		phases.mu.Lock()
 		phases.last = time.Now()
 		phases.mu.Unlock()
@@ -1086,7 +1110,16 @@ func (a *app) handleGameplayOverview(w http.ResponseWriter, r *http.Request) {
 			r = r.WithContext(context.WithValue(r.Context(), localOverviewCardsProgressKey{}, func(partial gameplayOverview) { emit("cards", partial) }))
 		}
 	}
-	response := a.loadGameplayOverviewDeduplicated(r.Context(), client, current, reference, request.BegIndex, request.Count, request.MatchFilter, request.Force)
+	var response gameplayOverview
+	switch {
+	case overviewHeadProbe(r.Context()):
+		response = a.loadGameplayOverviewHeadProbe(r.Context(), client, current, reference, request.MatchFilter)
+	case request.CheckLatest && request.BegIndex == 0:
+		response = a.loadGameplayOverviewCheckLatest(r.Context(), client, current, reference, request.Count, request.MatchFilter)
+	default:
+		effectiveForce := request.Force || (request.FreshHistory != nil && *request.FreshHistory)
+		response = a.loadGameplayOverviewDeduplicated(r.Context(), client, current, reference, request.BegIndex, request.Count, request.MatchFilter, effectiveForce)
+	}
 	a.verifyExpectedOverviewGame(r.Context(), client, reference, request, &response)
 	if stream {
 		emit("complete", response)
@@ -1094,6 +1127,429 @@ func (a *app) handleGameplayOverview(w http.ResponseWriter, r *http.Request) {
 		respondJSON(w, overviewWireFrame(response, "complete", progressSeen))
 	}
 	phases.mark("serialize")
+}
+
+// mergeSGPProbeMatchesIntoRecentRanked 将 SGP 轻量查新发现的新排位对局合并进近期排位样本缓存，避免重拉 20 场队列页。
+func (a *app) mergeSGPProbeMatchesIntoRecentRanked(serverID, playerRef string, matches []gameplayMatch) {
+	if a == nil || serverID == "" || playerRef == "" || len(matches) == 0 {
+		return
+	}
+	now := time.Now()
+	serverUpper := strings.ToUpper(strings.TrimSpace(serverID))
+	for _, queueID := range []int64{420, 440} {
+		var additions []gameplayMatch
+		for _, match := range matches {
+			if match.QueueID == queueID && match.GameID > 0 {
+				additions = append(additions, match)
+			}
+		}
+		if len(additions) == 0 {
+			continue
+		}
+		cacheKey := serverUpper + "|" + strings.TrimSpace(playerRef) + "|" + strconv.FormatInt(queueID, 10)
+		existing, ok := a.recentRankedSample(cacheKey, now)
+		if !ok {
+			continue
+		}
+		seen := make(map[int64]bool, len(additions)+len(existing))
+		merged := make([]gameplayMatch, 0, defaultMatchCount)
+		for _, m := range additions {
+			if !seen[m.GameID] && len(merged) < defaultMatchCount {
+				seen[m.GameID] = true
+				merged = append(merged, m)
+			}
+		}
+		for _, m := range existing {
+			if !seen[m.GameID] && len(merged) < defaultMatchCount {
+				seen[m.GameID] = true
+				merged = append(merged, m)
+			}
+		}
+		a.cacheRecentRankedSample(cacheKey, recentRankedSampleCacheEntry{at: now, matches: merged})
+	}
+}
+
+func (a *app) resolveSGPProbeTags(serverID, matchFilter string) ([]string, bool) {
+	filter := normalizeGameplayMatchFilter(matchFilter)
+	if filter == "all" {
+		return nil, true
+	}
+	spec := matchHistoryFilterFor(filter)
+	if !spec.available() {
+		return nil, false
+	}
+	if a.queueFilterCapability(serverID, spec.Key) == queueFilterCapabilityUnsupported {
+		return nil, false
+	}
+	return spec.Tags, true
+}
+
+// loadGameplayOverviewHeadProbe 为 POST /api/gameplay/history-head 提供轻量查新：
+// 国服走 SGP 仅拉最新 5 局并原地合并回已有缓存页，避免写入残缺快照到 overviewQueries。
+func (a *app) loadGameplayOverviewHeadProbe(ctx context.Context, client *LCUClient, current Summoner, reference gameplayReference, matchFilter string) gameplayOverview {
+	reference = normalizeGameplayReference(reference)
+	if reference.Region == "" && reference.ServerID == "" {
+		reference.Region = clientRiotPlatform(client)
+		reference.ServerID = clientTencentServerID(client)
+	}
+	playerRef := reference.PlayerRef
+	isCurrent := (playerRef == "" || gameplayReferenceContains(reference, current.PUUID)) && !isRemoteTencentServer(client, reference.ServerID)
+	if isCurrent {
+		playerRef = current.PUUID
+		reference = mergeGameplayReferences(reference, gameplayReferenceFromSummoner(current))
+	}
+	filter := normalizeGameplayMatchFilter(matchFilter)
+	if a.sgp != nil && reference.ServerID != "" && isTencentClient(client) && validPlayerReference(playerRef) && !a.sgp.historyCircuitCooling(reference.ServerID, "SUMMARY", false) {
+		if tags, ok := a.resolveSGPProbeTags(reference.ServerID, filter); ok {
+			probe, err := a.sgp.probeLatestHistoryOn(ctx, client, reference.ServerID, playerRef, 5, tags)
+			if err == nil && (len(tags) == 0 || matchHistoryFilterFor(filter).acceptsAll(probe.Games)) {
+				names := bundledChampionNames()
+				queueLabels := loadQueueLabelsContext(ctx, client)
+				matches := make([]gameplayMatch, 0, len(probe.Games))
+				for _, info := range probe.Games {
+					if info == nil || len(info.Participants) == 0 {
+						continue
+					}
+					a.checkArenaGroupTruth(client, reference.ServerID, info)
+					match := convertRiotMatchInfo(info, playerRef, names, queueLabels, "", reference.ServerID)
+					a.recordMatchScores("sgp", match, ctx)
+					if !isCustomGameplayMatch(match) {
+						matches = append(matches, match)
+					}
+				}
+				if !probe.Unchanged {
+					a.mergeSGPProbeMatchesIntoRecentRanked(reference.ServerID, playerRef, matches)
+					a.invalidateOverviewPlayer(playerRef)
+				}
+				pagination := gameplayPagination{
+					BegIndex:       0,
+					Count:          probe.Consumed,
+					HasMore:        probe.More,
+					Filter:         filter,
+					ServerFiltered: len(tags) > 0,
+				}
+				capabilities := []EndpointCapability{
+					{Name: "match-history", Path: "sgp: /match-history-query/v1/products/lol/player/{player}/SUMMARY", State: capabilityAvailable, Count: len(matches)},
+					{Name: "match-details", Path: "sgp: 同一请求返回全部参与者", State: capabilityAvailable, Count: len(matches)},
+				}
+				response := gameplayOverview{
+					Matches:         matches,
+					Capabilities:    capabilities,
+					Pagination:      pagination,
+					CheckedLatest:   true,
+					Unchanged:       probe.Unchanged,
+					NewMatchesCount: probe.NewMatchesCount,
+				}
+				a.publicizeOverviewReferences(&response)
+				return response
+			}
+		}
+	}
+	matches, capabilities, pagination := a.loadDetailedMatches(ctx, client, reference, playerRef, isCurrent, 0, 5, filter, bundledChampionNames(), loadQueueLabelsContext(ctx, client))
+	response := gameplayOverview{Matches: matches, Capabilities: capabilities, Pagination: pagination, CheckedLatest: true}
+	a.publicizeOverviewReferences(&response)
+	return response
+}
+
+// loadGameplayOverviewCheckLatest 为国服 checkLatest=1 提供后台轻量查新：
+// 先用 SGP 拉最新少量对局并原地合并回既有 20 场缓存页，再零额外大页开销返回完整 overview。
+func (a *app) loadGameplayOverviewCheckLatest(ctx context.Context, client *LCUClient, current Summoner, reference gameplayReference, count int, matchFilter string) gameplayOverview {
+	reference = normalizeGameplayReference(reference)
+	if reference.Region == "" && reference.ServerID == "" {
+		reference.Region = clientRiotPlatform(client)
+		reference.ServerID = clientTencentServerID(client)
+	}
+	playerRef := reference.PlayerRef
+	isCurrent := (playerRef == "" || gameplayReferenceContains(reference, current.PUUID)) && !isRemoteTencentServer(client, reference.ServerID)
+	if isCurrent {
+		playerRef = current.PUUID
+		reference = mergeGameplayReferences(reference, gameplayReferenceFromSummoner(current))
+	}
+	filter := normalizeGameplayMatchFilter(matchFilter)
+	probeCount := min(5, max(1, count))
+	if a.sgp != nil && reference.ServerID != "" && isTencentClient(client) && validPlayerReference(playerRef) && !a.sgp.historyCircuitCooling(reference.ServerID, "SUMMARY", false) {
+		if tags, ok := a.resolveSGPProbeTags(reference.ServerID, filter); ok {
+			probe, err := a.sgp.probeLatestHistoryOn(ctx, client, reference.ServerID, playerRef, probeCount, tags)
+			if err == nil && (len(tags) == 0 || matchHistoryFilterFor(filter).acceptsAll(probe.Games)) {
+				if !probe.Unchanged {
+					names := bundledChampionNames()
+					queueLabels := loadQueueLabelsContext(ctx, client)
+					newCount := probe.NewMatchesCount
+					if newCount > len(probe.Games) {
+						newCount = len(probe.Games)
+					}
+					probeMatches := make([]gameplayMatch, 0, newCount)
+					for _, info := range probe.Games[:newCount] {
+						if info == nil || len(info.Participants) == 0 {
+							continue
+						}
+						match := convertRiotMatchInfo(info, playerRef, names, queueLabels, "", reference.ServerID)
+						if !isCustomGameplayMatch(match) {
+							probeMatches = append(probeMatches, match)
+						}
+					}
+					a.mergeSGPProbeMatchesIntoRecentRanked(reference.ServerID, playerRef, probeMatches)
+					a.invalidateOverviewPlayer(playerRef)
+				} else if probe.HadCachedPage && a.overviewQueries != nil {
+					key := overviewQuerySnapshotKey(client, reference, playerRef, isCurrent, 0, count, filter)
+					a.overviewQueries.mu.Lock()
+					cached, hit := a.overviewQueries.getLocked(key, time.Now())
+					a.overviewQueries.mu.Unlock()
+					if hit {
+						response := cached.response
+						response.Matches = cloneClientHistoryMatches(response.Matches)
+						response.CheckedLatest = true
+						response.Unchanged = true
+						response.NewMatchesCount = 0
+						if isCurrent {
+							a.annotateLP(response.Matches, current.PUUID, "cache", true)
+						}
+						return response
+					}
+				}
+				// 已在 probeLatestHistoryOn 中原地合并并刷新 SGP 缓存页，这里显式走缓存路径避免重拉整页。
+				cachedCtx := context.WithValue(ctx, overviewFreshHistoryKey{}, false)
+				response := a.loadGameplayOverview(cachedCtx, client, current, reference, 0, count, filter, false)
+				if a.overviewQueries != nil && overviewHeaderCacheable(response) && ctx.Err() == nil {
+					key := overviewQuerySnapshotKey(client, reference, playerRef, isCurrent, 0, count, filter)
+					stored := response
+					stored.Matches = cloneClientHistoryMatches(response.Matches)
+					a.overviewQueries.mu.Lock()
+					a.overviewQueries.putLocked(key, overviewQueryCacheEntry{at: time.Now(), response: stored})
+					a.overviewQueries.mu.Unlock()
+				}
+				response.CheckedLatest = true
+				response.Unchanged = probe.Unchanged
+				response.NewMatchesCount = probe.NewMatchesCount
+				return response
+			}
+		}
+	}
+	freshCtx := context.WithValue(ctx, overviewFreshHistoryKey{}, true)
+	response := a.loadGameplayOverview(freshCtx, client, current, reference, 0, count, filter, false)
+	response.CheckedLatest = true
+	return response
+}
+
+func parseRiotMatchGameID(matchID string) int64 {
+	_, tail, ok := strings.Cut(strings.TrimSpace(matchID), "_")
+	if !ok {
+		return 0
+	}
+	id, err := strconv.ParseInt(tail, 10, 64)
+	if err != nil || id <= 0 {
+		return 0
+	}
+	return id
+}
+
+// loadRiotOverviewCheckLatest 为外服（Riot）提供轻量查新：
+// 穿透 1 分钟快照与 matchIDs 缓存，在遵守 Riot 限流护栏前提下仅拉取新增对局详情，无新增时 0 次详情网络请求。
+func (a *app) loadRiotOverviewCheckLatest(ctx context.Context, reference gameplayReference, count int, matchFilter string, headProbe bool) (gameplayOverview, error) {
+	if a.riot == nil {
+		return gameplayOverview{}, errors.New("Riot 查询通道未初始化")
+	}
+	if batch, _ := ctx.Value(matchScoreBatchKey{}).(*matchScoreBatch); batch == nil {
+		var own *matchScoreBatch
+		ctx, own = newMatchScoreBatch(ctx)
+		defer a.finishMatchScoreBatch(own)
+	}
+	filter := normalizeGameplayMatchFilter(matchFilter)
+	bounded, cancel := context.WithTimeout(ctx, 24500*time.Millisecond)
+	defer cancel()
+	ctx = bounded
+	provider := a.riot.forPlatform(reference.Region)
+	if !isRiotBackground(ctx) {
+		done := beginRiotForeground(provider)
+		defer done()
+	}
+	ctx = withRiotPlatform(ctx, provider.region())
+	ctx = withRiotSingleWaitLimit(ctx, 5*time.Second)
+
+	puuid := strings.TrimSpace(reference.PlayerRef)
+	if reference.OPGGIdentity {
+		puuid = ""
+		reference.PlayerRef, reference.AlternatePlayerRef = "", ""
+		reference.OPGGIdentity = false
+	}
+	gameName := strings.TrimSpace(reference.GameName)
+	tagLine := strings.TrimSpace(reference.TagLine)
+	resolvedScope := reference.RiotCredentialScope
+	if puuid == "" {
+		lookupCtx := riotPinnedIdentityContext(ctx)
+		resolvedScope = riotCredentialScope(lookupCtx)
+		account, err := provider.accountByRiotID(lookupCtx, gameName, tagLine)
+		if err != nil {
+			return gameplayOverview{}, err
+		}
+		puuid = account.PUUID
+		resolvedScope = account.scope
+		gameName = account.GameName
+		tagLine = account.TagLine
+	}
+	ctx = context.WithValue(ctx, riotLookupIdentityKey{}, riotLookupIdentity{gameName, tagLine, puuid, resolvedScope})
+	resolvedRef := mergeGameplayReferences(gameplayReference{
+		PlayerRef: puuid, GameName: gameName, TagLine: tagLine, Region: provider.region(), RiotCredentialScope: resolvedScope,
+	}, reference)
+
+	// 查找同玩家已有的 overviewQueries 快照，用于边界比对与增量合并。
+	var cachedSnap gameplayOverview
+	hasCachedSnap := false
+	cachedKey := ""
+	if a.overviewQueries != nil {
+		now := time.Now()
+		keysToCheck := []string{riotOverviewRequestKey(ctx, resolvedRef, 0, count, filter)}
+		if origKey := riotOverviewRequestKey(ctx, reference, 0, count, filter); origKey != keysToCheck[0] {
+			keysToCheck = append(keysToCheck, origKey)
+		}
+		a.overviewQueries.mu.Lock()
+		for _, candidateKey := range keysToCheck {
+			if entry, ok := a.overviewQueries.getLocked(candidateKey, now); ok {
+				cachedSnap = entry.response
+				cachedSnap.Matches = cloneClientHistoryMatches(entry.response.Matches)
+				hasCachedSnap = true
+				cachedKey = candidateKey
+				break
+			}
+		}
+		a.overviewQueries.mu.Unlock()
+	}
+
+	probeCount := min(5, max(1, count))
+	freshCtx := context.WithValue(ctx, overviewFreshHistoryKey{}, true)
+	latestIDs, err := provider.matchIDsForOverview(freshCtx, puuid, 0, probeCount, filter)
+	if err != nil {
+		return gameplayOverview{}, err
+	}
+
+	knownGameIDs := make(map[int64]bool)
+	if hasCachedSnap {
+		for _, m := range cachedSnap.Matches {
+			if m.GameID > 0 {
+				knownGameIDs[m.GameID] = true
+			}
+		}
+	}
+	newIDs := make([]string, 0, len(latestIDs))
+	boundaryVerified := false
+	for _, id := range latestIDs {
+		gid := parseRiotMatchGameID(id)
+		if hasCachedSnap {
+			if gid > 0 && knownGameIDs[gid] {
+				boundaryVerified = true
+				break
+			}
+			newIDs = append(newIDs, id)
+			continue
+		}
+		provider.cacheMu.Lock()
+		_, inMem := provider.matchCache[id]
+		provider.cacheMu.Unlock()
+		if inMem {
+			boundaryVerified = true
+			break
+		}
+		newIDs = append(newIDs, id)
+	}
+	unchanged := len(newIDs) == 0 && (hasCachedSnap || len(latestIDs) == 0 || boundaryVerified)
+
+	if headProbe {
+		names, labels := a.riotChampionNames(freshCtx), a.riotQueueLabels(freshCtx)
+		matches := make([]gameplayMatch, 0, len(latestIDs))
+		for _, id := range latestIDs {
+			detail, detailErr := provider.matchByID(freshCtx, id)
+			if detailErr != nil {
+				return gameplayOverview{}, detailErr
+			}
+			match := riotConvertMatch(detail, riotMatchSubjectPUUID(detail, puuid, gameName, tagLine), names, labels)
+			a.recordMatchScores("riot", match, freshCtx)
+			if !isCustomGameplayMatch(match) {
+				matches = append(matches, match)
+			}
+		}
+		if len(newIDs) > 0 {
+			a.invalidateOverviewPlayer(puuid)
+		}
+		response := gameplayOverview{
+			Matches:         matches,
+			Pagination:      riotOverviewPagination(0, len(latestIDs), probeCount, filter),
+			CheckedLatest:   true,
+			Unchanged:       unchanged,
+			NewMatchesCount: len(newIDs),
+		}
+		a.publicizeOverviewReferences(&response)
+		return response, nil
+	}
+
+	if unchanged && hasCachedSnap {
+		cachedSnap.CheckedLatest = true
+		cachedSnap.Unchanged = true
+		cachedSnap.NewMatchesCount = 0
+		return cachedSnap, nil
+	}
+
+	if !unchanged && hasCachedSnap {
+		names, labels := a.riotChampionNames(freshCtx), a.riotQueueLabels(freshCtx)
+		newMatches := make([]gameplayMatch, 0, len(newIDs))
+		for _, id := range newIDs {
+			detail, detailErr := provider.matchByID(freshCtx, id)
+			if detailErr != nil {
+				return gameplayOverview{}, detailErr
+			}
+			a.checkArenaRiotMatchTruth(detail)
+			match := riotConvertMatch(detail, riotMatchSubjectPUUID(detail, puuid, gameName, tagLine), names, labels)
+			a.recordMatchScores("riot", match, freshCtx)
+			if !isCustomGameplayMatch(match) {
+				newMatches = append(newMatches, match)
+			}
+		}
+		seen := make(map[int64]bool, len(newMatches)+len(cachedSnap.Matches))
+		mergedMatches := make([]gameplayMatch, 0, count)
+		for _, m := range newMatches {
+			if m.GameID > 0 && !seen[m.GameID] && len(mergedMatches) < count {
+				seen[m.GameID] = true
+				mergedMatches = append(mergedMatches, m)
+			}
+		}
+		for _, m := range cachedSnap.Matches {
+			if m.GameID > 0 && !seen[m.GameID] && len(mergedMatches) < count {
+				seen[m.GameID] = true
+				mergedMatches = append(mergedMatches, m)
+			}
+		}
+		merged := cachedSnap
+		merged.Matches = mergedMatches
+		merged.HistoryLoaded = len(mergedMatches)
+		merged.HistoryRequested = max(merged.HistoryRequested, len(mergedMatches))
+		merged.Pagination = riotOverviewPagination(0, len(mergedMatches), count, filter)
+		deriveRiotOverviewStats(&merged, puuid, names, provider.region())
+		a.publicizeOverviewReferences(&merged)
+		a.invalidateOverviewPlayer(puuid)
+		if a.overviewQueries != nil && overviewHeaderCacheable(merged) {
+			stored := merged
+			stored.Matches = cloneClientHistoryMatches(merged.Matches)
+			key := cachedKey
+			if key == "" {
+				key = riotOverviewRequestKey(ctx, resolvedRef, 0, count, filter)
+			}
+			a.overviewQueries.mu.Lock()
+			a.overviewQueries.putLocked(key, overviewQueryCacheEntry{at: time.Now(), response: stored})
+			a.overviewQueries.mu.Unlock()
+		}
+		merged.CheckedLatest = true
+		merged.Unchanged = false
+		merged.NewMatchesCount = len(newIDs)
+		return merged, nil
+	}
+
+	response, err := a.loadRiotOverview(freshCtx, resolvedRef, 0, count, filter)
+	if err != nil {
+		return gameplayOverview{}, err
+	}
+	response.CheckedLatest = true
+	response.Unchanged = unchanged
+	response.NewMatchesCount = len(newIDs)
+	return response, nil
 }
 
 var errTencentPlayerNotFound = errors.New("Tencent player was not found on selected server")
@@ -7662,6 +8118,7 @@ func (a *app) handleGameplayLive(w http.ResponseWriter, r *http.Request) {
 	if manualRefresh {
 		a.liveSnapshots.invalidate()
 		a.clearLiveClientProbe()
+		a.clearLiveReconnectSnapshot()
 	}
 	ctx := r.Context()
 	usedCache := false
@@ -7709,11 +8166,15 @@ func (a *app) loadGameplayLive(ctx context.Context, client *LCUClient, current S
 		a.clear_practice_bot_snapshot()
 		a.clearLiveHistoryFreshness()
 		a.clearLiveRosterRecovery()
+		if !isEndOfGamePhase(phase) {
+			a.clearLiveReconnectSnapshot()
+		}
 		return response
 	}
 	if phase == "ChampSelect" {
 		a.clearLiveRosterRecovery()
 		a.clearLiveClientProbe()
+		a.clearLiveReconnectSnapshot()
 	}
 	var session lcuGameflowSession
 	var sessionRaw []byte
@@ -7747,6 +8208,19 @@ func (a *app) loadGameplayLive(ctx context.Context, client *LCUClient, current S
 		response.DroppedStaleGameData = sessionErr == nil
 	} else {
 		response.GameID = session.GameData.GameID
+		// P10-1：对局结束短暂经过 Reconnect 阶段时，若同一 gameId 已有完整有效十人名单（含战绩与推荐），直接复用不再重拉。
+		if phase == "Reconnect" && response.GameID > 0 {
+			if reused, ok := a.reusableLiveReconnectSnapshot(client, current.PUUID, response.GameID); ok {
+				reused.Phase = phase
+				a.recordDiagnostic(map[string]any{
+					"event":              "live_reconnect_reused",
+					"game_id":            reused.GameID,
+					"players":            len(reused.Players),
+					"has_recommendation": reused.ClientRecommendation != nil,
+				})
+				return reused
+			}
+		}
 		response.QueueID = session.GameData.Queue.ID
 		response.MapID = session.GameData.Queue.MapID
 		if response.MapID == 0 {
@@ -8403,7 +8877,148 @@ func (a *app) loadGameplayLive(ctx context.Context, client *LCUClient, current S
 	})
 	a.recordLiveSelfHeroGap(response, sessionRaw, nil)
 	a.rememberTaggedLivePlayers(response)
+	if (phase == "InProgress" || phase == "Reconnect") && response.GameID > 0 {
+		a.rememberLiveReconnectSnapshot(client, current.PUUID, response)
+	}
 	return response
+}
+
+type liveReconnectSnapshotEntry struct {
+	client   *LCUClient
+	identity string
+	snapshot gameplayLiveResponse
+	at       time.Time
+}
+
+var liveReconnectSnapshots struct {
+	mu      sync.Mutex
+	entries map[*app]liveReconnectSnapshotEntry
+}
+
+func cloneLiveResponseForReconnect(src gameplayLiveResponse) gameplayLiveResponse {
+	out := src
+	if src.Players != nil {
+		out.Players = append([]gameplayLivePlayer(nil), src.Players...)
+	}
+	if src.Capabilities != nil {
+		out.Capabilities = append([]EndpointCapability(nil), src.Capabilities...)
+	}
+	if src.ChampionAbilities != nil {
+		out.ChampionAbilities = append([]gameplayChampionAbility(nil), src.ChampionAbilities...)
+	}
+	if src.BenchChampionIDs != nil {
+		out.BenchChampionIDs = append([]int64(nil), src.BenchChampionIDs...)
+	}
+	if src.SubsetChampionIDs != nil {
+		out.SubsetChampionIDs = append([]int64(nil), src.SubsetChampionIDs...)
+	}
+	return out
+}
+
+// liveSnapshotReusableForReconnect 判断缓存快照是否已包含该局完整的有效名单、战绩与推荐，可供短暂 Reconnect 复用。
+// 注意：对局结束经过短暂 Reconnect 时游戏进程往往已退出（2999 端口不可达），因此不因 live-client-positions pending 而否定已完整的十人名单与推荐。
+func liveSnapshotReusableForReconnect(snapshot gameplayLiveResponse) bool {
+	if snapshot.GameID <= 0 || !snapshot.Available || len(snapshot.Players) == 0 {
+		return false
+	}
+	if arenaLiveIdentityPending(snapshot) {
+		return false
+	}
+	if liveTenPlayerRosterQueue(snapshot.QueueID) {
+		teams := map[int64]int{}
+		for _, player := range snapshot.Players {
+			if player.Hidden || player.IdentityUnresolved {
+				return false
+			}
+			teams[player.TeamID]++
+		}
+		if teams[100] != 5 || teams[200] != 5 || len(snapshot.Players) != 10 {
+			return false
+		}
+	}
+	for _, player := range snapshot.Players {
+		if player.HistoryState == "pending" || player.HistoryState == "failed" {
+			return false
+		}
+	}
+	if isArenaQueue(snapshot.QueueID, snapshot.GameMode) && !snapshot.ArenaGrouped && !(snapshot.ArenaGroupingUnavailable && !snapshot.ArenaGroupingRetryable) {
+		return false
+	}
+	if snapshot.ResolvedChampionID > 0 && snapshot.ClientRecommendation == nil && len(snapshot.ChampionAbilities) == 0 {
+		hasRecCap := false
+		for _, cap := range snapshot.Capabilities {
+			if cap.Name == "client-rune-recommendation" || cap.Name == "live-player-analysis" {
+				hasRecCap = true
+				break
+			}
+		}
+		if !hasRecCap {
+			return false
+		}
+	}
+	return true
+}
+
+func (a *app) rememberLiveReconnectSnapshot(client *LCUClient, identity string, snapshot gameplayLiveResponse) {
+	if a == nil || client == nil || !liveSnapshotReusableForReconnect(snapshot) {
+		return
+	}
+	cloned := cloneLiveResponseForReconnect(snapshot)
+	liveReconnectSnapshots.mu.Lock()
+	defer liveReconnectSnapshots.mu.Unlock()
+	if liveReconnectSnapshots.entries == nil {
+		liveReconnectSnapshots.entries = make(map[*app]liveReconnectSnapshotEntry)
+	}
+	// 有界上限防止长时间测试或反复构造 app 实例引起内存增长。
+	if _, exists := liveReconnectSnapshots.entries[a]; !exists && len(liveReconnectSnapshots.entries) >= 32 {
+		var oldestKey *app
+		var oldestAt time.Time
+		for candidate, entry := range liveReconnectSnapshots.entries {
+			if oldestKey == nil || entry.at.Before(oldestAt) {
+				oldestKey, oldestAt = candidate, entry.at
+			}
+		}
+		if oldestKey != nil {
+			delete(liveReconnectSnapshots.entries, oldestKey)
+		}
+	}
+	liveReconnectSnapshots.entries[a] = liveReconnectSnapshotEntry{
+		client:   client,
+		identity: identity,
+		snapshot: cloned,
+		at:       time.Now(),
+	}
+}
+
+func (a *app) clearLiveReconnectSnapshot() {
+	if a == nil {
+		return
+	}
+	liveReconnectSnapshots.mu.Lock()
+	delete(liveReconnectSnapshots.entries, a)
+	liveReconnectSnapshots.mu.Unlock()
+}
+
+func (a *app) reusableLiveReconnectSnapshot(client *LCUClient, identity string, gameID int64) (gameplayLiveResponse, bool) {
+	if a == nil || client == nil || gameID <= 0 {
+		return gameplayLiveResponse{}, false
+	}
+	liveReconnectSnapshots.mu.Lock()
+	entry, ok := liveReconnectSnapshots.entries[a]
+	liveReconnectSnapshots.mu.Unlock()
+	if ok && entry.client == client && entry.identity == identity && entry.snapshot.GameID == gameID && liveSnapshotReusableForReconnect(entry.snapshot) {
+		return cloneLiveResponseForReconnect(entry.snapshot), true
+	}
+	// 兜底检查 liveSnapshots 中仍保留的同局快照。
+	a.liveSnapshots.mu.Lock()
+	fallback := a.liveSnapshots.response
+	ownerClient := a.liveSnapshots.client
+	ownerIdentity := a.liveSnapshots.identity
+	a.liveSnapshots.mu.Unlock()
+	if ownerClient == client && ownerIdentity == identity && fallback.GameID == gameID && liveSnapshotReusableForReconnect(fallback) {
+		return cloneLiveResponseForReconnect(fallback), true
+	}
+	return gameplayLiveResponse{}, false
 }
 
 func gameplayLiveUnsupportedReason(gameMode string) (string, bool) {
@@ -9289,10 +9904,28 @@ func (a *app) handleGameplayRuneApply(w http.ResponseWriter, r *http.Request) {
 	outcome := "rejected"
 	reason := "unknown"
 	spellApplied := false
+	spellSynced := false
+	spellRetried := false
+	spellSettingMode := ""
+	var spellRecommended [2]int64
+	var spellWritten [2]int64
+	var spellReadback [2]int64
 	var request gameplayRuneApplyRequest
 	trace := &runeApplyTrace{}
 	defer func() {
-		event := map[string]any{"event": "perk_apply_attempt", "phase": phase, "outcome": outcome, "reason": truncateClientDiagnosticText(reason), "spell_requested": request.Spell1ID > 0 && request.Spell2ID > 0, "spell_applied": spellApplied, "dl_pages_before": trace.DLPagesBefore, "dl_pages_after": trace.DLPagesAfter, "action": trace.Action}
+		spellRequested := spellRecommended[0] > 0 && spellRecommended[1] > 0
+		event := map[string]any{"event": "perk_apply_attempt", "phase": phase, "outcome": outcome, "reason": truncateClientDiagnosticText(reason), "spell_requested": spellRequested, "spell_applied": spellApplied, "dl_pages_before": trace.DLPagesBefore, "dl_pages_after": trace.DLPagesAfter, "action": trace.Action}
+		if strings.TrimSpace(request.Source) != "" {
+			event["source"] = strings.TrimSpace(request.Source)
+		}
+		if spellRequested {
+			event["mode"] = spellSettingMode
+			event["recommended"] = []int64{spellRecommended[0], spellRecommended[1]}
+			event["written"] = []int64{spellWritten[0], spellWritten[1]}
+			event["readback"] = []int64{spellReadback[0], spellReadback[1]}
+			event["spell_retried"] = spellRetried
+			event["spell_synced"] = spellSynced
+		}
 		if len(request.SelectedPerkIDs) > 0 {
 			event["perk_ids"] = append([]int64(nil), request.SelectedPerkIDs...)
 		}
@@ -9339,11 +9972,14 @@ func (a *app) handleGameplayRuneApply(w http.ResponseWriter, r *http.Request) {
 		kinds = append(kinds, "spells")
 	}
 	a.yieldAutoConfigForChampion(ctx, client, request.ChampionID, "runes", kinds...)
+	spellRecommended = [2]int64{request.Spell1ID, request.Spell2ID}
 	a.autoConfig.Lock()
 	a.loadSummonerKeysLocked()
-	flashSlot := a.autoConfig.keys.FlashSlot
+	keySettings := cloneSummonerKeySettings(a.autoConfig.keys)
 	a.autoConfig.Unlock()
-	request.Spell1ID, request.Spell2ID = reorderFlashSpells(request.Spell1ID, request.Spell2ID, flashSlot)
+	spellSettingMode = keySettings.Mode
+	request.Spell1ID, request.Spell2ID = reorderFlashSpellsForSettings(request.Spell1ID, request.Spell2ID, keySettings)
+	spellWritten = [2]int64{request.Spell1ID, request.Spell2ID}
 	pageID, err := applyRunePage(ctx, client, request)
 	if err != nil {
 		outcome = "failed"
@@ -9358,14 +9994,35 @@ func (a *app) handleGameplayRuneApply(w http.ResponseWriter, r *http.Request) {
 	}
 	outcome = "success"
 	reason = "applied"
+	spellError := ""
 	if request.Spell1ID > 0 && request.Spell2ID > 0 {
-		if err := applySummonerSpells(ctx, client, request.Spell1ID, request.Spell2ID); err != nil {
-			reason = "spell-write-failed: " + diagnosticErrorKind(err)
-		} else {
-			spellApplied = true
+		syncResult := syncAppliedSummonerSpells(ctx, client, request.Spell1ID, request.Spell2ID)
+		spellApplied = syncResult.synced
+		spellSynced = syncResult.synced
+		spellRetried = syncResult.retried
+		spellReadback = syncResult.readback
+		spellError = syncResult.errMsg
+		if !syncResult.synced && syncResult.reason != "" {
+			reason = syncResult.reason
 		}
 	}
-	respondJSON(w, map[string]any{"applied": true, "spellApplied": spellApplied, "pageId": pageID, "name": runePageName(request.ChampionName, request.Source), "selectedPerkIds": request.SelectedPerkIDs})
+	payload := map[string]any{
+		"applied":         true,
+		"spellApplied":    spellApplied,
+		"pageId":          pageID,
+		"name":            runePageName(request.ChampionName, request.Source),
+		"selectedPerkIds": request.SelectedPerkIDs,
+	}
+	if spellRecommended[0] > 0 && spellRecommended[1] > 0 {
+		payload["spellSynced"] = spellSynced
+		payload["spellRetried"] = spellRetried
+		payload["spellWritten"] = []int64{spellWritten[0], spellWritten[1]}
+		payload["spellReadback"] = []int64{spellReadback[0], spellReadback[1]}
+		if spellError != "" {
+			payload["spellError"] = spellError
+		}
+	}
+	respondJSON(w, payload)
 }
 
 func validateRuneApplyRequest(request gameplayRuneApplyRequest) error {
@@ -9402,6 +10059,77 @@ func validateRuneApplyRequest(request gameplayRuneApplyRequest) error {
 
 func applySummonerSpells(ctx context.Context, client *LCUClient, spell1ID, spell2ID int64) error {
 	return client.RequestJSON(ctx, http.MethodPatch, "/lol-champ-select/v1/session/my-selection", map[string]any{"spell1Id": spell1ID, "spell2Id": spell2ID}, nil)
+}
+
+const summonerSpellSyncFailedMessage = "召唤师技能未能同步"
+
+type summonerSpellSyncResult struct {
+	synced   bool
+	retried  bool
+	readback [2]int64
+	reason   string
+	errMsg   string
+}
+
+// readLocalChampSelectSpells 从 LCU 选人会话读取本地玩家当前槽位的实际召唤师技能。
+func readLocalChampSelectSpells(ctx context.Context, client *LCUClient) (int64, int64, error) {
+	if client == nil {
+		return 0, 0, errors.New("client unavailable")
+	}
+	var session lcuChampSelectSession
+	if err := client.RequestJSON(ctx, http.MethodGet, champSelectAPI+"/session", nil, &session); err != nil {
+		return 0, 0, err
+	}
+	if session.LocalPlayerCellID == nil {
+		return 0, 0, errors.New("missing localPlayerCellId")
+	}
+	localCell := *session.LocalPlayerCellID
+	for _, member := range session.MyTeam {
+		if member.CellID != nil && *member.CellID == localCell {
+			return member.Spell1ID, member.Spell2ID, nil
+		}
+	}
+	return 0, 0, errors.New("local player not found in myTeam")
+}
+
+// syncAppliedSummonerSpells 写入召唤师技能后立即读回校验；若与写入顺序不一致则自动重写一次并再次读回，仍不一致返回明确错误提示。
+func syncAppliedSummonerSpells(ctx context.Context, client *LCUClient, spell1ID, spell2ID int64) summonerSpellSyncResult {
+	if err := applySummonerSpells(ctx, client, spell1ID, spell2ID); err != nil {
+		return summonerSpellSyncResult{
+			synced: false,
+			reason: "spell-write-failed: " + diagnosticErrorKind(err),
+			errMsg: summonerSpellSyncFailedMessage,
+		}
+	}
+	r1, r2, readErr := readLocalChampSelectSpells(ctx, client)
+	if readErr == nil && r1 == spell1ID && r2 == spell2ID {
+		return summonerSpellSyncResult{synced: true, readback: [2]int64{r1, r2}}
+	}
+	// 首次读回与写入不一致或读回失败，自动重写一次并再次读回校验。
+	if err := applySummonerSpells(ctx, client, spell1ID, spell2ID); err != nil {
+		return summonerSpellSyncResult{
+			synced:   false,
+			retried:  true,
+			readback: [2]int64{r1, r2},
+			reason:   "spell-retry-write-failed: " + diagnosticErrorKind(err),
+			errMsg:   summonerSpellSyncFailedMessage,
+		}
+	}
+	r1, r2, readErr = readLocalChampSelectSpells(ctx, client)
+	if readErr == nil && r1 == spell1ID && r2 == spell2ID {
+		return summonerSpellSyncResult{synced: true, retried: true, readback: [2]int64{r1, r2}}
+	}
+	reason := "spell-sync-mismatch"
+	if readErr != nil {
+		reason = "spell-readback-failed: " + diagnosticErrorKind(readErr)
+	}
+	return summonerSpellSyncResult{
+		synced:   false,
+		retried:  true,
+		readback: [2]int64{r1, r2},
+		reason:   reason,
+		errMsg:   summonerSpellSyncFailedMessage,
+	}
 }
 
 type lcuRunePage struct {
@@ -10326,6 +11054,9 @@ func (a *app) handleGameplayPerks(w http.ResponseWriter, r *http.Request) {
 		return a.loadGameplayPerkCatalog(r.Context(), client)
 	})
 	if err == nil {
+		if client != nil {
+			payload = a.resolveStatModIconPathsForClient(r.Context(), client, payload)
+		}
 		payload = a.enrichPerkAugments(cacheKey, client, payload)
 		// catalog may already have been cached. Merge it on every response.
 		payload.Augments = mergeGameplayAugmentMetadata(payload.Augments, currentMayhemMetadataRows())
@@ -10584,11 +11315,15 @@ func (a *app) loadGameplayPerkCatalog(ctx context.Context, client *LCUClient) (g
 	if len(statModSlots) == 0 {
 		statModSlots = defaultGameplayStatModSlots()
 	}
+	catalog := gameplayPerkCatalogResponse{source: source, Styles: styles, StatModSlots: statModSlots, Perks: perks}
+	if client != nil {
+		catalog = a.resolveStatModIconPathsForClient(ctx, client, catalog)
+	}
 	a.recordDiagnostic(map[string]any{
-		"event": "perk_catalog_loaded", "source": source, "styles": len(styles), "perks": len(perks),
+		"event": "perk_catalog_loaded", "source": source, "styles": len(catalog.Styles), "perks": len(catalog.Perks),
 		"enriched_from_perks_json": enriched, "missing_icon_path": missingIcons,
 	})
-	return gameplayPerkCatalogResponse{source: source, Styles: styles, StatModSlots: statModSlots, Perks: perks}, nil
+	return catalog, nil
 }
 
 func normalizeGameplayPerkCatalog(styles []gameplayPerkStyle, perks []gameplayPerk) ([]gameplayPerkStyle, []gameplayPerk, int, int) {
@@ -10676,7 +11411,7 @@ func splitGameplayStatModSlots(styles []gameplayPerkStyle) ([]gameplayPerkStyle,
 
 func defaultGameplayStatModSlots() []gameplayPerkSlot {
 	perk := func(id int64, name, icon string) gameplayPerk {
-		return gameplayPerk{ID: id, Name: name, IconPath: "ddragon:/cdn/img/perk-images/StatMods/" + icon, LongDescription: runeShardDescription(int(id))}
+		return gameplayPerk{ID: id, Name: name, IconPath: ddragonStatModIconPath(icon), LongDescription: runeShardDescription(int(id))}
 	}
 	adaptive := perk(5008, "适应之力", "StatModsAdaptiveForceIcon.png")
 	healthScaling := perk(5001, "成长生命值", "StatModsHealthPlusIcon.png")
@@ -10691,6 +11426,178 @@ func defaultGameplayStatModSlots() []gameplayPerkSlot {
 			perk(5011, "生命值", "StatModsHealthScalingIcon.png"), perk(5013, "韧性", "StatModsTenacityIcon.png"), healthScaling,
 		}},
 	}
+}
+
+func statModIconFileByID(id int64) (string, bool) {
+	file, ok := map[int64]string{
+		5001: "StatModsHealthPlusIcon.png",
+		5005: "StatModsAttackSpeedIcon.png",
+		5007: "StatModsCDRScalingIcon.png",
+		5008: "StatModsAdaptiveForceIcon.png",
+		5010: "StatModsMovementSpeedIcon.png",
+		5011: "StatModsHealthScalingIcon.png",
+		5013: "StatModsTenacityIcon.png",
+	}[id]
+	return file, ok
+}
+
+func clientLocalStatModIconPath(file string) string {
+	return "/lol-game-data/assets/v1/perk-images/StatMods/" + file
+}
+
+func ddragonStatModIconPath(file string) string {
+	return "ddragon:/cdn/img/perk-images/StatMods/" + file
+}
+
+func isLocalClientAssetPath(path string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(path)), "/lol-game-data/assets/")
+}
+
+type statModClientProbeEntry struct {
+	results map[string]bool
+	at      time.Time
+}
+
+var statModLocalProbes struct {
+	mu      sync.Mutex
+	clients map[*LCUClient]statModClientProbeEntry
+}
+
+// probeClientStatModIcon 验证当前已连接客户端本机是否能提供指定属性碎片图标；
+// 结果按客户端缓存，避免后续请求重复探测，同时命中时顺手预热资产缓存。
+func (a *app) probeClientStatModIcon(ctx context.Context, client *LCUClient, localPath string) bool {
+	if a == nil || client == nil || !isLocalClientAssetPath(localPath) {
+		return false
+	}
+	statModLocalProbes.mu.Lock()
+	if entry, ok := statModLocalProbes.clients[client]; ok {
+		if available, probed := entry.results[localPath]; probed {
+			statModLocalProbes.mu.Unlock()
+			return available
+		}
+	}
+	statModLocalProbes.mu.Unlock()
+
+	probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	data, err := a.loadAsset(probeCtx, localPath, 2*1024*1024, 0, func(loadCtx context.Context) ([]byte, error) {
+		return a.loadClientIcon(loadCtx, client, localPath)
+	})
+	available := err == nil && len(data) > 0 && strings.HasPrefix(http.DetectContentType(data), "image/")
+	if ctx.Err() == nil {
+		statModLocalProbes.mu.Lock()
+		if statModLocalProbes.clients == nil {
+			statModLocalProbes.clients = make(map[*LCUClient]statModClientProbeEntry)
+		}
+		if _, exists := statModLocalProbes.clients[client]; !exists && len(statModLocalProbes.clients) >= 16 {
+			var oldestKey *LCUClient
+			var oldestAt time.Time
+			for candidate, entry := range statModLocalProbes.clients {
+				if oldestKey == nil || entry.at.Before(oldestAt) {
+					oldestKey, oldestAt = candidate, entry.at
+				}
+			}
+			if oldestKey != nil {
+				delete(statModLocalProbes.clients, oldestKey)
+			}
+		}
+		entry := statModLocalProbes.clients[client]
+		if entry.results == nil {
+			entry.results = make(map[string]bool, 8)
+		}
+		entry.results[localPath] = available
+		entry.at = time.Now()
+		statModLocalProbes.clients[client] = entry
+		statModLocalProbes.mu.Unlock()
+	}
+	return available
+}
+
+// resolveStatModIconPathsForClient 在客户端已连接时优先将属性碎片图标解析为本机 LCU 路径，
+// 本机取不到时回退 DataDragon；返回副本以避免并发修改缓存中的共享切片。
+func (a *app) resolveStatModIconPathsForClient(ctx context.Context, client *LCUClient, payload gameplayPerkCatalogResponse) gameplayPerkCatalogResponse {
+	if client == nil {
+		return payload
+	}
+	perkLocalByID := make(map[int64]string, 8)
+	for _, perk := range payload.Perks {
+		if _, isShard := statModIconFileByID(perk.ID); isShard && isLocalClientAssetPath(perk.IconPath) {
+			perkLocalByID[perk.ID] = perk.IconPath
+		}
+	}
+	needProbeFiles := make(map[string]struct{}, 7)
+	collectNeedProbe := func(perk gameplayPerk) {
+		file, isShard := statModIconFileByID(perk.ID)
+		if !isShard || isLocalClientAssetPath(perk.IconPath) {
+			return
+		}
+		if _, hasLocal := perkLocalByID[perk.ID]; hasLocal {
+			return
+		}
+		needProbeFiles[file] = struct{}{}
+	}
+	for _, slot := range payload.StatModSlots {
+		for _, perk := range slot.Perks {
+			collectNeedProbe(perk)
+		}
+	}
+	for _, perk := range payload.Perks {
+		collectNeedProbe(perk)
+	}
+	if len(needProbeFiles) == 0 && len(perkLocalByID) == 0 {
+		return payload
+	}
+	probed := make(map[string]bool, len(needProbeFiles))
+	if len(needProbeFiles) > 0 {
+		// 仅 7 个本机属性碎片文件，按确定顺序串行探测并按客户端缓存，避免与既有 LCU 目录读取并发争抢。
+		files := make([]string, 0, len(needProbeFiles))
+		for file := range needProbeFiles {
+			files = append(files, file)
+		}
+		sort.Strings(files)
+		for _, file := range files {
+			probed[file] = a.probeClientStatModIcon(ctx, client, clientLocalStatModIconPath(file))
+		}
+	}
+	resolveIcon := func(perk gameplayPerk) string {
+		file, isShard := statModIconFileByID(perk.ID)
+		if !isShard {
+			return perk.IconPath
+		}
+		if isLocalClientAssetPath(perk.IconPath) {
+			return perk.IconPath
+		}
+		if localPath, ok := perkLocalByID[perk.ID]; ok {
+			return localPath
+		}
+		if probed[file] {
+			return clientLocalStatModIconPath(file)
+		}
+		return ddragonStatModIconPath(file)
+	}
+	out := payload
+	if len(payload.StatModSlots) > 0 {
+		out.StatModSlots = make([]gameplayPerkSlot, len(payload.StatModSlots))
+		for i, slot := range payload.StatModSlots {
+			clonedSlot := slot
+			if len(slot.Perks) > 0 {
+				clonedSlot.Perks = make([]gameplayPerk, len(slot.Perks))
+				for j, perk := range slot.Perks {
+					perk.IconPath = resolveIcon(perk)
+					clonedSlot.Perks[j] = perk
+				}
+			}
+			out.StatModSlots[i] = clonedSlot
+		}
+	}
+	if len(payload.Perks) > 0 {
+		out.Perks = make([]gameplayPerk, len(payload.Perks))
+		for i, perk := range payload.Perks {
+			perk.IconPath = resolveIcon(perk)
+			out.Perks[i] = perk
+		}
+	}
+	return out
 }
 
 func loadGameplayAugmentsFromClient(client *LCUClient) ([]gameplayAugment, error) {
