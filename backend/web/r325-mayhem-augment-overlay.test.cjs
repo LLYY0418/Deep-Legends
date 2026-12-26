@@ -302,7 +302,8 @@ test("R325 W3 T14：经真实 overlay-preload 渲染三选一、单卡刷新清�
     assert.equal(slotsD[2].querySelector(".mayhem-ao-stat-games").textContent, "120");
     assert.doesNotMatch(slotsD[2].textContent, /样本不足|仅\s*\d+\s*场/);
     assert.equal(slotsD[3].dataset.cardStatus, "unknown");
-    assert.match(slotsD[3].textContent, /未识别.*等待下一帧重试/);
+    assert.match(slotsD[3].textContent, /未识别/);
+    assert.doesNotMatch(slotsD[3].textContent, /等待下一帧重试/);
     assert.equal(slotsD[3].querySelector(".mayhem-ao-chip").classList.contains("is-unknown"), true);
   } finally {
     h.close();

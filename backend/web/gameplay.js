@@ -1303,8 +1303,9 @@
 	if (loaded && !append) {
       void loadOPGGSeasonSummary(tab);
       void loadOverviewCurrentGame(tab);
-      if (typeof overviewHeadProbeKey < "u" && (force || manual)) (state.overviewHeadProbeAt ||= new Map()).set(overviewHeadProbeKey(tab), Date.now());
-      else if (!tab.current && !force && !manual && !retryDetails && !tab.dirty && tab.data?.player?.privateHistory !== true && typeof probeOverviewHead < "u") void probeOverviewHead(tab, "head-probe");
+      const now=Date.now(),at=Number(tab.data?.historyFetchedAtMs||0);
+      if(force||manual||(at>0&&now-at<15_000)){if(typeof overviewHeadProbeKey<"u")(state.overviewHeadProbeAt||=new Map()).set(overviewHeadProbeKey(tab),now);}
+      else if(!tab.current&&!retryDetails&&!tab.dirty&&tab.data?.player?.privateHistory!==true&&typeof probeOverviewHead<"u")void probeOverviewHead(tab,"head-probe");
     }
     if (loaded && !append) tab.initialPagePending = false;
     return loaded;
@@ -5006,21 +5007,30 @@
     try{
       const p=await api("/api/gameplay/history-head",{method:"POST",body:JSON.stringify(body)},`head-probe:${tab.key}`,25000);
       if(tab.closed||state.destroyed||token!==tab.overviewRequestToken||filter!==tab.matchFilter||!tab.data)return false;
-      const old=tab.data.matches||[],seen=new Set(old.map(x=>String(x.gameId))),add=(p.matches||[]).filter(x=>!seen.has(String(x.gameId)));
-      if(add.length){
-        const c=overviewContainer(tab),sc=c?.closest?.(".player-overlay-scroll")||document.getElementById("app-scroll"),top=sc?Number(sc.scrollTop||0):null,nd={...tab.data,matches:[...add,...old]};
-        if(p.player)nd.player={...tab.data.player,...p.player};
-        for(const f of "ranks,masteries,historicalRanks,rankMilestones".split(","))if(p[f]?.length)nd[f]=p[f];
-        for(const f of "historyRequested,historyLoaded,recentRanked,ability,positions,rankedQueues,activityHours,recentPlayers,overall,championStats".split(","))if(p[f]!=null)nd[f]=p[f];
+      const old=tab.data.matches||[],inc=p.matches||[],full=p.headScope==="full",seen=new Set(old.map(x=>String(x.gameId))),add=inc.filter(x=>!seen.has(String(x.gameId))),overlap=inc.length>add.length,rep=p.replaceMatches===true||(full&&inc.length>=20&&!overlap);
+      // P2：无衔接点防断档
+      if(!rep&&inc.length>=body.count&&old.length&&!overlap){tab.headProbeRunning=false;void loadOverview(tab,true,false,false,true);return false;}
+      if(add.length||(rep&&inc.length)){
+        let nm;
+        if(rep){const ids=new Set(inc.map(x=>String(x.gameId)));let hit=-1;old.forEach((x,i)=>{if(ids.has(String(x.gameId)))hit=i;});nm=hit>=0?[...inc,...old.slice(hit+1).filter(x=>!ids.has(String(x.gameId)))]:[...inc];}
+        else nm=[...add,...old];
+        const c=overviewContainer(tab),sc=c?.closest?.(".player-overlay-scroll")||document.getElementById("app-scroll"),top=sc?Number(sc.scrollTop||0):null,nd={...tab.data,matches:nm};
+        if(rep&&!overlap){if(p.pagination)nd.pagination=p.pagination;tab.nextBegIndex=nm.length;}
+        // P1：仅完整概览更新统计与玩家信息
+        if(full){
+          if(p.player){const o=tab.data.player||{};nd.player={...o,...p.player};for(const k of ["displayName","gameName"])if(o[k]&&!String(nd.player[k]||"").trim())nd.player[k]=o[k];}
+          for(const f of "ranks,masteries,historicalRanks,rankMilestones".split(","))if(p[f]?.length)nd[f]=p[f];
+          for(const f of "historyRequested,historyLoaded,recentRanked,ability,positions,rankedQueues,activityHours,recentPlayers,overall,championStats".split(","))if(p[f]!=null)nd[f]=p[f];
+        }
         tab.data=nd;
         if((filter||"all")==="all"){tab.overviewStreak=computeOverviewStreak(nd.matches,nd.pagination?.hasMore,nd.player?.playerRef);tab.latestAllGameId=String(p.latestAllGameId??nd.matches[0]?.gameId??"");}
-        if(c&&c._overviewViewTab===tab&&!tab.overviewSubpage&&c.querySelector(".match-list"))flushOverviewBatch(tab,["matches","career",...(p.player||p.ranks?.length||p.masteries?.length?["identity"]:[])],"head-probe");
+        if(c&&c._overviewViewTab===tab&&!tab.overviewSubpage&&c.querySelector(".match-list"))flushOverviewBatch(tab,["matches",...(full?["career",...(p.player||p.ranks?.length||p.masteries?.length?["identity"]:[])]:[])],"head-probe");
         else renderFilteredMatchView(tab);
         if(sc&&top!==null)sc.scrollTop=top;
       }
       tab.loadedAt=Date.now();
       if(typeof window<"u")window.reportFlowDiagnostic?.("overview_reload_reason","head-probe",{matches_before:before,matches_after:tab.data.matches.length});
-      return add.length>0;
+      return add.length>0||(rep&&inc.length>0);
     }catch(e){if(e?.errorKind==="rate-limited")tab.detailRetryNotBefore=Date.now()+Math.max(15_000,Number(e.retryAfter||15)*1000);return false;}
     finally{tab.headProbeRunning=false;}
   }
