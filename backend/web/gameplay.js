@@ -1304,7 +1304,7 @@
       void loadOPGGSeasonSummary(tab);
       void loadOverviewCurrentGame(tab);
       if (typeof overviewHeadProbeKey < "u" && (force || manual)) (state.overviewHeadProbeAt ||= new Map()).set(overviewHeadProbeKey(tab), Date.now());
-      else if (!force && !manual && !retryDetails && !tab.dirty && tab.data?.player?.privateHistory !== true && typeof probeOverviewHead < "u") void probeOverviewHead(tab, "open-cache-check");
+      else if (!tab.current && !force && !manual && !retryDetails && !tab.dirty && tab.data?.player?.privateHistory !== true && typeof probeOverviewHead < "u") void probeOverviewHead(tab, "head-probe");
     }
     if (loaded && !append) tab.initialPagePending = false;
     return loaded;
@@ -2027,7 +2027,7 @@
       renderOverview(group); scheduleDirtyOverview(tab);
     }
     else if (!tab.data && !tab.loading) loadOverview(tab);
-    else {renderOverview(group);if(tab.data&&!tab.loading&&typeof probeOverviewHead<"u")void probeOverviewHead(tab,"tab-switch");}
+    else {renderOverview(group);if(tab.data&&!tab.loading&&typeof probeOverviewHead<"u")void probeOverviewHead(tab,"head-probe");}
   }
   function rememberActiveTab(group) {
     delete activeTab()?.overviewDialogReturn;
@@ -4996,13 +4996,13 @@
   async function probeOverviewHead(tab,reason="section-return"){
     if(!tab||tab.closed||state.destroyed||tab.headProbeRunning||tab.loading||tab.loadingMore||!tab.data||!tabReady(tab)||historyServiceState(tab)||tab.quotaRetry||riotTab(tab)&&Date.now()<Number(tab.detailRetryNotBefore||0))return false;
     const k=typeof overviewHeadProbeKey<"u"?overviewHeadProbeKey(tab):String(tab.playerRef||tab.key||""),m=state.overviewHeadProbeAt||=new Map(),now=Date.now();
-    if(now-Number(m.get(k)||0)<15_000)return false;
+    if(now-Number(m.get(k)||0)<15_000&&!(typeof shouldReloadOverview<"u"&&shouldReloadOverview(tab)))return false;
     const ref=tab.data.player?.playerRef||tab.playerRef||"",reg=tab.data.player?.region||tab.region||"",base={serverId:tab.serverId||"",count:5,matchFilter:tab.matchFilter,freshHistory:true};
     const body=ref?{...base,playerRef:ref,...(reg?{region:reg}:{})}:{...base,gameName:tab.riotId?.gameName||"",tagLine:tab.riotId?.tagLine||"",region:reg};
     if(!ref&&!body.gameName)return false;
     m.set(k,now);tab.headProbeRunning=true;
     const token=tab.overviewRequestToken,filter=tab.matchFilter,before=tab.data.matches?.length||0;
-    if(typeof window<"u")window.reportFlowDiagnostic?.("overview_reload_reason",reason,{matches_before:before,matches_after:before});
+    if(typeof window<"u")window.reportFlowDiagnostic?.("overview_reload_reason",reason==="section-return"?"section-return":"head-probe",{matches_before:before,matches_after:before});
     try{
       const p=await api("/api/gameplay/history-head",{method:"POST",body:JSON.stringify(body)},`head-probe:${tab.key}`,25000);
       if(tab.closed||state.destroyed||token!==tab.overviewRequestToken||filter!==tab.matchFilter||!tab.data)return false;

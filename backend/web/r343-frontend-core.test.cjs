@@ -1149,7 +1149,7 @@ test("R343 P4-2 关闭玩家页签后重新打开（后端返回 4 分钟缓存�
   const ok = await fn.loadOverview(reopened_tab);
   assert.equal(ok, true);
   assert.equal(reopened_tab.data.matches[0].gameId, 3001);
-  assert.deepEqual(probes, [{ key: "player-reopened", reason: "open-cache-check" }], "重新打开拿到后端缓存后必须自动触发后台查新");
+  assert.deepEqual(probes, [{ key: "player-reopened", reason: "head-probe" }], "重新打开拿到后端缓存后必须自动触发后台查新");
 });
 
 test("R343 P7-3 收到 deep-legends:summoner-keys-changed 后立即更新 state.summonerKeys 并重绘当前页面", () => {

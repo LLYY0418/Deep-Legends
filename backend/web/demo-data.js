@@ -1030,6 +1030,7 @@
     ["/api/chromas", () => ({ items: chromas, count: chromas.length, ownedCount: 2, capability: { name: "chromas", state: "available", count: chromas.length } })],
     ["/api/account", () => account],
     ["/api/gameplay/overview", () => overview],
+    ["/api/gameplay/history-head", () => ({ matches: [], unchanged: true })],
     ["/api/gameplay/phase", () => ({ phase: "None" })],
     ["/api/gameplay/current-game", () => currentGame],
     ["/api/gameplay/live", () => hextechLiveDemo ? hextechLive : arenaSquadsDemo ? arenaSquadsLive : arenaFullDemo ? arenaFullLive : arenaLiveDemo ? arenaLive : live],
