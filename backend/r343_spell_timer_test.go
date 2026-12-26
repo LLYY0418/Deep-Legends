@@ -319,10 +319,11 @@ func newR343TestSession(
 		RunLowPriority:          func(fn func()) { fn() },
 		PlayerListRetryInterval: 5 * time.Millisecond,
 		WindowProbeInterval:     5 * time.Millisecond,
-		RedrawInterval:          5 * time.Second,
-		ClockSyncInterval:       30 * time.Second,
-		InitialLocateDelays:     []time.Duration{0, 10 * time.Millisecond},
-		NotchConfirmDelays:      []time.Duration{5 * time.Millisecond, 10 * time.Millisecond, 15 * time.Millisecond},
+		// 隔离定期倒计时重绘，避免 3s 停顿续拖测试在 -race 下恰好撞上 5s 定期刷新
+		RedrawInterval:      30 * time.Second,
+		ClockSyncInterval:   30 * time.Second,
+		InitialLocateDelays: []time.Duration{0, 10 * time.Millisecond},
+		NotchConfirmDelays:  []time.Duration{5 * time.Millisecond, 10 * time.Millisecond, 15 * time.Millisecond},
 	})
 	t.Cleanup(func() { mgr.Stop("test-cleanup") })
 
