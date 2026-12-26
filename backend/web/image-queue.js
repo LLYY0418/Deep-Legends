@@ -1,13 +1,9 @@
 (() => {
   "use strict";
   const IMAGE_QUEUE_LIMIT = 5;
-  // R127 P1-a：远程来源单独限额。海克斯大乱斗的强化符文图标本机客户端没有
-  // （LCU 返回 400），后端转去 raw.communitydragon.org，国内经常整张等满超时。
-  // 这类图以前会占满全部 5 个名额，让本机毫秒级就能取到的英雄头像、召唤师技能、
-  // 装备图标陪着排队（截图里的单字占位就是这么来的）。远程道最多 2 张，本机道
-  // 因此始终至少还有 3 个名额；总名额仍是 5，加上 SSE 正好不超过浏览器对同一源
-  // 的 6 条连接。
+  // R127/R343 P3：远程道按主机独立限额（每主机最多 2 张，远程总计最多 4 张，始终为本机道保留名额）；已连接客户端时海克斯图标走本机道。
   const REMOTE_LANE_LIMIT = 2;
+  const REMOTE_TOTAL_LIMIT = IMAGE_QUEUE_LIMIT - 1;
   const LOCAL_IMAGE_TIMEOUT_MS = 4000;
   const REMOTE_IMAGE_TIMEOUT_MS = 10000;
   const SLOW_ACTIVE_MS = 3000;
@@ -15,7 +11,8 @@
   const limit = IMAGE_QUEUE_LIMIT, pending = new Map(), active = new Map(), failed = new Map();
   const seen = new WeakMap(), retries = new WeakMap(), cooldowns = new Map();
   const loadedURLs = new Map();
-  const queuedAt = new WeakMap(), admittedAt = new WeakMap(), admittedLane = new WeakMap();
+  const queuedAt = new WeakMap(), admittedAt = new WeakMap(), admittedLane = new WeakMap(), admittedHost = new WeakMap();
+  let currentRemoteHost = "";
   const retryDelay = 10000, maxRetries = 1;
   let lastSlowSuccessReportAt = 0;
   let disposed = false;
@@ -44,27 +41,42 @@
     }
   }
   const remoteAssetPattern = /augments%2Ficons|augments\/icons|[?&]art=2|\/api\/(?:skin-art|prestige-image)\?/i;
+  const clientConnected = () => window.deepLegendsClientConnected === true || document.documentElement?.dataset?.clientConnected === "true";
   function imageSourceOf(url) {
     const match = /[?&]source=([^&#]*)/.exec(String(url || ""));
     if (!match) return "";
     try { return decodeURIComponent(match[1]).toLowerCase(); } catch (_) { return String(match[1]).toLowerCase(); }
   }
+  function externalHostOf(url) {
+    if (!/^https?:\/\//i.test(url)) return "";
+    try { const u = new URL(url, location.href); return u.origin !== location.origin ? u.host.toLowerCase() : ""; } catch (_) { return ""; }
+  }
   function imageSourceLabel(url) {
-    const value = String(url || "");
-    const source = imageSourceOf(value);
+    const value = String(url || ""), source = imageSourceOf(value);
     if (source) return REPORTABLE_IMAGE_SOURCES.includes(source) ? source : "";
-    if (/\/api\/(?:skin-art|prestige-image)\?/i.test(value)) return "gtimg";
-    return "lcu";
+    return /\/api\/(?:skin-art|prestige-image)\?/i.test(value) ? "gtimg" : "lcu";
+  }
+  function remoteHostOf(url) {
+    const v = String(url || ""), s = imageSourceOf(v);
+    if (s) return s;
+    if (/\/api\/(?:skin-art|prestige-image)\?/i.test(v)) return "gtimg";
+    return externalHostOf(v) || (remoteAssetPattern.test(v) ? "communitydragon" : "remote");
   }
   function laneOf(url) {
-    const source = imageSourceOf(url);
-    if (source && source !== "lcu" && source !== "builtin") return "remote";
-    return remoteAssetPattern.test(String(url || "")) ? "remote" : "local";
+    const v = String(url || ""), s = imageSourceOf(v);
+    if (s) return s === "lcu" || s === "builtin" ? "local" : "remote";
+    if (/\/api\/(?:skin-art|prestige-image)\?/i.test(v) || externalHostOf(v)) return "remote";
+    if (clientConnected() && /^\/api\/(?:image\?|assets\/)/i.test(v)) return "local";
+    return remoteAssetPattern.test(v) ? "remote" : "local";
   }
   function activeLaneCount(lane) {
-    let count = 0;
-    for (const img of active.keys()) if (admittedLane.get(img) === lane) count++;
-    return count;
+    let total = 0, hostCount = 0;
+    for (const img of active.keys()) {
+      if (admittedLane.get(img) !== lane) continue;
+      total++;
+      if (lane === "remote" && currentRemoteHost && admittedHost.get(img) === currentRemoteHost) hostCount++;
+    }
+    return lane === "remote" && currentRemoteHost ? (total >= REMOTE_TOTAL_LIMIT ? REMOTE_LANE_LIMIT : hostCount) : total;
   }
   function slowActiveCount() {
     const now = Date.now();
@@ -116,8 +128,9 @@
       if (img.loading === "lazy" && observer && !visible.has(img)) { pending.delete(img); continue; }
       if ((failed.get(url) || 0) > Date.now()) { coolDown(url); continue; }
       const lane = laneOf(url);
-      // R127 P1-a：远程道满员时只跳过这一张，后面的本机图继续放行。这里绝不能
-      // break，否则一张等满超时的远程图又会堵住英雄头像、技能与装备图标。
+      const host = lane === "remote" ? remoteHostOf(url) : "";
+      currentRemoteHost = host;
+      // R127 P1-a / R343 P3：远程道按主机独立限额，满员时只跳过当前项，后面的本机图与其他主机图继续放行。
       if (lane === "remote" && activeLaneCount("remote") >= REMOTE_LANE_LIMIT) continue;
       pending.delete(img);
       seen.set(img, url);
@@ -126,6 +139,7 @@
       queuedAt.delete(img);
       admittedAt.set(img, admittedAtMs);
       admittedLane.set(img, lane);
+      admittedHost.set(img, host);
       let timer, timedOut = false, exhausted = false, wasConnected = true;
       const finish = (error, cancelled = false) => {
         if (!active.has(img)) return;
@@ -133,14 +147,12 @@
         active.delete(img);
         const loadMs = Math.max(0, Date.now() - admittedAtMs);
         const activeSlowCount = slowActiveCount();
-        admittedAt.delete(img); admittedLane.delete(img);
+        admittedAt.delete(img); admittedLane.delete(img); admittedHost.delete(img);
         if (cancelled) {
           seen.delete(img);
         } else if (error) {
           delete img.dataset.imageReady;
-          // R127 P0-2：失败上报补齐排队时长、加载时长、当时占着名额的慢图数量与
-          // 图片来源类别（只报来源，不报具体路径）。以前这些失败被后端白名单全部
-          // 拒收，图片排队卡死在日志里没有任何痕迹。
+          // 失败上报补齐排队/加载时长、慢图数与来源类别
           window.reportFlowDiagnostic?.("local_request_client", "failed", {
             endpoint: "image", httpStatus: 0, errorKind: timedOut ? "timeout" : "network",
             queueWaitMs, loadMs, activeSlowCount, imageSource: imageSourceLabel(url),
@@ -156,9 +168,7 @@
             if (connected(img)) { queuedAt.set(img, Date.now()); pending.set(img, url); }
             coolDown(url);
           } else {
-            // R130 P1-A：prefetch.delete 会让 connected(img) 立刻变成 false（prefetch 是
-            // deepLegendsQueueImage 给脱离文档的图片保活用的），连接状态必须在删除之前
-            // 取好，否则补发的合成 error 会被自己的清理动作吞掉。
+            // 先记录连接态再清理 prefetch，确保补发 error 有效
             wasConnected = connected(img);
             prefetch.delete(img);
             exhausted = true;
@@ -179,16 +189,7 @@
           retries.delete(img);
           prefetch.delete(img);
         }
-        // R130 P1-A：超时放弃走的是 img.removeAttribute("src")，而移除 src 不会
-        // 触发任何 load/error 事件（Chromium 实测挂起请求移除 src 后 1.5s 内收到
-        // 事件 []）。调用方挂在 onerror 上的「换下一个候选地址 + 释放名额」因此
-        // 永远不会执行，收藏页 8 个卡片名额被占满后整屏永久停在「加载中」。
-        // 彻底放弃（不再重试）时补发一个合成 error，让调用方按失败正常收尾。
-        // 取消（cancelled）走的是 finish(false, true)，绝不能补发，否则会把已经
-        // 取消的卡片任务重新激活。自身监听已在上面移除，不会自我重入。
-        // data-queued-src 已经不是这个 url，说明调用方（第一层看门狗）早就推进到
-        // 下一个候选了，这时再补发会让调用方多推进一次、把本来能显示的那个地址直接
-        // 跳过；下面那段「URL 变了就重新入队」的逻辑会接手新地址，不需要这个 error。
+        // 超时彻底放弃时补发合成 error 通知调用方推进候选地址
         if (exhausted && !cancelled && wasConnected && img.getAttribute("data-queued-src") === url) {
           try { img.dispatchEvent(new Event("error")); } catch (_) {}
         }
@@ -212,6 +213,7 @@
       img.loading = "eager";
       img.src = url;
     }
+    currentRemoteHost = "";
   }
   function scan(root = document) {
     if (disposed || !window.document) return;
@@ -227,22 +229,22 @@
     for (const record of records) {
       if (record.type === "attributes") {
         if (record.attributeName === "data-in-game") sync_hidden_in_game();
+        else if (record.attributeName === "data-client-connected") pump();
         else enqueue(record.target);
       } else for (const node of record.addedNodes) scan(node);
     }
   });
-  mutations.observe(document.documentElement,{childList:true,subtree:true,attributes:true,attributeFilter:["data-queued-src","data-in-game"]});
+  mutations.observe(document.documentElement,{childList:true,subtree:true,attributes:true,attributeFilter:["data-queued-src","data-in-game","data-client-connected"]});
   document.addEventListener("visibilitychange", sync_hidden_in_game);
   const dispose = () => { disposed = true; document.removeEventListener("visibilitychange", sync_hidden_in_game); mutations.disconnect(); observer?.disconnect(); for (const cancel of active.values()) cancel(); for (const timer of cooldowns.values()) clearTimeout(timer); cooldowns.clear(); pending.clear(); };
   window.addEventListener("deep-legends:dispose", dispose, {once:true});
   window.addEventListener("beforeunload", dispose, {once:true});
   scan();
   window.deepLegendsImageQueueLimit = IMAGE_QUEUE_LIMIT;
-  // R130 P1-6：卡片图看门狗上报 card_image_stalled 时要带来源类别（不带路径）。
-  // 分类逻辑只有这一份，避免 app.js 各写一套把慢源归错类。
+  // 导出统一图片来源分类供卡片看门狗复用
   window.deepLegendsImageSourceLabel = imageSourceLabel;
   window.deepLegendsImageQueueRemoteLimit = REMOTE_LANE_LIMIT;
-  // 仅未挂载的离屏预取 Image 加入 prefetch，避免已挂载 DOM 节点卸载后被误保活
+  // 仅未挂载节点加入 prefetch，避免已卸载 DOM 被误保活
   window.deepLegendsQueueImage = (img, url) => { if (!img.isConnected) prefetch.add(img); img.setAttribute("data-queued-src", url); enqueue(img); };
   window.deepLegendsStatusRecovery = unavailable => {
     let bar = document.getElementById("local-status-recovery");
