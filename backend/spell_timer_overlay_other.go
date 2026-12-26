@@ -18,6 +18,7 @@ func newNativeSpellTimerOverlay() spellTimerOverlay {
 }
 
 func (noopSpellTimerOverlay) Show(image.Point, *spellTimerOverlayFrame) {}
+func (noopSpellTimerOverlay) Move(image.Point)                          {}
 func (noopSpellTimerOverlay) Hide()                                     {}
 func (noopSpellTimerOverlay) Close()                                    {}
 

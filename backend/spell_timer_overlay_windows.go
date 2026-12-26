@@ -36,7 +36,12 @@ const (
 	stWMAppShow  = 0x8001
 	stWMAppHide  = 0x8002
 	stWMAppClose = 0x8003
+	stWMAppMove  = 0x8004
 	stWMDestroy  = 0x0002
+
+	stSWPNoSize     = 0x0001
+	stSWPNoZOrder   = 0x0004
+	stSWPNoActivate = 0x0010
 
 	stFWNormal          = 400
 	stFWBold            = 700
@@ -58,6 +63,7 @@ var (
 	stDestroyWindow        = mayhemUser32.NewProc("DestroyWindow")
 	stDefWindowProcW       = mayhemUser32.NewProc("DefWindowProcW")
 	stShowWindow           = mayhemUser32.NewProc("ShowWindow")
+	stSetWindowPos         = mayhemUser32.NewProc("SetWindowPos")
 	stUpdateLayeredWindow  = mayhemUser32.NewProc("UpdateLayeredWindow")
 	stGetMessageW          = mayhemUser32.NewProc("GetMessageW")
 	stTranslateMessage     = mayhemUser32.NewProc("TranslateMessage")
@@ -160,12 +166,13 @@ type stPendingFrame struct {
 // windowsSpellTimerOverlay 在独立锁定 OS 线程里维护原生 Win32 分层置顶窗口。
 // 第一次 Show 时才创建窗口，Hide 时仅 SW_HIDE，Close 时销毁全部窗口/DC/位图并等待线程退出。
 type windowsSpellTimerOverlay struct {
-	mu      sync.Mutex
-	started bool
-	closed  bool
-	hwnd    uintptr
-	done    chan struct{}
-	pending *stPendingFrame
+	mu          sync.Mutex
+	started     bool
+	closed      bool
+	hwnd        uintptr
+	done        chan struct{}
+	pending     *stPendingFrame
+	pendingMove *image.Point
 }
 
 func newNativeSpellTimerOverlay() spellTimerOverlay {
@@ -268,6 +275,22 @@ func (o *windowsSpellTimerOverlay) runWindowThread(ready chan<- uintptr, sentRea
 					}
 				}
 			}
+		case stWMAppMove:
+			// 拖动过程中仅移动窗口左上角，不重新拷贝像素或提交位图，避免闪烁与额外重绘。
+			o.mu.Lock()
+			pt := o.pendingMove
+			o.pendingMove = nil
+			o.mu.Unlock()
+			if pt != nil && visible {
+				stSetWindowPos.Call(
+					hwnd,
+					0,
+					uintptr(int32(pt.X)),
+					uintptr(int32(pt.Y)),
+					0, 0,
+					stSWPNoSize|stSWPNoZOrder|stSWPNoActivate,
+				)
+			}
 		case stWMAppHide:
 			if visible {
 				stShowWindow.Call(hwnd, stSWHide)
@@ -340,16 +363,33 @@ func (o *windowsSpellTimerOverlay) Show(clientOrigin image.Point, frame *spellTi
 		return
 	}
 	o.pending = &stPendingFrame{origin: clientOrigin, frame: frame}
+	o.pendingMove = nil
 	hwnd := o.hwnd
 	o.mu.Unlock()
 
 	stPostMessageW.Call(hwnd, stWMAppShow, 0, 0)
 }
 
+// Move 仅移动已显示分层窗口的屏幕左上角位置，不重画位图内容。
+func (o *windowsSpellTimerOverlay) Move(screenPos image.Point) {
+	o.mu.Lock()
+	if o.closed || !o.started || o.hwnd == 0 {
+		o.mu.Unlock()
+		return
+	}
+	pt := screenPos
+	o.pendingMove = &pt
+	hwnd := o.hwnd
+	o.mu.Unlock()
+
+	stPostMessageW.Call(hwnd, stWMAppMove, 0, 0)
+}
+
 func (o *windowsSpellTimerOverlay) Hide() {
 	o.mu.Lock()
 	hwnd := o.hwnd
 	o.pending = nil
+	o.pendingMove = nil
 	o.mu.Unlock()
 	if hwnd != 0 {
 		stPostMessageW.Call(hwnd, stWMAppHide, 0, 0)
@@ -367,6 +407,7 @@ func (o *windowsSpellTimerOverlay) Close() {
 	done := o.done
 	o.hwnd = 0
 	o.pending = nil
+	o.pendingMove = nil
 	o.mu.Unlock()
 
 	if hwnd != 0 {

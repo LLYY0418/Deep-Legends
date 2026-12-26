@@ -80,16 +80,22 @@ func TestSpellTimerTrackerRecordRepeatRestartCancelAndUnsupported(t *testing.T) 
 	snap = tr.Snapshot(115)
 	spellTimerNear(t, "重新计时 Earliest", snap[0].Spells[0].Earliest, 415)
 
-	// 记录敌人 1 的技能，验证 Snapshot 按敌人 ID 升序
+	// 记录敌人 1 的技能，验证 Snapshot 按敌人 ID 升序，且到达最晚就绪时间后直接消失（P2）
 	if out := tr.Record(1, "SummonerHeal", 120, 121, 3000); out != spellTimerOutcomeRecorded {
 		t.Fatalf("记录敌人 1 返回 %q", out)
 	}
-	snap = tr.Snapshot(500)
+	snap = tr.Snapshot(300)
 	if len(snap) != 2 || snap[0].EnemyID != 1 || snap[1].EnemyID != 2 {
 		t.Fatalf("Snapshot 应按敌人 ID 升序：%+v", snap)
 	}
-	if snap[0].Spells[0].State != spellTimerUp || snap[0].Spells[0].Progress != 1 || snap[0].Spells[0].Remaining != 0 {
-		t.Errorf("已就绪状态字段不对：%+v", snap[0].Spells[0])
+	// t=360：敌人 1 治疗到达最晚就绪时间（120+240=360）直接从视图移除，只剩敌人 2
+	snap360 := tr.Snapshot(360)
+	if len(snap360) != 1 || snap360[0].EnemyID != 2 {
+		t.Fatalf("t=360 治疗到期后应只剩敌人 2：%+v", snap360)
+	}
+	// t=500：两者均已到达最晚就绪时间，视图应为空
+	if snap500 := tr.Snapshot(500); len(snap500) != 0 {
+		t.Fatalf("t=500 全部到达最晚时间后视图应为空：%+v", snap500)
 	}
 
 	// 取消不存在的记录
@@ -225,9 +231,9 @@ func TestSpellTimerTrackerCosmicInferenceRecomputeAndCancelRollback(t *testing.T
 		},
 	})
 
-	// t=100 放闪现（未知星界），t=200 放点燃（未知星界：Earliest=200+180/1.18=352.54, Latest=380）
+	// t=100 放闪现（未知星界），t=250 放点燃（未知星界：Earliest=250+180/1.18=402.54, Latest=430）
 	tr.Record(1, "SummonerFlash", 100, 100.5, 1000)
-	tr.Record(1, "SummonerDot", 200, 200.5, 2000)
+	tr.Record(1, "SummonerDot", 250, 250.5, 2000)
 
 	// t=360 第二次放闪现，间隔 260s ∈ [249.24, 295)，触发星界洞悉推断
 	if out := tr.Record(1, "SummonerFlash", 360, 360.5, 3000); out != spellTimerOutcomeRestarted {
@@ -238,17 +244,17 @@ func TestSpellTimerTrackerCosmicInferenceRecomputeAndCancelRollback(t *testing.T
 	if snap[0].Cosmic != spellTimerCosmicYes || snap[0].CosmicSource != "inferred" {
 		t.Fatalf("应推断出星界洞悉：%+v", snap[0])
 	}
-	// 验证另一个正在走的技能（点燃）被重算，Earliest == Latest == 352.54
+	// 验证另一个正在走的技能（点燃）被重算，Earliest == Latest == 402.54
 	var dotView spellTimerSpellView
 	for _, s := range snap[0].Spells {
 		if s.Key == "SummonerDot" {
 			dotView = s
 		}
 	}
-	spellTimerNear(t, "推断后点燃 Earliest", dotView.Earliest, 352.54)
-	spellTimerNear(t, "推断后点燃 Latest", dotView.Latest, 352.54)
+	spellTimerNear(t, "推断后点燃 Earliest", dotView.Earliest, 402.54)
+	spellTimerNear(t, "推断后点燃 Latest", dotView.Latest, 402.54)
 
-	// 取消触发推断的那次闪现点击：推断一并撤回，点燃恢复为未知区间 [352.54, 380]
+	// 取消触发推断的那次闪现点击：推断一并撤回，点燃恢复为未知区间 [402.54, 430]
 	if out := tr.Cancel(1, "SummonerFlash", 3000); out != spellTimerOutcomeCanceled {
 		t.Fatalf("取消闪现返回 %q", out)
 	}
@@ -259,8 +265,8 @@ func TestSpellTimerTrackerCosmicInferenceRecomputeAndCancelRollback(t *testing.T
 	if len(snap[0].Spells) != 1 || snap[0].Spells[0].Key != "SummonerDot" {
 		t.Fatalf("撤回后应只剩点燃：%+v", snap[0].Spells)
 	}
-	spellTimerNear(t, "撤回后点燃 Earliest", snap[0].Spells[0].Earliest, 352.54)
-	spellTimerNear(t, "撤回后点燃 Latest", snap[0].Spells[0].Latest, 380)
+	spellTimerNear(t, "撤回后点燃 Earliest", snap[0].Spells[0].Earliest, 402.54)
+	spellTimerNear(t, "撤回后点燃 Latest", snap[0].Spells[0].Latest, 430)
 }
 
 func TestSpellTimerTrackerInferenceExclusionsAndMaxBoots(t *testing.T) {

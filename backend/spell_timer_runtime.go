@@ -21,7 +21,15 @@ const (
 	spellTimerMaxHelperRestarts       = 2
 	spellTimerFaceRetryInterval       = 5 * time.Second
 	spellTimerFaceRetryMax            = 3
+	spellTimerDragTrackInterval       = 115 * time.Millisecond // 拖动跟踪小图节拍（<= 8.7 次/秒，严格 <= 10 次/秒）
+	spellTimerDragSettleChecks        = 2                      // 连续稳定帧数达到后停下并校正
+	spellTimerDragIdleMaxChecks       = 4                      // 触发后若一直未移动，最多探测次数
 )
+
+// spellTimerMovableOverlay 为支持仅移动窗口位置而不重画位图的可选浮层接口。
+type spellTimerMovableOverlay interface {
+	Move(screenPos image.Point)
+}
 
 var (
 	spellTimerNotchConfirmDelays = [3]time.Duration{
@@ -102,6 +110,7 @@ type spellTimerRuntimeDeps struct {
 	ClockSyncInterval       time.Duration
 	RestartCooldown         time.Duration
 	FaceRetryInterval       time.Duration
+	DragTrackInterval       time.Duration
 	NotchConfirmDelays      []time.Duration
 	InitialLocateDelays     []time.Duration
 	HelperRestartBackoffs   []time.Duration
@@ -162,6 +171,9 @@ func (d *spellTimerRuntimeDeps) fillDefaults() {
 	}
 	if d.FaceRetryInterval <= 0 {
 		d.FaceRetryInterval = spellTimerFaceRetryInterval
+	}
+	if d.DragTrackInterval <= 0 {
+		d.DragTrackInterval = spellTimerDragTrackInterval
 	}
 	if len(d.NotchConfirmDelays) == 0 {
 		d.NotchConfirmDelays = spellTimerNotchConfirmDelays[:]
@@ -869,6 +881,8 @@ type spellTimerSession struct {
 	spellIcons       map[string]*MayhemPixelView
 	missingIcons     map[string]bool
 	layout           spellTimerLayout
+	notchOffsetX     float64 // 校准后 panel.cx - notch.cx，保证缺口小图校正误差 <= 1px
+	notchOffsetY     float64 // 校准后 panel.line - notch.line
 	calibrated       bool
 	locating         bool
 	lastClientRect   MayhemWindowRect
@@ -878,6 +892,12 @@ type spellTimerSession struct {
 	renderer         *spellTimerRenderer
 	lastShownFrame   *spellTimerOverlayFrame
 	lastShownOrigin  image.Point
+	lastShownPanel   spellTimerPanel
+	lastOverlayPos   image.Point
+	trackSeq         uint64
+	activeTrackTab   uint64
+	trackStopCh      chan struct{}
+	panelDragging    bool
 	pendingClicks    []spellInputEvent
 	clickQueue       []spellInputEvent
 	baseGameTime     float64
@@ -896,11 +916,34 @@ type spellTimerSession struct {
 	redrawTotalMs    int64
 }
 
-// hideOverlay 统一持 overlayMu -> mu 隐藏浮层并同步更新 overlayVisible，防止 Tab 松开后迟到 Show 残留。
+// stopPanelTrackingLocked 立即终止正在运行的面板拖动跟踪并清空拖动标志（需持 s.mu）。
+func (s *spellTimerSession) stopPanelTrackingLocked() {
+	s.trackSeq++
+	s.activeTrackTab = 0
+	s.panelDragging = false
+	if s.trackStopCh != nil {
+		close(s.trackStopCh)
+		s.trackStopCh = nil
+	}
+}
+
+// pruneAndHasActiveTimersLocked 清理已到达最晚就绪时间的技能记录并返回是否仍有未就绪计时（需持 s.mu）。
+func (s *spellTimerSession) pruneAndHasActiveTimersLocked() bool {
+	if s.tracker == nil {
+		return false
+	}
+	if s.hasBaseTime {
+		s.tracker.PruneExpired(s.currentGameTimeLocked())
+	}
+	return s.tracker.HasAny()
+}
+
+// hideOverlay 统一持 overlayMu -> mu 隐藏浮层并同步更新 overlayVisible，同时停止面板拖动跟踪，防止 Tab 松开或记录归零后残留。
 func (s *spellTimerSession) hideOverlay() {
 	s.overlayMu.Lock()
 	s.mu.Lock()
 	s.overlayVisible = false
+	s.stopPanelTrackingLocked()
 	ov := s.overlay
 	s.mu.Unlock()
 	if ov != nil {
@@ -1054,6 +1097,7 @@ func (s *spellTimerSession) cleanup() {
 	ov := s.overlay
 	s.overlay = nil
 	s.overlayVisible = false
+	s.stopPanelTrackingLocked()
 	capr := s.capturer
 	s.capturer = nil
 	rast := s.rasterizer
@@ -1719,16 +1763,16 @@ func (s *spellTimerSession) onTabDown() {
 		return
 	}
 
-	// 已校准后再次开 Tab：没有任何记录且没有未认出行时什么都不做、不截图
+	// 已校准后再次开 Tab：先清理已到最晚就绪时间的记录；没有任何记录且没有未认出行时什么都不做、不截图
 	s.mu.Lock()
 	hasUnknown := countSpellTimerKnownRows(s.layout.rows) < len(s.enemies)
+	hasAny := s.pruneAndHasActiveTimersLocked()
 	s.mu.Unlock()
-	hasAny := tracker.HasAny()
 	if !hasAny && !hasUnknown {
 		return
 	}
 
-	// 有记录时立刻按已校准位置显示浮层；有记录或有未认出行时启动 30/80/160ms 三次缺口小图确认
+	// 有记录时立刻按已校准（或本局记住的新）位置显示浮层；有记录或有未认出行时启动 30/80/160ms 三次缺口小图确认
 	if hasAny {
 		s.renderAndShowOverlay()
 	}
@@ -1743,6 +1787,7 @@ func (s *spellTimerSession) onTabUp() {
 	s.tabDown = false
 	s.tabSeq++
 	s.pendingClicks = nil
+	s.stopPanelTrackingLocked()
 	s.mu.Unlock()
 
 	s.hideOverlay()
@@ -1770,28 +1815,80 @@ func (s *spellTimerSession) captureClientRect(capr spellTimerCapturer, rect imag
 	return view, clientRC, ok, elapsedMs
 }
 
-// spellTimerPanelCaptureRect 计算首次开 Tab 截面板的客户区矩形（覆盖面板中线、左右两队头像与技能图标）。
+// spellTimerPanelCaptureRect 计算首次开 Tab 或全客户区重定位时的截图矩形。
+// 玩家可将 Tab 面板拖动到客户区任意位置（如上移 200px、下移 250px 或左右 600px），必须覆盖整个客户区。
 func spellTimerPanelCaptureRect(clientW, clientH int) image.Rectangle {
 	if clientW <= 0 || clientH <= 0 {
 		return image.Rectangle{}
 	}
-	s := float64(clientH) / spellTimerRefH
-	cx := float64(clientW) / 2
-	line := spellTimerLineY * s
-	x0 := int(math.Floor(cx - 780*s))
-	x1 := int(math.Ceil(cx + 780*s))
-	y0 := int(math.Floor(line - 40*s))
-	y1 := int(math.Ceil(line + 560*s))
-	return image.Rect(x0, y0, x1, y1).Intersect(image.Rect(0, 0, clientW, clientH))
+	return image.Rect(0, 0, clientW, clientH)
 }
 
-// spellTimerNotchConfirmRect 计算缺口小图确认区域（约 80u x 29u）。
+// spellTimerNotchConfirmRect 计算缺口小图确认区域（约 84u x 31u）。
 func spellTimerNotchConfirmRect(p spellTimerPanel, clientW, clientH int) image.Rectangle {
 	x0 := int(math.Floor(p.cx - 42*p.s))
 	x1 := int(math.Ceil(p.cx + 42*p.s))
 	y0 := int(math.Floor(p.line - 6*p.s))
 	y1 := int(math.Ceil(p.line + 25*p.s))
 	return image.Rect(x0, y0, x1, y1).Intersect(image.Rect(0, 0, clientW, clientH))
+}
+
+// spellTimerNotchTrackRect 计算拖动跟踪期间的紧凑缺口小图（仅占客户区约 2%~3% 面积，兼顾高速拖动）。
+func spellTimerNotchTrackRect(p spellTimerPanel, clientW, clientH int) image.Rectangle {
+	if clientW <= 0 || clientH <= 0 || p.s <= 0 {
+		return image.Rectangle{}
+	}
+	x0 := int(math.Floor(p.cx - 185*p.s))
+	x1 := int(math.Ceil(p.cx + 185*p.s))
+	y0 := int(math.Floor(p.line - 115*p.s))
+	y1 := int(math.Ceil(p.line + 135*p.s))
+	return image.Rect(x0, y0, x1, y1).Intersect(image.Rect(0, 0, clientW, clientH))
+}
+
+// spellTimerNotchExpandRect 计算缺口丢失后在旧位置附近的扩大局部查找小图（面积远小于全客户区）。
+func spellTimerNotchExpandRect(p spellTimerPanel, clientW, clientH int) image.Rectangle {
+	if clientW <= 0 || clientH <= 0 || p.s <= 0 {
+		return image.Rectangle{}
+	}
+	x0 := int(math.Floor(p.cx - 320*p.s))
+	x1 := int(math.Ceil(p.cx + 320*p.s))
+	y0 := int(math.Floor(p.line - 240*p.s))
+	y1 := int(math.Ceil(p.line + 260*p.s))
+	return image.Rect(x0, y0, x1, y1).Intersect(image.Rect(0, 0, clientW, clientH))
+}
+
+// isPointInSpellTimerPanel 判断客户区坐标是否落在 Tab 面板区域内（含标题栏与边框，用于识别拖动意图）。
+func isPointInSpellTimerPanel(p spellTimerPanel, x, y float64) bool {
+	if p.s <= 0 {
+		return false
+	}
+	u := (x - p.cx) / p.s
+	v := (y - p.line) / p.s
+	return u >= -820 && u <= 820 && v >= -150 && v <= 600
+}
+
+// measureSpellTimerNotchOffset 计算已自校准面板中心与纯缺口匹配结果之间的刚体偏移，确保后续缺口跟踪误差 <= 1px。
+func measureSpellTimerNotchOffset(view MayhemPixelView, panel spellTimerPanel) (float64, float64) {
+	if view.Empty() || panel.s <= 0 {
+		return 0, 0
+	}
+	score, np := findSpellTimerPanelNear(view, newSpellTimerNotchTemplate(panel.s), panel.cx, panel.line, panel.s, 4)
+	if score < spellTimerNotchMin {
+		return 0, 0
+	}
+	ox, oy := panel.cx-np.cx, panel.line-np.line
+	if math.Abs(ox) > 4*panel.s || math.Abs(oy) > 4*panel.s {
+		return 0, 0
+	}
+	return ox, oy
+}
+
+func applySpellTimerNotchOffset(raw spellTimerPanel, ox, oy float64) spellTimerPanel {
+	return spellTimerPanel{
+		cx:   raw.cx + ox,
+		line: raw.line + oy,
+		s:    raw.s,
+	}
 }
 
 // spellTimerEnemyStripCaptureRect 计算敌方 5 行「技能图标 + 头像」竖条的客户区截图矩形（左右侧通用，四周至少留 5u 且满足图标 3px 比对余量，再裁到客户区）。
@@ -1957,10 +2054,13 @@ func (s *spellTimerSession) runInitialLocate(initialSeq uint64) {
 				if layout.left {
 					side = "left"
 				}
+				notchOX, notchOY := measureSpellTimerNotchOffset(view, layout.panel)
 
 				// 原子切换 calibrated=true 并将暂存点击按原序压入 clickQueue 头部，保证严格先于后续到达的点击
 				s.mu.Lock()
 				s.layout = layout
+				s.notchOffsetX = notchOX
+				s.notchOffsetY = notchOY
 				s.calibrated = true
 				s.lastClientRect = clientRC
 				s.locateSuccesses++
@@ -1970,7 +2070,7 @@ func (s *spellTimerSession) runInitialLocate(initialSeq uint64) {
 					s.signalClickWorkerLocked()
 				}
 				sameTab := s.tabDown && s.tabSeq == seq
-				hasAny := s.tracker != nil && s.tracker.HasAny()
+				hasAny := s.pruneAndHasActiveTimersLocked()
 				s.mu.Unlock()
 
 				s.deps.RecordDiagnostic(map[string]any{
@@ -2050,7 +2150,15 @@ func (s *spellTimerSession) runNotchConfirmation(seq uint64) {
 				s.mu.Unlock()
 				return
 			}
+			hasUnknown := countSpellTimerKnownRows(s.layout.rows) < len(s.enemies)
+			hasAny := s.pruneAndHasActiveTimersLocked()
+			if !hasAny && !hasUnknown {
+				s.mu.Unlock()
+				s.hideOverlay()
+				return
+			}
 			panel := s.layout.panel
+			ox, oy := s.notchOffsetX, s.notchOffsetY
 			lastRC := s.lastClientRect
 			capr := s.capturer
 			s.mu.Unlock()
@@ -2063,15 +2171,46 @@ func (s *spellTimerSession) runNotchConfirmation(seq uint64) {
 			if !ok || view.Empty() || clientRC.W != lastRC.W || clientRC.H != lastRC.H {
 				continue
 			}
-			score, _ := findSpellTimerPanelNear(view, newSpellTimerNotchTemplate(panel.s), panel.cx, panel.line, panel.s, 4)
+			score, rawP := findSpellTimerPanelNear(view, newSpellTimerNotchTemplate(panel.s), panel.cx-ox, panel.line-oy, panel.s, 4)
 			if score >= spellTimerNotchMin {
+				newPanel := applySpellTimerNotchOffset(rawP, ox, oy)
+				if math.Hypot(newPanel.cx-panel.cx, newPanel.line-panel.line) > 1.5 {
+					s.mu.Lock()
+					if s.tabDown && s.tabSeq == seq && s.calibrated {
+						s.layout.panel = newPanel
+						s.lastClientRect = clientRC
+					}
+					s.mu.Unlock()
+					s.alignOverlayAfterSettle(newPanel)
+				}
 				// 一次通过即停；若仍有未认出的 -1 行则顺便截一次竖条补认（仅填 -1 行，不动已认出行）
 				s.tryFillUnknownRowsAfterNotch(seq)
 				return
 			}
 		}
 
-		// 三次都不过：立刻隐藏浮层并标记需要重新校准
+		// 旧位置 ±4u 三次未通过：记录丢失并在同一次按住 Tab 内依次扩大局部、全客户区重新寻找。
+		s.mu.Lock()
+		stillSame := s.tabDown && s.tabSeq == seq && s.calibrated
+		s.mu.Unlock()
+		if !stillSame {
+			return
+		}
+		lostAt := s.now()
+		realLostAt := time.Now()
+		s.deps.RecordDiagnostic(map[string]any{
+			"event":  "spell_timer_panel_track",
+			"action": "lost",
+			"source": "notch_confirm",
+		})
+
+		if newPanel, found := s.relocatePanelInHold(seq, "notch_confirm", lostAt, realLostAt); found {
+			s.alignOverlayAfterSettle(newPanel)
+			s.tryFillUnknownRowsAfterNotch(seq)
+			return
+		}
+
+		// 扩大局部与全客户区都找不到（确认面板未打开）：隐藏浮层并标记需要重新校准。
 		s.mu.Lock()
 		sameSeq := s.tabSeq == seq
 		if sameSeq {
@@ -2082,6 +2221,543 @@ func (s *spellTimerSession) runNotchConfirmation(seq uint64) {
 			s.hideOverlay()
 		}
 	})
+}
+
+// relocatePanelInHold 在同一次按住 Tab 内重新查找面板位置：先在旧位置附近扩大局部查找，再查整个客户区。
+func (s *spellTimerSession) relocatePanelInHold(seq uint64, source string, lostAt, realLostAt time.Time) (spellTimerPanel, bool) {
+	s.mu.Lock()
+	if s.ctx.Err() != nil || !s.tabDown || s.tabSeq != seq || !s.calibrated {
+		s.mu.Unlock()
+		return spellTimerPanel{}, false
+	}
+	oldPanel := s.layout.panel
+	ox, oy := s.notchOffsetX, s.notchOffsetY
+	lastRC := s.lastClientRect
+	capr := s.capturer
+	templates := s.enemyTemplates
+	s.mu.Unlock()
+
+	if capr == nil || lastRC.W <= 0 || lastRC.H <= 0 {
+		return spellTimerPanel{}, false
+	}
+
+	calcDurMs := func() int64 {
+		d1 := s.now().Sub(lostAt).Milliseconds()
+		d2 := time.Since(realLostAt).Milliseconds()
+		if d2 > d1 {
+			d1 = d2
+		}
+		if d1 < 0 {
+			return 0
+		}
+		return d1
+	}
+
+	// 第 1 级：旧位置附近扩大局部查找（仅截小图，不扫全客户区）。
+	expRect := spellTimerNotchExpandRect(oldPanel, lastRC.W, lastRC.H)
+	if !expRect.Empty() {
+		view, clientRC, ok, _ := s.captureClientRect(capr, expRect)
+		if ok && !view.Empty() && clientRC.W == lastRC.W && clientRC.H == lastRC.H {
+			score, rawP := findSpellTimerPanelWide(view, view.Bounds, []float64{oldPanel.s})
+			if score >= spellTimerNotchMin {
+				newPanel := applySpellTimerNotchOffset(rawP, ox, oy)
+				if newPanel.cx > 0 && newPanel.cx < float64(clientRC.W) && newPanel.line > 0 && newPanel.line < float64(clientRC.H) {
+					s.mu.Lock()
+					stillValid := s.tabDown && s.tabSeq == seq && s.calibrated
+					if stillValid {
+						s.layout.panel = newPanel
+						s.lastClientRect = clientRC
+					}
+					s.mu.Unlock()
+					if !stillValid {
+						return spellTimerPanel{}, false
+					}
+					s.deps.RecordDiagnostic(map[string]any{
+						"event":       "spell_timer_panel_track",
+						"action":      "relocated",
+						"source":      source,
+						"scope":       "local",
+						"dx":          math.Round((newPanel.cx-oldPanel.cx)*10) / 10,
+						"dy":          math.Round((newPanel.line-oldPanel.line)*10) / 10,
+						"duration_ms": calcDurMs(),
+						"notch_score": math.Round(score*1000) / 1000,
+					})
+					return newPanel, true
+				}
+			}
+		}
+	}
+
+	// 再次确认仍在同一次按住 Tab 内，再进行第 2 级全客户区查找。
+	s.mu.Lock()
+	stillSame := s.ctx.Err() == nil && s.tabDown && s.tabSeq == seq && s.calibrated
+	s.mu.Unlock()
+	if !stillSame {
+		return spellTimerPanel{}, false
+	}
+
+	// 第 2 级：全客户区查找，并通过完整面板校验（头像 + 图标自校准）防止未开面板误认。
+	fullRect := spellTimerPanelCaptureRect(lastRC.W, lastRC.H)
+	view, clientRC, ok, _ := s.captureClientRect(capr, fullRect)
+	if !ok || view.Empty() || clientRC.W != lastRC.W || clientRC.H != lastRC.H {
+		return spellTimerPanel{}, false
+	}
+
+	if len(templates) > 0 {
+		hint := oldPanel
+		newLayout, stats, found := locateSpellTimerPanelWithStats(view, clientRC.W, clientRC.H, &hint, templates)
+		if !found {
+			return spellTimerPanel{}, false
+		}
+		newOX, newOY := measureSpellTimerNotchOffset(view, newLayout.panel)
+		s.mu.Lock()
+		stillValid := s.tabDown && s.tabSeq == seq && s.calibrated
+		if stillValid {
+			s.layout.panel = newLayout.panel
+			s.layout.left = newLayout.left
+			s.notchOffsetX = newOX
+			s.notchOffsetY = newOY
+			s.lastClientRect = clientRC
+			if countSpellTimerKnownRows(newLayout.rows) >= countSpellTimerKnownRows(s.layout.rows) {
+				s.layout.rows = newLayout.rows
+			} else if filled, changed := fillSpellTimerUnknownRows(s.layout.rows, newLayout.rows); changed {
+				s.layout.rows = filled
+			}
+		}
+		s.mu.Unlock()
+		if !stillValid {
+			return spellTimerPanel{}, false
+		}
+		s.deps.RecordDiagnostic(map[string]any{
+			"event":       "spell_timer_panel_track",
+			"action":      "relocated",
+			"source":      source,
+			"scope":       "full",
+			"dx":          math.Round((newLayout.panel.cx-oldPanel.cx)*10) / 10,
+			"dy":          math.Round((newLayout.panel.line-oldPanel.line)*10) / 10,
+			"duration_ms": calcDurMs(),
+			"notch_score": math.Round(stats.NotchScore*1000) / 1000,
+		})
+		return newLayout.panel, true
+	}
+
+	score, rawP := findSpellTimerPanelWide(view, view.Bounds, []float64{oldPanel.s})
+	if score < spellTimerNotchMin {
+		return spellTimerPanel{}, false
+	}
+	newPanel := applySpellTimerNotchOffset(rawP, ox, oy)
+	s.mu.Lock()
+	stillValid := s.tabDown && s.tabSeq == seq && s.calibrated
+	if stillValid {
+		s.layout.panel = newPanel
+		s.lastClientRect = clientRC
+	}
+	s.mu.Unlock()
+	if !stillValid {
+		return spellTimerPanel{}, false
+	}
+	s.deps.RecordDiagnostic(map[string]any{
+		"event":       "spell_timer_panel_track",
+		"action":      "relocated",
+		"source":      source,
+		"scope":       "full",
+		"dx":          math.Round((newPanel.cx-oldPanel.cx)*10) / 10,
+		"dy":          math.Round((newPanel.line-oldPanel.line)*10) / 10,
+		"duration_ms": calcDurMs(),
+		"notch_score": math.Round(score*1000) / 1000,
+	})
+	return newPanel, true
+}
+
+// startDragFollow 在按住 Tab 且有记录时启动面板拖动小图跟踪（同一次按住 Tab 最多运行一个实例）。
+func (s *spellTimerSession) startDragFollow(seq uint64) {
+	s.mu.Lock()
+	if s.ctx.Err() != nil || !s.tabDown || s.tabSeq != seq || !s.calibrated {
+		s.mu.Unlock()
+		return
+	}
+	if !s.pruneAndHasActiveTimersLocked() {
+		s.mu.Unlock()
+		return
+	}
+	if s.trackStopCh != nil && s.activeTrackTab == seq {
+		s.mu.Unlock()
+		return
+	}
+	if s.trackStopCh != nil {
+		close(s.trackStopCh)
+	}
+	stopCh := make(chan struct{})
+	s.trackSeq++
+	tSeq := s.trackSeq
+	s.activeTrackTab = seq
+	s.trackStopCh = stopCh
+	s.mu.Unlock()
+
+	go func() {
+		defer func() {
+			s.mu.Lock()
+			if s.trackSeq == tSeq {
+				s.panelDragging = false
+				s.activeTrackTab = 0
+				if s.trackStopCh == stopCh {
+					s.trackStopCh = nil
+				}
+			}
+			s.mu.Unlock()
+		}()
+		defer recoverPanic("spell_timer.drag_follow")
+		s.runDragFollow(seq, tSeq, stopCh)
+	}()
+}
+
+// runDragFollow 拖动期间按 <= 10 次/秒的节拍只截紧凑小图跟踪缺口：
+// 移动中仅调用 Move 平移窗口不重画内容；停下后用缺口小图精校正并退出跟踪。
+func (s *spellTimerSession) runDragFollow(seq, tSeq uint64, stopCh <-chan struct{}) {
+	s.deps.RunLowPriority(func() {
+		interval := s.deps.DragTrackInterval
+		if interval <= 0 {
+			interval = spellTimerDragTrackInterval
+		}
+
+		s.mu.Lock()
+		if !s.tabDown || s.tabSeq != seq || s.trackSeq != tSeq || !s.calibrated {
+			s.mu.Unlock()
+			return
+		}
+		startPanel := s.layout.panel
+		s.mu.Unlock()
+
+		startClock := s.now()
+		realStart := time.Now()
+		var lastRealTick time.Time
+		moved := false
+		stableChecks := 0
+		idleChecks := 0
+		trackCaptures := 0
+		moveCount := 0
+
+		for {
+			// 用真实墙钟执行节拍限流，严格保证跟踪期截图 <= 10 次/秒（不受测试假时钟影响）。
+			if !lastRealTick.IsZero() {
+				wait := interval - time.Since(lastRealTick)
+				if wait > 0 {
+					timer := time.NewTimer(wait)
+					select {
+					case <-s.ctx.Done():
+						timer.Stop()
+						return
+					case <-stopCh:
+						timer.Stop()
+						return
+					case <-timer.C:
+					}
+				}
+			}
+
+			s.mu.Lock()
+			if s.ctx.Err() != nil || !s.tabDown || s.tabSeq != seq || s.trackSeq != tSeq || !s.calibrated {
+				s.mu.Unlock()
+				return
+			}
+			if !s.pruneAndHasActiveTimersLocked() {
+				s.mu.Unlock()
+				s.hideOverlay()
+				return
+			}
+			curPanel := s.layout.panel
+			ox, oy := s.notchOffsetX, s.notchOffsetY
+			lastRC := s.lastClientRect
+			capr := s.capturer
+			s.mu.Unlock()
+
+			if capr == nil || lastRC.W <= 0 || lastRC.H <= 0 {
+				return
+			}
+
+			// 已检测到连续稳定帧时，本次直接用紧凑缺口小图做最终精校正。
+			useConfirm := moved && stableChecks >= 1
+			var rect image.Rectangle
+			if useConfirm {
+				rect = spellTimerNotchConfirmRect(curPanel, lastRC.W, lastRC.H)
+			} else {
+				rect = spellTimerNotchTrackRect(curPanel, lastRC.W, lastRC.H)
+			}
+			if rect.Empty() {
+				return
+			}
+
+			lastRealTick = time.Now()
+			view, clientRC, ok, _ := s.captureClientRect(capr, rect)
+			trackCaptures++
+			if !ok || view.Empty() {
+				idleChecks++
+				if idleChecks >= spellTimerDragIdleMaxChecks {
+					return
+				}
+				continue
+			}
+			if clientRC.W != lastRC.W || clientRC.H != lastRC.H {
+				s.mu.Lock()
+				if s.tabSeq == seq {
+					s.calibrated = false
+				}
+				s.mu.Unlock()
+				s.hideOverlay()
+				return
+			}
+
+			var score float64
+			var rawP spellTimerPanel
+			if useConfirm {
+				score, rawP = findSpellTimerPanelNear(view, newSpellTimerNotchTemplate(curPanel.s), curPanel.cx-ox, curPanel.line-oy, curPanel.s, 4)
+			} else {
+				score, rawP = findSpellTimerPanelWide(view, view.Bounds, []float64{curPanel.s})
+			}
+
+			if score >= spellTimerNotchMin {
+				newPanel := applySpellTimerNotchOffset(rawP, ox, oy)
+				stepDist := math.Hypot(newPanel.cx-curPanel.cx, newPanel.line-curPanel.line)
+				if stepDist > 1.5 {
+					moved = true
+					stableChecks = 0
+					idleChecks = 0
+					s.mu.Lock()
+					if !s.tabDown || s.tabSeq != seq || s.trackSeq != tSeq || !s.calibrated {
+						s.mu.Unlock()
+						return
+					}
+					s.panelDragging = true
+					s.layout.panel = newPanel
+					s.lastClientRect = clientRC
+					s.mu.Unlock()
+
+					// 拖动中仅移动窗口位置，绝不重画位图内容。
+					if s.moveOverlayToPanel(newPanel) {
+						moveCount++
+					}
+					continue
+				}
+
+				if !moved {
+					idleChecks++
+					if idleChecks >= spellTimerDragIdleMaxChecks {
+						return
+					}
+					continue
+				}
+
+				// 拖动后连续稳定：更新亚像素精校正位置，达标后对齐浮层并退出跟踪。
+				stableChecks++
+				s.mu.Lock()
+				stillValid := s.tabDown && s.tabSeq == seq && s.trackSeq == tSeq && s.calibrated
+				if stillValid {
+					s.layout.panel = newPanel
+					s.lastClientRect = clientRC
+				}
+				s.mu.Unlock()
+				if !stillValid {
+					return
+				}
+				if stableChecks >= spellTimerDragSettleChecks {
+					s.mu.Lock()
+					if s.trackSeq == tSeq {
+						s.panelDragging = false
+					}
+					s.mu.Unlock()
+					s.alignOverlayAfterSettle(newPanel)
+
+					durMs := s.now().Sub(startClock).Milliseconds()
+					if realMs := time.Since(realStart).Milliseconds(); realMs > durMs {
+						durMs = realMs
+					}
+					if durMs < 0 {
+						durMs = 0
+					}
+					s.deps.RecordDiagnostic(map[string]any{
+						"event":       "spell_timer_panel_track",
+						"action":      "settled",
+						"dx":          math.Round((newPanel.cx-startPanel.cx)*10) / 10,
+						"dy":          math.Round((newPanel.line-startPanel.line)*10) / 10,
+						"duration_ms": durMs,
+						"captures":    trackCaptures,
+						"moves":       moveCount,
+					})
+					return
+				}
+				continue
+			}
+
+			// 停下精校正时如果缺口又移出了 ±4u，回到追踪小图继续追。
+			if useConfirm {
+				stableChecks = 0
+				continue
+			}
+
+			// 紧凑追踪小图丢目标（如极速甩动）：记丢失并在同一次按住 Tab 内扩大局部再查全客户区。
+			lostAt := s.now()
+			realLostAt := time.Now()
+			s.deps.RecordDiagnostic(map[string]any{
+				"event":  "spell_timer_panel_track",
+				"action": "lost",
+				"source": "drag_track",
+			})
+			relocatedPanel, found := s.relocatePanelInHold(seq, "drag_track", lostAt, realLostAt)
+			if !found {
+				s.mu.Lock()
+				sameSeq := s.tabSeq == seq
+				if sameSeq {
+					s.calibrated = false
+				}
+				s.mu.Unlock()
+				if sameSeq {
+					s.hideOverlay()
+				}
+				return
+			}
+			moved = true
+			stableChecks = 0
+			idleChecks = 0
+			s.mu.Lock()
+			if s.tabDown && s.tabSeq == seq && s.trackSeq == tSeq {
+				s.panelDragging = true
+			}
+			s.mu.Unlock()
+			if s.moveOverlayToPanel(relocatedPanel) {
+				moveCount++
+			}
+		}
+	})
+}
+
+// moveOverlayToPanel 仅移动已显示浮层窗口的屏幕位置，不触发渲染与 Show（严格保持 overlayMu -> mu 锁顺序）。
+func (s *spellTimerSession) moveOverlayToPanel(panel spellTimerPanel) bool {
+	s.overlayMu.Lock()
+	s.mu.Lock()
+	if !s.tabDown || !s.calibrated || !s.overlayVisible || s.overlay == nil || s.lastShownFrame == nil {
+		s.mu.Unlock()
+		s.overlayMu.Unlock()
+		return false
+	}
+	ov := s.overlay
+	mover, canMove := ov.(spellTimerMovableOverlay)
+	if !canMove {
+		s.mu.Unlock()
+		s.overlayMu.Unlock()
+		s.renderAndShowOverlay()
+		return true
+	}
+	frame := s.lastShownFrame
+	clientRC := s.lastClientRect
+	dx := int(math.Round(panel.cx - s.lastShownPanel.cx))
+	dy := int(math.Round(panel.line - s.lastShownPanel.line))
+	pos := image.Pt(clientRC.X+frame.Rect.Min.X+dx, clientRC.Y+frame.Rect.Min.Y+dy)
+	// 夹在游戏客户区内，避免浮层移出窗口边界
+	if clientRC.W >= frame.Width {
+		if pos.X < clientRC.X {
+			pos.X = clientRC.X
+		}
+		if maxX := clientRC.X + clientRC.W - frame.Width; pos.X > maxX {
+			pos.X = maxX
+		}
+	}
+	if clientRC.H >= frame.Height {
+		if pos.Y < clientRC.Y {
+			pos.Y = clientRC.Y
+		}
+		if maxY := clientRC.Y + clientRC.H - frame.Height; pos.Y > maxY {
+			pos.Y = maxY
+		}
+	}
+	if pos == s.lastOverlayPos {
+		s.mu.Unlock()
+		s.overlayMu.Unlock()
+		return false
+	}
+	s.lastOverlayPos = pos
+	s.mu.Unlock()
+
+	mover.Move(pos)
+	s.overlayMu.Unlock()
+	return true
+}
+
+// alignOverlayAfterSettle 在停下校正或同次按 Tab 重定位后，将浮层对齐到精确面板位置（尺寸不变时仅 Move 不重画）。
+func (s *spellTimerSession) alignOverlayAfterSettle(panel spellTimerPanel) {
+	s.mu.Lock()
+	if !s.tabDown || !s.calibrated || s.tracker == nil || s.overlay == nil {
+		s.mu.Unlock()
+		return
+	}
+	now := s.currentGameTimeLocked()
+	if s.hasBaseTime {
+		s.tracker.PruneExpired(now)
+	}
+	layout := s.layout
+	layout.panel = panel
+	clientRC := s.lastClientRect
+	tracker := s.tracker
+	s.mu.Unlock()
+
+	views := tracker.Snapshot(now)
+	if len(views) == 0 {
+		s.hideOverlay()
+		return
+	}
+	viewByEnemy := make(map[int]spellTimerEnemyView, len(views))
+	for _, v := range views {
+		viewByEnemy[v.EnemyID] = v
+	}
+	cards := make([]spellTimerRowCard, 0, len(views))
+	for row, enemyID := range layout.rows {
+		if enemyID < 0 {
+			continue
+		}
+		if v, ok := viewByEnemy[enemyID]; ok && len(v.Spells) > 0 {
+			cards = append(cards, spellTimerRowCard{Row: row, Spells: v.Spells})
+		}
+	}
+	placements := computeSpellTimerCardRects(panel, layout.left, clientRC.W, clientRC.H, cards)
+	if len(placements) == 0 {
+		s.hideOverlay()
+		return
+	}
+	var wantBounds image.Rectangle
+	for i, pl := range placements {
+		if i == 0 {
+			wantBounds = pl.Rect
+		} else {
+			wantBounds = wantBounds.Union(pl.Rect)
+		}
+	}
+
+	s.overlayMu.Lock()
+	s.mu.Lock()
+	stillValid := s.tabDown && s.calibrated && s.overlay != nil
+	if !stillValid {
+		s.mu.Unlock()
+		s.overlayMu.Unlock()
+		return
+	}
+	ov := s.overlay
+	mover, canMove := ov.(spellTimerMovableOverlay)
+	if s.overlayVisible && canMove && s.lastShownFrame != nil && wantBounds.Size() == s.lastShownFrame.Rect.Size() {
+		exactPos := image.Pt(s.lastClientRect.X+wantBounds.Min.X, s.lastClientRect.Y+wantBounds.Min.Y)
+		moved := exactPos != s.lastOverlayPos
+		if moved {
+			s.lastOverlayPos = exactPos
+		}
+		s.mu.Unlock()
+		if moved {
+			mover.Move(exactPos)
+		}
+		s.overlayMu.Unlock()
+		return
+	}
+	s.mu.Unlock()
+	s.overlayMu.Unlock()
+
+	s.renderAndShowOverlay()
 }
 
 // tryFillUnknownRowsAfterNotch 在缺口确认通过后，若存在未认出的敌人行，截一次竖条补认（只填 -1 行，不改动已认出的行）。
@@ -2119,7 +2795,7 @@ func (s *spellTimerSession) tryFillUnknownRowsAfterNotch(seq uint64) {
 	if changed {
 		s.layout.rows = nextRows
 	}
-	shouldRender := changed && s.tabDown && s.tabSeq == seq && s.tracker != nil && s.tracker.HasAny()
+	shouldRender := changed && s.tabDown && s.tabSeq == seq && s.pruneAndHasActiveTimersLocked()
 	s.mu.Unlock()
 
 	if shouldRender {
@@ -2201,6 +2877,18 @@ func (s *spellTimerSession) processClickQueued(ev spellInputEvent) {
 	clientX, clientY := spellTimerScreenToClient(ev.X, ev.Y, clientRC)
 	row, slot, hit := hitSpellTimerIcon(layout.panel, layout.left, clientX, clientY)
 	if !hit {
+		// 按住 Tab 且有记录时，左键点在面板非图标区域可能是开始拖动 Tab 面板，启动小图跟随。
+		if ev.Button == "left" {
+			s.mu.Lock()
+			tabDown := s.tabDown
+			seq := s.tabSeq
+			hasActive := s.pruneAndHasActiveTimersLocked()
+			panel := s.layout.panel
+			s.mu.Unlock()
+			if tabDown && hasActive && isPointInSpellTimerPanel(panel, clientX, clientY) {
+				s.startDragFollow(seq)
+			}
+		}
 		return
 	}
 
@@ -2449,7 +3137,10 @@ func (s *spellTimerSession) processHitClick(ev spellInputEvent, layout spellTime
 	}
 
 	if tabStillDown {
-		if tracker.HasAny() {
+		s.mu.Lock()
+		hasActive := s.pruneAndHasActiveTimersLocked()
+		s.mu.Unlock()
+		if hasActive {
 			s.renderAndShowOverlay()
 		} else {
 			s.hideOverlay()
@@ -2540,6 +3231,9 @@ func (s *spellTimerSession) renderAndShowOverlay() {
 		return
 	}
 	now := s.currentGameTimeLocked()
+	if s.hasBaseTime {
+		s.tracker.PruneExpired(now)
+	}
 	layout := s.layout
 	clientRC := s.lastClientRect
 	icons := s.spellIcons
@@ -2582,6 +3276,7 @@ func (s *spellTimerSession) renderAndShowOverlay() {
 	t0 := s.now()
 	frame, reused := renderer.Render(layout.panel, layout.left, clientRC.W, clientRC.H, cards, icons, rasterizer)
 	if frame == nil {
+		s.hideOverlay()
 		return
 	}
 
@@ -2595,12 +3290,15 @@ func (s *spellTimerSession) renderAndShowOverlay() {
 		clientRC = s.lastClientRect
 	}
 	origin := image.Pt(clientRC.X, clientRC.Y)
-	// 仅在浮层当前可见、坐标未变且复用同一帧位图时跳过 Show；隐藏再显示或坐标变更仍须重新 Show。
-	skipShow := stillValid && wasVisible && reused && lastFrame == frame && lastOrigin == origin
+	wantPos := origin.Add(frame.Rect.Min)
+	// 仅在浮层当前可见、坐标与位置未变且复用同一帧位图时跳过 Show；隐藏再显示或坐标变更仍须重新 Show。
+	skipShow := stillValid && wasVisible && reused && lastFrame == frame && lastOrigin == origin && s.lastOverlayPos == wantPos
 	if stillValid && !skipShow {
 		s.overlayVisible = true
 		s.lastShownFrame = frame
 		s.lastShownOrigin = origin
+		s.lastShownPanel = layout.panel
+		s.lastOverlayPos = wantPos
 	}
 	s.mu.Unlock()
 	if stillValid && !skipShow {
@@ -2630,15 +3328,19 @@ func (s *spellTimerSession) runPeriodicMaintenance() {
 		case <-redrawTicker.C:
 			s.mu.Lock()
 			visible := s.overlayVisible && s.tabDown
-			hasAny := s.tracker != nil && s.tracker.HasAny()
+			dragging := s.panelDragging
+			hasAny := s.pruneAndHasActiveTimersLocked()
 			s.mu.Unlock()
-			if visible && hasAny {
+			if visible && !hasAny {
+				// 全部技能到达最晚就绪时间：立即隐藏浮层并停止跟踪截图
+				s.hideOverlay()
+			} else if visible && hasAny && !dragging {
 				s.renderAndShowOverlay()
 			}
 		case <-clockTicker.C:
 			s.mu.Lock()
 			visible := s.overlayVisible && s.tabDown
-			hasAny := s.tracker != nil && s.tracker.HasAny()
+			hasAny := s.pruneAndHasActiveTimersLocked()
 			s.mu.Unlock()
 			if visible && hasAny {
 				ctx, cancel := context.WithTimeout(s.ctx, s.deps.ClickAPITimeout)

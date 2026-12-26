@@ -41,6 +41,36 @@ func newSpellTimerPlane(im MayhemPixelView, r image.Rectangle, f func(r, g, b fl
 		return pl
 	}
 	pl.p = make([]float32, pl.w*pl.h)
+	inv := 1.0 / float64(div*div)
+	// 快速路径：像素完整落在 im.Pix 内时直接按步幅索引，减少全客户区降采样时的逐像素边界与函数开销。
+	endOff := (r.Min.Y+pl.h*div-1-im.Bounds.Min.Y)*im.Stride + (r.Min.X+pl.w*div-1-im.Bounds.Min.X)*4 + 2
+	if len(im.Pix) > 0 && im.Stride >= r.Dx()*4 && endOff >= 0 && endOff < len(im.Pix) {
+		rOff, gOff, bOff := 0, 1, 2
+		if im.Format == MayhemPixelBGRA {
+			rOff, bOff = 2, 0
+		}
+		pix := im.Pix
+		stride := im.Stride
+		baseX := r.Min.X - im.Bounds.Min.X
+		baseY := r.Min.Y - im.Bounds.Min.Y
+		for y := 0; y < pl.h; y++ {
+			yStart := baseY + y*div
+			rowOut := y * pl.w
+			for x := 0; x < pl.w; x++ {
+				xStart := (baseX + x*div) * 4
+				var s float64
+				for yy := 0; yy < div; yy++ {
+					rowOff := (yStart+yy)*stride + xStart
+					for xx := 0; xx < div; xx++ {
+						off := rowOff + xx*4
+						s += f(float64(pix[off+rOff]), float64(pix[off+gOff]), float64(pix[off+bOff]))
+					}
+				}
+				pl.p[rowOut+x] = float32(s * inv)
+			}
+		}
+		return pl
+	}
 	for y := 0; y < pl.h; y++ {
 		for x := 0; x < pl.w; x++ {
 			var s float64
@@ -50,7 +80,7 @@ func newSpellTimerPlane(im MayhemPixelView, r image.Rectangle, f func(r, g, b fl
 					s += f(a, b, c)
 				}
 			}
-			pl.p[y*pl.w+x] = float32(s / float64(div*div))
+			pl.p[y*pl.w+x] = float32(s * inv)
 		}
 	}
 	return pl
@@ -171,28 +201,188 @@ func findSpellTimerPanelNear(im MayhemPixelView, t *spellTimerTemplate, cx, line
 	return b, spellTimerPanel{float64(pl.x0) + x + float64(t.w)/2 + spellTimerNotchDX*s, float64(pl.y0) + y - spellTimerNotchTop*s, s}
 }
 
-// findSpellTimerPanelWide: 1/4 图粗找, 再原图精找; 可多档缩放
-func findSpellTimerPanelWide(im MayhemPixelView, r image.Rectangle, scales []float64) (float64, spellTimerPanel) {
+type spellTimerMatchPeak struct {
+	score float64
+	x     float64
+	y     float64
+}
+
+// matchSpellTimerTopK 返回按空间最小间距去重后的前 maxK 个最高 NCC 峰值，避免全屏背景伪峰遮挡真实缺口。
+func matchSpellTimerTopK(pl spellTimerPlane, t *spellTimerTemplate, maxK int) []spellTimerMatchPeak {
+	W, H := pl.w-t.w+1, pl.h-t.h+1
+	if W < 1 || H < 1 || maxK <= 0 {
+		return nil
+	}
+	sc := make([]float64, W*H)
+	n := float64(t.w * t.h)
+	for j := 0; j < H; j++ {
+		for i := 0; i < W; i++ {
+			var c, s1, s2 float32
+			for y := 0; y < t.h; y++ {
+				a := pl.p[(j+y)*pl.w+i : (j+y)*pl.w+i+t.w]
+				b := t.p[y*t.w : (y+1)*t.w]
+				for k, v := range a {
+					c += v * b[k]
+					s1 += v
+					s2 += v * v
+				}
+			}
+			va := float64(s2) - float64(s1)*float64(s1)/n
+			if va > 1 {
+				sc[j*W+i] = float64(c) / math.Sqrt(va)
+			} else {
+				sc[j*W+i] = -1
+			}
+		}
+	}
+
+	peakOffset := func(a, b, c float64) float64 {
+		d := a - 2*b + c
+		if d == 0 {
+			return 0
+		}
+		return math.Max(-.5, math.Min(.5, .5*(a-c)/d))
+	}
+
+	sepX := max(4, t.w/2)
+	sepY := max(3, t.h/2)
+	out := make([]spellTimerMatchPeak, 0, maxK)
+	type idxPt struct{ i, j int }
+	chosen := make([]idxPt, 0, maxK)
+
+	for len(out) < maxK {
+		best := -1.0
+		bi, bj := -1, -1
+		for j := 0; j < H; j++ {
+			for i := 0; i < W; i++ {
+				v := sc[j*W+i]
+				if v <= best {
+					continue
+				}
+				tooClose := false
+				for _, prev := range chosen {
+					if spellTimerAbsInt(i-prev.i) < sepX && spellTimerAbsInt(j-prev.j) < sepY {
+						tooClose = true
+						break
+					}
+				}
+				if tooClose {
+					continue
+				}
+				best, bi, bj = v, i, j
+			}
+		}
+		if bi < 0 || best <= -1.0 {
+			break
+		}
+		bx, by := float64(bi), float64(bj)
+		if bi > 0 && bi < W-1 {
+			bx += peakOffset(sc[bj*W+bi-1], best, sc[bj*W+bi+1])
+		}
+		if bj > 0 && bj < H-1 {
+			by += peakOffset(sc[(bj-1)*W+bi], best, sc[(bj+1)*W+bi])
+		}
+		chosen = append(chosen, idxPt{bi, bj})
+		out = append(out, spellTimerMatchPeak{score: best, x: bx, y: by})
+	}
+	return out
+}
+
+func spellTimerAbsInt(v int) int {
+	if v < 0 {
+		return -v
+	}
+	return v
+}
+
+type spellTimerPanelCandidate struct {
+	score float64
+	panel spellTimerPanel
+}
+
+// findSpellTimerPanelWideCandidates: 降采样图粗找多候选峰，再在原图精找，按精找得分降序返回。
+func findSpellTimerPanelWideCandidates(im MayhemPixelView, r image.Rectangle, scales []float64, maxOut int) []spellTimerPanelCandidate {
+	if len(scales) == 0 || maxOut <= 0 {
+		return nil
+	}
+	r = r.Intersect(im.Bounds)
+	if r.Empty() {
+		return nil
+	}
 	div := int(math.Max(1, math.Min(6, math.Round(3*scales[len(scales)/2]))))
+	// 局部小图缩小降采样倍率，提高抗偏移与精度
+	if r.Dx() <= 480 && r.Dy() <= 360 && div > 2 {
+		div = 2
+	}
 	pl := newSpellTimerPlane(im, r, spellTimerGold, div)
+	if pl.w < 1 || pl.h < 1 {
+		return nil
+	}
 	d := float64(div)
 	type cand struct{ b, x, y, s float64 }
+	perScaleK := 3
+	if len(scales) > 3 {
+		perScaleK = 1
+	}
 	var cs []cand
 	for _, s := range scales {
 		t := newSpellTimerNotchTemplate(s / d)
-		b, x, y := matchSpellTimer(pl, t)
-		cs = append(cs, cand{b, float64(pl.x0) + d*(x+float64(t.w)/2) + spellTimerNotchDX*s, float64(pl.y0) + d*y - spellTimerNotchTop*s, s})
-	}
-	sort.Slice(cs, func(i, j int) bool { return cs[i].b > cs[j].b })
-	best := -1.0
-	var bp spellTimerPanel
-	for i := 0; i < len(cs) && i < 3; i++ {
-		b, p := findSpellTimerPanelNear(im, newSpellTimerNotchTemplate(cs[i].s), cs[i].x, cs[i].y, cs[i].s, 2+d/cs[i].s)
-		if b > best {
-			best, bp = b, p
+		if t.w < 2 || t.h < 2 {
+			continue
+		}
+		for _, pk := range matchSpellTimerTopK(pl, t, perScaleK) {
+			cs = append(cs, cand{
+				b: pk.score,
+				x: float64(pl.x0) + d*(pk.x+float64(t.w)/2) + spellTimerNotchDX*s,
+				y: float64(pl.y0) + d*pk.y - spellTimerNotchTop*s,
+				s: s,
+			})
 		}
 	}
-	return best, bp
+	sort.Slice(cs, func(i, j int) bool { return cs[i].b > cs[j].b })
+
+	refineLimit := max(maxOut+1, 4)
+	if refineLimit > len(cs) {
+		refineLimit = len(cs)
+	}
+	tplCache := make(map[float64]*spellTimerTemplate, refineLimit)
+	refined := make([]spellTimerPanelCandidate, 0, refineLimit)
+	for i := 0; i < refineLimit; i++ {
+		c := cs[i]
+		t := tplCache[c.s]
+		if t == nil {
+			t = newSpellTimerNotchTemplate(c.s)
+			tplCache[c.s] = t
+		}
+		b, p := findSpellTimerPanelNear(im, t, c.x, c.y, c.s, 2+d/c.s)
+		dup := false
+		for idx := range refined {
+			if math.Abs(refined[idx].panel.cx-p.cx) < 8*p.s && math.Abs(refined[idx].panel.line-p.line) < 8*p.s {
+				if b > refined[idx].score {
+					refined[idx] = spellTimerPanelCandidate{score: b, panel: p}
+				}
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			refined = append(refined, spellTimerPanelCandidate{score: b, panel: p})
+		}
+	}
+	sort.Slice(refined, func(i, j int) bool { return refined[i].score > refined[j].score })
+	if len(refined) > maxOut {
+		refined = refined[:maxOut]
+	}
+	return refined
+}
+
+// findSpellTimerPanelWide: 1/4 图粗找, 再原图精找; 可多档缩放
+func findSpellTimerPanelWide(im MayhemPixelView, r image.Rectangle, scales []float64) (float64, spellTimerPanel) {
+	cands := findSpellTimerPanelWideCandidates(im, r, scales, 1)
+	if len(cands) == 0 {
+		return -1, spellTimerPanel{}
+	}
+	return cands[0].score, cands[0].panel
 }
 
 func resizeSpellTimer(src MayhemPixelView, b image.Rectangle, n int, f func(r, g, b float64) float64) []float32 {
@@ -462,19 +652,45 @@ func locateSpellTimerPanelWithStats(view MayhemPixelView, clientW, clientH int, 
 	for q := 0.70; q < 1.305; q += 0.05 {
 		all = append(all, s0*q)
 	}
-	// 依次放宽：默认位置附近 → 整个画面 → 整个画面加多档缩放。后两步只在前一步不成时才跑。
-	for _, find := range []func() (float64, spellTimerPanel){
-		func() (float64, spellTimerPanel) {
-			return findSpellTimerPanelNear(view, newSpellTimerNotchTemplate(start.s), start.cx, start.line, start.s, 6)
+	// 构造优先缩放列表（有 hint 时先试已校准缩放，再试默认 s0）
+	primaryScales := []float64{start.s}
+	if math.Abs(start.s-s0) > 1e-3 {
+		primaryScales = append(primaryScales, s0)
+	}
+	localRect := image.Rect(
+		int(math.Floor(start.cx-320*start.s)),
+		int(math.Floor(start.line-240*start.s)),
+		int(math.Ceil(start.cx+320*start.s)),
+		int(math.Ceil(start.line+260*start.s)),
+	).Intersect(view.Bounds)
+
+	// 依次放宽：旧位置 ±6u → 旧位置附近扩大局部 → 整个画面（优先缩放）→ 整个画面（多档缩放）。
+	// 每层只在前一层未命中时执行，并检验多候选峰以避免背景伪峰干扰。
+	stages := []func() []spellTimerPanelCandidate{
+		func() []spellTimerPanelCandidate {
+			score, p := findSpellTimerPanelNear(view, newSpellTimerNotchTemplate(start.s), start.cx, start.line, start.s, 6)
+			return []spellTimerPanelCandidate{{score: score, panel: p}}
 		},
-		func() (float64, spellTimerPanel) {
-			return findSpellTimerPanelWide(view, view.Bounds, []float64{s0})
+		func() []spellTimerPanelCandidate {
+			if localRect.Empty() {
+				return nil
+			}
+			return findSpellTimerPanelWideCandidates(view, localRect, primaryScales, 3)
 		},
-		func() (float64, spellTimerPanel) { return findSpellTimerPanelWide(view, view.Bounds, all) },
-	} {
-		if score, p := find(); score >= spellTimerNotchMin {
-			if out, stats, ok = layoutSpellTimerPanelWithStats(view, p, enemies, cands); ok {
-				stats.NotchScore = score
+		func() []spellTimerPanelCandidate {
+			return findSpellTimerPanelWideCandidates(view, view.Bounds, primaryScales, 4)
+		},
+		func() []spellTimerPanelCandidate {
+			return findSpellTimerPanelWideCandidates(view, view.Bounds, all, 4)
+		},
+	}
+	for _, stage := range stages {
+		for _, cand := range stage() {
+			if cand.score < spellTimerNotchMin {
+				continue
+			}
+			if out, stats, ok = layoutSpellTimerPanelWithStats(view, cand.panel, enemies, cands); ok {
+				stats.NotchScore = cand.score
 				return out, stats, true
 			}
 		}
