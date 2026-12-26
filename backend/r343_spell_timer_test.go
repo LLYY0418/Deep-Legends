@@ -600,10 +600,10 @@ func TestR343P1RelocateInSameTabHoldLocalThenFullAndRemembered(t *testing.T) {
 	}
 }
 
-// TestR343P1DragFollowMovesWithoutRedrawAndSettlesWithin3px 验证 P1 拖动跟随：
+// TestR343P1DragFollowMovesWithoutRedrawAndSettlesWithin3px 验证 P1 拖动跟随及 R344 P4 低频续跟上限：
 // 1) 按住 Tab 拖动面板时，浮层持续移动、不消失、不闪；
 // 2) 拖动过程中只移动窗口（Move），不重画内容（Show/redrawCount 不增）；
-// 3) 停下后用缺口小图校正，误差 <= 3px，且停下后不再继续截图；
+// 3) 停下后用缺口小图校正，误差 <= 3px，稳定后切入低频缺口小图检查（<= 3次/秒，绝不扫全屏），松开 Tab 立即停止；
 // 4) 跟踪期间每秒截图 <= 10 次且只截小图。
 func TestR343P1DragFollowMovesWithoutRedrawAndSettlesWithin3px(t *testing.T) {
 	fx := loadSpellTimerFixtures(t)[0] // open-08-before.jpg
@@ -736,11 +736,29 @@ func TestR343P1DragFollowMovesWithoutRedrawAndSettlesWithin3px(t *testing.T) {
 		}
 	}
 
-	// 停下并退出跟踪后继续保持按住 Tab 350ms，截图次数不再增长
+	// R344 P4：停下稳定后切入低频缺口小图检查，继续保持按住 Tab 1.1s 内严格 <= 3次/秒且只截紧凑缺口小图。
 	capAfterSettle := capr.Count()
-	time.Sleep(350 * time.Millisecond)
-	if capr.Count() != capAfterSettle {
-		t.Fatalf("面板停下稳定后不应继续截图：%d -> %d", capAfterSettle, capr.Count())
+	time.Sleep(1100 * time.Millisecond)
+	lowFreqRecs := capr.Records()[capAfterSettle:]
+	if len(lowFreqRecs) == 0 {
+		t.Fatalf("面板停下稳定后应切入低频缺口小图检查，实际 0 次")
+	}
+	confirmRect := spellTimerNotchConfirmRect(finalPanel, clientW, clientH)
+	confirmLimit := confirmRect.Dx()*confirmRect.Dy() + 512
+	for i, r := range lowFreqRecs {
+		area := r.Rect.Dx() * r.Rect.Dy()
+		if area > confirmLimit {
+			t.Fatalf("稳定低频期只应截紧凑缺口小图（<=%d px），实际截了 %v（%d px）", confirmLimit, r.Rect, area)
+		}
+		inWindow := 0
+		for j := i; j < len(lowFreqRecs); j++ {
+			if lowFreqRecs[j].At.Sub(lowFreqRecs[i].At) < time.Second {
+				inWindow++
+			}
+		}
+		if inWindow > 3 {
+			t.Fatalf("稳定低频期 1 秒内截图达到 %d 次，超过 3 次上限", inWindow)
+		}
 	}
 
 	// 校验诊断中记录了拖动位移与耗时
@@ -916,7 +934,7 @@ func TestR343P2ReadyDisappearsRemovesRowHidesOverlayAndRerecords(t *testing.T) {
 	curGameTime.Store(260) // 260s
 	ov := &r343TrackingOverlay{}
 	capr := &r343CroppingCapturer{
-		winInfo: spellTimerWindowInfo{Found: true, HWND: 34399, ClientRect: MayhemWindowRect{X: 0, Y: 0, W: 2560, H: 1440}},
+		winInfo: spellTimerWindowInfo{Found: true, Foreground: true, HWND: 34399, ClientRect: MayhemWindowRect{X: 0, Y: 0, W: 2560, H: 1440}},
 	}
 	sess := &spellTimerSession{
 		ctx: context.Background(),
