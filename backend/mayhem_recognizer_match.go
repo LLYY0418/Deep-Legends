@@ -347,6 +347,7 @@ type mayhemPreparedTemplate struct {
 	name          string
 	normName      string
 	normRunes     []rune
+	punctNormName string // 保留标点、全角半角统一、去空白小写（供纯标点目录名精确匹配及原名感叹号判定）
 	rarity        string
 	iconKey       string
 	isLCUOrigin   bool
@@ -460,13 +461,14 @@ func (m *MayhemCatalogMatcher) LoadCatalog(entries []MayhemCatalogEntry, replace
 			rawIconKey = strings.TrimPrefix(rawIconKey, "lcu:")
 		}
 		tpl := mayhemPreparedTemplate{
-			id:          e.ID,
-			name:        strings.TrimSpace(e.Name),
-			normName:    norm,
-			normRunes:   []rune(norm),
-			rarity:      NormalizeMayhemRarity(e.Rarity),
-			iconKey:     normalizeMayhemIconKey(rawIconKey),
-			isLCUOrigin: isLCUOrigin,
+			id:            e.ID,
+			name:          strings.TrimSpace(e.Name),
+			normName:      norm,
+			normRunes:     []rune(norm),
+			punctNormName: normalizeMayhemAugmentNameKeepPunct(e.Name),
+			rarity:        NormalizeMayhemRarity(e.Rarity),
+			iconKey:       normalizeMayhemIconKey(rawIconKey),
+			isLCUOrigin:   isLCUOrigin,
 		}
 		if len(e.IconVec) == mayhemIconVecLen {
 			var arr [mayhemIconVecLen]uint8
@@ -1550,6 +1552,27 @@ func NormalizeMayhemAugmentName(s string) string {
 	return b.String()
 }
 
+// normalizeMayhemAugmentNameKeepPunct 归一化海克斯名称但保留标点与符号（去空白、全角转半角、异体字归一化、转小写）。
+// 专用于去标点后为空的纯标点目录名（如 1424「？？？」）精确匹配，以及判断单字目录项原名是否带感叹号（如 2111「邦！」）。
+func normalizeMayhemAugmentNameKeepPunct(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if r >= 0xFF01 && r <= 0xFF5E {
+			r -= 0xFEE0 // 全角 ASCII 转半角（含 ！->!、？->?）
+		}
+		if unicode.IsSpace(r) {
+			continue
+		}
+		switch r {
+		case '歩':
+			r = '步'
+		}
+		b.WriteRune(unicode.ToLower(r))
+	}
+	return b.String()
+}
+
 // stripMayhemOCRSkillKeyPrefix 剥离英雄专属海克斯卡 OCR 偶发带入的前导技能键位标记（如 "[W]快步"、"【Q】 快步"）。
 func stripMayhemOCRSkillKeyPrefix(raw string) (string, bool) {
 	s := strings.TrimSpace(raw)
@@ -1599,22 +1622,63 @@ func stripMayhemOCRSkillKeyPrefix(raw string) (string, bool) {
 
 // mayhemCardSubTagSuffixes 为海克斯卡片标题正下方可能被 OCR 连带读入的已知中文副标签集合。
 // 仅在剥离后与词典标题「完全一致且唯一」时生效，绝不放宽模糊匹配门槛。
+// 长标签置前，覆盖真实卡片上出现的单标签与双标签组合（如「伤害」「复原力」「任务」「综合」「速度」「功能」）。
 var mayhemCardSubTagSuffixes = []string{
+	"复原力",
+	"伤害", "任务",
 	"综合", "速度", "功能", "通用", "攻击", "防御", "法术",
 	"治疗", "护盾", "控制", "冷却", "增益", "坦克", "射手",
 	"刺客", "法师", "战士", "辅助",
 }
 
-func stripMayhemOCRSubTagSuffix(norm string) (string, bool) {
-	for _, tag := range mayhemCardSubTagSuffixes {
-		if strings.HasSuffix(norm, tag) {
-			trimmed := strings.TrimSuffix(norm, tag)
-			if len([]rune(trimmed)) >= 2 {
-				return trimmed, true
+// mayhemStripOCRSubTagSuffixCandidates 依次尝试剥离 1~2 个尾部已知副标签（覆盖单标签与真实双标签如「伤害 任务」「伤害 功能」）。
+// 仅返回剥离后非空的候选串，后续交由精确唯一匹配校验，避免误剥正常海克斯原名。
+func mayhemStripOCRSubTagSuffixCandidates(s string) []string {
+	var out []string
+	seen := make(map[string]bool, 4)
+	appendUnique := func(v string) {
+		if v == "" || seen[v] {
+			return
+		}
+		seen[v] = true
+		out = append(out, v)
+	}
+	for _, tag1 := range mayhemCardSubTagSuffixes {
+		if !strings.HasSuffix(s, tag1) {
+			continue
+		}
+		t1 := strings.TrimSuffix(s, tag1)
+		if t1 == "" {
+			continue
+		}
+		appendUnique(t1)
+		// 支持双副标签连读（如「威能之追求伤害任务」->「威能之追求伤害」->「威能之追求」）。
+		for _, tag2 := range mayhemCardSubTagSuffixes {
+			if !strings.HasSuffix(t1, tag2) {
+				continue
+			}
+			t2 := strings.TrimSuffix(t1, tag2)
+			if t2 != "" {
+				appendUnique(t2)
 			}
 		}
 	}
-	return norm, false
+	return out
+}
+
+// stripMayhemOCRExclamationConfusableSuffix 处理单字带感叹号海克斯（如 2111「邦！」）
+// 在 OCR 中感叹号被误读为 1 / l / I / 丨 形成的 2 字符文本（归一化后末尾为 1/l/i/丨）。
+func stripMayhemOCRExclamationConfusableSuffix(norm string) (string, bool) {
+	runes := []rune(norm)
+	if len(runes) != 2 {
+		return "", false
+	}
+	switch runes[1] {
+	case '1', 'l', 'i', '丨':
+		return string(runes[:1]), true
+	default:
+		return "", false
+	}
 }
 
 // mayhemOCRConfusableCost 返回两个汉字/字符的 OCR 替换代价：相同为 0，常见形近易混字为 0.35，其余为 1.0。
@@ -1712,17 +1776,10 @@ func (m *MayhemCatalogMatcher) MatchOCRText(
 	rarity string,
 	iconCandidates []MayhemMatchCandidate,
 ) (best MayhemMatchCandidate, margin float64, textSim float64) {
-	// 若 OCR 偶发带入英雄技能键前缀（如 "[W]快步"），剥离后再归一化，避免 2 字短标题相似度跌破门槛。
+	// 若 OCR 偶发带入英雄技能键前缀（如 "[W]快步"、"[Q]邦！"），先剥离再归一化。
 	cleanedText, strippedPrefix := stripMayhemOCRSkillKeyPrefix(ocrText)
 	norm := NormalizeMayhemAugmentName(cleanedText)
-	if len([]rune(norm)) < 2 {
-		if strippedPrefix {
-			norm = NormalizeMayhemAugmentName(ocrText)
-		}
-		if len([]rune(norm)) < 2 {
-			return MayhemMatchCandidate{}, 0, 0
-		}
-	}
+	punctNorm := normalizeMayhemAugmentNameKeepPunct(cleanedText)
 	rarity = NormalizeMayhemRarity(rarity)
 
 	m.mu.RLock()
@@ -1731,6 +1788,106 @@ func (m *MayhemCatalogMatcher) MatchOCRText(
 	// 同名同分时优先海斗命名空间（ID >= 1000），避免残留 Arena 同名项抢占或抵消 margin。
 	preferSameName := func(curID, prevID int64) bool {
 		return curID >= mayhemMinAugmentID && prevID < mayhemMinAugmentID
+	}
+
+	// R344 P3：归一化后不足 2 个字的单字目录名（如 2111「邦！」）专用精确匹配通道。
+	// 严格限定在同稀有度、海斗命名空间（ID >= 1000）内且唯一命中，不依赖图标、不放宽模糊门槛。
+	findShortExactUnique := func(targetNorm string, requireExclamation bool) (MayhemMatchCandidate, float64, bool) {
+		if rarity == MayhemRarityUnknown || len([]rune(targetNorm)) != 1 {
+			return MayhemMatchCandidate{}, 0, false
+		}
+		var found MayhemMatchCandidate
+		var uniqueID int64
+		hasExclamation := false
+		for i := range m.templates {
+			tpl := &m.templates[i]
+			if tpl.rarity != rarity || len(tpl.normRunes) != 1 || tpl.normName != targetNorm {
+				continue
+			}
+			canonID := m.canonicalizeAugmentIDLocked(tpl.id)
+			if canonID < mayhemMinAugmentID {
+				continue
+			}
+			if uniqueID == 0 {
+				uniqueID = canonID
+				found = MayhemMatchCandidate{
+					AugmentID: canonID,
+					Name:      tpl.name,
+					Rarity:    tpl.rarity,
+					Score:     1.0,
+				}
+				hasExclamation = strings.ContainsRune(tpl.punctNormName, '!')
+			} else if uniqueID != canonID {
+				// 同稀有度下存在多个不同规范海斗 ID 共享同一单字归一化名：拒绝猜测。
+				return MayhemMatchCandidate{}, 0, false
+			} else if strings.ContainsRune(tpl.punctNormName, '!') {
+				hasExclamation = true
+			}
+		}
+		if uniqueID == 0 {
+			return MayhemMatchCandidate{}, 0, false
+		}
+		if requireExclamation && !hasExclamation {
+			return MayhemMatchCandidate{}, 0, false
+		}
+		return found, 1.0, true
+	}
+
+	// R344 P3：去标点后为空的纯标点目录名（如 1424「？？？」）专用精确匹配通道。
+	// 使用保留标点并统一全角/半角后的原文，严格限定在同稀有度、海斗命名空间（ID >= 1000）内且唯一命中。
+	findPunctExactUnique := func(targetPunct string) (MayhemMatchCandidate, float64, bool) {
+		if rarity == MayhemRarityUnknown || targetPunct == "" || NormalizeMayhemAugmentName(targetPunct) != "" {
+			return MayhemMatchCandidate{}, 0, false
+		}
+		var found MayhemMatchCandidate
+		var uniqueID int64
+		for i := range m.templates {
+			tpl := &m.templates[i]
+			if tpl.rarity != rarity || tpl.normName != "" || tpl.punctNormName != targetPunct {
+				continue
+			}
+			canonID := m.canonicalizeAugmentIDLocked(tpl.id)
+			if canonID < mayhemMinAugmentID {
+				continue
+			}
+			if uniqueID == 0 {
+				uniqueID = canonID
+				found = MayhemMatchCandidate{
+					AugmentID: canonID,
+					Name:      tpl.name,
+					Rarity:    tpl.rarity,
+					Score:     1.0,
+				}
+			} else if uniqueID != canonID {
+				// 同稀有度下存在多个纯标点同名海斗 ID：拒绝猜测。
+				return MayhemMatchCandidate{}, 0, false
+			}
+		}
+		if uniqueID == 0 {
+			return MayhemMatchCandidate{}, 0, false
+		}
+		return found, 1.0, true
+	}
+
+	// 1. 去标点后为空时，仅尝试纯标点目录名精确通道（如 1424「？？？」），不进入模糊匹配。
+	if norm == "" {
+		if cand, mg, ok := findPunctExactUnique(punctNorm); ok {
+			return cand, mg, 1.0
+		}
+		if strippedPrefix {
+			if cand, mg, ok := findPunctExactUnique(normalizeMayhemAugmentNameKeepPunct(ocrText)); ok {
+				return cand, mg, 1.0
+			}
+		}
+		return MayhemMatchCandidate{}, 0, 0
+	}
+
+	// 2. 归一化后仅 1 个字时，仅尝试同稀有度单字精确唯一通道（如 2111「邦！」），未命中直接拒绝不走模糊匹配。
+	if len([]rune(norm)) < 2 {
+		if cand, mg, ok := findShortExactUnique(norm, false); ok {
+			return cand, mg, 1.0
+		}
+		return MayhemMatchCandidate{}, 0, 0
 	}
 
 	// R332 T18：标题 OCR 与目录名「完全一致且唯一」时，图标不一致不得否决。
@@ -1794,10 +1951,33 @@ func (m *MayhemCatalogMatcher) MatchOCRText(
 	if exactCand, exactMargin, ok := findExactUnique(norm); ok {
 		return exactCand, exactMargin, 1.0
 	}
-	// 若 OCR 连带读入标题正下方副标签（如「快步综合」），仅在剥离副标签后完全一致且唯一时采纳，不放宽模糊门槛。
-	if noTagNorm, strippedTag := stripMayhemOCRSubTagSuffix(norm); strippedTag {
-		if exactCand, exactMargin, ok := findExactUnique(noTagNorm); ok {
+	// 处理单字带感叹号目录项被 OCR 误读感叹号为 1/l/I/丨（如 "邦1"、"邦l"、"邦I"、"邦丨"）。
+	if shortBase, ok := stripMayhemOCRExclamationConfusableSuffix(norm); ok {
+		if exactCand, exactMargin, ok := findShortExactUnique(shortBase, true); ok {
 			return exactCand, exactMargin, 1.0
+		}
+	}
+	// 若 OCR 连带读入标题正下方 1~2 个已知副标签（如「快步综合」「邦！伤害」「邦1伤害」「？？？功能」「威能之追求伤害任务」），
+	// 仅在剥离副标签后精确唯一命中时采纳，绝不放宽模糊门槛。
+	for _, noTagPunct := range mayhemStripOCRSubTagSuffixCandidates(punctNorm) {
+		if exactCand, exactMargin, ok := findPunctExactUnique(noTagPunct); ok {
+			return exactCand, exactMargin, 1.0
+		}
+	}
+	for _, noTagNorm := range mayhemStripOCRSubTagSuffixCandidates(norm) {
+		if len([]rune(noTagNorm)) >= 2 {
+			if exactCand, exactMargin, ok := findExactUnique(noTagNorm); ok {
+				return exactCand, exactMargin, 1.0
+			}
+			if shortBase, ok := stripMayhemOCRExclamationConfusableSuffix(noTagNorm); ok {
+				if exactCand, exactMargin, ok := findShortExactUnique(shortBase, true); ok {
+					return exactCand, exactMargin, 1.0
+				}
+			}
+		} else {
+			if exactCand, exactMargin, ok := findShortExactUnique(noTagNorm, false); ok {
+				return exactCand, exactMargin, 1.0
+			}
 		}
 	}
 
@@ -1820,6 +2000,10 @@ func (m *MayhemCatalogMatcher) MatchOCRText(
 				continue
 			}
 			tpl := &m.templates[idx]
+			// 归一化不足 2 字的目录项仅走上方精确唯一通道，不参与普通模糊匹配。
+			if len(tpl.normRunes) < 2 {
+				continue
+			}
 			sim := MayhemNameSimilarity(norm, tpl.normName)
 			fused := 0.35*clamp01(ic.Score) + 0.65*sim
 			sc := scoredIconCand{
@@ -1858,6 +2042,9 @@ func (m *MayhemCatalogMatcher) MatchOCRText(
 		var bNormName string
 		for i := range m.templates {
 			tpl := &m.templates[i]
+			if len(tpl.normRunes) < 2 {
+				continue
+			}
 			if filterRarity != MayhemRarityUnknown && tpl.rarity != MayhemRarityUnknown && tpl.rarity != filterRarity {
 				continue
 			}
@@ -1880,6 +2067,9 @@ func (m *MayhemCatalogMatcher) MatchOCRText(
 		}
 		for i := range m.templates {
 			tpl := &m.templates[i]
+			if len(tpl.normRunes) < 2 {
+				continue
+			}
 			if filterRarity != MayhemRarityUnknown && tpl.rarity != MayhemRarityUnknown && tpl.rarity != filterRarity {
 				continue
 			}
