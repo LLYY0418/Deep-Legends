@@ -249,6 +249,12 @@ func (t *spellTimerTracker) Record(enemyID int, rawSpell string, tTab, tClick fl
 	}
 
 	prev, hasPrev := st.records[key]
+	// P2：旧记录已到达最晚就绪时间视为已消失，再点同一技能按全新记录正常计时。
+	if hasPrev && (tClick >= prev.ready.Latest || at >= prev.ready.Latest) {
+		delete(st.records, key)
+		prev = nil
+		hasPrev = false
+	}
 	isCorrection := false
 	if hasPrev {
 		diff := tClick - prev.clickAt
@@ -350,6 +356,26 @@ func (t *spellTimerTracker) Cancel(enemyID int, rawSpell string, tabQPC int64) s
 	return spellTimerOutcomeCanceled
 }
 
+// PruneExpired 删除所有已到达最晚就绪时间的技能记录，返回删除条数。
+func (t *spellTimerTracker) PruneExpired(now float64) int {
+	if now <= 0 {
+		return 0
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	removed := 0
+	for _, st := range t.enemies {
+		for key, rec := range st.records {
+			if rec.ready.state(now) == spellTimerUp {
+				delete(st.records, key)
+				removed++
+			}
+		}
+	}
+	return removed
+}
+
 // HasAny 返回当前是否存在任意一条进行中或已记录的技能计时。
 func (t *spellTimerTracker) HasAny() bool {
 	t.mu.RLock()
@@ -363,7 +389,25 @@ func (t *spellTimerTracker) HasAny() bool {
 	return false
 }
 
-// Snapshot 按敌人 ID 升序返回所有存在记录的敌人视图。
+// HasActive 返回在游戏时间 now 下是否仍有未到达最晚就绪时间的记录。
+func (t *spellTimerTracker) HasActive(now float64) bool {
+	if now <= 0 {
+		return t.HasAny()
+	}
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+
+	for _, st := range t.enemies {
+		for _, rec := range st.records {
+			if rec.ready.state(now) != spellTimerUp {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// Snapshot 按敌人 ID 升序返回所有存在未就绪记录的敌人视图（已到最晚就绪时间的技能直接移除）。
 func (t *spellTimerTracker) Snapshot(now float64) []spellTimerEnemyView {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
@@ -383,7 +427,14 @@ func (t *spellTimerTracker) Snapshot(now float64) []spellTimerEnemyView {
 		spells := make([]spellTimerSpellView, 0, len(orderedKeys))
 		for _, k := range orderedKeys {
 			rec := st.records[k]
+			// P2：到达最晚就绪时间（spellTimerUp）直接从视图中移除，不保留「已就绪」。
+			if now > 0 && rec.ready.state(now) == spellTimerUp {
+				continue
+			}
 			spells = append(spells, buildSpellTimerSpellView(rec, st.info.CosmicSource, now))
+		}
+		if len(spells) == 0 {
+			continue
 		}
 		views = append(views, spellTimerEnemyView{
 			EnemyID:      id,

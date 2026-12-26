@@ -61,7 +61,7 @@ func TestSpellTimerRenderThreeStatesAndIconProgress(t *testing.T) {
 			Row: 2,
 			Spells: []spellTimerSpellView{
 				{Key: "SummonerTeleport", Earliest: 480, Latest: 535, State: spellTimerMaybe, Progress: 1.0, Remaining: 35},
-				{Key: "SummonerDot", Earliest: 300, Latest: 300, State: spellTimerUp, Progress: 1.0, Remaining: 0},
+				{Key: "SummonerDot", Earliest: 450, Latest: 450, State: spellTimerCooling, Progress: 0.6, Remaining: 70},
 			},
 		},
 	}
@@ -105,7 +105,7 @@ func TestSpellTimerRenderThreeStatesAndIconProgress(t *testing.T) {
 		t.Fatalf("expected bottom of cooling icon brighter than top: topR=%d botR=%d", frame.BGRA[topOff+2], frame.BGRA[botOff+2])
 	}
 
-	// 验证「可能就绪」黄色像素 (#f6c861) 和「已就绪」绿色像素 (#5fd99a) 存在
+	// 验证「可能就绪」黄色像素 (#f6c861) 存在，且已就绪绿色像素 (#5fd99a) 已移除（P2）
 	yellowPx := countMatchingPixels(frame, frame.Cards[1].Rect, func(r, g, b, a uint8) bool {
 		return a == 255 && r == 0xf6 && g == 0xc8 && b == 0x61
 	})
@@ -115,11 +115,11 @@ func TestSpellTimerRenderThreeStatesAndIconProgress(t *testing.T) {
 	greenPx := countMatchingPixels(frame, frame.Cards[1].Rect, func(r, g, b, a uint8) bool {
 		return a == 255 && r == 0x5f && g == 0xd9 && b == 0x9a
 	})
-	if greenPx == 0 {
-		t.Fatalf("expected green pixels for ready text")
+	if greenPx != 0 {
+		t.Fatalf("ready green pixels must be removed, got %d", greenPx)
 	}
 
-	// 验证文案规范：只出现允许的文案
+	// 验证文案规范：只出现允许的文案（不再有「已就绪」）
 	p1, _, s1, _ := spellTimerCardTexts(cards[0].Spells[0])
 	if p1 != "08:40" || s1 != "剩 3:20" {
 		t.Fatalf("cooling texts = (%q, %q), want (08:40, 剩 3:20)", p1, s1)
@@ -128,9 +128,9 @@ func TestSpellTimerRenderThreeStatesAndIconProgress(t *testing.T) {
 	if p2 != "可能就绪" || s2 != "最晚 08:55" {
 		t.Fatalf("maybe texts = (%q, %q), want (可能就绪, 最晚 08:55)", p2, s2)
 	}
-	p3, _, s3, _ := spellTimerCardTexts(cards[1].Spells[1])
-	if p3 != "已就绪" || s3 != "" {
-		t.Fatalf("ready texts = (%q, %q), want (已就绪, \"\")", p3, s3)
+	p3, _, s3, _ := spellTimerCardTexts(spellTimerSpellView{Key: "SummonerDot", State: spellTimerUp})
+	if p3 != "" || s3 != "" {
+		t.Fatalf("ready texts must be empty after P2 removal, got (%q, %q)", p3, s3)
 	}
 }
 
@@ -278,7 +278,7 @@ func TestSpellTimerRendererPixelExactMatch(t *testing.T) {
 				}},
 				{Row: 3, Spells: []spellTimerSpellView{
 					{Key: "SummonerHeal", Earliest: 410, Latest: 450, State: spellTimerMaybe, Progress: 1.0, Remaining: 20},
-					{Key: "SummonerMissing", Earliest: 200, Latest: 200, State: spellTimerUp, Progress: 1.0, Remaining: 0},
+					{Key: "SummonerMissing", Earliest: 380, Latest: 420, State: spellTimerMaybe, Progress: 1.0, Remaining: 10},
 				}},
 			},
 		},
@@ -316,7 +316,7 @@ func TestSpellTimerRendererPixelExactMatch(t *testing.T) {
 					{Key: "SummonerFlash", Earliest: 300, Latest: 300, State: spellTimerCooling, Progress: 0.4, Remaining: 120},
 				}},
 				{Row: 1, Spells: []spellTimerSpellView{
-					{Key: "SummonerDot", Earliest: 260, Latest: 260, State: spellTimerUp, Progress: 1.0, Remaining: 0},
+					{Key: "SummonerDot", Earliest: 260, Latest: 300, State: spellTimerMaybe, Progress: 1.0, Remaining: 20},
 				}},
 			},
 		},
@@ -391,27 +391,27 @@ func TestSpellTimerRendererSkipRedrawProgressAndConcurrency(t *testing.T) {
 		t.Fatalf("icon progress updated frame pixels mismatch baseline")
 	}
 
-	// 2. 已就绪状态即使 Progress 数值变化，实际可见内容相同应跳过重绘
-	readyCards := []spellTimerRowCard{{
+	// 2. 可能就绪状态即使 Progress 数值变化，实际可见内容相同应跳过重绘（P2 已移除「已就绪」绘制）
+	maybeCards := []spellTimerRowCard{{
 		Row: 0,
 		Spells: []spellTimerSpellView{
-			{Key: "SummonerFlash", Earliest: 300, Latest: 300, State: spellTimerUp, Progress: 0.9, Remaining: 0},
+			{Key: "SummonerFlash", Earliest: 300, Latest: 340, State: spellTimerMaybe, Progress: 0.9, Remaining: 20},
 		},
 	}}
-	fr1, reused := renderer.Render(panel, false, 2560, 1440, readyCards, icons, rast)
+	fr1, reused := renderer.Render(panel, false, 2560, 1440, maybeCards, icons, rast)
 	if reused || fr1 == nil {
-		t.Fatalf("ready state transition must redraw")
+		t.Fatalf("maybe state transition must redraw")
 	}
-	readyCards[0].Spells[0].Progress = 1.0
-	fr2, reused := renderer.Render(panel, false, 2560, 1440, readyCards, icons, rast)
+	maybeCards[0].Spells[0].Progress = 1.0
+	fr2, reused := renderer.Render(panel, false, 2560, 1440, maybeCards, icons, rast)
 	if !reused || fr2 != fr1 {
-		t.Fatalf("ready state with same visible pixels should skip redraw")
+		t.Fatalf("maybe state with same visible pixels should skip redraw")
 	}
 
 	// 3. 缓存有界性验证
 	for i := 0; i < spellTimerMaxCardCache+10; i++ {
 		p := spellTimerPanel{cx: 1280, line: 406.4, s: 0.5 + float64(i)*0.03}
-		_, _ = renderer.Render(p, false, 2560, 1440, readyCards, icons, rast)
+		_, _ = renderer.Render(p, false, 2560, 1440, maybeCards, icons, rast)
 	}
 	renderer.mu.Lock()
 	cardCacheLen := len(renderer.cardCache)
@@ -479,14 +479,14 @@ func (o *recordingSpellTimerOverlay) Close() {}
 func TestSpellTimerSessionSkipRedrawHideShowAndMove(t *testing.T) {
 	ov := &recordingSpellTimerOverlay{}
 	tracker := newSpellTimerTracker(nil)
-	// 注册敌人并记录一条闪现，在 402s 时处于已就绪展示窗口内，确保两次快照内容完全相同
+	// 注册敌人并记录一条闪现，在 370s 时处于「可能就绪」展示窗口内（Earliest≈354.24, Latest=400），确保两次快照内容完全相同
 	tracker.UpdateEnemy(100, spellTimerTrackedEnemy{
 		ID:     0,
 		Spells: [2]string{"SummonerFlash", "SummonerDot"},
 	})
 	tracker.Record(0, "SummonerFlash", 100, 100, 100_000_000)
 
-	nowSec := 402.0
+	nowSec := 370.0
 	sess := &spellTimerSession{
 		deps: spellTimerRuntimeDeps{
 			Now: func() time.Time { return time.Unix(1700000000, 0) },

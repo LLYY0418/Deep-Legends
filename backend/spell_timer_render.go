@@ -29,7 +29,6 @@ var (
 	spellTimerColorPrimary   = color.RGBA{R: 0xf4, G: 0xf6, B: 0xfb, A: 255}
 	spellTimerColorSecondary = color.RGBA{R: 0xa9, G: 0xb4, B: 0xc7, A: 255}
 	spellTimerColorMaybe     = color.RGBA{R: 0xf6, G: 0xc8, B: 0x61, A: 255}
-	spellTimerColorReady     = color.RGBA{R: 0x5f, G: 0xd9, B: 0x9a, A: 255}
 )
 
 // spellTimerTextStyle 描述浮层文字渲染样式。
@@ -367,6 +366,34 @@ func blitSpellTimerIconTemplate(buf []byte, bufW, bufH int, rect image.Rectangle
 	}
 }
 
+// filterSpellTimerActiveCards 过滤掉已到达最晚就绪时间的技能，并移除变空的整行卡片。
+func filterSpellTimerActiveCards(cards []spellTimerRowCard) []spellTimerRowCard {
+	if len(cards) == 0 {
+		return nil
+	}
+	out := make([]spellTimerRowCard, 0, len(cards))
+	for _, c := range cards {
+		if len(c.Spells) == 0 || c.Row < 0 || c.Row > 4 {
+			continue
+		}
+		active := make([]spellTimerSpellView, 0, len(c.Spells))
+		for _, sp := range c.Spells {
+			if sp.State == spellTimerUp {
+				continue
+			}
+			active = append(active, sp)
+		}
+		if len(active) == 0 {
+			continue
+		}
+		out = append(out, spellTimerRowCard{
+			Row:    c.Row,
+			Spells: active,
+		})
+	}
+	return out
+}
+
 // Render 使用静态层缓存渲染浮层；当实际可见内容与上一帧完全一致时直接复用上一帧并返回 reused=true。
 func (r *spellTimerRenderer) Render(
 	panel spellTimerPanel,
@@ -380,6 +407,7 @@ func (r *spellTimerRenderer) Render(
 		return renderSpellTimerOverlay(panel, left, clientW, clientH, cards, icons, rasterizer), false
 	}
 
+	cards = filterSpellTimerActiveCards(cards)
 	placements := computeSpellTimerCardRects(panel, left, clientW, clientH, cards)
 	if len(placements) == 0 {
 		r.mu.Lock()
@@ -580,11 +608,11 @@ func formatSpellTimerRemaining(sec float64) string {
 	return fmt.Sprintf("%d:%02d", m, s)
 }
 
-// spellTimerCardTexts 返回工单第 6 节规定的三种状态文案与颜色（不含任何算法说明）。
+// spellTimerCardTexts 返回允许展示的两种状态文案与颜色（不含任何算法说明；已就绪技能不展示）。
 func spellTimerCardTexts(sp spellTimerSpellView) (primaryText string, primaryColor color.RGBA, secondaryText string, secondaryColor color.RGBA) {
 	switch sp.State {
 	case spellTimerUp:
-		return "已就绪", spellTimerColorReady, "", spellTimerColorSecondary
+		return "", color.RGBA{}, "", color.RGBA{}
 	case spellTimerMaybe:
 		return "可能就绪", spellTimerColorMaybe, "最晚 " + formatSpellTimerGameClock(sp.Latest), spellTimerColorSecondary
 	default:
@@ -592,8 +620,9 @@ func spellTimerCardTexts(sp spellTimerSpellView) (primaryText string, primaryCol
 	}
 }
 
-// computeSpellTimerCardRects 计算每个有记录的敌方行对应的卡片矩形（客户区物理像素），超出画面时往里收。
+// computeSpellTimerCardRects 计算每个有未就绪记录的敌方行对应的卡片矩形（客户区物理像素），超出画面时往里收。
 func computeSpellTimerCardRects(panel spellTimerPanel, left bool, clientW, clientH int, cards []spellTimerRowCard) []spellTimerCardPlacement {
+	cards = filterSpellTimerActiveCards(cards)
 	if panel.s <= 0 || clientW <= 0 || clientH <= 0 || len(cards) == 0 {
 		return nil
 	}
@@ -658,7 +687,7 @@ func computeSpellTimerCardRects(panel spellTimerPanel, left bool, clientW, clien
 	return placements
 }
 
-// renderSpellTimerOverlay 将所有有记录的行卡片纯 Go 渲染到预乘 BGRA 缓冲。
+// renderSpellTimerOverlay 将所有有未就绪记录的行卡片纯 Go 渲染到预乘 BGRA 缓冲。
 func renderSpellTimerOverlay(
 	panel spellTimerPanel,
 	left bool,
@@ -667,6 +696,7 @@ func renderSpellTimerOverlay(
 	icons map[string]*MayhemPixelView,
 	rasterizer spellTimerTextRasterizer,
 ) *spellTimerOverlayFrame {
+	cards = filterSpellTimerActiveCards(cards)
 	placements := computeSpellTimerCardRects(panel, left, clientW, clientH, cards)
 	if len(placements) == 0 {
 		return nil
@@ -814,7 +844,7 @@ func drawSpellTimerRoundedCard(buf []byte, bufW, bufH int, rect image.Rectangle,
 	}
 }
 
-// drawSpellTimerIcon 绘制技能图标：冷却中按进度自下而上从暗转亮，可能就绪/已就绪全亮。
+// drawSpellTimerIcon 绘制技能图标：冷却中按进度自下而上从暗转亮，可能就绪全亮。
 func drawSpellTimerIcon(buf []byte, bufW, bufH int, rect image.Rectangle, icon *MayhemPixelView, state spellTimerState, progress float64, cornerR float64) {
 	if rect.Empty() {
 		return
@@ -826,7 +856,7 @@ func drawSpellTimerIcon(buf []byte, bufW, bufH int, rect image.Rectangle, icon *
 	}
 	// 亮区从底部向上推进：y >= splitY 为亮区（已过冷却比例），上方为暗区
 	splitY := float64(rect.Max.Y) - progress*float64(rect.Dy())
-	if state == spellTimerMaybe || state == spellTimerUp {
+	if state == spellTimerMaybe {
 		splitY = float64(rect.Min.Y) - 1
 	}
 
