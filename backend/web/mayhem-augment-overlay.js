@@ -287,7 +287,7 @@
       return {
         card_status: "unknown",
         augment_id: "",
-        chip_html: `<div class="${base_cls} is-unknown"><div class="mayhem-ao-main"><span class="mayhem-ao-tb mayhem-ao-tb-placeholder">?</span><div class="mayhem-ao-wr"><b class="mayhem-ao-state-title">未识别</b><span class="mayhem-ao-wr-label">等待下一帧重试</span></div></div></div>`,
+        chip_html: `<div class="${base_cls} is-unknown"><div class="mayhem-ao-main"><span class="mayhem-ao-tb mayhem-ao-tb-placeholder">?</span><div class="mayhem-ao-wr"><b class="mayhem-ao-state-title">未识别</b></div></div></div>`,
       };
     }
     const augment_id = String(Number(card.augmentId) || 0);

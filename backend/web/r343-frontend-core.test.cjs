@@ -413,12 +413,14 @@ test("R343 P4 缓存 4 分钟后重开或切回玩家页签后台无感拉新，
       api_calls.push({ url, body, at: now });
       if (body.region === "kr") {
         return {
+          headScope: "full",
           player: { playerRef: "ref-kr-1", region: "kr", gameName: "Faker", tagLine: "KR1" },
           matches: next_kr_matches,
           overall: { games: 11, winRate: 63.6 },
         };
       }
       return {
+        headScope: "full",
         player: { playerRef: "ref-cn-1", serverId: "HN1", gameName: "队友A" },
         matches: next_cn_matches,
         overall: { games: 11, winRate: 54.5 },

@@ -1,8 +1,9 @@
 (() => {
   "use strict";
   const IMAGE_QUEUE_LIMIT = 5;
-  // R127/R343 P3：远程道按主机独立限额（每主机最多 2 张，远程总计最多 4 张，始终为本机道保留名额）；已连接客户端时海克斯图标走本机道。
+  // R127/R343 P3/R344 P7：远程道按主机独立限额（每主机最多 2 张，远程总计最多 4 张）；已连接客户端时海克斯图标走独立 3 并发通道，不与其他远程主机共用名额。
   const REMOTE_LANE_LIMIT = 2;
+  const AUGMENT_LANE_LIMIT = 3;
   const REMOTE_TOTAL_LIMIT = IMAGE_QUEUE_LIMIT - 1;
   const LOCAL_IMAGE_TIMEOUT_MS = 4000;
   const REMOTE_IMAGE_TIMEOUT_MS = 10000;
@@ -40,8 +41,10 @@
       scan();
     }
   }
+  const augmentIconPattern = /augments%2Ficons|augments\/icons/i;
   const remoteAssetPattern = /augments%2Ficons|augments\/icons|[?&]art=2|\/api\/(?:skin-art|prestige-image)\?/i;
   const clientConnected = () => window.deepLegendsClientConnected === true || document.documentElement?.dataset?.clientConnected === "true";
+  function isAugmentIconUrl(url) { return augmentIconPattern.test(String(url || "")); }
   function imageSourceOf(url) {
     const match = /[?&]source=([^&#]*)/.exec(String(url || ""));
     if (!match) return "";
@@ -64,6 +67,8 @@
   }
   function laneOf(url) {
     const v = String(url || ""), s = imageSourceOf(v);
+    // R344 P7：客户端已连接时，海克斯图标（含 communitydragon 真实地址与本地代理地址）归入独立海克斯通道。
+    if (clientConnected() && isAugmentIconUrl(v)) return "augment";
     if (s) return s === "lcu" || s === "builtin" ? "local" : "remote";
     if (/\/api\/(?:skin-art|prestige-image)\?/i.test(v) || externalHostOf(v)) return "remote";
     if (clientConnected() && /^\/api\/(?:image\?|assets\/)/i.test(v)) return "local";
@@ -132,6 +137,8 @@
       currentRemoteHost = host;
       // R127 P1-a / R343 P3：远程道按主机独立限额，满员时只跳过当前项，后面的本机图与其他主机图继续放行。
       if (lane === "remote" && activeLaneCount("remote") >= REMOTE_LANE_LIMIT) continue;
+      // R344 P7：已连接客户端时海克斯图标独立 3 并发通道，不占满全部 5 个名额。
+      if (lane === "augment" && activeLaneCount("augment") >= AUGMENT_LANE_LIMIT) continue;
       pending.delete(img);
       seen.set(img, url);
       const admittedAtMs = Date.now();
@@ -199,7 +206,7 @@
         pump();
       };
       const loaded = () => finish(false), errored = (event) => {
-        if (lane === "local" && /\/api\/image\?/.test(url) && !imageSourceOf(url)) {
+        if ((lane === "local" || lane === "augment") && /\/api\/image\?/.test(url) && !imageSourceOf(url)) {
           event.stopImmediatePropagation();
           img.setAttribute("data-queued-src", `${url}&source=communitydragon`);
         }
@@ -244,6 +251,7 @@
   // 导出统一图片来源分类供卡片看门狗复用
   window.deepLegendsImageSourceLabel = imageSourceLabel;
   window.deepLegendsImageQueueRemoteLimit = REMOTE_LANE_LIMIT;
+  window.deepLegendsImageQueueAugmentLimit = AUGMENT_LANE_LIMIT;
   // 仅未挂载节点加入 prefetch，避免已卸载 DOM 被误保活
   window.deepLegendsQueueImage = (img, url) => { if (!img.isConnected) prefetch.add(img); img.setAttribute("data-queued-src", url); enqueue(img); };
   window.deepLegendsStatusRecovery = unavailable => {
