@@ -231,11 +231,47 @@ type participantCompletenessSummary struct {
 	AutofillNoEvidence int
 }
 
+const (
+	overviewHeadScopeMatchesOnly = "matches-only"
+	overviewHeadScopeFull        = "full"
+)
+
+// overviewHeadMatchesOnlyWire 仅包含对局列表与查新元数据的精简线协议，
+// 避免在 matches-only 模式下序列化零值 player/recentRanked/overall 等字段覆盖前端已有状态。
+type overviewHeadMatchesOnlyWire struct {
+	HeadScope          string               `json:"headScope"`
+	Matches            []any                `json:"matches"`
+	Capabilities       []EndpointCapability `json:"capabilities,omitempty"`
+	Pagination         gameplayPagination   `json:"pagination"`
+	CheckedLatest      bool                 `json:"checkedLatest,omitempty"`
+	Unchanged          bool                 `json:"unchanged,omitempty"`
+	NewMatchesCount    int                  `json:"newMatchesCount,omitempty"`
+	ReplaceMatches     bool                 `json:"replaceMatches,omitempty"`
+	HistoryFetchedAtMs int64                `json:"historyFetchedAtMs,omitempty"`
+}
+
+func overviewHeadMatchesOnlyPayload(value gameplayOverview) overviewHeadMatchesOnlyWire {
+	return overviewHeadMatchesOnlyWire{
+		HeadScope:          overviewHeadScopeMatchesOnly,
+		Matches:            overviewListMatches(value.Matches),
+		Capabilities:       value.Capabilities,
+		Pagination:         value.Pagination,
+		CheckedLatest:      value.CheckedLatest,
+		Unchanged:          value.Unchanged,
+		NewMatchesCount:    value.NewMatchesCount,
+		ReplaceMatches:     value.ReplaceMatches,
+		HistoryFetchedAtMs: value.HistoryFetchedAtMs,
+	}
+}
+
 type gameplayOverview struct {
+	HeadScope           string                   `json:"headScope,omitempty"`
 	MatchesDelta        bool                     `json:"matchesDelta,omitempty"`
 	Unchanged           bool                     `json:"unchanged,omitempty"`
 	CheckedLatest       bool                     `json:"checkedLatest,omitempty"`
 	NewMatchesCount     int                      `json:"newMatchesCount,omitempty"`
+	ReplaceMatches      bool                     `json:"replaceMatches,omitempty"`
+	HistoryFetchedAtMs  int64                    `json:"historyFetchedAtMs,omitempty"`
 	SeasonStart         time.Time                `json:"seasonStart"`
 	HistoryGeneration   uint64                   `json:"historyGeneration,omitempty"`
 	HistoryRequested    int                      `json:"historyRequested,omitempty"`
@@ -1003,6 +1039,9 @@ func (a *app) handleGameplayOverview(w http.ResponseWriter, r *http.Request) {
 		} else {
 			effectiveForce := request.Force || (request.FreshHistory != nil && *request.FreshHistory)
 			response, err = a.loadRiotOverviewDeduplicated(r.Context(), reference, request.BegIndex, request.Count, effectiveForce, request.MatchFilter)
+			if err == nil && response.HistoryFetchedAtMs == 0 {
+				response.HistoryFetchedAtMs = a.resolveRiotOverviewFetchedAtMs(r.Context(), reference, request.BegIndex, request.Count, request.MatchFilter)
+			}
 		}
 		phases.mu.Lock()
 		phases.last = time.Now()
@@ -1025,6 +1064,11 @@ func (a *app) handleGameplayOverview(w http.ResponseWriter, r *http.Request) {
 				riotOverviewPage
 				Matches []any `json:"matches"`
 			}{riotOverviewPage{response.Player, response.Matches, response.Pagination, response.Capabilities}, overviewListMatches(response.Matches)})
+			phases.mark("serialize")
+			return
+		}
+		if response.HeadScope == overviewHeadScopeMatchesOnly {
+			respondJSON(w, overviewHeadMatchesOnlyPayload(response))
 			phases.mark("serialize")
 			return
 		}
@@ -1120,6 +1164,11 @@ func (a *app) handleGameplayOverview(w http.ResponseWriter, r *http.Request) {
 		effectiveForce := request.Force || (request.FreshHistory != nil && *request.FreshHistory)
 		response = a.loadGameplayOverviewDeduplicated(r.Context(), client, current, reference, request.BegIndex, request.Count, request.MatchFilter, effectiveForce)
 	}
+	if response.HeadScope == overviewHeadScopeMatchesOnly {
+		respondJSON(w, overviewHeadMatchesOnlyPayload(response))
+		phases.mark("serialize")
+		return
+	}
 	a.verifyExpectedOverviewGame(r.Context(), client, reference, request, &response)
 	if stream {
 		emit("complete", response)
@@ -1127,6 +1176,44 @@ func (a *app) handleGameplayOverview(w http.ResponseWriter, r *http.Request) {
 		respondJSON(w, overviewWireFrame(response, "complete", progressSeen))
 	}
 	phases.mark("serialize")
+}
+
+// resolveRiotOverviewFetchedAtMs 解析外服概览数据的实际抓取时间戳：优先保留缓存快照记录的抓取时刻，避免被读缓存时间覆盖。
+func (a *app) resolveRiotOverviewFetchedAtMs(ctx context.Context, reference gameplayReference, begIndex, count int, matchFilter string) int64 {
+	if a != nil && a.overviewQueries != nil {
+		key := riotOverviewRequestKey(ctx, reference, begIndex, count, matchFilter)
+		a.overviewQueries.mu.Lock()
+		if element, ok := a.overviewQueries.entries[key]; ok {
+			item := element.Value.(overviewQueryCacheItem)
+			at := item.entry.at
+			a.overviewQueries.mu.Unlock()
+			if !at.IsZero() {
+				return at.UnixMilli()
+			}
+		} else {
+			a.overviewQueries.mu.Unlock()
+		}
+	}
+	return time.Now().UnixMilli()
+}
+
+// invalidateRecentRankedSample 在大跨度更新（如新增 >= 20 局整页替换）时失效近期排位样本缓存，避免跨断档拼接。
+func (a *app) invalidateRecentRankedSample(serverID, playerRef string) {
+	if a == nil || serverID == "" || playerRef == "" {
+		return
+	}
+	serverUpper := strings.ToUpper(strings.TrimSpace(serverID))
+	playerTrim := strings.TrimSpace(playerRef)
+	a.recentRankedSamplesMu.Lock()
+	defer a.recentRankedSamplesMu.Unlock()
+	for _, queueID := range []int64{420, 440} {
+		key := serverUpper + "|" + playerTrim + "|" + strconv.FormatInt(queueID, 10)
+		delete(a.recentRankedSamples, key)
+		if element := a.recentRankedSampleEntries[key]; element != nil {
+			a.recentRankedSampleOrder.Remove(element)
+			delete(a.recentRankedSampleEntries, key)
+		}
+	}
 }
 
 // mergeSGPProbeMatchesIntoRecentRanked 将 SGP 轻量查新发现的新排位对局合并进近期排位样本缓存，避免重拉 20 场队列页。
@@ -1185,7 +1272,8 @@ func (a *app) resolveSGPProbeTags(serverID, matchFilter string) ([]string, bool)
 }
 
 // loadGameplayOverviewHeadProbe 为 POST /api/gameplay/history-head 提供轻量查新：
-// 国服走 SGP 仅拉最新 5 局并原地合并回已有缓存页，避免写入残缺快照到 overviewQueries。
+// 国服走 SGP 仅拉最新 5 局并连续合并回已有缓存页；无新局或兜底时返回 matches-only 精简结构，
+// 发现新局且连续合并后返回完整概览（headScope=full）。
 func (a *app) loadGameplayOverviewHeadProbe(ctx context.Context, client *LCUClient, current Summoner, reference gameplayReference, matchFilter string) gameplayOverview {
 	reference = normalizeGameplayReference(reference)
 	if reference.Region == "" && reference.ServerID == "" {
@@ -1218,14 +1306,28 @@ func (a *app) loadGameplayOverviewHeadProbe(ctx context.Context, client *LCUClie
 					}
 				}
 				if !probe.Unchanged {
-					a.mergeSGPProbeMatchesIntoRecentRanked(reference.ServerID, playerRef, matches)
+					if probe.BoundaryVerified {
+						newLimit := probe.NewMatchesCount
+						if newLimit > len(matches) {
+							newLimit = len(matches)
+						}
+						a.mergeSGPProbeMatchesIntoRecentRanked(reference.ServerID, playerRef, matches[:newLimit])
+					} else {
+						a.invalidateRecentRankedSample(reference.ServerID, playerRef)
+					}
 					a.invalidateOverviewPlayer(playerRef)
-					// 发现新对局时已原地合并进 SGP 首页缓存：走缓存路径零额外 SGP 大页开销重算相关卡片一并返回前端。
+					// 发现新对局时已连续合并/替换进 SGP 首页缓存：清除 headProbe 标记并走缓存路径重算完整概览与全部卡片。
 					cachedCtx := context.WithValue(ctx, overviewFreshHistoryKey{}, false)
+					cachedCtx = context.WithValue(cachedCtx, overviewHeadProbeKey{}, false)
 					full := a.loadGameplayOverview(cachedCtx, client, current, reference, 0, defaultMatchCount, filter, false)
+					full.HeadScope = overviewHeadScopeFull
 					full.CheckedLatest = true
 					full.Unchanged = false
 					full.NewMatchesCount = probe.NewMatchesCount
+					full.ReplaceMatches = probe.ReplaceMatches
+					if !probe.FetchedAt.IsZero() {
+						full.HistoryFetchedAtMs = probe.FetchedAt.UnixMilli()
+					}
 					a.publicizeOverviewReferences(&full)
 					return full
 				}
@@ -1240,27 +1342,59 @@ func (a *app) loadGameplayOverviewHeadProbe(ctx context.Context, client *LCUClie
 					{Name: "match-history", Path: "sgp: /match-history-query/v1/products/lol/player/{player}/SUMMARY", State: capabilityAvailable, Count: len(matches)},
 					{Name: "match-details", Path: "sgp: 同一请求返回全部参与者", State: capabilityAvailable, Count: len(matches)},
 				}
+				fetchedAtMs := time.Now().UnixMilli()
+				if !probe.FetchedAt.IsZero() {
+					fetchedAtMs = probe.FetchedAt.UnixMilli()
+				}
 				response := gameplayOverview{
-					Matches:         matches,
-					Capabilities:    capabilities,
-					Pagination:      pagination,
-					CheckedLatest:   true,
-					Unchanged:       probe.Unchanged,
-					NewMatchesCount: probe.NewMatchesCount,
+					HeadScope:          overviewHeadScopeMatchesOnly,
+					Matches:            matches,
+					Capabilities:       capabilities,
+					Pagination:         pagination,
+					CheckedLatest:      true,
+					Unchanged:          true,
+					NewMatchesCount:    0,
+					HistoryFetchedAtMs: fetchedAtMs,
 				}
 				a.publicizeOverviewReferences(&response)
 				return response
 			}
+			// 若已有缓存页但补拉衔接失败，不得降级返回断档的 5 局列表或刷新缓存，直接返回未变更兜底。
+			if err != nil && probe.HadCachedPage {
+				response := gameplayOverview{
+					HeadScope: overviewHeadScopeMatchesOnly,
+					Capabilities: []EndpointCapability{
+						{Name: "match-history", Path: "sgp: /match-history-query/v1/products/lol/player/{player}/SUMMARY", State: capabilityFailed, Detail: safeDiagnosticReason(err)},
+					},
+					Pagination:         gameplayPagination{BegIndex: 0, Count: 0, HasMore: true, Filter: filter},
+					CheckedLatest:      false,
+					Unchanged:          true,
+					HistoryFetchedAtMs: probe.FetchedAt.UnixMilli(),
+				}
+				return response
+			}
 		}
 	}
-	matches, capabilities, pagination := a.loadDetailedMatches(ctx, client, reference, playerRef, isCurrent, 0, 5, filter, bundledChampionNames(), loadQueueLabelsContext(ctx, client))
-	response := gameplayOverview{Matches: matches, Capabilities: capabilities, Pagination: pagination, CheckedLatest: true}
+	historyCtx, historyTracker := withOverviewHistoryFetchedAtTracker(ctx)
+	matches, capabilities, pagination := a.loadDetailedMatches(historyCtx, client, reference, playerRef, isCurrent, 0, 5, filter, bundledChampionNames(), loadQueueLabelsContext(ctx, client))
+	fetchedAt := historyTracker.get()
+	if fetchedAt.IsZero() {
+		fetchedAt = time.Now()
+	}
+	response := gameplayOverview{
+		HeadScope:          overviewHeadScopeMatchesOnly,
+		Matches:            matches,
+		Capabilities:       capabilities,
+		Pagination:         pagination,
+		CheckedLatest:      true,
+		HistoryFetchedAtMs: fetchedAt.UnixMilli(),
+	}
 	a.publicizeOverviewReferences(&response)
 	return response
 }
 
 // loadGameplayOverviewCheckLatest 为国服 checkLatest=1 提供后台轻量查新：
-// 先用 SGP 拉最新少量对局并原地合并回既有 20 场缓存页，再零额外大页开销返回完整 overview。
+// 先用 SGP 拉最新少量对局并连续合并回既有 20 场缓存页，再零额外大页开销返回完整 overview。
 func (a *app) loadGameplayOverviewCheckLatest(ctx context.Context, client *LCUClient, current Summoner, reference gameplayReference, count int, matchFilter string) gameplayOverview {
 	reference = normalizeGameplayReference(reference)
 	if reference.Region == "" && reference.ServerID == "" {
@@ -1280,23 +1414,27 @@ func (a *app) loadGameplayOverviewCheckLatest(ctx context.Context, client *LCUCl
 			probe, err := a.sgp.probeLatestHistoryOn(ctx, client, reference.ServerID, playerRef, probeCount, tags)
 			if err == nil && (len(tags) == 0 || matchHistoryFilterFor(filter).acceptsAll(probe.Games)) {
 				if !probe.Unchanged {
-					names := bundledChampionNames()
-					queueLabels := loadQueueLabelsContext(ctx, client)
-					newCount := probe.NewMatchesCount
-					if newCount > len(probe.Games) {
-						newCount = len(probe.Games)
-					}
-					probeMatches := make([]gameplayMatch, 0, newCount)
-					for _, info := range probe.Games[:newCount] {
-						if info == nil || len(info.Participants) == 0 {
-							continue
+					if probe.BoundaryVerified {
+						names := bundledChampionNames()
+						queueLabels := loadQueueLabelsContext(ctx, client)
+						newCount := probe.NewMatchesCount
+						if newCount > len(probe.Games) {
+							newCount = len(probe.Games)
 						}
-						match := convertRiotMatchInfo(info, playerRef, names, queueLabels, "", reference.ServerID)
-						if !isCustomGameplayMatch(match) {
-							probeMatches = append(probeMatches, match)
+						probeMatches := make([]gameplayMatch, 0, newCount)
+						for _, info := range probe.Games[:newCount] {
+							if info == nil || len(info.Participants) == 0 {
+								continue
+							}
+							match := convertRiotMatchInfo(info, playerRef, names, queueLabels, "", reference.ServerID)
+							if !isCustomGameplayMatch(match) {
+								probeMatches = append(probeMatches, match)
+							}
 						}
+						a.mergeSGPProbeMatchesIntoRecentRanked(reference.ServerID, playerRef, probeMatches)
+					} else {
+						a.invalidateRecentRankedSample(reference.ServerID, playerRef)
 					}
-					a.mergeSGPProbeMatchesIntoRecentRanked(reference.ServerID, playerRef, probeMatches)
 					a.invalidateOverviewPlayer(playerRef)
 				} else if probe.HadCachedPage && a.overviewQueries != nil {
 					key := overviewQuerySnapshotKey(client, reference, playerRef, isCurrent, 0, count, filter)
@@ -1306,18 +1444,25 @@ func (a *app) loadGameplayOverviewCheckLatest(ctx context.Context, client *LCUCl
 					if hit {
 						response := cached.response
 						response.Matches = cloneClientHistoryMatches(response.Matches)
+						response.HeadScope = overviewHeadScopeFull
 						response.CheckedLatest = true
 						response.Unchanged = true
 						response.NewMatchesCount = 0
+						if !probe.FetchedAt.IsZero() {
+							response.HistoryFetchedAtMs = probe.FetchedAt.UnixMilli()
+						}
 						if isCurrent {
 							a.annotateLP(response.Matches, current.PUUID, "cache", true)
 						}
 						return response
 					}
 				}
-				// 已在 probeLatestHistoryOn 中原地合并并刷新 SGP 缓存页，这里显式走缓存路径避免重拉整页。
+				// 已在 probeLatestHistoryOn 中连续合并/替换 SGP 缓存页，这里显式走缓存路径避免重拉整页。
 				cachedCtx := context.WithValue(ctx, overviewFreshHistoryKey{}, false)
 				response := a.loadGameplayOverview(cachedCtx, client, current, reference, 0, count, filter, false)
+				if !probe.FetchedAt.IsZero() {
+					response.HistoryFetchedAtMs = probe.FetchedAt.UnixMilli()
+				}
 				if a.overviewQueries != nil && overviewHeaderCacheable(response) && ctx.Err() == nil {
 					key := overviewQuerySnapshotKey(client, reference, playerRef, isCurrent, 0, count, filter)
 					stored := response
@@ -1326,15 +1471,30 @@ func (a *app) loadGameplayOverviewCheckLatest(ctx context.Context, client *LCUCl
 					a.overviewQueries.putLocked(key, overviewQueryCacheEntry{at: time.Now(), response: stored})
 					a.overviewQueries.mu.Unlock()
 				}
+				response.HeadScope = overviewHeadScopeFull
 				response.CheckedLatest = true
 				response.Unchanged = probe.Unchanged
 				response.NewMatchesCount = probe.NewMatchesCount
+				response.ReplaceMatches = probe.ReplaceMatches
+				return response
+			}
+			// 已有缓存页但补拉失败时，保留原 SGP 缓存与原抓取时间，禁止调用 freshCtx 清空旧缓存。
+			if err != nil && probe.HadCachedPage {
+				cachedCtx := context.WithValue(ctx, overviewFreshHistoryKey{}, false)
+				response := a.loadGameplayOverview(cachedCtx, client, current, reference, 0, count, filter, false)
+				response.HeadScope = overviewHeadScopeFull
+				response.CheckedLatest = false
+				response.Unchanged = true
+				if !probe.FetchedAt.IsZero() {
+					response.HistoryFetchedAtMs = probe.FetchedAt.UnixMilli()
+				}
 				return response
 			}
 		}
 	}
 	freshCtx := context.WithValue(ctx, overviewFreshHistoryKey{}, true)
 	response := a.loadGameplayOverview(freshCtx, client, current, reference, 0, count, filter, false)
+	response.HeadScope = overviewHeadScopeFull
 	response.CheckedLatest = true
 	return response
 }
@@ -1352,7 +1512,9 @@ func parseRiotMatchGameID(matchID string) int64 {
 }
 
 // loadRiotOverviewCheckLatest 为外服（Riot）提供轻量查新：
-// 穿透 1 分钟快照与 matchIDs 缓存，在遵守 Riot 限流护栏前提下仅拉取新增对局详情，无新增时 0 次详情网络请求。
+// 穿透 1 分钟快照与 matchIDs 缓存，在遵守 Riot 限流护栏前提下仅拉取新增对局详情；
+// 无新增时返回 matches-only（headProbe）或原缓存快照且 0 次详情请求；
+// 发现新局时连续合并/补拉完整首页并重算全部统计，返回 headScope=full。
 func (a *app) loadRiotOverviewCheckLatest(ctx context.Context, reference gameplayReference, count int, matchFilter string, headProbe bool) (gameplayOverview, error) {
 	if a.riot == nil {
 		return gameplayOverview{}, errors.New("Riot 查询通道未初始化")
@@ -1363,6 +1525,13 @@ func (a *app) loadRiotOverviewCheckLatest(ctx context.Context, reference gamepla
 		defer a.finishMatchScoreBatch(own)
 	}
 	filter := normalizeGameplayMatchFilter(matchFilter)
+	targetCount := count
+	if headProbe && targetCount < defaultMatchCount {
+		targetCount = defaultMatchCount
+	}
+	if targetCount <= 0 {
+		targetCount = defaultMatchCount
+	}
 	bounded, cancel := context.WithTimeout(ctx, 24500*time.Millisecond)
 	defer cancel()
 	ctx = bounded
@@ -1406,9 +1575,28 @@ func (a *app) loadRiotOverviewCheckLatest(ctx context.Context, reference gamepla
 	cachedKey := ""
 	if a.overviewQueries != nil {
 		now := time.Now()
-		keysToCheck := []string{riotOverviewRequestKey(ctx, resolvedRef, 0, count, filter)}
-		if origKey := riotOverviewRequestKey(ctx, reference, 0, count, filter); origKey != keysToCheck[0] {
-			keysToCheck = append(keysToCheck, origKey)
+		keySet := make(map[string]struct{}, 6)
+		keysToCheck := make([]string, 0, 6)
+		addCandidateKey := func(ref gameplayReference, c int) {
+			if c <= 0 {
+				return
+			}
+			k := riotOverviewRequestKey(ctx, ref, 0, c, filter)
+			if _, exists := keySet[k]; !exists {
+				keySet[k] = struct{}{}
+				keysToCheck = append(keysToCheck, k)
+			}
+		}
+		addCandidateKey(resolvedRef, targetCount)
+		addCandidateKey(reference, targetCount)
+		if gameName != "" {
+			nameOnlyRef := resolvedRef
+			nameOnlyRef.PlayerRef = ""
+			addCandidateKey(nameOnlyRef, targetCount)
+		}
+		if count != targetCount {
+			addCandidateKey(resolvedRef, count)
+			addCandidateKey(reference, count)
 		}
 		a.overviewQueries.mu.Lock()
 		for _, candidateKey := range keysToCheck {
@@ -1423,12 +1611,13 @@ func (a *app) loadRiotOverviewCheckLatest(ctx context.Context, reference gamepla
 		a.overviewQueries.mu.Unlock()
 	}
 
-	probeCount := min(5, max(1, count))
+	probeCount := min(5, max(1, targetCount))
 	freshCtx := context.WithValue(ctx, overviewFreshHistoryKey{}, true)
 	latestIDs, err := provider.matchIDsForOverview(freshCtx, puuid, 0, probeCount, filter)
 	if err != nil {
 		return gameplayOverview{}, err
 	}
+	fetchedAtMs := time.Now().UnixMilli()
 
 	knownGameIDs := make(map[int64]bool)
 	if hasCachedSnap {
@@ -1438,65 +1627,93 @@ func (a *app) loadRiotOverviewCheckLatest(ctx context.Context, reference gamepla
 			}
 		}
 	}
-	newIDs := make([]string, 0, len(latestIDs))
-	boundaryVerified := false
-	for _, id := range latestIDs {
-		gid := parseRiotMatchGameID(id)
-		if hasCachedSnap {
-			if gid > 0 && knownGameIDs[gid] {
-				boundaryVerified = true
+	extractNewIDs := func(ids []string) ([]string, bool) {
+		out := make([]string, 0, len(ids))
+		verified := false
+		for _, id := range ids {
+			gid := parseRiotMatchGameID(id)
+			if hasCachedSnap {
+				if gid > 0 && knownGameIDs[gid] {
+					verified = true
+					break
+				}
+				out = append(out, id)
+				continue
+			}
+			provider.cacheMu.Lock()
+			_, inMem := provider.matchCache[id]
+			provider.cacheMu.Unlock()
+			if inMem {
+				verified = true
 				break
 			}
-			newIDs = append(newIDs, id)
-			continue
+			out = append(out, id)
 		}
-		provider.cacheMu.Lock()
-		_, inMem := provider.matchCache[id]
-		provider.cacheMu.Unlock()
-		if inMem {
-			boundaryVerified = true
-			break
-		}
-		newIDs = append(newIDs, id)
+		return out, verified
 	}
+	newIDs, boundaryVerified := extractNewIDs(latestIDs)
 	unchanged := len(newIDs) == 0 && (hasCachedSnap || len(latestIDs) == 0 || boundaryVerified)
 
-	if headProbe {
-		names, labels := a.riotChampionNames(freshCtx), a.riotQueueLabels(freshCtx)
-		matches := make([]gameplayMatch, 0, len(latestIDs))
-		for _, id := range latestIDs {
-			detail, detailErr := provider.matchByID(freshCtx, id)
-			if detailErr != nil {
-				return gameplayOverview{}, detailErr
+	if unchanged {
+		if headProbe {
+			var matches []gameplayMatch
+			var caps []EndpointCapability
+			if hasCachedSnap {
+				limit := min(probeCount, len(cachedSnap.Matches))
+				matches = cloneClientHistoryMatches(cachedSnap.Matches[:limit])
+				caps = cachedSnap.Capabilities
+			} else {
+				names, labels := a.riotChampionNames(freshCtx), a.riotQueueLabels(freshCtx)
+				matches = make([]gameplayMatch, 0, len(latestIDs))
+				for _, id := range latestIDs {
+					detail, detailErr := provider.matchByID(freshCtx, id)
+					if detailErr != nil {
+						return gameplayOverview{}, detailErr
+					}
+					match := riotConvertMatch(detail, riotMatchSubjectPUUID(detail, puuid, gameName, tagLine), names, labels)
+					a.recordMatchScores("riot", match, freshCtx)
+					if !isCustomGameplayMatch(match) {
+						matches = append(matches, match)
+					}
+				}
 			}
-			match := riotConvertMatch(detail, riotMatchSubjectPUUID(detail, puuid, gameName, tagLine), names, labels)
-			a.recordMatchScores("riot", match, freshCtx)
-			if !isCustomGameplayMatch(match) {
-				matches = append(matches, match)
+			response := gameplayOverview{
+				HeadScope:          overviewHeadScopeMatchesOnly,
+				Matches:            matches,
+				Capabilities:       caps,
+				Pagination:         riotOverviewPagination(0, len(latestIDs), probeCount, filter),
+				CheckedLatest:      true,
+				Unchanged:          true,
+				NewMatchesCount:    0,
+				HistoryFetchedAtMs: fetchedAtMs,
 			}
+			a.publicizeOverviewReferences(&response)
+			return response, nil
 		}
-		if len(newIDs) > 0 {
-			a.invalidateOverviewPlayer(puuid)
+		if hasCachedSnap {
+			cachedSnap.HeadScope = overviewHeadScopeFull
+			cachedSnap.CheckedLatest = true
+			cachedSnap.Unchanged = true
+			cachedSnap.NewMatchesCount = 0
+			cachedSnap.HistoryFetchedAtMs = fetchedAtMs
+			return cachedSnap, nil
 		}
-		response := gameplayOverview{
-			Matches:         matches,
-			Pagination:      riotOverviewPagination(0, len(latestIDs), probeCount, filter),
-			CheckedLatest:   true,
-			Unchanged:       unchanged,
-			NewMatchesCount: len(newIDs),
-		}
-		a.publicizeOverviewReferences(&response)
-		return response, nil
-	}
-
-	if unchanged && hasCachedSnap {
-		cachedSnap.CheckedLatest = true
-		cachedSnap.Unchanged = true
-		cachedSnap.NewMatchesCount = 0
-		return cachedSnap, nil
 	}
 
 	if !unchanged && hasCachedSnap {
+		replaceMatches := false
+		// 首 5 局全为新局（未找到与旧缓存衔接点）：先补拉完整连续首页 ID，失败则绝不改动旧缓存或刷新时间戳。
+		if !boundaryVerified {
+			replaceMatches = true
+			if len(latestIDs) >= probeCount {
+				fullIDs, fullErr := provider.matchIDsForOverview(freshCtx, puuid, 0, targetCount, filter)
+				if fullErr != nil {
+					return gameplayOverview{}, fullErr
+				}
+				fetchedAtMs = time.Now().UnixMilli()
+				newIDs, boundaryVerified = extractNewIDs(fullIDs)
+			}
+		}
 		names, labels := a.riotChampionNames(freshCtx), a.riotQueueLabels(freshCtx)
 		newMatches := make([]gameplayMatch, 0, len(newIDs))
 		for _, id := range newIDs {
@@ -1512,24 +1729,28 @@ func (a *app) loadRiotOverviewCheckLatest(ctx context.Context, reference gamepla
 			}
 		}
 		seen := make(map[int64]bool, len(newMatches)+len(cachedSnap.Matches))
-		mergedMatches := make([]gameplayMatch, 0, count)
+		mergedMatches := make([]gameplayMatch, 0, targetCount)
 		for _, m := range newMatches {
-			if m.GameID > 0 && !seen[m.GameID] && len(mergedMatches) < count {
+			if m.GameID > 0 && !seen[m.GameID] && len(mergedMatches) < targetCount {
 				seen[m.GameID] = true
 				mergedMatches = append(mergedMatches, m)
 			}
 		}
-		for _, m := range cachedSnap.Matches {
-			if m.GameID > 0 && !seen[m.GameID] && len(mergedMatches) < count {
-				seen[m.GameID] = true
-				mergedMatches = append(mergedMatches, m)
+		// 只有接上旧缓存首页时才拼接旧对局；新增 >= 20 局整页替换时严禁拼接断档旧局。
+		if boundaryVerified {
+			for _, m := range cachedSnap.Matches {
+				if m.GameID > 0 && !seen[m.GameID] && len(mergedMatches) < targetCount {
+					seen[m.GameID] = true
+					mergedMatches = append(mergedMatches, m)
+				}
 			}
 		}
 		merged := cachedSnap
 		merged.Matches = mergedMatches
 		merged.HistoryLoaded = len(mergedMatches)
 		merged.HistoryRequested = max(merged.HistoryRequested, len(mergedMatches))
-		merged.Pagination = riotOverviewPagination(0, len(mergedMatches), count, filter)
+		merged.Pagination = riotOverviewPagination(0, len(mergedMatches), targetCount, filter)
+		merged.HistoryFetchedAtMs = fetchedAtMs
 		deriveRiotOverviewStats(&merged, puuid, names, provider.region())
 		a.publicizeOverviewReferences(&merged)
 		a.invalidateOverviewPlayer(puuid)
@@ -1538,25 +1759,41 @@ func (a *app) loadRiotOverviewCheckLatest(ctx context.Context, reference gamepla
 			stored.Matches = cloneClientHistoryMatches(merged.Matches)
 			key := cachedKey
 			if key == "" {
-				key = riotOverviewRequestKey(ctx, resolvedRef, 0, count, filter)
+				key = riotOverviewRequestKey(ctx, resolvedRef, 0, targetCount, filter)
 			}
 			a.overviewQueries.mu.Lock()
-			a.overviewQueries.putLocked(key, overviewQueryCacheEntry{at: time.Now(), response: stored})
+			a.overviewQueries.putLocked(key, overviewQueryCacheEntry{at: time.UnixMilli(fetchedAtMs), response: stored})
 			a.overviewQueries.mu.Unlock()
 		}
+		merged.HeadScope = overviewHeadScopeFull
 		merged.CheckedLatest = true
 		merged.Unchanged = false
 		merged.NewMatchesCount = len(newIDs)
+		merged.ReplaceMatches = replaceMatches
 		return merged, nil
 	}
 
-	response, err := a.loadRiotOverview(freshCtx, resolvedRef, 0, count, filter)
+	// 无本地概览快照但存在新对局（或首次冷查新）：清除 headProbe 标记后加载完整概览并写回缓存。
+	fullCtx := context.WithValue(freshCtx, overviewHeadProbeKey{}, false)
+	response, err := a.loadRiotOverview(fullCtx, resolvedRef, 0, targetCount, filter)
 	if err != nil {
 		return gameplayOverview{}, err
 	}
+	fetchedAtMs = time.Now().UnixMilli()
+	response.HeadScope = overviewHeadScopeFull
 	response.CheckedLatest = true
 	response.Unchanged = unchanged
 	response.NewMatchesCount = len(newIDs)
+	response.ReplaceMatches = !unchanged
+	response.HistoryFetchedAtMs = fetchedAtMs
+	if a.overviewQueries != nil && overviewHeaderCacheable(response) {
+		stored := response
+		stored.Matches = cloneClientHistoryMatches(response.Matches)
+		key := riotOverviewRequestKey(ctx, resolvedRef, 0, targetCount, filter)
+		a.overviewQueries.mu.Lock()
+		a.overviewQueries.putLocked(key, overviewQueryCacheEntry{at: time.UnixMilli(fetchedAtMs), response: stored})
+		a.overviewQueries.mu.Unlock()
+	}
 	return response, nil
 }
 
@@ -2120,10 +2357,28 @@ func (a *app) loadGameplayOverview(ctx context.Context, client *LCUClient, curre
 	var historyCapabilities []EndpointCapability
 	var pagination gameplayPagination
 	var historyGeneration uint64
+	historyCtx, historyTracker := withOverviewHistoryFetchedAtTracker(ctx)
 	if isCurrent && begIndex == 0 && normalizeGameplayMatchFilter(matchFilter) == "all" {
-		matches, historyCapabilities, pagination, historyGeneration = a.loadCurrentHistoryFast(ctx, client, reference, playerRef, count, names, queueLabels)
+		matches, historyCapabilities, pagination, historyGeneration = a.loadCurrentHistoryFast(historyCtx, client, reference, playerRef, count, names, queueLabels)
 	} else {
-		matches, historyCapabilities, pagination = a.loadDetailedMatches(ctx, client, reference, playerRef, isCurrent, begIndex, count, matchFilter, names, queueLabels)
+		matches, historyCapabilities, pagination = a.loadDetailedMatches(historyCtx, client, reference, playerRef, isCurrent, begIndex, count, matchFilter, names, queueLabels)
+	}
+	historyFetchedAt := historyTracker.get()
+	if historyFetchedAt.IsZero() && isCurrent && a.sgp != nil && reference.ServerID != "" {
+		if page, ok := a.sgp.retainedHistoryPage(reference.ServerID, playerRef, count); ok && !page.at.IsZero() {
+			_, _, historyCalls, _ := overviewCostFromContext(ctx).snapshot()
+			if historyCalls == 0 {
+				historyFetchedAt = page.at
+			}
+		}
+	}
+	if historyFetchedAt.IsZero() {
+		for _, cap := range historyCapabilities {
+			if cap.Name == "match-history" && cap.State == capabilityAvailable {
+				historyFetchedAt = time.Now()
+				break
+			}
+		}
 	}
 	close(detailsReady)
 	detailedFinished := time.Now()
@@ -2167,6 +2422,9 @@ func (a *app) loadGameplayOverview(ctx context.Context, client *LCUClient, curre
 		Player: playerData, HistoryGeneration: historyGeneration,
 		Matches: matches, Capabilities: capabilities,
 		Pagination: pagination,
+	}
+	if !historyFetchedAt.IsZero() {
+		response.HistoryFetchedAtMs = historyFetchedAt.UnixMilli()
 	}
 	season := <-seasonCh
 	phases.markSpan("season_snapshot", season.started, season.finished)
@@ -10073,7 +10331,14 @@ func applySummonerSpells(ctx context.Context, client *LCUClient, spell1ID, spell
 	return client.RequestJSON(ctx, http.MethodPatch, "/lol-champ-select/v1/session/my-selection", map[string]any{"spell1Id": spell1ID, "spell2Id": spell2ID}, nil)
 }
 
-const summonerSpellSyncFailedMessage = "召唤师技能未能同步"
+const summonerSpellSyncFailedMessage = "符文已应用，召唤师技能未能同步"
+
+var (
+	summonerSpellPollInterval = 120 * time.Millisecond
+	summonerSpellPollTimeout  = 1500 * time.Millisecond
+)
+
+var errChampSelectLocalSlotMissing = errors.New("local player slot unavailable in champ select")
 
 type summonerSpellSyncResult struct {
 	synced   bool
@@ -10093,7 +10358,7 @@ func readLocalChampSelectSpells(ctx context.Context, client *LCUClient) (int64, 
 		return 0, 0, err
 	}
 	if session.LocalPlayerCellID == nil {
-		return 0, 0, errors.New("missing localPlayerCellId")
+		return 0, 0, errChampSelectLocalSlotMissing
 	}
 	localCell := *session.LocalPlayerCellID
 	for _, member := range session.MyTeam {
@@ -10101,10 +10366,88 @@ func readLocalChampSelectSpells(ctx context.Context, client *LCUClient) (int64, 
 			return member.Spell1ID, member.Spell2ID, nil
 		}
 	}
-	return 0, 0, errors.New("local player not found in myTeam")
+	return 0, 0, errChampSelectLocalSlotMissing
 }
 
-// syncAppliedSummonerSpells 写入召唤师技能后立即读回校验；若与写入顺序不一致则自动重写一次并再次读回，仍不一致返回明确错误提示。
+func isChampSelectEndedSpellError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, errChampSelectLocalSlotMissing) {
+		return true
+	}
+	var lcuErr *LCUHTTPError
+	return errors.As(err, &lcuErr) && lcuErr.StatusCode == http.StatusNotFound
+}
+
+func champSelectPhaseEnded(ctx context.Context, client *LCUClient) bool {
+	if client == nil {
+		return false
+	}
+	var phase string
+	if err := client.RequestJSON(ctx, http.MethodGet, "/lol-gameflow/v1/gameflow-phase", nil, &phase); err != nil {
+		return false
+	}
+	phase = strings.TrimSpace(phase)
+	return phase != "" && !strings.EqualFold(phase, "ChampSelect")
+}
+
+// pollAppliedSummonerSpells 以固定节拍轮询 LCU 选人会话，等待写入的召唤师技能生效；
+// 期间若 ctx 结束、session 返回 404/无本地槽位或 phase 离开 ChampSelect 则立即中止不再空等。
+func pollAppliedSummonerSpells(ctx context.Context, client *LCUClient, spell1ID, spell2ID int64) (synced bool, aborted bool, readback [2]int64, reason string) {
+	interval := summonerSpellPollInterval
+	if interval <= 0 {
+		interval = 120 * time.Millisecond
+	}
+	timeout := summonerSpellPollTimeout
+	if timeout < 0 {
+		timeout = 0
+	}
+	deadline := time.Now().Add(timeout)
+	reason = "spell-sync-mismatch"
+	for {
+		if ctx.Err() != nil {
+			return false, true, readback, "spell-sync-canceled"
+		}
+		r1, r2, readErr := readLocalChampSelectSpells(ctx, client)
+		if readErr == nil {
+			readback = [2]int64{r1, r2}
+			if r1 == spell1ID && r2 == spell2ID {
+				return true, false, readback, ""
+			}
+			reason = "spell-sync-mismatch"
+		} else {
+			if ctx.Err() != nil || errors.Is(readErr, context.Canceled) || errors.Is(readErr, context.DeadlineExceeded) {
+				return false, true, readback, "spell-sync-canceled"
+			}
+			if isChampSelectEndedSpellError(readErr) {
+				return false, true, readback, "champ-select-ended"
+			}
+			reason = "spell-readback-failed: " + diagnosticErrorKind(readErr)
+		}
+		if champSelectPhaseEnded(ctx, client) {
+			return false, true, readback, "champ-select-ended"
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return false, false, readback, reason
+		}
+		wait := interval
+		if remaining < wait {
+			wait = remaining
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return false, true, readback, "spell-sync-canceled"
+		case <-timer.C:
+		}
+	}
+}
+
+// syncAppliedSummonerSpells 写入召唤师技能后按 120ms 节拍轮询最多 1.5s 等待生效；
+// 离开选人阶段或请求取消时立即停止；超时仍不一致时自动重写一次并再次轮询，仍不一致返回明确错误提示。
 func syncAppliedSummonerSpells(ctx context.Context, client *LCUClient, spell1ID, spell2ID int64) summonerSpellSyncResult {
 	if err := applySummonerSpells(ctx, client, spell1ID, spell2ID); err != nil {
 		return summonerSpellSyncResult{
@@ -10113,32 +10456,37 @@ func syncAppliedSummonerSpells(ctx context.Context, client *LCUClient, spell1ID,
 			errMsg: summonerSpellSyncFailedMessage,
 		}
 	}
-	r1, r2, readErr := readLocalChampSelectSpells(ctx, client)
-	if readErr == nil && r1 == spell1ID && r2 == spell2ID {
-		return summonerSpellSyncResult{synced: true, readback: [2]int64{r1, r2}}
+	synced, aborted, readback, reason := pollAppliedSummonerSpells(ctx, client, spell1ID, spell2ID)
+	if synced {
+		return summonerSpellSyncResult{synced: true, readback: readback}
 	}
-	// 首次读回与写入不一致或读回失败，自动重写一次并再次读回校验。
+	if aborted {
+		return summonerSpellSyncResult{
+			synced:   false,
+			retried:  false,
+			readback: readback,
+			reason:   reason,
+			errMsg:   summonerSpellSyncFailedMessage,
+		}
+	}
+	// 等满首轮窗口仍不一致，自动重写一次并按相同节拍再次等待确认。
 	if err := applySummonerSpells(ctx, client, spell1ID, spell2ID); err != nil {
 		return summonerSpellSyncResult{
 			synced:   false,
 			retried:  true,
-			readback: [2]int64{r1, r2},
+			readback: readback,
 			reason:   "spell-retry-write-failed: " + diagnosticErrorKind(err),
 			errMsg:   summonerSpellSyncFailedMessage,
 		}
 	}
-	r1, r2, readErr = readLocalChampSelectSpells(ctx, client)
-	if readErr == nil && r1 == spell1ID && r2 == spell2ID {
-		return summonerSpellSyncResult{synced: true, retried: true, readback: [2]int64{r1, r2}}
-	}
-	reason := "spell-sync-mismatch"
-	if readErr != nil {
-		reason = "spell-readback-failed: " + diagnosticErrorKind(readErr)
+	synced, _, readback, reason = pollAppliedSummonerSpells(ctx, client, spell1ID, spell2ID)
+	if synced {
+		return summonerSpellSyncResult{synced: true, retried: true, readback: readback}
 	}
 	return summonerSpellSyncResult{
 		synced:   false,
 		retried:  true,
-		readback: [2]int64{r1, r2},
+		readback: readback,
 		reason:   reason,
 		errMsg:   summonerSpellSyncFailedMessage,
 	}
