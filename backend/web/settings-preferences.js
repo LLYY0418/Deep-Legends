@@ -123,7 +123,18 @@
       node.textContent=text; node.hidden=!text;
     };
     void api("/api/github/stars").then(value=>showStars(value.count)).catch(()=>showStars(null));
-    // 闪现按搭配固定 10 项（严格顺序，39 归入 32）
+    // R345 P5：统一使用项目标准箭头 SVG（与区服选择一致），替代文字字符 ⌄。
+    const flash_caret_svg = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>';
+    function create_flash_caret_node() {
+      const caret = document.createElement("span");
+      caret.className = "ac-flash-caret";
+      caret.setAttribute("aria-hidden", "true");
+      caret.innerHTML = flash_caret_svg;
+      return caret;
+    }
+    for (const static_caret of document.querySelectorAll("#setting-flash-keys .ac-flash-caret")) {
+      static_caret.innerHTML = flash_caret_svg;
+    }
     const flash_pair_items = [
       { key: "14", spell_id: 14, label: "闪现 + 点燃" },
       { key: "12", spell_id: 12, label: "闪现 + 传送" },
@@ -340,10 +351,7 @@
       pair_btn.className = is_pair ? "is-active" : "";
       pair_btn.setAttribute("aria-pressed", String(is_pair));
       pair_btn.setAttribute("aria-expanded", String(is_pair && pair_panel_open));
-      const caret = document.createElement("span");
-      caret.className = "ac-flash-caret";
-      caret.setAttribute("aria-hidden", "true");
-      caret.textContent = "⌄";
+      const caret = create_flash_caret_node();
       pair_btn.append(document.createTextNode("按搭配"), caret);
       pair_btn.onclick = async () => {
         if (flashKeys?.mode === "pair") {

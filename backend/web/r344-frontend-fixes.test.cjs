@@ -395,12 +395,14 @@ test("R344 P7-1 已连接客户端时，2 张慢 communitydragon 图与 2 张慢
         h.tick(10);
         for (const img of in_flight_aug) img.dispatchEvent(new h.w.Event("load"));
       }
-      assert.equal(slow_imgs.every((img) => img.hasAttribute("src") && img.dataset.imageReady !== "true"), true, `${label}：慢图应保持在途`);
+      const in_flight_slow = slow_imgs.filter((img) => img.hasAttribute("src") && img.dataset.imageReady !== "true");
+      assert.equal(in_flight_slow.length, Math.min(slow_urls.length, 3), `${label}：慢图在途上限应受远程通道总限额约束`);
       assert.equal(aug_imgs.filter((img) => img.dataset.imageReady === "true").length, 20, `${label}：20 张真实海克斯图标必须全部显示`);
       if (slow_urls.length === 2) {
-        assert.equal(peak_aug, 3, `${label}：独立海克斯通道并发上限应达到 3`);
+        // R345 P10：远程 + 海克斯合计上限 <= 4（至少留 1 个名额给本机图片），2 张慢远程图在途时海克斯可达 2 并发且全量加载完成。
+        assert.equal(peak_aug, 2, `${label}：2 张慢远程图在途时，海克斯并发上限应为 2（远程+海克斯<=4，保底本机 1 槽）`);
       } else {
-        assert.ok(peak_aug >= 1 && peak_aug <= 3, `${label}：极端 4 慢图并发下海克斯仍应推进加载`);
+        assert.ok(peak_aug >= 1 && peak_aug <= 3, `${label}：极端 4 慢图排队下海克斯仍应推进加载`);
       }
       assert.ok(h.now() - started <= 1000, `${label}：20 张海克斯图标应在 1s 内完成`);
     } finally {
