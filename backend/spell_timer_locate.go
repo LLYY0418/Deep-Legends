@@ -22,6 +22,32 @@ const (
 	spellTimerRowPitch, spellTimerIconTopY, spellTimerIconLowY                     = 100.8, 24.0, 60.0
 	spellTimerFaceRightX, spellTimerFaceLeftX, spellTimerFaceY, spellTimerFaceSize = 124.8, -594.4, 55.2, 59.2
 	spellTimerNotchMin, spellTimerIconMin, spellTimerFaceMin, spellTimerFaceLead   = 0.80, 0.75, 0.80, 0.15
+
+	// P1 敌方大招圆点几何（面板单位，与 spellTimerIconXY 同坐标系，行距 100.8）
+	spellTimerUltDotRightX = 100.0
+	spellTimerUltDotLeftX  = -619.2 // 100.0 - 719.2
+	spellTimerUltDotY      = 83.0
+	spellTimerUltDotOuterR = 14.0
+	spellTimerUltDotHitR   = 16.0 // 放宽到 16，最左 84 > 任务图标右边缘 81，天然互斥
+
+	// P2 上路任务图标几何与识别阈值（面板单位；阈值集中定义为常量）
+	spellTimerQuestRightX         = 52.2
+	spellTimerQuestLeftX          = -667.0 // 52.2 - 719.2
+	spellTimerQuestY              = 63.2
+	spellTimerQuestSize           = 28.8
+	spellTimerQuestHitPad         = 1.5  // 放宽 1.5u：右方 [50.7, 82.5]，与召唤师技能(<=47.6)和大招圆点(>=84)严格互斥
+	spellTimerQuestTeleportNCCMin = 0.50 // 与客户端传送图标灰度归一化互相关阈值
+	spellTimerQuestLitChromaRatio = 0.40 // 任务图标平均彩度 / (同行两召唤师技能平均彩度均值) 阈值
+)
+
+// spellTimerHitKind 标识 Tab 面板上的点击命中目标类型。
+type spellTimerHitKind uint8
+
+const (
+	spellTimerHitNone spellTimerHitKind = iota
+	spellTimerHitSummoner
+	spellTimerHitUltimate
+	spellTimerHitQuest
 )
 
 type spellTimerPlane struct { // 单通道浮点图, 原点为截屏左上角(客户区坐标)
@@ -696,6 +722,206 @@ func hitSpellTimerIcon(p spellTimerPanel, left bool, x, y float64) (row, slot in
 		return row, 1, true
 	}
 	return 0, 0, false
+}
+
+// spellTimerUltDotCenter 返回第 row 行敌方大招圆点在客户区坐标中的圆心位置。
+func spellTimerUltDotCenter(p spellTimerPanel, left bool, row int) (float64, float64) {
+	ux := spellTimerUltDotRightX
+	if left {
+		ux = spellTimerUltDotLeftX
+	}
+	return p.cx + ux*p.s, p.line + (spellTimerUltDotY+spellTimerRowPitch*float64(row))*p.s
+}
+
+// hitSpellTimerUltimate 判断点击是否落在某行敌方头像左下角的大招圆点内（半径放宽至 16u，与任务图标右边缘 81u 互斥）。
+func hitSpellTimerUltimate(p spellTimerPanel, left bool, x, y float64) (row int, ok bool) {
+	if p.s <= 0 {
+		return 0, false
+	}
+	for r := 0; r < 5; r++ {
+		cx, cy := spellTimerUltDotCenter(p, left, r)
+		if math.Hypot((x-cx)/p.s, (y-cy)/p.s) <= spellTimerUltDotHitR {
+			return r, true
+		}
+	}
+	return 0, false
+}
+
+// spellTimerQuestRect 返回第 row 行敌方任务图标的客户区像素矩形。
+func spellTimerQuestRect(p spellTimerPanel, left bool, row int) image.Rectangle {
+	qx := spellTimerQuestRightX
+	if left {
+		qx = spellTimerQuestLeftX
+	}
+	x0 := p.cx + qx*p.s
+	y0 := p.line + (spellTimerQuestY+spellTimerRowPitch*float64(row))*p.s
+	sz := spellTimerQuestSize * p.s
+	return image.Rect(int(math.Round(x0)), int(math.Round(y0)), int(math.Round(x0+sz)), int(math.Round(y0+sz)))
+}
+
+// hitSpellTimerQuest 判断点击是否落在某行敌方任务图标区域内（与召唤师技能和大招圆点严格互斥）。
+func hitSpellTimerQuest(p spellTimerPanel, left bool, x, y float64) (row int, ok bool) {
+	if p.s <= 0 {
+		return 0, false
+	}
+	qx := spellTimerQuestRightX
+	if left {
+		qx = spellTimerQuestLeftX
+	}
+	u := (x-p.cx)/p.s - qx
+	if u < -spellTimerQuestHitPad || u > spellTimerQuestSize+spellTimerQuestHitPad {
+		return 0, false
+	}
+	v := (y-p.line)/p.s - spellTimerQuestY
+	row = int(math.Floor((v + spellTimerQuestHitPad) / spellTimerRowPitch))
+	if row < 0 || row > 4 {
+		return 0, false
+	}
+	d := v - float64(row)*spellTimerRowPitch
+	if d >= -spellTimerQuestHitPad && d <= spellTimerQuestSize+spellTimerQuestHitPad {
+		return row, true
+	}
+	return 0, false
+}
+
+// hitSpellTimerTarget 统一判定点击命中的面板目标：召唤师技能 / 大招圆点 / 任务图标（三者区域互斥）。
+func hitSpellTimerTarget(p spellTimerPanel, left bool, x, y float64) (kind spellTimerHitKind, row int, slot int, ok bool) {
+	if r, s, hit := hitSpellTimerIcon(p, left, x, y); hit {
+		return spellTimerHitSummoner, r, s, true
+	}
+	if r, hit := hitSpellTimerUltimate(p, left, x, y); hit {
+		return spellTimerHitUltimate, r, 0, true
+	}
+	if r, hit := hitSpellTimerQuest(p, left, x, y); hit {
+		return spellTimerHitQuest, r, 0, true
+	}
+	return spellTimerHitNone, 0, 0, false
+}
+
+// spellTimerQuestInspectResult 记录任务图标小区域识别结果（NCC 与彩度比，供判断与诊断记录）。
+type spellTimerQuestInspectResult struct {
+	Valid       bool
+	NCC         float64
+	IsTeleport  bool
+	QuestChroma float64
+	SpellChroma float64
+	ChromaRatio float64
+	IsLit       bool
+}
+
+// spellTimerRectMeanChroma 计算矩形区域内像素的平均彩度 avg(max(R,G,B) - min(R,G,B))。
+func spellTimerRectMeanChroma(im MayhemPixelView, rect image.Rectangle) (float64, bool) {
+	b := rect.Intersect(im.Bounds)
+	if b.Empty() {
+		return 0, false
+	}
+	var sum int64
+	cnt := b.Dx() * b.Dy()
+	// 快速路径：直接访问连续像素缓冲区，单图标 < 0.02ms
+	if len(im.Pix) > 0 && im.Stride >= b.Dx()*4 {
+		rOff, gOff, bOff := 0, 1, 2
+		if im.Format == MayhemPixelBGRA {
+			rOff, bOff = 2, 0
+		}
+		pix := im.Pix
+		stride := im.Stride
+		baseX := b.Min.X - im.Bounds.Min.X
+		baseY := b.Min.Y - im.Bounds.Min.Y
+		endOff := (baseY+b.Dy()-1)*stride + (baseX+b.Dx()-1)*4 + 2
+		if baseX >= 0 && baseY >= 0 && endOff >= 0 && endOff < len(pix) {
+			for y := 0; y < b.Dy(); y++ {
+				rowOff := (baseY+y)*stride + baseX*4
+				for x := 0; x < b.Dx(); x++ {
+					off := rowOff + x*4
+					rv := int(pix[off+rOff])
+					gv := int(pix[off+gOff])
+					bv := int(pix[off+bOff])
+					mx := rv
+					if gv > mx {
+						mx = gv
+					}
+					if bv > mx {
+						mx = bv
+					}
+					mn := rv
+					if gv < mn {
+						mn = gv
+					}
+					if bv < mn {
+						mn = bv
+					}
+					sum += int64(mx - mn)
+				}
+			}
+			return float64(sum) / float64(cnt), true
+		}
+	}
+	for y := b.Min.Y; y < b.Max.Y; y++ {
+		for x := b.Min.X; x < b.Max.X; x++ {
+			r, g, bl, _ := im.PixelRGB(x, y)
+			rv, gv, bv := int(r), int(g), int(bl)
+			mx := max(rv, max(gv, bv))
+			mn := min(rv, min(gv, bv))
+			sum += int64(mx - mn)
+		}
+	}
+	return float64(sum) / float64(cnt), true
+}
+
+// inspectSpellTimerQuestIcon 仅在已定位面板的第 row 行小区域内识别任务图标：
+// 1. 若传入 tpIcon，与客户端传送图标做灰度归一化互相关（±2px 容错），>= spellTimerQuestTeleportNCCMin 算传送图标；
+// 2. 计算任务图标平均彩度 / (同行两召唤师技能平均彩度的均值)，>= spellTimerQuestLitChromaRatio 算已点亮。
+func inspectSpellTimerQuestIcon(im MayhemPixelView, p spellTimerPanel, left bool, row int, tpIcon *MayhemPixelView) spellTimerQuestInspectResult {
+	var res spellTimerQuestInspectResult
+	if p.s <= 0 || row < 0 || row > 4 || im.Empty() {
+		return res
+	}
+	qRect := spellTimerQuestRect(p, left, row)
+	if !qRect.In(im.Bounds) || qRect.Dx() < 4 || qRect.Dy() < 4 {
+		return res
+	}
+	// 同行两召唤师技能区域
+	sx0, sy0 := spellTimerIconXY(p, left, row, 0)
+	sx1, sy1 := spellTimerIconXY(p, left, row, 1)
+	sz := spellTimerIconSize * p.s
+	s0Rect := image.Rect(int(math.Round(sx0)), int(math.Round(sy0)), int(math.Round(sx0+sz)), int(math.Round(sy0+sz)))
+	s1Rect := image.Rect(int(math.Round(sx1)), int(math.Round(sy1)), int(math.Round(sx1+sz)), int(math.Round(sy1+sz)))
+
+	qChroma, okQ := spellTimerRectMeanChroma(im, qRect)
+	c0, ok0 := spellTimerRectMeanChroma(im, s0Rect)
+	c1, ok1 := spellTimerRectMeanChroma(im, s1Rect)
+	if !okQ || !ok0 || !ok1 {
+		return res
+	}
+	spellMean := (c0 + c1) / 2
+	if spellMean <= 1e-6 {
+		return res
+	}
+	res.Valid = true
+	res.QuestChroma = qChroma
+	res.SpellChroma = spellMean
+	res.ChromaRatio = qChroma / spellMean
+	res.IsLit = res.ChromaRatio >= spellTimerQuestLitChromaRatio
+
+	if tpIcon != nil && !tpIcon.Empty() {
+		n := qRect.Dx()
+		if qRect.Dy() < n {
+			n = qRect.Dy()
+		}
+		if n >= 4 {
+			tpl := &spellTimerTemplate{w: n, h: n, p: resizeSpellTimer(*tpIcon, tpIcon.Bounds, n, spellTimerLuma)}
+			tpl.normalize()
+			const pad = 2
+			searchRect := image.Rect(qRect.Min.X-pad, qRect.Min.Y-pad, qRect.Min.X+n+pad, qRect.Min.Y+n+pad).Intersect(im.Bounds)
+			pl := newSpellTimerPlane(im, searchRect, spellTimerLuma, 1)
+			if pl.w >= n && pl.h >= n {
+				best, _, _ := matchSpellTimer(pl, tpl)
+				res.NCC = best
+				res.IsTeleport = best >= spellTimerQuestTeleportNCCMin
+			}
+		}
+	}
+	return res
 }
 
 // spellTimerEnemy 是一个敌人用来对照的头像和两个技能图标（上、下）。

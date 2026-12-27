@@ -17,6 +17,7 @@ import (
 const (
 	spellTimerLiveGameStatsURL        = "https://127.0.0.1:2999/liveclientdata/gamestats"
 	spellTimerLiveActivePlayerNameURL = "https://127.0.0.1:2999/liveclientdata/activeplayername"
+	spellTimerLiveEventDataURL        = "https://127.0.0.1:2999/liveclientdata/eventdata"
 	spellTimerCosmicInsightPerkID     = 8347
 )
 
@@ -52,6 +53,11 @@ type spellTimerLiveClient interface {
 	FetchGameStats(ctx context.Context) (spellTimerGameStats, error)
 	FetchPlayerList(ctx context.Context) ([]spellTimerLivePlayer, error)
 	FetchActivePlayerName(ctx context.Context) (string, error)
+}
+
+// spellTimerEventDataClient 为可选的 /liveclientdata/eventdata 读取接口（仅在按下 Tab 时读一次，不定时轮询）。
+type spellTimerEventDataClient interface {
+	FetchEventData(ctx context.Context) ([]spellTimerLiveEvent, error)
 }
 
 type defaultSpellTimerLiveClient struct {
@@ -134,6 +140,27 @@ func (c *defaultSpellTimerLiveClient) FetchActivePlayerName(ctx context.Context)
 		return strings.TrimSpace(name), nil
 	}
 	return strings.Trim(string(trimmed), `"`), nil
+}
+
+func (c *defaultSpellTimerLiveClient) FetchEventData(ctx context.Context) ([]spellTimerLiveEvent, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, spellTimerLiveEventDataURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", "application/json")
+	resp, err := liveClientDataHTTPClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		return nil, fmt.Errorf("live client eventdata returned HTTP %d", resp.StatusCode)
+	}
+	data, err := readLimited(resp.Body, 4*1024*1024)
+	if err != nil {
+		return nil, err
+	}
+	return parseSpellTimerEventData(data)
 }
 
 // parseSpellTimerPlayerList 解析 /liveclientdata/playerlist JSON。
@@ -448,6 +475,7 @@ func toSpellTimerTrackedEnemy(id int, p spellTimerLivePlayer) spellTimerTrackedE
 		Level:     p.Level,
 		Items:     append([]int(nil), p.Items...),
 		Cosmic:    spellTimerCosmicUnknown,
+		Keystone:  p.Keystone,
 		Unsealed:  p.Keystone == spellTimerSpellbook,
 		Spells:    p.Spells,
 		Position:  p.Position,
@@ -487,9 +515,9 @@ type spellTimerSpectatorResult struct {
 	ByChampionID map[int64]spellTimerCosmic
 }
 
-// fetchSpellTimerSpectatorCosmic 外服开局后台请求一次 spectator-v5，按英雄+队伍取 perkIds。
+// fetchSpellTimerSpectatorPerks 外服开局后台请求一次 spectator-v5，按英雄+队伍取完整 perkIds，一并确认所有符文与属性碎片。
 // 失败静默返回 nil，不重试。
-func (a *app) fetchSpellTimerSpectatorCosmic(ctx context.Context, region, selfPUUID string, selfTeamID int64) map[int64]spellTimerCosmic {
+func (a *app) fetchSpellTimerSpectatorPerks(ctx context.Context, region, selfPUUID string, selfTeamID int64) map[int64]spellTimerEnemyPerks {
 	if a == nil || a.riot == nil || strings.TrimSpace(region) == "" || strings.TrimSpace(selfPUUID) == "" {
 		return nil
 	}
@@ -522,26 +550,25 @@ func (a *app) fetchSpellTimerSpectatorCosmic(ctx context.Context, region, selfPU
 	if selfTeamID == 0 {
 		return nil
 	}
-	out := make(map[int64]spellTimerCosmic, 5)
+	out := make(map[int64]spellTimerEnemyPerks, 5)
 	for _, p := range payload.Participants {
-		if p.TeamID == 0 || p.TeamID == selfTeamID || p.ChampionID <= 0 {
+		if p.TeamID == 0 || p.TeamID == selfTeamID || p.ChampionID <= 0 || len(p.Perks.PerkIDs) == 0 {
 			continue
 		}
-		if len(p.Perks.PerkIDs) == 0 {
-			continue
-		}
-		hasCosmic := false
-		for _, id := range p.Perks.PerkIDs {
-			if id == spellTimerCosmicInsightPerkID {
-				hasCosmic = true
-				break
-			}
-		}
-		if hasCosmic {
-			out[p.ChampionID] = spellTimerCosmicYes
-		} else {
-			out[p.ChampionID] = spellTimerCosmicNo
-		}
+		out[p.ChampionID] = spellTimerPerksFromIDs(p.Perks.PerkIDs, "spectator")
+	}
+	return out
+}
+
+// fetchSpellTimerSpectatorCosmic 兼容旧接口：基于同一次 spectator-v5 请求返回星界洞悉结论。
+func (a *app) fetchSpellTimerSpectatorCosmic(ctx context.Context, region, selfPUUID string, selfTeamID int64) map[int64]spellTimerCosmic {
+	perksByChamp := a.fetchSpellTimerSpectatorPerks(ctx, region, selfPUUID, selfTeamID)
+	if len(perksByChamp) == 0 {
+		return nil
+	}
+	out := make(map[int64]spellTimerCosmic, len(perksByChamp))
+	for cid, p := range perksByChamp {
+		out[cid] = p.Cosmic
 	}
 	return out
 }
@@ -581,10 +608,10 @@ func lookupCachedSpellTimerCosmicFromMatches(matches []gameplayMatch, championID
 	return spellTimerCosmicUnknown, ""
 }
 
-// lookupCachedSpellTimerCosmic 只读查询内存中的 livePlayerMatchCache，不发任何请求。
-func (a *app) lookupCachedSpellTimerCosmic(playerRefs []string, championID, primaryStyleID, subStyleID int64) (spellTimerCosmic, string) {
+// lookupCachedSpellTimerPerks 只读查询内存中的 livePlayerMatchCache，一并确认所有符文与属性碎片，绝不发任何请求。
+func (a *app) lookupCachedSpellTimerPerks(playerRefs []string, championID, primaryStyleID, subStyleID int64) spellTimerEnemyPerks {
 	if a == nil || championID <= 0 || primaryStyleID <= 0 || subStyleID <= 0 || len(playerRefs) == 0 {
-		return spellTimerCosmicUnknown, ""
+		return spellTimerEnemyPerks{}
 	}
 	wantRefs := make(map[string]bool, len(playerRefs))
 	for _, ref := range playerRefs {
@@ -593,7 +620,7 @@ func (a *app) lookupCachedSpellTimerCosmic(playerRefs []string, championID, prim
 		}
 	}
 	if len(wantRefs) == 0 {
-		return spellTimerCosmicUnknown, ""
+		return spellTimerEnemyPerks{}
 	}
 
 	a.livePlayerMatchesMu.Lock()
@@ -617,7 +644,16 @@ func (a *app) lookupCachedSpellTimerCosmic(playerRefs []string, championID, prim
 	a.livePlayerMatchesMu.Unlock()
 
 	if len(matched) == 0 {
-		return spellTimerCosmicUnknown, ""
+		return spellTimerEnemyPerks{}
 	}
-	return lookupCachedSpellTimerCosmicFromMatches(matched, championID, primaryStyleID, subStyleID)
+	return lookupCachedSpellTimerPerksFromMatches(matched, championID, primaryStyleID, subStyleID)
+}
+
+// lookupCachedSpellTimerCosmic 只读查询内存中的 livePlayerMatchCache，不发任何请求。
+func (a *app) lookupCachedSpellTimerCosmic(playerRefs []string, championID, primaryStyleID, subStyleID int64) (spellTimerCosmic, string) {
+	perks := a.lookupCachedSpellTimerPerks(playerRefs, championID, primaryStyleID, subStyleID)
+	if perks.Cosmic == spellTimerCosmicYes {
+		return spellTimerCosmicYes, perks.Source
+	}
+	return spellTimerCosmicUnknown, ""
 }

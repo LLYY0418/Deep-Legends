@@ -3,6 +3,7 @@ package main
 import (
 	"math"
 	"sort"
+	"strings"
 	"sync"
 )
 
@@ -17,27 +18,36 @@ const (
 
 // 召唤师峡谷召唤师技能默认基础冷却（秒），与工单第 4 节核对一致。
 var spellTimerDefaultBaseCooldowns = map[string]float64{
-	"SummonerFlash":    300,
-	"SummonerTeleport": 300,
-	"SummonerBoost":    240,
-	"SummonerExhaust":  240,
-	"SummonerHaste":    240,
-	"SummonerHeal":     240,
-	"SummonerBarrier":  180,
-	"SummonerDot":      180,
+	"SummonerFlash":            300,
+	"SummonerTeleport":         300,
+	"SummonerBoost":            240,
+	"SummonerExhaust":          240,
+	"SummonerHaste":            240,
+	"SummonerHeal":             240,
+	"SummonerBarrier":          180,
+	"SummonerDot":              180,
+	spellTimerKeyQuestTeleport: spellTimerQuestTeleportBase,
 }
 
 type spellTimerTrackedEnemy struct {
-	ID           int
-	Champion     string
-	Level        int
-	Items        []int
-	Cosmic       spellTimerCosmic
-	CosmicSource string
-	Unsealed     bool
-	Spells       [2]string // Spells 为归并后的键
-	Position     string    // 可选：TOP 时影响 10 分钟后强化传送最早冷却
-	RuneTrees    [2]int    // 可选：全 0 时按可能含启迪系处理，由 Cosmic 字段决定
+	ID                   int
+	ChampionID           int64
+	Champion             string
+	Level                int
+	Items                []int
+	Cosmic               spellTimerCosmic
+	CosmicSource         string
+	Keystone             int
+	Unsealed             bool
+	Spells               [2]string // Spells 为归并后的键
+	Position             string    // 可选：TOP/JUNGLE/MIDDLE 等
+	RuneTrees            [2]int    // 可选：全 0 时按可能含启迪系处理，由 Cosmic 字段决定
+	Perks                spellTimerEnemyPerks
+	UltimateSpec         spellTimerUltimateSpec
+	HasUltSpec           bool
+	TopQuestLit          spellTimerTriState
+	UltimateHunterStacks int
+	TakedownTimes        []float64
 }
 
 type spellTimerClickOutcome string
@@ -59,15 +69,39 @@ type spellTimerSpellView struct {
 	Progress     float64
 	Remaining    float64
 	Haste        float64
+	HasteFast    float64
+	HasteSlow    float64
+	BaseSeconds  float64
 	CosmicSource string
+	IconKey      string // 可选：大招使用每个敌人独立图标键（如 Ultimate:84）
 }
 
 type spellTimerEnemyView struct {
 	EnemyID      int
 	Champion     string
+	ChampionID   int64
 	Cosmic       spellTimerCosmic
 	CosmicSource string
 	Spells       []spellTimerSpellView
+}
+
+// spellTimerReadyDiag 汇总单条计时记录用于 spell_timer_ready 诊断的结构化信息（不含玩家名字）。
+type spellTimerReadyDiag struct {
+	Spell         string
+	Level         int
+	Position      string
+	PrimaryTree   int
+	SecondaryTree int
+	Keystone      int
+	BaseCD        float64
+	Earliest      float64
+	Latest        float64
+	Haste         float64
+	HasteFast     float64
+	HasteSlow     float64
+	HasteSources  map[string]any
+	CosmicSource  string
+	TopQuestLit   string
 }
 
 type spellTimerRecord struct {
@@ -91,12 +125,15 @@ type spellTimerTracker struct {
 	mu            sync.RWMutex
 	enemies       map[int]*spellTimerEnemyState
 	baseCooldowns map[string]float64
+	hasteCatalog  *spellTimerHasteCatalog
+	hextechDrakes int
 }
 
 func newSpellTimerTracker(enemies []spellTimerTrackedEnemy) *spellTimerTracker {
 	t := &spellTimerTracker{
 		enemies:       make(map[int]*spellTimerEnemyState, len(enemies)),
 		baseCooldowns: make(map[string]float64, len(spellTimerDefaultBaseCooldowns)),
+		hasteCatalog:  defaultSpellTimerHasteCatalog(),
 	}
 	for k, v := range spellTimerDefaultBaseCooldowns {
 		t.baseCooldowns[k] = v
@@ -111,6 +148,16 @@ func newSpellTimerTracker(enemies []spellTimerTrackedEnemy) *spellTimerTracker {
 	return t
 }
 
+// SetHasteCatalog 注入从客户端 items.json / perks.json 解析出的急速目录。
+func (t *spellTimerTracker) SetHasteCatalog(cat *spellTimerHasteCatalog) {
+	if cat == nil {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.hasteCatalog = cat
+}
+
 // SetBaseCooldowns 允许外部用客户端 summoner-spells.json 覆盖默认基础冷却表。
 func (t *spellTimerTracker) SetBaseCooldowns(base map[string]float64) {
 	t.mu.Lock()
@@ -119,7 +166,7 @@ func (t *spellTimerTracker) SetBaseCooldowns(base map[string]float64) {
 		if sec <= 0 {
 			continue
 		}
-		if key, ok := canonicalSpellTimerKey(raw); ok {
+		if key, ok := canonicalSpellTimerKey(raw); ok && key != spellTimerKeyQuestTeleport && key != spellTimerKeyUltimate {
 			t.baseCooldowns[key] = sec
 		}
 	}
@@ -132,6 +179,11 @@ func cloneSpellTimerEnemy(e spellTimerTrackedEnemy) spellTimerTrackedEnemy {
 	} else {
 		out.Items = nil
 	}
+	if len(e.TakedownTimes) > 0 {
+		out.TakedownTimes = append([]float64(nil), e.TakedownTimes...)
+	} else {
+		out.TakedownTimes = nil
+	}
 	return out
 }
 
@@ -142,30 +194,90 @@ func spellTimerEffectiveTrees(trees [2]int) [2]int {
 	return trees
 }
 
-func (t *spellTimerTracker) buildCast(enemy *spellTimerEnemyState, key string, at float64) (spellTimerCast, bool) {
-	base := t.baseCooldowns[key]
-	if base <= 0 {
-		return spellTimerCast{}, false
+func (t *spellTimerTracker) buildCast(enemy *spellTimerEnemyState, key string, at float64) (spellTimerCast, string, bool) {
+	cat := t.hasteCatalog
+	if cat == nil {
+		cat = defaultSpellTimerHasteCatalog()
 	}
-	keystone := 0
-	if enemy.info.Unsealed {
+	keystone := enemy.info.Keystone
+	if keystone == 0 && enemy.info.Unsealed {
 		keystone = spellTimerSpellbook
 	}
+
+	if key == spellTimerKeyUltimate {
+		if !enemy.info.HasUltSpec {
+			return spellTimerCast{}, "no-ult-spec", false
+		}
+		baseCD, reason, ok := classifySpellTimerUltimate(enemy.info.UltimateSpec, enemy.info.Level)
+		if !ok {
+			return spellTimerCast{}, reason, false
+		}
+		rank := spellTimerUltimateRank(enemy.info.Level)
+		postEff := spellTimerUltimatePostEffectDuration(enemy.info.ChampionID, enemy.info.Champion, rank)
+		return spellTimerCast{
+			SpellKey:             spellTimerKeyUltimate,
+			BaseSeconds:          baseCD,
+			At:                   at,
+			Level:                enemy.info.Level,
+			Position:             enemy.info.Position,
+			ItemIDs:              append([]int(nil), enemy.info.Items...),
+			Keystone:             keystone,
+			RuneTrees:            enemy.info.RuneTrees,
+			Cosmic:               enemy.info.Cosmic,
+			ShardHaste:           enemy.info.Perks.ShardHaste,
+			Transcendence:        enemy.info.Perks.Transcendence,
+			JackOfAllTrades:      enemy.info.Perks.JackOfAllTrades,
+			UltimateHunter:       enemy.info.Perks.UltimateHunter,
+			UltimateHunterStacks: enemy.info.UltimateHunterStacks,
+			HextechDrakes:        t.hextechDrakes,
+			TopQuestLit:          enemy.info.TopQuestLit,
+			PostEffectSeconds:    postEff,
+			AxiomKillTimes:       append([]float64(nil), enemy.info.TakedownTimes...),
+			HasteCatalog:         cat,
+		}, "", true
+	}
+
+	base := t.baseCooldowns[key]
+	if key == spellTimerKeyQuestTeleport && base <= 0 {
+		base = spellTimerQuestTeleportBase
+	}
+	if base <= 0 {
+		return spellTimerCast{}, "unsupported", false
+	}
 	return spellTimerCast{
-		SpellKey:    key,
-		BaseSeconds: base,
-		At:          at,
-		Level:       enemy.info.Level,
-		Position:    enemy.info.Position,
-		ItemIDs:     append([]int(nil), enemy.info.Items...),
-		Keystone:    keystone,
-		RuneTrees:   spellTimerEffectiveTrees(enemy.info.RuneTrees),
-		Cosmic:      enemy.info.Cosmic,
-	}, true
+		SpellKey:     key,
+		BaseSeconds:  base,
+		At:           at,
+		Level:        enemy.info.Level,
+		Position:     enemy.info.Position,
+		ItemIDs:      append([]int(nil), enemy.info.Items...),
+		Keystone:     keystone,
+		RuneTrees:    spellTimerEffectiveTrees(enemy.info.RuneTrees),
+		Cosmic:       enemy.info.Cosmic,
+		TopQuestLit:  enemy.info.TopQuestLit,
+		HasteCatalog: cat,
+	}, "", true
 }
 
 func recomputeSpellTimerRecord(rec *spellTimerRecord, cosmic spellTimerCosmic) {
 	rec.cast.Cosmic = cosmic
+	ready, ok := computeSpellTimerReady(rec.cast)
+	if !ok {
+		return
+	}
+	rec.ready = ready
+}
+
+func recomputeSpellTimerRecordPerks(rec *spellTimerRecord, info spellTimerTrackedEnemy, cat *spellTimerHasteCatalog) {
+	rec.cast.Cosmic = info.Cosmic
+	rec.cast.ShardHaste = info.Perks.ShardHaste
+	rec.cast.Transcendence = info.Perks.Transcendence
+	rec.cast.JackOfAllTrades = info.Perks.JackOfAllTrades
+	rec.cast.UltimateHunter = info.Perks.UltimateHunter
+	rec.cast.TopQuestLit = info.TopQuestLit
+	if cat != nil {
+		rec.cast.HasteCatalog = cat
+	}
 	ready, ok := computeSpellTimerReady(rec.cast)
 	if !ok {
 		return
@@ -188,25 +300,151 @@ func (t *spellTimerTracker) UpdateEnemy(now float64, e spellTimerTrackedEnemy) {
 		return
 	}
 
-	prevCosmic, prevSource := st.info.Cosmic, st.info.CosmicSource
+	prev := st.info
 	updated := cloneSpellTimerEnemy(e)
-	// 不允许外部传入的未知态覆盖已经确认的星界洞悉结论。
-	if updated.Cosmic == spellTimerCosmicUnknown && prevCosmic != spellTimerCosmicUnknown {
-		updated.Cosmic = prevCosmic
-		updated.CosmicSource = prevSource
+	// 保留已确认的符文、英雄 ID、大招规格、任务点亮状态、终极猎人层数与击杀时刻
+	if updated.Cosmic == spellTimerCosmicUnknown && prev.Cosmic != spellTimerCosmicUnknown {
+		updated.Cosmic = prev.Cosmic
+		updated.CosmicSource = prev.CosmicSource
 	}
-	if updated.Position == "" && st.info.Position != "" {
-		updated.Position = st.info.Position
+	if updated.Perks == (spellTimerEnemyPerks{}) && prev.Perks != (spellTimerEnemyPerks{}) {
+		updated.Perks = prev.Perks
 	}
-	if updated.RuneTrees == ([2]int{}) && st.info.RuneTrees != ([2]int{}) {
-		updated.RuneTrees = st.info.RuneTrees
+	if updated.ChampionID == 0 && prev.ChampionID != 0 {
+		updated.ChampionID = prev.ChampionID
+	}
+	if !updated.HasUltSpec && prev.HasUltSpec {
+		updated.UltimateSpec = prev.UltimateSpec
+		updated.HasUltSpec = true
+	}
+	if updated.TopQuestLit == spellTimerTriUnknown && prev.TopQuestLit != spellTimerTriUnknown {
+		updated.TopQuestLit = prev.TopQuestLit
+	}
+	if updated.UltimateHunterStacks == 0 && prev.UltimateHunterStacks > 0 {
+		updated.UltimateHunterStacks = prev.UltimateHunterStacks
+	}
+	if len(updated.TakedownTimes) == 0 && len(prev.TakedownTimes) > 0 {
+		updated.TakedownTimes = append([]float64(nil), prev.TakedownTimes...)
+	}
+	if updated.Position == "" && prev.Position != "" {
+		updated.Position = prev.Position
+	}
+	if updated.RuneTrees == ([2]int{}) && prev.RuneTrees != ([2]int{}) {
+		updated.RuneTrees = prev.RuneTrees
+	}
+	if updated.Keystone == 0 && prev.Keystone != 0 {
+		updated.Keystone = prev.Keystone
 	}
 	st.info = updated
 
-	newBoots := spellTimerBoots(st.info.Items)
+	newBoots := spellTimerBootsWithCatalog(st.info.Items, t.hasteCatalog)
 	for _, rec := range st.records {
 		if newBoots > rec.maxBoots {
 			rec.maxBoots = newBoots
+		}
+	}
+}
+
+// SetEnemyChampionInfo 写入敌人的英雄 ID 与 R 技能规格。
+func (t *spellTimerTracker) SetEnemyChampionInfo(enemyID int, championID int64, spec spellTimerUltimateSpec, hasSpec bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	st, ok := t.enemies[enemyID]
+	if !ok {
+		return
+	}
+	if championID > 0 {
+		st.info.ChampionID = championID
+	}
+	if hasSpec {
+		st.info.UltimateSpec = spec
+		st.info.HasUltSpec = true
+	}
+}
+
+// SetEnemyTopQuestLit 更新敌方上路任务图标是否点亮，并在传送正在冷却时即时同步重算。
+func (t *spellTimerTracker) SetEnemyTopQuestLit(enemyID int, lit spellTimerTriState) {
+	if lit == spellTimerTriUnknown {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	st, ok := t.enemies[enemyID]
+	if !ok {
+		return
+	}
+	// 一旦确认点亮就单调保持点亮，避免遮挡帧误翻回暗态
+	if st.info.TopQuestLit == spellTimerTriYes && lit == spellTimerTriNo {
+		return
+	}
+	if st.info.TopQuestLit == lit {
+		return
+	}
+	st.info.TopQuestLit = lit
+	if rec, exists := st.records["SummonerTeleport"]; exists {
+		recomputeSpellTimerRecordPerks(rec, st.info, t.hasteCatalog)
+	}
+}
+
+// SetEnemyPerks 一次写入敌人的完整符文确认结果（spectator-v5 或历史缓存）并重算正在走的技能。
+func (t *spellTimerTracker) SetEnemyPerks(enemyID int, perks spellTimerEnemyPerks) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	st, ok := t.enemies[enemyID]
+	if !ok {
+		return
+	}
+	if perks.Cosmic != spellTimerCosmicUnknown {
+		st.info.Cosmic = perks.Cosmic
+		if perks.Source != "" {
+			st.info.CosmicSource = perks.Source
+		}
+	}
+	if perks.ShardHaste != spellTimerTriUnknown {
+		st.info.Perks.ShardHaste = perks.ShardHaste
+	}
+	if perks.Transcendence != spellTimerTriUnknown {
+		st.info.Perks.Transcendence = perks.Transcendence
+	}
+	if perks.JackOfAllTrades != spellTimerTriUnknown {
+		st.info.Perks.JackOfAllTrades = perks.JackOfAllTrades
+	}
+	if perks.UltimateHunter != spellTimerTriUnknown {
+		st.info.Perks.UltimateHunter = perks.UltimateHunter
+	}
+	if perks.Source != "" {
+		st.info.Perks.Source = perks.Source
+	}
+	for _, rec := range st.records {
+		recomputeSpellTimerRecordPerks(rec, st.info, t.hasteCatalog)
+	}
+}
+
+// UpdateEventSummary 应用按下 Tab 时读取的 eventdata 汇总：更新海克斯龙条数、终极猎人不同目标数，
+// 并对正在走冷却且持有公理圆弧的大招实时应用击杀返还缩短剩余冷却。
+func (t *spellTimerTracker) UpdateEventSummary(summary spellTimerEventSummary) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	t.hextechDrakes = summary.EnemyHextechDrakes
+	for _, st := range t.enemies {
+		key := strings.ToLower(strings.TrimSpace(st.info.Champion))
+		if key == "" {
+			continue
+		}
+		if n, ok := summary.UniqueTakedownsByChamp[key]; ok {
+			st.info.UltimateHunterStacks = n
+		}
+		if times, ok := summary.TakedownTimesByChamp[key]; ok {
+			st.info.TakedownTimes = append([]float64(nil), times...)
+		}
+		// 若该敌人的大招正在走冷却且持有公理圆弧，幂等重算大招释放后的参与击杀返还
+		if rec, exists := st.records[spellTimerKeyUltimate]; exists {
+			rec.cast.AxiomKillTimes = append([]float64(nil), st.info.TakedownTimes...)
+			if ready, ok := computeSpellTimerReady(rec.cast); ok {
+				rec.ready = ready
+			}
 		}
 	}
 }
@@ -230,22 +468,37 @@ func (t *spellTimerTracker) SetCosmic(enemyID int, c spellTimerCosmic, source st
 // Record 记录敌人某技能被点击使用：0.3 秒内双击防抖忽略，超过 0.3 秒立即重新计时；
 // 同一次按住 Tab 期间同一敌人同一技能已有操作时改用点击时刻；距上次不足 10 秒视为修正，不触发新推断并保留撤回链。
 func (t *spellTimerTracker) Record(enemyID int, rawSpell string, tTab, tClick float64, tabQPC int64) spellTimerClickOutcome {
+	outcome, _ := t.recordInternal(enemyID, rawSpell, tTab, tClick, tabQPC)
+	return outcome
+}
+
+// RecordWithReason 与 Record 相同，但额外返回不支持时的细化原因（如大招 level-under-6 / ammo / short-cooldown / zero-cooldown）。
+func (t *spellTimerTracker) RecordWithReason(enemyID int, rawSpell string, tTab, tClick float64, tabQPC int64) (spellTimerClickOutcome, string) {
+	return t.recordInternal(enemyID, rawSpell, tTab, tClick, tabQPC)
+}
+
+func (t *spellTimerTracker) recordInternal(enemyID int, rawSpell string, tTab, tClick float64, tabQPC int64) (spellTimerClickOutcome, string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
 	key, ok := canonicalSpellTimerKey(rawSpell)
 	if !ok {
-		return spellTimerOutcomeUnsupported
+		return spellTimerOutcomeUnsupported, "unsupported"
 	}
 	st, exists := t.enemies[enemyID]
 	if !exists {
-		return spellTimerOutcomeUnsupported
+		return spellTimerOutcomeUnsupported, "unknown-enemy"
 	}
 
-	// 同一次按住 Tab 期间，同一敌人的同一技能已有过左键或右键操作，再次左键一律用点击时刻。
+	// 先检查能否构造有效 cast（如大招 <6 级、充能型、短冷却、零冷却立即返回原因）
 	at := spellTimerCastTime(tTab, tClick)
 	if tabQPC != 0 && st.lastTabQPC[key] == tabQPC {
 		at = tClick
+	}
+	if key == spellTimerKeyUltimate {
+		if _, reason, ok := t.buildCast(st, key, at); !ok {
+			return spellTimerOutcomeUnsupported, reason
+		}
 	}
 
 	prev, hasPrev := st.records[key]
@@ -259,7 +512,7 @@ func (t *spellTimerTracker) Record(enemyID int, rawSpell string, tTab, tClick fl
 	if hasPrev {
 		diff := tClick - prev.clickAt
 		if diff >= 0 && diff <= spellTimerRepeatIgnoreWindow {
-			return spellTimerOutcomeRepeatIgnored
+			return spellTimerOutcomeRepeatIgnored, ""
 		}
 		if diff >= 0 && diff < spellTimerCorrectionWindow {
 			isCorrection = true
@@ -275,8 +528,9 @@ func (t *spellTimerTracker) Record(enemyID int, rawSpell string, tTab, tClick fl
 		inferred = prev.inferredCosmic
 		prevCosmic = prev.prevCosmic
 		prevSource = prev.prevCosmicSource
-	} else if hasPrev && st.info.Cosmic == spellTimerCosmicUnknown && !st.info.Unsealed {
-		bootsNow := math.Max(prev.maxBoots, spellTimerBoots(st.info.Items))
+	} else if hasPrev && key != spellTimerKeyUltimate && key != spellTimerKeyQuestTeleport &&
+		st.info.Cosmic == spellTimerCosmicUnknown && !st.info.Unsealed {
+		bootsNow := math.Max(prev.maxBoots, spellTimerBootsWithCatalog(st.info.Items, t.hasteCatalog))
 		if confirmsSpellTimerCosmic(prev.cast, prev.ready, at, bootsNow) {
 			inferred = true
 			prevCosmic = st.info.Cosmic
@@ -293,13 +547,13 @@ func (t *spellTimerTracker) Record(enemyID int, rawSpell string, tTab, tClick fl
 		}
 	}
 
-	cast, ok := t.buildCast(st, key, at)
+	cast, reason, ok := t.buildCast(st, key, at)
 	if !ok {
-		return spellTimerOutcomeUnsupported
+		return spellTimerOutcomeUnsupported, reason
 	}
 	ready, ok := computeSpellTimerReady(cast)
 	if !ok {
-		return spellTimerOutcomeUnsupported
+		return spellTimerOutcomeUnsupported, "compute-failed"
 	}
 
 	st.records[key] = &spellTimerRecord{
@@ -317,9 +571,9 @@ func (t *spellTimerTracker) Record(enemyID int, rawSpell string, tTab, tClick fl
 	}
 
 	if hasPrev {
-		return spellTimerOutcomeRestarted
+		return spellTimerOutcomeRestarted, ""
 	}
-	return spellTimerOutcomeRecorded
+	return spellTimerOutcomeRecorded, ""
 }
 
 // Cancel 取消敌人某技能的计时记录；若该次点击曾触发星界洞悉推断，则一并撤回并重算其他技能。
@@ -354,6 +608,46 @@ func (t *spellTimerTracker) Cancel(enemyID int, rawSpell string, tabQPC int64) s
 		}
 	}
 	return spellTimerOutcomeCanceled
+}
+
+// ReadyDiag 返回敌人某条当前计时记录的完整诊断摘要（用于 spell_timer_ready，不含玩家名字）。
+func (t *spellTimerTracker) ReadyDiag(enemyID int, key string) (spellTimerReadyDiag, bool) {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+
+	st, ok := t.enemies[enemyID]
+	if !ok {
+		return spellTimerReadyDiag{}, false
+	}
+	rec, ok := st.records[key]
+	if !ok {
+		return spellTimerReadyDiag{}, false
+	}
+	haste := rec.ready.HasteFast
+	if rec.ready.CosmicOpen {
+		haste = rec.ready.BootsHaste
+	}
+	sourcesCopy := make(map[string]any, len(rec.ready.Sources))
+	for k, v := range rec.ready.Sources {
+		sourcesCopy[k] = v
+	}
+	return spellTimerReadyDiag{
+		Spell:         rec.key,
+		Level:         rec.cast.Level,
+		Position:      rec.cast.Position,
+		PrimaryTree:   st.info.RuneTrees[0],
+		SecondaryTree: st.info.RuneTrees[1],
+		Keystone:      rec.cast.Keystone,
+		BaseCD:        rec.cast.BaseSeconds,
+		Earliest:      rec.ready.Earliest,
+		Latest:        rec.ready.Latest,
+		Haste:         haste,
+		HasteFast:     rec.ready.HasteFast,
+		HasteSlow:     rec.ready.HasteSlow,
+		HasteSources:  sourcesCopy,
+		CosmicSource:  st.info.CosmicSource,
+		TopQuestLit:   st.info.TopQuestLit.String(),
+	}, true
 }
 
 // PruneExpired 删除所有已到达最晚就绪时间的技能记录，返回删除条数。
@@ -431,7 +725,7 @@ func (t *spellTimerTracker) Snapshot(now float64) []spellTimerEnemyView {
 			if now > 0 && rec.ready.state(now) == spellTimerUp {
 				continue
 			}
-			spells = append(spells, buildSpellTimerSpellView(rec, st.info.CosmicSource, now))
+			spells = append(spells, buildSpellTimerSpellView(st, rec, st.info.CosmicSource, now))
 		}
 		if len(spells) == 0 {
 			continue
@@ -439,6 +733,7 @@ func (t *spellTimerTracker) Snapshot(now float64) []spellTimerEnemyView {
 		views = append(views, spellTimerEnemyView{
 			EnemyID:      id,
 			Champion:     st.info.Champion,
+			ChampionID:   st.info.ChampionID,
 			Cosmic:       st.info.Cosmic,
 			CosmicSource: st.info.CosmicSource,
 			Spells:       spells,
@@ -450,6 +745,13 @@ func (t *spellTimerTracker) Snapshot(now float64) []spellTimerEnemyView {
 func orderedSpellTimerKeys(st *spellTimerEnemyState) []string {
 	seen := make(map[string]bool, len(st.records))
 	out := make([]string, 0, len(st.records))
+	// 先放左列（大招、任务传送），再放右列两个召唤师技能
+	for _, special := range []string{spellTimerKeyUltimate, spellTimerKeyQuestTeleport} {
+		if _, ok := st.records[special]; ok && !seen[special] {
+			out = append(out, special)
+			seen[special] = true
+		}
+	}
 	for _, s := range st.info.Spells {
 		if s != "" && !seen[s] {
 			if _, ok := st.records[s]; ok {
@@ -468,7 +770,14 @@ func orderedSpellTimerKeys(st *spellTimerEnemyState) []string {
 	return append(out, extra...)
 }
 
-func buildSpellTimerSpellView(rec *spellTimerRecord, cosmicSource string, now float64) spellTimerSpellView {
+func spellTimerUltimateIconKey(championID int64) string {
+	if championID <= 0 {
+		return spellTimerKeyUltimate
+	}
+	return spellTimerKeyUltimate + ":" + formatInt64(championID)
+}
+
+func buildSpellTimerSpellView(st *spellTimerEnemyState, rec *spellTimerRecord, cosmicSource string, now float64) spellTimerSpellView {
 	state := rec.ready.state(now)
 	var progress, remaining float64
 	switch state {
@@ -496,6 +805,13 @@ func buildSpellTimerSpellView(rec *spellTimerRecord, cosmicSource string, now fl
 	if rec.ready.CosmicOpen {
 		haste = rec.ready.BootsHaste
 	}
+	iconKey := rec.key
+	switch rec.key {
+	case spellTimerKeyUltimate:
+		iconKey = spellTimerUltimateIconKey(st.info.ChampionID)
+	case spellTimerKeyQuestTeleport:
+		iconKey = "SummonerTeleport"
+	}
 	return spellTimerSpellView{
 		Key:          rec.key,
 		Earliest:     rec.ready.Earliest,
@@ -504,6 +820,10 @@ func buildSpellTimerSpellView(rec *spellTimerRecord, cosmicSource string, now fl
 		Progress:     progress,
 		Remaining:    remaining,
 		Haste:        haste,
+		HasteFast:    rec.ready.HasteFast,
+		HasteSlow:    rec.ready.HasteSlow,
+		BaseSeconds:  rec.cast.BaseSeconds,
 		CosmicSource: cosmicSource,
+		IconKey:      iconKey,
 	}
 }

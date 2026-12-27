@@ -225,7 +225,7 @@ func TestSpellTimerCooldown(t *testing.T) {
 	tp.At, tp.Position = 595, "MIDDLE"
 	r, _ = computeSpellTimerReady(tp)
 	spellTimerNear(t, "10 分钟变形", r.Earliest, 887.65)
-	spellTimerNear(t, "10 分钟前最晚", r.Latest, 899)
+	spellTimerNear(t, "10 分钟前最晚同步封顶", r.Latest, 891.65)
 }
 
 func TestSpellTimerCosmicInference(t *testing.T) {

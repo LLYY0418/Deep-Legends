@@ -96,10 +96,15 @@ type spellTimerRuntimeDeps struct {
 	LoadChampionFace       func(championKey string, championID int64) ([]float32, bool)
 	LoadSpellIcon          func(spellKey string) (*MayhemPixelView, bool)
 	LoadSpellBaseCooldowns func(ctx context.Context) map[string]float64
+	LoadUltimateSpec       func(ctx context.Context, championID int64) (spellTimerUltimateSpec, bool)
+	LoadUltimateIcon       func(ctx context.Context, spec spellTimerUltimateSpec) (*MayhemPixelView, bool)
+	LoadHasteCatalog       func(ctx context.Context) *spellTimerHasteCatalog
 	LookupChampionID       func(championKey string) int64
 	LookupChampionIDByName func(championName string) int64
 	FetchSpectatorCosmic   func(ctx context.Context, region, selfPUUID string, selfTeamID int64) map[int64]spellTimerCosmic
+	FetchSpectatorPerks    func(ctx context.Context, region, selfPUUID string, selfTeamID int64) map[int64]spellTimerEnemyPerks
 	LookupCachedCosmic     func(playerRefs []string, championID, primaryStyleID, subStyleID int64) (spellTimerCosmic, string)
+	LookupCachedPerks      func(playerRefs []string, championID, primaryStyleID, subStyleID int64) spellTimerEnemyPerks
 	RecordDiagnostic       func(event map[string]any)
 	RunLowPriority         func(fn func())
 
@@ -885,6 +890,9 @@ type spellTimerSession struct {
 	enemyTemplates    []spellTimerEnemy
 	spellIcons        map[string]*MayhemPixelView
 	missingIcons      map[string]bool
+	hasteCatalog      *spellTimerHasteCatalog
+	ultSpecs          map[int64]spellTimerUltimateSpec
+	lastEventTabSeq   uint64
 	layout            spellTimerLayout
 	notchOffsetX      float64 // 校准后 panel.cx - notch.cx，保证缺口小图校正误差 <= 1px
 	notchOffsetY      float64 // 校准后 panel.line - notch.line
@@ -1321,6 +1329,42 @@ func (s *spellTimerSession) prepareEnemyAssets(enemies []spellTimerLivePlayer) {
 			tracker.SetBaseCooldowns(base)
 		}
 	}
+	hasteCat := defaultSpellTimerHasteCatalog()
+	if s.deps.LoadHasteCatalog != nil {
+		if loaded := s.deps.LoadHasteCatalog(s.ctx); loaded != nil {
+			hasteCat = loaded
+		}
+	}
+	tracker.SetHasteCatalog(hasteCat)
+
+	// 预加载传送图标（供上路任务传送 NCC 识别与渲染使用）
+	if _, hasTP := iconCache["SummonerTeleport"]; !hasTP && s.deps.LoadSpellIcon != nil {
+		if v, ok := s.deps.LoadSpellIcon("SummonerTeleport"); ok && v != nil {
+			iconCache["SummonerTeleport"] = v
+		}
+	}
+
+	// 预加载敌方大招冷却规格与图标（按 championID 缓存）
+	ultSpecs := make(map[int64]spellTimerUltimateSpec, len(enemies))
+	for i, cid := range champIDs {
+		if cid <= 0 {
+			continue
+		}
+		var spec spellTimerUltimateSpec
+		var hasSpec bool
+		if s.deps.LoadUltimateSpec != nil {
+			spec, hasSpec = s.deps.LoadUltimateSpec(s.ctx, cid)
+		}
+		if hasSpec {
+			ultSpecs[cid] = spec
+			if s.deps.LoadUltimateIcon != nil && spec.IconPath != "" {
+				if v, ok := s.deps.LoadUltimateIcon(s.ctx, spec); ok && v != nil {
+					iconCache[spellTimerUltimateIconKey(cid)] = v
+				}
+			}
+		}
+		tracker.SetEnemyChampionInfo(i, cid, spec, hasSpec)
+	}
 
 	s.mu.Lock()
 	s.enemies = enemies
@@ -1329,6 +1373,8 @@ func (s *spellTimerSession) prepareEnemyAssets(enemies []spellTimerLivePlayer) {
 	s.tracker = tracker
 	s.spellIcons = iconCache
 	s.missingIcons = missingReported
+	s.hasteCatalog = hasteCat
+	s.ultSpecs = ultSpecs
 	s.mu.Unlock()
 
 	if len(missingIndices) > 0 && s.deps.LoadChampionFace != nil {
@@ -1543,36 +1589,64 @@ func (s *spellTimerSession) ensureEnemyChampionIDs(enemies []spellTimerLivePlaye
 func (s *spellTimerSession) resolveInitialCosmic(enemies []spellTimerLivePlayer) {
 	champIDs := s.ensureEnemyChampionIDs(enemies)
 
-	// 外服：后台请求一次 spectator-v5，失败静默不重试
-	if !s.meta.Elevated && s.deps.FetchSpectatorCosmic != nil && s.meta.Region != "" && s.meta.SelfPUUID != "" {
-		go func(ids []int64) {
-			defer recoverPanic("spell_timer.spectator_cosmic")
-			reqCtx, cancel := context.WithTimeout(s.ctx, 6*time.Second)
-			defer cancel()
-			byChamp := s.deps.FetchSpectatorCosmic(reqCtx, s.meta.Region, s.meta.SelfPUUID, s.meta.SelfTeamID)
-			if len(byChamp) == 0 || s.ctx.Err() != nil {
-				return
-			}
-			s.mu.Lock()
-			tracker := s.tracker
-			s.mu.Unlock()
-			if tracker == nil {
-				return
-			}
-			for i := range enemies {
-				if i >= len(ids) || ids[i] <= 0 {
-					continue
+	// 外服：后台请求一次 spectator-v5，拿完整 perkIds 一并确认所有符文与属性碎片；失败静默不重试
+	if !s.meta.Elevated && s.meta.Region != "" && s.meta.SelfPUUID != "" {
+		if s.deps.FetchSpectatorPerks != nil {
+			go func(ids []int64) {
+				defer recoverPanic("spell_timer.spectator_perks")
+				reqCtx, cancel := context.WithTimeout(s.ctx, 6*time.Second)
+				defer cancel()
+				byChamp := s.deps.FetchSpectatorPerks(reqCtx, s.meta.Region, s.meta.SelfPUUID, s.meta.SelfTeamID)
+				if len(byChamp) == 0 || s.ctx.Err() != nil {
+					return
 				}
-				if c, ok := byChamp[ids[i]]; ok && c != spellTimerCosmicUnknown {
-					tracker.SetCosmic(i, c, "spectator")
+				s.mu.Lock()
+				tracker := s.tracker
+				s.mu.Unlock()
+				if tracker == nil {
+					return
 				}
-			}
-		}(champIDs)
-		return
+				for i := range enemies {
+					if i >= len(ids) || ids[i] <= 0 {
+						continue
+					}
+					if perks, ok := byChamp[ids[i]]; ok {
+						tracker.SetEnemyPerks(i, perks)
+					}
+				}
+			}(champIDs)
+			return
+		}
+		if s.deps.FetchSpectatorCosmic != nil {
+			go func(ids []int64) {
+				defer recoverPanic("spell_timer.spectator_cosmic")
+				reqCtx, cancel := context.WithTimeout(s.ctx, 6*time.Second)
+				defer cancel()
+				byChamp := s.deps.FetchSpectatorCosmic(reqCtx, s.meta.Region, s.meta.SelfPUUID, s.meta.SelfTeamID)
+				if len(byChamp) == 0 || s.ctx.Err() != nil {
+					return
+				}
+				s.mu.Lock()
+				tracker := s.tracker
+				s.mu.Unlock()
+				if tracker == nil {
+					return
+				}
+				for i := range enemies {
+					if i >= len(ids) || ids[i] <= 0 {
+						continue
+					}
+					if c, ok := byChamp[ids[i]]; ok && c != spellTimerCosmicUnknown {
+						tracker.SetCosmic(i, c, "spectator")
+					}
+				}
+			}(champIDs)
+			return
+		}
 	}
 
-	// 国服：只读内存里已有的近期战绩缓存，绝不发新请求
-	if s.meta.Elevated && s.deps.LookupCachedCosmic != nil {
+	// 国服：只读内存里已有的近期战绩缓存（同英雄、同主副系），绝不发新请求
+	if s.meta.Elevated {
 		s.mu.Lock()
 		tracker := s.tracker
 		s.mu.Unlock()
@@ -1588,8 +1662,16 @@ func (s *spellTimerSession) resolveInitialCosmic(enemies []spellTimerLivePlayer)
 			if len(refs) == 0 {
 				continue
 			}
-			if c, src := s.deps.LookupCachedCosmic(refs, champID, int64(p.PrimaryRuneTree), int64(p.SecondaryTree)); c == spellTimerCosmicYes {
-				tracker.SetCosmic(i, c, src)
+			if s.deps.LookupCachedPerks != nil {
+				if perks := s.deps.LookupCachedPerks(refs, champID, int64(p.PrimaryRuneTree), int64(p.SecondaryTree)); perks.Source != "" {
+					tracker.SetEnemyPerks(i, perks)
+				}
+				continue
+			}
+			if s.deps.LookupCachedCosmic != nil {
+				if c, src := s.deps.LookupCachedCosmic(refs, champID, int64(p.PrimaryRuneTree), int64(p.SecondaryTree)); c == spellTimerCosmicYes {
+					tracker.SetCosmic(i, c, src)
+				}
 			}
 		}
 	}
@@ -1733,6 +1815,9 @@ func (s *spellTimerSession) onTabDown() {
 	if tracker == nil {
 		return
 	}
+
+	// P3：仅在按下 Tab 时读一次 /liveclientdata/eventdata（海克斯龙、终极猎人、公理圆弧），不加任何定时轮询
+	s.triggerEventDataOnTabDown(seq)
 
 	// 检查窗口尺寸/位置是否变化：仅位置变化时更新原点；尺寸变化时要求重新校准
 	if calibrated && capr != nil {
@@ -2227,6 +2312,8 @@ func (s *spellTimerSession) runInitialLocate(initialSeq uint64) {
 				if sameTab && hasAny {
 					s.renderAndShowOverlay()
 				}
+				// 免费复用首次定位截图读取上路本带传送的任务图标亮暗状态（0 额外截图）
+				s.refreshTopNativeTPQuestFromView(foundView, layout)
 				succeeded = true
 				break
 			}
@@ -3130,7 +3217,7 @@ func (s *spellTimerSession) processClickQueued(ev spellInputEvent) {
 	}
 
 	clientX, clientY := spellTimerScreenToClient(ev.X, ev.Y, clientRC)
-	row, slot, hit := hitSpellTimerIcon(layout.panel, layout.left, clientX, clientY)
+	hitKind, row, slot, hit := hitSpellTimerTarget(layout.panel, layout.left, clientX, clientY)
 	if !hit {
 		// 按住 Tab 且有记录时，左键点在面板非图标区域可能是开始拖动 Tab 面板，启动小图跟随。
 		if ev.Button == "left" {
@@ -3151,10 +3238,131 @@ func (s *spellTimerSession) processClickQueued(ev spellInputEvent) {
 	s.clickTotal++
 	s.mu.Unlock()
 
-	s.processHitClick(ev, layout, clientRC, row, slot)
+	s.processHitTargetClick(ev, layout, clientRC, hitKind, row, slot)
+}
+
+// triggerEventDataOnTabDown 仅在每次按下 Tab 时读取一次 /liveclientdata/eventdata，绝不轮询。
+func (s *spellTimerSession) triggerEventDataOnTabDown(seq uint64) {
+	evClient, ok := s.deps.LiveClient.(spellTimerEventDataClient)
+	if !ok || evClient == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.lastEventTabSeq == seq {
+		s.mu.Unlock()
+		return
+	}
+	s.lastEventTabSeq = seq
+	s.mu.Unlock()
+
+	go func(tabSeq uint64) {
+		defer recoverPanic("spell_timer.tab_eventdata")
+		ctx, cancel := context.WithTimeout(s.ctx, s.deps.ClickAPITimeout)
+		events, err := evClient.FetchEventData(ctx)
+		cancel()
+		if err != nil || s.ctx.Err() != nil {
+			return
+		}
+		s.mu.Lock()
+		selfTeam := s.selfTeam
+		players := append([]spellTimerLivePlayer(nil), s.enemies...)
+		tracker := s.tracker
+		tabStillDown := s.tabDown && s.tabSeq == tabSeq
+		overlayVisible := s.overlayVisible
+		s.mu.Unlock()
+		if tracker == nil || len(players) == 0 {
+			return
+		}
+		// 合并己方列表（若需要完整队伍匹配，enemies 均属敌方，直接用 enemies 识别敌方事件）
+		summary := summarizeSpellTimerEvents(events, players, selfTeam)
+		tracker.UpdateEventSummary(summary)
+		if tabStillDown && overlayVisible {
+			s.renderAndShowOverlay()
+		}
+	}(seq)
+}
+
+// refreshTopNativeTPQuestFromView 从已有截图中免费读取上路本带传送敌人的任务图标是否点亮（0 额外截图）。
+func (s *spellTimerSession) refreshTopNativeTPQuestFromView(view MayhemPixelView, layout spellTimerLayout) {
+	if view.Empty() {
+		return
+	}
+	s.mu.Lock()
+	enemies := append([]spellTimerLivePlayer(nil), s.enemies...)
+	tracker := s.tracker
+	s.mu.Unlock()
+	if tracker == nil || len(enemies) == 0 {
+		return
+	}
+	for row, enemyID := range layout.rows {
+		if enemyID < 0 || enemyID >= len(enemies) {
+			continue
+		}
+		p := enemies[enemyID]
+		if !strings.EqualFold(p.Position, "TOP") {
+			continue
+		}
+		if p.Spells[0] != "SummonerTeleport" && p.Spells[1] != "SummonerTeleport" {
+			continue
+		}
+		res := inspectSpellTimerQuestIcon(view, layout.panel, layout.left, row, nil)
+		if res.Valid {
+			if res.IsLit {
+				tracker.SetEnemyTopQuestLit(enemyID, spellTimerTriYes)
+			} else {
+				tracker.SetEnemyTopQuestLit(enemyID, spellTimerTriNo)
+			}
+		}
+	}
+}
+
+// ensureEnemyUltimateSpecLocked 确保敌人已加载大招规格与大招图标（按 championID 缓存）。
+func (s *spellTimerSession) ensureEnemyUltimateSpec(enemyID int, champID int64) {
+	if champID <= 0 || s.deps.LoadUltimateSpec == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.ultSpecs != nil {
+		if _, exists := s.ultSpecs[champID]; exists {
+			s.mu.Unlock()
+			return
+		}
+	}
+	tracker := s.tracker
+	s.mu.Unlock()
+
+	spec, ok := s.deps.LoadUltimateSpec(s.ctx, champID)
+	if !ok {
+		return
+	}
+	var icon *MayhemPixelView
+	if s.deps.LoadUltimateIcon != nil && spec.IconPath != "" {
+		if v, okIcon := s.deps.LoadUltimateIcon(s.ctx, spec); okIcon && v != nil {
+			icon = v
+		}
+	}
+	s.mu.Lock()
+	if s.ultSpecs == nil {
+		s.ultSpecs = make(map[int64]spellTimerUltimateSpec)
+	}
+	s.ultSpecs[champID] = spec
+	if icon != nil {
+		if s.spellIcons == nil {
+			s.spellIcons = make(map[string]*MayhemPixelView)
+		}
+		s.spellIcons[spellTimerUltimateIconKey(champID)] = icon
+	}
+	s.mu.Unlock()
+	if tracker != nil {
+		tracker.SetEnemyChampionInfo(enemyID, champID, spec, true)
+	}
 }
 
 func (s *spellTimerSession) processHitClick(ev spellInputEvent, layout spellTimerLayout, clientRC MayhemWindowRect, row, slot int) {
+	s.processHitTargetClick(ev, layout, clientRC, spellTimerHitSummoner, row, slot)
+}
+
+func (s *spellTimerSession) processHitTargetClick(ev spellInputEvent, layout spellTimerLayout, clientRC MayhemWindowRect, hitKind spellTimerHitKind, row, slot int) {
 	apiStart := s.deps.Now()
 
 	// 并行请求 gamestats、playerlist，并在低优先级线程截敌方 5 行「技能图标 + 头像」竖条计算整张得分表。
@@ -3168,6 +3376,8 @@ func (s *spellTimerSession) processHitClick(ev spellInputEvent, layout spellTime
 		players       []spellTimerLivePlayer
 		playersErr    = errors.New("playerlist unfinished")
 		faceCaptureMs int64
+		stripView     MayhemPixelView
+		hasStripView  bool
 		stripScores   spellTimerRowScores
 		hasStripScore bool
 	)
@@ -3219,7 +3429,7 @@ func (s *spellTimerSession) processHitClick(ev spellInputEvent, layout spellTime
 			capr := s.capturer
 			templates := s.enemyTemplates
 			s.mu.Unlock()
-			if capr == nil || len(templates) == 0 {
+			if capr == nil {
 				return
 			}
 			rect := spellTimerEnemyStripCaptureRect(layout.panel, layout.left, clientRC.W, clientRC.H)
@@ -3228,8 +3438,12 @@ func (s *spellTimerSession) processHitClick(ev spellInputEvent, layout spellTime
 			if !ok || view.Empty() {
 				return
 			}
-			stripScores = scoreSpellTimerRows(view, layout.panel, layout.left, templates)
-			hasStripScore = true
+			stripView = view
+			hasStripView = true
+			if len(templates) > 0 {
+				stripScores = scoreSpellTimerRows(view, layout.panel, layout.left, templates)
+				hasStripScore = true
+			}
 		})
 	}()
 
@@ -3322,21 +3536,83 @@ func (s *spellTimerSession) processHitClick(ev spellInputEvent, layout spellTime
 	// 用最新的 playerlist 刷新敌方装备/等级/技能
 	s.syncEnemiesFromPlayerList(tClick, players)
 
-	s.mu.Lock()
-	var rawSpell string
-	if enemyID >= 0 && enemyID < len(s.enemies) && slot >= 0 && slot < 2 {
-		rawSpell = s.enemies[enemyID].RawSpells[slot]
+	// 复用本次点击已截取的 stripView 读取上路本带传送的任务图标亮暗状态（0 额外截图）
+	if hasStripView {
+		s.mu.Lock()
+		curLayout := s.layout
+		s.mu.Unlock()
+		s.refreshTopNativeTPQuestFromView(stripView, curLayout)
 	}
+
+	s.mu.Lock()
+	var enemyPlayer spellTimerLivePlayer
+	if enemyID >= 0 && enemyID < len(s.enemies) {
+		enemyPlayer = s.enemies[enemyID]
+	}
+	tpIcon := s.spellIcons["SummonerTeleport"]
 	s.mu.Unlock()
 
+	var rawSpell string
+	var spellKey string
 	var outcome spellTimerClickOutcome
-	if ev.Button == "right" {
-		outcome = tracker.Cancel(enemyID, rawSpell, ev.TabQPC)
-	} else {
-		outcome = tracker.Record(enemyID, rawSpell, tTab, tClick, ev.TabQPC)
+	var rejectReason string
+	var questInspect *spellTimerQuestInspectResult
+
+	switch hitKind {
+	case spellTimerHitUltimate:
+		s.ensureEnemyUltimateSpec(enemyID, champID)
+		rawSpell = spellTimerKeyUltimate
+		spellKey = spellTimerKeyUltimate
+		if ev.Button == "right" {
+			outcome = tracker.Cancel(enemyID, rawSpell, ev.TabQPC)
+		} else {
+			outcome, rejectReason = tracker.RecordWithReason(enemyID, rawSpell, tTab, tClick, ev.TabQPC)
+		}
+
+	case spellTimerHitQuest:
+		rawSpell = spellTimerKeyQuestTeleport
+		spellKey = spellTimerKeyQuestTeleport
+		if hasStripView {
+			res := inspectSpellTimerQuestIcon(stripView, layout.panel, layout.left, row, tpIcon)
+			questInspect = &res
+		} else {
+			res := spellTimerQuestInspectResult{}
+			questInspect = &res
+		}
+		if ev.Button == "right" {
+			outcome = tracker.Cancel(enemyID, rawSpell, ev.TabQPC)
+		} else {
+			isTop := strings.EqualFold(enemyPlayer.Position, "TOP")
+			hasNativeTP := enemyPlayer.Spells[0] == "SummonerTeleport" || enemyPlayer.Spells[1] == "SummonerTeleport"
+			if !isTop {
+				outcome = spellTimerOutcomeUnsupported
+				rejectReason = "quest-not-top"
+			} else if hasNativeTP {
+				outcome = spellTimerOutcomeUnsupported
+				rejectReason = "quest-has-native-tp"
+			} else if !questInspect.Valid || !questInspect.IsTeleport {
+				outcome = spellTimerOutcomeUnsupported
+				rejectReason = "quest-not-teleport"
+			} else if !questInspect.IsLit {
+				outcome = spellTimerOutcomeUnsupported
+				rejectReason = "quest-not-lit"
+			} else {
+				outcome = tracker.Record(enemyID, rawSpell, tTab, tClick, ev.TabQPC)
+			}
+		}
+
+	default:
+		if slot >= 0 && slot < 2 {
+			rawSpell = enemyPlayer.RawSpells[slot]
+		}
+		if ev.Button == "right" {
+			outcome = tracker.Cancel(enemyID, rawSpell, ev.TabQPC)
+		} else {
+			outcome = tracker.Record(enemyID, rawSpell, tTab, tClick, ev.TabQPC)
+		}
+		spellKey, _ = canonicalSpellTimerKey(rawSpell)
 	}
 
-	spellKey, _ := canonicalSpellTimerKey(rawSpell)
 	tabToClickMs := int64(math.Round((clickSec - tabSec) * 1000))
 	if tabToClickMs < 0 {
 		tabToClickMs = 0
@@ -3352,42 +3628,58 @@ func (s *spellTimerSession) processHitClick(ev spellInputEvent, layout spellTime
 	tabStillDown := s.tabDown
 	s.mu.Unlock()
 
+	resultStr := string(outcome)
+	if hitKind == spellTimerHitUltimate && outcome == spellTimerOutcomeUnsupported {
+		resultStr = "ult-unsupported"
+	}
 	clickDiag := map[string]any{
 		"event":           "spell_timer_click",
 		"row":             row,
 		"slot":            slot,
 		"champion_id":     champID,
+		"level":           enemyPlayer.Level,
 		"rows_changed":    rowsChanged,
 		"known_rows":      knownRows,
 		"spell":           spellKey,
 		"tab_to_click_ms": tabToClickMs,
 		"api_ms":          apiMs,
 		"capture_ms":      faceCaptureMs,
-		"result":          string(outcome),
+		"result":          resultStr,
 	}
-	if outcome == spellTimerOutcomeUnsupported {
+	if rejectReason != "" {
+		clickDiag["reason"] = rejectReason
+	}
+	if questInspect != nil {
+		clickDiag["quest_ncc"] = math.Round(questInspect.NCC*10000) / 10000
+		clickDiag["quest_chroma_ratio"] = math.Round(questInspect.ChromaRatio*10000) / 10000
+		clickDiag["quest_is_tp"] = questInspect.IsTeleport
+		clickDiag["quest_is_lit"] = questInspect.IsLit
+	}
+	if hitKind == spellTimerHitSummoner && outcome == spellTimerOutcomeUnsupported {
 		clickDiag["raw_spell"] = truncateSpellTimerRawSpell(rawSpell, 60)
 	}
 	s.deps.RecordDiagnostic(clickDiag)
 
 	if outcome == spellTimerOutcomeRecorded || outcome == spellTimerOutcomeRestarted {
-		for _, view := range tracker.Snapshot(tClick) {
-			if view.EnemyID != enemyID {
-				continue
-			}
-			for _, sp := range view.Spells {
-				if sp.Key == spellKey {
-					s.deps.RecordDiagnostic(map[string]any{
-						"event":         "spell_timer_ready",
-						"spell":         sp.Key,
-						"earliest":      math.Round(sp.Earliest*10) / 10,
-						"latest":        math.Round(sp.Latest*10) / 10,
-						"haste":         sp.Haste,
-						"cosmic_source": sp.CosmicSource,
-					})
-					break
-				}
-			}
+		if diag, ok := tracker.ReadyDiag(enemyID, spellKey); ok {
+			s.deps.RecordDiagnostic(map[string]any{
+				"event":          "spell_timer_ready",
+				"spell":          diag.Spell,
+				"level":          diag.Level,
+				"position":       diag.Position,
+				"primary_tree":   diag.PrimaryTree,
+				"secondary_tree": diag.SecondaryTree,
+				"keystone":       diag.Keystone,
+				"base_cd":        math.Round(diag.BaseCD*10) / 10,
+				"earliest":       math.Round(diag.Earliest*10) / 10,
+				"latest":         math.Round(diag.Latest*10) / 10,
+				"haste":          diag.Haste,
+				"haste_fast":     diag.HasteFast,
+				"haste_slow":     diag.HasteSlow,
+				"haste_sources":  diag.HasteSources,
+				"cosmic_source":  diag.CosmicSource,
+				"top_quest_lit":  diag.TopQuestLit,
+			})
 		}
 	}
 

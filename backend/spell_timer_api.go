@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -236,6 +238,15 @@ func (a *app) ensureSpellTimerManager() *spellTimerManager {
 		LoadSpellBaseCooldowns: func(ctx context.Context) map[string]float64 {
 			return a.loadSpellTimerBaseCooldowns(ctx)
 		},
+		LoadUltimateSpec: func(ctx context.Context, championID int64) (spellTimerUltimateSpec, bool) {
+			return a.loadSpellTimerUltimateSpec(ctx, championID)
+		},
+		LoadUltimateIcon: func(ctx context.Context, spec spellTimerUltimateSpec) (*MayhemPixelView, bool) {
+			return a.loadSpellTimerUltimateIcon(ctx, spec)
+		},
+		LoadHasteCatalog: func(ctx context.Context) *spellTimerHasteCatalog {
+			return a.loadSpellTimerHasteCatalog(ctx)
+		},
 		LookupChampionID: func(championKey string) int64 {
 			return a.lookupSpellTimerChampionIDByKey(championKey)
 		},
@@ -245,8 +256,14 @@ func (a *app) ensureSpellTimerManager() *spellTimerManager {
 		FetchSpectatorCosmic: func(ctx context.Context, region, selfPUUID string, selfTeamID int64) map[int64]spellTimerCosmic {
 			return a.fetchSpellTimerSpectatorCosmic(ctx, region, selfPUUID, selfTeamID)
 		},
+		FetchSpectatorPerks: func(ctx context.Context, region, selfPUUID string, selfTeamID int64) map[int64]spellTimerEnemyPerks {
+			return a.fetchSpellTimerSpectatorPerks(ctx, region, selfPUUID, selfTeamID)
+		},
 		LookupCachedCosmic: func(playerRefs []string, championID, primaryStyleID, subStyleID int64) (spellTimerCosmic, string) {
 			return a.lookupCachedSpellTimerCosmic(playerRefs, championID, primaryStyleID, subStyleID)
+		},
+		LookupCachedPerks: func(playerRefs []string, championID, primaryStyleID, subStyleID int64) spellTimerEnemyPerks {
+			return a.lookupCachedSpellTimerPerks(playerRefs, championID, primaryStyleID, subStyleID)
 		},
 		RecordDiagnostic: func(event map[string]any) {
 			a.recordDiagnostic(event)
@@ -653,6 +670,195 @@ func (a *app) loadSpellTimerBaseCooldowns(ctx context.Context) map[string]float6
 		}
 	}
 	return out
+}
+
+// spellTimerAppUltCache 按 *app 实例隔离地缓存已读取的英雄大招规格（按 championID 索引）。
+var spellTimerAppUltCache sync.Map // map[*app]*spellTimerUltSpecCache
+
+type spellTimerUltSpecCache struct {
+	mu    sync.RWMutex
+	specs map[int64]spellTimerUltimateSpec
+}
+
+func spellTimerUltCacheForApp(a *app) *spellTimerUltSpecCache {
+	if a == nil {
+		return nil
+	}
+	if v, ok := spellTimerAppUltCache.Load(a); ok {
+		return v.(*spellTimerUltSpecCache)
+	}
+	created := &spellTimerUltSpecCache{specs: make(map[int64]spellTimerUltimateSpec, 16)}
+	actual, _ := spellTimerAppUltCache.LoadOrStore(a, created)
+	return actual.(*spellTimerUltSpecCache)
+}
+
+func normalizeSpellTimerUltCooldowns(src []float64) [3]float64 {
+	var out [3]float64
+	if len(src) == 0 {
+		return out
+	}
+	for i := 0; i < 3; i++ {
+		if i < len(src) {
+			out[i] = src[i]
+		} else {
+			out[i] = src[len(src)-1]
+		}
+	}
+	return out
+}
+
+// loadSpellTimerUltimateSpec 优先从客户端 /lol-game-data/assets/v1/champions/{id}.json 读取 R 技能冷却与充能属性并按 championID 内存缓存，
+// 失败时回退现有 Data Dragon 技能描述。
+func (a *app) loadSpellTimerUltimateSpec(ctx context.Context, championID int64) (spellTimerUltimateSpec, bool) {
+	if a == nil || championID <= 0 {
+		return spellTimerUltimateSpec{}, false
+	}
+	cache := spellTimerUltCacheForApp(a)
+	if cache != nil {
+		cache.mu.RLock()
+		if cached, ok := cache.specs[championID]; ok {
+			cache.mu.RUnlock()
+			return cached, true
+		}
+		cache.mu.RUnlock()
+	}
+
+	// 1. 优先读客户端 /lol-game-data/assets/v1/champions/{id}.json
+	client := a.currentSpellTimerClient()
+	if client != nil {
+		reqCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		var detail struct {
+			Spells []struct {
+				CooldownCoefficients []float64 `json:"cooldownCoefficients"`
+				IconPath             string    `json:"iconPath"`
+				ImagePath            string    `json:"imagePath"`
+				AbilityIconPath      string    `json:"abilityIconPath"`
+				Ammo                 struct {
+					MaxAmmo spellTimerAmmoMax `json:"maxAmmo"`
+				} `json:"ammo"`
+			} `json:"spells"`
+		}
+		path := fmt.Sprintf("/lol-game-data/assets/v1/champions/%d.json", championID)
+		err := client.RequestJSON(reqCtx, "GET", path, nil, &detail)
+		cancel()
+		if err == nil && len(detail.Spells) >= 4 {
+			rSpell := detail.Spells[3]
+			iconPath := strings.TrimSpace(rSpell.IconPath)
+			if iconPath == "" {
+				iconPath = strings.TrimSpace(rSpell.ImagePath)
+			}
+			if iconPath == "" {
+				iconPath = strings.TrimSpace(rSpell.AbilityIconPath)
+			}
+			spec := spellTimerUltimateSpec{
+				ChampionID: championID,
+				Cooldowns:  normalizeSpellTimerUltCooldowns(rSpell.CooldownCoefficients),
+				MaxAmmo:    int(rSpell.Ammo.MaxAmmo),
+				IconPath:   iconPath,
+				Source:     "lcu",
+			}
+			if cache != nil {
+				cache.mu.Lock()
+				cache.specs[championID] = spec
+				cache.mu.Unlock()
+			}
+			return spec, true
+		}
+	}
+
+	// 2. 失败回退 Data Dragon
+	provider := a.championDataProvider()
+	if provider == nil {
+		return spellTimerUltimateSpec{}, false
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	meta, err := provider.championMetadataByID(reqCtx, int(championID))
+	if err != nil || strings.TrimSpace(meta.Key) == "" {
+		return spellTimerUltimateSpec{}, false
+	}
+	descriptions, err := provider.loadChampionAbilityDescriptions(withDDragonForegroundRequired(reqCtx), meta.Key)
+	if err != nil {
+		return spellTimerUltimateSpec{}, false
+	}
+	rDesc, ok := descriptions["R"]
+	if !ok {
+		return spellTimerUltimateSpec{}, false
+	}
+	iconPath := ""
+	if p := strings.TrimSpace(rDesc.Path); p != "" {
+		iconPath = "ddragon:" + p
+	}
+	spec := spellTimerUltimateSpec{
+		ChampionID: championID,
+		Cooldowns:  normalizeSpellTimerUltCooldowns(rDesc.Cooldowns),
+		IconPath:   iconPath,
+		Source:     "ddragon",
+	}
+	if cache != nil {
+		cache.mu.Lock()
+		cache.specs[championID] = spec
+		cache.mu.Unlock()
+	}
+	return spec, true
+}
+
+// loadSpellTimerUltimateIcon 读取英雄大招图标，用于 P4 浮层左列显示。
+func (a *app) loadSpellTimerUltimateIcon(ctx context.Context, spec spellTimerUltimateSpec) (*MayhemPixelView, bool) {
+	if a == nil || strings.TrimSpace(spec.IconPath) == "" {
+		return nil, false
+	}
+	iconPath := strings.TrimSpace(spec.IconPath)
+	if strings.HasPrefix(iconPath, "ddragon:") {
+		provider := a.championDataProvider()
+		if provider == nil {
+			return nil, false
+		}
+		reqCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		data, err := a.loadChampionRemoteAsset(reqCtx, provider, "ddragon", dataDragonHost, strings.TrimPrefix(iconPath, "ddragon:"))
+		if err != nil || len(data) == 0 {
+			return nil, false
+		}
+		view, err := decodeSpellTimerIconView(data)
+		if err != nil {
+			return nil, false
+		}
+		return view, true
+	}
+	client := a.currentSpellTimerClient()
+	if client == nil {
+		return nil, false
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	data, err := client.GetBytesContext(reqCtx, iconPath)
+	if err != nil || len(data) == 0 {
+		return nil, false
+	}
+	view, err := decodeSpellTimerIconView(data)
+	if err != nil {
+		return nil, false
+	}
+	return view, true
+}
+
+// loadSpellTimerHasteCatalog 优先从客户端 items.json / perks.json 动态解析冷却减少数值，失败回退默认目录。
+func (a *app) loadSpellTimerHasteCatalog(ctx context.Context) *spellTimerHasteCatalog {
+	client := a.currentSpellTimerClient()
+	if client == nil {
+		return defaultSpellTimerHasteCatalog()
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	var items []spellTimerItemCatalogEntry
+	_ = a.clientCatalogJSON(reqCtx, client, "/lol-game-data/assets/v1/items.json", &items)
+	var perks []gameplayPerk
+	_ = a.clientCatalogJSON(reqCtx, client, "/lol-game-data/assets/v1/perks.json", &perks)
+	if len(items) == 0 && len(perks) == 0 {
+		return defaultSpellTimerHasteCatalog()
+	}
+	return buildSpellTimerHasteCatalog(items, perks)
 }
 
 func formatInt64(v int64) string {
