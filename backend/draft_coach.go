@@ -34,6 +34,18 @@ const (
 	tacticsMinEnemiesForBootRule = 3
 	// tacticsMinSkillGames 战术页对位/常规技能加点参与排序的最低样本量（R343 P8）。
 	tacticsMinSkillGames = 30
+	// tacticsMinMatchupGames 战术页对位胜率用于下优劣/均势结论的最低样本量（R345 P11-2）。
+	tacticsMinMatchupGames = 30
+	// tacticsMinDefensiveBootGames 护甲鞋/水银靴在真实出装中达到该样本量才允许提到第 1（R345 P11-3）。
+	tacticsMinDefensiveBootGames = 30
+	// tacticsMinDefensiveBootPickRate 护甲鞋/水银靴在真实出装中达到该选用率百分比（5%）才允许提到第 1（R345 P11-3）。
+	tacticsMinDefensiveBootPickRate = 5.0
+	// tacticsMinRealDamageGames 阵容伤害比例采纳本机缓存玩家真实战绩伤害的最低有效对局场次（R345 P11-5）。
+	tacticsMinRealDamageGames = 5
+	// tacticsMaxRealDamageGames 统计玩家真实战绩伤害时最多取最近 20 场有效对局。
+	tacticsMaxRealDamageGames = 20
+	// tacticsSupportDamageWeight 回退固定表计算阵容伤害比例时的辅助位置权重，主力位置权重为 1.0（R345 P11-5）。
+	tacticsSupportDamageWeight = 0.45
 	// tacticsMinBuildGames 战术页出门装、鞋子、核心装与召唤师技能禁止个位数场次的最低正常样本量（R343 P8）。
 	tacticsMinBuildGames = 10
 	// tacticsPreferredBuildGames 战术页出装与召唤师技能优先采纳的充足样本门槛。
@@ -43,16 +55,33 @@ const (
 	itemPlatedSteelcaps     int64 = 3047 // 铁板靴
 	itemMercurysTreads      int64 = 3111 // 水银之靴
 	itemExecutionersCalling int64 = 3123 // 死刑宣告（AD 重伤）
+	itemMortalReminder      int64 = 3033 // 凡性的提醒（AD 重伤/穿甲）
+	itemChempunkChainsword  int64 = 6609 // 炼金朋克链锯剑（战士重伤）
 	itemOblivionOrb         int64 = 3916 // 湮灭宝珠（AP 重伤）
+	itemMorellonomicon      int64 = 3165 // 莫雷洛秘典（AP 重伤）
 	itemBrambleVest         int64 = 3076 // 荆棘背心（坦克重伤）
+	itemThornmail           int64 = 3075 // 荆棘之甲（坦克重伤）
 	itemLiandrysTorment     int64 = 6653 // 兰德里的折磨（AP 打肉）
 	itemVoidStaff           int64 = 3135 // 虚空之杖（AP 法穿）
+	itemCryptbloom          int64 = 3137 // 蜕生（AP 法穿）
+	itemRiftmaker           int64 = 4633 // 峡谷制造者（AP 持续打肉）
 	itemLordDominiksRegards int64 = 3036 // 多米尼克领主的致意（AD 穿甲打肉）
 	itemBladeOfRuinedKing   int64 = 3153 // 破败王者之刃（AD 百分比打肉）
+	itemSeryldasGrudge      int64 = 6694 // 赛瑞尔达的怨恨（AD 穿透打肉）
+	itemBlackCleaver        int64 = 3071 // 黑色切割者（AD 破甲打肉）
+	itemKrakenSlayer        int64 = 6672 // 海妖杀手（AD 打肉）
 	itemZhonyasHourglass    int64 = 3157 // 中娅沙漏（AP 保命）
+	itemBansheesVeil        int64 = 3102 // 女妖面纱（AP 魔抗保命）
 	itemSteraksGage         int64 = 3053 // 斯特拉克的挑战护手（战士保命）
 	itemHexdrinker          int64 = 3155 // 饮魔刀（AD 防法伤爆发）
-	itemGuardianAngel       int64 = 3026 // 守护天使（ADC 保命）
+	itemMawOfMalmortius     int64 = 3156 // 玛莫提乌斯之噬（AD 魔抗保命）
+	itemGuardianAngel       int64 = 3026 // 守护天使（AD 保命）
+	itemImmortalShieldbow   int64 = 6673 // 不朽盾弓（射手保命）
+	itemEdgeOfNight         int64 = 3814 // 夜之锋刃（刺客保命）
+	itemDeathsDance         int64 = 6333 // 死亡之舞（战士保命）
+	itemMercurialScimitar   int64 = 3139 // 水银弯刀（AD 解控保命）
+	itemMikaelsBlessing     int64 = 3222 // 米凯尔的祝福（软辅解控保命）
+	itemLocketOfIronSolari  int64 = 3190 // 钢铁烈阳之匣（辅助护盾保命）
 )
 
 // championCombatProfile 描述单个英雄的三维伤害构成（三者之和恒为 100）与核心机制标签。
@@ -247,12 +276,31 @@ var championCombatProfiles = map[int64]championCombatProfile{
 	950: {PhysicalPct: 96, MagicPct: 2, TruePct: 2, Dive: true},                                                                // 百裂冥犬 纳亚菲利
 }
 
-// championCombatProfileFor 返回指定英雄的伤害与机制画像；未收录英雄返回均衡兜底值避免除零。
+// championCombatProfileFor 返回指定英雄的伤害与机制画像；未收录英雄返回空画像与 ok=false，绝不以 50/50 混入比例计算。
 func championCombatProfileFor(championID int64) (championCombatProfile, bool) {
 	if prof, ok := championCombatProfiles[championID]; ok {
 		return prof, true
 	}
-	return championCombatProfile{PhysicalPct: 50, MagicPct: 50, TruePct: 0}, false
+	return championCombatProfile{}, false
+}
+
+// teamDamageMember 表示单侧阵容中用于计算伤害占比与机制统计的一名成员。
+type teamDamageMember struct {
+	ChampionID int64
+	PlayerRef  string
+	Position   string
+}
+
+// playerChampionRealDamage 记录某名玩家使用某英雄在最近本机缓存对局中的场均真实三类伤害。
+type playerChampionRealDamage struct {
+	PhysicalAvg float64
+	MagicAvg    float64
+	TrueAvg     float64
+	Games       int
+}
+
+func (d playerChampionRealDamage) totalAvg() float64 {
+	return d.PhysicalAvg + d.MagicAvg + d.TrueAvg
 }
 
 // draftDamageSplit 表示阵容物理/法术/真实伤害三色比例（有人时三者之和恒为 100）。
@@ -285,8 +333,39 @@ type draftTeamAnalysis struct {
 
 // analyzeTeamComp 对我方与敌方已见英雄执行 5v5 伤害构成与机制横评，输出简洁标签与应对建议。
 func analyzeTeamComp(allyIDs, enemyIDs []int64) draftTeamAnalysis {
-	ally := summarizeTeamSide(allyIDs)
-	enemy := summarizeTeamSide(enemyIDs)
+	return analyzeTeamCompWithMembers(buildTeamDamageMembers(allyIDs, 0, "", nil), buildTeamDamageMembers(enemyIDs, 0, "", nil), nil)
+}
+
+// analyzeTeamCompForApp 结合本机实时对局快照与已下载战绩缓存执行 5v5 伤害构成横评（零额外网络请求）：
+// 1) 优先从本机已下载缓存的战绩中读取该玩家该英雄最近对局的真实物理/法术/真实伤害（>= 5 场且字段存在），按实际总伤害占比加权；
+// 2) 没有足够真实战绩时回退内置固定表，并按位置降低辅助（support）权重（0.45 vs 主力 1.0）；
+// 3) 未收录于固定表且无真实战绩的英雄直接跳过，不按 50/50 稀释比例。
+func (a *app) analyzeTeamCompForApp(championID, enemyChampionID int64, position string, allyIDs, enemyIDs []int64) draftTeamAnalysis {
+	allySnap, enemySnap := a.snapshotLiveTeamDamageHints()
+	allyMembers := buildTeamDamageMembers(allyIDs, championID, position, allySnap)
+	if a != nil && championID > 0 {
+		a.mu.RLock()
+		selfPUUID := strings.TrimSpace(a.summoner.PUUID)
+		a.mu.RUnlock()
+		if selfPUUID != "" {
+			for i := range allyMembers {
+				if allyMembers[i].ChampionID == championID && allyMembers[i].PlayerRef == "" {
+					allyMembers[i].PlayerRef = selfPUUID
+				}
+			}
+		}
+	}
+	enemyMembers := buildTeamDamageMembers(enemyIDs, enemyChampionID, position, enemySnap)
+	var lookup func(string, int64) (playerChampionRealDamage, bool)
+	if a != nil {
+		lookup = a.lookupCachedPlayerChampionDamage
+	}
+	return analyzeTeamCompWithMembers(allyMembers, enemyMembers, lookup)
+}
+
+func analyzeTeamCompWithMembers(allyMembers, enemyMembers []teamDamageMember, realLookup func(string, int64) (playerChampionRealDamage, bool)) draftTeamAnalysis {
+	ally := summarizeTeamSideWithMembers(allyMembers, realLookup)
+	enemy := summarizeTeamSideWithMembers(enemyMembers, realLookup)
 	tips := make([]string, 0, 5)
 	if enemy.ChampionCount > 0 {
 		// R343 P11-1：仅在敌方已知英雄不少于 3 个时才给出护甲鞋/水银靴针对提示，避免开局 1~2 人误导。
@@ -315,52 +394,441 @@ func analyzeTeamComp(allyIDs, enemyIDs []int64) draftTeamAnalysis {
 	}
 }
 
-// summarizeTeamSide 汇总单侧阵容的平均三维伤害比例与机制标签。
-func summarizeTeamSide(rawIDs []int64) draftTeamSideSummary {
+type liveDamagePlayerHint struct {
+	PlayerRef string
+	Position  string
+}
+
+// snapshotLiveTeamDamageHints 纯内存读取最近一次对局/选人快照中我方与敌方各英雄对应的玩家 PUUID 与分路。
+func (a *app) snapshotLiveTeamDamageHints() (map[int64]liveDamagePlayerHint, map[int64]liveDamagePlayerHint) {
+	if a == nil {
+		return nil, nil
+	}
+	a.liveSnapshots.mu.Lock()
+	players := append([]gameplayLivePlayer(nil), a.liveSnapshots.response.Players...)
+	a.liveSnapshots.mu.Unlock()
+	if len(players) == 0 {
+		return nil, nil
+	}
+	ally := make(map[int64]liveDamagePlayerHint, 5)
+	enemy := make(map[int64]liveDamagePlayerHint, 5)
+	for _, pl := range players {
+		cid := pl.ChampionID
+		if cid <= 0 {
+			cid = pl.ChampionPickIntent
+		}
+		if cid <= 0 {
+			continue
+		}
+		pos := normalizeCanonicalLane(pl.Position)
+		if pos == "" {
+			pos = normalizeCanonicalLane(pl.InferredPosition)
+		}
+		hint := liveDamagePlayerHint{
+			PlayerRef: strings.TrimSpace(pl.PlayerRef),
+			Position:  pos,
+		}
+		if pl.IsAlly {
+			ally[cid] = hint
+		} else {
+			enemy[cid] = hint
+		}
+	}
+	return ally, enemy
+}
+
+func buildTeamDamageMembers(rawIDs []int64, anchorID int64, anchorPos string, hints map[int64]liveDamagePlayerHint) []teamDamageMember {
 	ids := dedupePositiveIDs(rawIDs)
+	if len(ids) == 0 {
+		return nil
+	}
+	inferred := inferTeamMemberLanes(ids, anchorID, normalizeCanonicalLane(anchorPos))
+	members := make([]teamDamageMember, 0, len(ids))
+	for _, id := range ids {
+		m := teamDamageMember{ChampionID: id}
+		if h, ok := hints[id]; ok {
+			m.PlayerRef = h.PlayerRef
+			m.Position = h.Position
+		}
+		if m.Position == "" && id == anchorID && anchorPos != "" {
+			m.Position = normalizeCanonicalLane(anchorPos)
+		}
+		if m.Position == "" {
+			m.Position = inferred[id]
+		}
+		members = append(members, m)
+	}
+	return members
+}
+
+// lookupCachedPlayerChampionDamage 纯本机扫描已下载战绩缓存（historyGames 与 riot.matchDisk 内存条目），
+// 提取该玩家该英雄最近有效对局（过滤重开与 <5 分钟极短局）的真实物理/法术/真实伤害；
+// 需至少 5 场且三类伤害字段完整存在，绝不发起任何网络请求。
+func (a *app) lookupCachedPlayerChampionDamage(playerRef string, championID int64) (playerChampionRealDamage, bool) {
+	playerRef = strings.TrimSpace(playerRef)
+	if a == nil || playerRef == "" || championID <= 0 {
+		return playerChampionRealDamage{}, false
+	}
+
+	type cachedDamageSample struct {
+		gameID    int64
+		createdAt int64
+		phys      int
+		magic     int
+		trueDmg   int
+	}
+	seenGames := make(map[int64]bool, 32)
+	samples := make([]cachedDamageSample, 0, 20)
+
+	addSample := func(gameID, createdAt, duration int64, earlySurrender bool, phys, magic, trueDmg *int) {
+		if earlySurrender {
+			return
+		}
+		if duration > 0 && duration < remakeFallbackMaxDurationSeconds {
+			return
+		}
+		if phys == nil || magic == nil || trueDmg == nil {
+			return
+		}
+		p, m, td := *phys, *magic, *trueDmg
+		if p < 0 || m < 0 || td < 0 || p+m+td <= 0 {
+			return
+		}
+		if gameID > 0 {
+			if seenGames[gameID] {
+				return
+			}
+			seenGames[gameID] = true
+		}
+		samples = append(samples, cachedDamageSample{
+			gameID:    gameID,
+			createdAt: createdAt,
+			phys:      p,
+			magic:     m,
+			trueDmg:   td,
+		})
+	}
+
+	parseRawMatchJSON := func(raw []byte) {
+		if len(raw) == 0 {
+			return
+		}
+		// 统一兼容 SGP/Riot MatchInfo、LCU lcuGame 与 Riot Match-V5 ({info:{...}}) 三种本地缓存结构。
+		var payload struct {
+			GameID                    int64 `json:"gameId"`
+			GameCreation              int64 `json:"gameCreation"`
+			GameDuration              int64 `json:"gameDuration"`
+			GameEndTimestamp          int64 `json:"gameEndTimestamp"`
+			GameEndedInEarlySurrender bool  `json:"gameEndedInEarlySurrender"`
+			ParticipantIdentities     []struct {
+				ParticipantID int64 `json:"participantId"`
+				Player        struct {
+					PUUID string `json:"puuid"`
+				} `json:"player"`
+			} `json:"participantIdentities"`
+			Participants []struct {
+				ParticipantID                  int64  `json:"participantId"`
+				PUUID                          string `json:"puuid"`
+				ChampionID                     int64  `json:"championId"`
+				GameEndedInEarlySurrender      bool   `json:"gameEndedInEarlySurrender"`
+				PhysicalDamageDealtToChampions *int   `json:"physicalDamageDealtToChampions"`
+				MagicDamageDealtToChampions    *int   `json:"magicDamageDealtToChampions"`
+				TrueDamageDealtToChampions     *int   `json:"trueDamageDealtToChampions"`
+				Stats                          *struct {
+					GameEndedInEarlySurrender      bool `json:"gameEndedInEarlySurrender"`
+					PhysicalDamageDealtToChampions *int `json:"physicalDamageDealtToChampions"`
+					MagicDamageDealtToChampions    *int `json:"magicDamageDealtToChampions"`
+					TrueDamageDealtToChampions     *int `json:"trueDamageDealtToChampions"`
+				} `json:"stats"`
+			} `json:"participants"`
+			Info *struct {
+				GameID           int64 `json:"gameId"`
+				GameCreation     int64 `json:"gameCreation"`
+				GameDuration     int64 `json:"gameDuration"`
+				GameEndTimestamp int64 `json:"gameEndTimestamp"`
+				Participants     []struct {
+					PUUID                          string `json:"puuid"`
+					ChampionID                     int64  `json:"championId"`
+					GameEndedInEarlySurrender      bool   `json:"gameEndedInEarlySurrender"`
+					PhysicalDamageDealtToChampions *int   `json:"physicalDamageDealtToChampions"`
+					MagicDamageDealtToChampions    *int   `json:"magicDamageDealtToChampions"`
+					TrueDamageDealtToChampions     *int   `json:"trueDamageDealtToChampions"`
+				} `json:"participants"`
+			} `json:"info"`
+		}
+		if json.Unmarshal(raw, &payload) != nil {
+			return
+		}
+		if payload.Info != nil && len(payload.Info.Participants) > 0 {
+			dur := payload.Info.GameDuration
+			if payload.Info.GameEndTimestamp == 0 && dur > 20000 {
+				dur /= 1000
+			}
+			earlyAny := false
+			for _, part := range payload.Info.Participants {
+				if part.GameEndedInEarlySurrender {
+					earlyAny = true
+					break
+				}
+			}
+			for _, part := range payload.Info.Participants {
+				if strings.EqualFold(strings.TrimSpace(part.PUUID), playerRef) && part.ChampionID == championID {
+					addSample(payload.Info.GameID, payload.Info.GameCreation, dur, earlyAny, part.PhysicalDamageDealtToChampions, part.MagicDamageDealtToChampions, part.TrueDamageDealtToChampions)
+					return
+				}
+			}
+			return
+		}
+		if len(payload.Participants) == 0 {
+			return
+		}
+		idToPUUID := make(map[int64]string, len(payload.ParticipantIdentities))
+		for _, ident := range payload.ParticipantIdentities {
+			if ident.ParticipantID > 0 && strings.TrimSpace(ident.Player.PUUID) != "" {
+				idToPUUID[ident.ParticipantID] = strings.TrimSpace(ident.Player.PUUID)
+			}
+		}
+		dur := payload.GameDuration
+		if payload.GameEndTimestamp == 0 && dur > 20000 {
+			dur /= 1000
+		}
+		earlyAny := payload.GameEndedInEarlySurrender
+		for _, part := range payload.Participants {
+			if part.GameEndedInEarlySurrender || (part.Stats != nil && part.Stats.GameEndedInEarlySurrender) {
+				earlyAny = true
+				break
+			}
+		}
+		for _, part := range payload.Participants {
+			if part.ChampionID != championID {
+				continue
+			}
+			pRef := strings.TrimSpace(part.PUUID)
+			if pRef == "" && part.ParticipantID > 0 {
+				pRef = idToPUUID[part.ParticipantID]
+			}
+			if !strings.EqualFold(pRef, playerRef) {
+				continue
+			}
+			phys, magic, trueDmg := part.PhysicalDamageDealtToChampions, part.MagicDamageDealtToChampions, part.TrueDamageDealtToChampions
+			if phys == nil && magic == nil && trueDmg == nil && part.Stats != nil {
+				phys = part.Stats.PhysicalDamageDealtToChampions
+				magic = part.Stats.MagicDamageDealtToChampions
+				trueDmg = part.Stats.TrueDamageDealtToChampions
+			}
+			addSample(payload.GameID, payload.GameCreation, dur, earlyAny, phys, magic, trueDmg)
+			return
+		}
+	}
+
+	scanHistoryCache := func(cache *historyGameCache) {
+		if cache == nil {
+			return
+		}
+		cache.mu.Lock()
+		rawList := make([][]byte, 0, len(cache.entries))
+		for _, elem := range cache.entries {
+			val := elem.Value.(historyGameValue)
+			if len(val.data) > 0 {
+				rawList = append(rawList, val.data)
+			}
+		}
+		cache.mu.Unlock()
+		for _, raw := range rawList {
+			parseRawMatchJSON(raw)
+		}
+	}
+
+	a.historyGamesMu.Lock()
+	mainHistory := a.historyGames
+	a.historyGamesMu.Unlock()
+	scanHistoryCache(mainHistory)
+
+	if a.sgp != nil {
+		a.sgp.mu.Lock()
+		sgpHistory := a.sgp.historyGames
+		a.sgp.mu.Unlock()
+		if sgpHistory != nil && sgpHistory != mainHistory {
+			scanHistoryCache(sgpHistory)
+		}
+	}
+
+	if a.riot != nil {
+		// 同步读取 riotProvider 内存对局缓存，覆盖刚下载尚未落盘或仅驻内存的 Riot 对局。
+		a.riot.cacheMu.Lock()
+		memMatches := make([]*riotMatch, 0, len(a.riot.matchCache))
+		for _, m := range a.riot.matchCache {
+			if m != nil {
+				memMatches = append(memMatches, m)
+			}
+		}
+		a.riot.cacheMu.Unlock()
+		for _, m := range memMatches {
+			info := &m.Info
+			dur := riotMatchDurationSeconds(info)
+			earlyAny := false
+			for _, part := range info.Participants {
+				if part.GameEndedInEarlySurrender {
+					earlyAny = true
+					break
+				}
+			}
+			for _, part := range info.Participants {
+				if strings.EqualFold(strings.TrimSpace(part.PUUID), playerRef) && part.ChampionID == championID {
+					addSample(info.GameID, info.GameCreation, dur, earlyAny,
+						historyIntValue(part.PhysicalDamageDealtToChampions),
+						historyIntValue(part.MagicDamageDealtToChampions),
+						historyIntValue(part.TrueDamageDealtToChampions))
+					break
+				}
+			}
+		}
+	}
+
+	if a.riot != nil && a.riot.matchDisk != nil {
+		disk := a.riot.matchDisk
+		disk.mu.Lock()
+		rawList := make([][]byte, 0, len(disk.entries))
+		for _, env := range disk.entries {
+			if len(env.Data) > 0 {
+				rawList = append(rawList, env.Data)
+			}
+		}
+		disk.mu.Unlock()
+		for _, raw := range rawList {
+			parseRawMatchJSON(raw)
+		}
+	}
+
+	if len(samples) < tacticsMinRealDamageGames {
+		return playerChampionRealDamage{}, false
+	}
+	sort.SliceStable(samples, func(i, j int) bool {
+		if samples[i].createdAt != samples[j].createdAt {
+			return samples[i].createdAt > samples[j].createdAt
+		}
+		return samples[i].gameID > samples[j].gameID
+	})
+	if len(samples) > tacticsMaxRealDamageGames {
+		samples = samples[:tacticsMaxRealDamageGames]
+	}
+	var sumP, sumM, sumT float64
+	for _, s := range samples {
+		sumP += float64(s.phys)
+		sumM += float64(s.magic)
+		sumT += float64(s.trueDmg)
+	}
+	n := float64(len(samples))
+	return playerChampionRealDamage{
+		PhysicalAvg: sumP / n,
+		MagicAvg:    sumM / n,
+		TrueAvg:     sumT / n,
+		Games:       len(samples),
+	}, true
+}
+
+// summarizeTeamSide 汇总单侧阵容的三维伤害比例（按位置降权辅助、跳过未收录英雄）与机制标签。
+func summarizeTeamSide(rawIDs []int64) draftTeamSideSummary {
+	return summarizeTeamSideWithMembers(buildTeamDamageMembers(rawIDs, 0, "", nil), nil)
+}
+
+func summarizeTeamSideWithMembers(members []teamDamageMember, realLookup func(string, int64) (playerChampionRealDamage, bool)) draftTeamSideSummary {
 	summary := draftTeamSideSummary{
 		Tags: []string{},
 	}
-	if len(ids) == 0 {
+	if len(members) == 0 {
 		return summary
 	}
-	var sumPhys, sumMagic, sumTrue int
-	for _, id := range ids {
-		prof, _ := championCombatProfileFor(id)
-		sumPhys += prof.PhysicalPct
-		sumMagic += prof.MagicPct
-		sumTrue += prof.TruePct
-		if prof.Tank {
-			summary.TankCount++
+
+	type resolvedMemberDamage struct {
+		hasReal bool
+		real    playerChampionRealDamage
+		hasProf bool
+		prof    championCombatProfile
+		weight  float64
+	}
+	resolved := make([]resolvedMemberDamage, len(members))
+	var realCarrySum float64
+	var realCarryWeight float64
+
+	for i, member := range members {
+		if member.ChampionID <= 0 {
+			continue
 		}
-		if prof.Engage {
-			summary.EngageCount++
+		summary.ChampionCount++
+		weight := 1.0
+		if normalizeCanonicalLane(member.Position) == "support" {
+			weight = tacticsSupportDamageWeight
 		}
-		if prof.Dive {
-			summary.DiveCount++
+		prof, profOK := championCombatProfileFor(member.ChampionID)
+		if profOK {
+			if prof.Tank {
+				summary.TankCount++
+			}
+			if prof.Engage {
+				summary.EngageCount++
+			}
+			if prof.Dive {
+				summary.DiveCount++
+			}
+			if prof.Poke {
+				summary.PokeCount++
+			}
+			if prof.AntiDive {
+				summary.AntiDiveCount++
+			}
+			if prof.HighHeal {
+				summary.HighHealCount++
+			}
+			if prof.HardCC {
+				summary.hardCCCount++
+			}
 		}
-		if prof.Poke {
-			summary.PokeCount++
+
+		var realDmg playerChampionRealDamage
+		var realOK bool
+		if realLookup != nil && member.PlayerRef != "" {
+			realDmg, realOK = realLookup(member.PlayerRef, member.ChampionID)
 		}
-		if prof.AntiDive {
-			summary.AntiDiveCount++
+		if realOK && realDmg.totalAvg() > 0 {
+			resolved[i] = resolvedMemberDamage{hasReal: true, real: realDmg, hasProf: profOK, prof: prof, weight: weight}
+			realCarrySum += realDmg.totalAvg()
+			realCarryWeight += weight
+		} else if profOK {
+			resolved[i] = resolvedMemberDamage{hasProf: true, prof: prof, weight: weight}
 		}
-		if prof.HighHeal {
-			summary.HighHealCount++
-		}
-		if prof.HardCC {
-			summary.hardCCCount++
+		// 未收录于固定表且无足够真实战绩的英雄直接跳过，不按 50/50 稀释比例。
+	}
+
+	// 计算回退固定表成员的基准伤害尺度：若队内存在真实战绩成员，则对齐其等效主力场均伤害，避免单位错配。
+	baselineDamage := 100.0
+	if realCarryWeight > 0 && realCarrySum > 0 {
+		baselineDamage = realCarrySum / realCarryWeight
+	}
+
+	var sumPhys, sumMagic, sumTrue float64
+	for _, r := range resolved {
+		if r.hasReal {
+			sumPhys += r.real.PhysicalAvg
+			sumMagic += r.real.MagicAvg
+			sumTrue += r.real.TrueAvg
+		} else if r.hasProf {
+			scale := r.weight * baselineDamage / 100.0
+			sumPhys += float64(r.prof.PhysicalPct) * scale
+			sumMagic += float64(r.prof.MagicPct) * scale
+			sumTrue += float64(r.prof.TruePct) * scale
 		}
 	}
-	n := len(ids)
-	summary.ChampionCount = n
-	summary.Damage = normalizeDamageSplit(float64(sumPhys)/float64(n), float64(sumMagic)/float64(n), float64(sumTrue)/float64(n))
+	if sumPhys+sumMagic+sumTrue > 0 {
+		summary.Damage = normalizeDamageSplit(sumPhys, sumMagic, sumTrue)
+	}
 
+	n := summary.ChampionCount
 	if summary.Damage.Physical >= 72 {
 		summary.Tags = append(summary.Tags, fmt.Sprintf("偏重物伤 %d%%", summary.Damage.Physical))
 	} else if summary.Damage.Magic >= 72 {
 		summary.Tags = append(summary.Tags, fmt.Sprintf("偏重法伤 %d%%", summary.Damage.Magic))
-	} else if n >= 2 {
+	} else if n >= 2 && sumPhys+sumMagic+sumTrue > 0 {
 		summary.Tags = append(summary.Tags, "伤害均衡")
 	}
 	if n >= 3 && summary.TankCount == 0 {
@@ -546,7 +1014,7 @@ func (a *app) buildDraftCoachResponse(ctx context.Context, position string, enem
 	if enemyChampionID > 0 {
 		effectiveEnemyIDs = dedupePositiveIDs(append(effectiveEnemyIDs, enemyChampionID))
 	}
-	teamAnalysis := analyzeTeamComp(allyIDs, effectiveEnemyIDs)
+	teamAnalysis := a.analyzeTeamCompForApp(0, enemyChampionID, position, allyIDs, effectiveEnemyIDs)
 
 	provider := a.championDataProvider()
 	mcpClient := a.opggMCPClientFor()
@@ -1474,10 +1942,10 @@ func (a *app) buildTacticsResponse(ctx context.Context, championID, enemyChampio
 		Tier:            tier,
 	}
 
-	// 1. 双方 5v5 阵容横评（只要敌或我 >=1 人即返回）
+	// 1. 双方 5v5 阵容横评（只要敌或我 >=1 人即返回；优先使用本机战绩缓存真实伤害，其次固定表辅助降权）
 	var teamAnalysis draftTeamAnalysis
 	if len(effectiveAllyIDs) > 0 || len(effectiveEnemyIDs) > 0 {
-		teamAnalysis = analyzeTeamComp(effectiveAllyIDs, effectiveEnemyIDs)
+		teamAnalysis = a.analyzeTeamCompForApp(championID, enemyChampionID, position, effectiveAllyIDs, effectiveEnemyIDs)
 		copied := teamAnalysis
 		if championCannotBuyBoots(championID) && len(copied.CounterTips) > 0 {
 			// R343 P11-1：蛇女（69）无法购买鞋子，移除阵容横评中的鞋类建议短签。
@@ -1491,12 +1959,6 @@ func (a *app) buildTacticsResponse(ctx context.Context, championID, enemyChampio
 			copied.CounterTips = filtered
 		}
 		resp.TeamAnalysis = &copied
-	}
-
-	// 针对性散件（结合我方英雄定位与敌方 5 人规则）
-	situational := buildSituationalItems(championID, position, teamAnalysis.Enemy)
-	if len(situational) > 0 {
-		resp.SituationalItems = situational
 	}
 
 	// 4. 内置最新版本（26.24）我方与对位敌方改动摘要（纯内存检索，无改动返回 nil）
@@ -1522,7 +1984,7 @@ func (a *app) buildTacticsResponse(ctx context.Context, championID, enemyChampio
 		go func() {
 			defer a.recoverPanic("draft_coach.loadTacticsMatchup")
 			defer wg.Done()
-			guide := a.loadTacticsMatchup(ctx, championID, enemyChampionID, position, tier, teamAnalysis.Enemy, situational)
+			guide := a.loadTacticsMatchup(ctx, championID, enemyChampionID, position, tier, teamAnalysis.Enemy)
 			resultMu.Lock()
 			matchup = guide
 			resultMu.Unlock()
@@ -1565,6 +2027,18 @@ func (a *app) buildTacticsResponse(ctx context.Context, championID, enemyChampio
 	resp.Matchup = matchup
 	resp.EnemyAbilities = abilities
 	resp.SynergyAndThreat = synergyAndThreat
+	// R345 P11-4：针对装备只从该英雄该位置真实出装（core、fourth、fifth、sixth）里筛选，真实出装没有就不显示。
+	if matchup != nil {
+		if len(matchup.SituationalItems) > 0 {
+			resp.SituationalItems = matchup.SituationalItems
+		}
+	} else if championID > 0 && teamAnalysis.Enemy.ChampionCount > 0 {
+		cachedRegular := collectRegularOPGGDetails(provider, championID, position, tier, nil)
+		realItemIDs := collectChampionRealBuildItemIDs(provider, championID, position, nil, cachedRegular)
+		if situational := buildSituationalItemsFromRealBuild(championID, position, teamAnalysis.Enemy, realItemIDs); len(situational) > 0 {
+			resp.SituationalItems = situational
+		}
+	}
 	return resp
 }
 
@@ -1573,8 +2047,8 @@ func championCannotBuyBoots(championID int64) bool {
 	return championID == championIDCassiopeia
 }
 
-// loadTacticsMatchup 拉取 OP.GG MCP 对位指南并融合按段位对位胜率、常规构建回退与敌方针对鞋/散件；失败时降级到常规对位统计。
-func (a *app) loadTacticsMatchup(ctx context.Context, championID, enemyChampionID int64, position, tier string, enemySide draftTeamSideSummary, situational []tacticsItemRecommendation) *tacticsMatchupGuide {
+// loadTacticsMatchup 拉取 OP.GG MCP 对位指南并融合按段位对位胜率、常规构建回退与真实出装针对鞋/散件；失败时降级到常规对位统计。
+func (a *app) loadTacticsMatchup(ctx context.Context, championID, enemyChampionID int64, position, tier string, enemySide draftTeamSideSummary) *tacticsMatchupGuide {
 	provider := a.championDataProvider()
 	mcpClient := a.opggMCPClientFor()
 
@@ -1583,9 +2057,8 @@ func (a *app) loadTacticsMatchup(ctx context.Context, championID, enemyChampionI
 		ChampionID:        championID,
 		EnemyChampionID:   enemyChampionID,
 		Position:          position,
-		LaneAdvantage:     "even",
-		SoloKillAdvantage: "even",
-		SituationalItems:  situational,
+		LaneAdvantage:     "",
+		SoloKillAdvantage: "",
 	}
 
 	// R343 P11-4：OP.GG MCP lol_get_lane_matchup_guide 不支持 tier 参数，因此并行拉取按段位区分的常规 OP.GG 排位详情：
@@ -1646,20 +2119,28 @@ func (a *app) loadTacticsMatchup(ctx context.Context, championID, enemyChampionI
 				}
 			}
 		}
-		result.LaneAdvantage = resolveAdvantageSide(guide.LaneAdvantageChampion, provider, championID, enemyChampionID)
-		result.SoloKillAdvantage = resolveAdvantageSide(guide.LaneSoloKillAdvantageChampion, provider, championID, enemyChampionID)
+		// R345 P11-2：对位样本不足 30 场时不用于下优劣/均势结论，LaneAdvantage 与 SoloKillAdvantage 保持未知（""）。
+		if result.Games >= tacticsMinMatchupGames {
+			result.LaneAdvantage = resolveAdvantageSide(guide.LaneAdvantageChampion, provider, championID, enemyChampionID)
+			result.SoloKillAdvantage = resolveAdvantageSide(guide.LaneSoloKillAdvantageChampion, provider, championID, enemyChampionID)
+		}
 		result.GameLengths = buildTacticsGameLengths(guide.GameLengths)
 
-		// R343 P8：出装、召唤师技能与加点统一过小样本门禁，不足时回退常规构建或隐藏虚高胜率。
+		// R343 P8 + R345 P11-3：出装、召唤师技能与加点统一过小样本门禁；护甲鞋/水银靴仅在真实出装达标时才能提到第 1。
+		regularBoots := extractRegularOPGGItemGroups(regularDetails, "boots")
 		result.StarterItems = buildTacticsItemsWithFallback(guide.StarterItems, extractRegularOPGGItemGroups(regularDetails, "starter"), 2)
 		if championCannotBuyBoots(championID) {
 			result.Boots = nil
 		} else {
-			baseBoots := buildTacticsItemsWithFallback(guide.Boots, extractRegularOPGGItemGroups(regularDetails, "boots"), 2)
-			result.Boots = overlayEnemyBootRules(baseBoots, enemySide)
+			baseBoots := buildTacticsItemsWithFallback(guide.Boots, regularBoots, 2)
+			result.Boots = overlayEnemyBootRulesFromPools(baseBoots, [][]opggMCPItemGroup{guide.Boots, regularBoots}, enemySide)
 		}
 		result.CoreItems = buildTacticsItemsWithFallback(guide.CoreItems, extractRegularOPGGItemGroups(regularDetails, "core"), 3)
 		result.SummonerSpells = buildTacticsSummonerSpellsWithFallback(guide.SummonerSpells, extractRegularOPGGItemGroups(regularDetails, "spells"), 2)
+
+		// R345 P11-4：针对装备只从该英雄该位置真实出装数据（core、fourth、fifth、sixth）里筛选。
+		realItemIDs := collectChampionRealBuildItemIDs(provider, championID, position, guide, regularDetails)
+		result.SituationalItems = buildSituationalItemsFromRealBuild(championID, position, enemySide, realItemIDs)
 
 		result.RunePage = buildTacticsRunePage(provider, championID, position, guide.Runes, guide.SummonerSpells)
 		if result.RunePage != nil && len(result.SummonerSpells) > 0 && len(result.SummonerSpells[0].SpellIds) == 2 {
@@ -1675,11 +2156,11 @@ func (a *app) loadTacticsMatchup(ctx context.Context, championID, enemyChampionI
 		result.SkillPickRate = skillPR
 		result.SkillGames = skillGames
 		result.PlayStyleLabel = mapTacticsPlayStyleLabel(guide.RecommendedPlayStyle)
-		result.CombatTips = buildTacticsCombatTips(result.LaneAdvantage, result.SoloKillAdvantage, result.WinRate, enemyChampionID, result.GameLengths)
+		result.CombatTips = buildTacticsCombatTips(result.LaneAdvantage, result.SoloKillAdvantage, result.WinRate, result.Games, enemyChampionID, result.GameLengths)
 		return result
 	}
 
-	// MCP 超时或不可用时静默降级至常规 OP.GG 对位数据，确保至少返回真实胜率、场次与针对出装。
+	// MCP 超时或不可用时静默降级至常规 OP.GG 对位数据，确保至少返回真实胜率、场次与真实针对出装。
 	result.Source = "opgg-fallback"
 	if skillOrder, skillPriority, skillWR, skillPR, skillGames := buildTacticsSkillPlanWithDetails(regularDetails, nil, nil); len(skillOrder) > 0 || len(skillPriority) > 0 {
 		result.SkillOrder = skillOrder
@@ -1688,15 +2169,18 @@ func (a *app) loadTacticsMatchup(ctx context.Context, championID, enemyChampionI
 		result.SkillPickRate = skillPR
 		result.SkillGames = skillGames
 	}
+	regularBoots := extractRegularOPGGItemGroups(regularDetails, "boots")
 	result.StarterItems = buildTacticsItemsWithFallback(nil, extractRegularOPGGItemGroups(regularDetails, "starter"), 2)
 	result.CoreItems = buildTacticsItemsWithFallback(nil, extractRegularOPGGItemGroups(regularDetails, "core"), 3)
 	result.SummonerSpells = buildTacticsSummonerSpellsWithFallback(nil, extractRegularOPGGItemGroups(regularDetails, "spells"), 2)
-	result.CombatTips = buildTacticsCombatTips(result.LaneAdvantage, result.SoloKillAdvantage, result.WinRate, enemyChampionID, nil)
+	realItemIDs := collectChampionRealBuildItemIDs(provider, championID, position, nil, regularDetails)
+	result.SituationalItems = buildSituationalItemsFromRealBuild(championID, position, enemySide, realItemIDs)
+	result.CombatTips = buildTacticsCombatTips(result.LaneAdvantage, result.SoloKillAdvantage, result.WinRate, result.Games, enemyChampionID, nil)
 	if championCannotBuyBoots(championID) {
 		result.Boots = nil
 	} else {
-		baseBoots := buildTacticsItemsWithFallback(nil, extractRegularOPGGItemGroups(regularDetails, "boots"), 2)
-		result.Boots = overlayEnemyBootRules(baseBoots, enemySide)
+		baseBoots := buildTacticsItemsWithFallback(nil, regularBoots, 2)
+		result.Boots = overlayEnemyBootRulesFromPools(baseBoots, [][]opggMCPItemGroup{regularBoots}, enemySide)
 	}
 	return result
 }
@@ -1717,10 +2201,14 @@ func loadFallbackLaneMatchup(ctx context.Context, provider *championProvider, ch
 	return 0, 0, false
 }
 
-// resolveAdvantageSide 将 OP.GG 返回的优势英雄英文名映射为 "self" / "enemy" / "even"。
+// resolveAdvantageSide 将 OP.GG 返回的优势英雄英文名映射为 "self" / "enemy" / "even"；
+// 空串或无法识别的英雄名统一返回 ""（未知），绝不默认填 "even"。
 func resolveAdvantageSide(label string, provider *championProvider, championID, enemyChampionID int64) string {
 	norm := normalizeAdvantageToken(label)
-	if norm == "" || norm == "even" {
+	if norm == "" {
+		return ""
+	}
+	if norm == "even" {
 		return "even"
 	}
 	if matchesChampionToken(norm, provider, championID) {
@@ -1729,7 +2217,7 @@ func resolveAdvantageSide(label string, provider *championProvider, championID, 
 	if matchesChampionToken(norm, provider, enemyChampionID) {
 		return "enemy"
 	}
-	return "even"
+	return ""
 }
 
 func normalizeAdvantageToken(value string) string {
@@ -2126,15 +2614,75 @@ func selectMostPlayedTacticsItemHidden(raw []opggMCPItemGroup) (tacticsItemRecom
 	}, true
 }
 
-// overlayEnemyBootRules 结合敌方 5 人伤害/硬控特征，在敌方已知英雄不少于 3 个时突出或补充铁板靴(3047)/水银之靴(3111)。
+// defensiveBootQualified 判断单双鞋子推荐条目是否达到真实出装样本（>=30 场）与选用率（>=5%）门槛。
+func defensiveBootQualified(item tacticsItemRecommendation) bool {
+	return item.Games >= tacticsMinDefensiveBootGames && item.PickRate >= tacticsMinDefensiveBootPickRate
+}
+
+// findQualifiedDefensiveBootInPools 从该英雄该位置完整的真实鞋子出装池中查找满足样本与选用率门槛的指定鞋子。
+func findQualifiedDefensiveBootInPools(rawPools [][]opggMCPItemGroup, itemID int64) (tacticsItemRecommendation, bool) {
+	for _, pool := range rawPools {
+		if len(pool) == 0 {
+			continue
+		}
+		totalPlay := 0
+		for _, row := range pool {
+			if row.Play > 0 {
+				totalPlay += row.Play
+			}
+		}
+		var best *tacticsItemRecommendation
+		for _, row := range pool {
+			ids := dedupePositiveIDs(row.IDs)
+			if len(ids) != 1 || ids[0] != itemID || row.Play < tacticsMinDefensiveBootGames {
+				continue
+			}
+			prPct := row.PickRate
+			if prPct > 0 && prPct <= 1.0 {
+				prPct *= 100.0
+			}
+			if prPct <= 0 && totalPlay > 0 {
+				prPct = float64(row.Play) * 100.0 / float64(totalPlay)
+			}
+			if prPct < tacticsMinDefensiveBootPickRate {
+				continue
+			}
+			cand := tacticsItemRecommendation{
+				ItemIDs:  []int64{itemID},
+				WinRate:  round1(float64(row.Win) * 100.0 / float64(row.Play)),
+				PickRate: round1(prPct),
+				Games:    row.Play,
+			}
+			if best == nil || cand.Games > best.Games {
+				copied := cand
+				best = &copied
+			}
+		}
+		if best != nil {
+			return *best, true
+		}
+	}
+	return tacticsItemRecommendation{}, false
+}
+
+// overlayEnemyBootRules 结合敌方 5 人伤害/硬控特征，仅在敌方 >=3 人且该鞋已在真实鞋子列表中达到最低样本与选用率时提到第 1；
+// 真实出装不存在或不达标时绝不硬插到第 1。
 func overlayEnemyBootRules(boots []tacticsItemRecommendation, enemy draftTeamSideSummary) []tacticsItemRecommendation {
+	return overlayEnemyBootRulesFromPools(boots, nil, enemy)
+}
+
+func overlayEnemyBootRulesFromPools(boots []tacticsItemRecommendation, rawPools [][]opggMCPItemGroup, enemy draftTeamSideSummary) []tacticsItemRecommendation {
 	result := append([]tacticsItemRecommendation(nil), boots...)
 	if enemy.ChampionCount < tacticsMinEnemiesForBootRule {
 		return result
 	}
-	promoteOrPrepend := func(itemID int64, tag, reason string) {
+	maxLen := max(2, len(result))
+	promoteIfQualified := func(itemID int64, tag, reason string) {
 		for i := range result {
 			if len(result[i].ItemIDs) == 1 && result[i].ItemIDs[0] == itemID {
+				if !defensiveBootQualified(result[i]) {
+					return
+				}
 				result[i].Tag = tag
 				result[i].Reason = reason
 				if i > 0 {
@@ -2144,107 +2692,253 @@ func overlayEnemyBootRules(boots []tacticsItemRecommendation, enemy draftTeamSid
 				return
 			}
 		}
-		result = append([]tacticsItemRecommendation{{
-			ItemIDs: []int64{itemID},
-			Tag:     tag,
-			Reason:  reason,
-		}}, result...)
+		if found, ok := findQualifiedDefensiveBootInPools(rawPools, itemID); ok {
+			found.Tag = tag
+			found.Reason = reason
+			result = append([]tacticsItemRecommendation{found}, result...)
+			if len(result) > maxLen {
+				result = result[:maxLen]
+			}
+		}
 	}
 	if enemy.Damage.Magic >= 65 && enemy.hardCCCount >= 2 {
-		promoteOrPrepend(itemMercurysTreads, "防法伤/控", "敌方多法伤且硬控多")
+		promoteIfQualified(itemMercurysTreads, "防法伤/控", "敌方多法伤且硬控多")
 	}
 	if enemy.Damage.Physical >= 78 {
-		promoteOrPrepend(itemPlatedSteelcaps, "对抗重物伤", "敌方物理伤害偏高")
+		promoteIfQualified(itemPlatedSteelcaps, "对抗重物伤", "敌方物理伤害偏高")
 	}
 	return result
 }
 
-// buildSituationalItems 根据我方英雄定位与敌方 5 人特征，生成重伤、打肉穿透及防突保命功能散件建议。
-func buildSituationalItems(championID int64, position string, enemy draftTeamSideSummary) []tacticsItemRecommendation {
-	if championID <= 0 || enemy.ChampionCount == 0 {
+// collectChampionRealBuildItemIDs 汇总该英雄该位置真实出装数据（core、fourth、fifth、sixth）里的全部装备 ID（零额外网络请求）。
+func collectChampionRealBuildItemIDs(provider *championProvider, championID int64, position string, guide *opggMCPLaneMatchupGuide, regularDetails []opggStructuredDetail) map[int64]bool {
+	items := make(map[int64]bool, 32)
+	addIDs := func(ids []int64) {
+		for _, id := range ids {
+			if id > 0 {
+				items[id] = true
+			}
+		}
+	}
+	addMetricGroups := func(groups []opggMCPItemGroup) {
+		hasReliable := false
+		for _, g := range groups {
+			if g.Play >= tacticsMinBuildGames {
+				hasReliable = true
+				break
+			}
+		}
+		for _, g := range groups {
+			if hasReliable && g.Play < tacticsMinBuildGames {
+				continue
+			}
+			addIDs(g.IDs)
+		}
+	}
+	if guide != nil {
+		addMetricGroups(guide.CoreItems)
+	}
+	for _, detail := range regularDetails {
+		var coreGroups []opggMCPItemGroup
+		for _, row := range detail.Data.CoreItems {
+			ids := make([]int64, 0, len(row.IDs))
+			for _, id := range row.IDs {
+				if id > 0 {
+					ids = append(ids, int64(id))
+				}
+			}
+			if len(ids) > 0 {
+				coreGroups = append(coreGroups, opggMCPItemGroup{IDs: ids, Play: row.Play, Win: row.Win, PickRate: row.PickRate})
+			}
+		}
+		addMetricGroups(coreGroups)
+	}
+	// 读取进程缓存中该英雄该位置的 4/5/6 件出装（OP.GG RSC v3|opgg-depth 缓存与 liveEnrich 缓存）。
+	for id := range lookupCachedRealBuildDepthItemIDs(provider, championID, position) {
+		items[id] = true
+	}
+	return items
+}
+
+// lookupCachedRealBuildDepthItemIDs 零网络扫描进程缓存，提取指定英雄与分路的第四、五、六件真实出装 ID 集合。
+func lookupCachedRealBuildDepthItemIDs(provider *championProvider, championID int64, position string) map[int64]bool {
+	if provider == nil || championID <= 0 {
 		return nil
 	}
-	prof, _ := championCombatProfileFor(championID)
-	isTank := prof.Tank
-	isAP := !isTank && prof.MagicPct >= 55
-	isADC := !isTank && !isAP && (position == "adc" || championPrimaryLane(championID) == "adc")
-
-	out := make([]tacticsItemRecommendation, 0, 4)
-
-	// 敌方 >=2 强回复 → 按我方定位推荐对应重伤散件
-	if enemy.HighHealCount >= 2 {
-		switch {
-		case isAP:
-			out = append(out, tacticsItemRecommendation{
-				ItemIDs: []int64{itemOblivionOrb},
-				Tag:     "重伤",
-				Reason:  "敌方强回复",
-			})
-		case isTank:
-			out = append(out, tacticsItemRecommendation{
-				ItemIDs: []int64{itemBrambleVest},
-				Tag:     "重伤",
-				Reason:  "敌方强回复",
-			})
-		default:
-			out = append(out, tacticsItemRecommendation{
-				ItemIDs: []int64{itemExecutionersCalling},
-				Tag:     "重伤",
-				Reason:  "敌方强回复",
-			})
-		}
+	slug := ""
+	if key := championKeyForID(provider, championID); key != "" {
+		slug = strings.ToLower(championOPGGSlug(key))
 	}
-
-	// 敌方 >=2 重装前排 → 按我方定位推荐穿透 / 百分比装备
-	if enemy.TankCount >= 2 && !isTank {
-		if isAP {
-			out = append(out, tacticsItemRecommendation{
-				ItemIDs: []int64{itemLiandrysTorment, itemVoidStaff},
-				Tag:     "打前排",
-				Reason:  "敌方重装前排",
-			})
-		} else {
-			out = append(out, tacticsItemRecommendation{
-				ItemIDs: []int64{itemLordDominiksRegards, itemBladeOfRuinedKing},
-				Tag:     "打前排",
-				Reason:  "敌方重装前排",
-			})
-		}
+	if slug == "" {
+		provider.mu.Lock()
+		slug = strings.ToLower(strings.TrimSpace(provider.championMeta[int(championID)].Slug))
+		provider.mu.Unlock()
 	}
-
-	// 敌方 >=2 突进高爆发 → 按我方定位推荐保命装
-	if enemy.DiveCount >= 2 && !isTank {
-		switch {
-		case isAP:
-			out = append(out, tacticsItemRecommendation{
-				ItemIDs: []int64{itemZhonyasHourglass},
-				Tag:     "保命",
-				Reason:  "敌方多突进爆发",
-			})
-		case isADC:
-			out = append(out, tacticsItemRecommendation{
-				ItemIDs: []int64{itemGuardianAngel},
-				Tag:     "保命",
-				Reason:  "敌方多突进爆发",
-			})
-		default:
-			if enemy.Damage.Magic >= 55 {
-				out = append(out, tacticsItemRecommendation{
-					ItemIDs: []int64{itemHexdrinker, itemSteraksGage},
-					Tag:     "保命",
-					Reason:  "敌方多法伤突进",
-				})
-			} else {
-				out = append(out, tacticsItemRecommendation{
-					ItemIDs: []int64{itemSteraksGage},
-					Tag:     "保命",
-					Reason:  "敌方多突进爆发",
-				})
+	pos := normalizeCanonicalLane(position)
+	out := make(map[int64]bool, 24)
+	addDepthMap := func(depths map[int][]championMetricRow) {
+		for _, d := range []int{4, 5, 6} {
+			for _, row := range depths[d] {
+				for _, asset := range row.Assets {
+					if asset.ID > 0 {
+						out[int64(asset.ID)] = true
+					}
+				}
 			}
 		}
 	}
 
+	if provider.cache != nil && slug != "" {
+		prefix := "v3|opgg-depth|" + slug + "|"
+		c := provider.cache
+		now := c.cacheNow()
+		var rawList [][]byte
+		c.mu.Lock()
+		for k, env := range c.entries {
+			if !strings.HasPrefix(k, prefix) || len(env.Data) == 0 || !now.Before(env.StaleUntil) {
+				continue
+			}
+			parts := strings.Split(k, "|")
+			if pos != "" && len(parts) >= 4 && normalizeCanonicalLane(parts[3]) != pos {
+				continue
+			}
+			rawList = append(rawList, append([]byte(nil), env.Data...))
+		}
+		c.mu.Unlock()
+		for _, raw := range rawList {
+			depths := parseExpandedOPGGDepthRows(expandedOPGGItemDepths(raw))
+			addDepthMap(depths)
+			// 兼容单测或简化 JSON 结构 {"depth_4_item_rows":[{"ids":[3036]}]}
+			var simple map[string][]struct {
+				IDs []int64 `json:"ids"`
+			}
+			if json.Unmarshal(raw, &simple) == nil {
+				for _, key := range []string{"depth_4_item_rows", "depth_5_item_rows", "depth_6_item_rows"} {
+					for _, row := range simple[key] {
+						for _, id := range row.IDs {
+							if id > 0 {
+								out[id] = true
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// 同时检查 liveEnrich 内存中已就绪的 OP.GG/QQ101 4/5/6 件出装。
+	provider.liveEnrichMu.Lock()
+	for k, enrich := range provider.liveEnrich {
+		if enrich == nil {
+			continue
+		}
+		if slug != "" && !strings.Contains(strings.ToLower(k), slug) && !strings.Contains(k, strconv.FormatInt(championID, 10)) {
+			continue
+		}
+		if pos != "" && !strings.Contains(strings.ToLower(k), pos) {
+			continue
+		}
+		enrich.mu.Lock()
+		if len(enrich.depths.rows) > 0 {
+			addDepthMap(enrich.depths.rows)
+		}
+		enrich.mu.Unlock()
+	}
+	provider.liveEnrichMu.Unlock()
+
 	return out
+}
+
+// buildSituationalItemsFromRealBuild 仅从该英雄该位置的真实出装（core、fourth、fifth、sixth）里筛选符合敌方特征用途的针对装备；
+// 真实出装里没有就不显示，绝不硬塞不适合该英雄的固定装备模板。
+func buildSituationalItemsFromRealBuild(championID int64, position string, enemy draftTeamSideSummary, realItemIDs map[int64]bool) []tacticsItemRecommendation {
+	if championID <= 0 || enemy.ChampionCount == 0 || len(realItemIDs) == 0 {
+		return nil
+	}
+	prof, _ := championCombatProfileFor(championID)
+	isTank := prof.Tank
+
+	pickFromReal := func(candidates []int64, limit int) []int64 {
+		picked := make([]int64, 0, limit)
+		seen := make(map[int64]bool, limit)
+		for _, id := range candidates {
+			if id <= 0 || seen[id] || !realItemIDs[id] {
+				continue
+			}
+			seen[id] = true
+			picked = append(picked, id)
+			if len(picked) >= limit {
+				break
+			}
+		}
+		return picked
+	}
+
+	out := make([]tacticsItemRecommendation, 0, 3)
+
+	// 1. 敌方 >=2 强回复 → 从真实出装中挑选重伤装备
+	if enemy.HighHealCount >= 2 {
+		gwOrder := []int64{
+			itemMortalReminder, itemMorellonomicon, itemThornmail, itemChempunkChainsword,
+			itemExecutionersCalling, itemOblivionOrb, itemBrambleVest,
+		}
+		if ids := pickFromReal(gwOrder, 2); len(ids) > 0 {
+			out = append(out, tacticsItemRecommendation{
+				ItemIDs: ids,
+				Tag:     "重伤",
+				Reason:  "敌方强回复",
+			})
+		}
+	}
+
+	// 2. 敌方 >=2 重装前排 → 从真实出装中挑选穿透/百分比打肉装备
+	if enemy.TankCount >= 2 && !isTank {
+		antiTankOrder := []int64{
+			itemLordDominiksRegards, itemMortalReminder, itemSeryldasGrudge, itemBlackCleaver, itemBladeOfRuinedKing, itemKrakenSlayer,
+			itemLiandrysTorment, itemVoidStaff, itemCryptbloom, itemRiftmaker,
+		}
+		if ids := pickFromReal(antiTankOrder, 2); len(ids) > 0 {
+			out = append(out, tacticsItemRecommendation{
+				ItemIDs: ids,
+				Tag:     "打前排",
+				Reason:  "敌方重装前排",
+			})
+		}
+	}
+
+	// 3. 敌方 >=2 突进高爆发 → 从真实出装中挑选保命装备
+	if enemy.DiveCount >= 2 && !isTank {
+		var defensiveOrder []int64
+		reason := "敌方多突进爆发"
+		if enemy.Damage.Magic >= 55 {
+			reason = "敌方多法伤突进"
+			defensiveOrder = []int64{
+				itemMawOfMalmortius, itemHexdrinker, itemBansheesVeil, itemZhonyasHourglass,
+				itemEdgeOfNight, itemImmortalShieldbow, itemGuardianAngel, itemSteraksGage, itemDeathsDance, itemMercurialScimitar,
+				itemLocketOfIronSolari, itemMikaelsBlessing,
+			}
+		} else {
+			defensiveOrder = []int64{
+				itemZhonyasHourglass, itemGuardianAngel, itemImmortalShieldbow, itemEdgeOfNight,
+				itemSteraksGage, itemDeathsDance, itemBansheesVeil, itemMawOfMalmortius, itemHexdrinker, itemMercurialScimitar,
+				itemLocketOfIronSolari, itemMikaelsBlessing,
+			}
+		}
+		if ids := pickFromReal(defensiveOrder, 2); len(ids) > 0 {
+			out = append(out, tacticsItemRecommendation{
+				ItemIDs: ids,
+				Tag:     "保命",
+				Reason:  reason,
+			})
+		}
+	}
+
+	return out
+}
+
+// buildSituationalItems 无真实出装数据时不凭空推荐任何针对装备，统一返回 nil。
+func buildSituationalItems(championID int64, position string, enemy draftTeamSideSummary) []tacticsItemRecommendation {
+	return buildSituationalItemsFromRealBuild(championID, position, enemy, nil)
 }
 
 // loadEnemyAbilitiesSafe 安全加载敌方英雄 Q/W/E/R 技能冷却并按真实 maxrank 截断冗余级数：
@@ -3131,9 +3825,10 @@ func mapTacticsPlayStyleLabel(raw string) string {
 	}
 }
 
-// buildTacticsCombatTips 基于线权/单杀归属、敌方英雄机制标签与发力期曲线确定性合成 2~3 条纯中文对线博弈短签。
+// buildTacticsCombatTips 基于线权/单杀归属、样本充足度、敌方英雄机制标签与发力期曲线确定性合成纯中文对线博弈短签。
+// R345 P11-1/P11-2：当胜率 <= 0 或对位样本不足 30 场时，绝不输出「对位势均力敌」「占优」「偏弱势」等对线结论；
 // 严禁透传任何上游英文文本或添加统计口径说明。
-func buildTacticsCombatTips(laneAdv, soloAdv string, winRate float64, enemyChampionID int64, gameLengths []tacticsGameLengthPoint) []string {
+func buildTacticsCombatTips(laneAdv, soloAdv string, winRate float64, games int, enemyChampionID int64, gameLengths []tacticsGameLengthPoint) []string {
 	tips := make([]string, 0, 3)
 	addTip := func(tip string) {
 		if tip == "" || len(tips) >= 3 {
@@ -3147,22 +3842,26 @@ func buildTacticsCombatTips(laneAdv, soloAdv string, winRate float64, enemyChamp
 		tips = append(tips, tip)
 	}
 
-	// 1. 线权与单杀态势
-	switch {
-	case laneAdv == "self" && soloAdv == "self":
-		addTip("前期线权占优，主动换血压刀")
-	case laneAdv == "self" && soloAdv == "enemy":
-		addTip("推线换血占优，警惕敌方单杀")
-	case laneAdv == "self":
-		addTip("前期具备线权，推线抢先支援")
-	case laneAdv == "enemy" && soloAdv == "enemy":
-		addTip("对线弱势偏难，稳健补刀防单杀")
-	case laneAdv == "enemy":
-		addTip("前期让线控兵，稳健发育防越塔")
-	case soloAdv == "self":
-		addTip("抓敌方技能空档，积极寻找单杀")
-	case soloAdv == "enemy":
-		addTip("敌方爆发单杀高，留好保命技能")
+	hasReliableMatchup := winRate > 0 && games >= tacticsMinMatchupGames
+
+	// 1. 线权与单杀态势（仅样本充足 >= 30 场且胜率有效时才输出结论）
+	if hasReliableMatchup {
+		switch {
+		case laneAdv == "self" && soloAdv == "self":
+			addTip("前期线权占优，主动换血压刀")
+		case laneAdv == "self" && soloAdv == "enemy":
+			addTip("推线换血占优，警惕敌方单杀")
+		case laneAdv == "self":
+			addTip("前期具备线权，推线抢先支援")
+		case laneAdv == "enemy" && soloAdv == "enemy":
+			addTip("对线弱势偏难，稳健补刀防单杀")
+		case laneAdv == "enemy":
+			addTip("前期让线控兵，稳健发育防越塔")
+		case soloAdv == "self":
+			addTip("抓敌方技能空档，积极寻找单杀")
+		case soloAdv == "enemy":
+			addTip("敌方爆发单杀高，留好保命技能")
+		}
 	}
 
 	// 2. 敌方英雄核心机制应对
@@ -3186,8 +3885,8 @@ func buildTacticsCombatTips(laneAdv, soloAdv string, winRate float64, enemyChamp
 		}
 	}
 
-	// 3. 发力期前后走势
-	if len(gameLengths) >= 2 {
+	// 3. 发力期前后走势（样本充足时采纳）
+	if hasReliableMatchup && len(gameLengths) >= 2 {
 		earlyWR := gameLengths[0].WinRate
 		lateWR := gameLengths[len(gameLengths)-1].WinRate
 		if lateWR-earlyWR >= 2.5 {
@@ -3196,10 +3895,10 @@ func buildTacticsCombatTips(laneAdv, soloAdv string, winRate float64, enemyChamp
 			addTip("前期强势窗口明显，尽早滚雪球扩大优势")
 		}
 	}
-	if len(tips) < 2 {
+	if hasReliableMatchup && len(tips) < 2 {
 		if winRate >= 52.0 {
 			addTip("对位胜率占优，控好兵线扩大领先")
-		} else if winRate > 0 && winRate <= 48.0 {
+		} else if winRate <= 48.0 {
 			addTip("对位偏弱势，多配合打野联动破局")
 		} else {
 			addTip("对位势均力敌，控好兵线抓失误换血")

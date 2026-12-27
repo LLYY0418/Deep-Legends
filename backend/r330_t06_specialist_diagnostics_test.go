@@ -187,18 +187,19 @@ func TestR330SpecialistNoPositionSampleShortCircuitsEveryPlayer(t *testing.T) {
 			mu.Unlock()
 		}
 	}
+	// R345 P6-2a/b：单次只先扫当前选手（不一次扫满全部 3 位），目标分路(mid)无样本时回退同英雄任意位置(top)并标出实际位置。
 	runes, outcome := provider.specialistRunes(context.Background(), 64, "leesin", "李青", "mid")
-	if len(runes) != 0 || outcome != specialistOutcomeNoPositionSample {
-		t.Fatalf("runes=%d outcome=%q", len(runes), outcome)
+	if len(runes) != 1 || outcome != specialistOutcomeSuccess || runes[0].Position != "top" {
+		t.Fatalf("off-role fallback = runes:%d outcome:%q runes:%+v", len(runes), outcome, runes)
 	}
-	// R334 P3：默认只先扫当前选手（1 位），超过探测上限即止损，不再一次扫满全部 3 位选手。
-	if details.Load() > int64(specialistNoSampleProbe) {
-		t.Fatalf("details=%d, want <= %d", details.Load(), specialistNoSampleProbe)
+	// 只扫第 1 位选手的 10 场，绝不一次扫满全部 3 位选手（30 场）。
+	if details.Load() > 10 {
+		t.Fatalf("details=%d, want <= 10 (only first player scanned)", details.Load())
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if done == nil || done["outcome"] != specialistOutcomeNoPositionSample {
-		t.Fatalf("done diagnostic = %#v, want no-position-sample", done)
+	if done == nil || done["outcome"] != specialistOutcomeSuccess {
+		t.Fatalf("done diagnostic = %#v, want success after off-role fallback", done)
 	}
 }
 

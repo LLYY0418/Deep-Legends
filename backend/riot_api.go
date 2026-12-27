@@ -1041,6 +1041,9 @@ type riotParticipant struct {
 	NeutralMinionsKilled           int               `json:"neutralMinionsKilled"`
 	GoldEarned                     int               `json:"goldEarned"`
 	TotalDamageDealtToChampions    int               `json:"totalDamageDealtToChampions"`
+	PhysicalDamageDealtToChampions *lenientInt       `json:"physicalDamageDealtToChampions,omitempty"`
+	MagicDamageDealtToChampions    *lenientInt       `json:"magicDamageDealtToChampions,omitempty"`
+	TrueDamageDealtToChampions     *lenientInt       `json:"trueDamageDealtToChampions,omitempty"`
 	TotalDamageTaken               *lenientInt       `json:"totalDamageTaken"`
 	VisionScore                    int               `json:"visionScore"`
 	WardsPlaced                    int               `json:"wardsPlaced"`

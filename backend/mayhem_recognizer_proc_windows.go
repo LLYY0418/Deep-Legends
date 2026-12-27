@@ -28,6 +28,7 @@ const (
 	mayhemAsyncStatusStarted    = 0
 	mayhemAsyncStatusCompleted  = 1
 	mayhemWinRTOCRTimeout       = 220 * time.Millisecond
+	mayhemWinRTOCRRetryTimeout  = 100 * time.Millisecond
 	mayhemWinRTOCRWarmupTimeout = 2 * time.Second
 	mayhemWinRTOCRCancelWait    = 20 * time.Millisecond
 	mayhemWinRTOCRPollInterval  = 2 * time.Millisecond
@@ -335,11 +336,31 @@ func (o *winrtMayhemTitleOCR) RecognizeTitleBinarized(view MayhemPixelView, rect
 	return o.recognizePreparedBGRA(bgra, w, h)
 }
 
+// RecognizeTitleWithProfile 按指定预处理参数（2x/3x 放大、二值化/对比度拉伸/自适应反色、上下留白）调用 WinRT OCR，
+// 并使用有界重试超时（100ms）防止慢单次调用阻塞主流程。
+func (o *winrtMayhemTitleOCR) RecognizeTitleWithProfile(view MayhemPixelView, rect image.Rectangle, profile MayhemOCRPreprocessProfile) (MayhemOCRResult, error) {
+	if !o.Available() || view.Empty() {
+		return MayhemOCRResult{}, errors.New("winrt ocr unavailable")
+	}
+	bgra, w, h, ok := prepareMayhemOCRTitleWithProfileBGRA(view, rect, profile)
+	if !ok {
+		return MayhemOCRResult{}, errors.New("empty profiled title roi")
+	}
+	return o.recognizePreparedBGRAWithTimeout(bgra, w, h, mayhemWinRTOCRRetryTimeout)
+}
+
 func (o *winrtMayhemTitleOCR) recognizePreparedBGRA(bgra []byte, w, h int) (MayhemOCRResult, error) {
+	return o.recognizePreparedBGRAWithTimeout(bgra, w, h, mayhemWinRTOCRTimeout)
+}
+
+func (o *winrtMayhemTitleOCR) recognizePreparedBGRAWithTimeout(bgra []byte, w, h int, timeout time.Duration) (MayhemOCRResult, error) {
 	if o == nil || o.worker == nil {
 		return MayhemOCRResult{}, errors.New("winrt ocr unavailable")
 	}
-	rawText, err := o.worker.Recognize(context.Background(), bgra, w, h, mayhemWinRTOCRTimeout)
+	if timeout <= 0 {
+		timeout = mayhemWinRTOCRTimeout
+	}
+	rawText, err := o.worker.Recognize(context.Background(), bgra, w, h, timeout)
 	if err != nil {
 		return MayhemOCRResult{}, err
 	}

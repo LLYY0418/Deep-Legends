@@ -8474,19 +8474,6 @@ func (a *app) loadGameplayLive(ctx context.Context, client *LCUClient, current S
 		response.DroppedStaleGameData = sessionErr == nil
 	} else {
 		response.GameID = session.GameData.GameID
-		// P10-1：对局结束短暂经过 Reconnect 阶段时，若同一 gameId 已有完整有效十人名单（含战绩与推荐），直接复用不再重拉。
-		if phase == "Reconnect" && response.GameID > 0 {
-			if reused, ok := a.reusableLiveReconnectSnapshot(client, current.PUUID, response.GameID); ok {
-				reused.Phase = phase
-				a.recordDiagnostic(map[string]any{
-					"event":              "live_reconnect_reused",
-					"game_id":            reused.GameID,
-					"players":            len(reused.Players),
-					"has_recommendation": reused.ClientRecommendation != nil,
-				})
-				return reused
-			}
-		}
 		response.QueueID = session.GameData.Queue.ID
 		response.MapID = session.GameData.Queue.MapID
 		if response.MapID == 0 {
@@ -8505,10 +8492,38 @@ func (a *app) loadGameplayLive(ctx context.Context, client *LCUClient, current S
 		}
 		var stale int
 		rawPlayers, stale, response.DuplicatesDropped = gameflowLiveRoster(session)
+		if is_practice_tool_mode(response.QueueID, response.GameMode) {
+			// 训练模式仅包含 1 名真人（本人）+ 电脑机器人，过滤 LCU gameData 残留的上一局真人，
+			// 避免触发不必要的 SGP SUMMARY/RANKED 请求并防止污染 R339 敌方电脑回填槽位。
+			var practice_stale int
+			rawPlayers, practice_stale = filter_practice_tool_stale_roster(rawPlayers, current)
+			stale += practice_stale
+		}
 		if stale > 0 {
 			a.recordDiagnostic(map[string]any{"event": "stale_team_two_dropped", "count": stale, "queue_id": response.QueueID, "game_id": response.GameID})
 		}
-
+		// R345 P9：同一 gameId 经历 Reconnect -> GameStart -> InProgress 时，若已有完整有效名单（含战绩与推荐）
+		// 且已覆盖当前 session 中的全部有效真人，直接复用快照不再重拉；
+		// InProgress 若仍有 live-client-positions pending，则继续走下方 2999 探测，并由单玩家同局缓存免除重复 SUMMARY/RANKED。
+		if (phase == "Reconnect" || phase == "GameStart" || phase == "InProgress") && response.GameID > 0 {
+			if reused, ok := a.reusableLiveReconnectSnapshot(client, current.PUUID, response.GameID); ok &&
+				(response.QueueID == 0 || reused.QueueID == 0 || response.QueueID == reused.QueueID) &&
+				live_reconnect_snapshot_covers_roster(reused, rawPlayers) &&
+				(phase != "InProgress" || (!gameplayLivePositionsPending(reused) && (liveTenPlayerRosterQueue(reused.QueueID) || isArenaQueue(reused.QueueID, reused.GameMode)))) {
+				reused.Phase = phase
+				if (phase == "InProgress" || phase == "Reconnect") && !isArenaQueue(reused.QueueID, reused.GameMode) && is_live_aram_family(reused.QueueID, reused.GameMode, reused.MapID) {
+					a.startMayhemSampler(client, reused.GameID, phase)
+				}
+				a.recordDiagnostic(map[string]any{
+					"event":              "live_reconnect_reused",
+					"game_id":            reused.GameID,
+					"phase":              phase,
+					"players":            len(reused.Players),
+					"has_recommendation": reused.ClientRecommendation != nil,
+				})
+				return reused
+			}
+		}
 	}
 	response.RawCount = len(rawPlayers)
 	mergeAppended := 0
@@ -8742,6 +8757,7 @@ func (a *app) loadGameplayLive(ctx context.Context, client *LCUClient, current S
 	publishLiveProgress(ctx, progress)
 	playerMS := make([]int64, len(rawPlayers))
 	playersPublishedAt := make([]time.Time, len(rawPlayers))
+	reused_players_flags := make([]bool, len(rawPlayers))
 	for index := range rawPlayers {
 		wait.Add(1)
 		go func(index int) {
@@ -8759,96 +8775,126 @@ func (a *app) loadGameplayLive(ctx context.Context, client *LCUClient, current S
 			}
 			summoner := summonerFromGameplayReference(reference)
 			visibility := raw.player.NameVisibilityType
-			var loaded Summoner
-			var capability EndpointCapability
-			if profileIsCurrent {
-				// Like the self overview, use the authenticated account identity;
-				// a champ-select cell alias must not trigger an unrelated SGP query.
-				loaded, capability = loadGameplaySummonerContext(ctx, client, reference)
-				if gameplaySummonerHasName(current) {
-					loaded = mergeSummonerIdentity(current, loaded)
-					capability.State = capabilityAvailable
-				}
-			} else {
-				loaded, capability = a.loadLiveGameplaySummoner(ctx, client, reference)
-			}
-			if capability.State == capabilityAvailable {
-				// HIDDEN describes the source row, not a successfully resolved profile.
-				if gameplaySummonerHasName(loaded) {
-					if strings.EqualFold(strings.TrimSpace(visibility), "HIDDEN") {
-						// The source may contain a champion alias. Never merge it back
-						// over the queried account's name or attach its tag to that name.
-						summoner.GameName, summoner.TagLine, summoner.DisplayName = "", "", ""
-						reference.GameName, reference.TagLine, reference.DisplayName = "", "", ""
-					}
-					visibility = "UNHIDDEN"
-				}
-				summoner = mergeSummonerIdentity(loaded, summoner)
-				freshReference := gameplayReferenceFromSummoner(summoner)
-				// A queried profile may reveal data for loading history during selection,
-				// but only a public live row or a verified in-game profile clears tags.
-				if phase != "ChampSelect" && gameplaySummonerHasName(loaded) {
-					freshReference.TagVisibilityKnown = true
-					freshReference.TagBlocked = false
-				}
-				reference = mergeGameplayReferences(freshReference, reference)
-			}
-			playerRef := reference.PlayerRef
-			validRef := validPlayerReference(playerRef)
-			isCurrent := gameplayLivePlayerIsCurrent(reference, current.PUUID, raw.player.CellID, localPlayerCellID)
-			if isCurrent && validPlayerReference(current.PUUID) {
-				playerRef = current.PUUID
-				reference.PlayerRef = playerRef
-				validRef = true
-			}
-			isAlly := isCurrent || (arenaMode && (phase == "ChampSelect" || a.isRememberedArenaAlly(raw.player)))
 			var ranks []gameplayRank
 			var matches []gameplayMatch
 			historyResult := livePlayerMatchesResult{}
-			if validRef {
-				// Rank and recent-history reads are independent once the player identity
-				// is resolved. Running them together shortens the live-page critical path.
-				var enrichment sync.WaitGroup
-				enrichment.Add(2)
-				go func() {
-					defer a.recoverPanic("gameplay.loadGameplayLive.2")
-
-					defer enrichment.Done()
-					ranks = append([]gameplayRank(nil), a.livePlayerRankScore(ctx, client, response.GameID, playerRef, isCurrent, reference.ServerID, summoner.Privacy).ranks...)
-					ranksFinishedAt[index] = time.Now()
-				}()
-				go func() {
-					defer a.recoverPanic("gameplay.loadGameplayLive.3")
-
-					defer enrichment.Done()
-					historyResult = a.livePlayerMatchesForGame(ctx, client, reference, playerRef, isCurrent, names, freshness, raw.team, -1)
+			var playerRef string
+			var validRef bool
+			var isCurrent bool
+			var isAlly bool
+			reused_from_same_game := false
+			if phase != "ChampSelect" && response.GameID > 0 && validPlayerReference(reference.PlayerRef) {
+				if cached_entry, ok := a.lookup_live_game_player_reuse(client, current.PUUID, response.GameID, response.QueueID, reference.PlayerRef); ok {
+					// 同一 gameId 已有该玩家已加载的资料、段位与战绩，直接复用避免重连后重复拉取 SUMMARY/RANKED。
+					reused_from_same_game = true
+					reused_players_flags[index] = true
+					summoner = cached_entry.summoner
+					reference = mergeGameplayReferences(cached_entry.reference, reference)
+					visibility = cached_entry.visibility
+					playerRef = reference.PlayerRef
+					validRef = validPlayerReference(playerRef)
+					isCurrent = gameplayLivePlayerIsCurrent(reference, current.PUUID, raw.player.CellID, localPlayerCellID)
+					if isCurrent && validPlayerReference(current.PUUID) {
+						playerRef = current.PUUID
+						reference.PlayerRef = playerRef
+						validRef = true
+					}
+					isAlly = isCurrent || (arenaMode && a.isRememberedArenaAlly(raw.player))
+					ranks = cached_entry.ranks
+					historyResult = cached_entry.history_result
+					matches = cached_entry.matches
 					historyResults[index] = historyResult
-					matches = historyResult.Matches
-					matchesFinishedAt[index] = time.Now()
-					// History can render while ranked information is still loading.
-					progressMu.Lock()
-					early := progress.Players[index]
-					early.ModeStats, early.RecentGames = liveRecentPlayerStats(matches, playerRef, response.QueueID)
-					early.HistoryState = liveHistoryState(validRef, historyResult)
-					if response.QueueID == 420 || response.QueueID == 440 {
-						early.RecentRankedRecord = recentRankedRecord(early.RecentGames)
+				}
+			}
+			if !reused_from_same_game {
+				var loaded Summoner
+				var capability EndpointCapability
+				if profileIsCurrent {
+					// Like the self overview, use the authenticated account identity;
+					// a champ-select cell alias must not trigger an unrelated SGP query.
+					loaded, capability = loadGameplaySummonerContext(ctx, client, reference)
+					if gameplaySummonerHasName(current) {
+						loaded = mergeSummonerIdentity(current, loaded)
+						capability.State = capabilityAvailable
 					}
-					if arenaMode {
-						early.ArenaRecord = liveArenaRecord(matches, playerRef, response.QueueID)
+				} else {
+					loaded, capability = a.loadLiveGameplaySummoner(ctx, client, reference)
+				}
+				if capability.State == capabilityAvailable {
+					// HIDDEN describes the source row, not a successfully resolved profile.
+					if gameplaySummonerHasName(loaded) {
+						if strings.EqualFold(strings.TrimSpace(visibility), "HIDDEN") {
+							// The source may contain a champion alias. Never merge it back
+							// over the queried account's name or attach its tag to that name.
+							summoner.GameName, summoner.TagLine, summoner.DisplayName = "", "", ""
+							reference.GameName, reference.TagLine, reference.DisplayName = "", "", ""
+						}
+						visibility = "UNHIDDEN"
 					}
-					progress.Players[index] = early
-					if liveResultServiceDown(historyResult) {
-						progress.HistoryServiceDown = true
+					summoner = mergeSummonerIdentity(loaded, summoner)
+					freshReference := gameplayReferenceFromSummoner(summoner)
+					// A queried profile may reveal data for loading history during selection,
+					// but only a public live row or a verified in-game profile clears tags.
+					if phase != "ChampSelect" && gameplaySummonerHasName(loaded) {
+						freshReference.TagVisibilityKnown = true
+						freshReference.TagBlocked = false
 					}
-					playersPublishedAt[index] = time.Now()
-					publishLiveProgress(ctx, progress)
-					progressMu.Unlock()
-					if arenaMode {
-						// R263 P2.2：首屏 10 局已推送，再补到 30 局。
-						matches = a.extendLiveArenaHistory(ctx, client, reference, playerRef, names, response.GameID, response.QueueID, historyResult)
-					}
-				}()
-				enrichment.Wait()
+					reference = mergeGameplayReferences(freshReference, reference)
+				}
+				playerRef = reference.PlayerRef
+				validRef = validPlayerReference(playerRef)
+				isCurrent = gameplayLivePlayerIsCurrent(reference, current.PUUID, raw.player.CellID, localPlayerCellID)
+				if isCurrent && validPlayerReference(current.PUUID) {
+					playerRef = current.PUUID
+					reference.PlayerRef = playerRef
+					validRef = true
+				}
+				isAlly = isCurrent || (arenaMode && (phase == "ChampSelect" || a.isRememberedArenaAlly(raw.player)))
+				if validRef {
+					// Rank and recent-history reads are independent once the player identity
+					// is resolved. Running them together shortens the live-page critical path.
+					var enrichment sync.WaitGroup
+					enrichment.Add(2)
+					go func() {
+						defer a.recoverPanic("gameplay.loadGameplayLive.2")
+
+						defer enrichment.Done()
+						ranks = append([]gameplayRank(nil), a.livePlayerRankScore(ctx, client, response.GameID, playerRef, isCurrent, reference.ServerID, summoner.Privacy).ranks...)
+						ranksFinishedAt[index] = time.Now()
+					}()
+					go func() {
+						defer a.recoverPanic("gameplay.loadGameplayLive.3")
+
+						defer enrichment.Done()
+						historyResult = a.livePlayerMatchesForGame(ctx, client, reference, playerRef, isCurrent, names, freshness, raw.team, -1)
+						historyResults[index] = historyResult
+						matches = historyResult.Matches
+						matchesFinishedAt[index] = time.Now()
+						// History can render while ranked information is still loading.
+						progressMu.Lock()
+						early := progress.Players[index]
+						early.ModeStats, early.RecentGames = liveRecentPlayerStats(matches, playerRef, response.QueueID)
+						early.HistoryState = liveHistoryState(validRef, historyResult)
+						if response.QueueID == 420 || response.QueueID == 440 {
+							early.RecentRankedRecord = recentRankedRecord(early.RecentGames)
+						}
+						if arenaMode {
+							early.ArenaRecord = liveArenaRecord(matches, playerRef, response.QueueID)
+						}
+						progress.Players[index] = early
+						if liveResultServiceDown(historyResult) {
+							progress.HistoryServiceDown = true
+						}
+						playersPublishedAt[index] = time.Now()
+						publishLiveProgress(ctx, progress)
+						progressMu.Unlock()
+						if arenaMode {
+							// R263 P2.2：首屏 10 局已推送，再补到 30 局。
+							matches = a.extendLiveArenaHistory(ctx, client, reference, playerRef, names, response.GameID, response.QueueID, historyResult)
+						}
+					}()
+					enrichment.Wait()
+				}
 			}
 			var soloRank, flexRank *gameplayRank
 			for rankIndex := range ranks {
@@ -8878,6 +8924,18 @@ func (a *app) loadGameplayLive(ctx context.Context, client *LCUClient, current S
 				rankedRecord = recentRankedRecord(recentGames)
 			}
 			hidden, identityUnresolved := livePlayerIdentityFlags(visibility, summoner.GameName, summoner.DisplayName)
+			if !reused_from_same_game && ctx.Err() == nil && phase != "ChampSelect" && response.GameID > 0 && validRef && !hidden && !identityUnresolved && (historyResult.State == "ok" || historyResult.State == "empty") {
+				// 单人成功加载后写入同局复用缓存，即使整局名单尚不完整（如缺 1 人或 1 人失败），
+				// 后续重连或补位也只拉缺失者，不对已成功加载的玩家重发 SUMMARY/RANKED。
+				a.remember_live_game_player_reuse(client, current.PUUID, response.GameID, response.QueueID, playerRef, live_game_player_cache_entry{
+					summoner:       summoner,
+					reference:      reference,
+					visibility:     visibility,
+					ranks:          ranks,
+					history_result: historyResult,
+					matches:        matches,
+				})
+			}
 			response.Players[index] = gameplayLivePlayer{CellID: raw.player.CellID, gameplayPlayer: gameplayPlayer{PlayerRef: playerRef, DisplayName: gameplayDisplayName(summoner), GameName: summoner.GameName, TagLine: summoner.TagLine, ProfileIconID: summoner.ProfileIconID, SummonerLevel: summoner.SummonerLevel, Hidden: hidden, PrivateHistory: strings.EqualFold(strings.TrimSpace(summoner.Privacy), "PRIVATE"), Autofill: raw.player.IsAutofilled, IsCurrent: isCurrent, reference: reference}, IdentityUnresolved: identityUnresolved, TeamID: raw.team, IsAlly: isAlly, Bravery: arenaMode && phase == "ChampSelect" && (isCurrent || isAlly) && (raw.player.ChampionID == -3 || raw.player.ChampionPickIntent == -3 || raw.player.Bravery), ChampionID: raw.player.ChampionID, ChampionPickIntent: positiveChampionPickIntent(raw.player.ChampionPickIntent), ChampionPickPending: raw.player.ChampionPickPending || raw.player.ChampionPickIntent < 0, ChampionLocked: locked, ChampionName: championName(names, displayChampionID), Position: normalizeGameflowPosition(raw.player.SelectedPosition, raw.player.SelectedRole), Spell1ID: raw.player.Spell1ID, Spell2ID: raw.player.Spell2ID, Rank: rank, ModeStats: modeStats, HistoryState: liveHistoryState(validRef, historyResult), RecentGames: recentGames, RecentRankedRecord: rankedRecord, RecentPositions: liveRecentPositions(matches, playerRef, response.QueueID)}
 			response.Players[index].SoloRank, response.Players[index].FlexRank = soloRank, flexRank
 			if arenaMode {
@@ -9083,21 +9141,34 @@ func (a *app) loadGameplayLive(ctx context.Context, client *LCUClient, current S
 		var recommendation *gameplayRecommendation
 		var abilities []gameplayChampionAbility
 		var recommendationErr, abilitiesErr error
-		var recommendationWait sync.WaitGroup
-		recommendationWait.Add(2)
-		go func() {
-			defer a.recoverPanic("gameplay.loadGameplayLive.5")
+		reused_rec := false
+		if phase != "ChampSelect" && response.GameID > 0 {
+			if cached_rec, ok := a.lookup_live_game_recommendation_reuse(client, current.PUUID, response.GameID, recommendationChampionID, recommendationPosition, response.MapID); ok {
+				recommendation = cached_rec.recommendation
+				abilities = cached_rec.abilities
+				reused_rec = true
+			}
+		}
+		if !reused_rec {
+			var recommendationWait sync.WaitGroup
+			recommendationWait.Add(2)
+			go func() {
+				defer a.recoverPanic("gameplay.loadGameplayLive.5")
 
-			defer recommendationWait.Done()
-			recommendation, recommendationErr = loadClientRecommendation(client, recommendationChampionID, recommendationPosition, response.MapID)
-		}()
-		go func() {
-			defer a.recoverPanic("gameplay.loadGameplayLive.6")
+				defer recommendationWait.Done()
+				recommendation, recommendationErr = loadClientRecommendation(client, recommendationChampionID, recommendationPosition, response.MapID)
+			}()
+			go func() {
+				defer a.recoverPanic("gameplay.loadGameplayLive.6")
 
-			defer recommendationWait.Done()
-			abilities, abilitiesErr = a.loadChampionAbilitiesWithFallback(ctx, client, recommendationChampionID)
-		}()
-		recommendationWait.Wait()
+				defer recommendationWait.Done()
+				abilities, abilitiesErr = a.loadChampionAbilitiesWithFallback(ctx, client, recommendationChampionID)
+			}()
+			recommendationWait.Wait()
+			if ctx.Err() == nil && phase != "ChampSelect" && response.GameID > 0 && recommendationErr == nil && abilitiesErr == nil {
+				a.remember_live_game_recommendation_reuse(client, current.PUUID, response.GameID, recommendationChampionID, recommendationPosition, response.MapID, recommendation, abilities)
+			}
+		}
 		if recommendationErr == nil {
 			response.ClientRecommendation = recommendation
 			// 无分路或 other 位置返回 nil, nil 时没有客户端推荐符文，不得误报为可用（Count: 1）。
@@ -9136,9 +9207,16 @@ func (a *app) loadGameplayLive(ctx context.Context, client *LCUClient, current S
 			}
 		}
 	}
+	reused_players_total := 0
+	for _, flag := range reused_players_flags {
+		if flag {
+			reused_players_total++
+		}
+	}
 	a.recordDiagnostic(map[string]any{
 		"sgp_ms": sgpMS, "lcu_ms": lcuMS, "slowest_player_ms": slowestPlayerMS, "first_player_ms": firstPlayerMS, "lcu_players": lcuPlayers,
-		"event": "live_load_cost", "players": len(response.Players), "concurrency": concurrency,
+		"reused_players": reused_players_total,
+		"event":          "live_load_cost", "players": len(response.Players), "concurrency": concurrency,
 		"ranks_ms": ranksMS, "matches_ms": matchesMS, "total_ms": time.Since(liveLoadStarted).Milliseconds(),
 	})
 	a.recordLiveSelfHeroGap(response, sessionRaw, nil)
@@ -9267,6 +9345,293 @@ func (a *app) clearLiveReconnectSnapshot() {
 	liveReconnectSnapshots.mu.Lock()
 	delete(liveReconnectSnapshots.entries, a)
 	liveReconnectSnapshots.mu.Unlock()
+	live_game_reuse_store.mu.Lock()
+	delete(live_game_reuse_store.entries, a)
+	live_game_reuse_store.mu.Unlock()
+	a.liveSnapshots.mu.Lock()
+	a.liveSnapshots.response = gameplayLiveResponse{}
+	a.liveSnapshots.mu.Unlock()
+}
+
+// --- R345 P9：同 gameId 断线重连单玩家/推荐复用缓存与训练模式残留过滤 ---
+
+type live_game_player_cache_entry struct {
+	summoner       Summoner
+	reference      gameplayReference
+	visibility     string
+	ranks          []gameplayRank
+	history_result livePlayerMatchesResult
+	matches        []gameplayMatch
+}
+
+type live_game_recommendation_cache_entry struct {
+	recommendation *gameplayRecommendation
+	abilities      []gameplayChampionAbility
+}
+
+type live_game_reuse_entry struct {
+	client          *LCUClient
+	identity        string
+	game_id         int64
+	queue_id        int64
+	players         map[string]live_game_player_cache_entry
+	recommendations map[string]live_game_recommendation_cache_entry
+	updated_at      time.Time
+}
+
+var live_game_reuse_store struct {
+	mu      sync.Mutex
+	entries map[*app]*live_game_reuse_entry
+}
+
+func clone_live_game_player_cache_entry(src live_game_player_cache_entry) live_game_player_cache_entry {
+	out := src
+	if src.ranks != nil {
+		out.ranks = append([]gameplayRank(nil), src.ranks...)
+	}
+	if src.matches != nil {
+		out.matches = cloneGameplayMatches(src.matches)
+	}
+	if src.history_result.Matches != nil {
+		out.history_result.Matches = cloneGameplayMatches(src.history_result.Matches)
+	}
+	return out
+}
+
+func (a *app) lookup_live_game_player_reuse(client *LCUClient, identity string, game_id, queue_id int64, player_ref string) (live_game_player_cache_entry, bool) {
+	if a == nil || client == nil || game_id <= 0 {
+		return live_game_player_cache_entry{}, false
+	}
+	key := strings.ToLower(strings.TrimSpace(player_ref))
+	if key == "" {
+		return live_game_player_cache_entry{}, false
+	}
+	live_game_reuse_store.mu.Lock()
+	defer live_game_reuse_store.mu.Unlock()
+	entry, ok := live_game_reuse_store.entries[a]
+	if !ok || entry.client != client || entry.identity != identity || entry.game_id != game_id || (queue_id > 0 && entry.queue_id > 0 && entry.queue_id != queue_id) {
+		return live_game_player_cache_entry{}, false
+	}
+	cached, exists := entry.players[key]
+	if !exists {
+		return live_game_player_cache_entry{}, false
+	}
+	return clone_live_game_player_cache_entry(cached), true
+}
+
+func (a *app) ensure_live_game_reuse_entry_locked(client *LCUClient, identity string, game_id, queue_id int64) *live_game_reuse_entry {
+	if live_game_reuse_store.entries == nil {
+		live_game_reuse_store.entries = make(map[*app]*live_game_reuse_entry)
+	}
+	entry, exists := live_game_reuse_store.entries[a]
+	if !exists && len(live_game_reuse_store.entries) >= 32 {
+		// 有界上限防止反复构造 app 实例导致内存增长。
+		var oldest_key *app
+		var oldest_at time.Time
+		for candidate, candidate_entry := range live_game_reuse_store.entries {
+			if oldest_key == nil || candidate_entry.updated_at.Before(oldest_at) {
+				oldest_key = candidate
+				oldest_at = candidate_entry.updated_at
+			}
+		}
+		if oldest_key != nil {
+			delete(live_game_reuse_store.entries, oldest_key)
+		}
+	}
+	if entry == nil || entry.client != client || entry.identity != identity || entry.game_id != game_id || (queue_id > 0 && entry.queue_id > 0 && entry.queue_id != queue_id) {
+		entry = &live_game_reuse_entry{
+			client:          client,
+			identity:        identity,
+			game_id:         game_id,
+			queue_id:        queue_id,
+			players:         make(map[string]live_game_player_cache_entry, 10),
+			recommendations: make(map[string]live_game_recommendation_cache_entry, 2),
+		}
+		live_game_reuse_store.entries[a] = entry
+	}
+	if entry.queue_id == 0 && queue_id > 0 {
+		entry.queue_id = queue_id
+	}
+	entry.updated_at = time.Now()
+	return entry
+}
+
+func (a *app) remember_live_game_player_reuse(client *LCUClient, identity string, game_id, queue_id int64, player_ref string, item live_game_player_cache_entry) {
+	if a == nil || client == nil || game_id <= 0 {
+		return
+	}
+	key := strings.ToLower(strings.TrimSpace(player_ref))
+	if key == "" {
+		return
+	}
+	cloned := clone_live_game_player_cache_entry(item)
+	live_game_reuse_store.mu.Lock()
+	defer live_game_reuse_store.mu.Unlock()
+	entry := a.ensure_live_game_reuse_entry_locked(client, identity, game_id, queue_id)
+	entry.players[key] = cloned
+}
+
+func live_game_recommendation_cache_key(champion_id int64, position string, map_id int64) string {
+	return fmt.Sprintf("%d:%s:%d", champion_id, strings.ToLower(strings.TrimSpace(position)), map_id)
+}
+
+func (a *app) lookup_live_game_recommendation_reuse(client *LCUClient, identity string, game_id, champion_id int64, position string, map_id int64) (live_game_recommendation_cache_entry, bool) {
+	if a == nil || client == nil || game_id <= 0 || champion_id <= 0 {
+		return live_game_recommendation_cache_entry{}, false
+	}
+	key := live_game_recommendation_cache_key(champion_id, position, map_id)
+	live_game_reuse_store.mu.Lock()
+	defer live_game_reuse_store.mu.Unlock()
+	entry, ok := live_game_reuse_store.entries[a]
+	if !ok || entry.client != client || entry.identity != identity || entry.game_id != game_id {
+		return live_game_recommendation_cache_entry{}, false
+	}
+	cached, exists := entry.recommendations[key]
+	if !exists {
+		return live_game_recommendation_cache_entry{}, false
+	}
+	return live_game_recommendation_cache_entry{
+		recommendation: cached.recommendation,
+		abilities:      append([]gameplayChampionAbility(nil), cached.abilities...),
+	}, true
+}
+
+func (a *app) remember_live_game_recommendation_reuse(client *LCUClient, identity string, game_id, champion_id int64, position string, map_id int64, recommendation *gameplayRecommendation, abilities []gameplayChampionAbility) {
+	if a == nil || client == nil || game_id <= 0 || champion_id <= 0 {
+		return
+	}
+	key := live_game_recommendation_cache_key(champion_id, position, map_id)
+	copied_abilities := append([]gameplayChampionAbility(nil), abilities...)
+	live_game_reuse_store.mu.Lock()
+	defer live_game_reuse_store.mu.Unlock()
+	entry := a.ensure_live_game_reuse_entry_locked(client, identity, game_id, 0)
+	entry.recommendations[key] = live_game_recommendation_cache_entry{
+		recommendation: recommendation,
+		abilities:      copied_abilities,
+	}
+}
+
+// is_live_aram_family 判断该局是否属于大乱斗/海斗系模式（用于重连快路径维持海斗采样器）。
+func is_live_aram_family(queue_id int64, game_mode string, map_id int64) bool {
+	if isARAMFamilyGameMode(game_mode) {
+		return true
+	}
+	switch queueModeGroupFor(queue_id, game_mode, map_id) {
+	case "aram", "hextech-aram", "hextech-classic":
+		return true
+	default:
+		return false
+	}
+}
+
+// live_reconnect_snapshot_covers_roster 核验缓存快照是否已包含当前 session 中的全部有效真人（且战绩与身份均已就绪）；
+// 若 session 出现快照尚未涵盖或先前失败的新玩家，则返回 false 以退回单人增量补拉。
+func live_reconnect_snapshot_covers_roster(snapshot gameplayLiveResponse, raw_players []liveRosterEntry) bool {
+	if len(raw_players) == 0 {
+		return true
+	}
+	loaded_refs := make(map[string]struct{}, len(snapshot.Players))
+	for _, player := range snapshot.Players {
+		if player.Hidden || player.IdentityUnresolved {
+			continue
+		}
+		if player.HistoryState == "pending" || player.HistoryState == "failed" {
+			continue
+		}
+		if ref := strings.ToLower(strings.TrimSpace(player.reference.PlayerRef)); validPlayerReference(ref) {
+			loaded_refs[ref] = struct{}{}
+		}
+	}
+	for _, entry := range raw_players {
+		ref := strings.ToLower(strings.TrimSpace(visibleLivePlayerReference(entry.player)))
+		if !validPlayerReference(ref) || ref == emptyLCUPlayerPUUID {
+			continue
+		}
+		if _, ok := loaded_refs[ref]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// practice_tool_entry_is_current 判断训练模式 gameflow 名单中的条目是否对应当前登录玩家本人。
+func practice_tool_entry_is_current(player lcuLivePlayer, current Summoner) bool {
+	if validPlayerReference(current.PUUID) {
+		ref := gameplayReference{
+			ClientIdentity:     true,
+			PlayerRef:          visibleLivePlayerReference(player),
+			AlternatePlayerRef: player.ObfuscatedPUUID,
+		}
+		if gameplayReferenceContains(ref, current.PUUID) {
+			return true
+		}
+	}
+	if current.SummonerID > 0 && (player.SummonerID == current.SummonerID || player.ObfuscatedSummonerID == current.SummonerID) {
+		return true
+	}
+	if !validPlayerReference(current.PUUID) && current.SummonerID <= 0 {
+		current_keys := make(map[string]struct{})
+		for _, value := range []string{current.DisplayName, current.GameName} {
+			for _, key := range normalizeLiveClientPlayerName(value) {
+				current_keys[key] = struct{}{}
+			}
+		}
+		if strings.TrimSpace(current.GameName) != "" && strings.TrimSpace(current.TagLine) != "" {
+			for _, key := range normalizeLiveClientPlayerName(strings.TrimSpace(current.GameName) + "#" + strings.TrimSpace(current.TagLine)) {
+				current_keys[key] = struct{}{}
+			}
+		}
+		if len(current_keys) > 0 {
+			for _, value := range []string{player.SummonerName, player.GameName} {
+				for _, key := range normalizeLiveClientPlayerName(value) {
+					if _, ok := current_keys[key]; ok {
+						return true
+					}
+				}
+			}
+			if strings.TrimSpace(player.GameName) != "" && strings.TrimSpace(player.TagLine) != "" {
+				for _, key := range normalizeLiveClientPlayerName(strings.TrimSpace(player.GameName) + "#" + strings.TrimSpace(player.TagLine)) {
+					if _, ok := current_keys[key]; ok {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+// filter_practice_tool_stale_roster 过滤训练模式（PRACTICETOOL / 3140）中 LCU gameflow/v1/session
+// 残留的上一局真人条目（常见为 teamTwo 残留 5 名真人，或 teamOne 残留非本人真人）。
+// 训练模式仅保留玩家本人，敌我电脑由 R339 通道通过选人快照和 2999 实时接口准确补全。
+func filter_practice_tool_stale_roster(raw_players []liveRosterEntry, current Summoner) ([]liveRosterEntry, int) {
+	if len(raw_players) == 0 {
+		return raw_players, 0
+	}
+	has_current_identity := validPlayerReference(current.PUUID) || current.SummonerID > 0 ||
+		strings.TrimSpace(current.GameName) != "" || strings.TrimSpace(current.DisplayName) != ""
+	if !has_current_identity {
+		kept := make([]liveRosterEntry, 0, len(raw_players))
+		dropped := 0
+		for _, entry := range raw_players {
+			if entry.team == 200 {
+				dropped++
+				continue
+			}
+			kept = append(kept, entry)
+		}
+		return kept, dropped
+	}
+	kept := make([]liveRosterEntry, 0, 1)
+	dropped := 0
+	for _, entry := range raw_players {
+		if practice_tool_entry_is_current(entry.player, current) {
+			kept = append(kept, entry)
+		} else {
+			dropped++
+		}
+	}
+	return kept, dropped
 }
 
 func (a *app) reusableLiveReconnectSnapshot(client *LCUClient, identity string, gameID int64) (gameplayLiveResponse, bool) {

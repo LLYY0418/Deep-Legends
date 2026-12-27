@@ -75,10 +75,14 @@ func specialistMatchBodyAtPosition(matchID, puuid string, championID int64, rune
 		styles[1]["selections"] = secondarySelections[:1]
 		statPerks = map[string]any{}
 	}
+	duration := int64(1800)
+	if earlySurrender {
+		duration = 185
+	}
 	payload, _ := json.Marshal(map[string]any{
 		"metadata": map[string]any{"matchId": matchID},
 		"info": map[string]any{
-			"gameId": 123, "gameCreation": int64(1_720_000_000_000), "gameDuration": 185, "queueId": 420, "gameMode": "CLASSIC", "gameType": "MATCHED_GAME",
+			"gameId": 123, "gameCreation": int64(1_720_000_000_000), "gameDuration": duration, "queueId": 420, "gameMode": "CLASSIC", "gameType": "MATCHED_GAME",
 			"participants": []map[string]any{
 				{
 					"puuid": puuid, "teamId": 100, "championId": championID, "win": win, "teamPosition": position,
@@ -592,9 +596,9 @@ func TestSpecialistRunesDoesNotUseAnotherChampion(t *testing.T) {
 	if runes, outcome := provider.specialistRunes(context.Background(), 64, "leesin", "李青", "mid"); len(runes) != 0 || outcome != specialistOutcomeNoPositionSample {
 		t.Fatalf("another champion's runes were returned: %#v", runes)
 	}
-	// No game on the requested champion inside the probe windows stops the scan early.
-	if details.Load() != specialistNoSampleProbe {
-		t.Fatalf("match detail requests = %d, want %d", details.Load(), specialistNoSampleProbe)
+	// R345 P6-2a：取消连续 6 场提前放弃，扫完已返回的全部 10 场仍无目标英雄时返回无样本。
+	if details.Load() != int64(len(matchIDs)) {
+		t.Fatalf("match detail requests = %d, want %d", details.Load(), len(matchIDs))
 	}
 }
 
@@ -613,8 +617,8 @@ func TestSpecialistRunesStopsAtTenWithoutWrongPositionFallback(t *testing.T) {
 		case strings.Contains(request.URL.Path, "/accounts/by-riot-id/"):
 			return specialistTestResponse(request, http.StatusOK, `{"puuid":"expert-puuid"}`)
 		case strings.HasSuffix(request.URL.Path, "/ids"):
-			if request.URL.Query().Get("count") != "30" {
-				t.Fatalf("match ID count = %q, want 30", request.URL.Query().Get("count"))
+			if request.URL.Query().Get("count") != "50" {
+				t.Fatalf("match ID count = %q, want 50", request.URL.Query().Get("count"))
 			}
 			body, _ := json.Marshal(matchIDs)
 			return specialistTestResponse(request, http.StatusOK, string(body))
@@ -626,9 +630,10 @@ func TestSpecialistRunesStopsAtTenWithoutWrongPositionFallback(t *testing.T) {
 			return specialistTestResponse(request, http.StatusNotFound, `{}`)
 		}
 	}))
+	// R345 P6-2a/b：单次拉取 50 个对局 ID，若目标位置(top)全无样本则回退到同英雄任意位置(mid)并标出实际位置。
 	runes, outcome := provider.specialistRunes(context.Background(), 64, "leesin", "李青", "top")
-	if len(runes) != 0 || outcome != specialistOutcomeNoPositionSample || details.Load() != specialistNoSampleProbe {
-		t.Fatalf("bounded no-position sample = runes:%#v outcome:%q details:%d", runes, outcome, details.Load())
+	if len(runes) != 1 || outcome != specialistOutcomeSuccess || runes[0].Position != "mid" {
+		t.Fatalf("off-role fallback = runes:%#v outcome:%q details:%d", runes, outcome, details.Load())
 	}
 }
 
