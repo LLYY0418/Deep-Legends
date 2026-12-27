@@ -16,11 +16,12 @@ const (
 )
 
 // specialistMatchIndexEntry 记录某场对局中指定选手的英雄、分路与对位英雄，
-// 用于下次扫描同一选手时跳过非目标英雄/分路的对局详情请求，并支持本地反查同对位对局。
+// 用于下次扫描同一选手时跳过非目标英雄/分路及重开/极短局的对局详情请求，并支持本地反查同对位对局。
 type specialistMatchIndexEntry struct {
 	ChampionID         int64  `json:"championId"`
 	Position           string `json:"position"`
 	OpponentChampionID int64  `json:"opponentChampionId,omitempty"`
+	Excluded           bool   `json:"excluded,omitempty"` // 重开、提前投降或时长过短的对局，跳过推荐
 }
 
 func specialistMatchIndexKey(matchID, puuid string) string {
@@ -86,6 +87,11 @@ func (p *riotProvider) storeSpecialistMatchIndex(matchID, puuid string, champion
 // storeSpecialistMatchIndexWithOpponent 将 (matchID, puuid) 的英雄、分路与对位英雄 ID 写入本地小索引；
 // 当本次未提供有效 opponentChampionID 时，若已有同英雄同分路的正值对位记录则予以保留，避免覆盖补写结果。
 func (p *riotProvider) storeSpecialistMatchIndexWithOpponent(matchID, puuid string, championID int64, position string, opponentChampionID int64) {
+	p.storeSpecialistMatchIndexEntry(matchID, puuid, championID, position, opponentChampionID, false)
+}
+
+// storeSpecialistMatchIndexEntry 将对局的英雄、分路、对位英雄及重开/极短排除标记写入本地小索引。
+func (p *riotProvider) storeSpecialistMatchIndexEntry(matchID, puuid string, championID int64, position string, opponentChampionID int64, excluded bool) {
 	matchID = strings.TrimSpace(matchID)
 	puuid = strings.TrimSpace(puuid)
 	if matchID == "" || puuid == "" || championID <= 0 {
@@ -99,19 +105,19 @@ func (p *riotProvider) storeSpecialistMatchIndexWithOpponent(matchID, puuid stri
 	if opponentChampionID < 0 {
 		opponentChampionID = 0
 	}
-	if opponentChampionID == 0 {
-		// 兼容旧调用方只传英雄与分路的场景：若本地已有该局同英雄同分路的对位英雄，不回退为 0。
-		if existing, ok := p.lookupSpecialistMatchIndex(matchID, puuid); ok &&
-			existing.ChampionID == championID &&
-			existing.Position == canonicalPos &&
-			existing.OpponentChampionID > 0 {
+	if existing, ok := p.lookupSpecialistMatchIndex(matchID, puuid); ok {
+		if opponentChampionID == 0 && existing.ChampionID == championID && existing.Position == canonicalPos && existing.OpponentChampionID > 0 {
 			opponentChampionID = existing.OpponentChampionID
+		}
+		if existing.Excluded {
+			excluded = true
 		}
 	}
 	data, err := json.Marshal(specialistMatchIndexEntry{
 		ChampionID:         championID,
 		Position:           canonicalPos,
 		OpponentChampionID: opponentChampionID,
+		Excluded:           excluded,
 	})
 	if err != nil {
 		return
@@ -156,7 +162,7 @@ func (p *riotProvider) findSpecialistIndexedSameMatchupMatches(matchIDs []string
 		}
 		seen[mid] = struct{}{}
 		entry, ok := p.lookupSpecialistMatchIndex(mid, puuid)
-		if !ok {
+		if !ok || entry.Excluded {
 			continue
 		}
 		if entry.ChampionID != championID || entry.OpponentChampionID != enemyChampionID {

@@ -445,8 +445,9 @@ func TestR336SpecialistParallelBatchOrderAndStopBoundaries(t *testing.T) {
 		if len(res.Runes) != 0 || res.Outcome != specialistOutcomeNoPositionSample {
 			t.Fatalf("expected empty no-position-sample, got runes=%d outcome=%q", len(res.Runes), res.Outcome)
 		}
-		if detailCalls.Load() != specialistNoSampleProbe {
-			t.Fatalf("expected exactly %d detail requests at no-sample boundary, got %d", specialistNoSampleProbe, detailCalls.Load())
+		// R345 P6-2a：取消 6 场无样本提前止损，扫完已返回的全部 10 场均无样本后返回 empty。
+		if detailCalls.Load() != int32(len(ids)) {
+			t.Fatalf("expected %d detail requests scanning all returned IDs, got %d", len(ids), detailCalls.Load())
 		}
 	})
 

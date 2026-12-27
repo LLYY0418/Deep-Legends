@@ -989,11 +989,12 @@ LolListChampionLeaderboard("KR","112",[Leaderboard(1,Summoner(1001,"sid-mcp-p0",
 		}
 
 		type apiResp struct {
-			Players  []specialistPlayerView       `json:"players"`
-			Runes    []gameplayRecommendationRune `json:"runes"`
-			Pending  bool                         `json:"pending"`
-			Revision int64                        `json:"revision"`
-			Reason   string                       `json:"reason"`
+			Players            []specialistPlayerView       `json:"players"`
+			Runes              []gameplayRecommendationRune `json:"runes"`
+			Pending            bool                         `json:"pending"`
+			SameMatchupPending bool                         `json:"sameMatchupPending"`
+			Revision           int64                        `json:"revision"`
+			Reason             string                       `json:"reason"`
 		}
 		doReq := func(query string) apiResp {
 			rec := httptest.NewRecorder()
@@ -1008,16 +1009,16 @@ LolListChampionLeaderboard("KR","112",[Leaderboard(1,Summoner(1001,"sid-mcp-p0",
 			return out
 		}
 
-		// 1. P0 常规 3 局先完成，但 summonerServer 门控阻塞使同对位深扫仍在运行 → 必须返回 Pending=true 且常规 3 局已就绪！
+		// 1. P0 常规 3 局先完成，但 summonerServer 门控阻塞使同对位深扫仍在运行 → R345 P6-1 拆分状态：Pending=false 且 SameMatchupPending=true！
 		rInit := doReq("championId=112&position=mid&progressive=1&complete=1&player=0&locked=1&enemy=238")
 		select {
 		case <-summonerEntered:
 		case <-time.After(3 * time.Second):
 			t.Fatal("same-matchup summoner-games request did not start")
 		}
-		if len(rInit.Runes) < 3 || !rInit.Pending || rInit.Reason != "" {
-			t.Fatalf("expected >=3 regular rows with Pending=true while same-matchup runs, got runes=%d pending=%v reason=%q",
-				len(rInit.Runes), rInit.Pending, rInit.Reason)
+		if len(rInit.Runes) < 3 || rInit.Pending || !rInit.SameMatchupPending || rInit.Reason != "" {
+			t.Fatalf("expected >=3 regular rows with Pending=false and SameMatchupPending=true while same-matchup runs, got runes=%d pending=%v sameMatchupPending=%v reason=%q",
+				len(rInit.Runes), rInit.Pending, rInit.SameMatchupPending, rInit.Reason)
 		}
 
 		// 2. 启动 since 长轮询等待同对位深扫产出与收口，再放行 summonerServer 门控。
@@ -1032,7 +1033,7 @@ LolListChampionLeaderboard("KR","112",[Leaderboard(1,Summoner(1001,"sid-mcp-p0",
 				if resp.Revision > curSince {
 					curSince = resp.Revision
 				}
-				if resp.Pending {
+				if resp.Pending || resp.SameMatchupPending {
 					wokeWhilePending.Store(true)
 					continue
 				}
@@ -1046,11 +1047,11 @@ LolListChampionLeaderboard("KR","112",[Leaderboard(1,Summoner(1001,"sid-mcp-p0",
 		select {
 		case finalResp = <-pollResultCh:
 		case <-time.After(5 * time.Second):
-			t.Fatal("same-matchup long-poll did not converge to pending=false")
+			t.Fatal("same-matchup long-poll did not converge to pending=false & sameMatchupPending=false")
 		}
 
-		if finalResp.Pending {
-			t.Fatalf("expected final Pending=false after same-matchup scan done, got %+v", finalResp)
+		if finalResp.Pending || finalResp.SameMatchupPending {
+			t.Fatalf("expected final Pending=false and SameMatchupPending=false after same-matchup scan done, got %+v", finalResp)
 		}
 		if credLeaked.Load() {
 			t.Fatal("MCP or summoner-games request leaked Cookie or Riot token")

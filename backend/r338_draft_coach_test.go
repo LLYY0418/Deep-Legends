@@ -526,8 +526,14 @@ func TestR338TacticsEndpointFullAndSituational(t *testing.T) {
 					"pick_rate": 0.36
 				}],
 				"starter_items": [{"ids": [1055, 2003], "play": 900, "win": 486, "pick_rate": 0.91}],
-				"boots": [{"ids": [3006], "play": 810, "win": 437, "pick_rate": 0.85}],
-				"core_items": [{"ids": [3087, 3124, 3115], "play": 420, "win": 240, "pick_rate": 0.45}],
+				"boots": [
+					{"ids": [3006], "play": 810, "win": 437, "pick_rate": 0.85},
+					{"ids": [3047], "play": 120, "win": 66, "pick_rate": 0.12}
+				],
+				"core_items": [
+					{"ids": [3087, 3124, 3115], "play": 420, "win": 240, "pick_rate": 0.45},
+					{"ids": [3036, 3033, 3026], "play": 180, "win": 102, "pick_rate": 0.19}
+				],
 				"summoner_spells": [{"ids": [4, 21], "play": 700, "win": 380, "pick_rate": 0.78}]
 			}
 		}`
@@ -655,39 +661,51 @@ func TestR338TacticsEndpointFullAndSituational(t *testing.T) {
 	if len(resp.Matchup.RunePage.DiffPerkIDs) != 3 {
 		t.Errorf("diffPerkIds = %v, want [8473 8451 5011]", resp.Matchup.RunePage.DiffPerkIDs)
 	}
-	// 重物伤敌方 → 铁板靴 3047 置顶并标 对抗重物伤
+	// 真实出装里存在达标铁板靴 3047 且敌方重物伤 → 铁板靴 3047 置顶并标 对抗重物伤
 	if len(resp.Matchup.Boots) == 0 || resp.Matchup.Boots[0].ItemIDs[0] != itemPlatedSteelcaps || resp.Matchup.Boots[0].Tag != "对抗重物伤" {
 		t.Errorf("expected Plated Steelcaps(3047) promoted in boots, got %+v", resp.Matchup.Boots)
 	}
-	// 针对散件应包含：AD 重伤 3123、AD 打肉 3036/3153、ADC 保命 3026
+	// R345 P11-4：针对装备只从该英雄真实出装中筛选（卡莎真实出装含 3033/3036/3026，不含 3153）
 	sitIDs := flattenSituationalItemIDs(resp.Matchup.SituationalItems)
-	for _, wantID := range []int64{itemExecutionersCalling, itemLordDominiksRegards, itemBladeOfRuinedKing, itemGuardianAngel} {
+	for _, wantID := range []int64{itemMortalReminder, itemLordDominiksRegards, itemGuardianAngel} {
 		if !sitIDs[wantID] {
-			t.Errorf("AD Kai'Sa missing situational item %d in %+v", wantID, resp.Matchup.SituationalItems)
+			t.Errorf("AD Kai'Sa missing real-build situational item %d in %+v", wantID, resp.Matchup.SituationalItems)
 		}
 	}
+	if sitIDs[itemBladeOfRuinedKing] {
+		t.Errorf("AD Kai'Sa must not recommend unbuilt BORK(3153): %+v", resp.Matchup.SituationalItems)
+	}
 
-	// 验证 AP (阿狸103) 与 坦克 (奥恩516) 各自匹配正确的重伤散件 3916 / 3076 与 AP 穿透/保命 6653/3135/3157。
-	apSit := flattenSituationalItemIDs(buildSituationalItems(103, "mid", resp.TeamAnalysis.Enemy))
-	for _, wantID := range []int64{itemOblivionOrb, itemLiandrysTorment, itemVoidStaff, itemZhonyasHourglass} {
+	// 验证 AP (阿狸103)、坦克 (奥恩516) 与战士 (剑魔266) 从各自真实出装中筛选出正确的针对装备。
+	apSit := flattenSituationalItemIDs(buildSituationalItemsFromRealBuild(103, "mid", resp.TeamAnalysis.Enemy, map[int64]bool{
+		itemMorellonomicon: true, itemLiandrysTorment: true, itemVoidStaff: true, itemZhonyasHourglass: true,
+	}))
+	for _, wantID := range []int64{itemMorellonomicon, itemLiandrysTorment, itemVoidStaff, itemZhonyasHourglass} {
 		if !apSit[wantID] {
 			t.Errorf("AP Ahri missing situational item %d", wantID)
 		}
 	}
-	tankSit := flattenSituationalItemIDs(buildSituationalItems(516, "top", resp.TeamAnalysis.Enemy))
-	if !tankSit[itemBrambleVest] {
-		t.Errorf("Tank Ornn missing Bramble Vest(3076)")
+	tankSit := flattenSituationalItemIDs(buildSituationalItemsFromRealBuild(516, "top", resp.TeamAnalysis.Enemy, map[int64]bool{
+		itemThornmail: true,
+	}))
+	if !tankSit[itemThornmail] {
+		t.Errorf("Tank Ornn missing Thornmail(3075)")
 	}
-	fighterSit := flattenSituationalItemIDs(buildSituationalItems(266, "top", resp.TeamAnalysis.Enemy))
-	if !fighterSit[itemSteraksGage] || !fighterSit[itemExecutionersCalling] {
-		t.Errorf("AD Fighter Aatrox missing Sterak(3053) or Executioner(3123)")
+	fighterSit := flattenSituationalItemIDs(buildSituationalItemsFromRealBuild(266, "top", resp.TeamAnalysis.Enemy, map[int64]bool{
+		itemSteraksGage: true, itemChempunkChainsword: true,
+	}))
+	if !fighterSit[itemSteraksGage] || !fighterSit[itemChempunkChainsword] {
+		t.Errorf("AD Fighter Aatrox missing Sterak(3053) or Chempunk(6609)")
 	}
-	// 验证敌方多法伤+多硬控触发 宜水银靴 与 水银之靴(3111) 置顶。
+	// 验证敌方多法伤+多硬控且真实出装含达标水银靴(3111)时，触发 宜水银靴 与 水银之靴(3111) 置顶。
 	apCCAnalysis := analyzeTeamComp([]int64{103}, []int64{32, 127, 89, 57, 99})
 	if !sliceContainsString(apCCAnalysis.CounterTips, "宜水银靴") {
 		t.Errorf("expected 宜水银靴 for heavy AP+CC enemy, got %v", apCCAnalysis.CounterTips)
 	}
-	apBoots := overlayEnemyBootRules([]tacticsItemRecommendation{{ItemIDs: []int64{3020}}}, apCCAnalysis.Enemy)
+	apBoots := overlayEnemyBootRules([]tacticsItemRecommendation{
+		{ItemIDs: []int64{3020}, WinRate: 51.0, PickRate: 70.0, Games: 700},
+		{ItemIDs: []int64{3111}, WinRate: 53.0, PickRate: 18.0, Games: 180},
+	}, apCCAnalysis.Enemy)
 	if len(apBoots) == 0 || apBoots[0].ItemIDs[0] != itemMercurysTreads || apBoots[0].Tag != "防法伤/控" {
 		t.Errorf("expected Mercury's Treads(3111) promoted for AP+CC enemy, got %+v", apBoots)
 	}

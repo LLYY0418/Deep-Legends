@@ -403,20 +403,34 @@ func TestR343P11BootRulesMinEnemiesAndCassiopeia(t *testing.T) {
 			t.Fatalf("2 AP+CC enemies (<3) must not overlay Mercury's Treads, got %+v", got)
 		}
 
-		// 达到 3 个敌方时恢复正常推荐。
+		// 达到 3 个敌方时：仅当真实出装里存在合格（>=30 场且 >=5%）的 3047/3111 才提至第 1；仅含 [3020] 时绝不硬插。
 		ad3 := analyzeTeamComp([]int64{103}, []int64{157, 238, 119})
 		if !sliceContainsString(ad3.CounterTips, "宜护甲鞋") {
 			t.Fatalf("3 heavy AD enemies must emit 宜护甲鞋 tip, got %v", ad3.CounterTips)
 		}
-		if got := overlayEnemyBootRules(baseBoots, ad3.Enemy); len(got) == 0 || got[0].ItemIDs[0] != itemPlatedSteelcaps {
-			t.Fatalf("3 heavy AD enemies must recommend Plated Steelcaps(3047), got %+v", got)
+		if got := overlayEnemyBootRules(baseBoots, ad3.Enemy); len(got) != 1 || got[0].ItemIDs[0] != 3020 {
+			t.Fatalf("3 heavy AD enemies with only 3020 in real boots must NOT prepend 3047, got %+v", got)
+		}
+		adBootsWithSteelcaps := []tacticsItemRecommendation{
+			{ItemIDs: []int64{3020}, WinRate: 52.0, PickRate: 70.0, Games: 400},
+			{ItemIDs: []int64{itemPlatedSteelcaps}, WinRate: 53.0, PickRate: 18.0, Games: 120},
+		}
+		if got := overlayEnemyBootRules(adBootsWithSteelcaps, ad3.Enemy); len(got) == 0 || got[0].ItemIDs[0] != itemPlatedSteelcaps {
+			t.Fatalf("3 heavy AD enemies with qualified Plated Steelcaps(3047) must promote it to #1, got %+v", got)
 		}
 		ap3 := analyzeTeamComp([]int64{103}, []int64{32, 127, 89})
 		if !sliceContainsString(ap3.CounterTips, "宜水银靴") {
 			t.Fatalf("3 heavy AP+CC enemies must emit 宜水银靴 tip, got %v", ap3.CounterTips)
 		}
-		if got := overlayEnemyBootRules(baseBoots, ap3.Enemy); len(got) == 0 || got[0].ItemIDs[0] != itemMercurysTreads {
-			t.Fatalf("3 heavy AP+CC enemies must recommend Mercury's Treads(3111), got %+v", got)
+		if got := overlayEnemyBootRules(baseBoots, ap3.Enemy); len(got) != 1 || got[0].ItemIDs[0] != 3020 {
+			t.Fatalf("3 heavy AP+CC enemies with only 3020 in real boots must NOT prepend 3111, got %+v", got)
+		}
+		apBootsWithMerc := []tacticsItemRecommendation{
+			{ItemIDs: []int64{3020}, WinRate: 52.0, PickRate: 70.0, Games: 400},
+			{ItemIDs: []int64{itemMercurysTreads}, WinRate: 53.0, PickRate: 16.0, Games: 110},
+		}
+		if got := overlayEnemyBootRules(apBootsWithMerc, ap3.Enemy); len(got) == 0 || got[0].ItemIDs[0] != itemMercurysTreads {
+			t.Fatalf("3 heavy AP+CC enemies with qualified Mercury's Treads(3111) must promote it to #1, got %+v", got)
 		}
 	})
 
