@@ -411,15 +411,13 @@ function create_p8_harness() {
     },
   };
 
+  const auto_probe_src = read_web("overview-auto-probe.js");
+  const probe_win = {};
+  new Function("window", auto_probe_src)(probe_win);
+  win_stub.deepLegendsOtherProbe = probe_win.deepLegendsOtherProbe;
+
   const fn = compile(gameplay_source, [
-    "other_overview_tab",
-    "is_friend_in_match",
-    "stop_other_probe",
-    "sync_other_probe",
-    "start_other_ladder",
-    "run_other_probe",
-    "on_friend_presence",
-    "on_other_visibility",
+    "otherProbe",
     "overviewHeadProbeKey",
     "probeOverviewHead",
   ], {
@@ -452,6 +450,15 @@ function create_p8_harness() {
       return api_handler(url, opts);
     },
   });
+  const op = fn.otherProbe();
+  fn.other_overview_tab = op.target;
+  fn.is_friend_in_match = op.in_match;
+  fn.stop_other_probe = op.stop;
+  fn.sync_other_probe = op.sync;
+  fn.start_other_ladder = op.ladder;
+  fn.run_other_probe = op.run;
+  fn.on_friend_presence = op.presence;
+  fn.on_other_visibility = op.vis;
 
   const advance = async (ms) => {
     const target = now + ms;

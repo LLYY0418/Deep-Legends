@@ -390,7 +390,7 @@ var clientDiagnosticEvents = map[string]map[string]bool{
 	"overview_reference_fallback":    {"empty-revision": true, "missing": true, "mismatch": true},
 	"match_autoload_client":          {"bound": true, "requested": true, "blocked": true, "started": true, "guard": true},
 	"collection_new_marker":          {"skin": true},
-	"overview_reload_reason":         {"section-return": true, "head-probe": true, "manual": true, "zoom": true, "outage-recovery": true},
+	"overview_reload_reason":         {"section-return": true, "head-probe": true, "manual": true, "zoom": true, "outage-recovery": true, "friend-game-ended": true, "interval-60s": true, "visibility-resume": true},
 	"announcement_state":             {"shown": true, "read": true, "dismissed": true, "fetch-failed": true},
 	"history_search_client":          {"done": true, "user_stop": true, "no_more": true, "upstream_window": true, "time_boundary": true, "outage": true, "quota": true, "error": true},
 	"collection_failure_state_shown": {"last_error": true, "retry_count": true, "elapsed": true},

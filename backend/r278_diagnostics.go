@@ -50,7 +50,7 @@ func (a *app) recordR278Diagnostic(w http.ResponseWriter, r clientDiagnosticRequ
 			event[key] = s
 		case "view", "result":
 			v, ok := value.(string)
-			if !ok || !(v == "owned" || v == "remaining" || v == "unowned" || v == "recovered" || v == "still_down") {
+			if !ok || !(v == "owned" || v == "remaining" || v == "unowned" || v == "recovered" || v == "still_down" || v == "updated" || v == "unchanged" || v == "rate-limited" || v == "skipped" || v == "error") {
 				http.Error(w, "invalid state", 400)
 				return
 			}
