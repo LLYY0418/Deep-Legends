@@ -307,7 +307,10 @@ test("R343 P6-1 双 HTML 闪现位置说明文案与三段按钮骨架严格同�
       assert.equal(buttons[2].disabled, false);
       assert.equal(buttons[2].dataset.flashMode, "pair");
       assert.ok(buttons[2].textContent.includes("按搭配"));
-      assert.ok(buttons[2].textContent.includes("⌄"));
+      assert.ok(!buttons[2].textContent.includes("⌄"), "R345 P5：箭头改用标准 SVG，不再使用文字字符 ⌄");
+      const caretSvg = buttons[2].querySelector("svg.ac-flash-caret");
+      assert.ok(caretSvg, "按搭配按钮应内嵌标准箭头 SVG");
+      assert.equal(caretSvg.querySelector("path")?.getAttribute("d"), "m6 9 6 6 6-6");
       snapshots.push(card.outerHTML);
     } finally {
       dom.window.close();

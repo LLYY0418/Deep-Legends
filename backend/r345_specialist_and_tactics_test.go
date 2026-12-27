@@ -1039,6 +1039,30 @@ func TestR345P11TeamDamageRealHistoryFirstAndSupportDownweight(t *testing.T) {
 			t.Fatalf("support downweight should keep 4-AD + Soraka physical >= 76%% (not equal-weight ~70%%), got %+v", summary.Damage)
 		}
 	})
+
+	t.Run("lcu_participant_json_roundtrip_preserves_damage_fields", func(t *testing.T) {
+		// 验证生产 LCU/SGP JSON 反序列化到 lcuParticipant.Stats 并重新序列化后，三类伤害字段完整保留供 P11-5 缓存读取。
+		raw := []byte(`{"championId":81,"participantId":1,"teamId":100,"stats":{"totalDamageDealtToChampions":26000,"physicalDamageDealtToChampions":5200,"magicDamageDealtToChampions":19500,"trueDamageDealtToChampions":1300}}`)
+		var part lcuParticipant
+		if err := json.Unmarshal(raw, &part); err != nil {
+			t.Fatalf("unmarshal lcuParticipant: %v", err)
+		}
+		phys := historyIntValue(part.Stats.PhysicalDamageDealtToChampions)
+		magic := historyIntValue(part.Stats.MagicDamageDealtToChampions)
+		trueDmg := historyIntValue(part.Stats.TrueDamageDealtToChampions)
+		if phys == nil || *phys != 5200 || magic == nil || *magic != 19500 || trueDmg == nil || *trueDmg != 1300 {
+			t.Fatalf("lcuParticipant.Stats lost damage breakdown fields: %+v", part.Stats)
+		}
+		roundtrip, err := json.Marshal(part)
+		if err != nil {
+			t.Fatalf("marshal lcuParticipant: %v", err)
+		}
+		if !strings.Contains(string(roundtrip), `"physicalDamageDealtToChampions":5200`) ||
+			!strings.Contains(string(roundtrip), `"magicDamageDealtToChampions":19500`) ||
+			!strings.Contains(string(roundtrip), `"trueDamageDealtToChampions":1300`) {
+			t.Fatalf("lcuParticipant roundtrip JSON missing damage breakdown: %s", string(roundtrip))
+		}
+	})
 }
 
 // TestR345P11UnrecordedChampionSkippedAndFullRosterCoverage 验证 R345 P11-6：

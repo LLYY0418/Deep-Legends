@@ -774,6 +774,9 @@ type lcuParticipant struct {
 		PlayerSubteamID                int64             `json:"playerSubteamId"`
 		SubteamPlacement               int               `json:"subteamPlacement"`
 		TotalDamageDealtToChampions    int               `json:"totalDamageDealtToChampions"`
+		PhysicalDamageDealtToChampions *lenientInt       `json:"physicalDamageDealtToChampions,omitempty"`
+		MagicDamageDealtToChampions    *lenientInt       `json:"magicDamageDealtToChampions,omitempty"`
+		TrueDamageDealtToChampions     *lenientInt       `json:"trueDamageDealtToChampions,omitempty"`
 		TotalDamageTaken               *lenientInt       `json:"totalDamageTaken"`
 		TotalMinionsKilled             int               `json:"totalMinionsKilled"`
 		VisionScore                    int               `json:"visionScore"`

@@ -1205,7 +1205,7 @@
    }
    }
    tab.data = { ...(previousData || {}), ...payload,
-   ...header, matches: mergedMatches, pagination: mergedPagination };
+          ...header, matches: mergedMatches, pagination: mergedPagination };
    tab.loadedAt = Date.now();
    tab.paginationBackoffMs = 0;
 		tab.nextAutoAppendAt = Date.now() + AUTO_PAGE_DELAY_MS;
