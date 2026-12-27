@@ -2551,8 +2551,11 @@ func (p *riotProvider) runSpecialistPlayerScan(scanCtx context.Context, target *
 					}
 					return
 				}
-				// R345 P6-2a：默认单次 /ids 拉取 50 场（仍只占 1 次请求），以便前 10 场无样本时可按需逐场继续往后查。
-				wantIDCount := specialistRuneSameMatchupIDCount
+				// R345 P6-2a + R337 P3：已锁定单次 /ids 拉取 50 场供前 10 场无样本时按需续查；未锁定轻扫保持 30 场不扩张。
+				wantIDCount := specialistRuneMatchIDCount
+				if flight.locked.Load() {
+					wantIDCount = specialistRuneSameMatchupIDCount
+				}
 				idsCtx, idsCancel := specialistStepContext(scanCtx, specialistMatchIDsTimeout)
 				var err error
 				rawMatchIDs, err := p.matchIDsFiltered(idsCtx, account.PUUID, 0, wantIDCount, 420, "ranked")

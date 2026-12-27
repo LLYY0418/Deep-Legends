@@ -1,6 +1,9 @@
 package main
 
-import "strings"
+import (
+	"strings"
+	"sync"
+)
 
 // spellTimerUltimatePostEffect 描述「大招持续期间不走冷却（cdstart = post-effect）」的英雄数据。
 // 所有条目均逐一核对 League of Legends Wiki 对应 Template:Data 模板，只加进最晚就绪时间（Latest）。
@@ -64,25 +67,28 @@ var spellTimerUltimatePostEffectTable = []spellTimerUltimatePostEffect{
 }
 
 var (
+	spellTimerUltPostOnce  sync.Once
 	spellTimerUltPostByID  map[int64]spellTimerUltimatePostEffect
 	spellTimerUltPostByKey map[string]spellTimerUltimatePostEffect
 )
 
-func init() {
-	spellTimerUltPostByID = make(map[int64]spellTimerUltimatePostEffect, len(spellTimerUltimatePostEffectTable))
-	spellTimerUltPostByKey = make(map[string]spellTimerUltimatePostEffect, len(spellTimerUltimatePostEffectTable)+2)
-	for _, entry := range spellTimerUltimatePostEffectTable {
-		if entry.ChampionID > 0 {
-			spellTimerUltPostByID[entry.ChampionID] = entry
+func ensureSpellTimerUltPostMaps() {
+	spellTimerUltPostOnce.Do(func() {
+		spellTimerUltPostByID = make(map[int64]spellTimerUltimatePostEffect, len(spellTimerUltimatePostEffectTable))
+		spellTimerUltPostByKey = make(map[string]spellTimerUltimatePostEffect, len(spellTimerUltimatePostEffectTable)+2)
+		for _, entry := range spellTimerUltimatePostEffectTable {
+			if entry.ChampionID > 0 {
+				spellTimerUltPostByID[entry.ChampionID] = entry
+			}
+			if k := normalizeSpellTimerChampionKey(entry.ChampionKey); k != "" {
+				spellTimerUltPostByKey[k] = entry
+			}
 		}
-		if k := normalizeSpellTimerChampionKey(entry.ChampionKey); k != "" {
-			spellTimerUltPostByKey[k] = entry
+		// 兼容悟空常见英文别名
+		if wk, ok := spellTimerUltPostByID[62]; ok {
+			spellTimerUltPostByKey["wukong"] = wk
 		}
-	}
-	// 兼容悟空常见英文别名
-	if wk, ok := spellTimerUltPostByID[62]; ok {
-		spellTimerUltPostByKey["wukong"] = wk
-	}
+	})
 }
 
 func normalizeSpellTimerChampionKey(key string) string {
@@ -102,6 +108,7 @@ func normalizeSpellTimerChampionKey(key string) string {
 
 // spellTimerUltimatePostEffectDuration 查询英雄大招持续期间不走冷却的最大秒数（rank=1/2/3），未收录返回 0。
 func spellTimerUltimatePostEffectDuration(championID int64, championKey string, rank int) float64 {
+	ensureSpellTimerUltPostMaps()
 	var entry spellTimerUltimatePostEffect
 	var found bool
 	if championID > 0 {
