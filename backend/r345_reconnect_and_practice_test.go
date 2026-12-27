@@ -14,6 +14,27 @@ import (
 	"time"
 )
 
+type r345_counter_map struct {
+	mu sync.Mutex
+	m  map[string]int
+}
+
+func new_r345_counter_map() *r345_counter_map {
+	return &r345_counter_map{m: map[string]int{}}
+}
+
+func (c *r345_counter_map) inc(k string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.m[k]++
+}
+
+func (c *r345_counter_map) get(k string) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.m[k]
+}
+
 type r345_live_test_fixture struct {
 	app          *app
 	client       *LCUClient
@@ -31,6 +52,25 @@ type r345_live_test_fixture struct {
 	summoner_hit map[string]int
 	gsm_calls    atomic.Int32
 	rec_calls    atomic.Int32
+}
+
+func (f *r345_live_test_fixture) inc_summoner(p string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.summoner_hit[p]++
+}
+
+func (f *r345_live_test_fixture) inc_ranked(p string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.ranked_hits[p]++
+}
+
+func (f *r345_live_test_fixture) record_summary(puuid string) (bool, int64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.summary_hits[puuid]++
+	return f.fail_puuids[puuid], f.queue_id
 }
 
 func new_r345_live_fixture(t *testing.T, game_id, queue_id, map_id int64, game_mode string) *r345_live_test_fixture {
@@ -92,9 +132,7 @@ func new_r345_live_fixture(t *testing.T, game_id, queue_id, map_id int64, game_m
 			_, _ = w.Write([]byte(`{"id":1,"name":"安妮","spells":[{"name":"Q","description":"fixture"}]}`))
 		case strings.HasPrefix(r.URL.Path, "/lol-summoner/v2/summoners/puuid/"):
 			p := filepath.Base(r.URL.Path)
-			f.mu.Lock()
-			f.summoner_hit[p]++
-			f.mu.Unlock()
+			f.inc_summoner(p)
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"puuid":       p,
 				"gameName":    "Resolved_" + p[len(p)-4:],
@@ -104,9 +142,7 @@ func new_r345_live_fixture(t *testing.T, game_id, queue_id, map_id int64, game_m
 			})
 		case strings.HasPrefix(r.URL.Path, "/lol-ranked/v1/ranked-stats/"):
 			p := filepath.Base(r.URL.Path)
-			f.mu.Lock()
-			f.ranked_hits[p]++
-			f.mu.Unlock()
+			f.inc_ranked(p)
 			_, _ = w.Write([]byte(`{"queues":[{"queueType":"RANKED_SOLO_5x5","tier":"GOLD","division":"II","leaguePoints":45,"wins":10,"losses":8}]}`))
 		case strings.HasPrefix(r.URL.Path, "/lol-match-history/v1/products/lol/"):
 			_, _ = w.Write([]byte(`{"games":{"games":[]}}`))
@@ -128,11 +164,7 @@ func new_r345_live_fixture(t *testing.T, game_id, queue_id, map_id int64, game_m
 			if len(parts) >= 2 {
 				puuid = parts[len(parts)-2]
 			}
-			f.mu.Lock()
-			f.summary_hits[puuid]++
-			should_fail := f.fail_puuids[puuid]
-			qid := f.queue_id
-			f.mu.Unlock()
+			should_fail, qid := f.record_summary(puuid)
 			if should_fail {
 				http.Error(w, "temporary sgp error", http.StatusInternalServerError)
 				return
@@ -170,9 +202,7 @@ func new_r345_live_fixture(t *testing.T, game_id, queue_id, map_id int64, game_m
 			_, _ = w.Write([]byte(`[]`))
 		case strings.Contains(r.URL.Path, "/leagues-ledge/"):
 			p := filepath.Base(r.URL.Path)
-			f.mu.Lock()
-			f.ranked_hits[p]++
-			f.mu.Unlock()
+			f.inc_ranked(p)
 			_, _ = w.Write([]byte(`{"queues":[{"queueType":"RANKED_SOLO_5x5","tier":"GOLD","division":"II","leaguePoints":45,"wins":10,"losses":8}]}`))
 		default:
 			http.NotFound(w, r)
@@ -486,9 +516,9 @@ func TestR345P9PracticeToolDropsStaleHumanTeamTwoAndBackfillsBots(t *testing.T) 
 	}
 
 	var mu sync.Mutex
-	summary_by_puuid := map[string]int{}
-	ranked_by_puuid := map[string]int{}
-	summoner_by_puuid := map[string]int{}
+	summary_by_puuid := new_r345_counter_map()
+	ranked_by_puuid := new_r345_counter_map()
+	summoner_by_puuid := new_r345_counter_map()
 	live_client_ready := false
 	now := time.Now()
 
@@ -538,15 +568,11 @@ func TestR345P9PracticeToolDropsStaleHumanTeamTwoAndBackfillsBots(t *testing.T) 
 			})
 		case strings.HasPrefix(r.URL.Path, "/lol-summoner/v2/summoners/puuid/"):
 			p := filepath.Base(r.URL.Path)
-			mu.Lock()
-			summoner_by_puuid[p]++
-			mu.Unlock()
+			summoner_by_puuid.inc(p)
 			_ = json.NewEncoder(w).Encode(map[string]any{"puuid": p, "gameName": "User", "tagLine": "CN1", "privacy": "PUBLIC"})
 		case strings.HasPrefix(r.URL.Path, "/lol-ranked/v1/ranked-stats/"):
 			p := filepath.Base(r.URL.Path)
-			mu.Lock()
-			ranked_by_puuid[p]++
-			mu.Unlock()
+			ranked_by_puuid.inc(p)
 			_, _ = w.Write([]byte(`{"queues":[]}`))
 		case strings.HasPrefix(r.URL.Path, "/lol-match-history/v1/products/lol/"):
 			_, _ = w.Write([]byte(`{"games":{"games":[]}}`))
@@ -564,15 +590,11 @@ func TestR345P9PracticeToolDropsStaleHumanTeamTwoAndBackfillsBots(t *testing.T) 
 			if len(parts) >= 2 {
 				p = parts[len(parts)-2]
 			}
-			mu.Lock()
-			summary_by_puuid[p]++
-			mu.Unlock()
+			summary_by_puuid.inc(p)
 			_, _ = w.Write([]byte(`{"games":[]}`))
 		case strings.Contains(r.URL.Path, "/leagues-ledge/"):
 			p := filepath.Base(r.URL.Path)
-			mu.Lock()
-			ranked_by_puuid[p]++
-			mu.Unlock()
+			ranked_by_puuid.inc(p)
 			_, _ = w.Write([]byte(`{"queues":[]}`))
 		default:
 			http.NotFound(w, r)
@@ -674,16 +696,14 @@ func TestR345P9PracticeToolDropsStaleHumanTeamTwoAndBackfillsBots(t *testing.T) 
 	}
 
 	// 校验所有残留真人（teamTwo 5 人 + teamOne 非本人 1 人）的 SUMMARY/RANKED/summoner 请求数全部为 0！
-	mu.Lock()
 	all_stale := append([]string{}, stale_puuids...)
 	all_stale = append(all_stale, stale_ally["puuid"].(string))
 	for _, p := range all_stale {
-		if summary_by_puuid[p] != 0 || ranked_by_puuid[p] != 0 || summoner_by_puuid[p] != 0 {
-			t.Fatalf("stale practice human %s leaked network requests: summary=%d ranked=%d summoner=%d", p, summary_by_puuid[p], ranked_by_puuid[p], summoner_by_puuid[p])
+		if summary_by_puuid.get(p) != 0 || ranked_by_puuid.get(p) != 0 || summoner_by_puuid.get(p) != 0 {
+			t.Fatalf("stale practice human %s leaked network requests: summary=%d ranked=%d summoner=%d", p, summary_by_puuid.get(p), ranked_by_puuid.get(p), summoner_by_puuid.get(p))
 		}
 	}
-	self_summaries := summary_by_puuid[self_puuid]
-	mu.Unlock()
+	self_summaries := summary_by_puuid.get(self_puuid)
 	if self_summaries != 1 {
 		t.Fatalf("expected only 1 SUMMARY call for self across ChampSelect->GameStart->InProgress, got %d", self_summaries)
 	}
@@ -710,9 +730,8 @@ func TestR345P9PracticeToolRedSideKeepsSelfAndDropsStaleTeamOne(t *testing.T) {
 	stale_blue_1 := fmt.Sprintf("r345stale_blue_%033d", 1)
 	stale_blue_2 := fmt.Sprintf("r345stale_blue_%033d", 2)
 
-	var mu sync.Mutex
-	summary_by_puuid := map[string]int{}
-	ranked_by_puuid := map[string]int{}
+	summary_by_puuid := new_r345_counter_map()
+	ranked_by_puuid := new_r345_counter_map()
 
 	lcu_server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
@@ -736,9 +755,7 @@ func TestR345P9PracticeToolRedSideKeepsSelfAndDropsStaleTeamOne(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{"puuid": p, "gameName": "RedSelf", "tagLine": "CN1", "privacy": "PUBLIC"})
 		case strings.HasPrefix(r.URL.Path, "/lol-ranked/v1/ranked-stats/"):
 			p := filepath.Base(r.URL.Path)
-			mu.Lock()
-			ranked_by_puuid[p]++
-			mu.Unlock()
+			ranked_by_puuid.inc(p)
 			_, _ = w.Write([]byte(`{"queues":[]}`))
 		case strings.HasPrefix(r.URL.Path, "/lol-match-history/v1/products/lol/"):
 			_, _ = w.Write([]byte(`{"games":{"games":[]}}`))
@@ -756,15 +773,11 @@ func TestR345P9PracticeToolRedSideKeepsSelfAndDropsStaleTeamOne(t *testing.T) {
 			if len(parts) >= 2 {
 				p = parts[len(parts)-2]
 			}
-			mu.Lock()
-			summary_by_puuid[p]++
-			mu.Unlock()
+			summary_by_puuid.inc(p)
 			_, _ = w.Write([]byte(`{"games":[]}`))
 		case strings.Contains(r.URL.Path, "/leagues-ledge/"):
 			p := filepath.Base(r.URL.Path)
-			mu.Lock()
-			ranked_by_puuid[p]++
-			mu.Unlock()
+			ranked_by_puuid.inc(p)
 			_, _ = w.Write([]byte(`{"queues":[]}`))
 		default:
 			http.NotFound(w, r)
@@ -791,11 +804,9 @@ func TestR345P9PracticeToolRedSideKeepsSelfAndDropsStaleTeamOne(t *testing.T) {
 	if len(got.Players) != 1 || !got.Players[0].IsCurrent || got.Players[0].TeamID != 200 {
 		t.Fatalf("expected only red-side self on team 200, got %+v", got.Players)
 	}
-	mu.Lock()
-	defer mu.Unlock()
 	for _, p := range []string{stale_blue_1, stale_blue_2} {
-		if summary_by_puuid[p] != 0 || ranked_by_puuid[p] != 0 {
-			t.Fatalf("stale blue human %s leaked requests: summary=%d ranked=%d", p, summary_by_puuid[p], ranked_by_puuid[p])
+		if summary_by_puuid.get(p) != 0 || ranked_by_puuid.get(p) != 0 {
+			t.Fatalf("stale blue human %s leaked requests: summary=%d ranked=%d", p, summary_by_puuid.get(p), ranked_by_puuid.get(p))
 		}
 	}
 }

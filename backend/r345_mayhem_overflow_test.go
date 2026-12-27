@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -493,14 +494,15 @@ func TestR345P7TitleOCRRetryProfilesBudgetAndCaps(t *testing.T) {
 	}
 
 	// 4. 耗时预算上限（<=120ms）：模拟每次 OCR 耗时 55ms，1 次原图(55ms) + 1 次重试(110ms) + 1 次重试(165ms >= 120ms) 后必须提前熔断，不能继续跑满全部重试。
-	curTime := time.Date(2026, 12, 27, 19, 45, 0, 0, time.UTC)
+	var curTimeNs atomic.Int64
+	curTimeNs.Store(time.Date(2026, 12, 27, 19, 45, 0, 0, time.UTC).UnixNano())
 	budgetMatcher := NewMayhemCatalogMatcher(catalog, nil)
-	budgetMatcher.SetNowFunc(func() time.Time { return curTime })
+	budgetMatcher.SetNowFunc(func() time.Time { return time.Unix(0, curTimeNs.Load()).UTC() })
 	ocrSlow := &r345ProfiledScriptOCR{
 		available: true,
 		rawResp:   MayhemOCRResult{Text: ""},
 		onCall: func() {
-			curTime = curTime.Add(55 * time.Millisecond)
+			curTimeNs.Add(int64(55 * time.Millisecond))
 		},
 	}
 	recSlow := budgetMatcher.RecognizeSlot(view, slot1, MayhemRarityGold, false, NewMayhemTitleCache(16), ocrSlow)
@@ -709,14 +711,13 @@ func TestR345P7UnrecognizedDiagnosticsMergedTop5(t *testing.T) {
 
 	// 场景 C：Slot 1 首次为空但重试成功识别出 1311「溢流」，则不得发射未识别诊断。
 	t.Run("retry_recovery_emits_no_unrecognized_diag", func(t *testing.T) {
-		slot1Calls := 0
+		var slot1Calls atomic.Int32
 		ocr := &fakeMayhemOCR{
 			available: true,
 			fn: func(_ MayhemPixelView, r image.Rectangle) (MayhemOCRResult, error) {
 				cx := (r.Min.X + r.Max.X) / 2
 				if cx >= slot1.CardRect.Min.X && cx <= slot1.CardRect.Max.X {
-					slot1Calls++
-					if slot1Calls >= 2 {
+					if slot1Calls.Add(1) >= 2 {
 						return MayhemOCRResult{Text: "溢", Confidence: 0.90}, nil
 					}
 				}
