@@ -861,13 +861,19 @@
       }
 
       const wr = Number(matchup.winRate);
-      const hide_matchup_wr = matchup.hideRates === true || (Number(matchup.games || 0) > 0 && Number(matchup.games || 0) < 10);
-      const wr_tone = Number.isFinite(wr) ? (wr > 50 ? "is-strong" : wr < 50 ? "is-weak" : "is-even") : "is-even";
-      const games_copy = hide_matchup_wr ? "" : format_games(matchup.games);
-      const lane_badge = format_advantage_badge("线权", matchup.laneAdvantage);
-      const solo_badge = format_advantage_badge("单杀", matchup.soloKillAdvantage);
-      const style_badge = format_play_style_badge(matchup.playStyleLabel);
-      const col_left = `<div class="tactics-strip-col is-primary">${!hide_matchup_wr && Number.isFinite(wr) && wr > 0 ? `<div class="tactics-wr-block"><strong class="${wr_tone}">${escape_html(format_pct(wr))}</strong><span>对位胜率${games_copy ? ` · ${escape_html(games_copy)}` : ""}</span></div>` : ""}<div class="tactics-adv-row">${lane_badge}${solo_badge}${style_badge}</div></div>`;
+      const matchup_games = Number(matchup.games || 0);
+      // R345 P11：样本不足 30 场仍可展示胜率与场次（除非后端显式 hideRates），但不展示强行推导的优劣徽标。
+      const hide_matchup_wr = matchup.hideRates === true;
+      const low_sample_conclusion = matchup_games > 0 && matchup_games < 30;
+      const wr_tone = !low_sample_conclusion && Number.isFinite(wr) ? (wr > 50 ? "is-strong" : wr < 50 ? "is-weak" : "is-even") : "is-even";
+      const games_copy = hide_matchup_wr ? "" : format_games(matchup_games);
+      const lane_badge = low_sample_conclusion ? "" : format_advantage_badge("线权", matchup.laneAdvantage);
+      const solo_badge = low_sample_conclusion ? "" : format_advantage_badge("单杀", matchup.soloKillAdvantage);
+      const style_badge = low_sample_conclusion ? "" : format_play_style_badge(matchup.playStyleLabel);
+      const adv_row = (lane_badge || solo_badge || style_badge)
+        ? `<div class="tactics-adv-row">${lane_badge}${solo_badge}${style_badge}</div>`
+        : "";
+      const col_left = `<div class="tactics-strip-col is-primary">${!hide_matchup_wr && Number.isFinite(wr) && wr > 0 ? `<div class="tactics-wr-block"><strong class="${wr_tone}">${escape_html(format_pct(wr))}</strong><span>对位胜率${games_copy ? ` · ${escape_html(games_copy)}` : ""}</span></div>` : ""}${adv_row}</div>`;
 
       const spells_html = render_summoner_spell_combos(matchup.summonerSpells);
       const combat_tips = (Array.isArray(matchup.combatTips) ? matchup.combatTips : [])

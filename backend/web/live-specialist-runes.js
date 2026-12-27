@@ -258,13 +258,17 @@
             recordSpecialistRuneClientSkip("waiting-quota", target, data);
             return;
           }
-          const pendingForCurrent = Boolean(pendingInfo && pendingInfo.pending && (pendingInfo.playerIndex == null || Number(pendingInfo.playerIndex) === requestedPlayerIndex));
+          const pendingForCurrent = Boolean(
+            pendingInfo
+            && (pendingInfo.pending || pendingInfo.sameMatchupPending)
+            && (pendingInfo.playerIndex == null || Number(pendingInfo.playerIndex) === requestedPlayerIndex)
+          );
           if (!pendingForCurrent && currentPlayer && (currentPlayer.state === "ready" || currentPlayer.state === "empty") && !previewPosition) {
             if (!state.specialistRuneFailures.has(target.key)) noteChampSelectReady("specialists_ready", specialistRequestTarget(state.live)?.key === target.key);
             recordSpecialistRuneClientSkip(currentPlayer.state === "ready" ? "cached" : "cached-empty", target, data);
             return;
           }
-        } else if (cached && !previewPosition && !pendingStore.get(target.key)?.pending) {
+        } else if (cached && !previewPosition && !pendingStore.get(target.key)?.pending && !pendingStore.get(target.key)?.sameMatchupPending) {
           if (!state.specialistRuneFailures.has(target.key)) noteChampSelectReady("specialists_ready", specialistRequestTarget(state.live)?.key === target.key);
           recordSpecialistRuneClientSkip(cached.length ? "cached" : "cached-empty", target, data);
           return;
@@ -497,7 +501,8 @@
             ? Math.floor(resp.revision)
             : null
         );
-        // 判断目标选手是否仍在扫描中（同对位深扫即使当前选手已有常规行 state=ready，pending=true 时仍继续长轮询）。
+        // R345 P6：拆分「当前选手自身仍在加载 (pending)」与「后台同对位扫描 (sameMatchupPending)」。
+        const is_same_matchup_pending = (resp) => Boolean(resp?.sameMatchupPending === true);
         const is_target_pending = (resp) => {
           if (resp?.pending !== true) return false;
           if (hasPlayersRoster(resp)) {
@@ -671,6 +676,7 @@
           const wait_sec = Math.max(0, Math.round(Number(response?.waitSeconds) || 0));
           const rev = read_revision(response);
           const pending = is_target_pending(response);
+          const same_matchup_pending = is_same_matchup_pending(response);
           const resp_reason = String(response?.reason || "");
           // 后端返回取消原因时直接退出且绝不记入 60s 失败冷却，方便切回英雄立即重试。
           if (resp_reason === "canceled" || resp_reason === "cancelled") {
@@ -692,33 +698,37 @@
             }
             setPendingState(null);
             recordFailure({ reason: resp_reason === "position-source-unavailable" ? "upstream-error" : resp_reason, at: Date.now() }, !response?.position);
-            return { action: is_complete_round ? "return" : "stop", rev, pending, list, reason: resp_reason };
+            return { action: is_complete_round ? "return" : "stop", rev, pending, same_matchup_pending, list, reason: resp_reason };
           }
           if (resp_reason === "no-position-sample" && (!list || !list.length)) {
             setPendingState(null);
             if (check_auto_switch_player(response, false, 0)) {
-              return { action: "stop", rev, pending: false, list: [], reason: "" };
+              return { action: "stop", rev, pending: false, same_matchup_pending: false, list: [], reason: "" };
             }
             write_empty_sample(response);
-            return { action: is_complete_round ? "return" : "stop", rev, pending, list, reason: resp_reason };
+            return { action: is_complete_round ? "return" : "stop", rev, pending, same_matchup_pending, list, reason: resp_reason };
           }
           if (!list) throw new Error(is_complete_round ? "绝活哥符文补全失败" : "绝活哥符文数据不完整");
-          if ((is_complete_round || partial) && !list.length && !hasPlayersRoster(response) && !(pending && rev !== null)) {
+          if ((is_complete_round || partial) && !list.length && !hasPlayersRoster(response) && !((pending || same_matchup_pending) && rev !== null)) {
             throw new Error("绝活哥符文补全失败");
           }
-          const keep_pending = is_complete_round ? Boolean(pending && rev !== null) : pending;
-          setPendingState(keep_pending ? { playerIndex: requestedPlayerIndex, pending: true, waitSeconds: 0 } : null);
-          const merged = list.length ? merge_specialist_runes(state.specialistRunes.get(resolvedKey), list, keep_pending, response?.players) : [];
-          const switched = check_auto_switch_player(response, keep_pending, 0);
-          if (merged.length || (!keep_pending && !is_complete_round && !switched)) {
+          const keep_player_pending = is_complete_round ? Boolean(pending && rev !== null) : pending;
+          const keep_same_matchup = is_complete_round ? Boolean(same_matchup_pending && rev !== null) : same_matchup_pending;
+          const keep_polling = keep_player_pending || keep_same_matchup;
+          setPendingState(keep_polling
+            ? { playerIndex: requestedPlayerIndex, pending: keep_player_pending, sameMatchupPending: keep_same_matchup, waitSeconds: 0 }
+            : null);
+          const merged = list.length ? merge_specialist_runes(state.specialistRunes.get(resolvedKey), list, keep_player_pending, response?.players) : [];
+          const switched = check_auto_switch_player(response, keep_player_pending, 0);
+          if (merged.length || (!keep_polling && !is_complete_round && !switched)) {
             update(merged, isPreviewRunes(merged));
           } else if (hasPlayersRoster(response) && activeTarget()) {
             renderLive("rune");
           }
           if (switched && auto_next_player_index !== null) {
-            return { action: "stop", rev, pending: false, list, reason: resp_reason };
+            return { action: "stop", rev, pending: false, same_matchup_pending: false, list, reason: resp_reason };
           }
-          return { action: keep_pending ? "continue" : "stop", rev, pending, list, reason: resp_reason };
+          return { action: keep_polling ? "continue" : "stop", rev, pending, same_matchup_pending, list, reason: resp_reason };
         };
 
         const init_res = apply_poll_response(response, false);
@@ -765,7 +775,7 @@
           }
         }
         // 段位软超时后，后端会异步回填内存缓存；此处静默轮询最多 3 次，仅合并段位，不闪动、不显示加载态。
-        if (response?.ranksPending === true && !response?.pending && resolvedPosition) {
+        if (response?.ranksPending === true && !response?.pending && !response?.sameMatchupPending && resolvedPosition) {
           const rankToken = (state.specialistRankToken = Number(state.specialistRankToken || 0) + 1);
           const rankActive = () => !state.destroyed && state.specialistRankToken === rankToken && currentGeneration()
             && state.section === "live" && ["ChampSelect", "InProgress"].includes(state.live?.phase) && activeTarget();
@@ -1924,25 +1934,48 @@
   }
 
   // 判断当前选中选手的加载、失败与请求在途状态，供空态与尾部骨架共用。
+  // R345 P6：一旦当前选手自身加载完成（player.state === "ready" 或显式 !meta.pending），立即停止骨架屏，绝不因 sameMatchupPending 继续画骨架。
   function resolve_player_loading_state(player, meta) {
+    const pending_info = meta?.pendingInfo || null;
+    const has_explicit_meta_pending = typeof meta?.pending === "boolean";
+    const has_explicit_info_pending = typeof pending_info?.pending === "boolean";
+    const wait_seconds = Number(pending_info?.waitSeconds || 0);
+    const same_matchup_only = Boolean(
+      (meta?.sameMatchupPending === true || pending_info?.sameMatchupPending === true)
+      && (has_explicit_meta_pending ? meta.pending === false : true)
+      && (has_explicit_info_pending ? pending_info.pending === false : true)
+      && wait_seconds <= 0
+    );
     if (!player) {
-      const has_pending = Boolean(meta?.pendingInfo && (meta.pendingInfo.pending || Number(meta.pendingInfo.waitSeconds) > 0));
+      if (same_matchup_only || (has_explicit_meta_pending && meta.pending === false && wait_seconds <= 0)) {
+        return { failed: false, loading: false, flight_matches: Boolean(meta?.flightActive) };
+      }
+      const has_pending = Boolean(
+        (has_explicit_meta_pending && meta.pending)
+        || (pending_info && (pending_info.pending || wait_seconds > 0))
+      );
       return { failed: false, loading: Boolean(has_pending || meta?.flightActive), flight_matches: Boolean(meta?.flightActive) };
     }
     const player_index = Number(player.index);
     const has_index = Number.isInteger(player_index) && player_index >= 0;
     const player_state = String(player.state || "");
-    const pending_matches = Boolean(
-      meta?.pendingInfo
-      && (meta.pendingInfo.pending || Number(meta.pendingInfo.waitSeconds) > 0)
-      && (!has_index || meta.pendingInfo.playerIndex == null || Number(meta.pendingInfo.playerIndex) === player_index)
-    );
     const flight_matches = Boolean(
       meta?.flightActive
       && (!has_index || meta.flightPlayer == null || Number(meta.flightPlayer) === player_index)
     );
-    if (player_state === "failed" && !pending_matches && !flight_matches) {
+    if (player_state === "ready") {
+      return { failed: false, loading: false, flight_matches };
+    }
+    const pending_matches = Boolean(
+      ((has_explicit_meta_pending && meta.pending)
+        || (pending_info && (pending_info.pending || wait_seconds > 0)))
+      && (!has_index || !pending_info || pending_info.playerIndex == null || Number(pending_info.playerIndex) === player_index)
+    );
+    if (player_state === "failed" && !pending_matches && !(flight_matches && !same_matchup_only)) {
       return { failed: true, loading: false, flight_matches };
+    }
+    if (same_matchup_only || (has_explicit_meta_pending && meta.pending === false && wait_seconds <= 0)) {
+      return { failed: false, loading: false, flight_matches };
     }
     const loading = Boolean(
       pending_matches
@@ -2313,11 +2346,16 @@
       ordered_games = raw_games;
     }
 
-    // 未手动选定符文行时，自动聚焦第 1 行同对位符文，绝不抢占用户手动选定。
+    // 未手动选定符文行且当前列表尚未选中已有行时，自动聚焦第 1 行同对位符文；同对位迟到插入绝不抢占当前已选中的符文行。
     const choice_scope = `${source}:${target?.key || ""}`;
     const user_picked_row = Boolean(state.manualRuneChoices?.has?.(choice_scope));
+    const already_selected_here = Boolean(
+      state.selectedRecommendation
+      && ordered_games.some((g) => g.choiceKey === String(state.selectedRecommendation))
+    );
     if (
       !user_picked_row
+      && !already_selected_here
       && enemy_id > 0
       && ordered_games.length > 0
       && row_is_same(ordered_games[0].config)
@@ -2471,10 +2509,22 @@
     const players = target ? (state.specialistPlayers?.get(target.key) || []) : [];
     const pendingInfo = target ? state.specialistPending?.get(target.key) : null;
     const activeFlight = Boolean(hasTopPlayers && flightActive);
-    const loading = Boolean(activeFlight || (hasTopPlayers && (pendingInfo?.pending || Number(pendingInfo?.waitSeconds) > 0)));
+    const sameMatchupPending = Boolean(hasTopPlayers && pendingInfo?.sameMatchupPending);
+    const pending = Boolean(hasTopPlayers && (pendingInfo?.pending || Number(pendingInfo?.waitSeconds) > 0));
+    const sameMatchupOnly = Boolean(sameMatchupPending && !pending);
+    const loading = Boolean((activeFlight && !sameMatchupOnly) || pending);
     const failed = Boolean(target && !loading && failureInfo && !state.specialistRunes.has(target.key) && !players.length);
     const flightPlayer = activeFlight && target ? state.specialistRuneFlightPlayers?.get?.(target.key) : undefined;
-    return { players: hasTopPlayers ? players : [], pendingInfo, loading, failed, flightActive: activeFlight, flightPlayer };
+    return {
+      players: hasTopPlayers ? players : [],
+      pendingInfo,
+      pending: pendingInfo ? pending : undefined,
+      sameMatchupPending,
+      loading,
+      failed,
+      flightActive: activeFlight,
+      flightPlayer,
+    };
   }
 
   window.deepLegendsSpecialistRunes = Object.freeze({

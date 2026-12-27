@@ -1,10 +1,10 @@
 (() => {
   "use strict";
   const IMAGE_QUEUE_LIMIT = 5;
-  // R127/R343 P3/R344 P7：远程道按主机独立限额（每主机最多 2 张，远程总计最多 4 张）；已连接客户端时海克斯图标走独立 3 并发通道，不与其他远程主机共用名额。
+  // R127/R343 P3/R344 P7/R345 P10：单远程主机 <=2，海克斯 <=3，远程+海克斯 <=4（本机至少留 1 槽）。
   const REMOTE_LANE_LIMIT = 2;
   const AUGMENT_LANE_LIMIT = 3;
-  const REMOTE_TOTAL_LIMIT = IMAGE_QUEUE_LIMIT - 1;
+  const NON_LOCAL_LIMIT = IMAGE_QUEUE_LIMIT - 1;
   const LOCAL_IMAGE_TIMEOUT_MS = 4000;
   const REMOTE_IMAGE_TIMEOUT_MS = 10000;
   const SLOW_ACTIVE_MS = 3000;
@@ -75,13 +75,17 @@
     return remoteAssetPattern.test(v) ? "remote" : "local";
   }
   function activeLaneCount(lane) {
-    let total = 0, hostCount = 0;
+    let total = 0, hostCount = 0, nonLocal = 0;
     for (const img of active.keys()) {
-      if (admittedLane.get(img) !== lane) continue;
+      const l = admittedLane.get(img);
+      if (l !== "local") nonLocal++;
+      if (l !== lane) continue;
       total++;
       if (lane === "remote" && currentRemoteHost && admittedHost.get(img) === currentRemoteHost) hostCount++;
     }
-    return lane === "remote" && currentRemoteHost ? (total >= REMOTE_TOTAL_LIMIT ? REMOTE_LANE_LIMIT : hostCount) : total;
+    if (lane === "augment") return nonLocal >= NON_LOCAL_LIMIT ? AUGMENT_LANE_LIMIT : total;
+    const cap = clientConnected() ? NON_LOCAL_LIMIT - 1 : NON_LOCAL_LIMIT;
+    return lane === "remote" && currentRemoteHost ? (nonLocal >= NON_LOCAL_LIMIT || total >= cap ? REMOTE_LANE_LIMIT : hostCount) : total;
   }
   function slowActiveCount() {
     const now = Date.now();
@@ -135,9 +139,7 @@
       const lane = laneOf(url);
       const host = lane === "remote" ? remoteHostOf(url) : "";
       currentRemoteHost = host;
-      // R127 P1-a / R343 P3：远程道按主机独立限额，满员时只跳过当前项，后面的本机图与其他主机图继续放行。
       if (lane === "remote" && activeLaneCount("remote") >= REMOTE_LANE_LIMIT) continue;
-      // R344 P7：已连接客户端时海克斯图标独立 3 并发通道，不占满全部 5 个名额。
       if (lane === "augment" && activeLaneCount("augment") >= AUGMENT_LANE_LIMIT) continue;
       pending.delete(img);
       seen.set(img, url);
