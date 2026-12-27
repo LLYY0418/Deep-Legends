@@ -1,8 +1,10 @@
 package main
 
 import (
+	"fmt"
 	"image"
 	"math"
+	"strings"
 	"sync"
 	"time"
 )
@@ -210,10 +212,14 @@ type mayhemSlotTracker struct {
 	lastIconBestScore     float64 // 最近一次全池图标最高匹配分
 	lastIconBestID        int64   // 最近一次全池图标最高匹配分对应的候选海克斯 ID
 	hasLastIconBestScore  bool
-	lastTopNameSim        float64   // 最近一次 OCR 名称最高相似度
-	lastTopNameID         int64     // 最近一次 OCR 名称最高相似度对应的候选海克斯 ID
-	loadingStartedAt      time.Time // 槽位进入 loading 的首次时间戳（同一次 loading 期间不顺延，用于超时强制落地）
-	lastReason            string    // 最近一次状态落地的脱敏原因码（供诊断日志追踪）
+	lastTopNameSim        float64                // 最近一次 OCR 名称最高相似度
+	lastTopNameID         int64                  // 最近一次 OCR 名称最高相似度对应的候选海克斯 ID
+	lastRawOCRText        string                 // 本轮本槽未识别期间最佳/最近原始 OCR 文本（合并诊断）
+	lastNormOCRText       string                 // 本轮本槽未识别期间规范化 OCR 文本（合并诊断）
+	lastTop5IconCands     []MayhemMatchCandidate // 本轮本槽前 5 个图标候选及得分（合并诊断）
+	unrecOCRAttempts      int                    // 本轮本槽累计 OCR 尝试次数（含重试）
+	loadingStartedAt      time.Time              // 槽位进入 loading 的首次时间戳（同一次 loading 期间不顺延，用于超时强制落地）
+	lastReason            string                 // 最近一次状态落地的脱敏原因码（供诊断日志追踪）
 }
 
 // resetSlotDiag 重置单槽最近一次识别的脱敏诊断证据（新轮或重随时清空，避免串帧污染）。
@@ -225,6 +231,10 @@ func (tr *mayhemSlotTracker) resetSlotDiag() {
 	tr.hasLastIconBestScore = false
 	tr.lastTopNameSim = 0
 	tr.lastTopNameID = 0
+	tr.lastRawOCRText = ""
+	tr.lastNormOCRText = ""
+	tr.lastTop5IconCands = nil
+	tr.unrecOCRAttempts = 0
 }
 
 // markLoading 将槽位标记为 loading 并记录首次进入 loading 的时间戳（同一次 loading 期间不顺延）。
@@ -511,6 +521,7 @@ type MayhemRecognizerEngine struct {
 	appearEmitted              bool
 	multiSlotSurgeStreak       int
 	slots                      [4]mayhemSlotTracker
+	unrecDiagEmittedRound      [4]int    // R345 P7：记录每个槽位最近一次发射 mayhem_slot_unrecognized 的轮次号，同轮同格严格合并为一条
 	activeSubTagVerified       bool      // 本轮活跃页已通过副标签非锻造核验，避免后续帧重复 OCR 与防线 4a 误杀
 	activeSubTagProbeTries     int       // 本轮活跃期防线 3a 副标签主动探测已消耗轮次
 	lastSubTagProbeAt          time.Time // 本轮活跃期最近一次防线 3a 副标签探测时间
@@ -759,6 +770,7 @@ func (e *MayhemRecognizerEngine) resetSession() {
 	e.suspended = mayhemSuspendedRound{}
 	e.completedRounds = 0
 	e.currentRound = 0
+	e.unrecDiagEmittedRound = [4]int{}
 	e.clearAdvancedFromSuspended()
 	e.hasGameTick = false
 	e.gameTimeSec = 0
@@ -1209,6 +1221,7 @@ func (e *MayhemRecognizerEngine) ProcessFrame(in MayhemFrameInput) MayhemStepOut
 			disappearThreshold := mayhemMaxInt(1, e.engineCfg.DisappearConfirmFrames)
 			if e.absentStreak >= disappearThreshold {
 				if e.appearEmitted {
+					e.flushUnrecognizedSlotDiags(&out)
 					if !e.roundObserved {
 						out.DiagEvents = append(out.DiagEvents, e.buildRoundDiagEvent(MayhemTriggerDisappear, 0, 0))
 					}
@@ -1874,6 +1887,9 @@ func (e *MayhemRecognizerEngine) enterActive(in MayhemFrameInput, gate MayhemGat
 	if e.allSlotsSettled() {
 		out.DiagEvents = append(out.DiagEvents, e.buildRoundDiagEvent(MayhemTriggerAppear, 0, readyMs))
 		e.roundObserved = true
+		for i := 0; i < e.activeCardCount; i++ {
+			e.maybeEmitUnrecognizedSlotDiag(i, false, out)
+		}
 	}
 }
 
@@ -2074,6 +2090,7 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 				return
 			}
 			if e.appearEmitted {
+				e.flushUnrecognizedSlotDiags(out)
 				if !e.roundObserved {
 					out.DiagEvents = append(out.DiagEvents, e.buildRoundDiagEvent(MayhemTriggerDisappear, 0, 0))
 				}
@@ -2105,6 +2122,7 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 	// 须先挂起旧轮并补发 emitDisappearState()，再清空旧布局槽位追踪快照并以新卡组重入。
 	if gate.CardCount != e.activeCardCount {
 		if e.appearEmitted {
+			e.flushUnrecognizedSlotDiags(out)
 			if !e.roundObserved {
 				out.DiagEvents = append(out.DiagEvents, e.buildRoundDiagEvent(MayhemTriggerDisappear, 0, 0))
 			}
@@ -2934,6 +2952,9 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 		} else if !tr.rerolling && tr.state.Status != MayhemSlotStatusLoading {
 			// 1. 未锁稳定槽位：检测单槽刷新（浓烟爆发或标题突变），同一帧立刻清旧（≤0.1s 硬指标）。
 			if !multiSlotSurge && slotWillReroll[i] {
+				if e.appearEmitted && tr.state.Status == MayhemSlotStatusUnknown {
+					e.maybeEmitUnrecognizedSlotDiag(i, true, out)
+				}
 				tr.clearSlotLock()
 				tr.skipIconOnce = false
 				tr.rerolling = true
@@ -3022,7 +3043,10 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 					}
 					fpChanged := !tr.binarizedTried || !tr.binarizedTriedFP.Valid ||
 						(curRetryFP.Valid && MayhemTitleFingerprintDistance(curRetryFP, tr.binarizedTriedFP) > 8)
-					if _, hasBin := e.ocr.(MayhemBinarizedTitleOCR); hasBin {
+					if _, hasProf := e.ocr.(MayhemProfiledTitleOCR); hasProf {
+						// 支持多参数预处理重试时，跨帧重试依次轮换不同预处理参数，持续提升短标题召回。
+						retryStrategy = mayhemOCRStrategyBinarizedOnly
+					} else if _, hasBin := e.ocr.(MayhemBinarizedTitleOCR); hasBin {
 						// 尚未无报错完成二值化或标题指纹明显变化时优先补试 BinarizedOnly；
 						// 静止帧已无报错跑过二值化时按奇偶交替使用 RawOnly / BinarizedOnly，避免永久放弃二值化。
 						if fpChanged || !tr.lastOCRBinarized {
@@ -3047,7 +3071,11 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 						updatedAny = true
 						tr.steadySnapStreak = 0
 						tr.captureSettledSnapshot(iconThumb, iconOK, titleThumb, titleOK)
+					} else if e.appearEmitted {
+						e.maybeEmitUnrecognizedSlotDiag(i, false, out)
 					}
+				} else if e.appearEmitted && tr.state.Status == MayhemSlotStatusUnknown {
+					e.maybeEmitUnrecognizedSlotDiag(i, false, out)
 				}
 				if tr.state.Status != MayhemSlotStatusReady {
 					tr.steadySnapStreak++
@@ -3203,6 +3231,9 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 	// - >=2 槽同帧换新：可见期直接进入新一轮（按 D11 递增轮次并清挂起），其他偏离未换新槽清锁待补识。
 	if shadowSwappedCount > 0 {
 		if shadowSwappedCount >= 2 {
+			if e.appearEmitted {
+				e.flushUnrecognizedSlotDiags(out)
+			}
 			e.completedRounds++
 			e.currentRound = e.completedRounds + 1
 			if gate.Rarity != MayhemRarityUnknown {
@@ -3406,6 +3437,9 @@ func (e *MayhemRecognizerEngine) stepActive(in MayhemFrameInput, gate MayhemGate
 		if e.allSlotsSettled() && !e.roundObserved {
 			out.DiagEvents = append(out.DiagEvents, e.buildRoundDiagEvent(MayhemTriggerAppear, 0, readyMs))
 			e.roundObserved = true
+			for i := 0; i < e.activeCardCount; i++ {
+				e.maybeEmitUnrecognizedSlotDiag(i, false, out)
+			}
 		}
 		return
 	}
@@ -3452,6 +3486,7 @@ type mayhemSlotEvalOpts struct {
 	rarity                   string
 	tooltipBlk               bool
 	ocrStrategy              mayhemOCRStrategy
+	retryProfileIdx          int
 	excludeIDs               []int64
 	allowSyncSoftVerifyOCR   bool
 	allowUnknownHexForceSync bool
@@ -3484,7 +3519,7 @@ func (e *MayhemRecognizerEngine) evaluateSlotCandidate(
 		return titleRec, lockLevel, titleRec.BinarizedCalled, false
 	}
 
-	rec := e.matcher.recognizeSlotWithOCRStrategy(view, slotLayout, opts.rarity, opts.tooltipBlk, e.titleCache, e.ocr, opts.ocrStrategy)
+	rec := e.matcher.recognizeSlotWithOCRStrategyOpts(view, slotLayout, opts.rarity, opts.tooltipBlk, e.titleCache, e.ocr, opts.ocrStrategy, opts.retryProfileIdx, e.now)
 	binCalled := rec.BinarizedCalled
 	softVerifyOCRCalled := false
 	lockLevel := mayhemSlotLockNone
@@ -3619,6 +3654,16 @@ func (e *MayhemRecognizerEngine) applySlotRecognitionResult(
 		tr.lastIconBestID = rec.IconBestCandidateID
 		tr.hasLastIconBestScore = rec.IconBestScore > 0
 	}
+	if len(rec.Top5IconCandidates) > 0 {
+		tr.lastTop5IconCands = append(tr.lastTop5IconCands[:0], rec.Top5IconCandidates...)
+	}
+	if rec.OCRCalls > 0 {
+		tr.unrecOCRAttempts += rec.OCRCalls
+	}
+	if rec.RawOCRText != "" && (tr.lastRawOCRText == "" || rec.TopNameSimilarity >= tr.lastTopNameSim) {
+		tr.lastRawOCRText = rec.RawOCRText
+		tr.lastNormOCRText = rec.NormOCRText
+	}
 	if rec.TopNameSimilarity > tr.lastTopNameSim || (rec.TopNameSimilarity == tr.lastTopNameSim && tr.lastTopNameID == 0 && rec.TopNameCandidateID > 0) {
 		tr.lastTopNameSim = rec.TopNameSimilarity
 		tr.lastTopNameID = rec.TopNameCandidateID
@@ -3698,10 +3743,15 @@ func (e *MayhemRecognizerEngine) recognizeAndUpdateSlotWithStrategy(
 	skipIconMatch bool,
 ) (*MayhemTitleCacheEntry, bool, int) {
 	t0 := e.now()
+	retryIdx := 0
+	if slotIdx >= 0 && slotIdx < len(e.slots) && e.slots[slotIdx].unknownRetries > 0 {
+		retryIdx = e.slots[slotIdx].unknownRetries - 1
+	}
 	rec, lockLevel, binCalled, softVerifyOCRCalled := e.evaluateSlotCandidate(view, slotLayout, mayhemSlotEvalOpts{
 		rarity:                   e.activeRarity,
 		tooltipBlk:               tooltipBlk,
 		ocrStrategy:              ocrStrategy,
+		retryProfileIdx:          retryIdx,
 		allowSyncSoftVerifyOCR:   allowSyncSoftVerifyOCR,
 		allowUnknownHexForceSync: true,
 		skipIconMatch:            skipIconMatch,
@@ -4228,6 +4278,102 @@ func (e *MayhemRecognizerEngine) buildRoundDiagEvent(trigger string, clearMs, re
 		Type:    MayhemMsgDiag,
 		Event:   "mayhem_augment_round_observed",
 		Payload: payload,
+	}
+}
+
+// MayhemDiagIconCandidate 为未识别诊断事件中上报的单个图标候选（ID + 得分）。
+type MayhemDiagIconCandidate struct {
+	AugmentID int64   `json:"augment_id"`
+	Score     float64 `json:"score"`
+}
+
+func sanitizeMayhemDiagOCRText(s string, maxBytes int) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if r == '\r' || r == '\n' || r == '\t' || r < 0x20 {
+			b.WriteByte(' ')
+			continue
+		}
+		if maxBytes > 0 && b.Len()+len(string(r)) > maxBytes {
+			break
+		}
+		b.WriteRune(r)
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// buildUnrecognizedSlotDiagEvent 构造同轮同格合并后的未识别诊断事件（含原始/规范化识别文字、失败原因与前 5 图标候选及得分）。
+func (e *MayhemRecognizerEngine) buildUnrecognizedSlotDiagEvent(slotIdx int) MayhemRecognizerDiagEvent {
+	tr := &e.slots[slotIdx]
+	rawText := sanitizeMayhemDiagOCRText(tr.lastRawOCRText, 64)
+	normText := sanitizeMayhemDiagOCRText(tr.lastNormOCRText, 64)
+	top5 := make([]MayhemDiagIconCandidate, 0, mayhemMinInt(5, len(tr.lastTop5IconCands)))
+	summaryParts := make([]string, 0, mayhemMinInt(5, len(tr.lastTop5IconCands)))
+	for i, c := range tr.lastTop5IconCands {
+		if i >= 5 {
+			break
+		}
+		sc := roundConfidence(clamp01(c.Score))
+		top5 = append(top5, MayhemDiagIconCandidate{
+			AugmentID: c.AugmentID,
+			Score:     sc,
+		})
+		summaryParts = append(summaryParts, fmt.Sprintf("%d:%.3f", c.AugmentID, sc))
+	}
+	return MayhemRecognizerDiagEvent{
+		Type:  MayhemMsgDiag,
+		Event: "mayhem_slot_unrecognized",
+		Payload: map[string]any{
+			"game_id_hash":         e.gameIDHash,
+			"champion_id":          e.championID,
+			"round":                e.currentRound,
+			"slot":                 slotIdx,
+			"rarity":               e.activeRarity,
+			"raw_ocr_text":         rawText,
+			"norm_ocr_text":        normText,
+			"reason":               tr.resolveDiagReason(),
+			"ocr_attempts":         tr.unrecOCRAttempts,
+			"retry_count":          tr.unknownRetries,
+			"top5_icon_candidates": top5,
+			"top5_icon_summary":    strings.Join(summaryParts, ","),
+		},
+	}
+}
+
+// maybeEmitUnrecognizedSlotDiag 在重试耗尽或强制收口时，对同一轮同一格至多发射一条合并后的未识别诊断记录。
+// 仅在词典已加载且槽位非 Tooltip 遮挡时上报，避免无词典状态或纯遮挡场景产生无效噪音。
+func (e *MayhemRecognizerEngine) maybeEmitUnrecognizedSlotDiag(slotIdx int, forceFlush bool, out *MayhemStepOutput) {
+	if out == nil || slotIdx < 0 || slotIdx >= e.activeCardCount || e.currentRound <= 0 {
+		return
+	}
+	if e.matcher == nil || e.matcher.CatalogSize() == 0 {
+		return
+	}
+	tr := &e.slots[slotIdx]
+	if tr.state.Status != MayhemSlotStatusUnknown || tr.state.TooltipBlocked {
+		return
+	}
+	if e.unrecDiagEmittedRound[slotIdx] == e.currentRound {
+		return
+	}
+	if !forceFlush {
+		if e.engineCfg.UnknownMaxRetries > 0 && tr.unknownRetries < e.engineCfg.UnknownMaxRetries {
+			return
+		}
+	}
+	e.unrecDiagEmittedRound[slotIdx] = e.currentRound
+	out.DiagEvents = append(out.DiagEvents, e.buildUnrecognizedSlotDiagEvent(slotIdx))
+}
+
+// flushUnrecognizedSlotDiags 在本轮结束（消失/换轮）前将仍未识别且尚未上报的槽位合并收口为单条诊断记录。
+func (e *MayhemRecognizerEngine) flushUnrecognizedSlotDiags(out *MayhemStepOutput) {
+	for i := 0; i < e.activeCardCount; i++ {
+		e.maybeEmitUnrecognizedSlotDiag(i, true, out)
 	}
 }
 
