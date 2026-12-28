@@ -211,7 +211,7 @@ main.shell:has(> #settings-panel:not([hidden])) { padding-right: calc(46px - var
 .ac-setting-flash .ac-flash-seg { flex:none; }
 .ac-setting-flash .ac-flash-seg button { min-width:96px; gap:6px; white-space:nowrap; }
 /* R346 P3：「按搭配」按钮取消 96px 最小宽度，抵消 14px 箭头右侧约 2.9px 留白，使两侧可见间隙均为约 11px。 */
-.ac-setting-flash .ac-flash-seg button[data-flash-mode="pair"] { min-width:auto; gap:4px; padding:0px 8px 0px 11px; }
+.ac-setting-flash .ac-flash-seg button[data-flash-mode="pair"] { min-width:auto; gap:4px; padding-inline:11px 8px; }
 .ac-flash-caret { display:inline-flex; align-items:center; justify-content:center; width:14px; height:14px; flex:none; transition:transform 150ms ease-out; }
 .ac-flash-caret svg { display:block; width:14px; height:14px; fill:none; stroke:currentColor; stroke-width:2; stroke-linecap:round; stroke-linejoin:round; }
 .ac-flash-seg button[aria-expanded="true"] .ac-flash-caret { transform:rotate(180deg); }

@@ -120,7 +120,7 @@
 .tactics-length-bar.is-weak { fill: color-mix(in oklab, var(--danger) 45%, transparent); }
 .tactics-length-line { stroke: var(--primary-strong); stroke-width: 1.5; }
 .tactics-length-dot { fill: var(--primary); }
-.tactics-length-cell { display: grid; justify-items: center; min-width: 0; padding: 0 2px; font-variant-numeric: tabular-nums; }
+.tactics-length-cell { display: grid; justify-items: center; min-width: 0; padding-inline: 2px; font-variant-numeric: tabular-nums; }
 .tactics-length-cell b { font-size: 10px; line-height: 1.15; }
 .tactics-length-cell b.is-strong { color: var(--success); }
 .tactics-length-cell b.is-weak { color: var(--danger); }

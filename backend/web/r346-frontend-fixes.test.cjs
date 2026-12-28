@@ -146,11 +146,12 @@ test("R346 P3「按搭配」按钮覆盖 min-width:auto 并收紧右侧可见间
   const decl = pair_rule[1];
   assert.match(decl, /min-width:\s*auto/, "「按搭配」按钮必须覆盖 min-width: auto");
 
-  // 解析 padding，核验文字左边缘到左边界与箭头可见右边缘（padding-right + 2.917px）到右边界均在 10-12px 且相差 <= 1px
+  // 解析 padding-inline 或四值 padding，核验文字左边缘到左边界与箭头可见右边缘（padding-right + 2.917px）到右边界均在 10-12px 且相差 <= 1px
+  const pad_inline = decl.match(/padding-inline:\s*(\d+(?:\.\d+)?)px\s+(\d+(?:\.\d+)?)px/);
   const pad_4 = decl.match(/padding:\s*(\d+(?:\.\d+)?)px\s+(\d+(?:\.\d+)?)px\s+(\d+(?:\.\d+)?)px\s+(\d+(?:\.\d+)?)px/);
-  assert.ok(pad_4, "应显式配置四值 padding 精确平衡左右可见间隙");
-  const pad_right = Number(pad_4[2]);
-  const pad_left = Number(pad_4[4]);
+  assert.ok(pad_inline || pad_4, "应显式配置左右 padding 精确平衡左右可见间隙");
+  const pad_left = pad_inline ? Number(pad_inline[1]) : Number(pad_4[4]);
+  const pad_right = pad_inline ? Number(pad_inline[2]) : Number(pad_4[2]);
   const svg_right_inset = (5 / 24) * 14; // viewBox=24, stroke x=6..18, stroke-width=2 round -> ink right=19, inset=5/24*14≈2.917px
   const visible_left = pad_left;
   const visible_right = pad_right + svg_right_inset;

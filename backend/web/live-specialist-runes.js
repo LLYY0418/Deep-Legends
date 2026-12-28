@@ -2546,7 +2546,16 @@
     };
   }
 
+  function isOffRoleRow(config, target, normPos) {
+    if (!config) return false;
+    if (config.offRole) return true;
+    const rp = config.position && typeof normPos === "function" ? normPos(config.position) : "";
+    const mp = typeof normPos === "function" ? normPos(target?.position) : "";
+    return Boolean(rp && mp && rp !== mp && ["top", "jungle", "mid", "adc", "support"].includes(rp));
+  }
+
   window.deepLegendsSpecialistRunes = Object.freeze({
+    isOffRoleRow,
     create,
     createPro,
     createRuneRowFill,

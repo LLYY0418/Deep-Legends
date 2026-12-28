@@ -343,7 +343,7 @@
   function connected() { return state.status?.clientView?.state === "ready"; }
   const RIOT_REGIONS = { kr: "韩服", jp1: "日服", na1: "美服", euw1: "欧西", eun1: "欧北东", br1: "巴西", la1: "拉北", la2: "拉南", me1: "中东", oc1: "大洋洲", ru: "俄服", sg2: "东南亚", tr1: "土耳其", tw2: "台服", vn2: "越南" };
   function riotRegion(region) { return Object.hasOwn(RIOT_REGIONS, String(region || "").toLowerCase()); }
-  function apiRegion(r){const v=String((r&&typeof r==="object"?r.region||r.data?.player?.region:r)||"").trim().toLowerCase();return riotRegion(v)?v:"";}
+  function apiRegion(r){const v=String(typeof r==="string"?r:r?.region||r?.data?.player?.region||"").trim().toLowerCase();return riotRegion(v)?v:"";}
   function clientRegion() { const region = String(state.status?.clientRegion || "").toLowerCase(); return riotRegion(region) ? region : ""; }
   const PLAYER_GROUPS = { players: "国服", kr: "外服", pro: "职业" };
   const PLAYER_GROUP_EMPTY_TIPS = { kr: "在顶栏搜索里选外服服务器并搜索玩家", pro: "从职业选手目录打开账号" };
@@ -437,7 +437,7 @@
     if (tab?.overlay) return "overlayTierObserver";
     return tabGroup(tab) === "pro" ? "proMatchTierObserver" : "matchTierObserver";
   }
-  function riotTab(tab) { return Boolean(apiRegion(tab)); }
+  function riotTab(tab) { return riotRegion(tab?.region || tab?.data?.player?.region); }
   function tabReady(tab) { return (!tab?.current || !tab.closed && selfTabReady()) && (connected() || riotTab(tab)); }
   function tabServerID(tab) {
     if (riotTab(tab)) return "";
@@ -970,7 +970,7 @@
       if(error.status!==404 || !/引用|reference/i.test(error.message) || !identity || !body)throw error;
       window.reportFlowDiagnostic?.('overview_reference_expired','retry',{endpoint:'overview',append:Number(JSON.parse(body).begIndex)>0,tab_type:tabGroup(tab),key_change_ms:state.lastRiotKeyChangeAt?Date.now()-state.lastRiotKeyChangeAt:-1});
       const input=JSON.parse(body);delete input.playerRef;
-      return await request(JSON.stringify({...input,gameName:identity.gameName,tagLine:identity.tagLine,region:apiRegion(tab),serverId:tabServerID(tab)||input.serverId||''}));
+      return await request(JSON.stringify({...input,gameName:identity.gameName,tagLine:identity.tagLine,region:riotTab(tab)?tab.region||tab.data?.player?.region||'':'',serverId:tabServerID(tab)||input.serverId||''}));
     }
   }
   function finishOverviewLoad(tab) {
@@ -1080,7 +1080,7 @@
       const verificationTime={};
       const verification = { ...verificationTime, ...(background?{background:true}:{}), ...(tabGroup(tab) === "pro" && !append ? { expectedTier: tab.expectedTier || "" } : {}), ...(!append && tab.dirty ? { expectGameId: String(tab.dirtyGameId || "0") } : {}) };
       const body = tab.current && connected() ? null : JSON.stringify(tab.riotId && !tab.playerRef
-		? { ...verification, ...(tab.fromLadder ? { exactRiotId: true } : {}), gameName: tab.riotId.gameName, tagLine: tab.riotId.tagLine, region: apiRegion(tab), serverId: tabServerID(tab), count: requestCount, begIndex, force, freshHistory:manual, ...(retryDetails?{retryDetails:true}:{}), matchFilter: tab.matchFilter }
+		? { ...verification, ...(tab.fromLadder ? { exactRiotId: true } : {}), gameName: tab.riotId.gameName, tagLine: tab.riotId.tagLine, region: riotTab(tab)?tab.region||tab.data?.player?.region||"":"", serverId: tabServerID(tab), count: requestCount, begIndex, force, freshHistory:manual, ...(retryDetails?{retryDetails:true}:{}), matchFilter: tab.matchFilter }
 		: { ...verification, playerRef: tab.playerRef, serverId: tabServerID(tab), count: requestCount, begIndex, force, freshHistory:manual, ...(retryDetails?{retryDetails:true}:{}), matchFilter: tab.matchFilter });
       const retryHistory = riotTab(tab) || tab.current && connected() && state.status?.clientRegion !== "TENCENT";
       const timeout = retryHistory ? 190_000 : 25_000;
@@ -1321,7 +1321,7 @@
     const tagLine = player?.tagLine || tab?.riotId?.tagLine || "";
     if (!playerRef && (!gameName || !tagLine)) return null;
     const key = gameName && tagLine ? `${tab.region || player?.region}:${gameName.toLowerCase()}#${tagLine.toLowerCase()}` : playerRef;
-    return { key, body: playerRef ? { playerRef } : { gameName, tagLine, region: apiRegion(tab) } };
+    return { key, body: playerRef ? { playerRef } : { gameName, tagLine, region: riotTab(tab)?tab.region||player?.region||"":"" } };
   }
   function syncOverviewSupplementRefs(tab) {
     const target = overviewSupplementTarget(tab), ref = tab.data?.player?.playerRef;
@@ -2724,8 +2724,8 @@
   window.addEventListener("deep-legends:friends-presence", (event) => {
     if (state.destroyed) return;
     if(typeof otherProbe<"u"&&otherProbe("presence",event.detail?.friends))return;
-    const friends = Array.isArray(event.detail?.friends) ? event.detail.friends : [];
-    state.friendPresence = new Map(friends.filter(friend => friend?.playerRef).map(friend => [friend.playerRef, friend]));
+    const f = Array.isArray(event.detail?.friends) ? event.detail.friends : [];
+    state.friendPresence = new Map(f.filter(x => x?.playerRef).map(x => [x.playerRef, x]));
     updateFriendPresenceChips();
   });
   function currentGameMarkup(tab) {
@@ -4318,7 +4318,7 @@
         const result = await api("/api/gameplay/match-tiers", {
           method: "POST",
           body: JSON.stringify({
-            region: apiRegion(tab),
+            region: riotTab(tab)?tab.region||tab.data?.player?.region||"":"",
             playerRef,
             gameName: player.gameName || tab.riotId?.gameName || "",
             tagLine: player.tagLine || tab.riotId?.tagLine || "",
@@ -4562,7 +4562,7 @@
       const result = await api("/api/gameplay/match-timeline", {
         method: "POST",
         body: JSON.stringify({
-          diagnosticBatch,gameId: Number(match.gameId), region: apiRegion(tab),
+          diagnosticBatch,gameId: Number(match.gameId), region: riotTab(tab)?tab.region||tab.data?.player?.region||"":"",
           serverId: tabServerID(tab), playerRef: tab.data?.player?.playerRef || tab.playerRef || "",
         }),
       }, `match-timeline:${key}`, 25000);
@@ -4670,7 +4670,7 @@
     const key = `${tab.region}:${match.gameId}`;
     if (!state.perkStatsRefreshes.has(key)) {
       state.perkStatsRefreshes.set(key, (async () => {
-        try { return await api("/api/gameplay/match", { method: "POST", body: JSON.stringify({ gameId: Number(match.gameId), participantId: Number(subject.participantId), region: apiRegion(tab), refresh: "perk-stats" }) }, `perk-stats:${key}`, 25000); }
+        try { return await api("/api/gameplay/match", { method: "POST", body: JSON.stringify({ gameId: Number(match.gameId), participantId: Number(subject.participantId), region: riotTab(tab)?tab.region||tab.data?.player?.region||"":"", refresh: "perk-stats" }) }, `perk-stats:${key}`, 25000); }
         catch { return null; }
       })());
     }
@@ -4998,45 +4998,44 @@
     requestAnimationFrame(()=>fitMatchTags(view.list,true));
     return true;
   }
-  function overviewHeadProbeKey(t){return `${apiRegion(t)||tabServerID(t)||"cn"}:${String(t?.data?.player?.playerRef||t?.playerRef||(t?.riotId?.gameName?`${t.riotId.gameName}#${t.riotId.tagLine||""}`:"")||t?.key||"").toLowerCase()}`;}
-  function otherProbe(act,arg){const w=typeof window<"u"?window:null,d=typeof document<"u"?document:globalThis.document;if(!state._op&&w?.deepLegendsOtherProbe)state._op=w.deepLegendsOtherProbe({state,document:d,window:w,activeTab,probe:probeOverviewHead,apiRegion,tabServerID,updateChips:updateFriendPresenceChips,now:()=>Date.now(),setTimeout,clearTimeout});if(state._op){if(act)state._op[act](arg);return state._op;}const t=state.overlay?.at(-1)||(state.section==="overview"?activeTab():null);if(act==="sync"&&t&&!t.current&&!t.closed&&t.data&&!state._opl&&d?.head){state._opl=1;const s=d.createElement("script");s.src="/overview-auto-probe.js";s.onload=()=>{state._opl=0;otherProbe("sync");};s.onerror=()=>{state._opl=0;};d.head.append(s);}return null;}
+  function overviewHeadProbeKey(t){const r=riotTab(t)?t?.region||t?.data?.player?.region||"":"";return `${r||tabServerID(t)||"cn"}:${String(t?.data?.player?.playerRef||t?.playerRef||(t?.riotId?.gameName?`${t.riotId.gameName}#${t.riotId.tagLine||""}`:"")||t?.key||"").toLowerCase()}`;}
+  function otherProbe(a,g){const w=typeof window<"u"?window:null,d=typeof document<"u"?document:globalThis.document;if(!state._op&&w?.deepLegendsOtherProbe)state._op=w.deepLegendsOtherProbe({state,document:d,window:w,activeTab,probe:probeOverviewHead,apiRegion,tabServerID,updateChips:updateFriendPresenceChips,now:Date.now,setTimeout,clearTimeout});if(state._op)return a&&state._op[a](g),state._op;const t=state.overlay?.at(-1)||(state.section==="overview"?activeTab():null);if(a==="sync"&&t&&!t.current&&!t.closed&&t.data&&!state._opl&&d?.head){state._opl=1;const s=d.createElement("script");s.src="/overview-auto-probe.js";s.onload=s.onerror=()=>{state._opl=0;otherProbe("sync");};d.head.append(s);}}
   async function probeOverviewHead(tab,reason="section-return",opts){
-    const auto=reason!=="section-return"&&reason!=="head-probe";
+    const auto=reason!=="section-return"&&reason!=="head-probe",w=typeof window<"u"?window:null;
     if(!tab||tab.closed||state.destroyed||tab.headProbeRunning||tab.loading||tab.loadingMore||!tab.data||!tabReady(tab)||historyServiceState(tab)||tab.quotaRetry)return false;
-    if(Date.now()<Number(tab.detailRetryNotBefore||0)){tab._hp="rate-limited";return false;}
+    if(Date.now()<Number(tab.detailRetryNotBefore||0))return tab._hp="rate-limited",false;
     const k=typeof overviewHeadProbeKey<"u"?overviewHeadProbeKey(tab):String(tab.playerRef||tab.key||""),m=state.overviewHeadProbeAt||=new Map(),now=Date.now();
     if(!auto&&!opts&&now-Number(m.get(k)||0)<15_000&&!(typeof shouldReloadOverview<"u"&&shouldReloadOverview(tab)))return false;
-    const ref=tab.data.player?.playerRef||tab.playerRef||"",reg=apiRegion(tab),base={serverId:tabServerID(tab),count:5,matchFilter:tab.matchFilter,freshHistory:true,...opts?.body};
-    const body=ref?{...base,playerRef:ref,...(reg?{region:reg}:{})}:{...base,gameName:tab.riotId?.gameName||"",tagLine:tab.riotId?.tagLine||"",...(reg?{region:reg}:{})};
+    const d=tab.data,ref=d.player?.playerRef||tab.playerRef||"",reg=riotTab(tab)?tab.region||d.player?.region||"":"",b={serverId:tabServerID(tab),count:5,matchFilter:tab.matchFilter,freshHistory:true,...opts?.body,...(reg?{region:reg}:{})};
+    const body=ref?{...b,playerRef:ref}:{...b,gameName:tab.riotId?.gameName||"",tagLine:tab.riotId?.tagLine||""};
     if(!ref&&!body.gameName)return false;
     m.set(k,now);tab.headProbeRunning=true;tab._he=null;
-    const token=tab.overviewRequestToken,filter=tab.matchFilter,before=tab.data.matches?.length||0;
-    if(!auto&&typeof window<"u")window.reportFlowDiagnostic?.("overview_reload_reason",reason,{matches_before:before,matches_after:before});
+    const tok=tab.overviewRequestToken,flt=tab.matchFilter,bef=d.matches?.length||0;
+    !auto&&w?.reportFlowDiagnostic?.("overview_reload_reason",reason,{matches_before:bef,matches_after:bef});
     try{
       const p=await api(opts?.url||"/api/gameplay/history-head",{method:"POST",body:JSON.stringify(body)},`head-probe:${tab.key}`,25000);
-      if(tab.closed||state.destroyed||token!==tab.overviewRequestToken||filter!==tab.matchFilter||!tab.data){tab._hp="skipped";return false;}
-      const old=tab.data.matches||[],inc=p.matches||[],full=Boolean(opts?.full)||p.headScope==="full",seen=new Set(old.map(x=>String(x.gameId))),add=inc.filter(x=>!seen.has(String(x.gameId))),overlap=inc.length>add.length,rep=p.replaceMatches===true||(full&&inc.length>=20&&!overlap);
-      if(!opts&&!rep&&inc.length>=body.count&&old.length&&!overlap){tab.headProbeRunning=false;tab._hp="updated";void loadOverview(tab,true,false,false,true);return false;}
-      if(add.length||(rep&&inc.length)){
-        let nm;
+      if(tab.closed||state.destroyed||tok!==tab.overviewRequestToken||flt!==tab.matchFilter||!tab.data)return tab._hp="skipped",false;
+      const old=tab.data.matches||[],inc=p.matches||[],full=Boolean(opts?.full)||p.headScope==="full",seen=new Set(old.map(x=>String(x.gameId))),add=inc.filter(x=>!seen.has(String(x.gameId))),ov=inc.length>add.length,rep=p.replaceMatches===true||(full&&inc.length>=20&&!ov);
+      if(!opts&&!rep&&inc.length>=body.count&&old.length&&!ov)return tab.headProbeRunning=false,tab._hp="updated",void loadOverview(tab,true,false,false,true),false;
+      const up=add.length>0||(rep&&inc.length>0);
+      if(up){
+        let nm=add.concat(old);
         if(rep){const ids=new Set(inc.map(x=>String(x.gameId)));let hit=-1;old.forEach((x,i)=>{if(ids.has(String(x.gameId)))hit=i;});nm=hit>=0?[...inc,...old.slice(hit+1).filter(x=>!ids.has(String(x.gameId)))]:[...inc];}
-        else nm=[...add,...old];
         const c=overviewContainer(tab),sc=c?.closest?.(".player-overlay-scroll")||document.getElementById("app-scroll"),top=sc?Number(sc.scrollTop||0):null,nd={...tab.data,matches:nm};
-        if(rep&&!overlap){if(p.pagination)nd.pagination=p.pagination;tab.nextBegIndex=nm.length;}
+        if(rep&&!ov){if(p.pagination)nd.pagination=p.pagination;tab.nextBegIndex=nm.length;}
         if(full){
-          if(p.player){const o=tab.data.player||{};nd.player={...o,...p.player};for(const k of ["displayName","gameName"])if(o[k]&&!String(nd.player[k]||"").trim())nd.player[k]=o[k];}
+          if(p.player){const o=tab.data.player||{};nd.player={...o,...p.player};for(const f of ["displayName","gameName"])if(o[f]&&!String(nd.player[f]||"").trim())nd.player[f]=o[f];}
           for(const f of "ranks,masteries,historicalRanks,rankMilestones".split(","))if(p[f]?.length)nd[f]=p[f];
           for(const f of "historyRequested,historyLoaded,recentRanked,ability,positions,rankedQueues,activityHours,recentPlayers,overall,championStats".split(","))if(p[f]!=null)nd[f]=p[f];
         }
         tab.data=nd;
-        if((filter||"all")==="all"){tab.overviewStreak=computeOverviewStreak(nd.matches,nd.pagination?.hasMore,nd.player?.playerRef);tab.latestAllGameId=String(p.latestAllGameId??nd.matches[0]?.gameId??"");}
+        if((flt||"all")==="all"){tab.overviewStreak=computeOverviewStreak(nd.matches,nd.pagination?.hasMore,nd.player?.playerRef);tab.latestAllGameId=String(p.latestAllGameId??nd.matches[0]?.gameId??"");}
         if(c&&c._overviewViewTab===tab&&!tab.overviewSubpage&&c.querySelector(".match-list"))flushOverviewBatch(tab,["matches",...(full?["career",...(p.player||p.ranks?.length||p.masteries?.length?["identity"]:[])]:[])],"head-probe");
         else renderFilteredMatchView(tab);
         if(sc&&top!==null)sc.scrollTop=top;
       }
-      tab.loadedAt=Date.now();
-      const up=add.length>0||(rep&&inc.length>0);tab._hp=up?"updated":"unchanged";
-      if(typeof window<"u")window.reportFlowDiagnostic?.("overview_reload_reason",auto?reason:"head-probe",{result:tab._hp,matches_before:before,matches_after:tab.data.matches.length});
+      tab.loadedAt=Date.now();tab._hp=up?"updated":"unchanged";
+      w?.reportFlowDiagnostic?.("overview_reload_reason",auto?reason:"head-probe",{result:tab._hp,matches_before:bef,matches_after:tab.data.matches.length});
       return up;
     }catch(e){const rl=e?.errorKind==="rate-limited"||Number(e?.status)===429;if(rl)tab.detailRetryNotBefore=Date.now()+Math.max(1000,Number(e?.retryAfterMs)||Number(e?.retryAfter)*1000||15_000);tab._hp=rl?"rate-limited":"error";tab._he=e;return false;}
     finally{tab.headProbeRunning=false;}
@@ -5424,7 +5423,7 @@
   }
   async function ensureScoreDetails(match, tab) {
     if(!match || match.scorePartsLoaded || !match.participants?.some(p=>p.score && !Array.isArray(p.score.parts)))return;
-    const playerRef=tab.data?.player?.playerRef || tab.playerRef || '',region=apiRegion(tab),serverId=tabServerID(tab);
+    const playerRef=tab.data?.player?.playerRef || tab.playerRef || '',region=riotTab(tab)?tab.region||tab.data?.player?.region||'':'',serverId=tabServerID(tab);
     if(!playerRef || (!riotTab(tab) && !serverId))return;
     const flights=tab.scorePartsFlights ||= new Map(),id=String(match.gameId),key=[region,serverId,playerRef,id].join('|');
     if(flights.has(key))return flights.get(key);
@@ -5434,7 +5433,7 @@
       try {
         const fresh=await api('/api/gameplay/match',{method:'POST',body:JSON.stringify({gameId:Number(match.gameId),participantId:Number(subject.participantId),region,serverId,playerRef,refresh:'score-parts'})},`score-parts:${tab.key}:${id}`,25000);
         if(tab.closed || !(tab.data?.matches || []).includes(match) || String(fresh?.gameId)!==id || Number(fresh?.subjectParticipantId)!==Number(subject.participantId))return;
-        if(playerRef!==(tab.data?.player?.playerRef || tab.playerRef || '') || serverId!==tabServerID(tab) || region!==apiRegion(tab))return;
+        if(playerRef!==(tab.data?.player?.playerRef || tab.playerRef || '') || serverId!==tabServerID(tab) || region!==(riotTab(tab)?tab.region||tab.data?.player?.region||'':''))return;
         const freshSubject=fresh.participants?.find(p=>Number(p.participantId)===Number(subject.participantId));
         if(freshSubject?.playerRef!==playerRef || !freshSubject.score || !Array.isArray(freshSubject.score.parts))return;
         for(const participant of match.participants || []){const score=fresh.participants?.find(p=>p.participantId===participant.participantId)?.score;if(score)participant.score=score;}
@@ -7738,7 +7737,7 @@
       const skills = footer ? "" : fallbackEmptySkill ? '<div class="sg-skills is-fill-empty" aria-hidden="true"></div>' : (source === "pro" || source === "specialist" ? renderProSkillOrder(config.build) : "");
       const hasSkills = footer ? footer.hasSkills : (fallbackEmptySkill || Boolean(skills));
       const items = footer ? footer.html : renderRuneEquipment(config, skills, false);
-      const rp = source === "specialist" && config.position ? livePositionValue(config.position) : "", mp = source === "specialist" ? livePositionValue(target?.position) : "", offRole = source === "specialist" && Boolean(config.offRole || rp && mp && rp !== mp && ["top","jungle","mid","adc","support"].includes(rp));
+      const offRole = source === "specialist" && Boolean(mod?.isOffRoleRow ? mod.isOffRoleRow(config, target, livePositionValue) : config.offRole);
       const cornerSpells = renderRuneSpellIcons(config);
    return `<div class="specialist-game-row ${tone}${sameRow ? " is-same-matchup" : ""}${selected ? " is-selected" : ""}" role="radio" aria-checked="${selected}" tabindex="0" data-rune-choice="${escapeHTML(choiceKey)}"><div class="specialist-game-head"><span class="specialist-game-choice"><span class="radio-mark" aria-hidden="true"></span>${championIcon}<span class="specialist-game-title"><strong>${escapeHTML(title)}</strong><span class="specialist-game-meta">${sameRow ? '<span class="matchup-same-badge">同对位</span>' : ""}${position ? `<span class="rune-position-tag${offRole ? " is-off-role" : ""}"${offRole ? ' data-off-role="true"' : ""}>${escapeHTML(position)}</span>` : ""}${config.eventLabel ? `<span class="pro-event-label">${escapeHTML(config.eventLabel)}</span>` : ""}${config.winKnown === false ? '<span data-tooltip="该局胜负未获官方确认">胜负未确认</span>' : ""}</span></span></span><span class="specialist-opponent is-${tone.slice(3)}"><span class="specialist-result-dot" aria-hidden="true"></span>${config.opponentChampionId ? iconFigure("champion", config.opponentChampionId, opponentName, "small") : ""}<span class="specialist-opponent-copy"><b>${escapeHTML(opponentName)}</b><small>${escapeHTML(opponentPlayer)}</small></span>${opponentRank}</span></div><div class="specialist-game-content"><div class="specialist-game-runes${hasSkills ? " has-skills" : ""}">${renderUnifiedRuneBoard(config, cornerSpells)}${items}${config.selectedComplete === false ? '<p class="pro-rune-status">属性碎片：上游未提供完整槽位；这套数据尚不完整，暂时不能应用。</p>' : ""}</div></div></div>`;
     }).join("");
