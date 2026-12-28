@@ -996,7 +996,9 @@ func (c *r345StaticCapturer) CaptureClientRect(rect image.Rectangle) (MayhemPixe
 
 func (c *r345StaticCapturer) Close() {}
 
-// ---------- P4：浮层左列排版 + 6 张检查 PNG 输出 ----------
+// ---------- P4：浮层双列排版 + 6 张检查 PNG 输出 ----------
+// 注：R348 P2 将大招与任务传送紧凑列移至召唤师技能外侧（敌方在右侧时放右边、敌方在左侧时镜像放左边），
+// 保持召唤师技能逐行严格对齐；此处保留原测试名与全部宽高/文案/不越界断言并按新规则说明列位置。
 
 func TestR345P4OverlayLeftColumnLayoutAndRenderSixPNGs(t *testing.T) {
 	icons := map[string]*MayhemPixelView{
@@ -1008,7 +1010,7 @@ func TestR345P4OverlayLeftColumnLayoutAndRenderSixPNGs(t *testing.T) {
 		spellTimerKeyQuestTeleport: makeSolidSpellIcon(color.RGBA{R: 188, G: 112, B: 255, A: 255}, 32),
 	}
 
-	// 1. 仅右列有内容 -> 220u 宽，与现有完全一致
+	// 1. 仅召唤师技能列有内容 -> 220u 宽，与现有完全一致
 	panel := spellTimerPanel{cx: 1280, line: 406.4, s: 1.0}
 	onlyRight := []spellTimerRowCard{{
 		Row: 0,
@@ -1022,7 +1024,7 @@ func TestR345P4OverlayLeftColumnLayoutAndRenderSixPNGs(t *testing.T) {
 		t.Fatalf("only-right rect = %+v, want 220x83", plRight)
 	}
 
-	// 2. 仅左列有内容 -> 用现有单格样式（220u 宽，1项高 46u，2项高 83u）
+	// 2. 仅大招/任务传送紧凑列有内容 -> 用现有单格样式（220u 宽，1项高 46u，2项高 83u）
 	onlyLeft := []spellTimerRowCard{{
 		Row: 0,
 		Spells: []spellTimerSpellView{
@@ -1034,9 +1036,9 @@ func TestR345P4OverlayLeftColumnLayoutAndRenderSixPNGs(t *testing.T) {
 		t.Fatalf("only-left rect = %+v, want single-column 220x46", plLeftOnly)
 	}
 
-	// 3. 左右两列都有内容 -> 左侧加一列紧凑宽（约 84u + 间距），不加行、不加高（仍为 83u 高）
+	// 3. 双列都有内容 -> 在召唤师技能外侧加约 84u 紧凑列（R348 P2：右侧默认放右边、左侧镜像放左边），不加行、不加高（仍为 83u 高）
 	dualCards := []spellTimerRowCard{
-		// 行 0：左列大招(冷却中)+任务传送(可能就绪黄色)，右列闪现+点燃
+		// 行 0：召唤师技能(闪现+点燃) + 外侧紧凑列(第 1 行大招冷却中、第 2 行任务传送可能就绪黄色)
 		{
 			Row: 0,
 			Spells: []spellTimerSpellView{
@@ -1046,14 +1048,14 @@ func TestR345P4OverlayLeftColumnLayoutAndRenderSixPNGs(t *testing.T) {
 				{Key: "SummonerDot", Earliest: 810, Latest: 810, State: spellTimerCooling, Progress: 0.55, Remaining: 90},
 			},
 		},
-		// 行 1：仅左列大招（单格样式）
+		// 行 1：仅大招（单格样式）
 		{
 			Row: 1,
 			Spells: []spellTimerSpellView{
 				{Key: spellTimerKeyUltimate, Earliest: 780, Latest: 790, State: spellTimerMaybe, Progress: 1.0, Remaining: 15},
 			},
 		},
-		// 行 2：仅右列双招（与现有完全一致）
+		// 行 2：仅召唤师技能双招（与现有完全一致）
 		{
 			Row: 2,
 			Spells: []spellTimerSpellView{
@@ -1061,7 +1063,7 @@ func TestR345P4OverlayLeftColumnLayoutAndRenderSixPNGs(t *testing.T) {
 				{Key: "SummonerTeleport", Earliest: 860, Latest: 900, State: spellTimerMaybe, Progress: 1.0, Remaining: 30},
 			},
 		},
-		// 行 3：双列单行（大招 + 闪现 -> 高 46u，不加高）
+		// 行 3：双列单行（召唤师技能闪现 + 外侧大招 -> 高 46u，不加高）
 		{
 			Row: 3,
 			Spells: []spellTimerSpellView{
@@ -1069,7 +1071,7 @@ func TestR345P4OverlayLeftColumnLayoutAndRenderSixPNGs(t *testing.T) {
 				{Key: "SummonerFlash", Earliest: 940, Latest: 940, State: spellTimerCooling, Progress: 0.3, Remaining: 220},
 			},
 		},
-		// 行 4：已就绪技能必须直接消失（含一条 ready 的大招和一条冷却中的虚弱 -> 仅剩右列单格）
+		// 行 4：已就绪技能必须直接消失（含一条 ready 的大招和一条冷却中的虚弱 -> 仅剩召唤师技能单格）
 		{
 			Row: 4,
 			Spells: []spellTimerSpellView{
@@ -1083,7 +1085,7 @@ func TestR345P4OverlayLeftColumnLayoutAndRenderSixPNGs(t *testing.T) {
 	if len(plDual) != 5 {
 		t.Fatalf("expected 5 cards, got %d", len(plDual))
 	}
-	// 行 0 双列高仍为 83（不加高），宽 > 220（含 ~84u 左列）
+	// 行 0 双列高仍为 83（不加高），宽 > 220（含 ~84u 外侧紧凑列）
 	if plDual[0].Rect.Dy() != 83 || plDual[0].Rect.Dx() < 300 || plDual[0].Rect.Dx() > 330 {
 		t.Fatalf("row 0 dual rect = %v, want width ~314 height 83", plDual[0].Rect)
 	}
@@ -1091,12 +1093,12 @@ func TestR345P4OverlayLeftColumnLayoutAndRenderSixPNGs(t *testing.T) {
 	if plDual[3].Rect.Dy() != 46 || plDual[3].Rect.Dx() != plDual[0].Rect.Dx() {
 		t.Fatalf("row 3 dual-1-row rect = %v, want width %d height 46", plDual[3].Rect, plDual[0].Rect.Dx())
 	}
-	// 行 4 大招已就绪消失，退化为仅右列单格 220x46
+	// 行 4 大招已就绪消失，退化为仅召唤师技能单格 220x46
 	if plDual[4].Rect.Dx() != 220 || plDual[4].Rect.Dy() != 46 {
 		t.Fatalf("row 4 after ready-pruned rect = %v, want 220x46", plDual[4].Rect)
 	}
 
-	// 验证左列紧凑文案：不写「剩 x:xx」，不确定阶段用黄色 #f6c861
+	// 验证外侧紧凑列文案：不写「剩 x:xx」，不确定阶段用黄色 #f6c861
 	ltCool, lcCool := spellTimerCompactLeftText(dualCards[0].Spells[0])
 	if ltCool != "13:10" || strings.Contains(ltCool, "剩") || lcCool != spellTimerColorPrimary {
 		t.Fatalf("compact cool = (%q,%v)", ltCool, lcCool)

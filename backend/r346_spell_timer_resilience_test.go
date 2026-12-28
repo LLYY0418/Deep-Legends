@@ -848,7 +848,7 @@ func TestR346P1RelativeTimeDisplayAndBackfillOnTab(t *testing.T) {
 	sess.mu.Unlock()
 
 	// 点击第 0 行（Garen，明朗靴 10 急速，非启迪系）：Flash（300*100/110 = 272.73s -> 4:33）+ Ultimate（80s -> 1:20）
-	// 形成双列卡片：左窄列 = Ultimate，右列 = Flash
+	// 形成双列卡片：内侧召唤师技能列 = Flash，外侧紧凑列 = Ultimate（R348 P2 将大招移至召唤师技能外侧）
 	sx, sy := spellTimerIconXY(panel, false, 0, 0)
 	ux, uy := spellTimerUltDotCenter(panel, false, 0)
 	qpcCast, _ := clk.QPC()
@@ -876,7 +876,7 @@ func TestR346P1RelativeTimeDisplayAndBackfillOnTab(t *testing.T) {
 		if strings.HasPrefix(txt, "剩 ") {
 			sawRightRemaining = true
 		}
-		// 左窄列大招直接显示剩余时间数字（不带「剩 」前缀，也不带 00:xx 假就绪时刻）
+		// 外侧紧凑列大招直接显示剩余时间数字（不带「剩 」前缀，也不带 00:xx 假就绪时刻）
 		if txt == "1:20" || txt == "1:19" || txt == "1:14" || (len(txt) == 4 && txt[1] == ':' && !strings.HasPrefix(txt, "剩")) {
 			sawLeftDigits = true
 		}
