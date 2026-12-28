@@ -893,6 +893,7 @@ type spellTimerSession struct {
 	hasteCatalog      *spellTimerHasteCatalog
 	ultSpecs          map[int64]spellTimerUltimateSpec
 	lastEventTabSeq   uint64
+	lastCalibTabSeq   uint64
 	layout            spellTimerLayout
 	notchOffsetX      float64 // 校准后 panel.cx - notch.cx，保证缺口小图校正误差 <= 1px
 	notchOffsetY      float64 // 校准后 panel.line - notch.line
@@ -944,15 +945,52 @@ func (s *spellTimerSession) stopPanelTrackingLocked() {
 	}
 }
 
-// pruneAndHasActiveTimersLocked 清理已到达最晚就绪时间的技能记录并返回是否仍有未就绪计时（需持 s.mu）。
+// pruneAndHasActiveTimersLocked 清理已到达最晚就绪时间的技能记录（含相对计时）并返回是否仍有未就绪计时（需持 s.mu）。
 func (s *spellTimerSession) pruneAndHasActiveTimersLocked() bool {
 	if s.tracker == nil {
 		return false
 	}
-	if s.hasBaseTime {
-		s.tracker.PruneExpired(s.currentGameTimeLocked())
-	}
+	s.tracker.PruneExpiredAt(s.currentGameTimeLocked(), s.currentMonoSecLocked())
 	return s.tracker.HasAny()
+}
+
+func (s *spellTimerSession) currentMonoSecLocked() float64 {
+	nowQPC, freq := s.deps.QPC()
+	if freq <= 0 {
+		freq = s.qpcFreq
+	}
+	if freq <= 0 {
+		freq = 1_000_000
+	}
+	return float64(nowQPC) / float64(freq)
+}
+
+func (s *spellTimerSession) applyGameTimeCalibrationLocked(gameTime float64, midQPC int64) int {
+	if gameTime < 0 {
+		gameTime = 0
+	}
+	s.baseGameTime = gameTime
+	s.baseQPC = midQPC
+	s.hasBaseTime = true
+	if s.tracker == nil {
+		return 0
+	}
+	freq := float64(s.qpcFreq)
+	if freq <= 0 {
+		freq = 1_000_000
+	}
+	return s.tracker.ResolveGameTime(gameTime, float64(midQPC)/freq)
+}
+
+func spellTimerHitKindString(k spellTimerHitKind) string {
+	switch k {
+	case spellTimerHitUltimate:
+		return "ultimate"
+	case spellTimerHitQuest:
+		return "quest_teleport"
+	default:
+		return "summoner"
+	}
 }
 
 // hideOverlay 统一持 overlayMu -> mu 隐藏浮层并同步更新 overlayVisible，同时停止面板拖动跟踪，防止 Tab 松开或记录归零后残留。
@@ -1063,6 +1101,12 @@ func (s *spellTimerSession) run() {
 		completed = true
 		return
 	}
+
+	// 4.5 会话就绪时异步校准一次对局时间，并记录一次 gamestats 是否可读的探测诊断（不阻塞启动、不加新轮询）
+	go func() {
+		defer recoverPanic("spell_timer.gamestats_probe")
+		s.probeGameTimeAtStart()
+	}()
 
 	// 5. 启动后台定时维护协程（每秒重画可见浮层、10 秒校对局时间）
 	go func() {
@@ -1189,6 +1233,16 @@ func (s *spellTimerSession) waitForEnemyRoster() (string, []spellTimerLivePlayer
 		reqCtx, cancel := context.WithTimeout(s.ctx, s.deps.ClickAPITimeout)
 		players, err := s.deps.LiveClient.FetchPlayerList(reqCtx)
 		cancel()
+		if (err != nil || len(players) == 0) && s.ctx.Err() == nil {
+			if allClient, ok := s.deps.LiveClient.(spellTimerAllGameDataClient); ok && allClient != nil {
+				allCtx, allCancel := context.WithTimeout(s.ctx, s.deps.ClickAPITimeout)
+				allData, allErr := allClient.FetchAllGameData(allCtx)
+				allCancel()
+				if allErr == nil && allData.HasPlayers && len(allData.Players) > 0 {
+					players, err = allData.Players, nil
+				}
+			}
+		}
 		if err == nil && len(players) > 0 {
 			selfTeam, enemies := selectSpellTimerEnemies(players, s.meta.SelfIdentityCandidates, "")
 			if len(enemies) == 0 {
@@ -1818,6 +1872,8 @@ func (s *spellTimerSession) onTabDown() {
 
 	// P3：仅在按下 Tab 时读一次 /liveclientdata/eventdata（海克斯龙、终极猎人、公理圆弧），不加任何定时轮询
 	s.triggerEventDataOnTabDown(seq)
+	// P1：每次按下 Tab 时异步校准一次对局时间，读到后立即回填无对局时间的相对计时并刷新浮层
+	s.triggerGameTimeCalibrationOnTabDown(seq)
 
 	// 检查窗口尺寸/位置是否变化：仅位置变化时更新原点；尺寸变化时要求重新校准
 	if calibrated && capr != nil {
@@ -3032,16 +3088,15 @@ func (s *spellTimerSession) alignOverlayAfterSettle(panel spellTimerPanel) {
 		return
 	}
 	now := s.currentGameTimeLocked()
-	if s.hasBaseTime {
-		s.tracker.PruneExpired(now)
-	}
+	nowMono := s.currentMonoSecLocked()
+	s.tracker.PruneExpiredAt(now, nowMono)
 	layout := s.layout
 	layout.panel = panel
 	clientRC := s.lastClientRect
 	tracker := s.tracker
 	s.mu.Unlock()
 
-	views := tracker.Snapshot(now)
+	views := tracker.SnapshotAt(now, nowMono)
 	if len(views) == 0 {
 		s.hideOverlay()
 		return
@@ -3241,7 +3296,212 @@ func (s *spellTimerSession) processClickQueued(ev spellInputEvent) {
 	s.processHitTargetClick(ev, layout, clientRC, hitKind, row, slot)
 }
 
-// triggerEventDataOnTabDown 仅在每次按下 Tab 时读取一次 /liveclientdata/eventdata，绝不轮询。
+// safeFetchGameStats 包装 FetchGameStats 并捕获异常，确保 panic 时不会把零值 GameTime 当成功写入。
+func (s *spellTimerSession) safeFetchGameStats(ctx context.Context) (st spellTimerGameStats, sentQPC, recvQPC int64, durMs int64, err error) {
+	t0 := s.deps.Now()
+	err = errors.New("gamestats panic")
+	defer func() {
+		if r := recover(); r != nil {
+			durMs = s.deps.Now().Sub(t0).Milliseconds()
+			if durMs < 0 {
+				durMs = 0
+			}
+			err = &spellTimerLiveAPIError{
+				Endpoint:   "gamestats",
+				Stage:      "read",
+				DurationMs: durMs,
+				Err:        errors.New("gamestats panic recovered"),
+			}
+		}
+	}()
+	sent, _ := s.deps.QPC()
+	got, fetchErr := s.deps.LiveClient.FetchGameStats(ctx)
+	recv, _ := s.deps.QPC()
+	durMs = s.deps.Now().Sub(t0).Milliseconds()
+	if durMs < 0 {
+		durMs = 0
+	}
+	return got, sent, recv, durMs, fetchErr
+}
+
+// safeFetchPlayerList 包装 FetchPlayerList 并捕获异常。
+func (s *spellTimerSession) safeFetchPlayerList(ctx context.Context) (players []spellTimerLivePlayer, durMs int64, err error) {
+	t0 := s.deps.Now()
+	err = errors.New("playerlist panic")
+	defer func() {
+		if r := recover(); r != nil {
+			durMs = s.deps.Now().Sub(t0).Milliseconds()
+			if durMs < 0 {
+				durMs = 0
+			}
+			err = &spellTimerLiveAPIError{
+				Endpoint:   "playerlist",
+				Stage:      "read",
+				DurationMs: durMs,
+				Err:        errors.New("playerlist panic recovered"),
+			}
+		}
+	}()
+	got, fetchErr := s.deps.LiveClient.FetchPlayerList(ctx)
+	durMs = s.deps.Now().Sub(t0).Milliseconds()
+	if durMs < 0 {
+		durMs = 0
+	}
+	return got, durMs, fetchErr
+}
+
+// safeFetchAllGameData 包装可选的 FetchAllGameData 兜底接口并捕获异常。
+func (s *spellTimerSession) safeFetchAllGameData(ctx context.Context, client spellTimerAllGameDataClient) (all spellTimerAllGameData, sentQPC, recvQPC int64, durMs int64, err error) {
+	t0 := s.deps.Now()
+	err = errors.New("allgamedata panic")
+	defer func() {
+		if r := recover(); r != nil {
+			durMs = s.deps.Now().Sub(t0).Milliseconds()
+			if durMs < 0 {
+				durMs = 0
+			}
+			err = &spellTimerLiveAPIError{
+				Endpoint:   "allgamedata",
+				Stage:      "read",
+				DurationMs: durMs,
+				Err:        errors.New("allgamedata panic recovered"),
+			}
+		}
+	}()
+	sent, _ := s.deps.QPC()
+	got, fetchErr := client.FetchAllGameData(ctx)
+	recv, _ := s.deps.QPC()
+	durMs = s.deps.Now().Sub(t0).Milliseconds()
+	if durMs < 0 {
+		durMs = 0
+	}
+	return got, sent, recv, durMs, fetchErr
+}
+
+// probeGameTimeAtStart 会话开始时探测一次 gamestats 是否可读并校准对局时间（不加轮询）。
+func (s *spellTimerSession) probeGameTimeAtStart() {
+	if s.ctx.Err() != nil || s.deps.LiveClient == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(s.ctx, s.deps.ClickAPITimeout)
+	st, sent, recv, durMs, err := s.safeFetchGameStats(ctx)
+	cancel()
+	if s.ctx.Err() != nil {
+		return
+	}
+	if err == nil {
+		s.mu.Lock()
+		resolved := s.applyGameTimeCalibrationLocked(st.GameTime, (sent+recv)/2)
+		shouldRender := resolved > 0 && s.tabDown && s.calibrated
+		s.mu.Unlock()
+		s.deps.RecordDiagnostic(map[string]any{
+			"event":       "spell_timer_gamestats_probe",
+			"ok":          true,
+			"duration_ms": durMs,
+		})
+		if shouldRender {
+			s.renderAndShowOverlay()
+		}
+		return
+	}
+
+	errDiag := spellTimerLiveAPIErrorDiag("gamestats", 1, durMs, err)
+	s.deps.RecordDiagnostic(errDiag)
+	probeDiag := map[string]any{
+		"event":       "spell_timer_gamestats_probe",
+		"ok":          false,
+		"stage":       errDiag["stage"],
+		"http_status": errDiag["http_status"],
+		"duration_ms": errDiag["duration_ms"],
+	}
+	if f, ok := errDiag["field"]; ok {
+		probeDiag["field"] = f
+	}
+	if ft, ok := errDiag["field_type"]; ok {
+		probeDiag["field_type"] = ft
+	}
+	s.deps.RecordDiagnostic(probeDiag)
+}
+
+// triggerGameTimeCalibrationOnTabDown 每次按下 Tab 异步校准一次对局时间；
+// 若当前存在无对局时间的相对计时记录，读到后立即回填换算成就绪时刻、重算传送 10:00 规则并刷新浮层。
+func (s *spellTimerSession) triggerGameTimeCalibrationOnTabDown(seq uint64) {
+	if s.deps.LiveClient == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.lastCalibTabSeq == seq {
+		s.mu.Unlock()
+		return
+	}
+	s.lastCalibTabSeq = seq
+	s.mu.Unlock()
+
+	go func(tabSeq uint64) {
+		defer recoverPanic("spell_timer.tab_clock_calib")
+		ctx, cancel := context.WithTimeout(s.ctx, s.deps.ClickAPITimeout)
+		st, sent, recv, durMs, err := s.safeFetchGameStats(ctx)
+		cancel()
+		if s.ctx.Err() != nil {
+			return
+		}
+
+		var (
+			gotTime    bool
+			gameTime   float64
+			midQPC     int64
+			allPlayers []spellTimerLivePlayer
+		)
+		if err == nil {
+			gotTime = true
+			gameTime = st.GameTime
+			midQPC = (sent + recv) / 2
+		} else {
+			s.deps.RecordDiagnostic(spellTimerLiveAPIErrorDiag("gamestats", 1, durMs, err))
+			if allClient, ok := s.deps.LiveClient.(spellTimerAllGameDataClient); ok && allClient != nil {
+				allCtx, allCancel := context.WithTimeout(s.ctx, s.deps.ClickAPITimeout)
+				allData, aSent, aRecv, aDurMs, aErr := s.safeFetchAllGameData(allCtx, allClient)
+				allCancel()
+				if s.ctx.Err() != nil {
+					return
+				}
+				if aErr != nil {
+					s.deps.RecordDiagnostic(spellTimerLiveAPIErrorDiag("allgamedata", 1, aDurMs, aErr))
+				} else {
+					if allData.HasGameTime {
+						gotTime = true
+						gameTime = allData.GameStats.GameTime
+						midQPC = (aSent + aRecv) / 2
+					}
+					if allData.HasPlayers {
+						allPlayers = allData.Players
+					}
+				}
+			}
+		}
+
+		if len(allPlayers) > 0 {
+			syncNow := 0.0
+			if gotTime {
+				syncNow = gameTime
+			}
+			s.syncEnemiesFromPlayerList(syncNow, allPlayers)
+		}
+		if !gotTime || s.ctx.Err() != nil {
+			return
+		}
+
+		s.mu.Lock()
+		resolved := s.applyGameTimeCalibrationLocked(gameTime, midQPC)
+		shouldRender := resolved > 0 && s.tabDown && s.calibrated
+		s.mu.Unlock()
+		if shouldRender {
+			s.renderAndShowOverlay()
+		}
+	}(seq)
+}
+
+// triggerEventDataOnTabDown 仅在每次按下 Tab 时低优先级读取一次 /liveclientdata/eventdata，绝不轮询、绝不阻塞点击读取。
 func (s *spellTimerSession) triggerEventDataOnTabDown(seq uint64) {
 	evClient, ok := s.deps.LiveClient.(spellTimerEventDataClient)
 	if !ok || evClient == nil {
@@ -3257,28 +3517,36 @@ func (s *spellTimerSession) triggerEventDataOnTabDown(seq uint64) {
 
 	go func(tabSeq uint64) {
 		defer recoverPanic("spell_timer.tab_eventdata")
-		ctx, cancel := context.WithTimeout(s.ctx, s.deps.ClickAPITimeout)
-		events, err := evClient.FetchEventData(ctx)
-		cancel()
-		if err != nil || s.ctx.Err() != nil {
-			return
-		}
-		s.mu.Lock()
-		selfTeam := s.selfTeam
-		players := append([]spellTimerLivePlayer(nil), s.enemies...)
-		tracker := s.tracker
-		tabStillDown := s.tabDown && s.tabSeq == tabSeq
-		overlayVisible := s.overlayVisible
-		s.mu.Unlock()
-		if tracker == nil || len(players) == 0 {
-			return
-		}
-		// 合并己方列表（若需要完整队伍匹配，enemies 均属敌方，直接用 enemies 识别敌方事件）
-		summary := summarizeSpellTimerEvents(events, players, selfTeam)
-		tracker.UpdateEventSummary(summary)
-		if tabStillDown && overlayVisible {
-			s.renderAndShowOverlay()
-		}
+		s.deps.RunLowPriority(func() {
+			t0 := s.deps.Now()
+			ctx, cancel := context.WithTimeout(s.ctx, s.deps.ClickAPITimeout)
+			events, err := evClient.FetchEventData(ctx)
+			cancel()
+			durMs := s.deps.Now().Sub(t0).Milliseconds()
+			if s.ctx.Err() != nil {
+				return
+			}
+			if err != nil {
+				s.deps.RecordDiagnostic(spellTimerLiveAPIErrorDiag("eventdata", 1, durMs, err))
+				return
+			}
+			s.mu.Lock()
+			selfTeam := s.selfTeam
+			players := append([]spellTimerLivePlayer(nil), s.enemies...)
+			tracker := s.tracker
+			tabStillDown := s.tabDown && s.tabSeq == tabSeq
+			overlayVisible := s.overlayVisible
+			s.mu.Unlock()
+			if tracker == nil || len(players) == 0 {
+				return
+			}
+			// 合并己方列表（若需要完整队伍匹配，enemies 均属敌方，直接用 enemies 识别敌方事件）
+			summary := summarizeSpellTimerEvents(events, players, selfTeam)
+			tracker.UpdateEventSummary(summary)
+			if tabStillDown && overlayVisible {
+				s.renderAndShowOverlay()
+			}
+		})
 	}(seq)
 }
 
@@ -3365,6 +3633,16 @@ func (s *spellTimerSession) processHitClick(ev spellInputEvent, layout spellTime
 func (s *spellTimerSession) processHitTargetClick(ev spellInputEvent, layout spellTimerLayout, clientRC MayhemWindowRect, hitKind spellTimerHitKind, row, slot int) {
 	apiStart := s.deps.Now()
 
+	// 点了就算：立刻以点击 QPC（缺失时取当前 QPC）定准点击时刻，绝不因 2999 接口失败丢弃点击。
+	clickQPC := ev.ClickQPC
+	if clickQPC <= 0 {
+		clickQPC, _ = s.deps.QPC()
+	}
+	tabQPC := ev.TabQPC
+	if tabQPC <= 0 {
+		tabQPC = clickQPC
+	}
+
 	// 并行请求 gamestats、playerlist，并在低优先级线程截敌方 5 行「技能图标 + 头像」竖条计算整张得分表。
 	// 预先将 statsErr / playersErr 置为未完成错误，保证协程异常恢复时绝不把零值当成功写入记录。
 	var (
@@ -3386,11 +3664,9 @@ func (s *spellTimerSession) processHitTargetClick(ev spellInputEvent, layout spe
 	go func() {
 		defer wg.Done()
 		defer recoverPanic("spell_timer.click_stats")
-		for attempt := 0; attempt < 2; attempt++ {
+		for attempt := 1; attempt <= 2; attempt++ {
 			ctx, cancel := context.WithTimeout(s.ctx, s.deps.ClickAPITimeout)
-			sent, _ := s.deps.QPC()
-			st, err := s.deps.LiveClient.FetchGameStats(ctx)
-			recv, _ := s.deps.QPC()
+			st, sent, recv, durMs, err := s.safeFetchGameStats(ctx)
 			cancel()
 			if err == nil {
 				stats, statsSentQPC, statsRecvQPC, statsErr = st, sent, recv, nil
@@ -3400,15 +3676,16 @@ func (s *spellTimerSession) processHitTargetClick(ev spellInputEvent, layout spe
 			if s.ctx.Err() != nil {
 				return
 			}
+			s.deps.RecordDiagnostic(spellTimerLiveAPIErrorDiag("gamestats", attempt, durMs, err))
 		}
 	}()
 
 	go func() {
 		defer wg.Done()
 		defer recoverPanic("spell_timer.click_players")
-		for attempt := 0; attempt < 2; attempt++ {
+		for attempt := 1; attempt <= 2; attempt++ {
 			ctx, cancel := context.WithTimeout(s.ctx, s.deps.ClickAPITimeout)
-			pl, err := s.deps.LiveClient.FetchPlayerList(ctx)
+			pl, durMs, err := s.safeFetchPlayerList(ctx)
 			cancel()
 			if err == nil {
 				players, playersErr = pl, nil
@@ -3418,6 +3695,7 @@ func (s *spellTimerSession) processHitTargetClick(ev spellInputEvent, layout spe
 			if s.ctx.Err() != nil {
 				return
 			}
+			s.deps.RecordDiagnostic(spellTimerLiveAPIErrorDiag("playerlist", attempt, durMs, err))
 		}
 	}()
 
@@ -3448,34 +3726,55 @@ func (s *spellTimerSession) processHitTargetClick(ev spellInputEvent, layout spe
 	}()
 
 	wg.Wait()
-	apiMs := s.deps.Now().Sub(apiStart).Milliseconds()
 
 	// 会话已结束或已换局：直接丢弃迟到响应
 	if s.ctx.Err() != nil {
 		return
 	}
-	if statsErr != nil || playersErr != nil {
-		s.mu.Lock()
-		knownRows := countSpellTimerKnownRows(s.layout.rows)
-		champID := int64(0)
-		if row >= 0 && row < len(s.layout.rows) {
-			if eid := s.layout.rows[row]; eid >= 0 && eid < len(s.enemyChampionIDs) {
-				champID = s.enemyChampionIDs[eid]
+
+	timeSource := ""
+	playersSource := ""
+	if statsErr == nil {
+		timeSource = "gamestats"
+	}
+	if playersErr == nil && len(players) > 0 {
+		playersSource = "playerlist"
+	}
+
+	// 兜底：若 gamestats 或 playerlist 任一失败，仅读一次 allgamedata 并同时复用于时间与玩家信息
+	if (timeSource == "" || playersSource == "") && s.ctx.Err() == nil {
+		if allClient, ok := s.deps.LiveClient.(spellTimerAllGameDataClient); ok && allClient != nil {
+			ctx, cancel := context.WithTimeout(s.ctx, s.deps.ClickAPITimeout)
+			allData, aSent, aRecv, aDurMs, aErr := s.safeFetchAllGameData(ctx, allClient)
+			cancel()
+			if s.ctx.Err() != nil {
+				return
+			}
+			if aErr != nil {
+				s.deps.RecordDiagnostic(spellTimerLiveAPIErrorDiag("allgamedata", 1, aDurMs, aErr))
+			} else {
+				if timeSource == "" && allData.HasGameTime {
+					stats = allData.GameStats
+					statsSentQPC = aSent
+					statsRecvQPC = aRecv
+					statsErr = nil
+					timeSource = "allgamedata"
+				}
+				if playersSource == "" && allData.HasPlayers && len(allData.Players) > 0 {
+					players = allData.Players
+					playersErr = nil
+					playersSource = "allgamedata"
+				}
 			}
 		}
-		s.mu.Unlock()
-		s.deps.RecordDiagnostic(map[string]any{
-			"event":        "spell_timer_click",
-			"row":          row,
-			"slot":         slot,
-			"champion_id":  champID,
-			"rows_changed": false,
-			"known_rows":   knownRows,
-			"api_ms":       apiMs,
-			"capture_ms":   faceCaptureMs,
-			"result":       "api-failed",
-		})
-		return
+	}
+
+	if playersSource == "" {
+		playersSource = "cached"
+	}
+	apiMs := s.deps.Now().Sub(apiStart).Milliseconds()
+	if apiMs < 0 {
+		apiMs = 0
 	}
 
 	s.mu.Lock()
@@ -3483,21 +3782,42 @@ func (s *spellTimerSession) processHitTargetClick(ev spellInputEvent, layout spe
 	if freq <= 0 {
 		freq = 1_000_000
 	}
-	sentSec := float64(statsSentQPC) / freq
-	recvSec := float64(statsRecvQPC) / freq
-	clickSec := float64(ev.ClickQPC) / freq
-	tabSec := float64(ev.TabQPC) / freq
-	tClick := spellTimerClickGameTime(stats.GameTime, sentSec, recvSec, clickSec)
-	tTab := spellTimerClickGameTime(stats.GameTime, sentSec, recvSec, tabSec)
-	if tClick < 0 {
-		tClick = 0
+	clickSec := float64(clickQPC) / freq
+	tabSec := float64(tabQPC) / freq
+
+	var (
+		tClick      float64
+		tTab        float64
+		hasGameTime bool
+	)
+	if timeSource == "gamestats" || timeSource == "allgamedata" {
+		sentSec := float64(statsSentQPC) / freq
+		recvSec := float64(statsRecvQPC) / freq
+		tClick = spellTimerClickGameTime(stats.GameTime, sentSec, recvSec, clickSec)
+		tTab = spellTimerClickGameTime(stats.GameTime, sentSec, recvSec, tabSec)
+		if tClick < 0 {
+			tClick = 0
+		}
+		if tTab < 0 {
+			tTab = 0
+		}
+		hasGameTime = true
+		s.applyGameTimeCalibrationLocked(stats.GameTime, (statsSentQPC+statsRecvQPC)/2)
+	} else if s.hasBaseTime {
+		timeSource = "calibrated"
+		tClick = s.baseGameTime + float64(clickQPC-s.baseQPC)/freq
+		tTab = s.baseGameTime + float64(tabQPC-s.baseQPC)/freq
+		if tClick < 0 {
+			tClick = 0
+		}
+		if tTab < 0 {
+			tTab = 0
+		}
+		hasGameTime = true
+	} else {
+		timeSource = "none"
+		hasGameTime = false
 	}
-	if tTab < 0 {
-		tTab = 0
-	}
-	s.baseGameTime = stats.GameTime
-	s.baseQPC = (statsSentQPC + statsRecvQPC) / 2
-	s.hasBaseTime = true
 
 	// 先通过联合分配更新行映射（仅在全部认清且待改行未被遮挡时生效），再决定点的是哪个敌人；绝不只改被点的那一行
 	rowsChanged := false
@@ -3516,25 +3836,32 @@ func (s *spellTimerSession) processHitTargetClick(ev spellInputEvent, layout spe
 	tracker := s.tracker
 	s.mu.Unlock()
 
+	hitKindStr := spellTimerHitKindString(hitKind)
+
 	if tracker == nil || enemyID < 0 {
 		if enemyID < 0 {
 			s.deps.RecordDiagnostic(map[string]any{
-				"event":        "spell_timer_click",
-				"row":          row,
-				"slot":         slot,
-				"champion_id":  int64(0),
-				"rows_changed": rowsChanged,
-				"known_rows":   knownRows,
-				"api_ms":       apiMs,
-				"capture_ms":   faceCaptureMs,
-				"result":       "row-unknown",
+				"event":          "spell_timer_click",
+				"hit_kind":       hitKindStr,
+				"time_source":    timeSource,
+				"players_source": playersSource,
+				"row":            row,
+				"slot":           slot,
+				"champion_id":    int64(0),
+				"rows_changed":   rowsChanged,
+				"known_rows":     knownRows,
+				"api_ms":         apiMs,
+				"capture_ms":     faceCaptureMs,
+				"result":         "row-unknown",
 			})
 		}
 		return
 	}
 
-	// 用最新的 playerlist 刷新敌方装备/等级/技能
-	s.syncEnemiesFromPlayerList(tClick, players)
+	// 仅在读到新鲜玩家列表时刷新敌方装备/等级/技能；否则沿用本局缓存快照
+	if playersSource == "playerlist" || playersSource == "allgamedata" {
+		s.syncEnemiesFromPlayerList(tClick, players)
+	}
 
 	// 复用本次点击已截取的 stripView 读取上路本带传送的任务图标亮暗状态（0 额外截图）
 	if hasStripView {
@@ -3552,6 +3879,13 @@ func (s *spellTimerSession) processHitTargetClick(ev spellInputEvent, layout spe
 	tpIcon := s.spellIcons["SummonerTeleport"]
 	s.mu.Unlock()
 
+	recordSpell := func(raw string) (spellTimerClickOutcome, string) {
+		if hasGameTime {
+			return tracker.RecordWithReason(enemyID, raw, tTab, tClick, ev.TabQPC)
+		}
+		return tracker.RecordRelativeWithReason(enemyID, raw, tabSec, clickSec, ev.TabQPC)
+	}
+
 	var rawSpell string
 	var spellKey string
 	var outcome spellTimerClickOutcome
@@ -3566,7 +3900,7 @@ func (s *spellTimerSession) processHitTargetClick(ev spellInputEvent, layout spe
 		if ev.Button == "right" {
 			outcome = tracker.Cancel(enemyID, rawSpell, ev.TabQPC)
 		} else {
-			outcome, rejectReason = tracker.RecordWithReason(enemyID, rawSpell, tTab, tClick, ev.TabQPC)
+			outcome, rejectReason = recordSpell(rawSpell)
 		}
 
 	case spellTimerHitQuest:
@@ -3597,7 +3931,7 @@ func (s *spellTimerSession) processHitTargetClick(ev spellInputEvent, layout spe
 				outcome = spellTimerOutcomeUnsupported
 				rejectReason = "quest-not-lit"
 			} else {
-				outcome = tracker.Record(enemyID, rawSpell, tTab, tClick, ev.TabQPC)
+				outcome, _ = recordSpell(rawSpell)
 			}
 		}
 
@@ -3608,7 +3942,7 @@ func (s *spellTimerSession) processHitTargetClick(ev spellInputEvent, layout spe
 		if ev.Button == "right" {
 			outcome = tracker.Cancel(enemyID, rawSpell, ev.TabQPC)
 		} else {
-			outcome = tracker.Record(enemyID, rawSpell, tTab, tClick, ev.TabQPC)
+			outcome, _ = recordSpell(rawSpell)
 		}
 		spellKey, _ = canonicalSpellTimerKey(rawSpell)
 	}
@@ -3634,6 +3968,9 @@ func (s *spellTimerSession) processHitTargetClick(ev spellInputEvent, layout spe
 	}
 	clickDiag := map[string]any{
 		"event":           "spell_timer_click",
+		"hit_kind":        hitKindStr,
+		"time_source":     timeSource,
+		"players_source":  playersSource,
 		"row":             row,
 		"slot":            slot,
 		"champion_id":     champID,
@@ -3778,9 +4115,8 @@ func (s *spellTimerSession) renderAndShowOverlay() {
 		return
 	}
 	now := s.currentGameTimeLocked()
-	if s.hasBaseTime {
-		s.tracker.PruneExpired(now)
-	}
+	nowMono := s.currentMonoSecLocked()
+	s.tracker.PruneExpiredAt(now, nowMono)
 	layout := s.layout
 	clientRC := s.lastClientRect
 	icons := s.spellIcons
@@ -3793,7 +4129,7 @@ func (s *spellTimerSession) renderAndShowOverlay() {
 	tracker := s.tracker
 	s.mu.Unlock()
 
-	views := tracker.Snapshot(now)
+	views := tracker.SnapshotAt(now, nowMono)
 	if len(views) == 0 {
 		s.hideOverlay()
 		return
@@ -3891,16 +4227,40 @@ func (s *spellTimerSession) runPeriodicMaintenance() {
 			s.mu.Unlock()
 			if visible && hasAny {
 				ctx, cancel := context.WithTimeout(s.ctx, s.deps.ClickAPITimeout)
-				sent, _ := s.deps.QPC()
-				st, err := s.deps.LiveClient.FetchGameStats(ctx)
-				recv, _ := s.deps.QPC()
+				st, sent, recv, durMs, err := s.safeFetchGameStats(ctx)
 				cancel()
-				if err == nil && s.ctx.Err() == nil {
+				var (
+					gotTime  bool
+					gameTime float64
+					midQPC   int64
+				)
+				if err == nil {
+					gotTime = true
+					gameTime = st.GameTime
+					midQPC = (sent + recv) / 2
+				} else if s.ctx.Err() == nil {
+					s.deps.RecordDiagnostic(spellTimerLiveAPIErrorDiag("gamestats", 1, durMs, err))
+					if allClient, ok := s.deps.LiveClient.(spellTimerAllGameDataClient); ok && allClient != nil {
+						allCtx, allCancel := context.WithTimeout(s.ctx, s.deps.ClickAPITimeout)
+						allData, aSent, aRecv, aDurMs, aErr := s.safeFetchAllGameData(allCtx, allClient)
+						allCancel()
+						if aErr != nil && s.ctx.Err() == nil {
+							s.deps.RecordDiagnostic(spellTimerLiveAPIErrorDiag("allgamedata", 1, aDurMs, aErr))
+						} else if aErr == nil && allData.HasGameTime {
+							gotTime = true
+							gameTime = allData.GameStats.GameTime
+							midQPC = (aSent + aRecv) / 2
+						}
+					}
+				}
+				if gotTime && s.ctx.Err() == nil {
 					s.mu.Lock()
-					s.baseGameTime = st.GameTime
-					s.baseQPC = (sent + recv) / 2
-					s.hasBaseTime = true
+					resolved := s.applyGameTimeCalibrationLocked(gameTime, midQPC)
+					shouldRender := resolved > 0 && s.tabDown && s.calibrated
 					s.mu.Unlock()
+					if shouldRender {
+						s.renderAndShowOverlay()
+					}
 				}
 			}
 		}

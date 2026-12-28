@@ -441,8 +441,19 @@ func resolveSpellTimerRenderIcon(icons map[string]*MayhemPixelView, sp spellTime
 	return nil
 }
 
-// spellTimerCompactLeftText 返回双列模式左列的紧凑显示文本与颜色（不写「剩 x:xx」，不确定阶段用「可能就绪」黄色）。
+// spellTimerCompactLeftText 返回双列模式左列的紧凑显示文本与颜色（不写「剩 x:xx」，不确定阶段用「可能就绪」黄色；
+// 无对局时间时直接显示剩余时间数字，如 1:45）。
 func spellTimerCompactLeftText(sp spellTimerSpellView) (string, color.RGBA) {
+	if sp.TimeUnknown {
+		switch sp.State {
+		case spellTimerUp:
+			return "", color.RGBA{}
+		case spellTimerMaybe:
+			return formatSpellTimerRemaining(sp.Remaining), spellTimerColorMaybe
+		default:
+			return formatSpellTimerRemaining(sp.Remaining), spellTimerColorPrimary
+		}
+	}
 	switch sp.State {
 	case spellTimerUp:
 		return "", color.RGBA{}
@@ -824,7 +835,18 @@ func formatSpellTimerRemaining(sec float64) string {
 }
 
 // spellTimerCardTexts 返回允许展示的两种状态文案与颜色（不含任何算法说明；已就绪技能不展示）。
+// 当 TimeUnknown 为 true（无对局时间模式）时只显示「剩 x:xx」，不虚构就绪时刻。
 func spellTimerCardTexts(sp spellTimerSpellView) (primaryText string, primaryColor color.RGBA, secondaryText string, secondaryColor color.RGBA) {
+	if sp.TimeUnknown {
+		switch sp.State {
+		case spellTimerUp:
+			return "", color.RGBA{}, "", color.RGBA{}
+		case spellTimerMaybe:
+			return "可能就绪", spellTimerColorMaybe, "剩 " + formatSpellTimerRemaining(sp.Remaining), spellTimerColorSecondary
+		default:
+			return "剩 " + formatSpellTimerRemaining(sp.Remaining), spellTimerColorPrimary, "", color.RGBA{}
+		}
+	}
 	switch sp.State {
 	case spellTimerUp:
 		return "", color.RGBA{}, "", color.RGBA{}

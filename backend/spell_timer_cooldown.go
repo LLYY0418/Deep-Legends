@@ -66,6 +66,7 @@ type spellTimerCast struct {
 	PostEffectSeconds    float64                 // 大招持续期间不走冷却秒数（仅进最晚）
 	AxiomKillTimes       []float64               // 大招释放后敌人参与击杀的时刻列表（公理圆弧）
 	HasteCatalog         *spellTimerHasteCatalog // 客户端动态解析目录，nil 时自动回退默认
+	UnknownGameTime      bool                    // P1：无对局时间模式（At 为相对基准 0，传送取 10:00 前后规则并集）
 }
 
 type spellTimerReady struct {
@@ -246,7 +247,24 @@ func computeSpellTimerReady(c spellTimerCast) (spellTimerReady, bool) {
 	top := strings.EqualFold(c.Position, "TOP")
 	if tp {
 		tail = spellTimerTeleportTail
-		if c.At >= spellTimerUnleashedAt {
+		if c.UnknownGameTime {
+			// P1：无对局时间无法判断当前是否在 10:00 前/后，取「10:00 前（含 10:00 封顶可能）与 10:00 后强化传送」两种规则并集：
+			// 最早取较小值，最晚取较大值；后续一旦读到对局时间立即按真实 castGameTime 重算。
+			afterSlow := spellTimerUnleashed(c.Level)
+			afterFast := afterSlow
+			if top {
+				switch c.TopQuestLit {
+				case spellTimerTriYes:
+					afterFast -= spellTimerTopQuestCut
+					afterSlow -= spellTimerTopQuestCut
+				case spellTimerTriNo:
+				default:
+					afterFast -= spellTimerTopQuestCut
+				}
+			}
+			fast = math.Min(c.BaseSeconds, afterFast)
+			slow = math.Max(c.BaseSeconds, afterSlow)
+		} else if c.At >= spellTimerUnleashedAt {
 			slow = spellTimerUnleashed(c.Level)
 			fast = slow
 			if top {
@@ -273,7 +291,7 @@ func computeSpellTimerReady(c spellTimerCast) (spellTimerReady, bool) {
 		Inferrable: open && !tp && c.Keystone != spellTimerSpellbook,
 		Sources:    sources,
 	}
-	if tp && c.At < spellTimerUnleashedAt {
+	if tp && !c.UnknownGameTime && c.At < spellTimerUnleashedAt {
 		// P2.7：10:00 变形时剩余冷却不会超过强化传送上限，最早与最晚同步封顶
 		unleashedBase := spellTimerUnleashed(c.Level)
 		capFastBase, capSlowBase := unleashedBase, unleashedBase
@@ -368,11 +386,13 @@ func computeSpellTimerUltimateReady(c spellTimerCast, cat *spellTimerHasteCatalo
 	earliest := c.At + cdFast
 	latest := c.At + math.Max(0, c.PostEffectSeconds) + cdSlow
 
-	// 9. 公理圆弧等击杀返还大招冷却装备（最早/最晚同步缩短，不低于 0.5s）
+	// 9. 公理圆弧等击杀返还大招冷却装备（最早/最晚同步缩短，不低于 0.5s；无对局时间模式等回填对局时间后再应用）
 	refundRate := 0.0
 	if rate, ok := cat.ultRefundRate(c.ItemIDs); ok {
 		refundRate = rate
-		earliest, latest = applySpellTimerAxiomArcRefund(earliest, latest, c.At, cdFast, cdSlow, rate, c.AxiomKillTimes)
+		if !c.UnknownGameTime {
+			earliest, latest = applySpellTimerAxiomArcRefund(earliest, latest, c.At, cdFast, cdSlow, rate, c.AxiomKillTimes)
+		}
 	}
 
 	sources := map[string]any{

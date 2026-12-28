@@ -250,7 +250,8 @@ func (p *panicLiveClient) FetchGameStats(ctx context.Context) (spellTimerGameSta
 	return p.fakeSpellTimerLiveClient.FetchGameStats(ctx)
 }
 
-// TestSpellTimerRework2ClickStatsPanicDoesNotRecord 验证点击请求协程 panic 恢复后 statsErr 非 nil，绝不产生计时记录。
+// TestSpellTimerRework2ClickStatsPanicDoesNotRecord 验证点击请求协程 panic 恢复后绝不把零值 GameTime 当作有效 gamestats，
+// 按 R346 P1「点了就算」安全降级为无对局时间（time_source="none"）相对计时，且会话不崩溃。
 func TestSpellTimerRework2ClickStatsPanicDoesNotRecord(t *testing.T) {
 	clk := newFakeSpellTimerClock()
 	live := &panicLiveClient{
@@ -266,7 +267,7 @@ func TestSpellTimerRework2ClickStatsPanicDoesNotRecord(t *testing.T) {
 	live.panicOnStats.Store(true)
 
 	var diagMu sync.Mutex
-	var clickFailed int
+	var clickRecordedNone int
 	inp := newFakeSpellInputSource()
 	mgr := newSpellTimerManager(spellTimerRuntimeDeps{
 		Supported:  func() bool { return true },
@@ -282,9 +283,9 @@ func TestSpellTimerRework2ClickStatsPanicDoesNotRecord(t *testing.T) {
 		},
 		QueryTaskState: func() spellInputTaskState { return spellInputTaskReady },
 		RecordDiagnostic: func(ev map[string]any) {
-			if ev["event"] == "spell_timer_click" && ev["result"] == "api-failed" {
+			if ev["event"] == "spell_timer_click" && ev["result"] == "recorded" && ev["time_source"] == "none" {
 				diagMu.Lock()
-				clickFailed++
+				clickRecordedNone++
 				diagMu.Unlock()
 			}
 		},
@@ -322,13 +323,14 @@ func TestSpellTimerRework2ClickStatsPanicDoesNotRecord(t *testing.T) {
 	qpc, _ := clk.QPC()
 	inp.Send(spellInputEvent{Kind: "click", Button: "left", X: int(ix + 10), Y: int(iy + 10), ClickQPC: qpc, TabQPC: qpc})
 
-	waitSpellTimerCondition(t, 2*time.Second, "panic click reported api-failed", func() bool {
+	waitSpellTimerCondition(t, 2*time.Second, "panic click degraded to time_source=none", func() bool {
 		diagMu.Lock()
 		defer diagMu.Unlock()
-		return clickFailed == 1
+		return clickRecordedNone == 1
 	})
-	if sess.tracker.HasAny() {
-		t.Fatalf("click stats panic must not produce any tracker record")
+	snaps := sess.tracker.SnapshotAt(0, float64(qpc)/1_000_000)
+	if len(snaps) != 1 || len(snaps[0].Spells) != 1 || !snaps[0].Spells[0].TimeUnknown {
+		t.Fatalf("click stats panic must degrade to relative timer (TimeUnknown=true), got %+v", snaps)
 	}
 }
 

@@ -74,6 +74,7 @@ type spellTimerSpellView struct {
 	BaseSeconds  float64
 	CosmicSource string
 	IconKey      string // 可选：大招使用每个敌人独立图标键（如 Ultimate:84）
+	TimeUnknown  bool   // P1：无对局时间模式（仅显示剩余时间，读到对局时间后自动切换就绪时刻）
 }
 
 type spellTimerEnemyView struct {
@@ -105,14 +106,22 @@ type spellTimerReadyDiag struct {
 }
 
 type spellTimerRecord struct {
-	key              string
-	clickAt          float64
-	cast             spellTimerCast
-	ready            spellTimerReady
-	maxBoots         float64 // 记录期间出现过的最大鞋子急速，用于星界洞悉推断
-	inferredCosmic   bool
-	prevCosmic       spellTimerCosmic
-	prevCosmicSource string
+	key               string
+	clickAt           float64
+	cast              spellTimerCast
+	ready             spellTimerReady
+	maxBoots          float64 // 记录期间出现过的最大鞋子急速，用于星界洞悉推断
+	inferredCosmic    bool
+	prevCosmic        spellTimerCosmic
+	prevCosmicSource  string
+	topQuestLitAtCast spellTimerTriState // P5：记录施放当时的上路任务状态快照（unknown / no / yes）
+
+	// P1 无对局时间时的相对计时字段（单调时钟 QPC 秒）
+	timeUnknown  bool
+	castMonoSec  float64
+	clickMonoSec float64
+	earliestRel  float64
+	latestRel    float64
 }
 
 type spellTimerEnemyState struct {
@@ -259,13 +268,35 @@ func (t *spellTimerTracker) buildCast(enemy *spellTimerEnemyState, key string, a
 	}, "", true
 }
 
+// applyTopQuestSnapshotToRecord 按 P5 规则将新读到的上路任务点亮状态应用到单条传送记录：
+// 1. 施放时确定未点亮（no）：后续点亮绝不改变本次冷却；
+// 2. 施放时未知（unknown）：后续读到确定未点亮（no）可收窄为未点亮；读到已点亮（yes）则保留 unknown（最早减 30s、最晚不减 30s）；
+// 3. 施放时已点亮（yes）：保持早晚均减 30s。
+func applyTopQuestSnapshotToRecord(rec *spellTimerRecord, newLit spellTimerTriState) bool {
+	if rec == nil || rec.key != "SummonerTeleport" {
+		return false
+	}
+	if rec.topQuestLitAtCast == spellTimerTriUnknown && newLit == spellTimerTriNo {
+		rec.topQuestLitAtCast = spellTimerTriNo
+		rec.cast.TopQuestLit = spellTimerTriNo
+		return true
+	}
+	rec.cast.TopQuestLit = rec.topQuestLitAtCast
+	return false
+}
+
 func recomputeSpellTimerRecord(rec *spellTimerRecord, cosmic spellTimerCosmic) {
 	rec.cast.Cosmic = cosmic
+	rec.cast.TopQuestLit = rec.topQuestLitAtCast
 	ready, ok := computeSpellTimerReady(rec.cast)
 	if !ok {
 		return
 	}
 	rec.ready = ready
+	if rec.timeUnknown {
+		rec.earliestRel = ready.Earliest
+		rec.latestRel = ready.Latest
+	}
 }
 
 func recomputeSpellTimerRecordPerks(rec *spellTimerRecord, info spellTimerTrackedEnemy, cat *spellTimerHasteCatalog) {
@@ -274,7 +305,7 @@ func recomputeSpellTimerRecordPerks(rec *spellTimerRecord, info spellTimerTracke
 	rec.cast.Transcendence = info.Perks.Transcendence
 	rec.cast.JackOfAllTrades = info.Perks.JackOfAllTrades
 	rec.cast.UltimateHunter = info.Perks.UltimateHunter
-	rec.cast.TopQuestLit = info.TopQuestLit
+	applyTopQuestSnapshotToRecord(rec, info.TopQuestLit)
 	if cat != nil {
 		rec.cast.HasteCatalog = cat
 	}
@@ -283,6 +314,10 @@ func recomputeSpellTimerRecordPerks(rec *spellTimerRecord, info spellTimerTracke
 		return
 	}
 	rec.ready = ready
+	if rec.timeUnknown {
+		rec.earliestRel = ready.Earliest
+		rec.latestRel = ready.Latest
+	}
 }
 
 // UpdateEnemy 更新敌人的等级、装备、技能等信息；正在走的冷却不因买鞋变化，只记录期间最大鞋子急速用于星界洞悉推断。
@@ -362,7 +397,7 @@ func (t *spellTimerTracker) SetEnemyChampionInfo(enemyID int, championID int64, 
 	}
 }
 
-// SetEnemyTopQuestLit 更新敌方上路任务图标是否点亮，并在传送正在冷却时即时同步重算。
+// SetEnemyTopQuestLit 更新敌方上路任务图标是否点亮，并按 P5 快照规则决定是否收窄正在冷却的传送记录。
 func (t *spellTimerTracker) SetEnemyTopQuestLit(enemyID int, lit spellTimerTriState) {
 	if lit == spellTimerTriUnknown {
 		return
@@ -382,7 +417,9 @@ func (t *spellTimerTracker) SetEnemyTopQuestLit(enemyID int, lit spellTimerTriSt
 	}
 	st.info.TopQuestLit = lit
 	if rec, exists := st.records["SummonerTeleport"]; exists {
-		recomputeSpellTimerRecordPerks(rec, st.info, t.hasteCatalog)
+		if applyTopQuestSnapshotToRecord(rec, lit) {
+			recomputeSpellTimerRecordPerks(rec, st.info, t.hasteCatalog)
+		}
 	}
 }
 
@@ -440,7 +477,7 @@ func (t *spellTimerTracker) UpdateEventSummary(summary spellTimerEventSummary) {
 			st.info.TakedownTimes = append([]float64(nil), times...)
 		}
 		// 若该敌人的大招正在走冷却且持有公理圆弧，幂等重算大招释放后的参与击杀返还
-		if rec, exists := st.records[spellTimerKeyUltimate]; exists {
+		if rec, exists := st.records[spellTimerKeyUltimate]; exists && !rec.timeUnknown {
 			rec.cast.AxiomKillTimes = append([]float64(nil), st.info.TakedownTimes...)
 			if ready, ok := computeSpellTimerReady(rec.cast); ok {
 				rec.ready = ready
@@ -557,14 +594,15 @@ func (t *spellTimerTracker) recordInternal(enemyID int, rawSpell string, tTab, t
 	}
 
 	st.records[key] = &spellTimerRecord{
-		key:              key,
-		clickAt:          tClick,
-		cast:             cast,
-		ready:            ready,
-		maxBoots:         ready.BootsHaste,
-		inferredCosmic:   inferred,
-		prevCosmic:       prevCosmic,
-		prevCosmicSource: prevSource,
+		key:               key,
+		clickAt:           tClick,
+		cast:              cast,
+		ready:             ready,
+		maxBoots:          ready.BootsHaste,
+		inferredCosmic:    inferred,
+		prevCosmic:        prevCosmic,
+		prevCosmicSource:  prevSource,
+		topQuestLitAtCast: st.info.TopQuestLit,
 	}
 	if tabQPC != 0 {
 		st.lastTabQPC[key] = tabQPC
@@ -574,6 +612,153 @@ func (t *spellTimerTracker) recordInternal(enemyID int, rawSpell string, tTab, t
 		return spellTimerOutcomeRestarted, ""
 	}
 	return spellTimerOutcomeRecorded, ""
+}
+
+// RecordRelative 在无对局时间（time_source="none"）时以单调时钟 QPC 秒建立相对计时记录，绝不丢弃点击。
+func (t *spellTimerTracker) RecordRelative(enemyID int, rawSpell string, tabMonoSec, clickMonoSec float64, tabQPC int64) spellTimerClickOutcome {
+	outcome, _ := t.RecordRelativeWithReason(enemyID, rawSpell, tabMonoSec, clickMonoSec, tabQPC)
+	return outcome
+}
+
+// RecordRelativeWithReason 与 RecordRelative 相同，额外返回不支持时的细化原因。
+func (t *spellTimerTracker) RecordRelativeWithReason(enemyID int, rawSpell string, tabMonoSec, clickMonoSec float64, tabQPC int64) (spellTimerClickOutcome, string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	key, ok := canonicalSpellTimerKey(rawSpell)
+	if !ok {
+		return spellTimerOutcomeUnsupported, "unsupported"
+	}
+	st, exists := t.enemies[enemyID]
+	if !exists {
+		return spellTimerOutcomeUnsupported, "unknown-enemy"
+	}
+
+	castMono := spellTimerCastTime(tabMonoSec, clickMonoSec)
+	if tabQPC != 0 && st.lastTabQPC[key] == tabQPC {
+		castMono = clickMonoSec
+	}
+
+	cast, reason, ok := t.buildCast(st, key, 0)
+	if !ok {
+		return spellTimerOutcomeUnsupported, reason
+	}
+	cast.UnknownGameTime = true
+
+	prev, hasPrev := st.records[key]
+	if hasPrev && prev.timeUnknown {
+		if clickMonoSec >= prev.castMonoSec+prev.latestRel || castMono >= prev.castMonoSec+prev.latestRel {
+			delete(st.records, key)
+			prev = nil
+			hasPrev = false
+		}
+	}
+	isCorrection := false
+	if hasPrev && prev.timeUnknown {
+		diff := clickMonoSec - prev.clickMonoSec
+		if diff >= 0 && diff <= spellTimerRepeatIgnoreWindow {
+			return spellTimerOutcomeRepeatIgnored, ""
+		}
+		if diff >= 0 && diff < spellTimerCorrectionWindow {
+			isCorrection = true
+		}
+	}
+
+	var inferred bool
+	var prevCosmic spellTimerCosmic
+	var prevSource string
+	if isCorrection {
+		inferred = prev.inferredCosmic
+		prevCosmic = prev.prevCosmic
+		prevSource = prev.prevCosmicSource
+	} else if hasPrev && prev.timeUnknown && key != spellTimerKeyUltimate && key != spellTimerKeyQuestTeleport &&
+		st.info.Cosmic == spellTimerCosmicUnknown && !st.info.Unsealed {
+		bootsNow := math.Max(prev.maxBoots, spellTimerBootsWithCatalog(st.info.Items, t.hasteCatalog))
+		gap := castMono - prev.castMonoSec
+		if gap > 0 && confirmsSpellTimerCosmic(prev.cast, prev.ready, gap, bootsNow) {
+			inferred = true
+			prevCosmic = st.info.Cosmic
+			prevSource = st.info.CosmicSource
+			st.info.Cosmic = spellTimerCosmicYes
+			st.info.CosmicSource = spellTimerCosmicSourceInferred
+			for otherKey, otherRec := range st.records {
+				if otherKey == key {
+					continue
+				}
+				recomputeSpellTimerRecord(otherRec, spellTimerCosmicYes)
+			}
+			cast.Cosmic = spellTimerCosmicYes
+		}
+	}
+
+	ready, ok := computeSpellTimerReady(cast)
+	if !ok {
+		return spellTimerOutcomeUnsupported, "compute-failed"
+	}
+
+	st.records[key] = &spellTimerRecord{
+		key:               key,
+		clickAt:           0,
+		cast:              cast,
+		ready:             ready,
+		maxBoots:          ready.BootsHaste,
+		inferredCosmic:    inferred,
+		prevCosmic:        prevCosmic,
+		prevCosmicSource:  prevSource,
+		topQuestLitAtCast: st.info.TopQuestLit,
+		timeUnknown:       true,
+		castMonoSec:       castMono,
+		clickMonoSec:      clickMonoSec,
+		earliestRel:       ready.Earliest,
+		latestRel:         ready.Latest,
+	}
+	if tabQPC != 0 {
+		st.lastTabQPC[key] = tabQPC
+	}
+	if hasPrev {
+		return spellTimerOutcomeRestarted, ""
+	}
+	return spellTimerOutcomeRecorded, ""
+}
+
+// ResolveGameTime 一旦后续读到对局时间，将所有无对局时间的相对计时记录回填为绝对就绪时刻，
+// 并按真实 castGameTime 重算精确区间（含传送 10:00 规则与公理圆弧返还）。返回完成换算的记录条数。
+func (t *spellTimerTracker) ResolveGameTime(baseGameTime, baseMonoSec float64) int {
+	if baseGameTime < 0 || baseMonoSec <= 0 {
+		return 0
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	resolved := 0
+	for _, st := range t.enemies {
+		for _, rec := range st.records {
+			if !rec.timeUnknown {
+				continue
+			}
+			castGameTime := baseGameTime - (baseMonoSec - rec.castMonoSec)
+			if castGameTime < 0 {
+				castGameTime = 0
+			}
+			clickGameTime := baseGameTime - (baseMonoSec - rec.clickMonoSec)
+			if clickGameTime < 0 {
+				clickGameTime = 0
+			}
+			rec.timeUnknown = false
+			rec.clickAt = clickGameTime
+			rec.cast.At = castGameTime
+			rec.cast.UnknownGameTime = false
+			rec.cast.TopQuestLit = rec.topQuestLitAtCast
+			if rec.key == spellTimerKeyUltimate {
+				rec.cast.AxiomKillTimes = append([]float64(nil), st.info.TakedownTimes...)
+			}
+			if ready, ok := computeSpellTimerReady(rec.cast); ok {
+				rec.ready = ready
+			}
+			resolved++
+		}
+	}
+	return resolved
 }
 
 // Cancel 取消敌人某技能的计时记录；若该次点击曾触发星界洞悉推断，则一并撤回并重算其他技能。
@@ -646,13 +831,18 @@ func (t *spellTimerTracker) ReadyDiag(enemyID int, key string) (spellTimerReadyD
 		HasteSlow:     rec.ready.HasteSlow,
 		HasteSources:  sourcesCopy,
 		CosmicSource:  st.info.CosmicSource,
-		TopQuestLit:   st.info.TopQuestLit.String(),
+		TopQuestLit:   rec.cast.TopQuestLit.String(),
 	}, true
 }
 
 // PruneExpired 删除所有已到达最晚就绪时间的技能记录，返回删除条数。
 func (t *spellTimerTracker) PruneExpired(now float64) int {
-	if now <= 0 {
+	return t.PruneExpiredAt(now, 0)
+}
+
+// PruneExpiredAt 同时按对局时间（绝对记录）与单调时钟秒（无对局时间相对记录）清理已到期技能。
+func (t *spellTimerTracker) PruneExpiredAt(nowGameTime, nowMonoSec float64) int {
+	if nowGameTime <= 0 && nowMonoSec <= 0 {
 		return 0
 	}
 	t.mu.Lock()
@@ -661,7 +851,12 @@ func (t *spellTimerTracker) PruneExpired(now float64) int {
 	removed := 0
 	for _, st := range t.enemies {
 		for key, rec := range st.records {
-			if rec.ready.state(now) == spellTimerUp {
+			if rec.timeUnknown {
+				if nowMonoSec > 0 && rec.ready.state(math.Max(0, nowMonoSec-rec.castMonoSec)) == spellTimerUp {
+					delete(st.records, key)
+					removed++
+				}
+			} else if nowGameTime > 0 && rec.ready.state(nowGameTime) == spellTimerUp {
 				delete(st.records, key)
 				removed++
 			}
@@ -685,7 +880,12 @@ func (t *spellTimerTracker) HasAny() bool {
 
 // HasActive 返回在游戏时间 now 下是否仍有未到达最晚就绪时间的记录。
 func (t *spellTimerTracker) HasActive(now float64) bool {
-	if now <= 0 {
+	return t.HasActiveAt(now, 0)
+}
+
+// HasActiveAt 同时检查绝对与相对计时记录是否仍有未到期项。
+func (t *spellTimerTracker) HasActiveAt(nowGameTime, nowMonoSec float64) bool {
+	if nowGameTime <= 0 && nowMonoSec <= 0 {
 		return t.HasAny()
 	}
 	t.mu.RLock()
@@ -693,7 +893,11 @@ func (t *spellTimerTracker) HasActive(now float64) bool {
 
 	for _, st := range t.enemies {
 		for _, rec := range st.records {
-			if rec.ready.state(now) != spellTimerUp {
+			if rec.timeUnknown {
+				if nowMonoSec <= 0 || rec.ready.state(math.Max(0, nowMonoSec-rec.castMonoSec)) != spellTimerUp {
+					return true
+				}
+			} else if nowGameTime <= 0 || rec.ready.state(nowGameTime) != spellTimerUp {
 				return true
 			}
 		}
@@ -703,6 +907,11 @@ func (t *spellTimerTracker) HasActive(now float64) bool {
 
 // Snapshot 按敌人 ID 升序返回所有存在未就绪记录的敌人视图（已到最晚就绪时间的技能直接移除）。
 func (t *spellTimerTracker) Snapshot(now float64) []spellTimerEnemyView {
+	return t.SnapshotAt(now, 0)
+}
+
+// SnapshotAt 按对局时间（绝对记录）与单调时钟秒（相对记录）生成敌方计时视图。
+func (t *spellTimerTracker) SnapshotAt(nowGameTime, nowMonoSec float64) []spellTimerEnemyView {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 
@@ -721,11 +930,22 @@ func (t *spellTimerTracker) Snapshot(now float64) []spellTimerEnemyView {
 		spells := make([]spellTimerSpellView, 0, len(orderedKeys))
 		for _, k := range orderedKeys {
 			rec := st.records[k]
-			// P2：到达最晚就绪时间（spellTimerUp）直接从视图中移除，不保留「已就绪」。
-			if now > 0 && rec.ready.state(now) == spellTimerUp {
+			if rec.timeUnknown {
+				elapsed := 0.0
+				if nowMonoSec > 0 {
+					elapsed = math.Max(0, nowMonoSec-rec.castMonoSec)
+					if rec.ready.state(elapsed) == spellTimerUp {
+						continue
+					}
+				}
+				spells = append(spells, buildSpellTimerSpellView(st, rec, st.info.CosmicSource, elapsed))
 				continue
 			}
-			spells = append(spells, buildSpellTimerSpellView(st, rec, st.info.CosmicSource, now))
+			// P2：到达最晚就绪时间（spellTimerUp）直接从视图中移除，不保留「已就绪」。
+			if nowGameTime > 0 && rec.ready.state(nowGameTime) == spellTimerUp {
+				continue
+			}
+			spells = append(spells, buildSpellTimerSpellView(st, rec, st.info.CosmicSource, nowGameTime))
 		}
 		if len(spells) == 0 {
 			continue
@@ -825,5 +1045,6 @@ func buildSpellTimerSpellView(st *spellTimerEnemyState, rec *spellTimerRecord, c
 		BaseSeconds:  rec.cast.BaseSeconds,
 		CosmicSource: cosmicSource,
 		IconKey:      iconKey,
+		TimeUnknown:  rec.timeUnknown,
 	}
 }
