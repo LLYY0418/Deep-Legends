@@ -164,20 +164,33 @@ func TestR330SpecialistNoPositionSampleShortCircuitsEveryPlayer(t *testing.T) {
 	provider := specialistTestProvider(gameplayRoundTripFunc(func(request *http.Request) (*http.Response, error) {
 		switch {
 		case strings.Contains(request.URL.Path, "/accounts/by-riot-id/"):
-			return specialistTestResponse(request, http.StatusOK, `{"puuid":"expert-puuid"}`)
+			name := strings.Split(strings.TrimPrefix(request.URL.Path, "/riot/account/v1/accounts/by-riot-id/"), "/")[0]
+			return specialistTestResponse(request, http.StatusOK, `{"puuid":"expert-puuid-`+name+`"}`)
 		case strings.HasSuffix(request.URL.Path, "/ids"):
-			body, _ := json.Marshal([]string{"KR_1", "KR_2", "KR_3", "KR_4", "KR_5", "KR_6", "KR_7", "KR_8", "KR_9", "KR_10"})
+			puuid := strings.TrimSuffix(strings.TrimPrefix(request.URL.Path, "/lol/match/v5/matches/by-puuid/"), "/ids")
+			ids := make([]string, 10)
+			for i := range ids {
+				ids[i] = "KR_" + puuid + "_" + string(rune('0'+i))
+			}
+			body, _ := json.Marshal(ids)
 			return specialistTestResponse(request, http.StatusOK, string(body))
 		case strings.Contains(request.URL.Path, "/lol/match/v5/matches/"):
 			details.Add(1)
 			matchID := strings.TrimPrefix(request.URL.Path, "/lol/match/v5/matches/")
+			puuid := strings.TrimPrefix(matchID[:strings.LastIndex(matchID, "_")], "KR_")
 			// Right champion, wrong lane: no position sample.
-			return specialistTestResponse(request, http.StatusOK, specialistMatchBodyAtPosition(matchID, "expert-puuid", 64, "complete", "TOP", true, false))
+			return specialistTestResponse(request, http.StatusOK, specialistMatchBodyAtPosition(matchID, puuid, 64, "complete", "TOP", true, false))
 		default:
 			return specialistTestResponse(request, http.StatusNotFound, `{}`)
 		}
 	}))
+	defer provider.closeSpecialistState()
 	provider.specialistBoards.load = func(context.Context, string, string) []championTopPlayer { return players }
+	// 隔离后台预取 goroutine，避免第 1 位选手回退 ready 后后台异步预取第 2/3 位选手与 runes/details 断言发生竞争。
+	target := provider.getOrCreateSpecialistTarget(specialistRuneKey(64, "mid"), 64, "leesin", "李青", "mid")
+	target.mu.Lock()
+	target.bgRunning = true
+	target.mu.Unlock()
 	var mu sync.Mutex
 	var done map[string]any
 	provider.champions.diag = func(event map[string]any) {
@@ -187,7 +200,7 @@ func TestR330SpecialistNoPositionSampleShortCircuitsEveryPlayer(t *testing.T) {
 			mu.Unlock()
 		}
 	}
-	// R345 P6-2a/b：单次只先扫当前选手（不一次扫满全部 3 位），目标分路(mid)无样本时回退同英雄任意位置(top)并标出实际位置。
+	// R345 P6-2a/b + R346 P4：单次只先扫当前选手（不一次扫满全部 3 位），目标分路(mid)无样本时回退同英雄任意位置(top)并标出实际位置。
 	runes, outcome := provider.specialistRunes(context.Background(), 64, "leesin", "李青", "mid")
 	if len(runes) != 1 || outcome != specialistOutcomeSuccess || runes[0].Position != "top" {
 		t.Fatalf("off-role fallback = runes:%d outcome:%q runes:%+v", len(runes), outcome, runes)
