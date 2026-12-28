@@ -225,11 +225,12 @@
       return String(host.liveRecommendationTier?.() || "emerald_plus");
     }
 
-    // 构造反制选人请求上下文：签名严格排除我方未锁定的预选英雄 ID。
+    // 构造反制选人请求上下文：签名严格排除我方未锁定的预选英雄 ID；无有效五分路时不发请求，避免 400。
     function build_draft_coach_params(data) {
       if (!is_rift_mode(data)) return null;
       const self = find_self(data);
       const pos = stable_draft_position(data, self);
+      if (!VALID_POSITIONS.has(pos)) return null;
       const { ally_locked, enemy_locked } = collect_locked_sides(data, self);
       const banned_ids = collect_banned_ids(data);
       const enemy_player = resolve_enemy_player(data, self, pos);
@@ -254,12 +255,16 @@
       return build_draft_coach_params(data)?.signature || "";
     }
 
-    // 构造 1v1 对位战术请求上下文。
+    // 构造 1v1 对位战术请求上下文：非法分路优先回退英雄主分路，仍无效则置空省略。
     function build_tactics_params(data) {
       if (!is_rift_mode(data)) return null;
       const self = find_self(data);
       const own_id = own_champion_id(data, self);
-      const pos = effective_position(data, self);
+      let pos = effective_position(data, self);
+      if (!VALID_POSITIONS.has(pos)) {
+        const primary = norm_pos(self?.primaryPosition);
+        pos = VALID_POSITIONS.has(primary) ? primary : "";
+      }
       const enemy_player = resolve_enemy_player(data, self, pos);
       const enemy_id = Number(enemy_player?.championId || 0);
       if (own_id <= 0 || enemy_id <= 0) return null;
@@ -380,14 +385,15 @@
       if (failed_at > 0 && Date.now() - failed_at < FAILURE_BACKOFF_MS) return null;
 
       const gen = Number(state.liveGameGeneration || 0);
-      const query = new URLSearchParams({
+      const query_fields = {
         championId: String(params.champion_id),
         enemyChampionId: String(params.enemy_id),
-        position: params.position,
         allyChampionIds: params.ally_ids.join(","),
         enemyChampionIds: params.enemy_ids.join(","),
         tier: params.tier,
-      });
+      };
+      if (VALID_POSITIONS.has(params.position)) query_fields.position = params.position;
+      const query = new URLSearchParams(query_fields);
       flights.set(params.signature, Date.now());
       if (!silent_start && state.recommendationTab === "tactics") host.renderLive?.("tactics");
       try {
@@ -772,36 +778,30 @@
       return `<span class="tactics-adv-badge ${tone}" data-tactics-playstyle>${escape_html(text)}</span>`;
     }
 
-    // 前/中/后期时长胜率走势 SVG 柱状+折线图（紧凑 5 段，0 inline style）。
+    // 前/中/后期时长胜率走势柱状+折线图（1-5 段共用 N 等分列，正圆点与不拉伸线宽，0 inline style）。
     function render_game_lengths_svg(lengths) {
       const valid = (Array.isArray(lengths) ? lengths : []).filter((row) => Number.isFinite(Number(row?.winRate)) && Number(row.winRate) > 0).slice(0, 5);
       if (!valid.length) return "";
       const count = valid.length;
-      const width = 220;
+      const col_cls = `is-cols-${count}`;
       const height = 46;
-      const pad_x = 16;
-      const usable_w = width - pad_x * 2;
-      const step = count > 1 ? usable_w / (count - 1) : 0;
-      const bar_w = Math.min(22, Math.max(11, Math.floor(usable_w / Math.max(count, 1) * 0.52)));
       const y_of = (wr) => {
         const clamped = Math.max(35, Math.min(65, Number(wr)));
         return Math.round(height - 5 - ((clamped - 35) / 30) * (height - 12));
       };
-      const mid_y = y_of(50);
       const points = [];
-      const bars = valid.map((row, idx) => {
-        const cx = count === 1 ? Math.round(width / 2) : Math.round(pad_x + idx * step);
-        const cy = y_of(row.winRate);
+      const cols_html = valid.map((row, idx) => {
+        const wr = Number(row.winRate);
+        const cy = y_of(wr);
         const h = Math.max(4, height - 5 - cy);
-        const tone = Number(row.winRate) >= 50 ? "is-strong" : "is-weak";
-        points.push(`${cx},${cy}`);
-        return `<rect class="tactics-length-bar ${tone}" x="${Math.round(cx - bar_w / 2)}" y="${cy}" width="${bar_w}" height="${h}" rx="2"></rect>`;
+        const tone = wr >= 50 ? "is-strong" : "is-weak";
+        const pct_x = Number((((idx + 0.5) / count) * 100).toFixed(4));
+        points.push(`${pct_x},${cy}`);
+        return `<div class="tactics-length-col"><svg class="tactics-length-col-svg is-bar" viewBox="0 0 24 ${height}" aria-hidden="true"><rect class="tactics-length-bar ${tone}" x="4" y="${cy}" width="16" height="${h}" rx="2"></rect></svg><svg class="tactics-length-col-svg is-dot" viewBox="0 0 24 ${height}" aria-hidden="true"><circle class="tactics-length-dot" cx="12" cy="${cy}" r="2.5"></circle></svg></div>`;
       }).join("");
-      const line = points.length >= 2 ? `<polyline class="tactics-length-line" points="${points.join(" ")}" fill="none"></polyline>` : "";
-      const dots = points.map((pt) => {
-        const [x, y] = pt.split(",");
-        return `<circle class="tactics-length-dot" cx="${x}" cy="${y}" r="2.5"></circle>`;
-      }).join("");
+      const line_svg = points.length >= 2
+        ? `<svg class="tactics-length-line-svg" viewBox="0 0 100 ${height}" preserveAspectRatio="none" aria-hidden="true"><polyline class="tactics-length-line" points="${points.join(" ")}" fill="none" vector-effect="non-scaling-stroke"></polyline></svg>`
+        : "";
       const labels = valid.map((row) => {
         const mins = Number(row.minutes ?? row.gameLength ?? 0);
         const label = row.label || (mins > 0 ? `${mins}分` : "前期");
@@ -809,7 +809,7 @@
         const tone = wr >= 50 ? "is-strong" : "is-weak";
         return `<div class="tactics-length-cell"><b class="${tone}">${escape_html(format_pct(wr))}</b><small>${escape_html(label)}</small></div>`;
       }).join("");
-      return `<div class="tactics-length-wrap"><svg class="tactics-length-svg" viewBox="0 0 ${width} ${height}" role="img" aria-label="对局时长胜率走势"><line class="tactics-length-midline" x1="4" y1="${mid_y}" x2="${width - 4}" y2="${mid_y}"></line>${bars}${line}${dots}</svg><div class="tactics-length-labels">${labels}</div></div>`;
+      return `<div class="tactics-length-wrap"><div class="tactics-length-plot" role="img" aria-label="对局时长胜率走势"><div class="tactics-length-cols ${col_cls}">${cols_html}</div>${line_svg}</div><div class="tactics-length-labels ${col_cls}">${labels}</div></div>`;
     }
 
     function render_summoner_spell_combos(raw_spells) {

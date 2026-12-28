@@ -380,13 +380,13 @@ function create_p8_harness() {
     loadingMore: false,
     playerRef: `ref-${key}`,
     serverId: "HN1",
-    region: "",
+    region: "cn",
     matchFilter: "solo",
     overviewRequestToken: 1,
     openMatches: new Set(["9001"]),
     loadedAt: now - 30_000,
     data: {
-      player: { playerRef: `ref-${key}`, serverId: "HN1", gameName: "SecretFriend", displayName: "SecretFriend#1234" },
+      player: { playerRef: `ref-${key}`, region: "cn", serverId: "HN1", gameName: "SecretFriend", displayName: "SecretFriend#1234" },
       matches: [{ gameId: 9001, createdAt: now - 60_000 }],
       pagination: { begIndex: 0, count: 1, hasMore: true },
     },
@@ -417,6 +417,9 @@ function create_p8_harness() {
   win_stub.deepLegendsOtherProbe = probe_win.deepLegendsOtherProbe;
 
   const fn = compile(gameplay_source, [
+    "riotRegion",
+    "apiRegion",
+    "riotTab",
     "otherProbe",
     "overviewHeadProbeKey",
     "probeOverviewHead",
@@ -435,7 +438,6 @@ function create_p8_harness() {
     },
     clearTimeout: (id) => { timers.delete(id); },
     activeTab: () => state.tabs.find((t) => t.key === state.activeTabs.players) || null,
-    riotTab: (t) => Boolean(t?.region),
     tabServerID: (t) => t?.serverId || "",
     tabReady: () => true,
     historyServiceState: () => "",
