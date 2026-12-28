@@ -23,7 +23,7 @@
     const error_fields_of = (tab, err, res) => {
       const status = Math.max(0, Math.min(999, Math.floor(Number(err?.status) || 0)));
       const raw_kind = String(err?.errorKind || "");
-      const known = ["http", "timeout", "network", "decode", "read", "canceled", "invalid-response", "relay-backoff", "rate-limited", "other"];
+      const known = ["http", "timeout", "network", "rate-limited", "other"];
       const error_kind = res === "rate-limited" || status === 429
         ? "rate-limited"
         : known.includes(raw_kind)

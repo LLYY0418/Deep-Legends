@@ -525,6 +525,7 @@ const { extract, compile } = require(%q);
   const dom = new JSDOM('<!doctype html><html><body><div id="friends-panel"><div id="friends-list"></div></div><div id="overview-content"><div class="match-list"></div></div></body></html>', { url: base, runScripts: "dangerously" });
   const win = dom.window;
   const doc = win.document;
+  Object.defineProperty(doc, "hidden", { value: false, configurable: true });
 
   // 1. 先在 JSDOM window 内加载真实 overview-auto-probe.js
   win.eval(probeSrc);
