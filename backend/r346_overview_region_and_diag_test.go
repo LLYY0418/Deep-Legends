@@ -573,7 +573,7 @@ const { extract, compile } = require(%q);
     status: { clientView: { state: "ready" }, serverId: "HN1" },
     beacon: { phase: "None" },
     live: { phase: "None" },
-    friendPresence: new Map([[friendRef, { playerRef: friendRef, product: "league_of_legends", gameStatus: "inGame" }]]),
+    friendPresence: new win.Map([[friendRef, { playerRef: friendRef, product: "league_of_legends", gameStatus: "inGame" }]]),
   };
   const container = doc.getElementById("overview-content");
   const api = async (url, opts) => {
