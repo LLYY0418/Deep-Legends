@@ -501,8 +501,8 @@
             ? Math.floor(resp.revision)
             : null
         );
-        // R345 P6：拆分「当前选手自身仍在加载 (pending)」与「后台同对位扫描 (sameMatchupPending)」。
-        const is_same_matchup_pending = (resp) => Boolean(resp?.sameMatchupPending === true);
+        // R345 P6 / R346 P4：拆分「当前选手自身仍在加载 (pending)」与「后台同对位/同位置静默补全」。
+        const is_same_matchup_pending = (resp) => Boolean(resp?.sameMatchupPending === true || resp?.samePositionPending === true);
         const is_target_pending = (resp) => {
           if (resp?.pending !== true) return false;
           if (hasPlayersRoster(resp)) {
@@ -585,7 +585,15 @@
 
           const merged_target = [];
           const used_target = new Set();
-          // 已有行保持原位顺序，不重排不闪烁；按 key 兜底时校验 playedAt 一致，避免同对位插入重排键号错配。
+          const target_pos = String(resolvedPosition || target.position || "").trim().toLowerCase();
+          const valid_pos = (v) => ["top", "jungle", "mid", "adc", "support"].includes(v);
+          const is_off_role_row = (row) => {
+            if (!row) return false;
+            if (row.offRole === true) return true;
+            const rp = String(row.position || "").trim().toLowerCase();
+            return Boolean(target_pos && valid_pos(target_pos) && rp && valid_pos(rp) && rp !== target_pos);
+          };
+          // 已有行保持原位顺序，不重排不闪烁；按 key 兜底时校验 playedAt 一致，避免同对位/同位置插入重排键号错配。
           for (const old_row of prev_target) {
             const by_key = old_row?.key ? incoming_target_by_key.get(String(old_row.key)) : null;
             const safe_by_key = by_key && (!Number(old_row?.playedAt) || !Number(by_key?.playedAt) || Number(old_row.playedAt) === Number(by_key.playedAt)) ? by_key : null;
@@ -597,11 +605,15 @@
               merged_target.push(old_row);
             }
           }
-          // 新完成的行按对局时间从新到旧稳定追加。
+          // 新完成的行按对局时间从新到旧稳定归类：后到达的同位置对局插到异位对局前面，已有同位置行顺序不变。
           const added_target = usable_target
             .filter((row) => !used_target.has(row))
             .sort((a, b) => Number(b?.playedAt || 0) - Number(a?.playedAt || 0));
-          merged_target.push(...added_target);
+          const prev_same_pos = merged_target.filter((row) => !is_off_role_row(row));
+          const prev_off_role = merged_target.filter((row) => is_off_role_row(row));
+          const added_same_pos = added_target.filter((row) => !is_off_role_row(row));
+          const added_off_role = added_target.filter((row) => is_off_role_row(row));
+          const ordered_target = [...prev_same_pos, ...added_same_pos, ...prev_off_role, ...added_off_role];
 
           // 合并其他选手已有行与响应中附带的其他选手行。
           const merged_others = [];
@@ -618,7 +630,7 @@
             seen_others.add(sig);
             merged_others.push(row);
           }
-          return [...merged_others, ...merged_target];
+          return [...merged_others, ...ordered_target];
         };
 
         // 检查名册是否需要自动聚焦同对位选手或空态顺延至下一位候选选手。
@@ -2288,20 +2300,27 @@
       }
     }
 
+    // R346 P4：耗尽上限且无合格对局（state === "empty" 且无行）的绝活哥不显示空页签（除非全部候选都为空）。
+    let visible_groups = groups;
+    if (!is_pro && groups.length > 0) {
+      const non_empty = groups.filter((g) => !(String(g.player?.state || "") === "empty" && g.games.length === 0));
+      if (non_empty.length > 0) visible_groups = non_empty;
+    }
+
     if (enemy_id > 0) {
       if (is_pro) {
-        groups.sort((a, b) => (
+        visible_groups.sort((a, b) => (
           Number(b.has_same) - Number(a.has_same)
           || Number(b.is_priority) - Number(a.is_priority)
           || b.sort_time - a.sort_time
           || a.orig_idx - b.orig_idx
         ));
       } else {
-        groups.sort((a, b) => Number(b.has_same) - Number(a.has_same) || a.orig_idx - b.orig_idx);
+        visible_groups.sort((a, b) => Number(b.has_same) - Number(a.has_same) || a.orig_idx - b.orig_idx);
       }
     }
 
-    const limited = is_pro ? groups : groups.slice(0, 3);
+    const limited = is_pro ? visible_groups : visible_groups.slice(0, 3);
     const tab_key = is_pro ? `pro:${target?.key}` : target?.key;
     const manual_tabs = is_pro ? state.proManualTabs : state.specialistManualTabs;
     const user_picked_tab = Boolean(tab_key && manual_tabs?.has?.(tab_key));

@@ -343,6 +343,7 @@
   function connected() { return state.status?.clientView?.state === "ready"; }
   const RIOT_REGIONS = { kr: "韩服", jp1: "日服", na1: "美服", euw1: "欧西", eun1: "欧北东", br1: "巴西", la1: "拉北", la2: "拉南", me1: "中东", oc1: "大洋洲", ru: "俄服", sg2: "东南亚", tr1: "土耳其", tw2: "台服", vn2: "越南" };
   function riotRegion(region) { return Object.hasOwn(RIOT_REGIONS, String(region || "").toLowerCase()); }
+  function apiRegion(r){const v=String((r&&typeof r==="object"?r.region||r.data?.player?.region:r)||"").trim().toLowerCase();return riotRegion(v)?v:"";}
   function clientRegion() { const region = String(state.status?.clientRegion || "").toLowerCase(); return riotRegion(region) ? region : ""; }
   const PLAYER_GROUPS = { players: "国服", kr: "外服", pro: "职业" };
   const PLAYER_GROUP_EMPTY_TIPS = { kr: "在顶栏搜索里选外服服务器并搜索玩家", pro: "从职业选手目录打开账号" };
@@ -436,7 +437,7 @@
     if (tab?.overlay) return "overlayTierObserver";
     return tabGroup(tab) === "pro" ? "proMatchTierObserver" : "matchTierObserver";
   }
-  function riotTab(tab) { return riotRegion(tab?.region || tab?.data?.player?.region); }
+  function riotTab(tab) { return Boolean(apiRegion(tab)); }
   function tabReady(tab) { return (!tab?.current || !tab.closed && selfTabReady()) && (connected() || riotTab(tab)); }
   function tabServerID(tab) {
     if (riotTab(tab)) return "";
@@ -969,7 +970,7 @@
       if(error.status!==404 || !/引用|reference/i.test(error.message) || !identity || !body)throw error;
       window.reportFlowDiagnostic?.('overview_reference_expired','retry',{endpoint:'overview',append:Number(JSON.parse(body).begIndex)>0,tab_type:tabGroup(tab),key_change_ms:state.lastRiotKeyChangeAt?Date.now()-state.lastRiotKeyChangeAt:-1});
       const input=JSON.parse(body);delete input.playerRef;
-      return await request(JSON.stringify({...input,gameName:identity.gameName,tagLine:identity.tagLine,region:tab.region || tab.data?.player?.region || ''}));
+      return await request(JSON.stringify({...input,gameName:identity.gameName,tagLine:identity.tagLine,region:apiRegion(tab),serverId:tabServerID(tab)||input.serverId||''}));
     }
   }
   function finishOverviewLoad(tab) {
@@ -1079,8 +1080,8 @@
       const verificationTime={};
       const verification = { ...verificationTime, ...(background?{background:true}:{}), ...(tabGroup(tab) === "pro" && !append ? { expectedTier: tab.expectedTier || "" } : {}), ...(!append && tab.dirty ? { expectGameId: String(tab.dirtyGameId || "0") } : {}) };
       const body = tab.current && connected() ? null : JSON.stringify(tab.riotId && !tab.playerRef
-		? { ...verification, ...(tab.fromLadder ? { exactRiotId: true } : {}), gameName: tab.riotId.gameName, tagLine: tab.riotId.tagLine, region: tab.region || "", serverId: tab.serverId || "", count: requestCount, begIndex, force, freshHistory:manual, ...(retryDetails?{retryDetails:true}:{}), matchFilter: tab.matchFilter }
-		: { ...verification, playerRef: tab.playerRef, serverId: tab.serverId || "", count: requestCount, begIndex, force, freshHistory:manual, ...(retryDetails?{retryDetails:true}:{}), matchFilter: tab.matchFilter });
+		? { ...verification, ...(tab.fromLadder ? { exactRiotId: true } : {}), gameName: tab.riotId.gameName, tagLine: tab.riotId.tagLine, region: apiRegion(tab), serverId: tabServerID(tab), count: requestCount, begIndex, force, freshHistory:manual, ...(retryDetails?{retryDetails:true}:{}), matchFilter: tab.matchFilter }
+		: { ...verification, playerRef: tab.playerRef, serverId: tabServerID(tab), count: requestCount, begIndex, force, freshHistory:manual, ...(retryDetails?{retryDetails:true}:{}), matchFilter: tab.matchFilter });
       const retryHistory = riotTab(tab) || tab.current && connected() && state.status?.clientRegion !== "TENCENT";
       const timeout = retryHistory ? 190_000 : 25_000;
       const onProgress = (partial,kind="progress") => {
@@ -1320,7 +1321,7 @@
     const tagLine = player?.tagLine || tab?.riotId?.tagLine || "";
     if (!playerRef && (!gameName || !tagLine)) return null;
     const key = gameName && tagLine ? `${tab.region || player?.region}:${gameName.toLowerCase()}#${tagLine.toLowerCase()}` : playerRef;
-    return { key, body: playerRef ? { playerRef } : { gameName, tagLine, region: tab.region || player?.region } };
+    return { key, body: playerRef ? { playerRef } : { gameName, tagLine, region: apiRegion(tab) } };
   }
   function syncOverviewSupplementRefs(tab) {
     const target = overviewSupplementTarget(tab), ref = tab.data?.player?.playerRef;
@@ -4317,7 +4318,7 @@
         const result = await api("/api/gameplay/match-tiers", {
           method: "POST",
           body: JSON.stringify({
-            region: tab.region,
+            region: apiRegion(tab),
             playerRef,
             gameName: player.gameName || tab.riotId?.gameName || "",
             tagLine: player.tagLine || tab.riotId?.tagLine || "",
@@ -4561,7 +4562,7 @@
       const result = await api("/api/gameplay/match-timeline", {
         method: "POST",
         body: JSON.stringify({
-          diagnosticBatch,gameId: Number(match.gameId), region: riotTab(tab) ? tab.region : "",
+          diagnosticBatch,gameId: Number(match.gameId), region: apiRegion(tab),
           serverId: tabServerID(tab), playerRef: tab.data?.player?.playerRef || tab.playerRef || "",
         }),
       }, `match-timeline:${key}`, 25000);
@@ -4669,7 +4670,7 @@
     const key = `${tab.region}:${match.gameId}`;
     if (!state.perkStatsRefreshes.has(key)) {
       state.perkStatsRefreshes.set(key, (async () => {
-        try { return await api("/api/gameplay/match", { method: "POST", body: JSON.stringify({ gameId: Number(match.gameId), participantId: Number(subject.participantId), region: tab.region, refresh: "perk-stats" }) }, `perk-stats:${key}`, 25000); }
+        try { return await api("/api/gameplay/match", { method: "POST", body: JSON.stringify({ gameId: Number(match.gameId), participantId: Number(subject.participantId), region: apiRegion(tab), refresh: "perk-stats" }) }, `perk-stats:${key}`, 25000); }
         catch { return null; }
       })());
     }
@@ -4997,25 +4998,25 @@
     requestAnimationFrame(()=>fitMatchTags(view.list,true));
     return true;
   }
-  function overviewHeadProbeKey(t){const r=riotTab(t)?String(t?.region||t?.data?.player?.region||""):tabServerID(t)||"cn";return `${r}:${String(t?.data?.player?.playerRef||t?.playerRef||(t?.riotId?.gameName?`${t.riotId.gameName}#${t.riotId.tagLine||""}`:"")||t?.key||"").toLowerCase()}`;}
-  function otherProbe(act,arg){const w=typeof window<"u"?window:null,d=typeof document<"u"?document:globalThis.document;if(!state._op&&w?.deepLegendsOtherProbe)state._op=w.deepLegendsOtherProbe({state,document:d,window:w,activeTab,probe:probeOverviewHead,updateChips:updateFriendPresenceChips,now:()=>Date.now(),setTimeout,clearTimeout});if(state._op){if(act)state._op[act](arg);return state._op;}const t=state.overlay?.at(-1)||(state.section==="overview"?activeTab():null);if(act==="sync"&&t&&!t.current&&!t.closed&&t.data&&!state._opl&&d?.head){state._opl=1;const s=d.createElement("script");s.src="/overview-auto-probe.js";s.onload=()=>{state._opl=0;otherProbe("sync");};s.onerror=()=>{state._opl=0;};d.head.append(s);}return null;}
-  async function probeOverviewHead(tab,reason="section-return"){
-    const auto=["friend-game-ended","interval-60s","visibility-resume"].includes(reason);
+  function overviewHeadProbeKey(t){return `${apiRegion(t)||tabServerID(t)||"cn"}:${String(t?.data?.player?.playerRef||t?.playerRef||(t?.riotId?.gameName?`${t.riotId.gameName}#${t.riotId.tagLine||""}`:"")||t?.key||"").toLowerCase()}`;}
+  function otherProbe(act,arg){const w=typeof window<"u"?window:null,d=typeof document<"u"?document:globalThis.document;if(!state._op&&w?.deepLegendsOtherProbe)state._op=w.deepLegendsOtherProbe({state,document:d,window:w,activeTab,probe:probeOverviewHead,apiRegion,tabServerID,updateChips:updateFriendPresenceChips,now:()=>Date.now(),setTimeout,clearTimeout});if(state._op){if(act)state._op[act](arg);return state._op;}const t=state.overlay?.at(-1)||(state.section==="overview"?activeTab():null);if(act==="sync"&&t&&!t.current&&!t.closed&&t.data&&!state._opl&&d?.head){state._opl=1;const s=d.createElement("script");s.src="/overview-auto-probe.js";s.onload=()=>{state._opl=0;otherProbe("sync");};s.onerror=()=>{state._opl=0;};d.head.append(s);}return null;}
+  async function probeOverviewHead(tab,reason="section-return",opts){
+    const auto=reason!=="section-return"&&reason!=="head-probe";
     if(!tab||tab.closed||state.destroyed||tab.headProbeRunning||tab.loading||tab.loadingMore||!tab.data||!tabReady(tab)||historyServiceState(tab)||tab.quotaRetry)return false;
     if(Date.now()<Number(tab.detailRetryNotBefore||0)){tab._hp="rate-limited";return false;}
     const k=typeof overviewHeadProbeKey<"u"?overviewHeadProbeKey(tab):String(tab.playerRef||tab.key||""),m=state.overviewHeadProbeAt||=new Map(),now=Date.now();
-    if(!auto&&now-Number(m.get(k)||0)<15_000&&!(typeof shouldReloadOverview<"u"&&shouldReloadOverview(tab)))return false;
-    const ref=tab.data.player?.playerRef||tab.playerRef||"",reg=tab.data.player?.region||tab.region||"",base={serverId:tab.serverId||"",count:5,matchFilter:tab.matchFilter,freshHistory:true};
-    const body=ref?{...base,playerRef:ref,...(reg?{region:reg}:{})}:{...base,gameName:tab.riotId?.gameName||"",tagLine:tab.riotId?.tagLine||"",region:reg};
+    if(!auto&&!opts&&now-Number(m.get(k)||0)<15_000&&!(typeof shouldReloadOverview<"u"&&shouldReloadOverview(tab)))return false;
+    const ref=tab.data.player?.playerRef||tab.playerRef||"",reg=apiRegion(tab),base={serverId:tabServerID(tab),count:5,matchFilter:tab.matchFilter,freshHistory:true,...opts?.body};
+    const body=ref?{...base,playerRef:ref,...(reg?{region:reg}:{})}:{...base,gameName:tab.riotId?.gameName||"",tagLine:tab.riotId?.tagLine||"",...(reg?{region:reg}:{})};
     if(!ref&&!body.gameName)return false;
-    m.set(k,now);tab.headProbeRunning=true;
+    m.set(k,now);tab.headProbeRunning=true;tab._he=null;
     const token=tab.overviewRequestToken,filter=tab.matchFilter,before=tab.data.matches?.length||0;
-    if(!auto&&typeof window<"u")window.reportFlowDiagnostic?.("overview_reload_reason",reason==="section-return"?"section-return":"head-probe",{matches_before:before,matches_after:before});
+    if(!auto&&typeof window<"u")window.reportFlowDiagnostic?.("overview_reload_reason",reason,{matches_before:before,matches_after:before});
     try{
-      const p=await api("/api/gameplay/history-head",{method:"POST",body:JSON.stringify(body)},`head-probe:${tab.key}`,25000);
+      const p=await api(opts?.url||"/api/gameplay/history-head",{method:"POST",body:JSON.stringify(body)},`head-probe:${tab.key}`,25000);
       if(tab.closed||state.destroyed||token!==tab.overviewRequestToken||filter!==tab.matchFilter||!tab.data){tab._hp="skipped";return false;}
-      const old=tab.data.matches||[],inc=p.matches||[],full=p.headScope==="full",seen=new Set(old.map(x=>String(x.gameId))),add=inc.filter(x=>!seen.has(String(x.gameId))),overlap=inc.length>add.length,rep=p.replaceMatches===true||(full&&inc.length>=20&&!overlap);
-      if(!rep&&inc.length>=body.count&&old.length&&!overlap){tab.headProbeRunning=false;tab._hp="updated";void loadOverview(tab,true,false,false,true);return false;}
+      const old=tab.data.matches||[],inc=p.matches||[],full=Boolean(opts?.full)||p.headScope==="full",seen=new Set(old.map(x=>String(x.gameId))),add=inc.filter(x=>!seen.has(String(x.gameId))),overlap=inc.length>add.length,rep=p.replaceMatches===true||(full&&inc.length>=20&&!overlap);
+      if(!opts&&!rep&&inc.length>=body.count&&old.length&&!overlap){tab.headProbeRunning=false;tab._hp="updated";void loadOverview(tab,true,false,false,true);return false;}
       if(add.length||(rep&&inc.length)){
         let nm;
         if(rep){const ids=new Set(inc.map(x=>String(x.gameId)));let hit=-1;old.forEach((x,i)=>{if(ids.has(String(x.gameId)))hit=i;});nm=hit>=0?[...inc,...old.slice(hit+1).filter(x=>!ids.has(String(x.gameId)))]:[...inc];}
@@ -5037,7 +5038,7 @@
       const up=add.length>0||(rep&&inc.length>0);tab._hp=up?"updated":"unchanged";
       if(typeof window<"u")window.reportFlowDiagnostic?.("overview_reload_reason",auto?reason:"head-probe",{result:tab._hp,matches_before:before,matches_after:tab.data.matches.length});
       return up;
-    }catch(e){const rl=e?.errorKind==="rate-limited"||Number(e?.status)===429;if(rl){const ms=Number(e?.retryAfterMs)>0?Number(e.retryAfterMs):Number(e?.retryAfter)>0?Number(e.retryAfter)*1000:15_000;tab.detailRetryNotBefore=Date.now()+Math.max(1000,ms);}tab._hp=rl?"rate-limited":"error";if(auto&&typeof window<"u")window.reportFlowDiagnostic?.("overview_reload_reason",reason,{result:tab._hp});return false;}
+    }catch(e){const rl=e?.errorKind==="rate-limited"||Number(e?.status)===429;if(rl)tab.detailRetryNotBefore=Date.now()+Math.max(1000,Number(e?.retryAfterMs)||Number(e?.retryAfter)*1000||15_000);tab._hp=rl?"rate-limited":"error";tab._he=e;return false;}
     finally{tab.headProbeRunning=false;}
   }
   async function refreshMatchFilterHead(tab, filter, view) {
@@ -5045,7 +5046,7 @@
     view.refreshing=true;
     try {
       const count=Number(state.settings?.matchCount || 20),playerRef=tab.data?.player?.playerRef || tab.playerRef;
-      const data=await api("/api/gameplay/overview",{method:"POST",body:JSON.stringify({playerRef,serverId:tab.serverId || "",count,begIndex:0,matchFilter:filter,freshHistory:true})},`filter-head:${tab.key}:${filter}`,25000);
+      const data=await api("/api/gameplay/overview",{method:"POST",body:JSON.stringify({playerRef,serverId:tabServerID(tab),count,begIndex:0,matchFilter:filter,freshHistory:true})},`filter-head:${tab.key}:${filter}`,25000);
       if(tab.closed || tab.matchViews.get(filter)!==view)return;
       const known=new Set((view.matches || []).map(match=>String(match.gameId)));
       const additions=(data.matches || []).filter(match=>!known.has(String(match.gameId)));
@@ -5423,7 +5424,7 @@
   }
   async function ensureScoreDetails(match, tab) {
     if(!match || match.scorePartsLoaded || !match.participants?.some(p=>p.score && !Array.isArray(p.score.parts)))return;
-    const playerRef=tab.data?.player?.playerRef || tab.playerRef || '',region=tab.region || tab.data?.player?.region || '',serverId=tab.serverId || tab.data?.player?.serverId || '';
+    const playerRef=tab.data?.player?.playerRef || tab.playerRef || '',region=apiRegion(tab),serverId=tabServerID(tab);
     if(!playerRef || (!riotTab(tab) && !serverId))return;
     const flights=tab.scorePartsFlights ||= new Map(),id=String(match.gameId),key=[region,serverId,playerRef,id].join('|');
     if(flights.has(key))return flights.get(key);
@@ -5433,7 +5434,7 @@
       try {
         const fresh=await api('/api/gameplay/match',{method:'POST',body:JSON.stringify({gameId:Number(match.gameId),participantId:Number(subject.participantId),region,serverId,playerRef,refresh:'score-parts'})},`score-parts:${tab.key}:${id}`,25000);
         if(tab.closed || !(tab.data?.matches || []).includes(match) || String(fresh?.gameId)!==id || Number(fresh?.subjectParticipantId)!==Number(subject.participantId))return;
-        if(playerRef!==(tab.data?.player?.playerRef || tab.playerRef || '') || serverId!==(tab.serverId || tab.data?.player?.serverId || '') || region!==(tab.region || tab.data?.player?.region || ''))return;
+        if(playerRef!==(tab.data?.player?.playerRef || tab.playerRef || '') || serverId!==tabServerID(tab) || region!==apiRegion(tab))return;
         const freshSubject=fresh.participants?.find(p=>Number(p.participantId)===Number(subject.participantId));
         if(freshSubject?.playerRef!==playerRef || !freshSubject.score || !Array.isArray(freshSubject.score.parts))return;
         for(const participant of match.participants || []){const score=fresh.participants?.find(p=>p.participantId===participant.participantId)?.score;if(score)participant.score=score;}

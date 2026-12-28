@@ -101,14 +101,26 @@
 .tactics-combat-tip { display: inline-flex; align-items: center; padding: 2px 7px; color: var(--ink); background: var(--bg); border: 1px solid var(--line); border-radius: 5px; font-size: 10.5px; font-weight: 600; line-height: 1.3; }
 
 .tactics-length-wrap { display: grid; gap: 3px; min-width: 190px; }
-.tactics-length-svg { display: block; width: 100%; height: 46px; overflow: visible; }
-.tactics-length-midline { stroke: var(--line); stroke-dasharray: 3 3; stroke-width: 1; }
+/* R346 P2：柱图与标签共用 N 等分列，50% 参考线、柱体、折线与正圆点在任意宽度严格列居中对齐。 */
+.tactics-length-plot { position: relative; height: 46px; }
+.tactics-length-plot::before { content: ""; position: absolute; left: 0; right: 0; top: 24px; border-top: 1px dashed var(--line); pointer-events: none; z-index: 0; }
+.tactics-length-cols, .tactics-length-labels { display: grid; gap: 0; width: 100%; }
+.tactics-length-cols { height: 100%; }
+.tactics-length-cols.is-cols-1, .tactics-length-labels.is-cols-1 { grid-template-columns: repeat(1, minmax(0, 1fr)); }
+.tactics-length-cols.is-cols-2, .tactics-length-labels.is-cols-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.tactics-length-cols.is-cols-3, .tactics-length-labels.is-cols-3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.tactics-length-cols.is-cols-4, .tactics-length-labels.is-cols-4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.tactics-length-cols.is-cols-5, .tactics-length-labels.is-cols-5 { grid-template-columns: repeat(5, minmax(0, 1fr)); }
+.tactics-length-col { position: relative; display: grid; place-items: center; height: 46px; min-width: 0; }
+.tactics-length-col-svg { grid-area: 1 / 1; display: block; width: 24px; height: 46px; overflow: visible; pointer-events: none; }
+.tactics-length-col-svg.is-bar { position: relative; z-index: 1; }
+.tactics-length-col-svg.is-dot { position: relative; z-index: 3; }
+.tactics-length-line-svg { position: absolute; inset: 0; display: block; width: 100%; height: 100%; overflow: visible; pointer-events: none; z-index: 2; }
 .tactics-length-bar.is-strong { fill: color-mix(in oklab, var(--success) 45%, transparent); }
 .tactics-length-bar.is-weak { fill: color-mix(in oklab, var(--danger) 45%, transparent); }
 .tactics-length-line { stroke: var(--primary-strong); stroke-width: 1.5; }
 .tactics-length-dot { fill: var(--primary); }
-.tactics-length-labels { display: flex; justify-content: space-between; gap: 4px; }
-.tactics-length-cell { display: grid; justify-items: center; font-variant-numeric: tabular-nums; }
+.tactics-length-cell { display: grid; justify-items: center; min-width: 0; padding: 0 2px; font-variant-numeric: tabular-nums; }
 .tactics-length-cell b { font-size: 10px; line-height: 1.15; }
 .tactics-length-cell b.is-strong { color: var(--success); }
 .tactics-length-cell b.is-weak { color: var(--danger); }

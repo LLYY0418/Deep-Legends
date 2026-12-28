@@ -302,8 +302,8 @@
       const encoded=JSON.stringify(body);flowPending.add(encoded);return sendFlowDiagnostic(body,encoded,0);
     }
     if(['build_spells_client','augment_description_client','overview_art_client','career_cards_render','match_virtual_client','pool_render_client','history_outage_retry','client_follow_client','history_outage_ui','overview_reference_fallback','match_autoload_client','collection_new_marker','overview_reload_reason','announcement_state'].includes(event)){
-      const allowed=['mode','spell1Id_missing','spell1Id_zero','spell1Id_value','spell2Id_missing','spell2Id_zero','spell2Id_value','augment_id','retry_count','error_kind','gave_up','video_path_present','reduced_motion','video_rendered','src_set','playing','error_code','media_http_status','rerender_count','card','games','generation','view','item_count','rendered_cards','result','duration_ms','collapsed','hydrated','height_mismatch_max_px','zoom','from_group','to_group','search_from','search_to','applied','source','count','bound','near','requested','started','blocked_reason','latency_ms','matches_before','matches_after','id','notice_revision','durationMs'];
-      const r278={};for(const key of allowed)if(Object.hasOwn(fields,key))r278[key]=fields[key];
+      const allowed=['mode','spell1Id_missing','spell1Id_zero','spell1Id_value','spell2Id_missing','spell2Id_zero','spell2Id_value','augment_id','retry_count','error_kind','gave_up','video_path_present','reduced_motion','video_rendered','src_set','playing','error_code','media_http_status','rerender_count','card','games','generation','view','item_count','rendered_cards','result','duration_ms','collapsed','hydrated','height_mismatch_max_px','zoom','from_group','to_group','search_from','search_to','applied','source','count','bound','near','requested','started','blocked_reason','latency_ms','matches_before','matches_after','id','notice_revision','durationMs','http_status','region_kind'];
+      const r278={};for(const key of allowed)if(Object.hasOwn(fields,key)){const v=fields[key];if(key==='region_kind'){if(v==='none'||v==='cn'||v==='riot')r278[key]=v;}else if(key==='http_status'){if(Number.isFinite(v))r278[key]=Math.max(0,Math.min(999,Math.floor(v)));}else r278[key]=v;}
       const body={event,reason,r278},encoded=JSON.stringify(body);if(event!=="overview_art_client" && (flowPending.has(encoded) || flowSamples.has(encoded)))return;
       if(flowPending.size>=32)return;flowPending.add(encoded);void sendFlowDiagnostic(body,encoded,0);return;
     }
@@ -399,6 +399,7 @@
     }
     if (event === "local_request_client" || event === "image_queue_slow" || event === "champselect_request_client") {
       if (["status", "gameplay", "champions", "collection", "pro-players", "friends", "image", "section-loader", "other", "overview", "live", "facade", "watch", "rig", "claim", "champselect"].includes(fields.endpoint)) body.endpoint = fields.endpoint;
+      if (event === "local_request_client" && reason === "failed" && typeof fields.path === "string" && /^\/api(?:\/(?:[a-z][a-z0-9-]{0,31}|:id)){1,4}$/.test(fields.path)) body.path = fields.path;
       for (const key of ["startedAt", "completedAt"]) if (Number.isFinite(fields[key])) body[key] = Math.max(0, Math.min(1e13, Math.floor(fields[key])));
       // R127 P0-2：图片队列的排队/加载计时与来源类别（不含具体路径）。
       for (const key of ["queueWaitMs", "loadMs", "activeSlowCount"]) if (Number.isFinite(fields[key])) body[key] = Math.max(0, Math.min(1000000, Math.floor(fields[key])));
@@ -518,11 +519,14 @@
     for(const [prefix,kind] of [["/api/gameplay/overview","overview"],["/api/gameplay/live","live"],["/api/facade/","facade"],["/api/watch/","watch"],["/api/rig/","rig"],["/api/claim/","claim"],["/api/champselect/","champselect"],["/api/gameplay/","gameplay"],["/api/champions/","champions"],["/api/pro-players","pro-players"],["/api/social/","friends"],["/api/status","status"]])if(p.startsWith(prefix))return kind;
     return /^\/api\/(account|skins|collection|pool|snapshots)/.test(p)?"collection":"other";
   }
+  function sanitizeLocalPath(p){const s=String(p||"").split("/").filter(Boolean);if(s[0]!=="api")return "";const o=["api"];for(let i=1;i<Math.min(s.length,5);i++){if(/^[a-z][a-z0-9-]{0,31}$/.test(s[i]))o.push(s[i]);else{o.push(":id");break;}}return "/"+o.join("/");}
   function measuredFetch(native, report, input, init) {
     const endpoint=localEndpoint(input);if(!endpoint)return native(input,init);
     const startedAt=Date.now();let finished=false,bytes, status=0;
-    const exactChampselect = new URL(typeof input==="string"?input:input.url,localOrigin).pathname === "/api/champselect/state";
-    const finish=(errorKind="none")=>{if(finished)return;finished=true;const completedAt=Date.now();try {report("local_request_client",errorKind==="none"?"complete":"failed",{endpoint,startedAt,completedAt,durationMs:completedAt-startedAt,httpStatus:status,errorKind,...(bytes===undefined?{}:{responseBytes:bytes})});if(exactChampselect)report("champselect_request_client",errorKind==="none"?"complete":"failed",{requestId:++exactChampselectSequence,endpoint:"champselect",startedAt,completedAt,durationMs:completedAt-startedAt,httpStatus:status,errorKind,...(bytes===undefined?{}:{responseBytes:bytes})});} catch {}};
+    const pn = new URL(typeof input==="string"?input:input.url,localOrigin).pathname;
+    const exactChampselect = pn === "/api/champselect/state";
+    const path = sanitizeLocalPath(pn);
+    const finish=(errorKind="none")=>{if(finished)return;finished=true;const completedAt=Date.now();try {report("local_request_client",errorKind==="none"?"complete":"failed",{endpoint,startedAt,completedAt,durationMs:completedAt-startedAt,httpStatus:status,errorKind,...(errorKind!=="none"&&path?{path}:{}),...(bytes===undefined?{}:{responseBytes:bytes})});if(exactChampselect)report("champselect_request_client",errorKind==="none"?"complete":"failed",{requestId:++exactChampselectSequence,endpoint:"champselect",startedAt,completedAt,durationMs:completedAt-startedAt,httpStatus:status,errorKind,...(bytes===undefined?{}:{responseBytes:bytes})});} catch {}};
     return Promise.resolve(native(input,init)).then(response=>{
       status=response.status;const length=response.headers?.get?.("Content-Length");if(length!==null&&length!==undefined&&/^\d+$/.test(length))bytes=Number(length);
       if(!response.ok){finish("http");return response;}if(status===204||status===202){finish();return response;}
