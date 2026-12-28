@@ -1,6 +1,7 @@
 package main
 
 import (
+	"container/list"
 	"context"
 	"encoding/json"
 	"errors"
@@ -358,7 +359,27 @@ func (a *app) analyzeTeamCompForApp(championID, enemyChampionID int64, position 
 	enemyMembers := buildTeamDamageMembers(enemyIDs, enemyChampionID, position, enemySnap)
 	var lookup func(string, int64) (playerChampionRealDamage, bool)
 	if a != nil {
-		lookup = a.lookupCachedPlayerChampionDamage
+		// R346 P6：单次请求只扫描缓存一遍，同时批量统计本场全部 10 名（或所有给定）玩家的真实伤害占比。
+		targets := make([]cachedDamageLookupTarget, 0, len(allyMembers)+len(enemyMembers))
+		for _, m := range allyMembers {
+			if ref := strings.TrimSpace(m.PlayerRef); ref != "" && m.ChampionID > 0 {
+				targets = append(targets, cachedDamageLookupTarget{PlayerRef: ref, ChampionID: m.ChampionID})
+			}
+		}
+		for _, m := range enemyMembers {
+			if ref := strings.TrimSpace(m.PlayerRef); ref != "" && m.ChampionID > 0 {
+				targets = append(targets, cachedDamageLookupTarget{PlayerRef: ref, ChampionID: m.ChampionID})
+			}
+		}
+		batched := a.batchLookupCachedPlayersChampionDamage(targets)
+		lookup = func(playerRef string, champID int64) (playerChampionRealDamage, bool) {
+			key := cachedDamageLookupKey{
+				playerRefLower: strings.ToLower(strings.TrimSpace(playerRef)),
+				championID:     champID,
+			}
+			val, ok := batched[key]
+			return val, ok
+		}
 	}
 	return analyzeTeamCompWithMembers(allyMembers, enemyMembers, lookup)
 }
@@ -461,15 +482,460 @@ func buildTeamDamageMembers(rawIDs []int64, anchorID int64, anchorPos string, hi
 	return members
 }
 
-// lookupCachedPlayerChampionDamage 纯本机扫描已下载战绩缓存（historyGames 与 riot.matchDisk 内存条目），
-// 提取该玩家该英雄最近有效对局（过滤重开与 <5 分钟极短局）的真实物理/法术/真实伤害；
-// 需至少 5 场且三类伤害字段完整存在，绝不发起任何网络请求。
-func (a *app) lookupCachedPlayerChampionDamage(playerRef string, championID int64) (playerChampionRealDamage, bool) {
-	playerRef = strings.TrimSpace(playerRef)
-	if a == nil || playerRef == "" || championID <= 0 {
-		return playerChampionRealDamage{}, false
+const (
+	// cachedMatchDamageIndexMax 限制本机已解析对局伤害小索引的容量上限，防止长期运行内存无限增长。
+	cachedMatchDamageIndexMax = 2048
+)
+
+// cachedDamageLookupTarget 描述单次批量查询需要统计真实伤害的一名玩家与对应英雄。
+type cachedDamageLookupTarget struct {
+	PlayerRef  string
+	ChampionID int64
+}
+
+type cachedDamageLookupKey struct {
+	playerRefLower string
+	championID     int64
+}
+
+// cachedMatchDamageEntry 为单场已缓存对局中单名参与者的极简伤害索引记录，
+// 避免在 5v5 阵容分析时反复对同一场对局执行 json.Unmarshal。
+type cachedMatchDamageEntry struct {
+	playerRef  string
+	championID int64
+	physical   int
+	magic      int
+	trueDmg    int
+	valid      bool
+}
+
+type cachedMatchDamageRecord struct {
+	gameID         int64
+	createdAt      int64
+	duration       int64
+	earlySurrender bool
+	entries        []cachedMatchDamageEntry
+}
+
+// cachedMatchDamageFingerprint 以 O(1) 轻量指纹校验缓存条目是否被刷新或覆写，避免全量扫字节。
+type cachedMatchDamageFingerprint struct {
+	dataLen    int
+	complete   bool
+	hash       string
+	fetchedAt  time.Time
+	sampleHash uint64
+}
+
+type cachedMatchDamageIndexNode struct {
+	scope       string
+	key         string
+	fingerprint cachedMatchDamageFingerprint
+	record      cachedMatchDamageRecord
+	lastSeenGen uint64
+}
+
+type cachedMatchDamageIndex struct {
+	mu      sync.Mutex
+	maxSize int
+	gen     uint64
+	total   int
+	order   *list.List
+	byScope map[string]map[string]*list.Element
+}
+
+func newCachedMatchDamageIndex(maxSize int) *cachedMatchDamageIndex {
+	if maxSize <= 0 {
+		maxSize = cachedMatchDamageIndexMax
+	}
+	return &cachedMatchDamageIndex{
+		maxSize: maxSize,
+		order:   list.New(),
+		byScope: make(map[string]map[string]*list.Element, 8),
+	}
+}
+
+var globalCachedMatchDamageIndex = newCachedMatchDamageIndex(cachedMatchDamageIndexMax)
+
+func cachedMatchDamageScopeKey(prefix string, ptr any) string {
+	return fmt.Sprintf("%s:%p", prefix, ptr)
+}
+
+// fastMatchJSONSampleFingerprint 对未完成或无外部哈希的对局 JSON 做 O(1) 极简首尾抽样，
+// 完整不可变条目（complete=true 或已有 env.Hash）直接跳过字节读取，避免热路径额外开销。
+func fastMatchJSONSampleFingerprint(raw []byte) uint64 {
+	const (
+		offset64 = 14695981039346656037
+		prime64  = 1099511628211
+	)
+	n := len(raw)
+	h := uint64(offset64) ^ uint64(n)
+	h *= prime64
+	if n == 0 {
+		return h
+	}
+	// 仅抽样首 8 字节与尾 8 字节（最多 16 字节），O(1) 零分配。
+	head := min(8, n)
+	for i := 0; i < head; i++ {
+		h ^= uint64(raw[i])
+		h *= prime64
+	}
+	if n > 8 {
+		start := max(head, n-8)
+		for i := start; i < n; i++ {
+			h ^= uint64(raw[i])
+			h *= prime64
+		}
+	}
+	return h
+}
+
+func (idx *cachedMatchDamageIndex) len() int {
+	idx.mu.Lock()
+	n := idx.total
+	idx.mu.Unlock()
+	return n
+}
+
+func (idx *cachedMatchDamageIndex) hasKey(scope, key string) bool {
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	scopeMap := idx.byScope[scope]
+	if scopeMap == nil {
+		return false
+	}
+	_, ok := scopeMap[key]
+	return ok
+}
+
+func (idx *cachedMatchDamageIndex) put(scope, key string, fp cachedMatchDamageFingerprint, rec cachedMatchDamageRecord) {
+	idx.mu.Lock()
+	idx.putLocked(scope, key, fp, rec, 0)
+	idx.mu.Unlock()
+}
+
+func (idx *cachedMatchDamageIndex) putLocked(scope, key string, fp cachedMatchDamageFingerprint, rec cachedMatchDamageRecord, scanGen uint64) {
+	scopeMap := idx.byScope[scope]
+	if scopeMap == nil {
+		scopeMap = make(map[string]*list.Element, 64)
+		idx.byScope[scope] = scopeMap
+	}
+	if elem := scopeMap[key]; elem != nil {
+		node := elem.Value.(*cachedMatchDamageIndexNode)
+		node.fingerprint = fp
+		node.record = rec
+		if scanGen > 0 {
+			node.lastSeenGen = scanGen
+		}
+		idx.order.MoveToFront(elem)
+		return
+	}
+	node := &cachedMatchDamageIndexNode{
+		scope:       scope,
+		key:         key,
+		fingerprint: fp,
+		record:      rec,
+		lastSeenGen: scanGen,
+	}
+	elem := idx.order.PushFront(node)
+	scopeMap[key] = elem
+	idx.total++
+	for idx.total > idx.maxSize {
+		back := idx.order.Back()
+		if back == nil {
+			break
+		}
+		evicted := back.Value.(*cachedMatchDamageIndexNode)
+		idx.removeLocked(back, evicted)
+	}
+}
+
+func (idx *cachedMatchDamageIndex) purgeUnseenLocked(scope string, scanGen uint64) {
+	scopeMap := idx.byScope[scope]
+	if len(scopeMap) == 0 {
+		return
+	}
+	for k, elem := range scopeMap {
+		if elem == nil {
+			delete(scopeMap, k)
+			continue
+		}
+		node := elem.Value.(*cachedMatchDamageIndexNode)
+		if node.lastSeenGen != scanGen {
+			idx.removeLocked(elem, node)
+		}
+	}
+	if len(scopeMap) == 0 {
+		delete(idx.byScope, scope)
+	}
+}
+
+func (idx *cachedMatchDamageIndex) removeLocked(elem *list.Element, node *cachedMatchDamageIndexNode) {
+	idx.order.Remove(elem)
+	if scopeMap := idx.byScope[node.scope]; scopeMap != nil {
+		if _, exists := scopeMap[node.key]; exists {
+			delete(scopeMap, node.key)
+			idx.total--
+		}
+		if len(scopeMap) == 0 {
+			delete(idx.byScope, node.scope)
+		}
+	}
+}
+
+type rawDamageCacheSnapshot struct {
+	key  string
+	data []byte
+	fp   cachedMatchDamageFingerprint
+}
+
+// resolveScopeBatch 一次性在单把锁内批量命中该缓存域的小索引，仅对未命中条目在锁外反序列化 JSON，
+// 随后一次性写回并同步清理该域已被上游缓存淘汰的旧键，确保热路径零重复加锁与零重复解析。
+func (idx *cachedMatchDamageIndex) resolveScopeBatch(scope string, snaps []rawDamageCacheSnapshot, onRecord func(cachedMatchDamageRecord)) {
+	type missItem struct {
+		key string
+		fp  cachedMatchDamageFingerprint
+		rec cachedMatchDamageRecord
 	}
 
+	idx.mu.Lock()
+	idx.gen++
+	scanGen := idx.gen
+	scopeMap := idx.byScope[scope]
+	if len(snaps) == 0 {
+		if len(scopeMap) > 0 {
+			idx.purgeUnseenLocked(scope, scanGen)
+		}
+		idx.mu.Unlock()
+		return
+	}
+
+	hits := make([]cachedMatchDamageRecord, 0, len(snaps))
+	var misses []int
+	touchedInScope := 0
+	for i := range snaps {
+		if scopeMap != nil {
+			if elem := scopeMap[snaps[i].key]; elem != nil {
+				node := elem.Value.(*cachedMatchDamageIndexNode)
+				if node.fingerprint == snaps[i].fp {
+					if node.lastSeenGen != scanGen {
+						node.lastSeenGen = scanGen
+						touchedInScope++
+					}
+					hits = append(hits, node.record)
+					continue
+				}
+			}
+		}
+		misses = append(misses, i)
+	}
+	// 全量命中且域内没有多余旧键时直接释放锁，省去二次加锁与淘汰扫描。
+	if len(misses) == 0 {
+		if scopeMap != nil && touchedInScope < len(scopeMap) {
+			idx.purgeUnseenLocked(scope, scanGen)
+		}
+		idx.mu.Unlock()
+		for i := range hits {
+			onRecord(hits[i])
+		}
+		return
+	}
+	idx.mu.Unlock()
+
+	for i := range hits {
+		onRecord(hits[i])
+	}
+
+	parsed := make([]missItem, len(misses))
+	for i, snapIdx := range misses {
+		s := snaps[snapIdx]
+		rec := parseRawMatchJSONToDamageRecord(s.data)
+		parsed[i] = missItem{key: s.key, fp: s.fp, rec: rec}
+		onRecord(rec)
+	}
+
+	idx.mu.Lock()
+	for i := range parsed {
+		idx.putLocked(scope, parsed[i].key, parsed[i].fp, parsed[i].rec, scanGen)
+	}
+	idx.purgeUnseenLocked(scope, scanGen)
+	idx.mu.Unlock()
+}
+
+// parseRawMatchJSONToDamageRecord 将原始对局 JSON（兼容 SGP/Riot MatchInfo、LCU lcuGame 与 Riot Match-V5）
+// 一次性解析为极简伤害记录结构，供单遍扫描与小索引复用。
+func parseRawMatchJSONToDamageRecord(raw []byte) cachedMatchDamageRecord {
+	if len(raw) == 0 {
+		return cachedMatchDamageRecord{}
+	}
+	var payload struct {
+		GameID                    int64 `json:"gameId"`
+		GameCreation              int64 `json:"gameCreation"`
+		GameDuration              int64 `json:"gameDuration"`
+		GameEndTimestamp          int64 `json:"gameEndTimestamp"`
+		GameEndedInEarlySurrender bool  `json:"gameEndedInEarlySurrender"`
+		ParticipantIdentities     []struct {
+			ParticipantID int64 `json:"participantId"`
+			Player        struct {
+				PUUID string `json:"puuid"`
+			} `json:"player"`
+		} `json:"participantIdentities"`
+		Participants []struct {
+			ParticipantID                  int64  `json:"participantId"`
+			PUUID                          string `json:"puuid"`
+			ChampionID                     int64  `json:"championId"`
+			GameEndedInEarlySurrender      bool   `json:"gameEndedInEarlySurrender"`
+			PhysicalDamageDealtToChampions *int   `json:"physicalDamageDealtToChampions"`
+			MagicDamageDealtToChampions    *int   `json:"magicDamageDealtToChampions"`
+			TrueDamageDealtToChampions     *int   `json:"trueDamageDealtToChampions"`
+			Stats                          *struct {
+				GameEndedInEarlySurrender      bool `json:"gameEndedInEarlySurrender"`
+				PhysicalDamageDealtToChampions *int `json:"physicalDamageDealtToChampions"`
+				MagicDamageDealtToChampions    *int `json:"magicDamageDealtToChampions"`
+				TrueDamageDealtToChampions     *int `json:"trueDamageDealtToChampions"`
+			} `json:"stats"`
+		} `json:"participants"`
+		Info *struct {
+			GameID           int64 `json:"gameId"`
+			GameCreation     int64 `json:"gameCreation"`
+			GameDuration     int64 `json:"gameDuration"`
+			GameEndTimestamp int64 `json:"gameEndTimestamp"`
+			Participants     []struct {
+				PUUID                          string `json:"puuid"`
+				ChampionID                     int64  `json:"championId"`
+				GameEndedInEarlySurrender      bool   `json:"gameEndedInEarlySurrender"`
+				PhysicalDamageDealtToChampions *int   `json:"physicalDamageDealtToChampions"`
+				MagicDamageDealtToChampions    *int   `json:"magicDamageDealtToChampions"`
+				TrueDamageDealtToChampions     *int   `json:"trueDamageDealtToChampions"`
+			} `json:"participants"`
+		} `json:"info"`
+	}
+	if json.Unmarshal(raw, &payload) != nil {
+		return cachedMatchDamageRecord{}
+	}
+
+	buildEntry := func(pRef string, cid int64, phys, magic, trueDmg *int) (cachedMatchDamageEntry, bool) {
+		ref := strings.ToLower(strings.TrimSpace(pRef))
+		if ref == "" || cid <= 0 {
+			return cachedMatchDamageEntry{}, false
+		}
+		if phys == nil || magic == nil || trueDmg == nil {
+			return cachedMatchDamageEntry{playerRef: ref, championID: cid, valid: false}, true
+		}
+		p, m, td := *phys, *magic, *trueDmg
+		valid := p >= 0 && m >= 0 && td >= 0 && p+m+td > 0
+		return cachedMatchDamageEntry{
+			playerRef:  ref,
+			championID: cid,
+			physical:   p,
+			magic:      m,
+			trueDmg:    td,
+			valid:      valid,
+		}, true
+	}
+
+	if payload.Info != nil && len(payload.Info.Participants) > 0 {
+		dur := payload.Info.GameDuration
+		if payload.Info.GameEndTimestamp == 0 && dur > 20000 {
+			dur /= 1000
+		}
+		earlyAny := false
+		for _, part := range payload.Info.Participants {
+			if part.GameEndedInEarlySurrender {
+				earlyAny = true
+				break
+			}
+		}
+		rec := cachedMatchDamageRecord{
+			gameID:         payload.Info.GameID,
+			createdAt:      payload.Info.GameCreation,
+			duration:       dur,
+			earlySurrender: earlyAny,
+		}
+		if earlyAny || (dur > 0 && dur < remakeFallbackMaxDurationSeconds) {
+			return rec
+		}
+		seenPair := make(map[cachedDamageLookupKey]struct{}, len(payload.Info.Participants))
+		entries := make([]cachedMatchDamageEntry, 0, len(payload.Info.Participants))
+		for _, part := range payload.Info.Participants {
+			entry, ok := buildEntry(part.PUUID, part.ChampionID, part.PhysicalDamageDealtToChampions, part.MagicDamageDealtToChampions, part.TrueDamageDealtToChampions)
+			if !ok {
+				continue
+			}
+			pair := cachedDamageLookupKey{playerRefLower: entry.playerRef, championID: entry.championID}
+			if _, dup := seenPair[pair]; dup {
+				continue
+			}
+			seenPair[pair] = struct{}{}
+			entries = append(entries, entry)
+		}
+		rec.entries = entries
+		return rec
+	}
+
+	if len(payload.Participants) == 0 {
+		return cachedMatchDamageRecord{}
+	}
+	idToPUUID := make(map[int64]string, len(payload.ParticipantIdentities))
+	for _, ident := range payload.ParticipantIdentities {
+		if ident.ParticipantID > 0 && strings.TrimSpace(ident.Player.PUUID) != "" {
+			idToPUUID[ident.ParticipantID] = strings.TrimSpace(ident.Player.PUUID)
+		}
+	}
+	dur := payload.GameDuration
+	if payload.GameEndTimestamp == 0 && dur > 20000 {
+		dur /= 1000
+	}
+	earlyAny := payload.GameEndedInEarlySurrender
+	for _, part := range payload.Participants {
+		if part.GameEndedInEarlySurrender || (part.Stats != nil && part.Stats.GameEndedInEarlySurrender) {
+			earlyAny = true
+			break
+		}
+	}
+	rec := cachedMatchDamageRecord{
+		gameID:         payload.GameID,
+		createdAt:      payload.GameCreation,
+		duration:       dur,
+		earlySurrender: earlyAny,
+	}
+	if earlyAny || (dur > 0 && dur < remakeFallbackMaxDurationSeconds) {
+		return rec
+	}
+	seenPair := make(map[cachedDamageLookupKey]struct{}, len(payload.Participants))
+	entries := make([]cachedMatchDamageEntry, 0, len(payload.Participants))
+	for _, part := range payload.Participants {
+		pRef := strings.TrimSpace(part.PUUID)
+		if pRef == "" && part.ParticipantID > 0 {
+			pRef = idToPUUID[part.ParticipantID]
+		}
+		phys, magic, trueDmg := part.PhysicalDamageDealtToChampions, part.MagicDamageDealtToChampions, part.TrueDamageDealtToChampions
+		if phys == nil && magic == nil && trueDmg == nil && part.Stats != nil {
+			phys = part.Stats.PhysicalDamageDealtToChampions
+			magic = part.Stats.MagicDamageDealtToChampions
+			trueDmg = part.Stats.TrueDamageDealtToChampions
+		}
+		entry, ok := buildEntry(pRef, part.ChampionID, phys, magic, trueDmg)
+		if !ok {
+			continue
+		}
+		pair := cachedDamageLookupKey{playerRefLower: entry.playerRef, championID: entry.championID}
+		if _, dup := seenPair[pair]; dup {
+			continue
+		}
+		seenPair[pair] = struct{}{}
+		entries = append(entries, entry)
+	}
+	rec.entries = entries
+	return rec
+}
+
+// batchLookupCachedPlayersChampionDamage 纯本机单遍扫描已下载战绩缓存（historyGames、riot.matchCache 与 riot.matchDisk），
+// 借助有上限小索引（globalCachedMatchDamageIndex）同时统计所有目标玩家的真实物理/法术/真实伤害占比；
+// 同一场对局绝不重复反序列化 JSON，并随上游缓存淘汰/刷新自动清理小索引，绝不发起任何网络请求。
+func (a *app) batchLookupCachedPlayersChampionDamage(targets []cachedDamageLookupTarget) map[cachedDamageLookupKey]playerChampionRealDamage {
+	if a == nil || len(targets) == 0 {
+		return nil
+	}
 	type cachedDamageSample struct {
 		gameID    int64
 		createdAt int64
@@ -477,147 +943,90 @@ func (a *app) lookupCachedPlayerChampionDamage(playerRef string, championID int6
 		magic     int
 		trueDmg   int
 	}
-	seenGames := make(map[int64]bool, 32)
-	samples := make([]cachedDamageSample, 0, 20)
-
-	addSample := func(gameID, createdAt, duration int64, earlySurrender bool, phys, magic, trueDmg *int) {
-		if earlySurrender {
-			return
-		}
-		if duration > 0 && duration < remakeFallbackMaxDurationSeconds {
-			return
-		}
-		if phys == nil || magic == nil || trueDmg == nil {
-			return
-		}
-		p, m, td := *phys, *magic, *trueDmg
-		if p < 0 || m < 0 || td < 0 || p+m+td <= 0 {
-			return
-		}
-		if gameID > 0 {
-			if seenGames[gameID] {
-				return
-			}
-			seenGames[gameID] = true
-		}
-		samples = append(samples, cachedDamageSample{
-			gameID:    gameID,
-			createdAt: createdAt,
-			phys:      p,
-			magic:     m,
-			trueDmg:   td,
-		})
+	type targetAccumulator struct {
+		key     cachedDamageLookupKey
+		samples []cachedDamageSample // 按 (createdAt desc, gameID desc) 降序维护，最多保留 tacticsMaxRealDamageGames 条
 	}
-
-	parseRawMatchJSON := func(raw []byte) {
-		if len(raw) == 0 {
+	sampleBetter := func(a, b cachedDamageSample) bool {
+		if a.createdAt != b.createdAt {
+			return a.createdAt > b.createdAt
+		}
+		return a.gameID > b.gameID
+	}
+	addTopSample := func(acc *targetAccumulator, cand cachedDamageSample) {
+		n := len(acc.samples)
+		if n >= tacticsMaxRealDamageGames && !sampleBetter(cand, acc.samples[n-1]) {
 			return
 		}
-		// 统一兼容 SGP/Riot MatchInfo、LCU lcuGame 与 Riot Match-V5 ({info:{...}}) 三种本地缓存结构。
-		var payload struct {
-			GameID                    int64 `json:"gameId"`
-			GameCreation              int64 `json:"gameCreation"`
-			GameDuration              int64 `json:"gameDuration"`
-			GameEndTimestamp          int64 `json:"gameEndTimestamp"`
-			GameEndedInEarlySurrender bool  `json:"gameEndedInEarlySurrender"`
-			ParticipantIdentities     []struct {
-				ParticipantID int64 `json:"participantId"`
-				Player        struct {
-					PUUID string `json:"puuid"`
-				} `json:"player"`
-			} `json:"participantIdentities"`
-			Participants []struct {
-				ParticipantID                  int64  `json:"participantId"`
-				PUUID                          string `json:"puuid"`
-				ChampionID                     int64  `json:"championId"`
-				GameEndedInEarlySurrender      bool   `json:"gameEndedInEarlySurrender"`
-				PhysicalDamageDealtToChampions *int   `json:"physicalDamageDealtToChampions"`
-				MagicDamageDealtToChampions    *int   `json:"magicDamageDealtToChampions"`
-				TrueDamageDealtToChampions     *int   `json:"trueDamageDealtToChampions"`
-				Stats                          *struct {
-					GameEndedInEarlySurrender      bool `json:"gameEndedInEarlySurrender"`
-					PhysicalDamageDealtToChampions *int `json:"physicalDamageDealtToChampions"`
-					MagicDamageDealtToChampions    *int `json:"magicDamageDealtToChampions"`
-					TrueDamageDealtToChampions     *int `json:"trueDamageDealtToChampions"`
-				} `json:"stats"`
-			} `json:"participants"`
-			Info *struct {
-				GameID           int64 `json:"gameId"`
-				GameCreation     int64 `json:"gameCreation"`
-				GameDuration     int64 `json:"gameDuration"`
-				GameEndTimestamp int64 `json:"gameEndTimestamp"`
-				Participants     []struct {
-					PUUID                          string `json:"puuid"`
-					ChampionID                     int64  `json:"championId"`
-					GameEndedInEarlySurrender      bool   `json:"gameEndedInEarlySurrender"`
-					PhysicalDamageDealtToChampions *int   `json:"physicalDamageDealtToChampions"`
-					MagicDamageDealtToChampions    *int   `json:"magicDamageDealtToChampions"`
-					TrueDamageDealtToChampions     *int   `json:"trueDamageDealtToChampions"`
-				} `json:"participants"`
-			} `json:"info"`
-		}
-		if json.Unmarshal(raw, &payload) != nil {
-			return
-		}
-		if payload.Info != nil && len(payload.Info.Participants) > 0 {
-			dur := payload.Info.GameDuration
-			if payload.Info.GameEndTimestamp == 0 && dur > 20000 {
-				dur /= 1000
-			}
-			earlyAny := false
-			for _, part := range payload.Info.Participants {
-				if part.GameEndedInEarlySurrender {
-					earlyAny = true
-					break
-				}
-			}
-			for _, part := range payload.Info.Participants {
-				if strings.EqualFold(strings.TrimSpace(part.PUUID), playerRef) && part.ChampionID == championID {
-					addSample(payload.Info.GameID, payload.Info.GameCreation, dur, earlyAny, part.PhysicalDamageDealtToChampions, part.MagicDamageDealtToChampions, part.TrueDamageDealtToChampions)
+		if cand.gameID > 0 {
+			for i := 0; i < n; i++ {
+				if acc.samples[i].gameID == cand.gameID {
 					return
 				}
 			}
-			return
 		}
-		if len(payload.Participants) == 0 {
-			return
+		// 找到插入位置（保持相同 createdAt/gameID 时的稳定顺序）。
+		pos := n
+		for pos > 0 && sampleBetter(cand, acc.samples[pos-1]) {
+			pos--
 		}
-		idToPUUID := make(map[int64]string, len(payload.ParticipantIdentities))
-		for _, ident := range payload.ParticipantIdentities {
-			if ident.ParticipantID > 0 && strings.TrimSpace(ident.Player.PUUID) != "" {
-				idToPUUID[ident.ParticipantID] = strings.TrimSpace(ident.Player.PUUID)
+		if n < tacticsMaxRealDamageGames {
+			acc.samples = append(acc.samples, cachedDamageSample{})
+			copy(acc.samples[pos+1:], acc.samples[pos:n])
+			acc.samples[pos] = cand
+		} else {
+			copy(acc.samples[pos+1:], acc.samples[pos:tacticsMaxRealDamageGames-1])
+			acc.samples[pos] = cand
+		}
+	}
+
+	accumulators := make(map[cachedDamageLookupKey]*targetAccumulator, len(targets))
+	byChamp := make(map[int64][]*targetAccumulator, len(targets))
+	for _, t := range targets {
+		ref := strings.ToLower(strings.TrimSpace(t.PlayerRef))
+		if ref == "" || t.ChampionID <= 0 {
+			continue
+		}
+		key := cachedDamageLookupKey{playerRefLower: ref, championID: t.ChampionID}
+		if _, exists := accumulators[key]; !exists {
+			acc := &targetAccumulator{
+				key:     key,
+				samples: make([]cachedDamageSample, 0, tacticsMaxRealDamageGames),
 			}
+			accumulators[key] = acc
+			byChamp[t.ChampionID] = append(byChamp[t.ChampionID], acc)
 		}
-		dur := payload.GameDuration
-		if payload.GameEndTimestamp == 0 && dur > 20000 {
-			dur /= 1000
+	}
+	if len(accumulators) == 0 {
+		return nil
+	}
+
+	consumeRecord := func(rec cachedMatchDamageRecord) {
+		if rec.earlySurrender || (rec.duration > 0 && rec.duration < remakeFallbackMaxDurationSeconds) || len(rec.entries) == 0 {
+			return
 		}
-		earlyAny := payload.GameEndedInEarlySurrender
-		for _, part := range payload.Participants {
-			if part.GameEndedInEarlySurrender || (part.Stats != nil && part.Stats.GameEndedInEarlySurrender) {
-				earlyAny = true
+		for i := range rec.entries {
+			entry := &rec.entries[i]
+			if !entry.valid {
+				continue
+			}
+			cands := byChamp[entry.championID]
+			if len(cands) == 0 {
+				continue
+			}
+			for _, acc := range cands {
+				if acc.key.playerRefLower != entry.playerRef {
+					continue
+				}
+				addTopSample(acc, cachedDamageSample{
+					gameID:    rec.gameID,
+					createdAt: rec.createdAt,
+					phys:      entry.physical,
+					magic:     entry.magic,
+					trueDmg:   entry.trueDmg,
+				})
 				break
 			}
-		}
-		for _, part := range payload.Participants {
-			if part.ChampionID != championID {
-				continue
-			}
-			pRef := strings.TrimSpace(part.PUUID)
-			if pRef == "" && part.ParticipantID > 0 {
-				pRef = idToPUUID[part.ParticipantID]
-			}
-			if !strings.EqualFold(pRef, playerRef) {
-				continue
-			}
-			phys, magic, trueDmg := part.PhysicalDamageDealtToChampions, part.MagicDamageDealtToChampions, part.TrueDamageDealtToChampions
-			if phys == nil && magic == nil && trueDmg == nil && part.Stats != nil {
-				phys = part.Stats.PhysicalDamageDealtToChampions
-				magic = part.Stats.MagicDamageDealtToChampions
-				trueDmg = part.Stats.TrueDamageDealtToChampions
-			}
-			addSample(payload.GameID, payload.GameCreation, dur, earlyAny, phys, magic, trueDmg)
-			return
 		}
 	}
 
@@ -625,18 +1034,35 @@ func (a *app) lookupCachedPlayerChampionDamage(playerRef string, championID int6
 		if cache == nil {
 			return
 		}
+		scope := cachedMatchDamageScopeKey("hist", cache)
+
 		cache.mu.Lock()
-		rawList := make([][]byte, 0, len(cache.entries))
-		for _, elem := range cache.entries {
+		snaps := make([]rawDamageCacheSnapshot, 0, len(cache.entries))
+		for k, elem := range cache.entries {
 			val := elem.Value.(historyGameValue)
 			if len(val.data) > 0 {
-				rawList = append(rawList, val.data)
+				key := val.key
+				if key == "" {
+					key = k
+				}
+				fp := cachedMatchDamageFingerprint{
+					dataLen:  len(val.data),
+					complete: val.complete,
+				}
+				// 已完成条目的字节在 historyGameCache 中不可变，仅对未完成条目抽样首尾字节检测刷新。
+				if !val.complete {
+					fp.sampleHash = fastMatchJSONSampleFingerprint(val.data)
+				}
+				snaps = append(snaps, rawDamageCacheSnapshot{
+					key:  key,
+					data: val.data,
+					fp:   fp,
+				})
 			}
 		}
 		cache.mu.Unlock()
-		for _, raw := range rawList {
-			parseRawMatchJSON(raw)
-		}
+
+		globalCachedMatchDamageIndex.resolveScopeBatch(scope, snaps, consumeRecord)
 	}
 
 	a.historyGamesMu.Lock()
@@ -654,7 +1080,7 @@ func (a *app) lookupCachedPlayerChampionDamage(playerRef string, championID int6
 	}
 
 	if a.riot != nil {
-		// 同步读取 riotProvider 内存对局缓存，覆盖刚下载尚未落盘或仅驻内存的 Riot 对局。
+		// 同步读取 riotProvider 内存对局缓存，覆盖刚下载尚未落盘或仅驻内存的 Riot 对局（已是结构体，零 JSON 解析）。
 		a.riot.cacheMu.Lock()
 		memMatches := make([]*riotMatch, 0, len(a.riot.matchCache))
 		for _, m := range a.riot.matchCache {
@@ -666,6 +1092,9 @@ func (a *app) lookupCachedPlayerChampionDamage(playerRef string, championID int6
 		for _, m := range memMatches {
 			info := &m.Info
 			dur := riotMatchDurationSeconds(info)
+			if dur > 0 && dur < remakeFallbackMaxDurationSeconds {
+				continue
+			}
 			earlyAny := false
 			for _, part := range info.Participants {
 				if part.GameEndedInEarlySurrender {
@@ -673,58 +1102,118 @@ func (a *app) lookupCachedPlayerChampionDamage(playerRef string, championID int6
 					break
 				}
 			}
+			if earlyAny {
+				continue
+			}
 			for _, part := range info.Participants {
-				if strings.EqualFold(strings.TrimSpace(part.PUUID), playerRef) && part.ChampionID == championID {
-					addSample(info.GameID, info.GameCreation, dur, earlyAny,
-						historyIntValue(part.PhysicalDamageDealtToChampions),
-						historyIntValue(part.MagicDamageDealtToChampions),
-						historyIntValue(part.TrueDamageDealtToChampions))
-					break
+				cands := byChamp[part.ChampionID]
+				if len(cands) == 0 {
+					continue
 				}
+				pRef := strings.ToLower(strings.TrimSpace(part.PUUID))
+				var acc *targetAccumulator
+				for _, c := range cands {
+					if c.key.playerRefLower == pRef {
+						acc = c
+						break
+					}
+				}
+				if acc == nil {
+					continue
+				}
+				phys := historyIntValue(part.PhysicalDamageDealtToChampions)
+				magic := historyIntValue(part.MagicDamageDealtToChampions)
+				trueDmg := historyIntValue(part.TrueDamageDealtToChampions)
+				if phys == nil || magic == nil || trueDmg == nil {
+					continue
+				}
+				pVal, mVal, tVal := *phys, *magic, *trueDmg
+				if pVal < 0 || mVal < 0 || tVal < 0 || pVal+mVal+tVal <= 0 {
+					continue
+				}
+				addTopSample(acc, cachedDamageSample{
+					gameID:    info.GameID,
+					createdAt: info.GameCreation,
+					phys:      pVal,
+					magic:     mVal,
+					trueDmg:   tVal,
+				})
 			}
 		}
 	}
 
 	if a.riot != nil && a.riot.matchDisk != nil {
 		disk := a.riot.matchDisk
+		scope := cachedMatchDamageScopeKey("disk", disk)
+
 		disk.mu.Lock()
-		rawList := make([][]byte, 0, len(disk.entries))
-		for _, env := range disk.entries {
+		snaps := make([]rawDamageCacheSnapshot, 0, len(disk.entries))
+		for k, env := range disk.entries {
 			if len(env.Data) > 0 {
-				rawList = append(rawList, env.Data)
+				key := env.Key
+				if key == "" {
+					key = k
+				}
+				fp := cachedMatchDamageFingerprint{
+					dataLen:   len(env.Data),
+					hash:      env.Hash,
+					fetchedAt: env.FetchedAt,
+				}
+				if fp.hash == "" {
+					fp.sampleHash = fastMatchJSONSampleFingerprint(env.Data)
+				}
+				snaps = append(snaps, rawDamageCacheSnapshot{
+					key:  key,
+					data: env.Data,
+					fp:   fp,
+				})
 			}
 		}
 		disk.mu.Unlock()
-		for _, raw := range rawList {
-			parseRawMatchJSON(raw)
-		}
+
+		globalCachedMatchDamageIndex.resolveScopeBatch(scope, snaps, consumeRecord)
 	}
 
-	if len(samples) < tacticsMinRealDamageGames {
+	result := make(map[cachedDamageLookupKey]playerChampionRealDamage, len(accumulators))
+	for key, acc := range accumulators {
+		if len(acc.samples) < tacticsMinRealDamageGames {
+			continue
+		}
+		samples := acc.samples
+		var sumP, sumM, sumT float64
+		for _, s := range samples {
+			sumP += float64(s.phys)
+			sumM += float64(s.magic)
+			sumT += float64(s.trueDmg)
+		}
+		n := float64(len(samples))
+		result[key] = playerChampionRealDamage{
+			PhysicalAvg: sumP / n,
+			MagicAvg:    sumM / n,
+			TrueAvg:     sumT / n,
+			Games:       len(samples),
+		}
+	}
+	return result
+}
+
+// lookupCachedPlayerChampionDamage 纯本机扫描已下载战绩缓存（historyGames 与 riot.matchDisk 内存条目），
+// 提取该玩家该英雄最近有效对局（过滤重开与 <5 分钟极短局）的真实物理/法术/真实伤害；
+// 需至少 5 场且三类伤害字段完整存在，绝不发起任何网络请求。
+func (a *app) lookupCachedPlayerChampionDamage(playerRef string, championID int64) (playerChampionRealDamage, bool) {
+	playerRef = strings.TrimSpace(playerRef)
+	if a == nil || playerRef == "" || championID <= 0 {
 		return playerChampionRealDamage{}, false
 	}
-	sort.SliceStable(samples, func(i, j int) bool {
-		if samples[i].createdAt != samples[j].createdAt {
-			return samples[i].createdAt > samples[j].createdAt
-		}
-		return samples[i].gameID > samples[j].gameID
-	})
-	if len(samples) > tacticsMaxRealDamageGames {
-		samples = samples[:tacticsMaxRealDamageGames]
-	}
-	var sumP, sumM, sumT float64
-	for _, s := range samples {
-		sumP += float64(s.phys)
-		sumM += float64(s.magic)
-		sumT += float64(s.trueDmg)
-	}
-	n := float64(len(samples))
-	return playerChampionRealDamage{
-		PhysicalAvg: sumP / n,
-		MagicAvg:    sumM / n,
-		TrueAvg:     sumT / n,
-		Games:       len(samples),
-	}, true
+	res := a.batchLookupCachedPlayersChampionDamage([]cachedDamageLookupTarget{{
+		PlayerRef:  playerRef,
+		ChampionID: championID,
+	}})
+	val, ok := res[cachedDamageLookupKey{
+		playerRefLower: strings.ToLower(playerRef),
+		championID:     championID,
+	}]
+	return val, ok
 }
 
 // summarizeTeamSide 汇总单侧阵容的三维伤害比例（按位置降权辅助、跳过未收录英雄）与机制标签。

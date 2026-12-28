@@ -306,8 +306,9 @@ func TestR345P6SpecialistFallbackFiftyMatchesSamePosition(t *testing.T) {
 	if gotCount, _ := seenCountParam.Load().(string); gotCount != "50" {
 		t.Fatalf("match IDs request count = %q, want 50", gotCount)
 	}
-	if calls := detailCalls.Load(); calls != 16 {
-		t.Fatalf("expected detail calls to stop immediately at 16, got %d", calls)
+	// R346 P4：10 场后保持全程并发 3，第 16 场落在第 6 批（16~18）命中即停，绝不把后面 32 场全拉完。
+	if calls := detailCalls.Load(); calls < 16 || calls > 18 {
+		t.Fatalf("expected detail calls to stop at batch containing #16 (16..18), got %d", calls)
 	}
 }
 
