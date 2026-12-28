@@ -201,11 +201,12 @@ func TestSpecialistResumeForegroundQuotaPartialAutoCompletes(t *testing.T) {
 		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
 	}
 	var firstResp struct {
-		Players     []specialistPlayerView       `json:"players"`
-		Runes       []gameplayRecommendationRune `json:"runes"`
-		Pending     bool                         `json:"pending"`
-		WaitSeconds int                          `json:"waitSeconds"`
-		Reason      string                       `json:"reason"`
+		Players           []specialistPlayerView       `json:"players"`
+		Runes             []gameplayRecommendationRune `json:"runes"`
+		Pending           bool                         `json:"pending"`
+		BackgroundPending bool                         `json:"backgroundPending"`
+		WaitSeconds       int                          `json:"waitSeconds"`
+		Reason            string                       `json:"reason"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &firstResp); err != nil {
 		t.Fatalf("decode first response: %v", err)
@@ -213,8 +214,10 @@ func TestSpecialistResumeForegroundQuotaPartialAutoCompletes(t *testing.T) {
 	if len(firstResp.Runes) != 1 {
 		t.Fatalf("expected 1 partial rune before quota recovery, got %d", len(firstResp.Runes))
 	}
-	if !firstResp.Pending || firstResp.WaitSeconds <= 0 {
-		t.Fatalf("expected pending=true and waitSeconds>0, got pending=%v waitSeconds=%d", firstResp.Pending, firstResp.WaitSeconds)
+	// R347 P5：waiting 态已有 >=1 条合格行时，顶层 Pending=false 不出尾部骨架，改以 BackgroundPending=true 与 WaitSeconds>0 通知静默补齐。
+	if firstResp.Pending || !firstResp.BackgroundPending || firstResp.WaitSeconds <= 0 {
+		t.Fatalf("expected pending=false backgroundPending=true waitSeconds>0 when waiting has rows, got pending=%v bgPending=%v waitSeconds=%d",
+			firstResp.Pending, firstResp.BackgroundPending, firstResp.WaitSeconds)
 	}
 	if len(firstResp.Players) != 1 || firstResp.Players[0].State != specialistPlayerStateWaiting {
 		t.Fatalf("expected player 0 state=waiting, got %+v", firstResp.Players)

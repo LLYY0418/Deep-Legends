@@ -4,8 +4,12 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"os"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -174,4 +178,296 @@ func (p *riotProvider) findSpecialistIndexedSameMatchupMatches(matchIDs []string
 		matched = append(matched, mid)
 	}
 	return matched
+}
+
+// R347 P4：已完成绝活哥行本地磁盘持久化（按「英雄 + 分路 + 选手」），
+// 带显式结构版本号、200 份条数上限、8 MiB 总字节上限、7 天保留期及原子写盘防损坏。
+const (
+	specialistRowsDiskVersion    = 1
+	specialistRowsDiskMaxEntries = 200
+	specialistRowsDiskMaxBytes   = 8 << 20
+	specialistRowsDiskTTL        = 7 * 24 * time.Hour
+)
+
+type specialistDiskRuneItem struct {
+	Row               gameplayRecommendationRune `json:"row"`
+	OpponentPUUID     string                     `json:"opponentPuuid,omitempty"`
+	RuneMatchID       string                     `json:"runeMatchId,omitempty"`
+	RuneParticipantID int64                      `json:"runeParticipantId,omitempty"`
+}
+
+type specialistRowsDiskRecord struct {
+	Version      int                      `json:"version"`
+	ChampionID   int64                    `json:"championId"`
+	Position     string                   `json:"position"`
+	PlayerKey    string                   `json:"playerKey"`
+	PUUID        string                   `json:"puuid,omitempty"`
+	SavedAt      time.Time                `json:"savedAt"`
+	LastUsedAt   time.Time                `json:"lastUsedAt"`
+	RanksPending bool                     `json:"ranksPending,omitempty"`
+	Rows         []specialistDiskRuneItem `json:"rows"`
+}
+
+type specialistRowsDiskSnapshot struct {
+	PUUID        string
+	SavedAt      time.Time
+	RanksPending bool
+	Rows         []gameplayRecommendationRune
+}
+
+type specialistRowsDiskMeta struct {
+	name       string
+	size       int64
+	savedAt    time.Time
+	lastUsedAt time.Time
+}
+
+type specialistRowsDiskStore struct {
+	mu      sync.Mutex
+	dir     string
+	indexed bool
+	files   map[string]specialistRowsDiskMeta
+}
+
+func newSpecialistRowsDiskStore(dir string) *specialistRowsDiskStore {
+	return &specialistRowsDiskStore{
+		dir:   dir,
+		files: make(map[string]specialistRowsDiskMeta),
+	}
+}
+
+func specialistRowsDiskFileName(championID int64, position, playerKey string) string {
+	raw := "specialist-rows-v" + strconv.Itoa(specialistRowsDiskVersion) + "|" +
+		strconv.FormatInt(championID, 10) + "|" +
+		canonicalSpecialistPosition(position) + "|" +
+		strings.ToLower(strings.TrimSpace(playerKey))
+	sum := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(sum[:]) + ".json"
+}
+
+func (p *riotProvider) specialistRowsDiskStore() *specialistRowsDiskStore {
+	if p == nil {
+		return nil
+	}
+	c := &p.specialistBoards
+	c.rowsDiskMu.Lock()
+	store := c.rowsDisk
+	c.rowsDiskMu.Unlock()
+	if store != nil {
+		return store
+	}
+	if p.champions == nil || p.champions.cache == nil || p.champions.cache.dir == "" {
+		return nil
+	}
+	rowsDir := filepath.Join(filepath.Dir(p.champions.cache.dir), "specialist-rows")
+	prepared := newSpecialistRowsDiskStore(rowsDir)
+	c.rowsDiskMu.Lock()
+	if c.rowsDisk == nil {
+		c.rowsDisk = prepared
+	}
+	store = c.rowsDisk
+	c.rowsDiskMu.Unlock()
+	return store
+}
+
+func (s *specialistRowsDiskStore) ensureIndexLocked() {
+	if s.indexed {
+		return
+	}
+	s.indexed = true
+	entries, err := os.ReadDir(s.dir)
+	if err != nil {
+		return
+	}
+	for _, ent := range entries {
+		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".json") {
+			continue
+		}
+		info, err := ent.Info()
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		mt := info.ModTime()
+		s.files[ent.Name()] = specialistRowsDiskMeta{
+			name:       ent.Name(),
+			size:       info.Size(),
+			savedAt:    mt,
+			lastUsedAt: mt,
+		}
+	}
+}
+
+func (s *specialistRowsDiskStore) pruneLocked(now time.Time) {
+	s.ensureIndexLocked()
+	var totalBytes int64
+	for name, meta := range s.files {
+		if !meta.savedAt.IsZero() && !now.Before(meta.savedAt.Add(specialistRowsDiskTTL)) {
+			_ = os.Remove(filepath.Join(s.dir, name))
+			delete(s.files, name)
+			continue
+		}
+		totalBytes += meta.size
+	}
+	if len(s.files) <= specialistRowsDiskMaxEntries && totalBytes <= specialistRowsDiskMaxBytes {
+		return
+	}
+	items := make([]specialistRowsDiskMeta, 0, len(s.files))
+	for _, meta := range s.files {
+		items = append(items, meta)
+	}
+	// 按最近使用时间升序淘汰（相同则按写入时间升序、文件名升序确保确定性）。
+	sort.Slice(items, func(i, j int) bool {
+		ti := items[i].lastUsedAt
+		if ti.IsZero() {
+			ti = items[i].savedAt
+		}
+		tj := items[j].lastUsedAt
+		if tj.IsZero() {
+			tj = items[j].savedAt
+		}
+		if !ti.Equal(tj) {
+			return ti.Before(tj)
+		}
+		if !items[i].savedAt.Equal(items[j].savedAt) {
+			return items[i].savedAt.Before(items[j].savedAt)
+		}
+		return items[i].name < items[j].name
+	})
+	for _, meta := range items {
+		if len(s.files) <= specialistRowsDiskMaxEntries && totalBytes <= specialistRowsDiskMaxBytes {
+			break
+		}
+		_ = os.Remove(filepath.Join(s.dir, meta.name))
+		delete(s.files, meta.name)
+		totalBytes -= meta.size
+	}
+}
+
+// readSpecialistRowsDisk 读取「英雄 + 分路 + 选手」本地持久化符文行：
+// 结构版本不匹配、JSON 损坏或超过 7 天保留期均自动作废忽略，命中时刷新最近使用时间。
+func (p *riotProvider) readSpecialistRowsDisk(championID int64, position, playerKey string, now time.Time) (specialistRowsDiskSnapshot, bool) {
+	playerKey = strings.ToLower(strings.TrimSpace(playerKey))
+	position = canonicalSpecialistPosition(position)
+	if championID <= 0 || playerKey == "" || playerKey == "#" {
+		return specialistRowsDiskSnapshot{}, false
+	}
+	store := p.specialistRowsDiskStore()
+	if store == nil || store.dir == "" {
+		return specialistRowsDiskSnapshot{}, false
+	}
+	name := specialistRowsDiskFileName(championID, position, playerKey)
+	path := filepath.Join(store.dir, name)
+
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 || info.Size() <= 0 || info.Size() > specialistRowsDiskMaxBytes {
+		return specialistRowsDiskSnapshot{}, false
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return specialistRowsDiskSnapshot{}, false
+	}
+	var rec specialistRowsDiskRecord
+	if err := json.Unmarshal(raw, &rec); err != nil ||
+		rec.Version != specialistRowsDiskVersion ||
+		rec.ChampionID != championID ||
+		canonicalSpecialistPosition(rec.Position) != position ||
+		strings.ToLower(strings.TrimSpace(rec.PlayerKey)) != playerKey ||
+		len(rec.Rows) == 0 ||
+		rec.SavedAt.IsZero() {
+		_ = os.Remove(path)
+		delete(store.files, name)
+		return specialistRowsDiskSnapshot{}, false
+	}
+	if !now.Before(rec.SavedAt.Add(specialistRowsDiskTTL)) {
+		_ = os.Remove(path)
+		delete(store.files, name)
+		return specialistRowsDiskSnapshot{}, false
+	}
+
+	rows := make([]gameplayRecommendationRune, 0, len(rec.Rows))
+	for _, item := range rec.Rows {
+		row := cloneSpecialistRunes([]gameplayRecommendationRune{item.Row})[0]
+		row.TimelineSettled = true
+		row.opponentPUUID = strings.TrimSpace(item.OpponentPUUID)
+		row.runeMatchID = strings.TrimSpace(item.RuneMatchID)
+		row.runeParticipantID = item.RuneParticipantID
+		rows = append(rows, row)
+	}
+	if len(rows) == 0 {
+		return specialistRowsDiskSnapshot{}, false
+	}
+	store.ensureIndexLocked()
+	store.files[name] = specialistRowsDiskMeta{
+		name:       name,
+		size:       int64(len(raw)),
+		savedAt:    rec.SavedAt,
+		lastUsedAt: now,
+	}
+	_ = os.Chtimes(path, now, now)
+	return specialistRowsDiskSnapshot{
+		PUUID:        strings.TrimSpace(rec.PUUID),
+		SavedAt:      rec.SavedAt,
+		RanksPending: rec.RanksPending,
+		Rows:         rows,
+	}, true
+}
+
+// writeSpecialistRowsDisk 原子持久化已完成绝活哥行并执行 7 天过期与 200 份 / 8 MiB 上限淘汰。
+func (p *riotProvider) writeSpecialistRowsDisk(championID int64, position, playerKey, puuid string, rows []gameplayRecommendationRune, ranksPending bool, now time.Time) {
+	playerKey = strings.ToLower(strings.TrimSpace(playerKey))
+	position = canonicalSpecialistPosition(position)
+	if championID <= 0 || playerKey == "" || playerKey == "#" || len(rows) == 0 {
+		return
+	}
+	store := p.specialistRowsDiskStore()
+	if store == nil || store.dir == "" {
+		return
+	}
+	items := make([]specialistDiskRuneItem, 0, len(rows))
+	for _, r := range cloneSpecialistRunes(rows) {
+		r.TimelineSettled = true
+		items = append(items, specialistDiskRuneItem{
+			Row:               r,
+			OpponentPUUID:     strings.TrimSpace(r.opponentPUUID),
+			RuneMatchID:       strings.TrimSpace(r.runeMatchID),
+			RuneParticipantID: r.runeParticipantID,
+		})
+	}
+	rec := specialistRowsDiskRecord{
+		Version:      specialistRowsDiskVersion,
+		ChampionID:   championID,
+		Position:     position,
+		PlayerKey:    playerKey,
+		PUUID:        strings.TrimSpace(puuid),
+		SavedAt:      now,
+		LastUsedAt:   now,
+		RanksPending: ranksPending,
+		Rows:         items,
+	}
+	data, err := json.Marshal(rec)
+	if err != nil || int64(len(data)) > specialistRowsDiskMaxBytes {
+		return
+	}
+	name := specialistRowsDiskFileName(championID, position, playerKey)
+	path := filepath.Join(store.dir, name)
+
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	if err := os.MkdirAll(store.dir, 0o700); err != nil {
+		return
+	}
+	store.ensureIndexLocked()
+	if err := atomicWriteFile(path, data, 0o600); err != nil {
+		return
+	}
+	_ = os.Chtimes(path, now, now)
+	store.files[name] = specialistRowsDiskMeta{
+		name:       name,
+		size:       int64(len(data)),
+		savedAt:    now,
+		lastUsedAt: now,
+	}
+	store.pruneLocked(now)
 }
