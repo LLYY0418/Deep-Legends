@@ -691,6 +691,7 @@ var privacyMkdirCallPins = map[string]int{
 	"storage.go":                     2, // 启动期目录清单 + writeLocalStoreFile 的隐式父目录
 	"update.go":                      1, // updates 目录兜底
 	"diagnostic_key_events.go":       1, // R330 T06：既有 logs 目录下 diagnostics.key.jsonl 关键诊断副本（上限 256KB，与主诊断日志同口径脱敏，不新增采集）。
+	"specialist_match_index.go":      1, // R347 P4：specialist-rows 绝活哥推荐符文行磁盘缓存（上限 200 份 / 8 MiB / 7 天；stores 明确声明，不含本机账号或凭据）。
 }
 var privacyStoreWriteCallPins = map[string]int{
 	// R317 retired observation files no longer own persistent account data.

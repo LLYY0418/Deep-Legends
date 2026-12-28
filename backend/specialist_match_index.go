@@ -416,6 +416,9 @@ func (p *riotProvider) readSpecialistRowsDisk(championID int64, position, player
 
 // writeSpecialistRowsDisk 原子持久化已完成绝活哥行并执行 7 天过期与 200 份 / 8 MiB 上限淘汰。
 func (p *riotProvider) writeSpecialistRowsDisk(championID int64, position, playerKey, puuid string, rows []gameplayRecommendationRune, ranksPending bool, now time.Time) {
+	if p == nil || p.specialistClosed.Load() {
+		return
+	}
 	playerKey = strings.ToLower(strings.TrimSpace(playerKey))
 	position = canonicalSpecialistPosition(position)
 	if championID <= 0 || playerKey == "" || playerKey == "#" || len(rows) == 0 {

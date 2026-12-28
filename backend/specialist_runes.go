@@ -4095,7 +4095,7 @@ func (p *riotProvider) finishAndRetryOpponentRanks(target *specialistTargetState
 	key := target.key
 	target.mu.Unlock()
 
-	if updatedSlotReady {
+	if updatedSlotReady && !p.specialistClosed.Load() {
 		p.writeSpecialistRowsDisk(champID, pos, specialistPlayerIdentityKey(updatedSlotPlayer), updatedSlotPUUID, updatedSlotRows, updatedSlotRanksPending, p.nowTime())
 	}
 

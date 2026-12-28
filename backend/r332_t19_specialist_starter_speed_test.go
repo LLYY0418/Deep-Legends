@@ -428,6 +428,8 @@ func TestR332T19OpponentRankDoesNotBlockCompleteResponse(t *testing.T) {
 		}
 	}
 	t.Cleanup(func() {
+		// 先关闭后台绝活哥落盘，再由外层 Cleanup 放行 rankRelease，避免 TempDir 删除与段位回填落盘并发竞争。
+		p.closeSpecialistState()
 		r333WaitPrefetches(t, p)
 		p.specialistMu.Lock()
 		sc := p.starterCache
@@ -571,6 +573,8 @@ func TestR332T19OpponentRankTimeoutBackfillsCacheWithoutMutatingPreviousResponse
 		}
 	}
 	t.Cleanup(func() {
+		// 先关闭后台绝活哥落盘，再由外层 Cleanup 放行 rankRelease，避免 TempDir 删除与段位回填落盘并发竞争。
+		p.closeSpecialistState()
 		r333WaitPrefetches(t, p)
 		p.specialistMu.Lock()
 		sc := p.starterCache

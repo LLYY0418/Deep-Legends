@@ -17,7 +17,6 @@ import (
 	"runtime"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 	"unsafe"
@@ -34,7 +33,6 @@ import (
 const (
 	r347WMPaint         = 0x000F
 	r347WMClose         = 0x0010
-	r347WMEraseBkgnd    = 0x0014
 	r347WSVisible       = 0x10000000
 	r347SMCXScreen      = 0
 	r347SMCYScreen      = 1
@@ -50,17 +48,20 @@ const (
 )
 
 var (
-	r347BeginPaint          = mayhemUser32.NewProc("BeginPaint")
-	r347EndPaint            = mayhemUser32.NewProc("EndPaint")
-	r347InvalidateRect      = mayhemUser32.NewProc("InvalidateRect")
-	r347UpdateWindow        = mayhemUser32.NewProc("UpdateWindow")
-	r347SetForegroundWindow = mayhemUser32.NewProc("SetForegroundWindow")
-	r347BringWindowToTop    = mayhemUser32.NewProc("BringWindowToTop")
-	r347GetSystemMetrics    = mayhemUser32.NewProc("GetSystemMetrics")
-	r347GetWindowRect       = mayhemUser32.NewProc("GetWindowRect")
-	r347SetCursorPos        = mayhemUser32.NewProc("SetCursorPos")
-	r347SendInput           = mayhemUser32.NewProc("SendInput")
-	r347GetAsyncKeyState    = mayhemUser32.NewProc("GetAsyncKeyState")
+	r347BeginPaint               = mayhemUser32.NewProc("BeginPaint")
+	r347EndPaint                 = mayhemUser32.NewProc("EndPaint")
+	r347InvalidateRect           = mayhemUser32.NewProc("InvalidateRect")
+	r347SetForegroundWindow      = mayhemUser32.NewProc("SetForegroundWindow")
+	r347BringWindowToTop         = mayhemUser32.NewProc("BringWindowToTop")
+	r347GetSystemMetrics         = mayhemUser32.NewProc("GetSystemMetrics")
+	r347GetWindowRect            = mayhemUser32.NewProc("GetWindowRect")
+	r347SetCursorPos             = mayhemUser32.NewProc("SetCursorPos")
+	r347SendInput                = mayhemUser32.NewProc("SendInput")
+	r347GetAsyncKeyState         = mayhemUser32.NewProc("GetAsyncKeyState")
+	r347AttachThreadInput        = mayhemUser32.NewProc("AttachThreadInput")
+	r347AllowSetForegroundWindow = mayhemUser32.NewProc("AllowSetForegroundWindow")
+	r347GetWindowThreadProcessID = mayhemUser32.NewProc("GetWindowThreadProcessId")
+	r347GetCurrentThreadID       = stKernel32.NewProc("GetCurrentThreadId")
 )
 
 type r347PaintStruct struct {
@@ -103,8 +104,6 @@ var (
 	r347GameClassDone bool
 	r347GameClassErr  error
 	r347GameClassName = windows.StringToUTF16Ptr("RiotWindowClass")
-	r347GameWndProcCB = syscall.NewCallback(r347E2EGameWndProc)
-	r347GameWindows   sync.Map // map[uintptr]*r347E2EGameWindow
 )
 
 func ensureR347GameWindowClass() error {
@@ -114,10 +113,16 @@ func ensureR347GameWindowClass() error {
 		return r347GameClassErr
 	}
 	r347GameClassDone = true
+	if err := stDefWindowProcW.Find(); err != nil {
+		r347GameClassErr = err
+		return r347GameClassErr
+	}
 	hInst, _, _ := stGetModuleHandleW.Call(0)
+	// 直接使用原生 user32!DefWindowProcW，不在测试文件新增 Go->Win32 syscall.NewCallback，
+	// 画面重绘与销毁在窗口专属线程的 GetMessageW 消息循环内处理。
 	cls := stWndClassExW{
 		CbSize:        uint32(unsafe.Sizeof(stWndClassExW{})),
-		LpfnWndProc:   r347GameWndProcCB,
+		LpfnWndProc:   stDefWindowProcW.Addr(),
 		HInstance:     hInst,
 		LpszClassName: r347GameClassName,
 	}
@@ -126,32 +131,6 @@ func ensureR347GameWindowClass() error {
 		r347GameClassErr = err
 	}
 	return r347GameClassErr
-}
-
-func r347E2EGameWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
-	switch msg {
-	case r347WMEraseBkgnd:
-		return 1
-	case r347WMPaint:
-		var ps r347PaintStruct
-		hdc, _, _ := r347BeginPaint.Call(hwnd, uintptr(unsafe.Pointer(&ps)))
-		if hdc != 0 {
-			if raw, ok := r347GameWindows.Load(hwnd); ok {
-				win := raw.(*r347E2EGameWindow)
-				win.paint(hdc)
-			}
-			r347EndPaint.Call(hwnd, uintptr(unsafe.Pointer(&ps)))
-		}
-		return 0
-	case r347WMClose:
-		stDestroyWindow.Call(hwnd)
-		return 0
-	case stWMDestroy:
-		stPostQuitMessage.Call(0)
-		return 0
-	}
-	r, _, _ := stDefWindowProcW.Call(hwnd, uintptr(msg), wParam, lParam)
-	return r
 }
 
 // r347E2EGameWindow 管理真实 Win32 RiotWindowClass 顶层窗口及其 DIB 画面缓冲。
@@ -188,11 +167,33 @@ func (w *r347E2EGameWindow) BringToFront() {
 	if w == nil || w.hwnd == 0 {
 		return
 	}
+	// 在 CI 控制台持有前台焦点时通过 AttachThreadInput 辅助可靠切换前台窗口，
+	// 确保原生 SetForegroundWindow 与屏幕 DC BitBlt 稳定命中本测试窗口。
+	r347AllowSetForegroundWindow.Call(uintptr(0xFFFFFFFF))
+	fg, _, _ := mayhemGetFG.Call()
+	curTID, _, _ := r347GetCurrentThreadID.Call()
+	var fgPID uint32
+	var fgTID uintptr
+	if fg != 0 && fg != w.hwnd {
+		fgTID, _, _ = r347GetWindowThreadProcessID.Call(fg, uintptr(unsafe.Pointer(&fgPID)))
+	}
+	attached := false
+	if fgTID != 0 && curTID != 0 && fgTID != curTID {
+		if ok, _, _ := r347AttachThreadInput.Call(curTID, fgTID, 1); ok != 0 {
+			attached = true
+		}
+	}
 	stShowWindow.Call(w.hwnd, r347SWShow)
 	r347BringWindowToTop.Call(w.hwnd)
 	r347SetForegroundWindow.Call(w.hwnd)
+	if attached {
+		r347AttachThreadInput.Call(curTID, fgTID, 0)
+	}
 	r347InvalidateRect.Call(w.hwnd, 0, 0)
-	r347UpdateWindow.Call(w.hwnd)
+	if hdc, _, _ := mayhemGetDC.Call(w.hwnd); hdc != 0 {
+		w.paint(hdc)
+		mayhemReleaseDC.Call(w.hwnd, hdc)
+	}
 }
 
 func (w *r347E2EGameWindow) SetVisible(visible bool) {
@@ -216,7 +217,6 @@ func (w *r347E2EGameWindow) Close() {
 	if w.done != nil {
 		<-w.done
 	}
-	r347GameWindows.Delete(w.hwnd)
 }
 
 // buildR347ScaledUnseenBGRA 将 unseen-01.png 按目标客户区尺寸双线性缩放为 BGRA 像素缓冲，
@@ -357,14 +357,14 @@ func newR347E2EGameWindow(t *testing.T, x, y, w, h int, visible bool, bgra []byt
 			uintptr(int32(x)), uintptr(int32(y)), uintptr(int32(w)), uintptr(int32(h)),
 			0, 0, hInst, 0,
 		)
-		if hwnd != 0 {
-			r347GameWindows.Store(hwnd, win)
-			if visible {
-				stShowWindow.Call(hwnd, r347SWShow)
-				r347BringWindowToTop.Call(hwnd)
-				r347SetForegroundWindow.Call(hwnd)
-				r347InvalidateRect.Call(hwnd, 0, 0)
-				r347UpdateWindow.Call(hwnd)
+		if hwnd != 0 && visible {
+			stShowWindow.Call(hwnd, r347SWShow)
+			r347BringWindowToTop.Call(hwnd)
+			r347SetForegroundWindow.Call(hwnd)
+			r347InvalidateRect.Call(hwnd, 0, 0)
+			if hdc, _, _ := mayhemGetDC.Call(hwnd); hdc != 0 {
+				win.paint(hdc)
+				mayhemReleaseDC.Call(hwnd, hdc)
 			}
 		}
 		ready <- hwnd
@@ -377,6 +377,19 @@ func newR347E2EGameWindow(t *testing.T, x, y, w, h int, visible bool, bgra []byt
 			ret, _, _ := stGetMessageW.Call(uintptr(unsafe.Pointer(&m)), 0, 0, 0)
 			if int32(ret) <= 0 {
 				break
+			}
+			switch m.Message {
+			case r347WMPaint:
+				var ps r347PaintStruct
+				if hdc, _, _ := r347BeginPaint.Call(hwnd, uintptr(unsafe.Pointer(&ps))); hdc != 0 {
+					win.paint(hdc)
+					r347EndPaint.Call(hwnd, uintptr(unsafe.Pointer(&ps)))
+				}
+				continue
+			case r347WMClose:
+				stDestroyWindow.Call(hwnd)
+				stPostQuitMessage.Call(0)
+				continue
 			}
 			stTranslateMessage.Call(uintptr(unsafe.Pointer(&m)))
 			stDispatchMessageW.Call(uintptr(unsafe.Pointer(&m)))
@@ -1069,12 +1082,12 @@ func TestR347WindowsRealWindowE2E(t *testing.T) {
 	}
 	if !winInfo.Foreground {
 		probeCap.Close()
-		t.Skipf("当前 Windows 会话桌面不允许窗口置前 (hwnd=%x)，跳过真实前台 E2E", gameWin.hwnd)
+		t.Fatalf("当前 Windows 会话桌面未能将真实 RiotWindowClass 窗口置前 (hwnd=%x)", gameWin.hwnd)
 	}
 	probeView, _, capOK := probeCap.CaptureClientRect(image.Rect(0, 0, winInfo.ClientRect.W, winInfo.ClientRect.H))
 	probeCap.Close()
 	if !capOK || probeView.Empty() {
-		t.Skipf("当前 Windows 无头会话屏幕 DC 无法 BitBlt 截取窗口画面，跳过真实屏幕 E2E")
+		t.Fatalf("当前 Windows 会话屏幕 DC 无法 BitBlt 截取真实窗口画面 (ok=%v empty=%v)", capOK, probeView.Empty())
 	}
 	t.Logf("真实游戏窗口就绪: clientRect=%+v panel={cx:%.1f line:%.1f s:%.4f}", winInfo.ClientRect, panel.cx, panel.line, panel.s)
 
