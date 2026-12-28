@@ -3,23 +3,183 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image"
 	_ "image/jpeg"
 	_ "image/png"
 	"math"
+	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
+	"strconv"
 	"strings"
+	"sync/atomic"
+	"time"
 )
 
 const (
+	spellTimerLiveBaseURLDefault      = "https://127.0.0.1:2999"
 	spellTimerLiveGameStatsURL        = "https://127.0.0.1:2999/liveclientdata/gamestats"
 	spellTimerLiveActivePlayerNameURL = "https://127.0.0.1:2999/liveclientdata/activeplayername"
 	spellTimerLiveEventDataURL        = "https://127.0.0.1:2999/liveclientdata/eventdata"
 	spellTimerCosmicInsightPerkID     = 8347
 )
+
+// 点击读取专用 HTTP 客户端（gamestats / playerlist / allgamedata / activeplayername），
+// 与低优先级的 eventdata 完全分离，不共用传输层与连接池。
+var spellTimerLiveClickHTTPClient = &http.Client{
+	Transport: &http.Transport{
+		Proxy: nil,
+		TLSClientConfig: &tls.Config{
+			InsecureSkipVerify: true, // Live Client Data uses a self-signed loopback certificate.
+			MinVersion:         tls.VersionTLS12,
+		},
+		DisableKeepAlives: true,
+	},
+	Timeout: 1500 * time.Millisecond,
+}
+
+// eventdata 专用低优先级 HTTP 客户端，使用独立 Transport，绝不阻塞或占用点击读取连接。
+var spellTimerLiveEventHTTPClient = &http.Client{
+	Transport: &http.Transport{
+		Proxy: nil,
+		TLSClientConfig: &tls.Config{
+			InsecureSkipVerify: true, // Live Client Data uses a self-signed loopback certificate.
+			MinVersion:         tls.VersionTLS12,
+		},
+		DisableKeepAlives: true,
+		MaxConnsPerHost:   2,
+	},
+	Timeout: 1500 * time.Millisecond,
+}
+
+// spellTimerLiveAPIError 描述 2999 Live Client Data 接口的结构化失败原因（绝不包含玩家名与响应原文）。
+type spellTimerLiveAPIError struct {
+	Endpoint   string
+	Stage      string // dial | tls | http_status | read | parse
+	HTTPStatus int
+	DurationMs int64
+	Attempt    int
+	Field      string
+	FieldType  string
+	Err        error
+}
+
+func (e *spellTimerLiveAPIError) Error() string {
+	if e == nil {
+		return ""
+	}
+	if e.Stage == "parse" && e.Field != "" {
+		return fmt.Sprintf("live client %s %s failed (field=%s type=%s)", e.Endpoint, e.Stage, e.Field, e.FieldType)
+	}
+	if e.HTTPStatus > 0 {
+		return fmt.Sprintf("live client %s %s failed (http=%d)", e.Endpoint, e.Stage, e.HTTPStatus)
+	}
+	return fmt.Sprintf("live client %s %s failed", e.Endpoint, e.Stage)
+}
+
+func (e *spellTimerLiveAPIError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+// spellTimerLiveAPIErrorDiag 将任意 2999 接口错误转为脱敏结构化诊断字段（绝不记录玩家名与响应原文）。
+func spellTimerLiveAPIErrorDiag(endpoint string, attempt int, fallbackDurMs int64, err error) map[string]any {
+	stage := "read"
+	httpStatus := 0
+	durMs := fallbackDurMs
+	field := ""
+	fieldType := ""
+
+	var apiErr *spellTimerLiveAPIError
+	if errors.As(err, &apiErr) && apiErr != nil {
+		if apiErr.Endpoint != "" {
+			endpoint = apiErr.Endpoint
+		}
+		if apiErr.Stage != "" {
+			stage = apiErr.Stage
+		}
+		httpStatus = apiErr.HTTPStatus
+		if apiErr.DurationMs >= 0 {
+			durMs = apiErr.DurationMs
+		}
+		field = apiErr.Field
+		fieldType = apiErr.FieldType
+	} else if err != nil {
+		stage = classifySpellTimerRawErrorStage(err)
+	}
+	if durMs < 0 {
+		durMs = 0
+	}
+	diag := map[string]any{
+		"event":       "spell_timer_live_api_error",
+		"endpoint":    endpoint,
+		"stage":       stage,
+		"http_status": httpStatus,
+		"duration_ms": durMs,
+		"attempt":     attempt,
+	}
+	if stage == "parse" || field != "" {
+		if field == "" {
+			field = "$"
+		}
+		if fieldType == "" {
+			fieldType = "invalid"
+		}
+		diag["field"] = field
+		diag["field_type"] = fieldType
+	}
+	return diag
+}
+
+func classifySpellTimerRawErrorStage(err error) string {
+	if err == nil {
+		return "read"
+	}
+	var synErr *json.SyntaxError
+	var typeErr *json.UnmarshalTypeError
+	if errors.As(err, &synErr) || errors.As(err, &typeErr) {
+		return "parse"
+	}
+	var tlsErr tls.RecordHeaderError
+	if errors.As(err, &tlsErr) {
+		return "tls"
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) && opErr.Op == "dial" {
+		return "dial"
+	}
+	msg := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(msg, "tls:") || strings.Contains(msg, "x509:") || strings.Contains(msg, "handshake"):
+		return "tls"
+	case strings.Contains(msg, "dial ") || strings.Contains(msg, "connection refused"):
+		return "dial"
+	case strings.Contains(msg, "http "):
+		return "http_status"
+	default:
+		return "read"
+	}
+}
+
+// spellTimerAllGameData 为 /liveclientdata/allgamedata 宽松解析后的对局时间与玩家列表。
+type spellTimerAllGameData struct {
+	HasGameTime bool
+	GameStats   spellTimerGameStats
+	HasPlayers  bool
+	Players     []spellTimerLivePlayer
+}
+
+// spellTimerAllGameDataClient 为可选的 /liveclientdata/allgamedata 兜底读取接口。
+type spellTimerAllGameDataClient interface {
+	FetchAllGameData(ctx context.Context) (spellTimerAllGameData, error)
+}
 
 // spellTimerGameStats 为 /liveclientdata/gamestats 返回的对局时间与模式信息。
 type spellTimerGameStats struct {
@@ -61,76 +221,228 @@ type spellTimerEventDataClient interface {
 }
 
 type defaultSpellTimerLiveClient struct {
-	app *app
+	app             *app
+	baseURL         string // 为空时默认 https://127.0.0.1:2999；测试可指向本地 httptest.NewTLSServer
+	clickHTTPClient *http.Client
+	eventHTTPClient *http.Client
+}
+
+func (c *defaultSpellTimerLiveClient) endpointURL(path string) string {
+	base := strings.TrimRight(strings.TrimSpace(c.baseURL), "/")
+	if base == "" {
+		base = spellTimerLiveBaseURLDefault
+	}
+	return base + path
+}
+
+func (c *defaultSpellTimerLiveClient) clickClient() *http.Client {
+	if c != nil && c.clickHTTPClient != nil {
+		return c.clickHTTPClient
+	}
+	return spellTimerLiveClickHTTPClient
+}
+
+func (c *defaultSpellTimerLiveClient) eventClient() *http.Client {
+	if c != nil && c.eventHTTPClient != nil {
+		return c.eventHTTPClient
+	}
+	return spellTimerLiveEventHTTPClient
+}
+
+func (c *defaultSpellTimerLiveClient) doLiveJSONRequest(ctx context.Context, client *http.Client, endpoint, path string, maxBytes int64) ([]byte, int, int64, error) {
+	start := time.Now()
+	var (
+		connectFailed atomic.Bool
+		tlsStarted    atomic.Bool
+		tlsDone       atomic.Bool
+		tlsFailed     atomic.Bool
+		gotConn       atomic.Bool
+	)
+	trace := &httptrace.ClientTrace{
+		ConnectDone: func(_, _ string, err error) {
+			if err != nil {
+				connectFailed.Store(true)
+			}
+		},
+		TLSHandshakeStart: func() {
+			tlsStarted.Store(true)
+		},
+		TLSHandshakeDone: func(_ tls.ConnectionState, err error) {
+			tlsDone.Store(true)
+			if err != nil {
+				tlsFailed.Store(true)
+			}
+		},
+		GotConn: func(_ httptrace.GotConnInfo) {
+			gotConn.Store(true)
+		},
+	}
+
+	req, err := http.NewRequestWithContext(httptrace.WithClientTrace(ctx, trace), http.MethodGet, c.endpointURL(path), nil)
+	if err != nil {
+		return nil, 0, time.Since(start).Milliseconds(), &spellTimerLiveAPIError{
+			Endpoint:   endpoint,
+			Stage:      "dial",
+			DurationMs: time.Since(start).Milliseconds(),
+			Err:        err,
+		}
+	}
+	req.Header.Set("Accept", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		durMs := time.Since(start).Milliseconds()
+		stage := "read"
+		switch {
+		case tlsFailed.Load() || (tlsStarted.Load() && !tlsDone.Load()):
+			stage = "tls"
+		case connectFailed.Load():
+			stage = "dial"
+		case !gotConn.Load():
+			stage = classifySpellTimerRawErrorStage(err)
+			if stage == "read" {
+				stage = "dial"
+			}
+		default:
+			stage = "read"
+		}
+		return nil, 0, durMs, &spellTimerLiveAPIError{
+			Endpoint:   endpoint,
+			Stage:      stage,
+			DurationMs: durMs,
+			Err:        err,
+		}
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		durMs := time.Since(start).Milliseconds()
+		return nil, resp.StatusCode, durMs, &spellTimerLiveAPIError{
+			Endpoint:   endpoint,
+			Stage:      "http_status",
+			HTTPStatus: resp.StatusCode,
+			DurationMs: durMs,
+			Err:        fmt.Errorf("live client %s returned HTTP %d", endpoint, resp.StatusCode),
+		}
+	}
+	data, err := readLimited(resp.Body, maxBytes)
+	durMs := time.Since(start).Milliseconds()
+	if err != nil {
+		return nil, resp.StatusCode, durMs, &spellTimerLiveAPIError{
+			Endpoint:   endpoint,
+			Stage:      "read",
+			HTTPStatus: resp.StatusCode,
+			DurationMs: durMs,
+			Err:        err,
+		}
+	}
+	return data, resp.StatusCode, durMs, nil
 }
 
 func (c *defaultSpellTimerLiveClient) FetchGameStats(ctx context.Context) (spellTimerGameStats, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, spellTimerLiveGameStatsURL, nil)
+	data, status, durMs, err := c.doLiveJSONRequest(ctx, c.clickClient(), "gamestats", "/liveclientdata/gamestats", 512*1024)
 	if err != nil {
 		return spellTimerGameStats{}, err
 	}
-	req.Header.Set("Accept", "application/json")
-	resp, err := liveClientDataHTTPClient.Do(req)
-	if err != nil {
-		return spellTimerGameStats{}, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		return spellTimerGameStats{}, fmt.Errorf("live client gamestats returned HTTP %d", resp.StatusCode)
-	}
-	data, err := readLimited(resp.Body, 512*1024)
-	if err != nil {
-		return spellTimerGameStats{}, err
-	}
-	var out spellTimerGameStats
-	if err := json.Unmarshal(data, &out); err != nil {
-		return spellTimerGameStats{}, err
+	out, parseErr := parseSpellTimerGameStats(data)
+	if parseErr != nil {
+		var apiErr *spellTimerLiveAPIError
+		if errors.As(parseErr, &apiErr) {
+			apiErr.HTTPStatus = status
+			apiErr.DurationMs = durMs
+			return spellTimerGameStats{}, apiErr
+		}
+		return spellTimerGameStats{}, &spellTimerLiveAPIError{
+			Endpoint:   "gamestats",
+			Stage:      "parse",
+			HTTPStatus: status,
+			DurationMs: durMs,
+			Field:      "$",
+			FieldType:  spellTimerJSONValueType(data),
+			Err:        parseErr,
+		}
 	}
 	return out, nil
 }
 
 func (c *defaultSpellTimerLiveClient) FetchPlayerList(ctx context.Context) ([]spellTimerLivePlayer, error) {
-	var data []byte
-	var err error
-	if c.app != nil {
-		data, _, err = c.app.loadLiveClientPlayerList(ctx)
+	var (
+		data   []byte
+		status int
+		durMs  int64
+		err    error
+	)
+	if c.baseURL == "" && c.app != nil && c.app.liveClientPlayerList != nil {
+		start := time.Now()
+		data, status, err = c.app.loadLiveClientPlayerList(ctx)
+		durMs = time.Since(start).Milliseconds()
+		if err != nil {
+			stage := classifySpellTimerRawErrorStage(err)
+			if status >= 400 {
+				stage = "http_status"
+			}
+			return nil, &spellTimerLiveAPIError{
+				Endpoint:   "playerlist",
+				Stage:      stage,
+				HTTPStatus: status,
+				DurationMs: durMs,
+				Err:        err,
+			}
+		}
 	} else {
-		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, liveClientPlayerListURL, nil)
-		if reqErr != nil {
-			return nil, reqErr
+		data, status, durMs, err = c.doLiveJSONRequest(ctx, c.clickClient(), "playerlist", "/liveclientdata/playerlist", 4*1024*1024)
+		if err != nil {
+			return nil, err
 		}
-		req.Header.Set("Accept", "application/json")
-		resp, doErr := liveClientDataHTTPClient.Do(req)
-		if doErr != nil {
-			return nil, doErr
-		}
-		defer resp.Body.Close()
-		if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-			return nil, fmt.Errorf("live client playerlist returned HTTP %d", resp.StatusCode)
-		}
-		data, err = readLimited(resp.Body, 4*1024*1024)
 	}
+	players, parseErr := parseSpellTimerPlayerList(data)
+	if parseErr != nil {
+		var apiErr *spellTimerLiveAPIError
+		if errors.As(parseErr, &apiErr) {
+			apiErr.HTTPStatus = status
+			apiErr.DurationMs = durMs
+			return nil, apiErr
+		}
+		return nil, &spellTimerLiveAPIError{
+			Endpoint:   "playerlist",
+			Stage:      "parse",
+			HTTPStatus: status,
+			DurationMs: durMs,
+			Field:      "$",
+			FieldType:  spellTimerJSONValueType(data),
+			Err:        parseErr,
+		}
+	}
+	return players, nil
+}
+
+func (c *defaultSpellTimerLiveClient) FetchAllGameData(ctx context.Context) (spellTimerAllGameData, error) {
+	data, status, durMs, err := c.doLiveJSONRequest(ctx, c.clickClient(), "allgamedata", "/liveclientdata/allgamedata", 8*1024*1024)
 	if err != nil {
-		return nil, err
+		return spellTimerAllGameData{}, err
 	}
-	return parseSpellTimerPlayerList(data)
+	out, parseErr := parseSpellTimerAllGameData(data)
+	if parseErr != nil {
+		var apiErr *spellTimerLiveAPIError
+		if errors.As(parseErr, &apiErr) {
+			apiErr.HTTPStatus = status
+			apiErr.DurationMs = durMs
+			return spellTimerAllGameData{}, apiErr
+		}
+		return spellTimerAllGameData{}, &spellTimerLiveAPIError{
+			Endpoint:   "allgamedata",
+			Stage:      "parse",
+			HTTPStatus: status,
+			DurationMs: durMs,
+			Field:      "$",
+			FieldType:  spellTimerJSONValueType(data),
+			Err:        parseErr,
+		}
+	}
+	return out, nil
 }
 
 func (c *defaultSpellTimerLiveClient) FetchActivePlayerName(ctx context.Context) (string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, spellTimerLiveActivePlayerNameURL, nil)
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("Accept", "application/json")
-	resp, err := liveClientDataHTTPClient.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		return "", fmt.Errorf("live client activeplayername returned HTTP %d", resp.StatusCode)
-	}
-	data, err := readLimited(resp.Body, 64*1024)
+	data, _, _, err := c.doLiveJSONRequest(ctx, c.clickClient(), "activeplayername", "/liveclientdata/activeplayername", 64*1024)
 	if err != nil {
 		return "", err
 	}
@@ -143,108 +455,433 @@ func (c *defaultSpellTimerLiveClient) FetchActivePlayerName(ctx context.Context)
 }
 
 func (c *defaultSpellTimerLiveClient) FetchEventData(ctx context.Context) ([]spellTimerLiveEvent, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, spellTimerLiveEventDataURL, nil)
+	// 使用独立的低优先级 eventClient，绝不与点击读取共用连接池/传输层。
+	data, status, durMs, err := c.doLiveJSONRequest(ctx, c.eventClient(), "eventdata", "/liveclientdata/eventdata", 4*1024*1024)
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Accept", "application/json")
-	resp, err := liveClientDataHTTPClient.Do(req)
-	if err != nil {
-		return nil, err
+	events, parseErr := parseSpellTimerEventData(data)
+	if parseErr != nil {
+		return nil, &spellTimerLiveAPIError{
+			Endpoint:   "eventdata",
+			Stage:      "parse",
+			HTTPStatus: status,
+			DurationMs: durMs,
+			Field:      "Events",
+			FieldType:  spellTimerJSONValueType(data),
+			Err:        parseErr,
+		}
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		return nil, fmt.Errorf("live client eventdata returned HTTP %d", resp.StatusCode)
-	}
-	data, err := readLimited(resp.Body, 4*1024*1024)
-	if err != nil {
-		return nil, err
-	}
-	return parseSpellTimerEventData(data)
+	return events, nil
 }
 
-// parseSpellTimerPlayerList 解析 /liveclientdata/playerlist JSON。
-func parseSpellTimerPlayerList(raw []byte) ([]spellTimerLivePlayer, error) {
-	var entries []struct {
-		RiotID          string `json:"riotId"`
-		RiotIDGameName  string `json:"riotIdGameName"`
-		RiotIDTagLine   string `json:"riotIdTagLine"`
-		SummonerName    string `json:"summonerName"`
-		Team            string `json:"team"`
-		ChampionName    string `json:"championName"`
-		RawChampionName string `json:"rawChampionName"`
-		Level           int    `json:"level"`
-		Position        string `json:"position"`
-		Items           []struct {
-			ItemID int `json:"itemID"`
-		} `json:"items"`
-		Runes struct {
-			Keystone struct {
-				ID int `json:"id"`
-			} `json:"keystone"`
-			PrimaryRuneTree struct {
-				ID int `json:"id"`
-			} `json:"primaryRuneTree"`
-			SecondaryRuneTree struct {
-				ID int `json:"id"`
-			} `json:"secondaryRuneTree"`
-		} `json:"runes"`
-		SummonerSpells struct {
-			One struct {
-				RawDisplayName string `json:"rawDisplayName"`
-				DisplayName    string `json:"displayName"`
-			} `json:"summonerSpellOne"`
-			Two struct {
-				RawDisplayName string `json:"rawDisplayName"`
-				DisplayName    string `json:"displayName"`
-			} `json:"summonerSpellTwo"`
-		} `json:"summonerSpells"`
+// spellTimerJSONValueType 返回 JSON 原始片段的类型名称（绝不包含内容原文）。
+func spellTimerJSONValueType(raw []byte) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return "empty"
 	}
-	if err := json.Unmarshal(raw, &entries); err != nil {
-		return nil, err
+	switch trimmed[0] {
+	case '{':
+		return "object"
+	case '[':
+		return "array"
+	case '"':
+		return "string"
+	case 't', 'f':
+		return "boolean"
+	case 'n':
+		return "null"
+	case '-', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+		return "number"
+	default:
+		return "invalid"
 	}
-	out := make([]spellTimerLivePlayer, 0, len(entries))
-	for _, entry := range entries {
-		items := make([]int, 0, len(entry.Items))
-		for _, item := range entry.Items {
-			if item.ItemID > 0 {
-				items = append(items, item.ItemID)
-			}
+}
+
+func spellTimerLookupJSONField(m map[string]json.RawMessage, name string) (json.RawMessage, bool) {
+	if raw, ok := m[name]; ok {
+		return raw, true
+	}
+	for k, v := range m {
+		if strings.EqualFold(k, name) {
+			return v, true
 		}
-		rawS1 := strings.TrimSpace(entry.SummonerSpells.One.RawDisplayName)
-		if rawS1 == "" {
-			rawS1 = strings.TrimSpace(entry.SummonerSpells.One.DisplayName)
+	}
+	return nil, false
+}
+
+func parseSpellTimerLenientFloat(raw json.RawMessage) (float64, string, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	valType := spellTimerJSONValueType(trimmed)
+	if len(trimmed) == 0 || valType == "null" {
+		return 0, valType, false
+	}
+	var f float64
+	if err := json.Unmarshal(trimmed, &f); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
+		return f, "number", true
+	}
+	var s string
+	if err := json.Unmarshal(trimmed, &s); err == nil {
+		if parsed, err2 := strconv.ParseFloat(strings.TrimSpace(s), 64); err2 == nil && !math.IsNaN(parsed) && !math.IsInf(parsed, 0) {
+			return parsed, "string", true
 		}
-		rawS2 := strings.TrimSpace(entry.SummonerSpells.Two.RawDisplayName)
-		if rawS2 == "" {
-			rawS2 = strings.TrimSpace(entry.SummonerSpells.Two.DisplayName)
+		return 0, "string", false
+	}
+	return 0, valType, false
+}
+
+func parseSpellTimerLenientInt(raw json.RawMessage) (int, bool) {
+	f, _, ok := parseSpellTimerLenientFloat(raw)
+	if !ok {
+		return 0, false
+	}
+	return int(math.Round(f)), true
+}
+
+func parseSpellTimerLenientString(raw json.RawMessage) (string, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return "", false
+	}
+	var s string
+	if err := json.Unmarshal(trimmed, &s); err != nil {
+		return "", false
+	}
+	return s, true
+}
+
+// parseSpellTimerGameStats 宽松解析 /liveclientdata/gamestats：
+// 只要求 gameTime 可用（支持 JSON number 或数字字符串），mapNumber 等其他字段类型异常不作废整条。
+func parseSpellTimerGameStats(raw []byte) (spellTimerGameStats, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return spellTimerGameStats{}, &spellTimerLiveAPIError{
+			Endpoint:  "gamestats",
+			Stage:     "parse",
+			Field:     "$",
+			FieldType: spellTimerJSONValueType(trimmed),
+			Err:       errors.New("gamestats root is not a JSON object"),
 		}
-		s1, _ := canonicalSpellTimerKey(rawS1)
-		s2, _ := canonicalSpellTimerKey(rawS2)
-		champKey := extractSpellTimerChampionKey(entry.RawChampionName)
-		if champKey == "" {
-			champKey = strings.TrimSpace(entry.ChampionName)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &fields); err != nil {
+		return spellTimerGameStats{}, &spellTimerLiveAPIError{
+			Endpoint:  "gamestats",
+			Stage:     "parse",
+			Field:     "$",
+			FieldType: spellTimerJSONValueType(trimmed),
+			Err:       err,
 		}
-		out = append(out, spellTimerLivePlayer{
-			RiotID:          strings.TrimSpace(entry.RiotID),
-			RiotIDGameName:  strings.TrimSpace(entry.RiotIDGameName),
-			RiotIDTagLine:   strings.TrimSpace(entry.RiotIDTagLine),
-			SummonerName:    strings.TrimSpace(entry.SummonerName),
-			Team:            strings.ToUpper(strings.TrimSpace(entry.Team)),
-			RawChampionName: strings.TrimSpace(entry.RawChampionName),
-			ChampionKey:     champKey,
-			ChampionName:    strings.TrimSpace(entry.ChampionName),
-			Level:           entry.Level,
-			Position:        strings.ToUpper(strings.TrimSpace(entry.Position)),
-			Items:           items,
-			Keystone:        entry.Runes.Keystone.ID,
-			PrimaryRuneTree: entry.Runes.PrimaryRuneTree.ID,
-			SecondaryTree:   entry.Runes.SecondaryRuneTree.ID,
-			RawSpells:       [2]string{rawS1, rawS2},
-			Spells:          [2]string{s1, s2},
-		})
+	}
+	gtRaw, hasGT := spellTimerLookupJSONField(fields, "gameTime")
+	if !hasGT {
+		return spellTimerGameStats{}, &spellTimerLiveAPIError{
+			Endpoint:  "gamestats",
+			Stage:     "parse",
+			Field:     "gameTime",
+			FieldType: "missing",
+			Err:       errors.New("gamestats missing gameTime"),
+		}
+	}
+	gt, gtType, ok := parseSpellTimerLenientFloat(gtRaw)
+	if !ok || gt < 0 {
+		return spellTimerGameStats{}, &spellTimerLiveAPIError{
+			Endpoint:  "gamestats",
+			Stage:     "parse",
+			Field:     "gameTime",
+			FieldType: gtType,
+			Err:       errors.New("gamestats invalid gameTime"),
+		}
+	}
+	out := spellTimerGameStats{
+		GameTime: gt,
+	}
+	if v, exists := spellTimerLookupJSONField(fields, "gameMode"); exists {
+		if s, ok := parseSpellTimerLenientString(v); ok {
+			out.GameMode = strings.TrimSpace(s)
+		}
+	}
+	if v, exists := spellTimerLookupJSONField(fields, "mapName"); exists {
+		if s, ok := parseSpellTimerLenientString(v); ok {
+			out.MapName = strings.TrimSpace(s)
+		}
+	}
+	if v, exists := spellTimerLookupJSONField(fields, "mapNumber"); exists {
+		if n, ok := parseSpellTimerLenientInt(v); ok {
+			out.MapNumber = n
+		}
 	}
 	return out, nil
+}
+
+// parseSpellTimerAllGameData 宽松解析 /liveclientdata/allgamedata，分别提取 gameData.gameTime 与 allPlayers。
+func parseSpellTimerAllGameData(raw []byte) (spellTimerAllGameData, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return spellTimerAllGameData{}, &spellTimerLiveAPIError{
+			Endpoint:  "allgamedata",
+			Stage:     "parse",
+			Field:     "$",
+			FieldType: spellTimerJSONValueType(trimmed),
+			Err:       errors.New("allgamedata root is not a JSON object"),
+		}
+	}
+	var root map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &root); err != nil {
+		return spellTimerAllGameData{}, &spellTimerLiveAPIError{
+			Endpoint:  "allgamedata",
+			Stage:     "parse",
+			Field:     "$",
+			FieldType: spellTimerJSONValueType(trimmed),
+			Err:       err,
+		}
+	}
+
+	var (
+		out      spellTimerAllGameData
+		firstErr *spellTimerLiveAPIError
+	)
+
+	if gdRaw, ok := spellTimerLookupJSONField(root, "gameData"); ok {
+		if st, err := parseSpellTimerGameStats(gdRaw); err == nil {
+			out.HasGameTime = true
+			out.GameStats = st
+		} else {
+			var apiErr *spellTimerLiveAPIError
+			if errors.As(err, &apiErr) {
+				field := "gameData"
+				if apiErr.Field != "" && apiErr.Field != "$" {
+					field = "gameData." + apiErr.Field
+				}
+				firstErr = &spellTimerLiveAPIError{
+					Endpoint:  "allgamedata",
+					Stage:     "parse",
+					Field:     field,
+					FieldType: apiErr.FieldType,
+					Err:       err,
+				}
+			}
+		}
+	} else {
+		firstErr = &spellTimerLiveAPIError{
+			Endpoint:  "allgamedata",
+			Stage:     "parse",
+			Field:     "gameData",
+			FieldType: "missing",
+			Err:       errors.New("allgamedata missing gameData"),
+		}
+	}
+
+	if plRaw, ok := spellTimerLookupJSONField(root, "allPlayers"); ok {
+		if pl, err := parseSpellTimerPlayerList(plRaw); err == nil && len(pl) > 0 {
+			out.HasPlayers = true
+			out.Players = pl
+		} else if err != nil && firstErr == nil {
+			var apiErr *spellTimerLiveAPIError
+			if errors.As(err, &apiErr) {
+				field := "allPlayers"
+				if apiErr.Field != "" && apiErr.Field != "$" {
+					field = "allPlayers." + apiErr.Field
+				}
+				firstErr = &spellTimerLiveAPIError{
+					Endpoint:  "allgamedata",
+					Stage:     "parse",
+					Field:     field,
+					FieldType: apiErr.FieldType,
+					Err:       err,
+				}
+			}
+		}
+	}
+
+	if !out.HasGameTime && !out.HasPlayers {
+		if firstErr != nil {
+			return spellTimerAllGameData{}, firstErr
+		}
+		return spellTimerAllGameData{}, &spellTimerLiveAPIError{
+			Endpoint:  "allgamedata",
+			Stage:     "parse",
+			Field:     "allPlayers",
+			FieldType: "empty",
+			Err:       errors.New("allgamedata has neither usable gameData nor allPlayers"),
+		}
+	}
+	return out, nil
+}
+
+// parseSpellTimerPlayerList 宽松解析 /liveclientdata/playerlist JSON：
+// 逐玩家、逐字段解析，单个字段或单个玩家元素异常只忽略该项，绝不影响其他玩家。
+func parseSpellTimerPlayerList(raw []byte) ([]spellTimerLivePlayer, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '[' {
+		return nil, &spellTimerLiveAPIError{
+			Endpoint:  "playerlist",
+			Stage:     "parse",
+			Field:     "$",
+			FieldType: spellTimerJSONValueType(trimmed),
+			Err:       errors.New("playerlist root is not a JSON array"),
+		}
+	}
+	var rawEntries []json.RawMessage
+	if err := json.Unmarshal(trimmed, &rawEntries); err != nil {
+		return nil, &spellTimerLiveAPIError{
+			Endpoint:  "playerlist",
+			Stage:     "parse",
+			Field:     "$",
+			FieldType: spellTimerJSONValueType(trimmed),
+			Err:       err,
+		}
+	}
+
+	out := make([]spellTimerLivePlayer, 0, len(rawEntries))
+	for _, entryRaw := range rawEntries {
+		p, ok := parseSpellTimerSinglePlayer(entryRaw)
+		if !ok {
+			continue
+		}
+		out = append(out, p)
+	}
+	if len(rawEntries) > 0 && len(out) == 0 {
+		return nil, &spellTimerLiveAPIError{
+			Endpoint:  "playerlist",
+			Stage:     "parse",
+			Field:     "$[0]",
+			FieldType: spellTimerJSONValueType(rawEntries[0]),
+			Err:       errors.New("playerlist has no valid player objects"),
+		}
+	}
+	return out, nil
+}
+
+func parseSpellTimerSinglePlayer(raw json.RawMessage) (spellTimerLivePlayer, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return spellTimerLivePlayer{}, false
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &fields); err != nil {
+		return spellTimerLivePlayer{}, false
+	}
+
+	getStr := func(name string) string {
+		if v, ok := spellTimerLookupJSONField(fields, name); ok {
+			if s, okStr := parseSpellTimerLenientString(v); okStr {
+				return strings.TrimSpace(s)
+			}
+		}
+		return ""
+	}
+
+	var level int
+	if v, ok := spellTimerLookupJSONField(fields, "level"); ok {
+		if n, okInt := parseSpellTimerLenientInt(v); okInt && n >= 0 {
+			level = n
+		}
+	}
+
+	var items []int
+	if itemsRaw, ok := spellTimerLookupJSONField(fields, "items"); ok {
+		var rawItems []json.RawMessage
+		if json.Unmarshal(bytes.TrimSpace(itemsRaw), &rawItems) == nil {
+			items = make([]int, 0, len(rawItems))
+			for _, itRaw := range rawItems {
+				var itObj map[string]json.RawMessage
+				if json.Unmarshal(bytes.TrimSpace(itRaw), &itObj) != nil {
+					continue
+				}
+				if idRaw, okID := spellTimerLookupJSONField(itObj, "itemID"); okID {
+					if id, okInt := parseSpellTimerLenientInt(idRaw); okInt && id > 0 {
+						items = append(items, id)
+					}
+				}
+			}
+		}
+	}
+
+	var keystone, primaryTree, secondaryTree int
+	if runesRaw, ok := spellTimerLookupJSONField(fields, "runes"); ok {
+		var runesObj map[string]json.RawMessage
+		if json.Unmarshal(bytes.TrimSpace(runesRaw), &runesObj) == nil {
+			extractRuneID := func(subName string) int {
+				subRaw, exists := spellTimerLookupJSONField(runesObj, subName)
+				if !exists {
+					return 0
+				}
+				var subObj map[string]json.RawMessage
+				if json.Unmarshal(bytes.TrimSpace(subRaw), &subObj) != nil {
+					return 0
+				}
+				if idRaw, okID := spellTimerLookupJSONField(subObj, "id"); okID {
+					if id, okInt := parseSpellTimerLenientInt(idRaw); okInt && id > 0 {
+						return id
+					}
+				}
+				return 0
+			}
+			keystone = extractRuneID("keystone")
+			primaryTree = extractRuneID("primaryRuneTree")
+			secondaryTree = extractRuneID("secondaryRuneTree")
+		}
+	}
+
+	var rawS1, rawS2 string
+	if spellsRaw, ok := spellTimerLookupJSONField(fields, "summonerSpells"); ok {
+		var spellsObj map[string]json.RawMessage
+		if json.Unmarshal(bytes.TrimSpace(spellsRaw), &spellsObj) == nil {
+			extractSpell := func(subName string) string {
+				subRaw, exists := spellTimerLookupJSONField(spellsObj, subName)
+				if !exists {
+					return ""
+				}
+				var subObj map[string]json.RawMessage
+				if json.Unmarshal(bytes.TrimSpace(subRaw), &subObj) != nil {
+					return ""
+				}
+				if rawName, okRaw := spellTimerLookupJSONField(subObj, "rawDisplayName"); okRaw {
+					if s, okStr := parseSpellTimerLenientString(rawName); okStr && strings.TrimSpace(s) != "" {
+						return strings.TrimSpace(s)
+					}
+				}
+				if dispName, okDisp := spellTimerLookupJSONField(subObj, "displayName"); okDisp {
+					if s, okStr := parseSpellTimerLenientString(dispName); okStr && strings.TrimSpace(s) != "" {
+						return strings.TrimSpace(s)
+					}
+				}
+				return ""
+			}
+			rawS1 = extractSpell("summonerSpellOne")
+			rawS2 = extractSpell("summonerSpellTwo")
+		}
+	}
+
+	s1, _ := canonicalSpellTimerKey(rawS1)
+	s2, _ := canonicalSpellTimerKey(rawS2)
+	rawChampName := getStr("rawChampionName")
+	champName := getStr("championName")
+	champKey := extractSpellTimerChampionKey(rawChampName)
+	if champKey == "" {
+		champKey = champName
+	}
+
+	return spellTimerLivePlayer{
+		RiotID:          getStr("riotId"),
+		RiotIDGameName:  getStr("riotIdGameName"),
+		RiotIDTagLine:   getStr("riotIdTagLine"),
+		SummonerName:    getStr("summonerName"),
+		Team:            strings.ToUpper(getStr("team")),
+		RawChampionName: rawChampName,
+		ChampionKey:     champKey,
+		ChampionName:    champName,
+		Level:           level,
+		Position:        strings.ToUpper(getStr("position")),
+		Items:           items,
+		Keystone:        keystone,
+		PrimaryRuneTree: primaryTree,
+		SecondaryTree:   secondaryTree,
+		RawSpells:       [2]string{rawS1, rawS2},
+		Spells:          [2]string{s1, s2},
+	}, true
 }
 
 // extractSpellTimerChampionKey 从 rawChampionName（如 game_character_displayname_MonkeyKing）提取英雄键。
