@@ -558,6 +558,12 @@ func (a *app) handleClientDiagnostic(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid client diagnostic", http.StatusBadRequest)
 		return
 	}
+	// R346 P7：path 仅允许出现在 local_request_client / champselect_request_client，其他事件带 path 保持 400 拒绝（R209 护栏）。
+	if request.Path != "" && request.Event != "local_request_client" && request.Event != "champselect_request_client" {
+		a.recordClientDiagnosticRejected("unexpected-path", request.Event)
+		http.Error(w, "invalid client diagnostic", http.StatusBadRequest)
+		return
+	}
 	if request.Event == "champion_detail_restore" {
 		a.recordChampionDetailRestore(w, request)
 		return
