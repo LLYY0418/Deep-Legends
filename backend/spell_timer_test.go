@@ -260,12 +260,13 @@ func TestSpellTimerTimeAndBoots(t *testing.T) {
 }
 
 func TestSpellTimerScopeAndKeys(t *testing.T) {
-	for _, q := range []int64{400, 420, 430, 440, 480, 490} {
+	// R347 P1：召唤师峡谷除娱乐模式外全部放开（含排位/匹配/快速/冠军杯赛700/人机820-890/自定义3100-3130/训练3140）。
+	for _, q := range []int64{400, 420, 430, 440, 480, 490, 700, 830, 3100} {
 		if !spellTimerQueueAllowed(q, 11, "CLASSIC") {
 			t.Error(q)
 		}
 	}
-	for _, q := range []int64{450, 700, 720, 830, 900, 1700, 1900, 2300, 3100} {
+	for _, q := range []int64{450, 720, 900, 950, 1700, 1900, 2300, 4210} {
 		if spellTimerQueueAllowed(q, 11, "CLASSIC") {
 			t.Error(q)
 		}

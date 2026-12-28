@@ -457,13 +457,36 @@ func spellTimerClock(sec float64) (m, s int) {
 	return n / 60, n % 60
 }
 
-func spellTimerQueueAllowed(queueID int64, mapID int, gameMode string) bool {
+// spellTimerQueuePolicy 统一判断某局是否允许启动技能计时（召唤师峡谷除娱乐模式外全部放开）。
+// 复用 queue_groups.go 的 supportedQueueDefinition 队列分组，不另写重复队列名单。
+func spellTimerQueuePolicy(queueID int64, mapID int, gameMode string) (allowed bool, reason string) {
 	if mapID != 11 {
-		return false
+		return false, "map-unsupported"
 	}
-	switch queueID {
-	case 400, 420, 430, 440, 480, 490:
-		return true
+	mode := strings.ToUpper(strings.TrimSpace(gameMode))
+	modeAllowed := mode == "CLASSIC" ||
+		mode == "SWIFTPLAY" ||
+		mode == "PRACTICETOOL" ||
+		strings.HasPrefix(mode, "TUTORIAL")
+	if !modeAllowed {
+		return false, "entertainment-mode"
 	}
-	return strings.EqualFold(gameMode, "PRACTICETOOL")
+	if queueID > 0 {
+		if def, ok := supportedQueueDefinition(queueID); ok {
+			switch def.ModeGroup {
+			case "urf", "doombots", "other", "aram", "hextech-aram", "arena", "nexus-blitz":
+				return false, "entertainment-mode"
+			case "clash":
+				if def.RecommendationMode == "aram" {
+					return false, "entertainment-mode"
+				}
+			}
+		}
+	}
+	return true, "started"
+}
+
+func spellTimerQueueAllowed(queueID int64, mapID int, gameMode string) bool {
+	allowed, _ := spellTimerQueuePolicy(queueID, mapID, gameMode)
+	return allowed
 }

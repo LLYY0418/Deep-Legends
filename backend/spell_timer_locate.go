@@ -675,6 +675,196 @@ func spellTimerFaceScores(im MayhemPixelView, p spellTimerPanel, left bool, row 
 	return out
 }
 
+// spellTimerSameFace 判断两个非空头像模板向量是否属于同一英雄（自定义/训练/盲选可能出现敌方重复英雄）。
+func spellTimerSameFace(a, b []float32) bool {
+	if len(a) == 0 || len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if math.Abs(float64(a[i]-b[i])) > 1e-5 {
+			return false
+		}
+	}
+	return true
+}
+
+func hasDuplicateSpellTimerFaces(cands [][]float32) bool {
+	for i := 0; i < len(cands); i++ {
+		if len(cands[i]) == 0 {
+			continue
+		}
+		for j := i + 1; j < len(cands); j++ {
+			if spellTimerSameFace(cands[i], cands[j]) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// assignSpellTimerRowsWithDuplicates 仅在敌方存在重复英雄头像模板时使用：
+// 若某行最高分对手均与最高分为同一英雄模板（分差为 0 并非误认），按顺序分配一个未使用的同英雄下标。
+func assignSpellTimerRowsWithDuplicates(tab [5][]float64, cands [][]float32) (rows [5]int, sure int) {
+	used := map[int]bool{}
+	for i := range rows {
+		rows[i] = -1
+	}
+	for r, sc := range tab {
+		best := -1
+		for i := range sc {
+			if best < 0 || sc[i] > sc[best] {
+				best = i
+			}
+		}
+		if best < 0 || sc[best] < spellTimerFaceMin {
+			continue
+		}
+		// 检查是否存在“非同英雄”且分差不足 spellTimerFaceLead 的竞争对手
+		ambiguousOther := false
+		for i := range sc {
+			if i == best {
+				continue
+			}
+			if !spellTimerSameFace(cands[best], cands[i]) && sc[best]-sc[i] < spellTimerFaceLead {
+				ambiguousOther = true
+				break
+			}
+		}
+		if ambiguousOther {
+			continue
+		}
+		// 从与 best 同英雄的候选中挑一个未使用的下标
+		picked := -1
+		for i := range sc {
+			if !used[i] && (i == best || spellTimerSameFace(cands[best], cands[i])) {
+				picked = i
+				break
+			}
+		}
+		if picked >= 0 {
+			rows[r], used[picked] = picked, true
+			sure++
+		}
+	}
+	return
+}
+
+// resolveSpellTimerDuplicateRows 在联合分配因重复英雄对称打平而留出 -1 行时，
+// 仅针对未分配且属于重复英雄组的敌人，按「头像分 + 技能分」最优（打平时按行序稳定破平局）补齐行映射。
+func resolveSpellTimerDuplicateRows(cur [5]int, scores spellTimerRowScores, cands [][]float32) ([5]int, int) {
+	usedEnemy := make([]bool, len(cands))
+	known := 0
+	for _, e := range cur {
+		if e >= 0 && e < len(cands) {
+			usedEnemy[e] = true
+			known++
+		}
+	}
+	var freeEnemies []int
+	for e := range cands {
+		if !usedEnemy[e] {
+			freeEnemies = append(freeEnemies, e)
+		}
+	}
+	if len(freeEnemies) == 0 {
+		return cur, known
+	}
+	// 仅处理属于重复英雄组的未分配敌人，非重复英雄绝不强行填补
+	isDup := func(idx int) bool {
+		if len(cands[idx]) == 0 {
+			return false
+		}
+		for j := range cands {
+			if j != idx && spellTimerSameFace(cands[idx], cands[j]) {
+				return true
+			}
+		}
+		return false
+	}
+	var dupEnemies []int
+	for _, e := range freeEnemies {
+		if isDup(e) {
+			dupEnemies = append(dupEnemies, e)
+		}
+	}
+	if len(dupEnemies) == 0 {
+		return cur, known
+	}
+	var freeRows []int
+	for r, e := range cur {
+		if e < 0 {
+			freeRows = append(freeRows, r)
+		}
+	}
+	// 筛选出对这些重复英雄确实满足头像阈值且无异英雄干扰的候选行
+	var validRows []int
+	for _, r := range freeRows {
+		rowScores := scores.face[r]
+		bestOther := -1.0
+		bestDup := -1.0
+		for e, v := range rowScores {
+			inDup := false
+			for _, de := range dupEnemies {
+				if e == de {
+					inDup = true
+					break
+				}
+			}
+			if inDup {
+				if v > bestDup {
+					bestDup = v
+				}
+			} else if v > bestOther {
+				bestOther = v
+			}
+		}
+		if bestDup >= spellTimerFaceMin && (bestOther < 0 || bestDup-bestOther >= spellTimerFaceLead) {
+			validRows = append(validRows, r)
+		}
+	}
+	if len(validRows) < len(dupEnemies) {
+		return cur, known
+	}
+	// 枚举 dupEnemies -> validRows 的最优分配（最多 5! = 120 种），打平时保留行号顺序
+	bestSum := -1e9
+	var bestAssign []int
+	usedRow := make([]bool, len(validRows))
+	curAssign := make([]int, len(dupEnemies))
+	var dfs func(idx int, sum float64)
+	dfs = func(idx int, sum float64) {
+		if idx == len(dupEnemies) {
+			if sum > bestSum+1e-9 {
+				bestSum = sum
+				bestAssign = append([]int(nil), curAssign...)
+			}
+			return
+		}
+		e := dupEnemies[idx]
+		for ri, r := range validRows {
+			if usedRow[ri] {
+				continue
+			}
+			if scores.face[r][e] < spellTimerFaceMin {
+				continue
+			}
+			usedRow[ri] = true
+			curAssign[idx] = r
+			dfs(idx+1, sum+scores.face[r][e]+scores.icon[r][e])
+			usedRow[ri] = false
+		}
+	}
+	dfs(0, 0)
+	if len(bestAssign) != len(dupEnemies) {
+		return cur, known
+	}
+	out := cur
+	for i, e := range dupEnemies {
+		out[bestAssign[i]] = e
+		known++
+	}
+	return out, known
+}
+
 // assignSpellTimerRows: 每行选唯一英雄; 分数够且领先够才认; 恰好剩一行一人时按排除法补
 func assignSpellTimerRows(tab [5][]float64) (rows [5]int, sure int) {
 	used := map[int]bool{}
@@ -1162,6 +1352,7 @@ func layoutSpellTimerPanelWithStats(view MayhemPixelView, p spellTimerPanel, ene
 			missingFaces++
 		}
 	}
+	hasDupFaces := hasDuplicateSpellTimerFaces(cands)
 	for _, group := range [][]float64{{1}, {0.98, 1.02, 0.96, 1.04, 0.94, 1.06, 0.92, 1.08}} {
 		bestSure, bestSum := 0, 0.0
 		for _, m := range group {
@@ -1177,7 +1368,13 @@ func layoutSpellTimerPanelWithStats(view MayhemPixelView, p spellTimerPanel, ene
 					}
 					sum += top
 				}
-				rows, sure := assignSpellTimerRows(tab)
+				var rows [5]int
+				var sure int
+				if hasDupFaces {
+					rows, sure = assignSpellTimerRowsWithDuplicates(tab, cands)
+				} else {
+					rows, sure = assignSpellTimerRows(tab)
+				}
 				if sure > bestSure || sure == bestSure && sum > bestSum {
 					bestSure, bestSum = sure, sum
 					out = spellTimerLayout{q, left, rows}
@@ -1206,6 +1403,9 @@ func layoutSpellTimerPanelWithStats(view MayhemPixelView, p spellTimerPanel, ene
 		// 自校准完成后，用联合分配（头像 + 技能图标）决定最终每行归属；分不清的行保持 -1
 		scores := scoreSpellTimerRows(view, out.panel, out.left, enemies)
 		rows, sure := assignSpellTimerRowsJoint(scores, len(enemies))
+		if hasDupFaces && sure < len(enemies) {
+			rows, sure = resolveSpellTimerDuplicateRows(rows, scores, cands)
+		}
 		if sure < need {
 			continue
 		}

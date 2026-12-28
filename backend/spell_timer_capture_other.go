@@ -21,6 +21,16 @@ type spellTimerCapturer interface {
 	Close()
 }
 
+// spellTimerWindowCacheInvalidator 允许在窗口重绑时丢弃截图器缓存的旧句柄。
+type spellTimerWindowCacheInvalidator interface {
+	InvalidateWindowCache()
+}
+
+// spellTimerForegroundChecker 提供低开销只读前台窗口核对，用于 1Hz 窗口重绑与无信号自愈。
+type spellTimerForegroundChecker interface {
+	CheckForeground(boundHWND uintptr, boundPID uint32) (fgMatch bool, otherValid bool, other spellTimerWindowInfo)
+}
+
 type unsupportedSpellTimerCapturer struct{}
 
 func newNativeSpellTimerCapturer() spellTimerCapturer {
@@ -33,6 +43,12 @@ func (unsupportedSpellTimerCapturer) ProbeWindow() (spellTimerWindowInfo, bool) 
 
 func (unsupportedSpellTimerCapturer) CaptureClientRect(image.Rectangle) (MayhemPixelView, MayhemWindowRect, bool) {
 	return MayhemPixelView{}, MayhemWindowRect{}, false
+}
+
+func (unsupportedSpellTimerCapturer) InvalidateWindowCache() {}
+
+func (unsupportedSpellTimerCapturer) CheckForeground(uintptr, uint32) (bool, bool, spellTimerWindowInfo) {
+	return false, false, spellTimerWindowInfo{}
 }
 
 func (unsupportedSpellTimerCapturer) Close() {}

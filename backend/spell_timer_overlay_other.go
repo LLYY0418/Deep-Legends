@@ -11,6 +11,11 @@ type spellTimerOverlay interface {
 	Close()
 }
 
+// spellTimerOverlayWithResult 为支持返回展示结果的可选浮层接口，用于统计成功与失败次数。
+type spellTimerOverlayWithResult interface {
+	ShowWithResult(clientOrigin image.Point, frame *spellTimerOverlayFrame) bool
+}
+
 type noopSpellTimerOverlay struct{}
 
 func newNativeSpellTimerOverlay() spellTimerOverlay {
@@ -18,9 +23,12 @@ func newNativeSpellTimerOverlay() spellTimerOverlay {
 }
 
 func (noopSpellTimerOverlay) Show(image.Point, *spellTimerOverlayFrame) {}
-func (noopSpellTimerOverlay) Move(image.Point)                          {}
-func (noopSpellTimerOverlay) Hide()                                     {}
-func (noopSpellTimerOverlay) Close()                                    {}
+func (noopSpellTimerOverlay) ShowWithResult(image.Point, *spellTimerOverlayFrame) bool {
+	return true
+}
+func (noopSpellTimerOverlay) Move(image.Point) {}
+func (noopSpellTimerOverlay) Hide()            {}
+func (noopSpellTimerOverlay) Close()           {}
 
 func newNativeSpellTimerTextRasterizer() spellTimerTextRasterizer {
 	return spellTimerFakeRasterizer{}
