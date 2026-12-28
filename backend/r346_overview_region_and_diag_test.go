@@ -597,7 +597,6 @@ const { extract, compile } = require(%q);
   const fn = compile(gpSrc, [
     "riotRegion", "apiRegion", "riotTab", "tabServerID", "overviewHeadProbeKey", "otherProbe", "probeOverviewHead",
   ], {
-    RIOT_REGIONS: { kr: "韩服", jp1: "日服", na1: "美服", euw1: "欧西", eun1: "欧北东", br1: "巴西", la1: "拉北", la2: "拉南", me1: "中东", oc1: "大洋洲", ru: "俄服", sg2: "东南亚", tr1: "土耳其", tw2: "台服", vn2: "越南" },
     state, document: doc, window: win, globalThis: { document: doc, window: win },
     Date: { now: () => now },
     setTimeout: (cb, ms) => { const id = ++seq; timers.set(id, { cb, at: now + ms, ms }); return id; },
