@@ -1080,7 +1080,7 @@
       const verificationTime={};
       const verification = { ...verificationTime, ...(background?{background:true}:{}), ...(tabGroup(tab) === "pro" && !append ? { expectedTier: tab.expectedTier || "" } : {}), ...(!append && tab.dirty ? { expectGameId: String(tab.dirtyGameId || "0") } : {}) };
       const body = tab.current && connected() ? null : JSON.stringify(tab.riotId && !tab.playerRef
-		? { ...verification, ...(tab.fromLadder ? { exactRiotId: true } : {}), gameName: tab.riotId.gameName, tagLine: tab.riotId.tagLine, region: riotTab(tab)?tab.region||tab.data?.player?.region||"":"", serverId: tabServerID(tab), count: requestCount, begIndex, force, freshHistory:manual, ...(retryDetails?{retryDetails:true}:{}), matchFilter: tab.matchFilter }
+		? { ...verification, ...(tab.fromLadder ? { exactRiotId: true } : {}), gameName: tab.riotId.gameName, tagLine: tab.riotId.tagLine, region: riotTab(tab)?tab.region||tab.data?.player?.region||"":"", serverId: tab.serverId || "", count: requestCount, begIndex, force, freshHistory:manual, ...(retryDetails?{retryDetails:true}:{}), matchFilter: tab.matchFilter }
 		: { ...verification, playerRef: tab.playerRef, serverId: tabServerID(tab), count: requestCount, begIndex, force, freshHistory:manual, ...(retryDetails?{retryDetails:true}:{}), matchFilter: tab.matchFilter });
       const retryHistory = riotTab(tab) || tab.current && connected() && state.status?.clientRegion !== "TENCENT";
       const timeout = retryHistory ? 190_000 : 25_000;
