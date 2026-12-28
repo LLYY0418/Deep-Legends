@@ -30,6 +30,8 @@ func TestR338SpecialistFirstRowExclusiveAndOutOfOrderPublish(t *testing.T) {
 		var firstTLPeakConcurrency atomic.Int32
 		var firstTLFinished atomic.Bool
 		var restTLStartedBeforeFirstDone atomic.Bool
+		tl0Started := make(chan struct{})
+		var tl0StartedOnce sync.Once
 
 		rt := gameplayRoundTripFunc(func(r *http.Request) (*http.Response, error) {
 			if r.URL.Host == opggPageHost {
@@ -47,6 +49,7 @@ func TestR338SpecialistFirstRowExclusiveAndOutOfOrderPublish(t *testing.T) {
 				tlInFlight.Add(1)
 				defer tlInFlight.Add(-1)
 				if strings.Contains(r.URL.Path, "KR_338101") {
+					tl0StartedOnce.Do(func() { close(tl0Started) })
 					// 模拟正常首局时间线耗时 60ms（小于 600ms 独占软等待窗），核对期间无其他时间线并发抢带宽。
 					for i := 0; i < 6; i++ {
 						c := tlInFlight.Load()
@@ -67,6 +70,14 @@ func TestR338SpecialistFirstRowExclusiveAndOutOfOrderPublish(t *testing.T) {
 				return specialistTestResponse(r, http.StatusOK, r334TestTimeline)
 			case strings.Contains(r.URL.Path, "/matches/KR_33810"):
 				mid := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
+				// R347 流式模式按详情先到顺序触发时间线：等待首局 KR_338101 进入时间线后再放行其余详情，确定性检验独占带宽。
+				if mid != "KR_338101" {
+					select {
+					case <-tl0Started:
+					case <-r.Context().Done():
+						return nil, r.Context().Err()
+					}
+				}
 				num, _ := strconv.Atoi(strings.TrimPrefix(mid, "KR_33810"))
 				st := baseTime - int64(num)*int64(time.Hour/time.Millisecond)
 				return specialistTestResponse(r, http.StatusOK, r337MatchBody(mid, "puuid-excl", champID, 238, "mid", st, 1800))
@@ -111,6 +122,8 @@ func TestR338SpecialistFirstRowExclusiveAndOutOfOrderPublish(t *testing.T) {
 		var tl0Once sync.Once
 		releaseTL0 := func() { tl0Once.Do(func() { close(tl0Release) }) }
 		t.Cleanup(releaseTL0)
+		tl0Started := make(chan struct{})
+		var tl0StartedOnce sync.Once
 
 		rt := gameplayRoundTripFunc(func(r *http.Request) (*http.Response, error) {
 			if r.URL.Host == opggPageHost {
@@ -127,6 +140,7 @@ func TestR338SpecialistFirstRowExclusiveAndOutOfOrderPublish(t *testing.T) {
 			case strings.HasSuffix(r.URL.Path, "/timeline"):
 				if strings.Contains(r.URL.Path, "KR_338201") {
 					tl0StartNano.Store(time.Now().UnixNano())
+					tl0StartedOnce.Do(func() { close(tl0Started) })
 					// 模拟第 0 局时间线极慢（~1.5s），测试收尾时也可随时放行。
 					timer := time.NewTimer(1500 * time.Millisecond)
 					defer timer.Stop()
@@ -144,6 +158,14 @@ func TestR338SpecialistFirstRowExclusiveAndOutOfOrderPublish(t *testing.T) {
 				return specialistTestResponse(r, http.StatusOK, r334TestTimeline)
 			case strings.Contains(r.URL.Path, "/matches/KR_33820"):
 				mid := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
+				// R347 流式模式按详情先到顺序触发时间线：等慢时间线首局 KR_338201 进入时间线后再放行次局，稳定验证软等待窗与乱序发布。
+				if mid != "KR_338201" {
+					select {
+					case <-tl0Started:
+					case <-r.Context().Done():
+						return nil, r.Context().Err()
+					}
+				}
 				st := baseTime
 				if mid == "KR_338202" {
 					st = baseTime - int64(time.Hour/time.Millisecond)

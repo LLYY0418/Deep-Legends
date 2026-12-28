@@ -15,13 +15,13 @@ import (
 // The specialist leaderboard is the OP.GG champion leaderboard (Korean server)
 // for one lane. Diagnostics showed it costs 1.7-2.8s on every cold specialist
 // request, so it is cached per (region, champion, lane) for 30 minutes fresh
-// and up to 24 hours on disk (stale-while-revalidate with async background
+// and up to 7 days on disk (stale-while-revalidate with async background
 // refresh), with a single shared flight, and champion select warms the local
 // player's lane as soon as a champion is hovered or picked.
 const (
 	specialistLeaderboardRegion          = "kr"
 	specialistLeaderboardTTL             = 30 * time.Minute
-	specialistLeaderboardDiskStaleTTL    = 24 * time.Hour
+	specialistLeaderboardDiskStaleTTL    = 7 * 24 * time.Hour
 	specialistLeaderboardPrefetchTimeout = 15 * time.Second
 	specialistLeaderboardFlightTimeout   = 25 * time.Second
 	specialistLeaderboardPrefetchRepeat  = time.Minute
@@ -94,6 +94,10 @@ type specialistLeaderboardCache struct {
 	hoverSeq    uint64
 	hoverTarget string
 	hoverDelay  time.Duration
+
+	// R347 P4：已完成绝活哥行本地磁盘持久化句柄（按 provider 隔离，不污染全局变量）。
+	rowsDiskMu sync.Mutex
+	rowsDisk   *specialistRowsDiskStore
 }
 
 type specialistLeaderboardLookup struct {
@@ -301,7 +305,7 @@ func (p *riotProvider) loadSpecialistLeaderboardRows(ctx context.Context, slug, 
 // specialistLeaderboard returns the cached lane leaderboard or joins/starts
 // the single shared OP.GG load. Only non-empty results are cached so a
 // transient OP.GG failure does not pin an empty board for half an hour.
-// When disk cache is enabled, entries within 24 hours are served immediately
+// When disk cache is enabled, entries within 7 days are served immediately
 // and refreshed asynchronously in the background once past the 30-minute TTL.
 func (p *riotProvider) specialistLeaderboard(ctx context.Context, slug, position string, prefetch bool) ([]championTopPlayer, specialistLeaderboardLookup) {
 	c := &p.specialistBoards
@@ -332,7 +336,7 @@ func (p *riotProvider) specialistLeaderboard(ctx context.Context, slug, position
 	}
 	c.mu.Unlock()
 
-	// 内存未命中（如冷启动）时查本地有界磁盘缓存：24 小时内旧名单直接使用，超过 30 分钟后台异步刷新。
+	// 内存未命中（如冷启动）时查本地有界磁盘缓存：7 天内旧名单直接使用，超过 30 分钟后台异步刷新。
 	if hasDisk {
 		if diskRows, fetchedAt, ok := p.readSpecialistLeaderboardDisk(key, now); ok {
 			expiresAt := fetchedAt.Add(specialistLeaderboardTTL)
@@ -435,7 +439,7 @@ func (p *riotProvider) specialistLeaderboard(ctx context.Context, slug, position
 				delete(c.flights, key)
 			}
 			c.mu.Unlock()
-			// 先完成 24h 磁盘缓存落盘再关闭 flight.done，确保同步调用返回时冷启动磁盘缓存已就绪。
+			// 先完成 7 天磁盘缓存落盘再关闭 flight.done，确保同步调用返回时冷启动磁盘缓存已就绪。
 			if len(bounded) > 0 {
 				p.writeSpecialistLeaderboardDisk(key, bounded, fetchedAt)
 			}
@@ -672,7 +676,7 @@ func (a *app) prefetchSpecialistForChampSelect(session lcuChampSelectSession) {
 	}
 }
 
-// hasSpecialistLeaderboardCached24h 检查该 (slug, position) 专家榜是否已命中内存或 24 小时磁盘缓存，
+// hasSpecialistLeaderboardCached24h 检查该 (slug, position) 专家榜是否已命中内存或 7 天磁盘缓存，
 // 供常用英雄闲置静默预热直接跳过已有缓存，避免无效网络请求。
 func (p *riotProvider) hasSpecialistLeaderboardCached24h(slug, position string) bool {
 	if p == nil || strings.TrimSpace(slug) == "" || canonicalSpecialistPosition(position) == "" {

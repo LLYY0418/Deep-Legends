@@ -306,9 +306,9 @@ func TestR345P6SpecialistFallbackFiftyMatchesSamePosition(t *testing.T) {
 	if gotCount, _ := seenCountParam.Load().(string); gotCount != "50" {
 		t.Fatalf("match IDs request count = %q, want 50", gotCount)
 	}
-	// R346 P4：10 场后保持全程并发 3，第 16 场落在第 6 批（16~18）命中即停，绝不把后面 32 场全拉完。
-	if calls := detailCalls.Load(); calls < 16 || calls > 18 {
-		t.Fatalf("expected detail calls to stop at batch containing #16 (16..18), got %d", calls)
+	// R346 P4 + R347 P4：10 场后保持全程并发 3 流式扫描，第 16 场命中即止损（流式并发 3 下在途补槽最多不超过单人 20 场上限，绝不拉完后面 30 场）。
+	if calls := detailCalls.Load(); calls < 16 || calls > specialistPlayerDetailCap {
+		t.Fatalf("expected detail calls to stop at #16 within player cap (16..%d), got %d", specialistPlayerDetailCap, calls)
 	}
 }
 

@@ -551,8 +551,10 @@ func TestR336SpecialistParallelBatchPreservesSuccessAcrossRateLimit(t *testing.T
 		Progressive: true,
 		Complete:    true,
 	})
-	if !first.Pending || first.WaitSeconds <= 0 {
-		t.Fatalf("expected waiting state after 429 on first match, got pending=%v wait=%d", first.Pending, first.WaitSeconds)
+	// R347 P5：流式并发下若同批已先产出 >=1 条合格行再遇 429 进入 waiting，则 Pending=false 且 BackgroundPending=true；0 行时仍保持 Pending=true。
+	if first.WaitSeconds <= 0 || (len(first.Runes) == 0 && !first.Pending) || (len(first.Runes) > 0 && (first.Pending || !first.BackgroundPending)) {
+		t.Fatalf("expected waiting state after 429 on first match, got pending=%v bgPending=%v runes=%d wait=%d",
+			first.Pending, first.BackgroundPending, len(first.Runes), first.WaitSeconds)
 	}
 
 	// 等待自动续扫完成（Retry-After=4s 后自动恢复）。
@@ -696,8 +698,8 @@ func TestR336SpecialistLeaderboardDiskCacheBoundedAndAsyncRefresh(t *testing.T) 
 		t.Fatalf("next lookup after async refresh should see FreshP0, got %+v", nextRows)
 	}
 
-	// 5. 推进至 25 小时（>24h）：不再使用旧名单，同步重新拉取。
-	advance(25 * time.Hour)
+	// 5. R347 P4：磁盘榜单旧数据可用期延长至 7 天，推进至 7 天 + 1 小时（>7d）后不再使用旧名单，同步重新拉取。
+	advance(7*24*time.Hour + time.Hour)
 	var loads4 atomic.Int32
 	p4 := newProvider(func(context.Context, string, string) []championTopPlayer {
 		loads4.Add(1)
@@ -706,6 +708,6 @@ func TestR336SpecialistLeaderboardDiskCacheBoundedAndAsyncRefresh(t *testing.T) 
 	defer p4.closeSpecialistState()
 	rows4, lookup4 := p4.specialistLeaderboard(context.Background(), "yasuo", "mid", false)
 	if len(rows4) != 1 || rows4[0].Name != "BrandNew" || lookup4.CacheHit || loads4.Load() != 1 {
-		t.Fatalf("expired >24h should reload synchronously: rows=%+v lookup=%+v loads=%d", rows4, lookup4, loads4.Load())
+		t.Fatalf("expired >7d should reload synchronously: rows=%+v lookup=%+v loads=%d", rows4, lookup4, loads4.Load())
 	}
 }

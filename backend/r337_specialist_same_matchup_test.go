@@ -297,6 +297,16 @@ func TestR337SpecialistUnlockedLightScanAndCancelStopLoss(t *testing.T) {
 			t.Fatal("batch 1 did not enter")
 		}
 
+		// 等待长轮询协程真正挂载到共享 flight waiter 后再触发取消，消除高负载下 cancelReq 抢跑于 poll 启动的时序竞争。
+		p.specialistMu.Lock()
+		target := p.specialistTargets[specialistRuneKey(champID, "mid")]
+		p.specialistMu.Unlock()
+		r281WaitUntil(t, "unlocked long-poll mounted waiter", func() bool {
+			target.mu.Lock()
+			defer target.mu.Unlock()
+			return len(target.players) > 0 && target.players[0].flight != nil && target.players[0].flight.waiters > 0
+		})
+
 		// 客户端切换预选英雄断开连接。
 		cancelReq()
 		select {
@@ -308,9 +318,6 @@ func TestR337SpecialistUnlockedLightScanAndCancelStopLoss(t *testing.T) {
 
 		// 放行批次 1 后，验证扫描协程立刻结束且不请求批次 2。
 		close(batch1Gate)
-		p.specialistMu.Lock()
-		target := p.specialistTargets[specialistRuneKey(champID, "mid")]
-		p.specialistMu.Unlock()
 		r281WaitUntil(t, "unlocked scan stops cleanly after batch 1", func() bool {
 			target.mu.Lock()
 			defer target.mu.Unlock()
