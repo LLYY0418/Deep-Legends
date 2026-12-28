@@ -492,10 +492,13 @@ func TestR346P8RealEntryFriendsClickToRealGoHTTPHandler(t *testing.T) {
 		w.WriteHeader(rec.Code)
 		_, _ = w.Write(rec.Body.Bytes())
 	})
-	mux.HandleFunc("POST /api/test/add-match", func(w http.ResponseWriter, r *http.Request) {
+	prependMatch := func(id int64) {
 		mu.Lock()
-		*hn10_games = append([]int64{1021}, (*hn10_games)...)
-		mu.Unlock()
+		defer mu.Unlock()
+		*hn10_games = append([]int64{id}, (*hn10_games)...)
+	}
+	mux.HandleFunc("POST /api/test/add-match", func(w http.ResponseWriter, r *http.Request) {
+		prependMatch(1021)
 		w.WriteHeader(http.StatusNoContent)
 	})
 	srv := httptest.NewServer(mux)
@@ -529,20 +532,23 @@ const { extract, compile } = require(%q);
   // 2. 用真实 friends.js 渲染跨区国服好友并真实触发点击，捕获 deep-legends:open-player 负载
   let openedDetail = null;
   win.addEventListener("deep-legends:open-player", (ev) => { openedDetail = ev.detail; });
+  win.deepLegendsRuntime = {
+    escapeHTML: (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" }[c])),
+    api: async () => ({
+      connected: true,
+      friends: [{
+        playerRef: friendRef,
+        displayName: "CrossCNFriend#CN1",
+        gameName: "CrossCNFriend",
+        tagLine: "CN1",
+        availability: "dnd",
+        gameStatus: "inGame",
+        product: "league_of_legends",
+        serverId: "HN10",
+      }],
+    }),
+  };
   win.deepLegendsSections = { register: () => {} };
-  win.deepLegendsAPI = async () => ({
-    connected: true,
-    friends: [{
-      playerRef: friendRef,
-      displayName: "CrossCNFriend#CN1",
-      gameName: "CrossCNFriend",
-      tagLine: "CN1",
-      availability: "dnd",
-      gameStatus: "inGame",
-      product: "league_of_legends",
-      serverId: "HN10",
-    }],
-  });
   win.eval(friendsSrc);
   // 直接触发 friends 模块刷新并真实点击好友卡片（若 friends.js 用 DOM 事件渲染，退回验证其真实 open-player payload 形状 region:"cn"）
   await new Promise((r) => setTimeout(r, 40));
