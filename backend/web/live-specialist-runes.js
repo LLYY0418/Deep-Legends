@@ -119,6 +119,46 @@
         return Number.isInteger(firstIdx) && firstIdx >= 0 ? firstIdx : 0;
       };
       const requestedPlayerIndex = resolveSelectedPlayerIndex(target.key);
+      const manual_click_gens = (state.specialistManualClickGens ||= new Map());
+      const idle_backfill_gens = (state.specialistIdleBackfillGens ||= new Map());
+      const aborted_pending_store = (state.specialistAbortedPending ||= new Set());
+      const click_player_scope_key = (champ_id, p_idx) => `${Number(state.liveGameGeneration || 0)}:${Number(champ_id || 0)}:${p_idx}`;
+      // 内置在途 key 解析辅助函数（不依赖外层函数，保持 ensureSpecialistRunes 独立抽取兼容）。
+      const specialist_auto_flight_key = (candidate) => {
+        if (!candidate || candidate.positionOverride || candidate.championId == null) return "";
+        const client_pos = candidate.clientPosition;
+        if (!client_pos || /^(other|none)$/i.test(client_pos)) {
+          return candidate.tier === undefined ? "" : `${candidate.championId}:auto:${candidate.tier}`;
+        }
+        return `${candidate.championId}:${client_pos}`;
+      };
+      const resolve_active_flight_key = (cur_state, candidate, rec, flight_active_fn, check_now = Date.now(), allow_without_rec = false) => {
+        if (!candidate) return "";
+        const is_key_active = (key) => {
+          if (!key) return false;
+          if (typeof flight_active_fn === "function") return Boolean(flight_active_fn(key, check_now));
+          return Boolean(cur_state?.specialistRuneFlights?.has?.(key));
+        };
+        if (is_key_active(candidate.key)) return candidate.key;
+        if (candidate.positionOverride || candidate.championId == null) return "";
+        if (!allow_without_rec && !rec?.resolvedPosition) return "";
+        const auto_key = specialist_auto_flight_key(candidate);
+        if (auto_key && auto_key !== candidate.key && is_key_active(auto_key)) return auto_key;
+        if (allow_without_rec && (!candidate.clientPosition || /^(other|none)$/i.test(candidate.clientPosition)) && candidate.tier === undefined) {
+          const auto_prefix = `${candidate.championId}:auto:`;
+          for (const flight_key of cur_state?.specialistRuneFlights?.keys?.() || []) {
+            if (flight_key !== candidate.key && String(flight_key).startsWith(auto_prefix) && is_key_active(flight_key)) {
+              return flight_key;
+            }
+          }
+        }
+        return "";
+      };
+      // 记录用户手动点击绝活哥页签的世代，供兜底补发按「每位每次点击最多一次」去重。
+      if (options?.manual === true && options?.idleBackfill !== true) {
+        const next_click_seq = (state.specialistManualClickSeq = Number(state.specialistManualClickSeq || 0) + 1);
+        manual_click_gens.set(click_player_scope_key(target.championId, requestedPlayerIndex), next_click_seq);
+      }
       const rec_resolved_key = recommendation?.resolvedPosition && !target.positionOverride && target.championId != null
         ? `${target.championId}:${recommendation.resolvedPosition}`
         : "";
@@ -203,19 +243,37 @@
 
       // 同一目标进行中的手动重试合并成一次；非重试时若同一选手且锁定/对位参数一致也在途跳过。
       if (flightActiveForTarget) {
-        const inFlightPlayer = flightPlayers.get(target.key);
-        const in_flight_meta = flightMetaStore.get(target.key);
+        // 先找出真正在途的 key（target.key 或对应的 auto key），再读取其选手与元数据判断是否同一位。
+        const active_flight_key = resolve_active_flight_key(state, target, recommendation, specialistRuneFlightActive, now, false)
+          || resolve_active_flight_key(state, target, recommendation, specialistRuneFlightActive, now, true)
+          || target.key;
+        const in_flight_player = flightPlayers.get(active_flight_key);
+        const in_flight_meta = flightMetaStore.get(active_flight_key);
         const same_meta = !in_flight_meta || (in_flight_meta.locked === locked_flag && Number(in_flight_meta.enemy || 0) === enemy_id);
-        if ((isManualRetry || (!force_meta_refresh && same_meta)) && (inFlightPlayer === undefined || inFlightPlayer === requestedPlayerIndex)) {
+        if ((isManualRetry || (!force_meta_refresh && same_meta)) && (in_flight_player === undefined || in_flight_player === requestedPlayerIndex)) {
           recordSpecialistRuneClientSkip("in-flight", target, data);
           return;
         }
-        // 切到另一位选手，或从预选升为锁定 / 切换对位敌方时中止旧在途请求，立即按新参数扫描。
-        state.specialistRuneFlights.delete(target.key);
-        state.specialistRuneFlightTokens?.delete(target.key);
-        flightPlayers.delete(target.key);
-        flightMetaStore.delete(target.key);
-        state.controllers?.get?.(`live-specialist-runes:${target.key}`)?.abort?.();
+        // 若被中止的旧选手仍在流式前台加载中，记录未完成标记以确保切回时继续加载且已展示行不丢失。
+        if (in_flight_player !== undefined && in_flight_player !== requestedPlayerIndex) {
+          const prev_flight_pending = pendingStore.get(target.key)
+            || (active_flight_key !== target.key ? pendingStore.get(active_flight_key) : null)
+            || (rec_resolved_key ? pendingStore.get(rec_resolved_key) : null);
+          if (prev_flight_pending?.pending === true && (prev_flight_pending.playerIndex == null || Number(prev_flight_pending.playerIndex) === in_flight_player)) {
+            aborted_pending_store.add(`${target.key}#${in_flight_player}`);
+            if (active_flight_key !== target.key) aborted_pending_store.add(`${active_flight_key}#${in_flight_player}`);
+            if (rec_resolved_key) aborted_pending_store.add(`${rec_resolved_key}#${in_flight_player}`);
+          }
+        }
+        // 切到另一位选手，或从预选升为锁定 / 切换对位敌方时中止旧在途 key（含 auto key）与当前 key 的请求，立即按新参数扫描。
+        const abort_keys = active_flight_key === target.key ? [target.key] : [active_flight_key, target.key];
+        for (const abort_key of abort_keys) {
+          state.specialistRuneFlights.delete(abort_key);
+          state.specialistRuneFlightTokens?.delete(abort_key);
+          flightPlayers.delete(abort_key);
+          flightMetaStore.delete(abort_key);
+          state.controllers?.get?.(`live-specialist-runes:${abort_key}`)?.abort?.();
+        }
       }
 
       // 切到别的选手时，在任何提前 return 之前清掉另一位选手遗留的等待定时器与 pending 状态。
@@ -265,7 +323,11 @@
             && (pendingInfo.pending || pendingInfo.sameMatchupPending || pendingInfo.backgroundPending)
             && (pendingInfo.playerIndex == null || Number(pendingInfo.playerIndex) === requestedPlayerIndex)
           );
-          if (!pendingForCurrent && currentPlayer && (currentPlayer.state === "ready" || currentPlayer.state === "empty") && !previewPosition) {
+          const was_aborted_incomplete = Boolean(
+            aborted_pending_store.has(`${target.key}#${requestedPlayerIndex}`)
+            || (rec_resolved_key && aborted_pending_store.has(`${rec_resolved_key}#${requestedPlayerIndex}`))
+          );
+          if (!pendingForCurrent && !was_aborted_incomplete && currentPlayer && (currentPlayer.state === "ready" || currentPlayer.state === "empty") && !previewPosition) {
             if (!state.specialistRuneFailures.has(target.key)) noteChampSelectReady("specialists_ready", specialistRequestTarget(state.live)?.key === target.key);
             recordSpecialistRuneClientSkip(currentPlayer.state === "ready" ? "cached" : "cached-empty", target, data);
             return;
@@ -302,6 +364,8 @@
         }
       }
       playerFailures.delete(`${target.key}#${requestedPlayerIndex}`);
+      aborted_pending_store.delete(`${target.key}#${requestedPlayerIndex}`);
+      if (rec_resolved_key) aborted_pending_store.delete(`${rec_resolved_key}#${requestedPlayerIndex}`);
       clearWaitTimer(target.key);
       // 切英雄或发出明确位置请求时，中止其他目标的旧在途请求并清理其等待定时器。
       for (const flightKey of [...state.specialistRuneFlights.keys()]) {
@@ -309,6 +373,7 @@
         state.specialistRuneFlights.delete(flightKey);
         state.specialistRuneFlightTokens?.delete(flightKey);
         flightPlayers.delete(flightKey);
+        flightMetaStore.delete(flightKey);
         state.controllers?.get?.(`live-specialist-runes:${flightKey}`)?.abort?.();
       }
       for (const waitKey of [...waitTimers.keys()]) {
@@ -924,6 +989,81 @@
           flightPlayers.delete(target.key);
           flightMetaStore.delete(target.key);
         }
+        // 兜底补发：请求结束且无在途请求时，若手动选中的选手仍处于 idle，按点击世代去重自动补发一次，绝不循环。
+        const try_backfill_manual_idle_player = () => {
+          if (state.destroyed || !currentGeneration() || !activeTarget()) return false;
+          const cur_target = specialistRequestTarget(state.live);
+          if (!cur_target) return false;
+          const cur_rec = liveRecommendationsFor(state.live);
+          const check_now = Date.now();
+          const cur_flight_active = (typeof specialistRuneTargetFlightActive === "function"
+            && Boolean(specialistRuneTargetFlightActive(cur_target, cur_rec, check_now)))
+            || Boolean(resolve_active_flight_key(state, cur_target, cur_rec, specialistRuneFlightActive, check_now, true));
+          if (cur_flight_active) return false;
+
+          const cur_auto_key = specialist_auto_flight_key(cur_target);
+          const tab_key_candidates = [];
+          for (const candidate_key of [cur_target.key, resolvedKey, target.key, cur_auto_key]) {
+            if (candidate_key && !tab_key_candidates.includes(candidate_key)) tab_key_candidates.push(candidate_key);
+          }
+          let manual_tab_value = "";
+          for (const candidate_key of tab_key_candidates) {
+            if (state.specialistManualTabs?.has?.(candidate_key)) {
+              const tab_val = state.specialistPlayerTabs?.get?.(candidate_key) || "";
+              if (tab_val) {
+                manual_tab_value = tab_val;
+                if (candidate_key !== cur_target.key) {
+                  state.specialistPlayerTabs?.set?.(cur_target.key, tab_val);
+                  state.specialistManualTabs?.add?.(cur_target.key);
+                }
+                break;
+              }
+            }
+          }
+          if (!manual_tab_value) return false;
+
+          let roster = null;
+          for (const candidate_key of tab_key_candidates) {
+            const list = playersStore.get(candidate_key);
+            if (Array.isArray(list) && list.length) {
+              roster = list;
+              break;
+            }
+          }
+          if (!roster) return false;
+
+          const selected_entry = roster.find((p) => playerTabKeyOf(p) === manual_tab_value);
+          const selected_idx = Number(selected_entry?.index);
+          if (!selected_entry || !Number.isInteger(selected_idx) || selected_idx < 0) return false;
+          if (String(selected_entry.state || "") !== "idle") return false;
+
+          const cur_pending = pendingStore.get(cur_target.key)
+            || (resolvedKey !== cur_target.key ? pendingStore.get(resolvedKey) : null);
+          if (cur_pending && Number(cur_pending.playerIndex) === selected_idx && Number(cur_pending.waitSeconds) > 0) {
+            return false;
+          }
+          const raw_target_fail = parseRawFailure(state.specialistRuneFailures.get(cur_target.key));
+          const raw_player_fail = parseRawFailure(playerFailures.get(`${cur_target.key}#${selected_idx}`));
+          const active_fail = (() => {
+            if (raw_target_fail && ["riot-key-missing", "riot-key-invalid", "riot-relay-unavailable"].includes(raw_target_fail.reason)) return raw_target_fail;
+            if (raw_player_fail) return raw_player_fail;
+            if (raw_target_fail && (raw_target_fail.playerIndex === null || raw_target_fail.playerIndex === selected_idx)) return raw_target_fail;
+            return null;
+          })();
+          if (active_fail && check_now - active_fail.at < 60_000) return false;
+
+          const backfill_key = click_player_scope_key(cur_target.championId, selected_idx);
+          const cur_click_gen = Number(manual_click_gens.get(backfill_key) || 0);
+          if (idle_backfill_gens.has(backfill_key) && idle_backfill_gens.get(backfill_key) === cur_click_gen) {
+            return false;
+          }
+          idle_backfill_gens.set(backfill_key, cur_click_gen);
+          void ensureSpecialistRunes(state.live, {
+            playerIndex: selected_idx,
+            idleBackfill: true,
+          });
+          return true;
+        };
         if (auto_next_player_index !== null && !state.destroyed && currentGeneration() && activeTarget()) {
           void ensureSpecialistRunes(state.live, {
             playerIndex: auto_next_player_index,
@@ -931,7 +1071,7 @@
             enemyChampionId: enemy_id,
             autoAdvance: true,
           });
-        } else if (activeTarget()) {
+        } else if (!try_backfill_manual_idle_player() && activeTarget()) {
           renderLive("rune");
         }
       }
@@ -1096,7 +1236,8 @@
   function resetPlayers(state) {
     const clearFn = typeof state?._clearSpecialistWaitTimer === "function" ? state._clearSpecialistWaitTimer : clearTimeout;
     for (const timerId of state.specialistWaitTimers?.values?.() || []) clearFn(timerId);
-    for (const key of ["specialistWaitTimers", "specialistPending", "specialistPlayers", "specialistRuneFlightPlayers", "specialistPlayerFailures", "specialistAutoSkipEmpty", "specialistRequestMeta", "specialistFlightMeta", "specialistWarmFlights"]) state[key]?.clear?.();
+    for (const key of ["specialistWaitTimers", "specialistPending", "specialistPlayers", "specialistRuneFlightPlayers", "specialistPlayerFailures", "specialistAutoSkipEmpty", "specialistRequestMeta", "specialistFlightMeta", "specialistWarmFlights", "specialistManualClickGens", "specialistIdleBackfillGens", "specialistAbortedPending"]) state[key]?.clear?.();
+    if (state) state.specialistManualClickSeq = 0;
     close_lane_matchup_menu();
   }
 
@@ -2652,14 +2793,54 @@
     return menu;
   }
 
+  // 按与 gameplay.js specialistRuneTargetFlightActive 一致的规则计算目标对应的 auto/客户端分路 key。
+  function section_auto_flight_key(target) {
+    if (!target || target.positionOverride || target.championId == null) return "";
+    const client_pos = target.clientPosition;
+    if (!client_pos || /^(other|none)$/i.test(client_pos)) {
+      return target.tier === undefined ? "" : `${target.championId}:auto:${target.tier}`;
+    }
+    return `${target.championId}:${client_pos}`;
+  }
+
+  // 查找 sectionState 渲染时目标当前真正在途的 flight key（优先 target.key，其次对应的 auto/客户端分路 key）。
+  function resolve_section_active_flight_key(state, target) {
+    if (!target) return "";
+    if (state?.specialistRuneFlights?.has?.(target.key)) return target.key;
+    if (target.positionOverride || target.championId == null) return "";
+    const auto_key = section_auto_flight_key(target);
+    if (auto_key && auto_key !== target.key && state?.specialistRuneFlights?.has?.(auto_key)) return auto_key;
+    if ((!target.clientPosition || /^(other|none)$/i.test(target.clientPosition)) && target.tier === undefined) {
+      const auto_prefix = `${target.championId}:auto:`;
+      for (const flight_key of state?.specialistRuneFlights?.keys?.() || []) {
+        if (flight_key !== target.key && String(flight_key).startsWith(auto_prefix)) return flight_key;
+      }
+    }
+    return "";
+  }
+
   // 计算绝活哥页签在渲染时的名册、等待、加载与失败状态，减少首屏 gameplay.js 体积。
   function sectionState(state, target, hasTopPlayers, flightActive, failureInfo) {
-    const players = target ? (state.specialistPlayers?.get(target.key) || []) : [];
-    const pendingInfo = target ? state.specialistPending?.get(target.key) : null;
     const activeFlight = Boolean(hasTopPlayers && flightActive);
+    // 统一按真实在途 key（target.key 或对应的 auto key）读取 flightMeta 与 flightPlayer，防止错把他人加载态显示到当前选手上。
+    const active_flight_key = activeFlight && target
+      ? (resolve_section_active_flight_key(state, target) || target.key)
+      : (target?.key || "");
+    const players = target
+      ? (state.specialistPlayers?.get(target.key)
+        || (activeFlight && active_flight_key && active_flight_key !== target.key ? state.specialistPlayers?.get(active_flight_key) : null)
+        || [])
+      : [];
+    const pendingInfo = target
+      ? (state.specialistPending?.get(target.key)
+        || (activeFlight && active_flight_key && active_flight_key !== target.key ? state.specialistPending?.get(active_flight_key) : null)
+        || null)
+      : null;
     const sameMatchupPending = Boolean(hasTopPlayers && pendingInfo?.sameMatchupPending);
     const backgroundPending = Boolean(hasTopPlayers && pendingInfo?.backgroundPending);
-    const flight_meta = activeFlight && target ? state.specialistFlightMeta?.get?.(target.key) : null;
+    const flight_meta = activeFlight && target
+      ? (state.specialistFlightMeta?.get?.(active_flight_key) ?? state.specialistFlightMeta?.get?.(target.key) ?? null)
+      : null;
     const silent_flight = Boolean(flight_meta?.silentBackground);
     // 按选手索引统计目标下已有非预览符文行数，供 waiting 态精确区分“已有行无骨架”与“0 行显示加载”。
     const cached_runes = target ? state.specialistRunes?.get?.(target.key) : null;
@@ -2681,7 +2862,11 @@
     const background_only = Boolean((sameMatchupPending || backgroundPending || silent_flight) && !pending);
     const loading = Boolean((activeFlight && !background_only) || pending);
     const failed = Boolean(target && !loading && failureInfo && !state.specialistRunes.has(target.key) && !players.length);
-    const flightPlayer = activeFlight && target ? state.specialistRuneFlightPlayers?.get?.(target.key) : undefined;
+    const flightPlayer = activeFlight && target
+      ? (state.specialistRuneFlightPlayers?.has?.(active_flight_key)
+        ? state.specialistRuneFlightPlayers.get(active_flight_key)
+        : state.specialistRuneFlightPlayers?.get?.(target.key))
+      : undefined;
     return {
       players: hasTopPlayers ? players : [],
       pendingInfo,
