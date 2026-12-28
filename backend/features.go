@@ -345,6 +345,8 @@ type clientDiagnosticRequest struct {
 	ElapsedMs               int                         `json:"elapsedMs,omitempty"`
 	LastError               string                      `json:"lastError,omitempty"`
 	Visible                 bool                        `json:"visible,omitempty"`
+	// R346 P7：脱敏后的静态 /api/... 路径（仅限 local_request_client / champselect_request_client，服务端再次严格校验并丢弃不合规值）。
+	Path string `json:"path,omitempty"`
 }
 
 // 绝活哥符文前端跳过/失败上报白名单，与前端 recordSpecialistRuneClientSkip 枚举保持一致。
@@ -470,6 +472,55 @@ func truncateClientDiagnosticText(value string) string {
 		runes = runes[:clientDiagnosticTextLimit]
 	}
 	return string(runes)
+}
+
+// sanitize_client_diagnostic_path 仅放行静态 /api/... 路径（最长 64 字符，匹配 ^/api/[a-z0-9/_-]+$），
+// 拦截查询串、纯数字 ID、player_ 匿名引用与 UUID/长十六进制段；不合规时返回空串静默丢弃。
+func sanitize_client_diagnostic_path(raw string) string {
+	path := strings.TrimSpace(raw)
+	if !strings.HasPrefix(path, "/api/") || len(path) <= len("/api/") || len(path) > 64 || strings.HasSuffix(path, "/") {
+		return ""
+	}
+	if strings.IndexFunc(path, func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '/' || r == '_' || r == '-')
+	}) >= 0 {
+		return ""
+	}
+	segments := strings.Split(path[len("/api/"):], "/")
+	if len(segments) == 0 || len(segments) > 6 {
+		return ""
+	}
+	for _, seg := range segments {
+		if seg == "" || strings.HasPrefix(seg, "player_") {
+			return ""
+		}
+		all_digits := true
+		hex_or_dash := true
+		hex_count := 0
+		digit_count := 0
+		for i := 0; i < len(seg); i++ {
+			c := seg[i]
+			if c >= '0' && c <= '9' {
+				digit_count++
+				hex_count++
+			} else {
+				all_digits = false
+				if c >= 'a' && c <= 'f' {
+					hex_count++
+				} else if c != '-' && c != '_' {
+					hex_or_dash = false
+				}
+			}
+		}
+		if all_digits {
+			return ""
+		}
+		// 拦截 UUID、PUUID、十六进制哈希或包含长数字串的动态路径段。
+		if (hex_or_dash && hex_count >= 12 && digit_count > 0) || digit_count >= 6 {
+			return ""
+		}
+	}
+	return path
 }
 
 func (a *app) recordClientDiagnosticRejected(reason, rawEvent string) {
@@ -1123,6 +1174,10 @@ func (a *app) handleClientDiagnostic(w http.ResponseWriter, r *http.Request) {
 		switch request.Endpoint {
 		case "status", "gameplay", "champions", "collection", "image", "friends", "pro-players", "section-loader", "other", "overview", "live", "facade", "watch", "rig", "claim", "champselect":
 			event["endpoint"] = request.Endpoint
+		}
+		// R346 P7：仅记录通过静态脱敏校验的 /api/... 路径；不合规直接忽略，绝不返回 400。
+		if safe_path := sanitize_client_diagnostic_path(request.Path); safe_path != "" {
+			event["path"] = safe_path
 		}
 		event["started_at"] = min(int64(1e13), max(0, request.StartedAt))
 		event["completed_at"] = min(int64(1e13), max(0, request.CompletedAt))

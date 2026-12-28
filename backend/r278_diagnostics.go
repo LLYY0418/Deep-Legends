@@ -36,8 +36,17 @@ func (a *app) recordR278Diagnostic(w http.ResponseWriter, r clientDiagnosticRequ
 			event[key] = s
 		case "error_kind":
 			s, ok := value.(string)
-			if !ok || (s != "none" && s != "timeout" && s != "backoff_skipped" && s != "no_response" && s != "not_found") {
+			// R346 P8-5：扩展放行 http/network/rate-limited/other 供 overview_reload_reason 失败诊断使用。
+			if !ok || (s != "none" && s != "timeout" && s != "backoff_skipped" && s != "no_response" && s != "not_found" && s != "http" && s != "network" && s != "rate-limited" && s != "other") {
 				http.Error(w, "invalid error kind", 400)
+				return
+			}
+			event[key] = s
+		case "region_kind":
+			// R346 P8-5：仅记录抽象区服类别（none/cn/riot），严禁落盘具体大区或玩家信息。
+			s, ok := value.(string)
+			if !ok || (s != "none" && s != "cn" && s != "riot") {
+				http.Error(w, "invalid region kind", 400)
 				return
 			}
 			event[key] = s
@@ -105,9 +114,9 @@ func (a *app) recordR278Diagnostic(w http.ResponseWriter, r clientDiagnosticRequ
 				return
 			}
 			event[key] = v
-		case "error_code", "media_http_status", "rerender_count":
+		case "error_code", "media_http_status", "http_status", "rerender_count":
 			v, ok := value.(float64)
-			maximum := map[string]float64{"error_code": 4, "media_http_status": 599, "rerender_count": 100000}[key]
+			maximum := map[string]float64{"error_code": 4, "media_http_status": 599, "http_status": 599, "rerender_count": 100000}[key]
 			if !ok || v < 0 || v > maximum || v != float64(int(v)) {
 				http.Error(w, "invalid media metric", 400)
 				return

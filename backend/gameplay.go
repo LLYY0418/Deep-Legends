@@ -952,6 +952,11 @@ func (a *app) handleGameplayOverview(w http.ResponseWriter, r *http.Request) {
 	request.GameName = strings.TrimSpace(request.GameName)
 	request.TagLine = strings.TrimSpace(strings.TrimPrefix(request.TagLine, "#"))
 	request.Region = strings.ToLower(strings.TrimSpace(request.Region))
+	// R346 P8-2：前端国服请求携带 region="cn"（不区分大小写）时等同留空，按国服 SGP/LCU 路由处理；
+	// 其余非外服区服仍返回 400「查询区服无效」。
+	if request.Region == "cn" {
+		request.Region = ""
+	}
 	if request.Region != "" && !isRiotRegion(request.Region) {
 		http.Error(w, "查询区服无效", http.StatusBadRequest)
 		return
