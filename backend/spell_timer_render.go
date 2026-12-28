@@ -9,11 +9,11 @@ import (
 	"sync"
 )
 
-// 工单第 6 节与 R345 P4 浮层几何与配色常量（单位 u：1440p 下 1 像素）。
+// 工单第 6 节、R345 P4 与 R348 P2 浮层几何与配色常量（单位 u：1440p 下 1 像素）。
 const (
 	spellTimerCardWidthU        = 220.0
-	spellTimerCardLeftColWidthU = 84.0 // P4 左列紧凑宽：图标 29u + 间距 5u + 就绪时间 50u
-	spellTimerCardColGapU       = 10.0 // P4 左右两列分隔间距（含 1px 细竖线）
+	spellTimerCardLeftColWidthU = 84.0 // 大招/任务传送紧凑列宽：图标 29u + 间距 5u + 就绪时间 50u（R348 P2 移至召唤师技能外侧）
+	spellTimerCardColGapU       = 10.0 // 双列分隔间距（含 1px 细竖线）
 	spellTimerCardOneHeightU    = 46.0
 	spellTimerCardTwoHeightU    = 83.0
 	spellTimerCardRadiusU       = 9.0
@@ -105,12 +105,15 @@ type spellTimerVisibleSpellSig struct {
 	secondaryColor color.RGBA
 	compact        bool
 	slotRect       image.Rectangle
+	textLeft       int
+	textMaxX       int
 }
 
 type spellTimerVisibleCardSig struct {
-	row    int
-	rect   image.Rectangle
-	spells []spellTimerVisibleSpellSig
+	row      int
+	rect     image.Rectangle
+	dividerX int
+	spells   []spellTimerVisibleSpellSig
 }
 
 type spellTimerVisibleFrameSig struct {
@@ -181,7 +184,7 @@ func sameSpellTimerVisibleFrameSig(a, b *spellTimerVisibleFrameSig) bool {
 	}
 	for i := range a.cards {
 		ca, cb := a.cards[i], b.cards[i]
-		if ca.row != cb.row || ca.rect != cb.rect || len(ca.spells) != len(cb.spells) {
+		if ca.row != cb.row || ca.rect != cb.rect || ca.dividerX != cb.dividerX || len(ca.spells) != len(cb.spells) {
 			return false
 		}
 		for j := range ca.spells {
@@ -398,8 +401,8 @@ func filterSpellTimerActiveCards(cards []spellTimerRowCard) []spellTimerRowCard 
 	return out
 }
 
-// splitSpellTimerCardColumns 将一行中的技能按 P4 规则拆分为左列（第 1 行大招、第 2 行任务传送）与右列（召唤师技能）。
-func splitSpellTimerCardColumns(spells []spellTimerSpellView) (leftCol []spellTimerSpellView, rightCol []spellTimerSpellView) {
+// splitSpellTimerCardColumns 将一行中的技能拆分为外侧紧凑列（第 1 行大招、第 2 行任务传送）与内侧召唤师技能列。
+func splitSpellTimerCardColumns(spells []spellTimerSpellView) (compactCol []spellTimerSpellView, summonerCol []spellTimerSpellView) {
 	var ult, quest *spellTimerSpellView
 	for i := range spells {
 		sp := spells[i]
@@ -411,16 +414,16 @@ func splitSpellTimerCardColumns(spells []spellTimerSpellView) (leftCol []spellTi
 			c := sp
 			quest = &c
 		default:
-			rightCol = append(rightCol, sp)
+			summonerCol = append(summonerCol, sp)
 		}
 	}
 	if ult != nil {
-		leftCol = append(leftCol, *ult)
+		compactCol = append(compactCol, *ult)
 	}
 	if quest != nil {
-		leftCol = append(leftCol, *quest)
+		compactCol = append(compactCol, *quest)
 	}
-	return leftCol, rightCol
+	return compactCol, summonerCol
 }
 
 func resolveSpellTimerRenderIcon(icons map[string]*MayhemPixelView, sp spellTimerSpellView) *MayhemPixelView {
@@ -441,7 +444,7 @@ func resolveSpellTimerRenderIcon(icons map[string]*MayhemPixelView, sp spellTime
 	return nil
 }
 
-// spellTimerCompactLeftText 返回双列模式左列的紧凑显示文本与颜色（不写「剩 x:xx」，不确定阶段用「可能就绪」黄色；
+// spellTimerCompactLeftText 返回双列模式大招/任务传送紧凑列的显示文本与颜色（不写「剩 x:xx」，不确定阶段用「可能就绪」黄色；
 // 无对局时间时直接显示剩余时间数字，如 1:45）。
 func spellTimerCompactLeftText(sp spellTimerSpellView) (string, color.RGBA) {
 	if sp.TimeUnknown {
@@ -465,19 +468,19 @@ func spellTimerCompactLeftText(sp spellTimerSpellView) (string, color.RGBA) {
 }
 
 // spellTimerCardDimensionsU 返回卡片逻辑宽高（单位 u）：
-// 仅右列或仅左列均使用现有单格样式（220u 宽）；双列则在左侧加约 84u 紧凑列，不加行、不加高。
+// 仅召唤师技能或仅大招/任务传送均使用现有单格样式（220u 宽）；双列则在召唤师技能外侧加约 84u 紧凑列，不加行、不加高。
 func spellTimerCardDimensionsU(spells []spellTimerSpellView) (wU, hU float64, dual bool) {
-	leftCol, rightCol := splitSpellTimerCardColumns(spells)
-	dual = len(leftCol) > 0 && len(rightCol) > 0
+	compactCol, summonerCol := splitSpellTimerCardColumns(spells)
+	dual = len(compactCol) > 0 && len(summonerCol) > 0
 	wU = spellTimerCardWidthU
 	if dual {
 		wU = spellTimerCardWidthU + spellTimerCardLeftColWidthU + spellTimerCardColGapU
 	}
-	rows := len(rightCol)
-	if len(leftCol) > rows {
-		rows = len(leftCol)
+	rows := len(summonerCol)
+	if len(compactCol) > rows {
+		rows = len(compactCol)
 	}
-	// 双列模式下若左列存在任务传送（第 2 行）而右列有 2 格，保持 2 行；若左右各仅 1 项则保持单行 46u（不加高）
+	// 双列模式下若紧凑列存在任务传送（第 2 行）或召唤师技能有 2 格，保持 2 行；若两列各仅 1 项则保持单行 46u（不加高）
 	switch rows {
 	case 0, 1:
 		hU = spellTimerCardOneHeightU
@@ -497,7 +500,10 @@ type spellTimerSlotRenderItem struct {
 	compact  bool
 }
 
-func layoutSpellTimerCardSlots(localRect image.Rectangle, spells []spellTimerSpellView, s float64) (items []spellTimerSlotRenderItem, dividerX int) {
+// layoutSpellTimerCardSlots 计算卡片内部各技能槽位坐标与双列竖分隔线 x（均以帧局部坐标表示）。
+// R348 P2：敌方在右侧（left=false）时召唤师技能固定在最左并与单列行 0px 对齐，分隔线和大招/任务传送紧凑列在右侧；
+// 敌方在左侧（left=true）时做镜像：召唤师技能贴右内侧（以 localRect.Max.X - singleCardW + padX 消除整数取整漂移），分隔线和大招紧凑列在左侧外侧。
+func layoutSpellTimerCardSlots(localRect image.Rectangle, spells []spellTimerSpellView, s float64, left bool) (items []spellTimerSlotRenderItem, dividerX int) {
 	iconSize := int(math.Round(spellTimerCardIconSizeU * s))
 	if iconSize < 8 {
 		iconSize = 8
@@ -514,14 +520,16 @@ func layoutSpellTimerCardSlots(localRect image.Rectangle, spells []spellTimerSpe
 	if rowStep < iconSize+2 {
 		rowStep = iconSize + 2
 	}
+	textGap := int(math.Round(8.0 * s))
+	compactTextGap := int(math.Round(5.0 * s))
 
-	leftCol, rightCol := splitSpellTimerCardColumns(spells)
-	dual := len(leftCol) > 0 && len(rightCol) > 0
+	compactCol, summonerCol := splitSpellTimerCardColumns(spells)
+	dual := len(compactCol) > 0 && len(summonerCol) > 0
 	if !dual {
-		// 单列模式（仅右列或仅左列）：与现有单格样式完全一致
-		col := rightCol
+		// 单列模式（仅召唤师技能或仅大招/任务传送）：与现有单格样式完全一致
+		col := summonerCol
 		if len(col) == 0 {
-			col = leftCol
+			col = compactCol
 		}
 		items = make([]spellTimerSlotRenderItem, 0, len(col))
 		for idx, sp := range col {
@@ -533,7 +541,7 @@ func layoutSpellTimerCardSlots(localRect image.Rectangle, spells []spellTimerSpe
 			items = append(items, spellTimerSlotRenderItem{
 				spell:    sp,
 				iconRect: iconRect,
-				textLeft: iconRect.Max.X + int(math.Round(8.0*s)),
+				textLeft: iconRect.Max.X + textGap,
 				textMaxX: localRect.Max.X - padX,
 				compact:  false,
 			})
@@ -541,21 +549,56 @@ func layoutSpellTimerCardSlots(localRect image.Rectangle, spells []spellTimerSpe
 		return items, 0
 	}
 
-	// 双列模式：左侧紧凑列（图标 29u + 时间，约 84u 宽）+ 分隔 + 右侧原有两召唤师技能列
-	leftColW := int(math.Round(spellTimerCardLeftColWidthU * s))
+	// 双列模式：召唤师技能始终紧靠计分板内侧并与单列召唤师行 0px 对齐；分隔线和大招紧凑列放在外侧
+	singleCardW := int(math.Round(spellTimerCardWidthU * s))
+	if singleCardW < 1 {
+		singleCardW = 1
+	}
 	colGap := int(math.Round(spellTimerCardColGapU * s))
 	if colGap < 4 {
 		colGap = 4
 	}
-	leftStartX := localRect.Min.X + padX
-	leftEndX := leftStartX + leftColW
-	dividerX = leftEndX + colGap/2
-	rightStartX := leftEndX + colGap
-	twoRows := len(leftCol) >= 2 || len(rightCol) >= 2
 
-	items = make([]spellTimerSlotRenderItem, 0, len(leftCol)+len(rightCol))
-	// 左列：第 1 行固定是大招，第 2 行固定是任务传送；单行高（46u）时垂直居中
-	for _, sp := range leftCol {
+	var summonerStartX, summonerTextMaxX int
+	var compactStartX, compactEndX int
+	if !left {
+		// 敌方在右侧（默认）：召唤师技能固定在最左，textMaxX 与单列行完全一致；分隔线和大招紧凑列放在右侧
+		summonerStartX = localRect.Min.X + padX
+		summonerTextMaxX = localRect.Min.X + singleCardW - padX
+		dividerX = summonerTextMaxX + colGap/2
+		compactStartX = summonerTextMaxX + colGap
+		compactEndX = localRect.Max.X - padX
+	} else {
+		// 敌方在左侧（镜像）：召唤师技能贴右内侧，按单列宽反推起点以消除双列整数取整漂移；分隔线和大招紧凑列放在左侧外侧
+		summonerStartX = localRect.Max.X - singleCardW + padX
+		summonerTextMaxX = localRect.Max.X - padX
+		compactStartX = localRect.Min.X + padX
+		compactEndX = summonerStartX - colGap
+		dividerX = compactEndX + colGap/2
+	}
+	if compactEndX < compactStartX {
+		compactEndX = compactStartX
+	}
+
+	twoRows := len(compactCol) >= 2 || len(summonerCol) >= 2
+	items = make([]spellTimerSlotRenderItem, 0, len(compactCol)+len(summonerCol))
+	// 召唤师技能列：位置与样式和单列召唤师行保持一致
+	for idx, sp := range summonerCol {
+		slotY := localRect.Min.Y + padY + idx*rowStep
+		if len(summonerCol) == 1 {
+			slotY = localRect.Min.Y + (localRect.Dy()-iconSize)/2
+		}
+		iconRect := image.Rect(summonerStartX, slotY, summonerStartX+iconSize, slotY+iconSize)
+		items = append(items, spellTimerSlotRenderItem{
+			spell:    sp,
+			iconRect: iconRect,
+			textLeft: iconRect.Max.X + textGap,
+			textMaxX: summonerTextMaxX,
+			compact:  false,
+		})
+	}
+	// 外侧紧凑列：第 1 行固定是大招，第 2 行固定是任务传送；单行高（46u）时垂直居中
+	for _, sp := range compactCol {
 		slotY := localRect.Min.Y + (localRect.Dy()-iconSize)/2
 		if twoRows {
 			rowIdx := 0
@@ -564,30 +607,13 @@ func layoutSpellTimerCardSlots(localRect image.Rectangle, spells []spellTimerSpe
 			}
 			slotY = localRect.Min.Y + padY + rowIdx*rowStep
 		}
-		iconRect := image.Rect(leftStartX, slotY, leftStartX+iconSize, slotY+iconSize)
+		iconRect := image.Rect(compactStartX, slotY, compactStartX+iconSize, slotY+iconSize)
 		items = append(items, spellTimerSlotRenderItem{
 			spell:    sp,
 			iconRect: iconRect,
-			textLeft: iconRect.Max.X + int(math.Round(5.0*s)),
-			textMaxX: leftEndX,
+			textLeft: iconRect.Max.X + compactTextGap,
+			textMaxX: compactEndX,
 			compact:  true,
-		})
-	}
-	// 右列：两个召唤师技能位置与样式不变
-	for idx, sp := range rightCol {
-		slotY := localRect.Min.Y + padY + idx*rowStep
-		if len(rightCol) == 1 && !twoRows {
-			slotY = localRect.Min.Y + (localRect.Dy()-iconSize)/2
-		} else if len(rightCol) == 1 && twoRows {
-			slotY = localRect.Min.Y + (localRect.Dy()-iconSize)/2
-		}
-		iconRect := image.Rect(rightStartX, slotY, rightStartX+iconSize, slotY+iconSize)
-		items = append(items, spellTimerSlotRenderItem{
-			spell:    sp,
-			iconRect: iconRect,
-			textLeft: iconRect.Max.X + int(math.Round(8.0*s)),
-			textMaxX: localRect.Max.X - padX,
-			compact:  false,
 		})
 	}
 	return items, dividerX
@@ -692,7 +718,7 @@ func (r *spellTimerRenderer) Render(
 	for i, pl := range placements {
 		localRect := pl.Rect.Sub(bounds.Min)
 		card := cardByRow[pl.Row]
-		items, divX := layoutSpellTimerCardSlots(localRect, card.Spells, s)
+		items, divX := layoutSpellTimerCardSlots(localRect, card.Spells, s, left)
 		slotLayouts[i] = items
 		dividers[i] = divX
 
@@ -725,12 +751,15 @@ func (r *spellTimerRenderer) Render(
 				secondaryColor: secondaryColor,
 				compact:        item.compact,
 				slotRect:       item.iconRect,
+				textLeft:       item.textLeft,
+				textMaxX:       item.textMaxX,
 			}
 		}
 		sig.cards[i] = spellTimerVisibleCardSig{
-			row:    pl.Row,
-			rect:   pl.Rect,
-			spells: spellSigs,
+			row:      pl.Row,
+			rect:     pl.Rect,
+			dividerX: divX,
+			spells:   spellSigs,
 		}
 	}
 
@@ -773,6 +802,10 @@ func (r *spellTimerRenderer) Render(
 
 			slotCenterY := item.iconRect.Min.Y + item.iconRect.Dy()/2
 			if rasterizer != nil {
+				clip := localRect
+				if item.textMaxX < clip.Max.X {
+					clip.Max.X = item.textMaxX
+				}
 				fontPx := primaryFontPx
 				if item.compact {
 					fontPx = compactFontPx
@@ -781,10 +814,6 @@ func (r *spellTimerRenderer) Render(
 				if alpha, tw, th := rasterizer.Rasterize(spSig.primaryText, pStyle); tw > 0 && th > 0 {
 					tx := item.textLeft
 					ty := slotCenterY - th/2
-					clip := localRect
-					if item.compact && item.textMaxX < clip.Max.X {
-						clip.Max.X = item.textMaxX
-					}
 					blendSpellTimerAlphaMask(buf, w, h, tx, ty, tw, th, alpha, spSig.primaryColor, clip)
 				}
 				if spSig.secondaryText != "" {
@@ -795,7 +824,7 @@ func (r *spellTimerRenderer) Render(
 							tx = item.textLeft
 						}
 						ty := slotCenterY - th/2
-						blendSpellTimerAlphaMask(buf, w, h, tx, ty, tw, th, alpha, spSig.secondaryColor, localRect)
+						blendSpellTimerAlphaMask(buf, w, h, tx, ty, tw, th, alpha, spSig.secondaryColor, clip)
 					}
 				}
 			}
@@ -857,7 +886,9 @@ func spellTimerCardTexts(sp spellTimerSpellView) (primaryText string, primaryCol
 	}
 }
 
-// computeSpellTimerCardRects 计算每个有未就绪记录的敌方行对应的卡片矩形（客户区物理像素），超出画面时往里收。
+// computeSpellTimerCardRects 计算每个有未就绪记录的敌方行对应的卡片矩形（客户区物理像素）。
+// R348 P2：画面太窄需要往里收时，先计算全部活跃行的未平移位置并取最大内收量，所有行统一移动相同距离，
+// 保证单列与双列行召唤师技能严格逐行对齐且所有卡片都在 [0, clientW] 内。
 func computeSpellTimerCardRects(panel spellTimerPanel, left bool, clientW, clientH int, cards []spellTimerRowCard) []spellTimerCardPlacement {
 	cards = filterSpellTimerActiveCards(cards)
 	if panel.s <= 0 || clientW <= 0 || clientH <= 0 || len(cards) == 0 {
@@ -865,7 +896,17 @@ func computeSpellTimerCardRects(panel spellTimerPanel, left bool, clientW, clien
 	}
 	s := panel.s
 
-	placements := make([]spellTimerCardPlacement, 0, len(cards))
+	type rawCardBox struct {
+		row   int
+		rawX  int
+		cardY int
+		cardW int
+		cardH int
+	}
+	raws := make([]rawCardBox, 0, len(cards))
+	minRawX := math.MaxInt
+	maxRawRight := math.MinInt
+
 	for _, c := range cards {
 		if len(c.Spells) == 0 || c.Row < 0 || c.Row > 4 {
 			continue
@@ -878,19 +919,19 @@ func computeSpellTimerCardRects(panel spellTimerPanel, left bool, clientW, clien
 		if cardW > clientW {
 			cardW = clientW
 		}
-		var cardX int
+		var rawX int
 		if !left {
-			// 敌方在右侧：卡片左边 = cx + 780*s
-			cardX = int(math.Round(panel.cx + spellTimerCardRightOffset*s))
+			// 敌方在右侧：未平移时卡片左边 = cx + 780*s
+			rawX = int(math.Round(panel.cx + spellTimerCardRightOffset*s))
 		} else {
-			// 敌方在左侧：卡片右边 = cx - 784*s
-			cardX = int(math.Round(panel.cx-spellTimerCardLeftOffset*s)) - cardW
+			// 敌方在左侧：未平移时卡片右边 = cx - 784*s
+			rawX = int(math.Round(panel.cx-spellTimerCardLeftOffset*s)) - cardW
 		}
-		if cardX < 0 {
-			cardX = 0
+		if rawX < minRawX {
+			minRawX = rawX
 		}
-		if cardX+cardW > clientW {
-			cardX = clientW - cardW
+		if rawX+cardW > maxRawRight {
+			maxRawRight = rawX + cardW
 		}
 
 		cardH := int(math.Round(hU * s))
@@ -908,9 +949,46 @@ func computeSpellTimerCardRects(panel spellTimerPanel, left bool, clientW, clien
 		if cardY+cardH > clientH {
 			cardY = clientH - cardH
 		}
+		raws = append(raws, rawCardBox{
+			row:   c.Row,
+			rawX:  rawX,
+			cardY: cardY,
+			cardW: cardW,
+			cardH: cardH,
+		})
+	}
+	if len(raws) == 0 {
+		return nil
+	}
+
+	// 计算所有活跃行共享的统一水平内收平移量 shift，避免单列行与双列行发生错位
+	shift := 0
+	if !left {
+		if maxRawRight > clientW {
+			shift = clientW - maxRawRight
+		} else if minRawX < 0 {
+			shift = -minRawX
+		}
+	} else {
+		if minRawX < 0 {
+			shift = -minRawX
+		} else if maxRawRight > clientW {
+			shift = clientW - maxRawRight
+		}
+	}
+
+	placements := make([]spellTimerCardPlacement, 0, len(raws))
+	for _, rb := range raws {
+		cardX := rb.rawX + shift
+		if cardX < 0 {
+			cardX = 0
+		}
+		if cardX+rb.cardW > clientW {
+			cardX = clientW - rb.cardW
+		}
 		placements = append(placements, spellTimerCardPlacement{
-			Row:  c.Row,
-			Rect: image.Rect(cardX, cardY, cardX+cardW, cardY+cardH),
+			Row:  rb.row,
+			Rect: image.Rect(cardX, rb.cardY, cardX+rb.cardW, rb.cardY+rb.cardH),
 		})
 	}
 	return placements
@@ -976,7 +1054,7 @@ func renderSpellTimerOverlay(
 		drawSpellTimerRoundedCard(buf, w, h, localRect, radius)
 
 		card := cardByRow[pl.Row]
-		items, divX := layoutSpellTimerCardSlots(localRect, card.Spells, s)
+		items, divX := layoutSpellTimerCardSlots(localRect, card.Spells, s, left)
 		if divX > 0 {
 			drawSpellTimerColumnDivider(buf, w, h, divX, localRect, padY)
 		}
@@ -986,14 +1064,14 @@ func renderSpellTimerOverlay(
 
 			slotCenterY := item.iconRect.Min.Y + item.iconRect.Dy()/2
 			if rasterizer != nil {
+				clip := localRect
+				if item.textMaxX < clip.Max.X {
+					clip.Max.X = item.textMaxX
+				}
 				if item.compact {
 					pText, pColor := spellTimerCompactLeftText(sp)
 					pStyle := spellTimerTextStyle{SizePx: compactFontPx, Bold: true, Monospace: true}
 					if alpha, tw, th := rasterizer.Rasterize(pText, pStyle); tw > 0 && th > 0 {
-						clip := localRect
-						if item.textMaxX < clip.Max.X {
-							clip.Max.X = item.textMaxX
-						}
 						blendSpellTimerAlphaMask(buf, w, h, item.textLeft, slotCenterY-th/2, tw, th, alpha, pColor, clip)
 					}
 					continue
@@ -1001,7 +1079,7 @@ func renderSpellTimerOverlay(
 				primaryText, primaryColor, secondaryText, secondaryColor := spellTimerCardTexts(sp)
 				pStyle := spellTimerTextStyle{SizePx: primaryFontPx, Bold: true, Monospace: sp.State == spellTimerCooling}
 				if alpha, tw, th := rasterizer.Rasterize(primaryText, pStyle); tw > 0 && th > 0 {
-					blendSpellTimerAlphaMask(buf, w, h, item.textLeft, slotCenterY-th/2, tw, th, alpha, primaryColor, localRect)
+					blendSpellTimerAlphaMask(buf, w, h, item.textLeft, slotCenterY-th/2, tw, th, alpha, primaryColor, clip)
 				}
 				if secondaryText != "" {
 					sStyle := spellTimerTextStyle{SizePx: secondaryFontPx, Bold: false, Monospace: true}
@@ -1010,7 +1088,7 @@ func renderSpellTimerOverlay(
 						if tx < item.textLeft {
 							tx = item.textLeft
 						}
-						blendSpellTimerAlphaMask(buf, w, h, tx, slotCenterY-th/2, tw, th, alpha, secondaryColor, localRect)
+						blendSpellTimerAlphaMask(buf, w, h, tx, slotCenterY-th/2, tw, th, alpha, secondaryColor, clip)
 					}
 				}
 			}
