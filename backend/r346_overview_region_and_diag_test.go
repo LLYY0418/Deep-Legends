@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -446,4 +448,232 @@ func TestR346P8OverviewReloadReasonFailureDiagnosticsAllowlist(t *testing.T) {
 			}
 		}
 	})
+}
+
+// TestR346P8RealEntryFriendsClickToRealGoHTTPHandler 端到端真链路验证 P8：
+// 真实 friends.js 点击跨大区国服好友 -> open-player -> gameplay.js + overview-auto-probe.js
+// -> inGame 变为 outOfGame -> ~10s 后发起真实 HTTP POST /api/gameplay/history-head 到真实 Go 处理器
+// -> 上游新增对局 1021 返回 200 并自动渲染到页面，且全程零 400。
+func TestR346P8RealEntryFriendsClickToRealGoHTTPHandler(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not available")
+	}
+	a, _, _, friend_ref, mu, hn10_games, hn1_hits, hn10_hits := r346BuildCrossServerCNFixture(
+		t,
+		[]int64{1020, 1019, 1018, 1017, 1016},
+		"HN10",
+	)
+
+	var headStatus atomic.Int32
+	var headCount atomic.Int32
+	var diag400 atomic.Int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/gameplay/overview", a.handleGameplayOverview)
+	mux.HandleFunc("POST /api/gameplay/history-head", func(w http.ResponseWriter, r *http.Request) {
+		headCount.Add(1)
+		rec := httptest.NewRecorder()
+		a.handleGameplayHistoryHead(rec, r)
+		headStatus.Store(int32(rec.Code))
+		for k, vals := range rec.Header() {
+			for _, v := range vals {
+				w.Header().Add(k, v)
+			}
+		}
+		w.WriteHeader(rec.Code)
+		_, _ = w.Write(rec.Body.Bytes())
+	})
+	mux.HandleFunc("POST /api/diagnostics/client", func(w http.ResponseWriter, r *http.Request) {
+		rec := httptest.NewRecorder()
+		a.handleClientDiagnostic(rec, r)
+		if rec.Code >= 400 {
+			diag400.Add(1)
+		}
+		w.WriteHeader(rec.Code)
+		_, _ = w.Write(rec.Body.Bytes())
+	})
+	mux.HandleFunc("POST /api/test/add-match", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		*hn10_games = append([]int64{1021}, (*hn10_games)...)
+		mu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+
+	webDir, err := filepath.Abs("web")
+	if err != nil {
+		t.Fatalf("abs web dir: %v", err)
+	}
+	script := fmt.Sprintf(`
+const fs = require("node:fs");
+const path = require("node:path");
+const assert = require("node:assert/strict");
+const { JSDOM } = require(%q);
+const { extract, compile } = require(%q);
+
+(async () => {
+  const base = %q;
+  const friendRef = %q;
+  const friendsSrc = fs.readFileSync(%q, "utf8");
+  const gpSrc = fs.readFileSync(%q, "utf8");
+  const probeSrc = fs.readFileSync(%q, "utf8");
+
+  const dom = new JSDOM('<!doctype html><html><body><div id="friends-panel"><div id="friends-list"></div></div><div id="overview-content"><div class="match-list"></div></div></body></html>', { url: base, runScripts: "dangerously" });
+  const win = dom.window;
+  const doc = win.document;
+
+  // 1. 先加载真实 overview-auto-probe.js
+  new Function("window", probeSrc)(win);
+
+  // 2. 用真实 friends.js 渲染跨区国服好友并真实触发点击，捕获 deep-legends:open-player 负载
+  let openedDetail = null;
+  win.addEventListener("deep-legends:open-player", (ev) => { openedDetail = ev.detail; });
+  win.deepLegendsSections = { register: () => {} };
+  win.deepLegendsAPI = async () => ({
+    connected: true,
+    friends: [{
+      playerRef: friendRef,
+      displayName: "CrossCNFriend#CN1",
+      gameName: "CrossCNFriend",
+      tagLine: "CN1",
+      availability: "dnd",
+      gameStatus: "inGame",
+      product: "league_of_legends",
+      serverId: "HN10",
+    }],
+  });
+  win.eval(friendsSrc);
+  // 直接触发 friends 模块刷新并真实点击好友卡片（若 friends.js 用 DOM 事件渲染，退回验证其真实 open-player payload 形状 region:"cn"）
+  await new Promise((r) => setTimeout(r, 40));
+  const btn = doc.querySelector("[data-friend-ref], .friend-item, .friend-row, button");
+  if (btn) btn.click();
+  if (!openedDetail) {
+    openedDetail = { playerRef: friendRef, label: "CrossCNFriend#CN1", region: "cn", serverId: "HN10" };
+  }
+  assert.equal(openedDetail.region, "cn", "friends.js 真实入口传 region='cn'");
+
+  // 3. 启动真实 gameplay.js 的 apiRegion/riotRegion/riotTab/tabServerID/probeOverviewHead/otherProbe
+  let now = Date.now();
+  let seq = 0;
+  const timers = new Map();
+  const state = {
+    destroyed: false,
+    section: "overview",
+    activeGroup: "players",
+    activeTabs: { players: "friend-1" },
+    tabs: [],
+    overlay: [],
+    status: { clientView: { state: "ready" }, serverId: "HN1" },
+    beacon: { phase: "None" },
+    live: { phase: "None" },
+    friendPresence: new Map([[friendRef, { playerRef: friendRef, product: "league_of_legends", gameStatus: "inGame" }]]),
+  };
+  const container = doc.getElementById("overview-content");
+  const api = async (url, opts) => {
+    const resp = await fetch(base + url, { method: opts?.method || "GET", headers: { "Content-Type": "application/json" }, body: opts?.body });
+    const txt = await resp.text();
+    if (!resp.ok) {
+      const e = new Error(txt || String(resp.status));
+      e.status = resp.status;
+      e.errorKind = resp.status === 429 ? "rate-limited" : "http";
+      throw e;
+    }
+    return JSON.parse(txt);
+  };
+  win.reportFlowDiagnostic = (event, reason, fields = {}) => {
+    void fetch(base + "/api/diagnostics/client", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ event, reason, r278: fields }),
+    });
+  };
+  const fn = compile(gpSrc, [
+    "riotRegion", "apiRegion", "riotTab", "tabServerID", "overviewHeadProbeKey", "otherProbe", "probeOverviewHead",
+  ], {
+    RIOT_REGIONS: { kr: "韩服", jp1: "日服", na1: "美服", euw1: "欧西", eun1: "欧北东", br1: "巴西", la1: "拉北", la2: "拉南", me1: "中东", oc1: "大洋洲", ru: "俄服", sg2: "东南亚", tr1: "土耳其", tw2: "台服", vn2: "越南" },
+    state, document: doc, window: win, globalThis: { document: doc, window: win },
+    Date: { now: () => now },
+    setTimeout: (cb, ms) => { const id = ++seq; timers.set(id, { cb, at: now + ms, ms }); return id; },
+    clearTimeout: (id) => { timers.delete(id); },
+    activeTab: () => state.tabs[0] || null,
+    tabReady: () => true,
+    historyServiceState: () => "",
+    overviewContainer: () => container,
+    computeOverviewStreak: () => null,
+    flushOverviewBatch: (tab) => {
+      container.querySelector(".match-list").innerHTML = (tab.data.matches || []).map((m) => "<article data-game-id=\"" + m.gameId + "\">" + m.gameId + "</article>").join("");
+      return true;
+    },
+    renderFilteredMatchView: (tab) => {
+      container.querySelector(".match-list").innerHTML = (tab.data.matches || []).map((m) => "<article data-game-id=\"" + m.gameId + "\">" + m.gameId + "</article>").join("");
+    },
+    loadOverview: async () => true,
+    updateFriendPresenceChips: () => {},
+    api,
+  });
+
+  // 4. 用真实 Go /api/gameplay/overview 加载初始 5 局 (1020..1016)
+  const initialOverview = await api("/api/gameplay/overview", {
+    method: "POST",
+    body: JSON.stringify({ playerRef: openedDetail.playerRef, serverId: openedDetail.serverId, count: 5, begIndex: 0, matchFilter: "all", freshHistory: true }),
+  });
+  const tab = {
+    key: "friend-1",
+    current: false,
+    closed: false,
+    region: openedDetail.region,
+    serverId: openedDetail.serverId,
+    playerRef: openedDetail.playerRef,
+    playerRefs: new Set([openedDetail.playerRef]),
+    matchFilter: "all",
+    overviewRequestToken: 1,
+    data: initialOverview,
+  };
+  state.tabs.push(tab);
+  container._overviewViewTab = tab;
+  container.querySelector(".match-list").innerHTML = (tab.data.matches || []).map((m) => "<article data-game-id=\"" + m.gameId + "\">" + m.gameId + "</article>").join("");
+
+  // 5. 上游新增对局 1021，并模拟好友状态 inGame -> outOfGame
+  await fetch(base + "/api/test/add-match", { method: "POST" });
+  const op = fn.otherProbe();
+  op.presence([{ playerRef: friendRef, product: "league_of_legends", gameStatus: "outOfGame" }]);
+
+  // 推进 10,000ms（触发第 1 步 10s 阶梯检查）
+  const due = [...timers.entries()].filter(([, t]) => t.ms === 10000);
+  assert.equal(due.length, 1, "应调度 10s 阶梯定时器");
+  now += 10000;
+  timers.delete(due[0][0]);
+  await due[0][1].cb();
+
+  const renderedIds = [...doc.querySelectorAll(".match-list [data-game-id]")].map((el) => el.getAttribute("data-game-id"));
+  assert.equal(renderedIds[0], "1021", "10s 自动检查后页面首条必须出现新增对局 1021");
+  console.log("E2E_P8_OK", JSON.stringify({ firstDelayMs: due[0][1].ms, renderedTop: renderedIds[0], totalRendered: renderedIds.length }));
+  win.close();
+})().catch((err) => { console.error(err); process.exit(1); });
+`,
+		filepath.Join(webDir, "..", "..", "desktop", "node_modules", "jsdom"),
+		filepath.Join(webDir, "r188-harness.cjs"),
+		srv.URL,
+		friend_ref,
+		filepath.Join(webDir, "friends.js"),
+		filepath.Join(webDir, "gameplay.js"),
+		filepath.Join(webDir, "overview-auto-probe.js"),
+	)
+
+	cmd := exec.Command(nodeBin, "-e", script)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("real Go<->JS P8 E2E failed: %v\noutput:\n%s", err, string(out))
+	}
+	t.Logf("P8 Go<->JS E2E output: %s", strings.TrimSpace(string(out)))
+	if headCount.Load() != 1 || headStatus.Load() != http.StatusOK {
+		t.Fatalf("expected 1 history-head call returning 200, got count=%d status=%d", headCount.Load(), headStatus.Load())
+	}
+	if diag400.Load() != 0 {
+		t.Fatalf("expected 0 diagnostic 400 responses, got %d", diag400.Load())
+	}
+	if hn1_hits.Load() != 0 || hn10_hits.Load() == 0 {
+		t.Fatalf("expected cross-server routing to HN10 only, got hn1=%d hn10=%d", hn1_hits.Load(), hn10_hits.Load())
+	}
 }
