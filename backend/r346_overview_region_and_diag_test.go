@@ -526,8 +526,8 @@ const { extract, compile } = require(%q);
   const win = dom.window;
   const doc = win.document;
 
-  // 1. 先加载真实 overview-auto-probe.js
-  new Function("window", probeSrc)(win);
+  // 1. 先在 JSDOM window 内加载真实 overview-auto-probe.js
+  win.eval(probeSrc);
 
   // 2. 用真实 friends.js 渲染跨区国服好友并真实触发点击，捕获 deep-legends:open-player 负载
   let openedDetail = null;
