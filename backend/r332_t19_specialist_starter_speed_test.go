@@ -110,6 +110,8 @@ func TestR332T19FirstRowStartersAndSkillOrderReadyWithoutWaitingOthersOrRanks(t 
 	}
 	t.Cleanup(func() {
 		stopBg()
+		// 测试结束前先关闭绝活哥后台状态与定时器，防止落盘协程与 TempDir 清理竞争。
+		p.closeSpecialistState()
 		p.specialistMu.Lock()
 		flight := p.specialistFlights[specialistRuneKey(64, "mid")]
 		p.specialistMu.Unlock()

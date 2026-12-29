@@ -100,6 +100,10 @@ func (p *riotProvider) candidateAttempt(ctx context.Context, m *riotRelayEntryMa
 	if cost := proRefreshCostFromContext(ctx); cost != nil {
 		cost.requests.Add(1)
 	}
+	// 多入口中转实际发出请求时同步计入绝活哥会话请求统计。
+	if counter := specialistQuotaCounterFromContext(ctx); counter != nil {
+		counter.requests.Add(1)
+	}
 	if err != nil {
 		p.observeRiotRate(scope, nil, 0)
 		r.err = err

@@ -18,6 +18,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -160,6 +161,33 @@ type riotQuotaSnapshot struct {
 	resetAt   time.Time
 }
 
+// riot_route_rate_observation 记录单条线路在指定主机上的最近一次响应头限流计数与本线路自发请求数，用于检测跨线路共用 Key。
+type riot_route_rate_observation struct {
+	last_count         int
+	last_limit         int
+	own_sent           int
+	own_sent_at_header int
+	observed_at        time.Time
+	window_reset       time.Time
+}
+
+// specialist_quota_view 汇总绝活哥当前实际会使用线路的额度快照与直连/中转双端剩余额度。
+type specialist_quota_view struct {
+	route            string
+	owner            *riotProvider
+	snap             riotQuotaSnapshot
+	effective_used   int
+	effective_rem    int
+	direct_remaining int
+	relay_remaining  int
+}
+
+const (
+	riot_shared_key_auto      = 0
+	riot_shared_key_different = 1
+	riot_shared_key_same      = 2
+)
+
 // riotAppQuotaSnapshot 返回指定 host 在长窗口（>=60s，通常 120s）下的已用/上限/剩余额度与恢复时刻。
 func (p *riotProvider) riotAppQuotaSnapshot(host string, now time.Time) riotQuotaSnapshot {
 	if p == nil {
@@ -236,59 +264,109 @@ func (p *riotProvider) riotAppQuotaSnapshotLocked(host string, now time.Time) ri
 
 // reserveSpecialistScanQuota 在并行发起对局详情前预占额度，确保不突破前台预留 10 次与后台 70 次停止边界。
 func (p *riotProvider) reserveSpecialistScanQuota(host string, now time.Time, want int, background bool) (int, riotQuotaSnapshot) {
+	granted, snap, _ := p.reserve_specialist_scan_quota_with_owner(host, now, want, background)
+	return granted, snap
+}
+
+// reserve_specialist_scan_quota_with_owner 按当前实际使用线路预占扫描额度，并返回预占落点的 provider 以便精确归还。
+func (p *riotProvider) reserve_specialist_scan_quota_with_owner(host string, now time.Time, want int, background bool) (int, riotQuotaSnapshot, *riotProvider) {
 	if p == nil || want <= 0 {
-		return 0, riotQuotaSnapshot{limit: 100, remaining: 100}
+		return 0, riotQuotaSnapshot{limit: 100, remaining: 100}, nil
 	}
-	p.limitMu.Lock()
-	defer p.limitMu.Unlock()
-	snap := p.riotAppQuotaSnapshotLocked(host, now)
-	effectiveUsed := snap.used + p.specialistReserved
-	effectiveRemaining := max(0, snap.remaining-p.specialistReserved)
+	view := p.specialist_route_quota(host, now, background)
+	owner := view.owner
+	if owner == nil {
+		owner = p
+	}
+	root := p.root_riot_provider()
+	shared := root.is_relay_sharing_quota()
+	peer_reserved := 0
+	if shared {
+		if owner.is_relay_instance {
+			peer_reserved = int(root.specialist_reserved_atomic.Load())
+		} else if root.relayProvider != nil {
+			peer_reserved = int(root.relayProvider.specialist_reserved_atomic.Load())
+		}
+	}
+	can_overflow_other := p.has_healthy_alternate_quota_route(view.route, host, now, background)
+
+	owner.limitMu.Lock()
+	defer owner.limitMu.Unlock()
+	snap := owner.riotAppQuotaSnapshotLocked(host, now)
+	if owner.is_relay_instance && (riotRelays.unavailable() || riotRelays.requestErrorFor(host, "", root.region()) != nil) {
+		snap.remaining = 0
+	}
+	total_reserved := owner.specialistReserved + peer_reserved
+	effective_used := snap.used + total_reserved
+	effective_remaining := max(0, snap.remaining-total_reserved)
 	var granted int
 	if background {
-		avail := max(0, specialistBgPrefetchStopAt-effectiveUsed)
+		avail := max(0, specialistBgPrefetchStopAt-effective_used)
 		if avail > 0 {
 			// 后台无独立时间线预留额度，按可用额度的一半（至少 1）控制单批详情数，保证命中后有额度立刻取时间线。
-			detailAvail := 1
+			detail_avail := 1
 			if avail > 1 {
-				detailAvail = avail / 2
+				detail_avail = avail / 2
 			}
-			granted = min(want, detailAvail)
+			granted = min(want, detail_avail)
 		}
-	} else if snap.limit > specialistVisibleSkillReserve && (!riotRelayRecentlyHealthy() || !riotRelayMedianFastEnough()) {
-		avail := max(0, effectiveRemaining-specialistVisibleSkillReserve)
+	} else if snap.limit > specialistVisibleSkillReserve && !can_overflow_other {
+		avail := max(0, effective_remaining-specialistVisibleSkillReserve)
 		granted = min(want, avail)
 	} else {
 		granted = want
 	}
 	if granted > 0 {
-		p.specialistReserved += granted
+		owner.specialistReserved += granted
+		owner.specialist_reserved_atomic.Store(int64(owner.specialistReserved))
 	}
-	return granted, snap
+	return granted, snap, owner
 }
 
 // reserveSpecialistTimelineQuota 为时间线请求预占 1 次额度（前台允许使用预留的 10 次，后台遵守 70 次上限）。
 func (p *riotProvider) reserveSpecialistTimelineQuota(host string, now time.Time, background bool) (bool, riotQuotaSnapshot) {
-	if p == nil {
-		return false, riotQuotaSnapshot{}
-	}
-	p.limitMu.Lock()
-	defer p.limitMu.Unlock()
-	snap := p.riotAppQuotaSnapshotLocked(host, now)
-	if background && snap.used+p.specialistReserved >= specialistBgPrefetchStopAt {
-		return false, snap
-	}
-	p.specialistReserved++
-	return true, snap
+	ok, snap, _ := p.reserve_specialist_timeline_quota_with_owner(host, now, background)
+	return ok, snap
 }
 
-// releaseSpecialistQuota 释放已完成的绝活哥并行预占额度。
+// reserve_specialist_timeline_quota_with_owner 按当前实际使用线路为时间线预占 1 次额度并返回归属 provider。
+func (p *riotProvider) reserve_specialist_timeline_quota_with_owner(host string, now time.Time, background bool) (bool, riotQuotaSnapshot, *riotProvider) {
+	if p == nil {
+		return false, riotQuotaSnapshot{}, nil
+	}
+	view := p.specialist_route_quota(host, now, background)
+	owner := view.owner
+	if owner == nil {
+		owner = p
+	}
+	root := p.root_riot_provider()
+	peer_reserved := 0
+	if root.is_relay_sharing_quota() {
+		if owner.is_relay_instance {
+			peer_reserved = int(root.specialist_reserved_atomic.Load())
+		} else if root.relayProvider != nil {
+			peer_reserved = int(root.relayProvider.specialist_reserved_atomic.Load())
+		}
+	}
+	owner.limitMu.Lock()
+	defer owner.limitMu.Unlock()
+	snap := owner.riotAppQuotaSnapshotLocked(host, now)
+	if background && snap.used+owner.specialistReserved+peer_reserved >= specialistBgPrefetchStopAt {
+		return false, snap, nil
+	}
+	owner.specialistReserved++
+	owner.specialist_reserved_atomic.Store(int64(owner.specialistReserved))
+	return true, snap, owner
+}
+
+// releaseSpecialistQuota 释放已完成的绝活哥并行预占额度（必须由预占时返回的同一 provider 调用）。
 func (p *riotProvider) releaseSpecialistQuota(count int) {
 	if p == nil || count <= 0 {
 		return
 	}
 	p.limitMu.Lock()
 	p.specialistReserved = max(0, p.specialistReserved-count)
+	p.specialist_reserved_atomic.Store(int64(p.specialistReserved))
 	p.limitMu.Unlock()
 }
 
@@ -315,28 +393,37 @@ type riotMatchFlight struct {
 }
 
 type riotProvider struct {
-	puuidState       *riotPUUIDState
-	foreground       *riotForegroundState
-	relayProvider    *riotProvider
-	platform         string
-	platformMu       sync.Mutex
-	platforms        map[string]*riotProvider
-	matchDisk        *championDataCache
-	identityDisk     *championDataCache
-	matchConcurrency int
-	limitNow         func() time.Time
-	limitSleep       func(context.Context, time.Duration) error
-	champions        *championProvider
+	root_provider     *riotProvider
+	is_relay_instance bool
+	puuidState        *riotPUUIDState
+	foreground        *riotForegroundState
+	relayProvider     *riotProvider
+	platform          string
+	platformMu        sync.Mutex
+	platforms         map[string]*riotProvider
+	matchDisk         *championDataCache
+	identityDisk      *championDataCache
+	matchConcurrency  int
+	limitNow          func() time.Time
+	limitSleep        func(context.Context, time.Duration) error
+	champions         *championProvider
 
-	pageReserved         int
-	specialistReserved   int
-	limitMu              sync.Mutex
-	limitQueue           []*riotLimitWaiter
-	shortWindow          []time.Time
-	longWindow           []time.Time
-	rateHosts            map[string]*riotHostRate
-	rateFlights          map[riotRateScope]int
-	quotaOverflowWindows map[string]time.Time // diagnostic dedup, never a sticky route
+	pageReserved               int
+	specialistReserved         int
+	specialist_reserved_atomic atomic.Int64
+	shared_quota_mu            sync.Mutex
+	shared_relay_key_mode      int
+	detected_shared_relay_key  atomic.Bool
+	disproved_shared_relay_key atomic.Bool
+	route_rate_obs             map[string]riot_route_rate_observation
+	last_route_by_host         map[string]string
+	limitMu                    sync.Mutex
+	limitQueue                 []*riotLimitWaiter
+	shortWindow                []time.Time
+	longWindow                 []time.Time
+	rateHosts                  map[string]*riotHostRate
+	rateFlights                map[riotRateScope]int
+	quotaOverflowWindows       map[string]time.Time // diagnostic dedup, never a sticky route
 
 	cacheMu          sync.Mutex
 	matchCache       map[string]*riotMatch
@@ -485,7 +572,11 @@ func (p *riotProvider) wait(ctx context.Context) (resultErr error) {
 	}
 	// Inspect before the FIFO as well as at its head: foreground overflow
 	// must not join a long local-quota wait owned by another request.
-	if p.tryRiotQuotaOverflow(ctx) {
+	if p.is_relay_instance {
+		if p.try_relay_to_direct_quota_overflow(ctx) {
+			return err_riot_relay_to_direct_overflow
+		}
+	} else if p.tryRiotQuotaOverflow(ctx) {
 		return errRiotQuotaOverflow
 	}
 	if limit, ok := ctx.Value(riotSingleWaitKey{}).(time.Duration); ok {
@@ -495,6 +586,14 @@ func (p *riotProvider) wait(ctx context.Context) (resultErr error) {
 	release, err := p.enterRiotLimitQueue(ctx)
 	queueDone()
 	if err != nil {
+		if p.is_relay_instance {
+			if scope, ok := ctx.Value(riotRateScopeKey{}).(riotRateScope); ok {
+				p.maybe_trigger_background_direct_probe(scope.host)
+			}
+			if p.try_relay_to_direct_quota_overflow(ctx) {
+				return err_riot_relay_to_direct_overflow
+			}
+		}
 		return err
 	}
 	defer release()
@@ -508,7 +607,11 @@ func (p *riotProvider) wait(ctx context.Context) (resultErr error) {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if p.tryRiotQuotaOverflow(ctx) {
+		if p.is_relay_instance {
+			if p.try_relay_to_direct_quota_overflow(ctx) {
+				return err_riot_relay_to_direct_overflow
+			}
+		} else if p.tryRiotQuotaOverflow(ctx) {
 			return errRiotQuotaOverflow
 		}
 		p.limitMu.Lock()
@@ -523,6 +626,12 @@ func (p *riotProvider) wait(ctx context.Context) (resultErr error) {
 		sleep, scoped := p.scopedRiotDelay(ctx, now, true, false)
 		if scoped && sleep == 0 {
 			p.limitMu.Unlock()
+			if p.is_relay_instance {
+				if scope, ok := ctx.Value(riotRateScopeKey{}).(riotRateScope); ok {
+					p.maybe_trigger_background_direct_probe(scope.host)
+				}
+			}
+			p.sync_shared_quota_peer_if_needed(ctx, now)
 			return nil
 		}
 		if !scoped {
@@ -532,6 +641,12 @@ func (p *riotProvider) wait(ctx context.Context) (resultErr error) {
 				p.shortWindow = append(p.shortWindow, now)
 				p.longWindow = append(p.longWindow, now)
 				p.limitMu.Unlock()
+				if p.is_relay_instance {
+					if scope, ok := ctx.Value(riotRateScopeKey{}).(riotRateScope); ok {
+						p.maybe_trigger_background_direct_probe(scope.host)
+					}
+				}
+				p.sync_shared_quota_peer_if_needed(ctx, now)
 				return nil
 			}
 
@@ -545,6 +660,14 @@ func (p *riotProvider) wait(ctx context.Context) (resultErr error) {
 			}
 		}
 		p.limitMu.Unlock()
+		if p.is_relay_instance {
+			if scope, ok := ctx.Value(riotRateScopeKey{}).(riotRateScope); ok {
+				p.maybe_trigger_background_direct_probe(scope.host)
+			}
+			if p.try_relay_to_direct_quota_overflow(ctx) {
+				return err_riot_relay_to_direct_overflow
+			}
+		}
 		if sleep < 50*time.Millisecond {
 			sleep = 50 * time.Millisecond
 		}
@@ -684,6 +807,14 @@ func (p *riotProvider) getLimitedRoute(ctx context.Context, host, requestPath st
 				return err
 			}
 			if err := riotRelays.requestErrorFor(host, requestPath, p.region()); err != nil {
+				p.maybe_trigger_background_direct_probe(host)
+				account_boundary, _ := ctx.Value(riotAccountRouteBoundaryKey{}).(bool)
+				if !account_boundary && p.can_overflow_relay_to_direct(ctx, host, p.riotRateNow()) {
+					return p.direct_fallback_from_relay(ctx, host, requestPath, query, out, responseMax)
+				}
+				if account_boundary && p.can_overflow_relay_to_direct(ctx, host, p.riotRateNow()) {
+					return err_riot_relay_to_direct_overflow
+				}
 				return err
 			}
 		}
@@ -710,6 +841,9 @@ func (p *riotProvider) getLimitedRoute(ctx context.Context, host, requestPath st
 			if errors.Is(err, errRiotQuotaOverflow) && !accountBoundary {
 				return p.relayFallback(ctx, host, requestPath, query, out, responseMax)
 			}
+			if errors.Is(err, err_riot_relay_to_direct_overflow) && !accountBoundary {
+				return p.direct_fallback_from_relay(ctx, host, requestPath, query, out, responseMax)
+			}
 			return err
 		}
 		queuedDuration := time.Since(queuedAt)
@@ -717,6 +851,14 @@ func (p *riotProvider) getLimitedRoute(ctx context.Context, host, requestPath st
 		// while this request was waiting for admission. Recheck before I/O.
 		if source == "relay" {
 			if err := riotRelays.requestErrorFor(host, requestPath, p.region()); err != nil {
+				p.maybe_trigger_background_direct_probe(host)
+				account_boundary, _ := ctx.Value(riotAccountRouteBoundaryKey{}).(bool)
+				if !account_boundary && p.can_overflow_relay_to_direct(ctx, host, p.riotRateNow()) {
+					return p.direct_fallback_from_relay(ctx, host, requestPath, query, out, responseMax)
+				}
+				if account_boundary && p.can_overflow_relay_to_direct(ctx, host, p.riotRateNow()) {
+					return err_riot_relay_to_direct_overflow
+				}
 				return err
 			}
 		}
@@ -895,6 +1037,14 @@ func (p *riotProvider) getLimitedRoute(ctx context.Context, host, requestPath st
 				cooldown, seconds = riotRelayCooldown(response.Header)
 				retryAfter = time.Duration(seconds) * time.Second
 				riotRelays.observeCooldown(host, requestPath, cooldown, seconds, p.region())
+				p.maybe_trigger_background_direct_probe(host)
+				account_boundary, _ := ctx.Value(riotAccountRouteBoundaryKey{}).(bool)
+				if (cooldown == "application" || cooldown == "ip") && p.can_overflow_relay_to_direct(ctx, host, p.riotRateNow()) {
+					if account_boundary {
+						return err_riot_relay_to_direct_overflow
+					}
+					return p.direct_fallback_from_relay(ctx, host, requestPath, query, out, responseMax)
+				}
 			}
 			rioTracker := riotOverviewCostTrackerFromContext(ctx)
 			rioTracker.recordRateLimit()
@@ -1134,28 +1284,51 @@ type riotMatch struct {
 
 func (p *riotProvider) accountByRiotID(ctx context.Context, gameName, tagLine string) (riotAccount, error) {
 	ctx = riotPinnedIdentityContext(ctx)
+	_, initial_source := riotRequestCredential(ctx)
+	initial_route, _ := ctx.Value(riotRouteKey{}).(string)
+	var start_epoch uint64
+	var started_at time.Time
+	if initial_source == "embedded" && initial_route == "direct" {
+		start_epoch, started_at = riotUserKeys.begin_direct_attempt()
+	}
 	account, err := p.accountByRiotIDPinned(ctx, gameName, tagLine)
 	if errors.Is(err, errRiotQuotaOverflow) {
 		// Retry outside both account and public-identity cache flights. The
 		// relay key, persisted identity, and returned scope then agree.
+		ctx = context.WithValue(ctx, riot_route_switched_key{}, true)
 		ctx = context.WithValue(ctx, riotRouteKey{}, "relay")
 		account, err = p.accountByRiotIDPinned(ctx, gameName, tagLine)
+	} else if errors.Is(err, err_riot_relay_to_direct_overflow) {
+		if direct_key, direct_source, ok := riotUserKeys.direct_credential_if_healthy(p.riotRateNow()); ok {
+			ctx = context.WithValue(ctx, riot_route_switched_key{}, true)
+			ctx = context.WithValue(ctx, riotRouteKey{}, "direct")
+			ctx = context.WithValue(ctx, riotPinnedCredentialKey{}, riotPinnedCredential{key: direct_key, source: direct_source})
+			account, err = p.accountByRiotIDPinned(ctx, gameName, tagLine)
+		}
 	}
 	// Relay forwards this same regional Account-V1 endpoint. A direct
 	// not-found result is authoritative and is already negative-cached.
 	_, source := riotRequestCredential(ctx)
+	cur_route, _ := ctx.Value(riotRouteKey{}).(string)
+	if initial_source == "embedded" && initial_route == "direct" && cur_route == "direct" && (err == nil || errors.Is(err, errRiotNotFound)) {
+		riotUserKeys.note_direct_network_success()
+	}
 	if err != nil && !errors.Is(err, errRiotNotFound) && source == "embedded" && ctx.Err() == nil {
 		var status *riotStatusError
 		fallback := !errors.As(err, &status)
+		if fallback && cur_route == "direct" && strings.Contains(err.Error(), "无法连接 Riot") {
+			riotUserKeys.note_direct_network_failure(start_epoch, started_at)
+		}
 		if status != nil {
 			riotUserKeys.mu.Lock()
 			rejected := riotUserKeys.embeddedRejected
+			now_auth := riotUserKeys.authNowLocked()
 			riotUserKeys.mu.Unlock()
 			if status.status == 429 {
-				if riotRelayRecentlyHealthy() && riotRelayMedianFastEnough() {
+				if !p.is_relay_sharing_quota() && riotRelayRecentlyHealthy() && riotRelayMedianFastEnough() {
 					fallback = true
 					riotUserKeys.mu.Lock()
-					setEmbeddedRouteCooldownLocked(riotUserKeys, time.Now().Add(time.Duration(status.retryAfter)*time.Second), riotRouteReasonRateLimit)
+					setEmbeddedRouteCooldownLocked(riotUserKeys, now_auth.Add(time.Duration(status.retryAfter)*time.Second), riotRouteReasonRateLimit)
 					riotUserKeys.mu.Unlock()
 				} else {
 					fallback = false
@@ -1168,9 +1341,13 @@ func (p *riotProvider) accountByRiotID(ctx context.Context, gameName, tagLine st
 			}
 		}
 		if fallback {
+			ctx = context.WithValue(ctx, riot_route_switched_key{}, true)
 			ctx = context.WithValue(ctx, riotRouteKey{}, "relay")
 			account, err = p.accountByRiotIDPinned(ctx, gameName, tagLine)
 		}
+	}
+	if err == nil && account.PUUID != "" {
+		p.ensure_account_persisted_on_disk(ctx, gameName, tagLine, account)
 	}
 	account.scope = riotCredentialScope(ctx)
 	return account, err
@@ -1198,6 +1375,9 @@ func (p *riotProvider) loadRiotAccountFlight(ctx context.Context, gameName, tagL
 	pruneTTLCache(p.accountCache, now, 512, func(v riotAccountCacheEntry) time.Time { return v.expiresAt })
 	if cached, ok := p.accountCache[key]; ok && now.Before(cached.expiresAt) {
 		p.accountMu.Unlock()
+		if cached.err == nil && cached.account.PUUID != "" {
+			p.ensure_account_persisted_on_disk(ctx, gameName, tagLine, cached.account)
+		}
 		return cached.account, cached.err
 	}
 	if flight := p.accountFlights[key]; flight != nil {
@@ -1255,14 +1435,25 @@ func (p *riotProvider) loadRiotAccountFlight(ctx context.Context, gameName, tagL
 func (p *riotProvider) fetchAccountByRiotID(ctx context.Context, gameName, tagLine string) (riotAccount, error) {
 	var account riotAccount
 	identity := "account:" + strings.ToLower(gameName+"#"+tagLine)
+	id_disk := p.ensure_identity_disk()
 	diskHit := false
-	if p.identityDisk != nil {
-		if entry, err := p.identityDisk.readDisk(p.identityContextKey(ctx, identity)); err == nil && time.Now().Before(entry.ExpiresAt) {
+	if id_disk != nil {
+		disk_key := p.identityContextKey(ctx, identity)
+		id_disk.mu.Lock()
+		mem_entry, mem_ok := id_disk.entries[disk_key]
+		id_disk.mu.Unlock()
+		if mem_ok && id_disk.cacheNow().Before(mem_entry.ExpiresAt) {
 			diskHit = true
+		} else if entry, err := id_disk.readDisk(disk_key); err == nil && id_disk.cacheNow().Before(entry.ExpiresAt) {
+			diskHit = true
+		} else if shared_acc, ok := p.lookup_shared_key_account_disk(ctx, identity); ok {
+			// 已确认直连与中转共用同一个 Riot Key 时，加密 PUUID 完全一致，直接复用并写入当前作用域避免重复请求。
+			p.ensure_account_persisted_on_disk(ctx, gameName, tagLine, shared_acc)
+			return shared_acc, nil
 		}
 	}
 	path := "/riot/account/v1/accounts/by-riot-id/" + url.PathEscape(gameName) + "/" + url.PathEscape(tagLine)
-	err := p.cachedPublicIdentity(ctx, "account:"+strings.ToLower(gameName+"#"+tagLine), riotAccountTTLFromContext(ctx), &account, func(ctx context.Context) error {
+	err := p.cachedPublicIdentity(ctx, identity, riotAccountTTLFromContext(ctx), &account, func(ctx context.Context) error {
 		if err := p.get(ctx, p.accountHost(), path, nil, &account); err != nil {
 			return err
 		}
@@ -1271,10 +1462,124 @@ func (p *riotProvider) fetchAccountByRiotID(ctx context.Context, gameName, tagLi
 		}
 		return nil
 	})
+	if err == nil && account.PUUID != "" {
+		p.ensure_account_persisted_on_disk(ctx, gameName, tagLine, account)
+	}
 	if err == nil && diskHit && ctx.Value(riotPassiveAccountLookupKey{}) == nil {
 		p.refreshPersistedAccount(ctx, identity, path)
 	}
 	return account, err
+}
+
+// ensure_identity_disk 确保在测试或延迟挂载 champion cache 时也能按需取得现有身份磁盘缓存。
+func (p *riotProvider) ensure_identity_disk() *championDataCache {
+	if p == nil {
+		return nil
+	}
+	root := p.root_riot_provider()
+	if root.identityDisk != nil {
+		if p.identityDisk == nil {
+			p.identityDisk = root.identityDisk
+		}
+		return root.identityDisk
+	}
+	return p.identityDisk
+}
+
+// ensure_account_persisted_on_disk 确保查到的账号 PUUID 若尚未写入身份磁盘缓存则落盘保存，后续直接复用不重查。
+func (p *riotProvider) ensure_account_persisted_on_disk(ctx context.Context, game_name, tag_line string, account riotAccount) {
+	id_disk := p.ensure_identity_disk()
+	if id_disk == nil || strings.TrimSpace(account.PUUID) == "" || strings.TrimSpace(game_name) == "" || strings.TrimSpace(tag_line) == "" {
+		return
+	}
+	pinned_ctx := riotPinnedIdentityContext(ctx)
+	identity := "account:" + strings.ToLower(strings.TrimSpace(game_name)+"#"+strings.TrimSpace(tag_line))
+	disk_key := p.identityContextKey(pinned_ctx, identity)
+	now := id_disk.cacheNow()
+
+	id_disk.mu.Lock()
+	if existing, ok := id_disk.entries[disk_key]; ok && now.Before(existing.ExpiresAt) {
+		id_disk.mu.Unlock()
+		return
+	}
+	id_disk.mu.Unlock()
+
+	if disk_entry, err := id_disk.readDisk(disk_key); err == nil && now.Before(disk_entry.ExpiresAt) {
+		id_disk.mu.Lock()
+		id_disk.storeMemoryLocked(disk_key, disk_entry)
+		id_disk.mu.Unlock()
+		return
+	}
+
+	to_save := riotAccount{
+		PUUID:    account.PUUID,
+		GameName: firstNonEmpty(strings.TrimSpace(account.GameName), strings.TrimSpace(game_name)),
+		TagLine:  firstNonEmpty(strings.TrimSpace(account.TagLine), strings.TrimSpace(tag_line)),
+	}
+	raw, err := json.Marshal(to_save)
+	if err != nil {
+		return
+	}
+	ttl := riotAccountTTLFromContext(ctx)
+	sum := sha256.Sum256(raw)
+	env := championCacheEnvelope{
+		Schema:     championCacheSchema,
+		Key:        disk_key,
+		FetchedAt:  now,
+		ExpiresAt:  now.Add(ttl),
+		StaleUntil: now.Add(ttl),
+		Hash:       hex.EncodeToString(sum[:]),
+		Data:       raw,
+	}
+	id_disk.mu.Lock()
+	id_disk.storeMemoryLocked(disk_key, env)
+	id_disk.mu.Unlock()
+	id_disk.enqueueDiskWrite(env)
+}
+
+// lookup_shared_key_account_disk 在已确认直连与中转共用同一把 Key 时，跨配对作用域查找已落盘的相同 PUUID。
+func (p *riotProvider) lookup_shared_key_account_disk(ctx context.Context, identity string) (riotAccount, bool) {
+	if p == nil || !p.is_relay_sharing_quota() {
+		return riotAccount{}, false
+	}
+	id_disk := p.ensure_identity_disk()
+	if id_disk == nil {
+		return riotAccount{}, false
+	}
+	var alt_ctx context.Context
+	cur_scope := riotCredentialScope(ctx)
+	if cur_scope == "relay" {
+		emb := riotEmbeddedKey()
+		if emb == "" {
+			return riotAccount{}, false
+		}
+		alt_ctx = context.WithValue(ctx, riotRouteKey{}, "direct")
+		alt_ctx = context.WithValue(alt_ctx, riotPinnedCredentialKey{}, riotPinnedCredential{key: emb, source: "embedded"})
+	} else {
+		alt_ctx = context.WithValue(ctx, riotRouteKey{}, "relay")
+	}
+	alt_key := p.identityContextKey(alt_ctx, identity)
+	now := id_disk.cacheNow()
+
+	var raw []byte
+	id_disk.mu.Lock()
+	if mem, ok := id_disk.entries[alt_key]; ok && now.Before(mem.ExpiresAt) {
+		raw = append([]byte(nil), mem.Data...)
+	}
+	id_disk.mu.Unlock()
+	if len(raw) == 0 {
+		if disk_entry, err := id_disk.readDisk(alt_key); err == nil && now.Before(disk_entry.ExpiresAt) {
+			raw = disk_entry.Data
+		}
+	}
+	if len(raw) == 0 {
+		return riotAccount{}, false
+	}
+	var acc riotAccount
+	if json.Unmarshal(raw, &acc) != nil || strings.TrimSpace(acc.PUUID) == "" {
+		return riotAccount{}, false
+	}
+	return acc, true
 }
 
 // Only reviewed pro seeds call this stable-identity lookup.

@@ -78,6 +78,7 @@ func (p *riotProvider) forPlatform(region string) *riotProvider {
 		return scoped
 	}
 	scoped := newRiotProviderWithCaches(p.champions, p.matchDisk, p.identityDisk)
+	scoped.root_provider = p.root_riot_provider()
 	scoped.foreground = p.foreground
 	scoped.puuidState = p.puuidState
 	scoped.platform, scoped.matchDisk, scoped.identityDisk = region, p.matchDisk, p.identityDisk

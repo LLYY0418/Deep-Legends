@@ -458,6 +458,10 @@ func (p *riotProvider) writeSpecialistRowsDisk(championID int64, position, playe
 
 	store.mu.Lock()
 	defer store.mu.Unlock()
+	// 在磁盘互斥锁内二次确认未关闭，彻底阻断清理阶段后的尾随写入。
+	if p.specialistClosed.Load() {
+		return
+	}
 	if err := os.MkdirAll(store.dir, 0o700); err != nil {
 		return
 	}

@@ -250,12 +250,8 @@ func (a *app) recoverExternalNetwork() {
 		}
 		manager.mu.Unlock()
 	}
-	riotUserKeys.mu.Lock()
-	if riotUserKeys.networkFailures > 0 {
-		riotUserKeys.networkFailures = 0
-		riotUserKeys.routeUntil = time.Time{}
-	}
-	riotUserKeys.mu.Unlock()
+	// 外部网络恢复通知到达时同步清零直连网络失败计数与递增停用档位。
+	riotUserKeys.note_direct_network_success()
 	clearRiotAccountNetworkFailures(a.riot, map[*riotProvider]bool{})
 	if p := a.champions; p != nil {
 		c := p.aramkitClient()

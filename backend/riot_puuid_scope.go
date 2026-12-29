@@ -141,7 +141,14 @@ func (p *riotProvider) getScopedPUUID(ctx context.Context, host, path string, qu
 		suffix = tail[slash:]
 	}
 	request := func(value string) error {
-		return p.getLimitedRoute(ctx, host, prefix+url.PathEscape(value)+suffix, query, out, max)
+		target_prov := p
+		cur_route, _ := ctx.Value(riotRouteKey{}).(string)
+		if cur_route == "relay" && !p.is_relay_instance {
+			target_prov = p.ensure_relay_provider()
+		} else if cur_route == "direct" && p.is_relay_instance {
+			target_prov = p.root_riot_provider()
+		}
+		return target_prov.getLimitedRoute(ctx, host, prefix+url.PathEscape(value)+suffix, query, out, max)
 	}
 	err := request(token)
 	var status *riotStatusError

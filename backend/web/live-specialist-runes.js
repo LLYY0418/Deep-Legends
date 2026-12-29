@@ -33,8 +33,8 @@
 
       const isManualRetry = options?.retry === true;
       const is_warm_only = options?.warmOnly === true;
-      // 额度恢复后已有行的后台静默续扫标记：在途期间不触发前台 loading 骨架。
-      const is_silent_background = options?.silentBackground === true;
+      // 额度恢复后或低额度单条升级为锁定后，已有行的后台静默补齐标记：在途期间不触发前台 loading 骨架。
+      let is_silent_background = options?.silentBackground === true;
       const playersStore = (state.specialistPlayers ||= new Map());
       const pendingStore = (state.specialistPending ||= new Map());
       const flightPlayers = (state.specialistRuneFlightPlayers ||= new Map());
@@ -183,6 +183,12 @@
       const cached = state.specialistRunes.get(target.key);
       const cachedPlayers = playersStore.get(target.key);
       const previewPosition = cached?.[0]?.key?.startsWith("specialist-preview-") ? cached[0].position : "";
+      if (!is_silent_background && upgraded_locked) {
+        const existing_for_upgrade = cached || (rec_resolved_key ? state.specialistRunes.get(rec_resolved_key) : null);
+        if (Array.isArray(existing_for_upgrade) && existing_for_upgrade.some((r) => r && !String(r.key || "").startsWith("specialist-preview-") && (r.playerIndex == null || Number(r.playerIndex) === requestedPlayerIndex))) {
+          is_silent_background = true;
+        }
+      }
 
       const now = Date.now();
       // R338 P1：350ms 轻量名单预热（仅拉取 OP.GG 专家榜名单，0 Riot 额度，不写失败冷却也不占正式扫描槽）。

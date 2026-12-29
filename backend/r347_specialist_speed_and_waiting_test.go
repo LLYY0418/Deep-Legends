@@ -497,6 +497,16 @@ func TestR347P4LowQuotaDefersOpponentRankAndUnlockedNoPrefetch(t *testing.T) {
 			return rankScoreEntry{known: true, tier: "GRANDMASTER", division: "I"}
 		}
 		seedRiotAppWindow(p, 100, initialUsed, 120*time.Second, time.Now().Add(90*time.Second))
+		// 对手段位走 kr 平台主机桶（platformHost），与 asia 集群桶同步预置对应使用量。
+		p.limitMu.Lock()
+		p.rateHosts[p.platformHost()] = &riotHostRate{
+			app: riotRateBucket{
+				windows: map[time.Duration]*riotRateWindow{
+					120 * time.Second: {limit: 100, used: initialUsed, reset: time.Now().Add(90 * time.Second)},
+				},
+			},
+		}
+		p.limitMu.Unlock()
 
 		rec := httptest.NewRecorder()
 		a.handleGameplaySpecialistRunes(rec, httptest.NewRequest(http.MethodGet,

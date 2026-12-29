@@ -38,12 +38,18 @@ type riotKeyStore struct {
 	now              func() time.Time
 	embeddedRejected bool
 	networkFailures  int
-	routeUntil       time.Time
-	quotaWindowAt    time.Time
-	probing          bool
-	unverified       bool
-	migrationResult  string
-	verified         func()
+	// 并发网络失败去重与递增停用状态（首次 30s、再次 60s、上限 5min，成功一次清零）。
+	failure_epoch           uint64
+	last_network_failure_at time.Time
+	network_disable_count   int
+	last_probe_at           time.Time
+	probe_done              chan struct{}
+	routeUntil              time.Time
+	quotaWindowAt           time.Time
+	probing                 bool
+	unverified              bool
+	migrationResult         string
+	verified                func()
 }
 
 var riotUserKeys = &riotKeyStore{}
@@ -97,6 +103,123 @@ func (s *riotKeyStore) authNowLocked() time.Time {
 		return s.now()
 	}
 	return time.Now()
+}
+
+// direct_network_cooldown_duration 计算直连网络连续停用的递增时长：首次 30 秒，再次 60 秒，之后最长 5 分钟。
+func direct_network_cooldown_duration(disable_count int) time.Duration {
+	switch {
+	case disable_count <= 1:
+		return 30 * time.Second
+	case disable_count == 2:
+		return 60 * time.Second
+	default:
+		return 5 * time.Minute
+	}
+}
+
+// begin_direct_attempt 记录直连请求发起时的失败纪元与开始时刻，用于同一时段并发失败去重。
+func (s *riotKeyStore) begin_direct_attempt() (uint64, time.Time) {
+	if s == nil {
+		return 0, time.Now()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.failure_epoch, s.authNowLocked()
+}
+
+// note_direct_network_success 在直连成功一次后立即清零网络失败计数、递增档位与网络冷却。
+func (s *riotKeyStore) note_direct_network_success() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.networkFailures = 0
+	s.network_disable_count = 0
+	s.last_network_failure_at = time.Time{}
+	cooling, reason, _ := embeddedRouteCooldownLocked(s, s.authNowLocked())
+	if cooling && reason == riotRouteReasonNetwork {
+		setEmbeddedRouteCooldownLocked(s, time.Time{}, "")
+	}
+}
+
+// note_direct_network_failure 按「次」记录独立网络失败：开始时间早于上次失败记录时刻或同轮并发请求不再累加；满 3 次独立失败停用直连。
+func (s *riotKeyStore) note_direct_network_failure(start_epoch uint64, started_at time.Time) bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.authNowLocked()
+	if start_epoch != s.failure_epoch || (!s.last_network_failure_at.IsZero() && started_at.Before(s.last_network_failure_at)) {
+		return false
+	}
+	s.failure_epoch++
+	s.last_network_failure_at = now
+	s.networkFailures++
+	if s.networkFailures >= 3 {
+		s.network_disable_count++
+		setEmbeddedRouteCooldownLocked(s, now.Add(direct_network_cooldown_duration(s.network_disable_count)), riotRouteReasonNetwork)
+		return true
+	}
+	return false
+}
+
+// direct_credential_if_healthy 返回当前未处于 401/403/429/网络停用且可直接请求的直连凭据与来源。
+func (s *riotKeyStore) direct_credential_if_healthy(now time.Time) (string, string, bool) {
+	if s == nil {
+		return "", "", false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if now.IsZero() {
+		now = s.authNowLocked()
+	}
+	if value := strings.TrimSpace(os.Getenv("RIOT_API_KEY")); value != "" {
+		if value == s.invalidKey {
+			return "", "", false
+		}
+		return value, "env", true
+	}
+	if s.key != "" {
+		if s.rejected || s.key == s.invalidKey {
+			return "", "", false
+		}
+		return s.key, "user", true
+	}
+	if value := riotEmbeddedKey(); value != "" {
+		if s.embeddedRejected && now.Before(s.authUntil) {
+			return "", "", false
+		}
+		cooling, _, _ := embeddedRouteCooldownLocked(s, now)
+		if cooling || s.networkFailures >= 3 || s.probing {
+			return "", "", false
+		}
+		return value, "embedded", true
+	}
+	return "", "", false
+}
+
+// has_configured_direct_credential 判断当前是否配置了直连 Key（无论是否暂时处于网络停用或额度冷却）。
+func (s *riotKeyStore) has_configured_direct_credential(now time.Time) bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if now.IsZero() {
+		now = s.authNowLocked()
+	}
+	if strings.TrimSpace(os.Getenv("RIOT_API_KEY")) != "" {
+		return true
+	}
+	if s.key != "" && !s.rejected {
+		return true
+	}
+	if riotEmbeddedKey() != "" && (!s.embeddedRejected || !now.Before(s.authUntil)) {
+		return true
+	}
+	return false
 }
 
 func (s *riotKeyStore) effective() (string, string) {

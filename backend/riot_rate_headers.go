@@ -101,11 +101,113 @@ func (p *riotProvider) scopedRiotDelay(ctx context.Context, now time.Time, consu
 
 func (p *riotProvider) beginRiotRateRequest(scope riotRateScope) {
 	p.limitMu.Lock()
-	defer p.limitMu.Unlock()
 	if p.rateFlights == nil {
 		p.rateFlights = make(map[riotRateScope]int)
 	}
 	p.rateFlights[scope]++
+	now := p.riotRateNow()
+	p.limitMu.Unlock()
+	p.note_route_attempt_sent(scope.host, now)
+}
+
+func (p *riotProvider) note_route_attempt_sent(host string, now time.Time) {
+	if p == nil || host == "" {
+		return
+	}
+	root := p.root_riot_provider()
+	route_label := "direct"
+	if p.is_relay_instance {
+		route_label = "relay"
+	}
+	obs_key := route_label + "|" + host
+	root.shared_quota_mu.Lock()
+	if root.route_rate_obs == nil {
+		root.route_rate_obs = make(map[string]riot_route_rate_observation)
+	}
+	obs := root.route_rate_obs[obs_key]
+	if !obs.window_reset.IsZero() && !now.Before(obs.window_reset) {
+		obs = riot_route_rate_observation{}
+	}
+	obs.own_sent++
+	root.route_rate_obs[obs_key] = obs
+	root.shared_quota_mu.Unlock()
+}
+
+func (p *riotProvider) observe_cross_route_rate_headers(host string, limits, counts map[time.Duration]int, status int, now time.Time) {
+	if p == nil || host == "" {
+		return
+	}
+	root := p.root_riot_provider()
+	var chosen_period time.Duration
+	var count_val, limit_val int
+	for period, limit := range limits {
+		if period >= time.Minute && period > chosen_period {
+			chosen_period = period
+			limit_val = limit
+			count_val = counts[period]
+		}
+	}
+	if chosen_period > 0 && limit_val > 0 && count_val > 0 {
+		this_route := "direct"
+		other_route := "relay"
+		if p.is_relay_instance {
+			this_route = "relay"
+			other_route = "direct"
+		}
+		this_key := this_route + "|" + host
+		other_key := other_route + "|" + host
+
+		root.shared_quota_mu.Lock()
+		if root.route_rate_obs == nil {
+			root.route_rate_obs = make(map[string]riot_route_rate_observation)
+		}
+		if root.last_route_by_host == nil {
+			root.last_route_by_host = make(map[string]string)
+		}
+		prev_this := root.route_rate_obs[this_key]
+		if !prev_this.window_reset.IsZero() && !now.Before(prev_this.window_reset) {
+			prev_this = riot_route_rate_observation{own_sent: 1}
+		}
+		other_obs := root.route_rate_obs[other_key]
+		other_valid := other_obs.last_count > 0 && now.Before(other_obs.window_reset) && now.Sub(other_obs.observed_at) < chosen_period
+		last_route := root.last_route_by_host[host]
+
+		own_delta := max(1, prev_this.own_sent-prev_this.own_sent_at_header)
+		if last_route == other_route && other_valid {
+			// 切换线路后的响应头计数延续了另一条线路之前的计数（显著超出本线路自身已发增量），判定两边共用同一份 Key 额度。
+			if count_val >= other_obs.last_count+1 && count_val > prev_this.last_count+own_delta {
+				root.detected_shared_relay_key.Store(true)
+				root.disproved_shared_relay_key.Store(false)
+			} else if other_obs.last_count >= 5 && count_val <= own_delta && now.Sub(other_obs.observed_at) < 5*time.Second {
+				root.disproved_shared_relay_key.Store(true)
+			}
+		}
+		win_reset := prev_this.window_reset
+		if win_reset.IsZero() || !now.Before(win_reset) {
+			if root.detected_shared_relay_key.Load() && other_valid {
+				win_reset = other_obs.window_reset
+			} else {
+				win_reset = now.Add(chosen_period)
+			}
+		}
+		prev_this.last_count = count_val
+		prev_this.last_limit = limit_val
+		prev_this.own_sent_at_header = prev_this.own_sent
+		prev_this.observed_at = now
+		prev_this.window_reset = win_reset
+		root.route_rate_obs[this_key] = prev_this
+		root.last_route_by_host[host] = this_route
+		root.shared_quota_mu.Unlock()
+	}
+
+	if root.is_relay_sharing_quota() {
+		p.mirror_host_quota_to_peer(host, now)
+	}
+	if p.is_relay_instance {
+		if status == http.StatusTooManyRequests || (limit_val > 0 && limit_val-count_val < specialistOpponentRankMinRemaining) {
+			root.maybe_trigger_background_direct_probe(host)
+		}
+	}
 }
 
 // Incorporate server-observed usage without lowering reservations made by
@@ -114,8 +216,13 @@ func (p *riotProvider) beginRiotRateRequest(scope riotRateScope) {
 func (p *riotProvider) observeRiotRate(scope riotRateScope, header http.Header, status int) {
 	p.limitMu.Lock()
 	var diagnostic map[string]any
+	var post_limits, post_counts map[time.Duration]int
+	var post_now time.Time
 	defer func() {
 		p.limitMu.Unlock()
+		if !post_now.IsZero() {
+			p.observe_cross_route_rate_headers(scope.host, post_limits, post_counts, status, post_now)
+		}
 		if diagnostic != nil && p.champions != nil && p.champions.diag != nil {
 			p.champions.diag(diagnostic)
 		}
@@ -173,7 +280,9 @@ func (p *riotProvider) observeRiotRate(scope riotRateScope, header http.Header, 
 			window.used = max(window.used, counts[period]+pending)
 		}
 	}
-	update(&host.app, limits, parseRiotRatePairs(header.Get("X-App-Rate-Limit-Count")), inFlight)
+	app_counts := parseRiotRatePairs(header.Get("X-App-Rate-Limit-Count"))
+	post_limits, post_counts, post_now = limits, app_counts, now
+	update(&host.app, limits, app_counts, inFlight)
 	methodLimits := parseRiotRatePairs(header.Get("X-Method-Rate-Limit"))
 	if len(methodLimits) > 0 && host.methods[scope.method] == nil {
 		host.methods[scope.method] = &riotRateBucket{}
