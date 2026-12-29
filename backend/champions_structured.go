@@ -1822,16 +1822,23 @@ func (e *liveRecommendationEnrichment) trackDepths(ready <-chan opggItemDepthRes
 	e.depthsWait = wait
 	e.beginTaskLocked()
 	e.mu.Unlock()
+	var cancelOnce sync.Once
+	runCancel := func() {
+		if cancel != nil {
+			cancelOnce.Do(cancel)
+		}
+	}
 	go func() {
 		defer recoverPanic("champions_structured.enrichment.trackDepths")
-		if cancel != nil {
-			defer cancel()
-		}
+		// 兜底保证即使协程内发生 panic 或提前返回，cancel 仍恰好执行一次。
+		defer runCancel()
 		res, ok := <-ready
 		if !ok {
 			res.err = errors.New("OP.GG item-depth load failed")
 		}
 		now := nowFn()
+		// 正常路径先完成 cancel，再关闭 wait.done 与 e.done，确保等待方被唤醒时清理必然已完成。
+		runCancel()
 		e.mu.Lock()
 		clonedRes := cloneOPGGItemDepthResult(res)
 		wait.result = clonedRes

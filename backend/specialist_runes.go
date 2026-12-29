@@ -2457,7 +2457,8 @@ func (p *riotProvider) runSpecialistPlayerScan(scanCtx context.Context, target *
 			}
 			if !resetAt.After(now) {
 				snap := p.riotAppQuotaSnapshot(p.clusterHost(), now)
-				if snap.resetAt.After(now) {
+				// 仅当 120s 窗口剩余额度确实触及预留线时才等待窗口重置；额度充足时按 1s 快速续扫，避免短暂 429 误等整段窗口。
+				if snap.remaining <= specialistVisibleSkillReserve && snap.resetAt.After(now) {
 					resetAt = snap.resetAt
 				} else {
 					resetAt = now.Add(time.Second)
@@ -2533,7 +2534,8 @@ func (p *riotProvider) runSpecialistPlayerScan(scanCtx context.Context, target *
 			}
 			if !resetAt.After(now) {
 				snap := p.riotAppQuotaSnapshot(p.clusterHost(), now)
-				if snap.resetAt.After(now) {
+				// 仅当 120s 窗口剩余额度确实触及预留线时才等待窗口重置；额度充足时按 1s 快速续扫，避免短暂 429 误等整段窗口。
+				if snap.remaining <= specialistVisibleSkillReserve && snap.resetAt.After(now) {
 					resetAt = snap.resetAt
 				} else {
 					resetAt = now.Add(time.Second)
@@ -4149,7 +4151,8 @@ func (p *riotProvider) extractQuotaResetAt(err error, now time.Time) time.Time {
 	}
 	if errors.Is(err, errThrottled) || specialistErrorKind(err) == "rate-limit" {
 		snap := p.riotAppQuotaSnapshot(p.clusterHost(), now)
-		if snap.resetAt.After(now) {
+		// 仅在长窗口额度确实耗尽至预留线以内时返回窗口结束时刻，避免本地并发槽超时或短窗口限流误等 2 分钟。
+		if snap.remaining <= specialistVisibleSkillReserve && snap.resetAt.After(now) {
 			return snap.resetAt
 		}
 		return now.Add(time.Second)
