@@ -654,15 +654,15 @@ body.is-fatal main.shell > :not(#notice) { display: none !important; }
 .launchpad-copy > #launchpad-description { max-width: 68ch; margin: 7px 0 0; color: var(--muted); }
 .launchpad-copy .text-button { margin-top: 12px; }
 .official-login-status { grid-column: 1/-1; min-width: 0; margin: 0; color: var(--muted); font-size: 12px; line-height: 1.55; }
-.launcher-list { position: relative; z-index: 1; display: grid; grid-column: 1/-1; grid-template-columns: repeat(auto-fit,minmax(220px,1fr)); gap: 9px; }
-.launcher-card { display: grid; min-width: 0; min-height: 78px; grid-template-columns: 48px minmax(0,1fr) auto; align-items: center; gap: 12px; padding: 11px 13px; color: var(--ink); background: color-mix(in oklab,var(--bg) 70%,transparent); border: 1px solid var(--line); border-radius: 12px; text-align: left; }
+.launcher-list { position: relative; z-index: 1; display: grid; grid-column: 1/-1; grid-template-columns: repeat(auto-fit,minmax(calc(220px + 36px),1fr)); gap: 9px; }
+.launcher-card { display: grid; min-width: 0; min-height: 82px; grid-template-columns: 56px minmax(0,1fr) auto; align-items: center; gap: 12px; padding: 12px 14px; color: var(--ink); background: color-mix(in oklab,var(--bg) 70%,transparent); border: 1px solid var(--line); border-radius: 12px; text-align: left; }
 .launcher-card:hover { background: var(--surface-strong); border-color: var(--hex-line); }
 .launcher-card:disabled { cursor: not-allowed; opacity: .62; }
-.launcher-kind { display: grid; width: 48px; height: 48px; place-items: center; color: var(--primary-strong); background: var(--primary-soft); border-radius: 12px; font-size: 15px; font-weight: 800; }
+.launcher-kind { display: grid; width: 56px; height: 56px; place-items: center; line-height: 1; color: var(--primary-strong); background: var(--primary-soft); border-radius: 12px; font-size: 19px; font-weight: 800; }
 .launcher-card-copy { display: grid; min-width: 0; }
 .launcher-card-copy strong, .launcher-card-copy small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .launcher-card-copy small { color: var(--muted); }
-.launcher-arrow { color: var(--primary-strong); font-size: 21px; }
+.launcher-arrow { display: inline-flex; align-items: center; justify-content: center; align-self: center; line-height: 1; color: var(--primary-strong); font-size: 32px; }
 
 
 
@@ -1030,6 +1030,7 @@ img[data-queued-src]:not([data-image-ready]) { visibility: hidden; }
 .topbar :is(button, .player-search-fields) { flex-shrink:0; }
 .topbar .player-search-fields { flex-shrink:1; }
 .topbar :is(.control-icon,.friends-toggle>svg,.player-search-region>button>svg) { width:var(--topbar-icon-size); height:var(--topbar-icon-size); flex-shrink:0; }
+.topbar #game-center-button>.control-icon { width:22px; height:22px; }
 .topbar :is(.control-icon,.friends-toggle>svg,.player-search-region>button>svg) :is(path,circle,polyline,line) { vector-effect:non-scaling-stroke; stroke-width:1.8; }
 #refresh { display:inline-flex; align-items:center; justify-content:center; gap:7px; }
 #refresh .refresh-icon+span { min-width:4em; }
@@ -1045,6 +1046,7 @@ img[data-queued-src]:not([data-image-ready]) { visibility: hidden; }
  .topbar[data-topbar-compact="3"] :is(.button,.icon-button,.friends-toggle,.player-search-region>button,.player-search-fields) {height:32px;min-height:32px;max-height:32px;}
  .topbar[data-topbar-compact="3"] :is(#refresh,#game-center-button,#announcements-button,#update-button) {width:32px;flex-basis:32px;}
  .topbar[data-topbar-compact="3"] :is(.control-icon,.friends-toggle>svg,.player-search-region>button>svg) {--topbar-icon-size:16px;width:var(--topbar-icon-size);height:var(--topbar-icon-size);}
+ .topbar[data-topbar-compact="3"] #game-center-button>.control-icon {width:19px;height:19px;}
  .topbar[data-topbar-compact="3"] .player-search-button {width:26px;height:26px;min-height:26px;}
  .topbar[data-topbar-compact="3"] .friends-toggle {gap:4px;padding-inline:4px;}
  .topbar[data-topbar-compact="3"] .player-search-region>button {padding-inline:4px;gap:2px;}
@@ -1075,6 +1077,7 @@ img[data-queued-src]:not([data-image-ready]) { visibility: hidden; }
  .topbar[data-topbar-compact="3"] :is(.button,.icon-button,.friends-toggle,.player-search-region>button,.player-search-fields) {height:24px;min-height:24px;max-height:24px;}
  .topbar[data-topbar-compact="3"] :is(#refresh,#game-center-button,#announcements-button,#update-button) {width:24px;flex-basis:24px;}
  .topbar[data-topbar-compact="3"] :is(.control-icon,.friends-toggle>svg,.player-search-region>button>svg,.player-search-button svg) {--topbar-icon-size:12px;width:var(--topbar-icon-size);height:var(--topbar-icon-size);}
+ .topbar[data-topbar-compact="3"] #game-center-button>.control-icon {width:15px;height:15px;}
  .topbar[data-topbar-compact="3"] .player-search-button {width:18px;height:18px;min-height:18px;}
  .topbar[data-topbar-compact="3"] .topbar-actions {gap:2px;}
  .topbar[data-topbar-compact="3"] .player-search {min-width:96px;gap:2px;margin-right:2px;}
