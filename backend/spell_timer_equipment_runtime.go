@@ -15,44 +15,56 @@ const (
 
 var spellTimerEquipUnknownRows = [5]int{-1, -1, -1, -1, -1}
 
-// spellTimerEquipmentSideOverlayState 保存单侧（物理左或右）独立原生穿透窗的运行时状态。
-type spellTimerEquipmentSideOverlayState struct {
-	overlay    spellTimerOverlay
-	visible    bool
-	lastFrame  *spellTimerOverlayFrame
-	lastOrigin image.Point
-	lastPanel  spellTimerPanel
-	lastPos    image.Point
+// spellTimerEquipmentBlock 标识记分板内嵌四块独立装备价值浮层的槽位索引。
+type spellTimerEquipmentBlock int
+
+const (
+	spellTimerEquipBlockLeft spellTimerEquipmentBlock = iota
+	spellTimerEquipBlockRight
+	spellTimerEquipBlockLeftTotal
+	spellTimerEquipBlockRightTotal
+	spellTimerEquipBlockCount
+)
+
+// spellTimerEquipmentBlockState 保存单块独立原生穿透窗的运行时状态。
+type spellTimerEquipmentBlockState struct {
+	overlay        spellTimerOverlay
+	visible        bool
+	clipped        bool // true 表示本块应有内容但被整块隐藏或部分行被边缘裁剪，拖动时需重算以恢复
+	lastFrame      *spellTimerOverlayFrame
+	lastOrigin     image.Point
+	lastPanel      spellTimerPanel
+	lastPos        image.Point
+	lastClientSize image.Point
 }
 
 // spellTimerEquipmentRuntime 隔离会话内 Tab 装备价值子系统的全部运行时状态。
 // 锁顺序规范：涉及原生穿透窗时严格遵守 overlayMu -> mu，绝不在持锁时等待网络或执行图像运算。
 type spellTimerEquipmentRuntime struct {
-	enabled               bool
-	closed                bool   // 会话 cleanup 单向关停位：置位后禁止设置重启、旧校验回写与窗口复活
-	focusLostHold         bool   // 失焦失效本次按住（含丢 Tab-up）：回前台需新按 Tab 才恢复
-	gen                   uint64 // 关闭、换局、失焦、切源或重校准时递增，丢弃一切迟到异步结果（从 1 起步）
-	fetchInFlight         bool
-	fetchToken            uint64
-	fetchCancel           context.CancelFunc
-	lastFetchAt           time.Time
-	hasSnapshot           bool
-	snapshot              spellTimerEquipmentSnapshot
-	allies                []spellTimerLivePlayer
-	allyTemplates         []spellTimerEnemy
-	allyAssetsLoaded      bool
-	allyRows              [5]int
-	allyRowsValid         bool
-	allyRowsNeedVerify    bool // 己方侧需要补验行绑定
-	enemyRowsNeedVerify   bool // 敌方侧需要补验行绑定
-	enemyRowsTrusted      bool // 敌方行绑定对装备展示是否可信（失败仅隐藏装备敌方行，不破坏计时卡绑定）
-	rowVerifyInFlight     bool
-	rowVerifyToken        uint64
-	lastTimerWidthU       float64
-	hasRenderedTimerWidth bool
-	renderer              *spellTimerEquipmentRenderer
-	left                  spellTimerEquipmentSideOverlayState
-	right                 spellTimerEquipmentSideOverlayState
+	enabled             bool
+	closed              bool   // 会话 cleanup 单向关停位：置位后禁止设置重启、旧校验回写与窗口复活
+	focusLostHold       bool   // 失焦失效本次按住（含丢 Tab-up）：回前台需新按 Tab 才恢复
+	gen                 uint64 // 关闭、换局、失焦、切源或重校准时递增，丢弃一切迟到异步结果（从 1 起步）
+	drawSeq             uint64 // 同一 Tab 内的单调绘制序号：拖动、隐藏、换代或新帧发起时递增，严格拒绝乱序旧帧
+	fetchInFlight       bool
+	fetchToken          uint64
+	fetchCancel         context.CancelFunc
+	lastFetchAt         time.Time
+	hasSnapshot         bool
+	hasRendered         bool
+	snapshot            spellTimerEquipmentSnapshot
+	allies              []spellTimerLivePlayer
+	allyTemplates       []spellTimerEnemy
+	allyAssetsLoaded    bool
+	allyRows            [5]int
+	allyRowsValid       bool
+	allyRowsNeedVerify  bool // 己方侧需要补验行绑定
+	enemyRowsNeedVerify bool // 敌方侧需要补验行绑定
+	enemyRowsTrusted    bool // 敌方行绑定对装备展示是否可信（失败仅隐藏装备敌方行，不破坏计时卡绑定）
+	rowVerifyInFlight   bool
+	rowVerifyToken      uint64
+	renderer            *spellTimerEquipmentRenderer
+	blocks              [spellTimerEquipBlockCount]spellTimerEquipmentBlockState
 
 	// 运行统计（用于回归测试与性能基准核验）
 	fetchCount       int
@@ -135,7 +147,44 @@ func (s *spellTimerSession) isEquipmentEnabled() bool {
 }
 
 func (s *spellTimerSession) hasEquipmentOverlayVisibleLocked() bool {
-	return s.equip.left.visible || s.equip.right.visible
+	for i := range s.equip.blocks {
+		if s.equip.blocks[i].visible {
+			return true
+		}
+	}
+	return false
+}
+
+// collectEquipmentHideOverlaysLocked 在持 s.mu 时使在途旧帧失效并收集所有当前可见的装备穿透窗（零堆分配）。
+func (s *spellTimerSession) collectEquipmentHideOverlaysLocked() ([spellTimerEquipBlockCount]spellTimerOverlay, int) {
+	s.equip.drawSeq++
+	var out [spellTimerEquipBlockCount]spellTimerOverlay
+	n := 0
+	for i := range s.equip.blocks {
+		if s.equip.blocks[i].visible {
+			s.equip.blocks[i].visible = false
+			if s.equip.blocks[i].overlay != nil {
+				out[n] = s.equip.blocks[i].overlay
+				n++
+			}
+		}
+	}
+	return out, n
+}
+
+// collectAndResetEquipmentOverlaysLocked 在持 s.mu 时使在途旧帧失效、取出四块全部原生穿透窗并清空块状态（零堆分配）。
+func (s *spellTimerSession) collectAndResetEquipmentOverlaysLocked() ([spellTimerEquipBlockCount]spellTimerOverlay, int) {
+	s.equip.drawSeq++
+	var out [spellTimerEquipBlockCount]spellTimerOverlay
+	n := 0
+	for i := range s.equip.blocks {
+		if s.equip.blocks[i].overlay != nil {
+			out[n] = s.equip.blocks[i].overlay
+			n++
+		}
+		s.equip.blocks[i] = spellTimerEquipmentBlockState{}
+	}
+	return out, n
 }
 
 func (s *spellTimerSession) cancelEquipFetchLocked() {
@@ -178,8 +227,8 @@ func (s *spellTimerSession) setEquipmentEnabled(enabled bool) {
 		s.equip.allyRowsNeedVerify = false
 		s.equip.enemyRowsNeedVerify = false
 		s.equip.enemyRowsTrusted = true
-		s.equip.lastTimerWidthU = 0
-		s.equip.hasRenderedTimerWidth = false
+		s.equip.hasRendered = false
+		s.equip.drawSeq++
 		s.mu.Unlock()
 		s.releaseEquipmentResources()
 		return
@@ -193,48 +242,35 @@ func (s *spellTimerSession) setEquipmentEnabled(enabled bool) {
 	}
 }
 
-// hideEquipmentOverlays 仅隐藏左右装备价值穿透窗并取消在途装备请求，不影响计时卡窗口。
+// hideEquipmentOverlays 仅隐藏四块装备价值穿透窗并取消在途装备请求，不影响计时卡窗口。
 // 严格遵守 overlayMu -> mu 锁顺序。
 func (s *spellTimerSession) hideEquipmentOverlays() {
 	s.overlayMu.Lock()
 	s.mu.Lock()
 	s.cancelEquipFetchLocked()
-	var leftOv, rightOv spellTimerOverlay
-	if s.equip.left.visible {
-		s.equip.left.visible = false
-		leftOv = s.equip.left.overlay
-	}
-	if s.equip.right.visible {
-		s.equip.right.visible = false
-		rightOv = s.equip.right.overlay
-	}
+	hideOvs, hideCount := s.collectEquipmentHideOverlaysLocked()
 	if !s.overlayVisible {
 		s.stopPanelTrackingLocked()
 	}
 	s.mu.Unlock()
 
-	if leftOv != nil {
-		leftOv.Hide()
-	}
-	if rightOv != nil {
-		rightOv.Hide()
+	for i := 0; i < hideCount; i++ {
+		hideOvs[i].Hide()
 	}
 	s.overlayMu.Unlock()
 }
 
-// releaseEquipmentResources 关闭装备价值或会话退出时彻底释放原生窗口、渲染器、位图与模板引用。
+// releaseEquipmentResources 关闭装备价值或会话退出时彻底释放四块原生窗口、渲染器、位图与模板引用。
 // 严格遵守 overlayMu -> mu 锁顺序。
 func (s *spellTimerSession) releaseEquipmentResources() {
 	s.overlayMu.Lock()
 	s.mu.Lock()
 	s.cancelEquipFetchLocked()
-	leftOv := s.equip.left.overlay
-	rightOv := s.equip.right.overlay
+	closeOvs, closeCount := s.collectAndResetEquipmentOverlaysLocked()
 	rend := s.equip.renderer
-	s.equip.left = spellTimerEquipmentSideOverlayState{}
-	s.equip.right = spellTimerEquipmentSideOverlayState{}
 	s.equip.renderer = nil
 	s.equip.hasSnapshot = false
+	s.equip.hasRendered = false
 	s.equip.snapshot = spellTimerEquipmentSnapshot{}
 	s.equip.allyTemplates = nil
 	s.equip.allyAssetsLoaded = false
@@ -245,20 +281,14 @@ func (s *spellTimerSession) releaseEquipmentResources() {
 	s.equip.enemyRowsTrusted = true
 	s.equip.rowVerifyInFlight = false
 	s.equip.rowVerifyToken++
-	s.equip.lastTimerWidthU = 0
-	s.equip.hasRenderedTimerWidth = false
 	if !s.overlayVisible {
 		s.stopPanelTrackingLocked()
 	}
 	s.mu.Unlock()
 
-	if leftOv != nil {
-		leftOv.Hide()
-		leftOv.Close()
-	}
-	if rightOv != nil {
-		rightOv.Hide()
-		rightOv.Close()
+	for i := 0; i < closeCount; i++ {
+		closeOvs[i].Hide()
+		closeOvs[i].Close()
 	}
 	if rend != nil {
 		rend.Reset()
@@ -706,69 +736,46 @@ func (s *spellTimerSession) buildEquipmentRenderInputLocked() (spellTimerEquipme
 	return in, true
 }
 
-// computeSpellTimerActiveMaxCardWidthU 计算当前所有活跃计时卡所需的最大宽度（单位 u）。
-// 无活跃计时卡返回 0（双侧紧贴记分板）；仅单列卡返回 220u；含任意双列卡返回 314u。
-func computeSpellTimerActiveMaxCardWidthU(cards []spellTimerRowCard) float64 {
-	cards = filterSpellTimerActiveCards(cards)
-	maxW := 0.0
-	for _, c := range cards {
-		if len(c.Spells) == 0 || c.Row < 0 || c.Row > 4 {
-			continue
-		}
-		wU, _, _ := spellTimerCardDimensionsU(c.Spells)
-		if wU > maxW {
-			maxW = wU
-		}
+// sameSpellTimerFramePixels 校验两帧是否指向完全一致的底层预乘 BGRA 像素缓冲（零分配 O(1)）。
+// 仅当宽高与底层切片首地址及长度均一致时，窗口内实际已上传的像素才与复用帧一致，允许直接 Move。
+func sameSpellTimerFramePixels(a, b *spellTimerOverlayFrame) bool {
+	if a == nil || b == nil {
+		return false
 	}
-	return maxW
+	if a.Width != b.Width || a.Height != b.Height || len(a.BGRA) == 0 || len(a.BGRA) != len(b.BGRA) {
+		return false
+	}
+	return &a.BGRA[0] == &b.BGRA[0]
 }
 
-// activeTimerCardWidthULocked 按当前会话已绑定行与活跃计时记录计算实际最大计时卡宽度（需持 s.mu）。
-func (s *spellTimerSession) activeTimerCardWidthULocked() float64 {
-	if s.tracker == nil || !s.calibrated {
-		return 0
-	}
-	now := s.currentGameTimeLocked()
-	nowMono := s.currentMonoSecLocked()
-	views := s.tracker.SnapshotAt(now, nowMono)
-	if len(views) == 0 {
-		return 0
-	}
-	viewByEnemy := make(map[int]spellTimerEnemyView, len(views))
-	for _, v := range views {
-		viewByEnemy[v.EnemyID] = v
-	}
-	cards := make([]spellTimerRowCard, 0, len(views))
-	for row, enemyID := range s.layout.rows {
-		if enemyID < 0 {
-			continue
-		}
-		if v, ok := viewByEnemy[enemyID]; ok && len(v.Spells) > 0 {
-			cards = append(cards, spellTimerRowCard{Row: row, Spells: v.Spells})
+// countEquipmentValidRows 统计一侧个人列中有效装备价值行数。
+func countEquipmentValidRows(rows [5]spellTimerEquipmentValue) int {
+	n := 0
+	for i := range rows {
+		if rows[i].Valid && rows[i].Gold >= 0 {
+			n++
 		}
 	}
-	return computeSpellTimerActiveMaxCardWidthU(cards)
+	return n
 }
 
-// syncEquipmentAfterTimerChange 在计时卡增删、到期或列数切换后，仅当最大计时卡宽度发生变化时重算双侧装备价值边界。
-// 同一布局下计时数字变化或非最宽行结束不会触发重绘，避免横跳。
-func (s *spellTimerSession) syncEquipmentAfterTimerChange() {
-	s.mu.Lock()
-	if (s.ctx != nil && s.ctx.Err() != nil) || s.equip.closed || s.equip.focusLostHold || !s.tabDown || !s.calibrated || !s.equip.enabled || !s.equip.hasSnapshot || s.panelDragging {
-		s.mu.Unlock()
-		return
-	}
-	curWidthU := s.activeTimerCardWidthULocked()
-	changed := !s.equip.hasRenderedTimerWidth || curWidthU != s.equip.lastTimerWidthU
-	seq := s.tabSeq
-	gen := s.equip.gen
-	s.mu.Unlock()
-	if changed {
-		s.renderAndShowEquipmentOverlays(seq, gen)
-	}
+// isEquipmentDrawCurrentLocked 校验单调绘制序号、Tab 序号、代次、面板与客户区是否仍与当前会话一致（需持 s.mu）。
+func (s *spellTimerSession) isEquipmentDrawCurrentLocked(
+	expectSeq, expectGen, drawSeq uint64,
+	panel spellTimerPanel,
+	clientRC MayhemWindowRect,
+) bool {
+	return (s.ctx == nil || s.ctx.Err() == nil) &&
+		!s.equip.closed && !s.equip.focusLostHold &&
+		s.tabDown && s.calibrated && s.equip.enabled &&
+		expectSeq != 0 && s.tabSeq == expectSeq &&
+		expectGen != 0 && s.equip.gen == expectGen &&
+		drawSeq != 0 && s.equip.drawSeq == drawSeq &&
+		s.layout.panel == panel &&
+		s.lastClientRect == clientRC
 }
 
-// renderAndShowCurrentEquipmentOverlays 供同步路径按当前有效 (tabSeq, equip.gen) 快照渲染并更新双侧装备浮层。
+// renderAndShowCurrentEquipmentOverlays 供同步路径按当前有效 (tabSeq, equip.gen) 快照渲染并更新四块内嵌装备浮层。
 func (s *spellTimerSession) renderAndShowCurrentEquipmentOverlays() {
 	s.mu.Lock()
 	if (s.ctx != nil && s.ctx.Err() != nil) || s.equip.closed || s.equip.focusLostHold || !s.tabDown || !s.calibrated || !s.equip.enabled {
@@ -781,12 +788,12 @@ func (s *spellTimerSession) renderAndShowCurrentEquipmentOverlays() {
 	s.renderAndShowEquipmentOverlays(seq, gen)
 }
 
-// renderAndShowEquipmentOverlays 渲染并更新左右两翼独立穿透窗。
-// 静态命中跳过 Show/Move 且零位图上传；仅平移优先调用 Move；原生窗延迟至首次可显示才创建。
-// 严格校验 expectSeq 与 expectGen（gen=0 亦视为过期，绝不绕过过期判断）。
+// renderAndShowEquipmentOverlays 渲染并更新记分板内嵌四块独立穿透窗（左右个人窄列 + 左右顶部总额）。
+// 同一 Tab 内通过单调 drawSeq 严格拒绝乱序旧帧并释放未用窗口；静态命中零上传；纯平移校验像素身份后仅 Move。
+// 绝不在持 s.mu 时等待渲染或创建原生窗口；锁序严格遵守 overlayMu -> mu。
 func (s *spellTimerSession) renderAndShowEquipmentOverlays(expectSeq, expectGen uint64) {
 	s.mu.Lock()
-	if s.ctx.Err() != nil || s.equip.closed || s.equip.focusLostHold || !s.tabDown || !s.calibrated || !s.equip.enabled {
+	if (s.ctx != nil && s.ctx.Err() != nil) || s.equip.closed || s.equip.focusLostHold || !s.tabDown || !s.calibrated || !s.equip.enabled {
 		s.mu.Unlock()
 		return
 	}
@@ -805,240 +812,302 @@ func (s *spellTimerSession) renderAndShowEquipmentOverlays(expectSeq, expectGen 
 	}
 	panel := s.layout.panel
 	clientRC := s.lastClientRect
+	if clientRC.W <= 0 || clientRC.H <= 0 {
+		s.mu.Unlock()
+		return
+	}
 	rasterizer := s.rasterizer
-	timerWidthU := s.activeTimerCardWidthULocked()
-	s.equip.lastTimerWidthU = timerWidthU
-	s.equip.hasRenderedTimerWidth = true
 	if s.equip.renderer == nil {
 		s.equip.renderer = newSpellTimerEquipmentRenderer()
 	}
 	renderer := s.equip.renderer
+	s.equip.drawSeq++
+	drawSeq := s.equip.drawSeq
 	s.equip.renderCount++
 	s.mu.Unlock()
 
-	if clientRC.W <= 0 || clientRC.H <= 0 {
+	// 锁外执行四块渲染，使用本次捕获的不可变输入、面板与客户区尺寸。
+	res := renderer.Render(panel, clientRC.W, clientRC.H, input, rasterizer)
+	blockResults := [spellTimerEquipBlockCount]spellTimerEquipmentSideRender{
+		spellTimerEquipBlockLeft:       res.Left,
+		spellTimerEquipBlockRight:      res.Right,
+		spellTimerEquipBlockLeftTotal:  res.LeftTotal,
+		spellTimerEquipBlockRightTotal: res.RightTotal,
+	}
+	expectedCounts := [spellTimerEquipBlockCount]int{
+		spellTimerEquipBlockLeft:  countEquipmentValidRows(input.Left.Rows),
+		spellTimerEquipBlockRight: countEquipmentValidRows(input.Right.Rows),
+	}
+	if input.Left.Total.Valid && input.Left.Total.Gold >= 0 {
+		expectedCounts[spellTimerEquipBlockLeftTotal] = 1
+	}
+	if input.Right.Total.Valid && input.Right.Total.Gold >= 0 {
+		expectedCounts[spellTimerEquipBlockRightTotal] = 1
+	}
+
+	// 按需惰性创建缺失的原生穿透窗（锁外创建；每块创建前均校验 drawSeq 等有效性，过期立即中止并释放已建窗口）。
+	var created [spellTimerEquipBlockCount]spellTimerOverlay
+	aborted := false
+	for i := 0; i < int(spellTimerEquipBlockCount); i++ {
+		if blockResults[i].Frame == nil {
+			continue
+		}
+		s.mu.Lock()
+		valid := s.isEquipmentDrawCurrentLocked(expectSeq, expectGen, drawSeq, panel, clientRC)
+		needCreate := valid && s.equip.blocks[i].overlay == nil
+		s.mu.Unlock()
+		if !valid {
+			aborted = true
+			break
+		}
+		if needCreate {
+			created[i] = s.deps.NewOverlay()
+		}
+	}
+	if aborted {
+		for i := range created {
+			if created[i] != nil {
+				created[i].Close()
+			}
+		}
 		return
 	}
 
-	res := renderer.RenderWithTimerWidth(panel, clientRC.W, clientRC.H, input, timerWidthU, rasterizer)
-	s.applyEquipmentSideRender(true, res.Left, panel, expectSeq, expectGen)
-	s.applyEquipmentSideRender(false, res.Right, panel, expectSeq, expectGen)
-}
-
-func (s *spellTimerSession) applyEquipmentSideRender(
-	isLeft bool,
-	sideRes spellTimerEquipmentSideRender,
-	panel spellTimerPanel,
-	expectSeq, expectGen uint64,
-) {
-	// 若本侧首次需要显示且尚未创建原生穿透窗，则在锁外延迟创建。
-	var createdOv spellTimerOverlay
-	if sideRes.Frame != nil {
-		s.mu.Lock()
-		side := &s.equip.right
-		if isLeft {
-			side = &s.equip.left
-		}
-		needCreate := s.ctx.Err() == nil &&
-			!s.equip.closed && !s.equip.focusLostHold &&
-			s.tabDown && s.calibrated && s.equip.enabled &&
-			expectSeq != 0 && s.tabSeq == expectSeq &&
-			expectGen != 0 && s.equip.gen == expectGen &&
-			s.layout.panel == panel &&
-			side.overlay == nil
-		s.mu.Unlock()
-		if needCreate {
-			createdOv = s.deps.NewOverlay()
-		}
+	type applyKind uint8
+	const (
+		applyNone applyKind = iota
+		applyHide
+		applyMove
+		applyShow
+	)
+	type blockApplyOp struct {
+		kind  applyKind
+		ov    spellTimerOverlay
+		mover spellTimerMovableOverlay
+		pos   image.Point
+		frame *spellTimerOverlayFrame
 	}
+	var ops [spellTimerEquipBlockCount]blockApplyOp
+	var discard [spellTimerEquipBlockCount]spellTimerOverlay
+	discardCount := 0
+	origin := image.Pt(clientRC.X, clientRC.Y)
+	clientSize := image.Pt(clientRC.W, clientRC.H)
 
 	s.overlayMu.Lock()
 	s.mu.Lock()
-	side := &s.equip.right
-	if isLeft {
-		side = &s.equip.left
-	}
-	stillValid := s.ctx.Err() == nil &&
-		!s.equip.closed && !s.equip.focusLostHold &&
-		s.tabDown && s.calibrated && s.equip.enabled &&
-		expectSeq != 0 && s.tabSeq == expectSeq &&
-		expectGen != 0 && s.equip.gen == expectGen &&
-		s.layout.panel == panel
-	if !stillValid {
+	if !s.isEquipmentDrawCurrentLocked(expectSeq, expectGen, drawSeq, panel, clientRC) {
 		s.mu.Unlock()
 		s.overlayMu.Unlock()
-		if createdOv != nil {
-			createdOv.Close()
+		for i := range created {
+			if created[i] != nil {
+				created[i].Close()
+			}
 		}
 		return
 	}
 
-	var discardOv spellTimerOverlay
-	if createdOv != nil {
-		if side.overlay == nil {
-			side.overlay = createdOv
-		} else {
-			discardOv = createdOv
+	for i := 0; i < int(spellTimerEquipBlockCount); i++ {
+		block := &s.equip.blocks[i]
+		if created[i] != nil {
+			if block.overlay == nil {
+				block.overlay = created[i]
+			} else {
+				discard[discardCount] = created[i]
+				discardCount++
+			}
 		}
+
+		sideRes := blockResults[i]
+		wantCount := expectedCounts[i]
+		if sideRes.Frame == nil {
+			block.clipped = wantCount > 0
+			if block.visible {
+				block.visible = false
+				if block.overlay != nil {
+					ops[i] = blockApplyOp{kind: applyHide, ov: block.overlay}
+				}
+			}
+			continue
+		}
+
+		ov := block.overlay
+		if ov == nil {
+			block.clipped = wantCount > 0
+			continue
+		}
+
+		clipped := wantCount > 0 && len(sideRes.Frame.Cards) < wantCount
+		wantPos := origin.Add(sideRes.Frame.Rect.Min)
+
+		// 1. 静态内容且窗口实际像素身份、原点与屏幕坐标完全一致：零上传、零 Show、零 Move。
+		if block.visible && sideRes.Reused && !sideRes.Moved &&
+			block.lastFrame == sideRes.Frame &&
+			sameSpellTimerFramePixels(block.lastFrame, sideRes.Frame) &&
+			block.lastOrigin == origin &&
+			block.lastPos == wantPos &&
+			block.lastClientSize == clientSize {
+			block.clipped = clipped
+			s.equip.staticReuseCount++
+			continue
+		}
+
+		// 2. 纯平移：必须校验窗口实际已上传帧的像素身份（不能只比宽高），防止缓存污染时误走 Move。
+		if mover, canMove := ov.(spellTimerMovableOverlay); canMove &&
+			block.visible && sideRes.Reused && sideRes.Moved &&
+			sameSpellTimerFramePixels(block.lastFrame, sideRes.Frame) {
+			block.lastFrame = sideRes.Frame
+			block.lastOrigin = origin
+			block.lastPanel = panel
+			block.lastPos = wantPos
+			block.lastClientSize = clientSize
+			block.clipped = clipped
+			s.equip.moveCount++
+			ops[i] = blockApplyOp{kind: applyMove, ov: ov, mover: mover, pos: wantPos}
+			continue
+		}
+
+		// 3. 首次展示、之前隐藏或像素内容/尺寸变化：执行 Show 上传局部位图。
+		block.visible = true
+		block.lastFrame = sideRes.Frame
+		block.lastOrigin = origin
+		block.lastPanel = panel
+		block.lastPos = wantPos
+		block.lastClientSize = clientSize
+		block.clipped = clipped
+		s.equip.showCount++
+		ops[i] = blockApplyOp{kind: applyShow, ov: ov, frame: sideRes.Frame}
 	}
-
-	if sideRes.Frame == nil {
-		var hideOv spellTimerOverlay
-		if side.visible {
-			side.visible = false
-			hideOv = side.overlay
-		}
-		s.mu.Unlock()
-		if hideOv != nil {
-			hideOv.Hide()
-		}
-		s.overlayMu.Unlock()
-		if discardOv != nil {
-			discardOv.Close()
-		}
-		return
-	}
-
-	ov := side.overlay
-	if ov == nil {
-		s.mu.Unlock()
-		s.overlayMu.Unlock()
-		if discardOv != nil {
-			discardOv.Close()
-		}
-		return
-	}
-
-	clientRC := s.lastClientRect
-	origin := image.Pt(clientRC.X, clientRC.Y)
-	wantPos := origin.Add(sideRes.Frame.Rect.Min)
-
-	// 1. 静态内容且窗口位置与原点完全一致：零上传、零 Show、零 Move。
-	if side.visible && sideRes.Reused && !sideRes.Moved &&
-		side.lastFrame == sideRes.Frame &&
-		side.lastOrigin == origin &&
-		side.lastPos == wantPos {
-		s.equip.staticReuseCount++
-		s.mu.Unlock()
-		s.overlayMu.Unlock()
-		if discardOv != nil {
-			discardOv.Close()
-		}
-		return
-	}
-
-	// 2. 位图未变仅位置平移且浮层支持 Move：优先仅移动窗口，绝不重新上传位图。
-	if mover, canMove := ov.(spellTimerMovableOverlay); canMove &&
-		side.visible && sideRes.Reused && sideRes.Moved &&
-		side.lastFrame != nil &&
-		side.lastFrame.Width == sideRes.Frame.Width &&
-		side.lastFrame.Height == sideRes.Frame.Height {
-		side.lastFrame = sideRes.Frame
-		side.lastOrigin = origin
-		side.lastPanel = panel
-		side.lastPos = wantPos
-		s.equip.moveCount++
-		s.mu.Unlock()
-		mover.Move(wantPos)
-		s.overlayMu.Unlock()
-		if discardOv != nil {
-			discardOv.Close()
-		}
-		return
-	}
-
-	// 3. 首次展示或内容/尺寸变化：执行 Show 上传局部位图。
-	side.visible = true
-	side.lastFrame = sideRes.Frame
-	side.lastOrigin = origin
-	side.lastPanel = panel
-	side.lastPos = wantPos
-	s.equip.showCount++
+	s.equip.hasRendered = true
 	s.mu.Unlock()
 
-	showOK := true
-	if ovRes, ok := ov.(spellTimerOverlayWithResult); ok {
-		showOK = ovRes.ShowWithResult(origin, sideRes.Frame)
-	} else {
-		ov.Show(origin, sideRes.Frame)
+	var failedShow [spellTimerEquipBlockCount]bool
+	hasFailedShow := false
+	for i := 0; i < int(spellTimerEquipBlockCount); i++ {
+		op := ops[i]
+		switch op.kind {
+		case applyHide:
+			op.ov.Hide()
+		case applyMove:
+			op.mover.Move(op.pos)
+		case applyShow:
+			showOK := true
+			if ovRes, ok := op.ov.(spellTimerOverlayWithResult); ok {
+				showOK = ovRes.ShowWithResult(origin, op.frame)
+			} else {
+				op.ov.Show(origin, op.frame)
+			}
+			if !showOK {
+				failedShow[i] = true
+				hasFailedShow = true
+			}
+		}
 	}
-	if !showOK {
+	if hasFailedShow {
 		s.mu.Lock()
-		if side.overlay == ov {
-			side.visible = false
-			side.lastFrame = nil
+		for i := 0; i < int(spellTimerEquipBlockCount); i++ {
+			if failedShow[i] && s.equip.blocks[i].overlay == ops[i].ov {
+				s.equip.blocks[i].visible = false
+				s.equip.blocks[i].lastFrame = nil
+				s.equip.blocks[i].clipped = expectedCounts[i] > 0
+			}
 		}
 		s.mu.Unlock()
 	}
 	s.overlayMu.Unlock()
-	if discardOv != nil {
-		discardOv.Close()
+
+	for i := 0; i < discardCount; i++ {
+		discard[i].Close()
 	}
 }
 
-// moveEquipmentOverlaysToPanel 拖动面板期间仅平移已可见的左右装备穿透窗，不重画不上传。
+// moveEquipmentOverlaysToPanel 拖动面板期间使用固定数组预判四块装备窗操作并一次提交：
+//   - 进入拖动即递增 drawSeq 使在途旧帧失效；
+//   - 任意块存在缩放/尺寸变化、此前被裁剪/隐藏需尝试恢复、或新位置触及安全边距时，绝不先移动部分窗口，直接整体转入重排；
+//   - 纯平移且全部在安全区内时，零分配零重栅格仅对位置变化的块各执行一次 Move。
 // 严格遵守 overlayMu -> mu 锁顺序。
 func (s *spellTimerSession) moveEquipmentOverlaysToPanel(panel spellTimerPanel) bool {
 	type moveOp struct {
+		idx   int
 		mover spellTimerMovableOverlay
 		pos   image.Point
 	}
-	var ops []moveOp
+	var ops [spellTimerEquipBlockCount]moveOp
+	opCount := 0
 	needRerender := false
 
 	s.overlayMu.Lock()
 	s.mu.Lock()
-	if s.equip.closed || s.equip.focusLostHold || !s.tabDown || !s.calibrated || !s.equip.enabled {
+	if (s.ctx != nil && s.ctx.Err() != nil) || s.equip.closed || s.equip.focusLostHold || !s.tabDown || !s.calibrated || !s.equip.enabled {
 		s.mu.Unlock()
 		s.overlayMu.Unlock()
 		return false
 	}
-	clientRC := s.lastClientRect
-	edgeMargin := int(math.Round(spellTimerEquipEdgeMarginU * panel.s))
-	if edgeMargin < 4 {
-		edgeMargin = 4
-	}
-	sides := []*spellTimerEquipmentSideOverlayState{&s.equip.left, &s.equip.right}
-	for _, side := range sides {
-		if !side.visible || side.overlay == nil || side.lastFrame == nil {
-			// 若已有装备快照但某侧当前因贴边隐藏，拖动移回安全区时需重算以恢复显示。
-			if s.equip.hasSnapshot {
-				needRerender = true
-			}
-			continue
-		}
-		mover, canMove := side.overlay.(spellTimerMovableOverlay)
-		if !canMove {
-			needRerender = true
-			continue
-		}
-		frame := side.lastFrame
-		dx := int(math.Round(panel.cx - side.lastPanel.cx))
-		dy := int(math.Round(panel.line - side.lastPanel.line))
-		pos := image.Pt(clientRC.X+frame.Rect.Min.X+dx, clientRC.Y+frame.Rect.Min.Y+dy)
-		// 拖动触及窗口安全边距时禁止向内挤压覆盖计时卡，交由重算路径隐藏或安全避让。
-		if pos.X < clientRC.X+edgeMargin || pos.X+frame.Width > clientRC.X+clientRC.W-edgeMargin ||
-			pos.Y < clientRC.Y+edgeMargin || pos.Y+frame.Height > clientRC.Y+clientRC.H-edgeMargin {
-			needRerender = true
-			continue
-		}
-		if pos == side.lastPos {
-			continue
-		}
-		side.lastPos = pos
-		s.equip.moveCount++
-		ops = append(ops, moveOp{mover: mover, pos: pos})
-	}
-	s.mu.Unlock()
+	// 拖动使在途旧帧立即失效，防止旧坐标帧迟到回写覆盖拖动后位置。
+	s.equip.drawSeq++
 
-	for _, op := range ops {
-		op.mover.Move(op.pos)
+	clientRC := s.lastClientRect
+	clientSize := image.Pt(clientRC.W, clientRC.H)
+	edgeMargin := spellTimerEquipEdgeMarginPx(panel.s)
+	panelScaleBits := math.Float64bits(panel.s)
+
+	if s.equip.hasSnapshot && !s.equip.hasRendered {
+		needRerender = true
 	}
-	s.overlayMu.Unlock()
+
+	if !needRerender {
+		for i := 0; i < int(spellTimerEquipBlockCount); i++ {
+			block := &s.equip.blocks[i]
+			if block.clipped {
+				// 此前存在整块隐藏（如单侧总额/个人列）或部分行被边缘裁剪，拖动移回时必须重排以恢复。
+				needRerender = true
+				break
+			}
+			if !block.visible || block.overlay == nil || block.lastFrame == nil {
+				continue
+			}
+			if math.Float64bits(block.lastPanel.s) != panelScaleBits || block.lastClientSize != clientSize {
+				// 缩放或客户区尺寸变化必须重排，不可沿用旧尺寸位图平移。
+				needRerender = true
+				break
+			}
+			mover, canMove := block.overlay.(spellTimerMovableOverlay)
+			if !canMove {
+				needRerender = true
+				break
+			}
+			frame := block.lastFrame
+			dx := int(math.Round(panel.cx - block.lastPanel.cx))
+			dy := int(math.Round(panel.line - block.lastPanel.line))
+			pos := image.Pt(clientRC.X+frame.Rect.Min.X+dx, clientRC.Y+frame.Rect.Min.Y+dy)
+			if pos.X < clientRC.X+edgeMargin || pos.X+frame.Width > clientRC.X+clientRC.W-edgeMargin ||
+				pos.Y < clientRC.Y+edgeMargin || pos.Y+frame.Height > clientRC.Y+clientRC.H-edgeMargin {
+				needRerender = true
+				break
+			}
+			if pos == block.lastPos {
+				continue
+			}
+			ops[opCount] = moveOp{idx: i, mover: mover, pos: pos}
+			opCount++
+		}
+	}
 
 	if needRerender {
+		s.mu.Unlock()
+		s.overlayMu.Unlock()
 		s.renderAndShowCurrentEquipmentOverlays()
 		return true
 	}
-	return len(ops) > 0
+
+	for i := 0; i < opCount; i++ {
+		s.equip.blocks[ops[i].idx].lastPos = ops[i].pos
+		s.equip.moveCount++
+	}
+	s.mu.Unlock()
+
+	for i := 0; i < opCount; i++ {
+		ops[i].mover.Move(ops[i].pos)
+	}
+	s.overlayMu.Unlock()
+	return opCount > 0
 }

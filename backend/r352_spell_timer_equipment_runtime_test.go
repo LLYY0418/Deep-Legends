@@ -693,6 +693,50 @@ func (h *r352SessionHarness) faceLoadCount(champ string) int {
 	return h.faceLoads[champ]
 }
 
+func (h *r352SessionHarness) equipOverlays() [spellTimerEquipBlockCount]*r352MovableFakeOverlay {
+	var out [spellTimerEquipBlockCount]*r352MovableFakeOverlay
+	s := h.session()
+	if s == nil {
+		return out
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.equip.blocks {
+		if ov, ok := s.equip.blocks[i].overlay.(*r352MovableFakeOverlay); ok {
+			out[i] = ov
+		}
+	}
+	return out
+}
+
+func (h *r352SessionHarness) allEquipOverlaysVisible() bool {
+	ovs := h.equipOverlays()
+	for _, ov := range ovs {
+		if ov == nil {
+			return false
+		}
+		v, _, _, _, _, _, f := ov.State()
+		if !v || f == nil {
+			return false
+		}
+	}
+	return true
+}
+
+func (h *r352SessionHarness) anyEquipOverlayVisible() bool {
+	ovs := h.equipOverlays()
+	for _, ov := range ovs {
+		if ov == nil {
+			continue
+		}
+		v, _, _, _, _, _, _ := ov.State()
+		if v {
+			return true
+		}
+	}
+	return false
+}
+
 // TestR352EquipmentSettingsPersistenceAPIAndRollback 验证单字段持久化、旧偏好兼容、依赖计时开关、不隐式安装与存储失败回滚。
 func TestR352EquipmentSettingsPersistenceAPIAndRollback(t *testing.T) {
 	dir := t.TempDir()
@@ -820,15 +864,10 @@ func TestR352EquipmentNoTimerCardIndependentAndExpiry(t *testing.T) {
 	h := newR352SessionHarness(t, true, true)
 	defer h.mgr.Stop("test-done")
 
-	// 首次按 Tab：无任何计时卡，但应复用 foundView 或按需补截 1 次紧凑小条匹配己方行并显示双侧独立穿透窗
+	// 首次按 Tab：无任何计时卡，但应复用 foundView 或按需补截 1 次紧凑小条匹配己方行并显示四块独立内嵌穿透窗
 	h.inp.Send(spellInputEvent{Kind: "tab", Down: true})
-	waitSpellTimerCondition(t, 2*time.Second, "both equipment overlays visible and all 5 ally rows bound", func() bool {
-		if h.overlayCount() < 3 {
-			return false
-		}
-		v1, _, _, _, _, _, f1 := h.overlayAt(1).State()
-		v2, _, _, _, _, _, f2 := h.overlayAt(2).State()
-		if !v1 || !v2 || f1 == nil || f2 == nil {
+	waitSpellTimerCondition(t, 2*time.Second, "all 4 equipment overlays visible and all 5 ally rows bound", func() bool {
+		if !h.allEquipOverlaysVisible() {
 			return false
 		}
 		s := h.session()
@@ -912,10 +951,8 @@ func TestR352EquipmentNoTimerCardIndependentAndExpiry(t *testing.T) {
 		vt, _, _, _, _, _, _ := h.overlayAt(0).State()
 		return !vt
 	})
-	v1, _, _, _, _, _, _ := h.overlayAt(1).State()
-	v2, _, _, _, _, _, _ := h.overlayAt(2).State()
-	if !v1 || !v2 {
-		t.Fatalf("expiring last timer card must keep equipment overlays visible: left=%v right=%v", v1, v2)
+	if !h.allEquipOverlaysVisible() {
+		t.Fatalf("expiring last timer card must keep all 4 equipment overlays visible")
 	}
 }
 
@@ -927,10 +964,7 @@ func TestR352EquipmentRapidToggleThrottleAndLateResponse(t *testing.T) {
 	// 首次开 Tab 校准并拿第一份快照
 	h.inp.Send(spellInputEvent{Kind: "tab", Down: true})
 	waitSpellTimerCondition(t, 2*time.Second, "first equip show", func() bool {
-		return h.overlayCount() >= 3 && func() bool {
-			v1, _, _, _, _, _, _ := h.overlayAt(1).State()
-			return v1
-		}()
+		return h.allEquipOverlaysVisible()
 	})
 	callsAfterFirst := h.live.PlayerCalls()
 
@@ -938,36 +972,39 @@ func TestR352EquipmentRapidToggleThrottleAndLateResponse(t *testing.T) {
 	for i := 0; i < 3; i++ {
 		h.inp.Send(spellInputEvent{Kind: "tab", Down: false})
 		waitSpellTimerCondition(t, 1*time.Second, "equip hidden on tab up", func() bool {
-			v1, _, _, _, _, _, _ := h.overlayAt(1).State()
-			return !v1
+			return !h.anyEquipOverlayVisible()
 		})
 		h.inp.Send(spellInputEvent{Kind: "tab", Down: true})
 		waitSpellTimerCondition(t, 1*time.Second, "equip reshown from cache", func() bool {
-			v1, _, _, _, _, _, _ := h.overlayAt(1).State()
-			return v1
+			return h.allEquipOverlaysVisible()
 		})
 	}
 	if got := h.live.PlayerCalls(); got != callsAfterFirst {
 		t.Fatalf("rapid tab toggles within 1s must reuse cache without refetch: before=%d after=%d", callsAfterFirst, got)
 	}
 
-	// 静态内容长按超过 1s 触发刷新，数据未变时不应重复 Show 上传位图
-	_, showsBeforeStatic, _, _, _, _, _ := h.overlayAt(1).State()
+	// 静态内容长按超过 1s 触发刷新，数据未变时四块均不应重复 Show 上传位图
+	ovs := h.equipOverlays()
+	var showsBeforeStatic [spellTimerEquipBlockCount]int
+	for i, ov := range ovs {
+		_, showsBeforeStatic[i], _, _, _, _, _ = ov.State()
+	}
 	h.clk.Advance(1500 * time.Millisecond)
 	waitSpellTimerCondition(t, 2*time.Second, "1s tick static refresh", func() bool {
 		return h.live.PlayerCalls() > callsAfterFirst
 	})
 	time.Sleep(40 * time.Millisecond)
-	_, showsAfterStatic, _, _, _, _, _ := h.overlayAt(1).State()
-	if showsAfterStatic != showsBeforeStatic {
-		t.Fatalf("static equipment content must not re-upload Show: before=%d after=%d", showsBeforeStatic, showsAfterStatic)
+	for i, ov := range ovs {
+		_, showsAfterStatic, _, _, _, _, _ := ov.State()
+		if showsAfterStatic != showsBeforeStatic[i] {
+			t.Fatalf("static equipment block %d must not re-upload Show: before=%d after=%d", i, showsBeforeStatic[i], showsAfterStatic)
+		}
 	}
 
-	// 松开 Tab 后推进时间，模拟慢响应迟到：释放后在途请求必须被取消且绝不复活窗口
+	// 松开 Tab 后推进时间，模拟慢响应迟到：释放后在途请求必须被取消且绝不复活四块窗口
 	h.inp.Send(spellInputEvent{Kind: "tab", Down: false})
 	waitSpellTimerCondition(t, 1*time.Second, "hidden before slow test", func() bool {
-		v1, _, _, _, _, _, _ := h.overlayAt(1).State()
-		return !v1
+		return !h.anyEquipOverlayVisible()
 	})
 
 	h.clk.Advance(2 * time.Second)
@@ -985,15 +1022,13 @@ func TestR352EquipmentRapidToggleThrottleAndLateResponse(t *testing.T) {
 		t.Fatalf("timed out waiting for slow equipment fetch to start")
 	}
 
-	// 在途期间松开 Tab：立即取消请求并隐藏窗口
+	// 在途期间松开 Tab：立即取消请求并隐藏全部窗口
 	h.inp.Send(spellInputEvent{Kind: "tab", Down: false})
 	close(blockCh)
 	time.Sleep(60 * time.Millisecond)
 
-	v1, _, _, _, _, _, _ := h.overlayAt(1).State()
-	v2, _, _, _, _, _, _ := h.overlayAt(2).State()
-	if v1 || v2 {
-		t.Fatalf("late response after tab up must never resurrect overlays: left=%v right=%v", v1, v2)
+	if h.anyEquipOverlayVisible() {
+		t.Fatalf("late response after tab up must never resurrect any equipment overlay")
 	}
 }
 
@@ -1002,17 +1037,17 @@ func TestR352EquipmentDragMoveAndRowSwapInvalidation(t *testing.T) {
 	h := newR352SessionHarness(t, true, true)
 
 	h.inp.Send(spellInputEvent{Kind: "tab", Down: true})
-	waitSpellTimerCondition(t, 2*time.Second, "initial equip visible", func() bool {
-		if h.overlayCount() < 3 {
-			return false
-		}
-		v1, _, _, _, _, _, _ := h.overlayAt(1).State()
-		v2, _, _, _, _, _, _ := h.overlayAt(2).State()
-		return v1 && v2
+	waitSpellTimerCondition(t, 2*time.Second, "initial 4 equip blocks visible", func() bool {
+		return h.allEquipOverlaysVisible()
 	})
 
-	// 1. 拖动平移面板（无计时卡）：基于当前已校准面板偏移 +80px,+40px，调用 moveEquipmentOverlaysToPanel 优先 Move 不重画
-	_, showsBeforeMove, movesBeforeMove, _, _, posBeforeMove, _ := h.overlayAt(1).State()
+	// 1. 拖动平移面板（无计时卡）：基于当前已校准面板偏移 +80px,+40px，四块均优先 Move 不重画
+	ovs := h.equipOverlays()
+	var showsBeforeMove, movesBeforeMove [spellTimerEquipBlockCount]int
+	var posBeforeMove [spellTimerEquipBlockCount]image.Point
+	for i, ov := range ovs {
+		_, showsBeforeMove[i], movesBeforeMove[i], _, _, posBeforeMove[i], _ = ov.State()
+	}
 	s := h.session()
 	s.mu.Lock()
 	movedPanel := s.layout.panel
@@ -1022,12 +1057,15 @@ func TestR352EquipmentDragMoveAndRowSwapInvalidation(t *testing.T) {
 	if !s.moveEquipmentOverlaysToPanel(movedPanel) {
 		t.Fatalf("expected moveEquipmentOverlaysToPanel to move overlays")
 	}
-	_, showsAfterMove, movesAfterMove, _, _, posAfterMove, _ := h.overlayAt(1).State()
-	if showsAfterMove != showsBeforeMove || movesAfterMove <= movesBeforeMove {
-		t.Fatalf("drag move must use Move without Show: shows %d->%d moves %d->%d", showsBeforeMove, showsAfterMove, movesBeforeMove, movesAfterMove)
-	}
-	if posAfterMove.X-posBeforeMove.X != 80 || posAfterMove.Y-posBeforeMove.Y != 40 {
-		t.Fatalf("unexpected moved position delta: before=%v after=%v", posBeforeMove, posAfterMove)
+	for i, ov := range ovs {
+		_, showsAfterMove, movesAfterMove, _, _, posAfterMove, _ := ov.State()
+		if showsAfterMove != showsBeforeMove[i] || movesAfterMove <= movesBeforeMove[i] {
+			t.Fatalf("block %d drag move must use Move without Show: shows %d->%d moves %d->%d",
+				i, showsBeforeMove[i], showsAfterMove, movesBeforeMove[i], movesAfterMove)
+		}
+		if posAfterMove.X-posBeforeMove[i].X != 80 || posAfterMove.Y-posBeforeMove[i].Y != 40 {
+			t.Fatalf("block %d unexpected moved position delta: before=%v after=%v", i, posBeforeMove[i], posAfterMove)
+		}
 	}
 
 	// 2. 模拟玩家在记分板上拖拽换位：互换己方行 0 与行 1（Garen <-> Vi）并互换敌方行 0 与行 1（Darius <-> LeeSin）
@@ -1061,21 +1099,20 @@ func TestR352EquipmentDragMoveAndRowSwapInvalidation(t *testing.T) {
 		t.Fatalf("ally row 0 after swap expected Vi 1100, got %+v", inAfterSwap.Right.Rows[0])
 	}
 
-	// 3. 失焦时自动隐藏装备穿透窗
+	// 3. 失焦时自动隐藏全部四块装备穿透窗
 	h.capr.SetForeground(false)
 	s.onMaintenanceForegroundCheck()
-	v1, _, _, _, _, _, _ := h.overlayAt(1).State()
-	v2, _, _, _, _, _, _ := h.overlayAt(2).State()
-	if v1 || v2 {
-		t.Fatalf("losing foreground must hide equipment overlays: left=%v right=%v", v1, v2)
+	if h.anyEquipOverlayVisible() {
+		t.Fatalf("losing foreground must hide all 4 equipment overlays")
 	}
 
-	// 4. 关闭装备价值开关：原生窗口必须 Close 并释放渲染器与模板
+	// 4. 关闭装备价值开关：全部四块原生窗口必须 Close 并释放渲染器与模板
 	h.mgr.SetEquipmentFlag(false)
-	_, _, _, _, closed1, _, _ := h.overlayAt(1).State()
-	_, _, _, _, closed2, _, _ := h.overlayAt(2).State()
-	if !closed1 || !closed2 {
-		t.Fatalf("disabling equipment must close both native overlays: left=%v right=%v", closed1, closed2)
+	for i, ov := range ovs {
+		_, _, _, _, closed, _, _ := ov.State()
+		if !closed {
+			t.Fatalf("disabling equipment must close native overlay block %d", i)
+		}
 	}
 	s.mu.Lock()
 	leaked := s.equip.renderer != nil || len(s.equip.allyTemplates) != 0 || s.equip.hasSnapshot
@@ -1093,11 +1130,8 @@ func TestR352EquipmentSlowFetchDoesNotBlockClickSnapshot(t *testing.T) {
 	defer h.mgr.Stop("test-done")
 
 	h.inp.Send(spellInputEvent{Kind: "tab", Down: true})
-	waitSpellTimerCondition(t, 2*time.Second, "calibrated and initial equip shown", func() bool {
-		return h.overlayCount() >= 3 && func() bool {
-			v1, _, _, _, _, _, _ := h.overlayAt(1).State()
-			return v1
-		}()
+	waitSpellTimerCondition(t, 2*time.Second, "calibrated and initial 4 equip blocks shown", func() bool {
+		return h.allEquipOverlaysVisible()
 	})
 
 	// 推进时钟后让下一次装备拉取卡住，同时在点击时返回带有 3158 明朗之靴的最新玩家列表
@@ -1164,23 +1198,23 @@ func TestR352EquipmentSlowFetchDoesNotBlockClickSnapshot(t *testing.T) {
 	close(equipRelease)
 }
 
-// TestR352EquipmentRuntimeAdaptiveEndToEnd 端到端验证真实会话中的自适应留宽行为：
-// 覆盖 4:3 无卡、16:10 无卡/单列/金额变化不抖动/双列隐藏/末卡消失收回、16:9 宽度切换与拖动贴边。
-func TestR352EquipmentRuntimeAdaptiveEndToEnd(t *testing.T) {
-	// 辅助：获取当前会话左右装备窗和计时卡窗的实时状态。
-	getOverlays := func(s *spellTimerSession) (timerOv, leftOv, rightOv *r352MovableFakeOverlay) {
+// TestR352EquipmentRuntimeEmbeddedFourBlockEndToEnd 端到端验证记分板内嵌四块装备价值浮层接入规范：
+// 覆盖 4:3 无卡四块落点、16:10 无卡/单列/双列/末卡消失完全不触发装备重绘查询或移位且与计时卡 0 重叠、
+// 16:9 双列并存与拖动贴边裁剪/拖回恢复。
+func TestR352EquipmentRuntimeEmbeddedFourBlockEndToEnd(t *testing.T) {
+	// 辅助：获取当前会话计时卡窗和四块装备窗。
+	getOverlays := func(s *spellTimerSession) (timerOv *r352MovableFakeOverlay, blocks [spellTimerEquipBlockCount]*r352MovableFakeOverlay) {
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		if ov, ok := s.overlay.(*r352MovableFakeOverlay); ok {
 			timerOv = ov
 		}
-		if ov, ok := s.equip.left.overlay.(*r352MovableFakeOverlay); ok {
-			leftOv = ov
+		for i := range s.equip.blocks {
+			if ov, ok := s.equip.blocks[i].overlay.(*r352MovableFakeOverlay); ok {
+				blocks[i] = ov
+			}
 		}
-		if ov, ok := s.equip.right.overlay.(*r352MovableFakeOverlay); ok {
-			rightOv = ov
-		}
-		return timerOv, leftOv, rightOv
+		return timerOv, blocks
 	}
 
 	// 辅助：由原生窗口实际屏幕坐标 lastPos 与客户区原点还原当前真实客户区矩形（兼容 Move 仅平移不替换 frame.Rect 的语义）。
@@ -1199,57 +1233,72 @@ func TestR352EquipmentRuntimeAdaptiveEndToEnd(t *testing.T) {
 		return true, image.Rect(minPt.X, minPt.Y, minPt.X+frame.Width, minPt.Y+frame.Height)
 	}
 
-	// 1. 4:3 (1600x1200) 无计时卡有值：双侧紧贴记分板可见且不越界。
-	t.Run("4_3_empty_timer_visible", func(t *testing.T) {
+	// 1. 4:3 (1600x1200) 无计时卡有值：四块内嵌浮层全部可见、全在屏幕内且落点符合记分板内嵌坐标规范。
+	t.Run("4_3_embedded_four_blocks_visible", func(t *testing.T) {
 		h := newR352SessionHarnessWithResolution(t, true, false, 1600, 1200)
 		defer h.mgr.Stop("test-done")
 
 		s := h.session()
 		h.inp.Send(spellInputEvent{Kind: "tab", Down: true})
 
-		waitSpellTimerCondition(t, 3*time.Second, "4:3 both equipment sides visible", func() bool {
-			_, lOv, rOv := getOverlays(s)
-			lv, _ := overlayClientRect(s, lOv)
-			rv, _ := overlayClientRect(s, rOv)
-			return lv && rv
+		waitSpellTimerCondition(t, 3*time.Second, "4:3 all 4 equipment blocks visible", func() bool {
+			return h.allEquipOverlaysVisible()
 		})
 
-		_, lOv, rOv := getOverlays(s)
-		_, lRect := overlayClientRect(s, lOv)
-		_, rRect := overlayClientRect(s, rOv)
+		_, blocks := getOverlays(s)
 		screen := image.Rect(0, 0, 1600, 1200)
-		if !lRect.In(screen) || !rRect.In(screen) {
-			t.Fatalf("4:3 empty equipment out of screen: left=%v right=%v", lRect, rRect)
+		var rects [spellTimerEquipBlockCount]image.Rectangle
+		for i, ov := range blocks {
+			vis, rc := overlayClientRect(s, ov)
+			if !vis || !rc.In(screen) {
+				t.Fatalf("4:3 block %d invalid or out of screen: vis=%v rect=%v", i, vis, rc)
+			}
+			rects[i] = rc
+		}
+		// 核验四块两两互不重叠，且个人列中心对齐左右七格装备栏上方、总额位于统计行两端。
+		for i := 0; i < int(spellTimerEquipBlockCount); i++ {
+			for j := i + 1; j < int(spellTimerEquipBlockCount); j++ {
+				if rects[i].Overlaps(rects[j]) {
+					t.Fatalf("4:3 block %d overlaps block %d: %v vs %v", i, j, rects[i], rects[j])
+				}
+			}
 		}
 		s.mu.Lock()
 		actualPanel := s.layout.panel
 		s.mu.Unlock()
-		wantLeftMaxX := int(math.Round(actualPanel.cx - spellTimerCardLeftOffset*actualPanel.s))
-		wantRightMinX := int(math.Round(actualPanel.cx + spellTimerCardRightOffset*actualPanel.s))
-		if lRect.Max.X != wantLeftMaxX || rRect.Min.X != wantRightMinX {
-			t.Fatalf("4:3 empty equipment should hug panel edge: got %d/%d want %d/%d",
-				lRect.Max.X, rRect.Min.X, wantLeftMaxX, wantRightMinX)
+		wantLeftCX := int(math.Round(spellTimerEquipPersonalCenterX(actualPanel, true)))
+		wantRightCX := int(math.Round(spellTimerEquipPersonalCenterX(actualPanel, false)))
+		gotLeftCX := (rects[spellTimerEquipBlockLeft].Min.X + rects[spellTimerEquipBlockLeft].Max.X) / 2
+		gotRightCX := (rects[spellTimerEquipBlockRight].Min.X + rects[spellTimerEquipBlockRight].Max.X) / 2
+		if math.Abs(float64(gotLeftCX-wantLeftCX)) > 2 || math.Abs(float64(gotRightCX-wantRightCX)) > 2 {
+			t.Fatalf("4:3 personal columns misaligned: got cx=(%d,%d) want=(%d,%d)", gotLeftCX, gotRightCX, wantLeftCX, wantRightCX)
 		}
 	})
 
-	// 2. 16:10 (1920x1200)：无卡 -> 单列避让 -> 金额变化与同列加行不横跳 -> 双列隐藏 -> 末卡消失收回贴边。
-	t.Run("16_10_empty_single_dual_last_card_gone", func(t *testing.T) {
+	// 2. 16:10 (1920x1200)：无卡 -> 单列 -> 多行单列 + 金额变化 -> 双列 -> 末卡消失。
+	// 计时卡增减/单双列/归零绝不触发任何装备重绘、查询或移位；四块内嵌与单/双列计时卡全程 0 重叠。
+	t.Run("16_10_timer_changes_never_affect_embedded_equipment", func(t *testing.T) {
 		h := newR352SessionHarnessWithResolution(t, true, false, 1920, 1200)
 		defer h.mgr.Stop("test-done")
 
 		s := h.session()
 		h.inp.Send(spellInputEvent{Kind: "tab", Down: true})
 
-		waitSpellTimerCondition(t, 4*time.Second, "16:10 empty both sides visible", func() bool {
-			_, lOv, rOv := getOverlays(s)
-			lv, _ := overlayClientRect(s, lOv)
-			rv, _ := overlayClientRect(s, rOv)
-			return lv && rv
+		waitSpellTimerCondition(t, 4*time.Second, "16:10 all 4 equipment blocks visible", func() bool {
+			return h.allEquipOverlaysVisible()
 		})
 
-		_, lOv, rOv := getOverlays(s)
-		_, emptyLeftRect := overlayClientRect(s, lOv)
-		_, emptyRightRect := overlayClientRect(s, rOv)
+		_, blocks := getOverlays(s)
+		var baseRects [spellTimerEquipBlockCount]image.Rectangle
+		var baseShows, baseMoves [spellTimerEquipBlockCount]int
+		for i, ov := range blocks {
+			_, baseRects[i] = overlayClientRect(s, ov)
+			_, baseShows[i], baseMoves[i], _, _, _, _ = ov.State()
+		}
+		s.mu.Lock()
+		renderCountBefore := s.equip.renderCount
+		fetchCountBefore := s.equip.fetchCount
+		s.mu.Unlock()
 
 		// 首次加卡（单列：敌方第 0 行记闪现）
 		qpc, _ := h.clk.QPC()
@@ -1264,79 +1313,43 @@ func TestR352EquipmentRuntimeAdaptiveEndToEnd(t *testing.T) {
 		}
 		s.renderAndShowOverlay()
 
-		timerOv, lOv, rOv := getOverlays(s)
-		if timerOv == nil {
-			t.Fatalf("expected timer overlay created")
-		}
-		tv, tRect := overlayClientRect(s, timerOv)
-		lv, singleLeftRect := overlayClientRect(s, lOv)
-		rv, singleRightRect := overlayClientRect(s, rOv)
-		if !tv || !lv || !rv {
-			t.Fatalf("16:10 single-col should show timer and both equipment sides: tv=%v lv=%v rv=%v", tv, lv, rv)
-		}
-		if singleLeftRect.Max.X >= emptyLeftRect.Max.X || singleRightRect.Min.X <= emptyRightRect.Min.X {
-			t.Fatalf("16:10 single-col should shift symmetrically outward from empty rects: empty=%v/%v single=%v/%v",
-				emptyLeftRect, emptyRightRect, singleLeftRect, singleRightRect)
-		}
-		if singleLeftRect.Overlaps(tRect) || singleRightRect.Overlaps(tRect) {
-			t.Fatalf("16:10 single-col equipment overlaps timer card: left=%v right=%v timer=%v", singleLeftRect, singleRightRect, tRect)
-		}
-
-		// 同一单列布局下新增第 2 行单列卡 + 金额变化（+450 金币），装备窗水平 X 坐标不得抖动。
+		// 升级双列（同一敌方第 0 行追加任务传送 + 第 1 行闪现）
 		s.mu.Lock()
 		out1 := s.tracker.Record(enemy1ID, "SummonerFlash", 600, 600, qpc)
-		s.mu.Unlock()
-		if out1 != spellTimerOutcomeRecorded {
-			t.Fatalf("record flash on enemy1 failed: %v", out1)
-		}
-		s.renderAndShowOverlay()
-
-		updatedPlayers := append([]spellTimerLivePlayer(nil), h.defaultPlayers...)
-		for i := range updatedPlayers {
-			if updatedPlayers[i].ChampionKey == "Darius" {
-				updatedPlayers[i].ItemSlots = makeR352LiveItems(3078, 1055) // +450
-			}
-		}
-		h.live.SetPlayers(updatedPlayers)
-		h.clk.Advance(1500 * time.Millisecond)
-		s.mu.Lock()
-		seq := s.tabSeq
-		s.mu.Unlock()
-		s.onEquipmentMaintenanceTick(seq)
-
-		waitSpellTimerCondition(t, 2*time.Second, "16:10 refreshed gold applied", func() bool {
-			return h.live.PlayerCalls() >= 2
-		})
-		// 再触发一次渲染确保拿到新快照
-		s.renderAndShowCurrentEquipmentOverlays()
-		_, afterGoldLeftRect := overlayClientRect(s, lOv)
-		_, afterGoldRightRect := overlayClientRect(s, rOv)
-		if afterGoldLeftRect.Min.X != singleLeftRect.Min.X || afterGoldLeftRect.Max.X != singleLeftRect.Max.X ||
-			afterGoldRightRect.Min.X != singleRightRect.Min.X || afterGoldRightRect.Max.X != singleRightRect.Max.X {
-			t.Fatalf("16:10 gold/row change caused horizontal jitter: left %v->%v right %v->%v",
-				singleLeftRect, afterGoldLeftRect, singleRightRect, afterGoldRightRect)
-		}
-
-		// 升级双列（同一敌方第 0 行追加任务传送）：16:10 双列无足够空间 -> 双侧装备隐藏，原双列计时卡完好。
-		s.mu.Lock()
 		outDual := s.tracker.Record(enemy0ID, spellTimerKeyQuestTeleport, 600, 600, qpc)
 		s.mu.Unlock()
-		if outDual != spellTimerOutcomeRecorded {
-			t.Fatalf("record dual-col spell on enemy0 failed: %v", outDual)
+		if out1 != spellTimerOutcomeRecorded || outDual != spellTimerOutcomeRecorded {
+			t.Fatalf("record dual-col spells failed: %v / %v", out1, outDual)
 		}
 		s.renderAndShowOverlay()
 
-		tv2, _ := overlayClientRect(s, timerOv)
-		lv2, _ := overlayClientRect(s, lOv)
-		rv2, _ := overlayClientRect(s, rOv)
-		if !tv2 {
-			t.Fatalf("16:10 dual-col timer card must remain visible")
+		timerOv, blocks := getOverlays(s)
+		tv, tRect := overlayClientRect(s, timerOv)
+		if !tv {
+			t.Fatalf("16:10 dual-col timer card must be visible")
 		}
-		if lv2 || rv2 {
-			t.Fatalf("16:10 dual-col lacks safe space and must hide both equipment sides: left=%v right=%v", lv2, rv2)
+		// 四块内嵌与双列计时卡并存 0 重叠，且计时卡增删/变列期间零装备重绘/查询/Show/Move。
+		s.mu.Lock()
+		renderCountAfterDual := s.equip.renderCount
+		fetchCountAfterDual := s.equip.fetchCount
+		s.mu.Unlock()
+		if renderCountAfterDual != renderCountBefore || fetchCountAfterDual != fetchCountBefore {
+			t.Fatalf("timer card changes must not trigger equipment render or fetch: render %d->%d fetch %d->%d",
+				renderCountBefore, renderCountAfterDual, fetchCountBefore, fetchCountAfterDual)
+		}
+		for i, ov := range blocks {
+			vis, rc := overlayClientRect(s, ov)
+			_, sh, mv, _, _, _, _ := ov.State()
+			if !vis || rc != baseRects[i] || sh != baseShows[i] || mv != baseMoves[i] {
+				t.Fatalf("16:10 block %d moved/redrew on timer change: vis=%v rect %v->%v shows %d->%d moves %d->%d",
+					i, vis, baseRects[i], rc, baseShows[i], sh, baseMoves[i], mv)
+			}
+			if rc.Overlaps(tRect) {
+				t.Fatalf("16:10 dual-col timer overlaps embedded block %d: block=%v timer=%v", i, rc, tRect)
+			}
 		}
 
-		// 末卡消失（取消全部计时卡并刷新）：计时卡隐藏，双侧装备窗立即恢复并回到紧贴面板坐标。
+		// 末卡消失（取消全部计时卡并刷新）：计时卡隐藏，四块内嵌保持原位且不触发重绘或移位。
 		s.mu.Lock()
 		s.tracker.Cancel(enemy0ID, "SummonerFlash", 0)
 		s.tracker.Cancel(enemy0ID, spellTimerKeyQuestTeleport, 0)
@@ -1345,36 +1358,62 @@ func TestR352EquipmentRuntimeAdaptiveEndToEnd(t *testing.T) {
 		s.renderAndShowOverlay()
 
 		tv3, _ := overlayClientRect(s, timerOv)
-		lv3, backLeftRect := overlayClientRect(s, lOv)
-		rv3, backRightRect := overlayClientRect(s, rOv)
 		if tv3 {
 			t.Fatalf("timer overlay should hide after last card disappears")
 		}
-		if !lv3 || !rv3 {
-			t.Fatalf("16:10 equipment should immediately restore after last card disappears: left=%v right=%v", lv3, rv3)
+		s.mu.Lock()
+		renderCountAfterClear := s.equip.renderCount
+		fetchCountAfterClear := s.equip.fetchCount
+		s.mu.Unlock()
+		if renderCountAfterClear != renderCountBefore || fetchCountAfterClear != fetchCountBefore {
+			t.Fatalf("clearing last timer card must not trigger equipment render or fetch: render %d->%d fetch %d->%d",
+				renderCountBefore, renderCountAfterClear, fetchCountBefore, fetchCountAfterClear)
 		}
-		if backLeftRect != emptyLeftRect || backRightRect != emptyRightRect {
-			t.Fatalf("16:10 equipment did not return to panel-hugging rect: got %v/%v want %v/%v",
-				backLeftRect, backRightRect, emptyLeftRect, emptyRightRect)
+		for i, ov := range blocks {
+			vis, rc := overlayClientRect(s, ov)
+			if !vis || rc != baseRects[i] {
+				t.Fatalf("16:10 block %d changed after timer cleared: vis=%v rect %v->%v", i, vis, baseRects[i], rc)
+			}
+		}
+
+		// 金额变化（+450 金币）仅重绘，不引起水平横跳。
+		updatedPlayers := append([]spellTimerLivePlayer(nil), h.defaultPlayers...)
+		for i := range updatedPlayers {
+			if updatedPlayers[i].ChampionKey == "Darius" {
+				updatedPlayers[i].ItemSlots = makeR352LiveItems(3078, 1055)
+			}
+		}
+		h.live.SetPlayers(updatedPlayers)
+		h.clk.Advance(1500 * time.Millisecond)
+		s.mu.Lock()
+		seq := s.tabSeq
+		s.mu.Unlock()
+		s.onEquipmentMaintenanceTick(seq)
+		waitSpellTimerCondition(t, 2*time.Second, "16:10 refreshed gold applied", func() bool {
+			return h.live.PlayerCalls() >= 2
+		})
+		s.renderAndShowCurrentEquipmentOverlays()
+		for i, ov := range blocks {
+			_, rc := overlayClientRect(s, ov)
+			if rc.Min.X != baseRects[i].Min.X || rc.Max.X != baseRects[i].Max.X {
+				t.Fatalf("16:10 gold change caused block %d horizontal jitter: %v->%v", i, baseRects[i], rc)
+			}
 		}
 	})
 
-	// 3. 16:9 (1920x1080)：空卡/单列/双列切换 + 拖动贴边触发卡片内收隐藏右侧 + 拖回恢复。
-	t.Run("16_9_width_switch_and_drag_edge", func(t *testing.T) {
+	// 3. 16:9 (1920x1080)：双列计时卡并存 0 重叠 + 拖动至右边缘贴边裁剪右侧总额 + 拖回居中四块完整恢复。
+	t.Run("16_9_dual_col_and_drag_edge_recovery", func(t *testing.T) {
 		h := newR352SessionHarnessWithResolution(t, true, false, 1920, 1080)
 		defer h.mgr.Stop("test-done")
 
 		s := h.session()
 		h.inp.Send(spellInputEvent{Kind: "tab", Down: true})
 
-		waitSpellTimerCondition(t, 3*time.Second, "16:9 empty equipment visible", func() bool {
-			_, lOv, rOv := getOverlays(s)
-			lv, _ := overlayClientRect(s, lOv)
-			rv, _ := overlayClientRect(s, rOv)
-			return lv && rv
+		waitSpellTimerCondition(t, 3*time.Second, "16:9 all 4 equipment blocks visible", func() bool {
+			return h.allEquipOverlaysVisible()
 		})
 
-		// 切到双列（闪现 + 任务传送）
+		// 切到双列（闪现 + 任务传送），原计时卡与四块内嵌 0 重叠。
 		qpc, _ := h.clk.QPC()
 		s.mu.Lock()
 		s.applyGameTimeCalibrationLocked(600, qpc)
@@ -1387,59 +1426,63 @@ func TestR352EquipmentRuntimeAdaptiveEndToEnd(t *testing.T) {
 		}
 		s.renderAndShowOverlay()
 
-		timerOv, lOv, rOv := getOverlays(s)
+		timerOv, blocks := getOverlays(s)
 		tv, tRect := overlayClientRect(s, timerOv)
-		lv, lRect := overlayClientRect(s, lOv)
-		rv, rRect := overlayClientRect(s, rOv)
-		if !tv || !lv || !rv {
-			t.Fatalf("16:9 dual-col should show timer and both equipment sides")
+		if !tv {
+			t.Fatalf("16:9 dual-col timer card must be visible")
 		}
-		if lRect.Overlaps(tRect) || rRect.Overlaps(tRect) {
-			t.Fatalf("16:9 dual-col equipment overlaps timer card: left=%v right=%v timer=%v", lRect, rRect, tRect)
+		for i, ov := range blocks {
+			vis, rc := overlayClientRect(s, ov)
+			if !vis || rc.Overlaps(tRect) {
+				t.Fatalf("16:9 dual-col block %d invalid or overlaps timer: vis=%v block=%v timer=%v", i, vis, rc, tRect)
+			}
 		}
 
-		// 拖动面板至右边缘贴边：右侧计时卡触发内收，右侧装备窗必须隐藏绝不遮挡原卡，左侧保持可见。
+		// 拖动面板至右边缘使右侧总额越界隐藏，左侧与个人列保持可见且不遮挡计时卡。
 		s.mu.Lock()
 		basePanel := s.layout.panel
 		rightEdgePanel := basePanel
-		rightEdgePanel.cx += 260
+		rightEdgePanel.cx = float64(h.clientW) - 620*basePanel.s
 		s.layout.panel = rightEdgePanel
 		s.mu.Unlock()
 		s.moveEquipmentOverlaysToPanel(rightEdgePanel)
 		s.alignOverlayAfterSettle(rightEdgePanel)
 
-		tvEdge, tEdgeRect := overlayClientRect(s, timerOv)
-		lvEdge, lEdgeRect := overlayClientRect(s, lOv)
-		rvEdge, _ := overlayClientRect(s, rOv)
+		tvEdge, _ := overlayClientRect(s, timerOv)
+		visRT, _ := overlayClientRect(s, blocks[spellTimerEquipBlockRightTotal])
+		visLT, _ := overlayClientRect(s, blocks[spellTimerEquipBlockLeftTotal])
+		visL, _ := overlayClientRect(s, blocks[spellTimerEquipBlockLeft])
 		if !tvEdge {
 			t.Fatalf("timer card must remain visible at right edge")
 		}
-		if rvEdge {
-			t.Fatalf("right equipment side must hide when dragged to right edge / timer clamps")
+		if visRT {
+			t.Fatalf("right total block must hide when dragged past right edge")
 		}
-		if !lvEdge || lEdgeRect.Overlaps(tEdgeRect) {
-			t.Fatalf("left equipment side should remain visible without overlapping timer card")
+		if !visLT || !visL {
+			t.Fatalf("left blocks should remain visible at right edge: left=%v leftTotal=%v", visL, visLT)
 		}
 
-		// 拖回居中：双侧装备窗恢复显示且与计时卡 0 重叠。
+		// 拖回居中：四块全部恢复显示且与双列计时卡 0 重叠。
 		s.mu.Lock()
 		s.layout.panel = basePanel
 		s.mu.Unlock()
 		s.alignOverlayAfterSettle(basePanel)
 
 		tvBack, tBackRect := overlayClientRect(s, timerOv)
-		lvBack, lBackRect := overlayClientRect(s, lOv)
-		rvBack, rBackRect := overlayClientRect(s, rOv)
-		if !tvBack || !lvBack || !rvBack {
-			t.Fatalf("dragging back to center must restore both equipment sides: tv=%v lv=%v rv=%v", tvBack, lvBack, rvBack)
+		if !tvBack {
+			t.Fatalf("timer card must remain visible after dragging back to center")
 		}
-		if lBackRect.Overlaps(tBackRect) || rBackRect.Overlaps(tBackRect) {
-			t.Fatalf("restored equipment overlaps timer card: left=%v right=%v timer=%v", lBackRect, rBackRect, tBackRect)
+		_, blocks = getOverlays(s)
+		for i, ov := range blocks {
+			vis, rc := overlayClientRect(s, ov)
+			if !vis || rc.Overlaps(tBackRect) {
+				t.Fatalf("dragging back to center block %d invalid or overlaps timer: vis=%v block=%v timer=%v", i, vis, rc, tBackRect)
+			}
 		}
 	})
 }
 
-// BenchmarkR352EquipmentRuntimeScenarios 用于 P6 采集静态命中、平移 Move、开合渲染的耗时与分配数据。
+// BenchmarkR352EquipmentRuntimeScenarios 用于 P6 采集四块静态命中、平移 Move、开合渲染的耗时与分配数据。
 func BenchmarkR352EquipmentRuntimeScenarios(b *testing.B) {
 	const clientW, clientH = 1920, 1080
 	s0 := float64(clientH) / spellTimerRefH
@@ -1477,8 +1520,9 @@ func BenchmarkR352EquipmentRuntimeScenarios(b *testing.B) {
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
 			res := rend.Render(panel, clientW, clientH, input, rast)
-			if !res.Left.Reused || res.Left.Moved || !res.Right.Reused || res.Right.Moved {
-				b.Fatalf("expected static reuse hit")
+			if !res.Left.Reused || res.Left.Moved || !res.Right.Reused || res.Right.Moved ||
+				!res.LeftTotal.Reused || res.LeftTotal.Moved || !res.RightTotal.Reused || res.RightTotal.Moved {
+				b.Fatalf("expected all 4 blocks static reuse hit")
 			}
 		}
 	})
@@ -1496,7 +1540,7 @@ func BenchmarkR352EquipmentRuntimeScenarios(b *testing.B) {
 				p.cx -= 24
 			}
 			res := rend.Render(p, clientW, clientH, input, rast)
-			if !res.Left.Reused || !res.Left.Moved {
+			if !res.Left.Reused || !res.Left.Moved || !res.LeftTotal.Reused || !res.LeftTotal.Moved {
 				b.Fatalf("expected moved reuse")
 			}
 		}
@@ -1511,7 +1555,7 @@ func BenchmarkR352EquipmentRuntimeScenarios(b *testing.B) {
 			in.Left.Rows[0].Gold = 3000 + (i % 500)
 			in.Left.Total.Gold = 14167 + (i % 500)
 			res := rend.Render(panel, clientW, clientH, in, rast)
-			if res.Left.Frame == nil || res.Right.Frame == nil {
+			if res.Left.Frame == nil || res.Right.Frame == nil || res.LeftTotal.Frame == nil || res.RightTotal.Frame == nil {
 				b.Fatalf("expected non-nil frames")
 			}
 		}

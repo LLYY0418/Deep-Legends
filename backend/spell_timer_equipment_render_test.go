@@ -505,8 +505,8 @@ func TestSpellTimerEquipmentRenderCompactBoundsNotFullScreen(t *testing.T) {
 	}
 }
 
-// TestSpellTimerEquipmentRenderIndependentOfTimerCards 验证内嵌布局完全不随计时卡有无、单双列或宽度变化，
-// 兼容入口 RenderWithTimerWidth 忽略宽度且静态命中零分配；常规金额变动无水平抖动。
+// TestSpellTimerEquipmentRenderIndependentOfTimerCards 验证内嵌布局完全与计时卡解耦、
+// 常规金额变动无水平抖动且四块静态命中严格零分配。
 func TestSpellTimerEquipmentRenderIndependentOfTimerCards(t *testing.T) {
 	const w, h = 2560, 1440
 	panel := spellTimerPanel{cx: 1280, line: 406.4, s: 1.0}
@@ -517,20 +517,18 @@ func TestSpellTimerEquipmentRenderIndependentOfTimerCards(t *testing.T) {
 	base := renderer.Render(panel, w, h, input, rast)
 	opsAfterBase := rast.rasterOps.Load()
 
-	// 兼容入口传入 0 / 单列 220u / 双列 314u / 负数 / NaN，均应命中静态缓存、坐标不变、零重光栅化。
-	for _, timerW := range []float64{0, spellTimerCardWidthU, spellTimerCardWidthU + spellTimerCardLeftColWidthU + spellTimerCardColGapU, -100, math.NaN()} {
-		got := renderer.RenderWithTimerWidth(panel, w, h, input, timerW, rast)
-		if !got.Left.Reused || got.Left.Moved || got.Left.Frame != base.Left.Frame ||
-			!got.Right.Reused || got.Right.Moved || got.Right.Frame != base.Right.Frame ||
-			!got.LeftTotal.Reused || got.LeftTotal.Moved || got.LeftTotal.Frame != base.LeftTotal.Frame ||
-			!got.RightTotal.Reused || got.RightTotal.Moved || got.RightTotal.Frame != base.RightTotal.Frame {
-			t.Fatalf("timerW=%v must be ignored and hit static cache: %+v", timerW, got)
-		}
-		stateless := renderSpellTimerEquipmentOverlayWithTimerWidth(panel, w, h, input, timerW, spellTimerFakeRasterizer{})
-		assertEquipmentResultMatchesStateless(t, "compat-ignore-width", got, stateless)
+	// 重复静态调用应命中四块静态缓存、坐标不变、零重光栅化，并与无状态渲染完全一致。
+	got := renderer.Render(panel, w, h, input, rast)
+	if !got.Left.Reused || got.Left.Moved || got.Left.Frame != base.Left.Frame ||
+		!got.Right.Reused || got.Right.Moved || got.Right.Frame != base.Right.Frame ||
+		!got.LeftTotal.Reused || got.LeftTotal.Moved || got.LeftTotal.Frame != base.LeftTotal.Frame ||
+		!got.RightTotal.Reused || got.RightTotal.Moved || got.RightTotal.Frame != base.RightTotal.Frame {
+		t.Fatalf("static Render must hit all 4 caches: %+v", got)
 	}
+	stateless := renderSpellTimerEquipmentOverlay(panel, w, h, input, spellTimerFakeRasterizer{})
+	assertEquipmentResultMatchesStateless(t, "static-render", got, stateless)
 	if rast.rasterOps.Load() != opsAfterBase {
-		t.Fatalf("varying timer card width must not trigger re-rasterization")
+		t.Fatalf("static render must not trigger re-rasterization")
 	}
 
 	// 金额在常规 5 位区间变化（13,100 -> 14,550）不引起水平坐标横跳。
@@ -543,18 +541,18 @@ func TestSpellTimerEquipmentRenderIndependentOfTimerCards(t *testing.T) {
 			base.Right.Frame.Rect, rGold.Right.Frame.Rect, base.RightTotal.Frame.Rect, rGold.RightTotal.Frame.Rect)
 	}
 
-	// 静态命中严格零分配（包括 Render 与兼容入口 RenderWithTimerWidth）。
+	// 静态命中严格零分配。
 	fake := spellTimerFakeRasterizer{}
 	_ = renderer.Render(panel, w, h, changed, fake)
 	allocs := testing.AllocsPerRun(50, func() {
-		res := renderer.RenderWithTimerWidth(panel, w, h, changed, 314.0, fake)
+		res := renderer.Render(panel, w, h, changed, fake)
 		if !res.Left.Reused || !res.Right.Reused || !res.LeftTotal.Reused || !res.RightTotal.Reused ||
 			res.Left.Moved || res.Right.Moved || res.LeftTotal.Moved || res.RightTotal.Moved {
 			t.Fatalf("expected all 4 blocks static reuse")
 		}
 	})
 	if allocs != 0 {
-		t.Fatalf("static RenderWithTimerWidth allocs = %.1f, want 0", allocs)
+		t.Fatalf("static Render allocs = %.1f, want 0", allocs)
 	}
 }
 

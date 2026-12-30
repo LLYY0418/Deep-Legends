@@ -273,18 +273,6 @@ func (r *spellTimerEquipmentRenderer) Render(
 	}
 }
 
-// RenderWithTimerWidth 保留供运行时集成前临时编译兼容，内部忽略 timerCardWidthU（待移除）。
-// 内嵌记分板布局与外部计时卡完全解耦，不随计时卡增删、单双列或宽度变化而移动。
-func (r *spellTimerEquipmentRenderer) RenderWithTimerWidth(
-	panel spellTimerPanel,
-	clientW, clientH int,
-	input spellTimerEquipmentInput,
-	_ float64,
-	rasterizer spellTimerTextRasterizer,
-) spellTimerEquipmentRenderResult {
-	return r.Render(panel, clientW, clientH, input, rasterizer)
-}
-
 // renderSpellTimerEquipmentOverlay 为无状态纯 Go 渲染函数，输出四块独立紧凑预乘 BGRA 浮层。
 func renderSpellTimerEquipmentOverlay(
 	panel spellTimerPanel,
@@ -298,17 +286,6 @@ func renderSpellTimerEquipmentOverlay(
 		LeftTotal:  spellTimerEquipmentSideRender{Frame: renderSpellTimerEquipmentTotalStateless(true, panel, clientW, clientH, input.Left.Team, input.Left.Total, rasterizer)},
 		RightTotal: spellTimerEquipmentSideRender{Frame: renderSpellTimerEquipmentTotalStateless(false, panel, clientW, clientH, input.Right.Team, input.Right.Total, rasterizer)},
 	}
-}
-
-// renderSpellTimerEquipmentOverlayWithTimerWidth 保留供临时编译兼容，内部忽略 timerCardWidthU（待移除）。
-func renderSpellTimerEquipmentOverlayWithTimerWidth(
-	panel spellTimerPanel,
-	clientW, clientH int,
-	input spellTimerEquipmentInput,
-	_ float64,
-	rasterizer spellTimerTextRasterizer,
-) spellTimerEquipmentRenderResult {
-	return renderSpellTimerEquipmentOverlay(panel, clientW, clientH, input, rasterizer)
 }
 
 func (r *spellTimerEquipmentRenderer) renderPersonalLocked(

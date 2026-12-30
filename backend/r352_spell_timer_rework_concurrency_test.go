@@ -40,13 +40,8 @@ func TestR352EquipmentCleanupClosedAndStaleGenGuard(t *testing.T) {
 
 		s := h.session()
 		h.inp.Send(spellInputEvent{Kind: "tab", Down: true})
-		waitSpellTimerCondition(t, 3*time.Second, "equipment overlays visible", func() bool {
-			if h.overlayCount() < 3 {
-				return false
-			}
-			v1, _, _, _, _, _, _ := h.overlayAt(1).State()
-			v2, _, _, _, _, _, _ := h.overlayAt(2).State()
-			return v1 && v2
+		waitSpellTimerCondition(t, 3*time.Second, "all 4 equipment overlays visible", func() bool {
+			return h.allEquipOverlaysVisible()
 		})
 
 		// 递增代次并隐藏装备浮层后，传入 expectGen=0 的迟到渲染绝不能绕过代次检查复活窗口。
@@ -57,10 +52,8 @@ func TestR352EquipmentCleanupClosedAndStaleGenGuard(t *testing.T) {
 		s.hideEquipmentOverlays()
 
 		s.renderAndShowEquipmentOverlays(seq, 0)
-		v1, _, _, _, _, _, _ := h.overlayAt(1).State()
-		v2, _, _, _, _, _, _ := h.overlayAt(2).State()
-		if v1 || v2 {
-			t.Fatalf("gen=0 bypassed stale generation guard and revived overlays: left=%v right=%v", v1, v2)
+		if h.anyEquipOverlayVisible() {
+			t.Fatalf("gen=0 bypassed stale generation guard and revived overlays")
 		}
 	})
 
@@ -244,7 +237,12 @@ func TestR352EquipmentCleanupClosedAndStaleGenGuard(t *testing.T) {
 		}
 
 		s.mu.Lock()
-		revived := s.equip.left.visible || s.equip.right.visible || s.equip.left.overlay != nil || s.equip.right.overlay != nil || s.equip.hasSnapshot
+		revived := s.equip.hasSnapshot
+		for i := range s.equip.blocks {
+			if s.equip.blocks[i].visible || s.equip.blocks[i].overlay != nil {
+				revived = true
+			}
+		}
 		s.mu.Unlock()
 		if revived {
 			t.Fatalf("equipment state/overlays revived during cleanup")
@@ -261,13 +259,8 @@ func TestR352EquipmentFocusLossCancelsAndInvalidatesHold(t *testing.T) {
 
 	s := h.session()
 	h.inp.Send(spellInputEvent{Kind: "tab", Down: true})
-	waitSpellTimerCondition(t, 3*time.Second, "equipment overlays visible", func() bool {
-		if h.overlayCount() < 3 {
-			return false
-		}
-		v1, _, _, _, _, _, _ := h.overlayAt(1).State()
-		v2, _, _, _, _, _, _ := h.overlayAt(2).State()
-		return v1 && v2
+	waitSpellTimerCondition(t, 3*time.Second, "all 4 equipment overlays visible", func() bool {
+		return h.allEquipOverlaysVisible()
 	})
 
 	// 准备阻塞的 playerlist 请求和阻塞的行校验小条抓屏。
@@ -377,12 +370,10 @@ func TestR352EquipmentFocusLossCancelsAndInvalidatesHold(t *testing.T) {
 		close(verifyRelease)
 		t.Fatalf("focus loss must increment equipment generation: before=%d after=%d", genBefore, genAfter)
 	}
-	v1, _, _, _, _, _, _ := h.overlayAt(1).State()
-	v2, _, _, _, _, _, _ := h.overlayAt(2).State()
-	if v1 || v2 {
+	if h.anyEquipOverlayVisible() {
 		unblockFetch()
 		close(verifyRelease)
-		t.Fatalf("focus loss must hide equipment overlays immediately: left=%v right=%v", v1, v2)
+		t.Fatalf("focus loss must hide all 4 equipment overlays immediately")
 	}
 
 	// 放行阻塞的 I/O 和行校验返回：绝不得复活浮层。
@@ -394,10 +385,8 @@ func TestR352EquipmentFocusLossCancelsAndInvalidatesHold(t *testing.T) {
 		return !s.equip.fetchInFlight && !s.equip.rowVerifyInFlight
 	})
 
-	v1, _, _, _, _, _, _ = h.overlayAt(1).State()
-	v2, _, _, _, _, _, _ = h.overlayAt(2).State()
-	if v1 || v2 {
-		t.Fatalf("stale blocked I/O or row verify revived overlays after focus loss: left=%v right=%v", v1, v2)
+	if h.anyEquipOverlayVisible() {
+		t.Fatalf("stale blocked I/O or row verify revived overlays after focus loss")
 	}
 
 	// 记录当前统计，连续多拍失焦维护 tick（模拟 runPeriodicMaintenance 逻辑）绝不得抓屏、请求或显示。
@@ -417,9 +406,7 @@ func TestR352EquipmentFocusLossCancelsAndInvalidatesHold(t *testing.T) {
 	if stripCapturesAfterFocusLoss.Load() != stripsAtLoss {
 		t.Fatalf("focus-lost maintenance ticks must not capture strips: before=%d after=%d", stripsAtLoss, stripCapturesAfterFocusLoss.Load())
 	}
-	v1, _, _, _, _, _, _ = h.overlayAt(1).State()
-	v2, _, _, _, _, _, _ = h.overlayAt(2).State()
-	if v1 || v2 {
+	if h.anyEquipOverlayVisible() {
 		t.Fatalf("overlays must stay hidden across consecutive focus-lost ticks")
 	}
 
@@ -434,20 +421,16 @@ func TestR352EquipmentFocusLossCancelsAndInvalidatesHold(t *testing.T) {
 	if h.live.PlayerCalls() != callsAtLoss {
 		t.Fatalf("returning to foreground without fresh Tab press must not fetch: before=%d after=%d", callsAtLoss, h.live.PlayerCalls())
 	}
-	v1, _, _, _, _, _, _ = h.overlayAt(1).State()
-	v2, _, _, _, _, _, _ = h.overlayAt(2).State()
-	if v1 || v2 {
-		t.Fatalf("returning to foreground without fresh Tab press must not revive overlays: left=%v right=%v", v1, v2)
+	if h.anyEquipOverlayVisible() {
+		t.Fatalf("returning to foreground without fresh Tab press must not revive overlays")
 	}
 
 	// 用户重新按下 Tab：应立即恢复显示并允许后续刷新。
 	focusLostFlag.Store(false)
 	h.clk.Advance(1500 * time.Millisecond)
 	h.inp.Send(spellInputEvent{Kind: "tab", Down: true})
-	waitSpellTimerCondition(t, 3*time.Second, "fresh Tab press restores equipment overlays", func() bool {
-		lv, _, _, _, _, _, _ := h.overlayAt(1).State()
-		rv, _, _, _, _, _, _ := h.overlayAt(2).State()
-		return lv && rv && h.live.PlayerCalls() > callsAtLoss
+	waitSpellTimerCondition(t, 3*time.Second, "fresh Tab press restores all 4 equipment overlays", func() bool {
+		return h.allEquipOverlaysVisible() && h.live.PlayerCalls() > callsAtLoss
 	})
 }
 
