@@ -14,14 +14,8 @@ const { JSDOM, VirtualConsole } = require("../../desktop/node_modules/jsdom");
 const web_root = __dirname;
 const read_web = (name) => fs.readFileSync(path.join(web_root, name), "utf8");
 
-async function wait_until(predicate, timeout_ms = 3000) {
-  const deadline = Date.now() + timeout_ms;
-  while (Date.now() < deadline) {
-    if (predicate()) return;
-    await new Promise((r) => setTimeout(r, 10));
-  }
-  throw new Error("等待条件超时");
-}
+const { waitFor } = require("../../scripts/lib/wait-progress.cjs");
+const wait_until = (predicate) => waitFor(predicate, { idleMs: 3000, hardMs: 3000, label: String(predicate) });
 
 async function create_real_script_harness() {
   const section_loader_js = read_web("section-loader.js");

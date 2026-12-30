@@ -353,6 +353,7 @@ type clientDiagnosticRequest struct {
 var specialistRuneClientReasons = map[string]bool{
 	"no-target": true, "no-top-players": true, "embedded": true,
 	"cached": true, "cached-empty": true, "in-flight": true,
+	"locked-priority": true,
 	"riot-key-missing-cooldown": true, "recent-failure-cooldown": true,
 	"module-load-failed": true, "enrichment-failed": true, "waiting-quota": true,
 }
