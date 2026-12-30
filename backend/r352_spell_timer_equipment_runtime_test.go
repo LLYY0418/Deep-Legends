@@ -1041,11 +1041,12 @@ func TestR352EquipmentDragMoveAndRowSwapInvalidation(t *testing.T) {
 	h.capr.SetFullView(swappedView)
 	// 面板内非图标区左键点击触发换位核验标记
 	s.mu.Lock()
-	s.equip.rowsNeedVerify = true
+	s.invalidateEquipmentBindingsLocked(false)
 	seq := s.tabSeq
+	gen := s.equip.gen
 	s.mu.Unlock()
 
-	s.verifyEquipmentRowsIfNeeded(seq)
+	s.verifyEquipmentRowsIfNeeded(seq, gen)
 	s.mu.Lock()
 	inAfterSwap, okSwap := s.buildEquipmentRenderInputLocked()
 	s.mu.Unlock()
@@ -1307,7 +1308,7 @@ func TestR352EquipmentRuntimeAdaptiveEndToEnd(t *testing.T) {
 			return h.live.PlayerCalls() >= 2
 		})
 		// 再触发一次渲染确保拿到新快照
-		s.renderAndShowEquipmentOverlays(0, 0)
+		s.renderAndShowCurrentEquipmentOverlays()
 		_, afterGoldLeftRect := overlayClientRect(s, lOv)
 		_, afterGoldRightRect := overlayClientRect(s, rOv)
 		if afterGoldLeftRect.Min.X != singleLeftRect.Min.X || afterGoldLeftRect.Max.X != singleLeftRect.Max.X ||

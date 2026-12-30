@@ -28,25 +28,31 @@ type spellTimerEquipmentSideOverlayState struct {
 // spellTimerEquipmentRuntime 隔离会话内 Tab 装备价值子系统的全部运行时状态。
 // 锁顺序规范：涉及原生穿透窗时严格遵守 overlayMu -> mu，绝不在持锁时等待网络或执行图像运算。
 type spellTimerEquipmentRuntime struct {
-	enabled          bool
-	gen              uint64 // 关闭、换局、切源或重校准时递增，丢弃一切迟到异步结果
-	fetchInFlight    bool
-	fetchCancel      context.CancelFunc
-	lastFetchAt      time.Time
-	hasSnapshot      bool
-	snapshot         spellTimerEquipmentSnapshot
-	allies           []spellTimerLivePlayer
-	allyTemplates    []spellTimerEnemy
-	allyAssetsLoaded bool
-	allyRows         [5]int
-	allyRowsValid    bool
-	rowsNeedVerify        bool
+	enabled               bool
+	closed                bool   // 会话 cleanup 单向关停位：置位后禁止设置重启、旧校验回写与窗口复活
+	focusLostHold         bool   // 失焦失效本次按住（含丢 Tab-up）：回前台需新按 Tab 才恢复
+	gen                   uint64 // 关闭、换局、失焦、切源或重校准时递增，丢弃一切迟到异步结果（从 1 起步）
+	fetchInFlight         bool
+	fetchToken            uint64
+	fetchCancel           context.CancelFunc
+	lastFetchAt           time.Time
+	hasSnapshot           bool
+	snapshot              spellTimerEquipmentSnapshot
+	allies                []spellTimerLivePlayer
+	allyTemplates         []spellTimerEnemy
+	allyAssetsLoaded      bool
+	allyRows              [5]int
+	allyRowsValid         bool
+	allyRowsNeedVerify    bool // 己方侧需要补验行绑定
+	enemyRowsNeedVerify   bool // 敌方侧需要补验行绑定
+	enemyRowsTrusted      bool // 敌方行绑定对装备展示是否可信（失败仅隐藏装备敌方行，不破坏计时卡绑定）
 	rowVerifyInFlight     bool
+	rowVerifyToken        uint64
 	lastTimerWidthU       float64
 	hasRenderedTimerWidth bool
 	renderer              *spellTimerEquipmentRenderer
-	left             spellTimerEquipmentSideOverlayState
-	right            spellTimerEquipmentSideOverlayState
+	left                  spellTimerEquipmentSideOverlayState
+	right                 spellTimerEquipmentSideOverlayState
 
 	// 运行统计（用于回归测试与性能基准核验）
 	fetchCount       int
@@ -59,8 +65,10 @@ type spellTimerEquipmentRuntime struct {
 
 func newSpellTimerEquipmentRuntime(enabled bool) spellTimerEquipmentRuntime {
 	return spellTimerEquipmentRuntime{
-		enabled:  enabled,
-		allyRows: spellTimerEquipUnknownRows,
+		enabled:          enabled,
+		gen:              1,
+		allyRows:         spellTimerEquipUnknownRows,
+		enemyRowsTrusted: true,
 	}
 }
 
@@ -136,6 +144,7 @@ func (s *spellTimerSession) cancelEquipFetchLocked() {
 		s.equip.fetchCancel = nil
 	}
 	s.equip.fetchInFlight = false
+	s.equip.fetchToken++
 }
 
 func (s *spellTimerSession) invalidateEquipmentBindingsLocked(clearAllyRows bool) {
@@ -143,14 +152,16 @@ func (s *spellTimerSession) invalidateEquipmentBindingsLocked(clearAllyRows bool
 		s.equip.allyRows = spellTimerEquipUnknownRows
 		s.equip.allyRowsValid = false
 	}
-	s.equip.rowsNeedVerify = true
+	s.equip.allyRowsNeedVerify = true
+	s.equip.enemyRowsNeedVerify = true
 }
 
 // setEquipmentEnabled 动态响应设置页装备价值开关变化：
 // 关闭时立刻取消在途请求、隐藏并释放独立穿透窗与缓存；开启且当前按住 Tab 时按需触发刷新。
+// 会话进入 cleanup 关停态（equip.closed）后严禁重新启动。
 func (s *spellTimerSession) setEquipmentEnabled(enabled bool) {
 	s.mu.Lock()
-	if s.equip.enabled == enabled {
+	if s.equip.closed || s.equip.enabled == enabled {
 		s.mu.Unlock()
 		return
 	}
@@ -158,18 +169,22 @@ func (s *spellTimerSession) setEquipmentEnabled(enabled bool) {
 	s.equip.gen++
 	if !enabled {
 		s.cancelEquipFetchLocked()
+		s.equip.rowVerifyInFlight = false
+		s.equip.rowVerifyToken++
 		s.equip.hasSnapshot = false
 		s.equip.snapshot = spellTimerEquipmentSnapshot{}
 		s.equip.allyRows = spellTimerEquipUnknownRows
 		s.equip.allyRowsValid = false
-		s.equip.rowsNeedVerify = false
+		s.equip.allyRowsNeedVerify = false
+		s.equip.enemyRowsNeedVerify = false
+		s.equip.enemyRowsTrusted = true
 		s.equip.lastTimerWidthU = 0
 		s.equip.hasRenderedTimerWidth = false
 		s.mu.Unlock()
 		s.releaseEquipmentResources()
 		return
 	}
-	shouldStart := s.tabDown && s.calibrated && s.ctx.Err() == nil
+	shouldStart := s.tabDown && !s.equip.focusLostHold && s.calibrated && s.ctx.Err() == nil && !s.equip.closed
 	seq := s.tabSeq
 	s.mu.Unlock()
 
@@ -225,7 +240,11 @@ func (s *spellTimerSession) releaseEquipmentResources() {
 	s.equip.allyAssetsLoaded = false
 	s.equip.allyRows = spellTimerEquipUnknownRows
 	s.equip.allyRowsValid = false
-	s.equip.rowsNeedVerify = false
+	s.equip.allyRowsNeedVerify = false
+	s.equip.enemyRowsNeedVerify = false
+	s.equip.enemyRowsTrusted = true
+	s.equip.rowVerifyInFlight = false
+	s.equip.rowVerifyToken++
 	s.equip.lastTimerWidthU = 0
 	s.equip.hasRenderedTimerWidth = false
 	if !s.overlayVisible {
@@ -247,10 +266,10 @@ func (s *spellTimerSession) releaseEquipmentResources() {
 	s.overlayMu.Unlock()
 }
 
-// ensureAllyTemplatesLoaded 仅在装备价值开启时按需从本机加载己方头像与技能模板；未开启绝不加载。
+// ensureAllyTemplatesLoaded 仅在装备价值开启时按需从本机加载己方头像与技能模板；未开启或已关停绝不加载。
 func (s *spellTimerSession) ensureAllyTemplatesLoaded() ([]spellTimerEnemy, int) {
 	s.mu.Lock()
-	if !s.equip.enabled || s.ctx.Err() != nil {
+	if s.equip.closed || !s.equip.enabled || s.ctx.Err() != nil {
 		s.mu.Unlock()
 		return nil, 0
 	}
@@ -316,7 +335,7 @@ func (s *spellTimerSession) ensureAllyTemplatesLoaded() ([]spellTimerEnemy, int)
 	}
 
 	s.mu.Lock()
-	if !s.equip.enabled || s.ctx.Err() != nil {
+	if s.equip.closed || !s.equip.enabled || s.ctx.Err() != nil {
 		s.mu.Unlock()
 		return nil, 0
 	}
@@ -346,6 +365,14 @@ func (s *spellTimerSession) matchAllyRowsFromView(view MayhemPixelView, layout s
 	if view.Empty() || !s.isEquipmentEnabled() {
 		return
 	}
+	s.mu.Lock()
+	if s.equip.closed || !s.equip.enabled || s.ctx.Err() != nil {
+		s.mu.Unlock()
+		return
+	}
+	expectGen := s.equip.gen
+	s.mu.Unlock()
+
 	templates, allyCount := s.ensureAllyTemplatesLoaded()
 	if len(templates) == 0 || allyCount == 0 {
 		return
@@ -355,25 +382,30 @@ func (s *spellTimerSession) matchAllyRowsFromView(view MayhemPixelView, layout s
 	rows, _ := assignSpellTimerRowsJoint(scores, allyCount)
 
 	s.mu.Lock()
-	if s.equip.enabled && s.calibrated && s.layout.panel == layout.panel && s.layout.left == layout.left {
+	if !s.equip.closed && s.ctx.Err() == nil && s.equip.enabled && s.equip.gen == expectGen &&
+		s.calibrated && s.layout.panel == layout.panel && s.layout.left == layout.left {
 		s.equip.allyRows = rows
 		s.equip.allyRowsValid = true
-		s.equip.rowsNeedVerify = false
+		s.equip.allyRowsNeedVerify = false
+		s.equip.enemyRowsNeedVerify = false
+		s.equip.enemyRowsTrusted = true
 	}
 	s.mu.Unlock()
 }
 
-// verifyEquipmentRowsIfNeeded 仅在缺少有效己方行或检测到面板内拖动/换位可能时，按需截取小条核验双侧行绑定。
-// 绝不截全屏，绝不跨刷新保留截图引用；识别不稳的行置为 -1 隐藏。
-func (s *spellTimerSession) verifyEquipmentRowsIfNeeded(seq uint64) {
+// verifyEquipmentRowsIfNeeded 仅在某侧缺少有效行或需要换位核查时，按分侧状态截取对应小条核验行绑定。
+// 单侧失败只隐藏不可信侧装备个人行并在已有低频 tick 补检，绝不破坏计时卡绑定，不重复抓已成功一侧。
+// 所有异步回写均按代次、会话、布局有效性检查。
+func (s *spellTimerSession) verifyEquipmentRowsIfNeeded(seq, gen uint64) {
 	s.mu.Lock()
-	if s.ctx.Err() != nil || !s.equip.enabled || !s.tabDown || s.tabSeq != seq || !s.calibrated || s.panelDragging {
+	if s.ctx.Err() != nil || s.equip.closed || !s.equip.enabled || !s.tabDown ||
+		s.tabSeq != seq || s.equip.gen != gen || s.equip.focusLostHold ||
+		!s.calibrated || s.panelDragging {
 		s.mu.Unlock()
 		return
 	}
-	needVerify := s.equip.rowsNeedVerify
-	needAlly := needVerify || !s.equip.allyRowsValid || (len(s.equip.allies) > 0 && countSpellTimerKnownRows(s.equip.allyRows) < len(s.equip.allies))
-	needEnemy := needVerify && len(s.enemies) > 0 && len(s.enemyTemplates) > 0
+	needAlly := s.equip.allyRowsNeedVerify || !s.equip.allyRowsValid
+	needEnemy := s.equip.enemyRowsNeedVerify && len(s.enemies) > 0 && len(s.enemyTemplates) > 0
 	if !needAlly && !needEnemy {
 		s.mu.Unlock()
 		return
@@ -431,29 +463,35 @@ func (s *spellTimerSession) verifyEquipmentRowsIfNeeded(seq uint64) {
 	}
 
 	s.mu.Lock()
-	if s.ctx.Err() != nil || !s.equip.enabled || !s.tabDown || s.tabSeq != seq || !s.calibrated || s.layout.panel != panel || s.layout.left != enemyLeft {
+	if s.ctx.Err() != nil || s.equip.closed || !s.equip.enabled || !s.tabDown ||
+		s.tabSeq != seq || s.equip.gen != gen || s.equip.focusLostHold ||
+		!s.calibrated || s.layout.panel != panel || s.layout.left != enemyLeft {
 		s.mu.Unlock()
 		return
 	}
-	if allyUpdated {
-		if needVerify || !s.equip.allyRowsValid {
-			// 换位校验或首次补认：直接采纳新联合结果，不确定行置 -1 隐藏，废弃旧绑定。
+	if needAlly {
+		if allyUpdated {
 			s.equip.allyRows = newAllyRows
 			s.equip.allyRowsValid = true
-		} else if filled, changed := fillSpellTimerUnknownRows(s.equip.allyRows, newAllyRows); changed {
-			s.equip.allyRows = filled
-		} else if newAllyRows != s.equip.allyRows {
-			// 与旧绑定冲突说明已换位，废弃旧绑定改为新结果。
-			s.equip.allyRows = newAllyRows
+			s.equip.allyRowsNeedVerify = false
+		} else {
+			// 己方侧抓屏/核查失败：只隐藏不可信的己方侧个人行，保留己方补验标记待下次低频 tick 补检。
+			s.equip.allyRowsValid = false
+			s.equip.allyRowsNeedVerify = true
 		}
 	}
-	if enemyUpdated {
-		if newEnemyRows != s.layout.rows {
-			s.layout.rows = newEnemyRows
+	if needEnemy {
+		if enemyUpdated {
+			if newEnemyRows != s.layout.rows {
+				s.layout.rows = newEnemyRows
+			}
+			s.equip.enemyRowsTrusted = true
+			s.equip.enemyRowsNeedVerify = false
+		} else {
+			// 敌方侧抓屏/核查失败：仅隐藏装备敌方个人行，绝不破坏 s.layout.rows 计时卡绑定，保留敌方补验标记。
+			s.equip.enemyRowsTrusted = false
+			s.equip.enemyRowsNeedVerify = true
 		}
-	}
-	if needVerify && (allyUpdated || enemyUpdated) {
-		s.equip.rowsNeedVerify = false
 	}
 	s.mu.Unlock()
 }
@@ -462,13 +500,15 @@ func (s *spellTimerSession) verifyEquipmentRowsIfNeeded(seq uint64) {
 // 优先复用近期缓存立即显示，再按节流与单飞规则异步刷新本机 playerlist。
 func (s *spellTimerSession) onEquipmentTabDown(seq uint64) {
 	s.mu.Lock()
-	if s.ctx.Err() != nil || !s.equip.enabled || !s.tabDown || s.tabSeq != seq || !s.calibrated {
+	if s.ctx.Err() != nil || s.equip.closed || !s.equip.enabled || !s.tabDown ||
+		s.tabSeq != seq || s.equip.focusLostHold || !s.calibrated {
 		s.mu.Unlock()
 		return
 	}
 	hasSnap := s.equip.hasSnapshot
 	gen := s.equip.gen
-	needRowWork := s.equip.rowsNeedVerify || !s.equip.allyRowsValid || (len(s.equip.allies) > 0 && countSpellTimerKnownRows(s.equip.allyRows) < len(s.equip.allies))
+	needRowWork := s.equip.allyRowsNeedVerify || !s.equip.allyRowsValid ||
+		(s.equip.enemyRowsNeedVerify && len(s.enemies) > 0 && len(s.enemyTemplates) > 0)
 	s.mu.Unlock()
 
 	if hasSnap {
@@ -480,15 +520,17 @@ func (s *spellTimerSession) onEquipmentTabDown(seq uint64) {
 	s.triggerEquipmentFetch(seq)
 }
 
-// onEquipmentMaintenanceTick 复用现有 1s 维护 tick：长按 Tab 期间按每秒最多一次刷新装备价值，并按需校验行绑定。
+// onEquipmentMaintenanceTick 复用现有 1s 维护 tick：长按 Tab 期间按每秒最多一次刷新装备价值，并按需分侧补检行绑定。
 func (s *spellTimerSession) onEquipmentMaintenanceTick(seq uint64) {
 	s.mu.Lock()
-	if s.ctx.Err() != nil || !s.equip.enabled || !s.tabDown || s.tabSeq != seq || !s.calibrated || s.panelDragging {
+	if s.ctx.Err() != nil || s.equip.closed || !s.equip.enabled || !s.tabDown ||
+		s.tabSeq != seq || s.equip.focusLostHold || !s.calibrated || s.panelDragging {
 		s.mu.Unlock()
 		return
 	}
 	gen := s.equip.gen
-	needRowWork := s.equip.rowsNeedVerify || !s.equip.allyRowsValid
+	needRowWork := s.equip.allyRowsNeedVerify || !s.equip.allyRowsValid ||
+		(s.equip.enemyRowsNeedVerify && len(s.enemies) > 0 && len(s.enemyTemplates) > 0)
 	s.mu.Unlock()
 
 	if needRowWork {
@@ -497,30 +539,37 @@ func (s *spellTimerSession) onEquipmentMaintenanceTick(seq uint64) {
 	s.triggerEquipmentFetch(seq)
 }
 
-// startEquipmentRowVerify 单飞启动按需小条行校验，避免长按维护 tick 与首开 Tab 并发重复截小条。
+// startEquipmentRowVerify 单飞启动按需小条行校验：equipWG.Add 置于 s.mu 锁内配合 equip.closed 防止 cleanup 并发竞态。
 func (s *spellTimerSession) startEquipmentRowVerify(seq, gen uint64) {
 	s.mu.Lock()
-	if s.ctx.Err() != nil || !s.equip.enabled || !s.tabDown || s.tabSeq != seq || s.equip.gen != gen || !s.calibrated || s.panelDragging || s.equip.rowVerifyInFlight {
+	if s.ctx.Err() != nil || s.equip.closed || !s.equip.enabled || !s.tabDown ||
+		s.tabSeq != seq || s.equip.gen != gen || s.equip.focusLostHold ||
+		!s.calibrated || s.panelDragging || s.equip.rowVerifyInFlight {
 		s.mu.Unlock()
 		return
 	}
 	s.equip.rowVerifyInFlight = true
+	s.equip.rowVerifyToken++
+	verifyToken := s.equip.rowVerifyToken
+	s.equipWG.Add(1)
 	s.mu.Unlock()
 
-	s.equipWG.Add(1)
-	go func(expectSeq, expectGen uint64) {
+	go func(expectSeq, expectGen, token uint64) {
 		defer s.equipWG.Done()
 		defer func() {
 			s.mu.Lock()
-			s.equip.rowVerifyInFlight = false
+			// 仅当仍是本代 token 时才清除在途标记，防止旧 worker 退出误清后续新代 rowVerifyInFlight。
+			if s.equip.rowVerifyToken == token {
+				s.equip.rowVerifyInFlight = false
+			}
 			s.mu.Unlock()
 		}()
 		defer recoverPanic("spell_timer.equip_row_verify")
 		s.deps.RunLowPriority(func() {
-			s.verifyEquipmentRowsIfNeeded(expectSeq)
+			s.verifyEquipmentRowsIfNeeded(expectSeq, expectGen)
 			s.renderAndShowEquipmentOverlays(expectSeq, expectGen)
 		})
-	}(seq, gen)
+	}(seq, gen, verifyToken)
 }
 
 func (s *spellTimerSession) equipRefreshInterval() time.Duration {
@@ -531,10 +580,11 @@ func (s *spellTimerSession) equipRefreshInterval() time.Duration {
 }
 
 // triggerEquipmentFetch 单飞、限速、可取消地异步拉取本机 playerlist 并更新装备快照。
-// 绝不阻塞点击链路，迟到或跨代次结果一律丢弃。
+// equipWG.Add 置于 s.mu 锁内配合 equip.closed 防止 cleanup 竞态；迟到或跨代次结果一律丢弃。
 func (s *spellTimerSession) triggerEquipmentFetch(seq uint64) {
 	s.mu.Lock()
-	if s.ctx.Err() != nil || !s.equip.enabled || !s.tabDown || s.tabSeq != seq || !s.calibrated || s.deps.LiveClient == nil {
+	if s.ctx.Err() != nil || s.equip.closed || !s.equip.enabled || !s.tabDown ||
+		s.tabSeq != seq || s.equip.focusLostHold || !s.calibrated || s.deps.LiveClient == nil {
 		s.mu.Unlock()
 		return
 	}
@@ -550,14 +600,16 @@ func (s *spellTimerSession) triggerEquipmentFetch(seq uint64) {
 
 	reqCtx, cancel := context.WithTimeout(s.ctx, s.deps.ClickAPITimeout)
 	s.equip.fetchInFlight = true
+	s.equip.fetchToken++
+	myFetchToken := s.equip.fetchToken
 	s.equip.fetchCancel = cancel
 	s.equip.lastFetchAt = now
 	s.equip.fetchCount++
 	reqGen := s.equip.gen
 	catalog := s.hasteCatalog
+	s.equipWG.Add(1)
 	s.mu.Unlock()
 
-	s.equipWG.Add(1)
 	go func() {
 		defer s.equipWG.Done()
 		defer cancel()
@@ -571,13 +623,15 @@ func (s *spellTimerSession) triggerEquipmentFetch(seq uint64) {
 		}
 
 		s.mu.Lock()
-		// 仅清除当前这次在途标记（若期间已被取消并换代，不误清后续新请求状态）。
-		if s.equip.gen == reqGen && s.tabSeq == seq {
+		// 仅清除当前这次在途标记（按唯一 token 匹配，防止旧 worker 误清后续新代 fetchInFlight）。
+		if s.equip.fetchToken == myFetchToken {
 			s.equip.fetchInFlight = false
 			s.equip.fetchCancel = nil
 		}
 		valid := okData &&
 			s.ctx.Err() == nil &&
+			!s.equip.closed &&
+			!s.equip.focusLostHold &&
 			s.equip.enabled &&
 			s.equip.gen == reqGen &&
 			s.tabDown &&
@@ -601,7 +655,7 @@ func (s *spellTimerSession) triggerEquipmentFetch(seq uint64) {
 // buildEquipmentRenderInputLocked 按实际布局左右、ORDER/CHAOS 阵营与已验证行绑定生成双侧渲染输入。
 // 未知行（-1）或查不到唯一有效值的成员一律置 Valid=false 隐藏，绝不按接口数组顺序贴行。
 func (s *spellTimerSession) buildEquipmentRenderInputLocked() (spellTimerEquipmentInput, bool) {
-	if !s.equip.enabled || !s.equip.hasSnapshot || !s.calibrated {
+	if s.equip.closed || s.equip.focusLostHold || !s.equip.enabled || !s.equip.hasSnapshot || !s.calibrated {
 		return spellTimerEquipmentInput{}, false
 	}
 	selfTeam := normalizeSpellTimerEquipmentTeam(s.selfTeam)
@@ -630,7 +684,11 @@ func (s *spellTimerSession) buildEquipmentRenderInputLocked() (spellTimerEquipme
 		return col
 	}
 
-	enemyCol := buildCol(enemyTeam, s.enemies, s.layout.rows)
+	enemyRows := spellTimerEquipUnknownRows
+	if s.equip.enemyRowsTrusted {
+		enemyRows = s.layout.rows
+	}
+	enemyCol := buildCol(enemyTeam, s.enemies, enemyRows)
 	allyRows := spellTimerEquipUnknownRows
 	if s.equip.allyRowsValid {
 		allyRows = s.equip.allyRows
@@ -696,31 +754,47 @@ func (s *spellTimerSession) activeTimerCardWidthULocked() float64 {
 // 同一布局下计时数字变化或非最宽行结束不会触发重绘，避免横跳。
 func (s *spellTimerSession) syncEquipmentAfterTimerChange() {
 	s.mu.Lock()
-	if s.ctx.Err() != nil || !s.tabDown || !s.calibrated || !s.equip.enabled || !s.equip.hasSnapshot || s.panelDragging {
+	if (s.ctx != nil && s.ctx.Err() != nil) || s.equip.closed || s.equip.focusLostHold || !s.tabDown || !s.calibrated || !s.equip.enabled || !s.equip.hasSnapshot || s.panelDragging {
 		s.mu.Unlock()
 		return
 	}
 	curWidthU := s.activeTimerCardWidthULocked()
 	changed := !s.equip.hasRenderedTimerWidth || curWidthU != s.equip.lastTimerWidthU
+	seq := s.tabSeq
+	gen := s.equip.gen
 	s.mu.Unlock()
 	if changed {
-		s.renderAndShowEquipmentOverlays(0, 0)
+		s.renderAndShowEquipmentOverlays(seq, gen)
 	}
+}
+
+// renderAndShowCurrentEquipmentOverlays 供同步路径按当前有效 (tabSeq, equip.gen) 快照渲染并更新双侧装备浮层。
+func (s *spellTimerSession) renderAndShowCurrentEquipmentOverlays() {
+	s.mu.Lock()
+	if (s.ctx != nil && s.ctx.Err() != nil) || s.equip.closed || s.equip.focusLostHold || !s.tabDown || !s.calibrated || !s.equip.enabled {
+		s.mu.Unlock()
+		return
+	}
+	seq := s.tabSeq
+	gen := s.equip.gen
+	s.mu.Unlock()
+	s.renderAndShowEquipmentOverlays(seq, gen)
 }
 
 // renderAndShowEquipmentOverlays 渲染并更新左右两翼独立穿透窗。
 // 静态命中跳过 Show/Move 且零位图上传；仅平移优先调用 Move；原生窗延迟至首次可显示才创建。
+// 严格校验 expectSeq 与 expectGen（gen=0 亦视为过期，绝不绕过过期判断）。
 func (s *spellTimerSession) renderAndShowEquipmentOverlays(expectSeq, expectGen uint64) {
 	s.mu.Lock()
-	if s.ctx.Err() != nil || !s.tabDown || !s.calibrated || !s.equip.enabled {
+	if s.ctx.Err() != nil || s.equip.closed || s.equip.focusLostHold || !s.tabDown || !s.calibrated || !s.equip.enabled {
 		s.mu.Unlock()
 		return
 	}
-	if expectSeq > 0 && s.tabSeq != expectSeq {
+	if expectSeq == 0 || s.tabSeq != expectSeq {
 		s.mu.Unlock()
 		return
 	}
-	if expectGen > 0 && s.equip.gen != expectGen {
+	if expectGen == 0 || s.equip.gen != expectGen {
 		s.mu.Unlock()
 		return
 	}
@@ -766,9 +840,11 @@ func (s *spellTimerSession) applyEquipmentSideRender(
 			side = &s.equip.left
 		}
 		needCreate := s.ctx.Err() == nil &&
+			!s.equip.closed && !s.equip.focusLostHold &&
 			s.tabDown && s.calibrated && s.equip.enabled &&
-			(expectSeq == 0 || s.tabSeq == expectSeq) &&
-			(expectGen == 0 || s.equip.gen == expectGen) &&
+			expectSeq != 0 && s.tabSeq == expectSeq &&
+			expectGen != 0 && s.equip.gen == expectGen &&
+			s.layout.panel == panel &&
 			side.overlay == nil
 		s.mu.Unlock()
 		if needCreate {
@@ -783,9 +859,11 @@ func (s *spellTimerSession) applyEquipmentSideRender(
 		side = &s.equip.left
 	}
 	stillValid := s.ctx.Err() == nil &&
+		!s.equip.closed && !s.equip.focusLostHold &&
 		s.tabDown && s.calibrated && s.equip.enabled &&
-		(expectSeq == 0 || s.tabSeq == expectSeq) &&
-		(expectGen == 0 || s.equip.gen == expectGen)
+		expectSeq != 0 && s.tabSeq == expectSeq &&
+		expectGen != 0 && s.equip.gen == expectGen &&
+		s.layout.panel == panel
 	if !stillValid {
 		s.mu.Unlock()
 		s.overlayMu.Unlock()
@@ -910,7 +988,7 @@ func (s *spellTimerSession) moveEquipmentOverlaysToPanel(panel spellTimerPanel) 
 
 	s.overlayMu.Lock()
 	s.mu.Lock()
-	if !s.tabDown || !s.calibrated || !s.equip.enabled {
+	if s.equip.closed || s.equip.focusLostHold || !s.tabDown || !s.calibrated || !s.equip.enabled {
 		s.mu.Unlock()
 		s.overlayMu.Unlock()
 		return false
@@ -959,7 +1037,7 @@ func (s *spellTimerSession) moveEquipmentOverlaysToPanel(panel spellTimerPanel) 
 	s.overlayMu.Unlock()
 
 	if needRerender {
-		s.renderAndShowEquipmentOverlays(0, 0)
+		s.renderAndShowCurrentEquipmentOverlays()
 		return true
 	}
 	return len(ops) > 0

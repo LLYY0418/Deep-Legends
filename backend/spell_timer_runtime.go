@@ -271,6 +271,7 @@ type spellTimerManager struct {
 	retryEpoch     uint64
 	preservedState *spellTimerPreservedState
 
+	settingMu sync.Mutex // 独立串行锁：保护两开关的检查/持久化/应用，锁顺序 installMu -> settingMu -> mu
 	installMu sync.Mutex
 }
 
@@ -1328,8 +1329,16 @@ func (s *spellTimerSession) run() {
 }
 
 func (s *spellTimerSession) cleanup() {
-	// 确保 ctx 取消，等待点击处理协程、头像模板重试协程与装备价值协程退出后再释放所有资源
+	// 先取消 ctx，并在 s.mu 锁内置单向关停位 equip.closed、递增代次、取消在途装备任务，再解锁等待协程退出；
+	// 期间禁止设置重启、旧校验回写和窗口复活，并与锁内 equipWG.Add 彻底消除 WaitGroup 竞态。
 	s.cancel()
+	s.mu.Lock()
+	s.equip.closed = true
+	s.equip.gen++
+	s.cancelEquipFetchLocked()
+	s.equip.rowVerifyInFlight = false
+	s.equip.rowVerifyToken++
+	s.mu.Unlock()
 	<-s.clickWorkerDone
 	s.faceRetryWG.Wait()
 	s.equipWG.Wait()
@@ -1357,7 +1366,10 @@ func (s *spellTimerSession) cleanup() {
 	s.equip.allyAssetsLoaded = false
 	s.equip.allyRows = spellTimerEquipUnknownRows
 	s.equip.allyRowsValid = false
-	s.equip.rowsNeedVerify = false
+	s.equip.allyRowsNeedVerify = false
+	s.equip.enemyRowsNeedVerify = false
+	s.equip.enemyRowsTrusted = false
+	s.equip.focusLostHold = false
 	s.stopPanelTrackingLocked()
 	capr := s.capturer
 	s.capturer = nil
@@ -2389,6 +2401,7 @@ func (s *spellTimerSession) onTabDown() {
 	}
 	s.tabDown = true
 	s.tabSeq++
+	s.equip.focusLostHold = false
 	seq := s.tabSeq
 	s.pendingClicks = nil
 	calibrated := s.calibrated
@@ -2478,8 +2491,12 @@ func (s *spellTimerSession) onTabUp() {
 	s.mu.Lock()
 	s.tabDown = false
 	s.tabSeq++
+	s.equip.focusLostHold = false
+	s.equip.gen++
 	s.pendingClicks = nil
 	s.cancelEquipFetchLocked()
+	s.equip.rowVerifyInFlight = false
+	s.equip.rowVerifyToken++
 	s.stopPanelTrackingLocked()
 	s.mu.Unlock()
 
@@ -3667,7 +3684,7 @@ func (s *spellTimerSession) alignOverlayAfterSettle(panel spellTimerPanel) {
 	if len(views) == 0 {
 		s.hideTimerOverlay()
 		if equipOn {
-			s.renderAndShowEquipmentOverlays(0, 0)
+			s.renderAndShowCurrentEquipmentOverlays()
 		}
 		return
 	}
@@ -3688,7 +3705,7 @@ func (s *spellTimerSession) alignOverlayAfterSettle(panel spellTimerPanel) {
 	if len(placements) == 0 {
 		s.hideTimerOverlay()
 		if equipOn {
-			s.renderAndShowEquipmentOverlays(0, 0)
+			s.renderAndShowCurrentEquipmentOverlays()
 		}
 		return
 	}
@@ -3723,7 +3740,7 @@ func (s *spellTimerSession) alignOverlayAfterSettle(panel spellTimerPanel) {
 		}
 		s.overlayMu.Unlock()
 		if equipOn {
-			s.renderAndShowEquipmentOverlays(0, 0)
+			s.renderAndShowCurrentEquipmentOverlays()
 		}
 		return
 	}
@@ -3732,7 +3749,7 @@ func (s *spellTimerSession) alignOverlayAfterSettle(panel spellTimerPanel) {
 
 	s.renderAndShowOverlay()
 	if equipOn {
-		s.renderAndShowEquipmentOverlays(0, 0)
+		s.renderAndShowCurrentEquipmentOverlays()
 	}
 }
 
@@ -3877,8 +3894,8 @@ func (s *spellTimerSession) processClickQueued(ev spellInputEvent) {
 		if inPanel {
 			hasActive = s.pruneAndHasActiveTimersLocked() || s.equip.enabled
 			if s.equip.enabled {
-				// 面板内左键点击/拖拽可能换位，标记下次低频核验行顺序并废弃失配绑定。
-				s.equip.rowsNeedVerify = true
+				// 面板内左键点击/拖拽可能换位，分侧标记下次低频核验行顺序并废弃失配绑定。
+				s.invalidateEquipmentBindingsLocked(false)
 			}
 		}
 		s.mu.Unlock()
@@ -4861,6 +4878,9 @@ func (s *spellTimerSession) runPeriodicMaintenance() {
 		case <-s.ctx.Done():
 			return
 		case <-redrawTicker.C:
+			// 先执行只读前台核对（确认失焦时立即取消在途任务、递增代次、失效本次按住并隐藏装备浮层），再决定本拍是否刷新。
+			s.onMaintenanceForegroundCheck()
+
 			s.mu.Lock()
 			tabDown := s.tabDown
 			tabSeq := s.tabSeq
@@ -4868,7 +4888,7 @@ func (s *spellTimerSession) runPeriodicMaintenance() {
 			visible := s.overlayVisible && tabDown
 			dragging := s.panelDragging
 			hasAny := s.pruneAndHasActiveTimersLocked()
-			equipOn := s.equip.enabled
+			equipOn := s.equip.enabled && !s.equip.closed && !s.equip.focusLostHold
 			s.mu.Unlock()
 			if visible && !hasAny {
 				// 全部技能到达最晚就绪时间：仅隐藏计时卡浮层，不关闭独立的装备价值窗口，并同步收回装备窄条安全边界
@@ -4880,8 +4900,6 @@ func (s *spellTimerSession) runPeriodicMaintenance() {
 			if tabDown && calibrated && equipOn && !dragging {
 				s.onEquipmentMaintenanceTick(tabSeq)
 			}
-			// 复用现有每秒维护 ticker 执行只读前台核对、窗口重绑与无信号自愈判定（绝不新增定时器）。
-			s.onMaintenanceForegroundCheck()
 		case <-clockTicker.C:
 			s.mu.Lock()
 			visible := s.overlayVisible && s.tabDown
@@ -4989,8 +5007,19 @@ func (s *spellTimerSession) onMaintenanceForegroundCheck() {
 		}
 	} else {
 		s.fgOtherSec++
-		if s.hasEquipmentOverlayVisibleLocked() || (s.tabDown && s.equip.enabled) {
+		needCancelEquip := s.hasEquipmentOverlayVisibleLocked() ||
+			(s.tabDown && !s.equip.focusLostHold) ||
+			s.equip.fetchInFlight ||
+			s.equip.rowVerifyInFlight
+		if needCancelEquip {
+			// 确认失焦：递增代次、取消在途任务并失效本次按住（含丢 Tab-up），回前台需新按 Tab 才恢复。
+			if s.tabDown {
+				s.equip.focusLostHold = true
+			}
+			s.equip.gen++
 			s.cancelEquipFetchLocked()
+			s.equip.rowVerifyInFlight = false
+			s.equip.rowVerifyToken++
 			s.mu.Unlock()
 			s.hideEquipmentOverlays()
 			s.mu.Lock()

@@ -79,6 +79,7 @@ func (m *spellTimerManager) Status() spellTimerStatusResponse {
 }
 
 // SetEquipment 处理 Tab 装备价值子开关切换：默认关闭、依赖已开启的技能计时、绝不隐式开启计时或触发安装确认；持久化失败时回滚内存状态。
+// 使用独立串行锁 settingMu 保护检查/保存/应用，避免与 SetEnabled 交错产生撕裂且不重复持 m.mu。
 func (m *spellTimerManager) SetEquipment(enabled bool, persist func(bool) error) (spellTimerStatusResponse, int) {
 	if !m.deps.Supported() {
 		return spellTimerStatusResponse{
@@ -89,6 +90,9 @@ func (m *spellTimerManager) SetEquipment(enabled bool, persist func(bool) error)
 			Busy:      false,
 		}, http.StatusOK
 	}
+	m.settingMu.Lock()
+	defer m.settingMu.Unlock()
+
 	if enabled && !m.IsEnabled() {
 		resp := m.Status()
 		resp.Error = "请先开启敌方技能计时"
@@ -106,25 +110,27 @@ func (m *spellTimerManager) SetEquipment(enabled bool, persist func(bool) error)
 }
 
 // SetEnabled 处理开关切换：打开时仅在需要助手且任务非 ready 时弹一次系统确认；关闭保留任务并立刻停会话。
+// 两开关的检查/保存/应用均由独立串行锁 settingMu 保护，且不在等待安装确认时持 settingMu，避免与确认流程死锁。
 func (m *spellTimerManager) SetEnabled(ctx context.Context, enabled bool, persist func(bool) error) (spellTimerStatusResponse, int) {
 	if !m.deps.Supported() {
 		return spellTimerStatusResponse{
 			Supported: false,
 			Enabled:   false,
+			Equipment: false,
 			State:     "unsupported",
 			Busy:      false,
 		}, http.StatusOK
 	}
 
 	if !enabled {
+		m.settingMu.Lock()
+		defer m.settingMu.Unlock()
+
 		if persist != nil {
 			if err := persist(false); err != nil {
-				return spellTimerStatusResponse{
-					Supported: true,
-					Enabled:   m.IsEnabled(),
-					State:     m.Status().State,
-					Error:     "设置保存失败",
-				}, http.StatusInternalServerError
+				resp := m.Status()
+				resp.Error = "设置保存失败"
+				return resp, http.StatusInternalServerError
 			}
 		}
 		m.SetEnabledFlag(false)
@@ -145,6 +151,8 @@ func (m *spellTimerManager) SetEnabled(ctx context.Context, enabled bool, persis
 			return resp, http.StatusConflict
 		}
 		resp, code := m.runInstallOnce(ctx, func() error {
+			m.settingMu.Lock()
+			defer m.settingMu.Unlock()
 			if persist != nil {
 				if err := persist(true); err != nil {
 					return err
@@ -160,15 +168,19 @@ func (m *spellTimerManager) SetEnabled(ctx context.Context, enabled bool, persis
 		return resp, code
 	}
 
+	m.settingMu.Lock()
 	if persist != nil {
 		if err := persist(true); err != nil {
 			resp := m.Status()
 			resp.Error = "设置保存失败"
+			m.settingMu.Unlock()
 			return resp, http.StatusInternalServerError
 		}
 	}
 	m.SetEnabledFlag(true)
 	m.ClearNeedsConfirm()
+	m.settingMu.Unlock()
+
 	m.TryStartIfInGame()
 	return m.Status(), http.StatusOK
 }
