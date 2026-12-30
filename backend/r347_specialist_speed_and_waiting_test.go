@@ -186,7 +186,7 @@ func TestR347P4SpecialistStreamingVsBatchFixedDelayComparison(t *testing.T) {
 	}()
 
 	coldStart := time.Now()
-	firstCold := doPoll(t, aCold, "championId=157&position=mid&progressive=1&complete=1&since=0&player=0&locked=0")
+	firstCold := doPoll(t, aCold, "championId=157&position=mid&progressive=1&complete=1&since=0&player=0&locked=1")
 	coldFirstRowMS = time.Since(coldStart).Milliseconds()
 	if len(firstCold.Runes) < 1 {
 		t.Fatalf("cold first poll expected >=1 rune, got %+v", firstCold)
@@ -203,7 +203,7 @@ func TestR347P4SpecialistStreamingVsBatchFixedDelayComparison(t *testing.T) {
 	// 拉取直到 3 条全部完成并写盘，核对最终排序（PlayedAt 倒序）与 specialist_runes_done 新增 6 字段。
 	finalCold := firstCold
 	for i := 0; i < 6 && finalCold.Pending; i++ {
-		finalCold = doPoll(t, aCold, fmt.Sprintf("championId=157&position=mid&progressive=1&complete=1&since=%d&player=0&locked=0", finalCold.Revision))
+		finalCold = doPoll(t, aCold, fmt.Sprintf("championId=157&position=mid&progressive=1&complete=1&since=%d&player=0&locked=1", finalCold.Revision))
 	}
 	if finalCold.Pending || len(finalCold.Runes) != 3 {
 		t.Fatalf("cold final expected 3 runes and pending=false, got pending=%v len=%d", finalCold.Pending, len(finalCold.Runes))
@@ -280,7 +280,7 @@ func TestR347P4SpecialistStreamingVsBatchFixedDelayComparison(t *testing.T) {
 	}()
 
 	swrStart := time.Now()
-	firstSWR := doPoll(t, aSWR, "championId=157&position=mid&progressive=1&complete=1&since=0&player=0&locked=0")
+	firstSWR := doPoll(t, aSWR, "championId=157&position=mid&progressive=1&complete=1&since=0&player=0&locked=1")
 	swrFirstRowMS = time.Since(swrStart).Milliseconds()
 	if len(firstSWR.Runes) < 1 || len(firstSWR.Players) == 0 || firstSWR.Players[0].PlayerName != "StreamAce" {
 		t.Fatalf("SWR hit must keep old board player immediately: %+v", firstSWR)
@@ -294,7 +294,7 @@ func TestR347P4SpecialistStreamingVsBatchFixedDelayComparison(t *testing.T) {
 	// 等待后台榜单刷新落盘完成，确认正在查看的当前目标槽位与已加载符文不被替换打断。
 	finalSWR := firstSWR
 	for i := 0; i < 6 && finalSWR.Pending; i++ {
-		finalSWR = doPoll(t, aSWR, fmt.Sprintf("championId=157&position=mid&progressive=1&complete=1&since=%d&player=0&locked=0", finalSWR.Revision))
+		finalSWR = doPoll(t, aSWR, fmt.Sprintf("championId=157&position=mid&progressive=1&complete=1&since=%d&player=0&locked=1", finalSWR.Revision))
 	}
 	if len(finalSWR.Players) == 0 || finalSWR.Players[0].PlayerName != "StreamAce" || len(finalSWR.Runes) != 3 {
 		t.Fatalf("background board refresh must not disrupt active player slot/runes: players=%+v runes=%d", finalSWR.Players, len(finalSWR.Runes))
@@ -323,7 +323,7 @@ func TestR347P4SpecialistStreamingVsBatchFixedDelayComparison(t *testing.T) {
 	}()
 
 	diskStart := time.Now()
-	diskResp := doPoll(t, aDisk, "championId=157&position=mid&progressive=1&complete=1&since=0&player=0&locked=0")
+	diskResp := doPoll(t, aDisk, "championId=157&position=mid&progressive=1&complete=1&since=0&player=0&locked=1")
 	diskHitFirstRowMS = time.Since(diskStart).Milliseconds()
 	if diskHitFirstRowMS > 200 {
 		t.Fatalf("disk row cache hit took %dms (want <=200ms)", diskHitFirstRowMS)
@@ -341,7 +341,7 @@ func TestR347P4SpecialistStreamingVsBatchFixedDelayComparison(t *testing.T) {
 		t.Fatalf("disk hit expected disk_hit=true in specialist_runes_done, got %+v", diskDone)
 	}
 	// 无新对局时，长轮询收敛为 backgroundPending=false，revision 保持不变、已有行不被清空。
-	convNoNew := doPoll(t, aDisk, fmt.Sprintf("championId=157&position=mid&progressive=1&complete=1&since=%d&player=0&locked=0", diskResp.Revision))
+	convNoNew := doPoll(t, aDisk, fmt.Sprintf("championId=157&position=mid&progressive=1&complete=1&since=%d&player=0&locked=1", diskResp.Revision))
 	if convNoNew.Pending || convNoNew.BackgroundPending || convNoNew.Revision != diskResp.Revision || len(convNoNew.Runes) != 3 {
 		t.Fatalf("silent refresh with no new matches should converge unchanged: beforeRev=%d got=%+v", diskResp.Revision, convNoNew)
 	}
@@ -354,13 +354,13 @@ func TestR347P4SpecialistStreamingVsBatchFixedDelayComparison(t *testing.T) {
 		r274Flush(t, pDiskNew.specialistMatchIndexCache())
 		r274Flush(t, pDiskNew.champions.cache)
 	}()
-	diskResp2 := doPoll(t, aDiskNew, "championId=157&position=mid&progressive=1&complete=1&since=0&player=0&locked=0")
+	diskResp2 := doPoll(t, aDiskNew, "championId=157&position=mid&progressive=1&complete=1&since=0&player=0&locked=1")
 	if diskResp2.Pending || !diskResp2.BackgroundPending || len(diskResp2.Runes) != 3 {
 		t.Fatalf("second disk hit want pending=false bgPending=true runes=3, got %+v", diskResp2)
 	}
-	updated := doPoll(t, aDiskNew, fmt.Sprintf("championId=157&position=mid&progressive=1&complete=1&since=%d&player=0&locked=0", diskResp2.Revision))
+	updated := doPoll(t, aDiskNew, fmt.Sprintf("championId=157&position=mid&progressive=1&complete=1&since=%d&player=0&locked=1", diskResp2.Revision))
 	for i := 0; i < 4 && updated.BackgroundPending; i++ {
-		updated = doPoll(t, aDiskNew, fmt.Sprintf("championId=157&position=mid&progressive=1&complete=1&since=%d&player=0&locked=0", updated.Revision))
+		updated = doPoll(t, aDiskNew, fmt.Sprintf("championId=157&position=mid&progressive=1&complete=1&since=%d&player=0&locked=1", updated.Revision))
 	}
 	if updated.Pending || updated.BackgroundPending {
 		t.Fatalf("silent refresh with new match did not converge: pending=%v bgPending=%v", updated.Pending, updated.BackgroundPending)
@@ -693,7 +693,7 @@ func TestR347P5UnlockedCancelBeforeWaiterMountStopsOrphanedFlight(t *testing.T) 
 		case strings.Contains(r.URL.Path, "/matches/KR_PM_"):
 			mid := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
 			if mid == "KR_PM_1" || mid == "KR_PM_2" || mid == "KR_PM_3" {
-				if batch1Entered.Add(1) >= 3 {
+				if batch1Entered.Add(1) >= 1 {
 					readyOnce.Do(func() { close(batch1Ready) })
 				}
 				<-batch1Gate

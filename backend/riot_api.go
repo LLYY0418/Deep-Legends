@@ -440,6 +440,7 @@ type riotProvider struct {
 	specialistFlights              map[string]*specialistRuneFlight
 	specialistTargets              map[string]*specialistTargetState
 	specialistRecent               map[string]specialistRecentSummaryCacheEntry
+	specialist_ranked_ids          map[string]specialist_ranked_ids_cache_entry
 	specialistSlots                chan struct{}
 	specialistBoards               specialistLeaderboardCache
 	specialistMatchIdx             *championDataCache
@@ -553,7 +554,7 @@ func newRiotProviderWithCaches(champions *championProvider, matchDisk, identityD
 	return &riotProvider{
 		puuidState: &riotPUUIDState{recoveries: make(map[string]*riotPUUIDRecovery)}, foreground: &riotForegroundState{}, matchConcurrency: configuredRiotMatchConcurrency(), matchDisk: matchDisk, identityDisk: identityDisk,
 		champions: champions, matchCache: make(map[string]*riotMatch), accountCache: make(map[string]riotAccountCacheEntry), accountFlights: make(map[string]*riotAccountFlight),
-		specialistCache: make(map[string]specialistRuneCacheEntry), specialistFlights: make(map[string]*specialistRuneFlight), specialistTargets: make(map[string]*specialistTargetState), specialistRecent: make(map[string]specialistRecentSummaryCacheEntry), specialistSlots: make(chan struct{}, specialistRunePlayerLimit),
+		specialistCache: make(map[string]specialistRuneCacheEntry), specialistFlights: make(map[string]*specialistRuneFlight), specialistTargets: make(map[string]*specialistTargetState), specialistRecent: make(map[string]specialistRecentSummaryCacheEntry), specialist_ranked_ids: make(map[string]specialist_ranked_ids_cache_entry), specialistSlots: make(chan struct{}, specialistRunePlayerLimit),
 	}
 }
 
@@ -909,6 +910,12 @@ func (p *riotProvider) getLimitedRoute(ctx context.Context, host, requestPath st
 		if err != nil {
 			cancelAttempt()
 			p.observeRiotRate(scope, nil, 0)
+			if source != "relay" && responseTTFB.Load() == 0 {
+				p.rollback_unreached_wait_slot(scope)
+				if counter := specialistQuotaCounterFromContext(ctx); counter != nil {
+					counter.requests.Add(-1)
+				}
+			}
 			if source == "relay" {
 				riotRelays.recordBusinessRequest("network", 0, riotRelayRequestCategory(requestPath), p.champions.diag, "A", requestedAt, time.Duration(responseTTFB.Load()))
 			} else {

@@ -181,6 +181,63 @@ func (p *riotProvider) sync_shared_quota_peer_if_needed(ctx context.Context, now
 	p.mirror_host_quota_to_peer(scope.host, now)
 }
 
+// rollback_unreached_wait_slot 在直连通过 wait() 预扣额度后因连接/DNS 错误（0 响应字节）未到达 Riot 上游时，
+// 精确回滚该次预扣（含共用 Key 模式下的同主机账本），避免回退中转时把同一次业务请求在共用账本里双倍计费。
+func (p *riotProvider) rollback_unreached_wait_slot(scope riotRateScope) {
+	if p == nil || scope.host == "" {
+		return
+	}
+	decrement_on := func(target *riotProvider) {
+		if target == nil {
+			return
+		}
+		target.limitMu.Lock()
+		if hr := target.rateHosts[scope.host]; hr != nil {
+			for _, w := range hr.app.windows {
+				if w != nil && w.used > 0 {
+					w.used--
+				}
+			}
+			if mb := hr.methods[scope.method]; mb != nil {
+				for _, w := range mb.windows {
+					if w != nil && w.used > 0 {
+						w.used--
+					}
+				}
+			}
+		} else {
+			if n := len(target.shortWindow); n > 0 {
+				target.shortWindow = target.shortWindow[:n-1]
+			}
+			if n := len(target.longWindow); n > 0 {
+				target.longWindow = target.longWindow[:n-1]
+			}
+		}
+		target.limitMu.Unlock()
+	}
+
+	if !p.is_relay_sharing_quota() {
+		decrement_on(p)
+		return
+	}
+	if root := p.root_riot_provider(); root != nil {
+		root.shared_quota_mu.Lock()
+		if snap, ok := root.shared_host_rates[scope.host]; ok {
+			for per, w := range snap.windows {
+				if w.used > 0 {
+					w.used--
+					snap.windows[per] = w
+				}
+			}
+			root.shared_host_rates[scope.host] = snap
+		}
+		root.shared_quota_mu.Unlock()
+	}
+	for _, member := range p.collect_family_providers() {
+		decrement_on(member)
+	}
+}
+
 func apply_shared_host_rate_locked(dst *riotProvider, host string, snap riot_shared_host_rate, now time.Time) {
 	if dst.rateHosts == nil {
 		dst.rateHosts = make(map[string]*riotHostRate)

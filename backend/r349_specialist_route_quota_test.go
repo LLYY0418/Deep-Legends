@@ -688,11 +688,21 @@ type r349_sim_metrics struct {
 	kr_requests         int64
 }
 
-// run_r349_ten_champions_simulation 模拟用户在 2 分钟（120s）内连续切换 10 个无缓存英雄、每个英雄依次查看 3 位选手（共 30 位）。
-func run_r349_ten_champions_simulation(t *testing.T, scenario string) r349_sim_metrics {
+// run_r349_ten_champions_simulation 模拟用户在 2 分钟（120s）内连续切换 10 个无缓存英雄、每个英雄依次查看 3 位选手（共 30 位，每位停留 4 秒且停留补齐规则照常生效）。
+// R350 P2：默认 shared_same_key=true 使用共用单份额度桶（内置 Key 与中转 Key 相同，100/120s）；shared_same_key=false 作为「不同 Key」单独测试组。
+func run_r349_ten_champions_simulation(t *testing.T, scenario string, shared_same_key ...bool) r349_sim_metrics {
 	t.Helper()
+	use_shared_key := true
+	if len(shared_same_key) > 0 {
+		use_shared_key = shared_same_key[0]
+	}
 	key_store, provider, _ := r266Embedded(t)
 	defer provider.closeSpecialistState()
+	if use_shared_key {
+		provider.shared_relay_key_mode = riot_shared_key_same
+	} else {
+		provider.shared_relay_key_mode = riot_shared_key_different
+	}
 
 	var clock_mu sync.Mutex
 	start_clock := time.Now()
@@ -722,12 +732,14 @@ func run_r349_ten_champions_simulation(t *testing.T, scenario string) r349_sim_m
 		riotRelays.recordTTFB(sample)
 	}
 
+	prev_embedded_key := riotEmbeddedKey
 	if scenario == "relay_only" {
 		riotEmbeddedKey = func() string { return "" }
 		key_store.mu.Lock()
 		key_store.key = ""
 		key_store.mu.Unlock()
 	}
+	defer func() { riotEmbeddedKey = prev_embedded_key }()
 
 	// 受控睡眠：当限流队列真需要睡眠时推进虚拟时钟（上限为单位选手最多停留 4 秒即切下一位）。
 	controlled_sleep := func(ctx context.Context, delay time.Duration) error {
@@ -850,7 +862,13 @@ func run_r349_ten_champions_simulation(t *testing.T, scenario string) r349_sim_m
 		total_riot.Add(1)
 		is_kr_platform := strings.HasPrefix(req.URL.Host, "kr.") || strings.Contains(req.URL.Path, "/r/kr/")
 		var bucket *sliding_bucket
-		if is_relay {
+		if use_shared_key {
+			if is_kr_platform {
+				bucket = direct_kr
+			} else {
+				bucket = direct_asia
+			}
+		} else if is_relay {
 			if is_kr_platform {
 				bucket = relay_kr
 			} else {
@@ -963,9 +981,10 @@ func run_r349_ten_champions_simulation(t *testing.T, scenario string) r349_sim_m
 			wall_ms := max(1, time.Since(view_started_wall).Milliseconds())
 
 			var resp struct {
-				Runes       []gameplayRecommendationRune `json:"runes"`
-				WaitSeconds int                          `json:"waitSeconds"`
-				Pending     bool                         `json:"pending"`
+				Runes                []gameplayRecommendationRune `json:"runes"`
+				WaitSeconds          int                          `json:"waitSeconds"`
+				Pending              bool                         `json:"pending"`
+				UnlockedSinglePaused bool                         `json:"unlockedSinglePaused"`
 			}
 			_ = json.Unmarshal(rec.Body.Bytes(), &resp)
 
@@ -975,12 +994,11 @@ func run_r349_ten_champions_simulation(t *testing.T, scenario string) r349_sim_m
 					player_rows++
 				}
 			}
-			// 合成首条耗时 = 真实处理耗时 + 虚拟时钟等待 + 若返回 waitSeconds 则模拟用户最多等完当前窗口或切人前等待。
+			// 合成首条耗时 = 真实处理耗时 + 虚拟时钟等待 + 若返回 waitSeconds 则模拟用户在当前 4 秒停留内最多等待窗口。
 			sim_waited_ms := now_fn().Sub(view_started_sim).Milliseconds()
 			effective_ms := wall_ms + sim_waited_ms
 			if player_rows == 0 && resp.WaitSeconds > 0 {
-				// 若该选手被限流要求等待 waitSeconds：如果 <= 8s 用户能等到恢复，否则在连换英雄节奏下超过 5s 且等不到出来就切走了。
-				if resp.WaitSeconds <= 8 {
+				if resp.WaitSeconds <= 4 {
 					advance_clock(time.Duration(resp.WaitSeconds)*time.Second + 100*time.Millisecond)
 					rec_retry := httptest.NewRecorder()
 					test_app.handleGameplaySpecialistRunes(rec_retry, httptest.NewRequest(http.MethodGet, url_str, nil))
@@ -993,6 +1011,20 @@ func run_r349_ten_champions_simulation(t *testing.T, scenario string) r349_sim_m
 					effective_ms = wall_ms + now_fn().Sub(view_started_sim).Milliseconds()
 				} else {
 					effective_ms = int64(resp.WaitSeconds) * 1000
+				}
+			}
+
+			// 停留补齐规则照常生效：若在该选手 4 秒停留窗口结束前已满足 specialist_dwell_refill_delay，发起真实 refill=1 静默补齐。
+			next_idx := c_idx*3 + p_idx + 1
+			slot_end_clock := start_clock.Add(time.Duration(next_idx) * 4 * time.Second)
+			if player_rows > 0 && resp.UnlockedSinglePaused {
+				dwell_fire_at := view_started_sim.Add(specialist_dwell_refill_delay)
+				if dwell_fire_at.Before(slot_end_clock) {
+					if wait_d := dwell_fire_at.Sub(now_fn()); wait_d > 0 {
+						advance_clock(wait_d)
+					}
+					refill_url := url_str + "&refill=1"
+					test_app.handleGameplaySpecialistRunes(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, refill_url, nil))
 				}
 			}
 
@@ -1009,10 +1041,8 @@ func run_r349_ten_champions_simulation(t *testing.T, scenario string) r349_sim_m
 			}
 
 			// 用户在 120 秒内均匀看 30 位（第 k 位在 k*4s 时刻切入，保证 120s 窗口滑出边界在任意 CPU 负载下 100% 确定）。
-			next_idx := c_idx*3 + p_idx + 1
 			if next_idx < 30 {
-				target_next_clock := start_clock.Add(time.Duration(next_idx) * 4 * time.Second)
-				if rem := target_next_clock.Sub(now_fn()); rem > 0 {
+				if rem := slot_end_clock.Sub(now_fn()); rem > 0 {
 					advance_clock(rem)
 				}
 			}
@@ -1040,34 +1070,45 @@ func run_r349_ten_champions_simulation(t *testing.T, scenario string) r349_sim_m
 }
 
 func Test_r349_p1_ten_champions_three_players_simulation(t *testing.T) {
+	// 默认组：共用单份 100/120s 额度（riot_shared_key_same），三种网络下均至少出来 18/30 位。
 	for _, sc := range []string{"both_healthy", "direct_down_30s", "relay_only"} {
 		t.Run(sc, func(t *testing.T) {
 			res := run_r349_ten_champions_simulation(t, sc)
-			t.Logf("R349_SIM scenario=%s shown=%d/30 avg_first_ms=%d p50_ms=%d p90_ms=%d max_ms=%d wait_over_5s=%d never_shown=%d total_req=%d (asia=%d kr=%d)",
-				res.scenario, 30-res.never_shown_count, res.avg_first_row_ms, res.p50_first_row_ms, res.p90_first_row_ms, res.max_first_row_ms,
+			got_shown := 30 - res.never_shown_count
+			t.Logf("R350_SHARED_SIM scenario=%s shown=%d/30 avg_first_ms=%d p50_ms=%d p90_ms=%d max_ms=%d wait_over_5s=%d never_shown=%d total_req=%d (asia=%d kr=%d)",
+				res.scenario, got_shown, res.avg_first_row_ms, res.p50_first_row_ms, res.p90_first_row_ms, res.max_first_row_ms,
 				res.wait_over_5s_count, res.never_shown_count, res.total_riot_requests, res.asia_requests, res.kr_requests)
-
-			shown := 30 - res.never_shown_count
-			switch sc {
-			case "both_healthy":
-				// 相对 0.13.34（shown=20/30, p50=401ms, total=257），新版保留 10 次加点预留且后段低额度降并发 1 单条：shown>=21, p50<=320ms。
-				if shown < 21 || res.p50_first_row_ms > 350 {
-					t.Fatalf("both_healthy regression: shown=%d/30 p50_ms=%d wait_over_5s=%d", shown, res.p50_first_row_ms, res.wait_over_5s_count)
-				}
-			case "direct_down_30s":
-				// 相对 0.13.34（12ms 并发失败误封 5 分钟导致仅 shown=10/30, never_shown=20, p50=586ms），新版 30s 内自动恢复直连：shown>=25/30, p50<=350ms。
-				if shown < 25 || res.never_shown_count > 5 || res.p50_first_row_ms > 350 {
-					t.Fatalf("direct_down_30s regression: shown=%d/30 never_shown=%d p50_ms=%d", shown, res.never_shown_count, res.p50_first_row_ms)
-				}
-			case "relay_only":
-				// 相对 0.13.34（shown=10/30），单条 100/120s asia 桶保留 10 次加点预留下低额度单条并发 1 保底：shown>=12/30（常态 13/30）。
-				if shown < 12 {
-					t.Fatalf("relay_only expected >=12/30 players shown with single 100-req bucket, got shown=%d never_shown=%d",
-						shown, res.never_shown_count)
-				}
+			if got_shown < 18 || res.p50_first_row_ms > 350 {
+				t.Fatalf("%s shared-quota regression: shown=%d/30 (want >=18) p50_ms=%d wait_over_5s=%d", sc, got_shown, res.p50_first_row_ms, res.wait_over_5s_count)
 			}
 		})
 	}
+
+	// 独立组：「不同 Key」（riot_shared_key_different）各自独立额度桶。
+	t.Run("different_keys", func(t *testing.T) {
+		for _, sc := range []string{"both_healthy", "direct_down_30s", "relay_only"} {
+			res := run_r349_ten_champions_simulation(t, sc, false)
+			shown := 30 - res.never_shown_count
+			t.Logf("R350_DIFF_KEYS_SIM scenario=%s shown=%d/30 avg_first_ms=%d p50_ms=%d p90_ms=%d max_ms=%d wait_over_5s=%d never_shown=%d total_req=%d (asia=%d kr=%d)",
+				res.scenario, shown, res.avg_first_row_ms, res.p50_first_row_ms, res.p90_first_row_ms, res.max_first_row_ms,
+				res.wait_over_5s_count, res.never_shown_count, res.total_riot_requests, res.asia_requests, res.kr_requests)
+			switch sc {
+			case "both_healthy":
+				if shown < 21 || res.p50_first_row_ms > 350 {
+					t.Fatalf("both_healthy diff-key regression: shown=%d/30 p50_ms=%d wait_over_5s=%d", shown, res.p50_first_row_ms, res.wait_over_5s_count)
+				}
+			case "direct_down_30s":
+				if shown < 25 || res.never_shown_count > 5 || res.p50_first_row_ms > 350 {
+					t.Fatalf("direct_down_30s diff-key regression: shown=%d/30 never_shown=%d p50_ms=%d", shown, res.never_shown_count, res.p50_first_row_ms)
+				}
+			case "relay_only":
+				if shown < 18 {
+					t.Fatalf("relay_only diff-key expected >=18/30 players shown, got shown=%d never_shown=%d",
+						shown, res.never_shown_count)
+				}
+			}
+		}
+	})
 }
 
 // Test_r349_p1_switch_cancels_old_resumes_only_viewed_and_persists_account_puuid 验证：

@@ -1,12 +1,63 @@
 (() => {
   "use strict";
 
+  // R350 P2：未锁定英雄在同一位选手持续停留满 5 秒后才发起静默补齐请求（由后端按可用线路剩余额度 >= 70 把关）。
+  const SPECIALIST_DWELL_REFILL_MS = 5000;
+
+  function clear_dwell_refill_timer(state, abort_mode = false) {
+    if (!state) return;
+    const clear_fn = typeof state._clearSpecialistWaitTimer === "function" ? state._clearSpecialistWaitTimer : clearTimeout;
+    const dwell = state.specialist_dwell_state;
+    if (dwell?.timer_id) clear_fn(dwell.timer_id);
+    state.specialist_dwell_state = null;
+    if (!abort_mode || !state.specialistRuneFlights?.size) return;
+    const pending_store = state.specialistPending;
+    const aborted_store = (state.specialistAbortedPending ||= new Set());
+    for (const fk of [...state.specialistRuneFlights.keys()]) {
+      const fm = state.specialistFlightMeta?.get?.(fk);
+      const should_abort = abort_mode === "unlocked"
+        ? (fm?.locked === "0" || fm?.dwell_refill === true)
+        : Boolean(fm?.dwell_refill === true);
+      if (!should_abort) continue;
+      const fp = state.specialistRuneFlightPlayers?.get?.(fk);
+      const pend = pending_store?.get?.(fk);
+      if (pend?.pending === true && fp !== undefined) {
+        aborted_store.add(`${fk}#${fp}`);
+      }
+      state.specialistRuneFlights.delete(fk);
+      state.specialistRuneFlightTokens?.delete?.(fk);
+      state.specialistRuneFlightPlayers?.delete?.(fk);
+      state.specialistFlightMeta?.delete?.(fk);
+      if (fm?.dwell_refill === true) pending_store?.delete?.(fk);
+      state.controllers?.get?.(`live-specialist-runes:${fk}`)?.abort?.();
+    }
+  }
+
   function create({
     state, specialistRequestTarget, recommendationQueueHasTopPlayers, recordSpecialistRuneClientSkip,
     liveRecommendationsFor, noteChampSelectReady, specialistRuneFlightActive, specialistRuneTargetFlightActive,
     specialistRuneFailure, renderLive, api, retainRuneStarterItems, ensurePerks, resolveLaneEnemyId,
     setTimeout: setTimerFn, clearTimeout: clearTimerFn, document: docOverride,
   }) {
+    const _bound_doc = typeof docOverride !== "undefined" && docOverride ? docOverride : (typeof document !== "undefined" ? document : null);
+    if (state && !state._specialist_dwell_listeners_bound) {
+      state._specialist_dwell_listeners_bound = true;
+      const win_obj = _bound_doc?.defaultView || (typeof window !== "undefined" ? window : null);
+      win_obj?.addEventListener?.("deep-legends:before-section", () => {
+        // 离开对局页面时立即清零停留计时并中止未锁定/补齐在途请求。
+        clear_dwell_refill_timer(state, "unlocked");
+      });
+      win_obj?.addEventListener?.("deep-legends:champselect-lite", () => {
+        const cur_target = typeof specialistRequestTarget === "function" ? specialistRequestTarget(state.live) : null;
+        const cur_cid = Number(cur_target?.championId || 0);
+        if (state.specialist_dwell_state && state.specialist_dwell_state.champ_id !== cur_cid) {
+          clear_dwell_refill_timer(state, "refill");
+        }
+      });
+      _bound_doc?.addEventListener?.("visibilitychange", () => {
+        if (_bound_doc.hidden) clear_dwell_refill_timer(state, "refill");
+      });
+    }
     async function ensureSpecialistRunes(data) {
       const options = arguments[1] || {};
       const _setTimer = typeof setTimerFn === "function" ? setTimerFn : (...args) => setTimeout(...args);
@@ -25,16 +76,17 @@
         }
       };
       const target = specialistRequestTarget(data);
-      if (!target) { clearOtherWaitTimers(null); recordSpecialistRuneClientSkip("no-target", null, data); return; }
-      if (!recommendationQueueHasTopPlayers(data)) { clearOtherWaitTimers(null); recordSpecialistRuneClientSkip("no-top-players", target, data); return; }
+      if (!target) { clear_dwell_refill_timer(state, "unlocked"); clearOtherWaitTimers(null); recordSpecialistRuneClientSkip("no-target", null, data); return; }
+      if (!recommendationQueueHasTopPlayers(data)) { clear_dwell_refill_timer(state, "unlocked"); clearOtherWaitTimers(null); recordSpecialistRuneClientSkip("no-top-players", target, data); return; }
       const recommendation = liveRecommendationsFor(data);
       const embedded = recommendation?.runes?.specialists;
-      if (Array.isArray(embedded) && embedded.length) { clearOtherWaitTimers(null); noteChampSelectReady("specialists_ready", specialistRequestTarget(state.live)?.key === target.key); recordSpecialistRuneClientSkip("embedded", target, data); return; }
+      if (Array.isArray(embedded) && embedded.length) { clear_dwell_refill_timer(state, false); clearOtherWaitTimers(null); noteChampSelectReady("specialists_ready", specialistRequestTarget(state.live)?.key === target.key); recordSpecialistRuneClientSkip("embedded", target, data); return; }
 
       const isManualRetry = options?.retry === true;
       const is_warm_only = options?.warmOnly === true;
-      // 额度恢复后或低额度单条升级为锁定后，已有行的后台静默补齐标记：在途期间不触发前台 loading 骨架。
-      let is_silent_background = options?.silentBackground === true;
+      const is_dwell_refill = options?.dwellRefill === true;
+      // 额度恢复后、停留满 5 秒补齐或低额度单条升级为锁定后，已有行的后台静默补齐标记：在途期间不触发前台 loading 骨架。
+      let is_silent_background = options?.silentBackground === true || is_dwell_refill;
       const playersStore = (state.specialistPlayers ||= new Map());
       const pendingStore = (state.specialistPending ||= new Map());
       const flightPlayers = (state.specialistRuneFlightPlayers ||= new Map());
@@ -119,6 +171,44 @@
         return Number.isInteger(firstIdx) && firstIdx >= 0 ? firstIdx : 0;
       };
       const requestedPlayerIndex = resolveSelectedPlayerIndex(target.key);
+      // 换英雄、换选手或锁定英雄时立即清零旧停留计时（若旧停留补齐正在途中则一并中止）。
+      if (!is_warm_only && state.specialist_dwell_state) {
+        const dw = state.specialist_dwell_state;
+        if (locked_flag === "1" || dw.champ_id !== Number(target.championId || 0) || dw.player_index !== requestedPlayerIndex) {
+          clear_dwell_refill_timer(state, "refill");
+        }
+      }
+      const schedule_dwell_refill = (dwell_key, dwell_player_idx) => {
+        if (locked_flag !== "0" || is_dwell_refill || is_warm_only || state.destroyed) return;
+        if (_doc?.hidden || (state.section && state.section !== "live")) return;
+        clear_dwell_refill_timer(state, false);
+        const dwell_gen = Number(state.liveGameGeneration || 0);
+        const dwell_key_gen = Number(state.riotKeyGeneration || 0);
+        const champ_id_num = Number(target.championId || 0);
+        const timer_id = _setTimer(() => {
+          if (state.specialist_dwell_state?.timer_id === timer_id) state.specialist_dwell_state = null;
+          if (state.destroyed || dwell_gen !== Number(state.liveGameGeneration || 0) || dwell_key_gen !== Number(state.riotKeyGeneration || 0)) return;
+          if (_doc?.hidden || (state.section && state.section !== "live")) return;
+          const cur_target = specialistRequestTarget(state.live);
+          if (!cur_target || Number(cur_target.championId || 0) !== champ_id_num) return;
+          const cur_self = cur_target.self || (Array.isArray(state.live?.players) ? state.live.players.find((p) => p?.isCurrent) : null);
+          if (cur_self?.championLocked === true) return;
+          const cur_selected_idx = resolveSelectedPlayerIndex(dwell_key || cur_target.key);
+          if (cur_selected_idx !== dwell_player_idx) return;
+          void ensureSpecialistRunes(state.live, {
+            playerIndex: dwell_player_idx,
+            locked: false,
+            silentBackground: true,
+            dwellRefill: true,
+          });
+        }, SPECIALIST_DWELL_REFILL_MS);
+        state.specialist_dwell_state = {
+          timer_id,
+          champ_id: champ_id_num,
+          target_key: dwell_key || target.key,
+          player_index: dwell_player_idx,
+        };
+      };
       const manual_click_gens = (state.specialistManualClickGens ||= new Map());
       const idle_backfill_gens = (state.specialistIdleBackfillGens ||= new Map());
       const aborted_pending_store = (state.specialistAbortedPending ||= new Set());
@@ -255,7 +345,7 @@
           || target.key;
         const in_flight_player = flightPlayers.get(active_flight_key);
         const in_flight_meta = flightMetaStore.get(active_flight_key);
-        const same_meta = !in_flight_meta || (in_flight_meta.locked === locked_flag && Number(in_flight_meta.enemy || 0) === enemy_id);
+        const same_meta = !in_flight_meta || (in_flight_meta.locked === locked_flag && Number(in_flight_meta.enemy || 0) === enemy_id && (!is_dwell_refill || in_flight_meta.dwell_refill === true));
         if ((isManualRetry || (!force_meta_refresh && same_meta)) && (in_flight_player === undefined || in_flight_player === requestedPlayerIndex)) {
           recordSpecialistRuneClientSkip("in-flight", target, data);
           return;
@@ -315,7 +405,7 @@
         return { ...parsed, playerIndex: playerIdx };
       };
 
-      if (!isManualRetry && !force_meta_refresh) {
+      if (!isManualRetry && !force_meta_refresh && !is_dwell_refill) {
         if (hasRoster) {
           const currentPlayer = cachedPlayers.find((p) => Number(p?.index) === requestedPlayerIndex);
           const pendingInfo = pendingStore.get(target.key) || (rec_resolved_key ? pendingStore.get(rec_resolved_key) : null);
@@ -334,6 +424,9 @@
             || (rec_resolved_key && aborted_pending_store.has(`${rec_resolved_key}#${requestedPlayerIndex}`))
           );
           if (!pendingForCurrent && !was_aborted_incomplete && currentPlayer && (currentPlayer.state === "ready" || currentPlayer.state === "empty") && !previewPosition) {
+            if (locked_flag === "0" && currentPlayer.unlockedSinglePaused === true) {
+              schedule_dwell_refill(rec_resolved_key || target.key, requestedPlayerIndex);
+            }
             if (!state.specialistRuneFailures.has(target.key)) noteChampSelectReady("specialists_ready", specialistRequestTarget(state.live)?.key === target.key);
             recordSpecialistRuneClientSkip(currentPlayer.state === "ready" ? "cached" : "cached-empty", target, data);
             return;
@@ -505,10 +598,11 @@
       (state.specialistRuneFlightTokens ||= new Map()).set(target.key, flightToken);
       state.specialistRuneFlights.set(target.key, now);
       flightPlayers.set(target.key, requestedPlayerIndex);
-      flightMetaStore.set(target.key, { locked: locked_flag, enemy: enemy_id, silentBackground: is_silent_background });
+      flightMetaStore.set(target.key, { locked: locked_flag, enemy: enemy_id, silentBackground: is_silent_background, dwell_refill: is_dwell_refill });
       const attach_matchup_params = (params) => {
         params.set("locked", locked_flag);
         if (enemy_id > 0) params.set("enemy", String(enemy_id));
+        if (is_dwell_refill) params.set("refill", "1");
         return params;
       };
       if (!is_silent_background && activeTarget()) renderLive("rune");
@@ -899,6 +993,9 @@
           if (switched && auto_next_player_index !== null) {
             return { action: "stop", rev, pending: false, same_matchup_pending: false, background_pending: false, list, reason: resp_reason };
           }
+          if (!keep_polling && wait_sec === 0 && !switched && locked_flag === "0" && !is_dwell_refill && (response?.unlockedSinglePaused === true || cur_entry?.unlockedSinglePaused === true)) {
+            schedule_dwell_refill(resolvedKey, requestedPlayerIndex);
+          }
           return { action: keep_polling ? "continue" : "stop", rev, pending, same_matchup_pending, background_pending, list, reason: resp_reason };
         };
 
@@ -1240,6 +1337,7 @@
 
   // 换局或更换 Key 时只清绝活哥选手状态；行内补全控制器要留给下一局继续用，不能走 cancelAll 的 dispose。
   function resetPlayers(state) {
+    clear_dwell_refill_timer(state, "unlocked");
     const clearFn = typeof state?._clearSpecialistWaitTimer === "function" ? state._clearSpecialistWaitTimer : clearTimeout;
     for (const timerId of state.specialistWaitTimers?.values?.() || []) clearFn(timerId);
     for (const key of ["specialistWaitTimers", "specialistPending", "specialistPlayers", "specialistRuneFlightPlayers", "specialistPlayerFailures", "specialistAutoSkipEmpty", "specialistRequestMeta", "specialistFlightMeta", "specialistWarmFlights", "specialistManualClickGens", "specialistIdleBackfillGens", "specialistAbortedPending"]) state[key]?.clear?.();
@@ -1250,6 +1348,7 @@
   // 清理挂起的 supplement 重试定时器与 flight 记账；传入 targetKey 时仅清该目标并中止其在途请求。
   function cancelAll(state, targetKey) {
     if (!targetKey && state) {
+      clear_dwell_refill_timer(state, "unlocked");
       clearTimeout(state.proRuneTimer);
       state.proRuneTimer = 0;
       state.proRuneCancelRetries?.clear?.();
@@ -1262,6 +1361,9 @@
       resetPlayers(state);
       state._runeRowFill?.dispose?.();
     } else if (targetKey && state) {
+      if (state.specialist_dwell_state?.target_key === targetKey) {
+        clear_dwell_refill_timer(state, false);
+      }
       const clearFn = typeof state._clearSpecialistWaitTimer === "function" ? state._clearSpecialistWaitTimer : clearTimeout;
       const timerId = state.specialistWaitTimers?.get?.(targetKey);
       if (timerId) {
@@ -2896,6 +2998,8 @@
   }
 
   window.deepLegendsSpecialistRunes = Object.freeze({
+    SPECIALIST_DWELL_REFILL_MS,
+    clear_dwell_refill_timer,
     isOffRoleRow,
     create,
     createPro,

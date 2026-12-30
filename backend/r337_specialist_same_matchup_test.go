@@ -208,7 +208,7 @@ func TestR337SpecialistUnlockedLightScanAndCancelStopLoss(t *testing.T) {
 		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
 			t.Fatal(err)
 		}
-		if resp.Pending || len(resp.Runes) != 2 || len(resp.Players) != 3 {
+		if resp.Pending || len(resp.Runes) != 1 || len(resp.Players) != 3 {
 			t.Fatalf("unexpected unlocked response: pending=%v runes=%d players=%d", resp.Pending, len(resp.Runes), len(resp.Players))
 		}
 		if observedIDCount.Load() != specialistRuneMatchIDCount {
@@ -251,10 +251,10 @@ func TestR337SpecialistUnlockedLightScanAndCancelStopLoss(t *testing.T) {
 				mid := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
 				detailCalls.Add(1)
 				if mid == "KR_SL_1" || mid == "KR_SL_2" || mid == "KR_SL_3" {
-					if batch1Entered.Add(1) >= 3 {
+					if batch1Entered.Add(1) >= 1 {
 						readyOnce.Do(func() { close(batch1Ready) })
 					}
-					// 模拟批次 1 正在等待上游返回（即使取消也先走完当前批次响应，以验证批次 2 被止损阻断）。
+					// 模拟未锁定并发 1 首场正在等待上游返回（即使取消也先走完当前在途响应，以验证后续场次被止损阻断）。
 					<-batch1Gate
 					return specialistTestResponse(r, http.StatusOK, r337MatchBody(mid, "puuid-sl", 999, 103, "mid", 1_750_000_000_000, 1800))
 				}
@@ -326,8 +326,8 @@ func TestR337SpecialistUnlockedLightScanAndCancelStopLoss(t *testing.T) {
 		if batch2Calls.Load() != 0 {
 			t.Fatalf("unlocked canceled scan must stop before batch 2, got batch2Calls=%d totalDetail=%d", batch2Calls.Load(), detailCalls.Load())
 		}
-		if detailCalls.Load() > 3 {
-			t.Fatalf("expected at most 3 detail calls from batch 1, got %d", detailCalls.Load())
+		if detailCalls.Load() > 1 {
+			t.Fatalf("expected at most 1 detail call under unlocked concurrency=1, got %d", detailCalls.Load())
 		}
 	})
 

@@ -467,6 +467,7 @@ func (a *app) clearRiotCredentialFailures() {
 		p.specialistCache = make(map[string]specialistRuneCacheEntry)
 		p.specialistFlights = make(map[string]*specialistRuneFlight)
 		p.specialistRecent = make(map[string]specialistRecentSummaryCacheEntry)
+		p.specialist_ranked_ids = make(map[string]specialist_ranked_ids_cache_entry)
 		targets := p.specialistTargets
 		p.specialistTargets = make(map[string]*specialistTargetState)
 		p.specialistMu.Unlock()
