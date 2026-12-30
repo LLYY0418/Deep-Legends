@@ -1482,6 +1482,122 @@ func TestR352EquipmentRuntimeEmbeddedFourBlockEndToEnd(t *testing.T) {
 	})
 }
 
+// TestR352EquipmentRuntimeInitialLocateBlocksMaintenanceTick 回归验证：
+// 首次定位在 calibrated=true 与 locating=false 之间的窗口内，维护 tick 不得抢跑行补验、条带截图、装备查询或渲染；
+// 释放后同一 Tab 应仅经由 runInitialLocate->onEquipmentTabDown 完成 1 次 fetch、0 条带截图且四块正常首显，
+// 并在定位结束后仍能随假时钟推进正常触发维护刷新。
+func TestR352EquipmentRuntimeInitialLocateBlocksMaintenanceTick(t *testing.T) {
+	h := newR352SessionHarnessWithResolution(t, true, false, 1920, 1200)
+	defer h.mgr.Stop("test-done")
+
+	s := h.session()
+	player_calls_before := h.live.PlayerCalls()
+
+	// 在输入就绪后、首次按 Tab 前加锁 faceLoadsMu，使 runInitialLocate 在置 calibrated=true 后
+	// 卡在 matchAllyRowsFromView -> ensureAllyTemplatesLoaded -> LoadChampionFace 的 locating 窗口。
+	face_gate_locked := true
+	h.faceLoadsMu.Lock()
+	defer func() {
+		// 异常路径先释放门控再由外层 defer 执行 mgr.Stop，防止 runInitialLocate 永久阻塞。
+		if face_gate_locked {
+			h.faceLoadsMu.Unlock()
+			face_gate_locked = false
+		}
+	}()
+
+	h.inp.Send(spellInputEvent{Kind: "tab", Down: true})
+
+	var tab_seq uint64
+	waitSpellTimerCondition(t, 4*time.Second, "initial locate paused in calibrated && locating window", func() bool {
+		s.mu.Lock()
+		in_window := s.tabDown && s.calibrated && s.locating
+		if in_window {
+			tab_seq = s.tabSeq
+		}
+		s.mu.Unlock()
+		return in_window
+	})
+
+	// 处于 calibrated && locating 窗口时，手动触发真实维护 tick，不得抢先发起任何装备查询、行补验、条带截图或渲染。
+	s.onEquipmentMaintenanceTick(tab_seq)
+
+	s.mu.Lock()
+	fetch_during_locate := s.equip.fetchCount
+	fetch_in_flight_during_locate := s.equip.fetchInFlight
+	row_verify_in_flight_during_locate := s.equip.rowVerifyInFlight
+	strip_captures_during_locate := s.equip.stripCaptures
+	render_during_locate := s.equip.renderCount
+	has_snap_during_locate := s.equip.hasSnapshot
+	s.mu.Unlock()
+
+	if fetch_during_locate != 0 || fetch_in_flight_during_locate || row_verify_in_flight_during_locate ||
+		strip_captures_during_locate != 0 || render_during_locate != 0 || has_snap_during_locate ||
+		h.live.PlayerCalls() != player_calls_before || h.anyEquipOverlayVisible() {
+		t.Fatalf("maintenance tick must not preempt initial locate: fetch=%d fetchInFlight=%v rowVerifyInFlight=%v stripCaptures=%d render=%d hasSnap=%v playerCalls=%d->%d anyVisible=%v",
+			fetch_during_locate, fetch_in_flight_during_locate, row_verify_in_flight_during_locate,
+			strip_captures_during_locate, render_during_locate, has_snap_during_locate,
+			player_calls_before, h.live.PlayerCalls(), h.anyEquipOverlayVisible())
+	}
+
+	// 释放头像加载门控，同一 Tab 应由 runInitialLocate 正常完成己方匹配与首次装备显示。
+	h.faceLoadsMu.Unlock()
+	face_gate_locked = false
+
+	waitSpellTimerCondition(t, 4*time.Second, "initial locate finished and all 4 equipment blocks visible", func() bool {
+		s.mu.Lock()
+		ready := !s.locating && s.calibrated && s.tabDown && s.tabSeq == tab_seq &&
+			s.equip.hasSnapshot && !s.equip.fetchInFlight && !s.equip.rowVerifyInFlight
+		s.mu.Unlock()
+		return ready && h.allEquipOverlaysVisible()
+	})
+
+	s.mu.Lock()
+	fetch_after_first := s.equip.fetchCount
+	strip_after_first := s.equip.stripCaptures
+	render_after_first := s.equip.renderCount
+	ally_valid := s.equip.allyRowsValid
+	ally_need_verify := s.equip.allyRowsNeedVerify
+	enemy_trusted := s.equip.enemyRowsTrusted
+	enemy_need_verify := s.equip.enemyRowsNeedVerify
+	base_chaos_total, base_chaos_ok := s.equip.snapshot.TeamTotal("CHAOS")
+	s.mu.Unlock()
+
+	if fetch_after_first != 1 || strip_after_first != 0 || render_after_first != 1 ||
+		h.live.PlayerCalls() != player_calls_before+1 ||
+		!ally_valid || ally_need_verify || !enemy_trusted || enemy_need_verify || !base_chaos_ok {
+		t.Fatalf("initial locate first show unexpected state: fetch=%d strip=%d render=%d playerCalls=%d->%d ally=(valid:%v,need:%v) enemy=(trusted:%v,need:%v) chaosOK=%v",
+			fetch_after_first, strip_after_first, render_after_first,
+			player_calls_before, h.live.PlayerCalls(),
+			ally_valid, ally_need_verify, enemy_trusted, enemy_need_verify, base_chaos_ok)
+	}
+
+	// 定位完毕后，推进假时钟并更新装备数据，维护 tick 必须仍能正常触发刷新并更新快照。
+	updated_players := append([]spellTimerLivePlayer(nil), h.defaultPlayers...)
+	for i := range updated_players {
+		if updated_players[i].RiotID == "Enemy0#CN1" {
+			updated_players[i].ItemSlots = makeR352LiveItems(3078, 1055) // 增加 450 金币
+		}
+	}
+	h.live.SetPlayers(updated_players)
+	h.clk.Advance(2 * time.Second)
+	s.onEquipmentMaintenanceTick(tab_seq)
+
+	waitSpellTimerCondition(t, 4*time.Second, "maintenance tick refreshes after initial locate", func() bool {
+		s.mu.Lock()
+		refreshed := s.equip.fetchCount >= 2 && !s.equip.fetchInFlight && s.equip.renderCount >= 2
+		total, ok := s.equip.snapshot.TeamTotal("CHAOS")
+		s.mu.Unlock()
+		return refreshed && ok && total == base_chaos_total+450
+	})
+
+	s.mu.Lock()
+	strip_after_refresh := s.equip.stripCaptures
+	s.mu.Unlock()
+	if strip_after_refresh != 0 {
+		t.Fatalf("post-locate maintenance refresh must not trigger extra strip captures: got %d", strip_after_refresh)
+	}
+}
+
 // BenchmarkR352EquipmentRuntimeScenarios 用于 P6 采集四块静态命中、平移 Move、开合渲染的耗时与分配数据。
 func BenchmarkR352EquipmentRuntimeScenarios(b *testing.B) {
 	const clientW, clientH = 1920, 1080
