@@ -130,7 +130,8 @@ const sr=sh_el.getBoundingClientRect?.(),sw=sh_el.clientWidth||sr?.width||0,ih=W
 const w=round(sw?max(320,sw):(cr?.width||BW)),h=clamp(round(sw?(ih>0?ih-(sr?.top>0?sr.top:204)-20:BH):(cr?.height||BH)),BH,MAX_H);
 let nd=min(W0.devicePixelRatio||1,MAX_DPR),cw=max(1,round(w*nd)),ch=max(1,round(h*nd));
 if(cw*ch>MAX_PX){nd=sqrt(MAX_PX/max(1,w*h));cw=max(1,floor(w*nd));ch=max(1,floor(h*nd));}
-if(!force&&w===css_w&&h===css_h&&canvas.width===cw&&canvas.height===ch)return;
+// 尺寸未变早退清pending
+if(w===css_w&&h===css_h&&canvas.width===cw&&canvas.height===ch){pend_rsz=false;return;}
 if(!force&&phase==="playing"&&!paused){pend_rsz=true;return;}
 pend_rsz=false;css_w=w;css_h=h;dpr=cw/w;vsc=min(h/BH,w/MIN_W);wpx_w=w/vsc;wpx_h=h/vsc;aw=wpx_w/GU_PX;ah=wpx_h/GU_PX;
 sh_el.style.setProperty("--gc-canvas-h",`${h}px`);canvas.width=cw;canvas.height=ch;
@@ -593,7 +594,7 @@ ov_el.hidden=false;
 function start_round(no_sp){
 if(dead)return;
 if(no_sp)stop_raf();
-clr_tm();if(pend_rsz)rsz(true);sync_pal();
+clr_tm();rsz(true);sync_pal();
 for(const a of clr_pools)a.fill(0);
 pt_i=res_cd=elapsed=acc=last_ms=draw_ms=score=combo=vx_p=vy_p=0;
 aa_cd=sk_q=sk_e=fl_cd=act=act_t=act_tot=ord=buf=kl_am=kl_gr=vn_qt=vn_wid=vn_ws=vn_wt=root_t=pull_t=imm_t=mk_t=0;
@@ -685,7 +686,7 @@ else if(t.closest("[data-kt-cas]")){cas_on=!cas_on;set_on(cas_btn,cas_on);cas_bo
 
 const cnt_on=a=>{let n=0;for(let i=0;i<a.length;i++)n+=a[i];return n;};
 const snap_e=i=>(i>=0&&e_on[i]?{idx:i,type:e_tp[i],x:e_x[i],y:e_y[i],r:e_r[i],hp:e_hp[i],stun:e_stn[i],spears:e_sp[i],cast:e_cast[i],freeze:e_frz[i]}:null);
-sync_h_img();rsz(true);start_round(false);
+sync_h_img();start_round(false);
 return{
 sync(){sync_pal();sync_hud(true);draw();},
 destroy(){
