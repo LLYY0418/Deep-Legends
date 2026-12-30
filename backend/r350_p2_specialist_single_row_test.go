@@ -543,6 +543,33 @@ func run_r350_six_champions_habit_scenario(t *testing.T, scenario string, shared
 	var kr_status_probe_count atomic.Int32
 	var direct_dns_fail_count atomic.Int32
 
+	// 追踪异步对位段位回调在途状态，确保模拟时钟推进与最终统计不会无条件越过尚未结束的异步请求。
+	var opp_rank_mu sync.Mutex
+	opp_rank_inflight := 0
+	opp_rank_idle_ch := make(chan struct{})
+	close(opp_rank_idle_ch)
+	wait_opp_rank_idle := func(stage_name string) {
+		opp_rank_mu.Lock()
+		wait_ch := opp_rank_idle_ch
+		opp_rank_mu.Unlock()
+		select {
+		case <-wait_ch:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("scenario=%s shared=%v 阶段 %s 等待在途异步对位段位请求超时", scenario, shared_same_key, stage_name)
+		}
+	}
+
+	// 锁定阶段事件同步：仅在 direct_down_30s 锁定第 6 人（t=30s）时，确保首个实际 Asia 详情先完成直连恢复，
+	// 再放行并发候选 KR 段位回调，避免模拟零耗时下中转提前耗尽全部 Asia 请求；绝不阻塞探测本身。
+	var in_lock_phase atomic.Bool
+	lock_first_asia_recovered := make(chan struct{})
+	var lock_first_asia_recovered_once sync.Once
+	signal_lock_first_asia_recovered := func() {
+		lock_first_asia_recovered_once.Do(func() {
+			close(lock_first_asia_recovered)
+		})
+	}
+
 	match_base_ms := start_clock.Add(-time.Hour).UnixMilli()
 	provider.champions.client = &http.Client{Transport: r196RoundTrip(func(req *http.Request) (*http.Response, error) {
 		if req.URL.Host == opggMCPHost {
@@ -631,6 +658,10 @@ func run_r350_six_champions_habit_scenario(t *testing.T, scenario string, shared
 				direct_asia_charged.Add(1)
 				if scenario == "direct_down_30s" && req_elapsed >= 30*time.Second {
 					post_recovery_direct_asia_charged.Add(1)
+					if in_lock_phase.Load() {
+						// 锁定阶段首个实际 Asia 详情已走直连到达，说明探测已恢复，立刻放行等待中的 KR 段位回调。
+						signal_lock_first_asia_recovered()
+					}
 				}
 			}
 		}
@@ -675,6 +706,31 @@ func run_r350_six_champions_habit_scenario(t *testing.T, scenario string, shared
 	provider.champions.diag = test_app.recordDiagnostic
 	// 启用对位段位查询，确保六英雄模拟真实触发并统计 kr 主机请求与额度。
 	provider.opponentRankScore = func(ctx context.Context, puuid string) rankScoreEntry {
+		opp_rank_mu.Lock()
+		if opp_rank_inflight == 0 {
+			opp_rank_idle_ch = make(chan struct{})
+		}
+		opp_rank_inflight++
+		opp_rank_mu.Unlock()
+		defer func() {
+			opp_rank_mu.Lock()
+			opp_rank_inflight--
+			if opp_rank_inflight == 0 {
+				close(opp_rank_idle_ch)
+			}
+			opp_rank_mu.Unlock()
+		}()
+		if scenario == "direct_down_30s" && in_lock_phase.Load() {
+			// 有上限地等待锁定阶段首个实际 Asia 详情触发恢复后再发出 KR 段位请求，不阻塞探测本身。
+			select {
+			case <-lock_first_asia_recovered:
+			case <-ctx.Done():
+				return rankScoreEntry{}
+			case <-time.After(3 * time.Second):
+				t.Errorf("scenario=%s shared=%v 锁定阶段等待首个 Asia 详情恢复直连超时", scenario, shared_same_key)
+				return rankScoreEntry{}
+			}
+		}
 		entries, err := provider.leagueEntries(ctx, puuid)
 		if err != nil || len(entries) == 0 {
 			return rankScoreEntry{}
@@ -698,6 +754,8 @@ func run_r350_six_champions_habit_scenario(t *testing.T, scenario string, shared
 		if len(resp.Runes) < 1 || resp.Runes[0].Build == nil || len(resp.Runes[0].Build.SkillOrder) == 0 {
 			t.Fatalf("scenario=%s shared=%v hero #%d (%d) failed to show 1st complete row: %+v", scenario, shared_same_key, idx+1, ch.id, resp.Runes)
 		}
+		// 等待本轮已启动的异步对位段位请求结束，再推进模拟时钟 5 秒，避免时钟无条件瞬间超越在途请求。
+		wait_opp_rank_idle(fmt.Sprintf("hero_%d_initial", idx+1))
 		// 停留补齐计时严格从首条完整行可见时刻（first_shown_sim）起算 5 秒，分别记录补齐尝试与实际满 3 条数。
 		first_shown_sim := now_fn()
 		dwell_due := r349_dwell_refill_due_at(first_shown_sim)
@@ -724,6 +782,7 @@ func run_r350_six_champions_habit_scenario(t *testing.T, scenario string, shared
 			if complete_rows >= 3 {
 				refill_filled_three_count++
 			}
+			wait_opp_rank_idle(fmt.Sprintf("hero_%d_refill", idx+1))
 		}
 	}
 
@@ -731,7 +790,12 @@ func run_r350_six_champions_habit_scenario(t *testing.T, scenario string, shared
 	last_ch := champs[5]
 	lock_url := fmt.Sprintf("/api/gameplay/specialist-runes?championId=%d&position=mid&progressive=1&complete=1&player=0&locked=1", last_ch.id)
 	rec_lock := httptest.NewRecorder()
+	in_lock_phase.Store(true)
 	test_app.handleGameplaySpecialistRunes(rec_lock, httptest.NewRequest(http.MethodGet, lock_url, nil))
+	// 兜底释放锁定阶段同步信号并等待在途异步对位段位回调全部退出后再读取统计。
+	signal_lock_first_asia_recovered()
+	in_lock_phase.Store(false)
+	wait_opp_rank_idle("hero_6_lock_done")
 	var lock_resp struct {
 		Runes   []gameplayRecommendationRune `json:"runes"`
 		Pending bool                         `json:"pending"`
@@ -929,4 +993,195 @@ func Test_r350_p2_real_habit_six_champions_5s_dwell_then_lock_last(t *testing.T)
 			}
 		}
 	})
+}
+
+// Test_r350_p2_direct_recovery_kr_probe_race_and_post_probe_switchback 独立对照验证直连 30 秒停用恢复边界的原始竞争情形：
+// 1. t=30s 停用到期时由 KR 段位请求抢先触发单飞探测（/lol/status/v4/platform-data）；
+// 2. 探测进行期间（probing=true），并发到达的 Asia 实际业务请求自动暂走中转且不重复探测；
+// 3. 探测成功后，探测发起者自身请求与随后新发出的 Asia/KR 实际业务请求全部回切直连。
+func Test_r350_p2_direct_recovery_kr_probe_race_and_post_probe_switchback(t *testing.T) {
+	key_store, provider, _ := r266Embedded(t)
+	defer provider.closeSpecialistState()
+	provider.shared_relay_key_mode = riot_shared_key_same
+
+	var clock_mu sync.Mutex
+	start_clock := time.Now()
+	cur_clock := start_clock
+	now_fn := func() time.Time {
+		clock_mu.Lock()
+		defer clock_mu.Unlock()
+		return cur_clock
+	}
+	advance_clock := func(delta time.Duration) {
+		clock_mu.Lock()
+		cur_clock = cur_clock.Add(delta)
+		clock_mu.Unlock()
+	}
+	key_store.now = now_fn
+	provider.limitNow = now_fn
+	provider.starterNow = now_fn
+	riotRelays.now = now_fn
+	riotRelays.mu.Lock()
+	riotRelays.lastSuccess = start_clock
+	riotRelays.mu.Unlock()
+	for _, sample := range []time.Duration{120 * time.Millisecond, 140 * time.Millisecond, 160 * time.Millisecond} {
+		riotRelays.recordTTFB(sample)
+	}
+	_ = provider.ensure_relay_provider()
+
+	var probe_count atomic.Int32
+	var relay_asia_during_probe atomic.Int32
+	var direct_asia_during_probe atomic.Int32
+	var post_probe_direct_kr atomic.Int32
+	var post_probe_direct_asia atomic.Int32
+	var post_probe_relay_count atomic.Int32
+	var in_probe_window atomic.Bool
+	var after_probe_done atomic.Bool
+
+	probe_entered := make(chan struct{}, 1)
+	probe_release := make(chan struct{})
+	var probe_release_once sync.Once
+	release_probe := func() {
+		probe_release_once.Do(func() { close(probe_release) })
+	}
+
+	match_base_ms := start_clock.Add(-time.Hour).UnixMilli()
+	provider.champions.client = &http.Client{Transport: r196RoundTrip(func(req *http.Request) (*http.Response, error) {
+		is_relay := req.URL.Host == "relay.example"
+		is_kr := strings.HasPrefix(req.URL.Host, "kr.") || strings.Contains(req.URL.Path, "/r/kr/")
+		req_elapsed := now_fn().Sub(start_clock)
+
+		if !is_relay && req_elapsed < 30*time.Second {
+			return nil, r349_new_direct_dns_failure(req.URL.Hostname())
+		}
+		if strings.Contains(req.URL.Path, "/lol/status/v4/platform-data") {
+			probe_count.Add(1)
+			select {
+			case probe_entered <- struct{}{}:
+			default:
+			}
+			// 有上限等待并发 Asia 请求在探测期间走中转完成后再返回探测成功。
+			select {
+			case <-probe_release:
+			case <-time.After(3 * time.Second):
+			}
+			return r206RelayResponse(http.StatusOK, []byte(`{"id":"KR","maintenances":[],"incidents":[]}`)), nil
+		}
+
+		if in_probe_window.Load() && !is_kr {
+			if is_relay {
+				relay_asia_during_probe.Add(1)
+			} else {
+				direct_asia_during_probe.Add(1)
+			}
+		}
+		if after_probe_done.Load() {
+			if is_relay {
+				post_probe_relay_count.Add(1)
+			} else if is_kr {
+				post_probe_direct_kr.Add(1)
+			} else {
+				post_probe_direct_asia.Add(1)
+			}
+		}
+
+		resp_ok := func(body string) (*http.Response, error) {
+			resp := r206RelayResponse(http.StatusOK, []byte(body))
+			resp.Header.Set("X-App-Rate-Limit", "100:120,20:1")
+			resp.Header.Set("X-App-Rate-Limit-Count", "1:120,1:1")
+			return resp, nil
+		}
+		switch {
+		case strings.Contains(req.URL.Path, "/lol/league/v4/entries/by-puuid/"):
+			return resp_ok(`[{"queueType":"RANKED_SOLO_5x5","tier":"MASTER","rank":"I"}]`)
+		case strings.Contains(req.URL.Path, "/matches/KR_RACE_"):
+			mid := req.URL.Path[strings.LastIndex(req.URL.Path, "/")+1:]
+			return resp_ok(r337MatchBody(mid, "puuid-race-owner", 301, 238, "mid", match_base_ms, 1800))
+		default:
+			return r206RelayResponse(http.StatusNotFound, []byte(`{}`)), nil
+		}
+	})}
+
+	// 阶段 1：t=0s 触发 3 次独立直连 DNS 失败，进入 30 秒网络停用。
+	for seq := 1; seq <= 3; seq++ {
+		var entries []riotLeagueEntry
+		if err := provider.get(context.Background(), provider.platformHost(), fmt.Sprintf("/lol/league/v4/entries/by-puuid/trip-%d", seq), nil, &entries); err != nil {
+			t.Fatalf("触发停用的第 %d 次请求回退中转失败: %v", seq, err)
+		}
+	}
+	key_store.mu.Lock()
+	nf_after_trip := key_store.networkFailures
+	cooling_after_trip, reason_after_trip, rem_after_trip := embeddedRouteCooldownLocked(key_store, now_fn())
+	key_store.mu.Unlock()
+	if nf_after_trip != 3 || !cooling_after_trip || reason_after_trip != riotRouteReasonNetwork || rem_after_trip != 30*time.Second {
+		t.Fatalf("期望 3 次独立失败后停用 30s，实际 nf=%d cooling=%v reason=%s rem=%v",
+			nf_after_trip, cooling_after_trip, reason_after_trip, rem_after_trip)
+	}
+
+	// 阶段 2：推进至 t=30s 恢复点，由 KR 段位请求抢先探测；探测期间并发 Asia 业务请求应暂走中转。
+	advance_clock(30 * time.Second)
+	in_probe_window.Store(true)
+	kr_probe_done := make(chan error, 1)
+	go func() {
+		var entries []riotLeagueEntry
+		kr_probe_done <- provider.get(context.Background(), provider.platformHost(), "/lol/league/v4/entries/by-puuid/race-kr-probe", nil, &entries)
+	}()
+
+	select {
+	case <-probe_entered:
+	case <-time.After(3 * time.Second):
+		release_probe()
+		t.Fatal("t=30s KR 抢先探测未按预期进入 /lol/status/v4/platform-data")
+	}
+
+	// 确认探测进行中（probing=true），并发发起真实 Asia 详情请求，核对暂走中转。
+	var concurrent_match riotMatch
+	if err := provider.get(context.Background(), provider.clusterHost(), "/lol/match/v5/matches/KR_RACE_CONCURRENT", nil, &concurrent_match); err != nil {
+		release_probe()
+		t.Fatalf("探测并发期间 Asia 请求走中转失败: %v", err)
+	}
+	if concurrent_match.Metadata.MatchID != "KR_RACE_CONCURRENT" {
+		release_probe()
+		t.Fatalf("探测并发期间中转返回对局不匹配: %q", concurrent_match.Metadata.MatchID)
+	}
+	if relay_asia_during_probe.Load() != 1 || direct_asia_during_probe.Load() != 0 {
+		release_probe()
+		t.Fatalf("探测进行中并发 Asia 请求应暂走中转而非直连: relay=%d direct=%d",
+			relay_asia_during_probe.Load(), direct_asia_during_probe.Load())
+	}
+
+	// 放行探测返回成功，等待抢先探测的 KR 业务请求完成并回切直连。
+	in_probe_window.Store(false)
+	after_probe_done.Store(true)
+	release_probe()
+	select {
+	case err := <-kr_probe_done:
+		if err != nil {
+			t.Fatalf("KR 抢先探测后自身业务请求失败: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("等待 KR 抢先探测业务请求退出超时")
+	}
+
+	// 阶段 3：探测成功后，新的实际 Asia 与 KR 业务请求均应直接回切直连，不再走中转。
+	var post_match riotMatch
+	if err := provider.get(context.Background(), provider.clusterHost(), "/lol/match/v5/matches/KR_RACE_POST", nil, &post_match); err != nil {
+		t.Fatalf("探测成功后新 Asia 业务请求失败: %v", err)
+	}
+	var post_entries []riotLeagueEntry
+	if err := provider.get(context.Background(), provider.platformHost(), "/lol/league/v4/entries/by-puuid/race-kr-post", nil, &post_entries); err != nil {
+		t.Fatalf("探测成功后新 KR 业务请求失败: %v", err)
+	}
+
+	key_store.mu.Lock()
+	nf_after_recover := key_store.networkFailures
+	cooling_after_recover, _, _ := embeddedRouteCooldownLocked(key_store, now_fn())
+	key_store.mu.Unlock()
+	if probe_count.Load() != 1 || nf_after_recover != 0 || cooling_after_recover {
+		t.Fatalf("探测恢复状态异常: probes=%d nf=%d cooling=%v", probe_count.Load(), nf_after_recover, cooling_after_recover)
+	}
+	if post_probe_direct_asia.Load() != 1 || post_probe_direct_kr.Load() != 2 || post_probe_relay_count.Load() != 0 {
+		t.Fatalf("探测成功后新实际业务未全部回切直连: direct_asia=%d direct_kr=%d relay=%d",
+			post_probe_direct_asia.Load(), post_probe_direct_kr.Load(), post_probe_relay_count.Load())
+	}
 }
