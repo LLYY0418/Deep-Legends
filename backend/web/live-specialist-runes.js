@@ -48,21 +48,59 @@
     return keys;
   }
 
-  // 按等价分路键优先序选定唯一主缓存键：玩家/符文/在途请求活跃键优先，其次请求元数据键，避免残留 tab 等附表抢占或跨键拼接。
+  // 评估单个绝活哥缓存键的数据优先级：有效在途 pending > 非空玩家 > 非空符文 > 空符文数组 > 纯请求元数据 > 无数据。
+  function spec_cache_key_rank(state, cache_key) {
+    if (!state || !cache_key) return 0;
+    const pend = state.specialistPending?.get?.(cache_key);
+    if (pend && (pend.pending || pend.sameMatchupPending)) return 5;
+    const players = state.specialistPlayers?.get?.(cache_key);
+    if (Array.isArray(players) && players.length > 0) return 4;
+    if (state.specialistRunes?.has?.(cache_key)) {
+      const runes = state.specialistRunes.get(cache_key);
+      return Array.isArray(runes) && runes.length > 0 ? 3 : 2;
+    }
+    if (state.specialistRequestMeta?.get?.(cache_key)) return 1;
+    return 0;
+  }
+
+  // 按等价分路键优先序选定唯一主缓存键：
+  // 1) 优先尊重实际响应归属：仅当同批 meta.resolved_key 落在等价键内、两键仍共享同一 meta 且目标键有数据或有效请求时采信；
+  // 2) 缺标记时在同对位等价键中按 有效pending > 非空玩家 > 非空符文 > 空符文数组 > 纯meta 排序；
+  //    原键已有真实数据（rank >= 3）时，不让不同 enemy 的候选键跨对位抢占。
   function select_spec_cache_key(state, keys) {
     if (!state || !Array.isArray(keys) || !keys.length) return "";
-    for (const k of keys) {
-      const players = state.specialistPlayers?.get?.(k);
-      const pend = state.specialistPending?.get?.(k);
-      const has_active_pending = Boolean(pend && (pend.pending || pend.sameMatchupPending));
-      if ((Array.isArray(players) && players.length > 0) || state.specialistRunes?.has?.(k) || has_active_pending) {
-        return k;
-      }
+    const raw_key = keys[0];
+    const raw_meta = state.specialistRequestMeta?.get?.(raw_key) || null;
+    const owner_key = typeof raw_meta?.resolved_key === "string"
+      ? raw_meta.resolved_key
+      : (typeof raw_meta?.resolvedKey === "string" ? raw_meta.resolvedKey : "");
+    if (
+      owner_key
+      && owner_key !== raw_key
+      && keys.includes(owner_key)
+      && state.specialistRequestMeta?.get?.(owner_key) === raw_meta
+      && spec_cache_key_rank(state, owner_key) >= 2
+    ) {
+      return owner_key;
     }
-    for (const k of keys) {
-      if (state.specialistRequestMeta?.get?.(k)) return k;
+
+    let best_key = raw_key;
+    let best_rank = spec_cache_key_rank(state, best_key);
+    let best_meta = raw_meta;
+    for (let i = 1; i < keys.length; i += 1) {
+      const k = keys[i];
+      const rank = spec_cache_key_rank(state, k);
+      if (rank <= best_rank) continue;
+      const k_meta = state.specialistRequestMeta?.get?.(k) || null;
+      const diff_enemy = Boolean(
+        best_meta && k_meta && Number(best_meta.enemy || 0) !== Number(k_meta.enemy || 0)
+      );
+      if (best_rank >= 3 && diff_enemy) continue;
+      best_key = k;
+      best_rank = rank;
+      best_meta = k_meta;
     }
-    return keys[0] || "";
+    return best_key || "";
   }
 
   // 清理待触发停留计时，并独立于 specialist_dwell_state 中止符合条件的在途请求。
@@ -892,6 +930,7 @@
       let partial = Boolean(previewPosition);
       let auto_next_player_index = null;
       const save_request_meta = (paused_flag = false) => {
+        // 记录本批响应实际归属的缓存键 resolved_key，供等价分路键查找时识别真实数据落点。
         const meta = {
           championId: Number(target.championId || 0),
           position: resolvedPosition || target.position || "",
@@ -899,6 +938,7 @@
           enemy: enemy_id,
           playerIndex: requestedPlayerIndex,
           unlockedSinglePaused: Boolean(paused_flag),
+          resolved_key: resolvedKey,
         };
         requestMetaStore.set(resolvedKey, meta);
         requestMetaStore.set(`${resolvedKey}#${requestedPlayerIndex}`, meta);

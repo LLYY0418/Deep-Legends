@@ -1581,6 +1581,348 @@ test("R351 回归：原键与规范键并存时按单一主缓存键配套读取
   }
 });
 
+test("R351 回归：原键残留空数组/旧非空runes且同批meta落规范键时，按响应归属与同对位优先级选中主缓存键（含真实ensure→响应→schedule、反向别名与不同enemy隔离）", async () => {
+  const make_entry_live = (cid, live_pos, enemy_id) => make_live_snapshot(cid, false, {
+    position: live_pos,
+    players: [
+      { isCurrent: true, isAlly: true, teamId: 100, cellId: 0, position: live_pos, championId: 0, championPickIntent: cid, championLocked: false, spell1Id: 4, spell2Id: 7 },
+      { isCurrent: false, isAlly: false, teamId: 200, cellId: 5, position: live_pos, championId: enemy_id, championLocked: true, spell1Id: 4, spell2Id: 7 },
+    ],
+  });
+
+  // 1) 真实 ensure -> write_empty_sample 给 81:bottom 写 [] -> 再次 ensure 响应回 position=adc（同批 meta 写两键）-> pending 解除后 paused + schedule 切回补齐
+  {
+    let step = "empty_sample";
+    let release_complete = null;
+    const h = build_scheduler_harness({
+      apiHandler: ({ url }) => {
+        if (url.pathname === "/api/gameplay/recommendations") {
+          return Promise.resolve({
+            recommendations: {
+              resolvedPosition: "bottom",
+              hasTopPlayers: true,
+              runes: { opgg: [{ key: "opgg" }] },
+              build: { position: "bottom" },
+            },
+          });
+        }
+        if (url.pathname === "/api/gameplay/pro-runes") {
+          return Promise.resolve({ pros: [], stale: false });
+        }
+        if (url.pathname === "/api/gameplay/specialist-runes") {
+          const is_complete = url.searchParams.get("complete") === "1";
+          const is_refill = url.searchParams.get("refill") === "1";
+          if (step === "empty_sample") {
+            return Promise.resolve({ reason: "no-position-sample", runes: [] });
+          }
+          if (is_refill) {
+            return Promise.resolve({
+              position: "adc",
+              pending: false,
+              unlockedSinglePaused: false,
+              players: make_roster(81, 0, "ready", false),
+              runes: [
+                make_row("r81-0", 0, 3000, 81, "adc"),
+                make_row("r81-1", 0, 2000, 81, "adc"),
+                make_row("r81-2", 0, 1000, 81, "adc"),
+              ],
+            });
+          }
+          if (!is_complete) {
+            return Promise.resolve({
+              position: "adc",
+              pending: true,
+              revision: 1,
+              unlockedSinglePaused: false,
+              players: make_roster(81, 0, "scanning", false),
+              runes: [],
+            });
+          }
+          return new Promise((resolve) => {
+            release_complete = () => resolve({
+              position: "adc",
+              pending: false,
+              revision: 2,
+              unlockedSinglePaused: true,
+              players: make_roster(81, 0, "ready", true),
+              runes: [make_row("r81-0", 0, 3000, 81, "adc")],
+            });
+          });
+        }
+        return Promise.resolve({});
+      },
+    });
+    try {
+      h.state.live = make_entry_live(81, "bottom", 222);
+      const rt = h.compiled.liveRecommendationTarget(h.state.live);
+      if (rt?.key) {
+        h.state.liveRecommendations.set(rt.key, {
+          resolvedPosition: "bottom",
+          hasTopPlayers: true,
+          runes: { opgg: [{ key: "opgg" }] },
+          build: { position: "bottom" },
+        });
+      }
+      // 第一轮：无 position 的 no-position-sample 写入 81:bottom = []
+      await h.compiled.ensureSpecialistRunes(h.state.live, { locked: false });
+      assert.deepEqual(h.state.specialistRunes.get("81:bottom"), [], "write_empty_sample 应给 81:bottom 写入空数组");
+      assert.deepEqual(
+        h.win.deepLegendsSpecialistRunes.schedule_readiness(h.state, { key: "81:bottom" }, 222),
+        { ready: true, paused: false, has_players: false },
+        "有效空样本单独存在时仍应判定为已完成"
+      );
+
+      // 第二轮：同目标重试返回 position=adc 且 pending=true，players/pending 仅写 81:adc，同批 meta 写两键
+      step = "resolved_adc";
+      const flight_promise = h.compiled.ensureSpecialistRunes(h.state.live, { locked: false, retry: true });
+      await h.clock.flush();
+      assert.equal(typeof release_complete, "function", "应进入 complete=1 等待态");
+      assert.deepEqual(
+        h.win.deepLegendsSpecialistRunes.schedule_readiness(h.state, { key: "81:bottom" }, 222),
+        { ready: false, paused: false, has_players: true },
+        "81:bottom 残留 [] 时不得抢先返回 ready，应采信实际响应归属 81:adc 的 pending 与 players"
+      );
+
+      // pending 解除后返回单条暂停态
+      release_complete();
+      await flight_promise;
+      assert.deepEqual(
+        h.win.deepLegendsSpecialistRunes.schedule_readiness(h.state, { key: "81:bottom" }, 222),
+        { ready: true, paused: true, has_players: true },
+        "pending 解除后应读取 81:adc 的 paused=true 与 has_players=true"
+      );
+      assert.equal(h.win.deepLegendsSpecialistRunes.needs_dwell_refill(h.state, { key: "81:bottom" }), true);
+
+      // 真实 scheduleChampSelectLoads 切去 236 再切回 81(bottom, enemy=222)，应挂起停留计时并补齐
+      h.state.live = make_entry_live(236, "bottom", 222);
+      h.compiled.scheduleChampSelectLoads(h.state.live);
+      await h.clock.flush();
+
+      h.state.live = make_entry_live(81, "bottom", 222);
+      const before_return = h.specialist_requests().length;
+      h.compiled.scheduleChampSelectLoads(h.state.live);
+      await h.clock.flush();
+      assert.ok(h.state.specialist_dwell_state?.timer_id, "切回 81(bottom) 应识别 81:adc 的 paused=true 并挂起 5 秒停留计时");
+      await h.clock.advance(600);
+      assert.equal(h.specialist_requests().length, before_return, "命中缓存切回时不应重发首包");
+      await h.clock.advance(4400);
+      assert.equal(h.refill_requests().filter((r) => Number(r.params.championId) === 81).length, 1, "停留满 5 秒应触发一次 refill=1");
+    } finally {
+      h.cleanup();
+    }
+  }
+
+  // 2) 真实 ensure -> 原键 81:bottom 残留旧非空 runes + 响应回 position=adc（同批 meta 写两键）
+  {
+    let release_complete = null;
+    const h = build_scheduler_harness({
+      apiHandler: ({ url }) => {
+        if (url.pathname === "/api/gameplay/specialist-runes") {
+          const is_complete = url.searchParams.get("complete") === "1";
+          if (!is_complete) {
+            return Promise.resolve({
+              position: "adc",
+              pending: true,
+              revision: 1,
+              unlockedSinglePaused: false,
+              players: make_roster(81, 0, "scanning", false),
+              runes: [],
+            });
+          }
+          return new Promise((resolve) => {
+            release_complete = () => resolve({
+              position: "adc",
+              pending: false,
+              revision: 2,
+              unlockedSinglePaused: true,
+              players: make_roster(81, 0, "ready", true),
+              runes: [make_row("r81-fresh", 0, 4000, 81, "adc")],
+            });
+          });
+        }
+        return Promise.resolve({});
+      },
+    });
+    try {
+      h.state.live = make_entry_live(81, "bottom", 222);
+      const rt = h.compiled.liveRecommendationTarget(h.state.live);
+      if (rt?.key) {
+        h.state.liveRecommendations.set(rt.key, {
+          resolvedPosition: "bottom",
+          hasTopPlayers: true,
+          runes: { opgg: [{ key: "opgg" }] },
+          build: { position: "bottom" },
+        });
+      }
+      // 预置 81:bottom 旧非空 runes
+      h.state.specialistRunes.set("81:bottom", [make_row("r81-stale-bottom", 0, 1000, 81, "bottom")]);
+      const flight_promise = h.compiled.ensureSpecialistRunes(h.state.live, { locked: false, retry: true });
+      await h.clock.flush();
+      assert.equal(typeof release_complete, "function");
+      assert.deepEqual(
+        h.win.deepLegendsSpecialistRunes.schedule_readiness(h.state, { key: "81:bottom" }, 222),
+        { ready: false, paused: false, has_players: true },
+        "81:bottom 残留旧非空 runes 时，同批响应归属 81:adc 仍应优先返回 pending 未就绪"
+      );
+
+      release_complete();
+      await flight_promise;
+      assert.deepEqual(
+        h.win.deepLegendsSpecialistRunes.schedule_readiness(h.state, { key: "81:bottom" }, 222),
+        { ready: true, paused: true, has_players: true },
+        "pending 解除后应继续采信 81:adc 的 paused=true 与 players"
+      );
+      assert.deepEqual(
+        h.win.deepLegendsSpecialistRunes.schedule_readiness(h.state, { key: "81:bottom" }, 51),
+        { ready: false, paused: false, has_players: true },
+        "不同 enemy(51 vs 222) 不得误判为 ready"
+      );
+    } finally {
+      h.cleanup();
+    }
+  }
+
+  // 3) 反向别名：真实 ensure 请求 81:adc（原键残留空数组），响应回 position=bottom
+  {
+    let release_complete = null;
+    const h = build_scheduler_harness({
+      apiHandler: ({ url }) => {
+        if (url.pathname === "/api/gameplay/specialist-runes") {
+          const is_complete = url.searchParams.get("complete") === "1";
+          if (!is_complete) {
+            return Promise.resolve({
+              position: "bottom",
+              pending: true,
+              revision: 1,
+              unlockedSinglePaused: false,
+              players: make_roster(81, 0, "scanning", false),
+              runes: [],
+            });
+          }
+          return new Promise((resolve) => {
+            release_complete = () => resolve({
+              position: "bottom",
+              pending: false,
+              revision: 2,
+              unlockedSinglePaused: true,
+              players: make_roster(81, 0, "ready", true),
+              runes: [make_row("r81-rev-bottom", 0, 4000, 81, "bottom")],
+            });
+          });
+        }
+        return Promise.resolve({});
+      },
+    });
+    try {
+      h.state.live = make_entry_live(81, "adc", 222);
+      const rt = h.compiled.liveRecommendationTarget(h.state.live);
+      if (rt?.key) {
+        h.state.liveRecommendations.set(rt.key, {
+          resolvedPosition: "adc",
+          hasTopPlayers: true,
+          runes: { opgg: [{ key: "opgg" }] },
+          build: { position: "adc" },
+        });
+      }
+      h.state.specialistRunes.set("81:adc", []);
+      const flight_promise = h.compiled.ensureSpecialistRunes(h.state.live, { locked: false, retry: true });
+      await h.clock.flush();
+      assert.equal(typeof release_complete, "function");
+      assert.deepEqual(
+        h.win.deepLegendsSpecialistRunes.schedule_readiness(h.state, { key: "81:adc" }, 222),
+        { ready: false, paused: false, has_players: true },
+        "反向别名 81:adc -> 81:bottom 时，81:adc 残留 [] 不得抢先返回 ready"
+      );
+
+      release_complete();
+      await flight_promise;
+      assert.deepEqual(
+        h.win.deepLegendsSpecialistRunes.schedule_readiness(h.state, { key: "81:adc" }, 222),
+        { ready: true, paused: true, has_players: true },
+        "反向别名 pending 解除后应读取 81:bottom 的 paused=true 与 has_players=true"
+      );
+    } finally {
+      h.cleanup();
+    }
+  }
+
+  // 4) 缺 resolved_key 标记的兼容优先级与不同 enemy 隔离
+  const dom = new JSDOM("<!doctype html><html><body></body></html>");
+  try {
+    const mod = load_specialist_module(dom.window);
+
+    // 4a) 同对位（无 resolved_key）：有效 pending / sameMatchupPending > 非空玩家 > 非空符文 > 空数组 > 纯 meta
+    const st_same_enemy = {
+      specialistRunes: new Map([["81:bottom", [make_row("stale-non-empty", 0, 1000, 81, "bottom")]]]),
+      specialistPlayers: new Map([["81:adc", make_roster(81, 0, "ready", true)]]),
+      specialistRequestMeta: new Map([
+        ["81:bottom", { enemy: 222, unlockedSinglePaused: false }],
+        ["81:adc", { enemy: 222, unlockedSinglePaused: false }],
+      ]),
+      specialistPending: new Map([["81:adc", { pending: false, sameMatchupPending: true }]]),
+      specialistPlayerTabs: new Map(),
+    };
+    assert.deepEqual(
+      mod.schedule_readiness(st_same_enemy, { key: "81:bottom" }, 222),
+      { ready: false, paused: false, has_players: true },
+      "缺标记同对位时，81:adc 的 sameMatchupPending 应优先于 81:bottom 旧非空 runes"
+    );
+    st_same_enemy.specialistPending.delete("81:adc");
+    assert.deepEqual(
+      mod.schedule_readiness(st_same_enemy, { key: "81:bottom" }, 222),
+      { ready: false, paused: false, has_players: true },
+      "pending 解除后同对位非空 players 优先于 81:bottom 旧非空 runes，且五表只读 81:adc 不跨键借用 81:bottom 的 runes"
+    );
+    assert.equal(mod.needs_dwell_refill(st_same_enemy, { key: "81:bottom" }), true, "pending 解除后应读取 81:adc 的 paused=true");
+    st_same_enemy.specialistRunes.set("81:adc", [make_row("fresh-adc", 0, 3000, 81, "adc")]);
+    assert.deepEqual(
+      mod.schedule_readiness(st_same_enemy, { key: "81:bottom" }, 222),
+      { ready: true, paused: true, has_players: true },
+      "81:adc 写入符文后，schedule_readiness 应返回 ready=true、paused=true、has_players=true"
+    );
+
+    // 4b) 同对位：非空符文 > 空数组
+    const st_empty_vs_nonempty = {
+      specialistRunes: new Map([
+        ["81:bottom", []],
+        ["81:adc", [make_row("real-adc", 0, 2000, 81, "adc")]],
+      ]),
+      specialistPlayers: new Map(),
+      specialistRequestMeta: new Map([
+        ["81:bottom", { enemy: 222, unlockedSinglePaused: false }],
+        ["81:adc", { enemy: 222, unlockedSinglePaused: true }],
+      ]),
+      specialistPending: new Map(),
+      specialistPlayerTabs: new Map(),
+    };
+    assert.deepEqual(
+      mod.schedule_readiness(st_empty_vs_nonempty, { key: "81:bottom" }, 222),
+      { ready: true, paused: true, has_players: false },
+      "同对位时非空符文应优先于空数组"
+    );
+
+    // 4c) 不同 enemy 且原键已有真实数据时，不被另一对位的 pending 抢占
+    const st_diff_enemy_real = {
+      specialistRunes: new Map([["81:bottom", [make_row("real-e222", 0, 3000, 81, "bottom")]]]),
+      specialistPlayers: new Map([["81:adc", make_roster(81, 0, "scanning", true)]]),
+      specialistRequestMeta: new Map([
+        ["81:bottom", { enemy: 222, unlockedSinglePaused: false }],
+        ["81:adc", { enemy: 51, unlockedSinglePaused: true }],
+      ]),
+      specialistPending: new Map([["81:adc", { pending: true, sameMatchupPending: false }]]),
+      specialistPlayerTabs: new Map(),
+    };
+    assert.deepEqual(
+      mod.schedule_readiness(st_diff_enemy_real, { key: "81:bottom" }, 222),
+      { ready: true, paused: false, has_players: false },
+      "不同 enemy(222 vs 51) 且原键已有真实数据时，不得被另一对位 pending 抢占"
+    );
+    assert.equal(mod.needs_dwell_refill(st_diff_enemy_real, { key: "81:bottom" }), false);
+  } finally {
+    dom.window.close();
+  }
+});
+
 test.after(() => {
   if (process.env.R351_DWELL_EVIDENCE_OUT) {
     fs.mkdirSync(path.dirname(process.env.R351_DWELL_EVIDENCE_OUT), { recursive: true });
