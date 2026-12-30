@@ -357,13 +357,23 @@ func computeSpellTimerReady(c spellTimerCast) (spellTimerReady, bool) {
 
 func computeSpellTimerUltimateReady(c spellTimerCast, cat *spellTimerHasteCatalog) spellTimerReady {
 	// 1. 装备普通技能急速（求和，已排除终极/召唤师/基础技能急速）-> 确定，早晚都算
+	// 异常物品栏同时出现 3158（明朗之靴）/ 3171（猩红明朗之靴）或重复同一双鞋时，
+	// 其普通技能急速只取动态目录中的最高值并计入一次；其他装备及终极技能急速仍正常累加。
 	var itemAH float64
+	var bootsAH float64
 	// 2. 装备终极技能急速（求和）-> 确定，早晚都算
 	var itemUH float64
 	for _, id := range c.ItemIDs {
-		itemAH += cat.AbilityHasteByItem[id]
+		if id == 3158 || id == 3171 {
+			if ah := cat.AbilityHasteByItem[id]; ah > bootsAH {
+				bootsAH = ah
+			}
+		} else {
+			itemAH += cat.AbilityHasteByItem[id]
+		}
 		itemUH += cat.UltimateHasteByItem[id]
 	}
+	itemAH += bootsAH
 
 	// 3. 海克斯科技亚龙（每条 +5）-> 确定，早晚都算
 	hextechAH := float64(max(0, c.HextechDrakes)) * spellTimerHextechDrakeHaste

@@ -1,8 +1,15 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"math"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -999,5 +1006,323 @@ func TestR352P2UltimateIndependentSourcesAndCombinations(t *testing.T) {
 		assertR352Near(t, "combo HasteSlow", r.HasteSlow, 75.0, 1e-6)
 		assertR352Near(t, "combo Earliest after Axiom refund", r.Earliest, 545.803571, 1e-4)
 		assertR352Near(t, "combo Latest after PostEffect + Axiom refund", r.Latest, 562.628571, 1e-4)
+	})
+}
+
+// TestR352P23DuplicateLucidityBootsUltimateAbilityHaste 核验异常重复 3158/3171 时大招普通技能急速只取最高且计入一次。
+func TestR352P23DuplicateLucidityBootsUltimateAbilityHaste(t *testing.T) {
+	newUltCast := func(items []int, cat *spellTimerHasteCatalog) spellTimerCast {
+		return spellTimerCast{
+			SpellKey:        spellTimerKeyUltimate,
+			BaseSeconds:     120,
+			At:              100,
+			Level:           11,
+			Position:        "BOTTOM",
+			ItemIDs:         items,
+			RuneTrees:       [2]int{8300, 8400},
+			Cosmic:          spellTimerCosmicNo,
+			ShardHaste:      spellTimerTriNo,
+			Transcendence:   spellTimerTriNo,
+			JackOfAllTrades: spellTimerTriNo,
+			UltimateHunter:  spellTimerTriNo,
+			HasteCatalog:    cat,
+		}
+	}
+
+	t.Run("both_boots_forward_and_reverse_and_duplicates", func(t *testing.T) {
+		cases := []struct {
+			name      string
+			items     []int
+			wantHaste float64
+			wantCD    float64
+		}{
+			{"3158_then_3171", []int{3158, 3171}, 20.0, 100.0},
+			{"3171_then_3158", []int{3171, 3158}, 20.0, 100.0},
+			{"dup_3158", []int{3158, 3158}, 10.0, 109.090909},
+			{"dup_3171", []int{3171, 3171}, 20.0, 100.0},
+			// 3158+3171(取最高 AH=20) + 3118(AH=15, UH=20) => 总急速 55 => 120*100/155 = 77.419355
+			{"both_boots_plus_malignance", []int{3158, 3171, 3118}, 55.0, 77.419355},
+		}
+		for _, tc := range cases {
+			r, ok := computeSpellTimerReady(newUltCast(tc.items, nil))
+			if !ok {
+				t.Fatalf("%s: computeSpellTimerReady failed", tc.name)
+			}
+			assertR352Near(t, tc.name+" HasteFast", r.HasteFast, tc.wantHaste, 1e-6)
+			assertR352Near(t, tc.name+" HasteSlow", r.HasteSlow, tc.wantHaste, 1e-6)
+			assertR352Near(t, tc.name+" Earliest CD", r.Earliest-100, tc.wantCD, 1e-4)
+			assertR352Near(t, tc.name+" Latest CD", r.Latest-100, tc.wantCD, 1e-4)
+		}
+	})
+
+	t.Run("dynamic_catalog_max_and_summoner_haste_unchanged", func(t *testing.T) {
+		cat1 := &spellTimerHasteCatalog{
+			SummonerHasteByItem: map[int]float64{3158: 10, 3171: 20},
+			AbilityHasteByItem:  map[int]float64{3158: 14, 3171: 22, 3118: 17},
+			UltimateHasteByItem: map[int]float64{3118: 23},
+		}
+		// 22 + 17 + 23 = 62 => 120*100/162 = 74.074074
+		r1, ok := computeSpellTimerReady(newUltCast([]int{3158, 3171, 3118}, cat1))
+		if !ok {
+			t.Fatal("dynamic cat1 compute failed")
+		}
+		assertR352Near(t, "dynamic cat1 HasteFast", r1.HasteFast, 62.0, 1e-6)
+		assertR352Near(t, "dynamic cat1 CD", r1.Earliest-100, 74.074074, 1e-4)
+
+		// 动态目录中 3158 > 3171 时同样取最高值 25 => 120*100/125 = 96.0
+		cat2 := &spellTimerHasteCatalog{
+			SummonerHasteByItem: map[int]float64{3158: 10, 3171: 20},
+			AbilityHasteByItem:  map[int]float64{3158: 25, 3171: 18},
+		}
+		r2, ok := computeSpellTimerReady(newUltCast([]int{3158, 3171}, cat2))
+		if !ok {
+			t.Fatal("dynamic cat2 compute failed")
+		}
+		assertR352Near(t, "dynamic cat2 HasteFast", r2.HasteFast, 25.0, 1e-6)
+		assertR352Near(t, "dynamic cat2 CD", r2.Earliest-100, 96.0, 1e-4)
+
+		// 召唤师技能急速不受影响：闪现 300s + [3158, 3171] -> 300*100/120 = 250.0s
+		rFlash, ok := computeSpellTimerReady(spellTimerCast{
+			SpellKey:    "SummonerFlash",
+			BaseSeconds: 300,
+			At:          100,
+			ItemIDs:     []int{3158, 3171},
+			Cosmic:      spellTimerCosmicNo,
+		})
+		if !ok {
+			t.Fatal("flash compute failed")
+		}
+		assertR352Near(t, "flash with both boots CD", rFlash.Earliest-100, 250.0, 1e-4)
+	})
+}
+
+// TestR352P23DDragonMaxAmmoFallbackAndTolerance 核验 Data Dragon maxammo 容错解析、内部缓存/克隆与回退入口。
+func TestR352P23DDragonMaxAmmoFallbackAndTolerance(t *testing.T) {
+	t.Run("parse_tolerance_and_clone_and_no_ui_serialization", func(t *testing.T) {
+		// 本地最小夹具：Q 字符串正值、W 数字正值、E -1、R 长 CD + 字符串正值（模拟 16.24.1 7/17/42）
+		validFixture := []byte(`{"data":{"Corki":{"partype":"法力","spells":[
+			{"id":"CorkiQ","name":"磷光炸弹","description":"Q","costType":"法力","cost":[60],"cooldown":[8],"range":[825],"maxammo":"2","image":{"full":"CorkiQ.png"}},
+			{"id":"CorkiW","name":"瓦尔基里俯冲","description":"W","costType":"法力","cost":[80],"cooldown":[20],"range":[600],"maxammo":4,"image":{"full":"CorkiW.png"}},
+			{"id":"CorkiE","name":"格林机枪","description":"E","costType":"法力","cost":[50],"cooldown":[16],"range":[600],"maxammo":"-1","image":{"full":"CorkiE.png"}},
+			{"id":"CorkiR","name":"火箭轰击","description":"R","costType":"法力","cost":[35,35,35],"cooldown":[50,45,40],"range":[1300,1300,1300],"maxammo":"4","image":{"full":"CorkiR.png"}}
+		]}}}`)
+		abilities, err := parseChampionAbilityDescriptions(validFixture, "Corki", "16.24.1")
+		if err != nil {
+			t.Fatalf("parseChampionAbilityDescriptions failed: %v", err)
+		}
+		if abilities["Q"].MaxAmmo != 2 || abilities["W"].MaxAmmo != 4 || abilities["E"].MaxAmmo != 0 || abilities["R"].MaxAmmo != 4 {
+			t.Fatalf("unexpected MaxAmmo values: Q=%d W=%d E=%d R=%d",
+				abilities["Q"].MaxAmmo, abilities["W"].MaxAmmo, abilities["E"].MaxAmmo, abilities["R"].MaxAmmo)
+		}
+		cloned := cloneAssetDescriptions(abilities)
+		if cloned["R"].MaxAmmo != 4 {
+			t.Fatalf("cloneAssetDescriptions lost MaxAmmo: got %d, want 4", cloned["R"].MaxAmmo)
+		}
+
+		// 验证不会序列化到对外 UI 结构 championAsset
+		rows := []championMetricRow{{Assets: []championAsset{{Kind: "spell"}, {Kind: "spell"}, {Kind: "spell"}}}}
+		decorateChampionSkills(rows, abilities)
+		rawUI, err := json.Marshal(rows[0].Ultimate)
+		if err != nil {
+			t.Fatalf("marshal UI ultimate failed: %v", err)
+		}
+		if strings.Contains(strings.ToLower(string(rawUI)), "maxammo") {
+			t.Fatalf("UI championAsset must not serialize maxammo: %s", string(rawUI))
+		}
+
+		// 异常/负值/缺失/null/非正整数不得导致整批描述解析失败，且全部归一化为 0
+		malformedFixture := []byte(`{"data":{"TestChamp":{"partype":"法力","spells":[
+			{"id":"Q","name":"Q","description":"Q","cooldown":[10],"maxammo":null,"image":{"full":"Q.png"}},
+			{"id":"W","name":"W","description":"W","cooldown":[12],"maxammo":"not-a-number","image":{"full":"W.png"}},
+			{"id":"E","name":"E","description":"E","cooldown":[14],"maxammo":{"nested":1},"image":{"full":"E.png"}},
+			{"id":"R","name":"R","description":"R","cooldown":[120,100,80],"maxammo":-1,"image":{"full":"R.png"}}
+		]}}}`)
+		malformed, err := parseChampionAbilityDescriptions(malformedFixture, "TestChamp", "16.24.1")
+		if err != nil {
+			t.Fatalf("malformed maxammo should not fail batch parse: %v", err)
+		}
+		for _, slot := range []string{"Q", "W", "E", "R"} {
+			if malformed[slot].MaxAmmo != 0 {
+				t.Errorf("slot %s malformed maxammo = %d, want 0", slot, malformed[slot].MaxAmmo)
+			}
+		}
+		if len(malformed["R"].Cooldowns) != 3 || malformed["R"].Cooldowns[0] != 120 {
+			t.Fatalf("R cooldowns lost on malformed fixture: %+v", malformed["R"])
+		}
+	})
+
+	t.Run("actual_fallback_entry_and_lcu_priority", func(t *testing.T) {
+		for _, raw := range []string{"", `"0"`, "1.5", "1e30", "9223372036854775808"} {
+			if got := parseDDragonPositiveMaxAmmo([]byte(raw)); got != 0 {
+				t.Fatalf("maxammo %q yielded %d, want 0", raw, got)
+			}
+		}
+		var ddHits int32
+		prov := newChampionProvider()
+		prov.patch = "16.24.1"
+		prov.championMeta[42] = championMetadata{ID: 42, Key: "Corki", Slug: "corki"}
+		prov.championKeys["corki"] = "Corki"
+		prov.championMeta[238] = championMetadata{ID: 238, Key: "Zed", Slug: "zed"}
+		prov.championKeys["zed"] = "Zed"
+		prov.client = &http.Client{Transport: championRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			atomic.AddInt32(&ddHits, 1)
+			var body string
+			switch req.URL.Path {
+			case "/cdn/16.24.1/data/zh_CN/champion/Corki.json":
+				// 长 CD (>=30s) + 字符串正充能，必须依赖 MaxAmmo 识别为 ammo 而非短冷却
+				body = `{"data":{"Corki":{"partype":"法力","spells":[
+					{"id":"Q","name":"Q","cooldown":[8],"maxammo":"-1","image":{"full":"Q.png"}},
+					{"id":"W","name":"W","cooldown":[20],"maxammo":"-1","image":{"full":"W.png"}},
+					{"id":"E","name":"E","cooldown":[16],"maxammo":"-1","image":{"full":"E.png"}},
+					{"id":"CorkiR","name":"R","cooldown":[50,45,40],"maxammo":"4","image":{"full":"CorkiR.png"}}
+				]}}}`
+			case "/cdn/16.24.1/data/zh_CN/champion/Zed.json":
+				body = `{"data":{"Zed":{"partype":"能量","spells":[
+					{"id":"Q","name":"Q","cooldown":[6],"maxammo":"-1","image":{"full":"Q.png"}},
+					{"id":"W","name":"W","cooldown":[20],"maxammo":"-1","image":{"full":"W.png"}},
+					{"id":"E","name":"E","cooldown":[5],"maxammo":"-1","image":{"full":"E.png"}},
+					{"id":"ZedR","name":"R","cooldown":[120,100,80],"maxammo":"-1","image":{"full":"ZedR.png"}}
+				]}}}`
+			default:
+				return &http.Response{StatusCode: http.StatusNotFound, Body: io.NopCloser(strings.NewReader("")), Header: make(http.Header)}, nil
+			}
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header)}, nil
+		})}
+
+		// 1. LCU 不可用时走实际 Data Dragon 回退入口，带入 MaxAmmo=4 并由 classifySpellTimerUltimate 识别为 ammo
+		aFallback := &app{champions: prov}
+		if zed, ok := aFallback.loadSpellTimerUltimateSpec(context.Background(), 238); !ok || zed.Source != "ddragon" || zed.MaxAmmo != 0 {
+			t.Fatalf("unexpected Zed fallback: %+v ok=%v", zed, ok)
+		}
+		specCorki, ok := aFallback.loadSpellTimerUltimateSpec(context.Background(), 42)
+		if !ok || specCorki.Source != "ddragon" {
+			t.Fatalf("expected Corki ddragon fallback, got %+v ok=%v", specCorki, ok)
+		}
+		if specCorki.MaxAmmo != 4 || specCorki.Cooldowns != ([3]float64{50, 45, 40}) {
+			t.Fatalf("Corki ddragon fallback spec mismatch: %+v", specCorki)
+		}
+		if _, reason, ok := classifySpellTimerUltimate(specCorki, 11); ok || reason != "ammo" {
+			t.Fatalf("Corki long-CD + MaxAmmo=4 classify = (%q,%v), want ('ammo',false)", reason, ok)
+		}
+		// 再次通过新 app（清空 ultSpec 缓存但保留 provider 技能缓存）验证 provider 缓存保留 MaxAmmo 且不重拉网络
+		hitsBefore := atomic.LoadInt32(&ddHits)
+		aCached := &app{champions: prov}
+		specCorki2, ok := aCached.loadSpellTimerUltimateSpec(context.Background(), 42)
+		if !ok || specCorki2.MaxAmmo != 4 {
+			t.Fatalf("cached provider abilities lost MaxAmmo: %+v ok=%v", specCorki2, ok)
+		}
+		if atomic.LoadInt32(&ddHits) != hitsBefore {
+			t.Fatalf("expected provider abilities cache hit without extra fetch, hits %d -> %d", hitsBefore, atomic.LoadInt32(&ddHits))
+		}
+
+		// 2. LCU 存在时优先 LCU，不回退 Data Dragon
+		lcuSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/lol-game-data/assets/v1/champions/42.json" {
+				_, _ = w.Write([]byte(`{"spells":[{},{},{},{"cooldownCoefficients":[60,55,50],"ammo":{"maxAmmo":7}}]}`))
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		defer lcuSrv.Close()
+
+		hitsBeforeLCU := atomic.LoadInt32(&ddHits)
+		aLCU := &app{
+			champions: prov,
+			lcu: &LCUClient{
+				baseURL: lcuSrv.URL,
+				token:   "test-token",
+				port:    12345,
+				http:    lcuSrv.Client(),
+			},
+		}
+		specLCU, ok := aLCU.loadSpellTimerUltimateSpec(context.Background(), 42)
+		if !ok || specLCU.Source != "lcu" || specLCU.MaxAmmo != 7 || specLCU.Cooldowns != ([3]float64{60, 55, 50}) {
+			t.Fatalf("expected LCU priority over ddragon, got %+v ok=%v", specLCU, ok)
+		}
+		if atomic.LoadInt32(&ddHits) != hitsBeforeLCU {
+			t.Fatalf("LCU success must not trigger Data Dragon fetch")
+		}
+	})
+}
+
+// TestR352P23UnsupportedMechanicUltimatesAndMasterYiPositive 核验 P2.3 条件重置/额外施放逐英雄降级与易大师/普通英雄正例。
+func TestR352P23UnsupportedMechanicUltimatesAndMasterYiPositive(t *testing.T) {
+	unsupportedChamps := []struct {
+		id   int64
+		name string
+	}{
+		{43, "Karma"},
+		{81, "Ezreal"},
+		{55, "Katarina"},
+		{122, "Darius"},
+		{805, "Locke"},
+		{103, "Ahri"},
+		{234, "Viego"},
+		{555, "Pyke"},
+		{711, "Vex"},
+		{950, "Naafiri"},
+	}
+
+	for _, tc := range unsupportedChamps {
+		t.Run("unsupported_"+tc.name, func(t *testing.T) {
+			spec := spellTimerUltimateSpec{
+				ChampionID: tc.id,
+				Cooldowns:  [3]float64{120, 100, 80},
+				MaxAmmo:    0,
+			}
+			for _, lv := range []int{6, 11, 16} {
+				cd, reason, ok := classifySpellTimerUltimate(spec, lv)
+				if ok || cd != 0 || reason != "unsupported-mechanic" {
+					t.Errorf("%s(%d) lv=%d got=(%.1f,%q,%v), want (0,'unsupported-mechanic',false)", tc.name, tc.id, lv, cd, reason, ok)
+				}
+			}
+			tr := newSpellTimerTracker([]spellTimerTrackedEnemy{
+				{
+					ID:           0,
+					ChampionID:   tc.id,
+					Champion:     tc.name,
+					Level:        11,
+					Position:     "MIDDLE",
+					Spells:       [2]string{"SummonerFlash", "SummonerDot"},
+					UltimateSpec: spec,
+					HasUltSpec:   true,
+				},
+			})
+			outcome, reason := tr.RecordWithReason(0, spellTimerKeyUltimate, 500, 500.5, 1)
+			if outcome != spellTimerOutcomeUnsupported || reason != "unsupported-mechanic" {
+				t.Fatalf("%s(%d) RecordWithReason = (%v,%q), want (unsupported,'unsupported-mechanic')", tc.name, tc.id, outcome, reason)
+			}
+			if tr.HasAny() {
+				t.Fatalf("%s(%d) unsupported Ultimate must not create timer record", tc.name, tc.id)
+			}
+		})
+	}
+
+	t.Run("master_yi_and_normal_champions_positive", func(t *testing.T) {
+		positives := []struct {
+			id   int64
+			name string
+			cds  [3]float64
+		}{
+			// 易大师（11）：击杀只减少普通（基础）技能冷却，不据此拒绝 R
+			{11, "MasterYi", [3]float64{85, 85, 85}},
+			// 阿卡丽（84）：正常多段/施放后起算大招，禁止一概屏蔽
+			{84, "Akali", [3]float64{100, 80, 60}},
+			// 拉克丝（99）、劫（238）：普通大招
+			{99, "Lux", [3]float64{60, 50, 40}},
+			{238, "Zed", [3]float64{120, 100, 80}},
+		}
+		for _, tc := range positives {
+			spec := spellTimerUltimateSpec{
+				ChampionID: tc.id,
+				Cooldowns:  tc.cds,
+			}
+			for i, lv := range []int{6, 11, 16} {
+				cd, reason, ok := classifySpellTimerUltimate(spec, lv)
+				if !ok || reason != "" || cd != tc.cds[i] {
+					t.Errorf("%s(%d) lv=%d got=(%.1f,%q,%v), want (%.1f,'',true)", tc.name, tc.id, lv, cd, reason, ok, tc.cds[i])
+				}
+			}
+		}
 	})
 }
