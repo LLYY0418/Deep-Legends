@@ -6,16 +6,31 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
+
+// riot_rate_window_gen_seq 为每个新建立或已轮换的限流窗口分配全局单调递增代次，
+// 确保发送前失败回退只能作用于原始窗口代次，跨窗口轮换后绝不误扣新窗口。
+var riot_rate_window_gen_seq atomic.Uint64
+
+func next_riot_rate_window_gen() uint64 {
+	return riot_rate_window_gen_seq.Add(1)
+}
 
 // Riot quotas are regional. Method limits additionally belong to an endpoint
 // family, never to an individual PUUID or match ID.
 type riotRateScopeKey struct{}
 type riotRateScope struct{ host, method string }
 type riotRateWindow struct {
-	limit, used int
-	reset       time.Time
+	limit, used      int
+	server_confirmed int
+	generation       uint64
+	reset            time.Time
+}
+type riot_wait_window_ref struct {
+	period     time.Duration
+	generation uint64
 }
 type riotRateBucket struct {
 	windows  map[time.Duration]*riotRateWindow
@@ -69,22 +84,37 @@ func (p *riotProvider) riotRateNow() time.Time {
 
 // Call under limitMu. Unknown headers retain the conservative legacy limiter.
 func (p *riotProvider) scopedRiotDelay(ctx context.Context, now time.Time, consume, background bool) (time.Duration, bool) {
+	delay, scoped, _, _ := p.scoped_riot_delay_with_refs(ctx, now, consume, background)
+	return delay, scoped
+}
+
+// scoped_riot_delay_with_refs 在 limitMu 下计算并可选扣减窗口额度，同时返回本次实际扣减的
+// app 与 method 窗口代次列表，供发送前失败时精确回退。
+func (p *riotProvider) scoped_riot_delay_with_refs(ctx context.Context, now time.Time, consume, background bool) (time.Duration, bool, []riot_wait_window_ref, []riot_wait_window_ref) {
 	scope, ok := ctx.Value(riotRateScopeKey{}).(riotRateScope)
 	host := p.rateHosts[scope.host]
 	if !ok || host == nil {
-		return 0, false
+		return 0, false, nil, nil
 	}
+	method_bucket := host.methods[scope.method]
 	buckets := []*riotRateBucket{&host.app}
-	if method := host.methods[scope.method]; method != nil {
-		buckets = append(buckets, method)
+	if method_bucket != nil {
+		buckets = append(buckets, method_bucket)
 	}
 	var delay time.Duration
 	for _, bucket := range buckets {
 		delay = max(delay, bucket.cooldown.Sub(now))
 		for period, window := range bucket.windows {
+			if window == nil {
+				continue
+			}
 			if !now.Before(window.reset) {
 				window.used = 0
+				window.server_confirmed = 0
+				window.generation = next_riot_rate_window_gen()
 				window.reset = now.Add(period)
+			} else if window.generation == 0 {
+				window.generation = next_riot_rate_window_gen()
 			}
 			limit := window.limit
 			if background && period >= time.Minute {
@@ -95,14 +125,33 @@ func (p *riotProvider) scopedRiotDelay(ctx context.Context, now time.Time, consu
 			}
 		}
 	}
+	var app_refs []riot_wait_window_ref
+	var method_refs []riot_wait_window_ref
 	if delay <= 0 && consume {
-		for _, bucket := range buckets {
-			for _, window := range bucket.windows {
+		for period, window := range host.app.windows {
+			if window == nil {
+				continue
+			}
+			window.used++
+			app_refs = append(app_refs, riot_wait_window_ref{
+				period:     period,
+				generation: window.generation,
+			})
+		}
+		if method_bucket != nil {
+			for period, window := range method_bucket.windows {
+				if window == nil {
+					continue
+				}
 				window.used++
+				method_refs = append(method_refs, riot_wait_window_ref{
+					period:     period,
+					generation: window.generation,
+				})
 			}
 		}
 	}
-	return max(0, delay), true
+	return max(0, delay), true, app_refs, method_refs
 }
 
 func (p *riotProvider) beginRiotRateRequest(scope riotRateScope) {
@@ -136,6 +185,32 @@ func (p *riotProvider) note_route_attempt_sent(host string, now time.Time) {
 	}
 	obs.own_sent++
 	root.route_rate_obs[obs_key] = obs
+	root.shared_quota_mu.Unlock()
+}
+
+// unnote_route_attempt_sent 在请求确证未发出（发送前拨号/DNS/TLS 失败）时撤回本线路自发计数，
+// 下限不低于最近一次响应头确认时的 own_sent_at_header。
+func (p *riotProvider) unnote_route_attempt_sent(host string, now time.Time) {
+	if p == nil || host == "" {
+		return
+	}
+	root := p.root_riot_provider()
+	route_label := "direct"
+	if p.is_relay_instance {
+		route_label = "relay"
+	}
+	obs_key := route_label + "|" + host
+	root.shared_quota_mu.Lock()
+	if root.route_rate_obs != nil {
+		if obs, ok := root.route_rate_obs[obs_key]; ok {
+			if obs.window_reset.IsZero() || now.Before(obs.window_reset) {
+				if obs.own_sent > obs.own_sent_at_header {
+					obs.own_sent--
+					root.route_rate_obs[obs_key] = obs
+				}
+			}
+		}
+	}
 	root.shared_quota_mu.Unlock()
 }
 
@@ -206,9 +281,8 @@ func (p *riotProvider) observe_cross_route_rate_headers(host string, limits, cou
 		root.shared_quota_mu.Unlock()
 	}
 
-	if root.is_relay_sharing_quota() {
-		p.mirror_host_quota_to_peer(host, now)
-	}
+	// 无论共享或独立额度模式，按「额度来源 + host」同步给同来源成员（如独立模式下同直连 Key 的 kr/jp1，或共享模式下全家族）。
+	p.mirror_host_quota_to_peer(host, now)
 	if p.is_relay_instance {
 		if status == http.StatusTooManyRequests || (limit_val > 0 && limit_val-count_val < specialistOpponentRankMinRemaining) {
 			p.direct_provider_for_platform().maybe_trigger_background_direct_probe(host)
@@ -277,13 +351,31 @@ func (p *riotProvider) observeRiotRate(scope riotRateScope, header http.Header, 
 			if limit <= 0 {
 				continue
 			}
-			window := bucket.windows[period]
+			prev_window := bucket.windows[period]
+			window := prev_window
+			cold_start_create := prev_window == nil
 			if window == nil || !now.Before(window.reset) {
-				window = &riotRateWindow{reset: now.Add(period)}
+				window = &riotRateWindow{
+					generation: next_riot_rate_window_gen(),
+					reset:      now.Add(period),
+				}
 				bucket.windows[period] = window
+			} else if window.generation == 0 {
+				window.generation = next_riot_rate_window_gen()
 			}
 			window.limit = limit
-			window.used = max(window.used, counts[period]+pending)
+			confirmed := counts[period]
+			if confirmed > window.server_confirmed {
+				window.server_confirmed = confirmed
+			}
+			// 冷启动首次建立窗口时，在途请求尚走旧式滑动窗口未预扣进新窗口，保守计入 pending；
+			// 窗口已存在或刚轮换时，本窗口所有并发在途请求已在准入阶段预扣进 window.used，
+			// 绝不再把服务端已计入的并发请求重复叠加 pending，也不把旧窗口挂起请求算进新窗口。
+			observed := confirmed
+			if cold_start_create {
+				observed = confirmed + pending
+			}
+			window.used = max(window.used, observed)
 		}
 	}
 	app_counts := parseRiotRatePairs(header.Get("X-App-Rate-Limit-Count"))

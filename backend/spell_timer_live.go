@@ -189,6 +189,60 @@ type spellTimerGameStats struct {
 	MapNumber int     `json:"mapNumber"`
 }
 
+// spellTimerLiveItemsStatus 表示 /liveclientdata/playerlist 中单个玩家 items 字段的解析完整度。
+type spellTimerLiveItemsStatus uint8
+
+const (
+	// spellTimerLiveItemsMissing 表示玩家缺少 items 字段、为 null，或未经过 JSON 物品栏解析。
+	spellTimerLiveItemsMissing spellTimerLiveItemsStatus = iota
+	// spellTimerLiveItemsValid 表示 items 字段为合法 JSON 数组且全部条目结构完整（允许空数组 []）。
+	spellTimerLiveItemsValid
+	// spellTimerLiveItemsMalformed 表示 items 字段格式错误，或包含畸形条目、缺失/非法 itemID。
+	spellTimerLiveItemsMalformed
+)
+
+// spellTimerLiveInlineItemCap 为内联装备槽容量（峡谷常规 6 装备 + 1 饰品 + 1 预留槽），常规对局 0 额外堆分配。
+const spellTimerLiveInlineItemCap = 8
+
+// spellTimerLiveItemSlot 记录单格物品的 ID 与购买数量解析结果。
+type spellTimerLiveItemSlot struct {
+	ItemID   int
+	Count    int
+	HasCount bool
+	BadCount bool
+}
+
+// spellTimerLiveItemSlots 以小定长数组保存当前物品栏，仅在超出内联容量时才溢出到切片。
+type spellTimerLiveItemSlots struct {
+	Status   spellTimerLiveItemsStatus
+	Len      uint8
+	Inline   [spellTimerLiveInlineItemCap]spellTimerLiveItemSlot
+	Overflow []spellTimerLiveItemSlot
+}
+
+// Append 追加一个已解析物品槽，常规 <= 8 件时不产生额外堆分配。
+func (s *spellTimerLiveItemSlots) Append(slot spellTimerLiveItemSlot) {
+	if int(s.Len) < spellTimerLiveInlineItemCap {
+		s.Inline[s.Len] = slot
+		s.Len++
+		return
+	}
+	s.Overflow = append(s.Overflow, slot)
+}
+
+// Count 返回当前记录的物品槽总数。
+func (s spellTimerLiveItemSlots) Count() int {
+	return int(s.Len) + len(s.Overflow)
+}
+
+// At 返回第 i 个物品槽（调用方需保证 0 <= i < s.Count()）。
+func (s spellTimerLiveItemSlots) At(i int) spellTimerLiveItemSlot {
+	if i < int(s.Len) {
+		return s.Inline[i]
+	}
+	return s.Overflow[i-int(s.Len)]
+}
+
 // spellTimerLivePlayer 为 /liveclientdata/playerlist 解析后的精简玩家信息。
 type spellTimerLivePlayer struct {
 	RiotID          string
@@ -202,6 +256,7 @@ type spellTimerLivePlayer struct {
 	Level           int
 	Position        string
 	Items           []int
+	ItemSlots       spellTimerLiveItemSlots
 	Keystone        int
 	PrimaryRuneTree int
 	SecondaryTree   int
@@ -539,6 +594,30 @@ func parseSpellTimerLenientInt(raw json.RawMessage) (int, bool) {
 	return int(math.Round(f)), true
 }
 
+// parseSpellTimerStrictInt 严格解析 JSON 整数或纯整数字符串，拒绝小数、非数字及 int 溢出。
+func parseSpellTimerStrictInt(raw json.RawMessage) (int, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return 0, false
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return 0, false
+		}
+		v, err := strconv.Atoi(strings.TrimSpace(s))
+		if err != nil {
+			return 0, false
+		}
+		return v, true
+	}
+	v, err := strconv.Atoi(string(trimmed))
+	if err != nil {
+		return 0, false
+	}
+	return v, true
+}
+
 func parseSpellTimerLenientString(raw json.RawMessage) (string, bool) {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
@@ -780,20 +859,66 @@ func parseSpellTimerSinglePlayer(raw json.RawMessage) (spellTimerLivePlayer, boo
 		}
 	}
 
-	var items []int
+	var (
+		items     []int
+		itemSlots spellTimerLiveItemSlots
+	)
 	if itemsRaw, ok := spellTimerLookupJSONField(fields, "items"); ok {
-		var rawItems []json.RawMessage
-		if json.Unmarshal(bytes.TrimSpace(itemsRaw), &rawItems) == nil {
-			items = make([]int, 0, len(rawItems))
-			for _, itRaw := range rawItems {
-				var itObj map[string]json.RawMessage
-				if json.Unmarshal(bytes.TrimSpace(itRaw), &itObj) != nil {
-					continue
+		trimmedItems := bytes.TrimSpace(itemsRaw)
+		switch {
+		case len(trimmedItems) == 0 || bytes.Equal(trimmedItems, []byte("null")):
+			itemSlots.Status = spellTimerLiveItemsMissing
+		case trimmedItems[0] != '[':
+			itemSlots.Status = spellTimerLiveItemsMalformed
+		default:
+			var rawItems []json.RawMessage
+			if json.Unmarshal(trimmedItems, &rawItems) != nil {
+				itemSlots.Status = spellTimerLiveItemsMalformed
+			} else {
+				itemSlots.Status = spellTimerLiveItemsValid
+				if len(rawItems) > 0 {
+					items = make([]int, 0, len(rawItems))
 				}
-				if idRaw, okID := spellTimerLookupJSONField(itObj, "itemID"); okID {
-					if id, okInt := parseSpellTimerLenientInt(idRaw); okInt && id > 0 {
-						items = append(items, id)
+				// 使用栈上定长结构体一次解析单格 itemID 与 count，避免逐项分配 map。
+				var rawItem struct {
+					ItemID json.RawMessage `json:"itemID"`
+					Count  json.RawMessage `json:"count"`
+				}
+				for _, itRaw := range rawItems {
+					trimmedIt := bytes.TrimSpace(itRaw)
+					if len(trimmedIt) == 0 || trimmedIt[0] != '{' {
+						itemSlots.Status = spellTimerLiveItemsMalformed
+						continue
 					}
+					rawItem.ItemID = nil
+					rawItem.Count = nil
+					if json.Unmarshal(trimmedIt, &rawItem) != nil {
+						itemSlots.Status = spellTimerLiveItemsMalformed
+						continue
+					}
+					// 保持 Items 字段原有的宽松解析语义。
+					if len(rawItem.ItemID) > 0 {
+						if id, okInt := parseSpellTimerLenientInt(rawItem.ItemID); okInt && id > 0 {
+							items = append(items, id)
+						}
+					}
+					// 装备价值所需的槽位记录要求 itemID 为严格正整数，并保留 count 的缺失/畸形状态。
+					strictID, okStrictID := parseSpellTimerStrictInt(rawItem.ItemID)
+					if !okStrictID || strictID <= 0 {
+						itemSlots.Status = spellTimerLiveItemsMalformed
+						continue
+					}
+					slot := spellTimerLiveItemSlot{ItemID: strictID}
+					trimmedCnt := bytes.TrimSpace(rawItem.Count)
+					if len(trimmedCnt) > 0 {
+						slot.HasCount = true
+						if cnt, okCnt := parseSpellTimerStrictInt(trimmedCnt); okCnt {
+							slot.Count = cnt
+						} else {
+							slot.BadCount = true
+						}
+					}
+					itemSlots.Append(slot)
 				}
 			}
 		}
@@ -876,6 +1001,7 @@ func parseSpellTimerSinglePlayer(raw json.RawMessage) (spellTimerLivePlayer, boo
 		Level:           level,
 		Position:        strings.ToUpper(getStr("position")),
 		Items:           items,
+		ItemSlots:       itemSlots,
 		Keystone:        keystone,
 		PrimaryRuneTree: primaryTree,
 		SecondaryTree:   secondaryTree,

@@ -937,9 +937,9 @@ func TestR346P1RelativeTimeDisplayAndBackfillOnTab(t *testing.T) {
 // TestR346P1UnknownTimeTeleportUnionAndBackfill 验证无对局时间时传送 10:00 规则取前后并集，
 // 一旦回填对局时间立即按真实 castGameTime 重算精确区间。
 func TestR346P1UnknownTimeTeleportUnionAndBackfill(t *testing.T) {
-	baseUnleashed11 := spellTimerUnleashed(11) // ~277.0588s
+	const wantUnleashed11 = 240.0 // 10 级起强化传送基础固定 240s
 
-	// Case A：11 级上路 unlit，无对局时间 -> 并集 [min(300, 277.06), max(300, 277.06)+4] = [277.06, 304.0]
+	// Case A：11 级上路 unlit，无对局时间 -> 并集 [min(300, 240), max(300+8, 240+7)] = [240.0, 308.0]
 	trA := newSpellTimerTracker([]spellTimerTrackedEnemy{
 		{
 			ID: 0, Champion: "Garen", Level: 11, Position: "TOP",
@@ -954,10 +954,10 @@ func TestR346P1UnknownTimeTeleportUnionAndBackfill(t *testing.T) {
 	if len(sA0) != 1 || len(sA0[0].Spells) != 1 || !sA0[0].Spells[0].TimeUnknown {
 		t.Fatalf("expected relative TP view, got %+v", sA0)
 	}
-	assertNearFloat(t, "unknown-time TP lv11 union earliest", sA0[0].Spells[0].Earliest, baseUnleashed11, 0.05)
-	assertNearFloat(t, "unknown-time TP lv11 union latest", sA0[0].Spells[0].Latest, 304.0, 0.05)
+	assertNearFloat(t, "unknown-time TP lv11 union earliest", sA0[0].Spells[0].Earliest, wantUnleashed11, 0.05)
+	assertNearFloat(t, "unknown-time TP lv11 union latest", sA0[0].Spells[0].Latest, 308.0, 0.05)
 
-	// 回填对局时间：在 mono=110s 读到 gameTime=710s -> 实际 castGameTime = 700s（10:00 后）-> 精确 977.1-981.1
+	// 回填对局时间：在 mono=110s 读到 gameTime=710s -> 实际 castGameTime = 700s（10:00 后）-> 精确 940.0-947.0
 	if resolved := trA.ResolveGameTime(710.0, 110.0); resolved != 1 {
 		t.Fatalf("ResolveGameTime resolved = %d, want 1", resolved)
 	}
@@ -965,10 +965,10 @@ func TestR346P1UnknownTimeTeleportUnionAndBackfill(t *testing.T) {
 	if sA1[0].Spells[0].TimeUnknown {
 		t.Fatalf("expected TimeUnknown=false after ResolveGameTime")
 	}
-	assertNearFloat(t, "backfilled post-10m TP earliest", sA1[0].Spells[0].Earliest, 700+baseUnleashed11, 0.05)
-	assertNearFloat(t, "backfilled post-10m TP latest", sA1[0].Spells[0].Latest, 700+4+baseUnleashed11, 0.05)
+	assertNearFloat(t, "backfilled post-10m TP earliest", sA1[0].Spells[0].Earliest, 700+wantUnleashed11, 0.05)
+	assertNearFloat(t, "backfilled post-10m TP latest", sA1[0].Spells[0].Latest, 700+7+wantUnleashed11, 0.05)
 
-	// Case B：相同无时间并集，若回填为 10:00 前（mono=110s 读到 gameTime=310s -> castGameTime=300s），重算为 600.0-604.0
+	// Case B：相同无时间并集，若回填为 10:00 前（mono=110s 读到 gameTime=310s -> castGameTime=300s），重算为 600.0-608.0
 	trB := newSpellTimerTracker([]spellTimerTrackedEnemy{
 		{
 			ID: 0, Champion: "Garen", Level: 11, Position: "TOP",
@@ -980,9 +980,9 @@ func TestR346P1UnknownTimeTeleportUnionAndBackfill(t *testing.T) {
 	_ = trB.ResolveGameTime(310.0, 110.0)
 	sB1 := trB.SnapshotAt(310.0, 110.0)
 	assertNearFloat(t, "backfilled pre-10m TP earliest", sB1[0].Spells[0].Earliest, 600.0, 0.05)
-	assertNearFloat(t, "backfilled pre-10m TP latest", sB1[0].Spells[0].Latest, 604.0, 0.05)
+	assertNearFloat(t, "backfilled pre-10m TP latest", sB1[0].Spells[0].Latest, 608.0, 0.05)
 
-	// Case C：1 级中路无对局时间 -> 10:00 前 300s，10:00 后 330s -> 并集 [300.0, 334.0]
+	// Case C：1 级中路无对局时间 -> 10:00 前 [300, 308]，10:00 后 [330, 337] -> 并集 [300.0, 337.0]
 	rLv1, ok := computeSpellTimerReady(spellTimerCast{
 		SpellKey: "SummonerTeleport", BaseSeconds: 300, At: 0, Level: 1, Position: "MIDDLE",
 		RuneTrees: [2]int{8200, 8100}, UnknownGameTime: true,
@@ -991,7 +991,7 @@ func TestR346P1UnknownTimeTeleportUnionAndBackfill(t *testing.T) {
 		t.Fatalf("computeSpellTimerReady lv1 unknown failed")
 	}
 	assertNearFloat(t, "unknown-time TP lv1 union earliest", rLv1.Earliest, 300.0, 0.05)
-	assertNearFloat(t, "unknown-time TP lv1 union latest", rLv1.Latest, 334.0, 0.05)
+	assertNearFloat(t, "unknown-time TP lv1 union latest", rLv1.Latest, 337.0, 0.05)
 }
 
 // TestR346P1EventDataIsolationBenchmark 实测对比「无 eventdata」与「400ms 慢 eventdata 并发在途」下，
@@ -1326,8 +1326,8 @@ func TestR346P1RealFlowRegression01330(t *testing.T) {
 }
 
 func TestR346P5TopQuestLitSnapshotUnlitStaysUnlit(t *testing.T) {
-	// 复现：11 级上路 700 秒用传送，当时任务图标确定未点亮（unlit），就绪 977.1-981.1；
-	// 之后任务点亮（lit），不得修改已有的这次冷却；下次重新使用才减 30 秒变成 947.1-951.1（按新施放时刻基准）。
+	// 复现：11 级上路 700 秒用传送（强化基础 240s，+7s 尾时），当时任务图标确定未点亮（unlit），就绪 940.0-947.0；
+	// 之后任务点亮（lit），不得修改已有的这次冷却；下次重新使用（1000s）才减 30 秒变成 1210.0-1217.0。
 	tr := newSpellTimerTracker([]spellTimerTrackedEnemy{
 		{
 			ID: 0, Champion: "Garen", Level: 11, Position: "TOP",
@@ -1339,8 +1339,8 @@ func TestR346P5TopQuestLitSnapshotUnlitStaysUnlit(t *testing.T) {
 	if out := tr.Record(0, "SummonerTeleport", 700, 700.5, 1); out != spellTimerOutcomeRecorded {
 		t.Fatalf("record TP = %v", out)
 	}
-	wantUnlitEarliest := 700 + spellTimerUnleashed(11) // 977.0588 -> 977.1
-	wantUnlitLatest := wantUnlitEarliest + 4           // 981.0588 -> 981.1
+	const wantUnlitEarliest = 940.0 // 700 + 240
+	const wantUnlitLatest = 947.0   // 700 + 7 + 240
 
 	before := tr.Snapshot(705)
 	if len(before) != 1 || len(before[0].Spells) != 1 {
@@ -1363,20 +1363,20 @@ func TestR346P5TopQuestLitSnapshotUnlitStaysUnlit(t *testing.T) {
 		before[0].Spells[0].Earliest, before[0].Spells[0].Latest,
 		after[0].Spells[0].Earliest, after[0].Spells[0].Latest)
 
-	// 下一次重新使用（1000s）才按已点亮减 30s
+	// 下一次重新使用（1000s）才按已点亮减 30s -> 1210.0-1217.0
 	if out := tr.Record(0, "SummonerTeleport", 1000, 1000.5, 2); out != spellTimerOutcomeRecorded {
 		t.Fatalf("second record TP = %v", out)
 	}
 	nextSnap := tr.Snapshot(1005)
-	wantNextEarliest := 1000 + spellTimerUnleashed(11) - 30
-	wantNextLatest := wantNextEarliest + 4
+	const wantNextEarliest = 1210.0 // 1000 + (240 - 30)
+	const wantNextLatest = 1217.0   // 1000 + 7 + (240 - 30)
 	assertNearFloat(t, "next cast after lit earliest", nextSnap[0].Spells[0].Earliest, wantNextEarliest, 0.05)
 	assertNearFloat(t, "next cast after lit latest", nextSnap[0].Spells[0].Latest, wantNextLatest, 0.05)
 	t.Logf("P5 next cast after lit verified: %.1f-%.1f", nextSnap[0].Spells[0].Earliest, nextSnap[0].Spells[0].Latest)
 }
 
 func TestR346P5TopQuestLitSnapshotUnknownNarrowAndKeep(t *testing.T) {
-	// 情况 A：当时未知（unknown）-> 初始 947.1-981.1；后续读到确定未点亮（unlit）可收窄为 977.1-981.1。
+	// 情况 A：当时未知（unknown）-> 初始 910.0-947.0；后续读到确定未点亮（unlit）可收窄为 940.0-947.0。
 	trA := newSpellTimerTracker([]spellTimerTrackedEnemy{
 		{
 			ID: 0, Champion: "Garen", Level: 11, Position: "TOP",
@@ -1388,23 +1388,23 @@ func TestR346P5TopQuestLitSnapshotUnknownNarrowAndKeep(t *testing.T) {
 	if out := trA.Record(0, "SummonerTeleport", 700, 700.5, 1); out != spellTimerOutcomeRecorded {
 		t.Fatalf("record unknown TP = %v", out)
 	}
-	baseUnleashed := spellTimerUnleashed(11)
+	const wantUnleashed11 = 240.0
 	snapA0 := trA.Snapshot(705)
-	assertNearFloat(t, "unknown initial earliest", snapA0[0].Spells[0].Earliest, 700+baseUnleashed-30, 0.05)
-	assertNearFloat(t, "unknown initial latest", snapA0[0].Spells[0].Latest, 700+4+baseUnleashed, 0.05)
+	assertNearFloat(t, "unknown initial earliest", snapA0[0].Spells[0].Earliest, 700+wantUnleashed11-30, 0.05)
+	assertNearFloat(t, "unknown initial latest", snapA0[0].Spells[0].Latest, 700+7+wantUnleashed11, 0.05)
 
 	trA.SetEnemyTopQuestLit(0, spellTimerTriNo)
 	snapA1 := trA.Snapshot(710)
-	assertNearFloat(t, "unknown narrowed by unlit earliest", snapA1[0].Spells[0].Earliest, 700+baseUnleashed, 0.05)
-	assertNearFloat(t, "unknown narrowed by unlit latest", snapA1[0].Spells[0].Latest, 700+4+baseUnleashed, 0.05)
+	assertNearFloat(t, "unknown narrowed by unlit earliest", snapA1[0].Spells[0].Earliest, 700+wantUnleashed11, 0.05)
+	assertNearFloat(t, "unknown narrowed by unlit latest", snapA1[0].Spells[0].Latest, 700+7+wantUnleashed11, 0.05)
 
 	// 收窄为 unlit 之后再点亮，也不得再改早 30s
 	trA.SetEnemyTopQuestLit(0, spellTimerTriYes)
 	snapA2 := trA.Snapshot(715)
-	assertNearFloat(t, "narrowed unlit stays unlit after lit earliest", snapA2[0].Spells[0].Earliest, 700+baseUnleashed, 0.05)
-	assertNearFloat(t, "narrowed unlit stays unlit after lit latest", snapA2[0].Spells[0].Latest, 700+4+baseUnleashed, 0.05)
+	assertNearFloat(t, "narrowed unlit stays unlit after lit earliest", snapA2[0].Spells[0].Earliest, 700+wantUnleashed11, 0.05)
+	assertNearFloat(t, "narrowed unlit stays unlit after lit latest", snapA2[0].Spells[0].Latest, 700+7+wantUnleashed11, 0.05)
 
-	// 情况 B：当时未知（unknown）-> 后续直接读到已点亮（lit），因为不知道施放瞬间是否已亮，必须保留最早减 30s、最晚不减 30s（947.1-981.1）！
+	// 情况 B：当时未知（unknown）-> 后续直接读到已点亮（lit），因为不知道施放瞬间是否已亮，必须保留最早减 30s、最晚不减 30s（910.0-947.0）！
 	trB := newSpellTimerTracker([]spellTimerTrackedEnemy{
 		{
 			ID: 0, Champion: "Darius", Level: 11, Position: "TOP",
@@ -1418,8 +1418,8 @@ func TestR346P5TopQuestLitSnapshotUnknownNarrowAndKeep(t *testing.T) {
 	}
 	trB.SetEnemyTopQuestLit(0, spellTimerTriYes)
 	snapB := trB.Snapshot(710)
-	assertNearFloat(t, "unknown then lit keeps earliest -30s", snapB[0].Spells[0].Earliest, 700+baseUnleashed-30, 0.05)
-	assertNearFloat(t, "unknown then lit keeps latest uncut", snapB[0].Spells[0].Latest, 700+4+baseUnleashed, 0.05)
+	assertNearFloat(t, "unknown then lit keeps earliest -30s", snapB[0].Spells[0].Earliest, 700+wantUnleashed11-30, 0.05)
+	assertNearFloat(t, "unknown then lit keeps latest uncut", snapB[0].Spells[0].Latest, 700+7+wantUnleashed11, 0.05)
 	t.Logf("P5 unknown verified: initial=%.1f-%.1f narrowed_by_unlit=%.1f-%.1f unknown_then_lit=%.1f-%.1f",
 		snapA0[0].Spells[0].Earliest, snapA0[0].Spells[0].Latest,
 		snapA1[0].Spells[0].Earliest, snapA1[0].Spells[0].Latest,
@@ -1427,7 +1427,7 @@ func TestR346P5TopQuestLitSnapshotUnknownNarrowAndKeep(t *testing.T) {
 }
 
 func TestR346P5TopQuestLitSnapshotLitBothCutAndCap(t *testing.T) {
-	// 情况 C：当时确定已点亮（lit），最早和最晚都减 30s（947.1-951.1）；10:00 封顶规则不变（早晚均封顶）。
+	// 情况 C：当时确定已点亮（lit），最早和最晚都减 30s（910.0-917.0）；10:00 封顶规则同步生效。
 	tr := newSpellTimerTracker([]spellTimerTrackedEnemy{
 		{
 			ID: 0, Champion: "Garen", Level: 11, Position: "TOP",
@@ -1439,12 +1439,12 @@ func TestR346P5TopQuestLitSnapshotLitBothCutAndCap(t *testing.T) {
 	if out := tr.Record(0, "SummonerTeleport", 700, 700.5, 1); out != spellTimerOutcomeRecorded {
 		t.Fatalf("record lit TP = %v", out)
 	}
-	baseUnleashed := spellTimerUnleashed(11)
+	const wantUnleashed11 = 240.0
 	snap := tr.Snapshot(705)
-	assertNearFloat(t, "lit earliest -30s", snap[0].Spells[0].Earliest, 700+baseUnleashed-30, 0.05)
-	assertNearFloat(t, "lit latest -30s", snap[0].Spells[0].Latest, 700+4+baseUnleashed-30, 0.05)
+	assertNearFloat(t, "lit earliest -30s", snap[0].Spells[0].Earliest, 700+wantUnleashed11-30, 0.05)
+	assertNearFloat(t, "lit latest -30s", snap[0].Spells[0].Latest, 700+7+wantUnleashed11-30, 0.05)
 
-	// 10:00 前封顶（595s 释放，10 级上路已点亮）：早晚均封顶到 600 + (unleashed(10)-30) (+4)
+	// 10:00 前封顶（595s 释放，10 级上路已点亮）：最早 600+210=810，最晚可能 595+8=603 落地 -> 603+210=813（不重复加尾时）
 	capReady, ok := computeSpellTimerReady(spellTimerCast{
 		SpellKey: "SummonerTeleport", BaseSeconds: 300, At: 595, Level: 10, Position: "TOP",
 		RuneTrees: [2]int{8400, 8000}, TopQuestLit: spellTimerTriYes,
@@ -1452,9 +1452,8 @@ func TestR346P5TopQuestLitSnapshotLitBothCutAndCap(t *testing.T) {
 	if !ok {
 		t.Fatalf("compute capped TP failed")
 	}
-	unleashed10 := spellTimerUnleashed(10)
-	assertNearFloat(t, "10:00 cap earliest with lit top", capReady.Earliest, 600+unleashed10-30, 0.05)
-	assertNearFloat(t, "10:00 cap latest with lit top", capReady.Latest, 600+4+unleashed10-30, 0.05)
+	assertNearFloat(t, "10:00 cap earliest with lit top", capReady.Earliest, 810.0, 0.05)
+	assertNearFloat(t, "10:00 cap latest with lit top", capReady.Latest, 813.0, 0.05)
 	t.Logf("P5 lit verified: 700s_lv11=%.1f-%.1f cap_595s_lv10=%.1f-%.1f",
 		snap[0].Spells[0].Earliest, snap[0].Spells[0].Latest,
 		capReady.Earliest, capReady.Latest)

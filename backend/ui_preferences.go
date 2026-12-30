@@ -86,13 +86,14 @@ func validUIPreference(key, value string) bool {
 	return (uiPreferenceKey.MatchString(key) && !strings.HasPrefix(key, "lol-loot-demo") || key == "deep-legends-announcements-read-v1" || key == "deep-legends-announcements-dismissed-v1") && len(value) <= 8192
 }
 
-// SpellTimerSettings 保存敌方技能计时开关的持久化设置（默认关闭，不进备份恢复）。
+// SpellTimerSettings 保存敌方技能计时与 Tab 装备价值开关的持久化设置（默认关闭，不进备份恢复）。
 type SpellTimerSettings struct {
-	Enabled bool `json:"enabled"`
+	Enabled   bool `json:"enabled"`
+	Equipment bool `json:"equipment"`
 }
 
 func defaultSpellTimerSettings() SpellTimerSettings {
-	return SpellTimerSettings{Enabled: false}
+	return SpellTimerSettings{Enabled: false, Equipment: false}
 }
 
 type uiPreferences struct {
@@ -232,7 +233,7 @@ func (s *localStore) spellTimerSettings() SpellTimerSettings {
 	return value.SpellTimer
 }
 
-// setSpellTimerEnabled 仅更新 spellTimer.enabled，不改动 values 与 mayhemAssist。
+// setSpellTimerEnabled 仅更新 spellTimer.enabled，不改动 values、mayhemAssist 与 equipment。
 func (s *localStore) setSpellTimerEnabled(enabled bool) error {
 	if s == nil {
 		return nil
@@ -244,6 +245,21 @@ func (s *localStore) setSpellTimerEnabled(enabled bool) error {
 		return err
 	}
 	value.SpellTimer.Enabled = enabled
+	return s.writeUIPreferencesLocked(value)
+}
+
+// setSpellTimerEquipment 仅更新 spellTimer.equipment，不改动 values、mayhemAssist 与 enabled。
+func (s *localStore) setSpellTimerEquipment(enabled bool) error {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	value, err := s.readUIPreferencesLocked()
+	if err != nil {
+		return err
+	}
+	value.SpellTimer.Equipment = enabled
 	return s.writeUIPreferencesLocked(value)
 }
 

@@ -419,12 +419,12 @@
     });
     void api("/api/update/settings").then(syncUpdate).catch(()=>{get("setting-auto-update").disabled=true;get("setting-auto-download").disabled=true;});
     void api("/api/client-autostart").then(value=>{get("setting-block-autostart").checked=value.block!==false;}).catch(()=>{get("setting-block-autostart").disabled=true;});
-    const spellTimerInput=get("setting-spell-timer"),spellTimerConfirm=get("setting-spell-timer-confirm"),spellTimerRow=get("setting-spell-timer-row");
+    const spellTimerInput=get("setting-spell-timer"),spellTimerConfirm=get("setting-spell-timer-confirm"),spellTimerRow=get("setting-spell-timer-row"),spellTimerEquipInput=get("setting-spell-timer-equipment"),spellTimerEquipRow=get("setting-spell-timer-equipment-row");
     if(spellTimerInput && spellTimerConfirm){
       let spellTimerBusy=false;
-      let spellTimerState={supported:false,enabled:false,state:"unsupported",busy:false};
+      let spellTimerState={supported:false,enabled:false,equipment:false,state:"unsupported",busy:false};
       const syncSpellTimer=status=>{
-        if(status && typeof status==="object")spellTimerState={supported:Boolean(status.supported),enabled:Boolean(status.enabled),state:String(status.state||"unsupported"),busy:Boolean(status.busy)};
+        if(status && typeof status==="object")spellTimerState={supported:Boolean(status.supported),enabled:Boolean(status.enabled),equipment:Boolean(status.equipment),state:String(status.state||"unsupported"),busy:Boolean(status.busy)};
         const unsupported=!spellTimerState.supported || spellTimerState.state==="unsupported";
         const busy=spellTimerBusy || spellTimerState.busy;
         spellTimerInput.checked=!unsupported && spellTimerState.enabled;
@@ -432,6 +432,12 @@
         spellTimerConfirm.hidden=unsupported || spellTimerState.state!=="needs-confirm";
         spellTimerConfirm.disabled=busy;
         if(spellTimerRow)spellTimerRow.classList.toggle("is-disabled",unsupported);
+        if(spellTimerEquipInput){
+          const equipDisabled=unsupported || !spellTimerState.enabled || busy;
+          spellTimerEquipInput.checked=!unsupported && spellTimerState.equipment;
+          spellTimerEquipInput.disabled=equipDisabled;
+          if(spellTimerEquipRow)spellTimerEquipRow.classList.toggle("is-disabled",equipDisabled);
+        }
       };
       const spellTimerPost=async(url,body)=>{
         const response=await fetch(url,{method:"POST",headers:{"Accept":"application/json","Content-Type":"application/json"},...(body===undefined?{}:{body:JSON.stringify(body)})});
@@ -439,7 +445,7 @@
         try{payload=await response.json();}catch(_){}
         return {ok:response.ok,payload};
       };
-      const refreshSpellTimer=()=>void api("/api/spell-timer/status").then(syncSpellTimer).catch(()=>syncSpellTimer({supported:false,enabled:false,state:"unsupported",busy:false}));
+      const refreshSpellTimer=()=>void api("/api/spell-timer/status").then(syncSpellTimer).catch(()=>syncSpellTimer({supported:false,enabled:false,equipment:false,state:"unsupported",busy:false}));
       spellTimerInput.addEventListener("change",async()=>{
         if(spellTimerBusy)return;
         const targetEnabled=spellTimerInput.checked;
@@ -460,6 +466,24 @@
           spellTimerBusy=false;syncSpellTimer();toast(error.message || "设置保存失败");
         }
       });
+      if(spellTimerEquipInput){
+        spellTimerEquipInput.addEventListener("change",async()=>{
+          if(spellTimerBusy)return;
+          const targetEnabled=spellTimerEquipInput.checked;
+          spellTimerBusy=true;syncSpellTimer();
+          try{
+            const {ok,payload}=await spellTimerPost("/api/spell-timer/equipment",{enabled:targetEnabled});
+            spellTimerBusy=false;
+            if(payload && typeof payload.state==="string")syncSpellTimer(payload);
+            else syncSpellTimer();
+            if(!ok){
+              toast(payload?.error || "设置保存失败");
+            }
+          }catch(error){
+            spellTimerBusy=false;syncSpellTimer();toast(error.message || "设置保存失败");
+          }
+        });
+      }
       spellTimerConfirm.addEventListener("click",async()=>{
         if(spellTimerBusy)return;
         spellTimerBusy=true;syncSpellTimer();

@@ -131,6 +131,7 @@ type spellTimerRuntimeDeps struct {
 	NoSignalFirstSec        int
 	NoSignalRepeatSec       int
 	NoSignalMaxRestarts     int
+	EquipRefreshInterval    time.Duration
 }
 
 func (d *spellTimerRuntimeDeps) fillDefaults() {
@@ -247,6 +248,7 @@ type spellTimerManager struct {
 
 	mu                 sync.Mutex
 	enabled            bool
+	equipmentEnabled   bool
 	phase              string
 	phaseEpoch         uint64
 	connected          bool
@@ -269,6 +271,7 @@ type spellTimerManager struct {
 	retryEpoch     uint64
 	preservedState *spellTimerPreservedState
 
+	settingMu sync.Mutex // 独立串行锁：保护两开关的检查/持久化/应用，锁顺序 installMu -> settingMu -> mu
 	installMu sync.Mutex
 }
 
@@ -946,6 +949,7 @@ func (m *spellTimerManager) startSessionLocked(meta spellTimerSessionMeta, retry
 		startedAt:        m.deps.Now(),
 		spellIcons:       make(map[string]*MayhemPixelView),
 		missingIcons:     make(map[string]bool),
+		equip:            newSpellTimerEquipmentRuntime(m.equipmentEnabled),
 	}
 	m.active = s
 	go func() {
@@ -979,6 +983,7 @@ type spellTimerSession struct {
 	clickNotify      chan struct{}
 	inputActionCh    chan spellTimerInputAction
 	faceRetryWG      sync.WaitGroup
+	equipWG          sync.WaitGroup
 	stopOnce         sync.Once
 	startedAt        time.Time
 
@@ -1060,6 +1065,7 @@ type spellTimerSession struct {
 	noSignalRestarts    int
 	overlayShows        int
 	overlayShowFailed   int
+	equip               spellTimerEquipmentRuntime
 }
 
 // stopPanelTrackingLocked 立即终止正在运行的面板拖动跟踪并清空拖动标志（需持 s.mu）。
@@ -1121,16 +1127,38 @@ func spellTimerHitKindString(k spellTimerHitKind) string {
 	}
 }
 
-// hideOverlay 统一持 overlayMu -> mu 隐藏浮层并同步更新 overlayVisible，同时停止面板拖动跟踪，防止 Tab 松开或记录归零后残留。
-func (s *spellTimerSession) hideOverlay() {
+// hideTimerOverlay 仅隐藏敌方技能计时卡浮层，不关闭独立的 Tab 装备价值穿透窗；
+// 若装备价值窗口仍可见则保持面板拖动跟踪不中断（严格遵守 overlayMu -> mu）。
+func (s *spellTimerSession) hideTimerOverlay() {
 	s.overlayMu.Lock()
 	s.mu.Lock()
 	s.overlayVisible = false
-	s.stopPanelTrackingLocked()
+	if !s.hasEquipmentOverlayVisibleLocked() {
+		s.stopPanelTrackingLocked()
+	}
 	ov := s.overlay
 	s.mu.Unlock()
 	if ov != nil {
 		ov.Hide()
+	}
+	s.overlayMu.Unlock()
+}
+
+// hideOverlay 统一持 overlayMu -> mu 隐藏全部浮层（计时卡与四块装备价值窗）、取消在途装备请求并停止面板拖动跟踪。
+func (s *spellTimerSession) hideOverlay() {
+	s.overlayMu.Lock()
+	s.mu.Lock()
+	s.overlayVisible = false
+	s.cancelEquipFetchLocked()
+	s.stopPanelTrackingLocked()
+	ov := s.overlay
+	equipHideOvs, equipHideCount := s.collectEquipmentHideOverlaysLocked()
+	s.mu.Unlock()
+	if ov != nil {
+		ov.Hide()
+	}
+	for i := 0; i < equipHideCount; i++ {
+		equipHideOvs[i].Hide()
 	}
 	s.overlayMu.Unlock()
 }
@@ -1196,13 +1224,14 @@ func (s *spellTimerSession) run() {
 	}
 
 	// 1. 轮询 /liveclientdata/playerlist 直到成功（加载画面期间静默重试，不刷错误日志）
-	selfTeam, enemies, ok := s.waitForEnemyRoster()
+	selfTeam, enemies, allies, ok := s.waitForEnemyRoster()
 	if !ok {
 		completed = true
 		return
 	}
 	s.mu.Lock()
 	s.selfTeam = selfTeam
+	s.equip.allies = allies
 	s.mu.Unlock()
 	s.prepareEnemyAssets(enemies)
 
@@ -1289,12 +1318,21 @@ func (s *spellTimerSession) run() {
 }
 
 func (s *spellTimerSession) cleanup() {
-	// 确保 ctx 取消，等待点击处理协程与头像模板重试协程退出后再释放所有资源
+	// 先取消 ctx，并在 s.mu 锁内置单向关停位 equip.closed、递增代次、取消在途装备任务，再解锁等待协程退出；
+	// 期间禁止设置重启、旧校验回写和窗口复活，并与锁内 equipWG.Add 彻底消除 WaitGroup 竞态。
 	s.cancel()
+	s.mu.Lock()
+	s.equip.closed = true
+	s.equip.gen++
+	s.cancelEquipFetchLocked()
+	s.equip.rowVerifyInFlight = false
+	s.equip.rowVerifyToken++
+	s.mu.Unlock()
 	<-s.clickWorkerDone
 	s.faceRetryWG.Wait()
+	s.equipWG.Wait()
 
-	// 统一在 overlayMu 保护下隐藏并释放浮层，再释放输入源、截图器与光栅器
+	// 统一在 overlayMu 保护下隐藏并释放浮层（含独立装备穿透窗），再释放输入源、截图器与光栅器
 	s.overlayMu.Lock()
 	s.mu.Lock()
 	inp := s.input
@@ -1302,6 +1340,23 @@ func (s *spellTimerSession) cleanup() {
 	ov := s.overlay
 	s.overlay = nil
 	s.overlayVisible = false
+	s.cancelEquipFetchLocked()
+	s.equip.gen++
+	equipOvs, equipOvCount := s.collectAndResetEquipmentOverlaysLocked()
+	equipRend := s.equip.renderer
+	s.equip.renderer = nil
+	s.equip.hasSnapshot = false
+	s.equip.hasRendered = false
+	s.equip.snapshot = spellTimerEquipmentSnapshot{}
+	s.equip.allies = nil
+	s.equip.allyTemplates = nil
+	s.equip.allyAssetsLoaded = false
+	s.equip.allyRows = spellTimerEquipUnknownRows
+	s.equip.allyRowsValid = false
+	s.equip.allyRowsNeedVerify = false
+	s.equip.enemyRowsNeedVerify = false
+	s.equip.enemyRowsTrusted = false
+	s.equip.focusLostHold = false
 	s.stopPanelTrackingLocked()
 	capr := s.capturer
 	s.capturer = nil
@@ -1363,6 +1418,10 @@ func (s *spellTimerSession) cleanup() {
 		ov.Hide()
 		ov.Close()
 	}
+	for i := 0; i < equipOvCount; i++ {
+		equipOvs[i].Hide()
+		equipOvs[i].Close()
+	}
 	s.overlayMu.Unlock()
 
 	if inp != nil {
@@ -1377,6 +1436,9 @@ func (s *spellTimerSession) cleanup() {
 	if rend != nil {
 		rend.Reset()
 	}
+	if equipRend != nil {
+		equipRend.Reset()
+	}
 
 	// 不持 s.mu，通知 manager 仅当 m.active == s 时释放占位并按结束原因决定是否重试
 	if s.manager != nil {
@@ -1386,7 +1448,7 @@ func (s *spellTimerSession) cleanup() {
 	s.deps.RecordDiagnostic(summary)
 }
 
-func (s *spellTimerSession) waitForEnemyRoster() (string, []spellTimerLivePlayer, bool) {
+func (s *spellTimerSession) waitForEnemyRoster() (string, []spellTimerLivePlayer, []spellTimerLivePlayer, bool) {
 	for {
 		reqCtx, cancel := context.WithTimeout(s.ctx, s.deps.ClickAPITimeout)
 		players, err := s.deps.LiveClient.FetchPlayerList(reqCtx)
@@ -1410,7 +1472,8 @@ func (s *spellTimerSession) waitForEnemyRoster() (string, []spellTimerLivePlayer
 				selfTeam, enemies = selectSpellTimerEnemies(players, s.meta.SelfIdentityCandidates, activeName)
 			}
 			if selfTeam != "" && len(enemies) > 0 {
-				return selfTeam, enemies, true
+				allies := selectSpellTimerAllies(players, selfTeam)
+				return selfTeam, enemies, allies, true
 			}
 		}
 
@@ -1418,7 +1481,7 @@ func (s *spellTimerSession) waitForEnemyRoster() (string, []spellTimerLivePlayer
 		select {
 		case <-s.ctx.Done():
 			timer.Stop()
-			return "", nil, false
+			return "", nil, nil, false
 		case <-timer.C:
 		}
 	}
@@ -2099,6 +2162,10 @@ func (s *spellTimerSession) handleInputAction(act spellTimerInputAction) bool {
 		s.calibrated = false
 		s.hasLastKnownPanel = false
 		s.lastClientRect = MayhemWindowRect{}
+		s.equip.gen++
+		s.cancelEquipFetchLocked()
+		s.resetEquipRowVerifyLocked()
+		s.invalidateEquipmentBindingsLocked(true)
 		s.pendingRebindHWND = 0
 		s.pendingRebindPID = 0
 		s.pendingRebindStreak = 0
@@ -2155,6 +2222,9 @@ func (s *spellTimerSession) handleInputAction(act spellTimerInputAction) bool {
 		s.tabSeq++
 		s.pendingClicks = nil
 		s.clickQueue = nil
+		s.equip.gen++
+		s.cancelEquipFetchLocked()
+		s.resetEquipRowVerifyLocked()
 		target := spellTimerWindowInfo{
 			Found:      s.boundHWND != 0,
 			HWND:       s.boundHWND,
@@ -2228,6 +2298,9 @@ func (s *spellTimerSession) handleHelperDisconnected() bool {
 	s.tabDown = false
 	s.tabSeq++
 	s.pendingClicks = nil
+	s.equip.gen++
+	s.cancelEquipFetchLocked()
+	s.resetEquipRowVerifyLocked()
 	oldInp := s.input
 	s.input = nil
 	if s.helperRestarts >= spellTimerMaxHelperRestarts {
@@ -2314,6 +2387,7 @@ func (s *spellTimerSession) onTabDown() {
 	}
 	s.tabDown = true
 	s.tabSeq++
+	s.equip.focusLostHold = false
 	seq := s.tabSeq
 	s.pendingClicks = nil
 	calibrated := s.calibrated
@@ -2342,6 +2416,7 @@ func (s *spellTimerSession) onTabDown() {
 				s.mu.Lock()
 				s.calibrated = false
 				s.hasLastKnownPanel = false
+				s.invalidateEquipmentBindingsLocked(true)
 				calibrated = false
 				s.mu.Unlock()
 			} else if info.ClientRect != lastRC {
@@ -2374,18 +2449,23 @@ func (s *spellTimerSession) onTabDown() {
 		return
 	}
 
-	// 已校准后再次开 Tab：先清理已到最晚就绪时间的记录；没有任何记录且没有未认出行时什么都不做、不截图
+	// 已校准后再次开 Tab：先清理已到最晚就绪时间的记录；无计时记录、无未认出行且未开启装备价值时什么都不做、不截图
 	s.mu.Lock()
 	hasUnknown := countSpellTimerKnownRows(s.layout.rows) < len(s.enemies)
 	hasAny := s.pruneAndHasActiveTimersLocked()
+	equipOn := s.equip.enabled
 	s.mu.Unlock()
-	if !hasAny && !hasUnknown {
+	if !hasAny && !hasUnknown && !equipOn {
 		return
 	}
 
-	// 有记录时立刻按已校准（或本局记住的新）位置显示浮层；有记录或有未认出行时启动 30/80/160ms 三次缺口小图确认
+	// 有记录时立刻按已校准（或本局记住的新）位置显示浮层；装备价值开启时独立触发展示与限速单飞刷新；
+	// 有记录、有未认出行或开启装备价值时启动 30/80/160ms 三次缺口小图确认。
 	if hasAny {
 		s.renderAndShowOverlay()
+	}
+	if equipOn {
+		s.onEquipmentTabDown(seq)
 	}
 	go func(confirmSeq uint64) {
 		defer recoverPanic("spell_timer.notch_confirm")
@@ -2397,7 +2477,12 @@ func (s *spellTimerSession) onTabUp() {
 	s.mu.Lock()
 	s.tabDown = false
 	s.tabSeq++
+	s.equip.focusLostHold = false
+	s.equip.gen++
 	s.pendingClicks = nil
+	s.cancelEquipFetchLocked()
+	s.equip.rowVerifyInFlight = false
+	s.equip.rowVerifyToken++
 	s.stopPanelTrackingLocked()
 	s.mu.Unlock()
 
@@ -2807,6 +2892,7 @@ func (s *spellTimerSession) runInitialLocate(initialSeq uint64) {
 				}
 				sameTab := s.tabDown && s.tabSeq == seq
 				hasAny := s.pruneAndHasActiveTimersLocked()
+				equipOn := s.equip.enabled
 				s.mu.Unlock()
 
 				s.deps.RecordDiagnostic(map[string]any{
@@ -2827,6 +2913,13 @@ func (s *spellTimerSession) runInitialLocate(initialSeq uint64) {
 
 				if sameTab && hasAny {
 					s.renderAndShowOverlay()
+				}
+				if equipOn {
+					// 免费复用首次定位截图匹配己方 5 行（0 额外截图），仅开启装备价值时执行。
+					s.matchAllyRowsFromView(foundView, layout)
+					if sameTab {
+						s.onEquipmentTabDown(seq)
+					}
 				}
 				// 免费复用首次定位截图读取上路本带传送的任务图标亮暗状态（0 额外截图）
 				s.refreshTopNativeTPQuestFromView(foundView, layout)
@@ -2896,7 +2989,8 @@ func (s *spellTimerSession) runNotchConfirmation(seq uint64) {
 			}
 			hasUnknown := countSpellTimerKnownRows(s.layout.rows) < len(s.enemies)
 			hasAny := s.pruneAndHasActiveTimersLocked()
-			if !hasAny && !hasUnknown {
+			equipOn := s.equip.enabled
+			if !hasAny && !hasUnknown && !equipOn {
 				s.mu.Unlock()
 				s.hideOverlay()
 				return
@@ -2959,6 +3053,7 @@ func (s *spellTimerSession) runNotchConfirmation(seq uint64) {
 		sameSeq := s.tabSeq == seq
 		if sameSeq {
 			s.calibrated = false
+			s.invalidateEquipmentBindingsLocked(true)
 		}
 		s.mu.Unlock()
 		if sameSeq {
@@ -3015,6 +3110,9 @@ func (s *spellTimerSession) relocatePanelInHold(seq uint64, source string, lostA
 						s.lastKnownPanel = newPanel
 						s.lastKnownClientW = clientRC.W
 						s.lastKnownClientH = clientRC.H
+						if s.equip.enabled {
+							s.invalidateEquipmentBindingsLocked(false)
+						}
 					}
 					s.mu.Unlock()
 					if !stillValid {
@@ -3086,10 +3184,17 @@ func (s *spellTimerSession) relocatePanelInHold(seq uint64, source string, lostA
 			} else if filled, changed := fillSpellTimerUnknownRows(s.layout.rows, newLayout.rows); changed {
 				s.layout.rows = filled
 			}
+			if s.equip.enabled {
+				s.invalidateEquipmentBindingsLocked(true)
+			}
 		}
+		equipOn := stillValid && s.equip.enabled
 		s.mu.Unlock()
 		if !stillValid {
 			return spellTimerPanel{}, false
+		}
+		if equipOn {
+			s.matchAllyRowsFromView(view, newLayout)
 		}
 		s.deps.RecordDiagnostic(map[string]any{
 			"event":       "spell_timer_panel_track",
@@ -3132,14 +3237,14 @@ func (s *spellTimerSession) relocatePanelInHold(seq uint64, source string, lostA
 	return newPanel, true
 }
 
-// startDragFollow 在按住 Tab 且有记录时启动面板拖动小图跟踪（同一次按住 Tab 最多运行一个实例）。
+// startDragFollow 在按住 Tab 且有记录或开启装备价值时启动面板拖动小图跟踪（同一次按住 Tab 最多运行一个实例）。
 func (s *spellTimerSession) startDragFollow(seq uint64) {
 	s.mu.Lock()
 	if s.ctx.Err() != nil || !s.tabDown || s.tabSeq != seq || !s.calibrated {
 		s.mu.Unlock()
 		return
 	}
-	if !s.pruneAndHasActiveTimersLocked() {
+	if !s.pruneAndHasActiveTimersLocked() && !s.equip.enabled {
 		s.mu.Unlock()
 		return
 	}
@@ -3233,7 +3338,7 @@ func (s *spellTimerSession) runDragFollow(seq, tSeq uint64, stopCh <-chan struct
 				s.mu.Unlock()
 				return
 			}
-			if !s.pruneAndHasActiveTimersLocked() {
+			if !s.pruneAndHasActiveTimersLocked() && !s.equip.enabled {
 				s.mu.Unlock()
 				s.hideOverlay()
 				return
@@ -3353,7 +3458,9 @@ func (s *spellTimerSession) runDragFollow(seq, tSeq uint64, stopCh <-chan struct
 					s.mu.Unlock()
 
 					// 拖动中仅移动窗口位置，绝不重画位图内容。
-					if s.moveOverlayToPanel(newPanel) {
+					movedTimer := s.moveOverlayToPanel(newPanel)
+					movedEquip := s.moveEquipmentOverlaysToPanel(newPanel)
+					if movedTimer || movedEquip {
 						moveCount++
 					}
 					continue
@@ -3481,7 +3588,9 @@ func (s *spellTimerSession) runDragFollow(seq, tSeq uint64, stopCh <-chan struct
 				s.panelDragging = true
 			}
 			s.mu.Unlock()
-			if s.moveOverlayToPanel(relocatedPanel) {
+			movedTimer := s.moveOverlayToPanel(relocatedPanel)
+			movedEquip := s.moveEquipmentOverlaysToPanel(relocatedPanel)
+			if movedTimer || movedEquip {
 				moveCount++
 			}
 		}
@@ -3554,11 +3663,15 @@ func (s *spellTimerSession) alignOverlayAfterSettle(panel spellTimerPanel) {
 	layout.panel = panel
 	clientRC := s.lastClientRect
 	tracker := s.tracker
+	equipOn := s.equip.enabled
 	s.mu.Unlock()
 
 	views := tracker.SnapshotAt(now, nowMono)
 	if len(views) == 0 {
-		s.hideOverlay()
+		s.hideTimerOverlay()
+		if equipOn {
+			s.renderAndShowCurrentEquipmentOverlays()
+		}
 		return
 	}
 	viewByEnemy := make(map[int]spellTimerEnemyView, len(views))
@@ -3576,7 +3689,10 @@ func (s *spellTimerSession) alignOverlayAfterSettle(panel spellTimerPanel) {
 	}
 	placements := computeSpellTimerCardRects(panel, layout.left, clientRC.W, clientRC.H, cards)
 	if len(placements) == 0 {
-		s.hideOverlay()
+		s.hideTimerOverlay()
+		if equipOn {
+			s.renderAndShowCurrentEquipmentOverlays()
+		}
 		return
 	}
 	var wantBounds image.Rectangle
@@ -3609,12 +3725,18 @@ func (s *spellTimerSession) alignOverlayAfterSettle(panel spellTimerPanel) {
 			mover.Move(exactPos)
 		}
 		s.overlayMu.Unlock()
+		if equipOn {
+			s.renderAndShowCurrentEquipmentOverlays()
+		}
 		return
 	}
 	s.mu.Unlock()
 	s.overlayMu.Unlock()
 
 	s.renderAndShowOverlay()
+	if equipOn {
+		s.renderAndShowCurrentEquipmentOverlays()
+	}
 }
 
 // tryFillUnknownRowsAfterNotch 在缺口确认通过后，若存在未认出的敌人行，截一次竖条补认（只填 -1 行，不改动已认出的行）。
@@ -3753,13 +3875,18 @@ func (s *spellTimerSession) processClickQueued(ev spellInputEvent) {
 		tabDown := s.tabDown
 		seq := s.tabSeq
 		hasActive := false
-		if ev.Button == "left" && tabDown {
-			hasActive = s.pruneAndHasActiveTimersLocked()
-		}
 		panel := s.layout.panel
+		inPanel := ev.Button == "left" && tabDown && isPointInSpellTimerPanel(panel, clientX, clientY)
+		if inPanel {
+			hasActive = s.pruneAndHasActiveTimersLocked() || s.equip.enabled
+			if s.equip.enabled {
+				// 面板内左键点击/拖拽可能换位，分侧标记下次低频核验行顺序并废弃失配绑定。
+				s.invalidateEquipmentBindingsLocked(false)
+			}
+		}
 		s.mu.Unlock()
-		// 按住 Tab 且有记录时，左键点在面板非图标区域可能是开始拖动 Tab 面板，启动小图跟随。
-		if ev.Button == "left" && tabDown && hasActive && isPointInSpellTimerPanel(panel, clientX, clientY) {
+		// 按住 Tab 且有记录或开启装备价值时，左键点在面板非图标区域可能是开始拖动 Tab 面板，启动小图跟随。
+		if inPanel && hasActive {
 			s.startDragFollow(seq)
 		}
 		return
@@ -4091,15 +4218,62 @@ func (s *spellTimerSession) ensureEnemyUltimateSpec(enemyID int, champID int64) 
 	}
 	s.ultSpecs[champID] = spec
 	if icon != nil {
-		if s.spellIcons == nil {
-			s.spellIcons = make(map[string]*MayhemPixelView)
-		}
-		s.spellIcons[spellTimerUltimateIconKey(champID)] = icon
+		s.setSpellIconLocked(spellTimerUltimateIconKey(champID), icon)
 	}
 	s.mu.Unlock()
 	if tracker != nil {
 		tracker.SetEnemyChampionInfo(enemyID, champID, spec, true)
 	}
+}
+
+// setSpellIconLocked 在持 s.mu 时以写时复制发布单个技能/大招图标，绝不原地写已发布 map，
+// 保证渲染读路径无复制并发安全读取，同时保留其他并发加载结果并避免无变化时的重复分配。
+func (s *spellTimerSession) setSpellIconLocked(key string, icon *MayhemPixelView) {
+	if key == "" || icon == nil {
+		return
+	}
+	if cur, ok := s.spellIcons[key]; ok && cur == icon {
+		return
+	}
+	next := make(map[string]*MayhemPixelView, len(s.spellIcons)+1)
+	for k, v := range s.spellIcons {
+		next[k] = v
+	}
+	next[key] = icon
+	s.spellIcons = next
+}
+
+// mergeSpellIconsIfAbsentLocked 在持 s.mu 时以写时复制合入尚不存在的图标缓存项；
+// 若全部键已存在则零分配直接返回，确保旧快照不被原地修改且不丢失其他并发加载结果。
+func (s *spellTimerSession) mergeSpellIconsIfAbsentLocked(updates map[string]*MayhemPixelView) {
+	if len(updates) == 0 {
+		return
+	}
+	addCount := 0
+	for k, v := range updates {
+		if k == "" || v == nil {
+			continue
+		}
+		if _, exists := s.spellIcons[k]; !exists {
+			addCount++
+		}
+	}
+	if addCount == 0 {
+		return
+	}
+	next := make(map[string]*MayhemPixelView, len(s.spellIcons)+addCount)
+	for k, v := range s.spellIcons {
+		next[k] = v
+	}
+	for k, v := range updates {
+		if k == "" || v == nil {
+			continue
+		}
+		if _, exists := next[k]; !exists {
+			next[k] = v
+		}
+	}
+	s.spellIcons = next
 }
 
 func (s *spellTimerSession) processHitClick(ev spellInputEvent, layout spellTimerLayout, clientRC MayhemWindowRect, row, slot int) {
@@ -4503,7 +4677,8 @@ func (s *spellTimerSession) processHitTargetClick(ev spellInputEvent, layout spe
 		if hasActive {
 			s.renderAndShowOverlay()
 		} else {
-			s.hideOverlay()
+			// 右键取消最后一张计时卡时仅隐藏计时浮层，保留独立内嵌装备价值窗。
+			s.hideTimerOverlay()
 		}
 	}
 }
@@ -4640,7 +4815,7 @@ func (s *spellTimerSession) renderAndShowOverlay() {
 
 	views := tracker.SnapshotAt(now, nowMono)
 	if len(views) == 0 {
-		s.hideOverlay()
+		s.hideTimerOverlay()
 		return
 	}
 	viewByEnemy := make(map[int]spellTimerEnemyView, len(views))
@@ -4661,14 +4836,14 @@ func (s *spellTimerSession) renderAndShowOverlay() {
 		}
 	}
 	if len(cards) == 0 {
-		s.hideOverlay()
+		s.hideTimerOverlay()
 		return
 	}
 
 	t0 := s.now()
 	frame, reused := renderer.Render(layout.panel, layout.left, clientRC.W, clientRC.H, cards, icons, rasterizer)
 	if frame == nil {
-		s.hideOverlay()
+		s.hideTimerOverlay()
 		return
 	}
 
@@ -4730,19 +4905,27 @@ func (s *spellTimerSession) runPeriodicMaintenance() {
 		case <-s.ctx.Done():
 			return
 		case <-redrawTicker.C:
+			// 先执行只读前台核对（确认失焦时立即取消在途任务、递增代次、失效本次按住并隐藏装备浮层），再决定本拍是否刷新。
+			s.onMaintenanceForegroundCheck()
+
 			s.mu.Lock()
-			visible := s.overlayVisible && s.tabDown
+			tabDown := s.tabDown
+			tabSeq := s.tabSeq
+			calibrated := s.calibrated
+			visible := s.overlayVisible && tabDown
 			dragging := s.panelDragging
 			hasAny := s.pruneAndHasActiveTimersLocked()
+			equipOn := s.equip.enabled && !s.equip.closed && !s.equip.focusLostHold
 			s.mu.Unlock()
 			if visible && !hasAny {
-				// 全部技能到达最晚就绪时间：立即隐藏浮层并停止跟踪截图
-				s.hideOverlay()
+				// 全部技能到达最晚就绪时间：仅隐藏计时卡浮层，不关闭独立的内嵌装备价值窗口。
+				s.hideTimerOverlay()
 			} else if visible && hasAny && !dragging {
 				s.renderAndShowOverlay()
 			}
-			// 复用现有每秒维护 ticker 执行只读前台核对、窗口重绑与无信号自愈判定（绝不新增定时器）。
-			s.onMaintenanceForegroundCheck()
+			if tabDown && calibrated && equipOn && !dragging {
+				s.onEquipmentMaintenanceTick(tabSeq)
+			}
 		case <-clockTicker.C:
 			s.mu.Lock()
 			visible := s.overlayVisible && s.tabDown
@@ -4850,6 +5033,27 @@ func (s *spellTimerSession) onMaintenanceForegroundCheck() {
 		}
 	} else {
 		s.fgOtherSec++
+		needCancelEquip := s.hasEquipmentOverlayVisibleLocked() ||
+			(s.tabDown && !s.equip.focusLostHold) ||
+			s.equip.fetchInFlight ||
+			s.equip.rowVerifyInFlight
+		if needCancelEquip {
+			// 确认失焦：递增代次、取消在途任务并失效本次按住（含丢 Tab-up），回前台需新按 Tab 才恢复。
+			if s.tabDown {
+				s.equip.focusLostHold = true
+			}
+			s.equip.gen++
+			s.cancelEquipFetchLocked()
+			s.equip.rowVerifyInFlight = false
+			s.equip.rowVerifyToken++
+			s.mu.Unlock()
+			s.hideEquipmentOverlays()
+			s.mu.Lock()
+			if s.restartingInput || s.input == nil || s.boundHWND != boundHWND {
+				s.mu.Unlock()
+				return
+			}
+		}
 		if otherValid && otherWin.HWND != 0 && (otherWin.HWND != s.boundHWND || otherWin.PID != s.boundPID) {
 			if s.pendingRebindHWND == otherWin.HWND && s.pendingRebindPID == otherWin.PID {
 				s.pendingRebindStreak++

@@ -17,12 +17,15 @@ import (
 	"crypto/cipher"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
+	"net"
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
@@ -254,6 +257,18 @@ func (p *riotProvider) riotAppQuotaSnapshotLocked(host string, now time.Time) ri
 	if len(p.longWindow) > 0 {
 		reset = p.longWindow[0].Add(2 * time.Minute)
 	}
+	// 无响应头冷启动时，同时合并同额度来源在同 host 的冷启动滑动窗口用量（Leaf Lock，不违反锁顺序）。
+	if host != "" {
+		if cold_win := p.cold_host_window_existing(p.quota_source_key(), host); cold_win != nil {
+			cold_used, cold_reset := cold_win.long_snapshot(now, 2*time.Minute)
+			if cold_used > used {
+				used = cold_used
+				if !cold_reset.IsZero() {
+					reset = cold_reset
+				}
+			}
+		}
+	}
 	return riotQuotaSnapshot{
 		used:      used,
 		limit:     defaultLimit,
@@ -262,14 +277,107 @@ func (p *riotProvider) riotAppQuotaSnapshotLocked(host string, now time.Time) ri
 	}
 }
 
+// specialist_quota_reservation 绑定单次绝活哥临时预占的原归属（原 provider 与目标 host），
+// 保证释放精确归还到原归属，且取消或异常重入调用时至多释放一次、绝不重复扣减。
+type specialist_quota_reservation struct {
+	owner     *riotProvider
+	host      string
+	mu        sync.Mutex
+	remaining int
+}
+
+// release 释放最多 count 次预占额度并返回实际释放量；已归零时重复调用为无操作。
+func (r *specialist_quota_reservation) release(count int) int {
+	if r == nil || r.owner == nil || count <= 0 {
+		return 0
+	}
+	r.mu.Lock()
+	to_release := min(count, r.remaining)
+	r.remaining -= to_release
+	r.mu.Unlock()
+	if to_release > 0 {
+		r.owner.release_specialist_quota_for_host(r.host, to_release)
+	}
+	return to_release
+}
+
+// release_all 一次性释放该票据尚未归还的全部预占额度。
+func (r *specialist_quota_reservation) release_all() int {
+	if r == nil || r.owner == nil {
+		return 0
+	}
+	r.mu.Lock()
+	to_release := r.remaining
+	r.remaining = 0
+	r.mu.Unlock()
+	if to_release > 0 {
+		r.owner.release_specialist_quota_for_host(r.host, to_release)
+	}
+	return to_release
+}
+
+// add_specialist_reserved_for_host_locked 在持有 p.limitMu 下增加指定 host 的临时预占，
+// 并同步维护兼容汇总字段 specialistReserved 与 specialist_reserved_atomic。
+func (p *riotProvider) add_specialist_reserved_for_host_locked(host string, count int) {
+	if p == nil || count <= 0 {
+		return
+	}
+	if p.specialist_reserved_by_host == nil {
+		p.specialist_reserved_by_host = make(map[string]int)
+	}
+	p.specialist_reserved_by_host[host] += count
+	p.specialistReserved += count
+	p.specialist_reserved_atomic.Store(int64(p.specialistReserved))
+}
+
+// release_specialist_quota_for_host 精确归还指定 host 的临时预占额度，绝不跨主机扣减或扣成负数。
+func (p *riotProvider) release_specialist_quota_for_host(host string, count int) {
+	if p == nil || count <= 0 {
+		return
+	}
+	p.limitMu.Lock()
+	if p.specialist_reserved_by_host != nil {
+		// 已启用按主机分域预占账本时，若目标主机无余额直接解锁返回，绝不穿透到旧汇总扣减误伤其他主机。
+		if cur := p.specialist_reserved_by_host[host]; cur > 0 {
+			dec := min(cur, count)
+			if cur-dec == 0 {
+				delete(p.specialist_reserved_by_host, host)
+			} else {
+				p.specialist_reserved_by_host[host] = cur - dec
+			}
+			total := 0
+			for _, v := range p.specialist_reserved_by_host {
+				total += v
+			}
+			p.specialistReserved = total
+			p.specialist_reserved_atomic.Store(int64(total))
+		}
+		p.limitMu.Unlock()
+		return
+	}
+	p.specialistReserved = max(0, p.specialistReserved-count)
+	p.specialist_reserved_atomic.Store(int64(p.specialistReserved))
+	p.limitMu.Unlock()
+}
+
 // reserveSpecialistScanQuota 在并行发起对局详情前预占额度，确保不突破前台预留 10 次与后台 70 次停止边界。
 func (p *riotProvider) reserveSpecialistScanQuota(host string, now time.Time, want int, background bool) (int, riotQuotaSnapshot) {
-	granted, snap, _ := p.reserve_specialist_scan_quota_with_owner(host, now, want, background)
+	granted, snap, _ := p.reserve_specialist_scan_quota_ticket(host, now, want, background)
 	return granted, snap
 }
 
-// reserve_specialist_scan_quota_with_owner 按当前实际使用线路预占扫描额度，并返回预占落点的 provider 以便精确归还。
+// reserve_specialist_scan_quota_with_owner 保留兼容签名，内部复用按来源+host 原子隔离的预占逻辑。
 func (p *riotProvider) reserve_specialist_scan_quota_with_owner(host string, now time.Time, want int, background bool) (int, riotQuotaSnapshot, *riotProvider) {
+	granted, snap, ticket := p.reserve_specialist_scan_quota_ticket(host, now, want, background)
+	if ticket == nil {
+		return granted, snap, nil
+	}
+	return granted, snap, ticket.owner
+}
+
+// reserve_specialist_scan_quota_ticket 按当前实际额度来源与目标 host 原子预占扫描额度，
+// 并返回绑定原归属的票据以便精确释放且防止重复释放。
+func (p *riotProvider) reserve_specialist_scan_quota_ticket(host string, now time.Time, want int, background bool) (int, riotQuotaSnapshot, *specialist_quota_reservation) {
 	if p == nil || want <= 0 {
 		return 0, riotQuotaSnapshot{limit: 100, remaining: 100}, nil
 	}
@@ -278,21 +386,23 @@ func (p *riotProvider) reserve_specialist_scan_quota_with_owner(host string, now
 	if owner == nil {
 		owner = p
 	}
-	root := p.root_riot_provider()
-	shared := root.is_relay_sharing_quota()
-	peer_reserved := 0
-	if shared {
-		peer_reserved = root.total_family_specialist_reserved_excluding(owner)
-	}
 	can_overflow_other := p.has_healthy_alternate_quota_route(view.route, host, now, background)
 
+	gate, source_key := owner.host_admission_gate(host)
+	if gate != nil {
+		gate.mu.Lock()
+		defer gate.mu.Unlock()
+		owner.pull_shared_host_rate_under_gate(source_key, host, now)
+	}
+	peer_reserved := owner.total_source_specialist_reserved_for_host(host, owner)
+
 	owner.limitMu.Lock()
-	defer owner.limitMu.Unlock()
 	snap := owner.riotAppQuotaSnapshotLocked(host, now)
 	if owner.is_relay_instance && (riotRelays.unavailable() || riotRelays.requestErrorFor(host, "", owner.region()) != nil) {
 		snap.remaining = 0
 	}
-	total_reserved := owner.specialistReserved + peer_reserved
+	own_reserved := owner.specialist_reserved_by_host[host]
+	total_reserved := own_reserved + peer_reserved
 	effective_used := snap.used + total_reserved
 	effective_remaining := max(0, snap.remaining-total_reserved)
 	var granted int
@@ -313,20 +423,36 @@ func (p *riotProvider) reserve_specialist_scan_quota_with_owner(host string, now
 		granted = want
 	}
 	if granted > 0 {
-		owner.specialistReserved += granted
-		owner.specialist_reserved_atomic.Store(int64(owner.specialistReserved))
+		owner.add_specialist_reserved_for_host_locked(host, granted)
 	}
-	return granted, snap, owner
+	owner.limitMu.Unlock()
+	if granted <= 0 {
+		return 0, snap, nil
+	}
+	return granted, snap, &specialist_quota_reservation{
+		owner:     owner,
+		host:      host,
+		remaining: granted,
+	}
 }
 
 // reserveSpecialistTimelineQuota 为时间线请求预占 1 次额度（前台允许使用预留的 10 次，后台遵守 70 次上限）。
 func (p *riotProvider) reserveSpecialistTimelineQuota(host string, now time.Time, background bool) (bool, riotQuotaSnapshot) {
-	ok, snap, _ := p.reserve_specialist_timeline_quota_with_owner(host, now, background)
+	ok, snap, _ := p.reserve_specialist_timeline_quota_ticket(host, now, background)
 	return ok, snap
 }
 
-// reserve_specialist_timeline_quota_with_owner 按当前实际使用线路为时间线预占 1 次额度并返回归属 provider。
+// reserve_specialist_timeline_quota_with_owner 保留兼容签名，内部复用按来源+host 原子隔离的预占逻辑。
 func (p *riotProvider) reserve_specialist_timeline_quota_with_owner(host string, now time.Time, background bool) (bool, riotQuotaSnapshot, *riotProvider) {
+	ok, snap, ticket := p.reserve_specialist_timeline_quota_ticket(host, now, background)
+	if !ok || ticket == nil {
+		return false, snap, nil
+	}
+	return true, snap, ticket.owner
+}
+
+// reserve_specialist_timeline_quota_ticket 按当前实际额度来源与目标 host 为时间线原子预占 1 次额度并返回释放票据。
+func (p *riotProvider) reserve_specialist_timeline_quota_ticket(host string, now time.Time, background bool) (bool, riotQuotaSnapshot, *specialist_quota_reservation) {
 	if p == nil {
 		return false, riotQuotaSnapshot{}, nil
 	}
@@ -335,29 +461,58 @@ func (p *riotProvider) reserve_specialist_timeline_quota_with_owner(host string,
 	if owner == nil {
 		owner = p
 	}
-	root := p.root_riot_provider()
-	peer_reserved := 0
-	if root.is_relay_sharing_quota() {
-		peer_reserved = root.total_family_specialist_reserved_excluding(owner)
+	gate, source_key := owner.host_admission_gate(host)
+	if gate != nil {
+		gate.mu.Lock()
+		defer gate.mu.Unlock()
+		owner.pull_shared_host_rate_under_gate(source_key, host, now)
 	}
+	peer_reserved := owner.total_source_specialist_reserved_for_host(host, owner)
+
 	owner.limitMu.Lock()
-	defer owner.limitMu.Unlock()
 	snap := owner.riotAppQuotaSnapshotLocked(host, now)
-	if background && snap.used+owner.specialistReserved+peer_reserved >= specialistBgPrefetchStopAt {
+	own_reserved := owner.specialist_reserved_by_host[host]
+	if background && snap.used+own_reserved+peer_reserved >= specialistBgPrefetchStopAt {
+		owner.limitMu.Unlock()
 		return false, snap, nil
 	}
-	owner.specialistReserved++
-	owner.specialist_reserved_atomic.Store(int64(owner.specialistReserved))
-	return true, snap, owner
+	owner.add_specialist_reserved_for_host_locked(host, 1)
+	owner.limitMu.Unlock()
+	return true, snap, &specialist_quota_reservation{
+		owner:     owner,
+		host:      host,
+		remaining: 1,
+	}
 }
 
-// releaseSpecialistQuota 释放已完成的绝活哥并行预占额度（必须由预占时返回的同一 provider 调用）。
+// releaseSpecialistQuota 兼容旧调用方释放指定次数的临时预占（新调用方请优先使用票据 release 精确归还到原 host）。
 func (p *riotProvider) releaseSpecialistQuota(count int) {
 	if p == nil || count <= 0 {
 		return
 	}
 	p.limitMu.Lock()
-	p.specialistReserved = max(0, p.specialistReserved-count)
+	rem := count
+	for h, cur := range p.specialist_reserved_by_host {
+		if rem <= 0 {
+			break
+		}
+		dec := min(cur, rem)
+		if cur-dec == 0 {
+			delete(p.specialist_reserved_by_host, h)
+		} else {
+			p.specialist_reserved_by_host[h] = cur - dec
+		}
+		rem -= dec
+	}
+	total := 0
+	for _, v := range p.specialist_reserved_by_host {
+		total += v
+	}
+	if len(p.specialist_reserved_by_host) == 0 {
+		p.specialistReserved = max(0, p.specialistReserved-count)
+	} else {
+		p.specialistReserved = total
+	}
 	p.specialist_reserved_atomic.Store(int64(p.specialistReserved))
 	p.limitMu.Unlock()
 }
@@ -388,6 +543,36 @@ type riot_shared_host_rate struct {
 	windows      map[time.Duration]riotRateWindow
 	cooldown     time.Time
 	from_headers bool
+	last_writer  *riotProvider
+}
+
+// riot_host_gate 为每个「额度来源 + host」提供独立的原子准入锁，
+// 确保同源同主机的检查与预扣原子执行且绝不阻塞不同主机或独立额度来源。
+type riot_host_gate struct {
+	mu sync.Mutex
+}
+
+// riot_cold_host_window 为无响应头冷启动场景维护按「额度来源 + host」共享的滑动窗口，
+// 内部 mu 为叶子锁（不嵌套任何其他锁），支持安全快照读取与原子准入/精确回退。
+type riot_cold_host_window struct {
+	mu        sync.Mutex
+	short_ts  []time.Time
+	short_ids []uint64
+	long_ts   []time.Time
+	long_ids  []uint64
+}
+
+func (w *riot_cold_host_window) long_snapshot(now time.Time, long_period time.Duration) (int, time.Time) {
+	if w == nil {
+		return 0, time.Time{}
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.long_ts, w.long_ids = prune_timestamps_with_ids(w.long_ts, w.long_ids, now.Add(-long_period))
+	if len(w.long_ts) == 0 {
+		return 0, time.Time{}
+	}
+	return len(w.long_ts), w.long_ts[0].Add(long_period)
 }
 
 type riotProvider struct {
@@ -407,23 +592,29 @@ type riotProvider struct {
 	limitSleep        func(context.Context, time.Duration) error
 	champions         *championProvider
 
-	pageReserved               int
-	specialistReserved         int
-	specialist_reserved_atomic atomic.Int64
-	shared_quota_mu            sync.Mutex
-	shared_relay_key_mode      int
-	detected_shared_relay_key  atomic.Bool
-	disproved_shared_relay_key atomic.Bool
-	route_rate_obs             map[string]riot_route_rate_observation
-	last_route_by_host         map[string]string
-	shared_host_rates          map[string]riot_shared_host_rate
-	limitMu                    sync.Mutex
-	limitQueue                 []*riotLimitWaiter
-	shortWindow                []time.Time
-	longWindow                 []time.Time
-	rateHosts                  map[string]*riotHostRate
-	rateFlights                map[riotRateScope]int
-	quotaOverflowWindows       map[string]time.Time // diagnostic dedup, never a sticky route
+	pageReserved                int
+	specialistReserved          int
+	specialist_reserved_atomic  atomic.Int64
+	specialist_reserved_by_host map[string]int
+	host_gates_mu               sync.Mutex
+	host_gates                  map[string]*riot_host_gate
+	cold_host_windows           map[string]*riot_cold_host_window
+	shared_quota_mu             sync.Mutex
+	shared_relay_key_mode       int
+	detected_shared_relay_key   atomic.Bool
+	disproved_shared_relay_key  atomic.Bool
+	route_rate_obs              map[string]riot_route_rate_observation
+	last_route_by_host          map[string]string
+	shared_host_rates           map[string]riot_shared_host_rate
+	limitMu                     sync.Mutex
+	limitQueue                  []*riotLimitWaiter
+	shortWindow                 []time.Time
+	short_window_ids            []uint64
+	longWindow                  []time.Time
+	long_window_ids             []uint64
+	rateHosts                   map[string]*riotHostRate
+	rateFlights                 map[riotRateScope]int
+	quotaOverflowWindows        map[string]time.Time // diagnostic dedup, never a sticky route
 
 	cacheMu          sync.Mutex
 	matchCache       map[string]*riotMatch
@@ -575,25 +766,36 @@ func (p *riotProvider) riot_rate_sleep() func(context.Context, time.Duration) er
 
 func riotKeyConfigured() bool { return riotKeySource() != "none" }
 
+var riot_legacy_slot_seq atomic.Uint64
+
 // wait uses Riot response quotas when available, retaining conservative defaults
 // until the server advertises the key's actual regional and method limits.
-func (p *riotProvider) wait(ctx context.Context) (resultErr error) {
+func (p *riotProvider) wait(ctx context.Context) error {
+	_, err := p.wait_with_reservation(ctx)
+	return err
+}
+
+// wait_with_reservation 在完成限流准入与预扣的同时返回精确预扣票据，
+// 使发送前确证失败（解析/拨号/TLS 握手失败等）时可按原始归属与窗口代次精准回退。
+func (p *riotProvider) wait_with_reservation(ctx context.Context) (reservation *riot_wait_reservation, resultErr error) {
 	defer func() { resultErr = riotInternalWaitError(resultErr) }()
 	defer startRiotTimingProbe(ctx, "limiter_admission")()
+	scope, _ := ctx.Value(riotRateScopeKey{}).(riotRateScope)
 	if isRiotBackground(ctx) {
 		if err := p.waitForRiotForeground(ctx); err != nil {
-			return err
+			return nil, err
 		}
-		return p.admitRiotBackground(ctx)
+		// 后台准入同样走来源+host 门锁与冷启动窗口并返回完整预扣票据，确保发送前失败可精准回退。
+		return p.admit_riot_background_with_reservation(ctx)
 	}
 	// Inspect before the FIFO as well as at its head: foreground overflow
 	// must not join a long local-quota wait owned by another request.
 	if p.is_relay_instance {
 		if p.try_relay_to_direct_quota_overflow(ctx) {
-			return err_riot_relay_to_direct_overflow
+			return nil, err_riot_relay_to_direct_overflow
 		}
 	} else if p.tryRiotQuotaOverflow(ctx) {
-		return errRiotQuotaOverflow
+		return nil, errRiotQuotaOverflow
 	}
 	if limit, ok := ctx.Value(riotSingleWaitKey{}).(time.Duration); ok {
 		ctx = withRiotQueueLimit(ctx, limit)
@@ -603,14 +805,14 @@ func (p *riotProvider) wait(ctx context.Context) (resultErr error) {
 	queueDone()
 	if err != nil {
 		if p.is_relay_instance {
-			if scope, ok := ctx.Value(riotRateScopeKey{}).(riotRateScope); ok {
+			if scope.host != "" {
 				p.maybe_trigger_background_direct_probe(scope.host)
 			}
 			if p.try_relay_to_direct_quota_overflow(ctx) {
-				return err_riot_relay_to_direct_overflow
+				return nil, err_riot_relay_to_direct_overflow
 			}
 		}
-		return err
+		return nil, err
 	}
 	defer release()
 	const (
@@ -621,64 +823,152 @@ func (p *riotProvider) wait(ctx context.Context) (resultErr error) {
 	)
 	for {
 		if err := ctx.Err(); err != nil {
-			return err
+			return nil, err
 		}
 		if p.is_relay_instance {
 			if p.try_relay_to_direct_quota_overflow(ctx) {
-				return err_riot_relay_to_direct_overflow
+				return nil, err_riot_relay_to_direct_overflow
 			}
 		} else if p.tryRiotQuotaOverflow(ctx) {
-			return errRiotQuotaOverflow
+			return nil, errRiotQuotaOverflow
+		}
+		gate, source_key := p.host_admission_gate(scope.host)
+		if gate != nil {
+			// 按「额度来源 + host」原子化检查与预扣，锁内仅做纯内存操作，绝不等待网络或定时器。
+			gate.mu.Lock()
+		}
+		if err := ctx.Err(); err != nil {
+			if gate != nil {
+				gate.mu.Unlock()
+			}
+			return nil, err
+		}
+		now := p.riotRateNow()
+		if gate != nil {
+			p.pull_shared_host_rate_under_gate(source_key, scope.host, now)
 		}
 		p.limitMu.Lock()
 		if err := ctx.Err(); err != nil {
 			p.limitMu.Unlock()
-			return err
+			if gate != nil {
+				gate.mu.Unlock()
+			}
+			return nil, err
 		}
-		now := p.riotRateNow()
-		sleep, scoped := p.scopedRiotDelay(ctx, now, true, false)
+		sleep, scoped, app_refs, method_refs := p.scoped_riot_delay_with_refs(ctx, now, true, false)
 		if scoped && sleep == 0 {
 			p.limitMu.Unlock()
-			if p.is_relay_instance {
-				if scope, ok := ctx.Value(riotRateScopeKey{}).(riotRateScope); ok {
-					p.maybe_trigger_background_direct_probe(scope.host)
-				}
+			res := &riot_wait_reservation{
+				owner:       p,
+				root:        p.root_riot_provider(),
+				source_key:  source_key,
+				host:        scope.host,
+				method:      scope.method,
+				shared:      p.is_relay_sharing_quota(),
+				app_refs:    app_refs,
+				method_refs: method_refs,
 			}
-			p.sync_shared_quota_peer_if_needed(ctx, now)
-			return nil
-		}
-		if !scoped {
-			p.shortWindow = pruneTimestamps(p.shortWindow, now.Add(-shortPeriod))
-			p.longWindow = pruneTimestamps(p.longWindow, now.Add(-longPeriod))
-			if len(p.shortWindow) < shortLimit && len(p.longWindow) < longLimit {
-				p.shortWindow = append(p.shortWindow, now)
-				p.longWindow = append(p.longWindow, now)
-				p.limitMu.Unlock()
-				if p.is_relay_instance {
-					if scope, ok := ctx.Value(riotRateScopeKey{}).(riotRateScope); ok {
-						p.maybe_trigger_background_direct_probe(scope.host)
+			if gate != nil {
+				merged_gens := p.sync_source_host_quota_under_gate(source_key, scope.host, now)
+				if len(merged_gens) > 0 {
+					for idx := range res.app_refs {
+						if gen, exists := merged_gens[res.app_refs[idx].period]; exists && gen != 0 {
+							res.app_refs[idx].generation = gen
+						}
 					}
 				}
-				p.sync_shared_quota_peer_if_needed(ctx, now)
-				return nil
+				gate.mu.Unlock()
+			}
+			if p.is_relay_instance && scope.host != "" {
+				p.maybe_trigger_background_direct_probe(scope.host)
+			}
+			return res, nil
+		}
+		if !scoped {
+			p.shortWindow, p.short_window_ids = prune_timestamps_with_ids(p.shortWindow, p.short_window_ids, now.Add(-shortPeriod))
+			p.longWindow, p.long_window_ids = prune_timestamps_with_ids(p.longWindow, p.long_window_ids, now.Add(-longPeriod))
+			var cold_win *riot_cold_host_window
+			var cold_short_len, cold_long_len int
+			var cold_short_oldest, cold_long_oldest time.Time
+			if gate != nil && scope.host != "" {
+				cold_win = p.cold_host_window_ensure(source_key, scope.host)
+				cold_win.mu.Lock()
+				cold_win.short_ts, cold_win.short_ids = prune_timestamps_with_ids(cold_win.short_ts, cold_win.short_ids, now.Add(-shortPeriod))
+				cold_win.long_ts, cold_win.long_ids = prune_timestamps_with_ids(cold_win.long_ts, cold_win.long_ids, now.Add(-longPeriod))
+				cold_short_len = len(cold_win.short_ts)
+				cold_long_len = len(cold_win.long_ts)
+				if cold_short_len > 0 {
+					cold_short_oldest = cold_win.short_ts[0]
+				}
+				if cold_long_len > 0 {
+					cold_long_oldest = cold_win.long_ts[0]
+				}
+				cold_win.mu.Unlock()
+			}
+			if len(p.shortWindow) < shortLimit && cold_short_len < shortLimit && len(p.longWindow) < longLimit && cold_long_len < longLimit {
+				slot_id := riot_legacy_slot_seq.Add(1)
+				p.shortWindow = append(p.shortWindow, now)
+				p.short_window_ids = append(p.short_window_ids, slot_id)
+				p.longWindow = append(p.longWindow, now)
+				p.long_window_ids = append(p.long_window_ids, slot_id)
+				if cold_win != nil {
+					cold_win.mu.Lock()
+					cold_win.short_ts = append(cold_win.short_ts, now)
+					cold_win.short_ids = append(cold_win.short_ids, slot_id)
+					cold_win.long_ts = append(cold_win.long_ts, now)
+					cold_win.long_ids = append(cold_win.long_ids, slot_id)
+					cold_win.mu.Unlock()
+				}
+				p.limitMu.Unlock()
+				if gate != nil {
+					gate.mu.Unlock()
+				}
+				if p.is_relay_instance && scope.host != "" {
+					p.maybe_trigger_background_direct_probe(scope.host)
+				}
+				res := &riot_wait_reservation{
+					owner:          p,
+					root:           p.root_riot_provider(),
+					source_key:     source_key,
+					host:           scope.host,
+					method:         scope.method,
+					shared:         p.is_relay_sharing_quota(),
+					legacy:         true,
+					legacy_slot_id: slot_id,
+					legacy_ts:      now,
+				}
+				return res, nil
 			}
 
 			if len(p.shortWindow) >= shortLimit {
 				sleep = p.shortWindow[0].Add(shortPeriod).Sub(now)
+			}
+			if cold_short_len >= shortLimit && !cold_short_oldest.IsZero() {
+				if wait := cold_short_oldest.Add(shortPeriod).Sub(now); wait > sleep {
+					sleep = wait
+				}
 			}
 			if len(p.longWindow) >= longLimit {
 				if wait := p.longWindow[0].Add(longPeriod).Sub(now); wait > sleep {
 					sleep = wait
 				}
 			}
+			if cold_long_len >= longLimit && !cold_long_oldest.IsZero() {
+				if wait := cold_long_oldest.Add(longPeriod).Sub(now); wait > sleep {
+					sleep = wait
+				}
+			}
 		}
 		p.limitMu.Unlock()
+		if gate != nil {
+			gate.mu.Unlock()
+		}
 		if p.is_relay_instance {
-			if scope, ok := ctx.Value(riotRateScopeKey{}).(riotRateScope); ok {
+			if scope.host != "" {
 				p.maybe_trigger_background_direct_probe(scope.host)
 			}
 			if p.try_relay_to_direct_quota_overflow(ctx) {
-				return err_riot_relay_to_direct_overflow
+				return nil, err_riot_relay_to_direct_overflow
 			}
 		}
 		if sleep < 50*time.Millisecond {
@@ -689,14 +979,14 @@ func (p *riotProvider) wait(ctx context.Context) (resultErr error) {
 		// and then caching that timeout as though the account lookup had failed.
 		if deadline, ok := riotQueueDeadline(ctx); ok && sleep >= time.Until(deadline) {
 			if err := ctx.Err(); err != nil {
-				return err
+				return nil, err
 			}
 			seconds := int(math.Ceil(sleep.Seconds()))
 			riotOverviewCostTrackerFromContext(ctx).recordRateLimit()
 			if p.champions != nil && p.champions.diag != nil {
 				p.champions.diag(p.riotQuotaDiagnostic(ctx, seconds))
 			}
-			return fmt.Errorf("%w: %w", errThrottled, &riotStatusError{status: http.StatusTooManyRequests, retryAfter: seconds, message: fmt.Sprintf("%s查询额度正在恢复，请约 %d 秒后重试；已加载的战绩仍可查看", riotRegionLabel(p.region()), seconds)})
+			return nil, fmt.Errorf("%w: %w", errThrottled, &riotStatusError{status: http.StatusTooManyRequests, retryAfter: seconds, message: fmt.Sprintf("%s查询额度正在恢复，请约 %d 秒后重试；已加载的战绩仍可查看", riotRegionLabel(p.region()), seconds)})
 		}
 		queuedAt := time.Now()
 		sleepFn := p.riot_rate_sleep()
@@ -709,7 +999,7 @@ func (p *riotProvider) wait(ctx context.Context) (resultErr error) {
 			tracker.mu.Unlock()
 		}
 		if err != nil {
-			return err
+			return nil, err
 		}
 	}
 }
@@ -757,6 +1047,130 @@ func pruneTimestamps(window []time.Time, cutoff time.Time) []time.Time {
 		index++
 	}
 	return append(window[:0], window[index:]...)
+}
+
+// align_legacy_window_ids 确保旧式滑动窗口的时间戳切片与槽位 ID 切片等长（兼容外部直接写入 shortWindow/longWindow 的历史测试）。
+func align_legacy_window_ids(window []time.Time, ids []uint64) []uint64 {
+	if len(ids) == len(window) {
+		return ids
+	}
+	if len(ids) > len(window) {
+		return ids[len(ids)-len(window):]
+	}
+	padded := make([]uint64, len(window))
+	copy(padded[len(window)-len(ids):], ids)
+	return padded
+}
+
+func prune_timestamps_with_ids(window []time.Time, ids []uint64, cutoff time.Time) ([]time.Time, []uint64) {
+	ids = align_legacy_window_ids(window, ids)
+	index := 0
+	for index < len(window) && window[index].Before(cutoff) {
+		index++
+	}
+	return append(window[:0], window[index:]...), append(ids[:0], ids[index:]...)
+}
+
+// remove_legacy_window_slot 仅删除本次预扣对应的唯一槽位，绝不盲目截断队尾误删其他请求的时间戳。
+func remove_legacy_window_slot(window []time.Time, ids []uint64, target_id uint64, target_ts time.Time) ([]time.Time, []uint64) {
+	if len(window) == 0 {
+		return window, nil
+	}
+	ids = align_legacy_window_ids(window, ids)
+	if target_id != 0 {
+		for idx, id := range ids {
+			if id == target_id {
+				window = append(window[:idx], window[idx+1:]...)
+				ids = append(ids[:idx], ids[idx+1:]...)
+				return window, ids
+			}
+		}
+		return window, ids
+	}
+	if !target_ts.IsZero() {
+		for idx, ts := range window {
+			if ids[idx] == 0 && ts.Equal(target_ts) {
+				window = append(window[:idx], window[idx+1:]...)
+				ids = append(ids[:idx], ids[idx+1:]...)
+				return window, ids
+			}
+		}
+	}
+	return window, ids
+}
+
+// riot_send_trace 记录单次 HTTP 发送生命周期，区分「确证发送前失败」与「已建连/已写出/状态不明」。
+type riot_send_trace struct {
+	got_conn       atomic.Bool
+	wrote_any      atomic.Bool
+	got_first_byte atomic.Bool
+	dns_failed     atomic.Bool
+	connect_failed atomic.Bool
+	tls_failed     atomic.Bool
+}
+
+// is_proven_pre_send_error 仅在能正面证明请求尚未向远端写出任何字节（解析、拨号、代理连接或 TLS 握手前失败），
+// 且非取消、非超时、未建连、未写出、未收到首字节时返回 true；其余送达状态不明的场景一律保守计账。
+func is_proven_pre_send_error(parent_ctx, attempt_ctx context.Context, err error, trace *riot_send_trace) bool {
+	if err == nil {
+		return false
+	}
+	if (parent_ctx != nil && parent_ctx.Err() != nil) || (attempt_ctx != nil && attempt_ctx.Err() != nil) {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if trace != nil && (trace.got_conn.Load() || trace.wrote_any.Load() || trace.got_first_byte.Load()) {
+		return false
+	}
+	var net_err net.Error
+	if errors.As(err, &net_err) && net_err.Timeout() {
+		return false
+	}
+	if trace != nil && (trace.dns_failed.Load() || trace.connect_failed.Load() || trace.tls_failed.Load()) {
+		return true
+	}
+	var dns_err *net.DNSError
+	if errors.As(err, &dns_err) {
+		return true
+	}
+	var proxy_err *proxyConnectionError
+	if errors.As(err, &proxy_err) {
+		return true
+	}
+	var op_err *net.OpError
+	if errors.As(err, &op_err) {
+		switch op_err.Op {
+		case "dial", "proxyconnect", "socks connect":
+			return true
+		}
+	}
+	var cert_verify_err *tls.CertificateVerificationError
+	if errors.As(err, &cert_verify_err) {
+		return true
+	}
+	var record_hdr_err tls.RecordHeaderError
+	if errors.As(err, &record_hdr_err) {
+		return true
+	}
+	var unknown_auth x509.UnknownAuthorityError
+	if errors.As(err, &unknown_auth) {
+		return true
+	}
+	var host_err x509.HostnameError
+	if errors.As(err, &host_err) {
+		return true
+	}
+	var cert_invalid x509.CertificateInvalidError
+	if errors.As(err, &cert_invalid) {
+		return true
+	}
+	var sys_roots x509.SystemRootsError
+	if errors.As(err, &sys_roots) {
+		return true
+	}
+	return false
 }
 
 func (p *riotProvider) get(ctx context.Context, host, requestPath string, query url.Values, out any) error {
@@ -846,7 +1260,8 @@ func (p *riotProvider) getLimitedRoute(ctx context.Context, host, requestPath st
 		client := riotHTTPClientWithoutRedirects(p.champions.httpClient())
 		// Reserve quota only after building the request, immediately before I/O.
 		queuedAt := time.Now()
-		if err := p.wait(ctx); err != nil {
+		wait_res, err := p.wait_with_reservation(ctx)
+		if err != nil {
 			accountBoundary, _ := ctx.Value(riotAccountRouteBoundaryKey{}).(bool)
 			if errors.Is(err, errRiotQuotaOverflow) && !accountBoundary {
 				return p.relayFallback(ctx, host, requestPath, query, out, responseMax)
@@ -861,6 +1276,8 @@ func (p *riotProvider) getLimitedRoute(ctx context.Context, host, requestPath st
 		// while this request was waiting for admission. Recheck before I/O.
 		if source == "relay" {
 			if err := riotRelays.requestErrorFor(host, requestPath, p.region()); err != nil {
+				// 尚未进入网络发送，安全回退本次预扣。
+				wait_res.rollback()
 				p.maybe_trigger_background_direct_probe(host)
 				account_boundary, _ := ctx.Value(riotAccountRouteBoundaryKey{}).(bool)
 				if !account_boundary && p.can_overflow_relay_to_direct(ctx, host, p.riotRateNow()) {
@@ -886,18 +1303,49 @@ func (p *riotProvider) getLimitedRoute(ctx context.Context, host, requestPath st
 		p.beginRiotRateRequest(scope)
 		requestedAt := time.Now()
 		var responseTTFB atomic.Int64
+		var send_trace riot_send_trace
 		attemptContext, cancelAttempt := context.WithTimeout(withNetworkTrace(ctx), riotAttemptBudget(requestPath))
 		request = request.WithContext(attemptContext)
 		{
-			request = request.WithContext(httptrace.WithClientTrace(request.Context(), &httptrace.ClientTrace{GotFirstResponseByte: func() {
-				elapsed := time.Since(requestedAt)
-				responseTTFB.Store(int64(elapsed))
-				if source == "relay" {
-					riotRelays.recordTTFB(elapsed)
-				} else {
-					riotRelays.recordTTFB(elapsed, "direct")
-				}
-			}}))
+			request = request.WithContext(httptrace.WithClientTrace(request.Context(), &httptrace.ClientTrace{
+				DNSDone: func(info httptrace.DNSDoneInfo) {
+					if info.Err != nil {
+						send_trace.dns_failed.Store(true)
+					}
+				},
+				ConnectDone: func(_, _ string, err error) {
+					if err != nil {
+						send_trace.connect_failed.Store(true)
+					}
+				},
+				TLSHandshakeDone: func(_ tls.ConnectionState, err error) {
+					if err != nil {
+						send_trace.tls_failed.Store(true)
+					}
+				},
+				GotConn: func(_ httptrace.GotConnInfo) {
+					send_trace.got_conn.Store(true)
+				},
+				WroteHeaderField: func(_ string, _ []string) {
+					send_trace.wrote_any.Store(true)
+				},
+				WroteHeaders: func() {
+					send_trace.wrote_any.Store(true)
+				},
+				WroteRequest: func(_ httptrace.WroteRequestInfo) {
+					send_trace.wrote_any.Store(true)
+				},
+				GotFirstResponseByte: func() {
+					send_trace.got_first_byte.Store(true)
+					elapsed := time.Since(requestedAt)
+					responseTTFB.Store(int64(elapsed))
+					if source == "relay" {
+						riotRelays.recordTTFB(elapsed)
+					} else {
+						riotRelays.recordTTFB(elapsed, "direct")
+					}
+				},
+			}))
 		}
 		response, err := client.Do(request)
 		entry := "direct"
@@ -908,12 +1356,15 @@ func (p *riotProvider) getLimitedRoute(ctx context.Context, host, requestPath st
 			riotRequestEvent(p.champions.diag, attemptContext, map[bool]string{true: "relay", false: "direct"}[source == "relay"], riotRelayRequestCategory(requestPath), entry, 0, time.Duration(responseTTFB.Load()), time.Since(requestedAt), queuedDuration, 0, attempt+1)
 		}
 		if err != nil {
+			pre_send_failed := source != "relay" && is_proven_pre_send_error(ctx, attemptContext, err, &send_trace)
 			cancelAttempt()
 			p.observeRiotRate(scope, nil, 0)
-			if source != "relay" && responseTTFB.Load() == 0 {
-				p.rollback_unreached_wait_slot(scope)
-				if counter := specialistQuotaCounterFromContext(ctx); counter != nil {
-					counter.requests.Add(-1)
+			if pre_send_failed {
+				if wait_res.rollback() {
+					p.unnote_route_attempt_sent(scope.host, p.riotRateNow())
+					if counter := specialistQuotaCounterFromContext(ctx); counter != nil {
+						counter.requests.Add(-1)
+					}
 				}
 			}
 			if source == "relay" {

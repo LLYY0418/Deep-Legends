@@ -123,11 +123,99 @@ test("R334-T03 恢复设置备份不得自动打开敌方技能计时、不得�
     // 即使外部备份 JSON 夹带 spellTimer.enabled=true，恢复也不得调用 /api/spell-timer/enabled 或 confirm
     await h.w.deepLegendsSettingsBackup.applyBackup({
       renderer: { theme: "dark" },
-      spellTimer: { enabled: true },
+      spellTimer: { enabled: true, equipment: true },
     });
     const timerPosts = h.calls.filter((c) => c.url.startsWith("/api/spell-timer/") && c.method === "POST");
     assert.equal(timerPosts.length, 0, "恢复备份不得触发任何 /api/spell-timer POST 请求");
   } finally {
     h.w.close();
+  }
+});
+
+test("R352-P5 双入口 HTML 包含 Tab 装备价值开关；依赖技能计时、独立提交、不触发确认且存储失败回滚", async () => {
+  for (const rel of ["index.html", path.join("default", "index.html")]) {
+    const html = fs.readFileSync(path.join(__dirname, rel), "utf8");
+    const panelMatch = html.match(/<section id="settings-gameplay-panel"[\s\S]*?<\/section>\s*<section id="settings-mayhem-panel"/);
+    assert.ok(panelMatch, `${rel}: 缺少 settings-gameplay-panel`);
+    const panelHTML = panelMatch[0];
+    assert.ok(panelHTML.includes("Tab 装备价值"), `${rel}: 缺少标题「Tab 装备价值」`);
+    assert.ok(panelHTML.includes('id="setting-spell-timer-equipment"'), `${rel}: 缺少装备价值开关元素`);
+    assert.ok(panelHTML.includes('id="setting-spell-timer-equipment-row"'), `${rel}: 缺少装备价值卡片容器`);
+  }
+
+  // 1. 计时关闭时装备价值默认关闭且禁用；重开计时后恢复可操作
+  let curStatus = { supported: true, enabled: false, equipment: false, state: "off", busy: false };
+  const h1 = setupSpellTimerSettingsHarness({
+    "/api/spell-timer/status": () => Promise.resolve({ ok: true, json: async () => ({ ...curStatus }) }),
+    "/api/spell-timer/enabled": (opts) => {
+      const body = JSON.parse(opts.body);
+      curStatus = { ...curStatus, enabled: body.enabled, state: body.enabled ? "ready" : "off" };
+      return Promise.resolve({ ok: true, json: async () => ({ ...curStatus }) });
+    },
+    "/api/spell-timer/equipment": (opts) => {
+      const body = JSON.parse(opts.body);
+      curStatus = { ...curStatus, equipment: body.enabled };
+      return Promise.resolve({ ok: true, json: async () => ({ ...curStatus }) });
+    },
+  });
+  try {
+    await h1.ready();
+    const timerInput = h1.get("setting-spell-timer");
+    const equipInput = h1.get("setting-spell-timer-equipment");
+    assert.equal(equipInput.checked, false);
+    assert.equal(equipInput.disabled, true, "计时关闭时装备价值开关必须禁用");
+
+    // 开启计时 -> 装备开关解锁但仍默认关闭
+    timerInput.checked = true;
+    timerInput.dispatchEvent(new h1.w.Event("change", { bubbles: true }));
+    await tick();
+    await tick();
+    assert.equal(equipInput.disabled, false);
+    assert.equal(equipInput.checked, false);
+
+    // 开启装备价值 -> 仅调用 /api/spell-timer/equipment，不触发 /api/spell-timer/confirm
+    equipInput.checked = true;
+    equipInput.dispatchEvent(new h1.w.Event("change", { bubbles: true }));
+    await tick();
+    await tick();
+    assert.equal(equipInput.checked, true);
+    const equipPosts = h1.calls.filter((c) => c.url === "/api/spell-timer/equipment" && c.method === "POST");
+    const confirmPosts = h1.calls.filter((c) => c.url === "/api/spell-timer/confirm");
+    assert.equal(equipPosts.length, 1);
+    assert.equal(equipPosts[0].body.enabled, true);
+    assert.equal(confirmPosts.length, 0, "切换装备价值不得触发原计时确认接口");
+
+    // 关闭计时再重开：关闭时禁用，重开后恢复勾选状态
+    timerInput.checked = false;
+    timerInput.dispatchEvent(new h1.w.Event("change", { bubbles: true }));
+    await tick();
+    await tick();
+    assert.equal(equipInput.disabled, true);
+    timerInput.checked = true;
+    timerInput.dispatchEvent(new h1.w.Event("change", { bubbles: true }));
+    await tick();
+    await tick();
+    assert.equal(equipInput.disabled, false);
+    assert.equal(equipInput.checked, true);
+  } finally {
+    h1.w.close();
+  }
+
+  // 2. 存储失败返回 500 时回滚开关并弹错误提示
+  const h2 = setupSpellTimerSettingsHarness({
+    "/api/spell-timer/status": () => Promise.resolve({ ok: true, json: async () => ({ supported: true, enabled: true, equipment: false, state: "ready", busy: false }) }),
+    "/api/spell-timer/equipment": () => Promise.resolve({ ok: false, status: 500, json: async () => ({ supported: true, enabled: true, equipment: false, state: "ready", busy: false, error: "设置保存失败" }) }),
+  });
+  try {
+    await h2.ready();
+    const equipInput = h2.get("setting-spell-timer-equipment");
+    equipInput.checked = true;
+    equipInput.dispatchEvent(new h2.w.Event("change", { bubbles: true }));
+    await tick();
+    await tick();
+    assert.equal(equipInput.checked, false, "存储失败时必须回滚勾选态");
+    assert.equal(h2.get("toast").textContent, "设置保存失败");
+  } finally {
+    h2.w.close();
   }
 });

@@ -12,10 +12,11 @@ import (
 	"time"
 )
 
-// spellTimerStatusResponse 对应 GET /api/spell-timer/status 和启用/确认接口的统一响应。
+// spellTimerStatusResponse 对应 GET /api/spell-timer/status 和启用/确认/装备价值接口的统一响应。
 type spellTimerStatusResponse struct {
 	Supported bool   `json:"supported"`
 	Enabled   bool   `json:"enabled"`
+	Equipment bool   `json:"equipment"`
 	State     string `json:"state"` // ready | needs-confirm | off | unsupported
 	Busy      bool   `json:"busy"`
 	Declined  bool   `json:"declined,omitempty"`
@@ -27,12 +28,14 @@ func (m *spellTimerManager) Status() spellTimerStatusResponse {
 		return spellTimerStatusResponse{
 			Supported: false,
 			Enabled:   false,
+			Equipment: false,
 			State:     "unsupported",
 			Busy:      false,
 		}
 	}
 	m.mu.Lock()
 	enabled := m.enabled
+	equipment := m.equipmentEnabled
 	busy := m.installBusy
 	isForeign := m.connected && m.isForeignClient
 	needsConfirmFlag := m.helperNeedsConfirm
@@ -42,6 +45,7 @@ func (m *spellTimerManager) Status() spellTimerStatusResponse {
 		return spellTimerStatusResponse{
 			Supported: true,
 			Enabled:   false,
+			Equipment: equipment,
 			State:     "off",
 			Busy:      busy,
 		}
@@ -50,6 +54,7 @@ func (m *spellTimerManager) Status() spellTimerStatusResponse {
 		return spellTimerStatusResponse{
 			Supported: true,
 			Enabled:   true,
+			Equipment: equipment,
 			State:     "ready",
 			Busy:      busy,
 		}
@@ -59,6 +64,7 @@ func (m *spellTimerManager) Status() spellTimerStatusResponse {
 		return spellTimerStatusResponse{
 			Supported: true,
 			Enabled:   true,
+			Equipment: equipment,
 			State:     "needs-confirm",
 			Busy:      busy,
 		}
@@ -66,31 +72,65 @@ func (m *spellTimerManager) Status() spellTimerStatusResponse {
 	return spellTimerStatusResponse{
 		Supported: true,
 		Enabled:   true,
+		Equipment: equipment,
 		State:     "ready",
 		Busy:      busy,
 	}
 }
 
+// SetEquipment 处理 Tab 装备价值子开关切换：默认关闭、依赖已开启的技能计时、绝不隐式开启计时或触发安装确认；持久化失败时回滚内存状态。
+// 使用独立串行锁 settingMu 保护检查/保存/应用，避免与 SetEnabled 交错产生撕裂且不重复持 m.mu。
+func (m *spellTimerManager) SetEquipment(enabled bool, persist func(bool) error) (spellTimerStatusResponse, int) {
+	if !m.deps.Supported() {
+		return spellTimerStatusResponse{
+			Supported: false,
+			Enabled:   false,
+			Equipment: false,
+			State:     "unsupported",
+			Busy:      false,
+		}, http.StatusOK
+	}
+	m.settingMu.Lock()
+	defer m.settingMu.Unlock()
+
+	if enabled && !m.IsEnabled() {
+		resp := m.Status()
+		resp.Error = "请先开启敌方技能计时"
+		return resp, http.StatusConflict
+	}
+	if persist != nil {
+		if err := persist(enabled); err != nil {
+			resp := m.Status()
+			resp.Error = "设置保存失败"
+			return resp, http.StatusInternalServerError
+		}
+	}
+	m.SetEquipmentFlag(enabled)
+	return m.Status(), http.StatusOK
+}
+
 // SetEnabled 处理开关切换：打开时仅在需要助手且任务非 ready 时弹一次系统确认；关闭保留任务并立刻停会话。
+// 两开关的检查/保存/应用均由独立串行锁 settingMu 保护，且不在等待安装确认时持 settingMu，避免与确认流程死锁。
 func (m *spellTimerManager) SetEnabled(ctx context.Context, enabled bool, persist func(bool) error) (spellTimerStatusResponse, int) {
 	if !m.deps.Supported() {
 		return spellTimerStatusResponse{
 			Supported: false,
 			Enabled:   false,
+			Equipment: false,
 			State:     "unsupported",
 			Busy:      false,
 		}, http.StatusOK
 	}
 
 	if !enabled {
+		m.settingMu.Lock()
+		defer m.settingMu.Unlock()
+
 		if persist != nil {
 			if err := persist(false); err != nil {
-				return spellTimerStatusResponse{
-					Supported: true,
-					Enabled:   m.IsEnabled(),
-					State:     m.Status().State,
-					Error:     "设置保存失败",
-				}, http.StatusInternalServerError
+				resp := m.Status()
+				resp.Error = "设置保存失败"
+				return resp, http.StatusInternalServerError
 			}
 		}
 		m.SetEnabledFlag(false)
@@ -111,6 +151,8 @@ func (m *spellTimerManager) SetEnabled(ctx context.Context, enabled bool, persis
 			return resp, http.StatusConflict
 		}
 		resp, code := m.runInstallOnce(ctx, func() error {
+			m.settingMu.Lock()
+			defer m.settingMu.Unlock()
 			if persist != nil {
 				if err := persist(true); err != nil {
 					return err
@@ -126,15 +168,19 @@ func (m *spellTimerManager) SetEnabled(ctx context.Context, enabled bool, persis
 		return resp, code
 	}
 
+	m.settingMu.Lock()
 	if persist != nil {
 		if err := persist(true); err != nil {
 			resp := m.Status()
 			resp.Error = "设置保存失败"
+			m.settingMu.Unlock()
 			return resp, http.StatusInternalServerError
 		}
 	}
 	m.SetEnabledFlag(true)
 	m.ClearNeedsConfirm()
+	m.settingMu.Unlock()
+
 	m.TryStartIfInGame()
 	return m.Status(), http.StatusOK
 }
@@ -270,7 +316,9 @@ func (a *app) ensureSpellTimerManager() *spellTimerManager {
 		},
 	})
 	if a.storage != nil {
-		mgr.SetEnabledFlag(a.storage.spellTimerSettings().Enabled)
+		settings := a.storage.spellTimerSettings()
+		mgr.SetEnabledFlag(settings.Enabled)
+		mgr.SetEquipmentFlag(settings.Equipment)
 	}
 	a.spellTimer = mgr
 	return mgr
@@ -936,6 +984,33 @@ func (a *app) handleSpellTimerConfirm(w http.ResponseWriter, r *http.Request) {
 	mgr := a.ensureSpellTimerManager()
 	a.refreshSpellTimerClientContext()
 	resp, statusCode := mgr.Confirm(r.Context())
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(statusCode)
+	_ = json.NewEncoder(w).Encode(resp)
+}
+
+func (a *app) handleSpellTimerEquipment(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Enabled bool `json:"enabled"`
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 4096)
+	defer r.Body.Close()
+	d := json.NewDecoder(r.Body)
+	d.DisallowUnknownFields()
+	var extra any
+	if d.Decode(&req) != nil || d.Decode(&extra) != io.EOF {
+		http.Error(w, "invalid request", http.StatusBadRequest)
+		return
+	}
+
+	mgr := a.ensureSpellTimerManager()
+	resp, statusCode := mgr.SetEquipment(req.Enabled, func(enabled bool) error {
+		if a.storage == nil {
+			return nil
+		}
+		return a.storage.setSpellTimerEquipment(enabled)
+	})
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(statusCode)

@@ -779,6 +779,7 @@ func (a *app) newLocalUIMux(webFS fs.FS) *http.ServeMux {
 	mux.HandleFunc("GET /api/spell-timer/status", a.authorized(a.handleSpellTimerStatus))
 	mux.HandleFunc("POST /api/spell-timer/enabled", a.authorized(a.handleSpellTimerEnabled))
 	mux.HandleFunc("POST /api/spell-timer/confirm", a.authorized(a.handleSpellTimerConfirm))
+	mux.HandleFunc("POST /api/spell-timer/equipment", a.authorized(a.handleSpellTimerEquipment))
 	mux.HandleFunc("GET /api/gameplay/live", a.authorized(a.handleGameplayLive))
 	mux.HandleFunc("GET /api/gameplay/live/match", a.authorized(a.handleGameplayLiveMatch))
 	mux.HandleFunc("GET /api/gameplay/mayhem-rating", a.authorized(a.handleGameplayMayhemRating))

@@ -16,6 +16,8 @@ const (
 
 	// 上路任务传送基础冷却（秒），不随等级变化，吃召唤师技能急速
 	spellTimerQuestTeleportBase = 390.0
+	// 卡尔玛（43）为四级大招（40/38/36/34）且被动命中持续减秒，无法可靠推断精确就绪，按不支持处理
+	spellTimerKarmaChampionID int64 = 43
 	// 大招不计时的最短基础冷却阈值（秒）
 	spellTimerUltimateMinBaseCD = 30.0
 
@@ -128,6 +130,9 @@ func spellTimerUltimateRank(level int) int {
 
 // classifySpellTimerUltimate 判断敌人当前等级的大招是否允许计时，返回对应基础冷却与忽略原因。
 func classifySpellTimerUltimate(spec spellTimerUltimateSpec, level int) (baseCD float64, reason string, ok bool) {
+	if spec.ChampionID == spellTimerKarmaChampionID {
+		return 0, "unsupported-mechanic", false
+	}
 	rank := spellTimerUltimateRank(level)
 	if rank == 0 {
 		return 0, "level-under-6", false
@@ -156,6 +161,18 @@ type spellTimerItemCatalogEntry struct {
 	ID          int    `json:"id"`
 	Name        string `json:"name"`
 	Description string `json:"description"`
+	// PriceTotal 使用指针区分字段缺失/null（nil）与显式零价（*PriceTotal == 0）。
+	PriceTotal *int `json:"priceTotal"`
+	// MaxStacks 使用指针区分字段缺失/null（nil）与显式叠放上限，供可购买叠放品校验数量上限。
+	MaxStacks *int `json:"maxStacks"`
+}
+
+// spellTimerItemPriceEntry 为紧凑价格索引中的单条只读记录。
+type spellTimerItemPriceEntry struct {
+	ID         int
+	PriceTotal int
+	// MaxStacks 记录目录中的最大叠放数；0 表示目录缺字段或无有效上限。
+	MaxStacks int
 }
 
 // spellTimerHasteCatalog 存放从客户端 items.json / perks.json 动态解析出的急速与穿甲数值表。
@@ -167,6 +184,9 @@ type spellTimerHasteCatalog struct {
 	ItemStatTypes       map[int][]string
 	UltRefundItems      map[int]spellTimerUltRefundSpec
 
+	// itemPrices 为按物品 ID 升序排列的紧凑价格索引，只读共享不拷贝。
+	itemPrices []spellTimerItemPriceEntry
+
 	CosmicHaste            float64
 	ShardAbilityHaste      float64
 	TranscendenceLv5Haste  float64
@@ -175,6 +195,41 @@ type spellTimerHasteCatalog struct {
 	UltimateHunterBase     float64
 	UltimateHunterPerStack float64
 	UltimateHunterMaxStack int
+}
+
+// LookupItemPriceInfo 从紧凑价格索引中按物品 ID 二分查询买入总价与目录最大叠放数（maxStacks=0 表示目录缺字段）；
+// 未知或缺失返回 (0, 0, false)。
+func (c *spellTimerHasteCatalog) LookupItemPriceInfo(itemID int) (priceTotal int, maxStacks int, ok bool) {
+	if c == nil || itemID <= 0 || len(c.itemPrices) == 0 {
+		return 0, 0, false
+	}
+	lo, hi := 0, len(c.itemPrices)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if c.itemPrices[mid].ID < itemID {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	if lo < len(c.itemPrices) && c.itemPrices[lo].ID == itemID {
+		return c.itemPrices[lo].PriceTotal, c.itemPrices[lo].MaxStacks, true
+	}
+	return 0, 0, false
+}
+
+// LookupItemPrice 从紧凑价格索引中按物品 ID 二分查询买入总价；未知或缺失返回 (0, false)。
+func (c *spellTimerHasteCatalog) LookupItemPrice(itemID int) (int, bool) {
+	price, _, ok := c.LookupItemPriceInfo(itemID)
+	return price, ok
+}
+
+// ItemPriceCount 返回紧凑价格索引中收录的有效物品价格数量。
+func (c *spellTimerHasteCatalog) ItemPriceCount() int {
+	if c == nil {
+		return 0
+	}
+	return len(c.itemPrices)
 }
 
 // defaultSpellTimerHasteCatalog 返回仅在客户端目录解析失败时使用的回退目录。
@@ -186,7 +241,7 @@ func defaultSpellTimerHasteCatalog() *spellTimerHasteCatalog {
 		},
 		AbilityHasteByItem: map[int]float64{
 			3158: 10,
-			3171: 25,
+			3171: 20, // 猩红明朗之靴（16.24.1 版本普通技能急速为 20，召唤师技能急速为 20）
 			3118: 15, // 残疫
 			6696: 20, // 公理圆弧
 		},
@@ -236,7 +291,7 @@ var (
 	reSpellTimerSummHasteZH   = regexp.MustCompile(`(\d+(?:\.\d+)?)\s*召唤师技能急速`)
 	reSpellTimerSummHasteEN   = regexp.MustCompile(`(?i)(\d+(?:\.\d+)?)\s*Summoner\s+Spell\s+Haste`)
 	reSpellTimerUltHasteZH    = regexp.MustCompile(`(\d+(?:\.\d+)?)\s*终极技能急速`)
-	reSpellTimerUltHasteEN    = regexp.MustCompile(`(?i)(\d+(?:\.\d+)?)\s*Ultimate\s+Haste`)
+	reSpellTimerUltHasteEN    = regexp.MustCompile(`(?i)(\d+(?:\.\d+)?)\s*Ultimate\s+(?:Ability\s+)?Haste`)
 	reSpellTimerAnyHasteZH    = regexp.MustCompile(`(?:终极|召唤师|基础|装备)?\s*(\d+(?:\.\d+)?)\s*(终极|召唤师|基础|装备)?技能急速`)
 	reSpellTimerAnyHasteEN    = regexp.MustCompile(`(?i)(\d+(?:\.\d+)?)\s*(Ultimate\s+|Summoner\s+Spell\s+|Basic\s+|Item\s+)?Ability\s+Haste`)
 	reSpellTimerLethalityZH   = regexp.MustCompile(`(\d+(?:\.\d+)?)\s*穿甲`)
@@ -384,9 +439,28 @@ func extractSpellTimerItemStatTypes(rawDesc string) []string {
 // buildSpellTimerHasteCatalog 依据客户端 items.json 与 perks.json 文本构造冷却急速目录；缺失项自动保留回退值。
 func buildSpellTimerHasteCatalog(items []spellTimerItemCatalogEntry, perks []gameplayPerk) *spellTimerHasteCatalog {
 	cat := defaultSpellTimerHasteCatalog()
+	var rawPrices []spellTimerItemPriceEntry
 
 	for _, item := range items {
-		if item.ID <= 0 || strings.TrimSpace(item.Description) == "" {
+		if item.ID <= 0 {
+			continue
+		}
+		// 无论描述是否为空均收录有效价格与可选 maxStacks；负价作为无效标记参与同 ID 覆盖清理，nil 缺失不覆盖。
+		if item.PriceTotal != nil {
+			if rawPrices == nil {
+				rawPrices = make([]spellTimerItemPriceEntry, 0, len(items))
+			}
+			maxStacks := 0
+			if item.MaxStacks != nil && *item.MaxStacks > 0 {
+				maxStacks = *item.MaxStacks
+			}
+			rawPrices = append(rawPrices, spellTimerItemPriceEntry{
+				ID:         item.ID,
+				PriceTotal: *item.PriceTotal,
+				MaxStacks:  maxStacks,
+			})
+		}
+		if strings.TrimSpace(item.Description) == "" {
 			continue
 		}
 		plain := stripSpellTimerHTML(item.Description)
@@ -466,6 +540,29 @@ func buildSpellTimerHasteCatalog(items []spellTimerItemCatalogEntry, perks []gam
 				}
 			}
 			cat.UltRefundItems[item.ID] = spec
+		}
+	}
+
+	// 将收录的价格条目按 ID 稳定排序并去重，构建只读紧凑价格索引（负价视为无效并剔除）。
+	if len(rawPrices) > 0 {
+		sort.SliceStable(rawPrices, func(i, j int) bool {
+			return rawPrices[i].ID < rawPrices[j].ID
+		})
+		writeIdx := 0
+		for i := 0; i < len(rawPrices); {
+			j := i + 1
+			for j < len(rawPrices) && rawPrices[j].ID == rawPrices[i].ID {
+				j++
+			}
+			latest := rawPrices[j-1]
+			if latest.PriceTotal >= 0 {
+				rawPrices[writeIdx] = latest
+				writeIdx++
+			}
+			i = j
+		}
+		if writeIdx > 0 {
+			cat.itemPrices = rawPrices[:writeIdx:writeIdx]
 		}
 	}
 

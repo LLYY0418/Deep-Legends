@@ -13,13 +13,15 @@ const (
 	spellTimerInspirationTree = 8300 // 启迪系；星界洞悉（8347）和万事通（8316）都在这一系
 	spellTimerSpellbook       = 8360 // 启封的秘籍
 	spellTimerCosmicHaste     = 18.0
-	spellTimerUnleashedAt     = 600.0 // 10:00 起传送变强化传送
-	spellTimerUnleashedLv1    = 330.0
-	spellTimerUnleashedLv18   = 240.0
-	spellTimerTopQuestCut     = 30.0 // 上路任务完成后强化传送再少 30 秒
-	spellTimerTeleportTail    = 4.0  // 传送落地后才进冷却，点的时候可能还在读条，只放进最晚时间
-	spellTimerTabTrust        = 3.0  // 按下 Tab 后 3 秒内点的，用按下 Tab 的时刻
-	spellTimerInferMargin     = 5.0
+	spellTimerUnleashedAt           = 600.0 // 10:00 起传送变强化传送
+	spellTimerUnleashedLv1          = 330.0 // 强化传送 1 级基础冷却（秒）
+	spellTimerUnleashedLv10         = 240.0 // 强化传送 10 级及以上基础冷却（秒）
+	spellTimerUnleashedStep         = 10.0  // 强化传送 1-10 级每级减少 10 秒
+	spellTimerTopQuestCut           = 30.0  // 上路任务完成后强化传送再少 30 秒
+	spellTimerTeleportTailNormal    = 8.0   // 普通传送（10:00 前）引导+位移总时长上界（秒），仅进最晚且不吃急速
+	spellTimerTeleportTailUnleashed = 7.0   // 强化传送与上路任务赠送传送引导+位移总时长上界（秒），仅进最晚且不吃急速
+	spellTimerTabTrust              = 3.0   // 按下 Tab 后 3 秒内点的，用按下 Tab 的时刻
+	spellTimerInferMargin           = 5.0
 )
 
 var spellTimerItemHaste = map[int]float64{3158: 10, 3171: 20} // 明朗之靴、猩红明朗（回退默认）
@@ -123,9 +125,33 @@ func spellTimerBootsWithCatalog(items []int, cat *spellTimerHasteCatalog) (h flo
 	return
 }
 
+// spellTimerUnleashed 返回强化传送（10:00 起）按等级计算的基础冷却：1-10 级每级 -10 秒（330->240），10 级后固定 240 秒。
 func spellTimerUnleashed(level int) float64 {
-	l := float64(min(max(level, 1), 18))
-	return spellTimerUnleashedLv1 - (spellTimerUnleashedLv1-spellTimerUnleashedLv18)*(l-1)/17
+	l := float64(min(max(level, 1), 10))
+	return spellTimerUnleashedLv1 - spellTimerUnleashedStep*(l-1)
+}
+
+// spellTimerUnleashedRange 返回强化传送基础冷却范围（最早基础秒数，最晚基础秒数）。
+// 等级未知（<=0）时保留 1-10 级完整范围 [240, 330]。
+func spellTimerUnleashedRange(level int) (fastBase, slowBase float64) {
+	if level <= 0 {
+		return spellTimerUnleashedLv10, spellTimerUnleashedLv1
+	}
+	v := spellTimerUnleashed(level)
+	return v, v
+}
+
+// spellTimerUnleashedUpgradeRange 返回 10:00 升级封顶时的基础冷却范围。
+// 施放时等级不能作为 10:00 升级时等级的确证：若施放时 <10 级，10:00 时可能已升至 10 级（240s），
+// 也可能仍停留在施放时等级；等级未知时保留 [240, 330] 范围。
+func spellTimerUnleashedUpgradeRange(levelAtCast int) (fastBase, slowBase float64) {
+	if levelAtCast <= 0 {
+		return spellTimerUnleashedLv10, spellTimerUnleashedLv1
+	}
+	if levelAtCast >= 10 {
+		return spellTimerUnleashedLv10, spellTimerUnleashedLv10
+	}
+	return spellTimerUnleashedLv10, spellTimerUnleashed(levelAtCast)
 }
 
 func spellTimerBlueBuffHaste(position string, level int) float64 {
@@ -226,12 +252,12 @@ func computeSpellTimerReady(c spellTimerCast) (spellTimerReady, bool) {
 		"cosmic_slow": cosmicSlow,
 	}
 
-	// 上路任务传送：固定基础冷却 390s，不随等级变化，+4s 落地仅进最晚
+	// 上路任务传送：固定基础冷却 390s，不随等级变化，+7s 落地尾时仅进最晚且不吃急速
 	if c.SpellKey == spellTimerKeyQuestTeleport {
 		base := c.BaseSeconds
 		r := spellTimerReady{
 			Earliest:   c.At + spellTimerHasted(base, fastH),
-			Latest:     c.At + spellTimerTeleportTail + spellTimerHasted(base, slowH),
+			Latest:     c.At + spellTimerTeleportTailUnleashed + spellTimerHasted(base, slowH),
 			HasteFast:  fastH,
 			HasteSlow:  slowH,
 			BootsHaste: boots,
@@ -242,16 +268,16 @@ func computeSpellTimerReady(c spellTimerCast) (spellTimerReady, bool) {
 		return r, true
 	}
 
-	slow, fast, tail := c.BaseSeconds, c.BaseSeconds, 0.0
 	tp := c.SpellKey == "SummonerTeleport"
 	top := strings.EqualFold(c.Position, "TOP")
 	if tp {
-		tail = spellTimerTeleportTail
+		var earliest, latest float64
 		if c.UnknownGameTime {
-			// P1：无对局时间无法判断当前是否在 10:00 前/后，取「10:00 前（含 10:00 封顶可能）与 10:00 后强化传送」两种规则并集：
+			// 无对局时间无法判断当前是否在 10:00 前/后，取「10:00 前（300s + 8s 尾时）」与「10:00 后强化传送（1-10 级 + 7s 尾时）」并集：
 			// 最早取较小值，最晚取较大值；后续一旦读到对局时间立即按真实 castGameTime 重算。
-			afterSlow := spellTimerUnleashed(c.Level)
-			afterFast := afterSlow
+			preEarliest := spellTimerHasted(c.BaseSeconds, fastH)
+			preLatest := spellTimerTeleportTailNormal + spellTimerHasted(c.BaseSeconds, slowH)
+			afterFast, afterSlow := spellTimerUnleashedRange(c.Level)
 			if top {
 				switch c.TopQuestLit {
 				case spellTimerTriYes:
@@ -262,51 +288,69 @@ func computeSpellTimerReady(c spellTimerCast) (spellTimerReady, bool) {
 					afterFast -= spellTimerTopQuestCut
 				}
 			}
-			fast = math.Min(c.BaseSeconds, afterFast)
-			slow = math.Max(c.BaseSeconds, afterSlow)
+			postEarliest := spellTimerHasted(afterFast, fastH)
+			postLatest := spellTimerTeleportTailUnleashed + spellTimerHasted(afterSlow, slowH)
+			earliest = c.At + math.Min(preEarliest, postEarliest)
+			latest = c.At + math.Max(preLatest, postLatest)
 		} else if c.At >= spellTimerUnleashedAt {
-			slow = spellTimerUnleashed(c.Level)
-			fast = slow
+			fastBase, slowBase := spellTimerUnleashedRange(c.Level)
 			if top {
 				switch c.TopQuestLit {
 				case spellTimerTriYes:
-					fast -= spellTimerTopQuestCut
-					slow -= spellTimerTopQuestCut
+					fastBase -= spellTimerTopQuestCut
+					slowBase -= spellTimerTopQuestCut
 				case spellTimerTriNo:
 					// 确定未点亮，两边都不减
 				default:
 					// 读不到任务图标状态，保留范围写法（只减最早）
-					fast -= spellTimerTopQuestCut
+					fastBase -= spellTimerTopQuestCut
 				}
 			}
+			earliest = c.At + spellTimerHasted(fastBase, fastH)
+			latest = c.At + spellTimerTeleportTailUnleashed + spellTimerHasted(slowBase, slowH)
+		} else {
+			// 10:00 前普通传送：基础 300s，引导+位移上界 8s 仅计入最晚且不吃急速
+			earliest = c.At + spellTimerHasted(c.BaseSeconds, fastH)
+			latest = c.At + spellTimerTeleportTailNormal + spellTimerHasted(c.BaseSeconds, slowH)
+
+			// 跨 10:00 变形封顶：对已进入冷却的剩余时间取强化传送上限，不重置整段、不重启已结束冷却、不重复叠加尾时。
+			// 若 9:52~10:00 之间开始引导（如 9:55），最晚落地时刻为 max(600, At+8)，只保留跨过 600 的剩余尾时。
+			capFastBase, capSlowBase := spellTimerUnleashedUpgradeRange(c.Level)
+			if top {
+				switch c.TopQuestLit {
+				case spellTimerTriYes:
+					capFastBase -= spellTimerTopQuestCut
+					capSlowBase -= spellTimerTopQuestCut
+				case spellTimerTriNo:
+				default:
+					// 10:00 前若无明确点亮信号，按常规强化传送上限封顶（不超额扣减）
+				}
+			}
+			landLatestAtUpgrade := math.Max(spellTimerUnleashedAt, c.At+spellTimerTeleportTailNormal)
+			earliest = math.Min(earliest, spellTimerUnleashedAt+spellTimerHasted(capFastBase, fastH))
+			latest = math.Min(latest, landLatestAtUpgrade+spellTimerHasted(capSlowBase, slowH))
 		}
+		return spellTimerReady{
+			Earliest:   earliest,
+			Latest:     latest,
+			HasteFast:  fastH,
+			HasteSlow:  slowH,
+			BootsHaste: boots,
+			CosmicOpen: open,
+			Inferrable: false,
+			Sources:    sources,
+		}, true
 	}
+
 	r := spellTimerReady{
-		Earliest:   c.At + spellTimerHasted(fast, fastH),
-		Latest:     c.At + tail + spellTimerHasted(slow, slowH),
+		Earliest:   c.At + spellTimerHasted(c.BaseSeconds, fastH),
+		Latest:     c.At + spellTimerHasted(c.BaseSeconds, slowH),
 		HasteFast:  fastH,
 		HasteSlow:  slowH,
 		BootsHaste: boots,
 		CosmicOpen: open,
-		Inferrable: open && !tp && c.Keystone != spellTimerSpellbook,
+		Inferrable: open && c.Keystone != spellTimerSpellbook,
 		Sources:    sources,
-	}
-	if tp && !c.UnknownGameTime && c.At < spellTimerUnleashedAt {
-		// P2.7：10:00 变形时剩余冷却不会超过强化传送上限，最早与最晚同步封顶
-		unleashedBase := spellTimerUnleashed(c.Level)
-		capFastBase, capSlowBase := unleashedBase, unleashedBase
-		if top {
-			switch c.TopQuestLit {
-			case spellTimerTriYes:
-				capFastBase -= spellTimerTopQuestCut
-				capSlowBase -= spellTimerTopQuestCut
-			case spellTimerTriNo:
-			default:
-				// 10:00 前若无明确点亮信号，按常规强化传送上限封顶（不超额扣减）
-			}
-		}
-		r.Earliest = math.Min(r.Earliest, spellTimerUnleashedAt+spellTimerHasted(capFastBase, fastH))
-		r.Latest = math.Min(r.Latest, spellTimerUnleashedAt+tail+spellTimerHasted(capSlowBase, slowH))
 	}
 	return r, true
 }
