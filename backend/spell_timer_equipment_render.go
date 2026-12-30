@@ -138,6 +138,7 @@ type spellTimerEquipSideCache struct {
 	lastRasterizer spellTimerTextRasterizer
 	contentSig     spellTimerEquipContentSig
 	bounds         image.Rectangle
+	hasHidden      bool
 	frame          *spellTimerOverlayFrame
 }
 
@@ -228,9 +229,11 @@ func (r *spellTimerEquipmentRenderer) renderSideLocked(
 		}
 	}
 
-	// 快速路径 2：同输入同缩放同窗口，仅面板位置平移（panel.cx / panel.line 变化）-> 零格式化、零光栅化、复用 BGRA。
+	// 快速路径 2：同输入同缩放同窗口且上一帧未发生局部裁剪，仅面板位置平移（panel.cx / panel.line 变化）-> 零格式化、零光栅化、复用 BGRA。
+	// 若上一帧存在被边界裁剪隐藏的项（cache.hasHidden），平移可能把隐藏项拖回可见区，必须落回完整布局重算，禁止复用残缺子集。
 	if cache.valid &&
 		cache.frame != nil &&
+		!cache.hasHidden &&
 		cache.col == col &&
 		cache.scaleBits == scaleBits &&
 		cache.clientW == clientW &&
@@ -281,13 +284,14 @@ func (r *spellTimerEquipmentRenderer) renderSideLocked(
 			clientH:        clientH,
 			scaleBits:      scaleBits,
 			lastRasterizer: rasterizer,
+			hasHidden:      layout.hasHidden,
 		}
 		return spellTimerEquipmentSideRender{}
 	}
 
 	sig := buildSpellTimerEquipContentSig(&layout, col.Team, isLeft, rasterizer != nil, scaleBits)
 
-	// 快速路径 2：像素内容与局部相对布局完全一致，仅客户区坐标平移 -> 复用 BGRA 缓冲不重画不光栅化。
+	// 快速路径 2：重算完整布局后，像素内容与局部相对布局完全一致，仅客户区坐标平移 -> 复用 BGRA 缓冲并同步裁剪状态。
 	if cache.valid &&
 		cache.frame != nil &&
 		sameSpellTimerRasterizer(cache.lastRasterizer, rasterizer) &&
@@ -297,6 +301,7 @@ func (r *spellTimerEquipmentRenderer) renderSideLocked(
 			cache.panel = panel
 			cache.clientW = clientW
 			cache.clientH = clientH
+			cache.hasHidden = layout.hasHidden
 			return spellTimerEquipmentSideRender{
 				Frame:  cache.frame,
 				Reused: true,
@@ -323,6 +328,7 @@ func (r *spellTimerEquipmentRenderer) renderSideLocked(
 		cache.clientW = clientW
 		cache.clientH = clientH
 		cache.bounds = layout.bounds
+		cache.hasHidden = layout.hasHidden
 		cache.frame = movedFrame
 		return spellTimerEquipmentSideRender{
 			Frame:  movedFrame,
@@ -331,7 +337,7 @@ func (r *spellTimerEquipmentRenderer) renderSideLocked(
 		}
 	}
 
-	// 常规路径：使用静态底板缓存合成预乘 BGRA 帧。
+	// 常规路径：使用静态底板缓存合成预乘 BGRA 帧，并完整保存当前裁剪状态。
 	frame := r.drawSideLocked(&layout, panel.s, col.Team, isLeft, rasterizer)
 	*cache = spellTimerEquipSideCache{
 		valid:          true,
@@ -343,6 +349,7 @@ func (r *spellTimerEquipmentRenderer) renderSideLocked(
 		lastRasterizer: rasterizer,
 		contentSig:     sig,
 		bounds:         layout.bounds,
+		hasHidden:      layout.hasHidden,
 		frame:          frame,
 	}
 	return spellTimerEquipmentSideRender{
