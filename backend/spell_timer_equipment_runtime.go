@@ -716,8 +716,9 @@ func (s *spellTimerSession) onEquipmentTabDown(seq uint64) {
 // onEquipmentMaintenanceTick 复用现有 1s 维护 tick：长按 Tab 期间按每秒最多一次刷新装备价值，并按需分侧补检行绑定。
 func (s *spellTimerSession) onEquipmentMaintenanceTick(seq uint64) {
 	s.mu.Lock()
+	// 首次定位仍在收尾（s.locating==true）时由 runInitialLocate->onEquipmentTabDown 负责首刷与己方匹配，维护 tick 必须早退避免抢跑。
 	if s.ctx.Err() != nil || s.equip.closed || !s.equip.enabled || !s.tabDown ||
-		s.tabSeq != seq || s.equip.focusLostHold || !s.calibrated || s.panelDragging {
+		s.tabSeq != seq || s.equip.focusLostHold || !s.calibrated || s.locating || s.panelDragging {
 		s.mu.Unlock()
 		return
 	}
