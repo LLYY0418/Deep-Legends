@@ -611,3 +611,393 @@ func TestR352P22AllNineClassicSummonerSpells(t *testing.T) {
 		t.Error("ARAM / URF must not be allowed in SR cooldown model")
 	}
 }
+
+// TestR352P21Teleport10MinTransformLockVsCooldownCap 独立固定期望核验 10:00 传送转换四类边界：
+// 1. 10:00 前已就绪（不复活、不无证据硬加 2 秒）
+// 2. 10:00 恰好就绪（不复活、不无证据硬加 2 秒）
+// 3. 10:00 时剩余 1 秒（区分 2 秒转换锁与旧计时封顶，不无证据硬加 2 秒）
+// 4. 10:00 时剩余远大于 2 秒（未超强化上限不重置、超过强化上限封顶且不叠加 2 秒）
+func TestR352P21Teleport10MinTransformLockVsCooldownCap(t *testing.T) {
+	// 1. 已就绪：At=250s（Lv10 MID，0 急速）-> Earliest=550, Latest=558（均早于 600）
+	rReady, ok := computeSpellTimerReady(spellTimerCast{
+		SpellKey: "SummonerTeleport", BaseSeconds: 300, At: 250, Level: 10,
+		Position: "MIDDLE", RuneTrees: [2]int{8200, 8100},
+	})
+	if !ok {
+		t.Fatal("ready before 10:00 compute failed")
+	}
+	assertR352Near(t, "ready-before-600 earliest", rReady.Earliest, 550.0, 1e-6)
+	assertR352Near(t, "ready-before-600 latest", rReady.Latest, 558.0, 1e-6)
+	if rReady.state(600.0) != spellTimerUp {
+		t.Fatalf("ready-before-600 state at 600 = %v, want ready", rReady.state(600.0))
+	}
+
+	// 验证 tracker 在 10:00 前已就绪并清理后，跨过 600.0 / 601.0 绝不复活记录。
+	trReady := newSpellTimerTracker([]spellTimerTrackedEnemy{
+		{ID: 0, Champion: "Orianna", Level: 10, Position: "MIDDLE", Spells: [2]string{"SummonerFlash", "SummonerTeleport"}, RuneTrees: [2]int{8200, 8100}},
+	})
+	if out := trReady.Record(0, "SummonerTeleport", 250, 250.2, 1); out != spellTimerOutcomeRecorded {
+		t.Fatalf("record ready-before-600 = %v", out)
+	}
+	for _, checkNow := range []float64{560.0, 600.0, 601.0} {
+		if snaps := trReady.Snapshot(checkNow); len(snaps) != 0 {
+			t.Fatalf("ready-before-600 must not resurrect at %.1f, got %+v", checkNow, snaps)
+		}
+	}
+
+	// 2a. 恰好在 600.0 完全就绪（含 8s 尾时）：At=292s -> Earliest=592.0, Latest=600.0；不复活且不硬加 2s 到 602.0。
+	rExactLatest, ok := computeSpellTimerReady(spellTimerCast{
+		SpellKey: "SummonerTeleport", BaseSeconds: 300, At: 292, Level: 10,
+		Position: "MIDDLE", RuneTrees: [2]int{8200, 8100},
+	})
+	if !ok {
+		t.Fatal("exact-latest-at-600 compute failed")
+	}
+	assertR352Near(t, "exact-latest-at-600 earliest", rExactLatest.Earliest, 592.0, 1e-6)
+	assertR352Near(t, "exact-latest-at-600 latest (no +2s)", rExactLatest.Latest, 600.0, 1e-6)
+	if rExactLatest.state(600.0) != spellTimerUp {
+		t.Fatalf("exact-latest-at-600 state at 600 = %v, want ready", rExactLatest.state(600.0))
+	}
+	trExact := newSpellTimerTracker([]spellTimerTrackedEnemy{
+		{ID: 0, Champion: "Orianna", Level: 10, Position: "MIDDLE", Spells: [2]string{"SummonerFlash", "SummonerTeleport"}, RuneTrees: [2]int{8200, 8100}},
+	})
+	if out := trExact.Record(0, "SummonerTeleport", 292, 292.2, 1); out != spellTimerOutcomeRecorded {
+		t.Fatalf("record exact-latest-at-600 = %v", out)
+	}
+	if snaps := trExact.Snapshot(600.0); len(snaps) != 0 {
+		t.Fatalf("exact-latest-at-600 must be cleared at 600.0 without +2s resurrection, got %+v", snaps)
+	}
+
+	// 2b. 纯 CD 恰好在 600.0 就绪（At=300s）：Earliest=600.0（不硬加 2s），Latest=608.0。
+	rExactEarliest, ok := computeSpellTimerReady(spellTimerCast{
+		SpellKey: "SummonerTeleport", BaseSeconds: 300, At: 300, Level: 10,
+		Position: "MIDDLE", RuneTrees: [2]int{8200, 8100},
+	})
+	if !ok {
+		t.Fatal("exact-earliest-at-600 compute failed")
+	}
+	assertR352Near(t, "exact-earliest-at-600 earliest (no +2s)", rExactEarliest.Earliest, 600.0, 1e-6)
+	assertR352Near(t, "exact-earliest-at-600 latest", rExactEarliest.Latest, 608.0, 1e-6)
+
+	// 3. 10:00 时精确剩余 1 秒（At=301s）：Earliest=601.0（剩 1s，不无证据硬抬到 602.0），Latest=609.0。
+	rRem1s, ok := computeSpellTimerReady(spellTimerCast{
+		SpellKey: "SummonerTeleport", BaseSeconds: 300, At: 301, Level: 10,
+		Position: "MIDDLE", RuneTrees: [2]int{8200, 8100},
+	})
+	if !ok {
+		t.Fatal("remaining-1s-at-600 compute failed")
+	}
+	assertR352Near(t, "remaining-1s-at-600 earliest (keep 601, no +2s lock)", rRem1s.Earliest, 601.0, 1e-6)
+	assertR352Near(t, "remaining-1s-at-600 latest", rRem1s.Latest, 609.0, 1e-6)
+	if rRem1s.state(600.0) != spellTimerCooling {
+		t.Fatalf("remaining-1s-at-600 state at 600 = %v, want cooling", rRem1s.state(600.0))
+	}
+
+	// 4. 10:00 时剩余远大于 2 秒：
+	// 4a) 未超过强化上限（At=450s，600s 时剩 150s/158s < 240s）：维持原计时 750.0 / 758.0，不重置、不加 2s。
+	rFarUnderCap, ok := computeSpellTimerReady(spellTimerCast{
+		SpellKey: "SummonerTeleport", BaseSeconds: 300, At: 450, Level: 10,
+		Position: "MIDDLE", RuneTrees: [2]int{8200, 8100},
+	})
+	if !ok {
+		t.Fatal("far-gt-2s-under-cap compute failed")
+	}
+	assertR352Near(t, "far-gt-2s-under-cap earliest", rFarUnderCap.Earliest, 750.0, 1e-6)
+	assertR352Near(t, "far-gt-2s-under-cap latest", rFarUnderCap.Latest, 758.0, 1e-6)
+
+	// 4b) 超过强化上限（At=580s，600s 时原剩 280s > 240s）：封顶为 840.0 / 840.0（不加 2s，不重复加尾时）。
+	rFarOverCap, ok := computeSpellTimerReady(spellTimerCast{
+		SpellKey: "SummonerTeleport", BaseSeconds: 300, At: 580, Level: 10,
+		Position: "MIDDLE", RuneTrees: [2]int{8200, 8100},
+	})
+	if !ok {
+		t.Fatal("far-gt-2s-over-cap compute failed")
+	}
+	assertR352Near(t, "far-gt-2s-over-cap earliest (capped at 840)", rFarOverCap.Earliest, 840.0, 1e-6)
+	assertR352Near(t, "far-gt-2s-over-cap latest (capped at 840, no +2s)", rFarOverCap.Latest, 840.0, 1e-6)
+}
+
+// TestR352P2UltimateIndependentSourcesAndCombinations 按 P2 逐项与组合独立固定期望核验大招冷却：
+// 等级边界、基础技能急速排除、装备普适+终极急速、确定/未知符文（碎片/超然/万事通）、
+// 海克斯科技亚龙、蓝 Buff、终极猎人、PostEffectSeconds、公理圆弧返还及多源综合组合。
+// 所有期望均为独立手算固定常量，不调用生产函数回算，不新增追踪范围。
+func TestR352P2UltimateIndependentSourcesAndCombinations(t *testing.T) {
+	t.Run("ultimate_level_boundaries_and_exclusions", func(t *testing.T) {
+		spec := spellTimerUltimateSpec{
+			ChampionID: 99,
+			Cooldowns:  [3]float64{130, 110, 90},
+			MaxAmmo:    0,
+		}
+		for _, lv := range []int{0, 1, 5} {
+			if _, reason, ok := classifySpellTimerUltimate(spec, lv); ok || reason != "level-under-6" {
+				t.Errorf("lv=%d got ok=%v reason=%q, want (false, level-under-6)", lv, ok, reason)
+			}
+		}
+		levelExpect := []struct {
+			lv   int
+			want float64
+		}{
+			{6, 130.0},
+			{10, 130.0},
+			{11, 110.0},
+			{15, 110.0},
+			{16, 90.0},
+			{18, 90.0},
+			{20, 90.0},
+		}
+		for _, tc := range levelExpect {
+			got, reason, ok := classifySpellTimerUltimate(spec, tc.lv)
+			if !ok || reason != "" {
+				t.Fatalf("lv=%d got ok=%v reason=%q, want ok=true", tc.lv, ok, reason)
+			}
+			assertR352Near(t, fmt.Sprintf("ult base lv=%d", tc.lv), got, tc.want, 1e-6)
+		}
+		// 提莫充能型大招（MaxAmmo>0）与短冷却（<30s）均不得计时。
+		teemoAmmo := spellTimerUltimateSpec{ChampionID: 17, Cooldowns: [3]float64{0.25, 0.25, 0.25}, MaxAmmo: 3}
+		if _, reason, ok := classifySpellTimerUltimate(teemoAmmo, 16); ok || reason == "" {
+			t.Errorf("ammo ultimate must be unsupported, got ok=%v reason=%q", ok, reason)
+		}
+		shortUlt := spellTimerUltimateSpec{ChampionID: 38, Cooldowns: [3]float64{25, 20, 15}, MaxAmmo: 0}
+		if _, reason, ok := classifySpellTimerUltimate(shortUlt, 11); ok || reason == "" {
+			t.Errorf("short ultimate (<30s) must be unsupported, got ok=%v reason=%q", ok, reason)
+		}
+	})
+
+	t.Run("basic_haste_excluded_from_ultimate", func(t *testing.T) {
+		cat := buildSpellTimerHasteCatalog([]spellTimerItemCatalogEntry{
+			{ID: 9501, Name: "基础急速测试甲", Description: "<stats>+20 基础技能急速<br>+15 装备技能急速<br>+10 召唤师技能急速</stats>"},
+			{ID: 9502, Name: "BasicHasteArmorEN", Description: "<stats>20 Basic Ability Haste<br>15 Item Ability Haste<br>10 Summoner Spell Haste</stats>"},
+		}, nil)
+		r, ok := computeSpellTimerReady(spellTimerCast{
+			SpellKey:        spellTimerKeyUltimate,
+			BaseSeconds:     120,
+			At:              100,
+			Level:           11,
+			Position:        "TOP",
+			ItemIDs:         []int{9501, 9502},
+			RuneTrees:       [2]int{8000, 8400}, // 精密系（传说：急速 9105 仅作用于基础技能，不计入大招）
+			ShardHaste:      spellTimerTriNo,
+			Transcendence:   spellTimerTriNo,
+			JackOfAllTrades: spellTimerTriNo,
+			UltimateHunter:  spellTimerTriNo,
+			HasteCatalog:    cat,
+		})
+		if !ok {
+			t.Fatal("basic haste exclusion compute failed")
+		}
+		assertR352Near(t, "basic haste excluded earliest", r.Earliest-100, 120.0, 1e-6)
+		assertR352Near(t, "basic haste excluded latest", r.Latest-100, 120.0, 1e-6)
+	})
+
+	t.Run("each_source_independently", func(t *testing.T) {
+		baseCast := func() spellTimerCast {
+			return spellTimerCast{
+				SpellKey:        spellTimerKeyUltimate,
+				BaseSeconds:     120,
+				At:              100,
+				Level:           11,
+				Position:        "BOTTOM",
+				RuneTrees:       [2]int{8000, 8400},
+				ShardHaste:      spellTimerTriNo,
+				Transcendence:   spellTimerTriNo,
+				JackOfAllTrades: spellTimerTriNo,
+				UltimateHunter:  spellTimerTriNo,
+			}
+		}
+
+		// 1. 装备普通急速 + 终极急速：3118(AH=15, UH=20) + 3073(UH=30) -> 总急速 65 -> 120*100/165 = 72.727273
+		cItems := baseCast()
+		cItems.ItemIDs = []int{3118, 3073}
+		rItems, _ := computeSpellTimerReady(cItems)
+		assertR352Near(t, "3118+3073 earliest", rItems.Earliest-100, 72.727273, 1e-4)
+		assertR352Near(t, "3118+3073 latest", rItems.Latest-100, 72.727273, 1e-4)
+
+		// 2. 海克斯科技亚龙（每条 +5）：1/2/3/4 条
+		drakeExpect := []struct {
+			drakes int
+			want   float64
+		}{
+			{1, 114.285714}, // 120*100/105
+			{2, 109.090909}, // 120*100/110
+			{3, 104.347826}, // 120*100/115
+			{4, 100.000000}, // 120*100/120
+		}
+		for _, dc := range drakeExpect {
+			c := baseCast()
+			c.HextechDrakes = dc.drakes
+			r, _ := computeSpellTimerReady(c)
+			assertR352Near(t, fmt.Sprintf("hextech drake x%d earliest", dc.drakes), r.Earliest-100, dc.want, 1e-4)
+			assertR352Near(t, fmt.Sprintf("hextech drake x%d latest", dc.drakes), r.Latest-100, dc.want, 1e-4)
+		}
+
+		// 3. 属性碎片 5007 (+8)：确定 Yes / 未知 Unknown / 确定 No
+		for _, sc := range []struct {
+			name     string
+			state    spellTimerTriState
+			wantFast float64
+			wantSlow float64
+		}{
+			{"shard_yes", spellTimerTriYes, 111.111111, 111.111111}, // 120*100/108
+			{"shard_unknown", spellTimerTriUnknown, 111.111111, 120.0},
+			{"shard_no", spellTimerTriNo, 120.0, 120.0},
+		} {
+			c := baseCast()
+			c.ShardHaste = sc.state
+			r, _ := computeSpellTimerReady(c)
+			assertR352Near(t, sc.name+" earliest", r.Earliest-100, sc.wantFast, 1e-4)
+			assertR352Near(t, sc.name+" latest", r.Latest-100, sc.wantSlow, 1e-4)
+		}
+
+		// 4. 超然 8210（巫术系 8200：Lv4=0, Lv5=+5, Lv8=+10）：确定 Yes / 未知 Unknown / 非巫术系
+		for _, tc := range []struct {
+			name     string
+			trees    [2]int
+			level    int
+			state    spellTimerTriState
+			wantFast float64
+			wantSlow float64
+		}{
+			{"trans_lv4_yes", [2]int{8200, 8400}, 4, spellTimerTriYes, 120.0, 120.0},
+			{"trans_lv5_yes", [2]int{8200, 8400}, 5, spellTimerTriYes, 114.285714, 114.285714},
+			{"trans_lv8_yes", [2]int{8200, 8400}, 8, spellTimerTriYes, 109.090909, 109.090909},
+			{"trans_lv8_unknown", [2]int{8200, 8400}, 8, spellTimerTriUnknown, 109.090909, 120.0},
+			{"trans_wrong_tree", [2]int{8000, 8400}, 8, spellTimerTriYes, 120.0, 120.0},
+		} {
+			c := baseCast()
+			c.RuneTrees = tc.trees
+			c.Level = tc.level
+			c.Transcendence = tc.state
+			r, _ := computeSpellTimerReady(c)
+			assertR352Near(t, tc.name+" earliest", r.Earliest-100, tc.wantFast, 1e-4)
+			assertR352Near(t, tc.name+" latest", r.Latest-100, tc.wantSlow, 1e-4)
+		}
+
+		// 5. 万事通 8316（启迪系 8300）：3118(ap,mana,ah)+3158(ah,ms) -> 4 种独立属性(+4) + 3118(AH15+UH20) + 3158(AH10)
+		// 含万事通总急速 = 49 -> 120*100/149 = 80.536913；不含万事通总急速 = 45 -> 120*100/145 = 82.758621
+		for _, jc := range []struct {
+			name     string
+			trees    [2]int
+			state    spellTimerTriState
+			wantFast float64
+			wantSlow float64
+		}{
+			{"jack_yes", [2]int{8300, 8400}, spellTimerTriYes, 80.536913, 80.536913},
+			{"jack_unknown", [2]int{8300, 8400}, spellTimerTriUnknown, 80.536913, 82.758621},
+			{"jack_wrong_tree", [2]int{8000, 8400}, spellTimerTriYes, 82.758621, 82.758621},
+		} {
+			c := baseCast()
+			c.ItemIDs = []int{3118, 3158}
+			c.RuneTrees = jc.trees
+			c.JackOfAllTrades = jc.state
+			r, _ := computeSpellTimerReady(c)
+			assertR352Near(t, jc.name+" earliest", r.Earliest-100, jc.wantFast, 1e-4)
+			assertR352Near(t, jc.name+" latest", r.Latest-100, jc.wantSlow, 1e-4)
+		}
+
+		// 6. 蓝 Buff（仅 JUNGLE / MIDDLE 算进最早，不算进最晚；Lv<6:+10, Lv6-10:+15, Lv11+:+20）
+		for _, bc := range []struct {
+			name     string
+			pos      string
+			level    int
+			wantFast float64
+			wantSlow float64
+		}{
+			{"blue_jg_lv5", "JUNGLE", 5, 109.090909, 120.0},
+			{"blue_mid_lv6", "MIDDLE", 6, 104.347826, 120.0},
+			{"blue_mid_lv11", "MIDDLE", 11, 100.0, 120.0},
+			{"blue_top_lv11_none", "TOP", 11, 120.0, 120.0},
+		} {
+			c := baseCast()
+			c.Position = bc.pos
+			c.Level = bc.level
+			r, _ := computeSpellTimerReady(c)
+			assertR352Near(t, bc.name+" earliest", r.Earliest-100, bc.wantFast, 1e-4)
+			assertR352Near(t, bc.name+" latest", r.Latest-100, bc.wantSlow, 1e-4)
+		}
+
+		// 7. 终极猎人 8106（主宰系 8100：6 + 5*stacks，上限 5 层 = 31）
+		for _, uc := range []struct {
+			name     string
+			trees    [2]int
+			state    spellTimerTriState
+			stacks   int
+			wantFast float64
+			wantSlow float64
+		}{
+			{"uh_0_yes", [2]int{8100, 8400}, spellTimerTriYes, 0, 113.207547, 113.207547},  // 120*100/106
+			{"uh_3_yes", [2]int{8100, 8400}, spellTimerTriYes, 3, 99.173554, 99.173554},    // 120*100/121
+			{"uh_5_yes", [2]int{8100, 8400}, spellTimerTriYes, 5, 91.603053, 91.603053},    // 120*100/131
+			{"uh_7_capped_5", [2]int{8100, 8400}, spellTimerTriYes, 7, 91.603053, 91.603053},
+			{"uh_3_unknown", [2]int{8100, 8400}, spellTimerTriUnknown, 3, 99.173554, 120.0},
+			{"uh_wrong_tree", [2]int{8000, 8400}, spellTimerTriYes, 5, 120.0, 120.0},
+		} {
+			c := baseCast()
+			c.RuneTrees = uc.trees
+			c.UltimateHunter = uc.state
+			c.UltimateHunterStacks = uc.stacks
+			r, _ := computeSpellTimerReady(c)
+			assertR352Near(t, uc.name+" earliest", r.Earliest-100, uc.wantFast, 1e-4)
+			assertR352Near(t, uc.name+" latest", r.Latest-100, uc.wantSlow, 1e-4)
+		}
+
+		// 8. PostEffectSeconds（仅计入最晚且不吃急速）：3171(AH=20) -> 早 100.0，晚 100.0 + 6.5 = 106.5
+		cPost := baseCast()
+		cPost.ItemIDs = []int{3171}
+		cPost.PostEffectSeconds = 6.5
+		rPost, _ := computeSpellTimerReady(cPost)
+		assertR352Near(t, "post_effect earliest", rPost.Earliest-100, 100.0, 1e-6)
+		assertR352Near(t, "post_effect latest (+6.5s not hasted)", rPost.Latest-100, 106.5, 1e-6)
+
+		// 9. 公理圆弧（6696：AH=20，穿甲=18 -> 返还率 10% + 0.25%*18 = 14.5%；120s 冷却 100.0s，单次返还 14.5s）
+		cAxiom1 := baseCast()
+		cAxiom1.ItemIDs = []int{6696}
+		cAxiom1.AxiomKillTimes = []float64{120, 130}
+		rAxiom1, _ := computeSpellTimerReady(cAxiom1)
+		// 200 - 14.5 - 14.5 = 171.0
+		assertR352Near(t, "axiom two kills earliest", rAxiom1.Earliest, 171.0, 1e-4)
+		assertR352Near(t, "axiom two kills latest", rAxiom1.Latest, 171.0, 1e-4)
+
+		// 公理圆弧触底保护（剩余冷却不低于 0.5s）：原 200 就绪，190 击杀剩余 10s < 14.5s -> 190.5
+		cAxiomFloor := baseCast()
+		cAxiomFloor.ItemIDs = []int{6696}
+		cAxiomFloor.AxiomKillTimes = []float64{190}
+		rAxiomFloor, _ := computeSpellTimerReady(cAxiomFloor)
+		assertR352Near(t, "axiom floor 0.5s earliest", rAxiomFloor.Earliest, 190.5, 1e-4)
+		assertR352Near(t, "axiom floor 0.5s latest", rAxiomFloor.Latest, 190.5, 1e-4)
+	})
+
+	t.Run("multi_source_combination", func(t *testing.T) {
+		// 组合核验（全部独立手算常量）：
+		// Lv11 MIDDLE，基础 120s，At=500，装备 3118(AH15,UH20)+6696(AH20,Leth18)，海克斯龙 2 条(+10)，
+		// 属性碎片 Unknown(早+8/晚+0)，超然(巫术 8200) Yes(+10)，终极猎人(主宰 8100) 3层 Unknown(早+21/晚+0)，
+		// 蓝 Buff MIDDLE Lv11(早+20/晚+0)，PostEffectSeconds=4.0，At=520 一次公理圆弧击杀（返还率 10% + 0.25%*18 = 0.145）：
+		// - slowH = 15 + 20 + 20 + 10 + 10 = 75 -> cdSlow = 120*100/175 = 68.571429
+		// - fastH = 75 + 8 + 21 + 20 = 124      -> cdFast = 120*100/224 = 53.571429
+		// - 返还前：earliest = 553.571429，latest = 500 + 4.0 + 68.571429 = 572.571429
+		// - 520s 击杀返还：earliest = 553.571429 - 7.767857 = 545.803571；latest = 572.571429 - 9.942857 = 562.628571
+		r, ok := computeSpellTimerReady(spellTimerCast{
+			SpellKey:             spellTimerKeyUltimate,
+			BaseSeconds:          120,
+			At:                   500,
+			Level:                11,
+			Position:             "MIDDLE",
+			ItemIDs:              []int{3118, 6696},
+			RuneTrees:            [2]int{8200, 8100},
+			ShardHaste:           spellTimerTriUnknown,
+			Transcendence:        spellTimerTriYes,
+			JackOfAllTrades:      spellTimerTriNo,
+			UltimateHunter:       spellTimerTriUnknown,
+			UltimateHunterStacks: 3,
+			HextechDrakes:        2,
+			PostEffectSeconds:    4.0,
+			AxiomKillTimes:       []float64{520},
+		})
+		if !ok {
+			t.Fatal("multi-source combination compute failed")
+		}
+		assertR352Near(t, "combo HasteFast", r.HasteFast, 124.0, 1e-6)
+		assertR352Near(t, "combo HasteSlow", r.HasteSlow, 75.0, 1e-6)
+		assertR352Near(t, "combo Earliest after Axiom refund", r.Earliest, 545.803571, 1e-4)
+		assertR352Near(t, "combo Latest after PostEffect + Axiom refund", r.Latest, 562.628571, 1e-4)
+	})
+}
