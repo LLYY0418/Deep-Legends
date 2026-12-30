@@ -5658,53 +5658,39 @@
     finally {if(flights.get(target.key) === generation) flights.delete(target.key);}
   }
   function scheduleChampSelectLoads(data) {
-    const self = (data?.players || []).find(p => p.isCurrent), cid = liveRecommendationChampionId(self) || Number(data?.resolvedChampionId || 0);
+    const curSelf = x => (x?.players || []).find(p => p.isCurrent), pickCid = x => liveRecommendationChampionId(curSelf(x)) || Number(x?.resolvedChampionId || 0);
+    const self = curSelf(data), cid = pickCid(data);
     const unlocked = data?.phase === "ChampSelect" && Boolean(self) && (self.championLocked === false || (self.championLocked !== true && !(Number(self.championId) > 0)));
-    const d = (state.champSelectDebounce ||= { championId: 0, timer350: 0, timer700: 0, skippedCount: 0, settled350: 0, settled700: 0 });
+    const d = (state.champSelectDebounce ||= { championId: 0, timer350: 0, timer700: 0, skippedCount: 0, settled350: 0, settled700: 0 }), sr = globalThis.deepLegendsSpecialistRunes;
     const flush = (r) => { if (!(d.skippedCount > 0)) return; const count = d.skippedCount; d.skippedCount = 0; recordItemSetClientDiagnostic("champselect_hover_debounced", r, { count, gameId: Number(data?.gameId || 0), championId: cid }); };
-    const stop = () => { clearTimeout(d.timer350); clearTimeout(d.timer700); d.timer350 = d.timer700 = 0; };
     const abortOtherSpecialist = () => {
-      for (const fk of [...(state.specialistWarmFlights?.keys?.() || [])]) if (Number(String(fk).split(":")[0]) !== cid) {
-        state.specialistWarmFlights.delete(fk);
-        state.controllers?.get?.(`live-specialist-warm:${fk}`)?.abort?.();
-      }
-      for (const fk of [...(state.specialistRuneFlights?.keys?.() || [])]) if (Number(String(fk).split(":")[0]) !== cid) {
-        for (const m of [state.specialistRuneFlights, state.specialistRuneFlightTokens, state.specialistRuneFlightPlayers, state.specialistFlightMeta]) m?.delete?.(fk);
-        state.controllers?.get?.(`live-specialist-runes:${fk}`)?.abort?.();
-      }
+      if (sr?.clear_dwell_refill_timer) return sr.clear_dwell_refill_timer(state, "other", cid);
+      const other = (fk) => Number(String(fk).split(":")[0]) !== cid;
+      for (const fk of [...(state.specialistWarmFlights?.keys?.() || [])]) if (other(fk)) { state.specialistWarmFlights.delete(fk); state.controllers?.get?.(`live-specialist-warm:${fk}`)?.abort?.(); }
+      for (const fk of [...(state.specialistRuneFlights?.keys?.() || [])]) if (other(fk)) { for (const m of [state.specialistRuneFlights, state.specialistRuneFlightTokens, state.specialistRuneFlightPlayers, state.specialistFlightMeta]) m?.delete?.(fk); state.controllers?.get?.(`live-specialist-runes:${fk}`)?.abort?.(); }
     };
+    const reset = (id, skip = d.championId !== cid) => { if (skip && (d.timer350 || d.timer700)) d.skippedCount++; clearTimeout(d.timer350); clearTimeout(d.timer700); d.timer350 = d.timer700 = d.settled350 = d.settled700 = 0; d.championId = id; abortOtherSpecialist(); };
+    const load3 = (x) => { ensureLiveRecommendations(x); ensureProRunes(x); ensureLaneMatchupCandidates(x); };
     if (!unlocked) {
-      if (d.championId !== cid && (d.timer350 || d.timer700)) d.skippedCount++;
-      stop(); d.championId = cid; d.settled350 = d.settled700 = 0;
-      abortOtherSpecialist();
+      reset(cid);
       if (data?.phase === "ChampSelect" && self?.championLocked === true) flush("locked");
-      ensureLiveRecommendations(data); ensureProRunes(data); ensureLaneMatchupCandidates(data); ensureSpecialistRunes(data, { locked: true });
+      load3(data); ensureSpecialistRunes(data, { locked: true });
       globalThis.deepLegendsLiveTactics?.sync?.(data);
       return;
     }
     globalThis.deepLegendsLiveTactics?.sync?.(data);
-    if (cid <= 0) return stop();
-    if (d.championId !== cid) {
-      if (d.timer350 || d.timer700) d.skippedCount++;
-      stop(); d.championId = cid; d.settled350 = d.settled700 = 0;
-      abortOtherSpecialist();
-    }
+    if (cid <= 0) return reset(0, false);
+    if (d.championId !== cid) reset(cid);
     const rt = liveRecommendationTarget(data), pt = proRequestTarget(data), st = specialistRequestTarget(data), lc = laneMatchupContext(data);
     const lcOk = !lc || Boolean(state.laneMatchupPairs?.has?.(laneMatchupPairKey(data, lc)) && state.laneMatchupCandidates?.has?.(laneMatchupCandidateKey(lc)));
     const n3 = !((!rt || state.liveRecommendations?.has?.(rt.key)) && (!pt || state.proRunes?.has?.(pt.key)) && lcOk);
-    const specPlayers = st ? state.specialistPlayers?.get?.(st.key) : null;
-    const specMeta = st ? state.specialistRequestMeta?.get?.(st.key) : null;
-    const curEnemy = Number(lc?.enemy?.championId || 0);
-    const sp=st?state.specialistPending?.get?.(st.key):null,specPending=Boolean(sp&&(sp.pending||sp.sameMatchupPending));
-    const specReady = Boolean(st && !specPending && (!specMeta || Number(specMeta.enemy || 0) === curEnemy) && (
-      (state.specialistRunes?.has?.(st.key) && (!specPlayers?.length || specPlayers.some(p => p?.state === "ready" || p?.state === "empty")))
-      || (Array.isArray(specPlayers) && specPlayers.length > 0 && specPlayers.every(p => p?.state === "ready" || p?.state === "empty"))
-    ));
-    const n7 = !specReady && recommendationQueueHasTopPlayers(data);
-    const needsWarm = Boolean(n7 && !(st && specPlayers?.length));
+    const ss = sr?.schedule_readiness?.(state, st, Number(lc?.enemy?.championId || 0)) || { ready: Boolean(st && state.specialistRunes?.has?.(st.key)) };
+    const hasTop = recommendationQueueHasTopPlayers(data);
+    if (ss.paused && hasTop) ensureSpecialistRunes(data, { locked: false });
+    const n7 = !ss.ready && hasTop, warm = n7 && !ss.has_players;
     if (!n3 && !n7) return flush("settled");
-    const gen = Number(state.liveGameGeneration || 0), ok = () => !state.destroyed && gen === Number(state.liveGameGeneration || 0) && state.live?.phase === "ChampSelect" && (liveRecommendationChampionId((state.live.players || []).find(p => p.isCurrent)) || Number(state.live.resolvedChampionId || 0)) === cid;
-    if ((n3 || needsWarm) && !d.timer350 && d.settled350 !== cid) d.timer350 = setTimeout(() => { d.timer350 = 0; if (!ok()) return; d.settled350 = cid; flush("settled"); if (n3) { ensureLiveRecommendations(state.live); ensureProRunes(state.live); ensureLaneMatchupCandidates(state.live); } if (needsWarm && recommendationQueueHasTopPlayers(state.live)) ensureSpecialistRunes(state.live, { locked: false, warmOnly: true }); }, 350);
+    const gen = Number(state.liveGameGeneration || 0), ok = () => !state.destroyed && gen === Number(state.liveGameGeneration || 0) && state.live?.phase === "ChampSelect" && pickCid(state.live) === cid;
+    if ((n3 || warm) && !d.timer350 && d.settled350 !== cid) d.timer350 = setTimeout(() => { d.timer350 = 0; if (!ok()) return; d.settled350 = cid; flush("settled"); if (n3) load3(state.live); if (warm && recommendationQueueHasTopPlayers(state.live)) ensureSpecialistRunes(state.live, { locked: false, warmOnly: true }); }, 350);
     else if (d.settled350 === cid && !lcOk) ensureLaneMatchupCandidates(state.live);
     if (n7 && !d.timer700 && d.settled700 !== cid) d.timer700 = setTimeout(() => { d.timer700 = 0; if (!ok()) return; d.settled700 = cid; flush("settled"); ensureSpecialistRunes(state.live, { locked: false }); }, 550);
   }
@@ -6401,7 +6387,7 @@
       if (!target || state.proRuneFlights.has(target.key)) return;
       state.proRuneFlights.set(target.key, true);
       try {
-        if (!window.deepLegendsSpecialistRunes?.createPro) await window.deepLegendsSections.load("live-specialist-runes");
+        if (!window.deepLegendsSpecialistRunes?.createPro) await (state._sMod ||= window.deepLegendsSections.load("live-specialist-runes").finally(() => { state._sMod = 0; }));
         if (g !== Number(state.liveGameGeneration || 0)) return;
         state.proRuneFlights.delete(target.key);
         if (Number(proRequestTarget(state.live)?.championId) !== Number(target.championId)) return;
@@ -6433,10 +6419,12 @@
       const gameGeneration = state.liveGameGeneration;
       const keyGeneration = state.riotKeyGeneration;
       try {
-        if (!window.deepLegendsSpecialistRunes) await window.deepLegendsSections.load("live-specialist-runes");
-        if (gameGeneration !== state.liveGameGeneration || keyGeneration !== state.riotKeyGeneration) return;
-        const currentTarget = specialistRequestTarget(state.live);
-        if (!currentTarget || Number(currentTarget.championId) !== Number(target.championId)) return;
+        if (!window.deepLegendsSpecialistRunes) {
+          await (state._sMod ||= window.deepLegendsSections.load("live-specialist-runes").finally(() => { state._sMod = 0; }));
+          if (gameGeneration !== state.liveGameGeneration || keyGeneration !== state.riotKeyGeneration) return;
+          const currentTarget = specialistRequestTarget(state.live);
+          if (!currentTarget || Number(currentTarget.championId) !== Number(target.championId)) return;
+        }
         requestSpecialistRunes ||= window.deepLegendsSpecialistRunes.create({
           state, specialistRequestTarget, recommendationQueueHasTopPlayers, recordSpecialistRuneClientSkip,
           liveRecommendationsFor, noteChampSelectReady, specialistRuneFlightActive, specialistRuneTargetFlightActive,

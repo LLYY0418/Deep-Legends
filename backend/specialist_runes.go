@@ -2983,10 +2983,10 @@ func (p *riotProvider) runSpecialistPlayerScan(scanCtx context.Context, target *
 				}
 				tl_cached := p.has_cached_specialist_timeline(mID)
 				isBg := flight.background.Load()
-				var tl_owner *riotProvider
+				var tl_ticket *specialist_quota_reservation
 				if !tl_cached {
 					var okQuota bool
-					okQuota, _, tl_owner = p.reserve_specialist_timeline_quota_with_owner(p.clusterHost(), p.nowTime(), isBg)
+					okQuota, _, tl_ticket = p.reserve_specialist_timeline_quota_ticket(p.clusterHost(), p.nowTime(), isBg)
 					if !okQuota {
 						rowsMu.Lock()
 						bgStoppedByQuota = true
@@ -2996,8 +2996,8 @@ func (p *riotProvider) runSpecialistPlayerScan(scanCtx context.Context, target *
 					}
 				}
 				okRow := fetchTimelineForRow(rowPos, mID, pID)
-				if tl_owner != nil {
-					tl_owner.releaseSpecialistQuota(1)
+				if tl_ticket != nil {
+					tl_ticket.release(1)
 				}
 				if !okRow {
 					break
@@ -3190,15 +3190,15 @@ func (p *riotProvider) runSpecialistPlayerScan(scanCtx context.Context, target *
 			tl_cached := p.has_cached_specialist_timeline(matchID)
 			tlBg := flight.background.Load()
 			okTLQuota := true
-			var tl_owner *riotProvider
+			var tl_ticket *specialist_quota_reservation
 			if !tl_cached {
-				okTLQuota, _, tl_owner = p.reserve_specialist_timeline_quota_with_owner(p.clusterHost(), p.nowTime(), tlBg)
+				okTLQuota, _, tl_ticket = p.reserve_specialist_timeline_quota_ticket(p.clusterHost(), p.nowTime(), tlBg)
 			}
 			if okTLQuota {
 				capturedPos := rowPos
 				capturedMatchID := matchID
 				capturedPartID := participant.ParticipantID
-				captured_tl_owner := tl_owner
+				captured_tl_ticket := tl_ticket
 				isFirstExclusive := !firstRowExclusiveDone && validRiotMatchID(capturedMatchID) && capturedPartID > 0
 				var ownDone chan struct{}
 				var waitForFirst chan struct{}
@@ -3217,8 +3217,8 @@ func (p *riotProvider) runSpecialistPlayerScan(scanCtx context.Context, target *
 				go func() {
 					defer recoverPanic("specialist_runes.parallelTimeline")
 					defer tlWG.Done()
-					if captured_tl_owner != nil {
-						defer captured_tl_owner.releaseSpecialistQuota(1)
+					if captured_tl_ticket != nil {
+						defer captured_tl_ticket.release(1)
 					}
 					if ownDone != nil {
 						defer close(ownDone)
@@ -3602,14 +3602,14 @@ func (p *riotProvider) runSpecialistPlayerScan(scanCtx context.Context, target *
 					return
 				}
 
-				// 一次性为本轮补槽预占当前实际使用线路的 Riot 扫描额度，保证预占与释放落在同一 provider。
+				// 一次性为本轮补槽按「额度来源 + host」预占 Riot 扫描额度，保证释放精确归还原归属且绝不重复释放。
 				granted := 0
-				var scan_owner *riotProvider
+				var scan_ticket *specialist_quota_reservation
 				if uncachedWant > 0 {
 					wantQuota := min(uncachedWant, reservedTargetBudget)
 					if wantQuota > 0 {
 						var snap riotQuotaSnapshot
-						granted, snap, scan_owner = p.reserve_specialist_scan_quota_with_owner(p.clusterHost(), p.nowTime(), wantQuota, isBg)
+						granted, snap, scan_ticket = p.reserve_specialist_scan_quota_ticket(p.clusterHost(), p.nowTime(), wantQuota, isBg)
 						if granted == 0 {
 							target.mu.Lock()
 							target.releaseTargetDetailBudgetLocked(reservedTargetBudget)
@@ -3656,11 +3656,11 @@ func (p *riotProvider) runSpecialistPlayerScan(scanCtx context.Context, target *
 
 					capturedTask := task
 					capturedReserved := reservedQuota
-					captured_scan_owner := scan_owner
+					captured_scan_ticket := scan_ticket
 					go func() {
 						defer recoverPanic("specialist_runes.streamMatchDetail")
-						if capturedReserved {
-							defer captured_scan_owner.releaseSpecialistQuota(1)
+						if capturedReserved && captured_scan_ticket != nil {
+							defer captured_scan_ticket.release(1)
 						}
 						stepCtx, cancelStep := specialistStepContext(scanCtx, specialistMatchDetailTimeout)
 						m, detailErr := p.matchByID(stepCtx, capturedTask.matchID)
@@ -3674,8 +3674,8 @@ func (p *riotProvider) runSpecialistPlayerScan(scanCtx context.Context, target *
 						}
 					}()
 				}
-				if granted > usedGranted && scan_owner != nil {
-					scan_owner.releaseSpecialistQuota(granted - usedGranted)
+				if granted > usedGranted && scan_ticket != nil {
+					scan_ticket.release(granted - usedGranted)
 				}
 				if reservedTargetBudget > usedTargetBudget {
 					target.mu.Lock()
@@ -6420,8 +6420,17 @@ func (p *riotProvider) canStartSameMatchupBgScan(host string, now time.Time) (bo
 	return true, view.snap
 }
 
-// reserveSameMatchupBgQuota 按当前实际使用线路为后台同对位深扫预占 1 次额度并返回归属 provider。
+// reserveSameMatchupBgQuota 保留兼容签名，内部复用按来源+host 原子隔离的预占逻辑。
 func (p *riotProvider) reserveSameMatchupBgQuota(host string, now time.Time) (bool, riotQuotaSnapshot, *riotProvider) {
+	ok, snap, ticket := p.reserve_same_matchup_bg_quota_ticket(host, now)
+	if !ok || ticket == nil {
+		return false, snap, nil
+	}
+	return true, snap, ticket.owner
+}
+
+// reserve_same_matchup_bg_quota_ticket 按当前实际额度来源与目标 host 为后台同对位深扫原子预占 1 次额度并返回释放票据。
+func (p *riotProvider) reserve_same_matchup_bg_quota_ticket(host string, now time.Time) (bool, riotQuotaSnapshot, *specialist_quota_reservation) {
 	if p == nil {
 		return false, riotQuotaSnapshot{}, nil
 	}
@@ -6430,26 +6439,35 @@ func (p *riotProvider) reserveSameMatchupBgQuota(host string, now time.Time) (bo
 	if owner == nil {
 		owner = p
 	}
-	root := p.root_riot_provider()
-	peer_reserved := 0
-	if root.is_relay_sharing_quota() {
-		peer_reserved = root.total_family_specialist_reserved_excluding(owner)
+	gate, source_key := owner.host_admission_gate(host)
+	if gate != nil {
+		gate.mu.Lock()
+		defer gate.mu.Unlock()
+		owner.pull_shared_host_rate_under_gate(source_key, host, now)
 	}
+	peer_reserved := owner.total_source_specialist_reserved_for_host(host, owner)
+
 	owner.limitMu.Lock()
-	defer owner.limitMu.Unlock()
 	snap := owner.riotAppQuotaSnapshotLocked(host, now)
-	total_res := owner.specialistReserved + peer_reserved
+	own_reserved := owner.specialist_reserved_by_host[host]
+	total_res := own_reserved + peer_reserved
 	effective_used := snap.used + total_res
 	effective_rem := max(0, snap.remaining-total_res)
 	if effective_used >= specialistSameMatchupBgStopAt {
+		owner.limitMu.Unlock()
 		return false, snap, nil
 	}
 	if snap.limit > specialistVisibleSkillReserve && effective_rem <= specialistVisibleSkillReserve {
+		owner.limitMu.Unlock()
 		return false, snap, nil
 	}
-	owner.specialistReserved++
-	owner.specialist_reserved_atomic.Store(int64(owner.specialistReserved))
-	return true, snap, owner
+	owner.add_specialist_reserved_for_host_locked(host, 1)
+	owner.limitMu.Unlock()
+	return true, snap, &specialist_quota_reservation{
+		owner:     owner,
+		host:      host,
+		remaining: 1,
+	}
 }
 
 func countSlotSameMatchupLocked(slot *specialistPlayerSlot, enemyChampionID int64) int {
@@ -6737,7 +6755,7 @@ func (p *riotProvider) runSpecialistSameMatchupScan(scanCtx context.Context, tar
 
 		// 拉取时间线以保证同对位行带齐出门装与加点（遵守 65 停止护栏）。
 		if validRiotMatchID(matchID) && participant.ParticipantID > 0 {
-			okQuota, snap, sm_tl_owner := p.reserveSameMatchupBgQuota(p.clusterHost(), p.nowTime())
+			okQuota, snap, sm_tl_ticket := p.reserve_same_matchup_bg_quota_ticket(p.clusterHost(), p.nowTime())
 			if !okQuota {
 				return false, true, snap.resetAt
 			}
@@ -6745,7 +6763,7 @@ func (p *riotProvider) runSpecialistSameMatchupScan(scanCtx context.Context, tar
 			tlCtx = withRiotQueueLimit(tlCtx, specialistTimelineTimeout)
 			tlData, tlErr := p.specialistMatchTimeline(tlCtx, matchID, participant.ParticipantID)
 			tlCancel()
-			sm_tl_owner.releaseSpecialistQuota(1)
+			sm_tl_ticket.release(1)
 			if tlErr != nil {
 				if scanCtx.Err() != nil {
 					return false, false, time.Time{}
@@ -6806,14 +6824,14 @@ func (p *riotProvider) runSpecialistSameMatchupScan(scanCtx context.Context, tar
 		if cached := p.lookupCachedSpecialistMatch(matchID); cached != nil {
 			return cached, false, time.Time{}, nil
 		}
-		okQuota, snap, sm_detail_owner := p.reserveSameMatchupBgQuota(p.clusterHost(), p.nowTime())
+		okQuota, snap, sm_detail_ticket := p.reserve_same_matchup_bg_quota_ticket(p.clusterHost(), p.nowTime())
 		if !okQuota {
 			return nil, true, snap.resetAt, nil
 		}
 		stepCtx, cancelStep := specialistStepContext(scanCtx, specialistMatchDetailTimeout)
 		m, err := p.matchByID(stepCtx, matchID)
 		cancelStep()
-		sm_detail_owner.releaseSpecialistQuota(1)
+		sm_detail_ticket.release(1)
 		if err != nil {
 			if errors.Is(err, errThrottled) || specialistErrorKind(err) == "rate-limit" {
 				return nil, true, p.extractQuotaResetAt(err, p.nowTime()), err
@@ -6862,11 +6880,11 @@ func (p *riotProvider) runSpecialistSameMatchupScan(scanCtx context.Context, tar
 		// 3.1 获取账号 PUUID（优先复用已有 slot.puuid 或 7 天缓存）。
 		if puuid == "" {
 			cachedAcc := p.hasCachedSpecialistAccount(scanCtx, meta.Name, meta.Tagline)
-			var sm_acc_owner *riotProvider
+			var sm_acc_ticket *specialist_quota_reservation
 			if !cachedAcc {
 				var okQuota bool
 				var snap riotQuotaSnapshot
-				okQuota, snap, sm_acc_owner = p.reserveSameMatchupBgQuota(p.clusterHost(), p.nowTime())
+				okQuota, snap, sm_acc_ticket = p.reserve_same_matchup_bg_quota_ticket(p.clusterHost(), p.nowTime())
 				if !okQuota {
 					pausedByQuota = true
 					pauseResetAt = snap.resetAt
@@ -6878,8 +6896,8 @@ func (p *riotProvider) runSpecialistSameMatchupScan(scanCtx context.Context, tar
 			accCtx = context.WithValue(accCtx, riotPassiveAccountLookupKey{}, true)
 			acc, accErr := p.accountByRiotID(accCtx, meta.Name, meta.Tagline)
 			accCancel()
-			if !cachedAcc {
-				sm_acc_owner.releaseSpecialistQuota(1)
+			if sm_acc_ticket != nil {
+				sm_acc_ticket.release(1)
 			}
 			if accErr != nil {
 				if scanCtx.Err() != nil {
@@ -6901,7 +6919,7 @@ func (p *riotProvider) runSpecialistSameMatchupScan(scanCtx context.Context, tar
 		// 3.2 获取近期 50 场排位 matchIDs（若前台已按 count=50 拉取且在有效期内则直接复用，0 重复请求）。
 		now := p.nowTime()
 		if len(knownIDs) == 0 || knownCount < specialistRuneSameMatchupIDCount || now.Sub(knownAt) >= specialistRecentSummaryTTL {
-			okQuota, snap, sm_ids_owner := p.reserveSameMatchupBgQuota(p.clusterHost(), now)
+			okQuota, snap, sm_ids_ticket := p.reserve_same_matchup_bg_quota_ticket(p.clusterHost(), now)
 			if !okQuota {
 				pausedByQuota = true
 				pauseResetAt = snap.resetAt
@@ -6910,7 +6928,7 @@ func (p *riotProvider) runSpecialistSameMatchupScan(scanCtx context.Context, tar
 			idsCtx, idsCancel := specialistStepContext(scanCtx, specialistMatchIDsTimeout)
 			fetchedIDs, idsErr := p.matchIDsFiltered(idsCtx, puuid, 0, specialistRuneSameMatchupIDCount, 420, "ranked")
 			idsCancel()
-			sm_ids_owner.releaseSpecialistQuota(1)
+			sm_ids_ticket.release(1)
 			if idsErr != nil {
 				if scanCtx.Err() != nil {
 					return

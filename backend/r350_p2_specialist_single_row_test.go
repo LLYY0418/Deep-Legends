@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -405,212 +404,529 @@ func Test_r350_p2_unlocked_disk_hit_defers_refresh_until_locked_and_reuses_ids_a
 	})
 }
 
+type r350_six_hero_metrics struct {
+	refill_attempt_count              int
+	refill_filled_three_count         int
+	asia_charged                      int32
+	kr_charged                        int32
+	direct_asia_charged               int32
+	relay_asia_charged                int32
+	direct_kr_charged                 int32
+	relay_kr_charged                  int32
+	post_recovery_direct_asia_charged int32
+	post_recovery_direct_kr_charged   int32
+	asia_429_count                    int32
+	kr_429_count                      int32
+	kr_status_probe_count             int32
+	direct_dns_fail_count             int32
+	direct_asia_remaining             int
+	relay_asia_remaining              int
+}
+
+// run_r350_six_champions_habit_scenario 执行「连换 6 个无缓存英雄各看首人 5 秒再锁定第 6 个」的完整模拟，
+// 使用真实 DNS 解析失败类型（net.OpError{Op:"dial", Err:*net.DNSError}），启用对位段位 kr 计数，
+// 核查所有响应状态码与 JSON 解码，区分补齐尝试与实际满 3 条，并硬断言零 429、分桶隔离与路由恢复。
+func run_r350_six_champions_habit_scenario(t *testing.T, scenario string, shared_same_key bool) r350_six_hero_metrics {
+	t.Helper()
+	key_store, provider, _ := r266Embedded(t)
+	defer provider.closeSpecialistState()
+	if shared_same_key {
+		provider.shared_relay_key_mode = riot_shared_key_same
+	} else {
+		provider.shared_relay_key_mode = riot_shared_key_different
+	}
+
+	var clock_mu sync.Mutex
+	start_clock := time.Now()
+	cur_clock := start_clock
+	now_fn := func() time.Time {
+		clock_mu.Lock()
+		defer clock_mu.Unlock()
+		return cur_clock
+	}
+	advance_clock := func(delta time.Duration) {
+		if delta <= 0 {
+			return
+		}
+		clock_mu.Lock()
+		cur_clock = cur_clock.Add(delta)
+		clock_mu.Unlock()
+	}
+	key_store.now = now_fn
+	provider.limitNow = now_fn
+	provider.starterNow = now_fn
+	riotRelays.now = now_fn
+	riotRelays.mu.Lock()
+	riotRelays.lastSuccess = start_clock
+	riotRelays.mu.Unlock()
+	for _, sample := range []time.Duration{120 * time.Millisecond, 140 * time.Millisecond, 160 * time.Millisecond} {
+		riotRelays.recordTTFB(sample)
+	}
+
+	prev_emb := riotEmbeddedKey
+	if scenario == "relay_only" {
+		riotEmbeddedKey = func() string { return "" }
+		key_store.mu.Lock()
+		key_store.key = ""
+		key_store.mu.Unlock()
+	}
+	defer func() { riotEmbeddedKey = prev_emb }()
+
+	provider.limitSleep = func(ctx context.Context, delay time.Duration) error {
+		if delay > 5*time.Second {
+			return errThrottled
+		}
+		advance_clock(delay)
+		return ctx.Err()
+	}
+	_ = provider.ensure_relay_provider()
+
+	type champ_item struct {
+		id   int64
+		slug string
+		name string
+	}
+	champs := make([]champ_item, 6)
+	boards := make(map[string][]championTopPlayer, 6)
+	player_matches := make(map[string][]string, 6)
+	match_champ := make(map[string]int64, 30)
+	match_owner := make(map[string]string, 30)
+	var detail_hits sync.Map
+
+	provider.champions.mu.Lock()
+	for idx := 0; idx < 6; idx++ {
+		cid := int64(301 + idx)
+		slug := fmt.Sprintf("habitchamp%d", idx)
+		name := fmt.Sprintf("习惯英雄%d", idx)
+		champs[idx] = champ_item{id: cid, slug: slug, name: name}
+		provider.champions.championMeta[int(cid)] = championMetadata{ID: int(cid), Slug: slug, NameZH: name}
+		pname := fmt.Sprintf("HabitP%d", idx)
+		puuid := fmt.Sprintf("puuid-habit-%d", idx)
+		boards[slug] = []championTopPlayer{{Name: pname, Tagline: "KR1", Tier: "CHALLENGER 1", LP: "1100 LP", Games: "150", WinRate: 60}}
+		mids := make([]string, 5)
+		for m_idx := 0; m_idx < 5; m_idx++ {
+			mid := fmt.Sprintf("KR_%d", 950000+idx*10+m_idx)
+			mids[m_idx] = mid
+			match_owner[mid] = puuid
+			if m_idx == 0 || m_idx == 3 {
+				match_champ[mid] = 999
+			} else {
+				match_champ[mid] = cid
+			}
+		}
+		player_matches[puuid] = mids
+	}
+	provider.champions.mu.Unlock()
+
+	var shared_asia_used atomic.Int32
+	var shared_kr_used atomic.Int32
+	var direct_asia_used atomic.Int32
+	var relay_asia_used atomic.Int32
+	var direct_kr_used atomic.Int32
+	var relay_kr_used atomic.Int32
+	var asia_req_count atomic.Int32
+	var kr_req_count atomic.Int32
+	var direct_asia_req atomic.Int32
+	var relay_asia_req atomic.Int32
+	var direct_kr_req atomic.Int32
+	var relay_kr_req atomic.Int32
+	var asia_charged_count atomic.Int32
+	var kr_charged_count atomic.Int32
+	var direct_asia_charged atomic.Int32
+	var relay_asia_charged atomic.Int32
+	var direct_kr_charged atomic.Int32
+	var relay_kr_charged atomic.Int32
+	var post_recovery_direct_asia_charged atomic.Int32
+	var post_recovery_direct_kr_charged atomic.Int32
+	var asia_429_count atomic.Int32
+	var kr_429_count atomic.Int32
+	var kr_status_probe_count atomic.Int32
+	var direct_dns_fail_count atomic.Int32
+
+	match_base_ms := start_clock.Add(-time.Hour).UnixMilli()
+	provider.champions.client = &http.Client{Transport: r196RoundTrip(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Host == opggMCPHost {
+			return specialistTestResponse(req, http.StatusNotFound, `{}`)
+		}
+		if req.URL.Host == opggPageHost {
+			for slug, roster := range boards {
+				if strings.Contains(req.URL.Path, "/"+slug+"/") || strings.HasSuffix(req.URL.Path, "/"+slug) {
+					return specialistTestResponse(req, http.StatusOK, specialistLeaderboardBody(roster...))
+				}
+			}
+			return specialistTestResponse(req, http.StatusNotFound, `{}`)
+		}
+		is_relay := req.URL.Host == "relay.example"
+		req_elapsed := now_fn().Sub(start_clock)
+		if !is_relay && scenario == "direct_down_30s" && req_elapsed < 30*time.Second {
+			direct_dns_fail_count.Add(1)
+			return nil, r349_new_direct_dns_failure(req.URL.Hostname())
+		}
+		is_kr := strings.HasPrefix(req.URL.Host, "kr.") || strings.Contains(req.URL.Path, "/r/kr/")
+		if is_kr {
+			kr_req_count.Add(1)
+			if is_relay {
+				relay_kr_req.Add(1)
+			} else {
+				direct_kr_req.Add(1)
+			}
+		} else {
+			asia_req_count.Add(1)
+			if is_relay {
+				relay_asia_req.Add(1)
+			} else {
+				direct_asia_req.Add(1)
+			}
+		}
+		if strings.Contains(req.URL.Path, "/lol/status/v4/platform-data") {
+			kr_status_probe_count.Add(1)
+			return r206RelayResponse(http.StatusOK, []byte(`{"id":"KR","maintenances":[],"incidents":[]}`)), nil
+		}
+
+		// 按共享或独立额度桶统计各主机实际扣减（实扣）、恢复后直连与 429 限流次数。
+		var used int32
+		if is_kr {
+			if shared_same_key {
+				used = shared_kr_used.Add(1)
+			} else if is_relay {
+				used = relay_kr_used.Add(1)
+			} else {
+				used = direct_kr_used.Add(1)
+			}
+			if used > 100 {
+				kr_429_count.Add(1)
+				resp_429 := r206RelayResponse(http.StatusTooManyRequests, []byte(`{}`))
+				resp_429.Header.Set("Retry-After", "60")
+				resp_429.Header.Set("X-Rate-Limit-Type", "application")
+				return resp_429, nil
+			}
+			kr_charged_count.Add(1)
+			if is_relay {
+				relay_kr_charged.Add(1)
+			} else {
+				direct_kr_charged.Add(1)
+				if scenario == "direct_down_30s" && req_elapsed >= 30*time.Second {
+					post_recovery_direct_kr_charged.Add(1)
+				}
+			}
+		} else {
+			if shared_same_key {
+				used = shared_asia_used.Add(1)
+			} else if is_relay {
+				used = relay_asia_used.Add(1)
+			} else {
+				used = direct_asia_used.Add(1)
+			}
+			if used > 100 {
+				asia_429_count.Add(1)
+				resp_429 := r206RelayResponse(http.StatusTooManyRequests, []byte(`{}`))
+				resp_429.Header.Set("Retry-After", "60")
+				resp_429.Header.Set("X-Rate-Limit-Type", "application")
+				return resp_429, nil
+			}
+			asia_charged_count.Add(1)
+			if is_relay {
+				relay_asia_charged.Add(1)
+			} else {
+				direct_asia_charged.Add(1)
+				if scenario == "direct_down_30s" && req_elapsed >= 30*time.Second {
+					post_recovery_direct_asia_charged.Add(1)
+				}
+			}
+		}
+		wrap_ok := func(body string) (*http.Response, error) {
+			resp := r206RelayResponse(http.StatusOK, []byte(body))
+			resp.Header.Set("X-App-Rate-Limit", "100:120,20:1")
+			resp.Header.Set("X-App-Rate-Limit-Count", strconv.Itoa(int(used))+":120,1:1")
+			return resp, nil
+		}
+		switch {
+		case strings.Contains(req.URL.Path, "/lol/league/v4/entries/by-puuid/"):
+			return wrap_ok(`[{"queueType":"RANKED_SOLO_5x5","tier":"MASTER","rank":"I"}]`)
+		case strings.Contains(req.URL.Path, "/accounts/by-riot-id/"):
+			parts := strings.Split(req.URL.Path, "/accounts/by-riot-id/")
+			gname := strings.Split(parts[1], "/")[0]
+			var idx_num int
+			_, _ = fmt.Sscanf(gname, "HabitP%d", &idx_num)
+			puuid := fmt.Sprintf("puuid-habit-%d", idx_num)
+			return wrap_ok(fmt.Sprintf(`{"puuid":%q,"gameName":%q,"tagLine":"KR1"}`, puuid, gname))
+		case strings.HasSuffix(req.URL.Path, "/ids"):
+			marker := "/by-puuid/"
+			pos := strings.Index(req.URL.Path, marker)
+			rest := req.URL.Path[pos+len(marker):]
+			puuid := rest[:strings.Index(rest, "/")]
+			raw, _ := json.Marshal(player_matches[puuid])
+			return wrap_ok(string(raw))
+		case strings.HasSuffix(req.URL.Path, "/timeline"):
+			return wrap_ok(r334TestTimeline)
+		case strings.Contains(req.URL.Path, "/matches/KR_950"):
+			mid := req.URL.Path[strings.LastIndex(req.URL.Path, "/")+1:]
+			ptr, _ := detail_hits.LoadOrStore(mid, &atomic.Int32{})
+			ptr.(*atomic.Int32).Add(1)
+			return wrap_ok(r337MatchBody(mid, match_owner[mid], match_champ[mid], 238, "mid", match_base_ms, 1800))
+		default:
+			return r206RelayResponse(http.StatusNotFound, []byte(`{}`)), nil
+		}
+	})}
+
+	test_app := r175App(t)
+	test_app.riot = provider
+	test_app.champions = provider.champions
+	provider.champions.diag = test_app.recordDiagnostic
+	// 启用对位段位查询，确保六英雄模拟真实触发并统计 kr 主机请求与额度。
+	provider.opponentRankScore = func(ctx context.Context, puuid string) rankScoreEntry {
+		entries, err := provider.leagueEntries(ctx, puuid)
+		if err != nil || len(entries) == 0 {
+			return rankScoreEntry{}
+		}
+		return rankScoreEntry{known: true, tier: entries[0].Tier, division: entries[0].Rank}
+	}
+
+	refill_attempt_count := 0
+	refill_filled_three_count := 0
+	for idx, ch := range champs {
+		base_url := fmt.Sprintf("/api/gameplay/specialist-runes?championId=%d&position=mid&progressive=1&complete=1&player=0&locked=0", ch.id)
+		rec := httptest.NewRecorder()
+		test_app.handleGameplaySpecialistRunes(rec, httptest.NewRequest(http.MethodGet, base_url, nil))
+		var resp struct {
+			Runes                []gameplayRecommendationRune `json:"runes"`
+			UnlockedSinglePaused bool                         `json:"unlockedSinglePaused"`
+		}
+		if err := r349_decode_specialist_json(rec, &resp); err != nil {
+			t.Fatalf("scenario=%s shared=%v hero #%d decode: %v", scenario, shared_same_key, idx+1, err)
+		}
+		if len(resp.Runes) < 1 || resp.Runes[0].Build == nil || len(resp.Runes[0].Build.SkillOrder) == 0 {
+			t.Fatalf("scenario=%s shared=%v hero #%d (%d) failed to show 1st complete row: %+v", scenario, shared_same_key, idx+1, ch.id, resp.Runes)
+		}
+		// 停留补齐计时严格从首条完整行可见时刻（first_shown_sim）起算 5 秒，分别记录补齐尝试与实际满 3 条数。
+		first_shown_sim := now_fn()
+		dwell_due := r349_dwell_refill_due_at(first_shown_sim)
+		advance_clock(dwell_due.Sub(now_fn()))
+		if idx < 5 && resp.UnlockedSinglePaused {
+			rec_refill := httptest.NewRecorder()
+			test_app.handleGameplaySpecialistRunes(rec_refill, httptest.NewRequest(http.MethodGet, base_url+"&refill=1", nil))
+			var refill_resp struct {
+				Runes []gameplayRecommendationRune `json:"runes"`
+			}
+			if err := r349_decode_specialist_json(rec_refill, &refill_resp); err != nil {
+				t.Fatalf("scenario=%s shared=%v hero #%d refill decode: %v", scenario, shared_same_key, idx+1, err)
+			}
+			complete_rows := 0
+			for _, row := range refill_resp.Runes {
+				if row.Build != nil && len(row.Build.SkillOrder) > 0 {
+					complete_rows++
+				}
+			}
+			if complete_rows < 1 {
+				t.Fatalf("scenario=%s shared=%v hero #%d refill returned empty complete rows", scenario, shared_same_key, idx+1)
+			}
+			refill_attempt_count++
+			if complete_rows >= 3 {
+				refill_filled_three_count++
+			}
+		}
+	}
+
+	// 锁定第 6 个英雄（locked=1）：必须补满 3 条完整行，且不重复读已读过的对局。
+	last_ch := champs[5]
+	lock_url := fmt.Sprintf("/api/gameplay/specialist-runes?championId=%d&position=mid&progressive=1&complete=1&player=0&locked=1", last_ch.id)
+	rec_lock := httptest.NewRecorder()
+	test_app.handleGameplaySpecialistRunes(rec_lock, httptest.NewRequest(http.MethodGet, lock_url, nil))
+	var lock_resp struct {
+		Runes   []gameplayRecommendationRune `json:"runes"`
+		Pending bool                         `json:"pending"`
+	}
+	if err := r349_decode_specialist_json(rec_lock, &lock_resp); err != nil {
+		t.Fatalf("scenario=%s shared=%v lock 6th hero decode: %v", scenario, shared_same_key, err)
+	}
+	lock_complete_rows := 0
+	for _, row := range lock_resp.Runes {
+		if row.Build != nil && len(row.Build.SkillOrder) > 0 {
+			lock_complete_rows++
+		}
+	}
+	if len(lock_resp.Runes) != 3 || lock_complete_rows != 3 || lock_resp.Pending {
+		t.Fatalf("scenario=%s shared=%v locking 6th hero must fill 3 complete rows, got rows=%d complete=%d pending=%v",
+			scenario, shared_same_key, len(lock_resp.Runes), lock_complete_rows, lock_resp.Pending)
+	}
+	for m_idx := 0; m_idx < 5; m_idx++ {
+		mid := fmt.Sprintf("KR_%d", 950050+m_idx)
+		raw, ok := detail_hits.Load(mid)
+		if !ok || raw.(*atomic.Int32).Load() != 1 {
+			t.Fatalf("scenario=%s shared=%v 6th hero match %s hits=%v, want 1", scenario, shared_same_key, mid, raw)
+		}
+	}
+
+	// 核对各主机请求与「实扣 + 429 + 探测」账目完全闭环。
+	asia_charged := asia_charged_count.Load()
+	kr_charged := kr_charged_count.Load()
+	d_asia_charged := direct_asia_charged.Load()
+	r_asia_charged := relay_asia_charged.Load()
+	d_kr_charged := direct_kr_charged.Load()
+	r_kr_charged := relay_kr_charged.Load()
+	post_rec_d_asia := post_recovery_direct_asia_charged.Load()
+	post_rec_d_kr := post_recovery_direct_kr_charged.Load()
+	asia_429 := asia_429_count.Load()
+	kr_429 := kr_429_count.Load()
+	probes := kr_status_probe_count.Load()
+	dns_errs := direct_dns_fail_count.Load()
+
+	if asia_charged+asia_429 != asia_req_count.Load() {
+		t.Fatalf("scenario=%s shared=%v asia accounting mismatch: req=%d charged=%d rate429=%d",
+			scenario, shared_same_key, asia_req_count.Load(), asia_charged, asia_429)
+	}
+	if kr_charged+kr_429+probes != kr_req_count.Load() {
+		t.Fatalf("scenario=%s shared=%v kr accounting mismatch: req=%d charged=%d rate429=%d probes=%d",
+			scenario, shared_same_key, kr_req_count.Load(), kr_charged, kr_429, probes)
+	}
+	if d_asia_charged+r_asia_charged != asia_charged {
+		t.Fatalf("scenario=%s shared=%v asia route split mismatch: total=%d d=%d r=%d",
+			scenario, shared_same_key, asia_charged, d_asia_charged, r_asia_charged)
+	}
+	if d_kr_charged+r_kr_charged != kr_charged {
+		t.Fatalf("scenario=%s shared=%v kr route split mismatch: total=%d d=%d r=%d",
+			scenario, shared_same_key, kr_charged, d_kr_charged, r_kr_charged)
+	}
+
+	// 硬断言：零 429、启用 kr 计数、补齐尝试与实际满三条准确。
+	if asia_429 != 0 || kr_429 != 0 {
+		t.Fatalf("scenario=%s shared=%v must produce zero 429, got asia_429=%d kr_429=%d",
+			scenario, shared_same_key, asia_429, kr_429)
+	}
+	if asia_charged <= 0 || kr_charged <= 0 {
+		t.Fatalf("scenario=%s shared=%v must record non-zero asia and kr charges, got asia=%d kr=%d",
+			scenario, shared_same_key, asia_charged, kr_charged)
+	}
+	if refill_attempt_count != 5 {
+		t.Fatalf("scenario=%s shared=%v expected 5 dwell refill attempts, got %d",
+			scenario, shared_same_key, refill_attempt_count)
+	}
+	want_filled_three := 3
+	if !shared_same_key && scenario == "both_healthy" {
+		want_filled_three = 5
+	}
+	if refill_filled_three_count != want_filled_three {
+		t.Fatalf("scenario=%s shared=%v expected %d refills reaching 3 complete rows, got %d",
+			scenario, shared_same_key, want_filled_three, refill_filled_three_count)
+	}
+
+	direct_asia_snap := provider.riotAppQuotaSnapshot(provider.clusterHost(), now_fn())
+	relay_asia_snap := provider.ensure_relay_provider().riotAppQuotaSnapshot(provider.clusterHost(), now_fn())
+
+	if shared_same_key {
+		if asia_charged > 100 || kr_charged > 100 {
+			t.Fatalf("scenario=%s shared single bucket per-host charged > 100: asia=%d kr=%d", scenario, asia_charged, kr_charged)
+		}
+		if shared_asia_used.Load() != asia_charged || shared_kr_used.Load() != kr_charged {
+			t.Fatalf("scenario=%s shared bucket count mismatch: shared(asia=%d kr=%d) charged(asia=%d kr=%d)",
+				scenario, shared_asia_used.Load(), shared_kr_used.Load(), asia_charged, kr_charged)
+		}
+		if direct_asia_used.Load() != 0 || relay_asia_used.Load() != 0 || direct_kr_used.Load() != 0 || relay_kr_used.Load() != 0 {
+			t.Fatalf("scenario=%s shared mode must not charge independent buckets", scenario)
+		}
+	} else {
+		if shared_asia_used.Load() != 0 || shared_kr_used.Load() != 0 {
+			t.Fatalf("scenario=%s diff-key mode must not charge shared buckets", scenario)
+		}
+		if d_asia_charged > 100 || r_asia_charged > 100 || d_kr_charged > 100 || r_kr_charged > 100 {
+			t.Fatalf("scenario=%s diff-key individual bucket exceeded 100: d_asia=%d r_asia=%d d_kr=%d r_kr=%d",
+				scenario, d_asia_charged, r_asia_charged, d_kr_charged, r_kr_charged)
+		}
+		if scenario == "both_healthy" && direct_asia_snap.remaining >= relay_asia_snap.remaining {
+			t.Fatalf("both_healthy diff-key must keep direct and relay local buckets separate, got direct_rem=%d relay_rem=%d",
+				direct_asia_snap.remaining, relay_asia_snap.remaining)
+		}
+		if scenario == "direct_down_30s" && direct_asia_snap.remaining == relay_asia_snap.remaining {
+			t.Fatalf("direct_down_30s diff-key must keep direct and relay local buckets separate, got direct_rem=%d relay_rem=%d",
+				direct_asia_snap.remaining, relay_asia_snap.remaining)
+		}
+	}
+
+	switch scenario {
+	case "both_healthy":
+		if dns_errs != 0 || d_asia_charged <= 0 || d_kr_charged <= 0 {
+			t.Fatalf("both_healthy shared=%v expected zero dns error and direct traffic, got dns=%d d_asia=%d d_kr=%d",
+				shared_same_key, dns_errs, d_asia_charged, d_kr_charged)
+		}
+	case "relay_only":
+		if direct_asia_req.Load() != 0 || direct_kr_req.Load() != 0 || d_asia_charged != 0 || d_kr_charged != 0 || dns_errs != 0 {
+			t.Fatalf("relay_only shared=%v must have zero direct traffic, got req(d_asia=%d d_kr=%d) charged(d_asia=%d d_kr=%d) dns=%d",
+				shared_same_key, direct_asia_req.Load(), direct_kr_req.Load(), d_asia_charged, d_kr_charged, dns_errs)
+		}
+		if r_asia_charged <= 0 || r_kr_charged <= 0 {
+			t.Fatalf("relay_only shared=%v expected relay traffic on asia and kr, got r_asia=%d r_kr=%d",
+				shared_same_key, r_asia_charged, r_kr_charged)
+		}
+	case "direct_down_30s":
+		if dns_errs <= 0 || r_asia_charged <= 0 || r_kr_charged <= 0 {
+			t.Fatalf("direct_down_30s shared=%v expected dns failures and relay failover, got dns=%d r_asia=%d r_kr=%d",
+				shared_same_key, dns_errs, r_asia_charged, r_kr_charged)
+		}
+		if probes <= 0 || post_rec_d_asia <= 0 || post_rec_d_kr <= 0 {
+			t.Fatalf("direct_down_30s shared=%v expected probe and post-30s direct recovery on lock, got probes=%d post_rec_d_asia=%d post_rec_d_kr=%d",
+				shared_same_key, probes, post_rec_d_asia, post_rec_d_kr)
+		}
+	}
+
+	mode_label := "shared"
+	if !shared_same_key {
+		mode_label = "different_keys"
+	}
+	t.Logf("R350_HABIT_6HERO mode=%s scenario=%s all_6_shown=true last_locked_rows=%d refill_try=%d refill_full3=%d req(asia=%d kr=%d) charged(asia=%d[d=%d,r=%d] kr=%d[d=%d,r=%d]) post_rec_d(asia=%d kr=%d) probes=%d rem(d_asia=%d r_asia=%d) rate429(asia=%d kr=%d) dns_err=%d",
+		mode_label, scenario, len(lock_resp.Runes), refill_attempt_count, refill_filled_three_count,
+		asia_req_count.Load(), kr_req_count.Load(),
+		asia_charged, d_asia_charged, r_asia_charged,
+		kr_charged, d_kr_charged, r_kr_charged,
+		post_rec_d_asia, post_rec_d_kr, probes,
+		direct_asia_snap.remaining, relay_asia_snap.remaining,
+		asia_429, kr_429, dns_errs)
+
+	return r350_six_hero_metrics{
+		refill_attempt_count:              refill_attempt_count,
+		refill_filled_three_count:         refill_filled_three_count,
+		asia_charged:                      asia_charged,
+		kr_charged:                        kr_charged,
+		direct_asia_charged:               d_asia_charged,
+		relay_asia_charged:                r_asia_charged,
+		direct_kr_charged:                 d_kr_charged,
+		relay_kr_charged:                  r_kr_charged,
+		post_recovery_direct_asia_charged: post_rec_d_asia,
+		post_recovery_direct_kr_charged:   post_rec_d_kr,
+		asia_429_count:                    asia_429,
+		kr_429_count:                      kr_429,
+		kr_status_probe_count:             probes,
+		direct_dns_fail_count:             dns_errs,
+		direct_asia_remaining:             direct_asia_snap.remaining,
+		relay_asia_remaining:              relay_asia_snap.remaining,
+	}
+}
+
 // Test_r350_p2_real_habit_six_champions_5s_dwell_then_lock_last 验证真实选人习惯：
-// 共用单份 100/120s 额度下，连换 6 个无缓存英雄，每个只看第 1 位、停留 5 秒（停留满 5s 且额度 >= 70 时照常补齐），再锁定第 6 个英雄：
+// 共用单份 100/120s 额度与独立额度下，连换 6 个无缓存英雄，每个只看第 1 位、停留 5 秒（停留满 5s 且额度 >= 70 时照常补齐），再锁定第 6 个英雄：
 // 三种网络情况下 6 位选手必须全部出来，且最后一个锁定后补满 3 条完整行（不重复读已读对局）。
 func Test_r350_p2_real_habit_six_champions_5s_dwell_then_lock_last(t *testing.T) {
+	shared_results := make(map[string]r350_six_hero_metrics, 3)
 	for _, scenario := range []string{"both_healthy", "direct_down_30s", "relay_only"} {
 		t.Run(scenario, func(t *testing.T) {
-			key_store, provider, _ := r266Embedded(t)
-			defer provider.closeSpecialistState()
-			provider.shared_relay_key_mode = riot_shared_key_same
-
-			var clock_mu sync.Mutex
-			start_clock := time.Now()
-			cur_clock := start_clock
-			now_fn := func() time.Time {
-				clock_mu.Lock()
-				defer clock_mu.Unlock()
-				return cur_clock
-			}
-			advance_clock := func(delta time.Duration) {
-				if delta <= 0 {
-					return
-				}
-				clock_mu.Lock()
-				cur_clock = cur_clock.Add(delta)
-				clock_mu.Unlock()
-			}
-			key_store.now = now_fn
-			provider.limitNow = now_fn
-			provider.starterNow = now_fn
-			riotRelays.now = now_fn
-			for _, sample := range []time.Duration{120 * time.Millisecond, 140 * time.Millisecond, 160 * time.Millisecond} {
-				riotRelays.recordTTFB(sample)
-			}
-
-			prev_emb := riotEmbeddedKey
-			if scenario == "relay_only" {
-				riotEmbeddedKey = func() string { return "" }
-				key_store.mu.Lock()
-				key_store.key = ""
-				key_store.mu.Unlock()
-			}
-			defer func() { riotEmbeddedKey = prev_emb }()
-
-			provider.limitSleep = func(ctx context.Context, delay time.Duration) error {
-				if delay > 5*time.Second {
-					return errThrottled
-				}
-				advance_clock(delay)
-				return ctx.Err()
-			}
-			_ = provider.ensure_relay_provider()
-
-			type champ_item struct {
-				id   int64
-				slug string
-				name string
-			}
-			champs := make([]champ_item, 6)
-			boards := make(map[string][]championTopPlayer, 6)
-			player_matches := make(map[string][]string, 6)
-			match_champ := make(map[string]int64, 30)
-			match_owner := make(map[string]string, 30)
-			var detail_hits sync.Map
-
-			provider.champions.mu.Lock()
-			for idx := 0; idx < 6; idx++ {
-				cid := int64(301 + idx)
-				slug := fmt.Sprintf("habitchamp%d", idx)
-				name := fmt.Sprintf("习惯英雄%d", idx)
-				champs[idx] = champ_item{id: cid, slug: slug, name: name}
-				provider.champions.championMeta[int(cid)] = championMetadata{ID: int(cid), Slug: slug, NameZH: name}
-				pname := fmt.Sprintf("HabitP%d", idx)
-				puuid := fmt.Sprintf("puuid-habit-%d", idx)
-				boards[slug] = []championTopPlayer{{Name: pname, Tagline: "KR1", Tier: "CHALLENGER 1", LP: "1100 LP", Games: "150", WinRate: 60}}
-				mids := make([]string, 5)
-				for m_idx := 0; m_idx < 5; m_idx++ {
-					mid := fmt.Sprintf("KR_%d", 950000+idx*10+m_idx)
-					mids[m_idx] = mid
-					match_owner[mid] = puuid
-					if m_idx == 0 || m_idx == 3 {
-						match_champ[mid] = 999
-					} else {
-						match_champ[mid] = cid
-					}
-				}
-				player_matches[puuid] = mids
-			}
-			provider.champions.mu.Unlock()
-
-			var shared_asia_used atomic.Int32
-			match_base_ms := start_clock.Add(-time.Hour).UnixMilli()
-			provider.champions.client = &http.Client{Transport: r196RoundTrip(func(req *http.Request) (*http.Response, error) {
-				if req.URL.Host == opggMCPHost {
-					return specialistTestResponse(req, http.StatusNotFound, `{}`)
-				}
-				if req.URL.Host == opggPageHost {
-					for slug, roster := range boards {
-						if strings.Contains(req.URL.Path, "/"+slug+"/") || strings.HasSuffix(req.URL.Path, "/"+slug) {
-							return specialistTestResponse(req, http.StatusOK, specialistLeaderboardBody(roster...))
-						}
-					}
-					return specialistTestResponse(req, http.StatusNotFound, `{}`)
-				}
-				is_relay := req.URL.Host == "relay.example"
-				if !is_relay && scenario == "direct_down_30s" && now_fn().Sub(start_clock) < 30*time.Second {
-					return nil, errors.New("direct dns down 30s")
-				}
-				if strings.Contains(req.URL.Path, "/lol/status/v4/platform-data") {
-					return r206RelayResponse(http.StatusOK, []byte(`{"id":"KR","maintenances":[],"incidents":[]}`)), nil
-				}
-				is_kr := strings.HasPrefix(req.URL.Host, "kr.") || strings.Contains(req.URL.Path, "/r/kr/")
-				used := int32(1)
-				if !is_kr {
-					used = shared_asia_used.Add(1)
-					if used > 100 {
-						resp_429 := r206RelayResponse(http.StatusTooManyRequests, []byte(`{}`))
-						resp_429.Header.Set("Retry-After", "60")
-						resp_429.Header.Set("X-Rate-Limit-Type", "application")
-						return resp_429, nil
-					}
-				}
-				wrap_ok := func(body string) (*http.Response, error) {
-					resp := r206RelayResponse(http.StatusOK, []byte(body))
-					resp.Header.Set("X-App-Rate-Limit", "100:120,20:1")
-					resp.Header.Set("X-App-Rate-Limit-Count", strconv.Itoa(int(used))+":120,1:1")
-					return resp, nil
-				}
-				switch {
-				case strings.Contains(req.URL.Path, "/lol/league/v4/entries/by-puuid/"):
-					return wrap_ok(`[{"queueType":"RANKED_SOLO_5x5","tier":"MASTER","rank":"I"}]`)
-				case strings.Contains(req.URL.Path, "/accounts/by-riot-id/"):
-					parts := strings.Split(req.URL.Path, "/accounts/by-riot-id/")
-					gname := strings.Split(parts[1], "/")[0]
-					var idx_num int
-					_, _ = fmt.Sscanf(gname, "HabitP%d", &idx_num)
-					puuid := fmt.Sprintf("puuid-habit-%d", idx_num)
-					return wrap_ok(fmt.Sprintf(`{"puuid":%q,"gameName":%q,"tagLine":"KR1"}`, puuid, gname))
-				case strings.HasSuffix(req.URL.Path, "/ids"):
-					marker := "/by-puuid/"
-					pos := strings.Index(req.URL.Path, marker)
-					rest := req.URL.Path[pos+len(marker):]
-					puuid := rest[:strings.Index(rest, "/")]
-					raw, _ := json.Marshal(player_matches[puuid])
-					return wrap_ok(string(raw))
-				case strings.HasSuffix(req.URL.Path, "/timeline"):
-					return wrap_ok(r334TestTimeline)
-				case strings.Contains(req.URL.Path, "/matches/KR_950"):
-					mid := req.URL.Path[strings.LastIndex(req.URL.Path, "/")+1:]
-					ptr, _ := detail_hits.LoadOrStore(mid, &atomic.Int32{})
-					ptr.(*atomic.Int32).Add(1)
-					return wrap_ok(r337MatchBody(mid, match_owner[mid], match_champ[mid], 238, "mid", match_base_ms, 1800))
-				default:
-					return r206RelayResponse(http.StatusNotFound, []byte(`{}`)), nil
-				}
-			})}
-
-			test_app := r175App(t)
-			test_app.riot = provider
-			test_app.champions = provider.champions
-			provider.champions.diag = test_app.recordDiagnostic
-
-			for idx, ch := range champs {
-				base_url := fmt.Sprintf("/api/gameplay/specialist-runes?championId=%d&position=mid&progressive=1&complete=1&player=0&locked=0", ch.id)
-				rec := httptest.NewRecorder()
-				test_app.handleGameplaySpecialistRunes(rec, httptest.NewRequest(http.MethodGet, base_url, nil))
-				var resp struct {
-					Runes                []gameplayRecommendationRune `json:"runes"`
-					UnlockedSinglePaused bool                         `json:"unlockedSinglePaused"`
-				}
-				if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
-					t.Fatal(err)
-				}
-				if len(resp.Runes) < 1 || resp.Runes[0].Build == nil || len(resp.Runes[0].Build.SkillOrder) == 0 {
-					t.Fatalf("scenario=%s hero #%d (%d) failed to show 1st complete row: %+v", scenario, idx+1, ch.id, resp.Runes)
-				}
-				// 每位停留满 5 秒：满 5 秒时触发停留补齐请求（额度 >= 70 时补齐，否则静默保持 1 条）。
-				advance_clock(5 * time.Second)
-				if idx < 5 && resp.UnlockedSinglePaused {
-					test_app.handleGameplaySpecialistRunes(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, base_url+"&refill=1", nil))
-				}
-			}
-
-			// 锁定第 6 个英雄（locked=1）：必须补满 3 条完整行，且不重复读已读过的对局。
-			last_ch := champs[5]
-			lock_url := fmt.Sprintf("/api/gameplay/specialist-runes?championId=%d&position=mid&progressive=1&complete=1&player=0&locked=1", last_ch.id)
-			rec_lock := httptest.NewRecorder()
-			test_app.handleGameplaySpecialistRunes(rec_lock, httptest.NewRequest(http.MethodGet, lock_url, nil))
-			var lock_resp struct {
-				Runes   []gameplayRecommendationRune `json:"runes"`
-				Pending bool                         `json:"pending"`
-			}
-			if err := json.Unmarshal(rec_lock.Body.Bytes(), &lock_resp); err != nil {
-				t.Fatal(err)
-			}
-			if len(lock_resp.Runes) != 3 || lock_resp.Pending {
-				t.Fatalf("scenario=%s locking 6th hero must fill 3 complete rows, got rows=%d pending=%v", scenario, len(lock_resp.Runes), lock_resp.Pending)
-			}
-			for m_idx := 0; m_idx < 5; m_idx++ {
-				mid := fmt.Sprintf("KR_%d", 950050+m_idx)
-				raw, ok := detail_hits.Load(mid)
-				if !ok || raw.(*atomic.Int32).Load() != 1 {
-					t.Fatalf("scenario=%s 6th hero match %s hits=%v, want 1", scenario, mid, raw)
-				}
-			}
-			t.Logf("R350_HABIT_6HERO scenario=%s all_6_shown=true last_locked_rows=%d shared_asia_used=%d/100",
-				scenario, len(lock_resp.Runes), shared_asia_used.Load())
+			shared_results[scenario] = run_r350_six_champions_habit_scenario(t, scenario, true)
 		})
 	}
+	t.Run("different_keys", func(t *testing.T) {
+		diff_results := make(map[string]r350_six_hero_metrics, 3)
+		for _, scenario := range []string{"both_healthy", "direct_down_30s", "relay_only"} {
+			t.Run(scenario, func(t *testing.T) {
+				diff_results[scenario] = run_r350_six_champions_habit_scenario(t, scenario, false)
+			})
+		}
+		// 跨组对照：双健康独立双桶实际满 3 条补齐数与实扣数均高于共享单桶，证明双桶确实分开。
+		if shared_both, ok := shared_results["both_healthy"]; ok {
+			diff_both := diff_results["both_healthy"]
+			if diff_both.refill_filled_three_count <= shared_both.refill_filled_three_count ||
+				diff_both.asia_charged <= shared_both.asia_charged ||
+				diff_both.kr_charged <= shared_both.kr_charged {
+				t.Fatalf("different_keys/both_healthy must outperform shared/both_healthy due to separate dual buckets: diff=%+v shared=%+v",
+					diff_both, shared_both)
+			}
+		}
+	})
 }
