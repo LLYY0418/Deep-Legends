@@ -242,6 +242,7 @@ func TestR332T19SlowTimelineDoesNotBlockFirstPartialAndPreviewCanFetch(t *testin
 	p.champions.cache = newPublicBinaryCache(store, "champions", 64, 8<<20)
 	p.champions.championMeta = map[int]championMetadata{64: {ID: 64, Key: "LeeSin", Slug: "leesin", NameZH: "李青"}}
 	t.Cleanup(func() {
+		p.closeSpecialistState()
 		releaseTimeline()
 		stopBg()
 		p.specialistMu.Lock()
@@ -251,6 +252,7 @@ func TestR332T19SlowTimelineDoesNotBlockFirstPartialAndPreviewCanFetch(t *testin
 			<-flight.done
 		}
 		r333WaitPrefetches(t, p)
+		p.closeSpecialistState()
 		p.specialistMu.Lock()
 		sc := p.starterCache
 		p.specialistMu.Unlock()
@@ -773,8 +775,10 @@ func TestR332T19ReadyRowsAttachedEvenWhenThirdRowTimelineIsSlow(t *testing.T) {
 	}))
 	p.champions.cache = newPublicBinaryCache(store, "champions", 64, 8<<20)
 	t.Cleanup(func() {
+		p.closeSpecialistState()
 		releaseThird()
 		r333WaitPrefetches(t, p)
+		p.closeSpecialistState()
 		p.specialistMu.Lock()
 		sc := p.starterCache
 		p.specialistMu.Unlock()
@@ -803,7 +807,7 @@ func TestR332T19ReadyRowsAttachedEvenWhenThirdRowTimelineIsSlow(t *testing.T) {
 	}
 }
 
-// r333WaitPrefetches 等后台预取全部收尾后才允许刷盘和删临时目录，避免清理时仍有写入。
+// r333WaitPrefetches 等后台预取全部收尾后关闭绝活哥落盘状态，才允许刷盘和删临时目录，避免清理时仍有写入。
 func r333WaitPrefetches(t *testing.T, p *riotProvider) {
 	t.Helper()
 	p.specialistMu.Lock()
@@ -817,4 +821,5 @@ func r333WaitPrefetches(t *testing.T, p *riotProvider) {
 	for _, ready := range pending {
 		<-ready
 	}
+	p.closeSpecialistState()
 }
