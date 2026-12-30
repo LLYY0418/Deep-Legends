@@ -682,28 +682,39 @@ type r349_sim_metrics struct {
 	p50_first_row_ms      int64
 	p90_first_row_ms      int64
 	max_first_row_ms      int64
-	wait_over_5s_count    int
-	never_shown_count     int
-	late_after_4s_count   int
-	refill_count          int
-	total_riot_requests   int64
-	asia_requests         int64
-	kr_requests           int64
-	direct_asia_requests  int64
-	relay_asia_requests   int64
-	direct_kr_requests    int64
-	relay_kr_requests     int64
-	asia_charged          int64
-	kr_charged            int64
-	direct_asia_charged   int64
-	relay_asia_charged    int64
-	direct_kr_charged     int64
-	relay_kr_charged      int64
-	asia_429_count        int64
-	kr_429_count          int64
-	kr_status_probe_count int64
-	direct_dns_fail_count int64
+	wait_over_5s_count                int
+	never_shown_count                 int
+	late_after_4s_count               int
+	refill_attempt_count              int
+	refill_filled_three_count         int
+	total_riot_requests               int64
+	asia_requests                     int64
+	kr_requests                       int64
+	direct_asia_requests              int64
+	relay_asia_requests               int64
+	direct_kr_requests                int64
+	relay_kr_requests                 int64
+	asia_charged                      int64
+	kr_charged                        int64
+	direct_asia_charged               int64
+	relay_asia_charged                int64
+	direct_kr_charged                 int64
+	relay_kr_charged                  int64
+	post_recovery_direct_asia_charged int64
+	post_recovery_direct_kr_charged   int64
+	init_burst_kr_requests            int64
+	init_burst_kr_charged             int64
+	init_burst_dns_fail_count         int64
+	specialist_kr_requests            int64
+	specialist_kr_charged             int64
+	specialist_dns_fail_count         int64
+	asia_429_count                    int64
+	kr_429_count                      int64
+	kr_status_probe_count             int64
+	direct_dns_fail_count             int64
 }
+
+type r349_slot_deadline_key struct{}
 
 // r349_new_direct_dns_failure 构造与 Go 标准库拨号 DNS 解析失败一致的真实错误链（net.OpError{Op:"dial", Err:*net.DNSError}），
 // 供模拟直连断网阶段使用，避免无类型 errors.New 在 T04 保守回滚规则下被判为送达状态不明。
@@ -722,10 +733,10 @@ func r349_new_direct_dns_failure(host string) error {
 	}
 }
 
-// r349_is_visible_within_4s 判断绝活哥结果是否在当前选手 4 秒可见停留时间窗内到达；
-// 超过 4 秒或晚于切走时刻的迟到结果绝不能计入已展示数。
-func r349_is_visible_within_4s(effective_ms int64, finished_sim, view_started_sim, slot_end_clock time.Time) bool {
-	if effective_ms > 4000 {
+// r349_is_visible_within_4s 仅按虚拟时钟判断绝活哥结果是否在当前选手 4 秒可见停留时间窗内到达，
+// 不混入宿主墙钟耗时，避免受 CPU 抖动或 -race 干扰；超过 4 秒或晚于切走时刻的迟到结果绝不计入已展示。
+func r349_is_visible_within_4s(finished_sim, view_started_sim, slot_end_clock time.Time) bool {
+	if finished_sim.Before(view_started_sim) {
 		return false
 	}
 	if finished_sim.Sub(view_started_sim) > 4*time.Second {
@@ -735,6 +746,29 @@ func r349_is_visible_within_4s(effective_ms int64, finished_sim, view_started_si
 		return false
 	}
 	return true
+}
+
+// r349_can_retry_in_4s_slot 仅按虚拟时钟判断限流重试是否严格落在当前选手 4 秒槽位内，
+// 拒绝等于或超过切走边界（slot_end_clock）的越界重试。
+func r349_can_retry_in_4s_slot(now_sim, view_started_sim, slot_end_clock time.Time, wait_seconds int) (time.Duration, bool) {
+	if wait_seconds <= 0 {
+		return 0, false
+	}
+	retry_wait := time.Duration(wait_seconds)*time.Second + 100*time.Millisecond
+	retry_at := now_sim.Add(retry_wait)
+	if !retry_at.Before(slot_end_clock) {
+		return 0, false
+	}
+	if retry_at.Sub(view_started_sim) >= 4*time.Second {
+		return 0, false
+	}
+	return retry_wait, true
+}
+
+// r349_dwell_refill_due_at 按首条完整结果可见时刻（first_shown_sim）计算 5 秒停留补齐到期时间，
+// 与生产前端「首显后再开始停留计时」口径保持一致。
+func r349_dwell_refill_due_at(first_shown_sim time.Time) time.Time {
+	return first_shown_sim.Add(specialist_dwell_refill_delay)
 }
 
 // r349_decode_specialist_json 严格核查 HTTP 200 状态码与 JSON 响应解码，不允许静默吞错。
@@ -801,12 +835,17 @@ func run_r349_ten_champions_simulation(t *testing.T, scenario string, shared_sam
 	}
 	defer func() { riotEmbeddedKey = prev_embedded_key }()
 
-	// 受控睡眠：当限流队列真需要睡眠时推进虚拟时钟（上限为单位选手最多停留 4 秒即切下一位）。
+	// 受控睡眠：仅按虚拟时钟推进，且严禁跨过当前选手 4 秒切走边界（slot_end_clock）。
 	controlled_sleep := func(ctx context.Context, delay time.Duration) error {
+		if slot_end, ok := ctx.Value(r349_slot_deadline_key{}).(time.Time); ok && !slot_end.IsZero() {
+			if now_fn().Add(delay).After(slot_end) {
+				return errThrottled
+			}
+		}
 		if deadline, ok := riotQueueDeadline(ctx); ok && delay >= time.Until(deadline) {
 			return errThrottled
 		}
-		if delay > 6*time.Second {
+		if delay > 4*time.Second {
 			return errThrottled
 		}
 		advance_clock(delay)
@@ -899,6 +938,14 @@ func run_r349_ten_champions_simulation(t *testing.T, scenario string, shared_sam
 	var relay_asia_charged atomic.Int64
 	var direct_kr_charged atomic.Int64
 	var relay_kr_charged atomic.Int64
+	var post_recovery_direct_asia_charged atomic.Int64
+	var post_recovery_direct_kr_charged atomic.Int64
+	var init_burst_kr_req atomic.Int64
+	var init_burst_kr_charged atomic.Int64
+	var init_burst_dns_fails atomic.Int64
+	var specialist_kr_req atomic.Int64
+	var specialist_kr_charged atomic.Int64
+	var specialist_dns_fails atomic.Int64
 	var asia_429 atomic.Int64
 	var kr_429 atomic.Int64
 	var kr_status_probes atomic.Int64
@@ -906,6 +953,9 @@ func run_r349_ten_champions_simulation(t *testing.T, scenario string, shared_sam
 	match_base_ms := start_clock.Add(-2 * time.Hour).UnixMilli()
 
 	provider.champions.client = &http.Client{Transport: r196RoundTrip(func(req *http.Request) (*http.Response, error) {
+		if err := req.Context().Err(); err != nil {
+			return nil, err
+		}
 		if req.URL.Host == opggMCPHost {
 			return specialistTestResponse(req, http.StatusNotFound, `{}`)
 		}
@@ -920,22 +970,46 @@ func run_r349_ten_champions_simulation(t *testing.T, scenario string, shared_sam
 
 		is_relay := req.URL.Host == "relay.example"
 		is_kr_req := strings.HasPrefix(req.URL.Host, "kr.") || strings.Contains(req.URL.Path, "/r/kr/")
+		is_init_burst := strings.Contains(req.URL.Path, "init-burst-")
+		// 若请求带有当前选手 4 秒槽位截止时刻，禁止发出或推进越界虚拟时间。
+		var step_delay time.Duration
 		if is_relay {
 			if !is_kr_req {
-				advance_clock(45 * time.Millisecond)
+				step_delay = 45 * time.Millisecond
 			}
-			riotRelays.recordTTFB(95 * time.Millisecond)
 		} else if !is_kr_req {
-			advance_clock(20 * time.Millisecond)
+			step_delay = 20 * time.Millisecond
 		}
-		elapsed_since_start := now_fn().Sub(start_clock)
-		if !is_relay && scenario == "direct_down_30s" && elapsed_since_start < 30*time.Second {
+		if slot_end, ok := req.Context().Value(r349_slot_deadline_key{}).(time.Time); ok && !slot_end.IsZero() {
+			cur_sim := now_fn()
+			if !cur_sim.Before(slot_end) {
+				return nil, context.DeadlineExceeded
+			}
+			if step_delay > 0 && cur_sim.Add(step_delay).After(slot_end) {
+				advance_clock(slot_end.Sub(cur_sim))
+				return nil, context.DeadlineExceeded
+			}
+		}
+		// 先基于请求发起时刻判定 30 秒断网窗，避免请求自身延迟跨越 30 秒边界造成误判。
+		req_elapsed := now_fn().Sub(start_clock)
+		if step_delay > 0 {
+			advance_clock(step_delay)
+		}
+		if is_relay {
+			riotRelays.recordTTFB(95 * time.Millisecond)
+		}
+		if !is_relay && scenario == "direct_down_30s" && req_elapsed < 30*time.Second {
 			direct_dns_fails.Add(1)
+			if is_init_burst {
+				init_burst_dns_fails.Add(1)
+			} else {
+				specialist_dns_fails.Add(1)
+			}
 			return nil, r349_new_direct_dns_failure(req.URL.Hostname())
 		}
 
 		total_riot.Add(1)
-		is_kr_platform := strings.HasPrefix(req.URL.Host, "kr.") || strings.Contains(req.URL.Path, "/r/kr/")
+		is_kr_platform := is_kr_req
 		var bucket *sliding_bucket
 		if use_shared_key {
 			if is_kr_platform {
@@ -962,6 +1036,11 @@ func run_r349_ten_champions_simulation(t *testing.T, scenario string, shared_sam
 				relay_kr_req.Add(1)
 			} else {
 				direct_kr_req.Add(1)
+			}
+			if is_init_burst {
+				init_burst_kr_req.Add(1)
+			} else if !strings.Contains(req.URL.Path, "/lol/status/v4/platform-data") {
+				specialist_kr_req.Add(1)
 			}
 		} else {
 			total_asia.Add(1)
@@ -992,13 +1071,21 @@ func run_r349_ten_champions_simulation(t *testing.T, scenario string, shared_sam
 			}
 			return resp_429, nil
 		}
-		// 统计上游实际扣减（实扣）次数，区分主机与直连/中转线路。
+		// 统计上游实际扣减（实扣）次数，区分主机、直连/中转、init-burst 与 30 秒恢复后直连。
 		if is_kr_platform {
 			kr_charged.Add(1)
+			if is_init_burst {
+				init_burst_kr_charged.Add(1)
+			} else {
+				specialist_kr_charged.Add(1)
+			}
 			if is_relay {
 				relay_kr_charged.Add(1)
 			} else {
 				direct_kr_charged.Add(1)
+				if scenario == "direct_down_30s" && req_elapsed >= 30*time.Second {
+					post_recovery_direct_kr_charged.Add(1)
+				}
 			}
 		} else {
 			asia_charged.Add(1)
@@ -1006,6 +1093,9 @@ func run_r349_ten_champions_simulation(t *testing.T, scenario string, shared_sam
 				relay_asia_charged.Add(1)
 			} else {
 				direct_asia_charged.Add(1)
+				if scenario == "direct_down_30s" && req_elapsed >= 30*time.Second {
+					post_recovery_direct_asia_charged.Add(1)
+				}
 			}
 		}
 
@@ -1077,15 +1167,16 @@ func run_r349_ten_champions_simulation(t *testing.T, scenario string, shared_sam
 		first_row_ms_list: make([]int64, 0, 30),
 	}
 
-	// 模拟 120 秒内依次查看 10 个英雄 × 3 位选手 = 30 位（平均每位停留 4 秒）。
+	// 模拟 120 秒内依次查看 10 个英雄 × 3 位选手 = 30 位（平均每位停留 4 秒，纯虚拟时钟计时不混墙钟）。
 	for c_idx, ch := range champs {
 		for p_idx := 0; p_idx < 3; p_idx++ {
+			next_idx := c_idx*3 + p_idx + 1
+			slot_end_clock := start_clock.Add(time.Duration(next_idx) * 4 * time.Second)
 			view_started_sim := now_fn()
-			view_started_wall := time.Now()
+			slot_ctx := context.WithValue(context.Background(), r349_slot_deadline_key{}, slot_end_clock)
 			url_str := fmt.Sprintf("/api/gameplay/specialist-runes?championId=%d&position=mid&progressive=1&complete=1&player=%d&locked=0", ch.id, p_idx)
 			rec := httptest.NewRecorder()
-			test_app.handleGameplaySpecialistRunes(rec, httptest.NewRequest(http.MethodGet, url_str, nil))
-			wall_ms := max(1, time.Since(view_started_wall).Milliseconds())
+			test_app.handleGameplaySpecialistRunes(rec, httptest.NewRequest(http.MethodGet, url_str, nil).WithContext(slot_ctx))
 
 			var resp struct {
 				Runes                []gameplayRecommendationRune `json:"runes"`
@@ -1103,19 +1194,12 @@ func run_r349_ten_champions_simulation(t *testing.T, scenario string, shared_sam
 					player_rows++
 				}
 			}
-			next_idx := c_idx*3 + p_idx + 1
-			slot_end_clock := start_clock.Add(time.Duration(next_idx) * 4 * time.Second)
-			// 合成首条耗时沿用原口径 = 真实处理耗时 + 虚拟时钟等待；
-			// 仅当等待后的重试仍落在当前选手 4 秒可见时间窗内时才执行重试，且超过 4 秒的迟到结果绝不计入已展示。
-			sim_waited_ms := now_fn().Sub(view_started_sim).Milliseconds()
-			effective_ms := wall_ms + sim_waited_ms
+			// 纯虚拟时钟判定重试边界：仅当重试启动时刻严格早于切走边界（slot_end_clock）且槽位上下文约束不会越界时才执行重试。
 			if player_rows == 0 && resp.WaitSeconds > 0 {
-				retry_wait := time.Duration(resp.WaitSeconds)*time.Second + 100*time.Millisecond
-				retry_at := now_fn().Add(retry_wait)
-				if !retry_at.After(slot_end_clock) && retry_at.Sub(view_started_sim) <= 4*time.Second {
+				if retry_wait, ok := r349_can_retry_in_4s_slot(now_fn(), view_started_sim, slot_end_clock, resp.WaitSeconds); ok {
 					advance_clock(retry_wait)
 					rec_retry := httptest.NewRecorder()
-					test_app.handleGameplaySpecialistRunes(rec_retry, httptest.NewRequest(http.MethodGet, url_str, nil))
+					test_app.handleGameplaySpecialistRunes(rec_retry, httptest.NewRequest(http.MethodGet, url_str, nil).WithContext(slot_ctx))
 					resp = struct {
 						Runes                []gameplayRecommendationRune `json:"runes"`
 						WaitSeconds          int                          `json:"waitSeconds"`
@@ -1130,47 +1214,61 @@ func run_r349_ten_champions_simulation(t *testing.T, scenario string, shared_sam
 							player_rows++
 						}
 					}
-					effective_ms = wall_ms + now_fn().Sub(view_started_sim).Milliseconds()
-				} else {
-					effective_ms = int64(resp.WaitSeconds) * 1000
 				}
 			}
 
-			visible_in_window := player_rows > 0 && r349_is_visible_within_4s(effective_ms, now_fn(), view_started_sim, slot_end_clock)
+			finished_sim := now_fn()
+			if finished_sim.After(slot_end_clock) {
+				t.Fatalf("scenario=%s champ=%d player=%d virtual clock crossed 4s slot boundary: finished=%v slot_end=%v",
+					scenario, ch.id, p_idx, finished_sim.Sub(start_clock), slot_end_clock.Sub(start_clock))
+			}
+			sim_elapsed_ms := finished_sim.Sub(view_started_sim).Milliseconds()
+			visible_in_window := player_rows > 0 && r349_is_visible_within_4s(finished_sim, view_started_sim, slot_end_clock)
 			if player_rows > 0 && !visible_in_window {
 				// 迟到结果在用户 4 秒切走后才到达：绝不计入已展示数，归入未见与迟到统计。
 				metrics.late_after_4s_count++
 				metrics.never_shown_count++
-				if effective_ms > 5000 {
+				if sim_elapsed_ms > 5000 {
 					metrics.wait_over_5s_count++
 				}
 			} else if !visible_in_window {
 				metrics.never_shown_count++
-				if resp.WaitSeconds >= 5 || effective_ms > 5000 {
+				if resp.WaitSeconds >= 5 || sim_elapsed_ms > 5000 {
 					metrics.wait_over_5s_count++
 				}
 			} else {
-				// 停留补齐规则照常生效：仅在 4 秒可见窗内已出首条且到达 5 秒停留阈值前未切走时才会触发（4 秒窗不会触发 5 秒补齐）。
+				// 停留补齐计时必须从首条完整结果可见时刻（first_shown_sim）起算 5 秒，
+				// 4 秒停留窗内绝不会触达首显后 5 秒阈值。
+				first_shown_sim := finished_sim
 				if resp.UnlockedSinglePaused {
-					dwell_fire_at := view_started_sim.Add(specialist_dwell_refill_delay)
-					if dwell_fire_at.Before(slot_end_clock) {
+					dwell_fire_at := r349_dwell_refill_due_at(first_shown_sim)
+					if !dwell_fire_at.After(slot_end_clock) {
 						if wait_d := dwell_fire_at.Sub(now_fn()); wait_d > 0 {
 							advance_clock(wait_d)
 						}
 						refill_url := url_str + "&refill=1"
 						rec_refill := httptest.NewRecorder()
-						test_app.handleGameplaySpecialistRunes(rec_refill, httptest.NewRequest(http.MethodGet, refill_url, nil))
+						test_app.handleGameplaySpecialistRunes(rec_refill, httptest.NewRequest(http.MethodGet, refill_url, nil).WithContext(slot_ctx))
 						var refill_resp struct {
 							Runes []gameplayRecommendationRune `json:"runes"`
 						}
 						if err := r349_decode_specialist_json(rec_refill, &refill_resp); err != nil {
 							t.Fatalf("scenario=%s champ=%d player=%d refill decode: %v", scenario, ch.id, p_idx, err)
 						}
-						metrics.refill_count++
+						metrics.refill_attempt_count++
+						complete_refill_rows := 0
+						for _, r := range refill_resp.Runes {
+							if r.PlayerIndex == p_idx && r.Build != nil && len(r.Build.SkillOrder) > 0 {
+								complete_refill_rows++
+							}
+						}
+						if complete_refill_rows >= 3 {
+							metrics.refill_filled_three_count++
+						}
 					}
 				}
-				metrics.first_row_ms_list = append(metrics.first_row_ms_list, effective_ms)
-				if effective_ms > 5000 {
+				metrics.first_row_ms_list = append(metrics.first_row_ms_list, sim_elapsed_ms)
+				if sim_elapsed_ms > 5000 {
 					metrics.wait_over_5s_count++
 				}
 			}
@@ -1211,11 +1309,19 @@ func run_r349_ten_champions_simulation(t *testing.T, scenario string, shared_sam
 	metrics.relay_asia_charged = relay_asia_charged.Load()
 	metrics.direct_kr_charged = direct_kr_charged.Load()
 	metrics.relay_kr_charged = relay_kr_charged.Load()
+	metrics.post_recovery_direct_asia_charged = post_recovery_direct_asia_charged.Load()
+	metrics.post_recovery_direct_kr_charged = post_recovery_direct_kr_charged.Load()
+	metrics.init_burst_kr_requests = init_burst_kr_req.Load()
+	metrics.init_burst_kr_charged = init_burst_kr_charged.Load()
+	metrics.init_burst_dns_fail_count = init_burst_dns_fails.Load()
+	metrics.specialist_kr_requests = specialist_kr_req.Load()
+	metrics.specialist_kr_charged = specialist_kr_charged.Load()
+	metrics.specialist_dns_fail_count = specialist_dns_fails.Load()
 	metrics.asia_429_count = asia_429.Load()
 	metrics.kr_429_count = kr_429.Load()
 	metrics.kr_status_probe_count = kr_status_probes.Load()
 	metrics.direct_dns_fail_count = direct_dns_fails.Load()
-	// 核对各主机请求数与「实扣 + 429 + 探测」账目完全闭环。
+	// 核对各主机请求数、直连/中转分拆与 init-burst 拆分账目完全闭环。
 	if metrics.asia_charged+metrics.asia_429_count != metrics.asia_requests {
 		t.Fatalf("scenario=%s asia accounting mismatch: req=%d charged=%d rate429=%d",
 			scenario, metrics.asia_requests, metrics.asia_charged, metrics.asia_429_count)
@@ -1223,6 +1329,22 @@ func run_r349_ten_champions_simulation(t *testing.T, scenario string, shared_sam
 	if metrics.kr_charged+metrics.kr_429_count+metrics.kr_status_probe_count != metrics.kr_requests {
 		t.Fatalf("scenario=%s kr accounting mismatch: req=%d charged=%d rate429=%d probes=%d",
 			scenario, metrics.kr_requests, metrics.kr_charged, metrics.kr_429_count, metrics.kr_status_probe_count)
+	}
+	if metrics.direct_asia_charged+metrics.relay_asia_charged != metrics.asia_charged {
+		t.Fatalf("scenario=%s asia route split mismatch: total=%d direct=%d relay=%d",
+			scenario, metrics.asia_charged, metrics.direct_asia_charged, metrics.relay_asia_charged)
+	}
+	if metrics.direct_kr_charged+metrics.relay_kr_charged != metrics.kr_charged {
+		t.Fatalf("scenario=%s kr route split mismatch: total=%d direct=%d relay=%d",
+			scenario, metrics.kr_charged, metrics.direct_kr_charged, metrics.relay_kr_charged)
+	}
+	if metrics.init_burst_kr_charged+metrics.specialist_kr_charged != metrics.kr_charged {
+		t.Fatalf("scenario=%s kr init-burst split mismatch: total=%d init_burst=%d specialist=%d",
+			scenario, metrics.kr_charged, metrics.init_burst_kr_charged, metrics.specialist_kr_charged)
+	}
+	if metrics.init_burst_dns_fail_count+metrics.specialist_dns_fail_count != metrics.direct_dns_fail_count {
+		t.Fatalf("scenario=%s dns split mismatch: total=%d init_burst=%d specialist=%d",
+			scenario, metrics.direct_dns_fail_count, metrics.init_burst_dns_fail_count, metrics.specialist_dns_fail_count)
 	}
 	return metrics
 }
@@ -1233,18 +1355,63 @@ func Test_r349_p1_ten_champions_three_players_simulation(t *testing.T) {
 		t.Run(sc, func(t *testing.T) {
 			res := run_r349_ten_champions_simulation(t, sc)
 			got_shown := 30 - res.never_shown_count
-			t.Logf("R350_SHARED_SIM scenario=%s shown=%d/30 avg_first_ms=%d p50_ms=%d p90_ms=%d max_ms=%d wait_over_5s=%d never_shown=%d late_4s=%d refill=%d total_req=%d (asia=%d kr=%d) charged(asia=%d[d=%d,r=%d] kr=%d[d=%d,r=%d]) rate429(asia=%d kr=%d) dns_err=%d",
+			t.Logf("R350_SHARED_SIM scenario=%s shown=%d/30 avg_first_ms=%d p50_ms=%d p90_ms=%d max_ms=%d wait_over_5s=%d never_shown=%d late_4s=%d refill_try=%d refill_full3=%d total_req=%d (asia=%d kr=%d) charged(asia=%d[d=%d,r=%d] kr=%d[d=%d,r=%d] spec_kr=%d init_kr=%d) post_rec_d(asia=%d kr=%d) probes=%d rate429(asia=%d kr=%d) dns_err=%d(init=%d spec=%d)",
 				res.scenario, got_shown, res.avg_first_row_ms, res.p50_first_row_ms, res.p90_first_row_ms, res.max_first_row_ms,
-				res.wait_over_5s_count, res.never_shown_count, res.late_after_4s_count, res.refill_count,
+				res.wait_over_5s_count, res.never_shown_count, res.late_after_4s_count, res.refill_attempt_count, res.refill_filled_three_count,
 				res.total_riot_requests, res.asia_requests, res.kr_requests,
 				res.asia_charged, res.direct_asia_charged, res.relay_asia_charged,
-				res.kr_charged, res.direct_kr_charged, res.relay_kr_charged,
-				res.asia_429_count, res.kr_429_count, res.direct_dns_fail_count)
-			if res.refill_count != 0 {
-				t.Fatalf("%s 4s dwell window must not trigger 5s refill, got refill_count=%d", sc, res.refill_count)
+				res.kr_charged, res.direct_kr_charged, res.relay_kr_charged, res.specialist_kr_charged, res.init_burst_kr_charged,
+				res.post_recovery_direct_asia_charged, res.post_recovery_direct_kr_charged, res.kr_status_probe_count,
+				res.asia_429_count, res.kr_429_count, res.direct_dns_fail_count, res.init_burst_dns_fail_count, res.specialist_dns_fail_count)
+			if res.refill_attempt_count != 0 || res.refill_filled_three_count != 0 {
+				t.Fatalf("%s 4s dwell window must not trigger 5s refill, got attempts=%d filled3=%d", sc, res.refill_attempt_count, res.refill_filled_three_count)
 			}
 			if got_shown < 18 || res.p50_first_row_ms > 350 {
 				t.Fatalf("%s shared-quota regression: shown=%d/30 (want >=18) p50_ms=%d wait_over_5s=%d", sc, got_shown, res.p50_first_row_ms, res.wait_over_5s_count)
+			}
+			// 硬断言：零 429、共享单桶每主机实扣 <= 100。
+			if res.asia_429_count != 0 || res.kr_429_count != 0 {
+				t.Fatalf("%s shared-quota must produce zero 429, got asia_429=%d kr_429=%d", sc, res.asia_429_count, res.kr_429_count)
+			}
+			if res.asia_charged <= 0 || res.asia_charged > 100 || res.kr_charged <= 0 || res.kr_charged > 100 {
+				t.Fatalf("%s shared single bucket per-host charged out of (0,100]: asia=%d kr=%d", sc, res.asia_charged, res.kr_charged)
+			}
+			switch sc {
+			case "both_healthy":
+				if res.direct_dns_fail_count != 0 || res.init_burst_kr_charged != 0 || res.init_burst_dns_fail_count != 0 {
+					t.Fatalf("both_healthy shared expected zero dns/init-burst cost, got dns=%d init_kr=%d init_dns=%d",
+						res.direct_dns_fail_count, res.init_burst_kr_charged, res.init_burst_dns_fail_count)
+				}
+				if res.direct_asia_charged <= 0 || res.direct_kr_charged <= 0 {
+					t.Fatalf("both_healthy shared expected direct traffic on asia and kr, got d_asia=%d d_kr=%d",
+						res.direct_asia_charged, res.direct_kr_charged)
+				}
+			case "relay_only":
+				if res.direct_asia_requests != 0 || res.direct_kr_requests != 0 || res.direct_asia_charged != 0 || res.direct_kr_charged != 0 || res.direct_dns_fail_count != 0 {
+					t.Fatalf("relay_only shared must have zero direct traffic, got req(d_asia=%d d_kr=%d) charged(d_asia=%d d_kr=%d) dns=%d",
+						res.direct_asia_requests, res.direct_kr_requests, res.direct_asia_charged, res.direct_kr_charged, res.direct_dns_fail_count)
+				}
+				if res.init_burst_kr_charged != 0 || res.init_burst_dns_fail_count != 0 {
+					t.Fatalf("relay_only shared expected zero init-burst cost, got init_kr=%d init_dns=%d",
+						res.init_burst_kr_charged, res.init_burst_dns_fail_count)
+				}
+				if res.relay_asia_charged <= 0 || res.relay_kr_charged <= 0 {
+					t.Fatalf("relay_only shared expected relay traffic on asia and kr, got r_asia=%d r_kr=%d",
+						res.relay_asia_charged, res.relay_kr_charged)
+				}
+			case "direct_down_30s":
+				if res.init_burst_dns_fail_count != 3 || res.init_burst_kr_charged != 3 || res.specialist_dns_fail_count <= 0 {
+					t.Fatalf("direct_down_30s shared expected init_burst(dns=3,kr=3) and specialist_dns>0, got init_dns=%d init_kr=%d spec_dns=%d",
+						res.init_burst_dns_fail_count, res.init_burst_kr_charged, res.specialist_dns_fail_count)
+				}
+				if res.relay_asia_charged <= 0 || res.relay_kr_charged <= 0 {
+					t.Fatalf("direct_down_30s shared must fail over to relay during outage, got r_asia=%d r_kr=%d",
+						res.relay_asia_charged, res.relay_kr_charged)
+				}
+				if res.post_recovery_direct_asia_charged <= 0 || res.post_recovery_direct_kr_charged <= 0 {
+					t.Fatalf("direct_down_30s shared must resume direct after 30s, got probes=%d post_rec_d_asia=%d post_rec_d_kr=%d",
+						res.kr_status_probe_count, res.post_recovery_direct_asia_charged, res.post_recovery_direct_kr_charged)
+				}
 			}
 		})
 	}
@@ -1254,30 +1421,72 @@ func Test_r349_p1_ten_champions_three_players_simulation(t *testing.T) {
 		for _, sc := range []string{"both_healthy", "direct_down_30s", "relay_only"} {
 			res := run_r349_ten_champions_simulation(t, sc, false)
 			shown := 30 - res.never_shown_count
-			t.Logf("R350_DIFF_KEYS_SIM scenario=%s shown=%d/30 avg_first_ms=%d p50_ms=%d p90_ms=%d max_ms=%d wait_over_5s=%d never_shown=%d late_4s=%d refill=%d total_req=%d (asia=%d kr=%d) charged(asia=%d[d=%d,r=%d] kr=%d[d=%d,r=%d]) rate429(asia=%d kr=%d) dns_err=%d",
+			t.Logf("R350_DIFF_KEYS_SIM scenario=%s shown=%d/30 avg_first_ms=%d p50_ms=%d p90_ms=%d max_ms=%d wait_over_5s=%d never_shown=%d late_4s=%d refill_try=%d refill_full3=%d total_req=%d (asia=%d kr=%d) charged(asia=%d[d=%d,r=%d] kr=%d[d=%d,r=%d] spec_kr=%d init_kr=%d) post_rec_d(asia=%d kr=%d) probes=%d rate429(asia=%d kr=%d) dns_err=%d(init=%d spec=%d)",
 				res.scenario, shown, res.avg_first_row_ms, res.p50_first_row_ms, res.p90_first_row_ms, res.max_first_row_ms,
-				res.wait_over_5s_count, res.never_shown_count, res.late_after_4s_count, res.refill_count,
+				res.wait_over_5s_count, res.never_shown_count, res.late_after_4s_count, res.refill_attempt_count, res.refill_filled_three_count,
 				res.total_riot_requests, res.asia_requests, res.kr_requests,
 				res.asia_charged, res.direct_asia_charged, res.relay_asia_charged,
-				res.kr_charged, res.direct_kr_charged, res.relay_kr_charged,
-				res.asia_429_count, res.kr_429_count, res.direct_dns_fail_count)
-			if res.refill_count != 0 {
-				t.Fatalf("%s diff-key 4s dwell window must not trigger 5s refill, got refill_count=%d", sc, res.refill_count)
+				res.kr_charged, res.direct_kr_charged, res.relay_kr_charged, res.specialist_kr_charged, res.init_burst_kr_charged,
+				res.post_recovery_direct_asia_charged, res.post_recovery_direct_kr_charged, res.kr_status_probe_count,
+				res.asia_429_count, res.kr_429_count, res.direct_dns_fail_count, res.init_burst_dns_fail_count, res.specialist_dns_fail_count)
+			if res.refill_attempt_count != 0 || res.refill_filled_three_count != 0 {
+				t.Fatalf("%s diff-key 4s dwell window must not trigger 5s refill, got attempts=%d filled3=%d", sc, res.refill_attempt_count, res.refill_filled_three_count)
+			}
+			// 硬断言：零 429、每个独立额度桶每主机 <= 100。
+			if res.asia_429_count != 0 || res.kr_429_count != 0 {
+				t.Fatalf("%s diff-key must produce zero 429, got asia_429=%d kr_429=%d", sc, res.asia_429_count, res.kr_429_count)
+			}
+			if res.direct_asia_charged > 100 || res.relay_asia_charged > 100 || res.direct_kr_charged > 100 || res.relay_kr_charged > 100 {
+				t.Fatalf("%s diff-key individual bucket exceeded 100: d_asia=%d r_asia=%d d_kr=%d r_kr=%d",
+					sc, res.direct_asia_charged, res.relay_asia_charged, res.direct_kr_charged, res.relay_kr_charged)
 			}
 			switch sc {
 			case "both_healthy":
 				if shown < 21 || res.p50_first_row_ms > 350 {
 					t.Fatalf("both_healthy diff-key regression: shown=%d/30 p50_ms=%d wait_over_5s=%d", shown, res.p50_first_row_ms, res.wait_over_5s_count)
 				}
+				// 独立双桶确实分开：总实扣突破单桶 100 上限且直连/中转两桶均被实际使用。
+				if res.asia_charged <= 100 || res.direct_asia_charged <= 0 || res.relay_asia_charged <= 0 {
+					t.Fatalf("both_healthy diff-key must prove separate dual buckets (>100 combined): total=%d d=%d r=%d",
+						res.asia_charged, res.direct_asia_charged, res.relay_asia_charged)
+				}
+				if res.direct_dns_fail_count != 0 || res.init_burst_kr_charged != 0 || res.init_burst_dns_fail_count != 0 {
+					t.Fatalf("both_healthy diff-key expected zero dns/init-burst cost, got dns=%d init_kr=%d init_dns=%d",
+						res.direct_dns_fail_count, res.init_burst_kr_charged, res.init_burst_dns_fail_count)
+				}
 			case "direct_down_30s":
 				if shown < 25 || res.never_shown_count > 5 || res.p50_first_row_ms > 350 {
 					t.Fatalf("direct_down_30s diff-key regression: shown=%d/30 never_shown=%d p50_ms=%d", shown, res.never_shown_count, res.p50_first_row_ms)
+				}
+				if res.asia_charged <= 100 || res.direct_asia_charged <= 0 || res.relay_asia_charged <= 0 {
+					t.Fatalf("direct_down_30s diff-key must prove separate dual buckets (>100 combined): total=%d d=%d r=%d",
+						res.asia_charged, res.direct_asia_charged, res.relay_asia_charged)
+				}
+				if res.init_burst_dns_fail_count != 3 || res.init_burst_kr_charged != 3 || res.specialist_dns_fail_count <= 0 {
+					t.Fatalf("direct_down_30s diff-key expected init_burst(dns=3,kr=3) and specialist_dns>0, got init_dns=%d init_kr=%d spec_dns=%d",
+						res.init_burst_dns_fail_count, res.init_burst_kr_charged, res.specialist_dns_fail_count)
+				}
+				if res.relay_kr_charged <= 0 || res.post_recovery_direct_asia_charged <= 0 || res.post_recovery_direct_kr_charged <= 0 {
+					t.Fatalf("direct_down_30s diff-key must fail over to relay then recover direct after 30s, got r_kr=%d probes=%d post_rec_d_asia=%d post_rec_d_kr=%d",
+						res.relay_kr_charged, res.kr_status_probe_count, res.post_recovery_direct_asia_charged, res.post_recovery_direct_kr_charged)
 				}
 			case "relay_only":
 				// 明确不同 Key 仅中转门槛 >= 18/30，消除旧版 shown < 12 的矛盾条件。
 				if shown < 18 || res.never_shown_count > 12 {
 					t.Fatalf("relay_only diff-key expected >=18/30 players shown, got shown=%d never_shown=%d",
 						shown, res.never_shown_count)
+				}
+				if res.direct_asia_requests != 0 || res.direct_kr_requests != 0 || res.direct_asia_charged != 0 || res.direct_kr_charged != 0 || res.direct_dns_fail_count != 0 {
+					t.Fatalf("relay_only diff-key must have zero direct traffic, got req(d_asia=%d d_kr=%d) charged(d_asia=%d d_kr=%d) dns=%d",
+						res.direct_asia_requests, res.direct_kr_requests, res.direct_asia_charged, res.direct_kr_charged, res.direct_dns_fail_count)
+				}
+				if res.init_burst_kr_charged != 0 || res.init_burst_dns_fail_count != 0 {
+					t.Fatalf("relay_only diff-key expected zero init-burst cost, got init_kr=%d init_dns=%d",
+						res.init_burst_kr_charged, res.init_burst_dns_fail_count)
+				}
+				if res.relay_asia_charged <= 0 || res.relay_kr_charged <= 0 {
+					t.Fatalf("relay_only diff-key expected relay traffic on asia and kr, got r_asia=%d r_kr=%d",
+						res.relay_asia_charged, res.relay_kr_charged)
 				}
 			}
 		}
@@ -1286,8 +1495,10 @@ func Test_r349_p1_ten_champions_three_players_simulation(t *testing.T) {
 
 // Test_r349_p1_ten_champions_validation_guards 固化并验证旧校验盲点防护：
 // 1. 模拟直连断网错误为真实 net.OpError{Op:"dial", Err:*net.DNSError}，区别于无法判定未送达的无类型 errors.New；
-// 2. 四秒可见时间窗严格拒收迟到结果（>4000ms 或晚于切走槽位）；
-// 3. JSON 响应解码器严格拒绝非 200 与损坏 JSON。
+// 2. 纯虚拟时钟四秒可见时间窗严格拒收迟到结果（>4000ms 或晚于切走槽位）；
+// 3. 重试启动严格不得等于或越过 4 秒切走边界；
+// 4. 5 秒停留补齐按首条完整结果可见时刻（first_shown_sim）起算；
+// 5. JSON 响应解码器严格拒绝非 200 与损坏 JSON。
 func Test_r349_p1_ten_champions_validation_guards(t *testing.T) {
 	// 1) 真实 DNS 失败类型 vs 旧版无类型文本错误对比
 	old_untyped_err := errors.New("direct dns outage first 30s")
@@ -1313,26 +1524,56 @@ func Test_r349_p1_ten_champions_validation_guards(t *testing.T) {
 		t.Fatalf("real dns failure must classify as dns stage, got %q", stage)
 	}
 
-	// 2) 四秒可见时间窗：4000ms 内可见，4001ms / WaitSeconds=4+100ms 迟到或越过槽位边界均不得计入
+	// 2) 纯虚拟时钟四秒可见时间窗：4000ms 内可见，4001ms / WaitSeconds=4+100ms 迟到或越过槽位边界均不得计入
 	base := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
 	slot_end := base.Add(4 * time.Second)
-	if !r349_is_visible_within_4s(3999, base.Add(3999*time.Millisecond), base, slot_end) {
+	if !r349_is_visible_within_4s(base.Add(3999*time.Millisecond), base, slot_end) {
 		t.Fatal("3999ms inside 4s slot must be visible")
 	}
-	if !r349_is_visible_within_4s(4000, slot_end, base, slot_end) {
+	if !r349_is_visible_within_4s(slot_end, base, slot_end) {
 		t.Fatal("exact 4000ms boundary inside 4s slot must be visible")
 	}
-	if r349_is_visible_within_4s(4001, base.Add(4001*time.Millisecond), base, slot_end) {
+	if r349_is_visible_within_4s(base.Add(4001*time.Millisecond), base, slot_end) {
 		t.Fatal("4001ms late arrival must not be counted as visible")
 	}
-	if r349_is_visible_within_4s(4100, base.Add(4100*time.Millisecond), base, slot_end) {
+	if r349_is_visible_within_4s(base.Add(4100*time.Millisecond), base, slot_end) {
 		t.Fatal("WaitSeconds=4 + 100ms late retry must not be counted as visible")
 	}
-	if r349_is_visible_within_4s(2000, slot_end.Add(1*time.Millisecond), base, slot_end) {
+	if r349_is_visible_within_4s(slot_end.Add(1*time.Millisecond), base, slot_end) {
 		t.Fatal("arrival after slot_end_clock must not be counted as visible")
 	}
+	if r349_is_visible_within_4s(base.Add(-1*time.Millisecond), base, slot_end) {
+		t.Fatal("timestamp before view start must not be counted as visible")
+	}
 
-	// 3) JSON 解码错误与非 200 响应严格报错
+	// 3) 重试边界护栏：必须严格早于切走边界（slot_end），等于或越过 4 秒槽位均拒绝重试
+	if wait_d, ok := r349_can_retry_in_4s_slot(base.Add(500*time.Millisecond), base, slot_end, 3); !ok || wait_d != 3100*time.Millisecond {
+		t.Fatalf("retry landing at 3600ms inside 4s slot must be allowed, got ok=%v wait=%v", ok, wait_d)
+	}
+	if _, ok := r349_can_retry_in_4s_slot(base.Add(900*time.Millisecond), base, slot_end, 3); ok {
+		t.Fatal("retry landing exactly at 4000ms slot_end boundary must be rejected")
+	}
+	if _, ok := r349_can_retry_in_4s_slot(base, base, slot_end, 4); ok {
+		t.Fatal("retry landing at 4100ms past 4s slot must be rejected")
+	}
+	if _, ok := r349_can_retry_in_4s_slot(base, base, slot_end, 0); ok {
+		t.Fatal("non-positive WaitSeconds must not schedule retry")
+	}
+
+	// 4) 停留补齐到期时间必须从首显时刻起算：0ms 查看、550ms 首显，则 5550ms 才到期（5200ms 尚未到期）
+	first_shown := base.Add(550 * time.Millisecond)
+	due_at := r349_dwell_refill_due_at(first_shown)
+	if !due_at.Equal(base.Add(5550 * time.Millisecond)) {
+		t.Fatalf("dwell refill due time must be first_shown+5s (5550ms), got %v", due_at.Sub(base))
+	}
+	if !due_at.After(base.Add(5200 * time.Millisecond)) {
+		t.Fatal("5200ms after view start (4650ms after first show) must not be due yet")
+	}
+	if !due_at.After(slot_end) {
+		t.Fatal("5s dwell refill from first show must never fall inside a 4s slot")
+	}
+
+	// 5) JSON 解码错误与非 200 响应严格报错
 	bad_status := httptest.NewRecorder()
 	bad_status.WriteHeader(http.StatusInternalServerError)
 	_, _ = bad_status.WriteString(`{"runes":[]}`)
