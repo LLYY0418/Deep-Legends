@@ -35,6 +35,30 @@ function create_r350_kite_harness({
   const timers = new Map();
   let next_raf_id = 1;
   const raf_callbacks = new Map();
+  const canvas_resize_writes = { width: 0, height: 0 };
+
+  const orig_w_desc = Object.getOwnPropertyDescriptor(win.HTMLCanvasElement.prototype, "width");
+  const orig_h_desc = Object.getOwnPropertyDescriptor(win.HTMLCanvasElement.prototype, "height");
+  Object.defineProperty(win.HTMLCanvasElement.prototype, "width", {
+    get() {
+      return orig_w_desc.get.call(this);
+    },
+    set(val) {
+      canvas_resize_writes.width += 1;
+      orig_w_desc.set.call(this, val);
+    },
+    configurable: true,
+  });
+  Object.defineProperty(win.HTMLCanvasElement.prototype, "height", {
+    get() {
+      return orig_h_desc.get.call(this);
+    },
+    set(val) {
+      canvas_resize_writes.height += 1;
+      orig_h_desc.set.call(this, val);
+    },
+    configurable: true,
+  });
 
   win.devicePixelRatio = dpr;
   Object.defineProperty(win, "innerWidth", { get: () => viewport.width, configurable: true });
@@ -137,7 +161,10 @@ function create_r350_kite_harness({
     win,
     doc,
     panel,
+    viewport,
+    shell_rect,
     raf_callbacks,
+    canvas_resize_writes,
     advance_time,
     open_kite,
     close: () => {
@@ -272,5 +299,135 @@ test("R350 P3：1366×661在125%缩放按实际1.25倍绘制且总像素<=150万
     assert.equal(h_cd.panel.querySelector("[data-kt-grade]")?.dataset?.ktGrade, "S");
   } finally {
     h_cd.close();
+  }
+});
+
+test("R351 P4：无resize时纯DPR变化1.5→1→1.25在新局接纳、尺寸不变不重建、pending期间改回不重建、暂停resize立即生效、销毁无残留", async () => {
+  // 选用 1180×556，在 1.5x 下为 1770×834（1,476,180 px <= 1,500,000），可精确区分 1.5 / 1.0 / 1.25
+  const h = create_r350_kite_harness({
+    dpr: 1.5,
+    viewport: { width: 1280, height: 780 },
+    shell_rect: { left: 0, top: 204, width: 1180, height: 556 },
+  });
+  try {
+    const api_h = await h.open_kite();
+    const writes = h.canvas_resize_writes;
+
+    // 1) 初始化只写一次 canvas.width/height，避免二次调整
+    assert.equal(writes.width, 1, "初始化应只写一次 canvas.width");
+    assert.equal(writes.height, 1, "初始化应只写一次 canvas.height");
+    let ar = api_h.get_state().arena;
+    assert.equal(ar.w_px, 1180);
+    assert.equal(ar.h_px, 556);
+    assert.equal(ar.cw, 1770);
+    assert.equal(ar.ch, 834);
+    assert.equal(ar.dpr, 1.5);
+
+    // 2) 尺寸与 DPR 未变化时，切英雄和重开不重复写 canvas.width/height
+    h.panel.querySelector('[data-kt-hero="vayne"]').click();
+    assert.equal(writes.width, 1, "尺寸与DPR不变时切英雄不应重写 canvas.width");
+    assert.equal(writes.height, 1, "尺寸与DPR不变时切英雄不应重写 canvas.height");
+    api_h.test_api.reset("ezreal", false);
+    assert.equal(writes.width, 1, "尺寸与DPR不变时重开不应重写 canvas.width");
+    assert.equal(writes.height, 1, "尺寸与DPR不变时重开不应重写 canvas.height");
+
+    // 3) 无 resize 事件：DPR 1.5 → 1.0，局中不重分配，切英雄后新局接纳 1.0
+    h.win.devicePixelRatio = 1.0;
+    api_h.test_api.steps(30, false);
+    ar = api_h.get_state().arena;
+    assert.equal(ar.cw, 1770, "局中无resize不应重分配画布");
+    assert.equal(ar.ch, 834);
+    assert.equal(ar.dpr, 1.5);
+    assert.equal(writes.width, 1);
+
+    h.panel.querySelector('[data-kt-hero="kalista"]').click();
+    ar = api_h.get_state().arena;
+    assert.equal(ar.cw, 1180, "切英雄进入新局应接纳新 DPR 1.0");
+    assert.equal(ar.ch, 556);
+    assert.equal(ar.dpr, 1.0);
+    assert.equal(writes.width, 2);
+    assert.equal(writes.height, 2);
+
+    // 再次切英雄（仍为 1.0）不重建
+    h.panel.querySelector('[data-kt-hero="vayne"]').click();
+    assert.equal(writes.width, 2);
+    assert.equal(writes.height, 2);
+
+    // 4) 无 resize 事件：DPR 1.0 → 1.25，局中不重分配，结算后点再来一局接纳 1.25
+    h.win.devicePixelRatio = 1.25;
+    api_h.test_api.steps(30, false);
+    ar = api_h.get_state().arena;
+    assert.equal(ar.cw, 1180, "局中不应因DPR变化立刻重分配");
+    assert.equal(ar.dpr, 1.0);
+    assert.equal(writes.width, 2);
+
+    // 推进至本局结算，再点击再来一局按钮触发 start_round
+    while (api_h.get_state().phase === "playing") {
+      api_h.test_api.steps(120, true);
+    }
+    assert.equal(api_h.get_state().phase, "settled");
+    h.panel.querySelector("[data-kt-again]").click();
+    ar = api_h.get_state().arena;
+    assert.equal(ar.cw, 1475, "点击再来一局应接纳新 DPR 1.25");
+    assert.equal(ar.ch, 695);
+    assert.equal(ar.dpr, 1.25);
+    assert.ok(ar.cw * ar.ch <= 1_500_000, "总像素必须 <= 1,500,000");
+    assert.equal(writes.width, 3);
+    assert.equal(writes.height, 3);
+
+    // 5) 局中 resize 触发 pending 后，在 pending 期间改回原尺寸/原DPR：不重建且清掉 pending
+    h.shell_rect.width = 1000;
+    h.win.dispatchEvent(new h.win.Event("resize"));
+    assert.equal(writes.width, 3, "局中 resize 不应立即重分配");
+    assert.equal(api_h.get_state().arena.w_px, 1180);
+
+    // 改回原尺寸但不发 resize，直接切英雄：start_round 调用 rsz(true) 应命中早退并清掉 pending
+    h.shell_rect.width = 1180;
+    h.panel.querySelector('[data-kt-hero="ezreal"]').click();
+    assert.equal(writes.width, 3, "pending期间改回原尺寸后重开不应重建画布");
+    assert.equal(writes.height, 3);
+    assert.equal(api_h.get_state().arena.cw, 1475);
+
+    // 再次局中 resize 触发 pending，随后改回原尺寸并触发 resize，验证同样清掉 pending 且不重建
+    h.win.devicePixelRatio = 1.0;
+    h.win.dispatchEvent(new h.win.Event("resize"));
+    assert.equal(writes.width, 3);
+    h.win.devicePixelRatio = 1.25;
+    h.win.dispatchEvent(new h.win.Event("resize"));
+    assert.equal(writes.width, 3, "pending期间改回并resize应早退不重建");
+    api_h.test_api.reset("vayne", false);
+    assert.equal(writes.width, 3);
+
+    // 6) 暂停态下 resize 立即生效（保持原语义）
+    h.win.dispatchEvent(new h.win.Event("blur"));
+    assert.equal(api_h.get_state().paused, true);
+    h.shell_rect.width = 1000;
+    h.win.dispatchEvent(new h.win.Event("resize"));
+    ar = api_h.get_state().arena;
+    assert.equal(ar.w_px, 1000, "暂停态 resize 应立即生效");
+    assert.equal(ar.cw, 1250);
+    assert.equal(writes.width, 4);
+    assert.equal(writes.height, 4);
+
+    // 7) 销毁无残留，销毁后改 DPR / resize / reset 均不再重建
+    api_h.destroy();
+    const w_after_destroy = writes.width;
+    const h_after_destroy = writes.height;
+    const dead_st = api_h.get_state();
+    assert.equal(dead_st.destroyed, true);
+    assert.equal(dead_st.counts.listeners, 0, "销毁后监听残留必须为 0");
+    assert.equal(dead_st.raf_active, false, "销毁后 RAF 必须为 0");
+    assert.equal(dead_st.timer_active, false, "销毁后定时器必须为 0");
+    assert.equal(dead_st.audio_active, false, "销毁后音频必须为 0");
+    assert.equal(dead_st.arena.cw, 0);
+    assert.equal(dead_st.arena.ch, 0);
+
+    h.win.devicePixelRatio = 1.5;
+    h.win.dispatchEvent(new h.win.Event("resize"));
+    api_h.test_api.reset("kalista", false);
+    assert.equal(writes.width, w_after_destroy, "销毁后不应再写 canvas.width");
+    assert.equal(writes.height, h_after_destroy, "销毁后不应再写 canvas.height");
+  } finally {
+    h.close();
   }
 });
