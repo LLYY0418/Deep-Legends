@@ -3291,14 +3291,13 @@ func (p *riotProvider) runSpecialistPlayerScan(scanCtx context.Context, target *
 		// processMatchDetail 消费单场已返回的对局详情；合格对局立即启动时间线并发布。
 		processMatchDetail := func(seqIdx int, mid string, match *riotMatch, detailErr error, targetBudget bool) {
 			if detailErr != nil {
-				if errors.Is(detailErr, context.Canceled) || scanCtx.Err() != nil || flight.stopAfterBatch.Load() {
+				if errors.Is(detailErr, context.Canceled) {
 					if targetBudget {
 						target.mu.Lock()
 						target.releaseTargetDetailBudgetLocked(1)
 						target.mu.Unlock()
 					}
 					scanComplete = false
-					stopDispatch = true
 					return
 				}
 				recordFailure("match_detail", detailErr)
