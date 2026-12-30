@@ -1186,10 +1186,15 @@ func (p *riotProvider) getLimitedRoute(ctx context.Context, host, requestPath st
 // get_limited_route_tracked 在保留 getLimitedRoute 原签名的前提下，通过栈上 bool 指针向非固定 embedded 外层
 // 反馈是否仍由外层负责直连记账；一旦实际走中转或本地配额溢出内部转发中转，立刻置为 false。
 func (p *riotProvider) get_limited_route_tracked(ctx context.Context, host, requestPath string, query url.Values, out any, responseMax int64, outer_direct_accounting *bool) error {
+	disable_outer_direct_accounting := func() {
+		if outer_direct_accounting != nil {
+			*outer_direct_accounting = false
+		}
+	}
 	ctx = context.WithValue(ctx, riotRequestPathKey{}, riotPathShape(requestPath))
 	key, source := riotRequestCredential(ctx)
-	if source == "relay" && outer_direct_accounting != nil {
-		*outer_direct_accounting = false
+	if source == "relay" {
+		disable_outer_direct_accounting()
 	}
 	if key == "" && source != "relay" {
 		return errRiotKeyMissing
@@ -1209,6 +1214,8 @@ func (p *riotProvider) get_limited_route_tracked(ctx context.Context, host, requ
 	ctx = context.WithValue(ctx, riotRateScopeKey{}, scope)
 	if _, source := riotRequestCredential(ctx); source == "relay" {
 		if entries := riotRelays.entries(p.detailConcurrency()); entries != nil {
+			// 未绑定线路在重读阶段切为中转候选时，关闭外层直连记账。
+			disable_outer_direct_accounting()
 			return p.getCandidateRelay(ctx, entries, host, requestPath, query, out, responseMax)
 		}
 	}
@@ -1230,6 +1237,8 @@ func (p *riotProvider) get_limited_route_tracked(ctx context.Context, host, requ
 		endpoint := "https://" + host + requestPath
 		relay := ""
 		if source == "relay" {
+			// 循环内重读凭据实际切为中转路由时，关闭外层直连记账。
+			disable_outer_direct_accounting()
 			var err error
 			relay, err = p.relayOrigin(ctx)
 			if err != nil {
@@ -1274,9 +1283,7 @@ func (p *riotProvider) get_limited_route_tracked(ctx context.Context, host, requ
 			accountBoundary, _ := ctx.Value(riotAccountRouteBoundaryKey{}).(bool)
 			if errors.Is(err, errRiotQuotaOverflow) && !accountBoundary {
 				// 本地配额溢出已在此处内部转发中转，外层不得再按直连成功/失败记账或重复转发。
-				if outer_direct_accounting != nil {
-					*outer_direct_accounting = false
-				}
+				disable_outer_direct_accounting()
 				return p.relayFallback(ctx, host, requestPath, query, out, responseMax)
 			}
 			if errors.Is(err, err_riot_relay_to_direct_overflow) && !accountBoundary {
