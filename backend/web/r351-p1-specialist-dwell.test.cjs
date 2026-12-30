@@ -1237,6 +1237,155 @@ test("R351 P4 前端渐进请求链（预热→防抖→首包→complete轮询�
   }
 });
 
+test("R351 回归：norm_spec_key / needs_dwell_refill / schedule_readiness 统一分路别名查找键（直接模块调用 + 实际入口）", async () => {
+  const dom = new JSDOM("<!doctype html><html><body></body></html>");
+  try {
+    const mod = load_specialist_module(dom.window);
+    assert.equal(typeof mod.norm_spec_key, "function", "应导出共用纯函数 norm_spec_key");
+
+    // 1) 直接模块调用：norm_spec_key 覆盖原始键、别名键、大小写、其他分路与非两段键
+    assert.equal(mod.norm_spec_key("81:bottom"), "81:adc");
+    assert.equal(mod.norm_spec_key("81:BOTTOM"), "81:adc");
+    assert.equal(mod.norm_spec_key("81:adc"), "81:adc");
+    assert.equal(mod.norm_spec_key("157:middle"), "157:mid");
+    assert.equal(mod.norm_spec_key("157:mid"), "157:mid");
+    assert.equal(mod.norm_spec_key("412:utility"), "412:support");
+    assert.equal(mod.norm_spec_key("412:support"), "412:support");
+    assert.equal(mod.norm_spec_key("81:top"), "81:top");
+    assert.equal(mod.norm_spec_key("81:auto:0"), "81:auto:0");
+
+    // 2) 直接模块调用：needs_dwell_refill 与 schedule_readiness 双向兼容别名键，且不混分路与对位
+    const alias_pairs = [
+      { cid: 81, canon: "81:adc", alias: "81:bottom", other_lane: "81:top", enemy: 222 },
+      { cid: 157, canon: "157:mid", alias: "157:middle", other_lane: "157:top", enemy: 238 },
+      { cid: 412, canon: "412:support", alias: "412:utility", other_lane: "412:mid", enemy: 89 },
+    ];
+    for (const pair of alias_pairs) {
+      // 正向：缓存存规范键，用原始键与别名键查询
+      const st_canon = {
+        specialistRunes: new Map([[pair.canon, [make_row(`r-${pair.cid}`, 0, 3000, pair.cid)]]]),
+        specialistPlayers: new Map([[pair.canon, [
+          { index: 0, playerName: "Alpha", tagLine: "KR1", state: "ready", unlockedSinglePaused: true },
+          { index: 1, playerName: "Beta", tagLine: "KR1", state: "ready", unlockedSinglePaused: false },
+        ]]]),
+        specialistRequestMeta: new Map([[pair.canon, { enemy: pair.enemy, unlockedSinglePaused: true }]]),
+        specialistPending: new Map(),
+        specialistPlayerTabs: new Map([[pair.canon, "Alpha#KR1"]]),
+      };
+      assert.equal(mod.needs_dwell_refill(st_canon, { key: pair.canon }), true, `规范键 ${pair.canon} 应命中 paused`);
+      assert.equal(mod.needs_dwell_refill(st_canon, { key: pair.alias }), true, `别名键 ${pair.alias} 应命中 ${pair.canon}`);
+      assert.deepEqual(mod.schedule_readiness(st_canon, { key: pair.alias }, pair.enemy), { ready: true, paused: true, has_players: true });
+      // 不同分路绝不混用
+      assert.equal(mod.needs_dwell_refill(st_canon, { key: pair.other_lane }), false, `另一分路 ${pair.other_lane} 不得混入`);
+      assert.deepEqual(mod.schedule_readiness(st_canon, { key: pair.other_lane }, pair.enemy), { ready: false, paused: false, has_players: false });
+      // 不同对位绝不混用
+      assert.deepEqual(mod.schedule_readiness(st_canon, { key: pair.alias }, pair.enemy + 1), { ready: false, paused: false, has_players: true });
+      // 选手 tab 指向非暂停选手时，别名键同样返回 false
+      st_canon.specialistPlayerTabs.set(pair.canon, "Beta#KR1");
+      assert.equal(mod.needs_dwell_refill(st_canon, { key: pair.alias }), false, "切换到已完整选手后别名键应返回 false");
+      assert.deepEqual(mod.schedule_readiness(st_canon, { key: pair.alias }, pair.enemy), { ready: true, paused: false, has_players: true });
+
+      // 反向：缓存存别名键，用规范键查询
+      const st_alias = {
+        specialistRunes: new Map([[pair.alias, [make_row(`ra-${pair.cid}`, 0, 3000, pair.cid)]]]),
+        specialistPlayers: new Map([[pair.alias, [{ index: 0, playerName: "Alpha", tagLine: "KR1", state: "ready", unlockedSinglePaused: true }]]]),
+        specialistRequestMeta: new Map([[pair.alias, { enemy: pair.enemy, unlockedSinglePaused: true }]]),
+        specialistPending: new Map(),
+        specialistPlayerTabs: new Map([[pair.alias, "Alpha#KR1"]]),
+      };
+      assert.equal(mod.needs_dwell_refill(st_alias, { key: pair.canon }), true, `规范键 ${pair.canon} 应反向命中别名缓存 ${pair.alias}`);
+      assert.deepEqual(mod.schedule_readiness(st_alias, { key: pair.canon }, pair.enemy), { ready: true, paused: true, has_players: true });
+      assert.deepEqual(mod.schedule_readiness(st_alias, { key: pair.canon }, pair.enemy + 1), { ready: false, paused: false, has_players: true });
+    }
+  } finally {
+    dom.window.close();
+  }
+
+  // 3) 实际入口验证：经 gameplay.js 原样 scheduleChampSelectLoads 校验别名分路命中、异分路隔离与异对位隔离
+  const h = build_scheduler_harness();
+  try {
+    h.state.specialistPlayers ||= new Map();
+    h.state.specialistRequestMeta ||= new Map();
+    h.state.specialistPlayerTabs ||= new Map();
+    const make_entry_live = (cid, live_pos, enemy_id) => make_live_snapshot(cid, false, {
+      position: live_pos,
+      players: [
+        { isCurrent: true, isAlly: true, teamId: 100, cellId: 0, position: live_pos, championId: 0, championPickIntent: cid, championLocked: false, spell1Id: 4, spell2Id: 7 },
+        { isCurrent: false, isAlly: false, teamId: 200, cellId: 5, position: live_pos, championId: enemy_id, championLocked: true, spell1Id: 4, spell2Id: 7 },
+      ],
+    });
+    const lane_cases = [
+      { cid: 81, live_pos: "bottom", cache_key: "81:adc", enemy_id: 222 },
+      { cid: 157, live_pos: "middle", cache_key: "157:mid", enemy_id: 238 },
+      { cid: 412, live_pos: "utility", cache_key: "412:support", enemy_id: 89 },
+    ];
+    for (const c of lane_cases) {
+      const canon_lane = c.cache_key.split(":")[1];
+      h.state.specialistRunes.set(c.cache_key, [make_row(`cached-${c.cid}`, 0, 3000, c.cid, canon_lane)]);
+      h.state.specialistPlayers.set(c.cache_key, make_roster(c.cid, 0, "ready", true));
+      h.state.specialistRequestMeta.set(c.cache_key, { enemy: c.enemy_id, locked: "0", unlockedSinglePaused: true });
+      h.state.specialistPlayerTabs.set(c.cache_key, `P${c.cid}_0#KR1`);
+
+      h.state.live = make_entry_live(c.cid, c.live_pos, c.enemy_id);
+      const rt = h.compiled.liveRecommendationTarget(h.state.live);
+      if (rt?.key) {
+        h.state.liveRecommendations.set(rt.key, {
+          resolvedPosition: canon_lane,
+          hasTopPlayers: true,
+          runes: { opgg: [{ key: "opgg" }] },
+          build: { position: canon_lane },
+        });
+      }
+      const before_reqs = h.specialist_requests().length;
+      h.compiled.scheduleChampSelectLoads(h.state.live);
+      await h.clock.flush();
+      assert.ok(h.state.specialist_dwell_state?.timer_id, `${c.live_pos}/${c.cache_key} 实际入口应识别暂停态并立即挂起停留计时`);
+      await h.clock.advance(600);
+      assert.equal(h.specialist_requests().length, before_reqs, `${c.live_pos}/${c.cache_key} 命中缓存时不得再发 550ms 首包请求`);
+      await h.clock.advance(4400);
+      assert.equal(h.refill_requests().filter((r) => Number(r.params.championId) === c.cid).length, 1, `${c.live_pos}/${c.cache_key} 停留满 5 秒应发出 refill=1`);
+    }
+
+    // 缓存仅存别名键 99:middle 时，实际入口 scheduleChampSelectLoads 经 schedule_readiness 同样命中就绪态（不触发 550ms 防抖首包）
+    h.state.specialistRunes.set("99:middle", [make_row("cached-99", 0, 3000, 99, "mid")]);
+    h.state.specialistPlayers.set("99:middle", make_roster(99, 0, "ready", false));
+    h.state.specialistRequestMeta.set("99:middle", { enemy: 238, locked: "0", unlockedSinglePaused: false });
+    h.state.live = make_entry_live(99, "middle", 238);
+    const rt_99 = h.compiled.liveRecommendationTarget(h.state.live);
+    if (rt_99?.key) {
+      h.state.liveRecommendations.set(rt_99.key, { resolvedPosition: "mid", hasTopPlayers: true, runes: { opgg: [{ key: "opgg" }] }, build: { position: "mid" } });
+    }
+    const before_alias_99 = h.specialist_requests().length;
+    h.compiled.scheduleChampSelectLoads(h.state.live);
+    await h.clock.advance(600);
+    assert.equal(h.specialist_requests().length, before_alias_99, "缓存仅存 99:middle 时实际入口应识别已就绪，不再重发首包");
+
+    // 另一分路（81:top）不得误命中 81:adc 缓存
+    h.state.specialist_dwell_state = null;
+    h.state.specialist_dwell_done_stay = null;
+    h.state.live = make_entry_live(81, "top", 222);
+    const before_top = h.specialist_requests().length;
+    h.compiled.scheduleChampSelectLoads(h.state.live);
+    await h.clock.flush();
+    assert.equal(h.state.specialist_dwell_state, null, "另一分路 81:top 不得误命中 81:adc 缓存挂起停留计时");
+    await h.clock.advance(550);
+    assert.ok(h.specialist_requests().length > before_top, "另一分路 81:top 应按未命中缓存走正常首包请求");
+
+    // 相同分路但不同对位（敌方从 222 换为 51）不得误命中 81:adc(enemy=222) 缓存
+    h.state.specialistRunes.set("81:adc", [make_row("cached-81-e222", 0, 3000, 81, "adc")]);
+    h.state.specialistPlayers.set("81:adc", make_roster(81, 0, "ready", true));
+    h.state.specialistRequestMeta.set("81:adc", { enemy: 222, locked: "0", unlockedSinglePaused: true });
+    h.state.specialist_dwell_state = null;
+    h.state.specialist_dwell_done_stay = null;
+    h.state.live = make_entry_live(81, "bottom", 51);
+    h.compiled.scheduleChampSelectLoads(h.state.live);
+    await h.clock.flush();
+    assert.equal(h.state.specialist_dwell_state, null, "不同对位（enemy=51 vs 222）不得误命中旧缓存挂起停留计时");
+  } finally {
+    h.cleanup();
+  }
+});
+
 test.after(() => {
   if (process.env.R351_DWELL_EVIDENCE_OUT) {
     fs.mkdirSync(path.dirname(process.env.R351_DWELL_EVIDENCE_OUT), { recursive: true });

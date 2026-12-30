@@ -4,6 +4,70 @@
   // R350 P2：未锁定英雄在同一位选手持续停留满 5 秒后才发起静默补齐请求（由后端按可用线路剩余额度 >= 70 把关）。
   const SPECIALIST_DWELL_REFILL_MS = 5000;
 
+  // 绝活哥分路规范化映射：仅统一 middle/mid、bottom/adc、utility/support，不跨分路混用。
+  const SPEC_LANE_ALIASES = Object.freeze({
+    bottom: "adc",
+    middle: "mid",
+    utility: "support",
+    adc: "adc",
+    mid: "mid",
+    support: "support",
+    top: "top",
+    jungle: "jungle",
+  });
+  const SPEC_LANE_REVERSE_ALIASES = Object.freeze({
+    adc: "bottom",
+    mid: "middle",
+    support: "utility",
+  });
+
+  // 统一绝活哥缓存键中的分路别名（bottom→adc / middle→mid / utility→support），其他分路及非两段键保持原样。
+  function norm_spec_key(raw_key) {
+    const text = String(raw_key || "");
+    const parts = text.split(":");
+    if (parts.length !== 2) return text;
+    const mapped = SPEC_LANE_ALIASES[parts[1].toLowerCase()];
+    return mapped ? `${parts[0]}:${mapped}` : text;
+  }
+
+  // 生成同一分路的等价缓存键查找顺序（原始键 -> 规范键 -> 别名键），绝不混入其他分路。
+  function spec_cache_keys(raw_key) {
+    const raw = String(raw_key || "");
+    if (!raw) return [];
+    const keys = [raw];
+    const norm = norm_spec_key(raw);
+    if (norm && !keys.includes(norm)) keys.push(norm);
+    const parts = norm.split(":");
+    if (parts.length === 2) {
+      const alt_lane = SPEC_LANE_REVERSE_ALIASES[parts[1]];
+      if (alt_lane) {
+        const alt_key = `${parts[0]}:${alt_lane}`;
+        if (!keys.includes(alt_key)) keys.push(alt_key);
+      }
+    }
+    return keys;
+  }
+
+  // 按等价分路键顺序读取 Map 中首个命中值，优先原始键。
+  function get_spec_map_value(map_obj, keys) {
+    if (!map_obj || typeof map_obj.get !== "function") return undefined;
+    for (const k of keys) {
+      if (typeof map_obj.has === "function" ? map_obj.has(k) : map_obj.get(k) !== undefined) {
+        return map_obj.get(k);
+      }
+    }
+    return undefined;
+  }
+
+  // 判断 Map 中是否包含任意等价分路键。
+  function has_spec_map_key(map_obj, keys) {
+    if (!map_obj || typeof map_obj.has !== "function") return false;
+    for (const k of keys) {
+      if (map_obj.has(k)) return true;
+    }
+    return false;
+  }
+
   // 清理待触发停留计时，并独立于 specialist_dwell_state 中止符合条件的在途请求。
   function clear_dwell_refill_timer(state, abort_mode = false, filter_opts = null) {
     if (!state) return;
@@ -300,15 +364,27 @@
       const rec_resolved_key = recommendation?.resolvedPosition && !target.positionOverride && target.championId != null
         ? `${target.championId}:${recommendation.resolvedPosition}`
         : "";
-      // 统一分路别名（bottom→adc / middle→mid / utility→support），防止未拉取推荐时模块单独调用键名错配。
-      const norm_spec_key = (raw_key) => {
-        const parts = String(raw_key || "").split(":");
-        if (parts.length !== 2) return String(raw_key || "");
-        const alias = { bottom: "adc", middle: "mid", utility: "support" }[parts[1].toLowerCase()];
-        return alias ? `${parts[0]}:${alias}` : String(raw_key || "");
-      };
-      const normalized_target_key = norm_spec_key(target.key);
-      const effective_dwell_key = norm_spec_key(rec_resolved_key || target.key);
+      // 优先复用模块顶层纯函数 norm_spec_key；独立抽取 ensureSpecialistRunes 单测无外层作用域时回退内联实现。
+      const resolve_norm_spec_key = typeof norm_spec_key === "function"
+        ? norm_spec_key
+        : (raw_key) => {
+          const text = String(raw_key || "");
+          const parts = text.split(":");
+          if (parts.length !== 2) return text;
+          const mapped = {
+            bottom: "adc",
+            middle: "mid",
+            utility: "support",
+            adc: "adc",
+            mid: "mid",
+            support: "support",
+            top: "top",
+            jungle: "jungle",
+          }[parts[1].toLowerCase()];
+          return mapped ? `${parts[0]}:${mapped}` : text;
+        };
+      const normalized_target_key = resolve_norm_spec_key(target.key);
+      const effective_dwell_key = resolve_norm_spec_key(rec_resolved_key || target.key);
       const is_same_dwell_entry = (entry, cand_key, cand_player_idx) => {
         if (!entry) return false;
         if (entry.game_gen !== Number(state.liveGameGeneration || 0)) return false;
@@ -316,8 +392,8 @@
         if (entry.champ_id !== Number(target.championId || 0)) return false;
         if (entry.player_index !== cand_player_idx) return false;
         if (Number(entry.enemy_id || 0) !== enemy_id) return false;
-        const n_entry = norm_spec_key(entry.target_key);
-        const n_cand = norm_spec_key(cand_key);
+        const n_entry = resolve_norm_spec_key(entry.target_key);
+        const n_cand = resolve_norm_spec_key(cand_key);
         if (n_entry === n_cand) return true;
         if (!target.positionOverride && (n_cand.includes(":auto:") || n_entry.includes(":auto:"))) {
           return n_entry.startsWith(`${Number(target.championId || 0)}:`);
@@ -356,14 +432,14 @@
           const cur_target = specialistRequestTarget(state.live);
           if (!cur_target || Number(cur_target.championId || 0) !== champ_id_num) return;
           const cur_rec = liveRecommendationsFor(state.live);
-          const cur_resolved_key = norm_spec_key(
+          const cur_resolved_key = resolve_norm_spec_key(
             cur_rec?.resolvedPosition && !cur_target.positionOverride && cur_target.championId != null
               ? `${cur_target.championId}:${cur_rec.resolvedPosition}`
               : cur_target.key
           );
-          const norm_dwell = norm_spec_key(normalized_dwell_key);
+          const norm_dwell = resolve_norm_spec_key(normalized_dwell_key);
           const same_target_key = cur_resolved_key === norm_dwell
-            || norm_spec_key(cur_target.key) === norm_dwell
+            || resolve_norm_spec_key(cur_target.key) === norm_dwell
             || (!cur_target.positionOverride && (String(cur_target.key || "").includes(":auto:") || norm_dwell.includes(":auto:")));
           if (!same_target_key) return;
           const cur_self = cur_target.self || (Array.isArray(state.live?.players) ? state.live.players.find((p) => p?.isCurrent) : null);
@@ -3216,13 +3292,14 @@
     return Boolean(rp && mp && rp !== mp && ["top", "jungle", "mid", "adc", "support"].includes(rp));
   }
 
-  // 判断已缓存目标是否仍处于未锁定单条暂停态（需要立即重挂 5 秒停留补齐计时）。
+  // 判断已缓存目标是否仍处于未锁定单条暂停态（统一分路别名查找键，兼容原始键与规范键，绝不跨分路混用）。
   function needs_dwell_refill(state, target) {
     if (!state || !target?.key) return false;
-    const players = state.specialistPlayers?.get?.(target.key);
-    const meta = state.specialistRequestMeta?.get?.(target.key);
+    const keys = spec_cache_keys(target.key);
+    const players = get_spec_map_value(state.specialistPlayers, keys);
+    const meta = get_spec_map_value(state.specialistRequestMeta, keys);
     if (Array.isArray(players) && players.length) {
-      const tab_key = state.specialistPlayerTabs?.get?.(target.key) || "";
+      const tab_key = get_spec_map_value(state.specialistPlayerTabs, keys) || "";
       const active = (tab_key && players.find((p) => (p?.playerName && p?.tagLine ? `${p.playerName}#${p.tagLine}` : String(p?.playerName || "")) === tab_key)) || players[0];
       if (active?.unlockedSinglePaused === true) return true;
       if (active?.unlockedSinglePaused === false) return false;
@@ -3230,16 +3307,17 @@
     return Boolean(meta?.unlockedSinglePaused === true);
   }
 
-  // 计算绝活哥缓存就绪态、单条暂停待补齐态与名单缓存态，供首屏调度精简复用。
+  // 计算绝活哥缓存就绪态、单条暂停待补齐态与名单缓存态（统一分路别名查找键，严格校验对位与分路）。
   function schedule_readiness(state, target, cur_enemy = 0) {
     if (!state || !target?.key) return { ready: false, paused: false, has_players: false };
-    const players = state.specialistPlayers?.get?.(target.key) || null;
-    const meta = state.specialistRequestMeta?.get?.(target.key) || null;
-    const pend = state.specialistPending?.get?.(target.key) || null;
+    const keys = spec_cache_keys(target.key);
+    const players = get_spec_map_value(state.specialistPlayers, keys) || null;
+    const meta = get_spec_map_value(state.specialistRequestMeta, keys) || null;
+    const pend = get_spec_map_value(state.specialistPending, keys) || null;
     const is_pending = Boolean(pend && (pend.pending || pend.sameMatchupPending));
     const is_done = (p) => p?.state === "ready" || p?.state === "empty";
     const ready = Boolean(!is_pending && (!meta || Number(meta.enemy || 0) === Number(cur_enemy || 0)) && (
-      (state.specialistRunes?.has?.(target.key) && (!players?.length || players.some(is_done)))
+      (has_spec_map_key(state.specialistRunes, keys) && (!players?.length || players.some(is_done)))
       || (Array.isArray(players) && players.length > 0 && players.every(is_done))
     ));
     return {
@@ -3251,6 +3329,7 @@
 
   window.deepLegendsSpecialistRunes = Object.freeze({
     SPECIALIST_DWELL_REFILL_MS,
+    norm_spec_key,
     clear_dwell_refill_timer,
     needs_dwell_refill,
     schedule_readiness,
