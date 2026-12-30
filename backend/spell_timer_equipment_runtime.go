@@ -45,6 +45,7 @@ type spellTimerEquipmentRuntime struct {
 	closed              bool   // 会话 cleanup 单向关停位：置位后禁止设置重启、旧校验回写与窗口复活
 	focusLostHold       bool   // 失焦失效本次按住（含丢 Tab-up）：回前台需新按 Tab 才恢复
 	gen                 uint64 // 关闭、换局、失焦、切源或重校准时递增，丢弃一切迟到异步结果（从 1 起步）
+	bindingGen          uint64 // 行绑定失效代次：换位或重定位失效旧绑定时递增，丢弃换位前发起的迟到行校验结果
 	drawSeq             uint64 // 同一 Tab 内的单调绘制序号：拖动、隐藏、换代或新帧发起时递增，严格拒绝乱序旧帧
 	fetchInFlight       bool
 	fetchToken          uint64
@@ -77,10 +78,12 @@ type spellTimerEquipmentRuntime struct {
 
 func newSpellTimerEquipmentRuntime(enabled bool) spellTimerEquipmentRuntime {
 	return spellTimerEquipmentRuntime{
-		enabled:          enabled,
-		gen:              1,
-		allyRows:         spellTimerEquipUnknownRows,
-		enemyRowsTrusted: true,
+		enabled:            enabled,
+		gen:                1,
+		bindingGen:         1,
+		allyRows:           spellTimerEquipUnknownRows,
+		allyRowsNeedVerify: true,
+		enemyRowsTrusted:   true,
 	}
 }
 
@@ -196,13 +199,68 @@ func (s *spellTimerSession) cancelEquipFetchLocked() {
 	s.equip.fetchToken++
 }
 
+// resetEquipRowVerifyLocked 在持 s.mu 时清除行校验在途标记并递增 token，
+// 确保新代次或换位后可立即重验，且旧 worker 退出绝不会误清新 worker 的锁。
+func (s *spellTimerSession) resetEquipRowVerifyLocked() {
+	s.equip.rowVerifyInFlight = false
+	s.equip.rowVerifyToken++
+}
+
 func (s *spellTimerSession) invalidateEquipmentBindingsLocked(clearAllyRows bool) {
 	if clearAllyRows {
 		s.equip.allyRows = spellTimerEquipUnknownRows
-		s.equip.allyRowsValid = false
 	}
+	// 无论是否清空己方行数组，换位/重定位后在重验完成前均不可再用旧行绑定绘制新金额，
+	// 并同步递增 bindingGen/drawSeq 与重置 rowVerifyToken，使换位前在途异步校验与渲染结果失效。
+	s.equip.allyRowsValid = false
+	s.equip.enemyRowsTrusted = false
 	s.equip.allyRowsNeedVerify = true
 	s.equip.enemyRowsNeedVerify = true
+	s.equip.bindingGen++
+	s.equip.drawSeq++
+	s.resetEquipRowVerifyLocked()
+}
+
+// spellTimerEquipmentMaxIdentifiable 计算给定模板集合理论上最多能被 assignSpellTimerRowsJoint 唯一确定的成员数，
+// 用于避免永久缺少头像/技能模板时在维护 tick 中无限忙抓小条。
+func spellTimerEquipmentMaxIdentifiable(templates []spellTimerEnemy, count int) int {
+	if count <= 0 || len(templates) == 0 {
+		return 0
+	}
+	if count > len(templates) {
+		count = len(templates)
+	}
+	type iconPair struct {
+		a, b *MayhemPixelView
+	}
+	noFaceGroups := make(map[iconPair]int, count)
+	withFace := 0
+	noTemplate := 0
+	for i := 0; i < count; i++ {
+		if len(templates[i].face) > 0 {
+			withFace++
+			continue
+		}
+		if templates[i].icons[0] == nil && templates[i].icons[1] == nil {
+			noTemplate++
+			continue
+		}
+		noFaceGroups[iconPair{a: templates[i].icons[0], b: templates[i].icons[1]}]++
+	}
+	identifiable := withFace
+	for _, n := range noFaceGroups {
+		if n == 1 {
+			identifiable++
+		}
+	}
+	if identifiable == 0 {
+		return 0
+	}
+	// 5 人局且仅 1 人完全无模板、其余 4 人均可唯一确定时，第 5 人可通过排除法唯一确定。
+	if noTemplate == 1 && count == 5 && identifiable == 4 {
+		return 5
+	}
+	return identifiable
 }
 
 // setEquipmentEnabled 动态响应设置页装备价值开关变化：
@@ -218,8 +276,7 @@ func (s *spellTimerSession) setEquipmentEnabled(enabled bool) {
 	s.equip.gen++
 	if !enabled {
 		s.cancelEquipFetchLocked()
-		s.equip.rowVerifyInFlight = false
-		s.equip.rowVerifyToken++
+		s.resetEquipRowVerifyLocked()
 		s.equip.hasSnapshot = false
 		s.equip.snapshot = spellTimerEquipmentSnapshot{}
 		s.equip.allyRows = spellTimerEquipUnknownRows
@@ -232,6 +289,11 @@ func (s *spellTimerSession) setEquipmentEnabled(enabled bool) {
 		s.mu.Unlock()
 		s.releaseEquipmentResources()
 		return
+	}
+	s.resetEquipRowVerifyLocked()
+	s.equip.allyRowsNeedVerify = !s.equip.allyRowsValid
+	if len(s.enemies) > 0 && (!s.equip.enemyRowsTrusted || countSpellTimerKnownRows(s.layout.rows) < len(s.enemies)) {
+		s.equip.enemyRowsNeedVerify = true
 	}
 	shouldStart := s.tabDown && !s.equip.focusLostHold && s.calibrated && s.ctx.Err() == nil && !s.equip.closed
 	seq := s.tabSeq
@@ -310,10 +372,9 @@ func (s *spellTimerSession) ensureAllyTemplatesLoaded() ([]spellTimerEnemy, int)
 		return out, n
 	}
 	allies := append([]spellTimerLivePlayer(nil), s.equip.allies...)
-	cachedIcons := make(map[string]*MayhemPixelView, len(s.spellIcons))
-	for k, v := range s.spellIcons {
-		cachedIcons[k] = v
-	}
+	expectGen := s.equip.gen
+	// s.spellIcons 遵循写时复制只读发布，读路径直接引用当前快照无需复制。
+	cachedIcons := s.spellIcons
 	s.mu.Unlock()
 
 	if len(allies) == 0 {
@@ -365,7 +426,8 @@ func (s *spellTimerSession) ensureAllyTemplatesLoaded() ([]spellTimerEnemy, int)
 	}
 
 	s.mu.Lock()
-	if s.equip.closed || !s.equip.enabled || s.ctx.Err() != nil {
+	// 校验代次与关停状态，防止旧代加载结果在开关切换/重绑/退出后回灌模板与图标缓存。
+	if s.equip.closed || !s.equip.enabled || s.ctx.Err() != nil || s.equip.gen != expectGen {
 		s.mu.Unlock()
 		return nil, 0
 	}
@@ -376,21 +438,33 @@ func (s *spellTimerSession) ensureAllyTemplatesLoaded() ([]spellTimerEnemy, int)
 		templates = append([]spellTimerEnemy(nil), s.equip.allyTemplates...)
 	}
 	if len(newIcons) > 0 {
-		if s.spellIcons == nil {
-			s.spellIcons = make(map[string]*MayhemPixelView, len(newIcons))
-		}
-		for k, v := range newIcons {
-			if _, exists := s.spellIcons[k]; !exists {
-				s.spellIcons[k] = v
-			}
-		}
+		s.mergeSpellIconsIfAbsentLocked(newIcons)
 	}
 	n := len(s.equip.allies)
 	s.mu.Unlock()
 	return templates, n
 }
 
+// sanitizeSpellTimerEquipRowScores 清理全黑/纯色遮挡区域在零方差归一化时产生的 NaN/Inf 分数，
+// 防止 IEEE 754 下 NaN < 阈值 恒为 false 导致误判全员确定或绕过头像阈值校验。
+func sanitizeSpellTimerEquipRowScores(t spellTimerRowScores, count int) spellTimerRowScores {
+	for r := 0; r < 5; r++ {
+		for e := 0; e < count && e < len(t.face[r]); e++ {
+			if math.IsNaN(t.face[r][e]) || math.IsInf(t.face[r][e], 0) {
+				t.face[r][e] = 0
+			}
+		}
+		for e := 0; e < count && e < len(t.icon[r]); e++ {
+			if math.IsNaN(t.icon[r][e]) || math.IsInf(t.icon[r][e], 0) {
+				t.icon[r][e] = 0
+			}
+		}
+	}
+	return t
+}
+
 // matchAllyRowsFromView 直接复用已有定位截图（0 额外截图）匹配己方 5 行；图像引用用完即弃。
+// 严格校验 assignSpellTimerRowsJoint 的 sure，且绝不无条件把敌方行绑定判为可信。
 func (s *spellTimerSession) matchAllyRowsFromView(view MayhemPixelView, layout spellTimerLayout) {
 	if view.Empty() || !s.isEquipmentEnabled() {
 		return
@@ -401,31 +475,70 @@ func (s *spellTimerSession) matchAllyRowsFromView(view MayhemPixelView, layout s
 		return
 	}
 	expectGen := s.equip.gen
+	expectBindingGen := s.equip.bindingGen
 	s.mu.Unlock()
 
 	templates, allyCount := s.ensureAllyTemplatesLoaded()
-	if len(templates) == 0 || allyCount == 0 {
-		return
+	allyMax := spellTimerEquipmentMaxIdentifiable(templates, allyCount)
+	var (
+		rows = spellTimerEquipUnknownRows
+		sure int
+	)
+	if allyMax > 0 {
+		allyLeft := !layout.left
+		scores := sanitizeSpellTimerEquipRowScores(scoreSpellTimerRows(view, layout.panel, allyLeft, templates), allyCount)
+		rows, sure = assignSpellTimerRowsJoint(scores, allyCount)
 	}
-	allyLeft := !layout.left
-	scores := scoreSpellTimerRows(view, layout.panel, allyLeft, templates)
-	rows, _ := assignSpellTimerRowsJoint(scores, allyCount)
 
 	s.mu.Lock()
-	if !s.equip.closed && s.ctx.Err() == nil && s.equip.enabled && s.equip.gen == expectGen &&
+	if !s.equip.closed && s.ctx.Err() == nil && s.equip.enabled &&
+		s.equip.gen == expectGen && s.equip.bindingGen == expectBindingGen &&
 		s.calibrated && s.layout.panel == layout.panel && s.layout.left == layout.left {
-		s.equip.allyRows = rows
-		s.equip.allyRowsValid = true
-		s.equip.allyRowsNeedVerify = false
-		s.equip.enemyRowsNeedVerify = false
-		s.equip.enemyRowsTrusted = true
+		if allyCount > 0 {
+			if allyMax == 0 {
+				s.equip.allyRows = spellTimerEquipUnknownRows
+				s.equip.allyRowsValid = false
+				s.equip.allyRowsNeedVerify = false
+			} else if sure == 0 {
+				s.equip.allyRows = spellTimerEquipUnknownRows
+				s.equip.allyRowsValid = false
+				s.equip.allyRowsNeedVerify = true
+			} else {
+				s.equip.allyRows = rows
+				s.equip.allyRowsValid = true
+				s.equip.allyRowsNeedVerify = sure < allyMax
+			}
+		}
+
+		// 敌方侧仅在本次定位视图确已识别出可验证行且与当前绑定一致时才判可信，绝不无条件信任旧绑定。
+		enemyCount := len(s.enemies)
+		enemyMax := spellTimerEquipmentMaxIdentifiable(s.enemyTemplates, enemyCount)
+		layoutKnown := countSpellTimerKnownRows(layout.rows)
+		curKnown := countSpellTimerKnownRows(s.layout.rows)
+		if enemyCount == 0 {
+			s.equip.enemyRowsTrusted = false
+			s.equip.enemyRowsNeedVerify = false
+		} else if layoutKnown == enemyCount && curKnown == enemyCount && s.layout.rows == layout.rows {
+			s.equip.enemyRowsTrusted = true
+			s.equip.enemyRowsNeedVerify = false
+		} else if enemyMax == 0 {
+			s.equip.enemyRowsTrusted = false
+			s.equip.enemyRowsNeedVerify = false
+		} else if layoutKnown == enemyMax && layoutKnown > 0 && s.layout.rows == layout.rows {
+			s.equip.enemyRowsTrusted = true
+			s.equip.enemyRowsNeedVerify = false
+		} else {
+			s.equip.enemyRowsTrusted = false
+			s.equip.enemyRowsNeedVerify = true
+		}
 	}
 	s.mu.Unlock()
 }
 
 // verifyEquipmentRowsIfNeeded 仅在某侧缺少有效行或需要换位核查时，按分侧状态截取对应小条核验行绑定。
-// 单侧失败只隐藏不可信侧装备个人行并在已有低频 tick 补检，绝不破坏计时卡绑定，不重复抓已成功一侧。
-// 所有异步回写均按代次、会话、布局有效性检查。
+// 严格校验 assignSpellTimerRowsJoint 的 sure；敌方重排遵循 updateSpellTimerRowsOnClick 全员确定+变化行头像阈值，
+// 失败/遮挡/不完整时仅隐藏不可信侧金额并在低频 tick 补验，绝不用全 -1 或部分结果破坏计时卡绑定。
+// 所有异步回写均按代次、绑定代次、会话与布局有效性检查。
 func (s *spellTimerSession) verifyEquipmentRowsIfNeeded(seq, gen uint64) {
 	s.mu.Lock()
 	if s.ctx.Err() != nil || s.equip.closed || !s.equip.enabled || !s.tabDown ||
@@ -434,12 +547,13 @@ func (s *spellTimerSession) verifyEquipmentRowsIfNeeded(seq, gen uint64) {
 		s.mu.Unlock()
 		return
 	}
-	needAlly := s.equip.allyRowsNeedVerify || !s.equip.allyRowsValid
+	needAlly := s.equip.allyRowsNeedVerify && len(s.equip.allies) > 0
 	needEnemy := s.equip.enemyRowsNeedVerify && len(s.enemies) > 0 && len(s.enemyTemplates) > 0
 	if !needAlly && !needEnemy {
 		s.mu.Unlock()
 		return
 	}
+	expectBindingGen := s.equip.bindingGen
 	panel := s.layout.panel
 	enemyLeft := s.layout.left
 	lastRC := s.lastClientRect
@@ -453,15 +567,20 @@ func (s *spellTimerSession) verifyEquipmentRowsIfNeeded(seq, gen uint64) {
 	}
 
 	var (
-		allyUpdated  bool
-		newAllyRows  = spellTimerEquipUnknownRows
-		enemyUpdated bool
-		newEnemyRows = spellTimerEquipUnknownRows
+		allyMax       int
+		allyCount     int
+		allyCaptured  bool
+		allyScores    spellTimerRowScores
+		enemyMax      int
+		enemyCaptured bool
+		enemyScores   spellTimerRowScores
 	)
 
 	if needAlly {
-		allyTemplates, allyCount := s.ensureAllyTemplatesLoaded()
-		if len(allyTemplates) > 0 && allyCount > 0 {
+		var allyTemplates []spellTimerEnemy
+		allyTemplates, allyCount = s.ensureAllyTemplatesLoaded()
+		allyMax = spellTimerEquipmentMaxIdentifiable(allyTemplates, allyCount)
+		if allyMax > 0 {
 			rect := spellTimerEnemyStripCaptureRect(panel, !enemyLeft, lastRC.W, lastRC.H)
 			if !rect.Empty() {
 				view, clientRC, ok, _ := s.captureClientRect(capr, rect)
@@ -469,56 +588,100 @@ func (s *spellTimerSession) verifyEquipmentRowsIfNeeded(seq, gen uint64) {
 				s.equip.stripCaptures++
 				s.mu.Unlock()
 				if ok && !view.Empty() && clientRC.W == lastRC.W && clientRC.H == lastRC.H {
-					scores := scoreSpellTimerRows(view, panel, !enemyLeft, allyTemplates)
-					newAllyRows, _ = assignSpellTimerRowsJoint(scores, allyCount)
-					allyUpdated = true
+					allyScores = sanitizeSpellTimerEquipRowScores(scoreSpellTimerRows(view, panel, !enemyLeft, allyTemplates), allyCount)
+					allyCaptured = true
 				}
 			}
 		}
 	}
 
 	if needEnemy {
-		rect := spellTimerEnemyStripCaptureRect(panel, enemyLeft, lastRC.W, lastRC.H)
-		if !rect.Empty() {
-			view, clientRC, ok, _ := s.captureClientRect(capr, rect)
-			s.mu.Lock()
-			s.equip.stripCaptures++
-			s.mu.Unlock()
-			if ok && !view.Empty() && clientRC.W == lastRC.W && clientRC.H == lastRC.H {
-				scores := scoreSpellTimerRows(view, panel, enemyLeft, enemyTemplates)
-				newEnemyRows, _ = assignSpellTimerRowsJoint(scores, enemyCount)
-				enemyUpdated = true
+		enemyMax = spellTimerEquipmentMaxIdentifiable(enemyTemplates, enemyCount)
+		if enemyMax > 0 {
+			rect := spellTimerEnemyStripCaptureRect(panel, enemyLeft, lastRC.W, lastRC.H)
+			if !rect.Empty() {
+				view, clientRC, ok, _ := s.captureClientRect(capr, rect)
+				s.mu.Lock()
+				s.equip.stripCaptures++
+				s.mu.Unlock()
+				if ok && !view.Empty() && clientRC.W == lastRC.W && clientRC.H == lastRC.H {
+					enemyScores = sanitizeSpellTimerEquipRowScores(scoreSpellTimerRows(view, panel, enemyLeft, enemyTemplates), enemyCount)
+					enemyCaptured = true
+				}
 			}
 		}
 	}
 
 	s.mu.Lock()
 	if s.ctx.Err() != nil || s.equip.closed || !s.equip.enabled || !s.tabDown ||
-		s.tabSeq != seq || s.equip.gen != gen || s.equip.focusLostHold ||
-		!s.calibrated || s.layout.panel != panel || s.layout.left != enemyLeft {
+		s.tabSeq != seq || s.equip.gen != gen || s.equip.bindingGen != expectBindingGen ||
+		s.equip.focusLostHold || !s.calibrated || s.layout.panel != panel || s.layout.left != enemyLeft {
 		s.mu.Unlock()
 		return
 	}
 	if needAlly {
-		if allyUpdated {
-			s.equip.allyRows = newAllyRows
-			s.equip.allyRowsValid = true
+		if allyMax == 0 {
+			// 永久无可用己方模板：隐藏己方个人行，停止无效补抓。
+			s.equip.allyRows = spellTimerEquipUnknownRows
+			s.equip.allyRowsValid = false
 			s.equip.allyRowsNeedVerify = false
+		} else if allyCaptured {
+			newAllyRows, sure := assignSpellTimerRowsJoint(allyScores, allyCount)
+			if sure == 0 {
+				// 识别完全失败（如非空全黑/遮挡截图）：隐藏己方个人行并按需补验。
+				s.equip.allyRows = spellTimerEquipUnknownRows
+				s.equip.allyRowsValid = false
+				s.equip.allyRowsNeedVerify = true
+			} else {
+				// 部分或全员确定：未知行保持 -1 自动隐藏，未达可识别上限时继续低频补验。
+				s.equip.allyRows = newAllyRows
+				s.equip.allyRowsValid = true
+				s.equip.allyRowsNeedVerify = sure < allyMax
+			}
 		} else {
-			// 己方侧抓屏/核查失败：只隐藏不可信的己方侧个人行，保留己方补验标记待下次低频 tick 补检。
+			// 己方侧抓屏失败：隐藏不可信的己方个人行，保留己方补验标记待下次低频 tick 补检。
+			s.equip.allyRows = spellTimerEquipUnknownRows
 			s.equip.allyRowsValid = false
 			s.equip.allyRowsNeedVerify = true
 		}
 	}
 	if needEnemy {
-		if enemyUpdated {
-			if newEnemyRows != s.layout.rows {
-				s.layout.rows = newEnemyRows
-			}
-			s.equip.enemyRowsTrusted = true
+		if enemyMax == 0 {
+			// 永久无可用敌方模板：隐藏敌方个人行，绝不破坏计时卡绑定且停止无效补抓。
+			s.equip.enemyRowsTrusted = false
 			s.equip.enemyRowsNeedVerify = false
+		} else if enemyCaptured {
+			newEnemyRows, sure := assignSpellTimerRowsJoint(enemyScores, enemyCount)
+			if sure == enemyCount {
+				if newEnemyRows == s.layout.rows {
+					s.equip.enemyRowsTrusted = true
+					s.equip.enemyRowsNeedVerify = false
+				} else if updated, ok := updateSpellTimerRowsOnClick(s.layout.rows, enemyScores, enemyCount); ok {
+					// 与点击核验一致：全员确定且所有变化行头像均达阈值，安全更新计时与装备绑定。
+					s.layout.rows = updated
+					s.equip.enemyRowsTrusted = true
+					s.equip.enemyRowsNeedVerify = false
+				} else {
+					// 变化行头像未达阈值（疑似遮挡）：不覆盖计时卡绑定，隐藏敌方金额；
+					// 若因变化行永久无头像模板导致无法达标，则避免无限忙抓。
+					missingChangedFace := false
+					for r := range newEnemyRows {
+						idx := newEnemyRows[r]
+						if idx != s.layout.rows[r] && idx >= 0 && idx < len(enemyTemplates) && len(enemyTemplates[idx].face) == 0 {
+							missingChangedFace = true
+							break
+						}
+					}
+					s.equip.enemyRowsTrusted = false
+					s.equip.enemyRowsNeedVerify = !missingChangedFace
+				}
+			} else {
+				// 全黑/遮挡/识别不完整：绝不用全 -1 或部分结果覆盖计时卡绑定，仅隐藏不可信敌方金额并按需补验。
+				s.equip.enemyRowsTrusted = false
+				s.equip.enemyRowsNeedVerify = enemyMax == enemyCount
+			}
 		} else {
-			// 敌方侧抓屏/核查失败：仅隐藏装备敌方个人行，绝不破坏 s.layout.rows 计时卡绑定，保留敌方补验标记。
+			// 敌方侧抓屏失败：仅隐藏装备敌方个人行，绝不破坏 s.layout.rows 计时卡绑定，保留敌方补验标记。
 			s.equip.enemyRowsTrusted = false
 			s.equip.enemyRowsNeedVerify = true
 		}
@@ -537,7 +700,7 @@ func (s *spellTimerSession) onEquipmentTabDown(seq uint64) {
 	}
 	hasSnap := s.equip.hasSnapshot
 	gen := s.equip.gen
-	needRowWork := s.equip.allyRowsNeedVerify || !s.equip.allyRowsValid ||
+	needRowWork := (s.equip.allyRowsNeedVerify && len(s.equip.allies) > 0) ||
 		(s.equip.enemyRowsNeedVerify && len(s.enemies) > 0 && len(s.enemyTemplates) > 0)
 	s.mu.Unlock()
 
@@ -559,7 +722,7 @@ func (s *spellTimerSession) onEquipmentMaintenanceTick(seq uint64) {
 		return
 	}
 	gen := s.equip.gen
-	needRowWork := s.equip.allyRowsNeedVerify || !s.equip.allyRowsValid ||
+	needRowWork := (s.equip.allyRowsNeedVerify && len(s.equip.allies) > 0) ||
 		(s.equip.enemyRowsNeedVerify && len(s.enemies) > 0 && len(s.enemyTemplates) > 0)
 	s.mu.Unlock()
 

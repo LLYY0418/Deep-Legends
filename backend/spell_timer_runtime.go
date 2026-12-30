@@ -2164,6 +2164,7 @@ func (s *spellTimerSession) handleInputAction(act spellTimerInputAction) bool {
 		s.lastClientRect = MayhemWindowRect{}
 		s.equip.gen++
 		s.cancelEquipFetchLocked()
+		s.resetEquipRowVerifyLocked()
 		s.invalidateEquipmentBindingsLocked(true)
 		s.pendingRebindHWND = 0
 		s.pendingRebindPID = 0
@@ -2223,6 +2224,7 @@ func (s *spellTimerSession) handleInputAction(act spellTimerInputAction) bool {
 		s.clickQueue = nil
 		s.equip.gen++
 		s.cancelEquipFetchLocked()
+		s.resetEquipRowVerifyLocked()
 		target := spellTimerWindowInfo{
 			Found:      s.boundHWND != 0,
 			HWND:       s.boundHWND,
@@ -2298,6 +2300,7 @@ func (s *spellTimerSession) handleHelperDisconnected() bool {
 	s.pendingClicks = nil
 	s.equip.gen++
 	s.cancelEquipFetchLocked()
+	s.resetEquipRowVerifyLocked()
 	oldInp := s.input
 	s.input = nil
 	if s.helperRestarts >= spellTimerMaxHelperRestarts {
@@ -4215,15 +4218,62 @@ func (s *spellTimerSession) ensureEnemyUltimateSpec(enemyID int, champID int64) 
 	}
 	s.ultSpecs[champID] = spec
 	if icon != nil {
-		if s.spellIcons == nil {
-			s.spellIcons = make(map[string]*MayhemPixelView)
-		}
-		s.spellIcons[spellTimerUltimateIconKey(champID)] = icon
+		s.setSpellIconLocked(spellTimerUltimateIconKey(champID), icon)
 	}
 	s.mu.Unlock()
 	if tracker != nil {
 		tracker.SetEnemyChampionInfo(enemyID, champID, spec, true)
 	}
+}
+
+// setSpellIconLocked 在持 s.mu 时以写时复制发布单个技能/大招图标，绝不原地写已发布 map，
+// 保证渲染读路径无复制并发安全读取，同时保留其他并发加载结果并避免无变化时的重复分配。
+func (s *spellTimerSession) setSpellIconLocked(key string, icon *MayhemPixelView) {
+	if key == "" || icon == nil {
+		return
+	}
+	if cur, ok := s.spellIcons[key]; ok && cur == icon {
+		return
+	}
+	next := make(map[string]*MayhemPixelView, len(s.spellIcons)+1)
+	for k, v := range s.spellIcons {
+		next[k] = v
+	}
+	next[key] = icon
+	s.spellIcons = next
+}
+
+// mergeSpellIconsIfAbsentLocked 在持 s.mu 时以写时复制合入尚不存在的图标缓存项；
+// 若全部键已存在则零分配直接返回，确保旧快照不被原地修改且不丢失其他并发加载结果。
+func (s *spellTimerSession) mergeSpellIconsIfAbsentLocked(updates map[string]*MayhemPixelView) {
+	if len(updates) == 0 {
+		return
+	}
+	addCount := 0
+	for k, v := range updates {
+		if k == "" || v == nil {
+			continue
+		}
+		if _, exists := s.spellIcons[k]; !exists {
+			addCount++
+		}
+	}
+	if addCount == 0 {
+		return
+	}
+	next := make(map[string]*MayhemPixelView, len(s.spellIcons)+addCount)
+	for k, v := range s.spellIcons {
+		next[k] = v
+	}
+	for k, v := range updates {
+		if k == "" || v == nil {
+			continue
+		}
+		if _, exists := next[k]; !exists {
+			next[k] = v
+		}
+	}
+	s.spellIcons = next
 }
 
 func (s *spellTimerSession) processHitClick(ev spellInputEvent, layout spellTimerLayout, clientRC MayhemWindowRect, row, slot int) {

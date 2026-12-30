@@ -421,8 +421,8 @@ func TestSpellTimerEquipmentRenderInBoardResolutionsAndNarrowScreens(t *testing.
 			}
 		}
 
-		// 在未触发计时卡内收的宽屏下，验证四块内嵌金额与 1/2 列计时卡均 0 重叠（内嵌于记分板内，计时卡在外侧）。
-		if res.w*9 >= res.h*16 {
+		// 在未触发计时卡内收的 16:10 及更宽真实分辨率下，验证四块内嵌金额与 1/2 列计时卡均 0 重叠（内嵌于记分板内，计时卡在外侧）。
+		if res.w*10 >= res.h*16 {
 			for _, enemyLeft := range []bool{false, true} {
 				for _, cards := range [][]spellTimerRowCard{oneColCards, twoColCards} {
 					for _, tr := range computeSpellTimerCardRects(panel, enemyLeft, res.w, res.h, cards) {
@@ -479,6 +479,161 @@ func TestSpellTimerEquipmentRenderLongGoldNoTruncation(t *testing.T) {
 	}
 	if res.RightTotal.Frame != nil {
 		t.Fatalf("oversized total exceeding 140u even at min font must be hidden instead of truncated")
+	}
+}
+
+// r352BoldWidthMockRasterizer 模拟 Windows GDI 粗体数字宽度（约 0.7× 字号宽，向上取整），
+// 用于在 720p 与 1250p 下验证真实宽字形常规金额完整显示且超长金额不截断。
+type r352BoldWidthMockRasterizer struct{}
+
+func (r352BoldWidthMockRasterizer) Measure(text string, style spellTimerTextStyle) (int, int) {
+	runes := len([]rune(text))
+	if runes == 0 {
+		return 0, 0
+	}
+	cw := int(math.Ceil(float64(style.SizePx) * 0.7))
+	if cw < 4 {
+		cw = 4
+	}
+	return runes * cw, style.SizePx
+}
+
+func (r r352BoldWidthMockRasterizer) Rasterize(text string, style spellTimerTextStyle) ([]byte, int, int) {
+	w, h := r.Measure(text, style)
+	if w <= 0 || h <= 0 {
+		return nil, 0, 0
+	}
+	alpha := make([]byte, w*h)
+	runes := []rune(text)
+	cw := w / len(runes)
+	for i := range runes {
+		if runes[i] == ' ' {
+			continue
+		}
+		x0 := i*cw + 1
+		x1 := (i+1)*cw - 1
+		if x1 <= x0 {
+			x0, x1 = i*cw, (i+1)*cw
+		}
+		for y := h / 5; y < h-h/5; y++ {
+			for x := x0; x < x1; x++ {
+				alpha[y*w+x] = 255
+			}
+		}
+	}
+	return alpha, w, h
+}
+
+// TestSpellTimerEquipmentRenderBoldMock720pAnd1250p 验证约 0.7 字号宽粗体 mock 下，
+// 720p 与 1250p 常规金额完整显示、超长金额不截断（合纳则完整显示，超限自动隐藏），且不越 140u / 资源区边界。
+func TestSpellTimerEquipmentRenderBoldMock720pAnd1250p(t *testing.T) {
+	rast := r352BoldWidthMockRasterizer{}
+	cases := []struct {
+		name string
+		w, h int
+	}{
+		{"720p", 1280, 720},
+		{"1250p", 2000, 1250},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := float64(tc.h) / spellTimerRefH
+			panel := spellTimerPanel{cx: float64(tc.w) / 2, line: spellTimerLineY * s, s: s}
+			maxTotalPx := int(math.Floor(spellTimerEquipTotalMaxWidthU * s))
+			leftResStart := int(math.Round(panel.cx - 587.5*s))
+			rightResEnd := int(math.Round(panel.cx + 576.0*s))
+
+			// 1. 常规金额（双方 5 行 + 队伍合计）：720p 与 1250p 均须完整可见，且文字完整落入各自胶囊可用区不截断。
+			normalInput := makeR352SampleEquipmentInput(false)
+			normalRes := renderSpellTimerEquipmentOverlay(panel, tc.w, tc.h, normalInput, rast)
+			if normalRes.Left.Frame == nil || len(normalRes.Left.Frame.Cards) != 5 ||
+				normalRes.Right.Frame == nil || len(normalRes.Right.Frame.Cards) != 5 ||
+				normalRes.LeftTotal.Frame == nil || normalRes.RightTotal.Frame == nil {
+				t.Fatalf("%s bold mock: expected all 4 blocks and 5 rows visible (L=%v R=%v LT=%v RT=%v)",
+					tc.name, normalRes.Left.Frame != nil, normalRes.Right.Frame != nil,
+					normalRes.LeftTotal.Frame != nil, normalRes.RightTotal.Frame != nil)
+			}
+			if normalRes.LeftTotal.Frame.Width > maxTotalPx || normalRes.RightTotal.Frame.Width > maxTotalPx {
+				t.Fatalf("%s bold mock: normal total width exceeds 140u (%dpx): left=%d right=%d",
+					tc.name, maxTotalPx, normalRes.LeftTotal.Frame.Width, normalRes.RightTotal.Frame.Width)
+			}
+			if normalRes.LeftTotal.Frame.Rect.Max.X >= leftResStart || normalRes.RightTotal.Frame.Rect.Min.X <= rightResEnd {
+				t.Fatalf("%s bold mock: normal totals intrude resource area: left=%v(>=%d) right=%v(<=%d)",
+					tc.name, normalRes.LeftTotal.Frame.Rect, leftResStart, normalRes.RightTotal.Frame.Rect, rightResEnd)
+			}
+			// 核验测得文字宽度严格不超出胶囊可用区（防止任何静默截断）。
+			ltLayout := computeSpellTimerEquipmentTotalLayout(panel, true, tc.w, tc.h, normalInput.Left.Total, rast)
+			if !ltLayout.valid || ltLayout.textW > ltLayout.textRect.Dx() {
+				t.Fatalf("%s bold mock: left total truncated or invalid: valid=%v textW=%d avail=%d",
+					tc.name, ltLayout.valid, ltLayout.textW, ltLayout.textRect.Dx())
+			}
+			lpLayout := computeSpellTimerEquipmentPersonalLayout(panel, true, tc.w, tc.h, normalInput.Left.Rows, rast)
+			if lpLayout.count != 5 {
+				t.Fatalf("%s bold mock: left personal count=%d want 5", tc.name, lpLayout.count)
+			}
+			for i := 0; i < lpLayout.count; i++ {
+				if lpLayout.items[i].textW > lpLayout.items[i].textRect.Dx() {
+					t.Fatalf("%s bold mock: left row %d truncated: textW=%d avail=%d",
+						tc.name, i, lpLayout.items[i].textW, lpLayout.items[i].textRect.Dx())
+				}
+			}
+
+			// 2. 超长金额：能完整容纳时（如 1250p 下的 7 位总额与个人 6 位金额）不得截断；
+			// 超过 140u / 240u 上限即使缩至最小字号仍放不下时必须隐藏，绝不截断。
+			longInput := spellTimerEquipmentInput{
+				Left: spellTimerEquipmentColumn{
+					Team:  spellTimerEquipmentTeamBlue,
+					Total: spellTimerEquipmentValue{Gold: 1234567, Valid: true}, // 9 字符
+					Rows: [5]spellTimerEquipmentValue{
+						{Gold: 123450, Valid: true},
+						{Gold: 999999, Valid: true},
+					},
+				},
+				Right: spellTimerEquipmentColumn{
+					Team:  spellTimerEquipmentTeamRed,
+					Total: spellTimerEquipmentValue{Gold: 999999999999999999, Valid: true},
+					Rows: [5]spellTimerEquipmentValue{
+						{Gold: 999999999999999999, Valid: true},
+					},
+				},
+			}
+			longRes := renderSpellTimerEquipmentOverlay(panel, tc.w, tc.h, longInput, rast)
+			if longRes.Left.Frame == nil || len(longRes.Left.Frame.Cards) != 2 {
+				t.Fatalf("%s bold mock: 6-digit personal gold must stay visible without truncation", tc.name)
+			}
+			longPersonalLayout := computeSpellTimerEquipmentPersonalLayout(panel, true, tc.w, tc.h, longInput.Left.Rows, rast)
+			for i := 0; i < longPersonalLayout.count; i++ {
+				if longPersonalLayout.items[i].textW > longPersonalLayout.items[i].textRect.Dx() {
+					t.Fatalf("%s bold mock: long personal row %d truncated: textW=%d avail=%d",
+						tc.name, i, longPersonalLayout.items[i].textW, longPersonalLayout.items[i].textRect.Dx())
+				}
+			}
+			longTotalLayout := computeSpellTimerEquipmentTotalLayout(panel, true, tc.w, tc.h, longInput.Left.Total, rast)
+			if tc.h >= 1250 && !longTotalLayout.valid {
+				t.Fatalf("%s bold mock: 7-digit total 1,234,567 should fit at 1250p without truncation", tc.name)
+			}
+			if longTotalLayout.valid {
+				if longTotalLayout.textW > longTotalLayout.textRect.Dx() || longTotalLayout.rect.Dx() > maxTotalPx {
+					t.Fatalf("%s bold mock: long total truncated or overflowed: textW=%d avail=%d width=%d max=%d",
+						tc.name, longTotalLayout.textW, longTotalLayout.textRect.Dx(), longTotalLayout.rect.Dx(), maxTotalPx)
+				}
+			}
+			if longRes.RightTotal.Frame != nil {
+				t.Fatalf("%s bold mock: extreme oversized total exceeding 140u must hide instead of truncating", tc.name)
+			}
+			// 极端超长个人金额：若超出 240u 上限则隐藏（如 720p），若能完整容纳则不得截断（如 1250p）。
+			if longRes.Right.Frame != nil {
+				rightPersonalLayout := computeSpellTimerEquipmentPersonalLayout(panel, false, tc.w, tc.h, longInput.Right.Rows, rast)
+				maxRowPx := int(math.Floor(spellTimerEquipRowMaxWidthU * s))
+				for i := 0; i < rightPersonalLayout.count; i++ {
+					if rightPersonalLayout.items[i].textW > rightPersonalLayout.items[i].textRect.Dx() || rightPersonalLayout.colW > maxRowPx {
+						t.Fatalf("%s bold mock: extreme personal row %d truncated or overflowed: textW=%d avail=%d colW=%d max=%d",
+							tc.name, i, rightPersonalLayout.items[i].textW, rightPersonalLayout.items[i].textRect.Dx(), rightPersonalLayout.colW, maxRowPx)
+					}
+				}
+			}
+		})
 	}
 }
 
