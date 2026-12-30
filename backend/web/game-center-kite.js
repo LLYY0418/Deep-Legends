@@ -2,6 +2,7 @@
 "use strict";
 // 极限走A：60s 走A躲控训练（1/120s 固定步长，静态 TypedArray 池，循环零对象分配）
 const W0=window,D0=document,{cos,sin,hypot,atan2,sqrt,min,max,floor,round,PI,random}=Math,TAU=PI*2;
+let scr=D0.currentScript;
 const GU_PX=0.4125,DT=1/120,MAX_ACC=0.05,DRAW_GAP=1000/146,MAX_PX=1_500_000,MAX_DPR=1.5;
 const BW=840,BH=440,MAX_H=680,MIN_W=560,WALL=36,PR=54,FLASH_D=400,FLASH_CD=20,DUR=60,MAX_HP=5;
 const MAX_E=6,MAX_P=12,MAX_PT=32,KAL_B=0.36/0.694;
@@ -698,6 +699,7 @@ drop_img(h_img);h_img=null;
 for(let i=0;i<e_imgs.length;i++){drop_img(e_imgs[i]);e_imgs[i]=null;}
 for(const im of $$("img"))drop_img(im);
 canvas.width=canvas.height=0;canvas.remove();host.replaceChildren();
+if(scr){if(W0.deepLegendsKiteMount===mount_kite)W0.deepLegendsKiteMount=null;scr.remove();scr=null;}
 },
 get_state:()=>({
 destroyed:dead,phase,paused,resume_cd:res_cd,hero:hero.id,difficulty:d_cfg().key,custom_as_on:cas_on,atk_speed:cur_as(),elapsed,hp,score,combo,
@@ -725,5 +727,5 @@ draw:()=>draw(),
 };
 }
 W0.deepLegendsKiteMount=mount_kite;
-W0.deepLegendsSections?.register?.("game-center-kite",()=>{});
+W0.deepLegendsSections?.register?.("game-center-kite",Boolean);
 })();
