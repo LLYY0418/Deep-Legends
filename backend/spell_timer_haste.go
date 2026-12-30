@@ -16,6 +16,8 @@ const (
 
 	// 上路任务传送基础冷却（秒），不随等级变化，吃召唤师技能急速
 	spellTimerQuestTeleportBase = 390.0
+	// 卡尔玛（43）为四级大招（40/38/36/34）且被动命中持续减秒，无法可靠推断精确就绪，按不支持处理
+	spellTimerKarmaChampionID int64 = 43
 	// 大招不计时的最短基础冷却阈值（秒）
 	spellTimerUltimateMinBaseCD = 30.0
 
@@ -128,6 +130,9 @@ func spellTimerUltimateRank(level int) int {
 
 // classifySpellTimerUltimate 判断敌人当前等级的大招是否允许计时，返回对应基础冷却与忽略原因。
 func classifySpellTimerUltimate(spec spellTimerUltimateSpec, level int) (baseCD float64, reason string, ok bool) {
+	if spec.ChampionID == spellTimerKarmaChampionID {
+		return 0, "unsupported-mechanic", false
+	}
 	rank := spellTimerUltimateRank(level)
 	if rank == 0 {
 		return 0, "level-under-6", false
@@ -186,7 +191,7 @@ func defaultSpellTimerHasteCatalog() *spellTimerHasteCatalog {
 		},
 		AbilityHasteByItem: map[int]float64{
 			3158: 10,
-			3171: 25,
+			3171: 20, // 猩红明朗之靴（16.24.1 版本普通技能急速为 20，召唤师技能急速为 20）
 			3118: 15, // 残疫
 			6696: 20, // 公理圆弧
 		},
@@ -236,7 +241,7 @@ var (
 	reSpellTimerSummHasteZH   = regexp.MustCompile(`(\d+(?:\.\d+)?)\s*召唤师技能急速`)
 	reSpellTimerSummHasteEN   = regexp.MustCompile(`(?i)(\d+(?:\.\d+)?)\s*Summoner\s+Spell\s+Haste`)
 	reSpellTimerUltHasteZH    = regexp.MustCompile(`(\d+(?:\.\d+)?)\s*终极技能急速`)
-	reSpellTimerUltHasteEN    = regexp.MustCompile(`(?i)(\d+(?:\.\d+)?)\s*Ultimate\s+Haste`)
+	reSpellTimerUltHasteEN    = regexp.MustCompile(`(?i)(\d+(?:\.\d+)?)\s*Ultimate\s+(?:Ability\s+)?Haste`)
 	reSpellTimerAnyHasteZH    = regexp.MustCompile(`(?:终极|召唤师|基础|装备)?\s*(\d+(?:\.\d+)?)\s*(终极|召唤师|基础|装备)?技能急速`)
 	reSpellTimerAnyHasteEN    = regexp.MustCompile(`(?i)(\d+(?:\.\d+)?)\s*(Ultimate\s+|Summoner\s+Spell\s+|Basic\s+|Item\s+)?Ability\s+Haste`)
 	reSpellTimerLethalityZH   = regexp.MustCompile(`(\d+(?:\.\d+)?)\s*穿甲`)
