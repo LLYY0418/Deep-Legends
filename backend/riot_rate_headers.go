@@ -281,9 +281,8 @@ func (p *riotProvider) observe_cross_route_rate_headers(host string, limits, cou
 		root.shared_quota_mu.Unlock()
 	}
 
-	if root.is_relay_sharing_quota() {
-		p.mirror_host_quota_to_peer(host, now)
-	}
+	// 无论共享或独立额度模式，按「额度来源 + host」同步给同来源成员（如独立模式下同直连 Key 的 kr/jp1，或共享模式下全家族）。
+	p.mirror_host_quota_to_peer(host, now)
 	if p.is_relay_instance {
 		if status == http.StatusTooManyRequests || (limit_val > 0 && limit_val-count_val < specialistOpponentRankMinRemaining) {
 			p.direct_provider_for_platform().maybe_trigger_background_direct_probe(host)
