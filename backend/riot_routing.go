@@ -1551,7 +1551,12 @@ func (p *riotProvider) getLimited(ctx context.Context, host, path string, query 
 		p.routeRecord(map[string]any{"event": "riot_route_switch", "from": "relay", "to": "direct", "reason": "probe_recovered"})
 	}
 	start_epoch, started_at := s.begin_direct_attempt()
-	err := p.getScopedPUUID(ctx, host, path, query, out, max)
+	outer_direct_accounting := true
+	err := p.get_scoped_puuid_tracked(ctx, host, path, query, out, max, &outer_direct_accounting)
+	if !outer_direct_accounting {
+		// 身份解析阶段错误、内层已切实际中转或本地配额溢出内部转发中转，均原样返回，避免误清零熔断或重复记账/中转。
+		return err
+	}
 	// Local quota is not an upstream rejection. Admission already checked
 	// relay health; do not let the legacy embedded 429 fallback bypass it.
 	if errors.Is(err, errThrottled) {

@@ -950,6 +950,15 @@ func run_r349_ten_champions_simulation(t *testing.T, scenario string, shared_sam
 	var kr_429 atomic.Int64
 	var kr_status_probes atomic.Int64
 	var direct_dns_fails atomic.Int64
+	// 仅针对 direct_down_30s 开局 3 个直连 init-burst 请求的三方屏障，确保同轮并发进入同一 failure_epoch。
+	init_burst_entered := make(chan struct{}, 3)
+	init_burst_release := make(chan struct{})
+	var init_burst_release_once sync.Once
+	release_init_burst := func() {
+		init_burst_release_once.Do(func() {
+			close(init_burst_release)
+		})
+	}
 	match_base_ms := start_clock.Add(-2 * time.Hour).UnixMilli()
 
 	provider.champions.client = &http.Client{Transport: r196RoundTrip(func(req *http.Request) (*http.Response, error) {
@@ -999,6 +1008,11 @@ func run_r349_ten_champions_simulation(t *testing.T, scenario string, shared_sam
 			riotRelays.recordTTFB(95 * time.Millisecond)
 		}
 		if !is_relay && scenario == "direct_down_30s" && req_elapsed < 30*time.Second {
+			if is_init_burst {
+				// 仅对直连 init-burst 设三方屏障，等待 3 个真实请求全部到达传输层后再统一放行 DNS 错误。
+				init_burst_entered <- struct{}{}
+				<-init_burst_release
+			}
 			direct_dns_fails.Add(1)
 			if is_init_burst {
 				init_burst_dns_fails.Add(1)
@@ -1159,7 +1173,30 @@ func run_r349_ten_champions_simulation(t *testing.T, scenario string, shared_sam
 				_ = provider.get(context.Background(), provider.platformHost(), fmt.Sprintf("/lol/league/v4/entries/by-puuid/init-burst-%d", seq), nil, &entries)
 			}(idx)
 		}
+		// 等待 3 个开局直连请求全部到达传输层再放行；有限超时必先释放屏障并等待协程退出再报错。
+		burst_barrier_timer := time.NewTimer(5 * time.Second)
+		for idx := 0; idx < 3; idx++ {
+			select {
+			case <-init_burst_entered:
+			case <-burst_barrier_timer.C:
+				release_init_burst()
+				burst_wg.Wait()
+				t.Fatalf("scenario=%s init-burst 仅到达 %d/3 个并发直连请求即超时", scenario, idx)
+			}
+		}
+		burst_barrier_timer.Stop()
+		release_init_burst()
 		burst_wg.Wait()
+
+		// 核对同轮 3 次并发失败仅计为 1 次独立失败，且尚未触发直连停用。
+		key_store.mu.Lock()
+		failures_after_burst := key_store.networkFailures
+		cooling_after_burst, cool_reason_after_burst, rem_after_burst := embeddedRouteCooldownLocked(key_store, now_fn())
+		key_store.mu.Unlock()
+		if cooling_after_burst || failures_after_burst != 1 {
+			t.Fatalf("scenario=%s init-burst 并发 3 次失败应只计 1 次且不提前停用直连: failures=%d cooling=%v reason=%s rem=%v",
+				scenario, failures_after_burst, cooling_after_burst, cool_reason_after_burst, rem_after_burst)
+		}
 	}
 
 	metrics := r349_sim_metrics{

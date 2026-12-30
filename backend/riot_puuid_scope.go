@@ -115,21 +115,36 @@ func (p *riotProvider) recoverPUUID(ctx context.Context, id riotLookupIdentity) 
 // Both direct and relay enter here, so an automatic route change resolves the
 // Riot ID under the new key before sending any by-puuid request.
 func (p *riotProvider) getScopedPUUID(ctx context.Context, host, path string, query url.Values, out any, max int64) error {
+	return p.get_scoped_puuid_tracked(ctx, host, path, query, out, max, nil)
+}
+
+// get_scoped_puuid_tracked 保留 getScopedPUUID 外部签名，同时通过栈上 bool 指针向非固定 embedded 外层反馈
+// 是否仍由外层负责直连记账；身份解析错误、身份解析/恢复转中转或实际走中转时均关闭外层直连记账。
+func (p *riotProvider) get_scoped_puuid_tracked(ctx context.Context, host, path string, query url.Values, out any, max int64, outer_direct_accounting *bool) error {
+	disable_outer_direct_accounting := func() {
+		if outer_direct_accounting != nil {
+			*outer_direct_accounting = false
+		}
+	}
 	id, _ := ctx.Value(riotLookupIdentityKey{}).(riotLookupIdentity)
 	marker := "/by-puuid/"
 	index := strings.Index(path, marker)
 	if index < 0 || id.name == "" || id.tag == "" {
-		return p.getLimitedRoute(ctx, host, path, query, out, max)
+		return p.get_limited_route_tracked(ctx, host, path, query, out, max, outer_direct_accounting)
 	}
 	ctx = riotPinnedIdentityContext(ctx)
 	token := id.puuid
 	if riotCredentialScope(ctx) != id.scope {
 		account, err := p.accountByRiotID(ctx, id.name, id.tag)
 		if err != nil {
+			// 身份解析阶段由 accountByRiotID 自行记账与回退，外层原样返回。
+			disable_outer_direct_accounting()
 			return err
 		}
 		token = account.PUUID
 		if account.scope == "relay" {
+			// 身份解析已切中转，后续 by-puuid 实际走中转，不再由外层按直连记账。
+			disable_outer_direct_accounting()
 			ctx = context.WithValue(ctx, riotRouteKey{}, "relay")
 		}
 	}
@@ -142,12 +157,15 @@ func (p *riotProvider) getScopedPUUID(ctx context.Context, host, path string, qu
 	request := func(value string) error {
 		target_prov := p
 		cur_route, _ := ctx.Value(riotRouteKey{}).(string)
+		if cur_route == "relay" {
+			disable_outer_direct_accounting()
+		}
 		if cur_route == "relay" && !p.is_relay_instance {
 			target_prov = p.ensure_relay_provider()
 		} else if cur_route == "direct" && p.is_relay_instance {
 			target_prov = p.direct_provider_for_platform()
 		}
-		return target_prov.getLimitedRoute(ctx, host, prefix+url.PathEscape(value)+suffix, query, out, max)
+		return target_prov.get_limited_route_tracked(ctx, host, prefix+url.PathEscape(value)+suffix, query, out, max, outer_direct_accounting)
 	}
 	err := request(token)
 	var status *riotStatusError
@@ -156,9 +174,12 @@ func (p *riotProvider) getScopedPUUID(ctx context.Context, host, path string, qu
 	}
 	fresh, scope, lookupErr := p.recoverPUUID(ctx, id)
 	if lookupErr != nil {
+		// recoverPUUID 内部经 accountByRiotID 自行记账与回退，外层原样返回。
+		disable_outer_direct_accounting()
 		return lookupErr
 	}
 	if scope == "relay" {
+		disable_outer_direct_accounting()
 		ctx = context.WithValue(ctx, riotRouteKey{}, "relay")
 	}
 	// A run reuses the one completed recovery and never performs another lookup.
