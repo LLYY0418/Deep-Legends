@@ -699,7 +699,7 @@ drop_img(h_img);h_img=null;
 for(let i=0;i<e_imgs.length;i++){drop_img(e_imgs[i]);e_imgs[i]=null;}
 for(const im of $$("img"))drop_img(im);
 canvas.width=canvas.height=0;canvas.remove();host.replaceChildren();
-if(scr){if(W0.deepLegendsKiteMount===mount_kite)W0.deepLegendsKiteMount=null;scr.remove();scr=null;}
+mount_kite.unload();
 },
 get_state:()=>({
 destroyed:dead,phase,paused,resume_cd:res_cd,hero:hero.id,difficulty:d_cfg().key,custom_as_on:cas_on,atk_speed:cur_as(),elapsed,hp,score,combo,
@@ -726,6 +726,7 @@ draw:()=>draw(),
 },
 };
 }
+mount_kite.unload=()=>{if(scr){if(W0.deepLegendsKiteMount===mount_kite)W0.deepLegendsKiteMount=null;scr.remove();scr=null;}};
 W0.deepLegendsKiteMount=mount_kite;
 W0.deepLegendsSections?.register?.("game-center-kite",Boolean);
 })();

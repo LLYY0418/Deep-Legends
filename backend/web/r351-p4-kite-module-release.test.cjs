@@ -258,43 +258,53 @@ test("R351 P4-2 真实 script 标签：重开途中离页/进选人保护、kite
     h.panel.querySelector("[data-kt-lobby]").click();
     assert.equal(h.win.deepLegendsKiteMount, null);
 
-    // (a) 重开途中离开页面：响应到达后不得挂载画布，随后再次进入可正常挂载并退出释放
+    // (a) 重开途中离开页面：响应到达后立即卸载 script 与挂载引用且不得挂载画布，随后切回正常服务可重新下载进入
     h.set_kite_mode("hold");
     h.panel.querySelector('[data-gc-start="kite-trainer"]').click();
     await wait_until(() => h.held_responses.length === 1);
+    assert.equal(h.kite_scripts().length, 1);
     h.win.dispatchEvent(new h.win.CustomEvent("deep-legends:before-section"));
     h.held_responses.shift().resolve_ok();
-    await wait_until(() => typeof h.win.deepLegendsKiteMount === "function");
-    await new Promise((r) => setTimeout(r, 30));
+    await wait_until(() => h.kite_scripts().length === 0 && h.win.deepLegendsKiteMount === null);
 
+    assert.equal(h.kite_scripts().length, 0, "重开途中离页后必须移除 script 标签");
+    assert.equal(h.win.deepLegendsKiteMount, null, "重开途中离页后必须释放 deepLegendsKiteMount 为 null");
     assert.equal(h.panel.querySelector("canvas"), null, "重开途中离页后不得挂载画布");
     assert.equal(h.raf_callbacks.size, 0, "重开途中离页后不得启动 rAF");
 
-    // 回到游戏中心并再次进入，应可直接挂载并退出彻底释放
+    // 切回正常服务并回到游戏中心再次进入，必须重新下载并正常挂载，退出后彻底释放
+    const req_before_a_reenter = h.kite_requests.length;
+    h.set_kite_mode("ok");
     h.win.dispatchEvent(new h.win.CustomEvent("deep-legends:section", { detail: { name: "game-center" } }));
     h.panel.querySelector('[data-gc-start="kite-trainer"]').click();
     await wait_until(() => h.win.deepLegendsGameCenter.getState().active_game_state?.phase === "playing");
+    assert.equal(h.kite_requests.length, req_before_a_reenter + 1, "卸载后再次进入必须重新下载 /game-center-kite.js");
     h.panel.querySelector("[data-kt-lobby]").click();
     assert.equal(h.win.deepLegendsKiteMount, null);
     assert.equal(h.kite_scripts().length, 0);
 
-    // (b) 重开途中进入选人（ChampSelect）：响应到达后不得挂载
+    // (b) 重开途中进入选人（ChampSelect）：响应到达后立即卸载且不得挂载
     h.set_kite_mode("hold");
     h.panel.querySelector('[data-gc-start="kite-trainer"]').click();
     await wait_until(() => h.held_responses.length === 1);
+    assert.equal(h.kite_scripts().length, 1);
     h.win.dispatchEvent(new h.win.CustomEvent("deep-legends:gameflow", { detail: { phase: "ChampSelect" } }));
     h.held_responses.shift().resolve_ok();
-    await wait_until(() => typeof h.win.deepLegendsKiteMount === "function");
-    await new Promise((r) => setTimeout(r, 30));
+    await wait_until(() => h.kite_scripts().length === 0 && h.win.deepLegendsKiteMount === null);
 
     assert.equal(h.win.deepLegendsGameCenter.getState().view, "lobby");
+    assert.equal(h.kite_scripts().length, 0, "重开途中进选人后必须移除 script 标签");
+    assert.equal(h.win.deepLegendsKiteMount, null, "重开途中进选人后必须释放 deepLegendsKiteMount 为 null");
     assert.equal(h.panel.querySelector("canvas"), null, "重开途中进选人不得挂载画布");
     assert.equal(h.raf_callbacks.size, 0);
 
-    // 对局结束回到大厅，再次进入并退出回到 null 态
+    // 切回正常服务，对局结束回到大厅，再次进入必须重新下载并退出回到 null 态
+    const req_before_b_reenter = h.kite_requests.length;
+    h.set_kite_mode("ok");
     h.win.dispatchEvent(new h.win.CustomEvent("deep-legends:gameflow", { detail: { phase: "None" } }));
     h.panel.querySelector('[data-gc-start="kite-trainer"]').click();
     await wait_until(() => h.win.deepLegendsGameCenter.getState().active_game_state?.phase === "playing");
+    assert.equal(h.kite_requests.length, req_before_b_reenter + 1, "进选人卸载后再次进入必须重新下载 /game-center-kite.js");
     h.panel.querySelector("[data-kt-lobby]").click();
     assert.equal(h.win.deepLegendsKiteMount, null);
     assert.equal(h.kite_scripts().length, 0);
@@ -404,6 +414,68 @@ test("R351 P4-3 真实 script 标签：重开失败（500 与空脚本）清理�
     assert.equal(old_script.isConnected, false, "旧实例所属 script 必须被移除");
     assert.equal(newer_script.isConnected, true, "更新一代 script 不得被旧实例误删");
     newer_script.remove();
+  } finally {
+    await h.close();
+  }
+});
+
+test("R351 P4-4 真实 script 标签：首次加载途中退出及同代 panel 隐藏时立即卸载，切回正常后可重新下载进入", async () => {
+  const h = await create_real_script_harness();
+  try {
+    assert.equal(h.win.deepLegendsKiteMount, undefined, "首次加载前应为 undefined");
+    assert.equal(h.get_section_load_kite_calls(), 0);
+
+    // 1) 首次加载途中退回大厅：响应到达后必须移除 script、置 null、不挂载画布与 rAF
+    h.set_kite_mode("hold");
+    h.panel.querySelector('[data-gc-start="kite-trainer"]').click();
+    await wait_until(() => h.held_responses.length === 1);
+    assert.equal(h.get_section_load_kite_calls(), 1, "首次加载应走 deepLegendsSections.load");
+    assert.equal(h.kite_scripts().length, 1);
+
+    h.win.deepLegendsGameCenter.open_lobby();
+    h.held_responses.shift().resolve_ok();
+    await wait_until(() => h.kite_scripts().length === 0 && h.win.deepLegendsKiteMount === null);
+
+    assert.equal(h.kite_scripts().length, 0, "首次加载途中退出后必须移除 script 标签");
+    assert.equal(h.win.deepLegendsKiteMount, null, "首次加载途中退出后必须置为卸载态 null");
+    assert.equal(h.panel.querySelector("canvas"), null, "首次加载途中退出后不得挂载画布");
+    assert.equal(h.raf_callbacks.size, 0, "首次加载途中退出后不得启动 rAF");
+
+    // 切回正常服务后再次进入：必须绕过 section-loader 缓存走本地 script 重新下载
+    h.set_kite_mode("ok");
+    h.panel.querySelector('[data-gc-start="kite-trainer"]').click();
+    await wait_until(() => h.win.deepLegendsGameCenter.getState().active_game_state?.phase === "playing");
+    assert.equal(h.get_section_load_kite_calls(), 1, "首次卸载为 null 后重入不得再走 section-loader.load");
+    assert.equal(h.kite_requests.length, 2, "重入必须重新下载 /game-center-kite.js");
+    h.panel.querySelector("[data-kt-lobby]").click();
+    assert.equal(h.win.deepLegendsKiteMount, null);
+    assert.equal(h.kite_scripts().length, 0);
+
+    // 2) 同代有效但 panel 已隐藏：加载完成不得挂载且立即卸载，恢复显示后可重新下载进入
+    const req_before_hidden = h.kite_requests.length;
+    h.set_kite_mode("hold");
+    h.panel.querySelector('[data-gc-start="kite-trainer"]').click();
+    await wait_until(() => h.held_responses.length === 1);
+    assert.equal(h.kite_scripts().length, 1);
+
+    h.panel.hidden = true;
+    h.held_responses.shift().resolve_ok();
+    await wait_until(() => h.kite_scripts().length === 0 && h.win.deepLegendsKiteMount === null);
+
+    assert.equal(h.kite_scripts().length, 0, "同代但 panel 隐藏时必须移除 script 标签");
+    assert.equal(h.win.deepLegendsKiteMount, null, "同代但 panel 隐藏时必须置为 null");
+    assert.equal(h.panel.querySelector("canvas"), null, "panel 隐藏时不得挂载画布");
+    assert.equal(h.raf_callbacks.size, 0, "panel 隐藏时不得启动 rAF");
+
+    h.panel.hidden = false;
+    h.set_kite_mode("ok");
+    h.win.deepLegendsGameCenter.open_lobby();
+    h.panel.querySelector('[data-gc-start="kite-trainer"]').click();
+    await wait_until(() => h.win.deepLegendsGameCenter.getState().active_game_state?.phase === "playing");
+    assert.equal(h.kite_requests.length, req_before_hidden + 2, "panel 隐藏卸载后再次进入必须重新下载");
+    h.panel.querySelector("[data-kt-lobby]").click();
+    assert.equal(h.win.deepLegendsKiteMount, null);
+    assert.equal(h.kite_scripts().length, 0);
   } finally {
     await h.close();
   }
