@@ -1,0 +1,1248 @@
+"use strict";
+
+const test = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const { JSDOM } = require("../../desktop/node_modules/jsdom");
+const { read: read_with_deferred, compile: compile_from_source } = require("./r188-harness.cjs");
+
+const WEB_DIR = __dirname;
+const RAW_GAMEPLAY_SOURCE = fs.readFileSync(path.join(WEB_DIR, "gameplay.js"), "utf8");
+const SPECIALIST_SOURCE = fs.readFileSync(path.join(WEB_DIR, "live-specialist-runes.js"), "utf8");
+
+function load_specialist_module(win_obj) {
+  const target_win = win_obj || {};
+  target_win.deepLegendsSections ||= { register() {} };
+  new Function("window", "globalThis", SPECIALIST_SOURCE)(target_win, target_win);
+  return target_win.deepLegendsSpecialistRunes;
+}
+
+function create_fake_clock(start_ms = 0) {
+  let now_ms = start_ms;
+  let seq = 0;
+  const timers = new Map();
+  const flush_microtasks = async (rounds = 8) => {
+    for (let i = 0; i < rounds; i += 1) await Promise.resolve();
+  };
+  return {
+    timers,
+    now: () => now_ms,
+    setTimeout(fn, delay) {
+      const id = ++seq;
+      timers.set(id, { fn, due: now_ms + Math.max(0, Number(delay) || 0), delay: Number(delay) || 0 });
+      return id;
+    },
+    clearTimeout(id) {
+      timers.delete(id);
+    },
+    async flush(rounds = 10) {
+      await flush_microtasks(rounds);
+    },
+    async advance(delta_ms) {
+      const end_ms = now_ms + delta_ms;
+      while (true) {
+        let next_id = 0;
+        let next_job = null;
+        for (const [id, job] of timers.entries()) {
+          if (job.due <= end_ms && (!next_job || job.due < next_job.due)) {
+            next_id = id;
+            next_job = job;
+          }
+        }
+        if (!next_job) break;
+        timers.delete(next_id);
+        now_ms = next_job.due;
+        next_job.fn();
+        await flush_microtasks(8);
+      }
+      now_ms = end_ms;
+      await flush_microtasks(8);
+    },
+  };
+}
+
+function make_row(key, player_index, played_at, champ_id, position = "adc") {
+  return {
+    key,
+    playerIndex: player_index,
+    playerName: `Player${player_index}`,
+    tagLine: "KR1",
+    region: "kr",
+    title: `Player${player_index}#KR1`,
+    playedAt: played_at,
+    championId: champ_id,
+    position,
+    result: "win",
+    starterItemIds: [1055, 2003],
+    itemIds: [3078, 3042],
+    timelineSettled: true,
+    build: { skillOrder: ["Q", "E", "W", "Q", "Q", "R"] },
+  };
+}
+
+function make_roster(champ_id, active_idx, active_state, unlocked_single_paused) {
+  return [
+    {
+      index: 0,
+      playerName: "Player0",
+      tagLine: "KR1",
+      region: "kr",
+      state: active_idx === 0 ? active_state : "idle",
+      unlockedSinglePaused: active_idx === 0 && Boolean(unlocked_single_paused),
+    },
+    {
+      index: 1,
+      playerName: "Player1",
+      tagLine: "KR1",
+      region: "kr",
+      state: active_idx === 1 ? active_state : "idle",
+      unlockedSinglePaused: active_idx === 1 && Boolean(unlocked_single_paused),
+    },
+    {
+      index: 2,
+      playerName: "Player2",
+      tagLine: "KR1",
+      region: "kr",
+      state: active_idx === 2 ? active_state : "idle",
+      unlockedSinglePaused: active_idx === 2 && Boolean(unlocked_single_paused),
+    },
+  ];
+}
+
+function make_live_snapshot(champ_id, locked = false, overrides = {}) {
+  const position = overrides.position || "bottom";
+  return {
+    phase: "ChampSelect",
+    available: true,
+    gameId: overrides.gameId || 35101,
+    queueId: 420,
+    gameMode: "CLASSIC",
+    mapId: 11,
+    resolvedChampionId: champ_id,
+    currentChampionId: locked ? champ_id : 0,
+    players: [
+      {
+        cellId: 0,
+        isCurrent: true,
+        isAlly: true,
+        teamId: 100,
+        position,
+        championId: locked ? champ_id : 0,
+        championPickIntent: champ_id,
+        championLocked: locked,
+        championName: champ_id > 0 ? `英雄${champ_id}` : "",
+        spell1Id: 4,
+        spell2Id: 7,
+      },
+    ],
+    ...overrides,
+  };
+}
+
+/**
+ * 构建生产调度入口（gameplay.js 原样 scheduleChampSelectLoads + applyChampSelectLite + ensureSpecialistRunes）
+ * 与真实 live-specialist-runes.js 模块的联测夹具。
+ */
+function build_scheduler_harness(opts = {}) {
+  const dom = new JSDOM("<!doctype html><html><body></body></html>", { pretendToBeVisual: true });
+  const win = dom.window;
+  const doc = win.document;
+  let doc_hidden = false;
+  Object.defineProperty(doc, "hidden", {
+    configurable: true,
+    get: () => doc_hidden,
+  });
+
+  const clock = create_fake_clock(0);
+  const deferred_load_mode = Boolean(opts.deferredLoad);
+  const use_extracted_fixture = Boolean(opts.useExtractedFixture);
+  let module_load_count = 0;
+  let deferred_load_gate = null;
+  let specialist_mod = null;
+
+  const ensure_mod_loaded = () => {
+    if (!specialist_mod) {
+      specialist_mod = load_specialist_module(win);
+      win.deepLegendsSpecialistRunes = specialist_mod;
+    }
+    return specialist_mod;
+  };
+  if (!deferred_load_mode) {
+    ensure_mod_loaded();
+  } else {
+    win.deepLegendsSpecialistRunes = null;
+  }
+
+  win.deepLegendsSections = {
+    register() {},
+    async load(name) {
+      if (name !== "live-specialist-runes") return;
+      module_load_count += 1;
+      if (opts.holdDeferredLoad) {
+        await new Promise((resolve) => {
+          deferred_load_gate = () => {
+            ensure_mod_loaded();
+            resolve();
+          };
+        });
+        return;
+      }
+      await Promise.resolve();
+      ensure_mod_loaded();
+    },
+  };
+
+  const state = {
+    section: "live",
+    destroyed: false,
+    liveGameGeneration: 1,
+    riotKeyGeneration: 1,
+    champSelectLite: null,
+    champSelectChampionId: 0,
+    champSelectPickVersion: 0,
+    champSelectRecommendationStarted: 0,
+    champSelectReadyVersions: new Map(),
+    liveExpectedGameId: 35101,
+    liveRecommendationScopeGameId: 35101,
+    beacon: { phase: "ChampSelect", active: true, acked: true },
+    runeSourceTab: "specialist",
+    recommendationTab: "runes",
+    recommendationTabTouched: false,
+    selectedRecommendation: "",
+    live: make_live_snapshot(0, false),
+    liveRecommendations: new Map(),
+    liveRecommendationScopes: new Map(),
+    liveRecommendationSpells: new Map(),
+    liveRecommendationFlights: new Map(),
+    liveRecommendationFailures: new Map(),
+    liveRecommendationTraces: new Map(),
+    liveRecommendationSkipDiagnostics: new Set(),
+    liveRecommendationSupplementFlights: new Map(),
+    livePositionOverride: new Map(),
+    liveRosterRenderDiagnostics: new Set(),
+    clientRuneCache: new Map(),
+    clientRuneFlights: new Map(),
+    clientRuneFailures: new Map(),
+    laneMatchupCandidates: new Map(),
+    laneMatchupPairs: new Map(),
+    laneMatchupLanes: new Map(),
+    laneMatchupCardDiagnostics: new Set(),
+    laneMatchupDiagnosticSkips: new Set(),
+    manualLaneOpponent: new Map(),
+    proRunes: new Map(),
+    proRuneFlights: new Map(),
+    proManualTabs: new Set(),
+    specialistRunes: new Map(),
+    specialistRuneFlights: new Map(),
+    specialistRuneFlightTokens: new Map(),
+    specialistRuneFailures: new Map(),
+    specialistRuneSkipDiagnostics: new Set(),
+    specialistPlayerTabs: new Map(),
+    specialistManualTabs: new Set(),
+    manualRuneChoices: new Map(),
+    specialistAutoSkipEmpty: new Set(),
+    controllers: new Map(),
+  };
+
+  const requests = [];
+  const timeline = [];
+  const aborted_keys = [];
+  const renders = [];
+  let remaining_quota = opts.remainingQuota ?? 100;
+  let custom_api_handler = opts.apiHandler || null;
+
+  const api = (url_str, fetch_opts, ctrl_key) => {
+    const u = new URL(url_str, "http://local");
+    const rec = {
+      at_ms: clock.now(),
+      url: url_str,
+      pathname: u.pathname,
+      params: Object.fromEntries(u.searchParams.entries()),
+      ctrl_key,
+      aborted: false,
+    };
+    requests.push(rec);
+    timeline.push({ type: "request", at_ms: clock.now(), pathname: u.pathname, params: rec.params, ctrl_key });
+
+    let reject_abort = null;
+    const ctrl = {
+      abort() {
+        if (rec.aborted) return;
+        rec.aborted = true;
+        aborted_keys.push({ at_ms: clock.now(), ctrl_key, params: rec.params });
+        timeline.push({ type: "abort", at_ms: clock.now(), ctrl_key, params: rec.params });
+        if (reject_abort && !opts.ignoreAbortReject) {
+          const err = new Error("Aborted");
+          err.name = "RequestCancelled";
+          reject_abort(err);
+        }
+      },
+    };
+    if (ctrl_key) state.controllers.set(ctrl_key, ctrl);
+
+    if (custom_api_handler) {
+      return custom_api_handler({
+        url: u,
+        rec,
+        ctrl,
+        set_reject_abort: (fn) => { reject_abort = fn; },
+        get_remaining_quota: () => remaining_quota,
+      });
+    }
+
+    if (u.pathname === "/api/gameplay/recommendations") {
+      return Promise.resolve({
+        recommendations: {
+          resolvedPosition: "adc",
+          hasTopPlayers: true,
+          runes: { opgg: [{ key: "opgg" }] },
+          build: { position: "adc" },
+        },
+      });
+    }
+    if (u.pathname === "/api/gameplay/pro-runes") {
+      return Promise.resolve({ pros: [{ key: "pro-1", title: "Pro", playerName: "Pro", playedAt: 1000 }], stale: false });
+    }
+    if (u.pathname === "/api/gameplay/specialist-runes") {
+      const cid = Number(u.searchParams.get("championId") || 0);
+      const raw_pos = u.searchParams.get("position") || "adc";
+      const pos = ({ bottom: "adc", middle: "mid", utility: "support" })[raw_pos.toLowerCase()] || raw_pos;
+      const p_idx = Number(u.searchParams.get("player") || 0);
+      const is_warm = u.searchParams.get("warmOnly") === "1";
+      const is_locked = u.searchParams.get("locked") === "1";
+      const is_refill = u.searchParams.get("refill") === "1";
+
+      if (is_warm) {
+        return Promise.resolve({
+          position: pos,
+          players: make_roster(cid, -1, "idle", false),
+          runes: [],
+        });
+      }
+      const allow_full = is_locked || (is_refill && remaining_quota >= 70);
+      const rows = allow_full
+        ? [
+            make_row(`spec-${cid}-${p_idx}-0`, p_idx, 3000, cid, pos),
+            make_row(`spec-${cid}-${p_idx}-1`, p_idx, 2000, cid, pos),
+            make_row(`spec-${cid}-${p_idx}-2`, p_idx, 1000, cid, pos),
+          ]
+        : [make_row(`spec-${cid}-${p_idx}-0`, p_idx, 3000, cid, pos)];
+      return Promise.resolve({
+        position: pos,
+        pending: false,
+        backgroundPending: false,
+        unlockedSinglePaused: !allow_full,
+        waitSeconds: 0,
+        revision: allow_full ? 3 : 1,
+        players: make_roster(cid, p_idx, "ready", !allow_full),
+        runes: rows,
+      });
+    }
+    return Promise.resolve({});
+  };
+
+  // 将真实模块与假时钟、假 document 桥接起来，确保生产入口 scheduleChampSelectLoads 与真实模块共用同一时钟。
+  const create_proxy_mod = (raw_mod) => {
+    if (!raw_mod) return raw_mod;
+    return {
+      ...raw_mod,
+      create(deps) {
+        return raw_mod.create({
+          ...deps,
+          setTimeout: clock.setTimeout,
+          clearTimeout: clock.clearTimeout,
+          document: doc,
+        });
+      },
+    };
+  };
+
+  const window_proxy = new Proxy(win, {
+    get(target, prop) {
+      if (prop === "deepLegendsSpecialistRunes") {
+        return create_proxy_mod(target.deepLegendsSpecialistRunes);
+      }
+      const val = target[prop];
+      return typeof val === "function" ? val.bind(target) : val;
+    },
+  });
+
+  const source_to_compile = use_extracted_fixture ? read_with_deferred("gameplay.js") : RAW_GAMEPLAY_SOURCE;
+  const compiled = compile_from_source(source_to_compile, [
+    "mergeChampSelectFields",
+    "scheduleChampSelectLoads",
+    "applyChampSelectLite",
+    "resetRecommendationTabsOnChampionChange",
+    "resetLiveGameScopedState",
+    "liveRecommendationChampionId",
+    "liveRecommendationTarget",
+    "liveRecommendationRoster",
+    "liveRecommendationsFor",
+    "recommendationQueueHasTopPlayers",
+    "specialistPosition",
+    "specialistRequestTarget",
+    "proRequestTarget",
+    "laneMatchupEnemies",
+    "laneMatchupInference",
+    "laneMatchupContext",
+    "laneMatchupTier",
+    "laneMatchupOwnChampionId",
+    "laneMatchupOwnLocked",
+    "laneMatchupCandidateKey",
+    "laneMatchupPairKey",
+    "ensureLiveRecommendations",
+    "hasUsableLiveRecommendations",
+    "liveRecommendationFlightActive",
+    "ensureProRunes",
+    "ensureSpecialistRunes",
+    "specialistRuneFlightActive",
+    "specialistRuneTargetFlightActive",
+    "specialistRuneFailure",
+    "recordItemSetClientDiagnostic",
+  ], {
+    state,
+    URLSearchParams,
+    Date: { now: clock.now },
+    performance: { now: clock.now },
+    setTimeout: clock.setTimeout,
+    clearTimeout: clock.clearTimeout,
+    document: doc,
+    window: window_proxy,
+    globalThis: window_proxy,
+    USE_CHAMPION_PICK_INTENT_FOR_RECOMMENDATIONS: true,
+    R116D_MATCHUP_PHASES: ["inprogress", "reconnect"],
+    R116D_ROSTER_SIDE_LIMIT: 5,
+    requestProRunes: null,
+    requestSpecialistRunes: null,
+    connected: () => true,
+    normalizeLiveGameId: (v) => Number(v) || 0,
+    liveAugmentRecommendationSource: () => "",
+    liveRecommendationTier: () => "emerald_plus",
+    livePositionValue: (v) => ({ middle: "mid", bottom: "adc", utility: "support" })[String(v || "").toLowerCase()] || String(v || "").toLowerCase(),
+    livePositionDisplay: (v) => ({ mid: "middle", adc: "bottom", support: "utility" })[String(v || "").toLowerCase()] || String(v || "").toLowerCase(),
+    championDisplayName: (id) => `英雄${id}`,
+    noteChampSelectLatency: () => {},
+    noteChampSelectReady: () => {},
+    recordLiveRecommendationSkip: () => {},
+    recordSpecialistRuneClientSkip: () => {},
+    newLiveRecommendationTraceId: () => "trace-r351",
+    retainRuneStarterItems: () => {},
+    clearRuneStarterRetries: () => {},
+    ensurePerks: () => {},
+    ensureItems: () => {},
+    ensureSummonerSpells: () => {},
+    renderLive: (src) => {
+      const target = compiled.specialistRequestTarget(state.live);
+      const rows = target ? (state.specialistRunes.get(target.key) || []) : [];
+      renders.push({ at_ms: clock.now(), src, key: target?.key || "", row_count: rows.length });
+    },
+    ensureFastClientRecommendation: () => {},
+    ensureLaneMatchupCandidates: () => {},
+    fetch: async () => ({ ok: true, status: 204 }),
+    api,
+  });
+
+  // 按生产顺序注册 gameplay.js 的 champselect-lite 监听（早于 live-specialist-runes.js 首次挂载）。
+  win.addEventListener("deep-legends:champselect-lite", (ev) => compiled.applyChampSelectLite(ev.detail));
+
+  let lite_version = 0;
+  const push_champ_select_lite = (champ_id, locked = false, extra = {}) => {
+    lite_version += 1;
+    const detail = {
+      version: lite_version,
+      gameId: extra.gameId || state.live?.gameId || 35101,
+      localPlayerCellId: 0,
+      cells: [
+        {
+          cellId: 0,
+          championId: locked ? champ_id : 0,
+          pickIntent: champ_id,
+          locked,
+          assignedPosition: extra.assignedPosition || "bottom",
+          spell1Id: 4,
+          spell2Id: 7,
+        },
+      ],
+    };
+    timeline.push({ type: "champselect_lite", at_ms: clock.now(), champ_id, locked, version: lite_version });
+    win.dispatchEvent(new win.CustomEvent("deep-legends:champselect-lite", { detail }));
+  };
+
+  return {
+    dom,
+    win,
+    doc,
+    clock,
+    state,
+    compiled,
+    requests,
+    timeline,
+    aborted_keys,
+    renders,
+    push_champ_select_lite,
+    set_hidden(hidden) {
+      doc_hidden = Boolean(hidden);
+      timeline.push({ type: "visibilitychange", at_ms: clock.now(), hidden: doc_hidden });
+      doc.dispatchEvent(new win.Event("visibilitychange"));
+    },
+    leave_live_section(next_section = "overview") {
+      timeline.push({ type: "before_section", at_ms: clock.now(), next_section });
+      win.dispatchEvent(new win.CustomEvent("deep-legends:before-section"));
+      state.section = next_section;
+    },
+    enter_live_section() {
+      state.section = "live";
+      timeline.push({ type: "enter_section", at_ms: clock.now() });
+      compiled.scheduleChampSelectLoads(state.live);
+    },
+    set_remaining_quota(q) {
+      remaining_quota = q;
+    },
+    set_api_handler(fn) {
+      custom_api_handler = fn;
+    },
+    resolve_deferred_load() {
+      if (deferred_load_gate) deferred_load_gate();
+    },
+    get_module_load_count: () => module_load_count,
+    specialist_requests() {
+      return requests.filter((r) => r.pathname === "/api/gameplay/specialist-runes");
+    },
+    refill_requests() {
+      return requests.filter((r) => r.pathname === "/api/gameplay/specialist-runes" && r.params.refill === "1");
+    },
+    warm_requests() {
+      return requests.filter((r) => r.pathname === "/api/gameplay/specialist-runes" && r.params.warmOnly === "1");
+    },
+    non_warm_specialist_requests() {
+      return requests.filter((r) => r.pathname === "/api/gameplay/specialist-runes" && r.params.warmOnly !== "1");
+    },
+    section_state_for(champ_id, pos = "adc") {
+      const mod = win.deepLegendsSpecialistRunes;
+      const key = `${champ_id}:${pos}`;
+      return mod.sectionState(state, { key, championId: champ_id, position: pos }, true, state.specialistRuneFlights.has(key), null);
+    },
+    cleanup() {
+      clearTimeout(state.proRuneTimer);
+      state.proRuneTimer = 0;
+      win.deepLegendsSpecialistRunes?.cancelAll?.(state);
+      dom.window.close();
+    },
+  };
+}
+
+const collected_evidence = {};
+
+test("R351 P1 对照1（不切换）：350ms预热、550ms首显1条无骨架、4.9s不触发、5.0s补齐到3条且不预取他人", async () => {
+  const h = build_scheduler_harness();
+  try {
+    h.push_champ_select_lite(81, false);
+    await h.clock.advance(349);
+    assert.equal(h.specialist_requests().length, 0, "350ms 前不得发任何绝活哥请求");
+
+    await h.clock.advance(1); // t=350
+    assert.equal(h.warm_requests().length, 1, "350ms 触发一次 warmOnly 预热");
+    assert.equal(h.non_warm_specialist_requests().length, 0, "550ms 前不得发正式首条请求");
+
+    await h.clock.advance(200); // t=550
+    assert.equal(h.non_warm_specialist_requests().length, 1, "550ms 发首条正式请求");
+    assert.equal(h.non_warm_specialist_requests()[0].params.locked, "0");
+    assert.equal(h.state.specialistRunes.get("81:adc").length, 1, "未锁定首显 1 条完整行");
+    assert.equal(h.section_state_for(81).loading, false, "单条停下后零骨架");
+
+    await h.clock.advance(4900); // t=5450 (首显后 4.9s)
+    assert.equal(h.refill_requests().length, 0, "首显后 4.9s 不得提前补齐");
+
+    await h.clock.advance(100); // t=5550 (首显后 5.0s)
+    assert.equal(h.refill_requests().length, 1, "首显后满 5.0s 触发一次 refill=1 补齐");
+    assert.equal(h.state.specialistRunes.get("81:adc").length, 3, "补齐后达到 3 条");
+    assert.equal(
+      h.non_warm_specialist_requests().every((r) => r.params.player === "0"),
+      true,
+      "不得预取未查看选手"
+    );
+    collected_evidence.control_no_switch = {
+      first_show_ms: 550,
+      refill_at_ms: h.refill_requests()[0].at_ms,
+      final_rows: h.state.specialistRunes.get("81:adc").length,
+      warm_count: h.warm_requests().length,
+      refill_count: h.refill_requests().length,
+    };
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("R351 P1 对照2（外层调度中止对照）：从 B 切回已缓存 A 时，外层 scheduleChampSelectLoads 立即中止 B 的在途请求", async () => {
+  const h = build_scheduler_harness();
+  let b_gate_resolve = null;
+  try {
+    // 先让 A 首显 1 条缓存
+    h.push_champ_select_lite(81, false);
+    await h.clock.advance(550);
+    assert.equal(h.state.specialistRunes.get("81:adc").length, 1);
+
+    // 切 B，并让 B 的正式首条请求挂起在途
+    h.set_api_handler(({ url, set_reject_abort }) => {
+      if (url.pathname === "/api/gameplay/recommendations") {
+        return Promise.resolve({ recommendations: { resolvedPosition: "adc", hasTopPlayers: true, runes: { opgg: [{ key: "opgg" }] }, build: { position: "adc" } } });
+      }
+      if (url.pathname === "/api/gameplay/pro-runes") {
+        return Promise.resolve({ pros: [{ key: "pro-1", title: "Pro", playerName: "Pro", playedAt: 1000 }] });
+      }
+      if (url.pathname === "/api/gameplay/specialist-runes" && url.searchParams.get("warmOnly") === "1") {
+        return Promise.resolve({ position: "adc", players: make_roster(67, -1, "idle", false), runes: [] });
+      }
+      return new Promise((resolve, reject) => {
+        set_reject_abort(reject);
+        b_gate_resolve = () => resolve({
+          position: "adc",
+          pending: false,
+          unlockedSinglePaused: true,
+          revision: 1,
+          players: make_roster(67, 0, "ready", true),
+          runes: [make_row("spec-67-0-0", 0, 3000, 67)],
+        });
+      });
+    });
+
+    h.push_champ_select_lite(67, false);
+    await h.clock.advance(550);
+    const b_req = h.non_warm_specialist_requests().find((r) => r.params.championId === "67");
+    assert.ok(b_req, "B 应已发出正式请求");
+    assert.equal(b_req.aborted, false);
+
+    // 切回已缓存 A：外层调度立即中止 B 的在途请求
+    h.push_champ_select_lite(81, false);
+    await h.clock.flush();
+    assert.equal(b_req.aborted, true, "切回已缓存 A 时外层调度必须中止 B 的在途请求");
+    if (b_gate_resolve) b_gate_resolve();
+    await h.clock.flush();
+    assert.equal(h.state.specialistRunes.has("67:adc"), false, "B 被中止后迟到结果不得写入缓存");
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("R351 P1 核心1（A→B→A 切回补齐）：切回已缓存单条 A 立即展示、不重发首条、重新停留 4.9s 不触发、满 5.0s 补齐到 3 条", async () => {
+  const h = build_scheduler_harness();
+  try {
+    // t=0 悬停 A，t=550 首显 1 条（unlockedSinglePaused=true）
+    h.push_champ_select_lite(81, false);
+    await h.clock.advance(550);
+    assert.equal(h.state.specialistRunes.get("81:adc").length, 1);
+    const a_first_requests = h.non_warm_specialist_requests().filter((r) => r.params.championId === "81");
+    assert.equal(a_first_requests.length, 1);
+
+    // t=3550 (首显后 3 秒) 切 B
+    await h.clock.advance(3000);
+    h.push_champ_select_lite(67, false);
+    await h.clock.advance(1050); // t=4600，B 也已首显 1 条
+    assert.equal(h.state.specialistRunes.get("67:adc").length, 1);
+
+    // t=4600 切回 A
+    h.push_champ_select_lite(81, false);
+    await h.clock.flush();
+    // 立即展示已读 1 条，不重发首条、不发 warmOnly、零骨架
+    assert.equal(h.state.specialistRunes.get("81:adc").length, 1, "切回 A 立即保留并展示已读行");
+    assert.equal(
+      h.non_warm_specialist_requests().filter((r) => r.params.championId === "81" && r.params.refill !== "1").length,
+      1,
+      "切回 A 绝不能重复请求首条"
+    );
+    assert.equal(
+      h.warm_requests().filter((r) => r.params.championId === "81").length,
+      1,
+      "切回已缓存 A 不得重复预热"
+    );
+    assert.equal(h.section_state_for(81).loading, false, "切回已缓存 A 不得显示骨架");
+
+    // 切回后 4.9 秒（t=9500）：未满 5 秒不补齐
+    await h.clock.advance(4900);
+    assert.equal(h.refill_requests().filter((r) => r.params.championId === "81").length, 0, "切回后 4.9s 不得提前补齐");
+
+    // 切回后满 5.0 秒（t=9600）：只发一次 refill=1，补齐到 3 条
+    await h.clock.advance(100);
+    const a_refills = h.refill_requests().filter((r) => r.params.championId === "81");
+    assert.equal(a_refills.length, 1, "切回 A 重新停留满 5 秒应只发一次补齐");
+    assert.equal(a_refills[0].at_ms, 9600, "切回后精确在 4600+5000=9600ms 触发补齐");
+    assert.equal(h.state.specialistRunes.get("81:adc").length, 3, "补齐后达到 3 条");
+    assert.equal(h.section_state_for(81).loading, false, "补齐完成零骨架");
+
+    // 再等 6 秒也不会重复发补齐
+    await h.clock.advance(6000);
+    assert.equal(h.refill_requests().filter((r) => r.params.championId === "81").length, 1, "补满后不得再重复发补齐");
+    collected_evidence.switch_back_aba = {
+      a_first_show_ms: 550,
+      switch_to_b_ms: 3550,
+      switch_back_a_ms: 4600,
+      a_refill_at_ms: a_refills[0].at_ms,
+      a_non_refill_requests: h.non_warm_specialist_requests().filter((r) => r.params.championId === "81" && r.params.refill !== "1").length,
+      a_final_rows: h.state.specialistRunes.get("81:adc").length,
+    };
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("R351 P1 核心2（取消悬停 cid=0）：5550ms 补齐在途、5650ms 取消悬停必须中止旧请求并阻止迟到 3 条回写", async () => {
+  const h = build_scheduler_harness({ ignoreAbortReject: true });
+  let resolve_late_refill = null;
+  try {
+    h.set_api_handler(({ url }) => {
+      if (url.pathname === "/api/gameplay/recommendations") {
+        return Promise.resolve({ recommendations: { resolvedPosition: "adc", hasTopPlayers: true, runes: { opgg: [{ key: "opgg" }] }, build: { position: "adc" } } });
+      }
+      if (url.pathname === "/api/gameplay/pro-runes") {
+        return Promise.resolve({ pros: [{ key: "pro-1", title: "Pro", playerName: "Pro", playedAt: 1000 }] });
+      }
+      if (url.pathname === "/api/gameplay/specialist-runes" && url.searchParams.get("warmOnly") === "1") {
+        return Promise.resolve({ position: "adc", players: make_roster(81, -1, "idle", false), runes: [] });
+      }
+      if (url.pathname === "/api/gameplay/specialist-runes" && url.searchParams.get("refill") === "1") {
+        return new Promise((resolve) => {
+          resolve_late_refill = () => resolve({
+            position: "adc",
+            pending: false,
+            unlockedSinglePaused: false,
+            revision: 3,
+            players: make_roster(81, 0, "ready", false),
+            runes: [
+              make_row("spec-81-0-0", 0, 3000, 81),
+              make_row("spec-81-0-1", 0, 2000, 81),
+              make_row("spec-81-0-2", 0, 1000, 81),
+            ],
+          });
+        });
+      }
+      return Promise.resolve({
+        position: "adc",
+        pending: false,
+        unlockedSinglePaused: true,
+        revision: 1,
+        players: make_roster(81, 0, "ready", true),
+        runes: [make_row("spec-81-0-0", 0, 3000, 81)],
+      });
+    });
+
+    h.push_champ_select_lite(81, false);
+    await h.clock.advance(5550);
+    const refill_req = h.refill_requests()[0];
+    assert.ok(refill_req, "5550ms 应发出 refill=1 补齐请求");
+    assert.equal(refill_req.aborted, false);
+
+    // 5650ms 取消悬停（cid 变为 0）
+    await h.clock.advance(100);
+    h.push_champ_select_lite(0, false);
+    await h.clock.flush();
+    assert.equal(refill_req.aborted, true, "cid <= 0 取消悬停必须立即中止在途补齐请求");
+    assert.equal(h.state.specialistRuneFlights.size, 0, "取消悬停后在途表应清空");
+
+    // 迟到 3 条结果到达：绝不得回写覆盖已读 1 条
+    resolve_late_refill();
+    await h.clock.flush();
+    assert.equal(h.state.specialistRunes.get("81:adc").length, 1, "迟到补齐结果不得把缓存写回 3 条");
+
+    // 重新悬停 A：仍应正常恢复 5 秒停留补齐（验证 d.championId/settled700 在 cid=0 时已清理）
+    h.set_api_handler(null);
+    h.push_champ_select_lite(81, false);
+    await h.clock.advance(5000);
+    assert.equal(h.refill_requests().length, 2, "重新悬停 A 满 5 秒应恢复补齐");
+    assert.equal(h.state.specialistRunes.get("81:adc").length, 3);
+    collected_evidence.cancel_hover = {
+      refill_started_ms: refill_req.at_ms,
+      aborted_at_ms: h.aborted_keys.find((x) => x.params.refill === "1")?.at_ms,
+      rows_after_late_response: 1,
+      rows_after_rehover_refill: h.state.specialistRunes.get("81:adc").length,
+    };
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("R351 P1 核心3（同目标重复不推迟 & 有效切换清零）：每 2 秒重入/推送/推荐回调保持原定 5 秒补齐", async () => {
+  const h = build_scheduler_harness();
+  try {
+    h.push_champ_select_lite(81, false);
+    await h.clock.advance(550);
+    assert.equal(h.state.specialistRunes.get("81:adc").length, 1);
+
+    // 首显后每 2 秒交替触发：直接调 ensureSpecialistRunes、重复 champselect-lite 推送、推荐回调触发 ensure
+    await h.clock.advance(2000); // t=2550 (首显后 2s)
+    await h.compiled.ensureSpecialistRunes(h.state.live, { locked: false });
+    h.push_champ_select_lite(81, false);
+    await h.clock.flush();
+
+    await h.clock.advance(2000); // t=4550 (首显后 4s)
+    await h.compiled.ensureSpecialistRunes(h.state.live); // 模拟推荐回调无 options 重入
+    await h.compiled.ensureSpecialistRunes(h.state.live, { locked: false });
+    await h.clock.flush();
+    assert.equal(h.refill_requests().length, 0, "第 4 秒尚未到期");
+
+    // 再推进 1 秒即达原定第 5 秒（t=5550），绝不能被推迟到第 9/13 秒
+    await h.clock.advance(1000); // t=5550
+    assert.equal(h.refill_requests().length, 1, "连续重复重入后仍必须在原定第 5 秒补齐");
+    assert.equal(h.refill_requests()[0].at_ms, 5550, "截止时间必须精确保持 5550ms");
+    assert.equal(h.state.specialistRunes.get("81:adc").length, 3);
+
+    // 验证有效切换（同英雄切换分路）会清零计时，不误补旧分路
+    const h2 = build_scheduler_harness();
+    try {
+      h2.push_champ_select_lite(81, false, { assignedPosition: "top" });
+      await h2.clock.advance(550);
+      await h2.clock.advance(3000); // 在 top 停留 3 秒
+      // 手动切换分路覆盖为 mid
+      h2.state.livePositionOverride.set("81:CLASSIC:11", "mid");
+      await h2.compiled.ensureSpecialistRunes(h2.state.live, { locked: false });
+      await h2.clock.advance(2500); // 距 top 首显已 5.5 秒，距 mid 仅 2.5 秒
+      assert.equal(h2.refill_requests().length, 0, "有效切换分路后旧计时必须清零，不得给旧分路补齐");
+    } finally {
+      h2.cleanup();
+    }
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("R351 P1 核心4（模块独立取消 + 全生命周期中止与防旧回写）：到期后在途补齐身份与模块单独切回缓存英雄、切选手、离页、隐藏、换局、换凭据", async () => {
+  // 场景 A：模块单独从 B（在途普通请求 & 在途补齐请求）切回已缓存 A（不走外层 scheduleChampSelectLoads）
+  const h_mod = build_scheduler_harness({ ignoreAbortReject: true });
+  let resolve_b_refill = null;
+  try {
+    // 预热缓存 A（1 条）和 B（1 条）
+    await h_mod.compiled.ensureSpecialistRunes(make_live_snapshot(81, false), { locked: false });
+    h_mod.state.live = make_live_snapshot(67, false);
+    await h_mod.compiled.ensureSpecialistRunes(h_mod.state.live, { locked: false });
+    assert.equal(h_mod.state.specialistRunes.get("81:adc").length, 1);
+    assert.equal(h_mod.state.specialistRunes.get("67:adc").length, 1);
+
+    // 挂起 B 的 5 秒到期补齐请求
+    h_mod.set_api_handler(({ url }) => {
+      if (url.searchParams.get("refill") === "1" && url.searchParams.get("championId") === "67") {
+        return new Promise((resolve) => {
+          resolve_b_refill = () => resolve({
+            position: "adc",
+            pending: false,
+            unlockedSinglePaused: false,
+            revision: 3,
+            players: make_roster(67, 0, "ready", false),
+            runes: [
+              make_row("spec-67-0-0", 0, 3000, 67),
+              make_row("spec-67-0-1", 0, 2000, 67),
+              make_row("spec-67-0-2", 0, 1000, 67),
+            ],
+          });
+        });
+      }
+      return Promise.resolve({ position: "adc", pending: false, unlockedSinglePaused: true, revision: 1, players: make_roster(81, 0, "ready", true), runes: [make_row("spec-81-0-0", 0, 3000, 81)] });
+    });
+
+    await h_mod.clock.advance(5000);
+    const b_refill = h_mod.refill_requests().find((r) => r.params.championId === "67");
+    assert.ok(b_refill, "B 到期应发出补齐请求");
+    assert.equal(h_mod.state.specialist_dwell_state, null, "到期后 specialist_dwell_state 为 null（待触发计时与在途补齐分离）");
+
+    // 仅通过模块单独切回已缓存 A（不经过 scheduleChampSelectLoads）
+    h_mod.state.live = make_live_snapshot(81, false);
+    await h_mod.compiled.ensureSpecialistRunes(h_mod.state.live, { locked: false });
+    assert.equal(b_refill.aborted, true, "模块单独切回已缓存 A 也必须立即中止 B 的在途补齐请求");
+
+    // B 的补齐迟到到达：不得覆盖 B 的已读 1 条，也不得干扰 A
+    resolve_b_refill();
+    await h_mod.clock.flush();
+    assert.equal(h_mod.state.specialistRunes.get("67:adc").length, 1, "B 的迟到补齐不得写回");
+  } finally {
+    h_mod.cleanup();
+  }
+
+  // 场景 B：隐藏（visibilitychange）、离页（before-section）、切选手、换局、换凭据，均中止在途补齐、阻断迟到回写、保留已读行且回来能续查
+  const lifecycle_cases = ["hide", "leave", "switch_player", "new_game", "new_key"];
+  for (const mode of lifecycle_cases) {
+    const h = build_scheduler_harness({ ignoreAbortReject: true });
+    let resolve_late = null;
+    try {
+      h.set_api_handler(({ url }) => {
+        if (url.pathname === "/api/gameplay/recommendations") {
+          return Promise.resolve({ recommendations: { resolvedPosition: "adc", hasTopPlayers: true, runes: { opgg: [{ key: "opgg" }] }, build: { position: "adc" } } });
+        }
+        if (url.pathname === "/api/gameplay/pro-runes") {
+          return Promise.resolve({ pros: [{ key: "pro-1", title: "Pro", playerName: "Pro", playedAt: 1000 }] });
+        }
+        if (url.pathname === "/api/gameplay/specialist-runes" && url.searchParams.get("warmOnly") === "1") {
+          return Promise.resolve({ position: "adc", players: make_roster(81, -1, "idle", false), runes: [] });
+        }
+        if (url.pathname === "/api/gameplay/specialist-runes" && url.searchParams.get("refill") === "1") {
+          return new Promise((resolve) => {
+            resolve_late = () => resolve({
+              position: "adc",
+              pending: false,
+              unlockedSinglePaused: false,
+              revision: 3,
+              players: make_roster(81, 0, "ready", false),
+              runes: [
+                make_row("spec-81-0-0", 0, 3000, 81),
+                make_row("spec-81-0-1", 0, 2000, 81),
+                make_row("spec-81-0-2", 0, 1000, 81),
+              ],
+            });
+          });
+        }
+        const p_idx = Number(url.searchParams.get("player") || 0);
+        return Promise.resolve({
+          position: "adc",
+          pending: false,
+          unlockedSinglePaused: true,
+          revision: 1,
+          players: make_roster(81, p_idx, "ready", true),
+          runes: [make_row(`spec-81-${p_idx}-0`, p_idx, 3000, 81)],
+        });
+      });
+
+      h.push_champ_select_lite(81, false);
+      await h.clock.advance(5550);
+      const refill_req = h.refill_requests()[0];
+      assert.ok(refill_req, `${mode}: 5550ms 应发起补齐`);
+      assert.equal(h.state.specialist_dwell_state, null, `${mode}: 到期后待触发计时为空`);
+
+      const req_count_before = h.requests.length;
+      if (mode === "hide") {
+        h.set_hidden(true);
+      } else if (mode === "leave") {
+        h.leave_live_section("overview");
+      } else if (mode === "switch_player") {
+        h.state.specialistPlayerTabs.set("81:adc", "Player1#KR1");
+        h.state.specialistManualTabs.add("81:adc");
+        await h.compiled.ensureSpecialistRunes(h.state.live, { playerIndex: 1, manual: true, locked: false });
+      } else if (mode === "new_game") {
+        h.compiled.resetLiveGameScopedState(false, { reason: "game_changed", previous: h.state.live, next: make_live_snapshot(81, false, { gameId: 35102 }) });
+      } else if (mode === "new_key") {
+        h.state.riotKeyGeneration += 1;
+        h.win.deepLegendsSpecialistRunes.resetPlayers(h.state);
+      }
+      await h.clock.flush();
+
+      assert.equal(refill_req.aborted, true, `${mode}: 必须立即中止在途补齐请求`);
+      if (mode === "hide" || mode === "leave") {
+        await h.clock.advance(6000);
+        assert.equal(h.requests.length, req_count_before, `${mode}: 离开/隐藏后不得再发新请求`);
+      }
+
+      // 迟到结果不得覆盖
+      resolve_late();
+      await h.clock.flush();
+      if (mode === "hide" || mode === "leave") {
+        assert.equal(h.state.specialistRunes.get("81:adc").length, 1, `${mode}: 保留已读 1 条，迟到 3 条不得回写`);
+        // 回来后能续查并补齐到 3 条
+        h.set_api_handler(null);
+        if (mode === "hide") h.set_hidden(false);
+        else h.enter_live_section();
+        await h.clock.advance(5000);
+        assert.equal(h.state.specialistRunes.get("81:adc").length, 3, `${mode}: 回来后满 5 秒应续查补齐到 3 条`);
+      } else if (mode === "switch_player") {
+        const p0_rows = (h.state.specialistRunes.get("81:adc") || []).filter((r) => r.playerIndex === 0);
+        assert.equal(p0_rows.length, 1, "切选手后旧选手的迟到补齐不得覆盖，已读 1 条仍保留");
+      } else if (mode === "new_game") {
+        assert.equal(h.state.specialistRunes.size, 0, "换局后迟到补齐不得写入新局缓存");
+      } else if (mode === "new_key") {
+        assert.equal(h.state.specialistRunes.get("81:adc").length, 1, "换凭据后旧凭据迟到补齐不得回写");
+      }
+    } finally {
+      h.cleanup();
+    }
+  }
+});
+
+test("R351 P1 核心5（额度 69/70/71 边界 + 锁定优先与竞态）", async () => {
+  // 1) 额度 69 / 70 / 71 对照
+  for (const quota of [69, 70, 71]) {
+    const h = build_scheduler_harness({ remainingQuota: quota });
+    try {
+      h.push_champ_select_lite(81, false);
+      await h.clock.advance(550);
+      assert.equal(h.state.specialistRunes.get("81:adc").length, 1);
+
+      await h.clock.advance(5000);
+      assert.equal(h.refill_requests().length, 1, `额度=${quota}: 停留满 5 秒应发一次 refill=1`);
+      const expected_rows = quota >= 70 ? 3 : 1;
+      assert.equal(h.state.specialistRunes.get("81:adc").length, expected_rows, `额度=${quota}: 预期行数 ${expected_rows}`);
+      assert.equal(h.section_state_for(81).loading, false, `额度=${quota}: 零骨架`);
+
+      // 额度 69 停在 1 条后不得无限循环每 5 秒重发
+      await h.clock.advance(10000);
+      assert.equal(h.refill_requests().length, 1, `额度=${quota}: 不得循环重发 refill=1`);
+    } finally {
+      h.cleanup();
+    }
+  }
+
+  // 2) 锁定立即优先补满（不等计时），以及与 5 秒定时器同时触发竞态
+  const h_lock = build_scheduler_harness({ ignoreAbortReject: true });
+  let resolve_refill_race = null;
+  let resolve_locked_req = null;
+  try {
+    h_lock.set_api_handler(({ url }) => {
+      if (url.pathname === "/api/gameplay/recommendations") {
+        return Promise.resolve({ recommendations: { resolvedPosition: "adc", hasTopPlayers: true, runes: { opgg: [{ key: "opgg" }] }, build: { position: "adc" } } });
+      }
+      if (url.pathname === "/api/gameplay/pro-runes") {
+        return Promise.resolve({ pros: [{ key: "pro-1", title: "Pro", playerName: "Pro", playedAt: 1000 }] });
+      }
+      if (url.pathname === "/api/gameplay/specialist-runes" && url.searchParams.get("warmOnly") === "1") {
+        return Promise.resolve({ position: "adc", players: make_roster(81, -1, "idle", false), runes: [] });
+      }
+      if (url.pathname === "/api/gameplay/specialist-runes" && url.searchParams.get("refill") === "1") {
+        return new Promise((resolve) => {
+          resolve_refill_race = () => resolve({
+            position: "adc",
+            pending: false,
+            unlockedSinglePaused: true,
+            revision: 2,
+            players: make_roster(81, 0, "ready", true),
+            runes: [make_row("spec-81-0-0", 0, 3000, 81)],
+          });
+        });
+      }
+      if (url.pathname === "/api/gameplay/specialist-runes" && url.searchParams.get("locked") === "1") {
+        return new Promise((resolve) => {
+          resolve_locked_req = () => resolve({
+            position: "adc",
+            pending: false,
+            unlockedSinglePaused: false,
+            revision: 4,
+            players: make_roster(81, 0, "ready", false),
+            runes: [
+              make_row("spec-81-0-0", 0, 3000, 81),
+              make_row("spec-81-0-1", 0, 2000, 81),
+              make_row("spec-81-0-2", 0, 1000, 81),
+            ],
+          });
+        });
+      }
+      return Promise.resolve({
+        position: "adc",
+        pending: false,
+        unlockedSinglePaused: true,
+        revision: 1,
+        players: make_roster(81, 0, "ready", true),
+        runes: [make_row("spec-81-0-0", 0, 3000, 81)],
+      });
+    });
+
+    h_lock.push_champ_select_lite(81, false);
+    await h_lock.clock.advance(5550);
+    // 5550ms 恰好 refill=1 刚发出，同 tick 玩家锁定英雄
+    const refill_req = h_lock.refill_requests()[0];
+    assert.ok(refill_req);
+    h_lock.push_champ_select_lite(81, true);
+    await h_lock.clock.flush();
+
+    const locked_req = h_lock.non_warm_specialist_requests().find((r) => r.params.locked === "1");
+    assert.ok(locked_req, "锁定必须立即发出 locked=1 完整请求");
+    assert.equal(refill_req.aborted, true, "锁定必须立即中止同时在途的 refill=1");
+    assert.equal(h_lock.section_state_for(81).loading, false, "已有 1 条行升级锁定时后台静默补齐零骨架");
+
+    // 反向竞态：locked=1 在途时若被误调用 dwellRefill，绝不得打断 locked=1
+    await h_lock.compiled.ensureSpecialistRunes(h_lock.state.live, { playerIndex: 0, locked: false, silentBackground: true, dwellRefill: true });
+    assert.equal(locked_req.aborted, false, "dwellRefill 绝不能反向打断在途 locked=1 请求");
+
+    // 旧 refill 迟到、新 locked=1 随后完成
+    resolve_refill_race();
+    await h_lock.clock.flush();
+    assert.equal(h_lock.state.specialistRunes.get("81:adc").length, 1);
+    resolve_locked_req();
+    await h_lock.clock.flush();
+    assert.equal(h_lock.state.specialistRunes.get("81:adc").length, 3, "locked=1 完成后补满 3 条");
+  } finally {
+    h_lock.cleanup();
+  }
+});
+
+test("R351 P1 核心6（延后加载路径 + r277-deferred-fixture 独立函数抽取兼容）", async () => {
+  // 1) 真实延后加载路径（初始模块未加载，经 deepLegendsSections.load 异步载入）
+  const h_def = build_scheduler_harness({ deferredLoad: true });
+  try {
+    assert.equal(h_def.get_module_load_count(), 0);
+    h_def.push_champ_select_lite(81, false);
+    await h_def.clock.advance(550);
+    assert.equal(h_def.get_module_load_count(), 1, "首次触发绝活哥应通过延后加载载入模块");
+    assert.equal(h_def.state.specialistRunes.get("81:adc").length, 1);
+
+    // 3s 后切 B，4.6s 切回 A，5s 后补齐到 3 条
+    await h_def.clock.advance(3000);
+    h_def.push_champ_select_lite(67, false);
+    await h_def.clock.advance(1050);
+    h_def.push_champ_select_lite(81, false);
+    await h_def.clock.advance(5000);
+    assert.equal(h_def.state.specialistRunes.get("81:adc").length, 3, "延后加载路径切回 A 满 5 秒应补齐到 3 条");
+  } finally {
+    h_def.cleanup();
+  }
+
+  // 2) r277-deferred-fixture 独立抽取 ensureSpecialistRunes 兼容路径
+  const h_ext = build_scheduler_harness({ useExtractedFixture: true });
+  try {
+    h_ext.push_champ_select_lite(81, false);
+    await h_ext.clock.advance(550);
+    assert.equal(h_ext.state.specialistRunes.get("81:adc").length, 1);
+
+    // 重复重入不推迟
+    await h_ext.clock.advance(2000);
+    await h_ext.compiled.ensureSpecialistRunes(h_ext.state.live, { locked: false });
+    await h_ext.clock.advance(3000);
+    assert.equal(h_ext.refill_requests().length, 1, "独立抽取函数同样保持原 5 秒截止时间");
+    assert.equal(h_ext.state.specialistRunes.get("81:adc").length, 3);
+  } finally {
+    h_ext.cleanup();
+  }
+});
+
+test("R351 P4 前端渐进请求链（预热→防抖→首包→complete轮询→首显计时→停留补齐轮询→切走取消与迟到拦截）", async () => {
+  const h = build_scheduler_harness({ ignoreAbortReject: true });
+  let delayed_resolvers = [];
+  const schedule_reply = (delay_ms, payload_fn) => new Promise((resolve) => {
+    const id = h.clock.setTimeout(() => resolve(payload_fn()), delay_ms);
+    delayed_resolvers.push({ id, resolve, payload_fn });
+  });
+
+  try {
+    h.set_api_handler(({ url }) => {
+      if (url.pathname === "/api/gameplay/recommendations") {
+        return schedule_reply(40, () => ({ recommendations: { resolvedPosition: "adc", hasTopPlayers: true, runes: { opgg: [{ key: "opgg" }] }, build: { position: "adc" } } }));
+      }
+      if (url.pathname === "/api/gameplay/pro-runes") {
+        return schedule_reply(40, () => ({ pros: [{ key: "pro-1", title: "Pro", playerName: "Pro", playedAt: 1000 }] }));
+      }
+      if (url.pathname === "/api/gameplay/specialist-runes") {
+        const cid = Number(url.searchParams.get("championId"));
+        const p_idx = Number(url.searchParams.get("player") || 0);
+        const is_warm = url.searchParams.get("warmOnly") === "1";
+        const is_complete = url.searchParams.get("complete") === "1";
+        const is_refill = url.searchParams.get("refill") === "1";
+        const since = Number(url.searchParams.get("since") || 0);
+
+        if (is_warm) {
+          return schedule_reply(50, () => ({ position: "adc", players: make_roster(cid, -1, "idle", false), runes: [] }));
+        }
+        if (!is_refill && !is_complete) {
+          // 首包：正在扫描中（pending=true, rev=0, 0 行）
+          return schedule_reply(80, () => ({
+            position: "adc",
+            pending: true,
+            backgroundPending: false,
+            waitSeconds: 0,
+            revision: 0,
+            players: make_roster(cid, p_idx, "scanning", false),
+            runes: [],
+          }));
+        }
+        if (!is_refill && is_complete) {
+          // 轮询返回首条完整行（耗时 120ms，首显发生在 550+80+120=750ms）
+          return schedule_reply(120, () => ({
+            position: "adc",
+            pending: false,
+            backgroundPending: false,
+            unlockedSinglePaused: true,
+            waitSeconds: 0,
+            revision: 1,
+            players: make_roster(cid, p_idx, "ready", true),
+            runes: [make_row(`spec-${cid}-${p_idx}-0`, p_idx, 3000, cid)],
+          }));
+        }
+        if (is_refill && !is_complete) {
+          // 补齐首包：后台静默补齐中（pending=false, backgroundPending=true, rev=1）
+          return schedule_reply(60, () => ({
+            position: "adc",
+            pending: false,
+            backgroundPending: true,
+            unlockedSinglePaused: true,
+            waitSeconds: 0,
+            revision: 1,
+            players: make_roster(cid, p_idx, "ready", true),
+            runes: [make_row(`spec-${cid}-${p_idx}-0`, p_idx, 3000, cid)],
+          }));
+        }
+        // 补齐 complete=1&since=1 轮询：返回完整 3 条
+        assert.equal(since, 1);
+        return schedule_reply(140, () => ({
+          position: "adc",
+          pending: false,
+          backgroundPending: false,
+          unlockedSinglePaused: false,
+          waitSeconds: 0,
+          revision: 3,
+          players: make_roster(cid, p_idx, "ready", false),
+          runes: [
+            make_row(`spec-${cid}-${p_idx}-0`, p_idx, 3000, cid),
+            make_row(`spec-${cid}-${p_idx}-1`, p_idx, 2000, cid),
+            make_row(`spec-${cid}-${p_idx}-2`, p_idx, 1000, cid),
+          ],
+        }));
+      }
+      return Promise.resolve({});
+    });
+
+    // t=0 悬停英雄 81
+    h.push_champ_select_lite(81, false);
+    await h.clock.advance(750);
+    // 校验：350ms 预热，550ms 首包(630ms回)，630ms complete=1&since=0(750ms回首条完整行)
+    const first_visible_render = h.renders.find((r) => r.key === "81:adc" && r.row_count >= 1);
+    assert.ok(first_visible_render, "应记录首条完整可见渲染");
+    assert.equal(first_visible_render.at_ms, 750, "首显前等待 = 550ms防抖 + 80ms首包 + 120ms轮询 = 750ms");
+
+    // 区分首显前等待与首显后停留：在 t=5650（距切换 5.65s，但距首显 750ms 仅 4.9s）不得补齐
+    await h.clock.advance(4900); // t=5650
+    assert.equal(h.refill_requests().length, 0, "距首显仅 4.9s（即使距切换已 5.65s）不得提前补齐");
+
+    // 再推进 100ms 到 t=5750（距首显恰好 5.0s）：触发 refill=1 渐进补齐链
+    await h.clock.advance(100); // t=5750
+    assert.equal(h.refill_requests().length, 1, "距首显恰好 5.0s 触发 refill=1");
+    assert.equal(h.section_state_for(81).loading, false, "refill=1 首包在途期间零骨架");
+
+    await h.clock.advance(60); // t=5810，收到 backgroundPending=true，发出 complete=1&since=1&refill=1
+    assert.equal(h.refill_requests().length, 2, "后台补齐应进入 complete=1&since=1&refill=1 轮询");
+    assert.equal(h.section_state_for(81).loading, false, "refill=1 轮询期间零骨架");
+
+    await h.clock.advance(140); // t=5950，3 条补齐完毕
+    assert.equal(h.state.specialistRunes.get("81:adc").length, 3, "真实渐进轮询链补齐到 3 条");
+
+    // 再切到英雄 67，在首包 complete=1 轮询在途时（t=5950+650=6600）切走去 236，验证取消与迟到不回写
+    h.push_champ_select_lite(67, false);
+    await h.clock.advance(650); // 350 warm + 550 init + 80 init reply = 630 -> complete=1 在途
+    const c67_poll = h.specialist_requests().find((r) => r.params.championId === "67" && r.params.complete === "1");
+    assert.ok(c67_poll, "英雄 67 应进入 complete=1 轮询");
+    assert.equal(c67_poll.aborted, false);
+
+    h.push_champ_select_lite(236, false);
+    await h.clock.flush();
+    assert.equal(c67_poll.aborted, true, "切到 236 时必须中止 67 的在途轮询");
+    await h.clock.advance(200); // 让 67 迟到响应触发
+    assert.equal(h.state.specialistRunes.has("67:adc"), false, "67 切走后迟到的轮询结果不得写入缓存");
+
+    collected_evidence.progressive_chain = {
+      first_show_ms: first_visible_render.at_ms,
+      refill_init_ms: h.refill_requests()[0].at_ms,
+      refill_poll_ms: h.refill_requests()[1].at_ms,
+      final_rows_81: h.state.specialistRunes.get("81:adc").length,
+      c67_poll_aborted: c67_poll.aborted,
+      c67_late_blocked: !h.state.specialistRunes.has("67:adc"),
+      requests: h.specialist_requests().map((r) => ({
+        at_ms: r.at_ms,
+        params: r.params,
+        aborted: r.aborted,
+      })),
+    };
+  } finally {
+    h.cleanup();
+  }
+});
+
+test.after(() => {
+  if (process.env.R351_DWELL_EVIDENCE_OUT) {
+    fs.mkdirSync(path.dirname(process.env.R351_DWELL_EVIDENCE_OUT), { recursive: true });
+    fs.writeFileSync(
+      process.env.R351_DWELL_EVIDENCE_OUT,
+      JSON.stringify({ generated_at: new Date().toISOString(), evidence: collected_evidence }, null, 2)
+    );
+  }
+});
