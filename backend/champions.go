@@ -2421,7 +2421,7 @@ func parseDDragonPositiveMaxAmmo(raw json.RawMessage) int {
 	}
 	var num float64
 	if err := json.Unmarshal(raw, &num); err == nil {
-		if !math.IsNaN(num) && !math.IsInf(num, 0) && num > 0 && math.Trunc(num) == num {
+		if num > 0 && num < 1<<(strconv.IntSize-1) && math.Trunc(num) == num {
 			return int(num)
 		}
 		return 0

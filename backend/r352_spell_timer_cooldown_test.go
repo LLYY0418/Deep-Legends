@@ -1152,6 +1152,11 @@ func TestR352P23DDragonMaxAmmoFallbackAndTolerance(t *testing.T) {
 	})
 
 	t.Run("actual_fallback_entry_and_lcu_priority", func(t *testing.T) {
+		for _, raw := range []string{"", `"0"`, "1.5", "1e30", "9223372036854775808"} {
+			if got := parseDDragonPositiveMaxAmmo([]byte(raw)); got != 0 {
+				t.Fatalf("maxammo %q yielded %d, want 0", raw, got)
+			}
+		}
 		var ddHits int32
 		prov := newChampionProvider()
 		prov.patch = "16.24.1"
@@ -1186,6 +1191,9 @@ func TestR352P23DDragonMaxAmmoFallbackAndTolerance(t *testing.T) {
 
 		// 1. LCU 不可用时走实际 Data Dragon 回退入口，带入 MaxAmmo=4 并由 classifySpellTimerUltimate 识别为 ammo
 		aFallback := &app{champions: prov}
+		if zed, ok := aFallback.loadSpellTimerUltimateSpec(context.Background(), 238); !ok || zed.Source != "ddragon" || zed.MaxAmmo != 0 {
+			t.Fatalf("unexpected Zed fallback: %+v ok=%v", zed, ok)
+		}
 		specCorki, ok := aFallback.loadSpellTimerUltimateSpec(context.Background(), 42)
 		if !ok || specCorki.Source != "ddragon" {
 			t.Fatalf("expected Corki ddragon fallback, got %+v ok=%v", specCorki, ok)
