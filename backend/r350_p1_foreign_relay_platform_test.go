@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -21,23 +22,86 @@ import (
 )
 
 type r350_worker_check_req struct {
-	Id       int               `json:"id"`
-	Url      string            `json:"url"`
-	Headers  map[string]string `json:"headers"`
-	Category string            `json:"category"`
-	Match_id string            `json:"match_id"`
+	Id            int               `json:"id"`
+	Scenario      string            `json:"scenario,omitempty"`
+	Platform      string            `json:"platform,omitempty"`
+	Endpoint      string            `json:"endpoint,omitempty"`
+	Url           string            `json:"url"`
+	Headers       map[string]string `json:"headers"`
+	Category      string            `json:"category"`
+	Match_id      string            `json:"match_id"`
+	Expected_host string            `json:"-"`
+	Expected_path string            `json:"-"`
 }
 
 type r350_worker_check_resp struct {
-	Id           int    `json:"id"`
-	Status       int    `json:"status"`
-	Body         string `json:"body"`
-	Upstream_url string `json:"upstream_url"`
-	Cooldown_hdr string `json:"cooldown_hdr"`
+	Id            int    `json:"id"`
+	Status        int    `json:"status"`
+	Body          string `json:"body"`
+	Upstream_url  string `json:"upstream_url"`
+	Fetch_count   int    `json:"fetch_count"`
+	Cache_hit     bool   `json:"cache_hit"`
+	Cache_control string `json:"cache_control"`
+	Cooldown_hdr  string `json:"cooldown_hdr"`
 }
 
-// run_real_riot_worker_batch 调用真实 relay/riot-worker/worker.mjs 校验中转请求 URL 与 X-Riot-Platform 头（零修改中转代码）。
+type r350_independent_platform_spec struct {
+	account_host  string
+	platform_host string
+	match_host    string
+	is_sea_region bool
+}
+
+// r350_independent_platform_specs 为独立于生产映射表的 15 大区权威预期路由表；
+// 其中 SEA 四大区（oc1/sg2/tw2/vn2）的 Account-V1 必须分流至 asia.api.riotgames.com，对局仍走 sea.api.riotgames.com。
+var r350_independent_platform_specs = map[string]r350_independent_platform_spec{
+	"br1":  {account_host: "americas.api.riotgames.com", platform_host: "br1.api.riotgames.com", match_host: "americas.api.riotgames.com"},
+	"eun1": {account_host: "europe.api.riotgames.com", platform_host: "eun1.api.riotgames.com", match_host: "europe.api.riotgames.com"},
+	"euw1": {account_host: "europe.api.riotgames.com", platform_host: "euw1.api.riotgames.com", match_host: "europe.api.riotgames.com"},
+	"jp1":  {account_host: "asia.api.riotgames.com", platform_host: "jp1.api.riotgames.com", match_host: "asia.api.riotgames.com"},
+	"kr":   {account_host: "asia.api.riotgames.com", platform_host: "kr.api.riotgames.com", match_host: "asia.api.riotgames.com"},
+	"la1":  {account_host: "americas.api.riotgames.com", platform_host: "la1.api.riotgames.com", match_host: "americas.api.riotgames.com"},
+	"la2":  {account_host: "americas.api.riotgames.com", platform_host: "la2.api.riotgames.com", match_host: "americas.api.riotgames.com"},
+	"me1":  {account_host: "europe.api.riotgames.com", platform_host: "me1.api.riotgames.com", match_host: "europe.api.riotgames.com"},
+	"na1":  {account_host: "americas.api.riotgames.com", platform_host: "na1.api.riotgames.com", match_host: "americas.api.riotgames.com"},
+	"oc1":  {account_host: "asia.api.riotgames.com", platform_host: "oc1.api.riotgames.com", match_host: "sea.api.riotgames.com", is_sea_region: true},
+	"ru":   {account_host: "europe.api.riotgames.com", platform_host: "ru.api.riotgames.com", match_host: "europe.api.riotgames.com"},
+	"sg2":  {account_host: "asia.api.riotgames.com", platform_host: "sg2.api.riotgames.com", match_host: "sea.api.riotgames.com", is_sea_region: true},
+	"tr1":  {account_host: "europe.api.riotgames.com", platform_host: "tr1.api.riotgames.com", match_host: "europe.api.riotgames.com"},
+	"tw2":  {account_host: "asia.api.riotgames.com", platform_host: "tw2.api.riotgames.com", match_host: "sea.api.riotgames.com", is_sea_region: true},
+	"vn2":  {account_host: "asia.api.riotgames.com", platform_host: "vn2.api.riotgames.com", match_host: "sea.api.riotgames.com", is_sea_region: true},
+}
+
+// r350_independent_expected_route 根据独立路由表返回指定大区、接口与模式对应的预期上游主机及路径。
+func r350_independent_expected_route(t *testing.T, plat, endpoint, mode string) (string, string) {
+	t.Helper()
+	spec, ok := r350_independent_platform_specs[plat]
+	if !ok {
+		t.Fatalf("missing independent route spec for platform %q", plat)
+	}
+	upper_plat := strings.ToUpper(plat)
+	switch endpoint {
+	case "account":
+		return spec.account_host, "/riot/account/v1/accounts/by-riot-id/Player/" + upper_plat
+	case "league":
+		return spec.platform_host, "/lol/league/v4/entries/by-puuid/puuid-" + plat + "-" + mode
+	case "match":
+		return spec.match_host, "/lol/match/v5/matches/" + upper_plat + "_1001"
+	default:
+		t.Fatalf("unknown endpoint %q for platform %q", endpoint, plat)
+		return "", ""
+	}
+}
+
+// run_real_riot_worker_batch 调用原版 relay/riot-worker/worker.mjs，默认按冷场景隔离缓存校验中转路由与实际 fetch 目标。
 func run_real_riot_worker_batch(t *testing.T, batch []r350_worker_check_req) map[int]r350_worker_check_resp {
+	t.Helper()
+	return run_real_riot_worker_batch_with_cache_mode(t, batch, false)
+}
+
+// run_real_riot_worker_batch_with_cache_mode 调用原版 relay/riot-worker/worker.mjs；
+// share_cache=false 时按每个冷场景独立建缓存避免串扰，share_cache=true 时共享内存缓存用于专门验证缓存命中与大区隔离。
+func run_real_riot_worker_batch_with_cache_mode(t *testing.T, batch []r350_worker_check_req, share_cache bool) map[int]r350_worker_check_resp {
 	t.Helper()
 	worker_abs, err := filepath.Abs(filepath.Join("..", "relay", "riot-worker", "worker.mjs"))
 	if err != nil {
@@ -53,19 +117,34 @@ import fs from "node:fs";
 import { pathToFileURL } from "node:url";
 const worker_mod = await import(pathToFileURL(process.argv[2]).href);
 const batch = JSON.parse(fs.readFileSync(process.argv[3], "utf8"));
-const mem_cache = new Map();
-const fake_cache = {
-  async match(req) { const r = mem_cache.get(req.url); return r ? r.clone() : undefined; },
-  async put(req, res) { mem_cache.set(req.url, res.clone()); },
-};
+const share_cache = process.argv[4] === "shared";
+const shared_cache_map = new Map();
+const scenario_cache_maps = new Map();
+const make_fake_cache = (backing_map) => ({
+  async match(req) { const r = backing_map.get(req.url); return r ? r.clone() : undefined; },
+  async put(req, res) { backing_map.set(req.url, res.clone()); },
+});
 const env = { RIOT_API_KEY: "worker-test-secret", IP_LIMITER: { limit: async () => ({ success: true }) } };
 const out = [];
 for (const item of batch) {
+  // 冷场景模式下按 scenario 隔离缓存，确保直连刚失败/直连已停用/仅中转互不复用缓存。
+  let backing_map = shared_cache_map;
+  if (!share_cache) {
+    const scope_key = item.scenario ? String(item.scenario) : ("item-" + String(item.id));
+    if (!scenario_cache_maps.has(scope_key)) {
+      scenario_cache_maps.set(scope_key, new Map());
+    }
+    backing_map = scenario_cache_maps.get(scope_key);
+  }
+  const fake_cache = make_fake_cache(backing_map);
   let last_upstream = "";
+  let fetch_count = 0;
+  let last_log = null;
   const w_inst = worker_mod.createRiotWorker({
     cache: fake_cache,
-    log: () => {},
+    log: (entry) => { last_log = entry; },
     fetch: async (upstream_url) => {
+      fetch_count += 1;
       last_upstream = String(upstream_url);
       let body = "{}";
       if (last_upstream.includes("/riot/account/v1/")) body = JSON.stringify({ puuid: "puuid-worker-ok", gameName: "Player", tagLine: "TAG" });
@@ -94,11 +173,20 @@ for (const item of batch) {
   const req = new Request(item.url, { method: "GET", headers: item.headers });
   const res = await w_inst.fetch(req, env);
   const txt = await res.text();
-  out.push({ id: item.id, status: res.status, body: txt, upstream_url: last_upstream });
+  out.push({
+    id: item.id,
+    status: res.status,
+    body: txt,
+    upstream_url: last_upstream,
+    fetch_count,
+    cache_hit: Boolean(last_log && last_log.cache_hit),
+    cache_control: res.headers.get("Cache-Control") || "",
+    cooldown_hdr: res.headers.get("X-Relay-Cooldown") || "",
+  });
 }
 process.stdout.write(JSON.stringify(out));
 `
-	// 将驱动脚本与 135 条请求 JSON 写入临时文件传短路径，避免 Windows CreateProcessW 32KB 命令行长度限制。
+	// 将驱动脚本与批量请求 JSON 写入临时文件传短路径，避免 Windows CreateProcessW 32KB 命令行长度限制。
 	tmp_dir := t.TempDir()
 	driver_path := filepath.Join(tmp_dir, "worker_driver.mjs")
 	batch_path := filepath.Join(tmp_dir, "worker_batch.json")
@@ -108,7 +196,11 @@ process.stdout.write(JSON.stringify(out));
 	if err := os.WriteFile(batch_path, payload, 0o600); err != nil {
 		t.Fatalf("write worker_batch.json: %v", err)
 	}
-	cmd := exec.Command("node", driver_path, worker_abs, batch_path)
+	cache_mode := "isolated"
+	if share_cache {
+		cache_mode = "shared"
+	}
+	cmd := exec.Command("node", driver_path, worker_abs, batch_path, cache_mode)
 	raw_out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("node worker.mjs check failed: %v\nout=%s", err, string(raw_out))
@@ -234,6 +326,16 @@ func Test_r350_p1_all_15_platforms_relay_headers_worker_and_isolation(t *testing
 					if len(segs) >= 3 && segs[1] == "r" {
 						route_seg = segs[2]
 					}
+					endpoint := ""
+					switch {
+					case strings.Contains(req.URL.Path, "/riot/account/v1/accounts/by-riot-id/"):
+						endpoint = "account"
+					case strings.Contains(req.URL.Path, "/lol/league/v4/entries/by-puuid/"):
+						endpoint = "league"
+					case strings.Contains(req.URL.Path, "/lol/match/v5/matches/"+match_id):
+						endpoint = "match"
+					}
+					expected_host, expected_path := r350_independent_expected_route(t, plat, endpoint, mode)
 					captured_mu.Lock()
 					plat_relay_headers = append(plat_relay_headers, hdr_plat)
 					plat_relay_routes = append(plat_relay_routes, route_seg)
@@ -244,10 +346,15 @@ func Test_r350_p1_all_15_platforms_relay_headers_worker_and_isolation(t *testing
 						"User-Agent":      req.Header.Get("User-Agent"),
 					}
 					captured_reqs = append(captured_reqs, r350_worker_check_req{
-						Id:       next_id,
-						Url:      req.URL.String(),
-						Headers:  hdr_copy,
-						Match_id: match_id,
+						Id:            next_id,
+						Scenario:      mode,
+						Platform:      plat,
+						Endpoint:      endpoint,
+						Url:           req.URL.String(),
+						Headers:       hdr_copy,
+						Match_id:      match_id,
+						Expected_host: expected_host,
+						Expected_path: expected_path,
 					})
 					captured_mu.Unlock()
 
@@ -338,18 +445,158 @@ func Test_r350_p1_all_15_platforms_relay_headers_worker_and_isolation(t *testing
 		})
 	}
 
-	// 将捕获到的全部 15 × 3 × 3 = 135 条真实中转请求交给 relay/riot-worker/worker.mjs 逐一路由校验
+	// 将捕获到的全部 15 × 3 × 3 = 135 条真实中转请求按冷场景隔离缓存交给原版 relay/riot-worker/worker.mjs，
+	// 逐条断言必须真实触发上游 fetch（0 缓存命中），且目标主机、路径与独立预期路由表完全一致（含 SEA 账号分流 asia）。
 	if len(captured_reqs) != 15*3*3 {
 		t.Fatalf("expected 135 captured relay requests, got %d", len(captured_reqs))
 	}
+	if len(r350_independent_platform_specs) != 15 {
+		t.Fatalf("independent platform spec count=%d, want 15", len(r350_independent_platform_specs))
+	}
 	worker_results := run_real_riot_worker_batch(t, captured_reqs)
+	cold_fetch_count := 0
+	sea_account_asia_count := 0
 	for _, item := range captured_reqs {
 		res, ok := worker_results[item.Id]
 		if !ok || res.Status != http.StatusOK {
-			t.Fatalf("worker.mjs rejected request id=%d url=%s X-Riot-Platform=%q: status=%d body=%s",
-				item.Id, item.Url, item.Headers["X-Riot-Platform"], res.Status, res.Body)
+			t.Fatalf("worker.mjs rejected request id=%d scenario=%s plat=%s endpoint=%s url=%s X-Riot-Platform=%q: status=%d body=%s",
+				item.Id, item.Scenario, item.Platform, item.Endpoint, item.Url, item.Headers["X-Riot-Platform"], res.Status, res.Body)
+		}
+		if res.Cache_hit || res.Fetch_count != 1 || res.Upstream_url == "" {
+			t.Fatalf("cold scenario id=%d scenario=%s plat=%s endpoint=%s expected real upstream fetch (no cache hit), got cache_hit=%v fetch_count=%d upstream_url=%q",
+				item.Id, item.Scenario, item.Platform, item.Endpoint, res.Cache_hit, res.Fetch_count, res.Upstream_url)
+		}
+		if item.Headers["X-Riot-Platform"] != item.Platform {
+			t.Fatalf("id=%d scenario=%s plat=%s header X-Riot-Platform=%q mismatch", item.Id, item.Scenario, item.Platform, item.Headers["X-Riot-Platform"])
+		}
+		parsed_upstream, err := url.Parse(res.Upstream_url)
+		if err != nil {
+			t.Fatalf("id=%d parse upstream_url=%q failed: %v", item.Id, res.Upstream_url, err)
+		}
+		if parsed_upstream.Scheme != "https" || parsed_upstream.Host != item.Expected_host || parsed_upstream.EscapedPath() != item.Expected_path || parsed_upstream.RawQuery != "" {
+			t.Fatalf("id=%d scenario=%s plat=%s endpoint=%s upstream mismatch: got=%s (host=%q path=%q query=%q), want https://%s%s",
+				item.Id, item.Scenario, item.Platform, item.Endpoint, res.Upstream_url,
+				parsed_upstream.Host, parsed_upstream.EscapedPath(), parsed_upstream.RawQuery,
+				item.Expected_host, item.Expected_path)
+		}
+		cold_fetch_count++
+		if spec := r350_independent_platform_specs[item.Platform]; spec.is_sea_region && item.Endpoint == "account" {
+			if parsed_upstream.Host != "asia.api.riotgames.com" {
+				t.Fatalf("SEA platform %s account must route to asia.api.riotgames.com, got %q", item.Platform, parsed_upstream.Host)
+			}
+			sea_account_asia_count++
 		}
 	}
+	if cold_fetch_count != 135 || sea_account_asia_count != 12 {
+		t.Fatalf("unexpected verified counts: cold_fetch_count=%d (want 135), sea_account_asia_count=%d (want 12)", cold_fetch_count, sea_account_asia_count)
+	}
+	t.Logf("R351_WORKER_COLD_VERIFY local_worker=true mock_upstream=true total=135 cold_fetches=%d cache_hits=0 sea_account_to_asia=%d/12",
+		cold_fetch_count, sea_account_asia_count)
+}
+
+// Test_r350_p1_worker_cache_hit_and_platform_isolation 单独验证原版 relay/riot-worker/worker.mjs 的缓存命中、
+// 同集群跨大区缓存隔离（如 tw2 与 sg2 共访 asia 账号）以及非法大区路由拦截（0 次上游 fetch，仅本地 Worker + 模拟上游）。
+func Test_r350_p1_worker_cache_hit_and_platform_isolation(t *testing.T) {
+	batch := []r350_worker_check_req{
+		{
+			Id:       1,
+			Url:      "https://relay.example/r/asia/riot/account/v1/accounts/by-riot-id/Player/TW2",
+			Headers:  map[string]string{"X-Riot-Platform": "tw2", "Accept": "application/json"},
+			Match_id: "TW2_1001",
+		},
+		{
+			Id:       2,
+			Url:      "https://relay.example/r/asia/riot/account/v1/accounts/by-riot-id/Player/TW2",
+			Headers:  map[string]string{"X-Riot-Platform": "tw2", "Accept": "application/json"},
+			Match_id: "TW2_1001",
+		},
+		{
+			Id:       3,
+			Url:      "https://relay.example/r/asia/riot/account/v1/accounts/by-riot-id/Player/TW2",
+			Headers:  map[string]string{"X-Riot-Platform": "sg2", "Accept": "application/json"},
+			Match_id: "SG2_1001",
+		},
+		{
+			Id:       4,
+			Url:      "https://relay.example/r/asia/riot/account/v1/accounts/by-riot-id/Player/TW2",
+			Headers:  map[string]string{"X-Riot-Platform": "sg2", "Accept": "application/json"},
+			Match_id: "SG2_1001",
+		},
+		{
+			Id:       5,
+			Url:      "https://relay.example/r/sea/lol/match/v5/matches/TW2_1001",
+			Headers:  map[string]string{"X-Riot-Platform": "tw2", "Accept": "application/json"},
+			Match_id: "TW2_1001",
+		},
+		{
+			Id:       6,
+			Url:      "https://relay.example/r/sea/lol/match/v5/matches/TW2_1001",
+			Headers:  map[string]string{"X-Riot-Platform": "tw2", "Accept": "application/json"},
+			Match_id: "TW2_1001",
+		},
+		{
+			// SEA 账号禁止走 /r/sea/riot/account/...（必须分流 asia），原版 worker.mjs 应直接 404 且不触发上游 fetch。
+			Id:       7,
+			Url:      "https://relay.example/r/sea/riot/account/v1/accounts/by-riot-id/Player/TW2",
+			Headers:  map[string]string{"X-Riot-Platform": "tw2", "Accept": "application/json"},
+			Match_id: "TW2_1001",
+		},
+		{
+			// jp1 跨区请求 europe 集群应被原版 worker.mjs 返回 400 Invalid platform route 且 0 次上游 fetch。
+			Id:       8,
+			Url:      "https://relay.example/r/europe/lol/match/v5/matches/JP1_1001",
+			Headers:  map[string]string{"X-Riot-Platform": "jp1", "Accept": "application/json"},
+			Match_id: "JP1_1001",
+		},
+	}
+
+	results := run_real_riot_worker_batch_with_cache_mode(t, batch, true)
+
+	// 1) tw2 首次冷查询：真实 fetch asia.api.riotgames.com 且写入可缓存头。
+	r1 := results[1]
+	if r1.Status != http.StatusOK || r1.Cache_hit || r1.Fetch_count != 1 || r1.Upstream_url != "https://asia.api.riotgames.com/riot/account/v1/accounts/by-riot-id/Player/TW2" {
+		t.Fatalf("req1 cold tw2 account mismatch: %+v", r1)
+	}
+	if !strings.Contains(r1.Cache_control, "max-age=3600") {
+		t.Fatalf("req1 expected account Cache-Control max-age=3600, got %q", r1.Cache_control)
+	}
+
+	// 2) tw2 同请求再次访问：命中 Worker 缓存，不发上游 fetch，响应体一致。
+	r2 := results[2]
+	if r2.Status != http.StatusOK || !r2.Cache_hit || r2.Fetch_count != 0 || r2.Upstream_url != "" || r2.Body != r1.Body {
+		t.Fatalf("req2 warm tw2 account cache hit mismatch: %+v", r2)
+	}
+
+	// 3) sg2 访问相同 URL：因 X-Riot-Platform 不同，Worker 缓存键按大区隔离，必须冷穿透再查一次上游；第 4 条才命中 sg2 缓存。
+	r3 := results[3]
+	if r3.Status != http.StatusOK || r3.Cache_hit || r3.Fetch_count != 1 || r3.Upstream_url != "https://asia.api.riotgames.com/riot/account/v1/accounts/by-riot-id/Player/TW2" {
+		t.Fatalf("req3 sg2 platform-isolated cold miss mismatch: %+v", r3)
+	}
+	r4 := results[4]
+	if r4.Status != http.StatusOK || !r4.Cache_hit || r4.Fetch_count != 0 || r4.Upstream_url != "" || r4.Body != r3.Body {
+		t.Fatalf("req4 warm sg2 account cache hit mismatch: %+v", r4)
+	}
+
+	// 4) tw2 对局详情冷查询走 sea.api.riotgames.com，第二次命中缓存。
+	r5 := results[5]
+	if r5.Status != http.StatusOK || r5.Cache_hit || r5.Fetch_count != 1 || r5.Upstream_url != "https://sea.api.riotgames.com/lol/match/v5/matches/TW2_1001" {
+		t.Fatalf("req5 cold tw2 match mismatch: %+v", r5)
+	}
+	r6 := results[6]
+	if r6.Status != http.StatusOK || !r6.Cache_hit || r6.Fetch_count != 0 || r6.Upstream_url != "" || r6.Body != r5.Body {
+		t.Fatalf("req6 warm tw2 match cache hit mismatch: %+v", r6)
+	}
+
+	// 5) 非法路由均在转发前拦截（0 次上游 fetch）。
+	r7 := results[7]
+	if r7.Status != http.StatusNotFound || r7.Fetch_count != 0 || r7.Upstream_url != "" {
+		t.Fatalf("req7 sea account route must be 404 with 0 upstream fetch, got %+v", r7)
+	}
+	r8 := results[8]
+	if r8.Status != http.StatusBadRequest || r8.Fetch_count != 0 || r8.Upstream_url != "" {
+		t.Fatalf("req8 mismatched platform route must be 400 with 0 upstream fetch, got %+v", r8)
+	}
+	t.Logf("R351_WORKER_CACHE_VERIFY local_worker=true mock_upstream=true cold_misses=3 cache_hits=3 rejected=2")
 }
 
 // Test_r350_p1_shared_quota_merges_by_host_across_platforms_and_isolates_other_hosts 验证：
