@@ -418,6 +418,22 @@ func (p *riotProvider) maybe_trigger_background_direct_probe(host string) {
 	})
 }
 
+func (p *riotProvider) has_seeded_root_limiter_bucket(host string) bool {
+	if p == nil {
+		return false
+	}
+	root := p.root_riot_provider()
+	root.platformMu.Lock()
+	has_relay_prov := root.relayProvider != nil
+	root.platformMu.Unlock()
+	if has_relay_prov {
+		return false
+	}
+	root.limitMu.Lock()
+	defer root.limitMu.Unlock()
+	return root.rateHosts[host] != nil || len(root.longWindow) > 0 || len(root.shortWindow) > 0
+}
+
 // specialist_route_quota 计算当前实际会使用的线路及直连/中转双端剩余额度。
 func (p *riotProvider) specialist_route_quota(host string, now time.Time, background bool) specialist_quota_view {
 	if p == nil {
@@ -434,9 +450,7 @@ func (p *riotProvider) specialist_route_quota(host string, now time.Time, backgr
 	root.platformMu.Lock()
 	has_existing_relay_prov := root.relayProvider != nil
 	root.platformMu.Unlock()
-	root.limitMu.Lock()
-	has_seeded_root_bucket := root.rateHosts[host] != nil || len(root.longWindow) > 0
-	root.limitMu.Unlock()
+	has_seeded_root_bucket := root.has_seeded_root_limiter_bucket(host)
 
 	direct_configured := riotUserKeys.has_configured_direct_credential(now)
 	// 兼容未挂载 champions 客户端或未配置凭据但直接在根 provider 预置了 rateHosts 的纯内存单测。
@@ -950,6 +964,9 @@ func (p *riotProvider) getLimited(ctx context.Context, host, path string, query 
 	}
 	_, source := riotUserKeys.effective()
 	if source == "relay" {
+		if p.has_seeded_root_limiter_bucket(host) {
+			return p.getScopedPUUID(ctx, host, path, query, out, max)
+		}
 		if p.should_switch_exhausted_relay_to_direct(ctx, host) {
 			return p.direct_fallback_from_relay(ctx, host, path, query, out, max)
 		}
