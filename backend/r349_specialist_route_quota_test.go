@@ -933,11 +933,6 @@ func run_r349_ten_champions_simulation(t *testing.T, scenario string) r349_sim_m
 		return rankScoreEntry{known: true, tier: entries[0].Tier, division: entries[0].Rank}
 	}
 
-	if provider.relayProvider != nil {
-		provider.relayProvider.limitNow = now_fn
-		provider.relayProvider.limitSleep = controlled_sleep
-	}
-
 	// 若为「直连断开 30 秒」，先模拟真机 1229-2230 开局 12ms 内 3 个并发 league 请求同时失败，随后连续出现另外 2 次独立失败触发停用。
 	if scenario == "direct_down_30s" {
 		var burst_wg sync.WaitGroup
@@ -960,10 +955,6 @@ func run_r349_ten_champions_simulation(t *testing.T, scenario string) r349_sim_m
 	// 模拟 120 秒内依次查看 10 个英雄 × 3 位选手 = 30 位（平均每位停留 4 秒）。
 	for c_idx, ch := range champs {
 		for p_idx := 0; p_idx < 3; p_idx++ {
-			if provider.relayProvider != nil {
-				provider.relayProvider.limitNow = now_fn
-				provider.relayProvider.limitSleep = controlled_sleep
-			}
 			view_started_sim := now_fn()
 			view_started_wall := time.Now()
 			url_str := fmt.Sprintf("/api/gameplay/specialist-runes?championId=%d&position=mid&progressive=1&complete=1&player=%d&locked=0", ch.id, p_idx)

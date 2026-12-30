@@ -8,7 +8,6 @@ import (
 	"net/url"
 	"strings"
 	"sync"
-	"time"
 )
 
 // Account cache transactions must return a route decision to their owner,
@@ -63,7 +62,7 @@ func riotPinnedIdentityContext(ctx context.Context) context.Context {
 			route = "relay"
 		} else {
 			riotUserKeys.mu.Lock()
-			cooling, reason, _ := embeddedRouteCooldownLocked(riotUserKeys, time.Now())
+			cooling, reason, _ := embeddedRouteCooldownLocked(riotUserKeys, riotUserKeys.authNowLocked())
 			riotUserKeys.mu.Unlock()
 			if cooling {
 				// 网络故障冷却照旧走中转；429 冷却仅在中转健康且够快时走中转，
@@ -146,7 +145,7 @@ func (p *riotProvider) getScopedPUUID(ctx context.Context, host, path string, qu
 		if cur_route == "relay" && !p.is_relay_instance {
 			target_prov = p.ensure_relay_provider()
 		} else if cur_route == "direct" && p.is_relay_instance {
-			target_prov = p.root_riot_provider()
+			target_prov = p.direct_provider_for_platform()
 		}
 		return target_prov.getLimitedRoute(ctx, host, prefix+url.PathEscape(value)+suffix, query, out, max)
 	}

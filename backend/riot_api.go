@@ -282,18 +282,14 @@ func (p *riotProvider) reserve_specialist_scan_quota_with_owner(host string, now
 	shared := root.is_relay_sharing_quota()
 	peer_reserved := 0
 	if shared {
-		if owner.is_relay_instance {
-			peer_reserved = int(root.specialist_reserved_atomic.Load())
-		} else if root.relayProvider != nil {
-			peer_reserved = int(root.relayProvider.specialist_reserved_atomic.Load())
-		}
+		peer_reserved = root.total_family_specialist_reserved_excluding(owner)
 	}
 	can_overflow_other := p.has_healthy_alternate_quota_route(view.route, host, now, background)
 
 	owner.limitMu.Lock()
 	defer owner.limitMu.Unlock()
 	snap := owner.riotAppQuotaSnapshotLocked(host, now)
-	if owner.is_relay_instance && (riotRelays.unavailable() || riotRelays.requestErrorFor(host, "", root.region()) != nil) {
+	if owner.is_relay_instance && (riotRelays.unavailable() || riotRelays.requestErrorFor(host, "", owner.region()) != nil) {
 		snap.remaining = 0
 	}
 	total_reserved := owner.specialistReserved + peer_reserved
@@ -342,11 +338,7 @@ func (p *riotProvider) reserve_specialist_timeline_quota_with_owner(host string,
 	root := p.root_riot_provider()
 	peer_reserved := 0
 	if root.is_relay_sharing_quota() {
-		if owner.is_relay_instance {
-			peer_reserved = int(root.specialist_reserved_atomic.Load())
-		} else if root.relayProvider != nil {
-			peer_reserved = int(root.relayProvider.specialist_reserved_atomic.Load())
-		}
+		peer_reserved = root.total_family_specialist_reserved_excluding(owner)
 	}
 	owner.limitMu.Lock()
 	defer owner.limitMu.Unlock()
@@ -392,8 +384,15 @@ type riotMatchFlight struct {
 	generation uint64
 }
 
+type riot_shared_host_rate struct {
+	windows      map[time.Duration]riotRateWindow
+	cooldown     time.Time
+	from_headers bool
+}
+
 type riotProvider struct {
 	root_provider     *riotProvider
+	direct_peer       *riotProvider
 	is_relay_instance bool
 	puuidState        *riotPUUIDState
 	foreground        *riotForegroundState
@@ -417,6 +416,7 @@ type riotProvider struct {
 	disproved_shared_relay_key atomic.Bool
 	route_rate_obs             map[string]riot_route_rate_observation
 	last_route_by_host         map[string]string
+	shared_host_rates          map[string]riot_shared_host_rate
 	limitMu                    sync.Mutex
 	limitQueue                 []*riotLimitWaiter
 	shortWindow                []time.Time
@@ -557,6 +557,21 @@ func newRiotProviderWithCaches(champions *championProvider, matchDisk, identityD
 	}
 }
 
+func (p *riotProvider) riot_rate_sleep() func(context.Context, time.Duration) error {
+	if p != nil {
+		if p.limitSleep != nil {
+			return p.limitSleep
+		}
+		if p.direct_peer != nil && p.direct_peer.limitSleep != nil {
+			return p.direct_peer.limitSleep
+		}
+		if root := p.root_riot_provider(); root != nil && root.limitSleep != nil {
+			return root.limitSleep
+		}
+	}
+	return waitRiotDelay
+}
+
 func riotKeyConfigured() bool { return riotKeySource() != "none" }
 
 // wait uses Riot response quotas when available, retaining conservative defaults
@@ -619,10 +634,7 @@ func (p *riotProvider) wait(ctx context.Context) (resultErr error) {
 			p.limitMu.Unlock()
 			return err
 		}
-		now := time.Now()
-		if p.limitNow != nil {
-			now = p.limitNow()
-		}
+		now := p.riotRateNow()
 		sleep, scoped := p.scopedRiotDelay(ctx, now, true, false)
 		if scoped && sleep == 0 {
 			p.limitMu.Unlock()
@@ -686,10 +698,7 @@ func (p *riotProvider) wait(ctx context.Context) (resultErr error) {
 			return fmt.Errorf("%w: %w", errThrottled, &riotStatusError{status: http.StatusTooManyRequests, retryAfter: seconds, message: fmt.Sprintf("%s查询额度正在恢复，请约 %d 秒后重试；已加载的战绩仍可查看", riotRegionLabel(p.region()), seconds)})
 		}
 		queuedAt := time.Now()
-		sleepFn := p.limitSleep
-		if sleepFn == nil {
-			sleepFn = waitRiotDelay
-		}
+		sleepFn := p.riot_rate_sleep()
 		rateDone := startRiotTimingProbe(ctx, "rate_wait")
 		err := sleepFn(ctx, sleep)
 		rateDone()

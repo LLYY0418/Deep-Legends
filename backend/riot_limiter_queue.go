@@ -87,10 +87,7 @@ func (p *riotProvider) enterRiotLimitQueue(ctx context.Context) (func(), error) 
 			return nil, err
 		}
 		p.limitMu.Lock()
-		now := time.Now()
-		if p.limitNow != nil {
-			now = p.limitNow()
-		}
+		now := p.riotRateNow()
 		delay := time.Second
 		if scopedDelay, scoped := p.scopedRiotDelay(ctx, now, false, false); scoped {
 			delay = max(delay, scopedDelay)

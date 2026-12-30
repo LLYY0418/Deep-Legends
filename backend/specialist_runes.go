@@ -6268,11 +6268,7 @@ func (p *riotProvider) reserveSameMatchupBgQuota(host string, now time.Time) (bo
 	root := p.root_riot_provider()
 	peer_reserved := 0
 	if root.is_relay_sharing_quota() {
-		if owner.is_relay_instance {
-			peer_reserved = int(root.specialist_reserved_atomic.Load())
-		} else if root.relayProvider != nil {
-			peer_reserved = int(root.relayProvider.specialist_reserved_atomic.Load())
-		}
+		peer_reserved = root.total_family_specialist_reserved_excluding(owner)
 	}
 	owner.limitMu.Lock()
 	defer owner.limitMu.Unlock()

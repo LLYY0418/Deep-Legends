@@ -58,6 +58,12 @@ func (p *riotProvider) riotRateNow() time.Time {
 	if p.limitNow != nil {
 		return p.limitNow()
 	}
+	if p.direct_peer != nil && p.direct_peer.limitNow != nil {
+		return p.direct_peer.limitNow()
+	}
+	if root := p.root_riot_provider(); root != nil && root != p && root.limitNow != nil {
+		return root.limitNow()
+	}
 	return time.Now()
 }
 
@@ -205,7 +211,7 @@ func (p *riotProvider) observe_cross_route_rate_headers(host string, limits, cou
 	}
 	if p.is_relay_instance {
 		if status == http.StatusTooManyRequests || (limit_val > 0 && limit_val-count_val < specialistOpponentRankMinRemaining) {
-			root.maybe_trigger_background_direct_probe(host)
+			p.direct_provider_for_platform().maybe_trigger_background_direct_probe(host)
 		}
 	}
 }

@@ -69,21 +69,30 @@ func (p *riotProvider) forPlatform(region string) *riotProvider {
 	if region == "" || region == p.region() {
 		return p
 	}
-	p.platformMu.Lock()
-	defer p.platformMu.Unlock()
-	if p.platforms == nil {
-		p.platforms = make(map[string]*riotProvider)
+	if p.is_relay_instance {
+		return p.root_riot_provider().forPlatform(region).ensure_relay_provider()
 	}
-	if scoped := p.platforms[region]; scoped != nil {
+	root := p.root_riot_provider()
+	if region == root.region() {
+		return root
+	}
+	root.platformMu.Lock()
+	if root.platforms == nil {
+		root.platforms = make(map[string]*riotProvider)
+	}
+	if scoped := root.platforms[region]; scoped != nil {
+		root.platformMu.Unlock()
 		return scoped
 	}
-	scoped := newRiotProviderWithCaches(p.champions, p.matchDisk, p.identityDisk)
-	scoped.root_provider = p.root_riot_provider()
-	scoped.foreground = p.foreground
-	scoped.puuidState = p.puuidState
-	scoped.platform, scoped.matchDisk, scoped.identityDisk = region, p.matchDisk, p.identityDisk
-	scoped.limitNow, scoped.limitSleep = p.limitNow, p.limitSleep
-	p.platforms[region] = scoped
+	scoped := newRiotProviderWithCaches(root.champions, root.matchDisk, root.identityDisk)
+	scoped.root_provider = root
+	scoped.foreground = root.foreground
+	scoped.puuidState = root.puuidState
+	scoped.platform, scoped.matchDisk, scoped.identityDisk = region, root.matchDisk, root.identityDisk
+	scoped.limitNow, scoped.limitSleep = root.limitNow, root.limitSleep
+	root.platforms[region] = scoped
+	root.platformMu.Unlock()
+	scoped.seed_shared_host_rates_from_root()
 	return scoped
 }
 func clientRiotPlatform(client *LCUClient) string {

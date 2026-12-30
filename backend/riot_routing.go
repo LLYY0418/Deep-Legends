@@ -50,6 +50,22 @@ func (p *riotProvider) root_riot_provider() *riotProvider {
 	return cur
 }
 
+// direct_provider_for_platform 返回当前大区对应的直连 provider（绝不把外服中转退回到 kr 根实例）。
+func (p *riotProvider) direct_provider_for_platform() *riotProvider {
+	if p == nil || !p.is_relay_instance {
+		return p
+	}
+	if p.direct_peer != nil {
+		return p.direct_peer
+	}
+	root := p.root_riot_provider()
+	if root == nil {
+		return p
+	}
+	return root.forPlatform(p.region())
+}
+
+// ensure_relay_provider 为当前大区返回专属中转 provider，保留发起请求的 platform（X-Riot-Platform、限流标识、身份缓存与对局前缀）。
 func (p *riotProvider) ensure_relay_provider() *riotProvider {
 	if p == nil {
 		return nil
@@ -58,32 +74,70 @@ func (p *riotProvider) ensure_relay_provider() *riotProvider {
 		return p
 	}
 	root := p.root_riot_provider()
-	root.platformMu.Lock()
-	if root.relayProvider == nil {
-		relay := newRiotProviderWithCaches(root.champions, root.matchDisk, root.identityDisk)
-		relay.is_relay_instance = true
-		relay.root_provider = root
-		relay.platform = root.platform
-		relay.foreground = root.foreground
-		relay.puuidState = root.puuidState
+	p.platformMu.Lock()
+	if p.relayProvider != nil {
+		relay := p.relayProvider
+		p.platformMu.Unlock()
+		return relay
+	}
+	relay := newRiotProviderWithCaches(p.champions, p.matchDisk, p.identityDisk)
+	relay.is_relay_instance = true
+	relay.root_provider = root
+	relay.direct_peer = p
+	relay.platform = p.region()
+	relay.foreground = p.foreground
+	relay.puuidState = p.puuidState
+	relay.limitNow = p.limitNow
+	if relay.limitNow == nil && root != nil {
 		relay.limitNow = root.limitNow
+	}
+	relay.limitSleep = p.limitSleep
+	if relay.limitSleep == nil && root != nil {
 		relay.limitSleep = root.limitSleep
-		root.relayProvider = relay
-	} else {
-		if root.relayProvider.root_provider == nil {
-			root.relayProvider.root_provider = root
-			root.relayProvider.is_relay_instance = true
-		}
-		if root.relayProvider.limitNow == nil && root.limitNow != nil {
-			root.relayProvider.limitNow = root.limitNow
-		}
-		if root.relayProvider.limitSleep == nil && root.limitSleep != nil {
-			root.relayProvider.limitSleep = root.limitSleep
+	}
+	p.relayProvider = relay
+	p.platformMu.Unlock()
+	relay.seed_shared_host_rates_from_root()
+	return relay
+}
+
+// collect_family_providers 收集同一根实例下的全部大区直连与中转子实例。
+func (p *riotProvider) collect_family_providers() []*riotProvider {
+	root := p.root_riot_provider()
+	if root == nil {
+		return nil
+	}
+	root.platformMu.Lock()
+	directs := make([]*riotProvider, 0, 1+len(root.platforms))
+	directs = append(directs, root)
+	for _, sp := range root.platforms {
+		if sp != nil {
+			directs = append(directs, sp)
 		}
 	}
-	relay := root.relayProvider
 	root.platformMu.Unlock()
-	return relay
+
+	all := make([]*riotProvider, 0, len(directs)*2)
+	for _, dp := range directs {
+		all = append(all, dp)
+		dp.platformMu.Lock()
+		rp := dp.relayProvider
+		dp.platformMu.Unlock()
+		if rp != nil {
+			all = append(all, rp)
+		}
+	}
+	return all
+}
+
+func (p *riotProvider) total_family_specialist_reserved_excluding(exclude *riotProvider) int {
+	total := 0
+	for _, member := range p.collect_family_providers() {
+		if member != nil && member != exclude {
+			total += int(member.specialist_reserved_atomic.Load())
+		}
+	}
+	return total
 }
 
 func is_production_default_relay() bool {
@@ -127,85 +181,153 @@ func (p *riotProvider) sync_shared_quota_peer_if_needed(ctx context.Context, now
 	p.mirror_host_quota_to_peer(scope.host, now)
 }
 
+func apply_shared_host_rate_locked(dst *riotProvider, host string, snap riot_shared_host_rate, now time.Time) {
+	if dst.rateHosts == nil {
+		dst.rateHosts = make(map[string]*riotHostRate)
+	}
+	dst_hr := dst.rateHosts[host]
+	if dst_hr == nil {
+		dst_hr = &riotHostRate{methods: make(map[string]*riotRateBucket)}
+		dst.rateHosts[host] = dst_hr
+	}
+	if snap.from_headers {
+		dst_hr.appFromHeaders = true
+	}
+	if snap.cooldown.After(dst_hr.app.cooldown) {
+		dst_hr.app.cooldown = snap.cooldown
+	}
+	if len(snap.windows) > 0 {
+		if dst_hr.app.windows == nil {
+			dst_hr.app.windows = make(map[time.Duration]*riotRateWindow, len(snap.windows))
+		}
+		for period, src_w := range snap.windows {
+			dst_w := dst_hr.app.windows[period]
+			if dst_w == nil || !now.Before(dst_w.reset) {
+				cp := src_w
+				dst_hr.app.windows[period] = &cp
+			} else {
+				dst_w.limit = src_w.limit
+				if src_w.used > dst_w.used {
+					dst_w.used = src_w.used
+				}
+				if src_w.reset.After(dst_w.reset) {
+					dst_w.reset = src_w.reset
+				}
+			}
+		}
+	}
+}
+
+// seed_shared_host_rates_from_root 在共用 Key 模式下为新创建的大区/中转实例初始化已有主机账本（不同主机互不影响）。
+func (p *riotProvider) seed_shared_host_rates_from_root() {
+	if p == nil || !p.is_relay_sharing_quota() {
+		return
+	}
+	root := p.root_riot_provider()
+	if root == nil {
+		return
+	}
+	root.shared_quota_mu.Lock()
+	if len(root.shared_host_rates) == 0 {
+		root.shared_quota_mu.Unlock()
+		return
+	}
+	copied := make(map[string]riot_shared_host_rate, len(root.shared_host_rates))
+	for h, snap := range root.shared_host_rates {
+		win_copy := make(map[time.Duration]riotRateWindow, len(snap.windows))
+		for per, w := range snap.windows {
+			win_copy[per] = w
+		}
+		copied[h] = riot_shared_host_rate{
+			windows:      win_copy,
+			cooldown:     snap.cooldown,
+			from_headers: snap.from_headers,
+		}
+	}
+	root.shared_quota_mu.Unlock()
+
+	now := p.riotRateNow()
+	p.limitMu.Lock()
+	for h, snap := range copied {
+		apply_shared_host_rate_locked(p, h, snap, now)
+	}
+	p.limitMu.Unlock()
+}
+
+// mirror_host_quota_to_peer 在直连与中转共用同一把 Key 时，按「主机（host）」将刚更新的应用额度同步到所有访问同一主机的大区与中转实例；不同主机互不影响。
 func (p *riotProvider) mirror_host_quota_to_peer(host string, now time.Time) {
 	if p == nil || host == "" || !p.is_relay_sharing_quota() {
 		return
 	}
 	root := p.root_riot_provider()
-	var peer *riotProvider
-	if p.is_relay_instance {
-		peer = root
-	} else {
-		root.platformMu.Lock()
-		peer = root.relayProvider
-		root.platformMu.Unlock()
-	}
-	if peer == nil || peer == p {
+	if root == nil {
 		return
 	}
 	p.limitMu.Lock()
 	src_hr := p.rateHosts[host]
-	var copied_windows map[time.Duration]riotRateWindow
-	var copied_cooldown time.Time
-	var from_headers bool
-	var copied_long []time.Time
-	if src_hr != nil {
-		from_headers = src_hr.appFromHeaders
-		copied_cooldown = src_hr.app.cooldown
-		if len(src_hr.app.windows) > 0 {
-			copied_windows = make(map[time.Duration]riotRateWindow, len(src_hr.app.windows))
-			for period, win := range src_hr.app.windows {
-				if win != nil {
-					copied_windows[period] = *win
-				}
-			}
+	if src_hr == nil {
+		p.limitMu.Unlock()
+		return
+	}
+	copied_windows := make(map[time.Duration]riotRateWindow, len(src_hr.app.windows))
+	for period, win := range src_hr.app.windows {
+		if win != nil {
+			copied_windows[period] = *win
 		}
 	}
-	if len(p.longWindow) > 0 {
-		copied_long = append([]time.Time(nil), p.longWindow...)
+	snap := riot_shared_host_rate{
+		windows:      copied_windows,
+		cooldown:     src_hr.app.cooldown,
+		from_headers: src_hr.appFromHeaders,
 	}
 	p.limitMu.Unlock()
 
-	peer.limitMu.Lock()
-	defer peer.limitMu.Unlock()
-	if src_hr != nil {
-		if peer.rateHosts == nil {
-			peer.rateHosts = make(map[string]*riotHostRate)
-		}
-		dst_hr := peer.rateHosts[host]
-		if dst_hr == nil {
-			dst_hr = &riotHostRate{methods: make(map[string]*riotRateBucket)}
-			peer.rateHosts[host] = dst_hr
-		}
-		if from_headers {
-			dst_hr.appFromHeaders = true
-		}
-		if copied_cooldown.After(dst_hr.app.cooldown) {
-			dst_hr.app.cooldown = copied_cooldown
-		}
-		if len(copied_windows) > 0 {
-			if dst_hr.app.windows == nil {
-				dst_hr.app.windows = make(map[time.Duration]*riotRateWindow, len(copied_windows))
-			}
-			for period, src_w := range copied_windows {
-				dst_w := dst_hr.app.windows[period]
-				if dst_w == nil || !now.Before(dst_w.reset) {
-					cp := src_w
-					dst_hr.app.windows[period] = &cp
-				} else {
-					dst_w.limit = src_w.limit
-					if src_w.used > dst_w.used {
-						dst_w.used = src_w.used
-					}
-					if src_w.reset.After(dst_w.reset) {
-						dst_w.reset = src_w.reset
-					}
-				}
+	root.shared_quota_mu.Lock()
+	if root.shared_host_rates == nil {
+		root.shared_host_rates = make(map[string]riot_shared_host_rate)
+	}
+	prev_shared, has_prev := root.shared_host_rates[host]
+	merged_wins := make(map[time.Duration]riotRateWindow, max(len(copied_windows), len(prev_shared.windows)))
+	if has_prev {
+		for per, pw := range prev_shared.windows {
+			if now.Before(pw.reset) {
+				merged_wins[per] = pw
 			}
 		}
 	}
-	if len(copied_long) > len(peer.longWindow) {
-		peer.longWindow = append([]time.Time(nil), copied_long...)
+	for per, sw := range copied_windows {
+		if mw, ok := merged_wins[per]; ok && now.Before(mw.reset) {
+			mw.limit = sw.limit
+			if sw.used > mw.used {
+				mw.used = sw.used
+			}
+			if sw.reset.After(mw.reset) {
+				mw.reset = sw.reset
+			}
+			merged_wins[per] = mw
+		} else {
+			merged_wins[per] = sw
+		}
+	}
+	merged_cd := snap.cooldown
+	if has_prev && prev_shared.cooldown.After(merged_cd) {
+		merged_cd = prev_shared.cooldown
+	}
+	merged_snap := riot_shared_host_rate{
+		windows:      merged_wins,
+		cooldown:     merged_cd,
+		from_headers: snap.from_headers || prev_shared.from_headers,
+	}
+	root.shared_host_rates[host] = merged_snap
+	root.shared_quota_mu.Unlock()
+
+	for _, member := range root.collect_family_providers() {
+		if member == nil || member == p {
+			continue
+		}
+		member.limitMu.Lock()
+		apply_shared_host_rate_locked(member, host, merged_snap, now)
+		member.limitMu.Unlock()
 	}
 }
 
@@ -221,23 +343,23 @@ func (p *riotProvider) can_overflow_relay_to_direct(ctx context.Context, host st
 	if fallback, _ := ctx.Value(riotFallbackAttemptKey{}).(bool); fallback {
 		return false
 	}
-	root := p.root_riot_provider()
-	if root.is_relay_sharing_quota() {
+	direct_prov := p.direct_provider_for_platform()
+	if direct_prov.is_relay_sharing_quota() {
 		return false
 	}
 	if now.IsZero() {
-		now = root.riotRateNow()
+		now = direct_prov.riotRateNow()
 	}
 	if _, _, ok := riotUserKeys.direct_credential_if_healthy(now); !ok {
 		return false
 	}
-	root.limitMu.Lock()
-	defer root.limitMu.Unlock()
-	snap := root.riotAppQuotaSnapshotLocked(host, now)
-	if snap.remaining-root.specialistReserved <= 0 {
+	direct_prov.limitMu.Lock()
+	defer direct_prov.limitMu.Unlock()
+	snap := direct_prov.riotAppQuotaSnapshotLocked(host, now)
+	if snap.remaining-direct_prov.specialistReserved <= 0 {
 		return false
 	}
-	if delay, scoped := root.scopedRiotDelay(ctx, now, false, isRiotBackground(ctx)); scoped && delay > 0 {
+	if delay, scoped := direct_prov.scopedRiotDelay(ctx, now, false, isRiotBackground(ctx)); scoped && delay > 0 {
 		return false
 	}
 	return true
@@ -280,28 +402,28 @@ func (p *riotProvider) should_switch_exhausted_relay_to_direct(ctx context.Conte
 	if p == nil {
 		return false
 	}
-	root := p.root_riot_provider()
-	now := root.riotRateNow()
-	relay := root.ensure_relay_provider()
+	direct_prov := p.direct_provider_for_platform()
+	now := direct_prov.riotRateNow()
+	relay := direct_prov.ensure_relay_provider()
 	relay_snap := relay.riotAppQuotaSnapshot(host, now)
-	relay_full := relay_snap.remaining <= 0 || riotRelays.requestErrorFor(host, "", root.region()) != nil
+	relay_full := relay_snap.remaining <= 0 || riotRelays.requestErrorFor(host, "", direct_prov.region()) != nil
 	if relay_snap.remaining < specialistOpponentRankMinRemaining || relay_full {
-		root.maybe_trigger_background_direct_probe(host)
+		direct_prov.maybe_trigger_background_direct_probe(host)
 	}
 	if !relay_full {
 		return false
 	}
-	return root.can_overflow_relay_to_direct(ctx, host, now)
+	return direct_prov.can_overflow_relay_to_direct(ctx, host, now)
 }
 
 func (p *riotProvider) direct_fallback_from_relay(ctx context.Context, host, path string, query url.Values, out any, max_bytes int64) error {
-	root := p.root_riot_provider()
-	now := root.riotRateNow()
+	direct_prov := p.direct_provider_for_platform()
+	now := direct_prov.riotRateNow()
 	direct_key, direct_source, ok := riotUserKeys.direct_credential_if_healthy(now)
 	if !ok {
 		return errThrottled
 	}
-	root.routeRecord(map[string]any{
+	direct_prov.routeRecord(map[string]any{
 		"event":           "riot_route_switch",
 		"from":            "relay",
 		"to":              "direct",
@@ -313,7 +435,7 @@ func (p *riotProvider) direct_fallback_from_relay(ctx context.Context, host, pat
 	direct_ctx = context.WithValue(direct_ctx, riotFallbackAttemptKey{}, true)
 	direct_ctx = context.WithValue(direct_ctx, riotRouteKey{}, "direct")
 	direct_ctx = context.WithValue(direct_ctx, riotPinnedCredentialKey{}, riotPinnedCredential{key: direct_key, source: direct_source})
-	return root.getScopedPUUID(direct_ctx, host, path, query, out, max_bytes)
+	return direct_prov.getScopedPUUID(direct_ctx, host, path, query, out, max_bytes)
 }
 
 // maybe_trigger_background_direct_probe 在直连因网络故障停用期间，当中转剩余额度 < 40 或中转本地额度已满时，
@@ -322,8 +444,8 @@ func (p *riotProvider) maybe_trigger_background_direct_probe(host string) {
 	if p == nil {
 		return
 	}
-	root := p.root_riot_provider()
-	if root.champions == nil {
+	direct_prov := p.direct_provider_for_platform()
+	if direct_prov.champions == nil {
 		return
 	}
 	s := riotUserKeys
@@ -344,12 +466,12 @@ func (p *riotProvider) maybe_trigger_background_direct_probe(host string) {
 	s.mu.Unlock()
 
 	if host == "" {
-		host = root.clusterHost()
+		host = direct_prov.clusterHost()
 	}
-	relay := root.ensure_relay_provider()
+	relay := direct_prov.ensure_relay_provider()
 	relay_snap := relay.riotAppQuotaSnapshot(host, now)
 	relay_rem := max(0, relay_snap.remaining-int(relay.specialist_reserved_atomic.Load()))
-	relay_err := riotRelays.requestErrorFor(host, "", root.region())
+	relay_err := riotRelays.requestErrorFor(host, "", direct_prov.region())
 	if relay_rem >= specialistOpponentRankMinRemaining && relay_err == nil {
 		return
 	}
@@ -368,24 +490,25 @@ func (p *riotProvider) maybe_trigger_background_direct_probe(host string) {
 	s.probe_done = probe_done
 	s.mu.Unlock()
 
+	probe_host := direct_prov.platformHost()
 	goSafe("riot-direct-bg-probe", func() {
 		defer close(probe_done)
 		probe_ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
-		probe_url := "https://" + root.platformHost() + "/lol/status/v4/platform-data"
+		probe_url := "https://" + probe_host + "/lol/status/v4/platform-data"
 		req, req_err := http.NewRequestWithContext(probe_ctx, http.MethodGet, probe_url, nil)
 		var probe_ok bool
 		if req_err == nil {
 			req.Header.Set("X-Riot-Token", emb_key)
 			req.Header.Set("Accept", "application/json")
 			req.Header.Set("User-Agent", "Deep-Legends/"+version)
-			scope := riotRequestRateScope(root.platformHost(), "/lol/status/v4/platform-data")
-			root.beginRiotRateRequest(scope)
-			resp, do_err := riotHTTPClientWithoutRedirects(root.champions.httpClient()).Do(req)
+			scope := riotRequestRateScope(probe_host, "/lol/status/v4/platform-data")
+			direct_prov.beginRiotRateRequest(scope)
+			resp, do_err := riotHTTPClientWithoutRedirects(direct_prov.champions.httpClient()).Do(req)
 			if do_err != nil {
-				root.observeRiotRate(scope, nil, 0)
+				direct_prov.observeRiotRate(scope, nil, 0)
 			} else {
-				root.observeRiotRate(scope, resp.Header, resp.StatusCode)
+				direct_prov.observeRiotRate(scope, resp.Header, resp.StatusCode)
 				_, _ = readLimited(resp.Body, 64<<10)
 				resp.Body.Close()
 				if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusTooManyRequests {
@@ -403,7 +526,7 @@ func (p *riotProvider) maybe_trigger_background_direct_probe(host string) {
 			setEmbeddedRouteCooldownLocked(s, time.Time{}, "")
 			s.mu.Unlock()
 			if was_disabled {
-				root.routeRecord(map[string]any{"event": "riot_route_switch", "from": "relay", "to": "direct", "reason": "probe_recovered"})
+				direct_prov.routeRecord(map[string]any{"event": "riot_route_switch", "from": "relay", "to": "direct", "reason": "probe_recovered"})
 			}
 			return
 		}
@@ -422,16 +545,16 @@ func (p *riotProvider) has_seeded_root_limiter_bucket(host string) bool {
 	if p == nil {
 		return false
 	}
-	root := p.root_riot_provider()
-	root.platformMu.Lock()
-	has_relay_prov := root.relayProvider != nil
-	root.platformMu.Unlock()
+	direct_prov := p.direct_provider_for_platform()
+	direct_prov.platformMu.Lock()
+	has_relay_prov := direct_prov.relayProvider != nil
+	direct_prov.platformMu.Unlock()
 	if has_relay_prov {
 		return false
 	}
-	root.limitMu.Lock()
-	defer root.limitMu.Unlock()
-	return root.rateHosts[host] != nil || len(root.longWindow) > 0 || len(root.shortWindow) > 0
+	direct_prov.limitMu.Lock()
+	defer direct_prov.limitMu.Unlock()
+	return direct_prov.rateHosts[host] != nil || len(direct_prov.longWindow) > 0 || len(direct_prov.shortWindow) > 0
 }
 
 // specialist_route_quota 计算当前实际会使用的线路及直连/中转双端剩余额度。
@@ -440,37 +563,38 @@ func (p *riotProvider) specialist_route_quota(host string, now time.Time, backgr
 		snap := riotQuotaSnapshot{limit: 100, remaining: 100}
 		return specialist_quota_view{route: "direct", snap: snap, effective_rem: 100, direct_remaining: 100}
 	}
+	direct_prov := p.direct_provider_for_platform()
 	root := p.root_riot_provider()
 	if host == "" {
-		host = root.clusterHost()
+		host = direct_prov.clusterHost()
 	}
 	if now.IsZero() {
-		now = root.riotRateNow()
+		now = direct_prov.riotRateNow()
 	}
-	root.platformMu.Lock()
-	has_existing_relay_prov := root.relayProvider != nil
-	root.platformMu.Unlock()
-	has_seeded_root_bucket := root.has_seeded_root_limiter_bucket(host)
+	direct_prov.platformMu.Lock()
+	has_existing_relay_prov := direct_prov.relayProvider != nil
+	direct_prov.platformMu.Unlock()
+	has_seeded_root_bucket := direct_prov.has_seeded_root_limiter_bucket(host)
 
 	direct_configured := riotUserKeys.has_configured_direct_credential(now)
 	// 兼容未挂载 champions 客户端或未配置凭据但直接在根 provider 预置了 rateHosts 的纯内存单测。
-	if !direct_configured && !has_existing_relay_prov && (root.champions == nil || has_seeded_root_bucket) {
+	if !direct_configured && !has_existing_relay_prov && (direct_prov.champions == nil || has_seeded_root_bucket) {
 		direct_configured = true
 	}
 	_, _, direct_healthy := riotUserKeys.direct_credential_if_healthy(now)
-	direct_snap := root.riotAppQuotaSnapshot(host, now)
-	direct_res := int(root.specialist_reserved_atomic.Load())
+	direct_snap := direct_prov.riotAppQuotaSnapshot(host, now)
+	direct_res := int(direct_prov.specialist_reserved_atomic.Load())
 
-	relay_configured := len(configuredRiotRelays()) > 0 && root.champions != nil
+	relay_configured := len(configuredRiotRelays()) > 0 && direct_prov.champions != nil
 	var relay_prov *riotProvider
 	var relay_snap riotQuotaSnapshot
 	relay_res := 0
 	relay_healthy := false
 	if relay_configured {
-		relay_prov = root.ensure_relay_provider()
+		relay_prov = direct_prov.ensure_relay_provider()
 		relay_snap = relay_prov.riotAppQuotaSnapshot(host, now)
 		relay_res = int(relay_prov.specialist_reserved_atomic.Load())
-		if !riotRelays.unavailable() && riotRelays.requestErrorFor(host, "", root.region()) == nil {
+		if !riotRelays.unavailable() && riotRelays.requestErrorFor(host, "", direct_prov.region()) == nil {
 			relay_healthy = true
 		} else {
 			relay_snap.remaining = 0
@@ -480,12 +604,14 @@ func (p *riotProvider) specialist_route_quota(host string, now time.Time, backgr
 	shared := root.is_relay_sharing_quota()
 	direct_rem_diag := 0
 	relay_rem_diag := 0
+	total_family_res := direct_res + relay_res
 	if shared {
+		total_family_res = root.total_family_specialist_reserved_excluding(nil)
 		base_rem := direct_snap.remaining
 		if relay_configured && (!direct_configured || relay_snap.remaining < base_rem) {
 			base_rem = relay_snap.remaining
 		}
-		combined_rem := max(0, base_rem-(direct_res+relay_res))
+		combined_rem := max(0, base_rem-total_family_res)
 		if direct_configured {
 			direct_rem_diag = combined_rem
 		}
@@ -535,11 +661,11 @@ func (p *riotProvider) specialist_route_quota(host string, now time.Time, backgr
 
 	if active_route == "relay" && relay_prov != nil {
 		if relay_rem_diag < specialistOpponentRankMinRemaining {
-			root.maybe_trigger_background_direct_probe(host)
+			direct_prov.maybe_trigger_background_direct_probe(host)
 		}
 		used := relay_snap.used + relay_res
 		if shared {
-			used = max(direct_snap.used, relay_snap.used) + direct_res + relay_res
+			used = max(direct_snap.used, relay_snap.used) + total_family_res
 		}
 		return specialist_quota_view{
 			route:            "relay",
@@ -553,11 +679,11 @@ func (p *riotProvider) specialist_route_quota(host string, now time.Time, backgr
 	}
 	used := direct_snap.used + direct_res
 	if shared {
-		used = max(direct_snap.used, relay_snap.used) + direct_res + relay_res
+		used = max(direct_snap.used, relay_snap.used) + total_family_res
 	}
 	return specialist_quota_view{
 		route:            "direct",
-		owner:            root,
+		owner:            direct_prov,
 		snap:             direct_snap,
 		effective_used:   used,
 		effective_rem:    direct_rem_diag,
@@ -578,24 +704,24 @@ func (p *riotProvider) has_healthy_alternate_quota_route(current_route, host str
 	if p == nil || background || p.is_relay_sharing_quota() {
 		return false
 	}
-	root := p.root_riot_provider()
+	direct_prov := p.direct_provider_for_platform()
 	if current_route == "direct" {
 		_, src := riotUserKeys.effective()
 		if src != "user" && src != "embedded" {
 			return false
 		}
-		if !riotRelayRecentlyHealthy() || !riotRelayMedianFastEnough() || riotRelays.unavailable() || riotRelays.requestErrorFor(host, "", root.region()) != nil {
+		if !riotRelayRecentlyHealthy() || !riotRelayMedianFastEnough() || riotRelays.unavailable() || riotRelays.requestErrorFor(host, "", direct_prov.region()) != nil {
 			return false
 		}
-		relay := root.ensure_relay_provider()
+		relay := direct_prov.ensure_relay_provider()
 		rsnap := relay.riotAppQuotaSnapshot(host, now)
 		return rsnap.remaining-int(relay.specialist_reserved_atomic.Load()) > specialistVisibleSkillReserve
 	}
 	if _, _, ok := riotUserKeys.direct_credential_if_healthy(now); !ok {
 		return false
 	}
-	dsnap := root.riotAppQuotaSnapshot(host, now)
-	return dsnap.remaining-int(root.specialist_reserved_atomic.Load()) > specialistVisibleSkillReserve
+	dsnap := direct_prov.riotAppQuotaSnapshot(host, now)
+	return dsnap.remaining-int(direct_prov.specialist_reserved_atomic.Load()) > specialistVisibleSkillReserve
 }
 
 // max_available_specialist_quota 返回当前所有可用线路中剩余额度最多的一条线路的剩余次数与预计恢复到 >=40 的最早时刻。
@@ -603,15 +729,15 @@ func (p *riotProvider) max_available_specialist_quota(host string, now time.Time
 	if p == nil {
 		return 100, time.Time{}
 	}
-	root := p.root_riot_provider()
+	direct_prov := p.direct_provider_for_platform()
 	if host == "" {
-		host = root.clusterHost()
+		host = direct_prov.clusterHost()
 	}
 	if now.IsZero() {
-		now = root.riotRateNow()
+		now = direct_prov.riotRateNow()
 	}
-	view := root.specialist_route_quota(host, now, false)
-	if root.is_relay_sharing_quota() {
+	view := direct_prov.specialist_route_quota(host, now, false)
+	if direct_prov.is_relay_sharing_quota() {
 		return view.effective_rem, view.snap.resetAt
 	}
 	best_rem := view.effective_rem
@@ -629,12 +755,12 @@ func (p *riotProvider) max_available_specialist_quota(host string, now time.Time
 		}
 	}
 	_, src := riotUserKeys.effective()
-	relay_usable := len(configuredRiotRelays()) > 0 && !riotRelays.unavailable() && riotRelays.requestErrorFor(host, "", root.region()) == nil
+	relay_usable := len(configuredRiotRelays()) > 0 && !riotRelays.unavailable() && riotRelays.requestErrorFor(host, "", direct_prov.region()) == nil
 	if relay_usable && (src == "relay" || !direct_healthy || ((src == "user" || src == "embedded") && riotRelayRecentlyHealthy() && riotRelayMedianFastEnough())) {
 		if view.relay_remaining > best_rem {
 			best_rem = view.relay_remaining
 		}
-		relay_snap := root.ensure_relay_provider().riotAppQuotaSnapshot(host, now)
+		relay_snap := direct_prov.ensure_relay_provider().riotAppQuotaSnapshot(host, now)
 		if relay_snap.resetAt.After(now) && (earliest_recover.IsZero() || relay_snap.resetAt.Before(earliest_recover)) {
 			earliest_recover = relay_snap.resetAt
 		}
