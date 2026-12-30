@@ -322,7 +322,8 @@ test("R340 P4-2a 点击顶栏按钮按需渲染大厅：零 Canvas/RAF/AudioCont
     assert.equal(h.win.deepLegendsGameCenter.getState().prefs.flashKey, "D");
     assert.equal(h.panel.querySelector('[data-gc-key="D"]')?.getAttribute("aria-pressed"), "true");
 
-    // 验证插件注册表可扩展自动生成新卡片
+    // 验证插件注册表可扩展自动生成新卡片（内置墨菲特 + 极限走A共 2 张，新增插件后为 3 张）
+    assert.equal(h.panel.querySelectorAll(".gc-card").length, 2);
     h.win.deepLegendsGameCenter.register_mini_game({
       id: "smite-baron",
       title: "惩戒抢龙训练",
@@ -332,7 +333,7 @@ test("R340 P4-2a 点击顶栏按钮按需渲染大厅：零 Canvas/RAF/AudioCont
       getStatsSummary: () => "尚未挑战",
       mount: () => ({ destroy() {} }),
     });
-    assert.equal(h.panel.querySelectorAll(".gc-card").length, 2);
+    assert.equal(h.panel.querySelectorAll(".gc-card").length, 3);
     assert.ok(h.panel.textContent.includes("惩戒抢龙训练"));
 
     // 点击「← 返回」优先模拟点击 #game-center-button 切回进入前的常规页签
