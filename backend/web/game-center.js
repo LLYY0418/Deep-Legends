@@ -329,9 +329,10 @@ const gen=open_gen,nd=()=>!disposed&&view==="game"&&active_id==="kite-trainer",o
 let dead=false,fn=e=>{const t=et(e);if(t?.closest("[data-gc-retry]"))open_game("kite-trainer");else if(t?.closest("[data-gc-lobby]"))ctx.open_lobby();};
 host.innerHTML='<div class="gc-card"><p>正在加载…</p></div>';host.addEventListener("click",fn);
 (kite_p||=(m!==null&&W0.deepLegendsSections?.load?W0.deepLegendsSections.load("game-center-kite"):new Promise((rs,rj)=>{const s=D0.createElement("script"),dn=ok=>{s.onload=s.onerror=null;ok?rs():(s.remove(),rj());};s.src="/game-center-kite.js";s.onload=()=>dn(W0.deepLegendsKiteMount);s.onerror=()=>dn();D0.head.append(s);})).finally(()=>{kite_p=null;})).then(()=>{
-const h=panel?.hidden;m=W0.deepLegendsKiteMount;
-if(ok()&&!h&&m){host.removeEventListener("click",fn);active_game=m(host,ctx);}
-else if(!nd()||h)m?.unload?.();
+if(ok()&&panel?.hidden)leave_game();
+m=W0.deepLegendsKiteMount;
+if(ok()&&m){host.removeEventListener("click",fn);active_game=m(host,ctx);}
+else if(!nd())m?.unload?.();
 }).catch(()=>{
 if(ok())host.innerHTML=`<div class="gc-card"><p>加载未完成，请重试。</p><div class="gc-group">${btn("gc-btn gc-btn-primary","data-gc-retry","重新加载")}${btn("gc-btn","data-gc-lobby","← 返回大厅")}</div></div>`;
 });

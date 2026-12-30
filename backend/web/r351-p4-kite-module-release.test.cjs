@@ -469,7 +469,9 @@ test("R351 P4-4 真实 script 标签：首次加载途中退出及同代 panel �
 
     h.panel.hidden = false;
     h.set_kite_mode("ok");
-    h.win.deepLegendsGameCenter.open_lobby();
+    h.win.dispatchEvent(new h.win.CustomEvent("deep-legends:section", { detail: { name: "game-center" } }));
+    assert.equal(h.win.deepLegendsGameCenter.getState().view, "lobby");
+    assert.equal(h.win.deepLegendsGameCenter.getState().active_game_id, null);
     h.panel.querySelector('[data-gc-start="kite-trainer"]').click();
     await wait_until(() => h.win.deepLegendsGameCenter.getState().active_game_state?.phase === "playing");
     assert.equal(h.kite_requests.length, req_before_hidden + 2, "panel 隐藏卸载后再次进入必须重新下载");
