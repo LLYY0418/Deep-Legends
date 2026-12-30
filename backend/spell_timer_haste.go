@@ -156,6 +156,14 @@ type spellTimerItemCatalogEntry struct {
 	ID          int    `json:"id"`
 	Name        string `json:"name"`
 	Description string `json:"description"`
+	// PriceTotal 使用指针区分字段缺失/null（nil）与显式零价（*PriceTotal == 0）。
+	PriceTotal *int `json:"priceTotal"`
+}
+
+// spellTimerItemPriceEntry 为紧凑价格索引中的单条只读记录。
+type spellTimerItemPriceEntry struct {
+	ID         int
+	PriceTotal int
 }
 
 // spellTimerHasteCatalog 存放从客户端 items.json / perks.json 动态解析出的急速与穿甲数值表。
@@ -167,6 +175,9 @@ type spellTimerHasteCatalog struct {
 	ItemStatTypes       map[int][]string
 	UltRefundItems      map[int]spellTimerUltRefundSpec
 
+	// itemPrices 为按物品 ID 升序排列的紧凑价格索引，只读共享不拷贝。
+	itemPrices []spellTimerItemPriceEntry
+
 	CosmicHaste            float64
 	ShardAbilityHaste      float64
 	TranscendenceLv5Haste  float64
@@ -175,6 +186,34 @@ type spellTimerHasteCatalog struct {
 	UltimateHunterBase     float64
 	UltimateHunterPerStack float64
 	UltimateHunterMaxStack int
+}
+
+// LookupItemPrice 从紧凑价格索引中按物品 ID 二分查询买入总价；未知或缺失返回 (0, false)。
+func (c *spellTimerHasteCatalog) LookupItemPrice(itemID int) (int, bool) {
+	if c == nil || itemID <= 0 || len(c.itemPrices) == 0 {
+		return 0, false
+	}
+	lo, hi := 0, len(c.itemPrices)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if c.itemPrices[mid].ID < itemID {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
+	}
+	if lo < len(c.itemPrices) && c.itemPrices[lo].ID == itemID {
+		return c.itemPrices[lo].PriceTotal, true
+	}
+	return 0, false
+}
+
+// ItemPriceCount 返回紧凑价格索引中收录的有效物品价格数量。
+func (c *spellTimerHasteCatalog) ItemPriceCount() int {
+	if c == nil {
+		return 0
+	}
+	return len(c.itemPrices)
 }
 
 // defaultSpellTimerHasteCatalog 返回仅在客户端目录解析失败时使用的回退目录。
@@ -384,9 +423,23 @@ func extractSpellTimerItemStatTypes(rawDesc string) []string {
 // buildSpellTimerHasteCatalog 依据客户端 items.json 与 perks.json 文本构造冷却急速目录；缺失项自动保留回退值。
 func buildSpellTimerHasteCatalog(items []spellTimerItemCatalogEntry, perks []gameplayPerk) *spellTimerHasteCatalog {
 	cat := defaultSpellTimerHasteCatalog()
+	var rawPrices []spellTimerItemPriceEntry
 
 	for _, item := range items {
-		if item.ID <= 0 || strings.TrimSpace(item.Description) == "" {
+		if item.ID <= 0 {
+			continue
+		}
+		// 无论描述是否为空均收录有效价格；负价作为无效标记参与同 ID 覆盖清理，nil 缺失不覆盖。
+		if item.PriceTotal != nil {
+			if rawPrices == nil {
+				rawPrices = make([]spellTimerItemPriceEntry, 0, len(items))
+			}
+			rawPrices = append(rawPrices, spellTimerItemPriceEntry{
+				ID:         item.ID,
+				PriceTotal: *item.PriceTotal,
+			})
+		}
+		if strings.TrimSpace(item.Description) == "" {
 			continue
 		}
 		plain := stripSpellTimerHTML(item.Description)
@@ -466,6 +519,29 @@ func buildSpellTimerHasteCatalog(items []spellTimerItemCatalogEntry, perks []gam
 				}
 			}
 			cat.UltRefundItems[item.ID] = spec
+		}
+	}
+
+	// 将收录的价格条目按 ID 稳定排序并去重，构建只读紧凑价格索引（负价视为无效并剔除）。
+	if len(rawPrices) > 0 {
+		sort.SliceStable(rawPrices, func(i, j int) bool {
+			return rawPrices[i].ID < rawPrices[j].ID
+		})
+		writeIdx := 0
+		for i := 0; i < len(rawPrices); {
+			j := i + 1
+			for j < len(rawPrices) && rawPrices[j].ID == rawPrices[i].ID {
+				j++
+			}
+			latest := rawPrices[j-1]
+			if latest.PriceTotal >= 0 {
+				rawPrices[writeIdx] = latest
+				writeIdx++
+			}
+			i = j
+		}
+		if writeIdx > 0 {
+			cat.itemPrices = rawPrices[:writeIdx:writeIdx]
 		}
 	}
 
