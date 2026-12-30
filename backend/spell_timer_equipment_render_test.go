@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"image"
+	"math"
 	"sync"
 	"testing"
 )
@@ -595,6 +596,217 @@ func TestR352EquipmentRenderClippedCacheDragBackRecomputes(t *testing.T) {
 		// 再次拖回居中 -> 恢复第 0 与第 4 行
 		rMid2 := renderer.Render(normalPanel, clientW, clientH, input, rast)
 		assertMatchStateless(t, "partial-back-from-top", rMid2, refMid)
+	})
+}
+
+// TestR352EquipmentRenderAdaptiveTimerWidth 验证按实际最大计时卡宽度（空卡/1列/2列）镜像留宽、
+// 卡片内收检测、缓存键与平移快速路径宽度识别、hasHidden 恢复以及金额微变不横跳。
+func TestR352EquipmentRenderAdaptiveTimerWidth(t *testing.T) {
+	rast := spellTimerFakeRasterizer{}
+	input := makeR352SampleEquipmentInput(false)
+
+	oneColCards := []spellTimerRowCard{
+		{Row: 0, Spells: []spellTimerSpellView{{Key: "SummonerFlash", State: spellTimerCooling, Earliest: 300, Latest: 300, Remaining: 120}}},
+	}
+	twoColCards := []spellTimerRowCard{
+		{
+			Row: 0,
+			Spells: []spellTimerSpellView{
+				{Key: "SummonerFlash", State: spellTimerCooling, Earliest: 300, Latest: 300, Remaining: 120},
+				{Key: spellTimerKeyUltimate, State: spellTimerCooling, Earliest: 260, Latest: 260, Remaining: 80},
+			},
+		},
+	}
+
+	// 1. 16:10 (2560x1600)：无卡紧贴面板可见，单列镜像避让可见且不重叠原卡，双列空间不足隐藏。
+	t.Run("16_10_empty_one_two_col", func(t *testing.T) {
+		const w, h = 2560, 1600
+		s := float64(h) / spellTimerRefH
+		panel := spellTimerPanel{cx: float64(w) / 2, line: spellTimerLineY * s, s: s}
+		screen := image.Rect(0, 0, w, h)
+
+		emptyRes := renderSpellTimerEquipmentOverlayWithTimerWidth(panel, w, h, input, 0, rast)
+		if emptyRes.Left.Frame == nil || emptyRes.Right.Frame == nil {
+			t.Fatalf("16:10 empty timer should render both sides, got left=%v right=%v", emptyRes.Left.Frame != nil, emptyRes.Right.Frame != nil)
+		}
+		if !emptyRes.Left.Frame.Rect.In(screen) || !emptyRes.Right.Frame.Rect.In(screen) {
+			t.Fatalf("16:10 empty timer out of screen: left=%v right=%v", emptyRes.Left.Frame.Rect, emptyRes.Right.Frame.Rect)
+		}
+		wantLeftMaxX := int(math.Round(panel.cx - spellTimerCardLeftOffset*s))
+		wantRightMinX := int(math.Round(panel.cx + spellTimerCardRightOffset*s))
+		if emptyRes.Left.Frame.Rect.Max.X != wantLeftMaxX || emptyRes.Right.Frame.Rect.Min.X != wantRightMinX {
+			t.Fatalf("16:10 empty timer should hug panel edge: got leftMax=%d rightMin=%d, want %d/%d",
+				emptyRes.Left.Frame.Rect.Max.X, emptyRes.Right.Frame.Rect.Min.X, wantLeftMaxX, wantRightMinX)
+		}
+
+		oneRes := renderSpellTimerEquipmentOverlayWithTimerWidth(panel, w, h, input, spellTimerCardWidthU, rast)
+		if oneRes.Left.Frame == nil || oneRes.Right.Frame == nil {
+			t.Fatalf("16:10 single-col timer should render both sides, got left=%v right=%v", oneRes.Left.Frame != nil, oneRes.Right.Frame != nil)
+		}
+		if !oneRes.Left.Frame.Rect.In(screen) || !oneRes.Right.Frame.Rect.In(screen) {
+			t.Fatalf("16:10 single-col out of screen: left=%v right=%v", oneRes.Left.Frame.Rect, oneRes.Right.Frame.Rect)
+		}
+		if oneRes.Left.Frame.Rect.Max.X >= emptyRes.Left.Frame.Rect.Max.X || oneRes.Right.Frame.Rect.Min.X <= emptyRes.Right.Frame.Rect.Min.X {
+			t.Fatalf("16:10 single-col should shift outward symmetrically from empty position")
+		}
+		for _, enemyLeft := range []bool{false, true} {
+			for _, tr := range computeSpellTimerCardRects(panel, enemyLeft, w, h, oneColCards) {
+				if oneRes.Left.Frame.Rect.Overlaps(tr.Rect) || oneRes.Right.Frame.Rect.Overlaps(tr.Rect) {
+					t.Fatalf("16:10 single-col overlaps timer card %v (enemyLeft=%v)", tr.Rect, enemyLeft)
+				}
+			}
+		}
+
+		twoRes := renderSpellTimerEquipmentOverlayWithTimerWidth(panel, w, h, input, spellTimerEquipMaxTimerCardWidthU, rast)
+		if twoRes.Left.Frame != nil || twoRes.Right.Frame != nil {
+			t.Fatalf("16:10 dual-col lacks safe space and must hide both sides")
+		}
+	})
+
+	// 2. 4:3 (1600x1200)：无卡紧贴面板可见；有单列计时卡时卡片发生内收，双侧隐藏绝不遮挡。
+	t.Run("4_3_empty_visible_and_clamped_hide", func(t *testing.T) {
+		const w, h = 1600, 1200
+		s := float64(h) / spellTimerRefH
+		panel := spellTimerPanel{cx: float64(w) / 2, line: spellTimerLineY * s, s: s}
+		screen := image.Rect(0, 0, w, h)
+
+		emptyRes := renderSpellTimerEquipmentOverlayWithTimerWidth(panel, w, h, input, 0, rast)
+		if emptyRes.Left.Frame == nil || emptyRes.Right.Frame == nil {
+			t.Fatalf("4:3 empty timer should render both sides, got left=%v right=%v", emptyRes.Left.Frame != nil, emptyRes.Right.Frame != nil)
+		}
+		if !emptyRes.Left.Frame.Rect.In(screen) || !emptyRes.Right.Frame.Rect.In(screen) {
+			t.Fatalf("4:3 empty timer out of screen: left=%v right=%v", emptyRes.Left.Frame.Rect, emptyRes.Right.Frame.Rect)
+		}
+
+		oneRes := renderSpellTimerEquipmentOverlayWithTimerWidth(panel, w, h, input, spellTimerCardWidthU, rast)
+		if oneRes.Left.Frame != nil || oneRes.Right.Frame != nil {
+			t.Fatalf("4:3 single-col timer clamps inward and must hide equipment")
+		}
+	})
+
+	// 3. 拖动贴边导致单侧计时卡内收：内收侧必须隐藏不遮挡原卡，对侧正常显示。
+	t.Run("card_inward_clamp_hides_clamped_side", func(t *testing.T) {
+		const w, h = 2560, 1440
+		s := 1.0
+		// 面板右移使右侧单列计时卡（cx+780+220 > 2560）触发向左内收
+		rightEdgePanel := spellTimerPanel{cx: 1620, line: spellTimerLineY, s: s}
+		resRight := renderSpellTimerEquipmentOverlayWithTimerWidth(rightEdgePanel, w, h, input, spellTimerCardWidthU, rast)
+		if resRight.Right.Frame != nil {
+			t.Fatalf("right clamped timer card side must hide equipment, got %v", resRight.Right.Frame.Rect)
+		}
+		if resRight.Left.Frame == nil {
+			t.Fatalf("left side with ample space should remain visible")
+		}
+		for _, tr := range computeSpellTimerCardRects(rightEdgePanel, false, w, h, oneColCards) {
+			if resRight.Left.Frame.Rect.Overlaps(tr.Rect) {
+				t.Fatalf("left equipment overlaps clamped right timer card %v", tr.Rect)
+			}
+		}
+
+		// 面板左移使左侧单列计时卡（cx-784-220 < 0）触发向右内收
+		leftEdgePanel := spellTimerPanel{cx: 940, line: spellTimerLineY, s: s}
+		resLeft := renderSpellTimerEquipmentOverlayWithTimerWidth(leftEdgePanel, w, h, input, spellTimerCardWidthU, rast)
+		if resLeft.Left.Frame != nil {
+			t.Fatalf("left clamped timer card side must hide equipment, got %v", resLeft.Left.Frame.Rect)
+		}
+		if resLeft.Right.Frame == nil {
+			t.Fatalf("right side with ample space should remain visible")
+		}
+		for _, tr := range computeSpellTimerCardRects(leftEdgePanel, true, w, h, oneColCards) {
+			if resLeft.Right.Frame.Rect.Overlaps(tr.Rect) {
+				t.Fatalf("right equipment overlaps clamped left timer card %v", tr.Rect)
+			}
+		}
+	})
+
+	// 4. 缓存键与平移快速路径识别宽度变化 + hasHidden 恢复 + 金额变化不横跳 + 静态零分配。
+	t.Run("cache_key_shift_and_zero_jitter", func(t *testing.T) {
+		const w, h = 2560, 1440
+		panel := spellTimerPanel{cx: 1280, line: 406.4, s: 1.0}
+		countRast := &countingSpellTimerRasterizer{}
+		renderer := newSpellTimerEquipmentRenderer()
+
+		// 空卡首次渲染
+		r0 := renderer.RenderWithTimerWidth(panel, w, h, input, 0, countRast)
+		if r0.Left.Frame == nil || r0.Right.Frame == nil || r0.Left.Reused || r0.Right.Reused {
+			t.Fatalf("initial empty-width render unexpected: %+v", r0)
+		}
+		opsFirst := countRast.rasterOps.Load()
+
+		// 相同宽度静态命中 -> 复用且不移动
+		r0Static := renderer.RenderWithTimerWidth(panel, w, h, input, 0, countRast)
+		if !r0Static.Left.Reused || r0Static.Left.Moved || r0Static.Left.Frame != r0.Left.Frame {
+			t.Fatalf("static empty-width hit failed: %+v", r0Static.Left)
+		}
+
+		// 切换为单列（0 -> 220u）：命中平移快速路径，复用 BGRA、零重光栅化、位置同步外移
+		r1 := renderer.RenderWithTimerWidth(panel, w, h, input, spellTimerCardWidthU, countRast)
+		ref1 := renderSpellTimerEquipmentOverlayWithTimerWidth(panel, w, h, input, spellTimerCardWidthU, spellTimerFakeRasterizer{})
+		if !r1.Left.Reused || !r1.Left.Moved || !r1.Right.Reused || !r1.Right.Moved {
+			t.Fatalf("width 0->220u should reuse BGRA via move path: left=%+v right=%+v", r1.Left, r1.Right)
+		}
+		if r1.Left.Frame.Rect != ref1.Left.Frame.Rect || r1.Right.Frame.Rect != ref1.Right.Frame.Rect {
+			t.Fatalf("width 0->220u rect mismatch: got %v/%v want %v/%v", r1.Left.Frame.Rect, r1.Right.Frame.Rect, ref1.Left.Frame.Rect, ref1.Right.Frame.Rect)
+		}
+		if countRast.rasterOps.Load() != opsFirst {
+			t.Fatalf("width switch within safe bounds must not re-rasterize")
+		}
+
+		// 切换为双列（220u -> 314u）并核对与双列计时卡 0 重叠
+		r2 := renderer.RenderWithTimerWidth(panel, w, h, input, spellTimerEquipMaxTimerCardWidthU, countRast)
+		if !r2.Left.Reused || !r2.Left.Moved || !r2.Right.Reused || !r2.Right.Moved {
+			t.Fatalf("width 220u->314u should reuse BGRA via move path")
+		}
+		for _, tr := range computeSpellTimerCardRects(panel, false, w, h, twoColCards) {
+			if r2.Right.Frame.Rect.Overlaps(tr.Rect) {
+				t.Fatalf("right equipment overlaps dual-col card %v", tr.Rect)
+			}
+		}
+
+		// 金额在常规 5 位区间变化（13,100 -> 14,550）不引起水平坐标横跳
+		changed := input
+		changed.Right.Rows[0].Gold = 14550
+		changed.Right.Total.Gold = 65550
+		rGold := renderer.RenderWithTimerWidth(panel, w, h, changed, spellTimerEquipMaxTimerCardWidthU, countRast)
+		if rGold.Right.Frame.Rect != r2.Right.Frame.Rect {
+			t.Fatalf("gold value change caused horizontal jitter: before=%v after=%v", r2.Right.Frame.Rect, rGold.Right.Frame.Rect)
+		}
+
+		// 末卡消失回到 0 -> 立刻收回紧贴面板
+		rBack0 := renderer.RenderWithTimerWidth(panel, w, h, changed, 0, countRast)
+		if rBack0.Left.Frame.Rect != r0.Left.Frame.Rect || rBack0.Right.Frame.Rect != r0.Right.Frame.Rect {
+			t.Fatalf("returning to 0 width should restore panel-hugging rect: got %v/%v want %v/%v",
+				rBack0.Left.Frame.Rect, rBack0.Right.Frame.Rect, r0.Left.Frame.Rect, r0.Right.Frame.Rect)
+		}
+
+		// 16:10 下：单列可见 -> 双列隐藏（hasHidden=true）-> 单列/空卡必须正确恢复
+		const w1610, h1610 = 2560, 1600
+		s1610 := float64(h1610) / spellTimerRefH
+		p1610 := spellTimerPanel{cx: float64(w1610) / 2, line: spellTimerLineY * s1610, s: s1610}
+		rend1610 := newSpellTimerEquipmentRenderer()
+		s1 := rend1610.RenderWithTimerWidth(p1610, w1610, h1610, input, spellTimerCardWidthU, rast)
+		if s1.Left.Frame == nil || s1.Right.Frame == nil {
+			t.Fatalf("16:10 single-col should be visible")
+		}
+		s2 := rend1610.RenderWithTimerWidth(p1610, w1610, h1610, input, spellTimerEquipMaxTimerCardWidthU, rast)
+		if s2.Left.Frame != nil || s2.Right.Frame != nil {
+			t.Fatalf("16:10 dual-col should hide")
+		}
+		s3 := rend1610.RenderWithTimerWidth(p1610, w1610, h1610, input, 0, rast)
+		if s3.Left.Frame == nil || s3.Right.Frame == nil {
+			t.Fatalf("16:10 returning from hidden dual-col to 0 must restore both sides")
+		}
+
+		// 静态命中零分配验证
+		allocs := testing.AllocsPerRun(50, func() {
+			res := rend1610.RenderWithTimerWidth(p1610, w1610, h1610, input, 0, rast)
+			if !res.Left.Reused || !res.Right.Reused || res.Left.Moved || res.Right.Moved {
+				t.Fatalf("expected static reuse")
+			}
+		})
+		if allocs != 0 {
+			t.Fatalf("static RenderWithTimerWidth allocs = %.1f, want 0", allocs)
+		}
 	})
 }
 

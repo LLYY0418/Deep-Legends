@@ -4627,7 +4627,9 @@ func (s *spellTimerSession) processHitTargetClick(ev spellInputEvent, layout spe
 		if hasActive {
 			s.renderAndShowOverlay()
 		} else {
-			s.hideOverlay()
+			// 右键取消最后一张计时卡时仅隐藏计时浮层，保留独立装备价值窗并立即收回到贴边位置。
+			s.hideTimerOverlay()
+			s.syncEquipmentAfterTimerChange()
 		}
 	}
 }
@@ -4765,6 +4767,7 @@ func (s *spellTimerSession) renderAndShowOverlay() {
 	views := tracker.SnapshotAt(now, nowMono)
 	if len(views) == 0 {
 		s.hideTimerOverlay()
+		s.syncEquipmentAfterTimerChange()
 		return
 	}
 	viewByEnemy := make(map[int]spellTimerEnemyView, len(views))
@@ -4786,6 +4789,7 @@ func (s *spellTimerSession) renderAndShowOverlay() {
 	}
 	if len(cards) == 0 {
 		s.hideTimerOverlay()
+		s.syncEquipmentAfterTimerChange()
 		return
 	}
 
@@ -4793,6 +4797,7 @@ func (s *spellTimerSession) renderAndShowOverlay() {
 	frame, reused := renderer.Render(layout.panel, layout.left, clientRC.W, clientRC.H, cards, icons, rasterizer)
 	if frame == nil {
 		s.hideTimerOverlay()
+		s.syncEquipmentAfterTimerChange()
 		return
 	}
 
@@ -4841,6 +4846,8 @@ func (s *spellTimerSession) renderAndShowOverlay() {
 		s.mu.Unlock()
 	}
 	s.overlayMu.Unlock()
+	// 计时卡新增或单/双列切换时同步重算双侧装备价值安全边界。
+	s.syncEquipmentAfterTimerChange()
 }
 
 func (s *spellTimerSession) runPeriodicMaintenance() {
@@ -4864,8 +4871,9 @@ func (s *spellTimerSession) runPeriodicMaintenance() {
 			equipOn := s.equip.enabled
 			s.mu.Unlock()
 			if visible && !hasAny {
-				// 全部技能到达最晚就绪时间：仅隐藏计时卡浮层，不关闭独立的装备价值窗口
+				// 全部技能到达最晚就绪时间：仅隐藏计时卡浮层，不关闭独立的装备价值窗口，并同步收回装备窄条安全边界
 				s.hideTimerOverlay()
+				s.syncEquipmentAfterTimerChange()
 			} else if visible && hasAny && !dragging {
 				s.renderAndShowOverlay()
 			}

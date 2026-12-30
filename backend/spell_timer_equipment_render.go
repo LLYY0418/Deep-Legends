@@ -129,17 +129,18 @@ type spellTimerEquipItemSig struct {
 }
 
 type spellTimerEquipSideCache struct {
-	valid          bool
-	col            spellTimerEquipmentColumn
-	panel          spellTimerPanel
-	clientW        int
-	clientH        int
-	scaleBits      uint64
-	lastRasterizer spellTimerTextRasterizer
-	contentSig     spellTimerEquipContentSig
-	bounds         image.Rectangle
-	hasHidden      bool
-	frame          *spellTimerOverlayFrame
+	valid             bool
+	col               spellTimerEquipmentColumn
+	panel             spellTimerPanel
+	clientW           int
+	clientH           int
+	scaleBits         uint64
+	reservedWidthBits uint64
+	lastRasterizer    spellTimerTextRasterizer
+	contentSig        spellTimerEquipContentSig
+	bounds            image.Rectangle
+	hasHidden         bool
+	frame             *spellTimerOverlayFrame
 }
 
 // spellTimerEquipmentRenderer 缓存双侧静态底板与上一帧快照，支持静态零分配复用及平移仅移动不重画，并发安全。
@@ -169,7 +170,16 @@ func (r *spellTimerEquipmentRenderer) Reset() {
 	r.right = spellTimerEquipSideCache{}
 }
 
-// Render 渲染左右双侧紧凑装备价值浮层。
+// normalizeSpellTimerEquipReservedWidthU 规范化传入的实际最大计时卡宽度（单位 u）。
+// 无活跃计时卡时为 0（双侧紧贴面板外缘）；有卡时保留正数宽度以镜像避让原计时卡。
+func normalizeSpellTimerEquipReservedWidthU(timerCardWidthU float64) float64 {
+	if math.IsNaN(timerCardWidthU) || math.IsInf(timerCardWidthU, 0) || timerCardWidthU <= 0 {
+		return 0
+	}
+	return timerCardWidthU
+}
+
+// Render 渲染左右双侧紧凑装备价值浮层（默认按最宽双列计时卡 314u 预留安全距离）。
 // 静态命中返回 Reused=true, Moved=false 且零分配；仅面板平移返回 Reused=true, Moved=true 并复用 BGRA 不重画。
 func (r *spellTimerEquipmentRenderer) Render(
 	panel spellTimerPanel,
@@ -177,26 +187,51 @@ func (r *spellTimerEquipmentRenderer) Render(
 	input spellTimerEquipmentInput,
 	rasterizer spellTimerTextRasterizer,
 ) spellTimerEquipmentRenderResult {
+	return r.RenderWithTimerWidth(panel, clientW, clientH, input, spellTimerEquipMaxTimerCardWidthU, rasterizer)
+}
+
+// RenderWithTimerWidth 按当前实际最大活跃计时卡宽度（0=无卡紧贴面板，220u=单列，314u=双列）渲染左右双侧装备价值浮层。
+// 静态命中零分配复用；仅平移或仅计时卡宽度变化且仍在安全区内时复用 BGRA 位图不重画。
+func (r *spellTimerEquipmentRenderer) RenderWithTimerWidth(
+	panel spellTimerPanel,
+	clientW, clientH int,
+	input spellTimerEquipmentInput,
+	timerCardWidthU float64,
+	rasterizer spellTimerTextRasterizer,
+) spellTimerEquipmentRenderResult {
+	reservedW := normalizeSpellTimerEquipReservedWidthU(timerCardWidthU)
 	if r == nil {
-		return renderSpellTimerEquipmentOverlay(panel, clientW, clientH, input, rasterizer)
+		return renderSpellTimerEquipmentOverlayWithTimerWidth(panel, clientW, clientH, input, reservedW, rasterizer)
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return spellTimerEquipmentRenderResult{
-		Left:  r.renderSideLocked(&r.left, true, panel, clientW, clientH, input.Left, rasterizer),
-		Right: r.renderSideLocked(&r.right, false, panel, clientW, clientH, input.Right, rasterizer),
+		Left:  r.renderSideLocked(&r.left, true, panel, clientW, clientH, input.Left, reservedW, rasterizer),
+		Right: r.renderSideLocked(&r.right, false, panel, clientW, clientH, input.Right, reservedW, rasterizer),
 	}
 }
 
-// renderSpellTimerEquipmentOverlay 为无状态纯 Go 渲染函数，输出左右两侧各自的紧凑预乘 BGRA 浮层。
+// renderSpellTimerEquipmentOverlay 为无状态纯 Go 渲染函数（默认按最宽双列计时卡 314u 预留安全距离），输出左右两侧紧凑预乘 BGRA 浮层。
 func renderSpellTimerEquipmentOverlay(
 	panel spellTimerPanel,
 	clientW, clientH int,
 	input spellTimerEquipmentInput,
 	rasterizer spellTimerTextRasterizer,
 ) spellTimerEquipmentRenderResult {
-	leftFrame := renderSpellTimerEquipmentSideStateless(true, panel, clientW, clientH, input.Left, rasterizer)
-	rightFrame := renderSpellTimerEquipmentSideStateless(false, panel, clientW, clientH, input.Right, rasterizer)
+	return renderSpellTimerEquipmentOverlayWithTimerWidth(panel, clientW, clientH, input, spellTimerEquipMaxTimerCardWidthU, rasterizer)
+}
+
+// renderSpellTimerEquipmentOverlayWithTimerWidth 按指定实际最大计时卡宽度执行无状态纯 Go 渲染。
+func renderSpellTimerEquipmentOverlayWithTimerWidth(
+	panel spellTimerPanel,
+	clientW, clientH int,
+	input spellTimerEquipmentInput,
+	timerCardWidthU float64,
+	rasterizer spellTimerTextRasterizer,
+) spellTimerEquipmentRenderResult {
+	reservedW := normalizeSpellTimerEquipReservedWidthU(timerCardWidthU)
+	leftFrame := renderSpellTimerEquipmentSideStateless(true, panel, clientW, clientH, input.Left, reservedW, rasterizer)
+	rightFrame := renderSpellTimerEquipmentSideStateless(false, panel, clientW, clientH, input.Right, reservedW, rasterizer)
 	return spellTimerEquipmentRenderResult{
 		Left:  spellTimerEquipmentSideRender{Frame: leftFrame},
 		Right: spellTimerEquipmentSideRender{Frame: rightFrame},
@@ -209,15 +244,18 @@ func (r *spellTimerEquipmentRenderer) renderSideLocked(
 	panel spellTimerPanel,
 	clientW, clientH int,
 	col spellTimerEquipmentColumn,
+	reservedWidthU float64,
 	rasterizer spellTimerTextRasterizer,
 ) spellTimerEquipmentSideRender {
 	scaleBits := math.Float64bits(panel.s)
-	// 快速路径 1：输入、面板、窗口尺寸与光栅器完全未变 -> 零分配直接复用上一帧指针。
+	reservedWidthBits := math.Float64bits(reservedWidthU)
+	// 快速路径 1：输入、面板、窗口尺寸、计时卡预留宽度与光栅器完全未变 -> 零分配直接复用上一帧指针。
 	if cache.valid &&
 		cache.col == col &&
 		cache.panel == panel &&
 		cache.clientW == clientW &&
 		cache.clientH == clientH &&
+		cache.reservedWidthBits == reservedWidthBits &&
 		sameSpellTimerRasterizer(cache.lastRasterizer, rasterizer) {
 		if cache.frame == nil {
 			return spellTimerEquipmentSideRender{}
@@ -229,8 +267,8 @@ func (r *spellTimerEquipmentRenderer) renderSideLocked(
 		}
 	}
 
-	// 快速路径 2：同输入同缩放同窗口且上一帧未发生局部裁剪，仅面板位置平移（panel.cx / panel.line 变化）-> 零格式化、零光栅化、复用 BGRA。
-	// 若上一帧存在被边界裁剪隐藏的项（cache.hasHidden），平移可能把隐藏项拖回可见区，必须落回完整布局重算，禁止复用残缺子集。
+	// 快速路径 2：同输入同缩放同窗口且上一帧未发生局部裁剪，仅面板平移或计时卡预留宽度变化 -> 零格式化、零光栅化、复用 BGRA。
+	// 若上一帧存在被边界裁剪隐藏的项（cache.hasHidden），平移或宽度缩小时可能恢复隐藏项，必须落回完整布局重算，禁止复用残缺子集。
 	if cache.valid &&
 		cache.frame != nil &&
 		!cache.hasHidden &&
@@ -239,9 +277,10 @@ func (r *spellTimerEquipmentRenderer) renderSideLocked(
 		cache.clientW == clientW &&
 		cache.clientH == clientH &&
 		sameSpellTimerRasterizer(cache.lastRasterizer, rasterizer) {
-		if newBounds, ok := shiftSpellTimerEquipBounds(panel, isLeft, clientW, clientH, &cache.contentSig); ok {
+		if newBounds, ok := shiftSpellTimerEquipBounds(panel, isLeft, clientW, clientH, reservedWidthU, &cache.contentSig); ok {
 			if newBounds == cache.bounds {
 				cache.panel = panel
+				cache.reservedWidthBits = reservedWidthBits
 				return spellTimerEquipmentSideRender{
 					Frame:  cache.frame,
 					Reused: true,
@@ -264,6 +303,7 @@ func (r *spellTimerEquipmentRenderer) renderSideLocked(
 				Cards:  movedCards,
 			}
 			cache.panel = panel
+			cache.reservedWidthBits = reservedWidthBits
 			cache.bounds = newBounds
 			cache.frame = movedFrame
 			return spellTimerEquipmentSideRender{
@@ -274,17 +314,18 @@ func (r *spellTimerEquipmentRenderer) renderSideLocked(
 		}
 	}
 
-	layout := computeSpellTimerEquipmentSideLayout(panel, isLeft, clientW, clientH, col, rasterizer)
+	layout := computeSpellTimerEquipmentSideLayout(panel, isLeft, clientW, clientH, col, reservedWidthU, rasterizer)
 	if layout.count == 0 || layout.bounds.Empty() {
 		*cache = spellTimerEquipSideCache{
-			valid:          true,
-			col:            col,
-			panel:          panel,
-			clientW:        clientW,
-			clientH:        clientH,
-			scaleBits:      scaleBits,
-			lastRasterizer: rasterizer,
-			hasHidden:      layout.hasHidden,
+			valid:             true,
+			col:               col,
+			panel:             panel,
+			clientW:           clientW,
+			clientH:           clientH,
+			scaleBits:         scaleBits,
+			reservedWidthBits: reservedWidthBits,
+			lastRasterizer:    rasterizer,
+			hasHidden:         layout.hasHidden,
 		}
 		return spellTimerEquipmentSideRender{}
 	}
@@ -301,6 +342,7 @@ func (r *spellTimerEquipmentRenderer) renderSideLocked(
 			cache.panel = panel
 			cache.clientW = clientW
 			cache.clientH = clientH
+			cache.reservedWidthBits = reservedWidthBits
 			cache.hasHidden = layout.hasHidden
 			return spellTimerEquipmentSideRender{
 				Frame:  cache.frame,
@@ -327,6 +369,7 @@ func (r *spellTimerEquipmentRenderer) renderSideLocked(
 		cache.panel = panel
 		cache.clientW = clientW
 		cache.clientH = clientH
+		cache.reservedWidthBits = reservedWidthBits
 		cache.bounds = layout.bounds
 		cache.hasHidden = layout.hasHidden
 		cache.frame = movedFrame
@@ -340,17 +383,18 @@ func (r *spellTimerEquipmentRenderer) renderSideLocked(
 	// 常规路径：使用静态底板缓存合成预乘 BGRA 帧，并完整保存当前裁剪状态。
 	frame := r.drawSideLocked(&layout, panel.s, col.Team, isLeft, rasterizer)
 	*cache = spellTimerEquipSideCache{
-		valid:          true,
-		col:            col,
-		panel:          panel,
-		clientW:        clientW,
-		clientH:        clientH,
-		scaleBits:      scaleBits,
-		lastRasterizer: rasterizer,
-		contentSig:     sig,
-		bounds:         layout.bounds,
-		hasHidden:      layout.hasHidden,
-		frame:          frame,
+		valid:             true,
+		col:               col,
+		panel:             panel,
+		clientW:           clientW,
+		clientH:           clientH,
+		scaleBits:         scaleBits,
+		reservedWidthBits: reservedWidthBits,
+		lastRasterizer:    rasterizer,
+		contentSig:        sig,
+		bounds:            layout.bounds,
+		hasHidden:         layout.hasHidden,
+		frame:             frame,
 	}
 	return spellTimerEquipmentSideRender{
 		Frame:  frame,
@@ -416,9 +460,10 @@ func renderSpellTimerEquipmentSideStateless(
 	panel spellTimerPanel,
 	clientW, clientH int,
 	col spellTimerEquipmentColumn,
+	reservedWidthU float64,
 	rasterizer spellTimerTextRasterizer,
 ) *spellTimerOverlayFrame {
-	layout := computeSpellTimerEquipmentSideLayout(panel, isLeft, clientW, clientH, col, rasterizer)
+	layout := computeSpellTimerEquipmentSideLayout(panel, isLeft, clientW, clientH, col, reservedWidthU, rasterizer)
 	if layout.count == 0 || layout.bounds.Empty() {
 		return nil
 	}
@@ -527,14 +572,79 @@ func buildSpellTimerEquipContentSig(
 	return sig
 }
 
+// computeSpellTimerEquipAnchorX 计算单侧装备窄条的水平安全锚点与剩余可用宽度，并检测计时卡是否发生内收。
+// reservedWidthU <= 0 表示当前无活跃计时卡，双侧紧贴记分板外缘展开；
+// reservedWidthU > 0 时按实际最大计时卡宽度与 10u 安全间距镜像避让，若计时卡发生内收/越界则返回 ok=false 隐藏该侧。
+func computeSpellTimerEquipAnchorX(
+	panel spellTimerPanel,
+	isLeft bool,
+	clientW int,
+	reservedWidthU float64,
+) (anchorMinX, anchorMaxX, availW, edgeMargin int, ok bool) {
+	s := panel.s
+	edgeMargin = int(math.Round(spellTimerEquipEdgeMarginU * s))
+	if edgeMargin < 4 {
+		edgeMargin = 4
+	}
+	if reservedWidthU <= 0 {
+		// 无计时卡：双侧直接紧贴记分板外缘（与计时卡起始基准一致），释放最大安全宽度。
+		if !isLeft {
+			anchorMinX = int(math.Round(panel.cx + spellTimerCardRightOffset*s))
+			if anchorMinX < edgeMargin {
+				return 0, 0, 0, edgeMargin, false
+			}
+			availW = clientW - edgeMargin - anchorMinX
+		} else {
+			anchorMaxX = int(math.Round(panel.cx - spellTimerCardLeftOffset*s))
+			if anchorMaxX > clientW-edgeMargin {
+				return 0, 0, 0, edgeMargin, false
+			}
+			availW = anchorMaxX - edgeMargin
+		}
+		return anchorMinX, anchorMaxX, availW, edgeMargin, availW > 0
+	}
+
+	// 与 computeSpellTimerCardRects 使用完全一致的整数取整基准计算实际最大计时卡占用的外边界。
+	timerW := int(math.Round(reservedWidthU * s))
+	if timerW < 1 {
+		timerW = 1
+	}
+	gapPx := int(math.Round(spellTimerEquipTimerGapU * s))
+	if gapPx < 4 {
+		gapPx = 4
+	}
+
+	if !isLeft {
+		// 右侧：先检测该侧计时卡是否发生越界内收，未内收再紧贴其外侧向右展开。
+		timerStartX := int(math.Round(panel.cx + spellTimerCardRightOffset*s))
+		timerEndX := timerStartX + timerW
+		if timerStartX < 0 || timerEndX > clientW {
+			return 0, 0, 0, edgeMargin, false
+		}
+		anchorMinX = timerEndX + gapPx
+		availW = clientW - edgeMargin - anchorMinX
+	} else {
+		// 左侧（镜像）：先检测该侧计时卡是否发生越界内收，未内收再紧贴其外侧向左展开。
+		timerEndX := int(math.Round(panel.cx - spellTimerCardLeftOffset*s))
+		timerStartX := timerEndX - timerW
+		if timerStartX < 0 || timerEndX > clientW {
+			return 0, 0, 0, edgeMargin, false
+		}
+		anchorMaxX = timerStartX - gapPx
+		availW = anchorMaxX - edgeMargin
+	}
+	return anchorMinX, anchorMaxX, availW, edgeMargin, availW > 0
+}
+
 // computeSpellTimerEquipmentSideLayout 计算单侧装备价值胶囊在客户区坐标中的精确布局。
-// 始终在记分板外缘先预留最宽原计时卡宽度（314u）与安全间距（10u），绝不覆盖原计时卡、绝不挡比分、绝不越界或截断数字；
-// 窄屏或超宽金额导致空间不足时直接隐藏该侧。
+// 根据实际最大计时卡宽度（0=无卡紧贴面板，220u=单列，314u=双列）与安全间距（10u）镜像避让，
+// 绝不覆盖原计时卡、绝不挡比分、绝不越界或截断数字；发生卡片内收或空间不足时直接隐藏该侧。
 func computeSpellTimerEquipmentSideLayout(
 	panel spellTimerPanel,
 	isLeft bool,
 	clientW, clientH int,
 	col spellTimerEquipmentColumn,
+	reservedWidthU float64,
 	rasterizer spellTimerTextRasterizer,
 ) spellTimerEquipSideLayout {
 	var out spellTimerEquipSideLayout
@@ -573,33 +683,8 @@ func computeSpellTimerEquipmentSideLayout(
 		minW = padInner + padOuter + 16
 	}
 
-	// 与 computeSpellTimerCardRects 使用完全一致的整数取整基准计算最宽计时卡占用的外边界。
-	maxTimerW := int(math.Round(spellTimerEquipMaxTimerCardWidthU * s))
-	if maxTimerW < 1 {
-		maxTimerW = 1
-	}
-	gapPx := int(math.Round(spellTimerEquipTimerGapU * s))
-	if gapPx < 4 {
-		gapPx = 4
-	}
-	edgeMargin := int(math.Round(spellTimerEquipEdgeMarginU * s))
-	if edgeMargin < 4 {
-		edgeMargin = 4
-	}
-
-	var anchorMinX, anchorMaxX, availW int
-	if !isLeft {
-		// 右侧：紧贴最宽计时卡外侧向右展开。
-		timerMaxX := int(math.Round(panel.cx+spellTimerCardRightOffset*s)) + maxTimerW
-		anchorMinX = timerMaxX + gapPx
-		availW = clientW - edgeMargin - anchorMinX
-	} else {
-		// 左侧：紧贴最宽计时卡外侧向左展开（镜像）。
-		timerMinX := int(math.Round(panel.cx-spellTimerCardLeftOffset*s)) - maxTimerW
-		anchorMaxX = timerMinX - gapPx
-		availW = anchorMaxX - edgeMargin
-	}
-	if availW < minW {
+	anchorMinX, anchorMaxX, availW, edgeMargin, anchorOK := computeSpellTimerEquipAnchorX(panel, isLeft, clientW, reservedWidthU)
+	if !anchorOK || availW < minW {
 		out.hasHidden = true
 		return out
 	}
@@ -757,36 +842,30 @@ func computeSpellTimerEquipmentSideLayout(
 	return out
 }
 
-// shiftSpellTimerEquipBounds 在输入内容与缩放未变、仅面板平移时，快速校验新位置是否仍在安全区内且全部项保持可见。
+// shiftSpellTimerEquipBounds 在输入内容与缩放未变、仅面板平移或计时卡预留宽度变化时，
+// 快速校验新位置是否仍在安全区内、未触发计时卡内收且全部项保持可见。
 func shiftSpellTimerEquipBounds(
 	panel spellTimerPanel,
 	isLeft bool,
 	clientW, clientH int,
+	reservedWidthU float64,
 	sig *spellTimerEquipContentSig,
 ) (image.Rectangle, bool) {
 	if panel.s <= 0 || sig.count <= 0 || sig.w <= 0 || sig.h <= 0 {
 		return image.Rectangle{}, false
 	}
 	s := panel.s
-	maxTimerW := int(math.Round(spellTimerEquipMaxTimerCardWidthU * s))
-	if maxTimerW < 1 {
-		maxTimerW = 1
-	}
-	gapPx := int(math.Round(spellTimerEquipTimerGapU * s))
-	if gapPx < 4 {
-		gapPx = 4
-	}
-	edgeMargin := int(math.Round(spellTimerEquipEdgeMarginU * s))
-	if edgeMargin < 4 {
-		edgeMargin = 4
+	anchorMinX, anchorMaxX, availW, edgeMargin, anchorOK := computeSpellTimerEquipAnchorX(panel, isLeft, clientW, reservedWidthU)
+	if !anchorOK || sig.w > availW {
+		return image.Rectangle{}, false
 	}
 
 	var x0, x1 int
 	if !isLeft {
-		x0 = int(math.Round(panel.cx+spellTimerCardRightOffset*s)) + maxTimerW + gapPx
+		x0 = anchorMinX
 		x1 = x0 + sig.w
 	} else {
-		x1 = int(math.Round(panel.cx-spellTimerCardLeftOffset*s)) - maxTimerW - gapPx
+		x1 = anchorMaxX
 		x0 = x1 - sig.w
 	}
 	if x0 < edgeMargin || x1 > clientW-edgeMargin {

@@ -40,9 +40,11 @@ type spellTimerEquipmentRuntime struct {
 	allyAssetsLoaded bool
 	allyRows         [5]int
 	allyRowsValid    bool
-	rowsNeedVerify   bool
-	rowVerifyInFlight bool
-	renderer         *spellTimerEquipmentRenderer
+	rowsNeedVerify        bool
+	rowVerifyInFlight     bool
+	lastTimerWidthU       float64
+	hasRenderedTimerWidth bool
+	renderer              *spellTimerEquipmentRenderer
 	left             spellTimerEquipmentSideOverlayState
 	right            spellTimerEquipmentSideOverlayState
 
@@ -161,6 +163,8 @@ func (s *spellTimerSession) setEquipmentEnabled(enabled bool) {
 		s.equip.allyRows = spellTimerEquipUnknownRows
 		s.equip.allyRowsValid = false
 		s.equip.rowsNeedVerify = false
+		s.equip.lastTimerWidthU = 0
+		s.equip.hasRenderedTimerWidth = false
 		s.mu.Unlock()
 		s.releaseEquipmentResources()
 		return
@@ -222,6 +226,8 @@ func (s *spellTimerSession) releaseEquipmentResources() {
 	s.equip.allyRows = spellTimerEquipUnknownRows
 	s.equip.allyRowsValid = false
 	s.equip.rowsNeedVerify = false
+	s.equip.lastTimerWidthU = 0
+	s.equip.hasRenderedTimerWidth = false
 	if !s.overlayVisible {
 		s.stopPanelTrackingLocked()
 	}
@@ -642,6 +648,66 @@ func (s *spellTimerSession) buildEquipmentRenderInputLocked() (spellTimerEquipme
 	return in, true
 }
 
+// computeSpellTimerActiveMaxCardWidthU 计算当前所有活跃计时卡所需的最大宽度（单位 u）。
+// 无活跃计时卡返回 0（双侧紧贴记分板）；仅单列卡返回 220u；含任意双列卡返回 314u。
+func computeSpellTimerActiveMaxCardWidthU(cards []spellTimerRowCard) float64 {
+	cards = filterSpellTimerActiveCards(cards)
+	maxW := 0.0
+	for _, c := range cards {
+		if len(c.Spells) == 0 || c.Row < 0 || c.Row > 4 {
+			continue
+		}
+		wU, _, _ := spellTimerCardDimensionsU(c.Spells)
+		if wU > maxW {
+			maxW = wU
+		}
+	}
+	return maxW
+}
+
+// activeTimerCardWidthULocked 按当前会话已绑定行与活跃计时记录计算实际最大计时卡宽度（需持 s.mu）。
+func (s *spellTimerSession) activeTimerCardWidthULocked() float64 {
+	if s.tracker == nil || !s.calibrated {
+		return 0
+	}
+	now := s.currentGameTimeLocked()
+	nowMono := s.currentMonoSecLocked()
+	views := s.tracker.SnapshotAt(now, nowMono)
+	if len(views) == 0 {
+		return 0
+	}
+	viewByEnemy := make(map[int]spellTimerEnemyView, len(views))
+	for _, v := range views {
+		viewByEnemy[v.EnemyID] = v
+	}
+	cards := make([]spellTimerRowCard, 0, len(views))
+	for row, enemyID := range s.layout.rows {
+		if enemyID < 0 {
+			continue
+		}
+		if v, ok := viewByEnemy[enemyID]; ok && len(v.Spells) > 0 {
+			cards = append(cards, spellTimerRowCard{Row: row, Spells: v.Spells})
+		}
+	}
+	return computeSpellTimerActiveMaxCardWidthU(cards)
+}
+
+// syncEquipmentAfterTimerChange 在计时卡增删、到期或列数切换后，仅当最大计时卡宽度发生变化时重算双侧装备价值边界。
+// 同一布局下计时数字变化或非最宽行结束不会触发重绘，避免横跳。
+func (s *spellTimerSession) syncEquipmentAfterTimerChange() {
+	s.mu.Lock()
+	if s.ctx.Err() != nil || !s.tabDown || !s.calibrated || !s.equip.enabled || !s.equip.hasSnapshot || s.panelDragging {
+		s.mu.Unlock()
+		return
+	}
+	curWidthU := s.activeTimerCardWidthULocked()
+	changed := !s.equip.hasRenderedTimerWidth || curWidthU != s.equip.lastTimerWidthU
+	s.mu.Unlock()
+	if changed {
+		s.renderAndShowEquipmentOverlays(0, 0)
+	}
+}
+
 // renderAndShowEquipmentOverlays 渲染并更新左右两翼独立穿透窗。
 // 静态命中跳过 Show/Move 且零位图上传；仅平移优先调用 Move；原生窗延迟至首次可显示才创建。
 func (s *spellTimerSession) renderAndShowEquipmentOverlays(expectSeq, expectGen uint64) {
@@ -666,6 +732,9 @@ func (s *spellTimerSession) renderAndShowEquipmentOverlays(expectSeq, expectGen 
 	panel := s.layout.panel
 	clientRC := s.lastClientRect
 	rasterizer := s.rasterizer
+	timerWidthU := s.activeTimerCardWidthULocked()
+	s.equip.lastTimerWidthU = timerWidthU
+	s.equip.hasRenderedTimerWidth = true
 	if s.equip.renderer == nil {
 		s.equip.renderer = newSpellTimerEquipmentRenderer()
 	}
@@ -677,7 +746,7 @@ func (s *spellTimerSession) renderAndShowEquipmentOverlays(expectSeq, expectGen 
 		return
 	}
 
-	res := renderer.Render(panel, clientRC.W, clientRC.H, input, rasterizer)
+	res := renderer.RenderWithTimerWidth(panel, clientRC.W, clientRC.H, input, timerWidthU, rasterizer)
 	s.applyEquipmentSideRender(true, res.Left, panel, expectSeq, expectGen)
 	s.applyEquipmentSideRender(false, res.Right, panel, expectSeq, expectGen)
 }
@@ -847,9 +916,17 @@ func (s *spellTimerSession) moveEquipmentOverlaysToPanel(panel spellTimerPanel) 
 		return false
 	}
 	clientRC := s.lastClientRect
+	edgeMargin := int(math.Round(spellTimerEquipEdgeMarginU * panel.s))
+	if edgeMargin < 4 {
+		edgeMargin = 4
+	}
 	sides := []*spellTimerEquipmentSideOverlayState{&s.equip.left, &s.equip.right}
 	for _, side := range sides {
 		if !side.visible || side.overlay == nil || side.lastFrame == nil {
+			// 若已有装备快照但某侧当前因贴边隐藏，拖动移回安全区时需重算以恢复显示。
+			if s.equip.hasSnapshot {
+				needRerender = true
+			}
 			continue
 		}
 		mover, canMove := side.overlay.(spellTimerMovableOverlay)
@@ -861,21 +938,11 @@ func (s *spellTimerSession) moveEquipmentOverlaysToPanel(panel spellTimerPanel) 
 		dx := int(math.Round(panel.cx - side.lastPanel.cx))
 		dy := int(math.Round(panel.line - side.lastPanel.line))
 		pos := image.Pt(clientRC.X+frame.Rect.Min.X+dx, clientRC.Y+frame.Rect.Min.Y+dy)
-		if clientRC.W >= frame.Width {
-			if pos.X < clientRC.X {
-				pos.X = clientRC.X
-			}
-			if maxX := clientRC.X + clientRC.W - frame.Width; pos.X > maxX {
-				pos.X = maxX
-			}
-		}
-		if clientRC.H >= frame.Height {
-			if pos.Y < clientRC.Y {
-				pos.Y = clientRC.Y
-			}
-			if maxY := clientRC.Y + clientRC.H - frame.Height; pos.Y > maxY {
-				pos.Y = maxY
-			}
+		// 拖动触及窗口安全边距时禁止向内挤压覆盖计时卡，交由重算路径隐藏或安全避让。
+		if pos.X < clientRC.X+edgeMargin || pos.X+frame.Width > clientRC.X+clientRC.W-edgeMargin ||
+			pos.Y < clientRC.Y+edgeMargin || pos.Y+frame.Height > clientRC.Y+clientRC.H-edgeMargin {
+			needRerender = true
+			continue
 		}
 		if pos == side.lastPos {
 			continue
