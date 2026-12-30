@@ -328,7 +328,7 @@ func TestR345P2ScreenshotQuestNCCChromaAndPerfUnder5ms(t *testing.T) {
 }
 
 func TestR345P2QuestTeleportAndTopNativeTeleportAndUnleashedCap(t *testing.T) {
-	// 1. 独立键 QuestTeleport：基础 390s 不随等级变化，吃召唤师技能急速，+4s 仅进最晚
+	// 1. 独立键 QuestTeleport：基础 390s 不随等级变化，吃召唤师技能急速，+7s 落地尾时仅进最晚
 	r1, ok := computeSpellTimerReady(spellTimerCast{
 		SpellKey:    spellTimerKeyQuestTeleport,
 		BaseSeconds: spellTimerQuestTeleportBase,
@@ -341,11 +341,11 @@ func TestR345P2QuestTeleportAndTopNativeTeleportAndUnleashedCap(t *testing.T) {
 	if !ok {
 		t.Fatalf("QuestTeleport compute failed")
 	}
-	wantCD := 390.0 * 100.0 / 110.0
-	assertNearFloat(t, "quest TP earliest", r1.Earliest, 700+wantCD, 0.01)
-	assertNearFloat(t, "quest TP latest (+4s tail)", r1.Latest, 700+4+wantCD, 0.01)
+	const wantQuestCDHaste10 = 354.545455 // 390 * 100 / 110
+	assertNearFloat(t, "quest TP earliest", r1.Earliest, 700+wantQuestCDHaste10, 0.01)
+	assertNearFloat(t, "quest TP latest (+7s tail)", r1.Latest, 700+7+wantQuestCDHaste10, 0.01)
 
-	// 等级 18 仍然按 390s 计算（不随等级缩减）
+	// 等级 18 仍然按 390s 计算（不随等级缩减），+7s 落地尾时仅进最晚
 	r18, ok := computeSpellTimerReady(spellTimerCast{
 		SpellKey:    spellTimerKeyQuestTeleport,
 		BaseSeconds: spellTimerQuestTeleportBase,
@@ -358,40 +358,39 @@ func TestR345P2QuestTeleportAndTopNativeTeleportAndUnleashedCap(t *testing.T) {
 		t.Fatalf("QuestTeleport lv18 failed")
 	}
 	assertNearFloat(t, "quest TP lv18 earliest", r18.Earliest, 1200+390, 0.01)
-	assertNearFloat(t, "quest TP lv18 latest", r18.Latest, 1200+394, 0.01)
+	assertNearFloat(t, "quest TP lv18 latest", r18.Latest, 1200+397, 0.01)
 
-	// 2. 上路本带传送（10:00 后）：亮了早晚都减 30s；没亮两边都不减；读不到保留范围写法
-	baseUnleashed := spellTimerUnleashed(11) // 330 - 90*10/17
+	// 2. 上路本带传送（10:00 后，11 级强化基础 240s，+7s 落地尾时）：亮了早晚都减 30s；没亮两边都不减；读不到保留范围写法
+	const wantUnleashedLv11 = 240.0
 	litTP, _ := computeSpellTimerReady(spellTimerCast{
 		SpellKey: "SummonerTeleport", BaseSeconds: 300, At: 700, Level: 11, Position: "TOP",
 		RuneTrees: [2]int{8400, 8000}, TopQuestLit: spellTimerTriYes,
 	})
-	assertNearFloat(t, "top native TP lit earliest", litTP.Earliest, 700+baseUnleashed-30, 0.01)
-	assertNearFloat(t, "top native TP lit latest", litTP.Latest, 700+4+baseUnleashed-30, 0.01)
+	assertNearFloat(t, "top native TP lit earliest", litTP.Earliest, 700+wantUnleashedLv11-30, 0.01)
+	assertNearFloat(t, "top native TP lit latest", litTP.Latest, 700+7+wantUnleashedLv11-30, 0.01)
 
 	unlitTP, _ := computeSpellTimerReady(spellTimerCast{
 		SpellKey: "SummonerTeleport", BaseSeconds: 300, At: 700, Level: 11, Position: "TOP",
 		RuneTrees: [2]int{8400, 8000}, TopQuestLit: spellTimerTriNo,
 	})
-	assertNearFloat(t, "top native TP unlit earliest", unlitTP.Earliest, 700+baseUnleashed, 0.01)
-	assertNearFloat(t, "top native TP unlit latest", unlitTP.Latest, 700+4+baseUnleashed, 0.01)
+	assertNearFloat(t, "top native TP unlit earliest", unlitTP.Earliest, 700+wantUnleashedLv11, 0.01)
+	assertNearFloat(t, "top native TP unlit latest", unlitTP.Latest, 700+7+wantUnleashedLv11, 0.01)
 
 	unknownTP, _ := computeSpellTimerReady(spellTimerCast{
 		SpellKey: "SummonerTeleport", BaseSeconds: 300, At: 700, Level: 11, Position: "TOP",
 		RuneTrees: [2]int{8400, 8000}, TopQuestLit: spellTimerTriUnknown,
 	})
-	assertNearFloat(t, "top native TP unknown earliest", unknownTP.Earliest, 700+baseUnleashed-30, 0.01)
-	assertNearFloat(t, "top native TP unknown latest", unknownTP.Latest, 700+4+baseUnleashed, 0.01)
+	assertNearFloat(t, "top native TP unknown earliest", unknownTP.Earliest, 700+wantUnleashedLv11-30, 0.01)
+	assertNearFloat(t, "top native TP unknown latest", unknownTP.Latest, 700+7+wantUnleashedLv11, 0.01)
 
-	// 3. 10:00 变形封顶：在 9:55 (595s) 释放普通传送（lv10），强化传送约 282.35s；
-	// 原始就绪 595+300=895（最早）/ 899（最晚），变形封顶应同时封顶 Earliest 和 Latest 到 600+282.35 / 600+4+282.35！
+	// 3. 10:00 变形封顶：在 9:55 (595s) 释放普通传送（lv10），强化传送基础 240s；
+	// 最早 600+240=840，最晚可能跨过 600 至 595+8=603 落地 -> 603+240=843（不重复加尾时）。
 	capTP, _ := computeSpellTimerReady(spellTimerCast{
 		SpellKey: "SummonerTeleport", BaseSeconds: 300, At: 595, Level: 10, Position: "MID",
 		RuneTrees: [2]int{8400, 8000},
 	})
-	unleashedLv10 := spellTimerUnleashed(10) // ~282.35
-	assertNearFloat(t, "10:00 cap earliest", capTP.Earliest, 600+unleashedLv10, 0.01)
-	assertNearFloat(t, "10:00 cap latest", capTP.Latest, 600+4+unleashedLv10, 0.01)
+	assertNearFloat(t, "10:00 cap earliest", capTP.Earliest, 840.0, 0.01)
+	assertNearFloat(t, "10:00 cap latest", capTP.Latest, 843.0, 0.01)
 
 	// 4. QuestTeleport 与普通 SummonerTeleport 独立键：切/撤互不影响
 	tr := newSpellTimerTracker([]spellTimerTrackedEnemy{
