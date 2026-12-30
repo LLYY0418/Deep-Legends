@@ -1386,6 +1386,201 @@ test("R351 回归：norm_spec_key / needs_dwell_refill / schedule_readiness 统�
   }
 });
 
+test("R351 回归：原键与规范键并存时按单一主缓存键配套读取，防止跨键拼接（直接模块 + 实际入口切回与敌人变化）", async () => {
+  const dom = new JSDOM("<!doctype html><html><body></body></html>");
+  try {
+    const mod = load_specialist_module(dom.window);
+
+    // 1) 两键并存且五表（meta/pending/players/runes/tab）相反：各自严格按主缓存键配套读取
+    const st_opposite = {
+      specialistRunes: new Map([
+        ["81:bottom", [make_row("r-bottom", 0, 3000, 81, "bottom")]],
+        ["81:adc", [make_row("r-adc", 0, 3000, 81, "adc")]],
+      ]),
+      specialistPlayers: new Map([
+        ["81:bottom", [
+          { index: 0, playerName: "Alpha", tagLine: "KR1", state: "ready", unlockedSinglePaused: true },
+          { index: 1, playerName: "Beta", tagLine: "KR1", state: "ready", unlockedSinglePaused: false },
+        ]],
+        ["81:adc", [
+          { index: 0, playerName: "Alpha", tagLine: "KR1", state: "ready", unlockedSinglePaused: true },
+          { index: 1, playerName: "Beta", tagLine: "KR1", state: "ready", unlockedSinglePaused: false },
+        ]],
+      ]),
+      specialistRequestMeta: new Map([
+        ["81:bottom", { enemy: 222, unlockedSinglePaused: false }],
+        ["81:adc", { enemy: 51, unlockedSinglePaused: true }],
+      ]),
+      specialistPending: new Map([
+        ["81:bottom", { pending: false, sameMatchupPending: false }],
+        ["81:adc", { pending: true, sameMatchupPending: false }],
+      ]),
+      specialistPlayerTabs: new Map([
+        ["81:bottom", "Beta#KR1"],
+        ["81:adc", "Alpha#KR1"],
+      ]),
+    };
+    assert.equal(mod.needs_dwell_refill(st_opposite, { key: "81:bottom" }), false, "查询 81:bottom 应读自身 tab=Beta(paused=false)");
+    assert.deepEqual(mod.schedule_readiness(st_opposite, { key: "81:bottom" }, 222), { ready: true, paused: false, has_players: true });
+    assert.deepEqual(mod.schedule_readiness(st_opposite, { key: "81:bottom" }, 51), { ready: false, paused: false, has_players: true }, "81:bottom 不得借用 81:adc 的 enemy=51");
+    assert.equal(mod.needs_dwell_refill(st_opposite, { key: "81:adc" }), true, "查询 81:adc 应读自身 tab=Alpha(paused=true)");
+    assert.deepEqual(mod.schedule_readiness(st_opposite, { key: "81:adc" }, 51), { ready: false, paused: false, has_players: true }, "81:adc 有效 pending=true 不得被丢弃");
+    st_opposite.specialistPending.delete("81:adc");
+    assert.deepEqual(mod.schedule_readiness(st_opposite, { key: "81:adc" }, 51), { ready: true, paused: true, has_players: true });
+    assert.deepEqual(mod.schedule_readiness(st_opposite, { key: "81:adc" }, 222), { ready: false, paused: false, has_players: true });
+
+    // 2) 原键仅有残留 meta/tab/pending(false)，规范键有活跃缓存与有效 pending(true) 和不同敌人：活跃键优先，禁止跨键拼接
+    const st_stale_raw = {
+      specialistRunes: new Map([["81:adc", [make_row("r-adc-live", 0, 3000, 81, "adc")]]]),
+      specialistPlayers: new Map([["81:adc", [
+        { index: 0, playerName: "Alpha", tagLine: "KR1", state: "ready", unlockedSinglePaused: true },
+        { index: 1, playerName: "Beta", tagLine: "KR1", state: "ready", unlockedSinglePaused: false },
+      ]]]),
+      specialistRequestMeta: new Map([
+        ["81:bottom", { enemy: 222, unlockedSinglePaused: false }],
+        ["81:adc", { enemy: 51, unlockedSinglePaused: true }],
+      ]),
+      specialistPending: new Map([
+        ["81:bottom", { pending: false, sameMatchupPending: false }],
+        ["81:adc", { pending: true, sameMatchupPending: false }],
+      ]),
+      specialistPlayerTabs: new Map([
+        ["81:bottom", "Beta#KR1"],
+        ["81:adc", "Alpha#KR1"],
+      ]),
+    };
+    assert.deepEqual(
+      mod.schedule_readiness(st_stale_raw, { key: "81:bottom" }, 222),
+      { ready: false, paused: false, has_players: true },
+      "不得把 81:bottom 残留 meta(enemy=222)/pending(false) 与 81:adc 活跃数据拼接误判 ready"
+    );
+    assert.equal(
+      mod.needs_dwell_refill(st_stale_raw, { key: "81:bottom" }),
+      true,
+      "活跃键 81:adc 优先于 81:bottom 残留 tab=Beta，应返回 Alpha 的 paused=true"
+    );
+    // 清除 81:adc 的 pending 后，仍严格按 81:adc 的 enemy=51 判定，不允许 enemy=222 跨敌人误判 ready
+    st_stale_raw.specialistPending.delete("81:adc");
+    assert.deepEqual(
+      mod.schedule_readiness(st_stale_raw, { key: "81:bottom" }, 222),
+      { ready: false, paused: false, has_players: true },
+      "清除 pending 后 enemy=222 仍不得跨敌人命中 81:adc(enemy=51)"
+    );
+    assert.deepEqual(
+      mod.schedule_readiness(st_stale_raw, { key: "81:bottom" }, 51),
+      { ready: true, paused: true, has_players: true },
+      "enemy=51 命中 81:adc 且 readiness 与 paused 同键一致"
+    );
+
+    // 3) runes 在原键而 players 在规范键时，不得把规范键 players 拼到原键上
+    const st_split_runes_players = {
+      specialistRunes: new Map([["157:middle", [make_row("r-mid", 0, 3000, 157, "mid")]]]),
+      specialistPlayers: new Map([["157:mid", [
+        { index: 0, playerName: "Beta", tagLine: "KR1", state: "ready", unlockedSinglePaused: false },
+      ]]]),
+      specialistRequestMeta: new Map([
+        ["157:middle", { enemy: 238, unlockedSinglePaused: true }],
+        ["157:mid", { enemy: 7, unlockedSinglePaused: false }],
+      ]),
+      specialistPending: new Map(),
+      specialistPlayerTabs: new Map([["157:mid", "Beta#KR1"]]),
+    };
+    assert.equal(mod.needs_dwell_refill(st_split_runes_players, { key: "157:middle" }), true, "157:middle 应读自身 meta.unlockedSinglePaused=true，不拼接 157:mid 的 players");
+    assert.deepEqual(
+      mod.schedule_readiness(st_split_runes_players, { key: "157:middle" }, 238),
+      { ready: true, paused: true, has_players: false },
+      "157:middle 不得借用 157:mid 的 players 导致 has_players/paused 错配"
+    );
+
+    // 4) 仅别名存在且规范键仅残留 tab：活跃别名键优先于残留 tab
+    const st_alias_only_with_stale_tab = {
+      specialistRunes: new Map([["412:utility", [make_row("r-sup", 0, 3000, 412, "support")]]]),
+      specialistPlayers: new Map([["412:utility", [
+        { index: 0, playerName: "Alpha", tagLine: "KR1", state: "ready", unlockedSinglePaused: true },
+        { index: 1, playerName: "Beta", tagLine: "KR1", state: "ready", unlockedSinglePaused: false },
+      ]]]),
+      specialistRequestMeta: new Map([["412:utility", { enemy: 89, unlockedSinglePaused: true }]]),
+      specialistPending: new Map(),
+      specialistPlayerTabs: new Map([
+        ["412:support", "Beta#KR1"],
+        ["412:utility", "Alpha#KR1"],
+      ]),
+    };
+    assert.equal(mod.needs_dwell_refill(st_alias_only_with_stale_tab, { key: "412:support" }), true, "仅别名 412:utility 活跃时，412:support 残留 tab 不得抢占");
+    assert.deepEqual(
+      mod.schedule_readiness(st_alias_only_with_stale_tab, { key: "412:support" }, 89),
+      { ready: true, paused: true, has_players: true }
+    );
+  } finally {
+    dom.window.close();
+  }
+
+  // 5) 实际入口验证：81:bottom 残留旧 tab/meta/pending(false) 时，切英雄再切回 81(enemy=222) 按 81:adc 补齐；敌人变为 51 不得误判 ready
+  const h = build_scheduler_harness();
+  try {
+    h.state.specialistPlayers ||= new Map();
+    h.state.specialistRequestMeta ||= new Map();
+    h.state.specialistPending ||= new Map();
+    h.state.specialistPlayerTabs ||= new Map();
+    const make_entry_live = (cid, live_pos, enemy_id) => make_live_snapshot(cid, false, {
+      position: live_pos,
+      players: [
+        { isCurrent: true, isAlly: true, teamId: 100, cellId: 0, position: live_pos, championId: 0, championPickIntent: cid, championLocked: false, spell1Id: 4, spell2Id: 7 },
+        { isCurrent: false, isAlly: false, teamId: 200, cellId: 5, position: live_pos, championId: enemy_id, championLocked: true, spell1Id: 4, spell2Id: 7 },
+      ],
+    });
+
+    // 81:adc 为真实活跃缓存（enemy=222，首位暂停，第二位完整）；81:bottom 残留相反 meta(enemy=51)/tab(第二位)/pending(false)
+    h.state.specialistRunes.set("81:adc", [make_row("cached-81-adc", 0, 3000, 81, "adc")]);
+    h.state.specialistPlayers.set("81:adc", [
+      { index: 0, playerName: "P81_0", tagLine: "KR1", state: "ready", unlockedSinglePaused: true },
+      { index: 1, playerName: "P81_1", tagLine: "KR1", state: "ready", unlockedSinglePaused: false },
+    ]);
+    h.state.specialistRequestMeta.set("81:adc", { enemy: 222, locked: "0", unlockedSinglePaused: true });
+    h.state.specialistPlayerTabs.set("81:adc", "P81_0#KR1");
+    h.state.specialistRequestMeta.set("81:bottom", { enemy: 51, locked: "0", unlockedSinglePaused: false });
+    h.state.specialistPending.set("81:bottom", { pending: false, sameMatchupPending: false });
+    h.state.specialistPlayerTabs.set("81:bottom", "P81_1#KR1");
+
+    // 先切去英雄 236，再切回 81(bottom, enemy=222)
+    h.state.live = make_entry_live(236, "bottom", 222);
+    h.compiled.scheduleChampSelectLoads(h.state.live);
+    await h.clock.flush();
+
+    h.state.live = make_entry_live(81, "bottom", 222);
+    const rt_81 = h.compiled.liveRecommendationTarget(h.state.live);
+    if (rt_81?.key) {
+      h.state.liveRecommendations.set(rt_81.key, {
+        resolvedPosition: "adc",
+        hasTopPlayers: true,
+        runes: { opgg: [{ key: "opgg" }] },
+        build: { position: "adc" },
+      });
+    }
+    const before_return = h.specialist_requests().length;
+    h.compiled.scheduleChampSelectLoads(h.state.live);
+    await h.clock.flush();
+    assert.ok(h.state.specialist_dwell_state?.timer_id, "切回 81(bottom, enemy=222) 应命中 81:adc 活跃缓存并挂起停留计时，不受 81:bottom 残留 meta/tab 污染");
+    await h.clock.advance(600);
+    assert.equal(h.specialist_requests().length, before_return, "切回命中 81:adc 缓存时不得重发 550ms 首包");
+    await h.clock.advance(4400);
+    assert.equal(h.refill_requests().filter((r) => Number(r.params.championId) === 81).length, 1, "切回停留满 5 秒应触发一次 refill=1");
+
+    // 敌人变化为 51（与 81:bottom 残留 meta 相同、与 81:adc 实际缓存不同）：不得误判 ready，应走正常首包
+    h.state.specialist_dwell_state = null;
+    h.state.specialist_dwell_done_stay = null;
+    h.state.live = make_entry_live(81, "bottom", 51);
+    const before_enemy_change = h.specialist_requests().length;
+    h.compiled.scheduleChampSelectLoads(h.state.live);
+    await h.clock.flush();
+    assert.equal(h.state.specialist_dwell_state, null, "敌人变为 51 时不得受 81:bottom 残留 meta(enemy=51) 误导挂起停留计时");
+    await h.clock.advance(550);
+    assert.ok(h.specialist_requests().length > before_enemy_change, "敌人变为 51 时应按未命中缓存重新发起首包请求");
+  } finally {
+    h.cleanup();
+  }
+});
+
 test.after(() => {
   if (process.env.R351_DWELL_EVIDENCE_OUT) {
     fs.mkdirSync(path.dirname(process.env.R351_DWELL_EVIDENCE_OUT), { recursive: true });

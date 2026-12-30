@@ -48,24 +48,21 @@
     return keys;
   }
 
-  // 按等价分路键顺序读取 Map 中首个命中值，优先原始键。
-  function get_spec_map_value(map_obj, keys) {
-    if (!map_obj || typeof map_obj.get !== "function") return undefined;
+  // 按等价分路键优先序选定唯一主缓存键：玩家/符文/在途请求活跃键优先，其次请求元数据键，避免残留 tab 等附表抢占或跨键拼接。
+  function select_spec_cache_key(state, keys) {
+    if (!state || !Array.isArray(keys) || !keys.length) return "";
     for (const k of keys) {
-      if (typeof map_obj.has === "function" ? map_obj.has(k) : map_obj.get(k) !== undefined) {
-        return map_obj.get(k);
+      const players = state.specialistPlayers?.get?.(k);
+      const pend = state.specialistPending?.get?.(k);
+      const has_active_pending = Boolean(pend && (pend.pending || pend.sameMatchupPending));
+      if ((Array.isArray(players) && players.length > 0) || state.specialistRunes?.has?.(k) || has_active_pending) {
+        return k;
       }
     }
-    return undefined;
-  }
-
-  // 判断 Map 中是否包含任意等价分路键。
-  function has_spec_map_key(map_obj, keys) {
-    if (!map_obj || typeof map_obj.has !== "function") return false;
     for (const k of keys) {
-      if (map_obj.has(k)) return true;
+      if (state.specialistRequestMeta?.get?.(k)) return k;
     }
-    return false;
+    return keys[0] || "";
   }
 
   // 清理待触发停留计时，并独立于 specialist_dwell_state 中止符合条件的在途请求。
@@ -3292,14 +3289,13 @@
     return Boolean(rp && mp && rp !== mp && ["top", "jungle", "mid", "adc", "support"].includes(rp));
   }
 
-  // 判断已缓存目标是否仍处于未锁定单条暂停态（统一分路别名查找键，兼容原始键与规范键，绝不跨分路混用）。
-  function needs_dwell_refill(state, target) {
-    if (!state || !target?.key) return false;
-    const keys = spec_cache_keys(target.key);
-    const players = get_spec_map_value(state.specialistPlayers, keys);
-    const meta = get_spec_map_value(state.specialistRequestMeta, keys);
+  // 按已选定的单一主缓存键判断是否处于未锁定单条暂停态，确保玩家/元数据/页签来自同一键。
+  function needs_dwell_refill_for_key(state, cache_key) {
+    if (!state || !cache_key) return false;
+    const players = state.specialistPlayers?.get?.(cache_key);
+    const meta = state.specialistRequestMeta?.get?.(cache_key);
     if (Array.isArray(players) && players.length) {
-      const tab_key = get_spec_map_value(state.specialistPlayerTabs, keys) || "";
+      const tab_key = state.specialistPlayerTabs?.get?.(cache_key) || "";
       const active = (tab_key && players.find((p) => (p?.playerName && p?.tagLine ? `${p.playerName}#${p.tagLine}` : String(p?.playerName || "")) === tab_key)) || players[0];
       if (active?.unlockedSinglePaused === true) return true;
       if (active?.unlockedSinglePaused === false) return false;
@@ -3307,22 +3303,30 @@
     return Boolean(meta?.unlockedSinglePaused === true);
   }
 
-  // 计算绝活哥缓存就绪态、单条暂停待补齐态与名单缓存态（统一分路别名查找键，严格校验对位与分路）。
+  // 判断已缓存目标是否仍处于未锁定单条暂停态（按 spec_cache_keys 选定唯一主缓存键配套读取，绝不跨键或跨分路混用）。
+  function needs_dwell_refill(state, target) {
+    if (!state || !target?.key) return false;
+    const cache_key = select_spec_cache_key(state, spec_cache_keys(target.key));
+    return needs_dwell_refill_for_key(state, cache_key);
+  }
+
+  // 计算绝活哥缓存就绪态、单条暂停待补齐态与名单缓存态（同一次调用共用同一主缓存键，保证 readiness 与 paused 一致）。
   function schedule_readiness(state, target, cur_enemy = 0) {
     if (!state || !target?.key) return { ready: false, paused: false, has_players: false };
-    const keys = spec_cache_keys(target.key);
-    const players = get_spec_map_value(state.specialistPlayers, keys) || null;
-    const meta = get_spec_map_value(state.specialistRequestMeta, keys) || null;
-    const pend = get_spec_map_value(state.specialistPending, keys) || null;
+    const cache_key = select_spec_cache_key(state, spec_cache_keys(target.key));
+    const players = (cache_key ? state.specialistPlayers?.get?.(cache_key) : null) || null;
+    const meta = (cache_key ? state.specialistRequestMeta?.get?.(cache_key) : null) || null;
+    const pend = (cache_key ? state.specialistPending?.get?.(cache_key) : null) || null;
     const is_pending = Boolean(pend && (pend.pending || pend.sameMatchupPending));
     const is_done = (p) => p?.state === "ready" || p?.state === "empty";
+    const has_runes = Boolean(cache_key && state.specialistRunes?.has?.(cache_key));
     const ready = Boolean(!is_pending && (!meta || Number(meta.enemy || 0) === Number(cur_enemy || 0)) && (
-      (has_spec_map_key(state.specialistRunes, keys) && (!players?.length || players.some(is_done)))
+      (has_runes && (!players?.length || players.some(is_done)))
       || (Array.isArray(players) && players.length > 0 && players.every(is_done))
     ));
     return {
       ready,
-      paused: Boolean(ready && needs_dwell_refill(state, target)),
+      paused: Boolean(ready && needs_dwell_refill_for_key(state, cache_key)),
       has_players: Boolean(players?.length),
     };
   }
