@@ -1180,8 +1180,17 @@ func (p *riotProvider) get(ctx context.Context, host, requestPath string, query 
 // getLimited 与 get 相同，但允许调用方指定响应大小上限；对局时间线
 // （timeline）包含逐帧事件，体积可达数 MB，需要比常规接口更大的额度。
 func (p *riotProvider) getLimitedRoute(ctx context.Context, host, requestPath string, query url.Values, out any, responseMax int64) error {
+	return p.get_limited_route_tracked(ctx, host, requestPath, query, out, responseMax, nil)
+}
+
+// get_limited_route_tracked 在保留 getLimitedRoute 原签名的前提下，通过栈上 bool 指针向非固定 embedded 外层
+// 反馈是否仍由外层负责直连记账；一旦实际走中转或本地配额溢出内部转发中转，立刻置为 false。
+func (p *riotProvider) get_limited_route_tracked(ctx context.Context, host, requestPath string, query url.Values, out any, responseMax int64, outer_direct_accounting *bool) error {
 	ctx = context.WithValue(ctx, riotRequestPathKey{}, riotPathShape(requestPath))
 	key, source := riotRequestCredential(ctx)
+	if source == "relay" && outer_direct_accounting != nil {
+		*outer_direct_accounting = false
+	}
 	if key == "" && source != "relay" {
 		return errRiotKeyMissing
 	}
@@ -1264,6 +1273,10 @@ func (p *riotProvider) getLimitedRoute(ctx context.Context, host, requestPath st
 		if err != nil {
 			accountBoundary, _ := ctx.Value(riotAccountRouteBoundaryKey{}).(bool)
 			if errors.Is(err, errRiotQuotaOverflow) && !accountBoundary {
+				// 本地配额溢出已在此处内部转发中转，外层不得再按直连成功/失败记账或重复转发。
+				if outer_direct_accounting != nil {
+					*outer_direct_accounting = false
+				}
 				return p.relayFallback(ctx, host, requestPath, query, out, responseMax)
 			}
 			if errors.Is(err, err_riot_relay_to_direct_overflow) && !accountBoundary {

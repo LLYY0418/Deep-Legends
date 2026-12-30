@@ -543,25 +543,119 @@ func run_r350_six_champions_habit_scenario(t *testing.T, scenario string, shared
 	var kr_status_probe_count atomic.Int32
 	var direct_dns_fail_count atomic.Int32
 
-	// 追踪异步对位段位回调在途状态，确保模拟时钟推进与最终统计不会无条件越过尚未结束的异步请求。
+	// 追踪异步对位段位回调完成集合与在途状态：由于 specialist_runes.go 先 Add 再启动 goroutine，
+	// 进回调才递增的 inflight==0 并不代表已派发回调结束；须结合扫描完成信号、按 fixture+阶段核对
+	// 本次应完成的 opp-<mid> 对位集合计数、后台重试与探测结束以及在途归零联合收敛。
 	var opp_rank_mu sync.Mutex
 	opp_rank_inflight := 0
-	opp_rank_idle_ch := make(chan struct{})
-	close(opp_rank_idle_ch)
-	wait_opp_rank_idle := func(stage_name string) {
+	opp_rank_completed := make(map[string]int)
+	opp_rank_changed := make(chan struct{})
+	notify_opp_rank_changed_locked := func() {
+		close(opp_rank_changed)
+		opp_rank_changed = make(chan struct{})
+	}
+	snapshot_opp_rank_completed := func() map[string]int {
 		opp_rank_mu.Lock()
-		wait_ch := opp_rank_idle_ch
-		opp_rank_mu.Unlock()
-		select {
-		case <-wait_ch:
-		case <-time.After(3 * time.Second):
-			t.Fatalf("scenario=%s shared=%v 阶段 %s 等待在途异步对位段位请求超时", scenario, shared_same_key, stage_name)
+		defer opp_rank_mu.Unlock()
+		snap := make(map[string]int, len(opp_rank_completed))
+		for k, v := range opp_rank_completed {
+			snap[k] = v
+		}
+		return snap
+	}
+	hero_opp_puuid := func(idx, m_idx int) string {
+		return fmt.Sprintf("opp-KR_%d", 950000+idx*10+m_idx)
+	}
+	has_detail_hit := func(idx, m_idx int) bool {
+		mid := fmt.Sprintf("KR_%d", 950000+idx*10+m_idx)
+		raw, ok := detail_hits.Load(mid)
+		return ok && raw.(*atomic.Int32).Load() > 0
+	}
+	find_target_state := func(champion_id int64) *specialistTargetState {
+		provider.specialistMu.Lock()
+		defer provider.specialistMu.Unlock()
+		for _, target := range provider.specialistTargets {
+			if target != nil && target.championID == champion_id {
+				return target
+			}
+		}
+		return nil
+	}
+	wait_opp_rank_settled := func(stage_name string, champion_id int64, required_min map[string]int, wait_probe_done bool) {
+		deadline_timer := time.NewTimer(3 * time.Second)
+		defer deadline_timer.Stop()
+		// 优先等待当前英雄正在进行的扫描协程退出，确保本轮所有 opponentRanks.add 已派发。
+		if target := find_target_state(champion_id); target != nil {
+			target.mu.Lock()
+			var flight_done chan struct{}
+			if len(target.players) > 0 && target.players[0] != nil && target.players[0].flight != nil {
+				flight_done = target.players[0].flight.done
+			}
+			target.mu.Unlock()
+			if flight_done != nil {
+				select {
+				case <-flight_done:
+				case <-deadline_timer.C:
+					t.Fatalf("scenario=%s shared=%v 阶段 %s 等待扫描协程结束超时", scenario, shared_same_key, stage_name)
+				}
+			}
+		}
+		for {
+			opp_rank_mu.Lock()
+			inflight := opp_rank_inflight
+			missing := make([]string, 0, len(required_min))
+			for puuid, want_min := range required_min {
+				if opp_rank_completed[puuid] < want_min {
+					missing = append(missing, fmt.Sprintf("%s(%d<%d)", puuid, opp_rank_completed[puuid], want_min))
+				}
+			}
+			changed_ch := opp_rank_changed
+			opp_rank_mu.Unlock()
+
+			rank_retry_on := false
+			if target := find_target_state(champion_id); target != nil {
+				target.mu.Lock()
+				if len(target.players) > 0 && target.players[0] != nil {
+					rank_retry_on = target.players[0].rankRetryOn
+				}
+				target.mu.Unlock()
+			}
+			probing := false
+			if wait_probe_done {
+				key_store.mu.Lock()
+				probing = key_store.probing
+				key_store.mu.Unlock()
+			}
+			if inflight == 0 && len(missing) == 0 && !rank_retry_on && !probing {
+				return
+			}
+			// 仅当只剩外部状态（rankRetryOn/probing）待收敛时使用短周期可停止定时器复查，避免死等。
+			if inflight == 0 && len(missing) == 0 {
+				recheck_timer := time.NewTimer(2 * time.Millisecond)
+				select {
+				case <-changed_ch:
+					recheck_timer.Stop()
+				case <-recheck_timer.C:
+				case <-deadline_timer.C:
+					recheck_timer.Stop()
+					t.Fatalf("scenario=%s shared=%v 阶段 %s 等待收尾超时: inflight=%d missing=%v rank_retry_on=%v probing=%v",
+						scenario, shared_same_key, stage_name, inflight, missing, rank_retry_on, probing)
+				}
+				continue
+			}
+			select {
+			case <-changed_ch:
+			case <-deadline_timer.C:
+				t.Fatalf("scenario=%s shared=%v 阶段 %s 等待在途异步对位段位请求超时: inflight=%d missing=%v rank_retry_on=%v probing=%v",
+					scenario, shared_same_key, stage_name, inflight, missing, rank_retry_on, probing)
+			}
 		}
 	}
 
 	// 锁定阶段事件同步：仅在 direct_down_30s 锁定第 6 人（t=30s）时，确保首个实际 Asia 详情先完成直连恢复，
 	// 再放行并发候选 KR 段位回调，避免模拟零耗时下中转提前耗尽全部 Asia 请求；绝不阻塞探测本身。
 	var in_lock_phase atomic.Bool
+	var lock_wait_timeout_count atomic.Int32
 	lock_first_asia_recovered := make(chan struct{})
 	var lock_first_asia_recovered_once sync.Once
 	signal_lock_first_asia_recovered := func() {
@@ -707,27 +801,28 @@ func run_r350_six_champions_habit_scenario(t *testing.T, scenario string, shared
 	// 启用对位段位查询，确保六英雄模拟真实触发并统计 kr 主机请求与额度。
 	provider.opponentRankScore = func(ctx context.Context, puuid string) rankScoreEntry {
 		opp_rank_mu.Lock()
-		if opp_rank_inflight == 0 {
-			opp_rank_idle_ch = make(chan struct{})
-		}
 		opp_rank_inflight++
+		notify_opp_rank_changed_locked()
 		opp_rank_mu.Unlock()
 		defer func() {
 			opp_rank_mu.Lock()
 			opp_rank_inflight--
-			if opp_rank_inflight == 0 {
-				close(opp_rank_idle_ch)
-			}
+			opp_rank_completed[puuid]++
+			notify_opp_rank_changed_locked()
 			opp_rank_mu.Unlock()
 		}()
 		if scenario == "direct_down_30s" && in_lock_phase.Load() {
 			// 有上限地等待锁定阶段首个实际 Asia 详情触发恢复后再发出 KR 段位请求，不阻塞探测本身。
+			// 严禁在异步回调中调用 t.Errorf，超时经原子计数回传主协程统一断言。
+			wait_timer := time.NewTimer(3 * time.Second)
 			select {
 			case <-lock_first_asia_recovered:
+				wait_timer.Stop()
 			case <-ctx.Done():
+				wait_timer.Stop()
 				return rankScoreEntry{}
-			case <-time.After(3 * time.Second):
-				t.Errorf("scenario=%s shared=%v 锁定阶段等待首个 Asia 详情恢复直连超时", scenario, shared_same_key)
+			case <-wait_timer.C:
+				lock_wait_timeout_count.Add(1)
 				return rankScoreEntry{}
 			}
 		}
@@ -742,6 +837,8 @@ func run_r350_six_champions_habit_scenario(t *testing.T, scenario string, shared
 	refill_filled_three_count := 0
 	for idx, ch := range champs {
 		base_url := fmt.Sprintf("/api/gameplay/specialist-runes?championId=%d&position=mid&progressive=1&complete=1&player=0&locked=0", ch.id)
+		before_init := snapshot_opp_rank_completed()
+		can_rank_init := provider.canQuerySpecialistOpponentRank(now_fn())
 		rec := httptest.NewRecorder()
 		test_app.handleGameplaySpecialistRunes(rec, httptest.NewRequest(http.MethodGet, base_url, nil))
 		var resp struct {
@@ -754,13 +851,21 @@ func run_r350_six_champions_habit_scenario(t *testing.T, scenario string, shared
 		if len(resp.Runes) < 1 || resp.Runes[0].Build == nil || len(resp.Runes[0].Build.SkillOrder) == 0 {
 			t.Fatalf("scenario=%s shared=%v hero #%d (%d) failed to show 1st complete row: %+v", scenario, shared_same_key, idx+1, ch.id, resp.Runes)
 		}
-		// 等待本轮已启动的异步对位段位请求结束，再推进模拟时钟 5 秒，避免时钟无条件瞬间超越在途请求。
-		wait_opp_rank_idle(fmt.Sprintf("hero_%d_initial", idx+1))
+		// 仅在首条有效对局（m_idx=1）确实被读详情且允许查对位段位时，才要求该对位完成计数 +1。
+		init_required := make(map[string]int, 1)
+		if has_detail_hit(idx, 1) && (resp.Runes[0].OpponentTier != "" || can_rank_init || provider.canQuerySpecialistOpponentRank(now_fn())) {
+			p1 := hero_opp_puuid(idx, 1)
+			init_required[p1] = before_init[p1] + 1
+		}
+		// 等待本轮已派发的异步对位段位请求全部完成，再推进模拟时钟 5 秒，避免时钟无条件瞬间超越在途请求。
+		wait_opp_rank_settled(fmt.Sprintf("hero_%d_initial", idx+1), ch.id, init_required, false)
 		// 停留补齐计时严格从首条完整行可见时刻（first_shown_sim）起算 5 秒，分别记录补齐尝试与实际满 3 条数。
 		first_shown_sim := now_fn()
 		dwell_due := r349_dwell_refill_due_at(first_shown_sim)
 		advance_clock(dwell_due.Sub(now_fn()))
 		if idx < 5 && resp.UnlockedSinglePaused {
+			before_refill := snapshot_opp_rank_completed()
+			can_rank_refill := provider.canQuerySpecialistOpponentRank(now_fn())
 			rec_refill := httptest.NewRecorder()
 			test_app.handleGameplaySpecialistRunes(rec_refill, httptest.NewRequest(http.MethodGet, base_url+"&refill=1", nil))
 			var refill_resp struct {
@@ -779,23 +884,47 @@ func run_r350_six_champions_habit_scenario(t *testing.T, scenario string, shared
 				t.Fatalf("scenario=%s shared=%v hero #%d refill returned empty complete rows", scenario, shared_same_key, idx+1)
 			}
 			refill_attempt_count++
+			refill_required := make(map[string]int, 2)
 			if complete_rows >= 3 {
 				refill_filled_three_count++
+				if can_rank_refill || provider.canQuerySpecialistOpponentRank(now_fn()) {
+					for _, m_idx := range []int{2, 4} {
+						if has_detail_hit(idx, m_idx) {
+							p_opp := hero_opp_puuid(idx, m_idx)
+							refill_required[p_opp] = before_refill[p_opp] + 1
+						}
+					}
+				}
 			}
-			wait_opp_rank_idle(fmt.Sprintf("hero_%d_refill", idx+1))
+			wait_opp_rank_settled(fmt.Sprintf("hero_%d_refill", idx+1), ch.id, refill_required, false)
 		}
 	}
 
 	// 锁定第 6 个英雄（locked=1）：必须补满 3 条完整行，且不重复读已读过的对局。
 	last_ch := champs[5]
 	lock_url := fmt.Sprintf("/api/gameplay/specialist-runes?championId=%d&position=mid&progressive=1&complete=1&player=0&locked=1", last_ch.id)
+	before_lock := snapshot_opp_rank_completed()
+	can_rank_lock := provider.canQuerySpecialistOpponentRank(now_fn())
 	rec_lock := httptest.NewRecorder()
 	in_lock_phase.Store(true)
 	test_app.handleGameplaySpecialistRunes(rec_lock, httptest.NewRequest(http.MethodGet, lock_url, nil))
-	// 兜底释放锁定阶段同步信号并等待在途异步对位段位回调全部退出后再读取统计。
+	// 兜底释放锁定阶段同步信号，等待本轮锁定新增对位（m_idx=2,4，不拿未锁定旧结果充数）、探测结束及在途归零后再读账。
 	signal_lock_first_asia_recovered()
 	in_lock_phase.Store(false)
-	wait_opp_rank_idle("hero_6_lock_done")
+	lock_required := make(map[string]int, 2)
+	if can_rank_lock || provider.canQuerySpecialistOpponentRank(now_fn()) {
+		for _, m_idx := range []int{2, 4} {
+			if has_detail_hit(5, m_idx) {
+				p_opp := hero_opp_puuid(5, m_idx)
+				lock_required[p_opp] = before_lock[p_opp] + 1
+			}
+		}
+	}
+	wait_opp_rank_settled("hero_6_lock_done", last_ch.id, lock_required, true)
+	if lock_wait_timeout_count.Load() != 0 {
+		t.Fatalf("scenario=%s shared=%v 锁定阶段等待首个 Asia 详情恢复直连超时: count=%d",
+			scenario, shared_same_key, lock_wait_timeout_count.Load())
+	}
 	var lock_resp struct {
 		Runes   []gameplayRecommendationRune `json:"runes"`
 		Pending bool                         `json:"pending"`
@@ -1061,9 +1190,11 @@ func Test_r350_p2_direct_recovery_kr_probe_race_and_post_probe_switchback(t *tes
 			default:
 			}
 			// 有上限等待并发 Asia 请求在探测期间走中转完成后再返回探测成功。
+			probe_wait_timer := time.NewTimer(3 * time.Second)
 			select {
 			case <-probe_release:
-			case <-time.After(3 * time.Second):
+				probe_wait_timer.Stop()
+			case <-probe_wait_timer.C:
 			}
 			return r206RelayResponse(http.StatusOK, []byte(`{"id":"KR","maintenances":[],"incidents":[]}`)), nil
 		}
@@ -1126,26 +1257,37 @@ func Test_r350_p2_direct_recovery_kr_probe_race_and_post_probe_switchback(t *tes
 		var entries []riotLeagueEntry
 		kr_probe_done <- provider.get(context.Background(), provider.platformHost(), "/lol/league/v4/entries/by-puuid/race-kr-probe", nil, &entries)
 	}()
+	// 统一兜底清理：任何提前 Fatal 路径均释放探测屏障并有限时收回 kr_probe_done；正常已读时不双读。
+	kr_probe_drained := false
+	defer func() {
+		release_probe()
+		if !kr_probe_drained {
+			drain_timer := time.NewTimer(3 * time.Second)
+			defer drain_timer.Stop()
+			select {
+			case <-kr_probe_done:
+			case <-drain_timer.C:
+			}
+		}
+	}()
 
+	enter_timer := time.NewTimer(3 * time.Second)
 	select {
 	case <-probe_entered:
-	case <-time.After(3 * time.Second):
-		release_probe()
+		enter_timer.Stop()
+	case <-enter_timer.C:
 		t.Fatal("t=30s KR 抢先探测未按预期进入 /lol/status/v4/platform-data")
 	}
 
 	// 确认探测进行中（probing=true），并发发起真实 Asia 详情请求，核对暂走中转。
 	var concurrent_match riotMatch
 	if err := provider.get(context.Background(), provider.clusterHost(), "/lol/match/v5/matches/KR_RACE_CONCURRENT", nil, &concurrent_match); err != nil {
-		release_probe()
 		t.Fatalf("探测并发期间 Asia 请求走中转失败: %v", err)
 	}
 	if concurrent_match.Metadata.MatchID != "KR_RACE_CONCURRENT" {
-		release_probe()
 		t.Fatalf("探测并发期间中转返回对局不匹配: %q", concurrent_match.Metadata.MatchID)
 	}
 	if relay_asia_during_probe.Load() != 1 || direct_asia_during_probe.Load() != 0 {
-		release_probe()
 		t.Fatalf("探测进行中并发 Asia 请求应暂走中转而非直连: relay=%d direct=%d",
 			relay_asia_during_probe.Load(), direct_asia_during_probe.Load())
 	}
@@ -1154,12 +1296,15 @@ func Test_r350_p2_direct_recovery_kr_probe_race_and_post_probe_switchback(t *tes
 	in_probe_window.Store(false)
 	after_probe_done.Store(true)
 	release_probe()
+	done_timer := time.NewTimer(3 * time.Second)
 	select {
 	case err := <-kr_probe_done:
+		done_timer.Stop()
+		kr_probe_drained = true
 		if err != nil {
 			t.Fatalf("KR 抢先探测后自身业务请求失败: %v", err)
 		}
-	case <-time.After(3 * time.Second):
+	case <-done_timer.C:
 		t.Fatal("等待 KR 抢先探测业务请求退出超时")
 	}
 
