@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"sort"
@@ -675,17 +676,76 @@ func Test_r349_p1_same_key_header_continuation_merges_ledger(t *testing.T) {
 }
 
 type r349_sim_metrics struct {
-	scenario            string
-	first_row_ms_list   []int64
-	avg_first_row_ms    int64
-	p50_first_row_ms    int64
-	p90_first_row_ms    int64
-	max_first_row_ms    int64
-	wait_over_5s_count  int
-	never_shown_count   int
-	total_riot_requests int64
-	asia_requests       int64
-	kr_requests         int64
+	scenario              string
+	first_row_ms_list     []int64
+	avg_first_row_ms      int64
+	p50_first_row_ms      int64
+	p90_first_row_ms      int64
+	max_first_row_ms      int64
+	wait_over_5s_count    int
+	never_shown_count     int
+	late_after_4s_count   int
+	refill_count          int
+	total_riot_requests   int64
+	asia_requests         int64
+	kr_requests           int64
+	direct_asia_requests  int64
+	relay_asia_requests   int64
+	direct_kr_requests    int64
+	relay_kr_requests     int64
+	asia_charged          int64
+	kr_charged            int64
+	direct_asia_charged   int64
+	relay_asia_charged    int64
+	direct_kr_charged     int64
+	relay_kr_charged      int64
+	asia_429_count        int64
+	kr_429_count          int64
+	kr_status_probe_count int64
+	direct_dns_fail_count int64
+}
+
+// r349_new_direct_dns_failure 构造与 Go 标准库拨号 DNS 解析失败一致的真实错误链（net.OpError{Op:"dial", Err:*net.DNSError}），
+// 供模拟直连断网阶段使用，避免无类型 errors.New 在 T04 保守回滚规则下被判为送达状态不明。
+func r349_new_direct_dns_failure(host string) error {
+	if host == "" {
+		host = "asia.api.riotgames.com"
+	}
+	return &net.OpError{
+		Op:  "dial",
+		Net: "tcp",
+		Err: &net.DNSError{
+			Err:        "no such host",
+			Name:       host,
+			IsNotFound: true,
+		},
+	}
+}
+
+// r349_is_visible_within_4s 判断绝活哥结果是否在当前选手 4 秒可见停留时间窗内到达；
+// 超过 4 秒或晚于切走时刻的迟到结果绝不能计入已展示数。
+func r349_is_visible_within_4s(effective_ms int64, finished_sim, view_started_sim, slot_end_clock time.Time) bool {
+	if effective_ms > 4000 {
+		return false
+	}
+	if finished_sim.Sub(view_started_sim) > 4*time.Second {
+		return false
+	}
+	if finished_sim.After(slot_end_clock) {
+		return false
+	}
+	return true
+}
+
+// r349_decode_specialist_json 严格核查 HTTP 200 状态码与 JSON 响应解码，不允许静默吞错。
+func r349_decode_specialist_json(rec *httptest.ResponseRecorder, dst any) error {
+	if rec.Code != http.StatusOK {
+		return fmt.Errorf("unexpected status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), dst); err != nil {
+		return fmt.Errorf("decode specialist json failed: %w body=%s", err, rec.Body.String())
+	}
+	return nil
 }
 
 // run_r349_ten_champions_simulation 模拟用户在 2 分钟（120s）内连续切换 10 个无缓存英雄、每个英雄依次查看 3 位选手（共 30 位，每位停留 4 秒且停留补齐规则照常生效）。
@@ -829,6 +889,20 @@ func run_r349_ten_champions_simulation(t *testing.T, scenario string, shared_sam
 	var total_riot atomic.Int64
 	var total_asia atomic.Int64
 	var total_kr atomic.Int64
+	var direct_asia_req atomic.Int64
+	var relay_asia_req atomic.Int64
+	var direct_kr_req atomic.Int64
+	var relay_kr_req atomic.Int64
+	var asia_charged atomic.Int64
+	var kr_charged atomic.Int64
+	var direct_asia_charged atomic.Int64
+	var relay_asia_charged atomic.Int64
+	var direct_kr_charged atomic.Int64
+	var relay_kr_charged atomic.Int64
+	var asia_429 atomic.Int64
+	var kr_429 atomic.Int64
+	var kr_status_probes atomic.Int64
+	var direct_dns_fails atomic.Int64
 	match_base_ms := start_clock.Add(-2 * time.Hour).UnixMilli()
 
 	provider.champions.client = &http.Client{Transport: r196RoundTrip(func(req *http.Request) (*http.Response, error) {
@@ -856,7 +930,8 @@ func run_r349_ten_champions_simulation(t *testing.T, scenario string, shared_sam
 		}
 		elapsed_since_start := now_fn().Sub(start_clock)
 		if !is_relay && scenario == "direct_down_30s" && elapsed_since_start < 30*time.Second {
-			return nil, errors.New("direct dns outage first 30s")
+			direct_dns_fails.Add(1)
+			return nil, r349_new_direct_dns_failure(req.URL.Hostname())
 		}
 
 		total_riot.Add(1)
@@ -883,16 +958,32 @@ func run_r349_ten_champions_simulation(t *testing.T, scenario string, shared_sam
 		}
 		if is_kr_platform {
 			total_kr.Add(1)
+			if is_relay {
+				relay_kr_req.Add(1)
+			} else {
+				direct_kr_req.Add(1)
+			}
 		} else {
 			total_asia.Add(1)
+			if is_relay {
+				relay_asia_req.Add(1)
+			} else {
+				direct_asia_req.Add(1)
+			}
 		}
 
 		if strings.Contains(req.URL.Path, "/lol/status/v4/platform-data") {
+			kr_status_probes.Add(1)
 			return r206RelayResponse(http.StatusOK, []byte(`{"id":"KR","maintenances":[],"incidents":[]}`)), nil
 		}
 
 		count_used, retry_after := take_token(bucket, 100)
 		if count_used < 0 {
+			if is_kr_platform {
+				kr_429.Add(1)
+			} else {
+				asia_429.Add(1)
+			}
 			resp_429 := r206RelayResponse(http.StatusTooManyRequests, []byte(`{"status":{"status_code":429}}`))
 			resp_429.Header.Set("Retry-After", strconv.Itoa(retry_after))
 			resp_429.Header.Set("X-Rate-Limit-Type", "application")
@@ -900,6 +991,22 @@ func run_r349_ten_champions_simulation(t *testing.T, scenario string, shared_sam
 				resp_429.Header.Set("X-Relay-Cooldown", "application")
 			}
 			return resp_429, nil
+		}
+		// 统计上游实际扣减（实扣）次数，区分主机与直连/中转线路。
+		if is_kr_platform {
+			kr_charged.Add(1)
+			if is_relay {
+				relay_kr_charged.Add(1)
+			} else {
+				direct_kr_charged.Add(1)
+			}
+		} else {
+			asia_charged.Add(1)
+			if is_relay {
+				relay_asia_charged.Add(1)
+			} else {
+				direct_asia_charged.Add(1)
+			}
 		}
 
 		make_ok := func(body string) (*http.Response, error) {
@@ -986,7 +1093,9 @@ func run_r349_ten_champions_simulation(t *testing.T, scenario string, shared_sam
 				Pending              bool                         `json:"pending"`
 				UnlockedSinglePaused bool                         `json:"unlockedSinglePaused"`
 			}
-			_ = json.Unmarshal(rec.Body.Bytes(), &resp)
+			if err := r349_decode_specialist_json(rec, &resp); err != nil {
+				t.Fatalf("scenario=%s champ=%d player=%d initial decode: %v", scenario, ch.id, p_idx, err)
+			}
 
 			player_rows := 0
 			for _, r := range resp.Runes {
@@ -994,15 +1103,28 @@ func run_r349_ten_champions_simulation(t *testing.T, scenario string, shared_sam
 					player_rows++
 				}
 			}
-			// 合成首条耗时 = 真实处理耗时 + 虚拟时钟等待 + 若返回 waitSeconds 则模拟用户在当前 4 秒停留内最多等待窗口。
+			next_idx := c_idx*3 + p_idx + 1
+			slot_end_clock := start_clock.Add(time.Duration(next_idx) * 4 * time.Second)
+			// 合成首条耗时沿用原口径 = 真实处理耗时 + 虚拟时钟等待；
+			// 仅当等待后的重试仍落在当前选手 4 秒可见时间窗内时才执行重试，且超过 4 秒的迟到结果绝不计入已展示。
 			sim_waited_ms := now_fn().Sub(view_started_sim).Milliseconds()
 			effective_ms := wall_ms + sim_waited_ms
 			if player_rows == 0 && resp.WaitSeconds > 0 {
-				if resp.WaitSeconds <= 4 {
-					advance_clock(time.Duration(resp.WaitSeconds)*time.Second + 100*time.Millisecond)
+				retry_wait := time.Duration(resp.WaitSeconds)*time.Second + 100*time.Millisecond
+				retry_at := now_fn().Add(retry_wait)
+				if !retry_at.After(slot_end_clock) && retry_at.Sub(view_started_sim) <= 4*time.Second {
+					advance_clock(retry_wait)
 					rec_retry := httptest.NewRecorder()
 					test_app.handleGameplaySpecialistRunes(rec_retry, httptest.NewRequest(http.MethodGet, url_str, nil))
-					_ = json.Unmarshal(rec_retry.Body.Bytes(), &resp)
+					resp = struct {
+						Runes                []gameplayRecommendationRune `json:"runes"`
+						WaitSeconds          int                          `json:"waitSeconds"`
+						Pending              bool                         `json:"pending"`
+						UnlockedSinglePaused bool                         `json:"unlockedSinglePaused"`
+					}{}
+					if err := r349_decode_specialist_json(rec_retry, &resp); err != nil {
+						t.Fatalf("scenario=%s champ=%d player=%d retry decode: %v", scenario, ch.id, p_idx, err)
+					}
 					for _, r := range resp.Runes {
 						if r.PlayerIndex == p_idx && r.Build != nil && len(r.Build.SkillOrder) > 0 {
 							player_rows++
@@ -1014,26 +1136,39 @@ func run_r349_ten_champions_simulation(t *testing.T, scenario string, shared_sam
 				}
 			}
 
-			// 停留补齐规则照常生效：若在该选手 4 秒停留窗口结束前已满足 specialist_dwell_refill_delay，发起真实 refill=1 静默补齐。
-			next_idx := c_idx*3 + p_idx + 1
-			slot_end_clock := start_clock.Add(time.Duration(next_idx) * 4 * time.Second)
-			if player_rows > 0 && resp.UnlockedSinglePaused {
-				dwell_fire_at := view_started_sim.Add(specialist_dwell_refill_delay)
-				if dwell_fire_at.Before(slot_end_clock) {
-					if wait_d := dwell_fire_at.Sub(now_fn()); wait_d > 0 {
-						advance_clock(wait_d)
-					}
-					refill_url := url_str + "&refill=1"
-					test_app.handleGameplaySpecialistRunes(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, refill_url, nil))
+			visible_in_window := player_rows > 0 && r349_is_visible_within_4s(effective_ms, now_fn(), view_started_sim, slot_end_clock)
+			if player_rows > 0 && !visible_in_window {
+				// 迟到结果在用户 4 秒切走后才到达：绝不计入已展示数，归入未见与迟到统计。
+				metrics.late_after_4s_count++
+				metrics.never_shown_count++
+				if effective_ms > 5000 {
+					metrics.wait_over_5s_count++
 				}
-			}
-
-			if player_rows == 0 {
+			} else if !visible_in_window {
 				metrics.never_shown_count++
 				if resp.WaitSeconds >= 5 || effective_ms > 5000 {
 					metrics.wait_over_5s_count++
 				}
 			} else {
+				// 停留补齐规则照常生效：仅在 4 秒可见窗内已出首条且到达 5 秒停留阈值前未切走时才会触发（4 秒窗不会触发 5 秒补齐）。
+				if resp.UnlockedSinglePaused {
+					dwell_fire_at := view_started_sim.Add(specialist_dwell_refill_delay)
+					if dwell_fire_at.Before(slot_end_clock) {
+						if wait_d := dwell_fire_at.Sub(now_fn()); wait_d > 0 {
+							advance_clock(wait_d)
+						}
+						refill_url := url_str + "&refill=1"
+						rec_refill := httptest.NewRecorder()
+						test_app.handleGameplaySpecialistRunes(rec_refill, httptest.NewRequest(http.MethodGet, refill_url, nil))
+						var refill_resp struct {
+							Runes []gameplayRecommendationRune `json:"runes"`
+						}
+						if err := r349_decode_specialist_json(rec_refill, &refill_resp); err != nil {
+							t.Fatalf("scenario=%s champ=%d player=%d refill decode: %v", scenario, ch.id, p_idx, err)
+						}
+						metrics.refill_count++
+					}
+				}
 				metrics.first_row_ms_list = append(metrics.first_row_ms_list, effective_ms)
 				if effective_ms > 5000 {
 					metrics.wait_over_5s_count++
@@ -1066,6 +1201,29 @@ func run_r349_ten_champions_simulation(t *testing.T, scenario string, shared_sam
 	metrics.total_riot_requests = total_riot.Load()
 	metrics.asia_requests = total_asia.Load()
 	metrics.kr_requests = total_kr.Load()
+	metrics.direct_asia_requests = direct_asia_req.Load()
+	metrics.relay_asia_requests = relay_asia_req.Load()
+	metrics.direct_kr_requests = direct_kr_req.Load()
+	metrics.relay_kr_requests = relay_kr_req.Load()
+	metrics.asia_charged = asia_charged.Load()
+	metrics.kr_charged = kr_charged.Load()
+	metrics.direct_asia_charged = direct_asia_charged.Load()
+	metrics.relay_asia_charged = relay_asia_charged.Load()
+	metrics.direct_kr_charged = direct_kr_charged.Load()
+	metrics.relay_kr_charged = relay_kr_charged.Load()
+	metrics.asia_429_count = asia_429.Load()
+	metrics.kr_429_count = kr_429.Load()
+	metrics.kr_status_probe_count = kr_status_probes.Load()
+	metrics.direct_dns_fail_count = direct_dns_fails.Load()
+	// 核对各主机请求数与「实扣 + 429 + 探测」账目完全闭环。
+	if metrics.asia_charged+metrics.asia_429_count != metrics.asia_requests {
+		t.Fatalf("scenario=%s asia accounting mismatch: req=%d charged=%d rate429=%d",
+			scenario, metrics.asia_requests, metrics.asia_charged, metrics.asia_429_count)
+	}
+	if metrics.kr_charged+metrics.kr_429_count+metrics.kr_status_probe_count != metrics.kr_requests {
+		t.Fatalf("scenario=%s kr accounting mismatch: req=%d charged=%d rate429=%d probes=%d",
+			scenario, metrics.kr_requests, metrics.kr_charged, metrics.kr_429_count, metrics.kr_status_probe_count)
+	}
 	return metrics
 }
 
@@ -1075,9 +1233,16 @@ func Test_r349_p1_ten_champions_three_players_simulation(t *testing.T) {
 		t.Run(sc, func(t *testing.T) {
 			res := run_r349_ten_champions_simulation(t, sc)
 			got_shown := 30 - res.never_shown_count
-			t.Logf("R350_SHARED_SIM scenario=%s shown=%d/30 avg_first_ms=%d p50_ms=%d p90_ms=%d max_ms=%d wait_over_5s=%d never_shown=%d total_req=%d (asia=%d kr=%d)",
+			t.Logf("R350_SHARED_SIM scenario=%s shown=%d/30 avg_first_ms=%d p50_ms=%d p90_ms=%d max_ms=%d wait_over_5s=%d never_shown=%d late_4s=%d refill=%d total_req=%d (asia=%d kr=%d) charged(asia=%d[d=%d,r=%d] kr=%d[d=%d,r=%d]) rate429(asia=%d kr=%d) dns_err=%d",
 				res.scenario, got_shown, res.avg_first_row_ms, res.p50_first_row_ms, res.p90_first_row_ms, res.max_first_row_ms,
-				res.wait_over_5s_count, res.never_shown_count, res.total_riot_requests, res.asia_requests, res.kr_requests)
+				res.wait_over_5s_count, res.never_shown_count, res.late_after_4s_count, res.refill_count,
+				res.total_riot_requests, res.asia_requests, res.kr_requests,
+				res.asia_charged, res.direct_asia_charged, res.relay_asia_charged,
+				res.kr_charged, res.direct_kr_charged, res.relay_kr_charged,
+				res.asia_429_count, res.kr_429_count, res.direct_dns_fail_count)
+			if res.refill_count != 0 {
+				t.Fatalf("%s 4s dwell window must not trigger 5s refill, got refill_count=%d", sc, res.refill_count)
+			}
 			if got_shown < 18 || res.p50_first_row_ms > 350 {
 				t.Fatalf("%s shared-quota regression: shown=%d/30 (want >=18) p50_ms=%d wait_over_5s=%d", sc, got_shown, res.p50_first_row_ms, res.wait_over_5s_count)
 			}
@@ -1089,9 +1254,16 @@ func Test_r349_p1_ten_champions_three_players_simulation(t *testing.T) {
 		for _, sc := range []string{"both_healthy", "direct_down_30s", "relay_only"} {
 			res := run_r349_ten_champions_simulation(t, sc, false)
 			shown := 30 - res.never_shown_count
-			t.Logf("R350_DIFF_KEYS_SIM scenario=%s shown=%d/30 avg_first_ms=%d p50_ms=%d p90_ms=%d max_ms=%d wait_over_5s=%d never_shown=%d total_req=%d (asia=%d kr=%d)",
+			t.Logf("R350_DIFF_KEYS_SIM scenario=%s shown=%d/30 avg_first_ms=%d p50_ms=%d p90_ms=%d max_ms=%d wait_over_5s=%d never_shown=%d late_4s=%d refill=%d total_req=%d (asia=%d kr=%d) charged(asia=%d[d=%d,r=%d] kr=%d[d=%d,r=%d]) rate429(asia=%d kr=%d) dns_err=%d",
 				res.scenario, shown, res.avg_first_row_ms, res.p50_first_row_ms, res.p90_first_row_ms, res.max_first_row_ms,
-				res.wait_over_5s_count, res.never_shown_count, res.total_riot_requests, res.asia_requests, res.kr_requests)
+				res.wait_over_5s_count, res.never_shown_count, res.late_after_4s_count, res.refill_count,
+				res.total_riot_requests, res.asia_requests, res.kr_requests,
+				res.asia_charged, res.direct_asia_charged, res.relay_asia_charged,
+				res.kr_charged, res.direct_kr_charged, res.relay_kr_charged,
+				res.asia_429_count, res.kr_429_count, res.direct_dns_fail_count)
+			if res.refill_count != 0 {
+				t.Fatalf("%s diff-key 4s dwell window must not trigger 5s refill, got refill_count=%d", sc, res.refill_count)
+			}
 			switch sc {
 			case "both_healthy":
 				if shown < 21 || res.p50_first_row_ms > 350 {
@@ -1102,13 +1274,78 @@ func Test_r349_p1_ten_champions_three_players_simulation(t *testing.T) {
 					t.Fatalf("direct_down_30s diff-key regression: shown=%d/30 never_shown=%d p50_ms=%d", shown, res.never_shown_count, res.p50_first_row_ms)
 				}
 			case "relay_only":
-				if shown < 12 || res.never_shown_count > 12 {
+				// 明确不同 Key 仅中转门槛 >= 18/30，消除旧版 shown < 12 的矛盾条件。
+				if shown < 18 || res.never_shown_count > 12 {
 					t.Fatalf("relay_only diff-key expected >=18/30 players shown, got shown=%d never_shown=%d",
 						shown, res.never_shown_count)
 				}
 			}
 		}
 	})
+}
+
+// Test_r349_p1_ten_champions_validation_guards 固化并验证旧校验盲点防护：
+// 1. 模拟直连断网错误为真实 net.OpError{Op:"dial", Err:*net.DNSError}，区别于无法判定未送达的无类型 errors.New；
+// 2. 四秒可见时间窗严格拒收迟到结果（>4000ms 或晚于切走槽位）；
+// 3. JSON 响应解码器严格拒绝非 200 与损坏 JSON。
+func Test_r349_p1_ten_champions_validation_guards(t *testing.T) {
+	// 1) 真实 DNS 失败类型 vs 旧版无类型文本错误对比
+	old_untyped_err := errors.New("direct dns outage first 30s")
+	var old_dns *net.DNSError
+	var old_op *net.OpError
+	if errors.As(old_untyped_err, &old_dns) || errors.As(old_untyped_err, &old_op) {
+		t.Fatalf("old untyped error unexpectedly matched net error types: %v", old_untyped_err)
+	}
+	if stage := networkErrorStage(old_untyped_err); stage == "dns" {
+		t.Fatalf("old untyped error unexpectedly classified as dns stage")
+	}
+
+	real_dns_err := r349_new_direct_dns_failure("asia.api.riotgames.com")
+	var dns_err *net.DNSError
+	var op_err *net.OpError
+	if !errors.As(real_dns_err, &op_err) || op_err.Op != "dial" {
+		t.Fatalf("real dns failure must wrap *net.OpError{Op:\"dial\"}, got %#v", real_dns_err)
+	}
+	if !errors.As(real_dns_err, &dns_err) || !dns_err.IsNotFound || dns_err.Name != "asia.api.riotgames.com" {
+		t.Fatalf("real dns failure must wrap *net.DNSError{IsNotFound:true}, got %#v", real_dns_err)
+	}
+	if stage := networkErrorStage(real_dns_err); stage != "dns" {
+		t.Fatalf("real dns failure must classify as dns stage, got %q", stage)
+	}
+
+	// 2) 四秒可见时间窗：4000ms 内可见，4001ms / WaitSeconds=4+100ms 迟到或越过槽位边界均不得计入
+	base := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	slot_end := base.Add(4 * time.Second)
+	if !r349_is_visible_within_4s(3999, base.Add(3999*time.Millisecond), base, slot_end) {
+		t.Fatal("3999ms inside 4s slot must be visible")
+	}
+	if !r349_is_visible_within_4s(4000, slot_end, base, slot_end) {
+		t.Fatal("exact 4000ms boundary inside 4s slot must be visible")
+	}
+	if r349_is_visible_within_4s(4001, base.Add(4001*time.Millisecond), base, slot_end) {
+		t.Fatal("4001ms late arrival must not be counted as visible")
+	}
+	if r349_is_visible_within_4s(4100, base.Add(4100*time.Millisecond), base, slot_end) {
+		t.Fatal("WaitSeconds=4 + 100ms late retry must not be counted as visible")
+	}
+	if r349_is_visible_within_4s(2000, slot_end.Add(1*time.Millisecond), base, slot_end) {
+		t.Fatal("arrival after slot_end_clock must not be counted as visible")
+	}
+
+	// 3) JSON 解码错误与非 200 响应严格报错
+	bad_status := httptest.NewRecorder()
+	bad_status.WriteHeader(http.StatusInternalServerError)
+	_, _ = bad_status.WriteString(`{"runes":[]}`)
+	var parsed map[string]any
+	if err := r349_decode_specialist_json(bad_status, &parsed); err == nil {
+		t.Fatal("expected non-200 status to fail decode check")
+	}
+	bad_json := httptest.NewRecorder()
+	bad_json.WriteHeader(http.StatusOK)
+	_, _ = bad_json.WriteString(`{broken-json`)
+	if err := r349_decode_specialist_json(bad_json, &parsed); err == nil {
+		t.Fatal("expected malformed JSON body to fail decode check")
+	}
 }
 
 // Test_r349_p1_switch_cancels_old_resumes_only_viewed_and_persists_account_puuid 验证：
