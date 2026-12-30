@@ -2,7 +2,7 @@
 "use strict";
 // 极限走A：60s 走A躲控训练（1/120s 固定步长，静态 TypedArray 池，循环零对象分配）
 const W0=window,D0=document,{cos,sin,hypot,atan2,sqrt,min,max,floor,round,PI,random}=Math,TAU=PI*2;
-const GU_PX=0.4125,DT=1/120,MAX_ACC=0.05,DRAW_GAP=1000/146,MAX_PX=660_000,MAX_DPR=1.5;
+const GU_PX=0.4125,DT=1/120,MAX_ACC=0.05,DRAW_GAP=1000/146,MAX_PX=1_500_000,MAX_DPR=1.5;
 const BW=840,BH=440,MAX_H=680,MIN_W=560,WALL=36,PR=54,FLASH_D=400,FLASH_CD=20,DUR=60,MAX_HP=5;
 const MAX_E=6,MAX_P=12,MAX_PT=32,KAL_B=0.36/0.694;
 const E_MEL=1,E_BLZ=2,E_MRG=3,E_ICON=[0,86,53,25],E_RAD=[0,58,64,56],E_BG=["","rgb(72 28 28)","rgb(76 58 22)","rgb(54 28 74)"],E_CH=["","战","钩","锢"];
@@ -11,7 +11,7 @@ const A_IDLE=0,A_WIND=1,A_CAST=2,A_DASH=3;
 const C_NONE=0,C_MOVE=1,C_ATKT=2,C_ATKM=3,C_STOP=4,C_Q=5,C_E=6;
 const K_EZQ=1,K_EZE=2,K_VNE=3,K_KLQ=4;
 const C_DK="rgba(12,18,26,0.72)",C_PU="rgba(156,82,224,0.3)",C_RD="rgba(224,92,92,0.24)",C_GD="rgba(240,190,92,0.32)";
-const dec=(v,d)=>v>d?v-d:0,grade_of=s=>s>=1450?"S":s>=1050?"A":s>=700?"B":s>=360?"C":"D";
+const dec=(v,d)=>v>d?v-d:0,grade_of=(s,ok)=>s>=1450&&ok?"S":s>=1050?"A":s>=700?"B":s>=360?"C":"D";
 
 // 三档难度与三英雄表
 const DIFF_ARR=[
@@ -128,9 +128,8 @@ function rsz(force){
 if(dead)return;
 const sr=sh_el.getBoundingClientRect?.(),sw=sh_el.clientWidth||sr?.width||0,ih=W0.innerHeight||0,cr=sw?null:canvas.getBoundingClientRect?.();
 const w=round(sw?max(320,sw):(cr?.width||BW)),h=clamp(round(sw?(ih>0?ih-(sr?.top>0?sr.top:204)-20:BH):(cr?.height||BH)),BH,MAX_H);
-let nd=min(W0.devicePixelRatio||1,MAX_DPR);
-if(round(w*nd)*round(h*nd)>MAX_PX)nd=sqrt(MAX_PX/max(1,w*h));
-const cw=max(1,floor(w*nd)),ch=max(1,floor(h*nd));
+let nd=min(W0.devicePixelRatio||1,MAX_DPR),cw=max(1,round(w*nd)),ch=max(1,round(h*nd));
+if(cw*ch>MAX_PX){nd=sqrt(MAX_PX/max(1,w*h));cw=max(1,floor(w*nd));ch=max(1,floor(h*nd));}
 if(!force&&w===css_w&&h===css_h&&canvas.width===cw&&canvas.height===ch)return;
 if(!force&&phase==="playing"&&!paused){pend_rsz=true;return;}
 pend_rsz=false;css_w=w;css_h=h;dpr=cw/w;vsc=min(h/BH,w/MIN_W);wpx_w=w/vsc;wpx_h=h/vsc;aw=wpx_w/GU_PX;ah=wpx_h/GU_PX;
@@ -386,7 +385,7 @@ if(hp<=0)settle();
 
 function step(dt,no_sp){
 if(phase!=="playing")return;
-elapsed+=dt;if(elapsed>=DUR){elapsed=DUR;settle();return;}
+elapsed+=dt;if(elapsed>=DUR-1e-5){elapsed=DUR;settle();return;}
 aa_cd=dec(aa_cd,dt);sk_q=dec(sk_q,dt);sk_e=dec(sk_e,dt);fl_cd=dec(fl_cd,dt);
 vn_qt=dec(vn_qt,dt);kl_gr=dec(kl_gr,dt);mk_t=dec(mk_t,dt);imm_t=dec(imm_t,dt);
 if(vn_wt>0){vn_wt-=dt;if(vn_wt<=0)vn_wt=vn_wid=vn_ws=0;}
@@ -580,7 +579,7 @@ if(phase==="settled")return;
 phase="settled";stop_raf();clr_tm();sync_hud(true);draw();
 const iv=1/cur_as(),opp=st_aaf+(st_wait+st_cw)/max(0.05,iv),ry=opp>0.2?min(100,round((st_aaf/opp)*100)):0;
 const dl=st_aaf>0?round((st_wait*1000)/st_aaf):0,sk=st_skc>0?round((st_skh/st_skc)*100):0;
-const ct=st_dod+st_cch,dd=ct>0?round((st_dod/ct)*100):100,hr=st_aaf>0?round((st_hop/st_aaf)*100):0,gr=grade_of(score);
+const ct=st_dod+st_cch,dd=ct>0?round((st_dod/ct)*100):100,hr=st_aaf>0?round((st_hop/st_aaf)*100):0,gr=grade_of(score,hp>0&&elapsed>=DUR);
 if(!cas_on){
 const p=get_p(),rk=`${hero.id}_${d_cfg().key}`,pr=p.kite.records[rk]||[0,"",0];
 p.kite.hero=hero.id;p.kite.records[rk]=[max(pr[0]|0,score),"DCBAS".indexOf(gr)>"DCBAS".indexOf(pr[1]||"")?gr:(pr[1]||gr),(pr[2]|0)+1];
@@ -614,7 +613,7 @@ sync_h_img();start_round(no_sp);
 }
 
 function pause(){
-if(dead||phase!=="playing"||paused)return;
+if(dead||phase!=="playing"||(paused&&!res_cd))return;
 paused=true;res_cd=0;stop_raf();clr_tm();try{audio?.suspend?.();}catch(_){}
 card_el.innerHTML=`<strong>已暂停</strong><div class="gc-group">${btn("gc-btn gc-btn-primary","data-kt-resume","继续 / Enter")}${btn("gc-btn","data-kt-lobby","返回大厅")}</div>`;
 ov_el.hidden=false;
