@@ -781,3 +781,253 @@ func Test_r351_p3_parallelism_reset_cancel_and_reserves(t *testing.T) {
 		t.Logf("METRICS p3_reset_cancel_reserves scan_at_90=%d tl_at_90=%v post_reset_admitted=true", scan_granted, tl_ok)
 	})
 }
+
+// Test_r351_p3_background_gate_cold_start_and_host_release_guard 验证两项审查缺陷回归：
+// 1. 前后台及多区共享额度在门锁下竞争最后一个允许名额，绝不重复放行或丢同步；
+// 2. 冷启动无响应头时后台共用 cold_host_windows，跨区共享 30% 预留且发送前失败精准回退；
+// 3. 队列非空时后台拒绝且绝不扣减任何窗口；
+// 4. 重复释放无余额的 host A 绝不穿透扣减 host B 及原子汇总 specialist_reserved_atomic。
+func Test_r351_p3_background_gate_cold_start_and_host_release_guard(t *testing.T) {
+	base_time := time.Date(2026, 12, 30, 15, 0, 0, 0, time.UTC)
+	const (
+		asia_host     = "asia.api.riotgames.com"
+		americas_host = "americas.api.riotgames.com"
+		test_path     = "/lol/match/v5/matches/KR_351_BG_P3"
+	)
+
+	t.Run("multi_region_background_race_for_last_allowed_slot", func(t *testing.T) {
+		now_fn, _ := r351_new_clock(base_time)
+		_, root_kr := r351_new_embedded_provider(t, riot_shared_key_same, now_fn)
+		jp1 := root_kr.forPlatform("jp1")
+		tw2 := root_kr.forPlatform("tw2")
+		reset_at := base_time.Add(90 * time.Second)
+
+		// 100/120 窗口下后台上限为 max(1, 100*7/10+1) = 71，已用 70 时仅剩最后一个后台允许名额。
+		r351_p3_seed_host_window(root_kr, asia_host, 100, 70, reset_at)
+
+		scope := riotRequestRateScope(asia_host, test_path)
+		start_barrier := make(chan struct{})
+		providers := []*riotProvider{root_kr, jp1, tw2}
+		var admitted atomic.Int32
+		var throttled atomic.Int32
+		var nil_res atomic.Int32
+		var cost_skipped atomic.Int64
+		var wg sync.WaitGroup
+		for _, prov := range providers {
+			wg.Add(1)
+			go func(p *riotProvider) {
+				defer wg.Done()
+				ctx, cost := newProRefreshCost(context.WithValue(withRiotBackground(context.Background()), riotRateScopeKey{}, scope))
+				<-start_barrier
+				res, err := p.wait_with_reservation(ctx)
+				if err == nil {
+					admitted.Add(1)
+					if res == nil {
+						nil_res.Add(1)
+					}
+				} else if errors.Is(err, errThrottled) {
+					throttled.Add(1)
+					cost_skipped.Add(cost.skipped.Load())
+				} else {
+					t.Errorf("unexpected background wait error: %v", err)
+				}
+			}(prov)
+		}
+		close(start_barrier)
+		wg.Wait()
+
+		kr_used, _ := r351_app_and_method_used(root_kr, asia_host, scope.method, now_fn())
+		jp_used, _ := r351_app_and_method_used(jp1, asia_host, scope.method, now_fn())
+		t.Logf("METRICS p3_bg_multi_region_last_slot admitted=%d throttled=%d nil_res=%d skipped=%d kr_used=%d jp_used=%d",
+			admitted.Load(), throttled.Load(), nil_res.Load(), cost_skipped.Load(), kr_used, jp_used)
+		if admitted.Load() != 1 || throttled.Load() != 2 || nil_res.Load() != 0 || cost_skipped.Load() != 2 || kr_used != 71 || jp_used != 71 {
+			t.Fatalf("multi-region background race failed: admitted=%d throttled=%d nil_res=%d skipped=%d kr=%d jp=%d",
+				admitted.Load(), throttled.Load(), nil_res.Load(), cost_skipped.Load(), kr_used, jp_used)
+		}
+	})
+
+	t.Run("foreground_and_background_race_at_last_bg_slot_stays_atomic", func(t *testing.T) {
+		for round := 0; round < 10; round++ {
+			now_fn, _ := r351_new_clock(base_time)
+			_, root_kr := r351_new_embedded_provider(t, riot_shared_key_same, now_fn)
+			jp1 := root_kr.forPlatform("jp1")
+			reset_at := base_time.Add(90 * time.Second)
+			r351_p3_seed_host_window(root_kr, asia_host, 100, 70, reset_at)
+
+			scope := riotRequestRateScope(asia_host, test_path)
+			start_barrier := make(chan struct{})
+			var fg_admitted, bg_admitted atomic.Int32
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				ctx := context.WithValue(context.Background(), riotRateScopeKey{}, scope)
+				<-start_barrier
+				res, err := root_kr.wait_with_reservation(ctx)
+				if err != nil || res == nil {
+					t.Errorf("round %d foreground wait failed: res=%v err=%v", round, res, err)
+					return
+				}
+				fg_admitted.Add(1)
+			}()
+			go func() {
+				defer wg.Done()
+				ctx := context.WithValue(withRiotBackground(context.Background()), riotRateScopeKey{}, scope)
+				<-start_barrier
+				res, err := jp1.wait_with_reservation(ctx)
+				if err == nil {
+					if res == nil {
+						t.Errorf("round %d background returned nil reservation", round)
+					}
+					bg_admitted.Add(1)
+				} else if !errors.Is(err, errThrottled) {
+					t.Errorf("round %d unexpected background error: %v", round, err)
+				}
+			}()
+			close(start_barrier)
+			wg.Wait()
+
+			total_admitted := int(fg_admitted.Load() + bg_admitted.Load())
+			kr_used, _ := r351_app_and_method_used(root_kr, asia_host, scope.method, now_fn())
+			jp_used, _ := r351_app_and_method_used(jp1, asia_host, scope.method, now_fn())
+			if kr_used != 70+total_admitted || jp_used != 70+total_admitted {
+				t.Fatalf("round %d fg/bg race lost atomic accounting: fg=%d bg=%d kr_used=%d jp_used=%d want=%d",
+					round, fg_admitted.Load(), bg_admitted.Load(), kr_used, jp_used, 70+total_admitted)
+			}
+		}
+	})
+
+	t.Run("background_cold_start_shares_cold_host_window_and_rolls_back", func(t *testing.T) {
+		now_fn, advance_clock := r351_new_clock(base_time)
+		_, root_kr := r351_new_embedded_provider(t, riot_shared_key_same, now_fn)
+		jp1 := root_kr.forPlatform("jp1")
+		scope := riotRequestRateScope(asia_host, test_path)
+
+		// 无响应头冷启动：通过前台分批写入 64 次到共享冷启动窗口（90*7/10=63，64 次后后台必须让出 30% 预留）。
+		for i := 0; i < 64; i++ {
+			if i > 0 && i%10 == 0 {
+				advance_clock(2 * time.Second)
+			}
+			fg_ctx := context.WithValue(context.Background(), riotRateScopeKey{}, scope)
+			res, err := root_kr.wait_with_reservation(fg_ctx)
+			if err != nil || res == nil {
+				t.Fatalf("cold start fg #%d failed: %v", i, err)
+			}
+		}
+
+		// 另一大区 jp1 本身 longWindow 为空，但共享同 host 冷启动窗口已达 64，后台必须被拒绝且跳过计数 +1。
+		bg_ctx, bg_cost := newProRefreshCost(context.WithValue(withRiotBackground(context.Background()), riotRateScopeKey{}, scope))
+		if res, err := jp1.wait_with_reservation(bg_ctx); !errors.Is(err, errThrottled) || res != nil {
+			t.Fatalf("jp1 background must observe shared cold_host_window 30%% reserve: res=%v err=%v", res, err)
+		}
+		if bg_cost.skipped.Load() != 1 {
+			t.Fatalf("expected skipped=1 on cold start yield, got=%d", bg_cost.skipped.Load())
+		}
+
+		// 另测冷启动正常后台预扣返回完整 legacy 票据，且 rollback 精确退回 cold_host_windows。
+		now_fn2, _ := r351_new_clock(base_time)
+		_, root2 := r351_new_embedded_provider(t, riot_shared_key_same, now_fn2)
+		jp2 := root2.forPlatform("jp1")
+		bg_ctx2 := context.WithValue(withRiotBackground(context.Background()), riotRateScopeKey{}, scope)
+		res, err := jp2.wait_with_reservation(bg_ctx2)
+		if err != nil || res == nil || !res.legacy || res.legacy_slot_id == 0 {
+			t.Fatalf("cold start background must return legacy reservation: res=%+v err=%v", res, err)
+		}
+		cold_win := root2.cold_host_window_existing(jp2.quota_source_key(), asia_host)
+		if cold_win == nil {
+			t.Fatal("expected cold_host_window to be populated by background admission")
+		}
+		used_before, _ := cold_win.long_snapshot(now_fn2(), 2*time.Minute)
+		if used_before != 1 {
+			t.Fatalf("expected cold_host_window used=1 before rollback, got=%d", used_before)
+		}
+		if !res.rollback() {
+			t.Fatal("cold start background rollback must return true")
+		}
+		used_after, _ := cold_win.long_snapshot(now_fn2(), 2*time.Minute)
+		if used_after != 0 {
+			t.Fatalf("expected cold_host_window used=0 after rollback, got=%d", used_after)
+		}
+	})
+
+	t.Run("background_yields_without_consuming_when_queue_non_empty", func(t *testing.T) {
+		now_fn, _ := r351_new_clock(base_time)
+		_, root_kr := r351_new_embedded_provider(t, riot_shared_key_same, now_fn)
+		scope := riotRequestRateScope(asia_host, test_path)
+
+		// 1. 有响应头窗口场景：limitQueue 非空时后台直接拒绝，绝不扣减 app/method 窗口。
+		r351_p3_seed_host_window(root_kr, asia_host, 100, 10, base_time.Add(90*time.Second))
+		root_kr.limitMu.Lock()
+		root_kr.limitQueue = []*riotLimitWaiter{{}}
+		root_kr.limitMu.Unlock()
+		bg_ctx, cost := newProRefreshCost(context.WithValue(withRiotBackground(context.Background()), riotRateScopeKey{}, scope))
+		if res, err := root_kr.wait_with_reservation(bg_ctx); !errors.Is(err, errThrottled) || res != nil {
+			t.Fatalf("background must yield when limitQueue is non-empty: res=%v err=%v", res, err)
+		}
+		used_after, _ := r351_app_and_method_used(root_kr, asia_host, scope.method, now_fn())
+		if used_after != 10 || cost.skipped.Load() != 1 {
+			t.Fatalf("non-empty queue must not consume scoped quota: used=%d skipped=%d", used_after, cost.skipped.Load())
+		}
+
+		// 2. 冷启动无响应头场景：limitQueue 非空时后台拒绝，绝不写入 shortWindow/longWindow/cold_host_windows。
+		now_fn2, _ := r351_new_clock(base_time)
+		_, root_cold := r351_new_embedded_provider(t, riot_shared_key_same, now_fn2)
+		root_cold.limitMu.Lock()
+		root_cold.limitQueue = []*riotLimitWaiter{{}}
+		root_cold.limitMu.Unlock()
+		bg_ctx2, cost2 := newProRefreshCost(context.WithValue(withRiotBackground(context.Background()), riotRateScopeKey{}, scope))
+		if res, err := root_cold.wait_with_reservation(bg_ctx2); !errors.Is(err, errThrottled) || res != nil {
+			t.Fatalf("cold start background must yield when limitQueue is non-empty: res=%v err=%v", res, err)
+		}
+		root_cold.limitMu.Lock()
+		short_len, long_len := len(root_cold.shortWindow), len(root_cold.longWindow)
+		root_cold.limitMu.Unlock()
+		cold_win := root_cold.cold_host_window_existing(root_cold.quota_source_key(), asia_host)
+		cold_used := 0
+		if cold_win != nil {
+			cold_used, _ = cold_win.long_snapshot(now_fn2(), 2*time.Minute)
+		}
+		if short_len != 0 || long_len != 0 || cold_used != 0 || cost2.skipped.Load() != 1 {
+			t.Fatalf("non-empty queue must not consume cold start quota: short=%d long=%d cold=%d skipped=%d",
+				short_len, long_len, cold_used, cost2.skipped.Load())
+		}
+	})
+
+	t.Run("duplicate_release_host_a_does_not_decrement_host_b_or_atomic_total", func(t *testing.T) {
+		now_fn, _ := r351_new_clock(base_time)
+		_, root_kr := r351_new_embedded_provider(t, riot_shared_key_same, now_fn)
+		reset_at := base_time.Add(90 * time.Second)
+		r351_p3_seed_host_window(root_kr, asia_host, 100, 10, reset_at)
+		r351_p3_seed_host_window(root_kr, americas_host, 100, 10, reset_at)
+
+		// 在同实例上分别预占 host A (1) 与 host B (2)，汇总应为 3。
+		ga, _, ta := root_kr.reserve_specialist_scan_quota_ticket(asia_host, now_fn(), 1, false)
+		gb, _, tb := root_kr.reserve_specialist_scan_quota_ticket(americas_host, now_fn(), 2, false)
+		if ga != 1 || gb != 2 || ta == nil || tb == nil {
+			t.Fatalf("unexpected grants: ga=%d gb=%d", ga, gb)
+		}
+		defer tb.release_all()
+
+		// 正常释放 host A 后，host A=0, host B=2, atomic=2。
+		if released := ta.release_all(); released != 1 {
+			t.Fatalf("expected ta release=1, got=%d", released)
+		}
+		// 再次直接对已无余额的 host A 与无关 host C 调用 release_specialist_quota_for_host，绝不能穿透扣减 host B 或汇总！
+		root_kr.release_specialist_quota_for_host(asia_host, 1)
+		root_kr.release_specialist_quota_for_host(asia_host, 5)
+		root_kr.release_specialist_quota_for_host("europe.api.riotgames.com", 2)
+
+		root_kr.limitMu.Lock()
+		host_a_rem := root_kr.specialist_reserved_by_host[asia_host]
+		host_b_rem := root_kr.specialist_reserved_by_host[americas_host]
+		total_field := root_kr.specialistReserved
+		root_kr.limitMu.Unlock()
+		total_atomic := root_kr.specialist_reserved_atomic.Load()
+		t.Logf("METRICS p3_duplicate_release_guard host_a=%d host_b=%d total_field=%d total_atomic=%d",
+			host_a_rem, host_b_rem, total_field, total_atomic)
+		if host_a_rem != 0 || host_b_rem != 2 || total_field != 2 || total_atomic != 2 {
+			t.Fatalf("duplicate release of host A corrupted host B or atomic summary: a=%d b=%d field=%d atomic=%d",
+				host_a_rem, host_b_rem, total_field, total_atomic)
+		}
+	})
+}

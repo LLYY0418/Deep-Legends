@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"sort"
@@ -856,7 +857,8 @@ func run_r349_ten_champions_simulation(t *testing.T, scenario string, shared_sam
 		}
 		elapsed_since_start := now_fn().Sub(start_clock)
 		if !is_relay && scenario == "direct_down_30s" && elapsed_since_start < 30*time.Second {
-			return nil, errors.New("direct dns outage first 30s")
+			// P2 仅对确证发送前失败（DNS/拨号/TLS 握手）回退预扣，此处使用真实 *net.DNSError 表达直连 DNS 故障。
+			return nil, &net.DNSError{Err: "direct dns outage first 30s", Name: req.URL.Host, IsNotFound: true}
 		}
 
 		total_riot.Add(1)

@@ -337,6 +337,7 @@ func (p *riotProvider) release_specialist_quota_for_host(host string, count int)
 	}
 	p.limitMu.Lock()
 	if p.specialist_reserved_by_host != nil {
+		// 已启用按主机分域预占账本时，若目标主机无余额直接解锁返回，绝不穿透到旧汇总扣减误伤其他主机。
 		if cur := p.specialist_reserved_by_host[host]; cur > 0 {
 			dec := min(cur, count)
 			if cur-dec == 0 {
@@ -350,9 +351,9 @@ func (p *riotProvider) release_specialist_quota_for_host(host string, count int)
 			}
 			p.specialistReserved = total
 			p.specialist_reserved_atomic.Store(int64(total))
-			p.limitMu.Unlock()
-			return
 		}
+		p.limitMu.Unlock()
+		return
 	}
 	p.specialistReserved = max(0, p.specialistReserved-count)
 	p.specialist_reserved_atomic.Store(int64(p.specialistReserved))
@@ -784,10 +785,8 @@ func (p *riotProvider) wait_with_reservation(ctx context.Context) (reservation *
 		if err := p.waitForRiotForeground(ctx); err != nil {
 			return nil, err
 		}
-		if err := p.admitRiotBackground(ctx); err != nil {
-			return nil, err
-		}
-		return nil, nil
+		// 后台准入同样走来源+host 门锁与冷启动窗口并返回完整预扣票据，确保发送前失败可精准回退。
+		return p.admit_riot_background_with_reservation(ctx)
 	}
 	// Inspect before the FIFO as well as at its head: foreground overflow
 	// must not join a long local-quota wait owned by another request.

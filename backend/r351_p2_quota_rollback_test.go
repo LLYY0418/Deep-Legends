@@ -1052,3 +1052,216 @@ func Test_r351_p2_cross_region_isolation_and_edge_cases(t *testing.T) {
 		}
 	})
 }
+
+// Test_r351_p2_background_wait_reservation_and_rollback 验证后台请求同样返回完整预扣票据：
+// 1. 后台 DNS 失败（确证未发送）时按原窗口精准退回 app/method 计数、撤回 own_sent 与业务计数；
+// 2. 后台服务端已读请求后发响应前断开时保守计账，绝不回退；
+// 3. 后台旧窗口请求在新窗口拨号失败绝不误扣新窗口，且回退绝不低于 server_confirmed 下限。
+func Test_r351_p2_background_wait_reservation_and_rollback(t *testing.T) {
+	base_time := time.Date(2026, 12, 30, 13, 0, 0, 0, time.UTC)
+	const host = "asia.api.riotgames.com"
+	const path = "/lol/match/v5/matches/KR_351_BG"
+	method_key := riotRequestRateScope(host, path).method
+
+	read_own_sent := func(p *riotProvider, target_host string) (int, int) {
+		root := p.root_riot_provider()
+		root.shared_quota_mu.Lock()
+		defer root.shared_quota_mu.Unlock()
+		obs := root.route_rate_obs["direct|"+target_host]
+		return obs.own_sent, obs.own_sent_at_header
+	}
+
+	t.Run("background_dns_failure_rolls_back_and_unnotes_route_attempt", func(t *testing.T) {
+		now_fn, _ := r351_new_clock(base_time)
+		_, provider := r351_new_embedded_provider(t, riot_shared_key_same, now_fn)
+
+		var direct_received atomic.Int32
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			n := int(direct_received.Add(1))
+			r351_write_rate_headers(w, n, n)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}))
+		defer srv.Close()
+
+		var dial_seq atomic.Int32
+		dialer := &net.Dialer{Timeout: 2 * time.Second}
+		provider.champions.client = &http.Client{Transport: &http.Transport{
+			TLSClientConfig:   &tls.Config{InsecureSkipVerify: true},
+			DisableKeepAlives: true,
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				if dial_seq.Add(1) == 2 {
+					return nil, &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
+				}
+				return dialer.DialContext(ctx, network, srv.Listener.Addr().String())
+			},
+		}}
+
+		counter := &specialistQuotaCounter{}
+		bg_ctx := withSpecialistQuotaCounter(withRiotBackground(context.WithValue(context.Background(), riotRouteKey{}, "direct")), counter)
+		var out map[string]any
+		if err := provider.get(bg_ctx, host, path, nil, &out); err != nil {
+			t.Fatalf("background init request failed: %v", err)
+		}
+		own_before, header_before := read_own_sent(provider, host)
+		if err := provider.get(bg_ctx, host, path, nil, &out); err == nil {
+			t.Fatal("expected background dns error on second request")
+		}
+		app_used, method_used := r351_app_and_method_used(provider, host, method_key, now_fn())
+		own_after, header_after := read_own_sent(provider, host)
+		t.Logf("METRICS bg_dns_failure upstream=%d app=%d method=%d specialist=%d own_sent=%d->%d header=%d->%d",
+			direct_received.Load(), app_used, method_used, counter.requests.Load(), own_before, own_after, header_before, header_after)
+		if direct_received.Load() != 1 || app_used != 1 || method_used != 1 || counter.requests.Load() != 1 || own_after != own_before {
+			t.Fatalf("background dns failure must rollback cleanly: upstream=%d app=%d method=%d specialist=%d own_sent=%d want=%d",
+				direct_received.Load(), app_used, method_used, counter.requests.Load(), own_after, own_before)
+		}
+	})
+
+	t.Run("background_server_received_disconnect_stays_charged", func(t *testing.T) {
+		now_fn, _ := r351_new_clock(base_time)
+		_, provider := r351_new_embedded_provider(t, riot_shared_key_same, now_fn)
+
+		var direct_received atomic.Int32
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			n := int(direct_received.Add(1))
+			if n == 2 {
+				if hj, ok := w.(http.Hijacker); ok {
+					if conn, _, err := hj.Hijack(); err == nil {
+						_ = conn.Close()
+						return
+					}
+				}
+			}
+			r351_write_rate_headers(w, n, n)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}))
+		defer srv.Close()
+
+		dialer := &net.Dialer{Timeout: 2 * time.Second}
+		provider.champions.client = &http.Client{Transport: &http.Transport{
+			TLSClientConfig:   &tls.Config{InsecureSkipVerify: true},
+			DisableKeepAlives: true,
+			DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+				return dialer.DialContext(ctx, network, srv.Listener.Addr().String())
+			},
+		}}
+
+		counter := &specialistQuotaCounter{}
+		bg_ctx := withSpecialistQuotaCounter(withRiotBackground(context.WithValue(context.Background(), riotRouteKey{}, "direct")), counter)
+		var out map[string]any
+		if err := provider.get(bg_ctx, host, path, nil, &out); err != nil {
+			t.Fatalf("background init request failed: %v", err)
+		}
+		if err := provider.get(bg_ctx, host, path, nil, &out); err == nil {
+			t.Fatal("expected disconnect error on second background request")
+		}
+		app_used, method_used := r351_app_and_method_used(provider, host, method_key, now_fn())
+		own_after, _ := read_own_sent(provider, host)
+		t.Logf("METRICS bg_server_disconnect upstream=%d app=%d method=%d specialist=%d own_sent=%d",
+			direct_received.Load(), app_used, method_used, counter.requests.Load(), own_after)
+		if direct_received.Load() != 2 || app_used != 2 || method_used != 2 || counter.requests.Load() != 2 || own_after != 2 {
+			t.Fatalf("background disconnect after server received must remain charged: upstream=%d app=%d method=%d specialist=%d own_sent=%d",
+				direct_received.Load(), app_used, method_used, counter.requests.Load(), own_after)
+		}
+	})
+
+	t.Run("background_cross_window_and_server_confirmed_floor", func(t *testing.T) {
+		now_fn, advance_clock := r351_new_clock(base_time)
+		_, provider := r351_new_embedded_provider(t, riot_shared_key_same, now_fn)
+
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen closed port: %v", err)
+		}
+		closed_addr := ln.Addr().String()
+		_ = ln.Close()
+
+		var server_hits atomic.Int32
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			n := int(server_hits.Add(1))
+			if n == 1 {
+				r351_write_rate_headers(w, 1, 1)
+			} else {
+				r351_write_rate_headers(w, 1, 1)
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}))
+		defer srv.Close()
+
+		dial_blocked := make(chan struct{}, 1)
+		dial_release := make(chan struct{})
+		dialer := &net.Dialer{Timeout: 2 * time.Second}
+		var dial_seq atomic.Int32
+		provider.champions.client = &http.Client{Transport: &http.Transport{
+			TLSClientConfig:   &tls.Config{InsecureSkipVerify: true},
+			DisableKeepAlives: true,
+			DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+				if dial_seq.Add(1) == 2 {
+					dial_blocked <- struct{}{}
+					<-dial_release
+					return dialer.DialContext(ctx, network, closed_addr)
+				}
+				return dialer.DialContext(ctx, network, srv.Listener.Addr().String())
+			},
+		}}
+
+		bg_ctx := withRiotBackground(context.WithValue(context.Background(), riotRouteKey{}, "direct"))
+		var out map[string]any
+		// 1. 窗口 1 初始请求，建立响应头窗口（used=1, server_confirmed=1）。
+		if err := provider.get(bg_ctx, host, path, nil, &out); err != nil {
+			t.Fatalf("init failed: %v", err)
+		}
+		// 2. 窗口 1 第二条后台请求预扣后停在拨号前。
+		advance_clock(10 * time.Second)
+		req2_err := make(chan error, 1)
+		go func() {
+			var out2 map[string]any
+			req2_err <- provider.get(bg_ctx, host, path, nil, &out2)
+		}()
+		select {
+		case <-dial_blocked:
+		case <-time.After(3 * time.Second):
+			close(dial_release)
+			t.Fatal("background req2 did not block at dial")
+		}
+		// 3. 推进到窗口 2 并完成一次新窗口请求（新窗口 used=1, server_confirmed=1）。
+		advance_clock(115 * time.Second)
+		if err := provider.get(bg_ctx, host, path, nil, &out); err != nil {
+			close(dial_release)
+			t.Fatalf("new window background req failed: %v", err)
+		}
+		// 4. 放行旧窗口拨号失败：跨窗口绝不能扣减新窗口。
+		close(dial_release)
+		if err := <-req2_err; err == nil {
+			t.Fatal("expected dial refused on old window background req")
+		}
+		app_used, method_used := r351_app_and_method_used(provider, host, method_key, now_fn())
+		if app_used != 1 || method_used != 1 {
+			t.Fatalf("old window background rollback touched new window: app=%d method=%d", app_used, method_used)
+		}
+
+		// 5. 同窗口 server_confirmed 下限：后台预扣到 used=2，随后服务端响应头确认已用 2，再回退该票据绝不能低于 2。
+		scope := riotRequestRateScope(host, path)
+		scope_ctx := context.WithValue(withRiotBackground(context.Background()), riotRateScopeKey{}, scope)
+		res, wait_err := provider.wait_with_reservation(scope_ctx)
+		if wait_err != nil || res == nil {
+			t.Fatalf("background wait_with_reservation must return non-nil reservation: res=%v err=%v", res, wait_err)
+		}
+		provider.observeRiotRate(scope, http.Header{
+			"X-App-Rate-Limit":          {"100:120"},
+			"X-App-Rate-Limit-Count":    {"2:120"},
+			"X-Method-Rate-Limit":       {"100:120"},
+			"X-Method-Rate-Limit-Count": {"2:120"},
+		}, http.StatusOK)
+		if !res.rollback() {
+			t.Fatal("first rollback should execute")
+		}
+		app_floor, method_floor := r351_app_and_method_used(provider, host, method_key, now_fn())
+		t.Logf("METRICS bg_cross_window_and_floor post_cross_app=%d post_floor_app=%d post_floor_method=%d", app_used, app_floor, method_floor)
+		if app_floor != 2 || method_floor != 2 {
+			t.Fatalf("background rollback dropped below server_confirmed floor: app=%d method=%d want=2", app_floor, method_floor)
+		}
+	})
+}
