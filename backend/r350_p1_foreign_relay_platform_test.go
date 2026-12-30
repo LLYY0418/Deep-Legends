@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
@@ -48,39 +49,15 @@ func run_real_riot_worker_batch(t *testing.T, batch []r350_worker_check_req) map
 	}
 
 	js_driver := `
+import fs from "node:fs";
 import { pathToFileURL } from "node:url";
-const worker_mod = await import(pathToFileURL(process.argv[1]).href);
-const batch = JSON.parse(process.argv[2]);
+const worker_mod = await import(pathToFileURL(process.argv[2]).href);
+const batch = JSON.parse(fs.readFileSync(process.argv[3], "utf8"));
 const mem_cache = new Map();
 const fake_cache = {
   async match(req) { const r = mem_cache.get(req.url); return r ? r.clone() : undefined; },
   async put(req, res) { mem_cache.set(req.url, res.clone()); },
 };
-const worker = worker_mod.createRiotWorker({
-  cache: fake_cache,
-  log: () => {},
-  fetch: async (upstream_url) => {
-    const u = String(upstream_url);
-    let body = "{}";
-    if (u.includes("/riot/account/v1/")) body = JSON.stringify({ puuid: "puuid-worker-ok", gameName: "Player", tagLine: "TAG" });
-    else if (u.endsWith("/ids")) body = JSON.stringify(["KR_1001"]);
-    else if (u.includes("/lol/match/v5/matches/")) {
-      const mid = u.split("/matches/")[1].split("/")[0].split("?")[0];
-      body = JSON.stringify({ metadata: { matchId: mid }, info: { gameId: 1001, gameDuration: 1800, participants: [] } });
-    } else if (u.includes("/lol/summoner/v4/")) body = JSON.stringify({ puuid: "puuid-worker-ok", profileIconId: 1, summonerLevel: 100 });
-    else if (u.includes("/lol/league/v4/")) body = JSON.stringify([{ queueType: "RANKED_SOLO_5x5", tier: "MASTER", rank: "I" }]);
-    else if (u.includes("/lol/status/v4/")) body = JSON.stringify({ id: "OK", maintenances: [], incidents: [] });
-    return new Response(body, {
-      status: 200,
-      headers: {
-        "Content-Type": "application/json",
-        "X- upstream-url": u,
-        "X-App-Rate-Limit": "100:120,20:1",
-        "X-App-Rate-Limit-Count": "1:120,1:1",
-      },
-    });
-  },
-});
 const env = { RIOT_API_KEY: "worker-test-secret", IP_LIMITER: { limit: async () => ({ success: true }) } };
 const out = [];
 for (const item of batch) {
@@ -121,7 +98,17 @@ for (const item of batch) {
 }
 process.stdout.write(JSON.stringify(out));
 `
-	cmd := exec.Command("node", "--input-type=module", "-e", js_driver, worker_abs, string(payload))
+	// 将驱动脚本与 135 条请求 JSON 写入临时文件传短路径，避免 Windows CreateProcessW 32KB 命令行长度限制。
+	tmp_dir := t.TempDir()
+	driver_path := filepath.Join(tmp_dir, "worker_driver.mjs")
+	batch_path := filepath.Join(tmp_dir, "worker_batch.json")
+	if err := os.WriteFile(driver_path, []byte(js_driver), 0o600); err != nil {
+		t.Fatalf("write worker_driver.mjs: %v", err)
+	}
+	if err := os.WriteFile(batch_path, payload, 0o600); err != nil {
+		t.Fatalf("write worker_batch.json: %v", err)
+	}
+	cmd := exec.Command("node", driver_path, worker_abs, batch_path)
 	raw_out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("node worker.mjs check failed: %v\nout=%s", err, string(raw_out))

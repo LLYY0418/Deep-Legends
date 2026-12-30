@@ -39,31 +39,57 @@
     specialistRuneFailure, renderLive, api, retainRuneStarterItems, ensurePerks, resolveLaneEnemyId,
     setTimeout: setTimerFn, clearTimeout: clearTimerFn, document: docOverride,
   }) {
-    const _bound_doc = typeof docOverride !== "undefined" && docOverride ? docOverride : (typeof document !== "undefined" ? document : null);
-    if (state && !state._specialist_dwell_listeners_bound) {
-      state._specialist_dwell_listeners_bound = true;
-      const win_obj = _bound_doc?.defaultView || (typeof window !== "undefined" ? window : null);
-      win_obj?.addEventListener?.("deep-legends:before-section", () => {
-        // 离开对局页面时立即清零停留计时并中止未锁定/补齐在途请求。
-        clear_dwell_refill_timer(state, "unlocked");
-      });
-      win_obj?.addEventListener?.("deep-legends:champselect-lite", () => {
-        const cur_target = typeof specialistRequestTarget === "function" ? specialistRequestTarget(state.live) : null;
-        const cur_cid = Number(cur_target?.championId || 0);
-        if (state.specialist_dwell_state && state.specialist_dwell_state.champ_id !== cur_cid) {
-          clear_dwell_refill_timer(state, "refill");
-        }
-      });
-      _bound_doc?.addEventListener?.("visibilitychange", () => {
-        if (_bound_doc.hidden) clear_dwell_refill_timer(state, "refill");
-      });
-    }
     async function ensureSpecialistRunes(data) {
       const options = arguments[1] || {};
       const _setTimer = typeof setTimerFn === "function" ? setTimerFn : (...args) => setTimeout(...args);
       const _clearTimer = typeof clearTimerFn === "function" ? clearTimerFn : (id) => clearTimeout(id);
       const _doc = typeof docOverride !== "undefined" && docOverride ? docOverride : (typeof document !== "undefined" ? document : null);
       state._clearSpecialistWaitTimer = _clearTimer;
+      // 内置自包含停留计时清理与页面离开/切英雄监听（不依赖外层作用域标识符，保持 r277-deferred-fixture 独立函数抽取兼容）。
+      const dwell_refill_ms = 5000;
+      const clear_local_dwell = (abort_mode = false) => {
+        if (!state) return;
+        const clear_fn = typeof state._clearSpecialistWaitTimer === "function" ? state._clearSpecialistWaitTimer : clearTimeout;
+        const dwell = state.specialist_dwell_state;
+        if (dwell?.timer_id) clear_fn(dwell.timer_id);
+        state.specialist_dwell_state = null;
+        if (!abort_mode || !state.specialistRuneFlights?.size) return;
+        const p_store = state.specialistPending;
+        const ab_store = (state.specialistAbortedPending ||= new Set());
+        for (const fk of [...state.specialistRuneFlights.keys()]) {
+          const fm = state.specialistFlightMeta?.get?.(fk);
+          const should_abort = abort_mode === "unlocked"
+            ? (fm?.locked === "0" || fm?.dwell_refill === true)
+            : Boolean(fm?.dwell_refill === true);
+          if (!should_abort) continue;
+          const fp = state.specialistRuneFlightPlayers?.get?.(fk);
+          const pend = p_store?.get?.(fk);
+          if (pend?.pending === true && fp !== undefined) ab_store.add(`${fk}#${fp}`);
+          state.specialistRuneFlights.delete(fk);
+          state.specialistRuneFlightTokens?.delete?.(fk);
+          state.specialistRuneFlightPlayers?.delete?.(fk);
+          state.specialistFlightMeta?.delete?.(fk);
+          if (fm?.dwell_refill === true) p_store?.delete?.(fk);
+          state.controllers?.get?.(`live-specialist-runes:${fk}`)?.abort?.();
+        }
+      };
+      if (state && !state._specialist_dwell_listeners_bound) {
+        state._specialist_dwell_listeners_bound = true;
+        const win_obj = _doc?.defaultView || (typeof window !== "undefined" ? window : null);
+        win_obj?.addEventListener?.("deep-legends:before-section", () => {
+          clear_local_dwell("unlocked");
+        });
+        win_obj?.addEventListener?.("deep-legends:champselect-lite", () => {
+          const cur_target = typeof specialistRequestTarget === "function" ? specialistRequestTarget(state.live) : null;
+          const cur_cid = Number(cur_target?.championId || 0);
+          if (state.specialist_dwell_state && state.specialist_dwell_state.champ_id !== cur_cid) {
+            clear_local_dwell("refill");
+          }
+        });
+        _doc?.addEventListener?.("visibilitychange", () => {
+          if (_doc.hidden) clear_local_dwell("refill");
+        });
+      }
       const waitTimers = (state.specialistWaitTimers ||= new Map());
       const clearWaitTimer = (key) => {
         if (!key) return;
@@ -76,11 +102,11 @@
         }
       };
       const target = specialistRequestTarget(data);
-      if (!target) { clear_dwell_refill_timer(state, "unlocked"); clearOtherWaitTimers(null); recordSpecialistRuneClientSkip("no-target", null, data); return; }
-      if (!recommendationQueueHasTopPlayers(data)) { clear_dwell_refill_timer(state, "unlocked"); clearOtherWaitTimers(null); recordSpecialistRuneClientSkip("no-top-players", target, data); return; }
+      if (!target) { clear_local_dwell("unlocked"); clearOtherWaitTimers(null); recordSpecialistRuneClientSkip("no-target", null, data); return; }
+      if (!recommendationQueueHasTopPlayers(data)) { clear_local_dwell("unlocked"); clearOtherWaitTimers(null); recordSpecialistRuneClientSkip("no-top-players", target, data); return; }
       const recommendation = liveRecommendationsFor(data);
       const embedded = recommendation?.runes?.specialists;
-      if (Array.isArray(embedded) && embedded.length) { clear_dwell_refill_timer(state, false); clearOtherWaitTimers(null); noteChampSelectReady("specialists_ready", specialistRequestTarget(state.live)?.key === target.key); recordSpecialistRuneClientSkip("embedded", target, data); return; }
+      if (Array.isArray(embedded) && embedded.length) { clear_local_dwell(false); clearOtherWaitTimers(null); noteChampSelectReady("specialists_ready", specialistRequestTarget(state.live)?.key === target.key); recordSpecialistRuneClientSkip("embedded", target, data); return; }
 
       const isManualRetry = options?.retry === true;
       const is_warm_only = options?.warmOnly === true;
@@ -175,13 +201,13 @@
       if (!is_warm_only && state.specialist_dwell_state) {
         const dw = state.specialist_dwell_state;
         if (locked_flag === "1" || dw.champ_id !== Number(target.championId || 0) || dw.player_index !== requestedPlayerIndex) {
-          clear_dwell_refill_timer(state, "refill");
+          clear_local_dwell("refill");
         }
       }
       const schedule_dwell_refill = (dwell_key, dwell_player_idx) => {
         if (locked_flag !== "0" || is_dwell_refill || is_warm_only || state.destroyed) return;
         if (_doc?.hidden || (state.section && state.section !== "live")) return;
-        clear_dwell_refill_timer(state, false);
+        clear_local_dwell(false);
         const dwell_gen = Number(state.liveGameGeneration || 0);
         const dwell_key_gen = Number(state.riotKeyGeneration || 0);
         const champ_id_num = Number(target.championId || 0);
@@ -201,7 +227,7 @@
             silentBackground: true,
             dwellRefill: true,
           });
-        }, SPECIALIST_DWELL_REFILL_MS);
+        }, dwell_refill_ms);
         state.specialist_dwell_state = {
           timer_id,
           champ_id: champ_id_num,
