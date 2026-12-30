@@ -17,12 +17,15 @@ import (
 	"crypto/cipher"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
+	"net"
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
@@ -420,7 +423,9 @@ type riotProvider struct {
 	limitMu                    sync.Mutex
 	limitQueue                 []*riotLimitWaiter
 	shortWindow                []time.Time
+	short_window_ids           []uint64
 	longWindow                 []time.Time
+	long_window_ids            []uint64
 	rateHosts                  map[string]*riotHostRate
 	rateFlights                map[riotRateScope]int
 	quotaOverflowWindows       map[string]time.Time // diagnostic dedup, never a sticky route
@@ -575,25 +580,38 @@ func (p *riotProvider) riot_rate_sleep() func(context.Context, time.Duration) er
 
 func riotKeyConfigured() bool { return riotKeySource() != "none" }
 
+var riot_legacy_slot_seq atomic.Uint64
+
 // wait uses Riot response quotas when available, retaining conservative defaults
 // until the server advertises the key's actual regional and method limits.
-func (p *riotProvider) wait(ctx context.Context) (resultErr error) {
+func (p *riotProvider) wait(ctx context.Context) error {
+	_, err := p.wait_with_reservation(ctx)
+	return err
+}
+
+// wait_with_reservation 在完成限流准入与预扣的同时返回精确预扣票据，
+// 使发送前确证失败（解析/拨号/TLS 握手失败等）时可按原始归属与窗口代次精准回退。
+func (p *riotProvider) wait_with_reservation(ctx context.Context) (reservation *riot_wait_reservation, resultErr error) {
 	defer func() { resultErr = riotInternalWaitError(resultErr) }()
 	defer startRiotTimingProbe(ctx, "limiter_admission")()
+	scope, _ := ctx.Value(riotRateScopeKey{}).(riotRateScope)
 	if isRiotBackground(ctx) {
 		if err := p.waitForRiotForeground(ctx); err != nil {
-			return err
+			return nil, err
 		}
-		return p.admitRiotBackground(ctx)
+		if err := p.admitRiotBackground(ctx); err != nil {
+			return nil, err
+		}
+		return nil, nil
 	}
 	// Inspect before the FIFO as well as at its head: foreground overflow
 	// must not join a long local-quota wait owned by another request.
 	if p.is_relay_instance {
 		if p.try_relay_to_direct_quota_overflow(ctx) {
-			return err_riot_relay_to_direct_overflow
+			return nil, err_riot_relay_to_direct_overflow
 		}
 	} else if p.tryRiotQuotaOverflow(ctx) {
-		return errRiotQuotaOverflow
+		return nil, errRiotQuotaOverflow
 	}
 	if limit, ok := ctx.Value(riotSingleWaitKey{}).(time.Duration); ok {
 		ctx = withRiotQueueLimit(ctx, limit)
@@ -603,14 +621,14 @@ func (p *riotProvider) wait(ctx context.Context) (resultErr error) {
 	queueDone()
 	if err != nil {
 		if p.is_relay_instance {
-			if scope, ok := ctx.Value(riotRateScopeKey{}).(riotRateScope); ok {
+			if scope.host != "" {
 				p.maybe_trigger_background_direct_probe(scope.host)
 			}
 			if p.try_relay_to_direct_quota_overflow(ctx) {
-				return err_riot_relay_to_direct_overflow
+				return nil, err_riot_relay_to_direct_overflow
 			}
 		}
-		return err
+		return nil, err
 	}
 	defer release()
 	const (
@@ -621,46 +639,64 @@ func (p *riotProvider) wait(ctx context.Context) (resultErr error) {
 	)
 	for {
 		if err := ctx.Err(); err != nil {
-			return err
+			return nil, err
 		}
 		if p.is_relay_instance {
 			if p.try_relay_to_direct_quota_overflow(ctx) {
-				return err_riot_relay_to_direct_overflow
+				return nil, err_riot_relay_to_direct_overflow
 			}
 		} else if p.tryRiotQuotaOverflow(ctx) {
-			return errRiotQuotaOverflow
+			return nil, errRiotQuotaOverflow
 		}
 		p.limitMu.Lock()
 		if err := ctx.Err(); err != nil {
 			p.limitMu.Unlock()
-			return err
+			return nil, err
 		}
 		now := p.riotRateNow()
-		sleep, scoped := p.scopedRiotDelay(ctx, now, true, false)
+		sleep, scoped, app_refs, method_refs := p.scoped_riot_delay_with_refs(ctx, now, true, false)
 		if scoped && sleep == 0 {
 			p.limitMu.Unlock()
-			if p.is_relay_instance {
-				if scope, ok := ctx.Value(riotRateScopeKey{}).(riotRateScope); ok {
-					p.maybe_trigger_background_direct_probe(scope.host)
-				}
+			if p.is_relay_instance && scope.host != "" {
+				p.maybe_trigger_background_direct_probe(scope.host)
 			}
-			p.sync_shared_quota_peer_if_needed(ctx, now)
-			return nil
+			res := &riot_wait_reservation{
+				owner:       p,
+				root:        p.root_riot_provider(),
+				host:        scope.host,
+				method:      scope.method,
+				shared:      p.is_relay_sharing_quota(),
+				app_refs:    app_refs,
+				method_refs: method_refs,
+			}
+			p.sync_shared_quota_peer_if_needed(ctx, now, res)
+			return res, nil
 		}
 		if !scoped {
-			p.shortWindow = pruneTimestamps(p.shortWindow, now.Add(-shortPeriod))
-			p.longWindow = pruneTimestamps(p.longWindow, now.Add(-longPeriod))
+			p.shortWindow, p.short_window_ids = prune_timestamps_with_ids(p.shortWindow, p.short_window_ids, now.Add(-shortPeriod))
+			p.longWindow, p.long_window_ids = prune_timestamps_with_ids(p.longWindow, p.long_window_ids, now.Add(-longPeriod))
 			if len(p.shortWindow) < shortLimit && len(p.longWindow) < longLimit {
+				slot_id := riot_legacy_slot_seq.Add(1)
 				p.shortWindow = append(p.shortWindow, now)
+				p.short_window_ids = append(p.short_window_ids, slot_id)
 				p.longWindow = append(p.longWindow, now)
+				p.long_window_ids = append(p.long_window_ids, slot_id)
 				p.limitMu.Unlock()
-				if p.is_relay_instance {
-					if scope, ok := ctx.Value(riotRateScopeKey{}).(riotRateScope); ok {
-						p.maybe_trigger_background_direct_probe(scope.host)
-					}
+				if p.is_relay_instance && scope.host != "" {
+					p.maybe_trigger_background_direct_probe(scope.host)
 				}
-				p.sync_shared_quota_peer_if_needed(ctx, now)
-				return nil
+				res := &riot_wait_reservation{
+					owner:          p,
+					root:           p.root_riot_provider(),
+					host:           scope.host,
+					method:         scope.method,
+					shared:         p.is_relay_sharing_quota(),
+					legacy:         true,
+					legacy_slot_id: slot_id,
+					legacy_ts:      now,
+				}
+				p.sync_shared_quota_peer_if_needed(ctx, now, res)
+				return res, nil
 			}
 
 			if len(p.shortWindow) >= shortLimit {
@@ -674,11 +710,11 @@ func (p *riotProvider) wait(ctx context.Context) (resultErr error) {
 		}
 		p.limitMu.Unlock()
 		if p.is_relay_instance {
-			if scope, ok := ctx.Value(riotRateScopeKey{}).(riotRateScope); ok {
+			if scope.host != "" {
 				p.maybe_trigger_background_direct_probe(scope.host)
 			}
 			if p.try_relay_to_direct_quota_overflow(ctx) {
-				return err_riot_relay_to_direct_overflow
+				return nil, err_riot_relay_to_direct_overflow
 			}
 		}
 		if sleep < 50*time.Millisecond {
@@ -689,14 +725,14 @@ func (p *riotProvider) wait(ctx context.Context) (resultErr error) {
 		// and then caching that timeout as though the account lookup had failed.
 		if deadline, ok := riotQueueDeadline(ctx); ok && sleep >= time.Until(deadline) {
 			if err := ctx.Err(); err != nil {
-				return err
+				return nil, err
 			}
 			seconds := int(math.Ceil(sleep.Seconds()))
 			riotOverviewCostTrackerFromContext(ctx).recordRateLimit()
 			if p.champions != nil && p.champions.diag != nil {
 				p.champions.diag(p.riotQuotaDiagnostic(ctx, seconds))
 			}
-			return fmt.Errorf("%w: %w", errThrottled, &riotStatusError{status: http.StatusTooManyRequests, retryAfter: seconds, message: fmt.Sprintf("%s查询额度正在恢复，请约 %d 秒后重试；已加载的战绩仍可查看", riotRegionLabel(p.region()), seconds)})
+			return nil, fmt.Errorf("%w: %w", errThrottled, &riotStatusError{status: http.StatusTooManyRequests, retryAfter: seconds, message: fmt.Sprintf("%s查询额度正在恢复，请约 %d 秒后重试；已加载的战绩仍可查看", riotRegionLabel(p.region()), seconds)})
 		}
 		queuedAt := time.Now()
 		sleepFn := p.riot_rate_sleep()
@@ -709,7 +745,7 @@ func (p *riotProvider) wait(ctx context.Context) (resultErr error) {
 			tracker.mu.Unlock()
 		}
 		if err != nil {
-			return err
+			return nil, err
 		}
 	}
 }
@@ -757,6 +793,130 @@ func pruneTimestamps(window []time.Time, cutoff time.Time) []time.Time {
 		index++
 	}
 	return append(window[:0], window[index:]...)
+}
+
+// align_legacy_window_ids 确保旧式滑动窗口的时间戳切片与槽位 ID 切片等长（兼容外部直接写入 shortWindow/longWindow 的历史测试）。
+func align_legacy_window_ids(window []time.Time, ids []uint64) []uint64 {
+	if len(ids) == len(window) {
+		return ids
+	}
+	if len(ids) > len(window) {
+		return ids[len(ids)-len(window):]
+	}
+	padded := make([]uint64, len(window))
+	copy(padded[len(window)-len(ids):], ids)
+	return padded
+}
+
+func prune_timestamps_with_ids(window []time.Time, ids []uint64, cutoff time.Time) ([]time.Time, []uint64) {
+	ids = align_legacy_window_ids(window, ids)
+	index := 0
+	for index < len(window) && window[index].Before(cutoff) {
+		index++
+	}
+	return append(window[:0], window[index:]...), append(ids[:0], ids[index:]...)
+}
+
+// remove_legacy_window_slot 仅删除本次预扣对应的唯一槽位，绝不盲目截断队尾误删其他请求的时间戳。
+func remove_legacy_window_slot(window []time.Time, ids []uint64, target_id uint64, target_ts time.Time) ([]time.Time, []uint64) {
+	if len(window) == 0 {
+		return window, nil
+	}
+	ids = align_legacy_window_ids(window, ids)
+	if target_id != 0 {
+		for idx, id := range ids {
+			if id == target_id {
+				window = append(window[:idx], window[idx+1:]...)
+				ids = append(ids[:idx], ids[idx+1:]...)
+				return window, ids
+			}
+		}
+		return window, ids
+	}
+	if !target_ts.IsZero() {
+		for idx, ts := range window {
+			if ids[idx] == 0 && ts.Equal(target_ts) {
+				window = append(window[:idx], window[idx+1:]...)
+				ids = append(ids[:idx], ids[idx+1:]...)
+				return window, ids
+			}
+		}
+	}
+	return window, ids
+}
+
+// riot_send_trace 记录单次 HTTP 发送生命周期，区分「确证发送前失败」与「已建连/已写出/状态不明」。
+type riot_send_trace struct {
+	got_conn       atomic.Bool
+	wrote_any      atomic.Bool
+	got_first_byte atomic.Bool
+	dns_failed     atomic.Bool
+	connect_failed atomic.Bool
+	tls_failed     atomic.Bool
+}
+
+// is_proven_pre_send_error 仅在能正面证明请求尚未向远端写出任何字节（解析、拨号、代理连接或 TLS 握手前失败），
+// 且非取消、非超时、未建连、未写出、未收到首字节时返回 true；其余送达状态不明的场景一律保守计账。
+func is_proven_pre_send_error(parent_ctx, attempt_ctx context.Context, err error, trace *riot_send_trace) bool {
+	if err == nil {
+		return false
+	}
+	if (parent_ctx != nil && parent_ctx.Err() != nil) || (attempt_ctx != nil && attempt_ctx.Err() != nil) {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if trace != nil && (trace.got_conn.Load() || trace.wrote_any.Load() || trace.got_first_byte.Load()) {
+		return false
+	}
+	var net_err net.Error
+	if errors.As(err, &net_err) && net_err.Timeout() {
+		return false
+	}
+	if trace != nil && (trace.dns_failed.Load() || trace.connect_failed.Load() || trace.tls_failed.Load()) {
+		return true
+	}
+	var dns_err *net.DNSError
+	if errors.As(err, &dns_err) {
+		return true
+	}
+	var proxy_err *proxyConnectionError
+	if errors.As(err, &proxy_err) {
+		return true
+	}
+	var op_err *net.OpError
+	if errors.As(err, &op_err) {
+		switch op_err.Op {
+		case "dial", "proxyconnect", "socks connect":
+			return true
+		}
+	}
+	var cert_verify_err *tls.CertificateVerificationError
+	if errors.As(err, &cert_verify_err) {
+		return true
+	}
+	var record_hdr_err tls.RecordHeaderError
+	if errors.As(err, &record_hdr_err) {
+		return true
+	}
+	var unknown_auth x509.UnknownAuthorityError
+	if errors.As(err, &unknown_auth) {
+		return true
+	}
+	var host_err x509.HostnameError
+	if errors.As(err, &host_err) {
+		return true
+	}
+	var cert_invalid x509.CertificateInvalidError
+	if errors.As(err, &cert_invalid) {
+		return true
+	}
+	var sys_roots x509.SystemRootsError
+	if errors.As(err, &sys_roots) {
+		return true
+	}
+	return false
 }
 
 func (p *riotProvider) get(ctx context.Context, host, requestPath string, query url.Values, out any) error {
@@ -846,7 +1006,8 @@ func (p *riotProvider) getLimitedRoute(ctx context.Context, host, requestPath st
 		client := riotHTTPClientWithoutRedirects(p.champions.httpClient())
 		// Reserve quota only after building the request, immediately before I/O.
 		queuedAt := time.Now()
-		if err := p.wait(ctx); err != nil {
+		wait_res, err := p.wait_with_reservation(ctx)
+		if err != nil {
 			accountBoundary, _ := ctx.Value(riotAccountRouteBoundaryKey{}).(bool)
 			if errors.Is(err, errRiotQuotaOverflow) && !accountBoundary {
 				return p.relayFallback(ctx, host, requestPath, query, out, responseMax)
@@ -861,6 +1022,8 @@ func (p *riotProvider) getLimitedRoute(ctx context.Context, host, requestPath st
 		// while this request was waiting for admission. Recheck before I/O.
 		if source == "relay" {
 			if err := riotRelays.requestErrorFor(host, requestPath, p.region()); err != nil {
+				// 尚未进入网络发送，安全回退本次预扣。
+				wait_res.rollback()
 				p.maybe_trigger_background_direct_probe(host)
 				account_boundary, _ := ctx.Value(riotAccountRouteBoundaryKey{}).(bool)
 				if !account_boundary && p.can_overflow_relay_to_direct(ctx, host, p.riotRateNow()) {
@@ -886,18 +1049,49 @@ func (p *riotProvider) getLimitedRoute(ctx context.Context, host, requestPath st
 		p.beginRiotRateRequest(scope)
 		requestedAt := time.Now()
 		var responseTTFB atomic.Int64
+		var send_trace riot_send_trace
 		attemptContext, cancelAttempt := context.WithTimeout(withNetworkTrace(ctx), riotAttemptBudget(requestPath))
 		request = request.WithContext(attemptContext)
 		{
-			request = request.WithContext(httptrace.WithClientTrace(request.Context(), &httptrace.ClientTrace{GotFirstResponseByte: func() {
-				elapsed := time.Since(requestedAt)
-				responseTTFB.Store(int64(elapsed))
-				if source == "relay" {
-					riotRelays.recordTTFB(elapsed)
-				} else {
-					riotRelays.recordTTFB(elapsed, "direct")
-				}
-			}}))
+			request = request.WithContext(httptrace.WithClientTrace(request.Context(), &httptrace.ClientTrace{
+				DNSDone: func(info httptrace.DNSDoneInfo) {
+					if info.Err != nil {
+						send_trace.dns_failed.Store(true)
+					}
+				},
+				ConnectDone: func(_, _ string, err error) {
+					if err != nil {
+						send_trace.connect_failed.Store(true)
+					}
+				},
+				TLSHandshakeDone: func(_ tls.ConnectionState, err error) {
+					if err != nil {
+						send_trace.tls_failed.Store(true)
+					}
+				},
+				GotConn: func(_ httptrace.GotConnInfo) {
+					send_trace.got_conn.Store(true)
+				},
+				WroteHeaderField: func(_ string, _ []string) {
+					send_trace.wrote_any.Store(true)
+				},
+				WroteHeaders: func() {
+					send_trace.wrote_any.Store(true)
+				},
+				WroteRequest: func(_ httptrace.WroteRequestInfo) {
+					send_trace.wrote_any.Store(true)
+				},
+				GotFirstResponseByte: func() {
+					send_trace.got_first_byte.Store(true)
+					elapsed := time.Since(requestedAt)
+					responseTTFB.Store(int64(elapsed))
+					if source == "relay" {
+						riotRelays.recordTTFB(elapsed)
+					} else {
+						riotRelays.recordTTFB(elapsed, "direct")
+					}
+				},
+			}))
 		}
 		response, err := client.Do(request)
 		entry := "direct"
@@ -908,12 +1102,15 @@ func (p *riotProvider) getLimitedRoute(ctx context.Context, host, requestPath st
 			riotRequestEvent(p.champions.diag, attemptContext, map[bool]string{true: "relay", false: "direct"}[source == "relay"], riotRelayRequestCategory(requestPath), entry, 0, time.Duration(responseTTFB.Load()), time.Since(requestedAt), queuedDuration, 0, attempt+1)
 		}
 		if err != nil {
+			pre_send_failed := source != "relay" && is_proven_pre_send_error(ctx, attemptContext, err, &send_trace)
 			cancelAttempt()
 			p.observeRiotRate(scope, nil, 0)
-			if source != "relay" && responseTTFB.Load() == 0 {
-				p.rollback_unreached_wait_slot(scope)
-				if counter := specialistQuotaCounterFromContext(ctx); counter != nil {
-					counter.requests.Add(-1)
+			if pre_send_failed {
+				if wait_res.rollback() {
+					p.unnote_route_attempt_sent(scope.host, p.riotRateNow())
+					if counter := specialistQuotaCounterFromContext(ctx); counter != nil {
+						counter.requests.Add(-1)
+					}
 				}
 			}
 			if source == "relay" {

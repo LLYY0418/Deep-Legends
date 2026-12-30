@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -170,7 +171,8 @@ func (p *riotProvider) is_relay_sharing_quota() bool {
 }
 
 // sync_shared_quota_peer_if_needed 在直连与中转共用同一把 Key 时，将本 provider 刚更新的主机额度同步到配对 provider。
-func (p *riotProvider) sync_shared_quota_peer_if_needed(ctx context.Context, now time.Time) {
+// 若提供了本次预扣票据，会在共享窗口与本实例代次对齐后同步更新票据的 app_refs 代次，确保后续回退精准命中同一代次。
+func (p *riotProvider) sync_shared_quota_peer_if_needed(ctx context.Context, now time.Time, res ...*riot_wait_reservation) {
 	if p == nil || !p.is_relay_sharing_quota() {
 		return
 	}
@@ -178,64 +180,115 @@ func (p *riotProvider) sync_shared_quota_peer_if_needed(ctx context.Context, now
 	if !ok || scope.host == "" {
 		return
 	}
-	p.mirror_host_quota_to_peer(scope.host, now)
+	merged_gens := p.mirror_host_quota_to_peer(scope.host, now)
+	if len(res) > 0 && res[0] != nil && len(merged_gens) > 0 {
+		for idx := range res[0].app_refs {
+			if gen, exists := merged_gens[res[0].app_refs[idx].period]; exists && gen != 0 {
+				res[0].app_refs[idx].generation = gen
+			}
+		}
+	}
 }
 
-// rollback_unreached_wait_slot 在直连通过 wait() 预扣额度后因连接/DNS 错误（0 响应字节）未到达 Riot 上游时，
-// 精确回滚该次预扣（含共用 Key 模式下的同主机账本），避免回退中转时把同一次业务请求在共用账本里双倍计费。
-func (p *riotProvider) rollback_unreached_wait_slot(scope riotRateScope) {
-	if p == nil || scope.host == "" {
-		return
-	}
-	decrement_on := func(target *riotProvider) {
-		if target == nil {
-			return
-		}
-		target.limitMu.Lock()
-		if hr := target.rateHosts[scope.host]; hr != nil {
-			for _, w := range hr.app.windows {
-				if w != nil && w.used > 0 {
-					w.used--
-				}
-			}
-			if mb := hr.methods[scope.method]; mb != nil {
-				for _, w := range mb.windows {
-					if w != nil && w.used > 0 {
-						w.used--
-					}
-				}
-			}
-		} else {
-			if n := len(target.shortWindow); n > 0 {
-				target.shortWindow = target.shortWindow[:n-1]
-			}
-			if n := len(target.longWindow); n > 0 {
-				target.longWindow = target.longWindow[:n-1]
-			}
-		}
-		target.limitMu.Unlock()
-	}
+// riot_wait_reservation 记录单次 wait_with_reservation 预扣的精确归属（原实例、主机、方法、
+// 窗口代次或旧式滑动窗口槽位 ID），确保仅在确证发送前失败时精确回退，且至多回退一次。
+type riot_wait_reservation struct {
+	owner          *riotProvider
+	root           *riotProvider
+	host           string
+	method         string
+	shared         bool
+	legacy         bool
+	legacy_slot_id uint64
+	legacy_ts      time.Time
+	app_refs       []riot_wait_window_ref
+	method_refs    []riot_wait_window_ref
+	rolled_back    atomic.Bool
+}
 
-	if !p.is_relay_sharing_quota() {
-		decrement_on(p)
+// rollback_bucket_window_refs 在持有对应锁的前提下，仅针对同代次且未轮换的窗口减 1，
+// 且绝不低于服务端响应头已确认的使用量下限 server_confirmed。
+func rollback_bucket_window_refs(bucket *riotRateBucket, refs []riot_wait_window_ref, now time.Time) {
+	if bucket == nil || len(refs) == 0 {
 		return
 	}
-	if root := p.root_riot_provider(); root != nil {
-		root.shared_quota_mu.Lock()
-		if snap, ok := root.shared_host_rates[scope.host]; ok {
-			for per, w := range snap.windows {
-				if w.used > 0 {
-					w.used--
-					snap.windows[per] = w
-				}
-			}
-			root.shared_host_rates[scope.host] = snap
+	for _, ref := range refs {
+		w := bucket.windows[ref.period]
+		if w == nil || !now.Before(w.reset) {
+			continue
 		}
-		root.shared_quota_mu.Unlock()
+		if ref.generation == 0 || w.generation != ref.generation {
+			continue
+		}
+		if w.used > w.server_confirmed && w.used > 0 {
+			w.used--
+		}
 	}
-	for _, member := range p.collect_family_providers() {
-		decrement_on(member)
+}
+
+// rollback 在请求确证未发出（发送前失败）时精确撤回本次预扣，返回是否实际执行了回退。
+// 每次预扣至多回退一次，绝不遍历无关实例误删其他主机或旧式滑动窗口队尾。
+func (r *riot_wait_reservation) rollback() bool {
+	if r == nil || r.owner == nil {
+		return false
 	}
+	if !r.rolled_back.CompareAndSwap(false, true) {
+		return false
+	}
+	now := r.owner.riotRateNow()
+	if r.legacy {
+		r.owner.limitMu.Lock()
+		r.owner.shortWindow, r.owner.short_window_ids = remove_legacy_window_slot(r.owner.shortWindow, r.owner.short_window_ids, r.legacy_slot_id, r.legacy_ts)
+		r.owner.longWindow, r.owner.long_window_ids = remove_legacy_window_slot(r.owner.longWindow, r.owner.long_window_ids, r.legacy_slot_id, r.legacy_ts)
+		r.owner.limitMu.Unlock()
+		return true
+	}
+	if r.host == "" {
+		return true
+	}
+	r.owner.limitMu.Lock()
+	if hr := r.owner.rateHosts[r.host]; hr != nil {
+		rollback_bucket_window_refs(&hr.app, r.app_refs, now)
+		if mb := hr.methods[r.method]; mb != nil {
+			rollback_bucket_window_refs(mb, r.method_refs, now)
+		}
+	}
+	r.owner.limitMu.Unlock()
+
+	if !r.shared || r.root == nil || len(r.app_refs) == 0 {
+		return true
+	}
+	r.root.shared_quota_mu.Lock()
+	if snap, ok := r.root.shared_host_rates[r.host]; ok {
+		for _, ref := range r.app_refs {
+			w, exists := snap.windows[ref.period]
+			if !exists || !now.Before(w.reset) {
+				continue
+			}
+			if ref.generation == 0 || w.generation != ref.generation {
+				continue
+			}
+			if w.used > w.server_confirmed && w.used > 0 {
+				w.used--
+				snap.windows[ref.period] = w
+			}
+		}
+		r.root.shared_host_rates[r.host] = snap
+	}
+	r.root.shared_quota_mu.Unlock()
+
+	for _, member := range r.root.collect_family_providers() {
+		if member == nil || member == r.owner {
+			continue
+		}
+		member.limitMu.Lock()
+		// 只回退确实存在同一 host 桶且代次一致的成员，绝不触碰没有该 host 桶的实例或其旧式滑动窗口。
+		if hr := member.rateHosts[r.host]; hr != nil {
+			rollback_bucket_window_refs(&hr.app, r.app_refs, now)
+		}
+		member.limitMu.Unlock()
+	}
+	return true
 }
 
 func apply_shared_host_rate_locked(dst *riotProvider, host string, snap riot_shared_host_rate, now time.Time) {
@@ -261,11 +314,23 @@ func apply_shared_host_rate_locked(dst *riotProvider, host string, snap riot_sha
 			dst_w := dst_hr.app.windows[period]
 			if dst_w == nil || !now.Before(dst_w.reset) {
 				cp := src_w
+				if cp.generation == 0 {
+					cp.generation = next_riot_rate_window_gen()
+				}
 				dst_hr.app.windows[period] = &cp
 			} else {
 				dst_w.limit = src_w.limit
+				if src_w.generation != 0 {
+					dst_w.generation = src_w.generation
+				}
+				if src_w.server_confirmed > dst_w.server_confirmed {
+					dst_w.server_confirmed = src_w.server_confirmed
+				}
 				if src_w.used > dst_w.used {
 					dst_w.used = src_w.used
+				}
+				if dst_w.used < dst_w.server_confirmed {
+					dst_w.used = dst_w.server_confirmed
 				}
 				if src_w.reset.After(dst_w.reset) {
 					dst_w.reset = src_w.reset
@@ -312,23 +377,27 @@ func (p *riotProvider) seed_shared_host_rates_from_root() {
 }
 
 // mirror_host_quota_to_peer 在直连与中转共用同一把 Key 时，按「主机（host）」将刚更新的应用额度同步到所有访问同一主机的大区与中转实例；不同主机互不影响。
-func (p *riotProvider) mirror_host_quota_to_peer(host string, now time.Time) {
+// 返回该 host 合并后的各周期统一窗口代次，供调用方对齐本次预扣票据。
+func (p *riotProvider) mirror_host_quota_to_peer(host string, now time.Time) map[time.Duration]uint64 {
 	if p == nil || host == "" || !p.is_relay_sharing_quota() {
-		return
+		return nil
 	}
 	root := p.root_riot_provider()
 	if root == nil {
-		return
+		return nil
 	}
 	p.limitMu.Lock()
 	src_hr := p.rateHosts[host]
 	if src_hr == nil {
 		p.limitMu.Unlock()
-		return
+		return nil
 	}
 	copied_windows := make(map[time.Duration]riotRateWindow, len(src_hr.app.windows))
 	for period, win := range src_hr.app.windows {
 		if win != nil {
+			if win.generation == 0 {
+				win.generation = next_riot_rate_window_gen()
+			}
 			copied_windows[period] = *win
 		}
 	}
@@ -348,6 +417,9 @@ func (p *riotProvider) mirror_host_quota_to_peer(host string, now time.Time) {
 	if has_prev {
 		for per, pw := range prev_shared.windows {
 			if now.Before(pw.reset) {
+				if pw.generation == 0 {
+					pw.generation = next_riot_rate_window_gen()
+				}
 				merged_wins[per] = pw
 			}
 		}
@@ -355,14 +427,26 @@ func (p *riotProvider) mirror_host_quota_to_peer(host string, now time.Time) {
 	for per, sw := range copied_windows {
 		if mw, ok := merged_wins[per]; ok && now.Before(mw.reset) {
 			mw.limit = sw.limit
+			if mw.generation == 0 {
+				mw.generation = sw.generation
+			}
+			if sw.server_confirmed > mw.server_confirmed {
+				mw.server_confirmed = sw.server_confirmed
+			}
 			if sw.used > mw.used {
 				mw.used = sw.used
+			}
+			if mw.used < mw.server_confirmed {
+				mw.used = mw.server_confirmed
 			}
 			if sw.reset.After(mw.reset) {
 				mw.reset = sw.reset
 			}
 			merged_wins[per] = mw
 		} else {
+			if sw.generation == 0 {
+				sw.generation = next_riot_rate_window_gen()
+			}
 			merged_wins[per] = sw
 		}
 	}
@@ -376,16 +460,21 @@ func (p *riotProvider) mirror_host_quota_to_peer(host string, now time.Time) {
 		from_headers: snap.from_headers || prev_shared.from_headers,
 	}
 	root.shared_host_rates[host] = merged_snap
+	merged_gens := make(map[time.Duration]uint64, len(merged_wins))
+	for per, mw := range merged_wins {
+		merged_gens[per] = mw.generation
+	}
 	root.shared_quota_mu.Unlock()
 
 	for _, member := range root.collect_family_providers() {
-		if member == nil || member == p {
+		if member == nil {
 			continue
 		}
 		member.limitMu.Lock()
 		apply_shared_host_rate_locked(member, host, merged_snap, now)
 		member.limitMu.Unlock()
 	}
+	return merged_gens
 }
 
 // can_overflow_relay_to_direct 判断中转额度用满时能否单次切回直连：
