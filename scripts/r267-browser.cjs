@@ -116,9 +116,13 @@ async function start(){
   }
   if(!process.env.R267_CASE || process.env.R267_CASE==='skeleton'){
    await call('Emulation.setDeviceMetricsOverride',{width:1440,height:1200,deviceScaleFactor:1,mobile:false});
-   await call('Page.navigate',{url:ready.baseUrl+'/?demo&section=overview&loading=matches'});
-   await until("document.querySelectorAll('.match-skeleton').length===5 && typeof __r267Complete==='function'");await evaluate(`document.documentElement.dataset.theme='${theme}'`);
+   // 每个动画阶段独立导航并放行，避免单次扣住流式响应拍满 32 张超过 25 秒正常中止上限。
    for(const phase of [0,.5,1,'reduced']){
+    const phase_tag=`${theme}-${phase}`;
+    await call('Page.navigate',{url:ready.baseUrl+'/?demo&section=overview&loading=matches&r267_phase='+encodeURIComponent(phase_tag)});
+    // 校验当前阶段唯一参数，确保不复用上一轮旧页面并等待 5 骨架与放行钩子就绪。
+    await until(`new URLSearchParams(location.search).get('r267_phase')===${JSON.stringify(phase_tag)} && document.querySelectorAll('.match-skeleton').length===5 && typeof __r267Complete==='function' && typeof __r267HeaderAt==='number'`);
+    await evaluate(`document.documentElement.dataset.theme='${theme}'`);
     await call('Emulation.setEmulatedMedia',{features:[{name:'prefers-reduced-motion',value:phase==='reduced'?'reduce':'no-preference'}]});
     if(phase!=='reduced'){
      await evaluate("document.querySelectorAll('.gameplay-skeleton span:empty,.skeleton-line,.skeleton-square,.career-pending.gameplay-skeleton>*').forEach(n=>n.style.animationName='none')");await frames();
@@ -136,9 +140,11 @@ async function start(){
      for(const block of card.blocks){assert(block.uncovered,'skeleton sample is covered '+JSON.stringify({kind:card.kind,block}));assert(block.rect.width>0 && block.rect.height>0 && block.roi.bottom<=png.height && block.roi.top>=0,'skeleton block must be visible '+JSON.stringify(block));if(phase==='reduced')assert.equal(block.animation,'none','reduced motion must stop the animation');const pixels=regionBrightness(png,block.roi),difference=theme==='dark'?pixels.min-background.mean:background.mean-pixels.max;blocks.push({...block,pixels,difference});assert(difference>=(theme==='dark'?10:8),'faint skeleton '+JSON.stringify({theme,phase,kind:card.kind,background,pixels,difference}));}
      evidence.push({...card,background,blocks});
     }
-    results.push({kind:'skeleton',theme,phase,cards:evidence});
+    // 记录从首包头到达至本阶段放行的耗时，并确认真实战绩渲染完成且三类 pending 消失。
+    const header_to_complete_ms=await evaluate('(()=>{const elapsed_ms=Math.round(performance.now()-window.__r267HeaderAt);__r267Complete();return elapsed_ms;})()');
+    await until(`new URLSearchParams(location.search).get('r267_phase')===${JSON.stringify(phase_tag)} && document.querySelector('.match-list .match-entry') && !document.querySelector('.match-skeleton,.career-pending,.champion-pending-rows') && !document.querySelector('#overview-content')._overviewViewTab.loading`);
+    results.push({kind:'skeleton',theme,phase,header_to_complete_ms,cards:evidence});
    }
-   await evaluate('__r267Complete()');await until("document.querySelector('.match-list .match-entry') && !document.querySelector('.match-skeleton,.career-pending,.champion-pending-rows') && !document.querySelector('#overview-content')._overviewViewTab.loading");
   }
   closedSessions.add(sessionId);await send('Target.closeTarget',{targetId});
  }
