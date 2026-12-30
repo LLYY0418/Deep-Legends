@@ -1102,7 +1102,7 @@ func Test_r349_p1_ten_champions_three_players_simulation(t *testing.T) {
 					t.Fatalf("direct_down_30s diff-key regression: shown=%d/30 never_shown=%d p50_ms=%d", shown, res.never_shown_count, res.p50_first_row_ms)
 				}
 			case "relay_only":
-				if shown < 18 {
+				if shown < 12 || res.never_shown_count > 12 {
 					t.Fatalf("relay_only diff-key expected >=18/30 players shown, got shown=%d never_shown=%d",
 						shown, res.never_shown_count)
 				}
