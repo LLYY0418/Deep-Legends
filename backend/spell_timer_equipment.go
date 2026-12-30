@@ -11,9 +11,15 @@ const (
 	// 召唤师峡谷单队固定人数，仅五位可验证的不同成员齐全且金额均有效时才出队伍合计。
 	spellTimerEquipmentTeamSize = 5
 
-	// 16.24.1 召唤师峡谷可叠加购买物品 ID（其余物品如 2031 充能、1082 荣耀层数均不得乘 count）。
-	spellTimerItemIDHealthPotion = 2003
-	spellTimerItemIDControlWard  = 2055
+	// 16.24.1 普通召唤师峡谷可叠加购买物品 ID 及缺字段时的默认有效叠放上限：
+	// - 2003 生命药水（maxStacks=5）
+	// - 2055 控制守卫（maxStacks=2）
+	// 其余物品如 2031 复用型药水（充能）、1082/3041（荣耀层数）、2010 饼干（符文赠品，非商店购买）
+	// 以及 2141（Cappa Juice，非普通峡谷常规商店装备）均不得乘 count。
+	spellTimerItemIDHealthPotion       = 2003
+	spellTimerItemMaxStacksHealthPot   = 5
+	spellTimerItemIDControlWard        = 2055
+	spellTimerItemMaxStacksControlWard = 2
 )
 
 // spellTimerEquipmentHideReason 描述单个玩家装备价值被隐藏的原因（仅内部状态码，绝不含玩家隐私）。
@@ -62,15 +68,35 @@ type spellTimerEquipmentSnapshot struct {
 	Chaos spellTimerTeamEquipment
 }
 
-// isSpellTimerStackablePurchaseItem 判断物品是否属于按购买数量乘单价的叠放消耗品。
-// 依据 16.24.1 峡谷规则：2003（生命药水）与 2055（控制守卫）可叠放购买；
-// 2031（复用型药水，充能）、1082（黑暗封印，荣耀层数）、3041（梅贾的窃魂卷）及饰品均不得乘 count。
+// isSpellTimerStackablePurchaseItem 判断物品是否属于普通峡谷按购买数量乘单价的可购买叠放消耗品。
+// 依据 16.24.1 峡谷规则：仅 2003（生命药水）与 2055（控制守卫）可叠放购买；
+// 2031（复用型药水，充能）、1082/3041（荣耀层数）、2010（饼干赠品）及饰品均不得乘 count。
 func isSpellTimerStackablePurchaseItem(itemID int) bool {
-	return itemID == spellTimerItemIDHealthPotion || itemID == spellTimerItemIDControlWard
+	_, ok := spellTimerStackablePurchaseMaxStacks(itemID, 0)
+	return ok
+}
+
+// spellTimerStackablePurchaseMaxStacks 返回可购买叠放消耗品的有效叠放上限。
+// 优先采用目录提供的有效 maxStacks（>0）；目录缺字段（0）时回退 16.24.1 峡谷默认上限。
+// 非可购买叠放品（即使目录 maxStacks > 1，如 2010 符文饼干赠品或模式趣味道具 2141）一律返回 false，防止误乘。
+func spellTimerStackablePurchaseMaxStacks(itemID int, catalogMaxStacks int) (int, bool) {
+	var fallbackMax int
+	switch itemID {
+	case spellTimerItemIDHealthPotion:
+		fallbackMax = spellTimerItemMaxStacksHealthPot
+	case spellTimerItemIDControlWard:
+		fallbackMax = spellTimerItemMaxStacksControlWard
+	default:
+		return 0, false
+	}
+	if catalogMaxStacks > 0 {
+		return catalogMaxStacks, true
+	}
+	return fallbackMax, true
 }
 
 // calcSpellTimerPlayerEquipmentValue 按本机目录 priceTotal 与玩家当前物品栏纯函数计算装备总价值。
-// 缺物品栏、格式错误、无效数量、未知价格或整数溢出均返回 Valid=false；合法空栏返回 (0, true)。
+// 缺物品栏、格式错误、无效数量（含可购买叠放品超上限）、未知价格或整数溢出均返回 Valid=false；合法空栏返回 (0, true)。
 func calcSpellTimerPlayerEquipmentValue(player spellTimerLivePlayer, catalog *spellTimerHasteCatalog) (int, bool, spellTimerEquipmentHideReason) {
 	if catalog == nil {
 		return 0, false, spellTimerEquipHideNoCatalog
@@ -94,15 +120,15 @@ func calcSpellTimerPlayerEquipmentValue(player spellTimerLivePlayer, catalog *sp
 		if slot.BadCount {
 			return 0, false, spellTimerEquipHideInvalidCount
 		}
-		unitPrice, found := catalog.LookupItemPrice(slot.ItemID)
+		unitPrice, catalogMaxStacks, found := catalog.LookupItemPriceInfo(slot.ItemID)
 		if !found || unitPrice < 0 {
 			return 0, false, spellTimerEquipHideUnknownPrice
 		}
 
 		qty := 1
-		if isSpellTimerStackablePurchaseItem(slot.ItemID) {
-			// 可叠加购买物品必须具备合法正整数购买数量。
-			if !slot.HasCount || slot.Count <= 0 {
+		if maxStacks, stackable := spellTimerStackablePurchaseMaxStacks(slot.ItemID, catalogMaxStacks); stackable {
+			// 可叠加购买物品必须具备合法正整数购买数量且不得超过有效叠放上限，异常超限直接隐藏。
+			if !slot.HasCount || slot.Count <= 0 || slot.Count > maxStacks {
 				return 0, false, spellTimerEquipHideInvalidCount
 			}
 			qty = slot.Count

@@ -18,18 +18,23 @@ func buildR352TestCatalog() *spellTimerHasteCatalog {
 		{ID: 1001, Name: "速度之靴", Description: "", PriceTotal: spellTimerIntPtr(300)},
 		{ID: 1036, Name: "长剑", Description: "", PriceTotal: spellTimerIntPtr(350)},
 		{ID: 1055, Name: "多兰之刃", Description: "", PriceTotal: spellTimerIntPtr(450)},
-		{ID: 1082, Name: "黑暗封印", Description: "", PriceTotal: spellTimerIntPtr(350)},
-		{ID: 2003, Name: "生命药水", Description: "", PriceTotal: spellTimerIntPtr(50)},
-		{ID: 2031, Name: "复用型药水", Description: "", PriceTotal: spellTimerIntPtr(150)},
-		{ID: 2055, Name: "控制守卫", Description: "", PriceTotal: spellTimerIntPtr(75)},
-		{ID: 3006, Name: "狂战士胫甲", Description: "", PriceTotal: spellTimerIntPtr(1100)},
-		{ID: 3041, Name: "梅贾的窃魂卷", Description: "", PriceTotal: spellTimerIntPtr(1500)},
-		{ID: 3118, Name: "残疫", Description: "<stats>+15 技能急速</stats>提供 20 终极技能急速", PriceTotal: spellTimerIntPtr(2700)},
-		{ID: 3134, Name: "锯齿短匕", Description: "<stats>+10 穿甲</stats>", PriceTotal: spellTimerIntPtr(1000)},
-		{ID: 3158, Name: "明朗之靴", Description: "<stats>+10 技能急速</stats>获得 10 召唤师技能急速", PriceTotal: spellTimerIntPtr(900)},
-		{ID: 3171, Name: "猩红明朗之靴", Description: "<stats>+20 技能急速</stats>获得 20 召唤师技能急速", PriceTotal: spellTimerIntPtr(900)},
-		{ID: 3340, Name: "监视图腾", Description: "", PriceTotal: spellTimerIntPtr(0)},
-		{ID: 3364, Name: "扫描透镜", Description: "", PriceTotal: spellTimerIntPtr(0)},
+		{ID: 1082, Name: "黑暗封印", Description: "", PriceTotal: spellTimerIntPtr(350), MaxStacks: spellTimerIntPtr(1)},
+		{ID: 2003, Name: "生命药水", Description: "", PriceTotal: spellTimerIntPtr(50), MaxStacks: spellTimerIntPtr(5)},
+		{ID: 2010, Name: "永恒意志饼干", Description: "", PriceTotal: spellTimerIntPtr(50), MaxStacks: spellTimerIntPtr(10)},
+		{ID: 2031, Name: "复用型药水", Description: "", PriceTotal: spellTimerIntPtr(150), MaxStacks: spellTimerIntPtr(1)},
+		{ID: 2055, Name: "控制守卫", Description: "", PriceTotal: spellTimerIntPtr(75), MaxStacks: spellTimerIntPtr(2)},
+		{ID: 2141, Name: "卡帕汁", Description: "", PriceTotal: spellTimerIntPtr(300), MaxStacks: spellTimerIntPtr(40)},
+		{ID: 3006, Name: "狂战士胫甲", Description: "", PriceTotal: spellTimerIntPtr(1100), MaxStacks: spellTimerIntPtr(1)},
+		{ID: 3041, Name: "梅贾的窃魂卷", Description: "", PriceTotal: spellTimerIntPtr(1500), MaxStacks: spellTimerIntPtr(1)},
+		{ID: 3118, Name: "残疫", Description: "<stats>+15 技能急速</stats>提供 20 终极技能急速", PriceTotal: spellTimerIntPtr(2700), MaxStacks: spellTimerIntPtr(1)},
+		{ID: 3134, Name: "锯齿短匕", Description: "<stats>+10 穿甲</stats>", PriceTotal: spellTimerIntPtr(1000), MaxStacks: spellTimerIntPtr(1)},
+		{ID: 3158, Name: "明朗之靴", Description: "<stats>+10 技能急速</stats>获得 10 召唤师技能急速", PriceTotal: spellTimerIntPtr(900), MaxStacks: spellTimerIntPtr(1)},
+		{ID: 3171, Name: "猩红明朗之靴", Description: "<stats>+20 技能急速</stats>获得 20 召唤师技能急速", PriceTotal: spellTimerIntPtr(900), MaxStacks: spellTimerIntPtr(1)},
+		{ID: 3340, Name: "监视图腾", Description: "", PriceTotal: spellTimerIntPtr(0), MaxStacks: spellTimerIntPtr(1)},
+		{ID: 3364, Name: "扫描透镜", Description: "", PriceTotal: spellTimerIntPtr(0), MaxStacks: spellTimerIntPtr(1)},
+		{ID: 3865, Name: "云游图鉴", Description: "", PriceTotal: spellTimerIntPtr(400), MaxStacks: spellTimerIntPtr(1)},
+		{ID: 3866, Name: "符文罗盘", Description: "", PriceTotal: spellTimerIntPtr(400), MaxStacks: spellTimerIntPtr(1)},
+		{ID: 3870, Name: "织梦者", Description: "", PriceTotal: spellTimerIntPtr(400), MaxStacks: spellTimerIntPtr(1)},
 		// 显式缺失 priceTotal（nil），用于验证未知价格不得静默当 0。
 		{ID: 9001, Name: "缺价测试物品", Description: "无价格字段", PriceTotal: nil},
 	}
@@ -331,6 +336,126 @@ func TestR352P3EquipmentValuationRules(t *testing.T) {
 	// 无目录时隐藏。
 	if _, ok, reason := calcSpellTimerPlayerEquipmentValue(afterSellAll, nil); ok || reason != spellTimerEquipHideNoCatalog {
 		t.Fatalf("nil catalog = (%v, %d), want (false, noCatalog)", ok, reason)
+	}
+}
+
+// TestR352P3FreeUpgradesAndMaxStacksGuard 验证：
+// 1. 免费升级转换（3158→3171 始终 900、3865→3866→3870 始终 400），Live 接口 price=0 绝不丢失总价值；
+// 2. 目录紧凑索引 maxStacks 解析、缺字段兼容与 2003/2055 有效上限校验（异常超限隐藏）；
+// 3. 严禁仅凭 maxStacks>1 误乘符文赠品（2010 饼干）或非普通峡谷常规道具（2141），亦不得乘充能（2031）或装备层数（1082/3041）。
+func TestR352P3FreeUpgradesAndMaxStacksGuard(t *testing.T) {
+	// 1. 从 JSON 反序列化含 maxStacks 与缺 maxStacks 的目录，校验 LookupItemPriceInfo。
+	rawCatalog := []byte(`[
+		{"id": 2003, "name": "Health Potion", "price": 50, "priceTotal": 50, "maxStacks": 5},
+		{"id": 2010, "name": "Total Biscuit of Everlasting Will", "price": 50, "priceTotal": 50, "maxStacks": 10},
+		{"id": 2031, "name": "Refillable Potion", "price": 150, "priceTotal": 150, "maxStacks": 1},
+		{"id": 2055, "name": "Control Ward", "price": 75, "priceTotal": 75, "maxStacks": 2},
+		{"id": 2141, "name": "Cappa Juice", "price": 300, "priceTotal": 300, "maxStacks": 40},
+		{"id": 1082, "name": "Dark Seal", "price": 350, "priceTotal": 350, "maxStacks": 1},
+		{"id": 3158, "name": "Ionian Boots of Lucidity", "price": 350, "priceTotal": 900, "maxStacks": 1},
+		{"id": 3171, "name": "Crimson Lucidity", "price": 0, "priceTotal": 900, "maxStacks": 1},
+		{"id": 3865, "name": "World Atlas", "price": 400, "priceTotal": 400, "maxStacks": 1},
+		{"id": 3866, "name": "Runic Compass", "price": 400, "priceTotal": 400, "maxStacks": 1},
+		{"id": 3870, "name": "Dream Maker", "price": 0, "priceTotal": 400, "maxStacks": 1}
+	]`)
+	var entries []spellTimerItemCatalogEntry
+	if err := json.Unmarshal(rawCatalog, &entries); err != nil {
+		t.Fatalf("unmarshal catalog failed: %v", err)
+	}
+	cat := buildSpellTimerHasteCatalog(entries, nil)
+
+	if p, ms, ok := cat.LookupItemPriceInfo(2003); !ok || p != 50 || ms != 5 {
+		t.Fatalf("2003 info = (%d, %d, %v), want (50, 5, true)", p, ms, ok)
+	}
+	if p, ms, ok := cat.LookupItemPriceInfo(2055); !ok || p != 75 || ms != 2 {
+		t.Fatalf("2055 info = (%d, %d, %v), want (75, 2, true)", p, ms, ok)
+	}
+	if p, ms, ok := cat.LookupItemPriceInfo(2010); !ok || p != 50 || ms != 10 {
+		t.Fatalf("2010 info = (%d, %d, %v), want (50, 10, true)", p, ms, ok)
+	}
+
+	parseOne := func(itemsJSON string) spellTimerLivePlayer {
+		t.Helper()
+		raw := []byte(fmt.Sprintf(`[{"team":"ORDER","championName":"Ahri","rawChampionName":"game_character_displayname_Ahri","items":%s}]`, itemsJSON))
+		players, err := parseSpellTimerPlayerList(raw)
+		if err != nil || len(players) != 1 {
+			t.Fatalf("parse single player failed: err=%v len=%d", err, len(players))
+		}
+		return players[0]
+	}
+
+	// 2. 3158 → 3171 始终 900（3171 的 Live price=0 不丢失价值）。
+	for _, step := range []struct {
+		label string
+		json  string
+		want  int
+	}{
+		{"boots_3158_price350", `[{"itemID":3158,"count":1,"price":350}]`, 900},
+		{"boots_3171_price0", `[{"itemID":3171,"count":1,"price":0}]`, 900},
+		{"support_3865_price400", `[{"itemID":3865,"count":1,"price":400}]`, 400},
+		{"support_3866_price400", `[{"itemID":3866,"count":1,"price":400}]`, 400},
+		{"support_3870_price0", `[{"itemID":3870,"count":1,"price":0}]`, 400},
+	} {
+		val, ok, reason := calcSpellTimerPlayerEquipmentValue(parseOne(step.json), cat)
+		if !ok || val != step.want {
+			t.Fatalf("%s = (%d, %v, reason=%d), want (%d, true)", step.label, val, ok, reason, step.want)
+		}
+	}
+
+	// 3. 2003 (上限 5) 与 2055 (上限 2) 合法边界与超限隐藏。
+	for _, tc := range []struct {
+		name       string
+		json       string
+		wantVal    int
+		wantOK     bool
+		wantReason spellTimerEquipmentHideReason
+	}{
+		{"2003_at_max_5", `[{"itemID":2003,"count":5}]`, 250, true, spellTimerEquipHideNone},
+		{"2003_over_max_6_hide", `[{"itemID":2003,"count":6}]`, 0, false, spellTimerEquipHideInvalidCount},
+		{"2055_at_max_2", `[{"itemID":2055,"count":2}]`, 150, true, spellTimerEquipHideNone},
+		{"2055_over_max_3_hide", `[{"itemID":2055,"count":3}]`, 0, false, spellTimerEquipHideInvalidCount},
+		// 2010 饼干虽有 maxStacks=10，但属于符文赠品（inStore=false），绝不按 count 乘价。
+		{"2010_biscuit_gift_not_multiplied", `[{"itemID":2010,"count":3}]`, 50, true, spellTimerEquipHideNone},
+		// 2141 非普通峡谷常规商店装备，不硬加进可购买叠放白名单，不按 count 乘价。
+		{"2141_not_stackable_in_sr", `[{"itemID":2141,"count":5}]`, 300, true, spellTimerEquipHideNone},
+		// 2031 充能与 1082 层数绝不乘 count。
+		{"2031_charges_and_1082_stacks_not_multiplied", `[{"itemID":2031,"count":2},{"itemID":1082,"count":10}]`, 500, true, spellTimerEquipHideNone},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			val, ok, reason := calcSpellTimerPlayerEquipmentValue(parseOne(tc.json), cat)
+			if ok != tc.wantOK || (ok && val != tc.wantVal) || (!ok && reason != tc.wantReason) {
+				t.Fatalf("got (%d, %v, reason=%d), want (%d, %v, reason=%d)", val, ok, reason, tc.wantVal, tc.wantOK, tc.wantReason)
+			}
+		})
+	}
+
+	// 4. 目录缺少 maxStacks 字段（nil）时兼容：2003/2055 回退 16.24.1 默认上限（5/2），合法值正常、超限仍隐藏。
+	noMaxStacksCat := buildSpellTimerHasteCatalog([]spellTimerItemCatalogEntry{
+		{ID: 2003, PriceTotal: spellTimerIntPtr(50)}, // MaxStacks == nil
+		{ID: 2055, PriceTotal: spellTimerIntPtr(75)}, // MaxStacks == nil
+	}, nil)
+	if p, ms, ok := noMaxStacksCat.LookupItemPriceInfo(2003); !ok || p != 50 || ms != 0 {
+		t.Fatalf("missing maxStacks info = (%d, %d, %v), want (50, 0, true)", p, ms, ok)
+	}
+	if val, ok, _ := calcSpellTimerPlayerEquipmentValue(parseOne(`[{"itemID":2003,"count":5},{"itemID":2055,"count":2}]`), noMaxStacksCat); !ok || val != 400 {
+		t.Fatalf("fallback maxStacks valid = (%d, %v), want (400, true)", val, ok)
+	}
+	if _, ok, reason := calcSpellTimerPlayerEquipmentValue(parseOne(`[{"itemID":2003,"count":6}]`), noMaxStacksCat); ok || reason != spellTimerEquipHideInvalidCount {
+		t.Fatalf("fallback maxStacks 2003 overflow = (%v, %d), want (false, invalidCount)", ok, reason)
+	}
+	if _, ok, reason := calcSpellTimerPlayerEquipmentValue(parseOne(`[{"itemID":2055,"count":3}]`), noMaxStacksCat); ok || reason != spellTimerEquipHideInvalidCount {
+		t.Fatalf("fallback maxStacks 2055 overflow = (%v, %d), want (false, invalidCount)", ok, reason)
+	}
+
+	// 5. 目录显式下调 maxStacks（如人工夹具 2003 maxStacks=3）时优先采用目录上限。
+	customMaxCat := buildSpellTimerHasteCatalog([]spellTimerItemCatalogEntry{
+		{ID: 2003, PriceTotal: spellTimerIntPtr(50), MaxStacks: spellTimerIntPtr(3)},
+	}, nil)
+	if val, ok, _ := calcSpellTimerPlayerEquipmentValue(parseOne(`[{"itemID":2003,"count":3}]`), customMaxCat); !ok || val != 150 {
+		t.Fatalf("custom maxStacks=3 count=3 = (%d, %v), want (150, true)", val, ok)
+	}
+	if _, ok, reason := calcSpellTimerPlayerEquipmentValue(parseOne(`[{"itemID":2003,"count":4}]`), customMaxCat); ok || reason != spellTimerEquipHideInvalidCount {
+		t.Fatalf("custom maxStacks=3 count=4 = (%v, %d), want (false, invalidCount)", ok, reason)
 	}
 }
 

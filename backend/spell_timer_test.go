@@ -217,15 +217,16 @@ func TestSpellTimerCooldown(t *testing.T) {
 	}
 	tp := base("SummonerTeleport", 300, 700)
 	r, _ := computeSpellTimerReady(tp)
-	spellTimerNear(t, "9 级强化传送", r.Earliest-700, 287.65)
-	spellTimerNear(t, "传送最晚多 4 秒", r.Latest-700, 291.65)
+	spellTimerNear(t, "9 级强化传送", r.Earliest-700, 250)
+	spellTimerNear(t, "强化传送最晚多 7 秒", r.Latest-700, 257)
 	tp.Position = "TOP"
 	r, _ = computeSpellTimerReady(tp)
-	spellTimerNear(t, "上路任务", r.Earliest-700, 257.65)
+	spellTimerNear(t, "上路任务", r.Earliest-700, 220)
 	tp.At, tp.Position = 595, "MIDDLE"
 	r, _ = computeSpellTimerReady(tp)
-	spellTimerNear(t, "10 分钟变形", r.Earliest, 887.65)
-	spellTimerNear(t, "10 分钟前最晚同步封顶", r.Latest, 891.65)
+	// 9:55 施放（9 级）：10:00 升级时可能已 10 级（600+240=840），最晚 603 落地且仍 9 级（603+250=853）
+	spellTimerNear(t, "10 分钟变形", r.Earliest, 840)
+	spellTimerNear(t, "10 分钟前最晚同步封顶", r.Latest, 853)
 }
 
 func TestSpellTimerCosmicInference(t *testing.T) {

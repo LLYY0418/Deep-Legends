@@ -16,6 +16,8 @@ const (
 
 	// 上路任务传送基础冷却（秒），不随等级变化，吃召唤师技能急速
 	spellTimerQuestTeleportBase = 390.0
+	// 卡尔玛（43）为四级大招（40/38/36/34）且被动命中持续减秒，无法可靠推断精确就绪，按不支持处理
+	spellTimerKarmaChampionID int64 = 43
 	// 大招不计时的最短基础冷却阈值（秒）
 	spellTimerUltimateMinBaseCD = 30.0
 
@@ -128,6 +130,9 @@ func spellTimerUltimateRank(level int) int {
 
 // classifySpellTimerUltimate 判断敌人当前等级的大招是否允许计时，返回对应基础冷却与忽略原因。
 func classifySpellTimerUltimate(spec spellTimerUltimateSpec, level int) (baseCD float64, reason string, ok bool) {
+	if spec.ChampionID == spellTimerKarmaChampionID {
+		return 0, "unsupported-mechanic", false
+	}
 	rank := spellTimerUltimateRank(level)
 	if rank == 0 {
 		return 0, "level-under-6", false
@@ -158,12 +163,16 @@ type spellTimerItemCatalogEntry struct {
 	Description string `json:"description"`
 	// PriceTotal 使用指针区分字段缺失/null（nil）与显式零价（*PriceTotal == 0）。
 	PriceTotal *int `json:"priceTotal"`
+	// MaxStacks 使用指针区分字段缺失/null（nil）与显式叠放上限，供可购买叠放品校验数量上限。
+	MaxStacks *int `json:"maxStacks"`
 }
 
 // spellTimerItemPriceEntry 为紧凑价格索引中的单条只读记录。
 type spellTimerItemPriceEntry struct {
 	ID         int
 	PriceTotal int
+	// MaxStacks 记录目录中的最大叠放数；0 表示目录缺字段或无有效上限。
+	MaxStacks int
 }
 
 // spellTimerHasteCatalog 存放从客户端 items.json / perks.json 动态解析出的急速与穿甲数值表。
@@ -188,10 +197,11 @@ type spellTimerHasteCatalog struct {
 	UltimateHunterMaxStack int
 }
 
-// LookupItemPrice 从紧凑价格索引中按物品 ID 二分查询买入总价；未知或缺失返回 (0, false)。
-func (c *spellTimerHasteCatalog) LookupItemPrice(itemID int) (int, bool) {
+// LookupItemPriceInfo 从紧凑价格索引中按物品 ID 二分查询买入总价与目录最大叠放数（maxStacks=0 表示目录缺字段）；
+// 未知或缺失返回 (0, 0, false)。
+func (c *spellTimerHasteCatalog) LookupItemPriceInfo(itemID int) (priceTotal int, maxStacks int, ok bool) {
 	if c == nil || itemID <= 0 || len(c.itemPrices) == 0 {
-		return 0, false
+		return 0, 0, false
 	}
 	lo, hi := 0, len(c.itemPrices)
 	for lo < hi {
@@ -203,9 +213,15 @@ func (c *spellTimerHasteCatalog) LookupItemPrice(itemID int) (int, bool) {
 		}
 	}
 	if lo < len(c.itemPrices) && c.itemPrices[lo].ID == itemID {
-		return c.itemPrices[lo].PriceTotal, true
+		return c.itemPrices[lo].PriceTotal, c.itemPrices[lo].MaxStacks, true
 	}
-	return 0, false
+	return 0, 0, false
+}
+
+// LookupItemPrice 从紧凑价格索引中按物品 ID 二分查询买入总价；未知或缺失返回 (0, false)。
+func (c *spellTimerHasteCatalog) LookupItemPrice(itemID int) (int, bool) {
+	price, _, ok := c.LookupItemPriceInfo(itemID)
+	return price, ok
 }
 
 // ItemPriceCount 返回紧凑价格索引中收录的有效物品价格数量。
@@ -225,7 +241,7 @@ func defaultSpellTimerHasteCatalog() *spellTimerHasteCatalog {
 		},
 		AbilityHasteByItem: map[int]float64{
 			3158: 10,
-			3171: 25,
+			3171: 20, // 猩红明朗之靴（16.24.1 版本普通技能急速为 20，召唤师技能急速为 20）
 			3118: 15, // 残疫
 			6696: 20, // 公理圆弧
 		},
@@ -275,7 +291,7 @@ var (
 	reSpellTimerSummHasteZH   = regexp.MustCompile(`(\d+(?:\.\d+)?)\s*召唤师技能急速`)
 	reSpellTimerSummHasteEN   = regexp.MustCompile(`(?i)(\d+(?:\.\d+)?)\s*Summoner\s+Spell\s+Haste`)
 	reSpellTimerUltHasteZH    = regexp.MustCompile(`(\d+(?:\.\d+)?)\s*终极技能急速`)
-	reSpellTimerUltHasteEN    = regexp.MustCompile(`(?i)(\d+(?:\.\d+)?)\s*Ultimate\s+Haste`)
+	reSpellTimerUltHasteEN    = regexp.MustCompile(`(?i)(\d+(?:\.\d+)?)\s*Ultimate\s+(?:Ability\s+)?Haste`)
 	reSpellTimerAnyHasteZH    = regexp.MustCompile(`(?:终极|召唤师|基础|装备)?\s*(\d+(?:\.\d+)?)\s*(终极|召唤师|基础|装备)?技能急速`)
 	reSpellTimerAnyHasteEN    = regexp.MustCompile(`(?i)(\d+(?:\.\d+)?)\s*(Ultimate\s+|Summoner\s+Spell\s+|Basic\s+|Item\s+)?Ability\s+Haste`)
 	reSpellTimerLethalityZH   = regexp.MustCompile(`(\d+(?:\.\d+)?)\s*穿甲`)
@@ -429,14 +445,19 @@ func buildSpellTimerHasteCatalog(items []spellTimerItemCatalogEntry, perks []gam
 		if item.ID <= 0 {
 			continue
 		}
-		// 无论描述是否为空均收录有效价格；负价作为无效标记参与同 ID 覆盖清理，nil 缺失不覆盖。
+		// 无论描述是否为空均收录有效价格与可选 maxStacks；负价作为无效标记参与同 ID 覆盖清理，nil 缺失不覆盖。
 		if item.PriceTotal != nil {
 			if rawPrices == nil {
 				rawPrices = make([]spellTimerItemPriceEntry, 0, len(items))
 			}
+			maxStacks := 0
+			if item.MaxStacks != nil && *item.MaxStacks > 0 {
+				maxStacks = *item.MaxStacks
+			}
 			rawPrices = append(rawPrices, spellTimerItemPriceEntry{
 				ID:         item.ID,
 				PriceTotal: *item.PriceTotal,
+				MaxStacks:  maxStacks,
 			})
 		}
 		if strings.TrimSpace(item.Description) == "" {

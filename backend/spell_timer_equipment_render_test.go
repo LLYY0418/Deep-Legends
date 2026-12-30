@@ -422,6 +422,182 @@ func TestR352EquipmentRenderReuseMoveAndConcurrency(t *testing.T) {
 	wg.Wait()
 }
 
+// TestR352EquipmentRenderClippedCacheDragBackRecomputes 回归验证局部裁剪后的缓存平移必须重算，
+// 防止因未记录 hasHidden 而在金额不变拖回安全区时错误复用残缺子集。
+func TestR352EquipmentRenderClippedCacheDragBackRecomputes(t *testing.T) {
+	const clientW, clientH = 2560, 1440
+	normalPanel := spellTimerPanel{cx: 1280, line: 406.4, s: 1.0}
+	// 顶部越界：总额胶囊（center = line - 18, h=34 -> y0 = line - 35）会低于 edgeMargin(8) 被裁剪，个人行仍可见（与 406.4 差精确整数像素）。
+	topClippedPanel := spellTimerPanel{cx: 1280, line: 30.4, s: 1.0}
+	// 底部越界：第 4 行超出 clientH - edgeMargin 被裁剪，总额与前几行仍可见（与 406.4 差精确整数像素）。
+	bottomClippedPanel := spellTimerPanel{cx: 1280, line: 1030.4, s: 1.0}
+	// 拖回完整显示后的再次平移（验证完整缓存平移仍可复用 BGRA）。
+	normalShiftedPanel := spellTimerPanel{cx: 1286, line: 414.4, s: 1.0}
+
+	assertMatchStateless := func(t *testing.T, label string, got, ref spellTimerEquipmentRenderResult) {
+		t.Helper()
+		checkSide := func(side string, g, r spellTimerEquipmentSideRender) {
+			t.Helper()
+			if (g.Frame == nil) != (r.Frame == nil) {
+				t.Fatalf("%s (%s): frame nil mismatch got=%v want=%v", label, side, g.Frame != nil, r.Frame != nil)
+			}
+			if g.Frame == nil {
+				return
+			}
+			if g.Frame.Rect != r.Frame.Rect {
+				t.Fatalf("%s (%s): rect = %v, want %v", label, side, g.Frame.Rect, r.Frame.Rect)
+			}
+			if len(g.Frame.Cards) != len(r.Frame.Cards) {
+				t.Fatalf("%s (%s): cards len = %d, want %d", label, side, len(g.Frame.Cards), len(r.Frame.Cards))
+			}
+			for i := range r.Frame.Cards {
+				if g.Frame.Cards[i] != r.Frame.Cards[i] {
+					t.Fatalf("%s (%s): card[%d] = %+v, want %+v", label, side, i, g.Frame.Cards[i], r.Frame.Cards[i])
+				}
+			}
+			if !bytes.Equal(g.Frame.BGRA, r.Frame.BGRA) {
+				t.Fatalf("%s (%s): BGRA pixels differ from stateless render", label, side)
+			}
+		}
+		checkSide("left", got.Left, ref.Left)
+		checkSide("right", got.Right, ref.Right)
+	}
+
+	t.Run("top_clip_roundtrip_same_gold", func(t *testing.T) {
+		input := makeR352SampleEquipmentInput(false)
+		rast := &countingSpellTimerRasterizer{}
+		renderer := newSpellTimerEquipmentRenderer()
+
+		// 1. 顶部裁剪：总额隐藏，个人行保留（共 5 项 < 6 项）。
+		rClip := renderer.Render(topClippedPanel, clientW, clientH, input, rast)
+		refClip := renderSpellTimerEquipmentOverlay(topClippedPanel, clientW, clientH, input, spellTimerFakeRasterizer{})
+		assertMatchStateless(t, "top-clipped", rClip, refClip)
+		if rClip.Left.Frame == nil || len(rClip.Left.Frame.Cards) >= 6 {
+			t.Fatalf("expected top clipping to hide at least total card, got %d cards", len(rClip.Left.Frame.Cards))
+		}
+
+		// 2. 裁剪态静态命中：位置和内容不变仍应零光栅化直接复用。
+		opsBeforeStatic := rast.rasterOps.Load()
+		rStatic := renderer.Render(topClippedPanel, clientW, clientH, input, rast)
+		if !rStatic.Left.Reused || rStatic.Left.Moved || rStatic.Left.Frame != rClip.Left.Frame {
+			t.Fatalf("clipped static hit should still reuse frame: %+v", rStatic.Left)
+		}
+		if rast.rasterOps.Load() != opsBeforeStatic {
+			t.Fatalf("clipped static hit must not rasterize again")
+		}
+
+		// 3. 金额不变拖回安全区：必须重算布局并恢复全部 6 项，与无缓存渲染逐像素一致。
+		rBack := renderer.Render(normalPanel, clientW, clientH, input, rast)
+		refBack := renderSpellTimerEquipmentOverlay(normalPanel, clientW, clientH, input, spellTimerFakeRasterizer{})
+		assertMatchStateless(t, "top-drag-back", rBack, refBack)
+		if rBack.Left.Reused || rBack.Right.Reused {
+			t.Fatalf("drag back from clipped state must redraw full layout, got left.Reused=%v right.Reused=%v", rBack.Left.Reused, rBack.Right.Reused)
+		}
+		if len(rBack.Left.Frame.Cards) != 6 || len(rBack.Right.Frame.Cards) != 6 {
+			t.Fatalf("expected all 6 cards restored, got left=%d right=%d", len(rBack.Left.Frame.Cards), len(rBack.Right.Frame.Cards))
+		}
+
+		// 4. 完整状态再次平移：应恢复快速平移复用，不重新光栅化且复用 BGRA。
+		opsBeforeShift := rast.rasterOps.Load()
+		rShift := renderer.Render(normalShiftedPanel, clientW, clientH, input, rast)
+		refShift := renderSpellTimerEquipmentOverlay(normalShiftedPanel, clientW, clientH, input, spellTimerFakeRasterizer{})
+		assertMatchStateless(t, "full-shift-after-restore", rShift, refShift)
+		if !rShift.Left.Reused || !rShift.Left.Moved || !rShift.Right.Reused || !rShift.Right.Moved {
+			t.Fatalf("full layout shift must reuse BGRA: left=%+v right=%+v", rShift.Left, rShift.Right)
+		}
+		if rast.rasterOps.Load() != opsBeforeShift {
+			t.Fatalf("full layout shift must not rasterize again")
+		}
+		if &rShift.Left.Frame.BGRA[0] != &rBack.Left.Frame.BGRA[0] {
+			t.Fatalf("full layout shift must reuse underlying BGRA slice")
+		}
+
+		// 5. 再次拖到顶部裁剪并再拖回，确认状态更新无残留。
+		rClip2 := renderer.Render(topClippedPanel, clientW, clientH, input, rast)
+		assertMatchStateless(t, "top-clipped-again", rClip2, refClip)
+		rBack2 := renderer.Render(normalPanel, clientW, clientH, input, rast)
+		assertMatchStateless(t, "top-drag-back-again", rBack2, refBack)
+	})
+
+	t.Run("bottom_clip_roundtrip_same_gold", func(t *testing.T) {
+		input := makeR352SampleEquipmentInput(true)
+		rast := spellTimerFakeRasterizer{}
+		renderer := newSpellTimerEquipmentRenderer()
+
+		rClip := renderer.Render(bottomClippedPanel, clientW, clientH, input, rast)
+		refClip := renderSpellTimerEquipmentOverlay(bottomClippedPanel, clientW, clientH, input, rast)
+		assertMatchStateless(t, "bottom-clipped", rClip, refClip)
+		if rClip.Left.Frame == nil || len(rClip.Left.Frame.Cards) >= 6 {
+			t.Fatalf("expected bottom clipping to hide trailing rows, got %d cards", len(rClip.Left.Frame.Cards))
+		}
+
+		rBack := renderer.Render(normalPanel, clientW, clientH, input, rast)
+		refBack := renderSpellTimerEquipmentOverlay(normalPanel, clientW, clientH, input, rast)
+		assertMatchStateless(t, "bottom-drag-back", rBack, refBack)
+		if len(rBack.Left.Frame.Cards) != 6 || len(rBack.Right.Frame.Cards) != 6 {
+			t.Fatalf("expected all 6 cards restored after bottom drag back, got left=%d right=%d", len(rBack.Left.Frame.Cards), len(rBack.Right.Frame.Cards))
+		}
+	})
+
+	t.Run("partial_rows_top_and_bottom_roundtrip", func(t *testing.T) {
+		// 仅部分行有效（无总额，仅第 0 行与第 4 行有值），验证先裁底部第 4 行拖回、再裁顶部第 0 行拖回均逐像素一致。
+		input := spellTimerEquipmentInput{
+			Left: spellTimerEquipmentColumn{
+				Team: spellTimerEquipmentTeamBlue,
+				Rows: [5]spellTimerEquipmentValue{
+					{Gold: 3200, Valid: true},
+					{Valid: false},
+					{Valid: false},
+					{Valid: false},
+					{Gold: 9100, Valid: true},
+				},
+			},
+			Right: spellTimerEquipmentColumn{
+				Team: spellTimerEquipmentTeamRed,
+				Rows: [5]spellTimerEquipmentValue{
+					{Gold: 2900, Valid: true},
+					{Valid: false},
+					{Valid: false},
+					{Valid: false},
+					{Gold: 8800, Valid: true},
+				},
+			},
+		}
+		rast := spellTimerFakeRasterizer{}
+		renderer := newSpellTimerEquipmentRenderer()
+		// 顶部裁剪掉第 0 行（row0 center = line + 71, h=30 -> y0 = line + 56 < 8 => line = -59.6），保留第 4 行（与 406.4 差精确整数像素）。
+		topRow0ClippedPanel := spellTimerPanel{cx: 1280, line: -59.6, s: 1.0}
+
+		// 底部裁掉第 4 行 -> 仅剩第 0 行
+		rBot := renderer.Render(bottomClippedPanel, clientW, clientH, input, rast)
+		refBot := renderSpellTimerEquipmentOverlay(bottomClippedPanel, clientW, clientH, input, rast)
+		assertMatchStateless(t, "partial-bottom-clipped", rBot, refBot)
+		if rBot.Left.Frame == nil || len(rBot.Left.Frame.Cards) != 1 || rBot.Left.Frame.Cards[0].Row != 0 {
+			t.Fatalf("expected only row 0 visible when bottom clipped, got %+v", rBot.Left.Frame)
+		}
+
+		// 拖回居中 -> 恢复第 0 与第 4 行
+		rMid1 := renderer.Render(normalPanel, clientW, clientH, input, rast)
+		refMid := renderSpellTimerEquipmentOverlay(normalPanel, clientW, clientH, input, rast)
+		assertMatchStateless(t, "partial-back-from-bottom", rMid1, refMid)
+		if len(rMid1.Left.Frame.Cards) != 2 {
+			t.Fatalf("expected 2 rows restored, got %d", len(rMid1.Left.Frame.Cards))
+		}
+
+		// 顶部裁掉第 0 行 -> 仅剩第 4 行
+		rTop := renderer.Render(topRow0ClippedPanel, clientW, clientH, input, rast)
+		refTop := renderSpellTimerEquipmentOverlay(topRow0ClippedPanel, clientW, clientH, input, rast)
+		assertMatchStateless(t, "partial-top-clipped", rTop, refTop)
+		if rTop.Left.Frame == nil || len(rTop.Left.Frame.Cards) != 1 || rTop.Left.Frame.Cards[0].Row != 4 {
+			t.Fatalf("expected only row 4 visible when top clipped, got %+v", rTop.Left.Frame)
+		}
+
+		// 再次拖回居中 -> 恢复第 0 与第 4 行
+		rMid2 := renderer.Render(normalPanel, clientW, clientH, input, rast)
+		assertMatchStateless(t, "partial-back-from-top", rMid2, refMid)
+	})
+}
+
 // BenchmarkEquipmentRenderCold 基准：无缓存冷态双侧全量绘制（双侧 10 人 + 2 总额）。
 func BenchmarkEquipmentRenderCold(b *testing.B) {
 	panel := spellTimerPanel{cx: 1280, line: 406.4, s: 1.0}
