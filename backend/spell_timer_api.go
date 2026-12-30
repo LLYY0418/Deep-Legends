@@ -840,6 +840,7 @@ func (a *app) loadSpellTimerUltimateSpec(ctx context.Context, championID int64) 
 	spec := spellTimerUltimateSpec{
 		ChampionID: championID,
 		Cooldowns:  normalizeSpellTimerUltCooldowns(rDesc.Cooldowns),
+		MaxAmmo:    rDesc.MaxAmmo,
 		IconPath:   iconPath,
 		Source:     "ddragon",
 	}

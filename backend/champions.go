@@ -293,6 +293,8 @@ type championAssetDescription struct {
 	Costs       []float64
 	Cooldowns   []float64
 	Ranges      []float64
+	// MaxAmmo 为内部充能上限（仅保留正整数，供计时器 Data Dragon 回退识别充能大招，不对外序列化）。
+	MaxAmmo int
 }
 
 type championMetricRow struct {
@@ -1820,14 +1822,15 @@ type ddragonChampionDetail struct {
 	Data map[string]struct {
 		Partype string `json:"partype"`
 		Spells  []struct {
-			ID          string    `json:"id"`
-			Name        string    `json:"name"`
-			Description string    `json:"description"`
-			Tooltip     string    `json:"tooltip"`
-			CostType    string    `json:"costType"`
-			Cost        []float64 `json:"cost"`
-			Cooldown    []float64 `json:"cooldown"`
-			Range       []float64 `json:"range"`
+			ID          string          `json:"id"`
+			Name        string          `json:"name"`
+			Description string          `json:"description"`
+			Tooltip     string          `json:"tooltip"`
+			CostType    string          `json:"costType"`
+			Cost        []float64       `json:"cost"`
+			Cooldown    []float64       `json:"cooldown"`
+			Range       []float64       `json:"range"`
+			MaxAmmo     json.RawMessage `json:"maxammo"`
 			Image       struct {
 				Full string `json:"full"`
 			} `json:"image"`
@@ -2395,9 +2398,35 @@ func parseChampionAbilityDescriptions(data []byte, key string, patchValues ...st
 			Name: spell.Name, Description: cleanMarkup(firstNonEmpty(spell.Description, spell.Tooltip)), CostType: costType,
 			Source: "ddragon", Path: "/cdn/" + patch + "/img/spell/" + spell.Image.Full,
 			Costs: cloneNumbers(spell.Cost), Cooldowns: cloneNumbers(spell.Cooldown), Ranges: cloneNumbers(spell.Range),
+			MaxAmmo: parseDDragonPositiveMaxAmmo(spell.MaxAmmo),
 		}
 	}
 	return result, nil
+}
+
+// parseDDragonPositiveMaxAmmo 容错解析 Data Dragon 技能的 maxammo 字段（支持数字或数字字符串），
+// 仅保留正整数；负一、零、缺失、null 或任意非法值一律返回 0，不导致整批技能描述解析失败。
+func parseDDragonPositiveMaxAmmo(raw json.RawMessage) int {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return 0
+	}
+	var text string
+	if err := json.Unmarshal(raw, &text); err == nil {
+		text = strings.TrimSpace(text)
+		if v, err := strconv.Atoi(text); err == nil && v > 0 {
+			return v
+		}
+		return 0
+	}
+	var num float64
+	if err := json.Unmarshal(raw, &num); err == nil {
+		if !math.IsNaN(num) && !math.IsInf(num, 0) && num > 0 && math.Trunc(num) == num {
+			return int(num)
+		}
+		return 0
+	}
+	return 0
 }
 
 func decorateChampionSkills(rows []championMetricRow, abilities map[string]championAssetDescription) {

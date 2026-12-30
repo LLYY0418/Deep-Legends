@@ -16,8 +16,6 @@ const (
 
 	// 上路任务传送基础冷却（秒），不随等级变化，吃召唤师技能急速
 	spellTimerQuestTeleportBase = 390.0
-	// 卡尔玛（43）为四级大招（40/38/36/34）且被动命中持续减秒，无法可靠推断精确就绪，按不支持处理
-	spellTimerKarmaChampionID int64 = 43
 	// 大招不计时的最短基础冷却阈值（秒）
 	spellTimerUltimateMinBaseCD = 30.0
 
@@ -128,9 +126,29 @@ func spellTimerUltimateRank(level int) int {
 	}
 }
 
+// spellTimerUnsupportedUltChampions 列出因无法由单次施放快照静态确定的条件减冷却/重置或条件额外施放机制，
+// 而按 unsupported-mechanic 保守降级的英雄 ID。
+// 说明：
+// - 不得一概屏蔽其他正常多段施放或仅需施放后起算的大招（如阿卡丽 84 等）；
+// - 易大师（11）被动击杀仅减少普通（基础）技能冷却，参与击杀延长 R 持续时间不属于减少 R 冷却，不在此列。
+var spellTimerUnsupportedUltChampions = map[int64]string{
+	// 条件减冷却 / 重置类：
+	43:  "卡尔玛：四级大招且被动命中持续减少 R 冷却",
+	81:  "伊泽瑞尔：Q 命中减少全技能（含 R）冷却",
+	55:  "卡特琳娜：被动参与击杀减少全技能（含 R）冷却",
+	122: "德莱厄斯：R 处决目标后免费再施放（16 级重置冷却）",
+	805: "Locke：封印后条件返还大招冷却",
+	// 条件额外施放类：
+	103: "阿狸：参与击杀获得额外 R 施放次数并延长窗口",
+	234: "佛耶戈：占据魂魄可条件免费再次施放 R",
+	555: "派克：R 处决目标后可在窗口内免费再次施放",
+	711: "薇古丝：标记目标阵亡可重置并免费再次施放 R",
+	950: "纳亚菲利：R 参与击杀后可在窗口内条件再次施放",
+}
+
 // classifySpellTimerUltimate 判断敌人当前等级的大招是否允许计时，返回对应基础冷却与忽略原因。
 func classifySpellTimerUltimate(spec spellTimerUltimateSpec, level int) (baseCD float64, reason string, ok bool) {
-	if spec.ChampionID == spellTimerKarmaChampionID {
+	if _, unsupported := spellTimerUnsupportedUltChampions[spec.ChampionID]; unsupported {
 		return 0, "unsupported-mechanic", false
 	}
 	rank := spellTimerUltimateRank(level)
