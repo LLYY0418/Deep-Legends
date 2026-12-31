@@ -676,12 +676,12 @@ func Test_r349_p1_same_key_header_continuation_merges_ledger(t *testing.T) {
 }
 
 type r349_sim_metrics struct {
-	scenario              string
-	first_row_ms_list     []int64
-	avg_first_row_ms      int64
-	p50_first_row_ms      int64
-	p90_first_row_ms      int64
-	max_first_row_ms      int64
+	scenario                          string
+	first_row_ms_list                 []int64
+	avg_first_row_ms                  int64
+	p50_first_row_ms                  int64
+	p90_first_row_ms                  int64
+	max_first_row_ms                  int64
 	wait_over_5s_count                int
 	never_shown_count                 int
 	late_after_4s_count               int

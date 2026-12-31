@@ -529,14 +529,14 @@ func TestR352P22AllNineClassicSummonerSpells(t *testing.T) {
 			for _, lv := range []int{1, 9, 10, 18, 20} {
 				for _, lit := range []spellTimerTriState{spellTimerTriNo, spellTimerTriYes, spellTimerTriUnknown} {
 					rInv, ok := computeSpellTimerReady(spellTimerCast{
-						SpellKey:    sc.canon,
-						BaseSeconds: sc.base,
-						At:          700,
-						Level:       lv,
-						Position:    "TOP",
-						ItemIDs:     []int{3071, 6696, 3118, 3073}, // 全部是普通/终极急速，非召唤师急速
-						RuneTrees:   [2]int{8100, 8200},
-						TopQuestLit: lit,
+						SpellKey:      sc.canon,
+						BaseSeconds:   sc.base,
+						At:            700,
+						Level:         lv,
+						Position:      "TOP",
+						ItemIDs:       []int{3071, 6696, 3118, 3073}, // 全部是普通/终极急速，非召唤师急速
+						RuneTrees:     [2]int{8100, 8200},
+						TopQuestLit:   lit,
 						HextechDrakes: 4,
 					})
 					if !ok {
@@ -931,9 +931,9 @@ func TestR352P2UltimateIndependentSourcesAndCombinations(t *testing.T) {
 			wantFast float64
 			wantSlow float64
 		}{
-			{"uh_0_yes", [2]int{8100, 8400}, spellTimerTriYes, 0, 113.207547, 113.207547},  // 120*100/106
-			{"uh_3_yes", [2]int{8100, 8400}, spellTimerTriYes, 3, 99.173554, 99.173554},    // 120*100/121
-			{"uh_5_yes", [2]int{8100, 8400}, spellTimerTriYes, 5, 91.603053, 91.603053},    // 120*100/131
+			{"uh_0_yes", [2]int{8100, 8400}, spellTimerTriYes, 0, 113.207547, 113.207547}, // 120*100/106
+			{"uh_3_yes", [2]int{8100, 8400}, spellTimerTriYes, 3, 99.173554, 99.173554},   // 120*100/121
+			{"uh_5_yes", [2]int{8100, 8400}, spellTimerTriYes, 5, 91.603053, 91.603053},   // 120*100/131
 			{"uh_7_capped_5", [2]int{8100, 8400}, spellTimerTriYes, 7, 91.603053, 91.603053},
 			{"uh_3_unknown", [2]int{8100, 8400}, spellTimerTriUnknown, 3, 99.173554, 120.0},
 			{"uh_wrong_tree", [2]int{8000, 8400}, spellTimerTriYes, 5, 120.0, 120.0},

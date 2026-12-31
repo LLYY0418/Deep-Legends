@@ -1188,6 +1188,7 @@ func (s *spellTimerSession) renderAndShowEquipmentOverlays(expectSeq, expectGen 
 //   - 进入拖动即递增 drawSeq 使在途旧帧失效；
 //   - 任意块存在缩放/尺寸变化、此前被裁剪/隐藏需尝试恢复、或新位置触及安全边距时，绝不先移动部分窗口，直接整体转入重排；
 //   - 纯平移且全部在安全区内时，零分配零重栅格仅对位置变化的块各执行一次 Move。
+//
 // 严格遵守 overlayMu -> mu 锁顺序。
 func (s *spellTimerSession) moveEquipmentOverlaysToPanel(panel spellTimerPanel) bool {
 	type moveOp struct {

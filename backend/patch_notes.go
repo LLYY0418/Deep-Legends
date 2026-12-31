@@ -168,6 +168,7 @@ func validatePatchDocument(d patchNoteDocument) error {
 	}
 	return nil
 }
+
 type bundled_patch_notes_template struct {
 	docs      []patchNoteDocument
 	canonical []byte

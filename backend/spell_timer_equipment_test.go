@@ -482,16 +482,16 @@ func TestR352P3TeamsBindingAndIdentity(t *testing.T) {
 
 	// 1. 乱序交错 5v5：ORDER 与 CHAOS 混排，严禁按数组下标贴行。
 	interleaved := []spellTimerLivePlayer{
-		makePlayer("CHAOS", "Thresh", "SecretRed5#KR1", spellTimerLiveItemSlot{ItemID: 3158, Count: 1, HasCount: true}), // 900
-		makePlayer("ORDER", "Jinx", "SecretBlue4#KR1", spellTimerLiveItemSlot{ItemID: 3006, Count: 1, HasCount: true}),  // 1100
-		makePlayer("CHAOS", "Garen", "SecretRed1#KR1", spellTimerLiveItemSlot{ItemID: 1055, Count: 1, HasCount: true}),  // 450
-		makePlayer("ORDER", "Garen", "SecretBlue1#KR1", spellTimerLiveItemSlot{ItemID: 1036, Count: 1, HasCount: true}), // 350
-		makePlayer("ORDER", "Ahri", "SecretBlue3#KR1", spellTimerLiveItemSlot{ItemID: 3118, Count: 1, HasCount: true}),  // 2700
-		makePlayer("CHAOS", "Ahri", "SecretRed3#KR1", spellTimerLiveItemSlot{ItemID: 1082, Count: 8, HasCount: true}),   // 350
+		makePlayer("CHAOS", "Thresh", "SecretRed5#KR1", spellTimerLiveItemSlot{ItemID: 3158, Count: 1, HasCount: true}),  // 900
+		makePlayer("ORDER", "Jinx", "SecretBlue4#KR1", spellTimerLiveItemSlot{ItemID: 3006, Count: 1, HasCount: true}),   // 1100
+		makePlayer("CHAOS", "Garen", "SecretRed1#KR1", spellTimerLiveItemSlot{ItemID: 1055, Count: 1, HasCount: true}),   // 450
+		makePlayer("ORDER", "Garen", "SecretBlue1#KR1", spellTimerLiveItemSlot{ItemID: 1036, Count: 1, HasCount: true}),  // 350
+		makePlayer("ORDER", "Ahri", "SecretBlue3#KR1", spellTimerLiveItemSlot{ItemID: 3118, Count: 1, HasCount: true}),   // 2700
+		makePlayer("CHAOS", "Ahri", "SecretRed3#KR1", spellTimerLiveItemSlot{ItemID: 1082, Count: 8, HasCount: true}),    // 350
 		makePlayer("ORDER", "LeeSin", "SecretBlue2#KR1", spellTimerLiveItemSlot{ItemID: 3134, Count: 1, HasCount: true}), // 1000
-		makePlayer("CHAOS", "LeeSin", "SecretRed2#KR1", spellTimerLiveItemSlot{ItemID: 2031, Count: 2, HasCount: true}), // 150
+		makePlayer("CHAOS", "LeeSin", "SecretRed2#KR1", spellTimerLiveItemSlot{ItemID: 2031, Count: 2, HasCount: true}),  // 150
 		makePlayer("ORDER", "Thresh", "SecretBlue5#KR1", spellTimerLiveItemSlot{ItemID: 2055, Count: 2, HasCount: true}), // 150
-		makePlayer("CHAOS", "Jinx", "SecretRed4#KR1", spellTimerLiveItemSlot{ItemID: 2003, Count: 2, HasCount: true}),   // 100
+		makePlayer("CHAOS", "Jinx", "SecretRed4#KR1", spellTimerLiveItemSlot{ItemID: 2003, Count: 2, HasCount: true}),    // 100
 	}
 	snap := buildSpellTimerEquipmentSnapshot(interleaved, cat)
 

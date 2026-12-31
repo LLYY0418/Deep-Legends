@@ -448,24 +448,24 @@ func makeR352Catalog() *spellTimerHasteCatalog {
 }
 
 type r352SessionHarness struct {
-	clk             *fakeSpellTimerClock
-	inp             *fakeSpellInputSource
-	capr            *r352DualSideCapturer
-	live            *r352LiveClientHook
-	mgr             *spellTimerManager
-	overlaysMu      sync.Mutex
-	overlays        []*r352MovableFakeOverlay
-	faceLoadsMu     sync.Mutex
-	faceLoads       map[string]int
-	enemyFaceViews  []*MayhemPixelView
-	allyFaceViews   []*MayhemPixelView
-	enemyIconViews  [][2]*MayhemPixelView
-	allyIconViews   [][2]*MayhemPixelView
-	panel           spellTimerPanel
-	enemyLeft       bool
-	clientW         int
-	clientH         int
-	defaultPlayers  []spellTimerLivePlayer
+	clk            *fakeSpellTimerClock
+	inp            *fakeSpellInputSource
+	capr           *r352DualSideCapturer
+	live           *r352LiveClientHook
+	mgr            *spellTimerManager
+	overlaysMu     sync.Mutex
+	overlays       []*r352MovableFakeOverlay
+	faceLoadsMu    sync.Mutex
+	faceLoads      map[string]int
+	enemyFaceViews []*MayhemPixelView
+	allyFaceViews  []*MayhemPixelView
+	enemyIconViews [][2]*MayhemPixelView
+	allyIconViews  [][2]*MayhemPixelView
+	panel          spellTimerPanel
+	enemyLeft      bool
+	clientW        int
+	clientH        int
+	defaultPlayers []spellTimerLivePlayer
 }
 
 func newR352SessionHarness(t *testing.T, equipEnabled bool, enemyLeft bool) *r352SessionHarness {
@@ -507,16 +507,16 @@ func newR352SessionHarnessWithResolution(t *testing.T, equipEnabled bool, enemyL
 
 	// 故意打乱接口 playerlist 数组顺序（与画布行序不同），验证绝不按数组顺序贴行
 	players := []spellTimerLivePlayer{
-		{RiotID: "Enemy4#CN1", Team: "CHAOS", ChampionKey: "Thresh", Level: 9, RawSpells: [2]string{"SummonerFlash", "SummonerDot"}, Spells: [2]string{"SummonerFlash", "SummonerDot"}, ItemSlots: makeR352LiveItems(3158)},             // 900
-		{RiotID: "Ally2#CN1", Team: "ORDER", ChampionKey: "Lux", Level: 10, RawSpells: [2]string{"SummonerFlash", "SummonerTeleport"}, Spells: [2]string{"SummonerFlash", "SummonerTeleport"}, ItemSlots: makeR352LiveItems(3089)},     // 3600
-		{RiotID: "Enemy0#CN1", Team: "CHAOS", ChampionKey: "Darius", Level: 11, RawSpells: [2]string{"SummonerFlash", "SummonerTeleport"}, Spells: [2]string{"SummonerFlash", "SummonerTeleport"}, ItemSlots: makeR352LiveItems(3078)}, // 3333
+		{RiotID: "Enemy4#CN1", Team: "CHAOS", ChampionKey: "Thresh", Level: 9, RawSpells: [2]string{"SummonerFlash", "SummonerDot"}, Spells: [2]string{"SummonerFlash", "SummonerDot"}, ItemSlots: makeR352LiveItems(3158)},                // 900
+		{RiotID: "Ally2#CN1", Team: "ORDER", ChampionKey: "Lux", Level: 10, RawSpells: [2]string{"SummonerFlash", "SummonerTeleport"}, Spells: [2]string{"SummonerFlash", "SummonerTeleport"}, ItemSlots: makeR352LiveItems(3089)},         // 3600
+		{RiotID: "Enemy0#CN1", Team: "CHAOS", ChampionKey: "Darius", Level: 11, RawSpells: [2]string{"SummonerFlash", "SummonerTeleport"}, Spells: [2]string{"SummonerFlash", "SummonerTeleport"}, ItemSlots: makeR352LiveItems(3078)},     // 3333
 		{RiotID: "Ally0#CN1", Team: "ORDER", ChampionKey: "Garen", Level: 11, RawSpells: [2]string{"SummonerFlash", "SummonerTeleport"}, Spells: [2]string{"SummonerFlash", "SummonerTeleport"}, ItemSlots: makeR352LiveItems(3078, 1055)}, // 3783
-		{RiotID: "Enemy2#CN1", Team: "CHAOS", ChampionKey: "Ahri", Level: 10, RawSpells: [2]string{"SummonerFlash", "SummonerDot"}, Spells: [2]string{"SummonerFlash", "SummonerDot"}, ItemSlots: makeR352LiveItems(3089)},              // 3600
-		{RiotID: "Ally4#CN1", Team: "ORDER", ChampionKey: "Leona", Level: 8, RawSpells: [2]string{"SummonerFlash", "SummonerDot"}, Spells: [2]string{"SummonerFlash", "SummonerDot"}, ItemSlots: makeR352LiveItems(3158)},               // 900
-		{RiotID: "Enemy1#CN1", Team: "CHAOS", ChampionKey: "LeeSin", Level: 10, RawSpells: [2]string{"SummonerFlash", "SummonerHeal"}, Spells: [2]string{"SummonerFlash", "SummonerHeal"}, ItemSlots: makeR352LiveItems(3006)},          // 1100
-		{RiotID: "Ally1#CN1", Team: "ORDER", ChampionKey: "Vi", Level: 10, RawSpells: [2]string{"SummonerFlash", "SummonerHeal"}, Spells: [2]string{"SummonerFlash", "SummonerHeal"}, ItemSlots: makeR352LiveItems(3006)},               // 1100
-		{RiotID: "Enemy3#CN1", Team: "CHAOS", ChampionKey: "Jinx", Level: 9, RawSpells: [2]string{"SummonerFlash", "SummonerHeal"}, Spells: [2]string{"SummonerFlash", "SummonerHeal"}, ItemSlots: makeR352LiveItems(1055)},              // 450
-		{RiotID: "Ally3#CN1", Team: "ORDER", ChampionKey: "Ashe", Level: 9, RawSpells: [2]string{"SummonerFlash", "SummonerHeal"}, Spells: [2]string{"SummonerFlash", "SummonerHeal"}, ItemSlots: makeR352LiveItems(1055)},               // 450
+		{RiotID: "Enemy2#CN1", Team: "CHAOS", ChampionKey: "Ahri", Level: 10, RawSpells: [2]string{"SummonerFlash", "SummonerDot"}, Spells: [2]string{"SummonerFlash", "SummonerDot"}, ItemSlots: makeR352LiveItems(3089)},                 // 3600
+		{RiotID: "Ally4#CN1", Team: "ORDER", ChampionKey: "Leona", Level: 8, RawSpells: [2]string{"SummonerFlash", "SummonerDot"}, Spells: [2]string{"SummonerFlash", "SummonerDot"}, ItemSlots: makeR352LiveItems(3158)},                  // 900
+		{RiotID: "Enemy1#CN1", Team: "CHAOS", ChampionKey: "LeeSin", Level: 10, RawSpells: [2]string{"SummonerFlash", "SummonerHeal"}, Spells: [2]string{"SummonerFlash", "SummonerHeal"}, ItemSlots: makeR352LiveItems(3006)},             // 1100
+		{RiotID: "Ally1#CN1", Team: "ORDER", ChampionKey: "Vi", Level: 10, RawSpells: [2]string{"SummonerFlash", "SummonerHeal"}, Spells: [2]string{"SummonerFlash", "SummonerHeal"}, ItemSlots: makeR352LiveItems(3006)},                  // 1100
+		{RiotID: "Enemy3#CN1", Team: "CHAOS", ChampionKey: "Jinx", Level: 9, RawSpells: [2]string{"SummonerFlash", "SummonerHeal"}, Spells: [2]string{"SummonerFlash", "SummonerHeal"}, ItemSlots: makeR352LiveItems(1055)},                // 450
+		{RiotID: "Ally3#CN1", Team: "ORDER", ChampionKey: "Ashe", Level: 9, RawSpells: [2]string{"SummonerFlash", "SummonerHeal"}, Spells: [2]string{"SummonerFlash", "SummonerHeal"}, ItemSlots: makeR352LiveItems(1055)},                 // 450
 	}
 
 	// 注意 selectSpellTimerEnemies / selectSpellTimerAllies 会保留过滤后的顺序：

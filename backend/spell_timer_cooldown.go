@@ -10,9 +10,9 @@ import (
 // 召唤师技能 / 任务传送：冷却 = 基础冷却 * 100 / (100 + 召唤师技能急速)。
 // 大招：冷却 = 基础冷却 * 100 / (100 + 技能急速 + 终极技能急速)，两者严格分离，不得混用。
 const (
-	spellTimerInspirationTree = 8300 // 启迪系；星界洞悉（8347）和万事通（8316）都在这一系
-	spellTimerSpellbook       = 8360 // 启封的秘籍
-	spellTimerCosmicHaste     = 18.0
+	spellTimerInspirationTree       = 8300 // 启迪系；星界洞悉（8347）和万事通（8316）都在这一系
+	spellTimerSpellbook             = 8360 // 启封的秘籍
+	spellTimerCosmicHaste           = 18.0
 	spellTimerUnleashedAt           = 600.0 // 10:00 起传送变强化传送
 	spellTimerUnleashedLv1          = 330.0 // 强化传送 1 级基础冷却（秒）
 	spellTimerUnleashedLv10         = 240.0 // 强化传送 10 级及以上基础冷却（秒）
