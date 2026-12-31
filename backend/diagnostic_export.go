@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -9,6 +10,44 @@ import (
 	"sync"
 	"time"
 )
+
+// leading_nul_reader 仅在诊断日志导出流式读取时，将每行行首连续的 NUL（0x00）填充
+// 等长替换为 ASCII 空格（0x20），跨 Read 分块保持行首状态；遇到第一个非 NUL 字节后
+// 至该行换行符前不修改任何字节，从而在保持原文件与总字节数不变的前提下兼容旧日志前缀损坏。
+type leading_nul_reader struct {
+	src           io.Reader
+	at_line_start bool
+}
+
+func new_leading_nul_reader(src io.Reader) *leading_nul_reader {
+	return &leading_nul_reader{src: src, at_line_start: true}
+}
+
+func (r *leading_nul_reader) Read(p []byte) (int, error) {
+	n, err := r.src.Read(p)
+	if n > 0 {
+		chunk := p[:n]
+		// 快速路径：当前块不含任何 NUL 字节时无需逐字节扫描，直接按末字节更新行首状态。
+		if bytes.IndexByte(chunk, 0) < 0 {
+			r.at_line_start = chunk[n-1] == '\n'
+		} else {
+			for i, b := range chunk {
+				if b == '\n' {
+					r.at_line_start = true
+					continue
+				}
+				if r.at_line_start {
+					if b == 0 {
+						chunk[i] = ' '
+					} else {
+						r.at_line_start = false
+					}
+				}
+			}
+		}
+	}
+	return n, err
+}
 
 type diagnosticExportPart struct {
 	file    *os.File
@@ -28,7 +67,8 @@ func (s *diagnosticExportSnapshot) close() {
 func (s *diagnosticExportSnapshot) writeTo(w io.Writer) (int64, error) {
 	var written int64
 	for _, part := range s.parts {
-		n, err := io.Copy(w, io.NewSectionReader(part.file, 0, part.size))
+		// 使用私有流式 Reader 包装有界 SectionReader，仅在读取导出时兼容行首 NUL，不改原文件且不整文件读入内存。
+		n, err := io.Copy(w, new_leading_nul_reader(io.NewSectionReader(part.file, 0, part.size)))
 		written += n
 		if err != nil {
 			return written, err

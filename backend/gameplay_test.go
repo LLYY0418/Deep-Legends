@@ -5149,12 +5149,45 @@ func TestUnknownQueueDiagnosticIsRecordedOncePerQueueID(t *testing.T) {
 	a.recordUnknownQueue(9999, "UNKNOWN", 99)
 	a.recordUnknownQueue(9999, "CHANGED", 11)
 	a.recordUnknownQueue(3270, "KIWI", 12)
+	// 训练模式 3140 已在 extraQueueLabelsZH 中明确命名，不应触发 unknown_queue_observed。
+	a.recordUnknownQueue(3140, "PRACTICETOOL", 11)
 	data, err := a.storage.readDiagnosticLog()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Count(string(data), `"event":"unknown_queue_observed"`) != 1 || !strings.Contains(string(data), `"queue_id":9999`) || !strings.Contains(string(data), `"game_mode":"UNKNOWN"`) || !strings.Contains(string(data), `"map_id":99`) {
+	if strings.Count(string(data), `"event":"unknown_queue_observed"`) != 1 || !strings.Contains(string(data), `"queue_id":9999`) || !strings.Contains(string(data), `"game_mode":"UNKNOWN"`) || !strings.Contains(string(data), `"map_id":99`) || strings.Contains(string(data), `"queue_id":3140`) {
 		t.Fatalf("unknown queue diagnostic = %s", data)
+	}
+}
+
+func TestUnknownQueueDiagnosticSkipsExtraKnownQueuesAndKeepsCap(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "logs"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	a := &app{storage: trackTestStore(t, &localStore{root: root})}
+	// extraQueueLabelsZH 中已明确命名的训练模式 3140 与其他额外队列均不应误报，也不应占用去重表名额。
+	a.recordUnknownQueue(3140, "PRACTICETOOL", 11)
+	a.recordUnknownQueue(1400, "ULTBOOK", 11)
+	if len(a.unknownQueueDiagnosticIDs) != 0 {
+		t.Fatalf("known extra queues should not consume unknown queue cache: %d", len(a.unknownQueueDiagnosticIDs))
+	}
+	// 真实未知队列应正常记录并去重，同时保留 128 上限。
+	for i := 0; i < 140; i++ {
+		a.recordUnknownQueue(int64(90000+i), "MYSTERY", 11)
+	}
+	if len(a.unknownQueueDiagnosticIDs) > 128 {
+		t.Fatalf("unknown queue cache exceeded cap: %d", len(a.unknownQueueDiagnosticIDs))
+	}
+	data, err := a.storage.readDiagnosticLog()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), `"queue_id":3140`) || strings.Contains(string(data), `"queue_id":1400`) {
+		t.Fatalf("known extra queue unexpectedly recorded: %s", data)
+	}
+	if !strings.Contains(string(data), `"queue_id":90000`) || !strings.Contains(string(data), `"queue_id":90139`) {
+		t.Fatalf("real unknown queues missing from diagnostic log")
 	}
 }
 
