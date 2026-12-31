@@ -98,7 +98,22 @@ function bootDemoApp(options = {}) {
   w.onerror = (message, source, line, column, error) => { errors.push(String((error && error.stack) || message)); };
   w.addEventListener("unhandledrejection", (event) => { errors.push(String((event.reason && event.reason.stack) || event.reason)); });
   // jsdom 未实现的浏览器能力，用最小替身补齐（只影响可见性/尺寸，不影响渲染分支）。
-  w.IntersectionObserver = class { observe() {} unobserve() {} disconnect() {} };
+  // jsdom 没有布局。让已加载的对局行进入视口，走真实的虚拟行渲染，避免触发翻页哨兵。
+  w.IntersectionObserver = class {
+    constructor(callback) { this.callback = callback; this.rows = new Set(); }
+    observe(target) {
+      if (!target.matches(".match-list > .match-entry")) return;
+      if (!this.rows.size) queueMicrotask(() => {
+        const entries = [...this.rows].filter(row => row.isConnected)
+          .map(target => ({ target, isIntersecting: true, intersectionRatio: 1 }));
+        this.rows.clear();
+        if (entries.length) this.callback(entries, this);
+      });
+      this.rows.add(target);
+    }
+    unobserve(target) { this.rows.delete(target); }
+    disconnect() { this.rows.clear(); }
+  };
   w.ResizeObserver = class { observe() {} unobserve() {} disconnect() {} };
   w.matchMedia = w.matchMedia || (() => ({ matches: false, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {} }));
   w.scrollTo = () => {};

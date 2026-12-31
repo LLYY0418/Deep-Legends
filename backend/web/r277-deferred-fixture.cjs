@@ -7,7 +7,7 @@ const rich=fs.readFileSync(path.join(__dirname,'match-details.js'),'utf8');
 const history=fs.readFileSync(path.join(__dirname,'history-filters.js'),'utf8'),live=fs.readFileSync(path.join(__dirname,'live-arena.js'),'utf8');
 const historyNames=['ensureHistoryFilterSearch','advancedHistoryState','advancedHistoryHasMore','loadAdvancedHistory','advancedFilterContext'],liveNames=['renderLivePlayer','renderLiveInsights','liveConfidenceText','liveEvidenceSuffix','renderLiveARAMKitCombos','renderLiveRecentPositions'];
 const specialist=fs.readFileSync(path.join(__dirname,'live-specialist-runes.js'),'utf8');
-const names=['recordBuildSpellShape','matchTableRows','matchTableShell','renderMatchOverview','renderArenaMatchOverview','isARAMRelatedMatch','teamAnalysisMetricsFor','teamAnalysisMembers','teamAnalysisMetricValue','teamAnalysisMetricLabel','renderTeamAnalysis','renderItemRoute','skillPrioritySummary','renderSkillOrder','perkEffectLines','selectedRuneEffects','runeEffectTotals','renderRuneYield','renderRuneEffects'];
+const names=['renderBuildPlayers','renderBuildAugments','renderBuild','bindRuneEffectLinks','recordBuildSpellShape','matchTableRows','matchTableShell','renderMatchOverview','renderArenaMatchOverview','isARAMRelatedMatch','teamAnalysisMetricsFor','teamAnalysisMembers','teamAnalysisMetricValue','teamAnalysisMetricLabel','renderTeamAnalysis','renderItemRoute','skillPrioritySummary','renderSkillOrder','perkEffectLines','selectedRuneEffects','runeEffectTotals','renderRuneYield','renderRuneEffects'];
 const cache=new Map();
 // 直接提取函数体而不触发 join 递归，省去未命中路径中对整份源码的 replaceAll 拷贝。
 function extract_direct(text, name) {

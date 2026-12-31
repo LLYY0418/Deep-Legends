@@ -293,7 +293,8 @@ test("non-match overview rerenders preserve the match-list node", () => {
   const artwork = firstStrip.querySelector(".summoner-strip-art");
   tab.data.player.summonerLevel = 300;
   renderOverviewBodyContent(container, tab);
-  assert.notEqual(container.querySelector(".summoner-strip"), firstStrip);
+  assert.equal(container.querySelector(".summoner-strip"), firstStrip, "profile updates retain the strip shell");
+  assert.equal(firstStrip.querySelector(".summoner-level-value").textContent, "300");
   assert.equal(container.querySelector(".summoner-strip-art"), artwork, "profile metadata must not restart the same artwork");
 
   tab.openMatches.add("1");

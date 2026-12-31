@@ -32,7 +32,7 @@ function progressFixture() {
     requestAnimationFrame:fn => {frames.set(++next,fn);return next;},
     cancelAnimationFrame:id => {canceled.push(id);frames.delete(id);},
   };
-  return {dom,root,a,b,state,frames,canceled,mutations,deps,...functions(['patchOverviewProgress','scheduleOverviewProgress'],deps)};
+  return {dom,root,a,b,state,frames,canceled,mutations,deps,...functions(['sync_shell_element_attributes','patchOverviewProgress','scheduleOverviewProgress'],deps)};
 }
 
 test('R280 review: late parent overlay progress never writes the child view', () => {

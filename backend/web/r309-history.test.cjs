@@ -25,7 +25,7 @@ test('R309 ordinary twenty-match network pages display every loaded row without 
 });
 test('R309 revealing loaded rows consumes scroll intent before the sentinel is rebound',async()=>{
  const dom=new JSDOM('<div id="app-scroll"><main><div class="match-list"></div><div data-match-sentinel></div></main></div>'),w=dom.window,scroll=w.document.getElementById('app-scroll'),root=scroll.firstChild,list=root.querySelector('.match-list');
- const tab={data:{matches:Array.from({length:60},(_,i)=>({gameId:i+1,queueId:420})),pagination:{hasMore:true}},openMatches:new Set()},frames=[],timers=[],observers=[];let network=0;
+ const tab={data:{matches:Array.from({length:60},(_,i)=>({gameId:i+1,queueId:420,participants:[{participantId:1}]})),pagination:{hasMore:true}},openMatches:new Set()},frames=[],timers=[],observers=[];let network=0;
  class IO{constructor(callback){this.callback=callback;observers.push(this);}observe(){}disconnect(){}}
  const f=compile(read('gameplay.js'),['bindMatchSentinel','revealLoadedMatchWindow','appendOverviewMatches','reconcileFilteredMatchList','filteredMatches','matchRenderWindow'],{
   document:w.document,window:{IntersectionObserver:IO,requestAnimationFrame:fn=>frames.push(fn)},IntersectionObserver:IO,state:{},matchObserverKey:()=> 'matchObserver',overviewContainer:()=>root,

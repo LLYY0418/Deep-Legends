@@ -72,7 +72,6 @@
     liveScopeLastReset: null,
     liveRecommendationFlights: new Map(),
     liveRecommendationFailures: new Map(),
-    // 旁表记录推荐阵容签名用于缓存失效
     liveRecommendationRosters: new Map(),
     laneMatchupCandidates: new Map(),
     laneMatchupPairs: new Map(),
@@ -168,7 +167,6 @@
     if (data.players.some((player) => ["pending", "failed"].includes(player.historyState))) return false;
     return liveAugmentRecommendationSource(data) !== "arena" || data.arenaGrouped === true || data.arenaGroupingUnavailable === true && data.arenaGroupingRetryable !== true;
   }
-  // R129 P1：后端 liveHistoryState 只产出 ok / empty / failed / unavailable
   function liveHistoryStateOf(player) {
     return String(player?.historyState || "empty").trim().toLowerCase();
   }
@@ -217,7 +215,6 @@
   const MAX_BROWSE_MATCHES = 1000;
   const LIVE_PREMADE_MIN_SHARED_GAMES = 5;
   const MATCH_TIERS_MAX_REFS = 24;
-  // 并行批次数与韩服合并窗口
   const MATCH_TIERS_PARALLEL_BATCHES = 2;
   const MATCH_TIER_KR_COALESCE_MS = 120;
   const MATCH_TIER_RETRY_BASE_MS = 1_000;
@@ -493,7 +490,6 @@
         if (shouldReloadOverview(tab) && tab.loadingMore) {
           renderOverview(group);
         } else if (tab.dirty) {
-          // 切回总览且赛后脏标记已等待超 2s 时提前立即刷新一次
           if (previous !== "overview" && tab.dirtyEndedAt && tab.dirtyFastAt !== tab.dirtyEndedAt && Date.now() - Number(tab.dirtyEndedAt) > 2000) {
             tab.dirtyFastAt = tab.dirtyEndedAt; clearTimeout(tab.dirtyTimer); tab.dirtyTimer = 0; tab.dirtyDueAt = Date.now();
           }
@@ -542,7 +538,6 @@
     const wasConnected = connected();
     const wasReady = selfTabReady(previous);
     state.status = status;
-    // 同步连接态供图片队列判本机道
     const r = selfTabReady(status);
     if (typeof window < "u") window.deepLegendsClientConnected = r;
     if (typeof document < "u" && document.documentElement) document.documentElement.dataset.clientConnected = String(r);
@@ -891,13 +886,11 @@
     state[observerKey] = { disconnect: cleanup,check:append };
     window.reportFlowDiagnostic?.("match_autoload_client","bound",{bound:true,near,requested,started:false});
   }
-  // 生成与实测行等高的轻量虚拟骨架（高度由 CSS 变量 --match-row-height 控制，避免内联 style 违反 CSP）
   function render_virtual_match_entry(match, playerRef) {
     if (!matchSubject(match, playerRef)) return "";
     const result_kind = matchResultKind(match);
     return `<article class="match-entry is-${result_kind}" data-match-id="${match.gameId}" data-virtual-match=""><div class="match-virtual-skeleton gameplay-skeleton" aria-label="正在显示对局"><span></span><span></span><span></span></div></article>`;
   }
-  // 按视口扣除顶部导航、召唤师条与筛选条的保守占高、行高及缩放，估算首屏完整渲染行数；高屏不截断，无 IO 时全量渲染
   function initial_match_hydrate_limit(list) {
     if (typeof window === "undefined" || !window.IntersectionObserver) return Infinity;
     let ui_zoom = 1;
@@ -912,7 +905,6 @@
     const visible_rows = Math.ceil(Math.max(row_height, viewport_height - chrome_height) / row_height);
     return Math.max(4, visible_rows);
   }
-  // 分享导出前同步恢复虚拟骨架、恢复筛选装饰并临时开启全行可见以完成所有行的标签与图标适配，随后立即恢复页面状态
   function hydrate_virtual_matches(container, tab) {
     if (!container || !tab) return;
     const player_ref = tab.data?.player?.playerRef || "";
@@ -940,12 +932,10 @@
     const filter_active = Boolean(hydrated_lists.size && filters?.active?.(tab));
     const filter_ctx = filter_active ? advancedFilterContext(tab) : null;
     try {
-      // 通过临时属性触发 CSS content-visibility:visible，避免依赖会被克隆清除的行内 style，也不因 checkVisibility 跳过屏外行
       for (const list of target_lists) list.setAttribute("data-share-layout", "");
       for (const list of target_lists) {
         if (filter_active && hydrated_lists.has(list)) {
           filters.decorate(list, tab, filter_ctx);
-          // decorate(list) 会重建该列表全部行的高级筛选标签，需清除全列表集合的宽度缓存以统一重测
           for (const collection of list.querySelectorAll(".match-tags-collection")) delete collection._tagFitWidth;
         }
         fitMatchTags(list, false);
@@ -985,7 +975,6 @@
           entry.innerHTML='<div class="match-virtual-skeleton gameplay-skeleton" aria-label="正在显示对局"><span></span><span></span><span></span></div>';stats.collapsed++;
         }
       }
-      // 滚动还原虚拟行且高级筛选激活时，按 list 每批调用一次 decorate 恢复 .af-hit 与多杀标签，并清除列表内受影响集合缓存以统一适配
       if(hydrated_entries.length){
         const filters=globalThis.deepLegendsHistoryFilters;
         if(filters?.active?.(tab)){
@@ -1003,7 +992,6 @@
       pending.set(entry,hydrate);
       if(!frame)frame=requestAnimationFrame(flush);
     };
-    // 约一行高度缓冲，仅在虚拟骨架临近视口前按需补齐，避免首屏紧接帧触发多余水合与强排
     const near_margin=Math.max(120,Math.min(180,Math.round((Number(list._measuredRowHeight) || 124)+8)));
     const near=new window.IntersectionObserver(events=>{for(const e of events)if(e.isIntersecting)queue(e.target,true);},{root,rootMargin:`${near_margin}px 0px`});
     const far=new window.IntersectionObserver(events=>{for(const e of events)if(!e.isIntersecting)queue(e.target,false);},{root,rootMargin:'1200px 0px'});
@@ -1034,7 +1022,6 @@
       sentinel.querySelector("[data-load-more]")?.addEventListener("click", () => loadNextMatchWindow(tab));
     }
     observeMatchTierVisibility(container, tab, container.dataset.matchTierScope || matchTierScope(tab));
-    // 追加或筛选更新列表后改为异步批量测量标签，避免当前宏任务内同步触发强制布局
     fitMatchTags(container, false, { defer: true });
     bindMatchSentinel(container, tab);
     if (globalThis.deepLegendsHistoryFilters?.active(tab) && !(pagination.historyServiceDown && !pagination.localHasMore)) {
@@ -1895,7 +1882,6 @@
     }
     const selectionChanged = workspace.tabs._activeKey !== state.activeTabs[group];
     workspace.tabs._activeKey = state.activeTabs[group];
-    // 合并同帧重复的标签栏滚动控件测量，避免冗余强排
     schedule_player_tab_scroll_controls(group, selectionChanged);
   }
   function tabGroup(tab) {
@@ -1935,7 +1921,6 @@
       delete tab.proPlayer;
     }
   }
-  // 按标签组将同帧多次控件测量合并为单次 rAF 执行；状态挂在函数惰性属性上以自包含兼容单函数提取编译
   function schedule_player_tab_scroll_controls(group, reveal_active = false) {
     if (!group) return;
     if (typeof requestAnimationFrame !== "function") {
@@ -2585,7 +2570,6 @@
     clearTimeout(tab._batchTimer);tab._batchTimer=0;
     tab._batchKinds?.clear();
   }
-  // 同步新外框 DOM 属性到保留的原壳层元素，确保同页重绘不替换外框引用且不残留旧属性
   function sync_shell_element_attributes(target, source) {
     if (!target || !source || target === source) return;
     for (const attr of [...target.attributes]) {
@@ -2742,7 +2726,6 @@
           <div class="match-pagination${tab.loadingMore ? " is-loading" : ""}" data-match-sentinel aria-live="polite"${sentinelHidden}>${paginationCopy}</div>
         </section>
       </div>`;
-    // 同 tab 同 matchTierScope 有效概览重绘：在绑定前将新属性与新子树移入原壳层容器，保留三处外框引用且不叠加旧绑定
     if (existing_strip && !retainedStrip) {
       const fresh_strip = container.querySelector(".summoner-strip");
       if (fresh_strip && fresh_strip !== existing_strip) {
@@ -3151,7 +3134,6 @@
     return { status: current.status || "idle", playerRef, data: current.data || null, error: current.error || "", at: current.at || 0 };
   }
   function renderRankMMRPopover(tab) {
-    // R132 P4：ARAMKit 只收录国服，韩服总览不再放这个入口。
     if (riotTab(tab) || !tabServerID(tab)) return "";
     const rating = mayhemRatingStatus(tab);
     let mayhemValue = "准备查询";
@@ -3633,7 +3615,6 @@
     clearTimeout(state.overviewShareResetTimer);
     try {
       if(!window.deepLegendsOverviewShare){state.overviewShareLoading=true;await window.deepLegendsSections.load("overview-share");if(!window.deepLegendsOverviewShare)throw 0;}
-      // 生成分享图前先恢复虚拟骨架行，保证导出包含全部对局内容
       hydrate_virtual_matches(container, tab);
       return await window.deepLegendsOverviewShare.generate(container,tab,{state,privacyName,normalizeMatchCount,showToast});
     } catch(e) {
@@ -4213,9 +4194,7 @@
     }
     return doc._matchTagsPopover;
   }
-  // 支持 defer 选项：列表批量插入或变更时复用共享 rAF 队列一次批量读写，默认保持同步兼容直接调用
   function fitMatchTags(container, onlyNew = false, options = {}) {
-    // 仅跳过惰性模板文档（nodeType===9 且无 defaultView 与 body），放行 Document 本身及普通轻量对象
     if (!container || (container.ownerDocument?.nodeType === 9 && !container.ownerDocument.defaultView && !container.ownerDocument.body)) return;
     const fits=[];
     const batch=jobs=>{
@@ -4273,7 +4252,6 @@
         }
       }
     }
-    // 列表更新路径走共享 rAF 批量读写；无 requestAnimationFrame 时自动降级同步测量
     if (options?.defer && typeof requestAnimationFrame === "function") {
       for (const job of fits) queueFit(job);
     } else {
@@ -4451,7 +4429,6 @@
       }
       let entries = [...pendingMatches.entries()];
       if (!entries.length) return;
-      // R127 P1-c.4：同一屏的可见对局合并成一次请求。可见性观测器会分几次回调
       if (MATCH_TIER_KR_COALESCE_MS > 0) {
         await new Promise((resolve) => window.setTimeout(resolve, MATCH_TIER_KR_COALESCE_MS));
         if (state.destroyed || !container.isConnected || container.dataset.matchTierScope !== scope) return;
@@ -4476,7 +4453,6 @@
           gameId: entry.match.gameId,
           createdAt: entry.match.createdAt,
           duration: entry.match.duration,
-          // R127 P1-c.2：后端用三个时间基准对 OP.GG 的 created_at 取最小差；只给 createdAt 会对不上。
           startAt: Number(entry.match.startedAt) || 0,
           endAt: Number(entry.match.endedAt) || 0,
         }));
@@ -4492,7 +4468,6 @@
         }, `match-tiers:${scope}:${entries.map(([gameID]) => gameID).join(",")}`, 20000);
         for (const [gameID, entry] of entries) {
           const candidate = result?.[gameID];
-          // R127 P1-c.5：带 sourceStale 而无 tier 时显示「来源暂未收录」。
           const value = candidate?.tier ? candidate : (candidate?.sourceStale ? { sourceStale: true } : null);
           state.matchTiers.set(entry.cacheKey, value);
           state.matchTierFailures?.delete(entry.cacheKey);
@@ -4536,7 +4511,6 @@
     }
     const playerScores = new Map();
     let cacheHits = 0;
-    // R127 P1-b.3：批次并行，每批返回即回填已齐的对局。
     const batches = [];
     for (let offset = 0; offset < uniqueRefs.length; offset += MATCH_TIERS_MAX_REFS) {
       batches.push({ offset, refs: uniqueRefs.slice(offset, offset + MATCH_TIERS_MAX_REFS) });
@@ -4620,7 +4594,6 @@
         totalRefs: Math.max(0, Number(totalRefs) || 0),
         uniqueRefs: Math.max(0, Number(uniqueRefs) || 0),
         cacheHits: Math.max(0, Number(cacheHits) || 0),
-        // R127 P0-3：首批请求发出到末批返回的耗时。
         durationMs: Math.max(0, Number(durationMs) || 0),
       }),
     }).catch(() => {});
@@ -4639,7 +4612,7 @@
   function ensureMatchDetailRenderer() {
     if(matchDetailRenderer)return Promise.resolve();
     return window.deepLegendsSections.load('match-details').then(()=>{
-      if(!matchDetailRenderer)matchDetailRenderer=window.deepLegendsMatchDetails.create({state,readMatchScores,escapeHTML,number,kda,plainInteger,compactNumber,plainText,iconFigure,playerParticipantName,proBadgeAttributes,autofillChip,renderMatchScoreCell,renderItemIcons,matchPlayerGroups,isCurrentMatchParticipant,arenaTeamMeta,arenaPlacementResult,augmentIconFigure,arenaGroupLabel,matchModeKind,positionLabel,itemIconFigure,renderRuneStyleIcon,perkIconFigure,isSummonersRiftMatch,TEAM_ANALYSIS_METRICS,TEAM_ANALYSIS_POSITIONS,SKILL_SLOT_LETTERS,PERK_EFFECT_OVERRIDES});
+      if(!matchDetailRenderer)matchDetailRenderer=window.deepLegendsMatchDetails.create({state,readMatchScores,escapeHTML,number,kda,plainInteger,compactNumber,plainText,iconFigure,playerParticipantName,proBadgeAttributes,autofillChip,renderMatchScoreCell,renderItemIcons,matchPlayerGroups,isCurrentMatchParticipant,arenaTeamMeta,arenaPlacementResult,augmentIconFigure,arenaGroupLabel,matchModeKind,positionLabel,itemIconFigure,renderRuneStyleIcon,perkIconFigure,isSummonersRiftMatch,TEAM_ANALYSIS_METRICS,TEAM_ANALYSIS_POSITIONS,SKILL_SLOT_LETTERS,PERK_EFFECT_OVERRIDES,maskedPlayerName,augmentMetadata,normalizeAugmentRarity,buildSubject,matchAugmentIDs,ensureAugmentDescriptions,renderUnifiedRuneBoard,matchTimelineKey,riotTab,connected,spellIconFigure,serviceOutageIcon});
     });
   }
   function renderMatchDetail(match, subject, tab) {
@@ -4773,31 +4746,12 @@
     return matchDetailRenderer?.renderRuneEffects(subject) || "";
   }
   function bindRuneEffectLinks(container) {
-    for (const item of container.querySelectorAll(".rune-split .rune-option-button.is-selected")) item.tabIndex = 0;
-    if (container._runeEffectsBound) return;
-    container._runeEffectsBound = true;
-    const link = (event, active) => {
-      const target = event.target.closest?.(".eff[data-perk-id], .rune-option-button.is-selected[data-perk-id]");
-      const split = target?.closest(".rune-split");
-      if (!split || (event.relatedTarget && target.contains(event.relatedTarget))) return;
-      const fromEffect = target.classList.contains("eff");
-      for (const item of split.querySelectorAll(fromEffect ? ".rune-option-button.is-selected[data-perk-id]" : ".eff[data-perk-id]")) {
-        item.classList.toggle(fromEffect ? "is-linked" : "is-hover", active && item.dataset.perkId === target.dataset.perkId);
-      }
-    };
-    for (const name of ["pointerover", "focusin"]) container.addEventListener(name, event => link(event, true));
-    for (const name of ["pointerout", "focusout"]) container.addEventListener(name, event => link(event, false));
+    // R277 deferred detail renderer: bindRuneEffectLinks
+    return matchDetailRenderer?.bindRuneEffectLinks(container);
   }
   function renderBuildAugments(ids) {
-    return `<div class="aug-grid">${ids.map((id, index) => {
-      const augment = augmentMetadata(id) || { id, name: `海克斯 ${id}` };
-      const rarity = normalizeAugmentRarity(augment.rarity);
-      const entry = state.augmentDescriptions.get(Number(id));
-      const description = entry?.status === "ok" ? plainText(entry.description) : "";
-      const loading = !entry || entry.status === "loading";
-      const tooltip = [augment.name, description].filter(Boolean).join("\n");
-      return `<article class="aug ${rarity.className}${!loading && !description ? " is-bare" : ""}" data-augment-id="${Number(id)}" data-tooltip="${escapeHTML(tooltip)}" tabindex="0"><div class="aug-icon">${augmentIconFigure(id, "large")}<span class="aug-order">${index + 1}</span></div><div class="aug-body"><div class="aug-title"><strong>${escapeHTML(augment.name)}</strong><span class="rar">${escapeHTML(rarity.label)}</span></div>${description ? `<p>${escapeHTML(description)}</p>` : loading ? '<div aria-hidden="true"><div class="skel"></div><div class="skel"></div></div>' : ""}</div></article>`;
-    }).join("")}</div>`;
+    // R277 deferred detail renderer: renderBuildAugments
+    return matchDetailRenderer?.renderBuildAugments(ids);
   }
   async function ensureAugmentDescriptions(ids, retry = false) {
     const eligible = [...new Set(ids.map(Number))].filter(id => {const e=state.augmentDescriptions.get(id);return id>0 && (!e || retry && e.status==="retry" && !e.timer && !e.inFlight);});
@@ -4860,62 +4814,16 @@
     return (match.participants || []).find(item => Number(item.participantId) === Number(selected)) || subject;
   }
   function renderBuildPlayers(match, self, selected) {
-    if ((match.participants || []).length < 2) return "";
-    const layout = matchPlayerGroups(match);
-    const order = rows => [...rows].sort((a,b) => {
-      const roles = ["top","jungle","middle","bottom","utility"];
-      const rank = item => { const index = roles.indexOf(item.position); return index < 0 ? 99 : index; };
-      return rank(a) - rank(b) || Number(a.participantId) - Number(b.participantId);
-    });
-    const avatar = item => {
-      const own = Number(item.participantId) === Number(self?.participantId), active = Number(item.participantId) === Number(selected?.participantId);
-      const title = maskedPlayerName(item, (match.participants || []).indexOf(item));
-      return `<button type="button" role="tab" aria-selected="${active}" tabindex="${active ? 0 : -1}" class="build-player${active ? " is-selected" : ""}" data-build-player="${item.participantId}" data-game-id="${match.gameId}" data-tooltip="${escapeHTML(title)}\n${escapeHTML(item.championName || "")} · ${number(item.championLevel || 0)} 级">${iconFigure("champion",item.championId,item.championName,"",false)}${own ? '<i class="build-player-self" aria-hidden="true"></i>' : ""}</button>`;
-    };
-    const groups = layout.groups.map((group,index) => `<div class="build-player-group${layout.arena ? " is-arena-group" : ` is-team-${Number(group.teamId) === 100 ? "blue" : "red"}`}${layout.arena && group.players.some(item=>Number(item.participantId)===Number(self?.participantId)) ? " is-self-team" : ""}">${layout.arena ? `<b class="build-group-rank is-rank-${group.placement}">${group.placement || "—"}</b>` : ""}${order(group.players).map(avatar).join("")}</div>`);
-    return `<div class="build-player-selector${layout.arena ? " is-arena" : ""}" role="tablist" aria-label="构建玩家">${groups.join(layout.arena ? "" : '<span class="build-player-vs">VS</span>')}</div>`;
+    // R277 deferred detail renderer: renderBuildPlayers
+    return matchDetailRenderer?.renderBuildPlayers(match, self, selected);
   }
   function recordBuildSpellShape(match, subject) {
     // R277 deferred detail renderer: recordBuildSpellShape
     return matchDetailRenderer?.recordBuildSpellShape(match, subject);
   }
   function renderBuild(match, subject, tab) {
-    const self = subject;
-    subject = buildSubject(match, subject, tab);
-    const selector = renderBuildPlayers(match, self, subject);
-    const augmentIDs = matchAugmentIDs(subject, 6);
-    if (augmentIDs.length) void ensureAugmentDescriptions(augmentIDs);
-    const hasAugments = augmentIDs.length > 0;
-    const runeContent = hasAugments
-      ? renderBuildAugments(augmentIDs)
-      : subject.perkIds?.length
-        ? `<div class="rune-split"><div class="rune-split-tree">${renderUnifiedRuneBoard(subject)}</div>${renderRuneEffects(subject)}</div>`
-        : '<div class="detail-empty"><strong>这场对局没有符文或海克斯数据</strong><p>部分娱乐模式会关闭符文系统。</p></div>';
-    const allTimeline = state.matchTimelines.get(matchTimelineKey(match, subject, tab));
-    const participantTimeline = allTimeline?.participants?.find(item => Number(item.participantId) === Number(subject.participantId));
-    const timeline = participantTimeline ? { ...allTimeline, ...participantTimeline } : allTimeline?.participants ? { ...allTimeline, itemGroups: [], skillOrder: [] } : allTimeline;
-    const timelineOfficial=timeline?.historyStatus==="official";
-    const timelineLoading = timeline === undefined && (riotTab(tab) || connected());
-    const unavailableCopy = (fallback) => timelineOfficial?"":`<div class="detail-empty compact"><p>${escapeHTML(timeline?.detail || fallback)}</p></div>`;
-    const routeContent = timelineLoading
-      ? '<p class="muted rune-loading-copy">正在读取这场对局的时间线…</p>'
-      : timeline?.available && timeline.itemGroups?.length
-        ? renderItemRoute(timeline)
-        : unavailableCopy("这场对局暂时读取不到装备购买记录。");
-    const skillContent = timelineLoading
-      ? '<p class="muted rune-loading-copy">正在读取这场对局的时间线…</p>'
-      : timeline?.available && timeline.skillOrder?.length
-        ? renderSkillOrder(timeline)
-        : unavailableCopy("这场对局暂时读取不到技能加点记录，不会用英雄默认顺序代替。");
-    recordBuildSpellShape(match, subject);
-    const spellIcons = [subject.spell1Id,subject.spell2Id].filter(id=>Number(id)>0).map(id=>spellIconFigure(id,"small")).join("");
-    const buildSpells = spellIcons ? `<div class="build-spells">${spellIcons}</div>` : "";
-    const skillSummary = timeline?.available && timeline.skillOrder?.length ? skillPrioritySummary(timeline.skillOrder) : "";
-    return `<div class="build-detail">${selector}${timelineOfficial?`<div class="service-outage-inline" role="status">${serviceOutageIcon()}<span>官方战绩服务暂时中断，恢复后可重新加载</span><button type="button" class="text-button" data-timeline-retry="${escapeHTML(String(match.gameId))}">重新加载</button></div>`:""}
-      <section><header><h4>装备路线</h4>${timeline && !timeline.available && !timelineOfficial ? `<button type="button" class="text-button" data-timeline-retry="${escapeHTML(String(match.gameId))}">重试加载</button>` : ""}</header>${routeContent}</section>
-      <section><header><h4>技能加点</h4>${skillSummary || ""}</header><div class="build-skill-body"><div class="build-skill-order">${skillContent}</div>${buildSpells}</div></section>
-      <section class="rune-detail"><header><h4>${hasAugments ? "海克斯" : "符文"}</h4>${hasAugments ? "" : renderRuneYield(subject)}</header>${runeContent}</section>
-    </div>`;
+    // R277 deferred detail renderer: renderBuild
+    return matchDetailRenderer?.renderBuild(match, subject, tab);
   }
   function rerenderCatalogViews() {
     for (const tab of new Set([...(state.tabs || []), ...(state.overlay || [])])) {
@@ -5431,14 +5339,12 @@
       const template=document.createElement('template');
       template.innerHTML=should_hydrate ? renderMatch(match,playerRef,tab) : render_virtual_match_entry(match,playerRef);
       const replacement=template.content.firstElementChild;
-      // 完整与虚拟分支统一防空：缺主体产生空模板时移除无效旧条目并跳过，避免写入 null
       if(!replacement){if(entry?.parentNode===list)entry.remove();entries.delete(id);continue;}
       if(should_hydrate){imagesRecreated+=replacement.querySelectorAll("img").length;hydrated_nodes.push(replacement);}
       if(entry?.parentNode===list)entry.replaceWith(replacement);entries.set(id,replacement);
     }
     let position=0;
     for(const match of visible){const entry=entries.get(String(match.gameId));if(!entry)continue;entry.hidden=false;if(list.children[position]!==entry){const placeholder=list.children[position];if(placeholder?.classList.contains('match-pending'))placeholder.replaceWith(entry);else list.insertBefore(entry,placeholder || null);}position++;}
-    // 新建完整行先接入 list 后再统一绑定与批量适配标签，避免脱离模板触发二次 defer 或逐行强排
     for(const replacement of hydrated_nodes){bindOverviewContent(replacement,tab);applyRenderedMetricStyles(replacement);prepareImages(replacement);}
     if(visible.length){for(const child of [...list.children])if(!child.matches('.match-entry') || !tab.loading && child.classList.contains('match-pending'))child.remove();}
     else {
@@ -5669,7 +5575,6 @@
     syncRecentHeadingTypography(container);
     if(container.querySelector("[data-season-data-note]"))bindSeasonDataNotes(container);
     bindScoreDetails(container,tab);
-    // 已接入主文档时并入共享 rAF 队列批量适配；脱离文档的模板节点合并到单次 rAF 内同步批量适配，避免嵌套双 rAF 与逐行强排
     if (container.isConnected) {
       fitMatchTags(container, true, { defer: true });
     } else if (typeof requestAnimationFrame === "function" && typeof document !== "undefined") {
@@ -6773,11 +6678,9 @@
   function liveRecommendationMarkup(data) {
     return `<div data-live-notice="squad">${data?.arenaMySquadNotice ? `<p class="arena-my-squad-notice">${escapeHTML(data.arenaMySquadNotice)}</p>` : ""}</div>${renderRecommendationArea(data)}`;
   }
-  // R129 P1：参与 markup 比较与增量替换的 HTML 只能由快照数据和用户选择决定，
   // 不能包含 state.liveLoading；瞬时加载状态只更新工具栏的 data-live-status。
   function renderLive(source = "direct") {
     if (state.destroyed || (state.section && state.section !== "live")) return;
-    // R318：样式未就绪时先渲染骨架。
     if (!state.liveCardStylesReady && globalThis.deepLegendsSections?.loadStyle) {
       state.liveCardStyleFlight ||= Promise.race([Promise.all(["shared-cards", "match-detail", "live-arena"].map((name) => globalThis.deepLegendsSections.loadStyle(name))), new Promise((resolve) => setTimeout(resolve, 60))]).then(() => { state.liveCardStylesReady = true; if (state.live) renderLive("live-card-styles"); });
       nodes.liveContent.innerHTML = `<div class="panel-loading" role="status" aria-live="polite"><div class="panel-loading-content"><span class="panel-spinner" aria-hidden="true"></span><strong>${state.liveCardStylesFailed ? "对局页样式加载失败" : "正在准备对局页"}</strong></div></div>${state.liveCardStylesFailed ? '<button class="text-button" type="button" data-live-card-style-retry>重试</button>' : ""}</div>`;
@@ -8115,8 +8018,6 @@
 	    ].filter(Boolean).join("");
     const itemSet = buildItemSetPayload(build, self, data);
 	    const canApply = itemSet.blocks.length > 0 && data?.phase === "ChampSelect";
-	// R116-B P0-3-2：这个 `capabilities.hasAugments ? "" : <footer>` 是有意设计，
-	// 海斗/斗魂的海克斯局不支持写入客户端装备方案。
 	    const action = capabilities.hasAugments ? "" : `<footer class="recommendation-action item-set-action"><div><strong>游戏装备方案</strong><span>${itemSet.blocks.length ? `${itemSet.blocks.length} 个推荐分组` : "当前没有可应用的装备推荐"}</span></div><button class="button button-primary apply-item-set" type="button" data-apply-item-set ${canApply ? "" : "disabled"}>${data?.phase === "ChampSelect" ? "应用装备方案" : "仅英雄选择阶段可应用"}</button></footer>`;
     const chainStatus = String(build.itemChainStatus || "");
     const hasChainStatus = chainStatus === "ready" || chainStatus === "unavailable" || chainStatus === "pending";
@@ -8436,7 +8337,6 @@
     if (typeof runeRowFill === "function") runeRowFill()?.bindRetryButtons?.(root);
     void ensureRuneStarterItems(state.live);
   }
-  // R129：面板绑定与 chrome 分离，局部替换只重绑目标面板。
   function bindLivePanelScope(scope) {
     if (!scope) return;
     for (const button of scope.querySelectorAll("[data-player-ref]")) button.onclick = () => {

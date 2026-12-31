@@ -3,7 +3,88 @@
 (() => {
   'use strict';
   function create(dependencies) {
-    const {state,readMatchScores,escapeHTML,number,kda,plainInteger,compactNumber,plainText,iconFigure,playerParticipantName,proBadgeAttributes,autofillChip,renderMatchScoreCell,renderItemIcons,matchPlayerGroups,isCurrentMatchParticipant,arenaTeamMeta,arenaPlacementResult,augmentIconFigure,arenaGroupLabel,matchModeKind,positionLabel,itemIconFigure,renderRuneStyleIcon,perkIconFigure,isSummonersRiftMatch,TEAM_ANALYSIS_METRICS,TEAM_ANALYSIS_POSITIONS,SKILL_SLOT_LETTERS,PERK_EFFECT_OVERRIDES} = dependencies;
+    const {state,readMatchScores,escapeHTML,number,kda,plainInteger,compactNumber,plainText,iconFigure,playerParticipantName,proBadgeAttributes,autofillChip,renderMatchScoreCell,renderItemIcons,matchPlayerGroups,isCurrentMatchParticipant,arenaTeamMeta,arenaPlacementResult,augmentIconFigure,arenaGroupLabel,matchModeKind,positionLabel,itemIconFigure,renderRuneStyleIcon,perkIconFigure,isSummonersRiftMatch,TEAM_ANALYSIS_METRICS,TEAM_ANALYSIS_POSITIONS,SKILL_SLOT_LETTERS,PERK_EFFECT_OVERRIDES,maskedPlayerName,augmentMetadata,normalizeAugmentRarity,buildSubject,matchAugmentIDs,ensureAugmentDescriptions,renderUnifiedRuneBoard,matchTimelineKey,riotTab,connected,spellIconFigure,serviceOutageIcon} = dependencies;
+  function renderBuildPlayers(match, self, selected) {
+    if ((match.participants || []).length < 2) return "";
+    const layout = matchPlayerGroups(match);
+    const order = rows => [...rows].sort((a,b) => {
+      const roles = ["top","jungle","middle","bottom","utility"];
+      const rank = item => { const index = roles.indexOf(item.position); return index < 0 ? 99 : index; };
+      return rank(a) - rank(b) || Number(a.participantId) - Number(b.participantId);
+    });
+    const avatar = item => {
+      const own = Number(item.participantId) === Number(self?.participantId), active = Number(item.participantId) === Number(selected?.participantId);
+      const title = maskedPlayerName(item, (match.participants || []).indexOf(item));
+      return `<button type="button" role="tab" aria-selected="${active}" tabindex="${active ? 0 : -1}" class="build-player${active ? " is-selected" : ""}" data-build-player="${item.participantId}" data-game-id="${match.gameId}" data-tooltip="${escapeHTML(title)}\n${escapeHTML(item.championName || "")} · ${number(item.championLevel || 0)} 级">${iconFigure("champion",item.championId,item.championName,"",false)}${own ? '<i class="build-player-self" aria-hidden="true"></i>' : ""}</button>`;
+    };
+    const groups = layout.groups.map((group,index) => `<div class="build-player-group${layout.arena ? " is-arena-group" : ` is-team-${Number(group.teamId) === 100 ? "blue" : "red"}`}${layout.arena && group.players.some(item=>Number(item.participantId)===Number(self?.participantId)) ? " is-self-team" : ""}">${layout.arena ? `<b class="build-group-rank is-rank-${group.placement}">${group.placement || "—"}</b>` : ""}${order(group.players).map(avatar).join("")}</div>`);
+    return `<div class="build-player-selector${layout.arena ? " is-arena" : ""}" role="tablist" aria-label="构建玩家">${groups.join(layout.arena ? "" : '<span class="build-player-vs">VS</span>')}</div>`;
+  }
+  function renderBuildAugments(ids) {
+    return `<div class="aug-grid">${ids.map((id, index) => {
+      const augment = augmentMetadata(id) || { id, name: `海克斯 ${id}` };
+      const rarity = normalizeAugmentRarity(augment.rarity);
+      const entry = state.augmentDescriptions.get(Number(id));
+      const description = entry?.status === "ok" ? plainText(entry.description) : "";
+      const loading = !entry || entry.status === "loading";
+      const tooltip = [augment.name, description].filter(Boolean).join("\n");
+      return `<article class="aug ${rarity.className}${!loading && !description ? " is-bare" : ""}" data-augment-id="${Number(id)}" data-tooltip="${escapeHTML(tooltip)}" tabindex="0"><div class="aug-icon">${augmentIconFigure(id, "large")}<span class="aug-order">${index + 1}</span></div><div class="aug-body"><div class="aug-title"><strong>${escapeHTML(augment.name)}</strong><span class="rar">${escapeHTML(rarity.label)}</span></div>${description ? `<p>${escapeHTML(description)}</p>` : loading ? '<div aria-hidden="true"><div class="skel"></div><div class="skel"></div></div>' : ""}</div></article>`;
+    }).join("")}</div>`;
+  }
+  function renderBuild(match, subject, tab) {
+    const self = subject;
+    subject = buildSubject(match, subject, tab);
+    const selector = renderBuildPlayers(match, self, subject);
+    const augmentIDs = matchAugmentIDs(subject, 6);
+    if (augmentIDs.length) void ensureAugmentDescriptions(augmentIDs);
+    const hasAugments = augmentIDs.length > 0;
+    const runeContent = hasAugments
+      ? renderBuildAugments(augmentIDs)
+      : subject.perkIds?.length
+        ? `<div class="rune-split"><div class="rune-split-tree">${renderUnifiedRuneBoard(subject)}</div>${renderRuneEffects(subject)}</div>`
+        : '<div class="detail-empty"><strong>这场对局没有符文或海克斯数据</strong><p>部分娱乐模式会关闭符文系统。</p></div>';
+    const allTimeline = state.matchTimelines.get(matchTimelineKey(match, subject, tab));
+    const participantTimeline = allTimeline?.participants?.find(item => Number(item.participantId) === Number(subject.participantId));
+    const timeline = participantTimeline ? { ...allTimeline, ...participantTimeline } : allTimeline?.participants ? { ...allTimeline, itemGroups: [], skillOrder: [] } : allTimeline;
+    const timelineOfficial=timeline?.historyStatus==="official";
+    const timelineLoading = timeline === undefined && (riotTab(tab) || connected());
+    const unavailableCopy = (fallback) => timelineOfficial?"":`<div class="detail-empty compact"><p>${escapeHTML(timeline?.detail || fallback)}</p></div>`;
+    const routeContent = timelineLoading
+      ? '<p class="muted rune-loading-copy">正在读取这场对局的时间线…</p>'
+      : timeline?.available && timeline.itemGroups?.length
+        ? renderItemRoute(timeline)
+        : unavailableCopy("这场对局暂时读取不到装备购买记录。");
+    const skillContent = timelineLoading
+      ? '<p class="muted rune-loading-copy">正在读取这场对局的时间线…</p>'
+      : timeline?.available && timeline.skillOrder?.length
+        ? renderSkillOrder(timeline)
+        : unavailableCopy("这场对局暂时读取不到技能加点记录，不会用英雄默认顺序代替。");
+    recordBuildSpellShape(match, subject);
+    const spellIcons = [subject.spell1Id,subject.spell2Id].filter(id=>Number(id)>0).map(id=>spellIconFigure(id,"small")).join("");
+    const buildSpells = spellIcons ? `<div class="build-spells">${spellIcons}</div>` : "";
+    const skillSummary = timeline?.available && timeline.skillOrder?.length ? skillPrioritySummary(timeline.skillOrder) : "";
+    return `<div class="build-detail">${selector}${timelineOfficial?`<div class="service-outage-inline" role="status">${serviceOutageIcon()}<span>官方战绩服务暂时中断，恢复后可重新加载</span><button type="button" class="text-button" data-timeline-retry="${escapeHTML(String(match.gameId))}">重新加载</button></div>`:""}
+      <section><header><h4>装备路线</h4>${timeline && !timeline.available && !timelineOfficial ? `<button type="button" class="text-button" data-timeline-retry="${escapeHTML(String(match.gameId))}">重试加载</button>` : ""}</header>${routeContent}</section>
+      <section><header><h4>技能加点</h4>${skillSummary || ""}</header><div class="build-skill-body"><div class="build-skill-order">${skillContent}</div>${buildSpells}</div></section>
+      <section class="rune-detail"><header><h4>${hasAugments ? "海克斯" : "符文"}</h4>${hasAugments ? "" : renderRuneYield(subject)}</header>${runeContent}</section>
+    </div>`;
+  }
+  function bindRuneEffectLinks(container) {
+    for (const item of container.querySelectorAll(".rune-split .rune-option-button.is-selected")) item.tabIndex = 0;
+    if (container._runeEffectsBound) return;
+    container._runeEffectsBound = true;
+    const link = (event, active) => {
+      const target = event.target.closest?.(".eff[data-perk-id], .rune-option-button.is-selected[data-perk-id]");
+      const split = target?.closest(".rune-split");
+      if (!split || (event.relatedTarget && target.contains(event.relatedTarget))) return;
+      const fromEffect = target.classList.contains("eff");
+      for (const item of split.querySelectorAll(fromEffect ? ".rune-option-button.is-selected[data-perk-id]" : ".eff[data-perk-id]")) {
+        item.classList.toggle(fromEffect ? "is-linked" : "is-hover", active && item.dataset.perkId === target.dataset.perkId);
+      }
+    };
+    for (const name of ["pointerover", "focusin"]) container.addEventListener(name, event => link(event, true));
+    for (const name of ["pointerout", "focusout"]) container.addEventListener(name, event => link(event, false));
+  }
   function recordBuildSpellShape(match, subject) {
     const kind=matchModeKind(match,subject),mode=kind==="arena"?"arena":kind==="mayhem"?"mayhem":kind==="standard" || kind==="mayhem-classic"?"rift":"aram";
     state.buildSpellModes ||= new Set();if(state.buildSpellModes.has(mode))return;state.buildSpellModes.add(mode);
@@ -257,7 +338,7 @@ function renderRuneEffects(subject) {
     }).join("");
     return `<div class="rune-effects" aria-label="符文效果">${content}</div>`;
   }
-    return Object.freeze({recordBuildSpellShape,renderMatchOverview,renderArenaMatchOverview,renderTeamAnalysis,renderItemRoute,skillPrioritySummary,renderSkillOrder,renderRuneYield,renderRuneEffects});
+    return Object.freeze({renderBuildPlayers,renderBuildAugments,renderBuild,bindRuneEffectLinks,recordBuildSpellShape,renderMatchOverview,renderArenaMatchOverview,renderTeamAnalysis,renderItemRoute,skillPrioritySummary,renderSkillOrder,renderRuneYield,renderRuneEffects});
   }
   window.deepLegendsMatchDetails=Object.freeze({create});
   window.deepLegendsSections.register('match-details',()=>{});

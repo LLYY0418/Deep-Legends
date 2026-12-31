@@ -287,7 +287,7 @@ test('R117 career column is rebuilt only when its own inputs change', () => {
     summonerContextChip: () => '', summonerProChip: () => '', summonerRegionChip: () => '', renderSummonerHighlights: () => '', renderOverviewStreak: () => '',
     scheduleOverviewCurrentGame: () => {}, updateFriendPresenceChips: () => {},
     paginationCopyFor: () => '', renderMatchFilters: () => '',
-    renderCareerSections: () => { careerRenders += 1; return '<section class="career-probe">生涯</section>'; },
+    renderCareerSections: data => { careerRenders += 1; return `<section class="career-probe">${data.ranks[0].tier}</section>`; },
     renderMatch: (match) => `<article data-match-id="${match.gameId}" class="match-entry">${match.gameId}</article>`, number: (value) => String(value),
     escapeHTML: (value) => String(value ?? ''), bindOverviewContent: () => {}, applyRenderedMetricStyles: () => {},
     prepareImages: () => {}, ensurePerks: () => {}, ensureItems: () => {}, ensureSummonerSpells: () => {}, observeMatchTierVisibility: () => {},
@@ -311,7 +311,8 @@ test('R117 career column is rebuilt only when its own inputs change', () => {
   const firstColumn = container.querySelector('.career-column');
   assert.ok(firstColumn, '生涯栏必须渲染出来');
   assert.equal(careerRenders, 1, '首帧必须渲染一次生涯栏');
-  assert.ok(firstColumn.querySelector('.career-probe'), '生涯栏内容必须落到 .career-column 里');
+  const firstRank = firstColumn.querySelector('.career-probe');
+  assert.equal(firstRank.textContent, 'MASTER');
   // 连投 5 帧，每帧只有 matches 变了——这正是韩服进度帧的典型形状。
   for (let frame = 2; frame <= 6; frame += 1) renderOverviewBodyContent(container, makeTab([{ gameId: frame }]));
   assert.equal(careerRenders, 1, `只改 matches 不得重建生涯栏，实际渲染 ${careerRenders} 次`);
@@ -323,6 +324,8 @@ test('R117 career column is rebuilt only when its own inputs change', () => {
   assert.notEqual(changed.data.player, null);
   renderOverviewBodyContent(container, changed);
   assert.equal(careerRenders, 2, 'ranks 变了必须重建生涯栏');
-  assert.notEqual(container.querySelector('.career-column'), firstColumn, '重建后必须是新的节点对象');
+  assert.equal(container.querySelector('.career-column'), firstColumn, '同一概览应保留生涯栏外框');
+  assert.notEqual(firstColumn.querySelector('.career-probe'), firstRank, '段位变化必须更新内容节点');
+  assert.equal(firstColumn.querySelector('.career-probe').textContent, 'CHALLENGER');
   dom.window.close();
 });
