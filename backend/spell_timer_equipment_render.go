@@ -110,9 +110,10 @@ type spellTimerEquipmentInput struct {
 
 // spellTimerEquipmentSideRender 表示单块独立装备价值浮层的渲染结果。
 type spellTimerEquipmentSideRender struct {
-	Frame  *spellTimerOverlayFrame // 为 nil 表示无可见内容或越界已隐藏
-	Reused bool                    // true 表示复用上一帧位图（未重画、未重光栅化）
-	Moved  bool                    // true 表示位图内容未变但客户区位置变化（仅需移动窗口）
+	NeedsRelayout bool                    // 边缘压缩后拖回时，行数不变也需要恢复原宽与差值。
+	Frame         *spellTimerOverlayFrame // 为 nil 表示无可见内容或越界已隐藏
+	Reused        bool                    // true 表示复用上一帧位图（未重画、未重光栅化）
+	Moved         bool                    // true 表示位图内容未变但客户区位置变化（仅需移动窗口）
 }
 
 // spellTimerEquipmentRenderResult 表示记分板内嵌四块独立紧凑浮层的渲染结果：
@@ -296,12 +297,15 @@ func (r *spellTimerEquipmentRenderer) Render(
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return spellTimerEquipmentRenderResult{
+	result := spellTimerEquipmentRenderResult{
 		Left:       r.renderPersonalLocked(&r.left, true, panel, clientW, clientH, input.Left.Team, input.Left.Rows, input.Right.Rows, rasterizer),
 		Right:      r.renderPersonalLocked(&r.right, false, panel, clientW, clientH, input.Right.Team, input.Right.Rows, input.Left.Rows, rasterizer),
 		LeftTotal:  r.renderTotalLocked(&r.leftTotal, true, panel, clientW, clientH, input.Left.Team, input.Left.Total, rasterizer),
 		RightTotal: r.renderTotalLocked(&r.rightTotal, false, panel, clientW, clientH, input.Right.Team, input.Right.Total, rasterizer),
 	}
+	result.Left.NeedsRelayout = r.left.hasHidden
+	result.Right.NeedsRelayout = r.right.hasHidden
+	return result
 }
 
 // renderSpellTimerEquipmentOverlay 为无状态纯 Go 渲染函数，输出四块独立紧凑预乘 BGRA 浮层。
@@ -1106,6 +1110,7 @@ func computeSpellTimerEquipmentPersonalLayout(
 	}
 	effectiveMinW := minW
 	if effectiveMinW > effectiveMaxW {
+		out.hasHidden = true
 		effectiveMinW = effectiveMaxW
 	}
 

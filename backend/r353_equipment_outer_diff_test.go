@@ -783,3 +783,410 @@ func TestR353EquipmentDumpSamples(t *testing.T) {
 		t.Fatalf("写出测量文件失败: %v", err)
 	}
 }
+
+// buildR353TestEquipmentSession 构造仅用于装备浮层 Move/重排路径验证的轻量会话实例。
+func buildR353TestEquipmentSession(
+	clientW, clientH int,
+	panel spellTimerPanel,
+	rasterizer spellTimerTextRasterizer,
+	enemyLeft bool,
+	enemyPlayers, allyPlayers []spellTimerLivePlayer,
+	enemyRows, allyRows [5]int,
+	catalog *spellTimerHasteCatalog,
+) (*spellTimerSession, *[]*r352MovableFakeOverlay) {
+	created := make([]*r352MovableFakeOverlay, 0, 4)
+	allPlayers := make([]spellTimerLivePlayer, 0, len(enemyPlayers)+len(allyPlayers))
+	allPlayers = append(allPlayers, enemyPlayers...)
+	allPlayers = append(allPlayers, allyPlayers...)
+	snap := buildSpellTimerEquipmentSnapshot(allPlayers, catalog)
+
+	selfTeam := "CHAOS"
+	if len(allyPlayers) > 0 && allyPlayers[0].Team != "" {
+		selfTeam = allyPlayers[0].Team
+	}
+	s := &spellTimerSession{
+		selfTeam:       selfTeam,
+		enemies:        enemyPlayers,
+		hasteCatalog:   catalog,
+		rasterizer:     rasterizer,
+		tabDown:        true,
+		tabSeq:         1,
+		calibrated:     true,
+		lastClientRect: MayhemWindowRect{X: 100, Y: 50, W: clientW, H: clientH},
+		layout: spellTimerLayout{
+			left:  enemyLeft,
+			panel: panel,
+			rows:  enemyRows,
+		},
+		deps: spellTimerRuntimeDeps{
+			NewOverlay: func() spellTimerOverlay {
+				ov := &r352MovableFakeOverlay{id: len(created) + 1}
+				created = append(created, ov)
+				return ov
+			},
+		},
+		equip: newSpellTimerEquipmentRuntime(true),
+	}
+	s.equip.hasSnapshot = true
+	s.equip.snapshot = snap
+	s.equip.allies = allyPlayers
+	s.equip.allyRows = allyRows
+	s.equip.allyRowsValid = true
+	s.equip.enemyRowsTrusted = true
+	return s, &created
+}
+
+// TestR353EquipmentEdgeMinWCompressionDragBackSymmetry 验证 1280x720 s=0.5 下左右对称短金额（合法 0 / 对侧未知）
+// 在被屏幕边缘压缩至宽 28 后，移回 cx=640 必须恢复宽 34 且与无状态渲染完全一致。
+func TestR353EquipmentEdgeMinWCompressionDragBackSymmetry(t *testing.T) {
+	const w, h = 1280, 720
+	const s = 0.5
+	rast := spellTimerFakeRasterizer{}
+	safePanel := spellTimerPanel{cx: 640, line: spellTimerLineY * s, s: s}
+
+	t.Run("left_edge_minW_28_to_34", func(t *testing.T) {
+		// 左外沿 = cx - 327*0.5 = cx - 163.5；令 cx = 1413.5 使 outerX = 1250，availMaxW = (1280-2)-1250 = 28。
+		narrowPanel := spellTimerPanel{cx: 1250.0 + 327.0*s, line: spellTimerLineY * s, s: s}
+		narrowShiftY := spellTimerPanel{cx: narrowPanel.cx, line: narrowPanel.line + 2.0, s: s}
+		input := spellTimerEquipmentInput{
+			Left: spellTimerEquipmentColumn{
+				Team: spellTimerEquipmentTeamBlue,
+				Rows: [5]spellTimerEquipmentValue{{Gold: 0, Valid: true}},
+			},
+			Right: spellTimerEquipmentColumn{
+				Team: spellTimerEquipmentTeamRed,
+			},
+		}
+
+		rend := newSpellTimerEquipmentRenderer()
+		rNarrow := rend.Render(narrowPanel, w, h, input, rast)
+		refNarrow := renderSpellTimerEquipmentOverlay(narrowPanel, w, h, input, rast)
+		assertEquipmentResultMatchesStateless(t, "left-narrow-minW", rNarrow, refNarrow)
+		if rNarrow.Left.Frame == nil || rNarrow.Left.Frame.Rect.Min.X != 1250 || rNarrow.Left.Frame.Width != 28 {
+			t.Fatalf("左侧贴边压缩预期 x=1250 宽 28，实际 frame=%+v", rNarrow.Left.Frame)
+		}
+
+		// 同位置复用与签名复用路径后，拖回安全区仍必须恢复宽 34。
+		rSame := rend.Render(narrowPanel, w, h, input, rast)
+		if !rSame.Left.Reused || rSame.Left.Moved {
+			t.Fatalf("同位置应走复用路径: Reused=%v Moved=%v", rSame.Left.Reused, rSame.Left.Moved)
+		}
+		rSigShift := rend.Render(narrowShiftY, w, h, input, rast)
+		if !rSigShift.Left.Reused || !rSigShift.Left.Moved || rSigShift.Left.Frame.Width != 28 {
+			t.Fatalf("窄边纵移应命中签名复用: Reused=%v Moved=%v w=%d", rSigShift.Left.Reused, rSigShift.Left.Moved, rSigShift.Left.Frame.Width)
+		}
+
+		rBack := rend.Render(safePanel, w, h, input, rast)
+		refBack := renderSpellTimerEquipmentOverlay(safePanel, w, h, input, rast)
+		assertEquipmentResultMatchesStateless(t, "left-drag-back-minW", rBack, refBack)
+		if rBack.Left.Frame == nil || rBack.Left.Frame.Width != 34 {
+			t.Fatalf("左侧移回 cx=640 后预期恢复宽 34，实际 frame=%+v", rBack.Left.Frame)
+		}
+	})
+
+	t.Run("right_edge_minW_28_to_34", func(t *testing.T) {
+		// 右外沿 = cx + 710*0.5 = cx + 355；令 cx = 30 - 355 = -325 使 outerX = 30，availMaxW = 30 - 2 = 28。
+		narrowPanel := spellTimerPanel{cx: 30.0 - 710.0*s, line: spellTimerLineY * s, s: s}
+		narrowShiftY := spellTimerPanel{cx: narrowPanel.cx, line: narrowPanel.line + 2.0, s: s}
+		input := spellTimerEquipmentInput{
+			Left: spellTimerEquipmentColumn{
+				Team: spellTimerEquipmentTeamBlue,
+			},
+			Right: spellTimerEquipmentColumn{
+				Team: spellTimerEquipmentTeamRed,
+				Rows: [5]spellTimerEquipmentValue{{Gold: 0, Valid: true}},
+			},
+		}
+
+		rend := newSpellTimerEquipmentRenderer()
+		rNarrow := rend.Render(narrowPanel, w, h, input, rast)
+		refNarrow := renderSpellTimerEquipmentOverlay(narrowPanel, w, h, input, rast)
+		assertEquipmentResultMatchesStateless(t, "right-narrow-minW", rNarrow, refNarrow)
+		if rNarrow.Right.Frame == nil || rNarrow.Right.Frame.Rect.Max.X != 30 || rNarrow.Right.Frame.Width != 28 {
+			t.Fatalf("右侧贴边压缩预期 maxX=30 宽 28，实际 frame=%+v", rNarrow.Right.Frame)
+		}
+
+		rSame := rend.Render(narrowPanel, w, h, input, rast)
+		if !rSame.Right.Reused || rSame.Right.Moved {
+			t.Fatalf("右侧同位置应走复用路径: Reused=%v Moved=%v", rSame.Right.Reused, rSame.Right.Moved)
+		}
+		rSigShift := rend.Render(narrowShiftY, w, h, input, rast)
+		if !rSigShift.Right.Reused || !rSigShift.Right.Moved || rSigShift.Right.Frame.Width != 28 {
+			t.Fatalf("右侧窄边纵移应命中签名复用: Reused=%v Moved=%v w=%d", rSigShift.Right.Reused, rSigShift.Right.Moved, rSigShift.Right.Frame.Width)
+		}
+
+		rBack := rend.Render(safePanel, w, h, input, rast)
+		refBack := renderSpellTimerEquipmentOverlay(safePanel, w, h, input, rast)
+		assertEquipmentResultMatchesStateless(t, "right-drag-back-minW", rBack, refBack)
+		if rBack.Right.Frame == nil || rBack.Right.Frame.Width != 34 {
+			t.Fatalf("右侧移回 cx=640 后预期恢复宽 34，实际 frame=%+v", rBack.Right.Frame)
+		}
+	})
+}
+
+// TestR353EquipmentSessionMoveRelayoutRecoveryAndFastPath 覆盖真实 session Move 路径：
+// 短金额边缘压缩、差值省略、缩字降级在移回安全区时均须绕过快路径重排恢复，而恢复后正常平移继续保持快路径零重画。
+func TestR353EquipmentSessionMoveRelayoutRecoveryAndFastPath(t *testing.T) {
+	const w, h = 1280, 720
+	const s = 0.5
+	safePanel := spellTimerPanel{cx: 640, line: spellTimerLineY * s, s: s}
+	catalog := &spellTimerHasteCatalog{
+		itemPrices: []spellTimerItemPriceEntry{
+			{ID: 1001, PriceTotal: 3189},
+			{ID: 1002, PriceTotal: 2629},
+		},
+	}
+
+	// 1. 左侧短金额（合法 0，右未知）：贴右边缘压至宽 28 -> Move 回 cx=640 恢复宽 34 -> 正常平移走快路径。
+	t.Run("left_short_gold_session_move_recovery", func(t *testing.T) {
+		narrowPanel := spellTimerPanel{cx: 1250.0 + 327.0*s, line: spellTimerLineY * s, s: s}
+		enemy := []spellTimerLivePlayer{{
+			ChampionName: "Darius", ChampionKey: "Darius", Team: "ORDER", RiotID: "L0#1",
+			ItemSlots: spellTimerLiveItemSlots{Status: spellTimerLiveItemsValid},
+		}}
+		sess, _ := buildR353TestEquipmentSession(
+			w, h, narrowPanel, spellTimerFakeRasterizer{}, true,
+			enemy, nil, [5]int{0, -1, -1, -1, -1}, spellTimerEquipUnknownRows, catalog,
+		)
+		sess.renderAndShowCurrentEquipmentOverlays()
+
+		leftOv, ok := sess.equip.blocks[spellTimerEquipBlockLeft].overlay.(*r352MovableFakeOverlay)
+		if !ok || leftOv == nil {
+			t.Fatalf("左侧个人浮层未创建")
+		}
+		_, shows1, moves1, _, _, _, frame1 := leftOv.State()
+		if frame1 == nil || frame1.Width != 28 {
+			t.Fatalf("贴边首帧预期宽 28，实际 frame=%+v", frame1)
+		}
+
+		// 移回安全区：必须触发重排（Show 增加）并恢复宽 34。
+		sess.mu.Lock()
+		sess.layout.panel = safePanel
+		sess.mu.Unlock()
+		if !sess.moveEquipmentOverlaysToPanel(safePanel) {
+			t.Fatalf("移回安全区应触发装备浮层更新")
+		}
+		_, shows2, _, _, _, _, frame2 := leftOv.State()
+		if shows2 <= shows1 || frame2 == nil || frame2.Width != 34 {
+			t.Fatalf("左侧移回 cx=640 须重排恢复宽 34: shows %d->%d frame=%+v", shows1, shows2, frame2)
+		}
+
+		// 恢复后在安全区正常平移：必须走快路径（零重画，仅 Move）。
+		sess.mu.Lock()
+		renderBefore := sess.equip.renderCount
+		shiftPanel := safePanel
+		shiftPanel.cx += 20
+		sess.layout.panel = shiftPanel
+		sess.mu.Unlock()
+		_, showsBeforeShift, movesBeforeShift, _, _, posBeforeShift, _ := leftOv.State()
+		if !sess.moveEquipmentOverlaysToPanel(shiftPanel) {
+			t.Fatalf("安全区平移应返回 true")
+		}
+		_, showsAfterShift, movesAfterShift, _, _, posAfterShift, _ := leftOv.State()
+		sess.mu.Lock()
+		renderAfter := sess.equip.renderCount
+		sess.mu.Unlock()
+		if showsAfterShift != showsBeforeShift || movesAfterShift != movesBeforeShift+1 || renderAfter != renderBefore {
+			t.Fatalf("正常平移应保持快路径零重画: shows %d->%d moves %d->%d render %d->%d",
+				showsBeforeShift, showsAfterShift, movesBeforeShift, movesAfterShift, renderBefore, renderAfter)
+		}
+		if posAfterShift.X-posBeforeShift.X != 20 || posAfterShift.Y != posBeforeShift.Y {
+			t.Fatalf("正常平移坐标偏移错误: before=%v after=%v", posBeforeShift, posAfterShift)
+		}
+		_ = moves1
+	})
+
+	// 2. 右侧对称短金额（右合法 0，左未知）：贴左边缘压至宽 28 -> Move 回 cx=640 恢复宽 34 -> 正常平移走快路径。
+	t.Run("right_short_gold_session_move_recovery", func(t *testing.T) {
+		narrowPanel := spellTimerPanel{cx: 30.0 - 710.0*s, line: spellTimerLineY * s, s: s}
+		ally := []spellTimerLivePlayer{{
+			ChampionName: "Garen", ChampionKey: "Garen", Team: "CHAOS", RiotID: "R0#1",
+			ItemSlots: spellTimerLiveItemSlots{Status: spellTimerLiveItemsValid},
+		}}
+		sess, _ := buildR353TestEquipmentSession(
+			w, h, narrowPanel, spellTimerFakeRasterizer{}, true,
+			nil, ally, spellTimerEquipUnknownRows, [5]int{0, -1, -1, -1, -1}, catalog,
+		)
+		sess.renderAndShowCurrentEquipmentOverlays()
+
+		rightOv, ok := sess.equip.blocks[spellTimerEquipBlockRight].overlay.(*r352MovableFakeOverlay)
+		if !ok || rightOv == nil {
+			t.Fatalf("右侧个人浮层未创建")
+		}
+		_, shows1, _, _, _, _, frame1 := rightOv.State()
+		if frame1 == nil || frame1.Width != 28 {
+			t.Fatalf("右侧贴边首帧预期宽 28，实际 frame=%+v", frame1)
+		}
+
+		sess.mu.Lock()
+		sess.layout.panel = safePanel
+		sess.mu.Unlock()
+		if !sess.moveEquipmentOverlaysToPanel(safePanel) {
+			t.Fatalf("右侧移回安全区应触发装备浮层更新")
+		}
+		_, shows2, _, _, _, _, frame2 := rightOv.State()
+		if shows2 <= shows1 || frame2 == nil || frame2.Width != 34 {
+			t.Fatalf("右侧移回 cx=640 须重排恢复宽 34: shows %d->%d frame=%+v", shows1, shows2, frame2)
+		}
+
+		sess.mu.Lock()
+		renderBefore := sess.equip.renderCount
+		shiftPanel := safePanel
+		shiftPanel.cx -= 20
+		sess.layout.panel = shiftPanel
+		sess.mu.Unlock()
+		_, showsBeforeShift, movesBeforeShift, _, _, posBeforeShift, _ := rightOv.State()
+		if !sess.moveEquipmentOverlaysToPanel(shiftPanel) {
+			t.Fatalf("右侧安全区平移应返回 true")
+		}
+		_, showsAfterShift, movesAfterShift, _, _, posAfterShift, _ := rightOv.State()
+		sess.mu.Lock()
+		renderAfter := sess.equip.renderCount
+		sess.mu.Unlock()
+		if showsAfterShift != showsBeforeShift || movesAfterShift != movesBeforeShift+1 || renderAfter != renderBefore {
+			t.Fatalf("右侧正常平移应保持快路径零重画: shows %d->%d moves %d->%d render %d->%d",
+				showsBeforeShift, showsAfterShift, movesBeforeShift, movesAfterShift, renderBefore, renderAfter)
+		}
+		if posAfterShift.X-posBeforeShift.X != -20 || posAfterShift.Y != posBeforeShift.Y {
+			t.Fatalf("右侧正常平移坐标偏移错误: before=%v after=%v", posBeforeShift, posAfterShift)
+		}
+	})
+
+	// 3. 差值省略与缩字恢复：行数未少但因边缘窄化省略差值或缩小字号，Move 回安全区必须重排恢复，恢复后平移仍走快路径。
+	t.Run("diff_omitted_and_font_shrunk_session_move_recovery", func(t *testing.T) {
+		rast := r352BoldWidthMockRasterizer{}
+		isGreen := func(r, g, b, a uint8) bool {
+			return a == 255 && r == spellTimerEquipColorDiffPos.R && g == spellTimerEquipColorDiffPos.G && b == spellTimerEquipColorDiffPos.B
+		}
+		enemy := []spellTimerLivePlayer{{
+			ChampionName: "Darius", ChampionKey: "Darius", Team: "ORDER", RiotID: "L0#1",
+			ItemSlots: spellTimerLiveItemSlots{Status: spellTimerLiveItemsValid, Len: 1, Inline: [spellTimerLiveInlineItemCap]spellTimerLiveItemSlot{{ItemID: 1001, Count: 1, HasCount: true}}},
+		}}
+		ally := []spellTimerLivePlayer{{
+			ChampionName: "Garen", ChampionKey: "Garen", Team: "CHAOS", RiotID: "R0#1",
+			ItemSlots: spellTimerLiveItemSlots{Status: spellTimerLiveItemsValid, Len: 1, Inline: [spellTimerLiveInlineItemCap]spellTimerLiveItemSlot{{ItemID: 1002, Count: 1, HasCount: true}}},
+		}}
+
+		// 3a) 差值省略：cx=1365 使左列 outerX=1202，可用宽 76px，行数仍为 1 但省掉 (+560)。
+		{
+			omitPanel := spellTimerPanel{cx: 1365, line: spellTimerLineY * s, s: s}
+			sess, _ := buildR353TestEquipmentSession(
+				w, h, omitPanel, rast, true,
+				enemy, ally, [5]int{0, -1, -1, -1, -1}, [5]int{0, -1, -1, -1, -1}, catalog,
+			)
+			sess.renderAndShowCurrentEquipmentOverlays()
+
+			if !sess.equip.blocks[spellTimerEquipBlockLeft].clipped {
+				t.Fatal("边缘缩排必须标记重排，不能仅按行数判断")
+			}
+			leftOv := sess.equip.blocks[spellTimerEquipBlockLeft].overlay.(*r352MovableFakeOverlay)
+			_, shows1, _, _, _, _, frame1 := leftOv.State()
+			if frame1 == nil || len(frame1.Cards) != 1 || countMatchingPixels(frame1, frame1.Cards[0].Rect, isGreen) != 0 {
+				t.Fatalf("省差值边缘首帧预期 1 行且无绿色差值像素: frame=%+v", frame1)
+			}
+
+			sess.mu.Lock()
+			sess.layout.panel = safePanel
+			sess.mu.Unlock()
+			if !sess.moveEquipmentOverlaysToPanel(safePanel) {
+				t.Fatalf("省差值移回安全区应触发更新")
+			}
+			_, shows2, _, _, _, _, frame2 := leftOv.State()
+			if shows2 <= shows1 || frame2 == nil || countMatchingPixels(frame2, frame2.Cards[0].Rect, isGreen) == 0 {
+				t.Fatalf("省差值移回安全区须重排恢复绿色差值: shows %d->%d frame=%+v", shows1, shows2, frame2)
+			}
+
+			// 恢复后安全区平移：保持快路径。
+			sess.mu.Lock()
+			renderBefore := sess.equip.renderCount
+			shiftPanel := safePanel
+			shiftPanel.cx += 15
+			sess.layout.panel = shiftPanel
+			sess.mu.Unlock()
+			_, showsBefore, movesBefore, _, _, _, _ := leftOv.State()
+			if !sess.moveEquipmentOverlaysToPanel(shiftPanel) {
+				t.Fatalf("恢复后正常平移应返回 true")
+			}
+			_, showsAfter, movesAfter, _, _, _, _ := leftOv.State()
+			sess.mu.Lock()
+			renderAfter := sess.equip.renderCount
+			sess.mu.Unlock()
+			if showsAfter != showsBefore || movesAfter != movesBefore+1 || renderAfter != renderBefore {
+				t.Fatalf("省差值恢复后平移应保持快路径: shows %d->%d moves %d->%d render %d->%d",
+					showsBefore, showsAfter, movesBefore, movesAfter, renderBefore, renderAfter)
+			}
+		}
+
+		// 3b) 缩字降级（行数未少且差值仍在，但字号从 baseFontPx 缩小）：
+		// 使用 1600x900 s=0.9（baseFontPx=13 > minFontPx=9），找一个使左列保留差值但发生缩字的贴边位置。
+		{
+			// 确保左右总额和右侧个人块在安全位置均未被裁剪。
+			const w, h, shrinkS = 1600, 900, 0.9
+			safeShrink := spellTimerPanel{cx: w / 2, line: spellTimerLineY * shrinkS, s: shrinkS}
+			rowsL := [5]spellTimerEquipmentValue{{Gold: 3189, Valid: true}}
+			rowsR := [5]spellTimerEquipmentValue{{Gold: 2629, Valid: true}}
+			diffs := computeSpellTimerEquipRowDiffs(rowsL, rowsR)
+			safeLayout := computeSpellTimerEquipmentPersonalLayout(safeShrink, true, w, h, rowsL, diffs, rast)
+			// 令可用宽比安全区宽度略窄（约缩减 12px），使金额+差值仍可放下但字号必须缩小。
+			targetAvail := safeLayout.colW - 12
+			edgeMargin := spellTimerEquipEdgeMarginPx(shrinkS)
+			wantOuterX := (w - edgeMargin) - targetAvail
+			shrinkPanel := spellTimerPanel{cx: float64(wantOuterX) + 327.0*shrinkS, line: spellTimerLineY * shrinkS, s: shrinkS}
+			shrinkLayout := computeSpellTimerEquipmentPersonalLayout(shrinkPanel, true, w, h, rowsL, diffs, rast)
+			if shrinkLayout.count != 1 || !shrinkLayout.items[0].hasDiff || shrinkLayout.items[0].fontPx >= safeLayout.items[0].fontPx {
+				t.Fatalf("缩字构造前置条件不满足: shrink=(count=%d hasDiff=%v font=%d) safeFont=%d",
+					shrinkLayout.count, shrinkLayout.items[0].hasDiff, shrinkLayout.items[0].fontPx, safeLayout.items[0].fontPx)
+			}
+
+			sess, _ := buildR353TestEquipmentSession(
+				w, h, shrinkPanel, rast, true,
+				enemy, ally, [5]int{0, -1, -1, -1, -1}, [5]int{0, -1, -1, -1, -1}, catalog,
+			)
+			sess.renderAndShowCurrentEquipmentOverlays()
+
+			if !sess.equip.blocks[spellTimerEquipBlockLeft].clipped {
+				t.Fatal("边缘缩排必须标记重排，不能仅按行数判断")
+			}
+			leftOv := sess.equip.blocks[spellTimerEquipBlockLeft].overlay.(*r352MovableFakeOverlay)
+			_, shows1, _, _, _, _, frame1 := leftOv.State()
+			if frame1 == nil || frame1.Width >= safeLayout.colW {
+				t.Fatalf("缩字首帧预期宽度小于安全区宽 %d，实际 frame=%+v", safeLayout.colW, frame1)
+			}
+
+			sess.mu.Lock()
+			sess.layout.panel = safeShrink
+			sess.mu.Unlock()
+			if !sess.moveEquipmentOverlaysToPanel(safeShrink) {
+				t.Fatalf("缩字移回安全区应触发更新")
+			}
+			_, shows2, _, _, _, _, frame2 := leftOv.State()
+			if shows2 <= shows1 || frame2 == nil || frame2.Width != safeLayout.colW {
+				t.Fatalf("缩字移回安全区须重排恢复原宽 %d: shows %d->%d frame=%+v", safeLayout.colW, shows1, shows2, frame2)
+			}
+			refSafe := renderSpellTimerEquipmentPersonalStateless(true, safeShrink, w, h, spellTimerEquipmentTeamBlue, rowsL, rowsR, rast)
+			if !bytes.Equal(frame2.BGRA, refSafe.BGRA) {
+				t.Fatalf("缩字移回安全区后 BGRA 与无状态渲染不一致")
+			}
+
+			// 恢复后安全区平移：保持快路径。
+			sess.mu.Lock()
+			renderBefore := sess.equip.renderCount
+			shiftPanel := safeShrink
+			shiftPanel.cx += 10
+			sess.layout.panel = shiftPanel
+			sess.mu.Unlock()
+			_, showsBefore, movesBefore, _, _, _, _ := leftOv.State()
+			if !sess.moveEquipmentOverlaysToPanel(shiftPanel) {
+				t.Fatalf("缩字恢复后正常平移应返回 true")
+			}
+			_, showsAfter, movesAfter, _, _, _, _ := leftOv.State()
+			sess.mu.Lock()
+			renderAfter := sess.equip.renderCount
+			sess.mu.Unlock()
+			if showsAfter != showsBefore || movesAfter != movesBefore+1 || renderAfter != renderBefore {
+				t.Fatalf("缩字恢复后平移应保持快路径: shows %d->%d moves %d->%d render %d->%d",
+					showsBefore, showsAfter, movesBefore, movesAfter, renderBefore, renderAfter)
+			}
+		}
+	})
+}
