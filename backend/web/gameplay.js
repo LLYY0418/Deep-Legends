@@ -897,16 +897,27 @@
     const result_kind = matchResultKind(match);
     return `<article class="match-entry is-${result_kind}" data-match-id="${match.gameId}" data-virtual-match=""><div class="match-virtual-skeleton gameplay-skeleton" aria-label="正在显示对局"><span></span><span></span><span></span></div></article>`;
   }
-  // 计算首屏及邻近缓冲区需要直接完整渲染的对局行数；无 IntersectionObserver 时全量渲染以安全降级
-  function initial_match_hydrate_limit() {
+  // 按视口扣除顶部导航、召唤师条与筛选条的保守占高、行高及缩放，估算首屏完整渲染行数；无 IO 时全量渲染
+  function initial_match_hydrate_limit(list) {
     if (typeof window === "undefined" || !window.IntersectionObserver) return Infinity;
-    const viewport_height = Math.max(600, Math.min(Number(window.innerHeight) || 900, 1400));
-    return Math.max(6, Math.min(10, Math.ceil(viewport_height / 132) + 1));
+    let ui_zoom = 1;
+    if (typeof document !== "undefined" && typeof getComputedStyle === "function" && document.documentElement) {
+      const raw_zoom = Number(getComputedStyle(document.documentElement).getPropertyValue("--ui-zoom"));
+      if (raw_zoom > 0) ui_zoom = raw_zoom;
+    }
+    const raw_viewport = Number(window.innerHeight) || 900;
+    const viewport_height = Math.max(480, Math.min(raw_viewport / ui_zoom, 1800));
+    const chrome_height = 260;
+    const row_height = (Number(list?._measuredRowHeight) > 0 ? Number(list._measuredRowHeight) : 124) + 8;
+    const visible_rows = Math.ceil(Math.max(row_height, viewport_height - chrome_height) / row_height);
+    return Math.max(4, Math.min(8, visible_rows));
   }
   // 将指定容器内的虚拟骨架行全部恢复为完整 DOM（用于分享导出等需要全量快照的场景）
   function hydrate_virtual_matches(container, tab) {
     if (!container || !tab) return;
     const player_ref = tab.data?.player?.playerRef || "";
+    const hydrated_lists = new Set();
+    const hydrated_entries = [];
     for (const entry of container.querySelectorAll(".match-list > .match-entry[data-virtual-match]")) {
       const match = (tab.data?.matches || []).find((m) => String(m.gameId) === entry.dataset.matchId);
       if (!match) continue;
@@ -921,6 +932,24 @@
       bindOverviewContent(entry, tab);
       applyRenderedMetricStyles(entry);
       prepareImages(entry);
+      hydrated_entries.push(entry);
+      const parent_list = entry.closest(".match-list");
+      if (parent_list) hydrated_lists.add(parent_list);
+    }
+    // 分享导出还原虚拟行后，按 list 恢复高级筛选 .af-hit 与多杀标签，并同步适配新增标签
+    if (hydrated_lists.size) {
+      const filters = globalThis.deepLegendsHistoryFilters;
+      const filter_active = Boolean(filters?.active?.(tab));
+      const filter_ctx = filter_active ? advancedFilterContext(tab) : null;
+      for (const list of hydrated_lists) {
+        if (filter_active) filters.decorate(list, tab, filter_ctx);
+      }
+      for (const entry of hydrated_entries) {
+        for (const collection of entry.querySelectorAll(".match-tags-collection")) {
+          delete collection._tagFitWidth;
+        }
+      }
+      for (const list of hydrated_lists) fitMatchTags(list, false);
     }
   }
   function boundMatchDOM(list, tab) {
@@ -936,6 +965,7 @@
       pending.clear();
       if(!actionable.length)return;
       const measured=actionable.map(([entry,hydrate])=>({entry,hydrate,height:entry.getBoundingClientRect().height/zoom(entry)}));
+      const hydrated_entries=[];
       for(const {entry,hydrate,height} of measured){
         if(!entry.isConnected)continue;
         if(hydrate){
@@ -945,12 +975,23 @@
           const rendered=template.content.firstElementChild;if(!rendered)continue;
           entry.className=rendered.className;
           entry.replaceChildren(...rendered.childNodes);delete entry.dataset.virtualMatch;entry.style.minHeight='';
-          bindOverviewContent(entry,tab);applyRenderedMetricStyles(entry);prepareImages(entry);stats.hydrated++;
+          bindOverviewContent(entry,tab);applyRenderedMetricStyles(entry);prepareImages(entry);hydrated_entries.push(entry);stats.hydrated++;
           requestAnimationFrame(()=>{if(entry.isConnected)stats.height_mismatch_max_px=Math.max(stats.height_mismatch_max_px,Math.abs(entry.getBoundingClientRect().height/zoom(entry)-height));});
         }else{
           if(Object.hasOwn(entry.dataset,'virtualMatch') || tab.openMatches?.has(entry.dataset.matchId) || !(height>0))continue;
           entry.style.minHeight=`${height}px`;entry.dataset.virtualMatch='';
           entry.innerHTML='<div class="match-virtual-skeleton gameplay-skeleton" aria-label="正在显示对局"><span></span><span></span><span></span></div>';stats.collapsed++;
+        }
+      }
+      // 滚动还原虚拟行且高级筛选激活时，按 list 每批调用一次 decorate 恢复 .af-hit 与多杀标签并适配新增标签
+      if(hydrated_entries.length){
+        const filters=globalThis.deepLegendsHistoryFilters;
+        if(filters?.active?.(tab)){
+          filters.decorate(list,tab,advancedFilterContext(tab));
+          for(const entry of hydrated_entries){
+            for(const collection of entry.querySelectorAll('.match-tags-collection'))delete collection._tagFitWidth;
+          }
+          fitMatchTags(list,false,{defer:true});
         }
       }
       if(Date.now()-Number(list._virtualReportedAt || 0)>=60000){list._virtualReportedAt=Date.now();window.reportFlowDiagnostic?.('match_virtual_client','summary',{...stats,zoom:zoom(list)});}
@@ -962,8 +1003,9 @@
       pending.set(entry,hydrate);
       if(!frame)frame=requestAnimationFrame(flush);
     };
-    // 缩小视口外预渲染边距，仅对视口及邻近行保持完整 DOM，屏外保留等高骨架并在临近视口前 hydrate
-    const near=new window.IntersectionObserver(events=>{for(const e of events)if(e.isIntersecting)queue(e.target,true);},{root,rootMargin:'320px 0px'});
+    // 约一行高度缓冲，仅在虚拟骨架临近视口前按需补齐，避免首屏紧接帧触发多余水合与强排
+    const near_margin=Math.max(120,Math.min(180,Math.round((Number(list._measuredRowHeight) || 124)+8)));
+    const near=new window.IntersectionObserver(events=>{for(const e of events)if(e.isIntersecting)queue(e.target,true);},{root,rootMargin:`${near_margin}px 0px`});
     const far=new window.IntersectionObserver(events=>{for(const e of events)if(!e.isIntersecting)queue(e.target,false);},{root,rootMargin:'1200px 0px'});
     list._virtualObserver={disconnect(){near.disconnect();far.disconnect();if(frame)cancelAnimationFrame(frame);pending.clear();}};
     for(const entry of list.querySelectorAll(':scope > .match-entry:not(.match-pending)')){near.observe(entry);far.observe(entry);}
@@ -1893,25 +1935,28 @@
       delete tab.proPlayer;
     }
   }
-  const tab_scroll_control_frames = new Map();
-  // 按标签组将同帧多次控件测量合并为单次 rAF 执行，不延迟首帧控件状态更新
+  // 按标签组将同帧多次控件测量合并为单次 rAF 执行；状态挂在函数惰性属性上以自包含兼容单函数提取编译
   function schedule_player_tab_scroll_controls(group, reveal_active = false) {
     if (!group) return;
     if (typeof requestAnimationFrame !== "function") {
       updatePlayerTabScrollControls(group, reveal_active);
       return;
     }
-    const pending = tab_scroll_control_frames.get(group);
+    const frames = schedule_player_tab_scroll_controls._frames || (schedule_player_tab_scroll_controls._frames = new Map());
+    const pending = frames.get(group);
     if (pending) {
       pending.reveal = pending.reveal || reveal_active;
       return;
     }
     const entry = { reveal: reveal_active, frame: 0 };
-    entry.frame = requestAnimationFrame(() => {
-      tab_scroll_control_frames.delete(group);
+    frames.set(group, entry);
+    let ran = false;
+    const frame_id = requestAnimationFrame(() => {
+      ran = true;
+      frames.delete(group);
       updatePlayerTabScrollControls(group, entry.reveal);
     });
-    tab_scroll_control_frames.set(group, entry);
+    if (!ran) entry.frame = frame_id;
   }
   function updatePlayerTabScrollControls(group, revealActive = false) {
     const { tabs, prev, next } = overviewWorkspace(group);
@@ -2678,7 +2723,7 @@
           ${matchesPending(tab)?renderPendingMatchFilters(tab):renderMatchFilters(tab)}
           ${matchDetailsWarning}
           ${riotTab(tab) ? '<div data-current-game hidden></div>' : ""}
-          <div class="match-list"${typeof window!=="undefined"&&window.IntersectionObserver?' data-match-virtualizer=""':""}>${preserveMatchList ? "" : (matches.length ? (()=>{const limit=initial_match_hydrate_limit();return matchRenderWindow(matches,tab).map((match,index) => (index<limit || tab.openMatches?.has(String(match.gameId))) ? renderMatch(match, player.playerRef, tab) : render_virtual_match_entry(match, player.playerRef)).join("");})() : emptyMatches)}</div>
+          <div class="match-list"${typeof window!=="undefined"&&window.IntersectionObserver?' data-match-virtualizer=""':""}>${preserveMatchList ? "" : (matches.length ? (()=>{const limit=initial_match_hydrate_limit(retainedMatchList);return matchRenderWindow(matches,tab).map((match,index) => (index<limit || tab.openMatches?.has(String(match.gameId))) ? renderMatch(match, player.playerRef, tab) : render_virtual_match_entry(match, player.playerRef)).join("");})() : emptyMatches)}</div>
           <div class="match-pagination${tab.loadingMore ? " is-loading" : ""}" data-match-sentinel aria-live="polite"${sentinelHidden}>${paginationCopy}</div>
         </section>
       </div>`;
@@ -4126,7 +4171,8 @@
   }
   // 支持 defer 选项：列表批量插入或变更时复用共享 rAF 队列一次批量读写，默认保持同步兼容直接调用
   function fitMatchTags(container, onlyNew = false, options = {}) {
-    if (!container || !container.ownerDocument?.body) return;
+    // 仅跳过惰性模板文档，保证 Document 本身及无 ownerDocument 的轻量容器正常处理
+    if (!container || (container.ownerDocument && !container.ownerDocument.defaultView && !container.ownerDocument.body)) return;
     const fits=[];
     const batch=jobs=>{
       const measured=[];
@@ -5324,7 +5370,8 @@
     let revisionSkipped=0,imagesRecreated=0;
     const beforeLP=new Set([...previous].filter(([,m])=>m.lpDelta!=null).map(([id])=>id));
     const metaKey=m=>[+!m.tagsAvailable,+!m.perkStatsStale,+!m.scorePartsLoaded,...(m.participants||[]).map(p=>[p.keyword,p.proPlayer?.playerName,p.proPlayer?.teamCode,+!p.proPlayer?.secondary,+!p.taggable,+!p.isCurrent,p.playerRef].join("\0"))].join("\x01");
-    const hydrate_limit = initial_match_hydrate_limit();
+    const hydrate_limit = initial_match_hydrate_limit(list);
+    const hydrated_nodes = [];
     for(let index=0;index<visible.length;index++) {
       const match=visible[index];
       const id=String(match.gameId),cached=cache.get(id);
@@ -5333,23 +5380,22 @@
       const sameRev=Boolean(old?.revision && old.revision===match.revision && metaKey(old)===metaKey(match) && (window.deepLegendsPlayerTags?.signature(old)||"")===(window.deepLegendsPlayerTags?.signature(match)||""));
       const changed=old!==match && !sameRev && (!old || matchContentVersion(old)!==matchContentVersion(match));
       if(entry && !changed && !Object.hasOwn(entry.dataset,'virtualMatch'))patchLPChip(entry,match);
-      const should_hydrate=index<hydrate_limit || tab.openMatches.has(id);
+      const should_hydrate=index<hydrate_limit || Boolean(tab.openMatches?.has(id));
       const is_virtual=Boolean(entry && Object.hasOwn(entry.dataset,'virtualMatch'));
       const wasOpen=entry?.querySelector('[data-toggle-match][aria-expanded="true"]');
-      if(entry && !changed && (!wasOpen || tab.openMatches.has(id)) && (!should_hydrate || !is_virtual)){if(old?.revision===match.revision)revisionSkipped++;continue;}
+      if(entry && !changed && (!wasOpen || tab.openMatches?.has(id)) && (!should_hydrate || !is_virtual)){if(old?.revision===match.revision)revisionSkipped++;continue;}
       const template=document.createElement('template');
-      if(should_hydrate){
-        template.innerHTML=renderMatch(match,playerRef,tab);
-        const replacement=template.content.firstElementChild;imagesRecreated+=replacement.querySelectorAll("img").length;bindOverviewContent(replacement,tab);applyRenderedMetricStyles(replacement);prepareImages(replacement);
-        if(entry?.parentNode===list)entry.replaceWith(replacement);entries.set(id,replacement);
-      }else{
-        template.innerHTML=render_virtual_match_entry(match,playerRef);
-        const replacement=template.content.firstElementChild;
-        if(entry?.parentNode===list)entry.replaceWith(replacement);entries.set(id,replacement);
-      }
+      template.innerHTML=should_hydrate ? renderMatch(match,playerRef,tab) : render_virtual_match_entry(match,playerRef);
+      const replacement=template.content.firstElementChild;
+      // 完整与虚拟分支统一防空：缺主体产生空模板时移除无效旧条目并跳过，避免写入 null
+      if(!replacement){if(entry?.parentNode===list)entry.remove();entries.delete(id);continue;}
+      if(should_hydrate){imagesRecreated+=replacement.querySelectorAll("img").length;hydrated_nodes.push(replacement);}
+      if(entry?.parentNode===list)entry.replaceWith(replacement);entries.set(id,replacement);
     }
     let position=0;
-    for(const match of visible){const entry=entries.get(String(match.gameId));entry.hidden=false;if(list.children[position]!==entry){const placeholder=list.children[position];if(placeholder?.classList.contains('match-pending'))placeholder.replaceWith(entry);else list.insertBefore(entry,placeholder || null);}position++;}
+    for(const match of visible){const entry=entries.get(String(match.gameId));if(!entry)continue;entry.hidden=false;if(list.children[position]!==entry){const placeholder=list.children[position];if(placeholder?.classList.contains('match-pending'))placeholder.replaceWith(entry);else list.insertBefore(entry,placeholder || null);}position++;}
+    // 新建完整行先接入 list 后再统一绑定与批量适配标签，避免脱离模板触发二次 defer 或逐行强排
+    for(const replacement of hydrated_nodes){bindOverviewContent(replacement,tab);applyRenderedMetricStyles(replacement);prepareImages(replacement);}
     if(visible.length){for(const child of [...list.children])if(!child.matches('.match-entry') || !tab.loading && child.classList.contains('match-pending'))child.remove();}
     else {
       const capability=(tab.data?.capabilities || []).find(item=>item.name==='match-history');
@@ -5579,9 +5625,34 @@
     syncRecentHeadingTypography(container);
     if(container.querySelector("[data-season-data-note]"))bindSeasonDataNotes(container);
     bindScoreDetails(container,tab);
-    // 仅在节点已接入主文档时立即入队；脱离文档的模板节点延至下一帧接入后再入队，避免 inert document.body 为空
-    if (container.isConnected) fitMatchTags(container, true, { defer: true });
-    else requestAnimationFrame(() => { if (container.isConnected) fitMatchTags(container, true, { defer: true }); });
+    // 已接入主文档时并入共享 rAF 队列批量适配；脱离文档的模板节点合并到单次 rAF 内同步批量适配，避免嵌套双 rAF 与逐行强排
+    if (container.isConnected) {
+      fitMatchTags(container, true, { defer: true });
+    } else if (typeof requestAnimationFrame === "function" && typeof document !== "undefined") {
+      const pending_nodes = document._pendingTagFitNodes ||= new Set();
+      pending_nodes.add(container);
+      if (!document._pendingTagFitFrame) {
+        let ran = false;
+        const frame_id = requestAnimationFrame(() => {
+          ran = true;
+          document._pendingTagFitFrame = 0;
+          const ready_nodes = [...pending_nodes].filter((node) => node?.isConnected);
+          pending_nodes.clear();
+          if (!ready_nodes.length) return;
+          const collections = [];
+          const seen = new Set();
+          for (const node of ready_nodes) {
+            for (const item of node.querySelectorAll(".match-tags-collection")) {
+              if (!seen.has(item)) { seen.add(item); collections.push(item); }
+            }
+          }
+          if (collections.length) {
+            fitMatchTags({ ownerDocument: document, querySelectorAll: () => collections }, true);
+          }
+        });
+        if (!ran) document._pendingTagFitFrame = frame_id || 1;
+      }
+    }
     setTimeout(()=>hydrateVisibleMatchTags(container,tab),0);
     const scroll=matchTierScrollRoot(container);
     if(scroll && scroll._matchTagTab!==tab) {if(scroll._matchTagHandler)scroll.removeEventListener("scroll",scroll._matchTagHandler);scroll._matchTagTab=tab;scroll._matchTagHandler=()=>hydrateVisibleMatchTags(overviewContainer(tab)||container,tab);scroll.addEventListener("scroll",scroll._matchTagHandler,{passive:true});}
