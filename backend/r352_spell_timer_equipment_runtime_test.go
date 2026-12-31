@@ -1266,12 +1266,12 @@ func TestR352EquipmentRuntimeEmbeddedFourBlockEndToEnd(t *testing.T) {
 		s.mu.Lock()
 		actualPanel := s.layout.panel
 		s.mu.Unlock()
-		wantLeftCX := int(math.Round(spellTimerEquipPersonalCenterX(actualPanel, true)))
-		wantRightCX := int(math.Round(spellTimerEquipPersonalCenterX(actualPanel, false)))
-		gotLeftCX := (rects[spellTimerEquipBlockLeft].Min.X + rects[spellTimerEquipBlockLeft].Max.X) / 2
-		gotRightCX := (rects[spellTimerEquipBlockRight].Min.X + rects[spellTimerEquipBlockRight].Max.X) / 2
-		if math.Abs(float64(gotLeftCX-wantLeftCX)) > 2 || math.Abs(float64(gotRightCX-wantRightCX)) > 2 {
-			t.Fatalf("4:3 personal columns misaligned: got cx=(%d,%d) want=(%d,%d)", gotLeftCX, gotRightCX, wantLeftCX, wantRightCX)
+		wantLeftMinX := int(math.Round(spellTimerEquipPersonalOuterEdgeX(actualPanel, true)))
+		wantRightMaxX := int(math.Round(spellTimerEquipPersonalOuterEdgeX(actualPanel, false)))
+		gotLeftMinX := rects[spellTimerEquipBlockLeft].Min.X
+		gotRightMaxX := rects[spellTimerEquipBlockRight].Max.X
+		if math.Abs(float64(gotLeftMinX-wantLeftMinX)) > 1 || math.Abs(float64(gotRightMaxX-wantRightMaxX)) > 1 {
+			t.Fatalf("4:3 personal columns outer-edge misaligned: got=(L.MinX=%d,R.MaxX=%d) want=(%d,%d)", gotLeftMinX, gotRightMaxX, wantLeftMinX, wantRightMaxX)
 		}
 	})
 

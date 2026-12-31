@@ -1100,7 +1100,7 @@ func (s *spellTimerSession) renderAndShowEquipmentOverlays(expectSeq, expectGen 
 			continue
 		}
 
-		clipped := wantCount > 0 && len(sideRes.Frame.Cards) < wantCount
+		clipped := sideRes.NeedsRelayout || (wantCount > 0 && len(sideRes.Frame.Cards) < wantCount)
 		wantPos := origin.Add(sideRes.Frame.Rect.Min)
 
 		// 1. 静态内容且窗口实际像素身份、原点与屏幕坐标完全一致：零上传、零 Show、零 Move。
