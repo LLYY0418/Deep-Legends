@@ -6062,6 +6062,10 @@ func (a *app) recordUnknownQueue(queueID int64, gameMode string, mapID int64) {
 	if _, known := supportedQueueDefinition(queueID); known {
 		return
 	}
+	// 同时排除已在 extraQueueLabelsZH 中明确命名的已知队列（如训练模式 3140），避免误报 unknown_queue_observed。
+	if label, known := extraQueueLabelsZH[queueID]; known && strings.TrimSpace(label) != "" {
+		return
+	}
 	a.unknownQueueDiagnosticMu.Lock()
 	if a.unknownQueueDiagnosticIDs == nil {
 		a.unknownQueueDiagnosticIDs = make(map[int64]struct{})
