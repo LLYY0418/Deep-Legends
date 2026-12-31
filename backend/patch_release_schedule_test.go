@@ -21,23 +21,75 @@ func releaseTestTime(value string) time.Time {
 }
 
 func TestPatchReleaseScheduleOfficialTableAndMidnight(t *testing.T) {
-	raw, err := os.ReadFile("patchnotes/release-schedule-2026-source.html")
+	raw2026, err := os.ReadFile("patchnotes/release-schedule-2026-source.html")
 	if err != nil {
 		t.Fatal(err)
 	}
-	rows, err := parseOfficialPatchSchedule(raw)
+	rows2026, err := parseOfficialPatchSchedule(raw2026)
 	if err != nil {
 		t.Fatal(err)
+	}
+	raw2027, err := os.ReadFile("patchnotes/release-schedule-2027-source.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw2027), "January 6, 2027 (Wednesday)") || !strings.Contains(string(raw2027), "November 22, 2027 (Monday)") {
+		t.Fatal("2027 官方来源表缺少 27.01 周三或 27.23 周一注记")
+	}
+	rows2027, err := parseOfficialPatchSchedule(raw2027)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 逐项比对 2027 全年 24 个版本日期（27.01 到 27.24）。
+	want2027 := []patchRelease{
+		{Version: "27.01", Date: "2027-01-06"},
+		{Version: "27.02", Date: "2027-01-26"},
+		{Version: "27.03", Date: "2027-02-09"},
+		{Version: "27.04", Date: "2027-02-23"},
+		{Version: "27.05", Date: "2027-03-09"},
+		{Version: "27.06", Date: "2027-03-23"},
+		{Version: "27.07", Date: "2027-04-06"},
+		{Version: "27.08", Date: "2027-04-20"},
+		{Version: "27.09", Date: "2027-05-04"},
+		{Version: "27.10", Date: "2027-05-18"},
+		{Version: "27.11", Date: "2027-06-01"},
+		{Version: "27.12", Date: "2027-06-15"},
+		{Version: "27.13", Date: "2027-06-29"},
+		{Version: "27.14", Date: "2027-07-20"},
+		{Version: "27.15", Date: "2027-08-03"},
+		{Version: "27.16", Date: "2027-08-17"},
+		{Version: "27.17", Date: "2027-08-31"},
+		{Version: "27.18", Date: "2027-09-14"},
+		{Version: "27.19", Date: "2027-09-28"},
+		{Version: "27.20", Date: "2027-10-12"},
+		{Version: "27.21", Date: "2027-10-26"},
+		{Version: "27.22", Date: "2027-11-09"},
+		{Version: "27.23", Date: "2027-11-22"},
+		{Version: "27.24", Date: "2027-12-07"},
+	}
+	if len(rows2027) != 24 || !reflect.DeepEqual(rows2027, want2027) {
+		t.Fatalf("2027 官方来源表解析结果与预期不符: got=%+v", rows2027)
+	}
+	var json2027 struct {
+		Releases []patchRelease `json:"releases"`
+	}
+	if err := json.Unmarshal(bundledPatchReleaseSchedule2027, &json2027); err != nil || !reflect.DeepEqual(json2027.Releases, want2027) {
+		t.Fatalf("内置 release-schedule-2027.json 与 2027 官方来源表不一致: err=%v", err)
 	}
 	bundle := (&app{}).loadPatchReleaseState()
-	if len(rows) != 24 || !reflect.DeepEqual(rows, bundle.Releases) {
-		t.Fatal("bundled dates differ from the verified official table")
+	wantMerged := mergePatchReleases(rows2026, rows2027)
+	if len(rows2026) != 24 || len(bundle.Releases) != 48 || !reflect.DeepEqual(wantMerged, bundle.Releases) {
+		t.Fatal("bundled dates differ from the verified 2026+2027 official tables")
 	}
-	state := &patchReleaseState{Releases: rows, LastAttemptVersion: "26.21"}
+	state := &patchReleaseState{Releases: bundle.Releases, LastAttemptVersion: "26.21"}
 	for _, tc := range []struct{ at, version, next string }{
 		{"2026-11-04 23:59:59", "", "2026-11-05 00:00:00"},
 		{"2026-11-05 00:00:00", "26.22", "2026-11-19 00:00:00"},
 		{"2026-12-01 12:00:00", "26.23", "2026-12-10 00:00:00"},
+		{"2026-12-31 23:59:59", "26.24", "2027-01-07 00:00:00"},
+		{"2027-01-06 23:59:59", "26.24", "2027-01-07 00:00:00"},
+		{"2027-01-07 00:00:00", "27.01", "2027-01-27 00:00:00"},
+		{"2027-11-23 00:00:00", "27.23", "2027-12-08 00:00:00"},
 	} {
 		due, next := state.pending(releaseTestTime(tc.at))
 		if due.Version != tc.version || !next.Equal(releaseTestTime(tc.next)) {
@@ -49,7 +101,11 @@ func TestPatchReleaseScheduleOfficialTableAndMidnight(t *testing.T) {
 	if due.Version != "26.22" {
 		t.Fatal(due)
 	}
-	for _, bad := range [][]byte{[]byte("<html>blocked</html>"), []byte(strings.Replace(string(raw), "November 4, 2026", "February 30, 2026", 1)), []byte(strings.Replace(string(raw), "26.22", "26.21", 1))} {
+	due2027, _ := state.pending(time.Date(2027, 1, 6, 16, 0, 0, 0, time.UTC))
+	if due2027.Version != "27.01" {
+		t.Fatal(due2027)
+	}
+	for _, bad := range [][]byte{[]byte("<html>blocked</html>"), []byte(strings.Replace(string(raw2026), "November 4, 2026", "February 30, 2026", 1)), []byte(strings.Replace(string(raw2027), "27.22", "27.21", 1))} {
 		if _, err := parseOfficialPatchSchedule(bad); err == nil {
 			t.Fatal("invalid/incomplete calendar accepted")
 		}
@@ -90,6 +146,7 @@ func TestPatchReleaseScheduleOnceAfterMissedTimeAndRestart(t *testing.T) {
 }
 
 func TestPatchReleaseScheduleRespectsPostponementAndNextYear(t *testing.T) {
+	// 1) 验证 2026+2027 合并计划：尊重官网延期、跨年直接衔接 27.01，以及 2027 结束后跨入 2028 每日探测。
 	state := (&app{}).loadPatchReleaseState()
 	state.LastAttemptVersion = "26.21"
 	updated := append([]patchRelease(nil), state.Releases...)
@@ -109,18 +166,66 @@ func TestPatchReleaseScheduleRespectsPostponementAndNextYear(t *testing.T) {
 	if refreshes.Load() != 1 {
 		t.Fatal(refreshes.Load())
 	}
+
+	// 26.24 完成后跨年进入 2027：已内置 27.01（2027-01-06），元旦不触发无意义轮询，直接等待 2027-01-07 00:00。
 	state.LastAttemptVersion = "26.24"
+	callsBefore2027 := calls.Load()
+	next = state.step(releaseTestTime("2027-01-01 00:00:00"), calendar, func() error { return nil }, func(time.Time) { refreshes.Add(1) })
+	if !next.Equal(releaseTestTime("2027-01-07 00:00:00")) || calls.Load() != callsBefore2027 || refreshes.Load() != 1 {
+		t.Fatal(next, calls.Load(), refreshes.Load())
+	}
+	// 若官网将 27.01 延期至 2027-01-07，2027-01-07 00:00 仅顺延至次日零点，不提前刷新。
 	calendar = func() ([]patchRelease, error) {
 		calls.Add(1)
 		return []patchRelease{{Version: "27.01", Date: "2027-01-07"}}, nil
 	}
-	next = state.step(releaseTestTime("2027-01-01 00:00:00"), calendar, func() error { return nil }, func(time.Time) { refreshes.Add(1) })
+	next = state.step(releaseTestTime("2027-01-07 00:00:00"), calendar, func() error { return nil }, func(time.Time) { refreshes.Add(1) })
 	if !next.Equal(releaseTestTime("2027-01-08 00:00:00")) || refreshes.Load() != 1 {
 		t.Fatal(next, refreshes.Load())
 	}
 	state.step(releaseTestTime("2027-01-08 00:00:00"), calendar, func() error { return nil }, func(time.Time) { refreshes.Add(1) })
 	if refreshes.Load() != 2 || state.LastAttemptVersion != "27.01" {
 		t.Fatal(state, refreshes.Load())
+	}
+
+	// 27.24 完成后跨入 2028：2028 表未内置，断网时按天探测，恢复后读取 28.01。
+	state.LastAttemptVersion = "27.24"
+	offline2028 := func() ([]patchRelease, error) { calls.Add(1); return nil, errors.New("offline") }
+	next = state.step(releaseTestTime("2028-01-01 00:00:00"), offline2028, func() error { return nil }, func(time.Time) { refreshes.Add(1) })
+	if !next.Equal(releaseTestTime("2028-01-02 00:00:00")) || refreshes.Load() != 2 {
+		t.Fatal(next, refreshes.Load())
+	}
+	calendar2028 := func() ([]patchRelease, error) {
+		calls.Add(1)
+		return []patchRelease{{Version: "28.01", Date: "2028-01-05"}}, nil
+	}
+	next = state.step(releaseTestTime("2028-01-02 00:00:00"), calendar2028, func() error { return nil }, func(time.Time) { refreshes.Add(1) })
+	if !next.Equal(releaseTestTime("2028-01-06 00:00:00")) || refreshes.Load() != 2 {
+		t.Fatal(next, refreshes.Load())
+	}
+
+	// 2) 独立验证 2026 单年表跨年到 2027 的行为（仅含 2026 日期时，2027-01-01 才探测官网新表）。
+	var only2026 struct {
+		Releases []patchRelease `json:"releases"`
+	}
+	if err := json.Unmarshal(bundledPatchReleaseSchedule2026, &only2026); err != nil {
+		t.Fatal(err)
+	}
+	singleYear := &patchReleaseState{Schema: 1, Releases: only2026.Releases, LastAttemptVersion: "26.24"}
+	var singleCalls, singleRefreshes atomic.Int64
+	next = singleYear.step(releaseTestTime("2026-12-10 00:00:00"), func() ([]patchRelease, error) {
+		singleCalls.Add(1)
+		return nil, nil
+	}, func() error { return nil }, func(time.Time) { singleRefreshes.Add(1) })
+	if !next.Equal(releaseTestTime("2027-01-01 00:00:00")) || singleCalls.Load() != 0 {
+		t.Fatal(next, singleCalls.Load())
+	}
+	next = singleYear.step(releaseTestTime("2027-01-01 00:00:00"), func() ([]patchRelease, error) {
+		singleCalls.Add(1)
+		return []patchRelease{{Version: "27.01", Date: "2027-01-06"}}, nil
+	}, func() error { return nil }, func(time.Time) { singleRefreshes.Add(1) })
+	if !next.Equal(releaseTestTime("2027-01-07 00:00:00")) || singleCalls.Load() != 1 || singleRefreshes.Load() != 0 {
+		t.Fatal(next, singleCalls.Load(), singleRefreshes.Load())
 	}
 }
 
@@ -190,12 +295,60 @@ func TestPatchReleaseScheduleBadStateKeepsBundledCalendar(t *testing.T) {
 		if err := writeLocalStoreFile(a.storage, patchReleaseStateFile, raw); err != nil {
 			t.Fatal(err)
 		}
-		if got := a.loadPatchReleaseState(); len(got.Releases) != 24 || got.LastAttemptVersion != "" {
+		if got := a.loadPatchReleaseState(); len(got.Releases) != 48 || got.LastAttemptVersion != "" {
 			t.Fatal(got)
 		}
 	}
 	raw, err := json.Marshal(a.loadPatchReleaseState())
-	if err != nil || !strings.Contains(string(raw), "2026-11-04") {
+	if err != nil || !strings.Contains(string(raw), "2026-11-04") || !strings.Contains(string(raw), "2027-01-06") || !strings.Contains(string(raw), "2027-12-07") {
 		t.Fatal(err)
+	}
+}
+
+// 验证旧版仅含 2026 日期的本地缓存升级后自动合并内置 2027 计划，并保留旧缓存中的延期日期与执行状态。
+func TestPatchReleaseScheduleOld2026CacheMerges2027AndCoalescesMissed(t *testing.T) {
+	a := &app{storage: trackTestStore(t, &localStore{root: t.TempDir()})}
+	var only2026 struct {
+		Releases []patchRelease `json:"releases"`
+	}
+	if err := json.Unmarshal(bundledPatchReleaseSchedule2026, &only2026); err != nil {
+		t.Fatal(err)
+	}
+	for i := range only2026.Releases {
+		if only2026.Releases[i].Version == "26.22" {
+			only2026.Releases[i].Date = "2026-11-06"
+		}
+	}
+	oldCache := patchReleaseState{
+		Schema:             1,
+		Releases:           only2026.Releases,
+		LastAttemptVersion: "26.24",
+		AttemptedAt:        releaseTestTime("2026-12-10 00:00:05"),
+		CalendarChecked:    "26.24@2026-12-09",
+	}
+	raw, err := json.Marshal(oldCache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeLocalStoreFile(a.storage, patchReleaseStateFile, raw); err != nil {
+		t.Fatal(err)
+	}
+	loaded := a.loadPatchReleaseState()
+	if len(loaded.Releases) != 48 || loaded.LastAttemptVersion != "26.24" {
+		t.Fatalf("旧缓存合并 2027 计划异常: len=%d last=%s", len(loaded.Releases), loaded.LastAttemptVersion)
+	}
+	foundPostponed2622 := false
+	for _, row := range loaded.Releases {
+		if row.Version == "26.22" && row.Date == "2026-11-06" {
+			foundPostponed2622 = true
+		}
+	}
+	if !foundPostponed2622 {
+		t.Fatal("旧缓存中已记录的 26.22 延期日期未保留")
+	}
+	// 跨过多个 2027 版本后重启，仅补跑最近一个未尝试版本（27.03）。
+	due, next := loaded.pending(releaseTestTime("2027-02-15 12:00:00"))
+	if due.Version != "27.03" || !next.Equal(releaseTestTime("2027-02-24 00:00:00")) {
+		t.Fatalf("跨多版本补跑未收敛到最近一次: due=%+v next=%v", due, next)
 	}
 }

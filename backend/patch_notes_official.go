@@ -14,14 +14,24 @@ import (
 	"golang.org/x/text/encoding/simplifiedchinese"
 )
 
-const officialPatchIndex = "https://apps.game.qq.com/cmc/zmMcnTargetContentList?r0=jsonp&page=1&num=16&target=24&source=web_pc"
+// 单次请求拉取 48 条索引，覆盖前 16 条仅含云顶公告时位于其后的国服端游版本公告，不增加请求次数。
+const officialPatchIndex = "https://apps.game.qq.com/cmc/zmMcnTargetContentList?r0=jsonp&page=1&num=48&target=24&source=web_pc"
 
 var officialPatchTitle = regexp.MustCompile(`^(\d+\.\d+)版本更新公告$`)
+var official_jsonp_callback = regexp.MustCompile(`^[a-zA-Z_$][a-zA-Z0-9_$.]*$`)
 
 func readOfficialPatchURL(raw []byte) (string, string, error) {
-	// The official index is JSONP. Decode the JSON value, never execute it.
-	if start, end := bytes.IndexByte(raw, '('), bytes.LastIndexByte(raw, ')'); start >= 0 && end > start {
-		raw = raw[start+1 : end]
+	// 官方索引可能返回纯 JSON 或 JSONP 包装，仅解包合法的 JSONP 回调壳，不执行任何脚本，
+	// 并避免将纯 JSON 标题或正文中的括号误判为 JSONP 边界。
+	payload := bytes.TrimSpace(raw)
+	if len(payload) > 0 && payload[0] != '{' {
+		if start, end := bytes.IndexByte(payload, '('), bytes.LastIndexByte(payload, ')'); start > 0 && end > start {
+			prefix := bytes.TrimSpace(payload[:start])
+			suffix := bytes.TrimRight(bytes.TrimSpace(payload[end+1:]), "; \t\r\n")
+			if official_jsonp_callback.Match(prefix) && len(suffix) == 0 {
+				payload = bytes.TrimSpace(payload[start+1 : end])
+			}
+		}
 	}
 	var index struct {
 		Data struct {
@@ -31,7 +41,7 @@ func readOfficialPatchURL(raw []byte) (string, string, error) {
 			} `json:"result"`
 		} `json:"data"`
 	}
-	if err := json.Unmarshal(raw, &index); err != nil {
+	if err := json.Unmarshal(payload, &index); err != nil {
 		return "", "", err
 	}
 	version, url := "", ""
