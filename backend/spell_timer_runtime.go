@@ -990,82 +990,83 @@ type spellTimerSession struct {
 	overlayMu sync.Mutex
 	mu        sync.Mutex
 
-	stopReason          string
-	failureExit         bool
-	capturer            spellTimerCapturer
-	overlay             spellTimerOverlay
-	rasterizer          spellTimerTextRasterizer
-	input               spellInputSource
-	inputGen            uint64 // 输入源代次，切源即递增以丢弃旧源迟到事件
-	boundHWND           uintptr
-	boundPID            uint32
-	restartingInput     bool
-	pendingRebindHWND   uintptr
-	pendingRebindPID    uint32
-	pendingRebindStreak int
-	lastWindowRebindAt  time.Time
-	lastNoSignalFGSec   int
-	tracker             *spellTimerTracker
-	selfTeam            string
-	enemies             []spellTimerLivePlayer
-	enemyChampionIDs    []int64
-	enemyTemplates      []spellTimerEnemy
-	spellIcons          map[string]*MayhemPixelView
-	missingIcons        map[string]bool
-	hasteCatalog        *spellTimerHasteCatalog
-	ultSpecs            map[int64]spellTimerUltimateSpec
-	lastEventTabSeq     uint64
-	lastCalibTabSeq     uint64
-	layout              spellTimerLayout
-	notchOffsetX        float64 // 校准后 panel.cx - notch.cx，保证缺口小图校正误差 <= 1px
-	notchOffsetY        float64 // 校准后 panel.line - notch.line
-	calibrated          bool
-	locating            bool
-	lastClientRect      MayhemWindowRect
-	hasLastKnownPanel   bool
-	lastKnownPanel      spellTimerPanel
-	lastKnownClientW    int
-	lastKnownClientH    int
-	tabDown             bool
-	tabSeq              uint64
-	overlayVisible      bool
-	renderer            *spellTimerRenderer
-	lastShownFrame      *spellTimerOverlayFrame
-	lastShownOrigin     image.Point
-	lastShownPanel      spellTimerPanel
-	lastOverlayPos      image.Point
-	trackSeq            uint64
-	activeTrackTab      uint64
-	trackStopCh         chan struct{}
-	panelDragging       bool
-	pendingClicks       []spellInputEvent
-	clickQueue          []spellInputEvent
-	baseGameTime        float64
-	baseQPC             int64
-	qpcFreq             int64
-	hasBaseTime         bool
-	helperRestarts      int
-	locateAttempts      int
-	locateSuccesses     int
-	clickTotal          int
-	clickRecorded       int
-	clickCanceled       int
-	captureCount        int
-	captureTotalMs      int64
-	redrawCount         int
-	redrawTotalMs       int64
-	tabCount            int
-	hasFirstTab         bool
-	firstTabMs          int64
-	clickEvents         int
-	clickMiss           int
-	fgMatchSec          int
-	fgOtherSec          int
-	windowRebinds       int
-	noSignalRestarts    int
-	overlayShows        int
-	overlayShowFailed   int
-	equip               spellTimerEquipmentRuntime
+	stopReason            string
+	failureExit           bool
+	capturer              spellTimerCapturer
+	overlay               spellTimerOverlay
+	rasterizer            spellTimerTextRasterizer
+	input                 spellInputSource
+	inputGen              uint64 // 输入源代次，切源即递增以丢弃旧源迟到事件
+	boundHWND             uintptr
+	boundPID              uint32
+	restartingInput       bool
+	pendingRebindHWND     uintptr
+	pendingRebindPID      uint32
+	pendingRebindStreak   int
+	lastWindowRebindAt    time.Time
+	lastNoSignalFGSec     int
+	tracker               *spellTimerTracker
+	selfTeam              string
+	enemies               []spellTimerLivePlayer
+	enemyChampionIDs      []int64
+	enemyTemplates        []spellTimerEnemy
+	spellIcons            map[string]*MayhemPixelView
+	missingIcons          map[string]bool
+	hasteCatalog          *spellTimerHasteCatalog
+	ultSpecs              map[int64]spellTimerUltimateSpec
+	lastEventTabSeq       uint64
+	lastCalibTabSeq       uint64
+	layout                spellTimerLayout
+	notchOffsetX          float64 // 校准后 panel.cx - notch.cx，保证缺口小图校正误差 <= 1px
+	notchOffsetY          float64 // 校准后 panel.line - notch.line
+	calibrated            bool
+	locating              bool
+	lastClientRect        MayhemWindowRect
+	hasLastKnownPanel     bool
+	lastKnownPanel        spellTimerPanel
+	lastKnownClientW      int
+	lastKnownClientH      int
+	tabDown               bool
+	tabSeq                uint64
+	overlayVisible        bool
+	renderer              *spellTimerRenderer
+	lastShownFrame        *spellTimerOverlayFrame
+	lastShownOrigin       image.Point
+	lastShownPanel        spellTimerPanel
+	lastOverlayPos        image.Point
+	trackSeq              uint64
+	activeTrackTab        uint64
+	trackStopCh           chan struct{}
+	panelDragging         bool
+	pendingClicks         []spellInputEvent
+	clickQueue            []spellInputEvent
+	baseGameTime          float64
+	baseQPC               int64
+	qpcFreq               int64
+	hasBaseTime           bool
+	helperRestarts        int
+	locateAttempts        int
+	locateSuccesses       int
+	clickTotal            int
+	clickRecorded         int
+	clickCanceled         int
+	captureCount          int
+	captureTotalMs        int64
+	capturePeakPixelBytes int64
+	redrawCount           int
+	redrawTotalMs         int64
+	tabCount              int
+	hasFirstTab           bool
+	firstTabMs            int64
+	clickEvents           int
+	clickMiss             int
+	fgMatchSec            int
+	fgOtherSec            int
+	windowRebinds         int
+	noSignalRestarts      int
+	overlayShows          int
+	overlayShowFailed     int
+	equip                 spellTimerEquipmentRuntime
 }
 
 // stopPanelTrackingLocked 立即终止正在运行的面板拖动跟踪并清空拖动标志（需持 s.mu）。
@@ -1385,33 +1386,45 @@ func (s *spellTimerSession) cleanup() {
 	if s.hasFirstTab {
 		firstTabMs = s.firstTabMs
 	}
+	equipPillCachePeakBytes := s.equip.pillCachePeakBytes
 	summary := map[string]any{
-		"event":               "spell_timer_summary",
-		"queue_id":            s.meta.QueueID,
-		"map_id":              s.meta.MapID,
-		"elevated":            s.meta.Elevated,
-		"duration_ms":         s.deps.Now().Sub(s.startedAt).Milliseconds(),
-		"locate_attempts":     s.locateAttempts,
-		"locate_successes":    s.locateSuccesses,
-		"clicks":              s.clickTotal,
-		"recorded":            s.clickRecorded,
-		"canceled":            s.clickCanceled,
-		"helper_restarts":     s.helperRestarts,
-		"captures":            s.captureCount,
-		"capture_total_ms":    s.captureTotalMs,
-		"redraws":             s.redrawCount,
-		"redraw_total_ms":     s.redrawTotalMs,
-		"tab_count":           s.tabCount,
-		"first_tab_ms":        firstTabMs,
-		"click_events":        s.clickEvents,
-		"click_miss":          s.clickMiss,
-		"fg_match_sec":        s.fgMatchSec,
-		"fg_other_sec":        s.fgOtherSec,
-		"window_rebinds":      s.windowRebinds,
-		"no_signal_restarts":  s.noSignalRestarts,
-		"overlay_shows":       s.overlayShows,
-		"overlay_show_failed": s.overlayShowFailed,
-		"reason":              reason,
+		"event":                              "spell_timer_summary",
+		"queue_id":                           s.meta.QueueID,
+		"map_id":                             s.meta.MapID,
+		"elevated":                           s.meta.Elevated,
+		"duration_ms":                        s.deps.Now().Sub(s.startedAt).Milliseconds(),
+		"locate_attempts":                    s.locateAttempts,
+		"locate_successes":                   s.locateSuccesses,
+		"clicks":                             s.clickTotal,
+		"recorded":                           s.clickRecorded,
+		"canceled":                           s.clickCanceled,
+		"helper_restarts":                    s.helperRestarts,
+		"captures":                           s.captureCount,
+		"capture_total_ms":                   s.captureTotalMs,
+		"capture_peak_pixel_bytes":           s.capturePeakPixelBytes,
+		"redraws":                            s.redrawCount,
+		"redraw_total_ms":                    s.redrawTotalMs,
+		"tab_count":                          s.tabCount,
+		"first_tab_ms":                       firstTabMs,
+		"click_events":                       s.clickEvents,
+		"click_miss":                         s.clickMiss,
+		"fg_match_sec":                       s.fgMatchSec,
+		"fg_other_sec":                       s.fgOtherSec,
+		"window_rebinds":                     s.windowRebinds,
+		"no_signal_restarts":                 s.noSignalRestarts,
+		"overlay_shows":                      s.overlayShows,
+		"overlay_show_failed":                s.overlayShowFailed,
+		"equip_fetches":                      s.equip.fetchCount,
+		"equip_renders":                      s.equip.renderCount,
+		"equip_shows":                        s.equip.showCount,
+		"equip_show_failed":                  s.equip.showFailedCount,
+		"equip_moves":                        s.equip.moveCount,
+		"equip_static_reuses":                s.equip.staticReuseCount,
+		"equip_strip_captures":               s.equip.stripCaptures,
+		"equip_submitted_pixels_peak_bytes":  s.equip.submittedPixelsPeakBytes,
+		"equip_submitted_pixels_total_bytes": s.equip.submittedPixelsTotalBytes,
+		"equip_pill_cache_peak_bytes":        equipPillCachePeakBytes,
+		"reason":                             reason,
 	}
 	s.mu.Unlock()
 	if ov != nil {
@@ -1437,6 +1450,11 @@ func (s *spellTimerSession) cleanup() {
 		rend.Reset()
 	}
 	if equipRend != nil {
+		// 清理前在 s.mu / overlayMu 之外兜底核对一次模板保留字节峰值，防止 Reset 先行清空。
+		if curBytes := equipRend.pillCacheRetainedBytes(); curBytes > equipPillCachePeakBytes {
+			equipPillCachePeakBytes = curBytes
+			summary["equip_pill_cache_peak_bytes"] = equipPillCachePeakBytes
+		}
 		equipRend.Reset()
 	}
 
@@ -2496,7 +2514,7 @@ func (s *spellTimerSession) now() time.Time {
 	return time.Now()
 }
 
-// captureClientRect 统一包装截图调用并累计截图次数与总耗时（毫秒）。
+// captureClientRect 统一包装截图调用并累计截图次数、总耗时（毫秒）与成功截图最大有效像素字节。
 func (s *spellTimerSession) captureClientRect(capr spellTimerCapturer, rect image.Rectangle) (MayhemPixelView, MayhemWindowRect, bool, int64) {
 	t0 := s.now()
 	view, clientRC, ok := capr.CaptureClientRect(rect)
@@ -2504,9 +2522,16 @@ func (s *spellTimerSession) captureClientRect(capr spellTimerCapturer, rect imag
 	if elapsedMs < 0 {
 		elapsedMs = 0
 	}
+	var validPixelBytes int64
+	if ok && !view.Empty() {
+		validPixelBytes = mayhemPixelViewValidBytes(view)
+	}
 	s.mu.Lock()
 	s.captureCount++
 	s.captureTotalMs += elapsedMs
+	if validPixelBytes > s.capturePeakPixelBytes {
+		s.capturePeakPixelBytes = validPixelBytes
+	}
 	s.mu.Unlock()
 	return view, clientRC, ok, elapsedMs
 }

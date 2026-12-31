@@ -67,13 +67,17 @@ type spellTimerEquipmentRuntime struct {
 	renderer            *spellTimerEquipmentRenderer
 	blocks              [spellTimerEquipBlockCount]spellTimerEquipmentBlockState
 
-	// 运行统计（用于回归测试与性能基准核验）
-	fetchCount       int
-	renderCount      int
-	showCount        int
-	moveCount        int
-	staticReuseCount int
-	stripCaptures    int
+	// 运行统计（用于回归测试、退出汇总与性能基准核验；峰值在会话生命周期内单调累积，cleanup 前不清空）
+	fetchCount                int
+	renderCount               int
+	showCount                 int
+	showFailedCount           int
+	moveCount                 int
+	staticReuseCount          int
+	stripCaptures             int
+	submittedPixelsPeakBytes  int64
+	submittedPixelsTotalBytes int64
+	pillCachePeakBytes        int64
 }
 
 func newSpellTimerEquipmentRuntime(enabled bool) spellTimerEquipmentRuntime {
@@ -352,10 +356,12 @@ func (s *spellTimerSession) releaseEquipmentResources() {
 		closeOvs[i].Hide()
 		closeOvs[i].Close()
 	}
+	s.overlayMu.Unlock()
 	if rend != nil {
+		// 在释放渲染器前于 s.mu / overlayMu 之外记录模板保留字节峰值，避免锁嵌套。
+		s.recordEquipPillCachePeak(rend.pillCacheRetainedBytes())
 		rend.Reset()
 	}
-	s.overlayMu.Unlock()
 }
 
 // ensureAllyTemplatesLoaded 仅在装备价值开启时按需从本机加载己方头像与技能模板；未开启或已关停绝不加载。
@@ -992,6 +998,8 @@ func (s *spellTimerSession) renderAndShowEquipmentOverlays(expectSeq, expectGen 
 
 	// 锁外执行四块渲染，使用本次捕获的不可变输入、面板与客户区尺寸。
 	res := renderer.Render(panel, clientRC.W, clientRC.H, input, rasterizer)
+	// 在 s.mu 外常数时间读取模板缓存保留字节，供本轮更新会话峰值。
+	pillCacheBytes := renderer.pillCacheRetainedBytes()
 	blockResults := [spellTimerEquipBlockCount]spellTimerEquipmentSideRender{
 		spellTimerEquipBlockLeft:       res.Left,
 		spellTimerEquipBlockRight:      res.Right,
@@ -1029,6 +1037,7 @@ func (s *spellTimerSession) renderAndShowEquipmentOverlays(expectSeq, expectGen 
 		}
 	}
 	if aborted {
+		s.recordEquipPillCachePeak(pillCacheBytes)
 		for i := range created {
 			if created[i] != nil {
 				created[i].Close()
@@ -1059,6 +1068,9 @@ func (s *spellTimerSession) renderAndShowEquipmentOverlays(expectSeq, expectGen 
 
 	s.overlayMu.Lock()
 	s.mu.Lock()
+	if pillCacheBytes > s.equip.pillCachePeakBytes {
+		s.equip.pillCachePeakBytes = pillCacheBytes
+	}
 	if !s.isEquipmentDrawCurrentLocked(expectSeq, expectGen, drawSeq, panel, clientRC) {
 		s.mu.Unlock()
 		s.overlayMu.Unlock()
@@ -1130,7 +1142,7 @@ func (s *spellTimerSession) renderAndShowEquipmentOverlays(expectSeq, expectGen 
 			continue
 		}
 
-		// 3. 首次展示、之前隐藏或像素内容/尺寸变化：执行 Show 上传局部位图。
+		// 3. 首次展示、之前隐藏或像素内容/尺寸变化：执行 Show 上传局部位图（成功/失败与提交字节在 Show 返回后统计）。
 		block.visible = true
 		block.lastFrame = sideRes.Frame
 		block.lastOrigin = origin
@@ -1138,14 +1150,13 @@ func (s *spellTimerSession) renderAndShowEquipmentOverlays(expectSeq, expectGen 
 		block.lastPos = wantPos
 		block.lastClientSize = clientSize
 		block.clipped = clipped
-		s.equip.showCount++
 		ops[i] = blockApplyOp{kind: applyShow, ov: ov, frame: sideRes.Frame}
 	}
 	s.equip.hasRendered = true
 	s.mu.Unlock()
 
 	var failedShow [spellTimerEquipBlockCount]bool
-	hasFailedShow := false
+	hasShowOp := false
 	for i := 0; i < int(spellTimerEquipBlockCount); i++ {
 		op := ops[i]
 		switch op.kind {
@@ -1154,6 +1165,7 @@ func (s *spellTimerSession) renderAndShowEquipmentOverlays(expectSeq, expectGen 
 		case applyMove:
 			op.mover.Move(op.pos)
 		case applyShow:
+			hasShowOp = true
 			showOK := true
 			if ovRes, ok := op.ov.(spellTimerOverlayWithResult); ok {
 				showOK = ovRes.ShowWithResult(origin, op.frame)
@@ -1162,19 +1174,28 @@ func (s *spellTimerSession) renderAndShowEquipmentOverlays(expectSeq, expectGen 
 			}
 			if !showOK {
 				failedShow[i] = true
-				hasFailedShow = true
 			}
 		}
 	}
-	if hasFailedShow {
+	if hasShowOp {
 		s.mu.Lock()
 		for i := 0; i < int(spellTimerEquipBlockCount); i++ {
-			if failedShow[i] && s.equip.blocks[i].overlay == ops[i].ov {
-				s.equip.blocks[i].visible = false
-				s.equip.blocks[i].lastFrame = nil
-				s.equip.blocks[i].clipped = expectedCounts[i] > 0
+			if ops[i].kind != applyShow {
+				continue
 			}
+			if failedShow[i] {
+				s.equip.showFailedCount++
+				if s.equip.blocks[i].overlay == ops[i].ov {
+					s.equip.blocks[i].visible = false
+					s.equip.blocks[i].lastFrame = nil
+					s.equip.blocks[i].clipped = expectedCounts[i] > 0
+				}
+				continue
+			}
+			s.equip.showCount++
+			s.equip.submittedPixelsTotalBytes += spellTimerFramePixelBytes(ops[i].frame)
 		}
+		s.updateEquipSubmittedPixelsPeakLocked()
 		s.mu.Unlock()
 	}
 	s.overlayMu.Unlock()
