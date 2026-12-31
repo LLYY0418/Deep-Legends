@@ -943,7 +943,8 @@ func TestR352EquipmentOcclusionRecoveryAndSwapLateResult(t *testing.T) {
 	})
 
 	t.Run("swap_invalidation_blocks_old_rows_and_late_verify", func(t *testing.T) {
-		h := newR352SessionHarness(t, true, true)
+		// 手动触发下一次维护，避免周期校验在检查旧结果前恢复新绑定。
+		h := newR352SessionHarnessWithRedraw(t, true, true, 1920, 1080, time.Hour)
 		defer h.mgr.Stop("test-done")
 
 		s := h.session()
@@ -1047,7 +1048,7 @@ func TestR352EquipmentOcclusionRecoveryAndSwapLateResult(t *testing.T) {
 
 		// 2. 放行换位前发起的迟到校验：其旧结果必须因 bindingGen 失效而被丢弃，不得恢复旧绑定。
 		close(oldVerifyRelease)
-		time.Sleep(50 * time.Millisecond)
+		s.equipWG.Wait()
 
 		s.mu.Lock()
 		stillUntrusted := !s.equip.allyRowsValid && !s.equip.enemyRowsTrusted && s.equip.allyRowsNeedVerify && s.equip.enemyRowsNeedVerify

@@ -943,9 +943,10 @@ func decode_sgp_history_page_games(ctx context.Context, page *sgpMatchHistoryPag
 		wg.Add(1)
 		go func(s, e int) {
 			defer wg.Done()
+			defer recoverPanic("sgp.decode_page")
+			completed := false
 			defer func() {
-				if recovered := recover(); recovered != nil {
-					reportBackendPanic("sgp.decode_page", recovered)
+				if !completed {
 					for idx := s; idx < e; idx++ {
 						if results[idx].info == nil && results[idx].err == nil {
 							results[idx].err = errors.New("sgp game decode panic")
@@ -954,6 +955,7 @@ func decode_sgp_history_page_games(ctx context.Context, page *sgpMatchHistoryPag
 				}
 			}()
 			decode_range(s, e)
+			completed = true
 		}(start_idx, end_idx)
 	}
 	decode_range(0, first_end)

@@ -474,6 +474,11 @@ func newR352SessionHarness(t *testing.T, equipEnabled bool, enemyLeft bool) *r35
 
 func newR352SessionHarnessWithResolution(t *testing.T, equipEnabled bool, enemyLeft bool, clientW, clientH int) *r352SessionHarness {
 	t.Helper()
+	return newR352SessionHarnessWithRedraw(t, equipEnabled, enemyLeft, clientW, clientH, 30*time.Millisecond)
+}
+
+func newR352SessionHarnessWithRedraw(t *testing.T, equipEnabled, enemyLeft bool, clientW, clientH int, redraw time.Duration) *r352SessionHarness {
+	t.Helper()
 	s0 := float64(clientH) / spellTimerRefH
 	panel := spellTimerPanel{
 		cx:   float64(clientW) / 2,
@@ -631,7 +636,7 @@ func newR352SessionHarnessWithResolution(t *testing.T, equipEnabled bool, enemyL
 		PlayerListRetryInterval: 5 * time.Millisecond,
 		WindowProbeInterval:     5 * time.Millisecond,
 		ClickAPITimeout:         500 * time.Millisecond,
-		RedrawInterval:          30 * time.Millisecond,
+		RedrawInterval:          redraw,
 		ClockSyncInterval:       10 * time.Second,
 		DragTrackInterval:       15 * time.Millisecond,
 		DragLowFreqInterval:     30 * time.Millisecond,
