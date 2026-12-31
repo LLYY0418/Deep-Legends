@@ -42,7 +42,8 @@ func TestR282Request403DoesNotRejectHealthyEmbeddedKey(t *testing.T) {
 	if probes.Load() != 1 || direct.Load() != 3 {
 		t.Fatalf("probes=%d direct=%d", probes.Load(), direct.Load())
 	}
-	for _, e := range *events {
+	// 遍历锁外事件快照，保留原字段、隐私和拒绝诊断检查。
+	for _, e := range events.snapshot() {
 		if e["event"] == "riot_request" && e["status"] == 403 {
 			if e["path_shape"] != "match/v5/matches/JP1_{digits:10}" || e["source"] != "overview" {
 				t.Fatalf("shape/source %v", e)
