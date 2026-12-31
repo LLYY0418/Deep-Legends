@@ -289,7 +289,8 @@ func (c *windowsSpellTimerCapturer) CaptureClientRect(rect image.Rectangle) (May
 		}
 		defer mayhemReleaseDC.Call(0, screenDC)
 
-		if !c.dib.ensure(screenDC, w, h) {
+		// 计时器抓屏仅读取原生 dibBits 并拷贝到下方独立 pix，无需 Go 侧 pixelBuffer 冗余缓冲。
+		if !c.dib.ensureNativeOnly(screenDC, w, h) {
 			return
 		}
 		srcX := info.ClientRect.X + crop.Min.X

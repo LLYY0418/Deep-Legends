@@ -2,6 +2,7 @@ package main
 
 import (
 	"image"
+	"math"
 	"strings"
 	"sync"
 	"time"
@@ -204,14 +205,31 @@ func selectMayhemCaptureBandForMode(gameRect MayhemRecognizerRect, hint mayhemCa
 	return selectMayhemCaptureBand(gameRect, hint, table)
 }
 
-// resizeMayhemPixelBuffer 按 w*h*4 字节数显式对齐可复用像素切片长度（容量足够时零分配重切，不足时扩容），
-// 防止 PrintWindow 截取窄带缩短切片长度后切回 BitBlt 复用完整带时返回偏短的 MayhemPixelView.Pix。
-func resizeMayhemPixelBuffer(buf []byte, w, h int) ([]byte, int, bool) {
+// mayhemBGRAPixelByteLen 校验 32bpp BGRA 尺寸合法性（含 32 位有符号整数上限与乘法溢出检查），并返回所需字节数 w*h*4。
+func mayhemBGRAPixelByteLen(w, h int) (int, bool) {
 	if w <= 0 || h <= 0 {
-		return buf[:0], 0, false
+		return 0, false
+	}
+	// 兼容 Windows BITMAPINFOHEADER 的 int32 BiWidth / -BiHeight 限制，避免 64 位 int 强转截断。
+	if w > math.MaxInt32 || h > math.MaxInt32 {
+		return 0, false
+	}
+	maxInt := int(^uint(0) >> 1)
+	if w > maxInt/4 || h > maxInt/(w*4) {
+		return 0, false
 	}
 	needBytes := w * h * 4
 	if needBytes <= 0 || needBytes/4/w != h {
+		return 0, false
+	}
+	return needBytes, true
+}
+
+// resizeMayhemPixelBuffer 按 w*h*4 字节数显式对齐可复用像素切片长度（容量足够时零分配重切，不足时扩容），
+// 防止 PrintWindow 截取窄带缩短切片长度后切回 BitBlt 复用完整带时返回偏短的 MayhemPixelView.Pix。
+func resizeMayhemPixelBuffer(buf []byte, w, h int) ([]byte, int, bool) {
+	needBytes, ok := mayhemBGRAPixelByteLen(w, h)
+	if !ok {
 		return buf[:0], 0, false
 	}
 	if cap(buf) < needBytes {
@@ -226,17 +244,13 @@ func resizeMayhemPixelBuffer(buf []byte, w, h int) ([]byte, int, bool) {
 // 防止偏短切片流入 pixelLumaInline 触发越界 panic。
 func makeMayhemBGRAView(buf []byte, band image.Rectangle) (MayhemPixelView, bool) {
 	w, h := band.Dx(), band.Dy()
-	if w <= 0 || h <= 0 {
-		return MayhemPixelView{}, false
-	}
-	stride := w * 4
-	needBytes := stride * h
-	if needBytes <= 0 || needBytes/stride != h || len(buf) < needBytes {
+	needBytes, ok := mayhemBGRAPixelByteLen(w, h)
+	if !ok || len(buf) < needBytes {
 		return MayhemPixelView{}, false
 	}
 	return MayhemPixelView{
 		Pix:    buf[:needBytes],
-		Stride: stride,
+		Stride: w * 4,
 		Format: MayhemPixelBGRA,
 		Bounds: band,
 	}, true
@@ -294,6 +308,56 @@ func (s *mayhemDIBPixelStore) copyPrintWindowROI(fullSrc []byte, fullW, fullH in
 		copy(s.pixelBuffer[dstOff:dstOff+roiStride], fullSrc[srcOff:srcOff+roiStride])
 	}
 	return makeMayhemBGRAView(s.pixelBuffer, band)
+}
+
+// ensureManagedDIB 统一协调原生 DIB 句柄与 Go 侧 pixelBuffer 的新建、同尺寸复用、模式切换及失败释放。
+// withPixelBuffer=false（native-only）时不申请也不保留 pixelBuffer；
+// native-only 同尺寸切回 withPixelBuffer=true（普通模式）时复用原生句柄并恢复完整 w*h*4 缓冲。
+func (s *mayhemDIBPixelStore) ensureManagedDIB(
+	hasNative bool,
+	w, h int,
+	withPixelBuffer bool,
+	releaseNative func(),
+	createNative func(w, h int) bool,
+) bool {
+	if _, ok := mayhemBGRAPixelByteLen(w, h); !ok {
+		return false
+	}
+	if hasNative && s.dibW == w && s.dibH == h {
+		if !withPixelBuffer {
+			// native-only 模式不保留 Go 侧 pixelBuffer，避免普通模式切入后残留整帧堆切片。
+			s.pixelBuffer = nil
+			return true
+		}
+		// 复用快速路径同样必须显式恢复 pixelBuffer 长度至 w*h*4，避免此前 PrintWindow 截窄带或 native-only 切换后缺缓冲。
+		_, ok := s.ensurePixelBufferLen(w, h)
+		return ok
+	}
+
+	// 先释放旧原生句柄并重置尺寸；普通模式保留 pixelBuffer 容量按需复用，native-only 直接清空引用。
+	if releaseNative != nil {
+		releaseNative()
+	}
+	s.resetDims()
+	if !withPixelBuffer {
+		s.pixelBuffer = nil
+	}
+
+	if createNative == nil || !createNative(w, h) {
+		return false
+	}
+	if withPixelBuffer {
+		if _, ok := s.ensurePixelBufferLen(w, h); !ok {
+			if releaseNative != nil {
+				releaseNative()
+			}
+			s.resetDims()
+			return false
+		}
+	}
+	s.dibW = w
+	s.dibH = h
+	return true
 }
 
 func (s *mayhemDIBPixelStore) resetDims() {

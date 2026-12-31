@@ -67,7 +67,8 @@ type mayhemWindowsDIB struct {
 	mayhemDIBPixelStore
 }
 
-func (d *mayhemWindowsDIB) release() {
+// releaseNative 仅释放原生 GDI 句柄并清空 dibBits，不改动 pixelBuffer 以便普通路径按需复用容量。
+func (d *mayhemWindowsDIB) releaseNative() {
 	if d.memDC != 0 && d.prevBitmap != 0 {
 		mayhemSelectObject.Call(d.memDC, d.prevBitmap)
 		d.prevBitmap = 0
@@ -81,34 +82,15 @@ func (d *mayhemWindowsDIB) release() {
 		d.memDC = 0
 	}
 	d.dibBits = nil
+}
+
+func (d *mayhemWindowsDIB) release() {
+	d.releaseNative()
 	d.mayhemDIBPixelStore.release()
 }
 
-func (d *mayhemWindowsDIB) ensure(screenDC uintptr, w, h int) bool {
-	if w <= 0 || h <= 0 {
-		return false
-	}
-	if d.memDC != 0 && d.dibBitmap != 0 && d.dibBits != nil && d.dibW == w && d.dibH == h {
-		// 复用快速路径同样必须显式恢复 pixelBuffer 长度至 w*h*4，避免此前 PrintWindow 截窄带缩短切片后越界。
-		_, ok := d.ensurePixelBufferLen(w, h)
-		return ok
-	}
-	// 仅释放旧 GDI 句柄，保留 pixelBuffer 容量按需复用以减少堆分配。
-	if d.memDC != 0 && d.prevBitmap != 0 {
-		mayhemSelectObject.Call(d.memDC, d.prevBitmap)
-		d.prevBitmap = 0
-	}
-	if d.dibBitmap != 0 {
-		mayhemDeleteObject.Call(d.dibBitmap)
-		d.dibBitmap = 0
-	}
-	if d.memDC != 0 {
-		mayhemDeleteDC.Call(d.memDC)
-		d.memDC = 0
-	}
-	d.dibBits = nil
-	d.resetDims()
-
+// createNative 创建新的 32bpp top-down DIBSection 并选入兼容内存 DC；任意步骤失败时自动清理已创建的 GDI 对象。
+func (d *mayhemWindowsDIB) createNative(screenDC uintptr, w, h int) bool {
 	memDC, _, _ := mayhemCreateCompatDC.Call(screenDC)
 	if memDC == 0 {
 		return false
@@ -145,19 +127,35 @@ func (d *mayhemWindowsDIB) ensure(screenDC uintptr, w, h int) bool {
 		mayhemDeleteDC.Call(memDC)
 		return false
 	}
-	if _, ok := d.ensurePixelBufferLen(w, h); !ok {
-		mayhemSelectObject.Call(memDC, prev)
-		mayhemDeleteObject.Call(bmp)
-		mayhemDeleteDC.Call(memDC)
-		return false
-	}
 	d.memDC = memDC
 	d.dibBitmap = bmp
 	d.prevBitmap = prev
 	d.dibBits = bits
-	d.dibW = w
-	d.dibH = h
 	return true
+}
+
+func (d *mayhemWindowsDIB) ensureInternal(screenDC uintptr, w, h int, withPixelBuffer bool) bool {
+	hasNative := d.memDC != 0 && d.dibBitmap != 0 && d.dibBits != nil
+	return d.mayhemDIBPixelStore.ensureManagedDIB(
+		hasNative,
+		w,
+		h,
+		withPixelBuffer,
+		d.releaseNative,
+		func(nw, nh int) bool {
+			return d.createNative(screenDC, nw, nh)
+		},
+	)
+}
+
+// ensure 维护原生 DIBSection 与可复用 Go 侧 pixelBuffer，保持 Mayhem 截屏路径兼容。
+func (d *mayhemWindowsDIB) ensure(screenDC uintptr, w, h int) bool {
+	return d.ensureInternal(screenDC, w, h, true)
+}
+
+// ensureNativeOnly 仅维护原生 DIBSection，不申请也不保留 Go 侧 pixelBuffer，供直接读写 dibBits 的计时器路径使用。
+func (d *mayhemWindowsDIB) ensureNativeOnly(screenDC uintptr, w, h int) bool {
+	return d.ensureInternal(screenDC, w, h, false)
 }
 
 type windowsMayhemCapturer struct {
