@@ -897,7 +897,7 @@
     const result_kind = matchResultKind(match);
     return `<article class="match-entry is-${result_kind}" data-match-id="${match.gameId}" data-virtual-match=""><div class="match-virtual-skeleton gameplay-skeleton" aria-label="正在显示对局"><span></span><span></span><span></span></div></article>`;
   }
-  // 按视口扣除顶部导航、召唤师条与筛选条的保守占高、行高及缩放，估算首屏完整渲染行数；无 IO 时全量渲染
+  // 按视口扣除顶部导航、召唤师条与筛选条的保守占高、行高及缩放，估算首屏完整渲染行数；高屏不截断，无 IO 时全量渲染
   function initial_match_hydrate_limit(list) {
     if (typeof window === "undefined" || !window.IntersectionObserver) return Infinity;
     let ui_zoom = 1;
@@ -906,18 +906,17 @@
       if (raw_zoom > 0) ui_zoom = raw_zoom;
     }
     const raw_viewport = Number(window.innerHeight) || 900;
-    const viewport_height = Math.max(480, Math.min(raw_viewport / ui_zoom, 1800));
+    const viewport_height = Math.max(480, raw_viewport / ui_zoom);
     const chrome_height = 260;
     const row_height = (Number(list?._measuredRowHeight) > 0 ? Number(list._measuredRowHeight) : 124) + 8;
     const visible_rows = Math.ceil(Math.max(row_height, viewport_height - chrome_height) / row_height);
-    return Math.max(4, Math.min(8, visible_rows));
+    return Math.max(4, visible_rows);
   }
-  // 将指定容器内的虚拟骨架行全部恢复为完整 DOM（用于分享导出等需要全量快照的场景）
+  // 分享导出前同步恢复虚拟骨架、恢复筛选装饰并临时开启全行可见以完成所有行的标签与图标适配，随后立即恢复页面状态
   function hydrate_virtual_matches(container, tab) {
     if (!container || !tab) return;
     const player_ref = tab.data?.player?.playerRef || "";
     const hydrated_lists = new Set();
-    const hydrated_entries = [];
     for (const entry of container.querySelectorAll(".match-list > .match-entry[data-virtual-match]")) {
       const match = (tab.data?.matches || []).find((m) => String(m.gameId) === entry.dataset.matchId);
       if (!match) continue;
@@ -932,24 +931,27 @@
       bindOverviewContent(entry, tab);
       applyRenderedMetricStyles(entry);
       prepareImages(entry);
-      hydrated_entries.push(entry);
       const parent_list = entry.closest(".match-list");
       if (parent_list) hydrated_lists.add(parent_list);
     }
-    // 分享导出还原虚拟行后，按 list 恢复高级筛选 .af-hit 与多杀标签，并同步适配新增标签
-    if (hydrated_lists.size) {
-      const filters = globalThis.deepLegendsHistoryFilters;
-      const filter_active = Boolean(filters?.active?.(tab));
-      const filter_ctx = filter_active ? advancedFilterContext(tab) : null;
-      for (const list of hydrated_lists) {
-        if (filter_active) filters.decorate(list, tab, filter_ctx);
-      }
-      for (const entry of hydrated_entries) {
-        for (const collection of entry.querySelectorAll(".match-tags-collection")) {
-          delete collection._tagFitWidth;
+    const target_lists = [...container.querySelectorAll(".match-list")].filter((list) => list.querySelector(".match-entry"));
+    if (!target_lists.length) return;
+    const filters = globalThis.deepLegendsHistoryFilters;
+    const filter_active = Boolean(hydrated_lists.size && filters?.active?.(tab));
+    const filter_ctx = filter_active ? advancedFilterContext(tab) : null;
+    try {
+      // 通过临时属性触发 CSS content-visibility:visible，避免依赖会被克隆清除的行内 style，也不因 checkVisibility 跳过屏外行
+      for (const list of target_lists) list.setAttribute("data-share-layout", "");
+      for (const list of target_lists) {
+        if (filter_active && hydrated_lists.has(list)) {
+          filters.decorate(list, tab, filter_ctx);
+          // decorate(list) 会重建该列表全部行的高级筛选标签，需清除全列表集合的宽度缓存以统一重测
+          for (const collection of list.querySelectorAll(".match-tags-collection")) delete collection._tagFitWidth;
         }
+        fitMatchTags(list, false);
       }
-      for (const list of hydrated_lists) fitMatchTags(list, false);
+    } finally {
+      for (const list of target_lists) list.removeAttribute("data-share-layout");
     }
   }
   function boundMatchDOM(list, tab) {
@@ -983,14 +985,12 @@
           entry.innerHTML='<div class="match-virtual-skeleton gameplay-skeleton" aria-label="正在显示对局"><span></span><span></span><span></span></div>';stats.collapsed++;
         }
       }
-      // 滚动还原虚拟行且高级筛选激活时，按 list 每批调用一次 decorate 恢复 .af-hit 与多杀标签并适配新增标签
+      // 滚动还原虚拟行且高级筛选激活时，按 list 每批调用一次 decorate 恢复 .af-hit 与多杀标签，并清除列表内受影响集合缓存以统一适配
       if(hydrated_entries.length){
         const filters=globalThis.deepLegendsHistoryFilters;
         if(filters?.active?.(tab)){
           filters.decorate(list,tab,advancedFilterContext(tab));
-          for(const entry of hydrated_entries){
-            for(const collection of entry.querySelectorAll('.match-tags-collection'))delete collection._tagFitWidth;
-          }
+          for(const collection of list.querySelectorAll('.match-tags-collection'))delete collection._tagFitWidth;
           fitMatchTags(list,false,{defer:true});
         }
       }
@@ -2585,12 +2585,22 @@
     clearTimeout(tab._batchTimer);tab._batchTimer=0;
     tab._batchKinds?.clear();
   }
+  // 同步新外框 DOM 属性到保留的原壳层元素，确保同页重绘不替换外框引用且不残留旧属性
+  function sync_shell_element_attributes(target, source) {
+    if (!target || !source || target === source) return;
+    for (const attr of [...target.attributes]) {
+      if (!source.hasAttribute(attr.name)) target.removeAttribute(attr.name);
+    }
+    for (const attr of source.attributes) {
+      if (target.getAttribute(attr.name) !== attr.value) target.setAttribute(attr.name, attr.value);
+    }
+  }
   function flushOverviewBatch(t, k, w) {
     if(!k.length||t.closed||state.destroyed||!t.data)return false;
     if(state.pageHidden){for(const x of k)(t._batchKinds||=new Set()).add(x);if(w)t._batchReason=w;return false;}
     const c=overviewContainer(t);
     if(!c||c._overviewViewTab!==t||t.overviewSubpage||!c.querySelector('.overview-layout')||!c.querySelector('.match-list')||c.querySelector('.match-pending')){rerenderTab(t,w);return true;}
-    if(k.includes("identity")){const s=renderSummonerStrip(t.data,t);if(c._stripHTML!==s){const el=document.createElement('template'),p=t.data.player||{};el.innerHTML=s;const f=el.content.firstElementChild;c.querySelector('.summoner-strip')?.replaceWith(f);c._stripHTML=s;c._backgroundArt=JSON.stringify([p.backgroundSource,p.backgroundPath,p.backgroundSkinId,p.backgroundPosterPath,p.backgroundVideoPath]);bindOverviewContent(f,t,c);prepareImages(f);if(typeof updateFriendPresenceChips==="function")updateFriendPresenceChips();}}
+    if(k.includes("identity")){const s=renderSummonerStrip(t.data,t);if(c._stripHTML!==s){const el=document.createElement('template'),p=t.data.player||{};el.innerHTML=s;const f=el.content.firstElementChild,existing=c.querySelector('.summoner-strip');if(existing && f){sync_shell_element_attributes(existing,f);existing.replaceChildren(...f.childNodes);}else existing?.replaceWith(f);const target=existing || f;c._stripHTML=s;c._backgroundArt=JSON.stringify([p.backgroundSource,p.backgroundPath,p.backgroundSkinId,p.backgroundPosterPath,p.backgroundVideoPath]);if(target){bindOverviewContent(target,t,c);prepareImages(target);}if(typeof updateFriendPresenceChips==="function")updateFriendPresenceChips();}}
     if(k.includes("career"))updateCareerCards(t,"overview_incremental");
     if(k.includes("matches"))renderFilteredMatchView(t);
     return true;
@@ -2611,7 +2621,7 @@
     if(tab.overviewSubpage || tab.advancedMenu?.open){tab.overviewProgressPending=true;tab.overviewRenderDeferred=true;return;}
     if(!container?.querySelector('.overview-layout')){rerenderTab(tab,'stream-first');return;}
     const template=document.createElement('template'),strip=renderSummonerStrip(tab.data,tab);
-    if(container._stripHTML!==strip){template.innerHTML=strip;const fresh=template.content.firstElementChild;container.querySelector('.summoner-strip')?.replaceWith(fresh);container._stripHTML=strip;bindOverviewContent(fresh,tab,container);prepareImages(fresh);}
+    if(container._stripHTML!==strip){template.innerHTML=strip;const fresh=template.content.firstElementChild,existing=container.querySelector('.summoner-strip');if(existing && fresh){sync_shell_element_attributes(existing,fresh);existing.replaceChildren(...fresh.childNodes);}else existing?.replaceWith(fresh);const target=existing || fresh;container._stripHTML=strip;if(target){bindOverviewContent(target,tab,container);prepareImages(target);}}
     updateCareerCards(tab,'stream');
     const list=container.querySelector('.match-list');reconcileFilteredMatchList(list,tab);
     syncMatchFilterPending(container.querySelector('.match-filterbar'),tab);
@@ -2699,6 +2709,11 @@
       }
       return `${typeof value}:${String(value)}`;
     }).join("|");
+    const same_tab_overview = Boolean(sameOverview && (!container._overviewViewTab || container._overviewViewTab === tab));
+    const existing_layout = same_tab_overview ? container.querySelector(".overview-layout") : null;
+    const existing_strip = same_tab_overview && existing_layout ? container.querySelector(".summoner-strip") : null;
+    const existing_career = same_tab_overview && existing_layout ? container.querySelector(".career-column") : null;
+    const active_af_open = Boolean(same_tab_overview && document.activeElement && container.querySelector("[data-af-open]") === document.activeElement);
     const careerSections = sameOverview && container._careerSignature === careerSignature && container.querySelector(".career-column") ? "" : renderCareerSections(data, tab);
     const stripHTML = renderSummonerStrip(data,tab);
     const retainedStrip = sameOverview && container._stripHTML === stripHTML ? container.querySelector(".summoner-strip") : null;
@@ -2727,6 +2742,31 @@
           <div class="match-pagination${tab.loadingMore ? " is-loading" : ""}" data-match-sentinel aria-live="polite"${sentinelHidden}>${paginationCopy}</div>
         </section>
       </div>`;
+    // 同 tab 同 matchTierScope 有效概览重绘：在绑定前将新属性与新子树移入原壳层容器，保留三处外框引用且不叠加旧绑定
+    if (existing_strip && !retainedStrip) {
+      const fresh_strip = container.querySelector(".summoner-strip");
+      if (fresh_strip && fresh_strip !== existing_strip) {
+        sync_shell_element_attributes(existing_strip, fresh_strip);
+        existing_strip.replaceChildren(...fresh_strip.childNodes);
+        fresh_strip.replaceWith(existing_strip);
+      }
+    }
+    if (existing_layout) {
+      const fresh_layout = container.querySelector(".overview-layout");
+      if (fresh_layout && fresh_layout !== existing_layout) {
+        sync_shell_element_attributes(existing_layout, fresh_layout);
+        existing_layout.replaceChildren(...fresh_layout.childNodes);
+        fresh_layout.replaceWith(existing_layout);
+      }
+    }
+    if (existing_career && !retainedCareer) {
+      const fresh_career = container.querySelector(".career-column");
+      if (fresh_career && fresh_career !== existing_career) {
+        sync_shell_element_attributes(existing_career, fresh_career);
+        existing_career.replaceChildren(...fresh_career.childNodes);
+        fresh_career.replaceWith(existing_career);
+      }
+    }
     const newCareerChildren = [...(container.querySelector(".career-column")?.children || [])];
     const careerChildHTML = newCareerChildren.map(child => child.outerHTML);
     if (tab.loading && rawMatches.length && !matchesPending(tab)) {
@@ -2734,6 +2774,10 @@
     }
     if (retainedFilterbar) {syncMatchFilterPending(retainedFilterbar,tab);container.querySelector(".match-filterbar")?.replaceWith(retainedFilterbar);}
     bindOverviewContent(container, tab);
+    if (active_af_open) {
+      const af_open = container.querySelector("[data-af-open]");
+      if (af_open && document.activeElement !== af_open) af_open.focus?.({ preventScroll: true });
+    }
     applyRenderedMetricStyles(container);
     if (preserveMatchList) {
       container.querySelector(".match-list")?.replaceWith(retainedMatchList);
@@ -4171,8 +4215,8 @@
   }
   // 支持 defer 选项：列表批量插入或变更时复用共享 rAF 队列一次批量读写，默认保持同步兼容直接调用
   function fitMatchTags(container, onlyNew = false, options = {}) {
-    // 仅跳过惰性模板文档，保证 Document 本身及无 ownerDocument 的轻量容器正常处理
-    if (!container || (container.ownerDocument && !container.ownerDocument.defaultView && !container.ownerDocument.body)) return;
+    // 仅跳过惰性模板文档（nodeType===9 且无 defaultView 与 body），放行 Document 本身及普通轻量对象
+    if (!container || (container.ownerDocument?.nodeType === 9 && !container.ownerDocument.defaultView && !container.ownerDocument.body)) return;
     const fits=[];
     const batch=jobs=>{
       const measured=[];
