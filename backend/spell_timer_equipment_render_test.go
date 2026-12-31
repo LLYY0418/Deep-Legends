@@ -94,8 +94,9 @@ func TestSpellTimerEquipmentRenderFormatGold(t *testing.T) {
 
 // TestSpellTimerEquipmentRenderInBoardScreenshotCoords 按 2000×1250 实图坐标验证四块独立内嵌帧：
 //   - 左右七格装备栏 x=716..991 / 1341..1616，首行图标 y=390..427，行距 +87.5；
-//   - 个人胶囊居中在 -169u / +551u（非镜像）、y=line+(26.4+100.8*row)*s，不盖装备和分隔线；
-//   - 顶部合计居中在 ±678u、y=line-41.6u，宽 ≤ 140u，避开 x=490 / 1500 资源区，含金色钱币与队色数字。
+//   - 个人胶囊外端对齐：左胶囊左边界 cx-327u（≈716）、右胶囊右边界 cx+710u（≈1616），允许取整 1px；
+//   - 队色细条镜像分布（左列靠左、右列靠右），金额暖金、同行差值正绿/负红/零中性，y=line+(26.4+100.8*row)*s 不盖装备和分隔线；
+//   - 顶部合计居中在 ±678u、y=line-41.6u，宽 ≤ 140u，避开 x=490 / 1500 资源区，含金色钱币与队色数字且不加差值。
 func TestSpellTimerEquipmentRenderInBoardScreenshotCoords(t *testing.T) {
 	const w, h = 2000, 1250
 	s := float64(h) / spellTimerRefH
@@ -104,6 +105,12 @@ func TestSpellTimerEquipmentRenderInBoardScreenshotCoords(t *testing.T) {
 
 	isGoldText := func(r, g, b, a uint8) bool {
 		return a == 255 && r == spellTimerColorMaybe.R && g == spellTimerColorMaybe.G && b == spellTimerColorMaybe.B
+	}
+	isDiffGreen := func(r, g, b, a uint8) bool {
+		return a == 255 && r == spellTimerEquipColorDiffPos.R && g == spellTimerEquipColorDiffPos.G && b == spellTimerEquipColorDiffPos.B
+	}
+	isDiffRed := func(r, g, b, a uint8) bool {
+		return a == 255 && r == spellTimerEquipColorDiffNeg.R && g == spellTimerEquipColorDiffNeg.G && b == spellTimerEquipColorDiffNeg.B
 	}
 	isCoinGold := func(r, g, b, a uint8) bool {
 		return a > 200 && int(r) >= 200 && int(g) >= 145 && int(b) <= 210 && int(r) > int(b)+50
@@ -152,22 +159,19 @@ func TestSpellTimerEquipmentRenderInBoardScreenshotCoords(t *testing.T) {
 			}
 		}
 
-		// 1. 核对左右个人列水平坐标：左在七格装备栏 716..991 内（中心约 853），右在 1341..1616 内（中心约 1478），绝非镜像。
-		leftCX := float64(got.Left.Frame.Rect.Min.X+got.Left.Frame.Rect.Max.X) / 2.0
-		rightCX := float64(got.Right.Frame.Rect.Min.X+got.Right.Frame.Rect.Max.X) / 2.0
-		if math.Abs(leftCX-853.3) > 1.5 {
-			t.Fatalf("swapped=%v: left personal centerX=%.1f, want ~853.3", swapped, leftCX)
+		// 1. 核对左右个人列外端坐标：左胶囊左边界 cx-327u（≈716），右胶囊右边界 cx+710u（≈1616），允许取整 1px，且均在七格装备栏内。
+		wantLeftMinX := int(math.Round(panel.cx - 327.0*s))
+		wantRightMaxX := int(math.Round(panel.cx + 710.0*s))
+		if math.Abs(float64(got.Left.Frame.Rect.Min.X-wantLeftMinX)) > 1.0 {
+			t.Fatalf("swapped=%v: left personal Min.X=%d, want %d (±1px)", swapped, got.Left.Frame.Rect.Min.X, wantLeftMinX)
 		}
-		if math.Abs(rightCX-1478.3) > 1.5 {
-			t.Fatalf("swapped=%v: right personal centerX=%.1f, want ~1478.3", swapped, rightCX)
+		if math.Abs(float64(got.Right.Frame.Rect.Max.X-wantRightMaxX)) > 1.0 {
+			t.Fatalf("swapped=%v: right personal Max.X=%d, want %d (±1px)", swapped, got.Right.Frame.Rect.Max.X, wantRightMaxX)
 		}
-		if math.Abs((panel.cx-leftCX)-(rightCX-panel.cx)) < 300 {
-			t.Fatalf("swapped=%v: personal columns must not be mirrored around cx: leftCX=%.1f rightCX=%.1f", swapped, leftCX, rightCX)
-		}
-		if got.Left.Frame.Rect.Min.X < 716 || got.Left.Frame.Rect.Max.X > 991 {
+		if got.Left.Frame.Rect.Min.X < 715 || got.Left.Frame.Rect.Max.X > 991 {
 			t.Fatalf("swapped=%v: left personal rect %v escapes 7-slot item bar [716,991]", swapped, got.Left.Frame.Rect)
 		}
-		if got.Right.Frame.Rect.Min.X < 1341 || got.Right.Frame.Rect.Max.X > 1616 {
+		if got.Right.Frame.Rect.Min.X < 1341 || got.Right.Frame.Rect.Max.X > 1617 {
 			t.Fatalf("swapped=%v: right personal rect %v escapes 7-slot item bar [1341,1616]", swapped, got.Right.Frame.Rect)
 		}
 
@@ -177,6 +181,9 @@ func TestSpellTimerEquipmentRenderInBoardScreenshotCoords(t *testing.T) {
 			rc := got.Right.Frame.Cards[row]
 			if lc.Row != row || rc.Row != row {
 				t.Fatalf("swapped=%v: row %d card mismatch: left=%d right=%d", swapped, row, lc.Row, rc.Row)
+			}
+			if lc.Rect.Min.X != got.Left.Frame.Rect.Min.X || rc.Rect.Max.X != got.Right.Frame.Rect.Max.X {
+				t.Fatalf("swapped=%v: row %d outer edge not aligned: left=%v right=%v", swapped, row, lc.Rect, rc.Rect)
 			}
 			if lc.Rect.Min.Y != rc.Rect.Min.Y || lc.Rect.Max.Y != rc.Rect.Max.Y {
 				t.Fatalf("swapped=%v: row %d Y mismatch: left=%v right=%v", swapped, row, lc.Rect, rc.Rect)
@@ -230,22 +237,42 @@ func TestSpellTimerEquipmentRenderInBoardScreenshotCoords(t *testing.T) {
 			t.Fatalf("swapped=%v: totals must stay above gold line %.1f: left=%v right=%v", swapped, panel.line, ltRect, rtRect)
 		}
 
-		// 4. 视觉配色断言：个人为暖金数字 + 队色细条，顶部合计为小金色钱币 + 队色数字（蓝红随实际队伍）。
-		if countMatchingPixels(got.Left.Frame, got.Left.Frame.Cards[0].Rect, isGoldText) == 0 {
+		// 4. 视觉配色与镜像队色断言：个人为暖金数字 + 正绿/负红差值 + 外端镜像队色细条；顶部合计为小金色钱币 + 队色数字且无差值绿色。
+		lRow0 := got.Left.Frame.Cards[0].Rect
+		rRow0 := got.Right.Frame.Cards[0].Rect
+		if countMatchingPixels(got.Left.Frame, lRow0, isGoldText) == 0 {
 			t.Fatalf("swapped=%v: missing warm-gold digits on left personal row 0", swapped)
 		}
-		if countMatchingPixels(got.Right.Frame, got.Right.Frame.Cards[0].Rect, isGoldText) == 0 {
+		if countMatchingPixels(got.Right.Frame, rRow0, isGoldText) == 0 {
 			t.Fatalf("swapped=%v: missing warm-gold digits on right personal row 0", swapped)
 		}
+		// 样例数据中左列每行均大于右列，因此左列应呈正绿差值、右列呈负红差值。
+		if countMatchingPixels(got.Left.Frame, lRow0, isDiffGreen) == 0 {
+			t.Fatalf("swapped=%v: missing positive green diff on left personal row 0", swapped)
+		}
+		if countMatchingPixels(got.Right.Frame, rRow0, isDiffRed) == 0 {
+			t.Fatalf("swapped=%v: missing negative red diff on right personal row 0", swapped)
+		}
+		// 镜像队色细条：左列只在左外端 10px 内出现队色条，右列只在右外端 10px 内出现队色条。
 		leftTeamMatch, rightTeamMatch := isBlue, isRed
 		if swapped {
 			leftTeamMatch, rightTeamMatch = isRed, isBlue
 		}
-		if countMatchingPixels(got.Left.Frame, got.Left.Frame.Cards[0].Rect, leftTeamMatch) == 0 {
-			t.Fatalf("swapped=%v: missing team accent on left personal pill", swapped)
+		leftOuterStrip := image.Rect(lRow0.Min.X, lRow0.Min.Y, lRow0.Min.X+10, lRow0.Max.Y)
+		leftInnerStrip := image.Rect(lRow0.Max.X-10, lRow0.Min.Y, lRow0.Max.X, lRow0.Max.Y)
+		rightOuterStrip := image.Rect(rRow0.Max.X-10, rRow0.Min.Y, rRow0.Max.X, rRow0.Max.Y)
+		rightInnerStrip := image.Rect(rRow0.Min.X, rRow0.Min.Y, rRow0.Min.X+10, rRow0.Max.Y)
+		if countMatchingPixels(got.Left.Frame, leftOuterStrip, leftTeamMatch) == 0 {
+			t.Fatalf("swapped=%v: missing outer-left team accent on left personal pill", swapped)
 		}
-		if countMatchingPixels(got.Right.Frame, got.Right.Frame.Cards[0].Rect, rightTeamMatch) == 0 {
-			t.Fatalf("swapped=%v: missing team accent on right personal pill", swapped)
+		if countMatchingPixels(got.Left.Frame, leftInnerStrip, leftTeamMatch) != 0 {
+			t.Fatalf("swapped=%v: unexpected inner-right team accent on left personal pill", swapped)
+		}
+		if countMatchingPixels(got.Right.Frame, rightOuterStrip, rightTeamMatch) == 0 {
+			t.Fatalf("swapped=%v: missing outer-right team accent on right personal pill", swapped)
+		}
+		if countMatchingPixels(got.Right.Frame, rightInnerStrip, rightTeamMatch) != 0 {
+			t.Fatalf("swapped=%v: unexpected inner-left team accent on right personal pill", swapped)
 		}
 		if countMatchingPixels(got.LeftTotal.Frame, ltRect, isCoinGold) == 0 {
 			t.Fatalf("swapped=%v: missing gold coin pixels on leftTotal", swapped)
@@ -258,6 +285,10 @@ func TestSpellTimerEquipmentRenderInBoardScreenshotCoords(t *testing.T) {
 		}
 		if countMatchingPixels(got.RightTotal.Frame, rtRect, rightTeamMatch) == 0 {
 			t.Fatalf("swapped=%v: missing team-colored digits on rightTotal", swapped)
+		}
+		// 总额不加差值：不应出现正绿差值像素。
+		if countMatchingPixels(got.LeftTotal.Frame, ltRect, isDiffGreen) != 0 || countMatchingPixels(got.RightTotal.Frame, rtRect, isDiffGreen) != 0 {
+			t.Fatalf("swapped=%v: totals must not render diff text", swapped)
 		}
 	}
 }
@@ -568,7 +599,8 @@ func TestSpellTimerEquipmentRenderBoldMock720pAnd1250p(t *testing.T) {
 				t.Fatalf("%s bold mock: left total truncated or invalid: valid=%v textW=%d avail=%d",
 					tc.name, ltLayout.valid, ltLayout.textW, ltLayout.textRect.Dx())
 			}
-			lpLayout := computeSpellTimerEquipmentPersonalLayout(panel, true, tc.w, tc.h, normalInput.Left.Rows, rast)
+			lpDiffs := computeSpellTimerEquipRowDiffs(normalInput.Left.Rows, normalInput.Right.Rows)
+			lpLayout := computeSpellTimerEquipmentPersonalLayout(panel, true, tc.w, tc.h, normalInput.Left.Rows, lpDiffs, rast)
 			if lpLayout.count != 5 {
 				t.Fatalf("%s bold mock: left personal count=%d want 5", tc.name, lpLayout.count)
 			}
@@ -602,7 +634,8 @@ func TestSpellTimerEquipmentRenderBoldMock720pAnd1250p(t *testing.T) {
 			if longRes.Left.Frame == nil || len(longRes.Left.Frame.Cards) != 2 {
 				t.Fatalf("%s bold mock: 6-digit personal gold must stay visible without truncation", tc.name)
 			}
-			longPersonalLayout := computeSpellTimerEquipmentPersonalLayout(panel, true, tc.w, tc.h, longInput.Left.Rows, rast)
+			longLeftDiffs := computeSpellTimerEquipRowDiffs(longInput.Left.Rows, longInput.Right.Rows)
+			longPersonalLayout := computeSpellTimerEquipmentPersonalLayout(panel, true, tc.w, tc.h, longInput.Left.Rows, longLeftDiffs, rast)
 			for i := 0; i < longPersonalLayout.count; i++ {
 				if longPersonalLayout.items[i].textW > longPersonalLayout.items[i].textRect.Dx() {
 					t.Fatalf("%s bold mock: long personal row %d truncated: textW=%d avail=%d",
@@ -624,7 +657,8 @@ func TestSpellTimerEquipmentRenderBoldMock720pAnd1250p(t *testing.T) {
 			}
 			// 极端超长个人金额：若超出 240u 上限则隐藏（如 720p），若能完整容纳则不得截断（如 1250p）。
 			if longRes.Right.Frame != nil {
-				rightPersonalLayout := computeSpellTimerEquipmentPersonalLayout(panel, false, tc.w, tc.h, longInput.Right.Rows, rast)
+				longRightDiffs := computeSpellTimerEquipRowDiffs(longInput.Right.Rows, longInput.Left.Rows)
+				rightPersonalLayout := computeSpellTimerEquipmentPersonalLayout(panel, false, tc.w, tc.h, longInput.Right.Rows, longRightDiffs, rast)
 				maxRowPx := int(math.Floor(spellTimerEquipRowMaxWidthU * s))
 				for i := 0; i < rightPersonalLayout.count; i++ {
 					if rightPersonalLayout.items[i].textW > rightPersonalLayout.items[i].textRect.Dx() || rightPersonalLayout.colW > maxRowPx {
@@ -649,9 +683,17 @@ func TestSpellTimerEquipmentRenderCompactBoundsNotFullScreen(t *testing.T) {
 		res.Right.Frame.Width*res.Right.Frame.Height +
 		res.LeftTotal.Frame.Width*res.LeftTotal.Frame.Height +
 		res.RightTotal.Frame.Width*res.RightTotal.Frame.Height
-	// 四块合计面积应远小于全屏（< 3%）。
-	if totalArea*33 >= fullArea {
+	// 个人行含金额+差值后，四块合计面积仍应远小于全屏（< 5%），且各自严格不超单列宽度上限。
+	if totalArea*20 >= fullArea {
 		t.Fatalf("combined 4 overlay frames too large: %d px vs full %d px", totalArea, fullArea)
+	}
+	if res.Left.Frame.Width > int(spellTimerEquipRowMaxWidthU) || res.Right.Frame.Width > int(spellTimerEquipRowMaxWidthU) {
+		t.Fatalf("personal frames exceed max width %d: left=%d right=%d",
+			int(spellTimerEquipRowMaxWidthU), res.Left.Frame.Width, res.Right.Frame.Width)
+	}
+	if res.LeftTotal.Frame.Width > int(spellTimerEquipTotalMaxWidthU) || res.RightTotal.Frame.Width > int(spellTimerEquipTotalMaxWidthU) {
+		t.Fatalf("total frames exceed max width %d: left=%d right=%d",
+			int(spellTimerEquipTotalMaxWidthU), res.LeftTotal.Frame.Width, res.RightTotal.Frame.Width)
 	}
 	// 顶部合计高度必须紧凑，不包含到第 0 行之间的空白。
 	if res.LeftTotal.Frame.Height > 40 || res.RightTotal.Frame.Height > 40 {
@@ -719,14 +761,14 @@ func TestSpellTimerEquipmentRenderFourBlockCacheReuseMoveAndConcurrency(t *testi
 	rast := &countingSpellTimerRasterizer{}
 	renderer := newSpellTimerEquipmentRenderer()
 
-	// 1. 首次渲染：双侧 10 人 + 2 总额 = 12 次光栅化。
+	// 1. 首次渲染：双侧 10 人（每人金额 + 差值共 2 次）+ 2 总额 = 22 次光栅化。
 	r1 := renderer.Render(panel, 2560, 1440, input, rast)
 	if r1.Left.Frame == nil || r1.Right.Frame == nil || r1.LeftTotal.Frame == nil || r1.RightTotal.Frame == nil {
 		t.Fatalf("first render missing frame")
 	}
 	opsAfterFirst := rast.rasterOps.Load()
-	if opsAfterFirst != 12 {
-		t.Fatalf("expected 12 raster ops on first render, got %d", opsAfterFirst)
+	if opsAfterFirst != 22 {
+		t.Fatalf("expected 22 raster ops on first render, got %d", opsAfterFirst)
 	}
 
 	// 2. 静态命中：四块全部 Reused=true, Moved=false，指针一致，零额外光栅化。
@@ -773,15 +815,15 @@ func TestSpellTimerEquipmentRenderFourBlockCacheReuseMoveAndConcurrency(t *testi
 		t.Fatalf("unchanged 3 blocks must stay reused when only leftTotal changes: %+v", r4)
 	}
 
-	// 5. 仅右侧个人某行变更：只重画 Right，其余三块（Left / LeftTotal / RightTotal）继续静态复用！
+	// 5. 仅右侧个人某行变更（且左侧同行有效）：左右两侧个人块均因差值变化而重画，两侧总额继续静态复用！
 	onlyRightRow := onlyLeftTotal
 	onlyRightRow.Right.Rows[2].Gold += 500
 	r5 := renderer.Render(movedPanel, 2560, 1440, onlyRightRow, rast)
-	if r5.Right.Reused || r5.Right.Moved {
-		t.Fatalf("changed right personal column should redraw")
+	if r5.Right.Reused || r5.Right.Moved || r5.Left.Reused || r5.Left.Moved {
+		t.Fatalf("changed right row with valid left peer must redraw both personal columns: left=%+v right=%+v", r5.Left, r5.Right)
 	}
-	if !r5.Left.Reused || r5.Left.Moved || !r5.LeftTotal.Reused || r5.LeftTotal.Moved || !r5.RightTotal.Reused || r5.RightTotal.Moved {
-		t.Fatalf("unchanged 3 blocks must stay reused when only right personal row changes: %+v", r5)
+	if !r5.LeftTotal.Reused || r5.LeftTotal.Moved || !r5.RightTotal.Reused || r5.RightTotal.Moved {
+		t.Fatalf("totals must stay reused when only personal row changes: lt=%+v rt=%+v", r5.LeftTotal, r5.RightTotal)
 	}
 
 	// 6. Reset 清空全部缓存。
@@ -1029,7 +1071,7 @@ func BenchmarkEquipmentRenderWarmMove(b *testing.B) {
 	}
 }
 
-// BenchmarkEquipmentRenderWarmValueChange 基准：热态仅右侧个人金额变化（命中底板缓存，其余三块保持静态复用）。
+// BenchmarkEquipmentRenderWarmValueChange 基准：热态仅右侧个人金额变化（命中底板缓存，左右个人块因差值联动更新，两侧总额保持静态复用）。
 func BenchmarkEquipmentRenderWarmValueChange(b *testing.B) {
 	panel := spellTimerPanel{cx: 1280, line: 406.4, s: 1.0}
 	input := makeR352SampleEquipmentInput(false)
@@ -1043,8 +1085,8 @@ func BenchmarkEquipmentRenderWarmValueChange(b *testing.B) {
 		delta := ((i % 50) + 1) * 50
 		in.Right.Rows[0].Gold = 13100 + delta
 		res := renderer.Render(panel, 2560, 1440, in, rast)
-		if !res.Left.Reused || !res.LeftTotal.Reused || !res.RightTotal.Reused || res.Right.Reused {
-			b.Fatalf("expected only right personal redrawn at i=%d: left=%v right=%v lt=%v rt=%v",
+		if res.Left.Reused || res.Right.Reused || !res.LeftTotal.Reused || !res.RightTotal.Reused {
+			b.Fatalf("expected both personal columns redrawn and totals reused at i=%d: left=%v right=%v lt=%v rt=%v",
 				i, res.Left.Reused, res.Right.Reused, res.LeftTotal.Reused, res.RightTotal.Reused)
 		}
 	}

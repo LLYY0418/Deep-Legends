@@ -7,26 +7,28 @@ import (
 	"sync"
 )
 
-// R352 P4.2 记分板内嵌装备价值几何与配色常量（沿用 spell_timer_locate.go 的 u 坐标系：1440p 下 1u = 1px）。
+// R352 P4.2 / R353 P2 记分板内嵌装备价值几何与配色常量（沿用 spell_timer_locate.go 的 u 坐标系：1440p 下 1u = 1px）。
 // 以 2000×1250 实图（panel = cx:1000, line:352.8, s:1250/1440）校准：
-//   - 左右七格装备栏 x ≈ 716..991（中心 -169u）/ 1341..1616（中心 +551u），非镜像对称；
+//   - 左右七格装备栏 x ≈ 716..991 / 1341..1616，非镜像对称；
+//   - 个人胶囊靠七格装备栏外端对齐：左胶囊左边界 cx-327u（≈716）、右胶囊右边界 cx+710u（≈1616），行内文字相应靠外且差值跟在金额后；
 //   - 首行装备图标 y ≈ 390..427，行距 87.5px（100.8u），个人胶囊位于每行装备栏正上方空隙（center = line + (26.4 + 100.8*row)*s）；
-//   - 顶部双方总额位于统计行两端空位（centerX = cx ± 678u, centerY = line - 41.6u），宽 ≤ 140u，避开 x=490 / 1500 的资源图标与数字。
+//   - 顶部双方总额位于统计行两端空位（centerX = cx ± 678u, centerY = line - 41.6u），宽 ≤ 140u，避开 x=490 / 1500 的资源图标与数字，不加差值。
 const (
-	spellTimerEquipPersonalLeftCenterXU  = -169.0
-	spellTimerEquipPersonalRightCenterXU = 551.0
-	spellTimerEquipPersonalBaseYU        = 26.4
-	spellTimerEquipRowHeightU            = 22.0
-	spellTimerEquipRowFontU              = 14.0
-	spellTimerEquipRowMinFontPx          = 9
-	spellTimerEquipRowMinWidthU          = 68.0
-	spellTimerEquipRowMaxWidthU          = 240.0 // 严格小于七格装备栏宽（~317u），绝不外溢到 KDA 或中缝
-	spellTimerEquipRowPadLeftU           = 11.0  // 左侧含细队色条留白
-	spellTimerEquipRowPadRightU          = 8.0
-	spellTimerEquipRowRadiusU            = 5.5
-	spellTimerEquipAccentWidthU          = 2.5
-	spellTimerEquipAccentInsetXU         = 4.0
-	spellTimerEquipAccentInsetYU         = 4.0
+	spellTimerEquipPersonalLeftEdgeXU  = -327.0
+	spellTimerEquipPersonalRightEdgeXU = 710.0
+	spellTimerEquipPersonalBaseYU      = 26.4
+	spellTimerEquipRowHeightU          = 22.0
+	spellTimerEquipRowFontU            = 14.0
+	spellTimerEquipRowMinFontPx        = 9
+	spellTimerEquipRowMinWidthU        = 68.0
+	spellTimerEquipRowMaxWidthU        = 240.0 // 严格小于七格装备栏宽（~317u），绝不外溢到 KDA 或中缝
+	spellTimerEquipRowPadOuterU        = 11.0  // 外侧含细队色条留白
+	spellTimerEquipRowPadInnerU        = 8.0   // 内侧留白
+	spellTimerEquipDiffGapU            = 3.0   // 金额与差值间距
+	spellTimerEquipRowRadiusU          = 5.5
+	spellTimerEquipAccentWidthU        = 2.5
+	spellTimerEquipAccentInsetXU       = 4.0
+	spellTimerEquipAccentInsetYU       = 4.0
 
 	spellTimerEquipTotalCenterOffsetXU = 678.0
 	spellTimerEquipTotalCenterOffsetYU = -41.6
@@ -45,7 +47,9 @@ const (
 	// spellTimerEquipmentTotalRow 标识顶部队伍总额独立帧 Cards 中使用的虚拟行号。
 	spellTimerEquipmentTotalRow = -1
 
-	spellTimerEquipMaxPillCache = 32
+	// 胶囊底板模板缓存上限：同时受条目数与总字节数双重约束，Reset 立即释放。
+	spellTimerEquipMaxPillCache      = 32
+	spellTimerEquipMaxPillCacheBytes = 512 * 1024
 )
 
 var (
@@ -62,6 +66,11 @@ var (
 	spellTimerEquipColorRed      = color.RGBA{R: 0xe8, G: 0x54, B: 0x5e, A: 245}
 	spellTimerEquipColorBlueText = color.RGBA{R: 0x5c, G: 0xb8, B: 0xff, A: 255}
 	spellTimerEquipColorRedText  = color.RGBA{R: 0xff, G: 0x6b, B: 0x74, A: 255}
+
+	// 同行装备经济差配色：括号与差值统一正绿、负红、零中性。
+	spellTimerEquipColorDiffPos  = color.RGBA{R: 0x4a, G: 0xde, B: 0x80, A: 255}
+	spellTimerEquipColorDiffNeg  = color.RGBA{R: 0xff, G: 0x64, B: 0x6c, A: 255}
+	spellTimerEquipColorDiffZero = spellTimerColorSecondary
 
 	// 顶部小金色钱币配色。
 	spellTimerEquipCoinRim       = color.RGBA{R: 0xd4, G: 0x9a, B: 0x2a, A: 255}
@@ -116,24 +125,40 @@ type spellTimerEquipmentRenderResult struct {
 	RightTotal spellTimerEquipmentSideRender
 }
 
+// spellTimerEquipRowDiff 表示单行同位对比差值（本侧减对侧）。
+// valid=false 表示本侧或对侧任一未知（不显示差值）；valid=true 时 diff 可为正、负或 0。
+type spellTimerEquipRowDiff struct {
+	diff  int
+	valid bool
+}
+
 type spellTimerEquipPillCacheKey struct {
-	w          int
-	h          int
-	radiusBits uint64
-	team       spellTimerEquipmentTeam
-	isTotal    bool
-	accentW    int
-	insetX     int
-	insetY     int
+	w           int
+	h           int
+	radiusBits  uint64
+	team        spellTimerEquipmentTeam
+	isTotal     bool
+	accentRight bool
+	accentW     int
+	insetX      int
+	insetY      int
 }
 
 type spellTimerEquipPersonalItem struct {
 	row      int
 	gold     int
-	text     string
+	hasDiff  bool
+	diff     int
+	goldText string
+	diffText string
 	rect     image.Rectangle // 客户区坐标
 	textRect image.Rectangle // 客户区坐标中的可用文字区
 	fontPx   int
+	goldW    int
+	goldH    int
+	diffW    int
+	diffH    int
+	diffGap  int
 	textW    int
 	textH    int
 }
@@ -149,6 +174,9 @@ type spellTimerEquipPersonalLayout struct {
 type spellTimerEquipPersonalItemSig struct {
 	row       int
 	gold      int
+	hasDiff   bool
+	diff      int
+	diffGap   int
 	localRect image.Rectangle
 	fontPx    int
 }
@@ -168,6 +196,7 @@ type spellTimerEquipPersonalCache struct {
 	valid          bool
 	team           spellTimerEquipmentTeam
 	rows           [5]spellTimerEquipmentValue
+	diffs          [5]spellTimerEquipRowDiff
 	panel          spellTimerPanel
 	clientW        int
 	clientH        int
@@ -221,15 +250,16 @@ type spellTimerEquipTotalCache struct {
 }
 
 // spellTimerEquipmentRenderer 独立缓存四块内嵌浮层（左右个人窄列 + 左右顶部总额）及底板模板，
-// 支持静态零分配复用与仅平移不重画，并发安全。
+// 支持静态零分配复用与仅平移不重画，底板模板受条目数与总字节数双重上限约束，并发安全。
 type spellTimerEquipmentRenderer struct {
-	mu         sync.Mutex
-	pillCache  map[spellTimerEquipPillCacheKey][]byte
-	pillOrder  []spellTimerEquipPillCacheKey
-	left       spellTimerEquipPersonalCache
-	right      spellTimerEquipPersonalCache
-	leftTotal  spellTimerEquipTotalCache
-	rightTotal spellTimerEquipTotalCache
+	mu             sync.Mutex
+	pillCache      map[spellTimerEquipPillCacheKey][]byte
+	pillOrder      []spellTimerEquipPillCacheKey
+	pillCacheBytes int
+	left           spellTimerEquipPersonalCache
+	right          spellTimerEquipPersonalCache
+	leftTotal      spellTimerEquipTotalCache
+	rightTotal     spellTimerEquipTotalCache
 }
 
 // newSpellTimerEquipmentRenderer 创建四块内嵌装备价值浮层渲染器。
@@ -246,6 +276,7 @@ func (r *spellTimerEquipmentRenderer) Reset() {
 	defer r.mu.Unlock()
 	r.pillCache = nil
 	r.pillOrder = nil
+	r.pillCacheBytes = 0
 	r.left = spellTimerEquipPersonalCache{}
 	r.right = spellTimerEquipPersonalCache{}
 	r.leftTotal = spellTimerEquipTotalCache{}
@@ -266,8 +297,8 @@ func (r *spellTimerEquipmentRenderer) Render(
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return spellTimerEquipmentRenderResult{
-		Left:       r.renderPersonalLocked(&r.left, true, panel, clientW, clientH, input.Left.Team, input.Left.Rows, rasterizer),
-		Right:      r.renderPersonalLocked(&r.right, false, panel, clientW, clientH, input.Right.Team, input.Right.Rows, rasterizer),
+		Left:       r.renderPersonalLocked(&r.left, true, panel, clientW, clientH, input.Left.Team, input.Left.Rows, input.Right.Rows, rasterizer),
+		Right:      r.renderPersonalLocked(&r.right, false, panel, clientW, clientH, input.Right.Team, input.Right.Rows, input.Left.Rows, rasterizer),
 		LeftTotal:  r.renderTotalLocked(&r.leftTotal, true, panel, clientW, clientH, input.Left.Team, input.Left.Total, rasterizer),
 		RightTotal: r.renderTotalLocked(&r.rightTotal, false, panel, clientW, clientH, input.Right.Team, input.Right.Total, rasterizer),
 	}
@@ -281,11 +312,26 @@ func renderSpellTimerEquipmentOverlay(
 	rasterizer spellTimerTextRasterizer,
 ) spellTimerEquipmentRenderResult {
 	return spellTimerEquipmentRenderResult{
-		Left:       spellTimerEquipmentSideRender{Frame: renderSpellTimerEquipmentPersonalStateless(true, panel, clientW, clientH, input.Left.Team, input.Left.Rows, rasterizer)},
-		Right:      spellTimerEquipmentSideRender{Frame: renderSpellTimerEquipmentPersonalStateless(false, panel, clientW, clientH, input.Right.Team, input.Right.Rows, rasterizer)},
+		Left:       spellTimerEquipmentSideRender{Frame: renderSpellTimerEquipmentPersonalStateless(true, panel, clientW, clientH, input.Left.Team, input.Left.Rows, input.Right.Rows, rasterizer)},
+		Right:      spellTimerEquipmentSideRender{Frame: renderSpellTimerEquipmentPersonalStateless(false, panel, clientW, clientH, input.Right.Team, input.Right.Rows, input.Left.Rows, rasterizer)},
 		LeftTotal:  spellTimerEquipmentSideRender{Frame: renderSpellTimerEquipmentTotalStateless(true, panel, clientW, clientH, input.Left.Team, input.Left.Total, rasterizer)},
 		RightTotal: spellTimerEquipmentSideRender{Frame: renderSpellTimerEquipmentTotalStateless(false, panel, clientW, clientH, input.Right.Team, input.Right.Total, rasterizer)},
 	}
+}
+
+// computeSpellTimerEquipRowDiffs 按已排好的屏幕同行位置计算本侧减对侧差值（值类型栈上计算，零分配）。
+// 任一侧未知（Valid=false 或 Gold<0）时标记 valid=false，不显示差值；0 金币视为有效值。
+func computeSpellTimerEquipRowDiffs(rows, oppRows [5]spellTimerEquipmentValue) [5]spellTimerEquipRowDiff {
+	var diffs [5]spellTimerEquipRowDiff
+	for row := 0; row < 5; row++ {
+		if rows[row].Valid && rows[row].Gold >= 0 && oppRows[row].Valid && oppRows[row].Gold >= 0 {
+			diffs[row] = spellTimerEquipRowDiff{
+				diff:  rows[row].Gold - oppRows[row].Gold,
+				valid: true,
+			}
+		}
+	}
+	return diffs
 }
 
 func (r *spellTimerEquipmentRenderer) renderPersonalLocked(
@@ -295,13 +341,16 @@ func (r *spellTimerEquipmentRenderer) renderPersonalLocked(
 	clientW, clientH int,
 	team spellTimerEquipmentTeam,
 	rows [5]spellTimerEquipmentValue,
+	oppRows [5]spellTimerEquipmentValue,
 	rasterizer spellTimerTextRasterizer,
 ) spellTimerEquipmentSideRender {
 	scaleBits := math.Float64bits(panel.s)
-	// 快速路径 1：同输入、同面板、同窗口、同光栅器 -> 零分配直接复用上一帧指针。
+	diffs := computeSpellTimerEquipRowDiffs(rows, oppRows)
+	// 快速路径 1：同输入（含对侧造成的差值）、同面板、同窗口、同光栅器 -> 零分配直接复用上一帧指针。
 	if cache.valid &&
 		cache.team == team &&
 		cache.rows == rows &&
+		cache.diffs == diffs &&
 		cache.panel == panel &&
 		cache.clientW == clientW &&
 		cache.clientH == clientH &&
@@ -316,13 +365,14 @@ func (r *spellTimerEquipmentRenderer) renderPersonalLocked(
 		}
 	}
 
-	// 快速路径 2：同输入同缩放同窗口且上一帧无局部裁剪，仅面板平移 -> 零格式化、零光栅化、复用 BGRA。
-	// 若 cache.hasHidden 为 true（此前有行因边缘裁剪隐藏），平移后可能恢复隐藏行，必须落回完整布局重算。
+	// 快速路径 2：同输入同差值同缩放同窗口且上一帧无局部裁剪，仅面板平移 -> 零格式化、零光栅化、复用 BGRA。
+	// 若 cache.hasHidden 为 true（此前有行因边缘裁剪隐藏或窄边降级），平移后可能恢复，必须落回完整布局重算。
 	if cache.valid &&
 		cache.frame != nil &&
 		!cache.hasHidden &&
 		cache.team == team &&
 		cache.rows == rows &&
+		cache.diffs == diffs &&
 		cache.scaleBits == scaleBits &&
 		cache.clientW == clientW &&
 		cache.clientH == clientH &&
@@ -348,12 +398,13 @@ func (r *spellTimerEquipmentRenderer) renderPersonalLocked(
 		}
 	}
 
-	layout := computeSpellTimerEquipmentPersonalLayout(panel, isLeft, clientW, clientH, rows, rasterizer)
+	layout := computeSpellTimerEquipmentPersonalLayout(panel, isLeft, clientW, clientH, rows, diffs, rasterizer)
 	if layout.count == 0 || layout.bounds.Empty() {
 		*cache = spellTimerEquipPersonalCache{
 			valid:          true,
 			team:           team,
 			rows:           rows,
+			diffs:          diffs,
 			panel:          panel,
 			clientW:        clientW,
 			clientH:        clientH,
@@ -374,6 +425,7 @@ func (r *spellTimerEquipmentRenderer) renderPersonalLocked(
 		if cache.bounds == layout.bounds {
 			cache.team = team
 			cache.rows = rows
+			cache.diffs = diffs
 			cache.panel = panel
 			cache.clientW = clientW
 			cache.clientH = clientH
@@ -387,6 +439,7 @@ func (r *spellTimerEquipmentRenderer) renderPersonalLocked(
 		movedFrame := shiftSpellTimerOverlayFrame(cache.frame, layout.bounds)
 		cache.team = team
 		cache.rows = rows
+		cache.diffs = diffs
 		cache.panel = panel
 		cache.clientW = clientW
 		cache.clientH = clientH
@@ -400,11 +453,12 @@ func (r *spellTimerEquipmentRenderer) renderPersonalLocked(
 		}
 	}
 
-	frame := r.drawPersonalLocked(&layout, panel.s, team, rasterizer)
+	frame := r.drawPersonalLocked(&layout, isLeft, panel.s, team, rasterizer)
 	*cache = spellTimerEquipPersonalCache{
 		valid:          true,
 		team:           team,
 		rows:           rows,
+		diffs:          diffs,
 		panel:          panel,
 		clientW:        clientW,
 		clientH:        clientH,
@@ -572,8 +626,62 @@ func shiftSpellTimerOverlayFrame(src *spellTimerOverlayFrame, newBounds image.Re
 	}
 }
 
+// drawSpellTimerEquipPersonalText 按外端对齐绘制单行金额（暖金）与紧随其后的同位差值（正绿/负红/零中性）。
+// 有状态与无状态路径共用此函数，确保逐像素完全一致。
+func drawSpellTimerEquipPersonalText(
+	buf []byte,
+	bufW, bufH int,
+	localRect, localTextRect image.Rectangle,
+	isLeft bool,
+	item *spellTimerEquipPersonalItem,
+	rasterizer spellTimerTextRasterizer,
+) {
+	if rasterizer == nil || item.goldText == "" {
+		return
+	}
+	style := spellTimerTextStyle{
+		SizePx:    item.fontPx,
+		Bold:      true,
+		Monospace: true,
+	}
+	goldAlpha, gw, gh := rasterizer.Rasterize(item.goldText, style)
+	if gw <= 0 || gh <= 0 {
+		return
+	}
+	var diffAlpha []byte
+	var dw, dh int
+	if item.hasDiff && item.diffText != "" {
+		diffAlpha, dw, dh = rasterizer.Rasterize(item.diffText, style)
+	}
+	totalW := gw
+	if dw > 0 && dh > 0 {
+		totalW += item.diffGap + dw
+	}
+
+	var startX int
+	if isLeft {
+		// 左侧靠左（外端）对齐，金额在前、差值紧随其后。
+		startX = localTextRect.Min.X
+	} else {
+		// 右侧靠右（外端）对齐，金额仍在差值之前。
+		startX = localTextRect.Max.X - totalW
+		if startX < localTextRect.Min.X {
+			startX = localTextRect.Min.X
+		}
+	}
+
+	goldY := localRect.Min.Y + (localRect.Dy()-gh)/2
+	blendSpellTimerAlphaMask(buf, bufW, bufH, startX, goldY, gw, gh, goldAlpha, spellTimerColorMaybe, localTextRect)
+	if dw > 0 && dh > 0 {
+		diffX := startX + gw + item.diffGap
+		diffY := localRect.Min.Y + (localRect.Dy()-dh)/2
+		blendSpellTimerAlphaMask(buf, bufW, bufH, diffX, diffY, dw, dh, diffAlpha, spellTimerEquipDiffColor(item.diff), localTextRect)
+	}
+}
+
 func (r *spellTimerEquipmentRenderer) drawPersonalLocked(
 	layout *spellTimerEquipPersonalLayout,
+	isLeft bool,
 	s float64,
 	team spellTimerEquipmentTeam,
 	rasterizer spellTimerTextRasterizer,
@@ -582,36 +690,24 @@ func (r *spellTimerEquipmentRenderer) drawPersonalLocked(
 	if w <= 0 || h <= 0 {
 		return nil
 	}
+	// 每次绘制均分配独立帧缓冲，绝不复用或原地修改仍被原生窗口引用的 BGRA。
 	buf := make([]byte, w*h*4)
 	radius := spellTimerEquipRowRadiusU * s
+	accentRight := !isLeft
 	placements := make([]spellTimerCardPlacement, layout.count)
 
 	for i := 0; i < layout.count; i++ {
-		item := layout.items[i]
+		item := &layout.items[i]
 		localRect := item.rect.Sub(layout.bounds.Min)
 		placements[i] = spellTimerCardPlacement{
 			Row:  item.row,
 			Rect: item.rect,
 		}
-		tmpl := r.getPillTemplateLocked(localRect.Dx(), localRect.Dy(), radius, team, false, s)
+		tmpl := r.getPillTemplateLocked(localRect.Dx(), localRect.Dy(), radius, team, false, accentRight, s)
 		blitSpellTimerCardTemplate(buf, w, h, localRect, tmpl, localRect.Dx(), localRect.Dy())
 
-		if rasterizer != nil && item.text != "" {
-			style := spellTimerTextStyle{
-				SizePx:    item.fontPx,
-				Bold:      true,
-				Monospace: true,
-			}
-			if alpha, tw, th := rasterizer.Rasterize(item.text, style); tw > 0 && th > 0 {
-				localTextRect := item.textRect.Sub(layout.bounds.Min)
-				tx := localTextRect.Min.X + (localTextRect.Dx()-tw)/2
-				if tx < localTextRect.Min.X {
-					tx = localTextRect.Min.X
-				}
-				ty := localRect.Min.Y + (localRect.Dy()-th)/2
-				blendSpellTimerAlphaMask(buf, w, h, tx, ty, tw, th, alpha, spellTimerColorMaybe, localTextRect)
-			}
-		}
+		localTextRect := item.textRect.Sub(layout.bounds.Min)
+		drawSpellTimerEquipPersonalText(buf, w, h, localRect, localTextRect, isLeft, item, rasterizer)
 	}
 
 	return &spellTimerOverlayFrame{
@@ -636,7 +732,7 @@ func (r *spellTimerEquipmentRenderer) drawTotalLocked(
 	buf := make([]byte, w*h*4)
 	radius := spellTimerEquipTotalRadiusU * s
 	localRect := image.Rect(0, 0, w, h)
-	tmpl := r.getPillTemplateLocked(w, h, radius, team, true, s)
+	tmpl := r.getPillTemplateLocked(w, h, radius, team, true, false, s)
 	blitSpellTimerCardTemplate(buf, w, h, localRect, tmpl, w, h)
 
 	localCoin := layout.coinRect.Sub(layout.rect.Min)
@@ -679,42 +775,31 @@ func renderSpellTimerEquipmentPersonalStateless(
 	clientW, clientH int,
 	team spellTimerEquipmentTeam,
 	rows [5]spellTimerEquipmentValue,
+	oppRows [5]spellTimerEquipmentValue,
 	rasterizer spellTimerTextRasterizer,
 ) *spellTimerOverlayFrame {
-	layout := computeSpellTimerEquipmentPersonalLayout(panel, isLeft, clientW, clientH, rows, rasterizer)
+	diffs := computeSpellTimerEquipRowDiffs(rows, oppRows)
+	layout := computeSpellTimerEquipmentPersonalLayout(panel, isLeft, clientW, clientH, rows, diffs, rasterizer)
 	if layout.count == 0 || layout.bounds.Empty() {
 		return nil
 	}
 	w, h := layout.bounds.Dx(), layout.bounds.Dy()
 	buf := make([]byte, w*h*4)
 	radius := spellTimerEquipRowRadiusU * panel.s
+	accentRight := !isLeft
 	placements := make([]spellTimerCardPlacement, layout.count)
 
 	for i := 0; i < layout.count; i++ {
-		item := layout.items[i]
+		item := &layout.items[i]
 		localRect := item.rect.Sub(layout.bounds.Min)
 		placements[i] = spellTimerCardPlacement{
 			Row:  item.row,
 			Rect: item.rect,
 		}
-		drawSpellTimerEquipmentPill(buf, w, h, localRect, radius, team, false, panel.s)
+		drawSpellTimerEquipmentPill(buf, w, h, localRect, radius, team, false, accentRight, panel.s)
 
-		if rasterizer != nil && item.text != "" {
-			style := spellTimerTextStyle{
-				SizePx:    item.fontPx,
-				Bold:      true,
-				Monospace: true,
-			}
-			if alpha, tw, th := rasterizer.Rasterize(item.text, style); tw > 0 && th > 0 {
-				localTextRect := item.textRect.Sub(layout.bounds.Min)
-				tx := localTextRect.Min.X + (localTextRect.Dx()-tw)/2
-				if tx < localTextRect.Min.X {
-					tx = localTextRect.Min.X
-				}
-				ty := localRect.Min.Y + (localRect.Dy()-th)/2
-				blendSpellTimerAlphaMask(buf, w, h, tx, ty, tw, th, alpha, spellTimerColorMaybe, localTextRect)
-			}
-		}
+		localTextRect := item.textRect.Sub(layout.bounds.Min)
+		drawSpellTimerEquipPersonalText(buf, w, h, localRect, localTextRect, isLeft, item, rasterizer)
 	}
 
 	return &spellTimerOverlayFrame{
@@ -742,7 +827,7 @@ func renderSpellTimerEquipmentTotalStateless(
 	buf := make([]byte, w*h*4)
 	radius := spellTimerEquipTotalRadiusU * panel.s
 	localRect := image.Rect(0, 0, w, h)
-	drawSpellTimerEquipmentPill(buf, w, h, localRect, radius, team, true, panel.s)
+	drawSpellTimerEquipmentPill(buf, w, h, localRect, radius, team, true, false, panel.s)
 
 	localCoin := layout.coinRect.Sub(layout.rect.Min)
 	drawSpellTimerEquipGoldCoin(buf, w, h, localCoin)
@@ -799,18 +884,24 @@ func (r *spellTimerEquipmentRenderer) getPillTemplateLocked(
 	radius float64,
 	team spellTimerEquipmentTeam,
 	isTotal bool,
+	accentRight bool,
 	s float64,
 ) []byte {
+	if isTotal {
+		// 顶部总额底板对称，统一归一化 accentRight 提高模板复用率。
+		accentRight = false
+	}
 	accentW, insetX, insetY := spellTimerEquipAccentMetrics(s)
 	key := spellTimerEquipPillCacheKey{
-		w:          w,
-		h:          h,
-		radiusBits: math.Float64bits(radius),
-		team:       team,
-		isTotal:    isTotal,
-		accentW:    accentW,
-		insetX:     insetX,
-		insetY:     insetY,
+		w:           w,
+		h:           h,
+		radiusBits:  math.Float64bits(radius),
+		team:        team,
+		isTotal:     isTotal,
+		accentRight: accentRight,
+		accentW:     accentW,
+		insetX:      insetX,
+		insetY:      insetY,
 	}
 	if r.pillCache != nil {
 		if tmpl, ok := r.pillCache[key]; ok {
@@ -818,17 +909,32 @@ func (r *spellTimerEquipmentRenderer) getPillTemplateLocked(
 		}
 	}
 	tmpl := make([]byte, w*h*4)
-	drawSpellTimerEquipmentPill(tmpl, w, h, image.Rect(0, 0, w, h), radius, team, isTotal, s)
+	drawSpellTimerEquipmentPill(tmpl, w, h, image.Rect(0, 0, w, h), radius, team, isTotal, accentRight, s)
+	tmplBytes := len(tmpl)
+	// 单块模板若本身已超过总字节预算，直接返回不入缓存，确保总缓存字节永不越限。
+	if tmplBytes > spellTimerEquipMaxPillCacheBytes {
+		return tmpl
+	}
 	if r.pillCache == nil {
 		r.pillCache = make(map[spellTimerEquipPillCacheKey][]byte, 8)
 	}
-	for len(r.pillCache) >= spellTimerEquipMaxPillCache && len(r.pillOrder) > 0 {
+	// 同时受条目数上限与总字节数上限约束，按 FIFO 淘汰旧模板并同步回收字节计数。
+	for len(r.pillOrder) > 0 &&
+		(len(r.pillCache) >= spellTimerEquipMaxPillCache || r.pillCacheBytes+tmplBytes > spellTimerEquipMaxPillCacheBytes) {
 		evictKey := r.pillOrder[0]
-		r.pillOrder = r.pillOrder[1:]
-		delete(r.pillCache, evictKey)
+		copy(r.pillOrder, r.pillOrder[1:])
+		r.pillOrder = r.pillOrder[:len(r.pillOrder)-1]
+		if old, ok := r.pillCache[evictKey]; ok {
+			r.pillCacheBytes -= len(old)
+			delete(r.pillCache, evictKey)
+		}
+	}
+	if r.pillCacheBytes < 0 {
+		r.pillCacheBytes = 0
 	}
 	r.pillCache[key] = tmpl
 	r.pillOrder = append(r.pillOrder, key)
+	r.pillCacheBytes += tmplBytes
 	return tmpl
 }
 
@@ -853,6 +959,9 @@ func buildSpellTimerEquipPersonalContentSig(
 		sig.items[i] = spellTimerEquipPersonalItemSig{
 			row:       item.row,
 			gold:      item.gold,
+			hasDiff:   item.hasDiff,
+			diff:      item.diff,
+			diffGap:   item.diffGap,
 			localRect: item.rect.Sub(layout.bounds.Min),
 			fontPx:    item.fontPx,
 		}
@@ -904,18 +1013,20 @@ func spellTimerEquipMeasureText(rasterizer spellTimerTextRasterizer, text string
 	return len(text) * cw, fontPx
 }
 
-func spellTimerEquipPersonalCenterX(panel spellTimerPanel, isLeft bool) float64 {
+// spellTimerEquipPersonalOuterEdgeX 返回单侧个人胶囊的水平外端锚点坐标：
+// 左侧为胶囊左边界 cx-327u，右侧为胶囊右边界 cx+710u。
+func spellTimerEquipPersonalOuterEdgeX(panel spellTimerPanel, isLeft bool) float64 {
 	if isLeft {
-		return panel.cx + spellTimerEquipPersonalLeftCenterXU*panel.s
+		return panel.cx + spellTimerEquipPersonalLeftEdgeXU*panel.s
 	}
-	return panel.cx + spellTimerEquipPersonalRightCenterXU*panel.s
+	return panel.cx + spellTimerEquipPersonalRightEdgeXU*panel.s
 }
 
 func spellTimerEquipPersonalRowCenterY(panel spellTimerPanel, row int) float64 {
 	return panel.line + (spellTimerEquipPersonalBaseYU+spellTimerRowPitch*float64(row))*panel.s
 }
 
-func spellTimerEquipPersonalRowMetrics(s float64) (rowH, baseFontPx, padLeft, padRight, minW, maxW int) {
+func spellTimerEquipPersonalRowMetrics(s float64) (rowH, baseFontPx, padOuter, padInner, diffGap, minW, maxW int) {
 	baseFontPx = int(math.Round(spellTimerEquipRowFontU * s))
 	if baseFontPx < spellTimerEquipRowMinFontPx {
 		baseFontPx = spellTimerEquipRowMinFontPx
@@ -924,33 +1035,38 @@ func spellTimerEquipPersonalRowMetrics(s float64) (rowH, baseFontPx, padLeft, pa
 	if rowH < baseFontPx+4 {
 		rowH = baseFontPx + 4
 	}
-	padLeft = int(math.Round(spellTimerEquipRowPadLeftU * s))
-	if padLeft < 7 {
-		padLeft = 7
+	padOuter = int(math.Round(spellTimerEquipRowPadOuterU * s))
+	if padOuter < 7 {
+		padOuter = 7
 	}
-	padRight = int(math.Round(spellTimerEquipRowPadRightU * s))
-	if padRight < 4 {
-		padRight = 4
+	padInner = int(math.Round(spellTimerEquipRowPadInnerU * s))
+	if padInner < 4 {
+		padInner = 4
+	}
+	diffGap = int(math.Round(spellTimerEquipDiffGapU * s))
+	if diffGap < 2 {
+		diffGap = 2
 	}
 	minW = int(math.Round(spellTimerEquipRowMinWidthU * s))
-	if minW < padLeft+padRight+14 {
-		minW = padLeft + padRight + 14
+	if minW < padOuter+padInner+14 {
+		minW = padOuter + padInner + 14
 	}
 	maxW = int(math.Floor(spellTimerEquipRowMaxWidthU * s))
 	if maxW < minW {
 		maxW = minW
 	}
-	return rowH, baseFontPx, padLeft, padRight, minW, maxW
+	return rowH, baseFontPx, padOuter, padInner, diffGap, minW, maxW
 }
 
 // computeSpellTimerEquipmentPersonalLayout 计算单侧纯个人装备价值窄列的内嵌布局。
-// 胶囊居中于每行七格装备栏正上方（左 -169u / 右 +551u，y = line + (26.4 + 100.8*row)*s），
-// 不覆盖装备图标与行分隔线，不随计时卡宽度或列数变化。
+// 胶囊靠七格装备栏外端对齐（左胶囊左边界 cx-327u，右胶囊右边界 cx+710u，y = line + (26.4 + 100.8*row)*s），
+// 展示金额与同行差值（正绿/负红/零中性），小宽/缩放时自适应缩字，必要时先回退为仅保留金额而不截断负号或越界。
 func computeSpellTimerEquipmentPersonalLayout(
 	panel spellTimerPanel,
 	isLeft bool,
 	clientW, clientH int,
 	rows [5]spellTimerEquipmentValue,
+	diffs [5]spellTimerEquipRowDiff,
 	rasterizer spellTimerTextRasterizer,
 ) spellTimerEquipPersonalLayout {
 	var out spellTimerEquipPersonalLayout
@@ -960,36 +1076,123 @@ func computeSpellTimerEquipmentPersonalLayout(
 
 	s := panel.s
 	edgeMargin := spellTimerEquipEdgeMarginPx(s)
-	rowH, baseFontPx, padLeft, padRight, minW, maxW := spellTimerEquipPersonalRowMetrics(s)
+	rowH, baseFontPx, padOuter, padInner, baseDiffGap, minW, maxW := spellTimerEquipPersonalRowMetrics(s)
+
+	outerX := int(math.Round(spellTimerEquipPersonalOuterEdgeX(panel, isLeft)))
+	var availMaxW int
+	if isLeft {
+		if outerX < edgeMargin {
+			out.hasHidden = true
+			return out
+		}
+		availMaxW = (clientW - edgeMargin) - outerX
+	} else {
+		if outerX > clientW-edgeMargin {
+			out.hasHidden = true
+			return out
+		}
+		availMaxW = outerX - edgeMargin
+	}
+	if availMaxW <= 0 {
+		out.hasHidden = true
+		return out
+	}
+
+	effectiveMaxW := maxW
+	narrowedByEdge := false
+	if availMaxW < effectiveMaxW {
+		effectiveMaxW = availMaxW
+		narrowedByEdge = true
+	}
+	effectiveMinW := minW
+	if effectiveMinW > effectiveMaxW {
+		effectiveMinW = effectiveMaxW
+	}
 
 	type pendingItem struct {
-		row    int
-		gold   int
-		text   string
-		y0     int
-		fontPx int
-		textW  int
-		textH  int
+		row      int
+		gold     int
+		hasDiff  bool
+		diff     int
+		goldText string
+		diffText string
+		y0       int
+		fontPx   int
+		goldW    int
+		goldH    int
+		diffW    int
+		diffH    int
+		diffGap  int
+		textW    int
+		textH    int
 	}
 	var pending [5]pendingItem
 	pendingCount := 0
-	neededW := minW
+	neededW := effectiveMinW
 
 	for row := 0; row < 5; row++ {
 		val := rows[row]
 		if !val.Valid || val.Gold < 0 {
 			continue
 		}
-		text := formatSpellTimerEquipmentGold(val.Gold)
-		fontPx := baseFontPx
-		tw, th := spellTimerEquipMeasureText(rasterizer, text, fontPx)
-		// 长金额自适应缩字，避免截断或溢出装备栏宽度。
-		for tw+padLeft+padRight > maxW && fontPx > spellTimerEquipRowMinFontPx {
-			fontPx--
-			tw, th = spellTimerEquipMeasureText(rasterizer, text, fontPx)
+		goldText := formatSpellTimerEquipmentGold(val.Gold)
+		rowDiff := diffs[row]
+		showDiff := rowDiff.valid
+		diffText := ""
+		if showDiff {
+			diffText = formatSpellTimerEquipmentDiff(rowDiff.diff)
 		}
-		itemW := tw + padLeft + padRight
-		if itemW > maxW {
+
+		fontPx := baseFontPx
+		rowDiffGap := baseDiffGap
+		gw, gh := spellTimerEquipMeasureText(rasterizer, goldText, fontPx)
+		dw, dh := 0, 0
+		if showDiff {
+			dw, dh = spellTimerEquipMeasureText(rasterizer, diffText, fontPx)
+			// 金额+差值超宽时先自适应缩字，绝不截断负号或溢出装备栏宽度。
+			for gw+rowDiffGap+dw+padOuter+padInner > effectiveMaxW && fontPx > spellTimerEquipRowMinFontPx {
+				fontPx--
+				gw, gh = spellTimerEquipMeasureText(rasterizer, goldText, fontPx)
+				dw, dh = spellTimerEquipMeasureText(rasterizer, diffText, fontPx)
+			}
+			if gw+rowDiffGap+dw+padOuter+padInner > effectiveMaxW && rowDiffGap > 2 {
+				rowDiffGap = 2
+			}
+			// 缩至最小字号仍放不下金额+差值时，优先保留金额而省略差值，避免截断负号或遮挡越界。
+			if gw+rowDiffGap+dw+padOuter+padInner > effectiveMaxW {
+				showDiff = false
+				diffText = ""
+				dw, dh = 0, 0
+				rowDiffGap = 0
+				fontPx = baseFontPx
+				gw, gh = spellTimerEquipMeasureText(rasterizer, goldText, fontPx)
+			}
+		} else {
+			rowDiffGap = 0
+		}
+
+		if !showDiff {
+			for gw+padOuter+padInner > effectiveMaxW && fontPx > spellTimerEquipRowMinFontPx {
+				fontPx--
+				gw, gh = spellTimerEquipMeasureText(rasterizer, goldText, fontPx)
+			}
+		}
+
+		// 若因贴近屏幕另一侧导致缩字或省略差值，标记 hasHidden 以便拖回安全区时完整恢复。
+		if narrowedByEdge && (fontPx < baseFontPx || (rowDiff.valid && !showDiff)) {
+			out.hasHidden = true
+		}
+
+		contentW := gw
+		contentH := gh
+		if showDiff {
+			contentW += rowDiffGap + dw
+			if dh > contentH {
+				contentH = dh
+			}
+		}
+		itemW := contentW + padOuter + padInner
+		if itemW > effectiveMaxW {
 			out.hasHidden = true
 			continue
 		}
@@ -1003,13 +1206,21 @@ func computeSpellTimerEquipmentPersonalLayout(
 			neededW = itemW
 		}
 		pending[pendingCount] = pendingItem{
-			row:    row,
-			gold:   val.Gold,
-			text:   text,
-			y0:     y0,
-			fontPx: fontPx,
-			textW:  tw,
-			textH:  th,
+			row:      row,
+			gold:     val.Gold,
+			hasDiff:  showDiff,
+			diff:     rowDiff.diff,
+			goldText: goldText,
+			diffText: diffText,
+			y0:       y0,
+			fontPx:   fontPx,
+			goldW:    gw,
+			goldH:    gh,
+			diffW:    dw,
+			diffH:    dh,
+			diffGap:  rowDiffGap,
+			textW:    contentW,
+			textH:    contentH,
 		}
 		pendingCount++
 	}
@@ -1019,12 +1230,22 @@ func computeSpellTimerEquipmentPersonalLayout(
 	}
 
 	colW := neededW
-	centerX := spellTimerEquipPersonalCenterX(panel, isLeft)
-	x0 := int(math.Round(centerX - float64(colW)/2))
-	x1 := x0 + colW
+	var x0, x1 int
+	if isLeft {
+		x0 = outerX
+		x1 = x0 + colW
+	} else {
+		x1 = outerX
+		x0 = x1 - colW
+	}
 	if x0 < edgeMargin || x1 > clientW-edgeMargin {
 		out.hasHidden = true
 		return out
+	}
+
+	padLeft, padRight := padOuter, padInner
+	if !isLeft {
+		padLeft, padRight = padInner, padOuter
 	}
 
 	var bounds image.Rectangle
@@ -1035,10 +1256,18 @@ func computeSpellTimerEquipmentPersonalLayout(
 		out.items[i] = spellTimerEquipPersonalItem{
 			row:      p.row,
 			gold:     p.gold,
-			text:     p.text,
+			hasDiff:  p.hasDiff,
+			diff:     p.diff,
+			goldText: p.goldText,
+			diffText: p.diffText,
 			rect:     rect,
 			textRect: textRect,
 			fontPx:   p.fontPx,
+			goldW:    p.goldW,
+			goldH:    p.goldH,
+			diffW:    p.diffW,
+			diffH:    p.diffH,
+			diffGap:  p.diffGap,
 			textW:    p.textW,
 			textH:    p.textH,
 		}
@@ -1065,9 +1294,15 @@ func shiftSpellTimerEquipPersonalBounds(
 		return image.Rectangle{}, false
 	}
 	edgeMargin := spellTimerEquipEdgeMarginPx(panel.s)
-	centerX := spellTimerEquipPersonalCenterX(panel, isLeft)
-	x0 := int(math.Round(centerX - float64(sig.w)/2))
-	x1 := x0 + sig.w
+	outerX := int(math.Round(spellTimerEquipPersonalOuterEdgeX(panel, isLeft)))
+	var x0, x1 int
+	if isLeft {
+		x0 = outerX
+		x1 = x0 + sig.w
+	} else {
+		x1 = outerX
+		x0 = x1 - sig.w
+	}
 	if x0 < edgeMargin || x1 > clientW-edgeMargin {
 		return image.Rectangle{}, false
 	}
@@ -1181,7 +1416,7 @@ func computeSpellTimerEquipmentTotalLayout(
 	y1 := y0 + totalH
 
 	// 垂直方向严守不越屏且不压到第 0 行个人胶囊。
-	rowH, _, _, _, _, _ := spellTimerEquipPersonalRowMetrics(s)
+	rowH, _, _, _, _, _, _ := spellTimerEquipPersonalRowMetrics(s)
 	row0TopY := int(math.Round(spellTimerEquipPersonalRowCenterY(panel, 0) - float64(rowH)/2))
 	if x0 < edgeMargin || x1 > clientW-edgeMargin || y0 < edgeMargin || y1 > clientH-edgeMargin || y1+2 > row0TopY {
 		out.hasHidden = true
@@ -1222,7 +1457,7 @@ func shiftSpellTimerEquipTotalBounds(
 	y0 := int(math.Round(spellTimerEquipTotalCenterY(panel) - float64(sig.h)/2))
 	y1 := y0 + sig.h
 
-	rowH, _, _, _, _, _ := spellTimerEquipPersonalRowMetrics(panel.s)
+	rowH, _, _, _, _, _, _ := spellTimerEquipPersonalRowMetrics(panel.s)
 	row0TopY := int(math.Round(spellTimerEquipPersonalRowCenterY(panel, 0) - float64(rowH)/2))
 	if x0 < edgeMargin || x1 > clientW-edgeMargin || y0 < edgeMargin || y1 > clientH-edgeMargin || y1+2 > row0TopY {
 		return image.Rectangle{}, false
@@ -1249,6 +1484,52 @@ func formatSpellTimerEquipmentGold(gold int) string {
 		digits++
 	}
 	return string(buf[dst:])
+}
+
+// formatSpellTimerEquipmentDiff 将同行装备经济差格式化为半角括号字符串（正 (+560)、负 (-560)、零 (0)）。
+// 使用栈上固定缓冲避免中间字符串分配。
+func formatSpellTimerEquipmentDiff(diff int) string {
+	if diff == 0 {
+		return "(0)"
+	}
+	var mag uint64
+	sign := byte('+')
+	if diff < 0 {
+		sign = '-'
+		mag = uint64(-int64(diff))
+	} else {
+		mag = uint64(diff)
+	}
+	var buf [32]byte
+	dst := len(buf)
+	dst--
+	buf[dst] = ')'
+	digits := 0
+	for n := mag; n > 0; n /= 10 {
+		if digits == 3 {
+			dst--
+			buf[dst] = ','
+			digits = 0
+		}
+		dst--
+		buf[dst] = byte('0' + n%10)
+		digits++
+	}
+	dst--
+	buf[dst] = sign
+	dst--
+	buf[dst] = '('
+	return string(buf[dst:])
+}
+
+func spellTimerEquipDiffColor(diff int) color.RGBA {
+	if diff > 0 {
+		return spellTimerEquipColorDiffPos
+	}
+	if diff < 0 {
+		return spellTimerEquipColorDiffNeg
+	}
+	return spellTimerEquipColorDiffZero
 }
 
 func spellTimerEquipAccentColor(team spellTimerEquipmentTeam) color.RGBA {
@@ -1325,7 +1606,7 @@ func drawSpellTimerEquipRoundedBase(
 	}
 }
 
-// drawSpellTimerEquipmentPill 绘制内嵌装备价值胶囊底板（轻薄深底 + 细描边 + 队色细节）。
+// drawSpellTimerEquipmentPill 绘制内嵌装备价值胶囊底板（轻薄深底 + 细描边 + 镜像队色点缀）。
 func drawSpellTimerEquipmentPill(
 	buf []byte,
 	bufW, bufH int,
@@ -1333,6 +1614,7 @@ func drawSpellTimerEquipmentPill(
 	radius float64,
 	team spellTimerEquipmentTeam,
 	isTotal bool,
+	accentRight bool,
 	s float64,
 ) {
 	if rect.Empty() {
@@ -1372,7 +1654,7 @@ func drawSpellTimerEquipmentPill(
 		return
 	}
 
-	// 个人行胶囊：轻薄深底 + 左侧细队色竖条。
+	// 个人行胶囊：轻薄深底 + 外端镜像细队色竖条（左列靠左、右列靠右）。
 	drawSpellTimerEquipRoundedBase(buf, bufW, bufH, rect, radius, spellTimerEquipBgTop, spellTimerEquipBgBottom, spellTimerEquipBorder)
 
 	accentCol := spellTimerEquipAccentColor(team)
@@ -1380,8 +1662,14 @@ func drawSpellTimerEquipmentPill(
 	if rect.Dy() <= insetY*2+2 {
 		insetY = 2
 	}
-	ax0 := rect.Min.X + insetX
-	ax1 := ax0 + accentW
+	var ax0, ax1 int
+	if accentRight {
+		ax1 = rect.Max.X - insetX
+		ax0 = ax1 - accentW
+	} else {
+		ax0 = rect.Min.X + insetX
+		ax1 = ax0 + accentW
+	}
 	ay0 := rect.Min.Y + insetY
 	ay1 := rect.Max.Y - insetY
 	if ax0 < rect.Min.X || ax1 > rect.Max.X || ay0 >= ay1 {

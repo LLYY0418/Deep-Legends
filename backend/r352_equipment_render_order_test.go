@@ -432,8 +432,8 @@ func TestR352EquipmentOrderRendererCacheDivergenceMustNotMoveWrongBitmap(t *test
 func TestR352EquipmentMoveFourBlocksClippedPartialRecoveryAndScale(t *testing.T) {
 	const clientW, clientH = 1920, 1080
 	s0 := float64(clientH) / spellTimerRefH
-	// 右移使右侧总额（cx + 678u）越界隐藏，而左侧个人列、右侧个人列与左侧总额仍可见。
-	clippedPanel := spellTimerPanel{cx: float64(clientW) - 620*s0, line: spellTimerLineY * s0, s: s0}
+	// 右移使右侧总额（中心 cx + 678u，右沿约 cx + 725u）越界隐藏，而左侧个人列、右侧个人列（右沿 cx + 710u）与左侧总额仍可见。
+	clippedPanel := spellTimerPanel{cx: float64(clientW) - 716*s0, line: spellTimerLineY * s0, s: s0}
 
 	var mu sync.Mutex
 	var created []*r352MovableFakeOverlay
@@ -464,7 +464,7 @@ func TestR352EquipmentMoveFourBlocksClippedPartialRecoveryAndScale(t *testing.T)
 	_, showsLT0, movesLT0, _, _, _, _ := ovs[spellTimerEquipBlockLeftTotal].State()
 
 	stepPanel := clippedPanel
-	stepPanel.cx -= 10 * s0
+	stepPanel.cx -= 4 * s0
 	s.mu.Lock()
 	s.layout.panel = stepPanel
 	s.mu.Unlock()
@@ -608,8 +608,8 @@ func TestR352EquipmentSingleBlockUpdateAndShowFailureRecovery(t *testing.T) {
 		_, shows1[i], _, _, _, _, _ = ov.State()
 	}
 
-	// 仅改变右侧（己方）第 0/1 行内部金额但保持总和不变（3000+3000 -> 3111+2889 用 3002 与 3001 不等总和，直接保持敌方和左总额不变、改己方第 0 行）：
-	// 此时仅 Right 和 RightTotal 变化，Left 和 LeftTotal 必须零 Show 零 Move。
+	// 仅改变右侧（己方）第 0 行金额：右侧个人列、右侧总额，以及左侧个人列（因第 0 行同位差值变化）均须更新 Show；
+	// 左侧总额不受对侧个人行影响，必须保持零 Show 零 Move。
 	s.mu.Lock()
 	players := make([]spellTimerLivePlayer, 0, 10)
 	for i, p := range s.equip.allies {
@@ -630,16 +630,16 @@ func TestR352EquipmentSingleBlockUpdateAndShowFailureRecovery(t *testing.T) {
 	s.mu.Unlock()
 
 	s.renderAndShowEquipmentOverlays(1, 1)
-	_, shL, mvL, _, _, _, _ := ovs[spellTimerEquipBlockLeft].State()
+	_, shL, _, _, _, _, _ := ovs[spellTimerEquipBlockLeft].State()
 	_, shLT, mvLT, _, _, _, _ := ovs[spellTimerEquipBlockLeftTotal].State()
 	_, shR, _, _, _, _, _ := ovs[spellTimerEquipBlockRight].State()
 	_, shRT, _, _, _, _, _ := ovs[spellTimerEquipBlockRightTotal].State()
-	if shL != shows1[spellTimerEquipBlockLeft] || mvL != 0 || shLT != shows1[spellTimerEquipBlockLeftTotal] || mvLT != 0 {
-		t.Fatalf("未变化块不应 Show/Move: left(%d/%d) leftTotal(%d/%d)", shL, mvL, shLT, mvLT)
+	if shLT != shows1[spellTimerEquipBlockLeftTotal] || mvLT != 0 {
+		t.Fatalf("左侧总额不受对侧个人行影响，不应 Show/Move: leftTotal(%d/%d)", shLT, mvLT)
 	}
-	if shR <= shows1[spellTimerEquipBlockRight] || shRT <= shows1[spellTimerEquipBlockRightTotal] {
-		t.Fatalf("变化块应更新 Show: right(%d->%d) rightTotal(%d->%d)",
-			shows1[spellTimerEquipBlockRight], shR, shows1[spellTimerEquipBlockRightTotal], shRT)
+	if shL <= shows1[spellTimerEquipBlockLeft] || shR <= shows1[spellTimerEquipBlockRight] || shRT <= shows1[spellTimerEquipBlockRightTotal] {
+		t.Fatalf("对侧行变化应联动更新双方个人列及变化侧总额: left(%d->%d) right(%d->%d) rightTotal(%d->%d)",
+			shows1[spellTimerEquipBlockLeft], shL, shows1[spellTimerEquipBlockRight], shR, shows1[spellTimerEquipBlockRightTotal], shRT)
 	}
 
 	// 2. ShowWithResult 失败回收：左侧个人列更新失败后应置 visible=false、lastFrame=nil，下次重试恢复可见。
