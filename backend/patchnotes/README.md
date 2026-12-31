@@ -1,6 +1,6 @@
 # 版本计划与自动更新
 
-2026 年的 24 个版本日期来自 [Riot 官方全年计划](https://support.riotgames.com/en-us/league-of-legends/gameplay/patch-schedule-league-of-legends/)，核对日期为 2026-10-23。`release-schedule-2026-source.html` 保留当时的官方表格，用于检验解析器和内置 JSON 日期一致。
+2026 年与 2027 年各 24 个版本日期均来自 [Riot 官方全年计划](https://support.riotgames.com/en-us/league-of-legends/gameplay/patch-schedule-league-of-legends/)：2026 年核对日期为 2026-10-23，2027 年核对日期为 2026-12-31（保留 `27.01` 周三与 `27.23` 周一注记）。`release-schedule-2026-source.html` 与 `release-schedule-2027-source.html` 仅保留当时的官方表格，用于检验解析器和对应内置 JSON 日期一致；运行时合并嵌入 2026 与 2027 两份计划表。
 
 官方表格标注太平洋时间。本软件采用用户指定的调度约定：以表格中的日历日期为基准，在该日期结束后的北京时间 00:00 执行一次。例如 26.22 的计划日期 11 月 4 日，对应软件自动更新点 11 月 5 日 00:00；这不是对游戏上线时刻的时区换算。
 

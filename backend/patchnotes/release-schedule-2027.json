@@ -1,0 +1,31 @@
+{
+  "sourceUrl": "https://support.riotgames.com/en-us/league-of-legends/gameplay/patch-schedule-league-of-legends/",
+  "sourceTimezone": "America/Los_Angeles",
+  "verifiedAt": "2026-12-31",
+  "releases": [
+    {"version":"27.01","date":"2027-01-06"},
+    {"version":"27.02","date":"2027-01-26"},
+    {"version":"27.03","date":"2027-02-09"},
+    {"version":"27.04","date":"2027-02-23"},
+    {"version":"27.05","date":"2027-03-09"},
+    {"version":"27.06","date":"2027-03-23"},
+    {"version":"27.07","date":"2027-04-06"},
+    {"version":"27.08","date":"2027-04-20"},
+    {"version":"27.09","date":"2027-05-04"},
+    {"version":"27.10","date":"2027-05-18"},
+    {"version":"27.11","date":"2027-06-01"},
+    {"version":"27.12","date":"2027-06-15"},
+    {"version":"27.13","date":"2027-06-29"},
+    {"version":"27.14","date":"2027-07-20"},
+    {"version":"27.15","date":"2027-08-03"},
+    {"version":"27.16","date":"2027-08-17"},
+    {"version":"27.17","date":"2027-08-31"},
+    {"version":"27.18","date":"2027-09-14"},
+    {"version":"27.19","date":"2027-09-28"},
+    {"version":"27.20","date":"2027-10-12"},
+    {"version":"27.21","date":"2027-10-26"},
+    {"version":"27.22","date":"2027-11-09"},
+    {"version":"27.23","date":"2027-11-22"},
+    {"version":"27.24","date":"2027-12-07"}
+  ]
+}

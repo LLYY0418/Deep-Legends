@@ -21,7 +21,10 @@ const officialPatchScheduleURL = "https://support.riotgames.com/en-us/league-of-
 const patchReleaseStateFile = "patch-release-schedule.json"
 
 //go:embed patchnotes/release-schedule-2026.json
-var bundledPatchReleaseSchedule []byte
+var bundledPatchReleaseSchedule2026 []byte
+
+//go:embed patchnotes/release-schedule-2027.json
+var bundledPatchReleaseSchedule2027 []byte
 
 // This is an application preference, not a conversion of Riot's PT release
 // instant: run at the END of the listed calendar day in Beijing (next 00:00).
@@ -116,19 +119,30 @@ func parseOfficialPatchSchedule(raw []byte) ([]patchRelease, error) {
 	return mergePatchReleases(nil, rows), nil
 }
 
-func (a *app) loadPatchReleaseState() *patchReleaseState {
-	var bundle struct {
-		Releases []patchRelease `json:"releases"`
+// 合并嵌入的 2026 与 2027 年版本计划，保证跨年与旧缓存兼容。
+func load_bundled_patch_releases() []patchRelease {
+	var merged []patchRelease
+	for _, raw := range [][]byte{bundledPatchReleaseSchedule2026, bundledPatchReleaseSchedule2027} {
+		var bundle struct {
+			Releases []patchRelease `json:"releases"`
+		}
+		if json.Unmarshal(raw, &bundle) == nil {
+			merged = mergePatchReleases(merged, bundle.Releases)
+		}
 	}
-	_ = json.Unmarshal(bundledPatchReleaseSchedule, &bundle)
-	state := &patchReleaseState{Schema: 1, Releases: bundle.Releases}
+	return merged
+}
+
+func (a *app) loadPatchReleaseState() *patchReleaseState {
+	bundled := load_bundled_patch_releases()
+	state := &patchReleaseState{Schema: 1, Releases: bundled}
 	if a.storage != nil {
 		if file, err := os.Open(filepath.Join(a.storage.root, patchReleaseStateFile)); err == nil {
 			raw, readErr := readLimited(file, 128<<10)
 			file.Close()
 			var cached patchReleaseState
 			if readErr == nil && json.Unmarshal(raw, &cached) == nil && cached.Schema == 1 && validPatchReleases(cached.Releases) && (cached.LastAttemptVersion == "" || releaseVersionPattern.MatchString(cached.LastAttemptVersion)) && !cached.AttemptedAt.After(time.Now().Add(5*time.Minute)) && len(cached.CalendarChecked) < 100 {
-				cached.Releases = mergePatchReleases(bundle.Releases, cached.Releases)
+				cached.Releases = mergePatchReleases(bundled, cached.Releases)
 				state = &cached
 			}
 		}
