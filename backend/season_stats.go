@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -1096,6 +1097,23 @@ type seasonScanState struct {
 	onStream          func(*seasonScanState, string)
 }
 
+// 赛季后台大页嵌套 JSON 解码使用小规模有界并行（含调用者，上限 4 路），
+// 单核环境保持串行，避免低配机器线程切换放大延迟。
+func season_backfill_decode_workers() int {
+	procs := runtime.GOMAXPROCS(0)
+	if procs <= 1 {
+		return 1
+	}
+	workers := procs / 2
+	if workers < 2 {
+		return 2
+	}
+	if workers > 4 {
+		return 4
+	}
+	return workers
+}
+
 // seasonScanPagesWithHistoryCache 从 cache.ResumeIndex 开始往回翻页，最多翻 budget 页。
 // 返回时 cache.ResumeIndex 指向下次该继续的服务器偏移量。
 //
@@ -1150,10 +1168,11 @@ func (a *app) seasonScanPagesWithHistoryCache(ctx context.Context, client *LCUCl
 		}
 		prefetched := map[int]pageResult{}
 		lastFull := false
+		decode_workers := season_backfill_decode_workers()
 		fetch := func(offset int) pageResult {
 			began := time.Now()
 			var empty []sgpEmptyHistoryEntry
-			infos, consumed, more, err := a.sgp.matchHistoryFilteredWithDecodeOn(ctx, client, serverID, playerRef, offset, sgpPageSize, seasonStreamTags[stream], useHistoryCache, &empty)
+			infos, consumed, more, err := a.sgp.match_history_filtered_with_decode_workers_on(ctx, client, serverID, playerRef, offset, sgpPageSize, seasonStreamTags[stream], useHistoryCache, &empty, decode_workers)
 			return pageResult{infos, consumed, more, err, time.Since(began), empty}
 		}
 		for page := 0; page < budget; page++ {
