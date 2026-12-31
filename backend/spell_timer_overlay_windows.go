@@ -366,7 +366,8 @@ func applySpellTimerLayeredFrame(hwnd uintptr, dib *mayhemWindowsDIB, origin ima
 	}
 	defer mayhemReleaseDC.Call(0, screenDC)
 
-	if !dib.ensure(screenDC, frame.Width, frame.Height) {
+	// 分层浮层仅写入原生 dibBits 供 UpdateLayeredWindow 提交，无需 Go 侧 pixelBuffer。
+	if !dib.ensureNativeOnly(screenDC, frame.Width, frame.Height) {
 		return false
 	}
 	dst := unsafe.Slice((*byte)(dib.dibBits), frame.Width*frame.Height*4)
@@ -832,9 +833,10 @@ func (r *windowsSpellTimerTextRasterizer) Rasterize(text string, style spellTime
 	}
 
 	// DIB 按最大所需宽高递增复用，避免每次文字尺寸变化重建位图，读取时按 dibW stride 逐像素对齐。
+	// 文字光栅化仅读写原生 dibBits 并提取独立 alpha 切片，无需 Go 侧 pixelBuffer。
 	needW := max(r.dib.dibW, w)
 	needH := max(r.dib.dibH, h)
-	if !r.dib.ensure(screenDC, needW, needH) {
+	if !r.dib.ensureNativeOnly(screenDC, needW, needH) {
 		return nil, 0, 0
 	}
 	dibW := r.dib.dibW
