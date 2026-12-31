@@ -16,13 +16,14 @@ import (
 
 const r266FakeKey = "RGAPI-00000000-0000-0000-0000-000000000000"
 
-func r266Embedded(t *testing.T) (*riotKeyStore, *riotProvider, *[]map[string]any) {
+func r266Embedded(t *testing.T) (*riotKeyStore, *riotProvider, *r196Events) {
 	s := r206RelayFixture(t)
 	riotEmbeddedKey = func() string { return r266FakeKey }
-	events := []map[string]any{}
+	events := &r196Events{}
 	c := newChampionProvider()
-	c.diag = func(e map[string]any) { events = append(events, e) }
-	return s, newRiotProvider(c), &events
+	// 使用加锁事件记录器，避免前台请求与后台探测并发追加诊断事件导致数据竞争。
+	c.diag = events.record
+	return s, newRiotProvider(c), events
 }
 func TestR266EmbeddedSourceAndBackgroundLocalAdmission(t *testing.T) {
 	s, p, events := r266Embedded(t)
@@ -62,7 +63,11 @@ func TestR266EmbeddedSourceAndBackgroundLocalAdmission(t *testing.T) {
 	if riotKeySource() != "env" {
 		t.Fatal("env priority")
 	}
-	raw, _ := json.Marshal(events)
+	// 锁外序列化快照并检查 Marshal 错误，防止空 JSON 导致假绿。
+	raw, err := json.Marshal(events.snapshot())
+	if err != nil {
+		t.Fatalf("marshal diagnostic events: %v", err)
+	}
 	if strings.Contains(string(raw), r266FakeKey) || strings.Contains(string(raw), "RGAPI-") {
 		t.Fatal("diagnostic credential leak")
 	}
@@ -141,7 +146,11 @@ func TestR266EmbeddedRejectedAndQuota(t *testing.T) {
 			if (status == 401 || status == 403) && !s.embeddedRejected {
 				t.Fatal("rejected embedded key remained active")
 			}
-			raw, _ := json.Marshal(events)
+			// 锁外序列化快照并检查 Marshal 错误，防止空 JSON 导致假绿。
+			raw, err := json.Marshal(events.snapshot())
+			if err != nil {
+				t.Fatalf("marshal diagnostic events: %v", err)
+			}
 			if (status == 401 || status == 403) && !strings.Contains(string(raw), "riot_key_rejected") {
 				t.Fatal("rejection event missing")
 			}
@@ -496,4 +505,92 @@ func TestR266IDsTimeoutHasBoundedRetry(t *testing.T) {
 			t.Fatalf("timeout=%v calls=%d elapsed=%v", err, calls, time.Since(started))
 		}
 	})
+}
+
+// Test_r266_embedded_diag_concurrent_writes 验证 r266Embedded 诊断回调并发写入与快照读取的线程安全性。
+func Test_r266_embedded_diag_concurrent_writes(t *testing.T) {
+	_, p, events := r266Embedded(t)
+	const writer_count = 2
+	const per_writer = 64
+	const total_expected = writer_count * per_writer
+
+	var ready_wg sync.WaitGroup
+	var done_wg sync.WaitGroup
+	start_barrier := make(chan struct{})
+	var reader_overflow atomic.Bool
+
+	// 两个并发写者与一个并发快照读者使用同步起跑屏障同时开始，工作协程不调用 t 且不 sleep。
+	ready_wg.Add(writer_count + 1)
+	done_wg.Add(writer_count + 1)
+	for writer_id := 0; writer_id < writer_count; writer_id++ {
+		go func(id int) {
+			defer done_wg.Done()
+			ready_wg.Done()
+			<-start_barrier
+			for seq := 0; seq < per_writer; seq++ {
+				row := map[string]any{
+					"event":  "r266_concurrent_diag",
+					"writer": id,
+					"seq":    seq,
+				}
+				p.champions.diag(row)
+			}
+		}(writer_id)
+	}
+	go func() {
+		defer done_wg.Done()
+		ready_wg.Done()
+		<-start_barrier
+		for i := 0; i < per_writer; i++ {
+			snap := events.snapshot()
+			if len(snap) > total_expected {
+				reader_overflow.Store(true)
+			}
+		}
+	}()
+
+	ready_wg.Wait()
+	close(start_barrier)
+	done_wg.Wait()
+
+	if reader_overflow.Load() {
+		t.Fatalf("concurrent snapshot length exceeded %d", total_expected)
+	}
+
+	first_snap := events.snapshot()
+	second_snap := events.snapshot()
+	if len(first_snap) != total_expected || len(second_snap) != total_expected {
+		t.Fatalf("expected %d events, got first=%d second=%d", total_expected, len(first_snap), len(second_snap))
+	}
+
+	// 检查无漏记、无重复记录。
+	seen := make(map[[2]int]bool, total_expected)
+	for _, row := range first_snap {
+		writer_id, ok_w := row["writer"].(int)
+		seq, ok_s := row["seq"].(int)
+		if !ok_w || !ok_s || row["event"] != "r266_concurrent_diag" {
+			t.Fatalf("unexpected diagnostic row: %v", row)
+		}
+		if writer_id < 0 || writer_id >= writer_count || seq < 0 || seq >= per_writer {
+			t.Fatalf("out-of-range row: writer=%d seq=%d", writer_id, seq)
+		}
+		pair := [2]int{writer_id, seq}
+		if seen[pair] {
+			t.Fatalf("duplicate diagnostic row: writer=%d seq=%d", writer_id, seq)
+		}
+		seen[pair] = true
+	}
+	if len(seen) != total_expected {
+		t.Fatalf("missing diagnostic rows: seen=%d expected=%d", len(seen), total_expected)
+	}
+
+	// 验证快照切片互不别名，且不与内部 rows 共享底层数组。
+	first_snap[0] = map[string]any{"event": "mutated_snapshot"}
+	if second_snap[0]["event"] != "r266_concurrent_diag" {
+		t.Fatalf("snapshot slices aliased each other: %v", second_snap[0])
+	}
+	third_snap := events.snapshot()
+	if third_snap[0]["event"] != "r266_concurrent_diag" {
+		t.Fatalf("snapshot slice aliased internal rows: %v", third_snap[0])
+	}
 }

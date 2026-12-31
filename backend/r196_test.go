@@ -46,6 +46,18 @@ func (e *r196Events) named(name string) []map[string]any {
 	}
 	return out
 }
+
+// snapshot 加锁拷贝全部事件切片并返回副本，锁在复制后释放，避免返回原切片。
+func (e *r196Events) snapshot() []map[string]any {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if len(e.rows) == 0 {
+		return nil
+	}
+	out := make([]map[string]any, len(e.rows))
+	copy(out, e.rows)
+	return out
+}
 func r196Response(data []byte) *http.Response {
 	r := updateResponse(200, data)
 	r.ContentLength = int64(len(data))
