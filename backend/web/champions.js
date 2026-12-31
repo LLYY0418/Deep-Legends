@@ -961,6 +961,8 @@
     state.loading = true;
     const content = root.querySelector(".champion-detail-content");
     if (content) {
+      const title = root.querySelector(".champion-detail-title p");
+      if (title) title.textContent = `韩服 · ${tierLabel(state.tier)} · ${positionLabel(position)}`;
       content.innerHTML = renderDetailSkeleton("ranked");
       content.setAttribute("aria-busy", "true");
       for (const button of root.querySelectorAll("[data-detail-position]")) {

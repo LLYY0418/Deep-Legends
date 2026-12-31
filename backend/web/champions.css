@@ -606,9 +606,10 @@
 .cds-rune-tab { display: flex; flex: 1 1 0; min-width: 0; min-height: 54px; align-items: center; justify-content: space-between; gap: 10px; padding: 6px 12px; background: var(--bg); border: 1px solid var(--line); border-radius: 10px; }
 .cds-rune-tab-icons { display: flex; align-items: center; gap: 8px; }
 .cds-rune-board { display: grid; min-width: 0; flex: 1; grid-template-columns: minmax(0,1.08fr) minmax(0,1fr) minmax(0,.86fr); border-top: 1px solid var(--line); }
-.cds-rune-col { display: grid; min-width: 0; align-content: center; justify-items: center; row-gap: 14px; padding: 12px 10px; }
+.cds-rune-col { display: grid; min-width: 0; align-content: center; justify-items: center; row-gap: 14px; padding: 10px 12px; }
 .cds-rune-col + .cds-rune-col { border-left: 1px solid var(--line); }
-.cds-rune-row { display: flex; width: 100%; min-height: 44px; align-items: center; justify-content: center; gap: 10px; }
+.cds-rune-row { display: flex; width: 100%; min-width: 0; min-height: 44px; align-items: center; justify-content: center; gap: 6px; }
+.cds-rune-row > .cds-bone { max-width: calc((100% - 12px) / 3); height: auto; aspect-ratio: 1; }
 .cds-rune-row.is-keystone, .cds-rune-row.is-spacer { min-height: 52px; }
 .cds-circle-lg { width: 40px; height: 40px; border-radius: 50%; }
 .cds-circle-md { width: 32px; height: 32px; border-radius: 50%; }
@@ -633,10 +634,9 @@
 .cds-stat { display: grid; justify-items: end; gap: 4px; }
 .cds-stat-label { width: 34px; height: 9px; opacity: .72; }
 .cds-stat-val { width: 46px; height: 12px; }
-.cds-build-cols { display: grid; grid-template-columns: minmax(0,1.35fr) repeat(2,minmax(0,1fr)); }
+.cds-build-cols { display: grid; gap: 1px; background: var(--line); grid-template-columns: minmax(0,1.35fr) repeat(2,minmax(0,1fr)); }
 .cds-build-cols.is-arena { grid-template-columns: repeat(2,minmax(0,1fr)); }
-.cds-build-col { display: grid; min-width: 0; align-content: start; gap: 8px; padding: 12px 14px; }
-.cds-build-col + .cds-build-col { border-left: 1px solid var(--line); }
+.cds-build-col { display: grid; background: var(--surface); min-width: 0; align-content: start; gap: 8px; padding: 12px 14px; }
 .cds-col-title { width: 64px; height: 12px; margin-bottom: 2px; }
 .cds-counter-row { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 10px; align-items: stretch; }
 .cds-counter-list { display: grid; }
@@ -644,12 +644,11 @@
 .cds-counter-item:first-child { border-top: 0; }
 .cds-meter { width: 100%; height: 6px; border-radius: 999px; }
 .cds-grid-3 { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 10px; padding: 12px 14px; }
-.cds-grid-2 { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); }
+.cds-grid-2 { display: grid; column-gap: 1px; background: var(--line); grid-template-columns: repeat(2,minmax(0,1fr)); }
 .cds-item-card { display: grid; grid-template-columns: 46px minmax(0,1fr); align-items: center; gap: 10px; padding: 10px 12px; background: var(--bg); border: 1px solid var(--line); border-radius: 10px; }
 .cds-item-card .cds-stats { grid-column: 1/-1; width: 100%; justify-content: space-between; margin-left: 0; padding-top: 6px; border-top: 1px solid var(--line); }
 .cds-row { display: flex; min-height: 58px; align-items: center; gap: 10px; padding: 8px 12px; background: var(--bg); border-top: 1px solid var(--line); }
-.cds-grid-2 > .cds-row:nth-child(odd) { border-right: 1px solid var(--line); }
-.cds-team-card { display: grid; justify-items: center; gap: 10px; padding: 14px 12px; background: var(--bg); border: 1px solid var(--line); border-radius: 10px; }
+.cds-team-card { display: grid; justify-items: center; gap: 10px; padding: 12px 14px; background: var(--bg); border: 1px solid var(--line); border-radius: 10px; }
 .cds-atlas-list { display: grid; }
 .cds-atlas-row { display: flex; min-height: 50px; align-items: center; gap: 10px; padding: 8px 14px; border-top: 1px solid var(--line); }
 .cds-atlas-row:first-child { border-top: 0; }
@@ -708,7 +707,7 @@
   .aram-champions .champion-table-scroll { max-height: 420px; }
   .augment-grid { grid-template-columns: 1fr; }
   .champion-detail-hero { grid-template-columns: 64px minmax(0,1fr); padding: 14px; }
-  .champion-detail-portrait { width: 64px; height: 64px; }
+  .champion-detail-portrait { width: 64px; height: 64px; grid-row: 1; }
   .champion-detail-title h2 { font-size: 19px; }
   .champion-detail-metrics { grid-template-columns: repeat(2,minmax(0,1fr)); }
   .champion-detail-side { width: 100%; grid-column: 1/-1; grid-row: 2; justify-self: stretch; }
@@ -744,8 +743,6 @@
   .cds-counter-row { grid-template-columns: 1fr; }
   .cds-build-cols { grid-template-columns: repeat(2,minmax(0,1fr)); }
   .cds-build-col.is-core { grid-column: 1/-1; }
-  .cds-build-col:nth-child(2) { border-left: 0; border-top: 1px solid var(--line); }
-  .cds-build-col:nth-child(3) { border-top: 1px solid var(--line); }
 }
 
 @media (max-width: 760px) {
@@ -755,20 +752,15 @@
   .cds-counter-item { grid-template-columns: 38px minmax(0,1fr) auto; }
   .counter-meter, .cds-meter { display: none; }
   .cds-build-cols, .cds-build-cols.is-arena, .cds-grid-3, .cds-grid-2 { grid-template-columns: 1fr; }
-  .cds-build-col + .cds-build-col { border-left: 0; border-top: 1px solid var(--line); }
-  .cds-grid-2 > .cds-row:nth-child(odd) { border-right: 0; }
   .cds-skill-order { grid-template-columns: repeat(10,minmax(0,1fr)); }
 }
 
 @container mayhem-pane (max-width: 680px) {
   .cds-grid-3, .cds-grid-2 { grid-template-columns: 1fr; }
-  .cds-grid-2 > .cds-row:nth-child(odd) { border-right: 0; }
 }
 
 @container arena-pane (max-width: 680px) {
   .cds-grid-3, .cds-grid-2, .cds-build-cols.is-arena { grid-template-columns: 1fr; }
-  .cds-grid-2 > .cds-row:nth-child(odd) { border-right: 0; }
-  .cds-build-col + .cds-build-col { border-left: 0; border-top: 1px solid var(--line); }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -971,6 +963,9 @@
 [data-theme="light"] .topcard-stats{--metric-win-color:var(--on-art-win)}
 [data-theme="light"] :is(.mayhem-overview-identity,.arena-overview-identity) :is(h2,small){color:var(--on-art-heading)}
 [data-theme="light"] :is(.mayhem-overview-metrics,.arena-overview-metrics,.champion-detail-metrics)>div{background:var(--surface)}
+[data-theme="light"] .champion-detail-positions button { background: var(--surface); border-color: var(--line); }
+[data-theme="light"] .champion-detail-positions button:hover { border-color: var(--primary); }
+[data-theme="light"] .champion-detail-positions button.is-active { background: var(--primary-soft); border-color: var(--primary); }
 [data-theme="light"] .champion-detail-metrics span{color:var(--muted)}
 [data-theme="light"] .champion-detail-metrics strong{color:var(--ink)}
 [data-theme="light"] .champion-detail-metrics .metric-win strong{color:var(--success)}

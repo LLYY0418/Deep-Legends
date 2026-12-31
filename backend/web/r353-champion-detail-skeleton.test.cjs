@@ -254,6 +254,7 @@ test("R353 P1 排位切路/切段位未命中缓存：展示骨架、切换激�
     const switch_pos_promise = harness.switchDetailPosition("mid");
     await flush_microtasks();
     assert.ok(harness.root.querySelector(".champion-detail-skeleton"), "切路加载中显示骨架");
+    assert.equal(harness.root.querySelector(".champion-detail-title p")?.textContent, "韩服 · 翡翠+ · 中单");
     assert.equal(harness.root.querySelector(".champion-detail-content")?.getAttribute("aria-busy"), "true");
     assert.equal(harness.root.querySelector('[data-detail-position="mid"]')?.getAttribute("aria-pressed"), "true");
     assert.equal(harness.root.querySelector('[data-detail-position="top"]')?.getAttribute("aria-pressed"), "false");
