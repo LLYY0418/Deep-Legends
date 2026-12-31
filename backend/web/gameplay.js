@@ -891,6 +891,69 @@
     state[observerKey] = { disconnect: cleanup,check:append };
     window.reportFlowDiagnostic?.("match_autoload_client","bound",{bound:true,near,requested,started:false});
   }
+  // 生成与实测行等高的轻量虚拟骨架（高度由 CSS 变量 --match-row-height 控制，避免内联 style 违反 CSP）
+  function render_virtual_match_entry(match, playerRef) {
+    if (!matchSubject(match, playerRef)) return "";
+    const result_kind = matchResultKind(match);
+    return `<article class="match-entry is-${result_kind}" data-match-id="${match.gameId}" data-virtual-match=""><div class="match-virtual-skeleton gameplay-skeleton" aria-label="正在显示对局"><span></span><span></span><span></span></div></article>`;
+  }
+  // 按视口扣除顶部导航、召唤师条与筛选条的保守占高、行高及缩放，估算首屏完整渲染行数；高屏不截断，无 IO 时全量渲染
+  function initial_match_hydrate_limit(list) {
+    if (typeof window === "undefined" || !window.IntersectionObserver) return Infinity;
+    let ui_zoom = 1;
+    if (typeof document !== "undefined" && typeof getComputedStyle === "function" && document.documentElement) {
+      const raw_zoom = Number(getComputedStyle(document.documentElement).getPropertyValue("--ui-zoom"));
+      if (raw_zoom > 0) ui_zoom = raw_zoom;
+    }
+    const raw_viewport = Number(window.innerHeight) || 900;
+    const viewport_height = Math.max(480, raw_viewport / ui_zoom);
+    const chrome_height = 260;
+    const row_height = (Number(list?._measuredRowHeight) > 0 ? Number(list._measuredRowHeight) : 124) + 8;
+    const visible_rows = Math.ceil(Math.max(row_height, viewport_height - chrome_height) / row_height);
+    return Math.max(4, visible_rows);
+  }
+  // 分享导出前同步恢复虚拟骨架、恢复筛选装饰并临时开启全行可见以完成所有行的标签与图标适配，随后立即恢复页面状态
+  function hydrate_virtual_matches(container, tab) {
+    if (!container || !tab) return;
+    const player_ref = tab.data?.player?.playerRef || "";
+    const hydrated_lists = new Set();
+    for (const entry of container.querySelectorAll(".match-list > .match-entry[data-virtual-match]")) {
+      const match = (tab.data?.matches || []).find((m) => String(m.gameId) === entry.dataset.matchId);
+      if (!match) continue;
+      const template = document.createElement("template");
+      template.innerHTML = renderMatch(match, player_ref, tab);
+      const rendered = template.content.firstElementChild;
+      if (!rendered) continue;
+      entry.className = rendered.className;
+      entry.replaceChildren(...rendered.childNodes);
+      delete entry.dataset.virtualMatch;
+      entry.style.minHeight = "";
+      bindOverviewContent(entry, tab);
+      applyRenderedMetricStyles(entry);
+      prepareImages(entry);
+      const parent_list = entry.closest(".match-list");
+      if (parent_list) hydrated_lists.add(parent_list);
+    }
+    const target_lists = [...container.querySelectorAll(".match-list")].filter((list) => list.querySelector(".match-entry"));
+    if (!target_lists.length) return;
+    const filters = globalThis.deepLegendsHistoryFilters;
+    const filter_active = Boolean(hydrated_lists.size && filters?.active?.(tab));
+    const filter_ctx = filter_active ? advancedFilterContext(tab) : null;
+    try {
+      // 通过临时属性触发 CSS content-visibility:visible，避免依赖会被克隆清除的行内 style，也不因 checkVisibility 跳过屏外行
+      for (const list of target_lists) list.setAttribute("data-share-layout", "");
+      for (const list of target_lists) {
+        if (filter_active && hydrated_lists.has(list)) {
+          filters.decorate(list, tab, filter_ctx);
+          // decorate(list) 会重建该列表全部行的高级筛选标签，需清除全列表集合的宽度缓存以统一重测
+          for (const collection of list.querySelectorAll(".match-tags-collection")) delete collection._tagFitWidth;
+        }
+        fitMatchTags(list, false);
+      }
+    } finally {
+      for (const list of target_lists) list.removeAttribute("data-share-layout");
+    }
+  }
   function boundMatchDOM(list, tab) {
     if(!list || !window.IntersectionObserver)return;
     list._virtualObserver?.disconnect();list.dataset.matchVirtualizer='';
@@ -900,15 +963,21 @@
     const zoom=entry=>Number(entry.currentCSSZoom) || Number(getComputedStyle(document.documentElement).getPropertyValue('--ui-zoom')) || 1;
     const flush=()=>{
       frame=0;
-      const measured=[...pending].map(([entry,hydrate])=>({entry,hydrate,height:entry.getBoundingClientRect().height/zoom(entry)}));pending.clear();
+      const actionable=[...pending].filter(([entry,hydrate])=>entry.isConnected && (hydrate ? Object.hasOwn(entry.dataset,'virtualMatch') : (!Object.hasOwn(entry.dataset,'virtualMatch') && !tab.openMatches?.has(entry.dataset.matchId))));
+      pending.clear();
+      if(!actionable.length)return;
+      const measured=actionable.map(([entry,hydrate])=>({entry,hydrate,height:entry.getBoundingClientRect().height/zoom(entry)}));
+      const hydrated_entries=[];
       for(const {entry,hydrate,height} of measured){
         if(!entry.isConnected)continue;
         if(hydrate){
           if(!Object.hasOwn(entry.dataset,'virtualMatch'))continue;
           const match=(tab.data?.matches || []).find(m=>String(m.gameId)===entry.dataset.matchId);if(!match)continue;
           const template=document.createElement('template');template.innerHTML=renderMatch(match,tab.data?.player?.playerRef || '',tab);
-          entry.replaceChildren(...template.content.firstElementChild.childNodes);delete entry.dataset.virtualMatch;entry.style.minHeight='';
-          bindOverviewContent(entry,tab);applyRenderedMetricStyles(entry);prepareImages(entry);stats.hydrated++;
+          const rendered=template.content.firstElementChild;if(!rendered)continue;
+          entry.className=rendered.className;
+          entry.replaceChildren(...rendered.childNodes);delete entry.dataset.virtualMatch;entry.style.minHeight='';
+          bindOverviewContent(entry,tab);applyRenderedMetricStyles(entry);prepareImages(entry);hydrated_entries.push(entry);stats.hydrated++;
           requestAnimationFrame(()=>{if(entry.isConnected)stats.height_mismatch_max_px=Math.max(stats.height_mismatch_max_px,Math.abs(entry.getBoundingClientRect().height/zoom(entry)-height));});
         }else{
           if(Object.hasOwn(entry.dataset,'virtualMatch') || tab.openMatches?.has(entry.dataset.matchId) || !(height>0))continue;
@@ -916,11 +985,28 @@
           entry.innerHTML='<div class="match-virtual-skeleton gameplay-skeleton" aria-label="正在显示对局"><span></span><span></span><span></span></div>';stats.collapsed++;
         }
       }
+      // 滚动还原虚拟行且高级筛选激活时，按 list 每批调用一次 decorate 恢复 .af-hit 与多杀标签，并清除列表内受影响集合缓存以统一适配
+      if(hydrated_entries.length){
+        const filters=globalThis.deepLegendsHistoryFilters;
+        if(filters?.active?.(tab)){
+          filters.decorate(list,tab,advancedFilterContext(tab));
+          for(const collection of list.querySelectorAll('.match-tags-collection'))delete collection._tagFitWidth;
+          fitMatchTags(list,false,{defer:true});
+        }
+      }
       if(Date.now()-Number(list._virtualReportedAt || 0)>=60000){list._virtualReportedAt=Date.now();window.reportFlowDiagnostic?.('match_virtual_client','summary',{...stats,zoom:zoom(list)});}
     };
-    const queue=(entry,hydrate)=>{if(pending.get(entry)===true && !hydrate)return;pending.set(entry,hydrate);if(!frame)frame=requestAnimationFrame(flush);};
-    const near=new window.IntersectionObserver(events=>{for(const e of events)if(e.isIntersecting)queue(e.target,true);},{root,rootMargin:'2400px 0px'});
-    const far=new window.IntersectionObserver(events=>{for(const e of events)if(!e.isIntersecting)queue(e.target,false);},{root,rootMargin:'3200px 0px'});
+    const queue=(entry,hydrate)=>{
+      if(hydrate && !Object.hasOwn(entry.dataset,'virtualMatch'))return;
+      if(!hydrate && (Object.hasOwn(entry.dataset,'virtualMatch') || tab.openMatches?.has(entry.dataset.matchId)))return;
+      if(pending.get(entry)===true && !hydrate)return;
+      pending.set(entry,hydrate);
+      if(!frame)frame=requestAnimationFrame(flush);
+    };
+    // 约一行高度缓冲，仅在虚拟骨架临近视口前按需补齐，避免首屏紧接帧触发多余水合与强排
+    const near_margin=Math.max(120,Math.min(180,Math.round((Number(list._measuredRowHeight) || 124)+8)));
+    const near=new window.IntersectionObserver(events=>{for(const e of events)if(e.isIntersecting)queue(e.target,true);},{root,rootMargin:`${near_margin}px 0px`});
+    const far=new window.IntersectionObserver(events=>{for(const e of events)if(!e.isIntersecting)queue(e.target,false);},{root,rootMargin:'1200px 0px'});
     list._virtualObserver={disconnect(){near.disconnect();far.disconnect();if(frame)cancelAnimationFrame(frame);pending.clear();}};
     for(const entry of list.querySelectorAll(':scope > .match-entry:not(.match-pending)')){near.observe(entry);far.observe(entry);}
   }
@@ -948,7 +1034,8 @@
       sentinel.querySelector("[data-load-more]")?.addEventListener("click", () => loadNextMatchWindow(tab));
     }
     observeMatchTierVisibility(container, tab, container.dataset.matchTierScope || matchTierScope(tab));
-    fitMatchTags(container);
+    // 追加或筛选更新列表后改为异步批量测量标签，避免当前宏任务内同步触发强制布局
+    fitMatchTags(container, false, { defer: true });
     bindMatchSentinel(container, tab);
     if (globalThis.deepLegendsHistoryFilters?.active(tab) && !(pagination.historyServiceDown && !pagination.localHasMore)) {
       const ctx=advancedFilterContext(tab),af=globalThis.deepLegendsHistoryFilters;
@@ -1808,7 +1895,8 @@
     }
     const selectionChanged = workspace.tabs._activeKey !== state.activeTabs[group];
     workspace.tabs._activeKey = state.activeTabs[group];
-    requestAnimationFrame(() => updatePlayerTabScrollControls(group, selectionChanged));
+    // 合并同帧重复的标签栏滚动控件测量，避免冗余强排
+    schedule_player_tab_scroll_controls(group, selectionChanged);
   }
   function tabGroup(tab) {
     if (tab?.current && tab.regionResolved === false) return "";
@@ -1846,6 +1934,29 @@
       delete tab.proTeam;
       delete tab.proPlayer;
     }
+  }
+  // 按标签组将同帧多次控件测量合并为单次 rAF 执行；状态挂在函数惰性属性上以自包含兼容单函数提取编译
+  function schedule_player_tab_scroll_controls(group, reveal_active = false) {
+    if (!group) return;
+    if (typeof requestAnimationFrame !== "function") {
+      updatePlayerTabScrollControls(group, reveal_active);
+      return;
+    }
+    const frames = schedule_player_tab_scroll_controls._frames || (schedule_player_tab_scroll_controls._frames = new Map());
+    const pending = frames.get(group);
+    if (pending) {
+      pending.reveal = pending.reveal || reveal_active;
+      return;
+    }
+    const entry = { reveal: reveal_active, frame: 0 };
+    frames.set(group, entry);
+    let ran = false;
+    const frame_id = requestAnimationFrame(() => {
+      ran = true;
+      frames.delete(group);
+      updatePlayerTabScrollControls(group, entry.reveal);
+    });
+    if (!ran) entry.frame = frame_id;
   }
   function updatePlayerTabScrollControls(group, revealActive = false) {
     const { tabs, prev, next } = overviewWorkspace(group);
@@ -2474,12 +2585,22 @@
     clearTimeout(tab._batchTimer);tab._batchTimer=0;
     tab._batchKinds?.clear();
   }
+  // 同步新外框 DOM 属性到保留的原壳层元素，确保同页重绘不替换外框引用且不残留旧属性
+  function sync_shell_element_attributes(target, source) {
+    if (!target || !source || target === source) return;
+    for (const attr of [...target.attributes]) {
+      if (!source.hasAttribute(attr.name)) target.removeAttribute(attr.name);
+    }
+    for (const attr of source.attributes) {
+      if (target.getAttribute(attr.name) !== attr.value) target.setAttribute(attr.name, attr.value);
+    }
+  }
   function flushOverviewBatch(t, k, w) {
     if(!k.length||t.closed||state.destroyed||!t.data)return false;
     if(state.pageHidden){for(const x of k)(t._batchKinds||=new Set()).add(x);if(w)t._batchReason=w;return false;}
     const c=overviewContainer(t);
     if(!c||c._overviewViewTab!==t||t.overviewSubpage||!c.querySelector('.overview-layout')||!c.querySelector('.match-list')||c.querySelector('.match-pending')){rerenderTab(t,w);return true;}
-    if(k.includes("identity")){const s=renderSummonerStrip(t.data,t);if(c._stripHTML!==s){const el=document.createElement('template'),p=t.data.player||{};el.innerHTML=s;const f=el.content.firstElementChild;c.querySelector('.summoner-strip')?.replaceWith(f);c._stripHTML=s;c._backgroundArt=JSON.stringify([p.backgroundSource,p.backgroundPath,p.backgroundSkinId,p.backgroundPosterPath,p.backgroundVideoPath]);bindOverviewContent(f,t,c);prepareImages(f);if(typeof updateFriendPresenceChips==="function")updateFriendPresenceChips();}}
+    if(k.includes("identity")){const s=renderSummonerStrip(t.data,t);if(c._stripHTML!==s){const el=document.createElement('template'),p=t.data.player||{};el.innerHTML=s;const f=el.content.firstElementChild,existing=c.querySelector('.summoner-strip');if(existing && f){sync_shell_element_attributes(existing,f);existing.replaceChildren(...f.childNodes);}else existing?.replaceWith(f);const target=existing || f;c._stripHTML=s;c._backgroundArt=JSON.stringify([p.backgroundSource,p.backgroundPath,p.backgroundSkinId,p.backgroundPosterPath,p.backgroundVideoPath]);if(target){bindOverviewContent(target,t,c);prepareImages(target);}if(typeof updateFriendPresenceChips==="function")updateFriendPresenceChips();}}
     if(k.includes("career"))updateCareerCards(t,"overview_incremental");
     if(k.includes("matches"))renderFilteredMatchView(t);
     return true;
@@ -2500,7 +2621,7 @@
     if(tab.overviewSubpage || tab.advancedMenu?.open){tab.overviewProgressPending=true;tab.overviewRenderDeferred=true;return;}
     if(!container?.querySelector('.overview-layout')){rerenderTab(tab,'stream-first');return;}
     const template=document.createElement('template'),strip=renderSummonerStrip(tab.data,tab);
-    if(container._stripHTML!==strip){template.innerHTML=strip;const fresh=template.content.firstElementChild;container.querySelector('.summoner-strip')?.replaceWith(fresh);container._stripHTML=strip;bindOverviewContent(fresh,tab,container);prepareImages(fresh);}
+    if(container._stripHTML!==strip){template.innerHTML=strip;const fresh=template.content.firstElementChild,existing=container.querySelector('.summoner-strip');if(existing && fresh){sync_shell_element_attributes(existing,fresh);existing.replaceChildren(...fresh.childNodes);}else existing?.replaceWith(fresh);const target=existing || fresh;container._stripHTML=strip;if(target){bindOverviewContent(target,tab,container);prepareImages(target);}}
     updateCareerCards(tab,'stream');
     const list=container.querySelector('.match-list');reconcileFilteredMatchList(list,tab);
     syncMatchFilterPending(container.querySelector('.match-filterbar'),tab);
@@ -2588,6 +2709,11 @@
       }
       return `${typeof value}:${String(value)}`;
     }).join("|");
+    const same_tab_overview = Boolean(sameOverview && (!container._overviewViewTab || container._overviewViewTab === tab));
+    const existing_layout = same_tab_overview ? container.querySelector(".overview-layout") : null;
+    const existing_strip = same_tab_overview && existing_layout ? container.querySelector(".summoner-strip") : null;
+    const existing_career = same_tab_overview && existing_layout ? container.querySelector(".career-column") : null;
+    const active_af_open = Boolean(same_tab_overview && document.activeElement && container.querySelector("[data-af-open]") === document.activeElement);
     const careerSections = sameOverview && container._careerSignature === careerSignature && container.querySelector(".career-column") ? "" : renderCareerSections(data, tab);
     const stripHTML = renderSummonerStrip(data,tab);
     const retainedStrip = sameOverview && container._stripHTML === stripHTML ? container.querySelector(".summoner-strip") : null;
@@ -2612,10 +2738,35 @@
           ${matchesPending(tab)?renderPendingMatchFilters(tab):renderMatchFilters(tab)}
           ${matchDetailsWarning}
           ${riotTab(tab) ? '<div data-current-game hidden></div>' : ""}
-          <div class="match-list">${preserveMatchList ? "" : (matches.length ? matchRenderWindow(matches,tab).map((match) => renderMatch(match, player.playerRef, tab)).join("") : emptyMatches)}</div>
+          <div class="match-list"${typeof window!=="undefined"&&window.IntersectionObserver?' data-match-virtualizer=""':""}>${preserveMatchList ? "" : (matches.length ? (()=>{const limit=initial_match_hydrate_limit(retainedMatchList);return matchRenderWindow(matches,tab).map((match,index) => (index<limit || tab.openMatches?.has(String(match.gameId))) ? renderMatch(match, player.playerRef, tab) : render_virtual_match_entry(match, player.playerRef)).join("");})() : emptyMatches)}</div>
           <div class="match-pagination${tab.loadingMore ? " is-loading" : ""}" data-match-sentinel aria-live="polite"${sentinelHidden}>${paginationCopy}</div>
         </section>
       </div>`;
+    // 同 tab 同 matchTierScope 有效概览重绘：在绑定前将新属性与新子树移入原壳层容器，保留三处外框引用且不叠加旧绑定
+    if (existing_strip && !retainedStrip) {
+      const fresh_strip = container.querySelector(".summoner-strip");
+      if (fresh_strip && fresh_strip !== existing_strip) {
+        sync_shell_element_attributes(existing_strip, fresh_strip);
+        existing_strip.replaceChildren(...fresh_strip.childNodes);
+        fresh_strip.replaceWith(existing_strip);
+      }
+    }
+    if (existing_layout) {
+      const fresh_layout = container.querySelector(".overview-layout");
+      if (fresh_layout && fresh_layout !== existing_layout) {
+        sync_shell_element_attributes(existing_layout, fresh_layout);
+        existing_layout.replaceChildren(...fresh_layout.childNodes);
+        fresh_layout.replaceWith(existing_layout);
+      }
+    }
+    if (existing_career && !retainedCareer) {
+      const fresh_career = container.querySelector(".career-column");
+      if (fresh_career && fresh_career !== existing_career) {
+        sync_shell_element_attributes(existing_career, fresh_career);
+        existing_career.replaceChildren(...fresh_career.childNodes);
+        fresh_career.replaceWith(existing_career);
+      }
+    }
     const newCareerChildren = [...(container.querySelector(".career-column")?.children || [])];
     const careerChildHTML = newCareerChildren.map(child => child.outerHTML);
     if (tab.loading && rawMatches.length && !matchesPending(tab)) {
@@ -2623,6 +2774,10 @@
     }
     if (retainedFilterbar) {syncMatchFilterPending(retainedFilterbar,tab);container.querySelector(".match-filterbar")?.replaceWith(retainedFilterbar);}
     bindOverviewContent(container, tab);
+    if (active_af_open) {
+      const af_open = container.querySelector("[data-af-open]");
+      if (af_open && document.activeElement !== af_open) af_open.focus?.({ preventScroll: true });
+    }
     applyRenderedMetricStyles(container);
     if (preserveMatchList) {
       container.querySelector(".match-list")?.replaceWith(retainedMatchList);
@@ -3478,6 +3633,8 @@
     clearTimeout(state.overviewShareResetTimer);
     try {
       if(!window.deepLegendsOverviewShare){state.overviewShareLoading=true;await window.deepLegendsSections.load("overview-share");if(!window.deepLegendsOverviewShare)throw 0;}
+      // 生成分享图前先恢复虚拟骨架行，保证导出包含全部对局内容
+      hydrate_virtual_matches(container, tab);
       return await window.deepLegendsOverviewShare.generate(container,tab,{state,privacyName,normalizeMatchCount,showToast});
     } catch(e) {
       const set=(s,t)=>{state.overviewShareStatus=s;for(const b of document.querySelectorAll("[data-generate-overview-share]")){b.className=`overview-share-action is-${s}`;b.disabled=false;if(b.lastElementChild)b.lastElementChild.textContent=t;}};
@@ -4056,7 +4213,10 @@
     }
     return doc._matchTagsPopover;
   }
-  function fitMatchTags(container, onlyNew = false) {
+  // 支持 defer 选项：列表批量插入或变更时复用共享 rAF 队列一次批量读写，默认保持同步兼容直接调用
+  function fitMatchTags(container, onlyNew = false, options = {}) {
+    // 仅跳过惰性模板文档（nodeType===9 且无 defaultView 与 body），放行 Document 本身及普通轻量对象
+    if (!container || (container.ownerDocument?.nodeType === 9 && !container.ownerDocument.defaultView && !container.ownerDocument.body)) return;
     const fits=[];
     const batch=jobs=>{
       const measured=[];
@@ -4113,7 +4273,12 @@
         }
       }
     }
-    batch(fits);
+    // 列表更新路径走共享 rAF 批量读写；无 requestAnimationFrame 时自动降级同步测量
+    if (options?.defer && typeof requestAnimationFrame === "function") {
+      for (const job of fits) queueFit(job);
+    } else {
+      batch(fits);
+    }
   }
   function matchTagsBackgroundAllowed(tab) {
     return !state.destroyed && !document.hidden && !document.documentElement?.hasAttribute?.("data-in-game") && !riotTab(tab) && connected() && state.section==="overview" && !tab.closed && !tab.overviewSubpage && activeTab(tabGroup(tab))===tab && !["ChampSelect","GameStart","InProgress","Reconnect"].includes(state.beacon?.phase || state.live?.phase);
@@ -5249,21 +5414,32 @@
     let revisionSkipped=0,imagesRecreated=0;
     const beforeLP=new Set([...previous].filter(([,m])=>m.lpDelta!=null).map(([id])=>id));
     const metaKey=m=>[+!m.tagsAvailable,+!m.perkStatsStale,+!m.scorePartsLoaded,...(m.participants||[]).map(p=>[p.keyword,p.proPlayer?.playerName,p.proPlayer?.teamCode,+!p.proPlayer?.secondary,+!p.taggable,+!p.isCurrent,p.playerRef].join("\0"))].join("\x01");
-    for(const match of visible) {
+    const hydrate_limit = initial_match_hydrate_limit(list);
+    const hydrated_nodes = [];
+    for(let index=0;index<visible.length;index++) {
+      const match=visible[index];
       const id=String(match.gameId),cached=cache.get(id);
       let entry=entries.get(id),old=previous.get(id);
       if(!entry && cached?.match===match){entry=cached.entry;old=cached.match;cache.delete(id);entries.set(id,entry);}
       const sameRev=Boolean(old?.revision && old.revision===match.revision && metaKey(old)===metaKey(match) && (window.deepLegendsPlayerTags?.signature(old)||"")===(window.deepLegendsPlayerTags?.signature(match)||""));
       const changed=old!==match && !sameRev && (!old || matchContentVersion(old)!==matchContentVersion(match));
-      if(entry && !changed)patchLPChip(entry,match);
+      if(entry && !changed && !Object.hasOwn(entry.dataset,'virtualMatch'))patchLPChip(entry,match);
+      const should_hydrate=index<hydrate_limit || Boolean(tab.openMatches?.has(id));
+      const is_virtual=Boolean(entry && Object.hasOwn(entry.dataset,'virtualMatch'));
       const wasOpen=entry?.querySelector('[data-toggle-match][aria-expanded="true"]');
-      if(entry && !changed && (!wasOpen || tab.openMatches.has(id))){if(old?.revision===match.revision)revisionSkipped++;continue;}
-      const template=document.createElement('template');template.innerHTML=renderMatch(match,playerRef,tab);
-      const replacement=template.content.firstElementChild;imagesRecreated+=replacement.querySelectorAll("img").length;bindOverviewContent(replacement,tab);applyRenderedMetricStyles(replacement);prepareImages(replacement);
+      if(entry && !changed && (!wasOpen || tab.openMatches?.has(id)) && (!should_hydrate || !is_virtual)){if(old?.revision===match.revision)revisionSkipped++;continue;}
+      const template=document.createElement('template');
+      template.innerHTML=should_hydrate ? renderMatch(match,playerRef,tab) : render_virtual_match_entry(match,playerRef);
+      const replacement=template.content.firstElementChild;
+      // 完整与虚拟分支统一防空：缺主体产生空模板时移除无效旧条目并跳过，避免写入 null
+      if(!replacement){if(entry?.parentNode===list)entry.remove();entries.delete(id);continue;}
+      if(should_hydrate){imagesRecreated+=replacement.querySelectorAll("img").length;hydrated_nodes.push(replacement);}
       if(entry?.parentNode===list)entry.replaceWith(replacement);entries.set(id,replacement);
     }
     let position=0;
-    for(const match of visible){const entry=entries.get(String(match.gameId));entry.hidden=false;if(list.children[position]!==entry){const placeholder=list.children[position];if(placeholder?.classList.contains('match-pending'))placeholder.replaceWith(entry);else list.insertBefore(entry,placeholder || null);}position++;}
+    for(const match of visible){const entry=entries.get(String(match.gameId));if(!entry)continue;entry.hidden=false;if(list.children[position]!==entry){const placeholder=list.children[position];if(placeholder?.classList.contains('match-pending'))placeholder.replaceWith(entry);else list.insertBefore(entry,placeholder || null);}position++;}
+    // 新建完整行先接入 list 后再统一绑定与批量适配标签，避免脱离模板触发二次 defer 或逐行强排
+    for(const replacement of hydrated_nodes){bindOverviewContent(replacement,tab);applyRenderedMetricStyles(replacement);prepareImages(replacement);}
     if(visible.length){for(const child of [...list.children])if(!child.matches('.match-entry') || !tab.loading && child.classList.contains('match-pending'))child.remove();}
     else {
       const capability=(tab.data?.capabilities || []).find(item=>item.name==='match-history');
@@ -5493,7 +5669,34 @@
     syncRecentHeadingTypography(container);
     if(container.querySelector("[data-season-data-note]"))bindSeasonDataNotes(container);
     bindScoreDetails(container,tab);
-    requestAnimationFrame(()=>{if(container.isConnected)fitMatchTags(container,true);});
+    // 已接入主文档时并入共享 rAF 队列批量适配；脱离文档的模板节点合并到单次 rAF 内同步批量适配，避免嵌套双 rAF 与逐行强排
+    if (container.isConnected) {
+      fitMatchTags(container, true, { defer: true });
+    } else if (typeof requestAnimationFrame === "function" && typeof document !== "undefined") {
+      const pending_nodes = document._pendingTagFitNodes ||= new Set();
+      pending_nodes.add(container);
+      if (!document._pendingTagFitFrame) {
+        let ran = false;
+        const frame_id = requestAnimationFrame(() => {
+          ran = true;
+          document._pendingTagFitFrame = 0;
+          const ready_nodes = [...pending_nodes].filter((node) => node?.isConnected);
+          pending_nodes.clear();
+          if (!ready_nodes.length) return;
+          const collections = [];
+          const seen = new Set();
+          for (const node of ready_nodes) {
+            for (const item of node.querySelectorAll(".match-tags-collection")) {
+              if (!seen.has(item)) { seen.add(item); collections.push(item); }
+            }
+          }
+          if (collections.length) {
+            fitMatchTags({ ownerDocument: document, querySelectorAll: () => collections }, true);
+          }
+        });
+        if (!ran) document._pendingTagFitFrame = frame_id || 1;
+      }
+    }
     setTimeout(()=>hydrateVisibleMatchTags(container,tab),0);
     const scroll=matchTierScrollRoot(container);
     if(scroll && scroll._matchTagTab!==tab) {if(scroll._matchTagHandler)scroll.removeEventListener("scroll",scroll._matchTagHandler);scroll._matchTagTab=tab;scroll._matchTagHandler=()=>hydrateVisibleMatchTags(overviewContainer(tab)||container,tab);scroll.addEventListener("scroll",scroll._matchTagHandler,{passive:true});}
