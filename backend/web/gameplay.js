@@ -891,6 +891,38 @@
     state[observerKey] = { disconnect: cleanup,check:append };
     window.reportFlowDiagnostic?.("match_autoload_client","bound",{bound:true,near,requested,started:false});
   }
+  // 生成与实测行等高的轻量虚拟骨架（高度由 CSS 变量 --match-row-height 控制，避免内联 style 违反 CSP）
+  function render_virtual_match_entry(match, playerRef) {
+    if (!matchSubject(match, playerRef)) return "";
+    const result_kind = matchResultKind(match);
+    return `<article class="match-entry is-${result_kind}" data-match-id="${match.gameId}" data-virtual-match=""><div class="match-virtual-skeleton gameplay-skeleton" aria-label="正在显示对局"><span></span><span></span><span></span></div></article>`;
+  }
+  // 计算首屏及邻近缓冲区需要直接完整渲染的对局行数；无 IntersectionObserver 时全量渲染以安全降级
+  function initial_match_hydrate_limit() {
+    if (typeof window === "undefined" || !window.IntersectionObserver) return Infinity;
+    const viewport_height = Math.max(600, Math.min(Number(window.innerHeight) || 900, 1400));
+    return Math.max(6, Math.min(10, Math.ceil(viewport_height / 132) + 1));
+  }
+  // 将指定容器内的虚拟骨架行全部恢复为完整 DOM（用于分享导出等需要全量快照的场景）
+  function hydrate_virtual_matches(container, tab) {
+    if (!container || !tab) return;
+    const player_ref = tab.data?.player?.playerRef || "";
+    for (const entry of container.querySelectorAll(".match-list > .match-entry[data-virtual-match]")) {
+      const match = (tab.data?.matches || []).find((m) => String(m.gameId) === entry.dataset.matchId);
+      if (!match) continue;
+      const template = document.createElement("template");
+      template.innerHTML = renderMatch(match, player_ref, tab);
+      const rendered = template.content.firstElementChild;
+      if (!rendered) continue;
+      entry.className = rendered.className;
+      entry.replaceChildren(...rendered.childNodes);
+      delete entry.dataset.virtualMatch;
+      entry.style.minHeight = "";
+      bindOverviewContent(entry, tab);
+      applyRenderedMetricStyles(entry);
+      prepareImages(entry);
+    }
+  }
   function boundMatchDOM(list, tab) {
     if(!list || !window.IntersectionObserver)return;
     list._virtualObserver?.disconnect();list.dataset.matchVirtualizer='';
@@ -900,14 +932,19 @@
     const zoom=entry=>Number(entry.currentCSSZoom) || Number(getComputedStyle(document.documentElement).getPropertyValue('--ui-zoom')) || 1;
     const flush=()=>{
       frame=0;
-      const measured=[...pending].map(([entry,hydrate])=>({entry,hydrate,height:entry.getBoundingClientRect().height/zoom(entry)}));pending.clear();
+      const actionable=[...pending].filter(([entry,hydrate])=>entry.isConnected && (hydrate ? Object.hasOwn(entry.dataset,'virtualMatch') : (!Object.hasOwn(entry.dataset,'virtualMatch') && !tab.openMatches?.has(entry.dataset.matchId))));
+      pending.clear();
+      if(!actionable.length)return;
+      const measured=actionable.map(([entry,hydrate])=>({entry,hydrate,height:entry.getBoundingClientRect().height/zoom(entry)}));
       for(const {entry,hydrate,height} of measured){
         if(!entry.isConnected)continue;
         if(hydrate){
           if(!Object.hasOwn(entry.dataset,'virtualMatch'))continue;
           const match=(tab.data?.matches || []).find(m=>String(m.gameId)===entry.dataset.matchId);if(!match)continue;
           const template=document.createElement('template');template.innerHTML=renderMatch(match,tab.data?.player?.playerRef || '',tab);
-          entry.replaceChildren(...template.content.firstElementChild.childNodes);delete entry.dataset.virtualMatch;entry.style.minHeight='';
+          const rendered=template.content.firstElementChild;if(!rendered)continue;
+          entry.className=rendered.className;
+          entry.replaceChildren(...rendered.childNodes);delete entry.dataset.virtualMatch;entry.style.minHeight='';
           bindOverviewContent(entry,tab);applyRenderedMetricStyles(entry);prepareImages(entry);stats.hydrated++;
           requestAnimationFrame(()=>{if(entry.isConnected)stats.height_mismatch_max_px=Math.max(stats.height_mismatch_max_px,Math.abs(entry.getBoundingClientRect().height/zoom(entry)-height));});
         }else{
@@ -918,9 +955,16 @@
       }
       if(Date.now()-Number(list._virtualReportedAt || 0)>=60000){list._virtualReportedAt=Date.now();window.reportFlowDiagnostic?.('match_virtual_client','summary',{...stats,zoom:zoom(list)});}
     };
-    const queue=(entry,hydrate)=>{if(pending.get(entry)===true && !hydrate)return;pending.set(entry,hydrate);if(!frame)frame=requestAnimationFrame(flush);};
-    const near=new window.IntersectionObserver(events=>{for(const e of events)if(e.isIntersecting)queue(e.target,true);},{root,rootMargin:'2400px 0px'});
-    const far=new window.IntersectionObserver(events=>{for(const e of events)if(!e.isIntersecting)queue(e.target,false);},{root,rootMargin:'3200px 0px'});
+    const queue=(entry,hydrate)=>{
+      if(hydrate && !Object.hasOwn(entry.dataset,'virtualMatch'))return;
+      if(!hydrate && (Object.hasOwn(entry.dataset,'virtualMatch') || tab.openMatches?.has(entry.dataset.matchId)))return;
+      if(pending.get(entry)===true && !hydrate)return;
+      pending.set(entry,hydrate);
+      if(!frame)frame=requestAnimationFrame(flush);
+    };
+    // 缩小视口外预渲染边距，仅对视口及邻近行保持完整 DOM，屏外保留等高骨架并在临近视口前 hydrate
+    const near=new window.IntersectionObserver(events=>{for(const e of events)if(e.isIntersecting)queue(e.target,true);},{root,rootMargin:'320px 0px'});
+    const far=new window.IntersectionObserver(events=>{for(const e of events)if(!e.isIntersecting)queue(e.target,false);},{root,rootMargin:'1200px 0px'});
     list._virtualObserver={disconnect(){near.disconnect();far.disconnect();if(frame)cancelAnimationFrame(frame);pending.clear();}};
     for(const entry of list.querySelectorAll(':scope > .match-entry:not(.match-pending)')){near.observe(entry);far.observe(entry);}
   }
@@ -948,7 +992,8 @@
       sentinel.querySelector("[data-load-more]")?.addEventListener("click", () => loadNextMatchWindow(tab));
     }
     observeMatchTierVisibility(container, tab, container.dataset.matchTierScope || matchTierScope(tab));
-    fitMatchTags(container);
+    // 追加或筛选更新列表后改为异步批量测量标签，避免当前宏任务内同步触发强制布局
+    fitMatchTags(container, false, { defer: true });
     bindMatchSentinel(container, tab);
     if (globalThis.deepLegendsHistoryFilters?.active(tab) && !(pagination.historyServiceDown && !pagination.localHasMore)) {
       const ctx=advancedFilterContext(tab),af=globalThis.deepLegendsHistoryFilters;
@@ -1808,7 +1853,8 @@
     }
     const selectionChanged = workspace.tabs._activeKey !== state.activeTabs[group];
     workspace.tabs._activeKey = state.activeTabs[group];
-    requestAnimationFrame(() => updatePlayerTabScrollControls(group, selectionChanged));
+    // 合并同帧重复的标签栏滚动控件测量，避免冗余强排
+    schedule_player_tab_scroll_controls(group, selectionChanged);
   }
   function tabGroup(tab) {
     if (tab?.current && tab.regionResolved === false) return "";
@@ -1846,6 +1892,26 @@
       delete tab.proTeam;
       delete tab.proPlayer;
     }
+  }
+  const tab_scroll_control_frames = new Map();
+  // 按标签组将同帧多次控件测量合并为单次 rAF 执行，不延迟首帧控件状态更新
+  function schedule_player_tab_scroll_controls(group, reveal_active = false) {
+    if (!group) return;
+    if (typeof requestAnimationFrame !== "function") {
+      updatePlayerTabScrollControls(group, reveal_active);
+      return;
+    }
+    const pending = tab_scroll_control_frames.get(group);
+    if (pending) {
+      pending.reveal = pending.reveal || reveal_active;
+      return;
+    }
+    const entry = { reveal: reveal_active, frame: 0 };
+    entry.frame = requestAnimationFrame(() => {
+      tab_scroll_control_frames.delete(group);
+      updatePlayerTabScrollControls(group, entry.reveal);
+    });
+    tab_scroll_control_frames.set(group, entry);
   }
   function updatePlayerTabScrollControls(group, revealActive = false) {
     const { tabs, prev, next } = overviewWorkspace(group);
@@ -2612,7 +2678,7 @@
           ${matchesPending(tab)?renderPendingMatchFilters(tab):renderMatchFilters(tab)}
           ${matchDetailsWarning}
           ${riotTab(tab) ? '<div data-current-game hidden></div>' : ""}
-          <div class="match-list">${preserveMatchList ? "" : (matches.length ? matchRenderWindow(matches,tab).map((match) => renderMatch(match, player.playerRef, tab)).join("") : emptyMatches)}</div>
+          <div class="match-list"${typeof window!=="undefined"&&window.IntersectionObserver?' data-match-virtualizer=""':""}>${preserveMatchList ? "" : (matches.length ? (()=>{const limit=initial_match_hydrate_limit();return matchRenderWindow(matches,tab).map((match,index) => (index<limit || tab.openMatches?.has(String(match.gameId))) ? renderMatch(match, player.playerRef, tab) : render_virtual_match_entry(match, player.playerRef)).join("");})() : emptyMatches)}</div>
           <div class="match-pagination${tab.loadingMore ? " is-loading" : ""}" data-match-sentinel aria-live="polite"${sentinelHidden}>${paginationCopy}</div>
         </section>
       </div>`;
@@ -3478,6 +3544,8 @@
     clearTimeout(state.overviewShareResetTimer);
     try {
       if(!window.deepLegendsOverviewShare){state.overviewShareLoading=true;await window.deepLegendsSections.load("overview-share");if(!window.deepLegendsOverviewShare)throw 0;}
+      // 生成分享图前先恢复虚拟骨架行，保证导出包含全部对局内容
+      hydrate_virtual_matches(container, tab);
       return await window.deepLegendsOverviewShare.generate(container,tab,{state,privacyName,normalizeMatchCount,showToast});
     } catch(e) {
       const set=(s,t)=>{state.overviewShareStatus=s;for(const b of document.querySelectorAll("[data-generate-overview-share]")){b.className=`overview-share-action is-${s}`;b.disabled=false;if(b.lastElementChild)b.lastElementChild.textContent=t;}};
@@ -4056,7 +4124,9 @@
     }
     return doc._matchTagsPopover;
   }
-  function fitMatchTags(container, onlyNew = false) {
+  // 支持 defer 选项：列表批量插入或变更时复用共享 rAF 队列一次批量读写，默认保持同步兼容直接调用
+  function fitMatchTags(container, onlyNew = false, options = {}) {
+    if (!container || !container.ownerDocument?.body) return;
     const fits=[];
     const batch=jobs=>{
       const measured=[];
@@ -4113,7 +4183,12 @@
         }
       }
     }
-    batch(fits);
+    // 列表更新路径走共享 rAF 批量读写；无 requestAnimationFrame 时自动降级同步测量
+    if (options?.defer && typeof requestAnimationFrame === "function") {
+      for (const job of fits) queueFit(job);
+    } else {
+      batch(fits);
+    }
   }
   function matchTagsBackgroundAllowed(tab) {
     return !state.destroyed && !document.hidden && !document.documentElement?.hasAttribute?.("data-in-game") && !riotTab(tab) && connected() && state.section==="overview" && !tab.closed && !tab.overviewSubpage && activeTab(tabGroup(tab))===tab && !["ChampSelect","GameStart","InProgress","Reconnect"].includes(state.beacon?.phase || state.live?.phase);
@@ -5249,18 +5324,29 @@
     let revisionSkipped=0,imagesRecreated=0;
     const beforeLP=new Set([...previous].filter(([,m])=>m.lpDelta!=null).map(([id])=>id));
     const metaKey=m=>[+!m.tagsAvailable,+!m.perkStatsStale,+!m.scorePartsLoaded,...(m.participants||[]).map(p=>[p.keyword,p.proPlayer?.playerName,p.proPlayer?.teamCode,+!p.proPlayer?.secondary,+!p.taggable,+!p.isCurrent,p.playerRef].join("\0"))].join("\x01");
-    for(const match of visible) {
+    const hydrate_limit = initial_match_hydrate_limit();
+    for(let index=0;index<visible.length;index++) {
+      const match=visible[index];
       const id=String(match.gameId),cached=cache.get(id);
       let entry=entries.get(id),old=previous.get(id);
       if(!entry && cached?.match===match){entry=cached.entry;old=cached.match;cache.delete(id);entries.set(id,entry);}
       const sameRev=Boolean(old?.revision && old.revision===match.revision && metaKey(old)===metaKey(match) && (window.deepLegendsPlayerTags?.signature(old)||"")===(window.deepLegendsPlayerTags?.signature(match)||""));
       const changed=old!==match && !sameRev && (!old || matchContentVersion(old)!==matchContentVersion(match));
-      if(entry && !changed)patchLPChip(entry,match);
+      if(entry && !changed && !Object.hasOwn(entry.dataset,'virtualMatch'))patchLPChip(entry,match);
+      const should_hydrate=index<hydrate_limit || tab.openMatches.has(id);
+      const is_virtual=Boolean(entry && Object.hasOwn(entry.dataset,'virtualMatch'));
       const wasOpen=entry?.querySelector('[data-toggle-match][aria-expanded="true"]');
-      if(entry && !changed && (!wasOpen || tab.openMatches.has(id))){if(old?.revision===match.revision)revisionSkipped++;continue;}
-      const template=document.createElement('template');template.innerHTML=renderMatch(match,playerRef,tab);
-      const replacement=template.content.firstElementChild;imagesRecreated+=replacement.querySelectorAll("img").length;bindOverviewContent(replacement,tab);applyRenderedMetricStyles(replacement);prepareImages(replacement);
-      if(entry?.parentNode===list)entry.replaceWith(replacement);entries.set(id,replacement);
+      if(entry && !changed && (!wasOpen || tab.openMatches.has(id)) && (!should_hydrate || !is_virtual)){if(old?.revision===match.revision)revisionSkipped++;continue;}
+      const template=document.createElement('template');
+      if(should_hydrate){
+        template.innerHTML=renderMatch(match,playerRef,tab);
+        const replacement=template.content.firstElementChild;imagesRecreated+=replacement.querySelectorAll("img").length;bindOverviewContent(replacement,tab);applyRenderedMetricStyles(replacement);prepareImages(replacement);
+        if(entry?.parentNode===list)entry.replaceWith(replacement);entries.set(id,replacement);
+      }else{
+        template.innerHTML=render_virtual_match_entry(match,playerRef);
+        const replacement=template.content.firstElementChild;
+        if(entry?.parentNode===list)entry.replaceWith(replacement);entries.set(id,replacement);
+      }
     }
     let position=0;
     for(const match of visible){const entry=entries.get(String(match.gameId));entry.hidden=false;if(list.children[position]!==entry){const placeholder=list.children[position];if(placeholder?.classList.contains('match-pending'))placeholder.replaceWith(entry);else list.insertBefore(entry,placeholder || null);}position++;}
@@ -5493,7 +5579,9 @@
     syncRecentHeadingTypography(container);
     if(container.querySelector("[data-season-data-note]"))bindSeasonDataNotes(container);
     bindScoreDetails(container,tab);
-    requestAnimationFrame(()=>{if(container.isConnected)fitMatchTags(container,true);});
+    // 仅在节点已接入主文档时立即入队；脱离文档的模板节点延至下一帧接入后再入队，避免 inert document.body 为空
+    if (container.isConnected) fitMatchTags(container, true, { defer: true });
+    else requestAnimationFrame(() => { if (container.isConnected) fitMatchTags(container, true, { defer: true }); });
     setTimeout(()=>hydrateVisibleMatchTags(container,tab),0);
     const scroll=matchTierScrollRoot(container);
     if(scroll && scroll._matchTagTab!==tab) {if(scroll._matchTagHandler)scroll.removeEventListener("scroll",scroll._matchTagHandler);scroll._matchTagTab=tab;scroll._matchTagHandler=()=>hydrateVisibleMatchTags(overviewContainer(tab)||container,tab);scroll.addEventListener("scroll",scroll._matchTagHandler,{passive:true});}

@@ -1920,8 +1920,11 @@ body.overview-share-document::-webkit-scrollbar { display: none; }
 @container matches-column (max-width:720px){.match-pending .match-players{display:none}}
 .match-kda{justify-self:stretch}
 .match-pending [data-match-layout][data-icon-overlap]{grid-template-columns:124px minmax(0,96px) minmax(0,1fr)}
-.match-list[data-match-virtualizer]>.match-entry{content-visibility:visible;contain-intrinsic-size:none;contain:layout style paint}
-.match-list[data-match-virtualizer]>.match-entry[data-virtual-match]{content-visibility:hidden;contain:strict}
+/* 恢复未展开已挂载行的视口外跳过渲染，避免屏外行在首次布局和关闭筛选时触发全量回流 */
+.match-list[data-match-virtualizer]>.match-entry{content-visibility:auto;contain-intrinsic-size:auto var(--match-row-height,124px);contain:layout style paint}
+/* 展开详情或分享导出表面需要完整可见，保证高度与导出渲染准确 */
+.match-list[data-match-virtualizer]>.match-entry:has(>.match-detail),.overview-share-surface .match-list[data-match-virtualizer]>.match-entry{content-visibility:visible;contain-intrinsic-size:none}
+.match-list[data-match-virtualizer]>.match-entry[data-virtual-match]{min-height:var(--match-row-height,124px);content-visibility:hidden;contain:strict}
 .career-column>.rank-career-section{display:flex;flex-direction:column}
 .career-column>.rank-career-section>header,.career-column>.rank-career-section>.rank-list{flex:none}
 
