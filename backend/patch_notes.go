@@ -168,7 +168,97 @@ func validatePatchDocument(d patchNoteDocument) error {
 	}
 	return nil
 }
+type bundled_patch_notes_template struct {
+	docs      []patchNoteDocument
+	canonical []byte
+	ok        bool
+}
+
+// 进程内仅严格解码校验一次不可变内置公告，并缓存其规范化 JSON 字节，
+// 供启动初始化、磁盘规范化副本与相同镜像返回按完整字节相等直接复用。
+var load_bundled_patch_notes_template = sync.OnceValue(func() bundled_patch_notes_template {
+	docs, err := decode_patch_notes_strict(bundledPatchNotes)
+	if err != nil {
+		return bundled_patch_notes_template{}
+	}
+	canonical, marshal_err := json.Marshal(patchNoteFeed{Schema: 1, Versions: docs})
+	if marshal_err != nil {
+		canonical = nil
+	}
+	return bundled_patch_notes_template{
+		docs:      docs,
+		canonical: canonical,
+		ok:        true,
+	}
+})
+
+// 深拷贝公告模式结构中的所有可变切片，避免调用方修改污染进程共享只读模板。
+func clone_patch_note_mode(src patchNoteMode) patchNoteMode {
+	if src.Sections == nil {
+		return patchNoteMode{}
+	}
+	sections := make([]patchNoteSection, len(src.Sections))
+	for i, section := range src.Sections {
+		cloned_section := section
+		if section.Items != nil {
+			items := make([]string, len(section.Items))
+			copy(items, section.Items)
+			cloned_section.Items = items
+		}
+		if section.Entries != nil {
+			entries := make([]patchNoteEntry, len(section.Entries))
+			for j, entry := range section.Entries {
+				cloned_entry := entry
+				if entry.Groups != nil {
+					groups := make([]patchNoteGroup, len(entry.Groups))
+					for k, group := range entry.Groups {
+						cloned_group := group
+						if group.Lines != nil {
+							lines := make([]patchNoteLine, len(group.Lines))
+							copy(lines, group.Lines)
+							cloned_group.Lines = lines
+						}
+						groups[k] = cloned_group
+					}
+					cloned_entry.Groups = groups
+				}
+				entries[j] = cloned_entry
+			}
+			cloned_section.Entries = entries
+		}
+		sections[i] = cloned_section
+	}
+	return patchNoteMode{Sections: sections}
+}
+
+// 深拷贝公告文档切片，保留 nil 与空切片语义差异并完全隔离可变切片。
+func clone_patch_note_documents(src []patchNoteDocument) []patchNoteDocument {
+	if src == nil {
+		return nil
+	}
+	out := make([]patchNoteDocument, len(src))
+	for i, doc := range src {
+		cloned_doc := doc
+		cloned_doc.Modes.Ranked = clone_patch_note_mode(doc.Modes.Ranked)
+		cloned_doc.Modes.Mayhem = clone_patch_note_mode(doc.Modes.Mayhem)
+		cloned_doc.Modes.Arena = clone_patch_note_mode(doc.Modes.Arena)
+		out[i] = cloned_doc
+	}
+	return out
+}
+
 func decodePatchNotes(raw []byte) ([]patchNoteDocument, error) {
+	if len(raw) > patchNotesLimit {
+		return nil, errors.New("patch notes too large")
+	}
+	tpl := load_bundled_patch_notes_template()
+	if tpl.ok && (bytes.Equal(raw, bundledPatchNotes) || (len(tpl.canonical) > 0 && bytes.Equal(raw, tpl.canonical))) {
+		return clone_patch_note_documents(tpl.docs), nil
+	}
+	return decode_patch_notes_strict(raw)
+}
+
+func decode_patch_notes_strict(raw []byte) ([]patchNoteDocument, error) {
 	if len(raw) > patchNotesLimit {
 		return nil, errors.New("patch notes too large")
 	}

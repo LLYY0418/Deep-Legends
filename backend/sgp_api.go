@@ -891,7 +891,84 @@ func (p *sgpProvider) matchHistoryFilteredOn(ctx context.Context, client *LCUCli
 
 type sgpEmptyHistoryEntry struct{ Offset int }
 
+type sgp_decoded_history_game struct {
+	info *riotMatchInfo
+	err  error
+}
+
+// 对整页 SGP 对局原始 JSON 执行有界并行解码（仅由赛季后台大页显式启用）：
+// 调用者作为第 0 路参与解码，其余路径按互不重叠的连续下标分片并发执行，
+// 等待全部结束后再由调用者按原始下标顺序做诊断、计数与不可变缓存写入。
+func decode_sgp_history_page_games(ctx context.Context, page *sgpMatchHistoryPage, decode_workers int) ([]sgp_decoded_history_game, error) {
+	total := len(page.Games)
+	results := make([]sgp_decoded_history_game, total)
+	if total == 0 {
+		return results, nil
+	}
+	workers := decode_workers
+	if workers > 4 {
+		workers = 4
+	}
+	if workers > total {
+		workers = total
+	}
+	if workers <= 1 || total < 16 {
+		for index, game := range page.Games {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			info, err := decodeSGPHistoryGame(game.JSON)
+			results[index] = sgp_decoded_history_game{info: info, err: err}
+		}
+		return results, nil
+	}
+	decode_range := func(start_idx, end_idx int) {
+		for index := start_idx; index < end_idx; index++ {
+			if ctx.Err() != nil {
+				return
+			}
+			info, err := decodeSGPHistoryGame(page.Games[index].JSON)
+			results[index] = sgp_decoded_history_game{info: info, err: err}
+		}
+	}
+	var wg sync.WaitGroup
+	chunk := (total + workers - 1) / workers
+	first_end := min(chunk, total)
+	for worker := 1; worker < workers; worker++ {
+		start_idx := worker * chunk
+		if start_idx >= total {
+			break
+		}
+		end_idx := min(start_idx+chunk, total)
+		wg.Add(1)
+		go func(s, e int) {
+			defer wg.Done()
+			defer func() {
+				if recovered := recover(); recovered != nil {
+					reportBackendPanic("sgp.decode_page", recovered)
+					for idx := s; idx < e; idx++ {
+						if results[idx].info == nil && results[idx].err == nil {
+							results[idx].err = errors.New("sgp game decode panic")
+						}
+					}
+				}
+			}()
+			decode_range(s, e)
+		}(start_idx, end_idx)
+	}
+	decode_range(0, first_end)
+	wg.Wait()
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	return results, nil
+}
+
 func (p *sgpProvider) matchHistoryFilteredWithDecodeOn(ctx context.Context, client *LCUClient, serverID, puuid string, start, count int, tags []string, useCache bool, empty *[]sgpEmptyHistoryEntry) ([]*riotMatchInfo, int, bool, error) {
+	return p.match_history_filtered_with_decode_workers_on(ctx, client, serverID, puuid, start, count, tags, useCache, empty, 1)
+}
+
+func (p *sgpProvider) match_history_filtered_with_decode_workers_on(ctx context.Context, client *LCUClient, serverID, puuid string, start, count int, tags []string, useCache bool, empty *[]sgpEmptyHistoryEntry, decode_workers int) ([]*riotMatchInfo, int, bool, error) {
 	// Successful cached pages remain reusable. A failed page must be read again
 	// upstream before it can count as a second empty-record observation.
 	overviewCostFromContext(ctx).addHistoryCall()
@@ -970,11 +1047,19 @@ func (p *sgpProvider) matchHistoryFilteredWithDecodeOn(ctx context.Context, clie
 			}
 			return nil, 0, false, err
 		}
+		decoded_games, decode_ctx_err := decode_sgp_history_page_games(ctx, &page, decode_workers)
+		if decode_ctx_err != nil {
+			if len(games) > 0 {
+				partialErr = decode_ctx_err
+				break
+			}
+			return nil, 0, false, decode_ctx_err
+		}
 		participantKeys := make(map[string]struct{})
 		parsedPageGames := make([]*riotMatchInfo, 0, len(page.Games))
 		decodeFailed := 0
 		for index, game := range page.Games {
-			decoded, decodeErr := decodeSGPHistoryGame(game.JSON)
+			decoded, decodeErr := decoded_games[index].info, decoded_games[index].err
 			if decodeErr != nil {
 				if empty != nil && (len(strings.TrimSpace(string(game.JSON))) == 0 || strings.TrimSpace(string(game.JSON)) == "null" || strings.TrimSpace(string(game.JSON)) == `""`) {
 					*empty = append(*empty, sgpEmptyHistoryEntry{Offset: pageStart + index})
