@@ -582,10 +582,76 @@
 .champion-state p { max-width: 500px; margin: 5px 0 14px; font-size: 12px; }
 .champion-state.is-error > span { color: var(--danger); background: var(--danger-soft); }
 .champion-state.is-arena { min-height: 430px; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius-md); }
-.champions-skeleton, .champion-detail-skeleton { display: grid; gap: 1px; padding: 1px; background: var(--line); border: 1px solid var(--line); border-radius: var(--radius-md); overflow: hidden; }
+.champions-skeleton { display: grid; gap: 1px; padding: 1px; background: var(--line); border: 1px solid var(--line); border-radius: var(--radius-md); overflow: hidden; }
 .champions-skeleton span { display: block; height: 58px; background: linear-gradient(100deg,var(--surface) 20%,var(--surface-strong) 45%,var(--surface) 70%); background-size: 220% 100%; animation: champion-shimmer 1.35s ease-in-out infinite; }
-.champion-detail-skeleton { margin-top: 10px; }
-.champion-detail-skeleton span { display: block; height: 112px; background: linear-gradient(100deg,var(--surface) 20%,var(--surface-strong) 45%,var(--surface) 70%); background-size: 220% 100%; animation: champion-shimmer 1.35s ease-in-out infinite; }
+/* 英雄详情结构化骨架：对照排位/海克斯/斗魂/图鉴真实布局，复用亮暗色板变量且禁止交互聚焦 */
+.champion-detail-skeleton { display: block; min-width: 0; pointer-events: none; user-select: none; }
+.champion-detail-skeleton.is-mayhem, .champion-detail-skeleton.is-arena { margin-top: 0; }
+.champion-detail-skeleton.is-atlas { padding: 10px 0; }
+.cds-stack { display: grid; gap: 10px; min-width: 0; }
+.cds-card { display: flex; min-width: 0; flex-direction: column; overflow: hidden; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius-md); }
+.cds-bone { display: block; flex: 0 0 auto; border-radius: 6px; background: linear-gradient(100deg,var(--surface-strong) 20%,color-mix(in oklab,var(--line) 72%,var(--surface)) 45%,var(--surface-strong) 70%); background-size: 220% 100%; animation: champion-shimmer 1.35s ease-in-out infinite; }
+.cds-head { display: flex; min-height: 44px; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 14px; border-bottom: 1px solid var(--line); }
+.cds-head-copy { display: grid; gap: 5px; min-width: 0; }
+.cds-title { width: 92px; height: 14px; }
+.cds-subtitle { width: 144px; height: 10px; opacity: .75; }
+.cds-badge { width: 52px; height: 18px; border-radius: 999px; }
+.cds-toolbar { display: flex; align-items: center; gap: 8px; }
+.cds-pill { width: 76px; height: 34px; border-radius: 9px; }
+.cds-pill.is-wide { width: 96px; }
+.cds-loadout-row { display: grid; grid-template-columns: minmax(0,1.85fr) minmax(330px,1.08fr); align-items: stretch; gap: 10px; }
+.cds-loadout-main { display: grid; min-width: 0; grid-template-rows: minmax(0,1fr) auto; gap: 10px; }
+.cds-loadout-side { display: grid; min-width: 0; grid-template-rows: repeat(3,max-content); align-content: start; gap: 10px; }
+.cds-rune-tabs { display: flex; gap: 6px; padding: 10px 14px; }
+.cds-rune-tab { display: flex; flex: 1 1 0; min-width: 0; min-height: 54px; align-items: center; justify-content: space-between; gap: 10px; padding: 6px 12px; background: var(--bg); border: 1px solid var(--line); border-radius: 10px; }
+.cds-rune-tab-icons { display: flex; align-items: center; gap: 8px; }
+.cds-rune-board { display: grid; min-width: 0; flex: 1; grid-template-columns: minmax(0,1.08fr) minmax(0,1fr) minmax(0,.86fr); border-top: 1px solid var(--line); }
+.cds-rune-col { display: grid; min-width: 0; align-content: center; justify-items: center; row-gap: 14px; padding: 10px 12px; }
+.cds-rune-col + .cds-rune-col { border-left: 1px solid var(--line); }
+.cds-rune-row { display: flex; width: 100%; min-width: 0; min-height: 44px; align-items: center; justify-content: center; gap: 6px; }
+.cds-rune-row > .cds-bone { max-width: calc((100% - 12px) / 3); height: auto; aspect-ratio: 1; }
+.cds-rune-row.is-keystone, .cds-rune-row.is-spacer { min-height: 52px; }
+.cds-circle-lg { width: 40px; height: 40px; border-radius: 50%; }
+.cds-circle-md { width: 32px; height: 32px; border-radius: 50%; }
+.cds-circle-sm { width: 24px; height: 24px; border-radius: 50%; }
+.cds-circle-xs { width: 26px; height: 26px; border-radius: 50%; }
+.cds-skill-body { display: grid; gap: 10px; padding: 12px 14px; }
+.cds-skill-top { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.cds-skill-order { display: grid; grid-template-columns: repeat(15,minmax(0,1fr)); gap: 4px; }
+.cds-skill-cell { width: 100%; height: 28px; border-radius: 6px; }
+.cds-side-body { display: grid; gap: 8px; padding: 10px 12px 12px; }
+.cds-side-row, .cds-option-row { display: flex; min-height: 54px; align-items: center; justify-content: space-between; gap: 8px; padding: 7px 10px; background: color-mix(in oklab,var(--bg) 62%,transparent); border: 1px solid var(--line); border-radius: 8px; }
+.cds-icon-chain { display: flex; min-width: 0; align-items: center; gap: 6px; }
+.cds-icon-lg { width: 46px; height: 46px; border-radius: 9px; }
+.cds-icon-md { width: 38px; height: 38px; border-radius: 8px; }
+.cds-avatar { width: 34px; height: 34px; border-radius: 50%; }
+.cds-rank { width: 18px; height: 14px; border-radius: 4px; }
+.cds-lines { display: grid; min-width: 0; flex: 1 1 auto; gap: 5px; }
+.cds-lines.is-end { justify-items: end; flex: 0 1 auto; }
+.cds-line-md { width: min(100%,116px); height: 12px; }
+.cds-line-sm { width: min(100%,74px); height: 9px; opacity: .75; }
+.cds-stats { display: flex; flex: 0 0 auto; align-items: center; gap: 10px; margin-left: auto; }
+.cds-stat { display: grid; justify-items: end; gap: 4px; }
+.cds-stat-label { width: 34px; height: 9px; opacity: .72; }
+.cds-stat-val { width: 46px; height: 12px; }
+.cds-build-cols { display: grid; gap: 1px; background: var(--line); grid-template-columns: minmax(0,1.35fr) repeat(2,minmax(0,1fr)); }
+.cds-build-cols.is-arena { grid-template-columns: repeat(2,minmax(0,1fr)); }
+.cds-build-col { display: grid; background: var(--surface); min-width: 0; align-content: start; gap: 8px; padding: 12px 14px; }
+.cds-col-title { width: 64px; height: 12px; margin-bottom: 2px; }
+.cds-counter-row { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 10px; align-items: stretch; }
+.cds-counter-list { display: grid; }
+.cds-counter-item { display: grid; min-height: 60px; grid-template-columns: 38px minmax(0,1fr) minmax(48px,76px) auto; align-items: center; gap: 9px; padding: 7px 12px; background: var(--bg); border-top: 1px solid var(--line); }
+.cds-counter-item:first-child { border-top: 0; }
+.cds-meter { width: 100%; height: 6px; border-radius: 999px; }
+.cds-grid-3 { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 10px; padding: 12px 14px; }
+.cds-grid-2 { display: grid; column-gap: 1px; background: var(--line); grid-template-columns: repeat(2,minmax(0,1fr)); }
+.cds-item-card { display: grid; grid-template-columns: 46px minmax(0,1fr); align-items: center; gap: 10px; padding: 10px 12px; background: var(--bg); border: 1px solid var(--line); border-radius: 10px; }
+.cds-item-card .cds-stats { grid-column: 1/-1; width: 100%; justify-content: space-between; margin-left: 0; padding-top: 6px; border-top: 1px solid var(--line); }
+.cds-row { display: flex; min-height: 58px; align-items: center; gap: 10px; padding: 8px 12px; background: var(--bg); border-top: 1px solid var(--line); }
+.cds-team-card { display: grid; justify-items: center; gap: 10px; padding: 12px 14px; background: var(--bg); border: 1px solid var(--line); border-radius: 10px; }
+.cds-atlas-list { display: grid; }
+.cds-atlas-row { display: flex; min-height: 50px; align-items: center; gap: 10px; padding: 8px 14px; border-top: 1px solid var(--line); }
+.cds-atlas-row:first-child { border-top: 0; }
 @keyframes champion-shimmer { from { background-position: 100% 0; } to { background-position: -100% 0; } }
 
 @media (max-width: 1260px) {
@@ -641,7 +707,7 @@
   .aram-champions .champion-table-scroll { max-height: 420px; }
   .augment-grid { grid-template-columns: 1fr; }
   .champion-detail-hero { grid-template-columns: 64px minmax(0,1fr); padding: 14px; }
-  .champion-detail-portrait { width: 64px; height: 64px; }
+  .champion-detail-portrait { width: 64px; height: 64px; grid-row: 1; }
   .champion-detail-title h2 { font-size: 19px; }
   .champion-detail-metrics { grid-template-columns: repeat(2,minmax(0,1fr)); }
   .champion-detail-side { width: 100%; grid-column: 1/-1; grid-row: 2; justify-self: stretch; }
@@ -672,20 +738,34 @@
 }
 
 @media (max-width: 1180px) {
-  .champion-loadout-row { grid-template-columns: 1fr; }
-  .loadout-side { grid-template-rows: none; grid-template-columns: repeat(2,minmax(0,1fr)); }
+  .champion-loadout-row, .cds-loadout-row { grid-template-columns: 1fr; }
+  .loadout-side, .cds-loadout-side { grid-template-rows: none; grid-template-columns: repeat(2,minmax(0,1fr)); }
+  .cds-counter-row { grid-template-columns: 1fr; }
+  .cds-build-cols { grid-template-columns: repeat(2,minmax(0,1fr)); }
+  .cds-build-col.is-core { grid-column: 1/-1; }
 }
 
 @media (max-width: 760px) {
-  .loadout-side { grid-template-columns: 1fr; }
-  .rune-page-tabs { flex-direction: column; }
+  .loadout-side, .cds-loadout-side { grid-template-columns: 1fr; }
+  .rune-page-tabs, .cds-rune-tabs { flex-direction: column; }
   .counter-champion { grid-template-columns: 42px minmax(0,1fr) auto 12px; }
-  .counter-meter { display: none; }
+  .cds-counter-item { grid-template-columns: 38px minmax(0,1fr) auto; }
+  .counter-meter, .cds-meter { display: none; }
+  .cds-build-cols, .cds-build-cols.is-arena, .cds-grid-3, .cds-grid-2 { grid-template-columns: 1fr; }
+  .cds-skill-order { grid-template-columns: repeat(10,minmax(0,1fr)); }
+}
+
+@container mayhem-pane (max-width: 680px) {
+  .cds-grid-3, .cds-grid-2 { grid-template-columns: 1fr; }
+}
+
+@container arena-pane (max-width: 680px) {
+  .cds-grid-3, .cds-grid-2, .cds-build-cols.is-arena { grid-template-columns: 1fr; }
 }
 
 @media (prefers-reduced-motion: reduce) {
   .champion-mode-tab::after, .champion-table tbody tr { transition: none; }
-  .champions-skeleton span, .champion-detail-skeleton span { animation: none; }
+  .champions-skeleton span, .champion-detail-skeleton .cds-bone { animation: none; }
 }
 
 /* 斗魂竞技场改版：宽屏左侧常驻梯度，窄屏通过按钮打开梯度面板。 */
@@ -883,6 +963,9 @@
 [data-theme="light"] .topcard-stats{--metric-win-color:var(--on-art-win)}
 [data-theme="light"] :is(.mayhem-overview-identity,.arena-overview-identity) :is(h2,small){color:var(--on-art-heading)}
 [data-theme="light"] :is(.mayhem-overview-metrics,.arena-overview-metrics,.champion-detail-metrics)>div{background:var(--surface)}
+[data-theme="light"] .champion-detail-positions button { background: var(--surface); border-color: var(--line); }
+[data-theme="light"] .champion-detail-positions button:hover { border-color: var(--primary); }
+[data-theme="light"] .champion-detail-positions button.is-active { background: var(--primary-soft); border-color: var(--primary); }
 [data-theme="light"] .champion-detail-metrics span{color:var(--muted)}
 [data-theme="light"] .champion-detail-metrics strong{color:var(--ink)}
 [data-theme="light"] .champion-detail-metrics .metric-win strong{color:var(--success)}

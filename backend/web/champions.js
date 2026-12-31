@@ -529,23 +529,25 @@
       appScroll?.scrollTo({ top: 0, behavior: "instant" });
       return;
     }
-    state.loading = true;
+    // 先递增请求令牌并优先查缓存，命中时直接展示详情，避免闪出骨架或重复请求。
     const token = state.detailRequestToken + 1;
     state.detailRequestToken = token;
     const current = () => token === state.detailRequestToken && Number(state.selected?.championId) === championID && state.mode === "ranked";
-    render();
-    appScroll?.scrollTo({ top: 0, behavior: "instant" });
-    const query = `mode=ranked&champion=${encodeURIComponent(champion)}&position=${encodeURIComponent(position)}&tier=${encodeURIComponent(state.tier)}`;
     const cacheKey = `${championID}:${position}:${state.tier}`;
     const cached = state.detailCache.get(cacheKey);
     if (cached) {
       state.detail = cached;
       state.loading = false;
+      state.error = "";
       render();
       appScroll?.scrollTo({ top: 0, behavior: "instant" });
       root.querySelector("[data-champion-back]")?.focus({ preventScroll: true });
       return;
     }
+    state.loading = true;
+    render();
+    appScroll?.scrollTo({ top: 0, behavior: "instant" });
+    const query = `mode=ranked&champion=${encodeURIComponent(champion)}&position=${encodeURIComponent(position)}&tier=${encodeURIComponent(state.tier)}`;
     try {
       const detail = await api(`/api/champions/detail?${query}`, "detail");
       if (!current()) return;
@@ -919,6 +921,7 @@
     state.selected = null;
     state.detailChampionID = 0;
     (state.detailByMode||={})[state.mode]=0;
+    state.loading = false;
     state.error = "";
     render();
     requestAnimationFrame(() => appScroll?.scrollTo({ top: state.listScroll, behavior: "instant" }));
@@ -942,17 +945,10 @@
     const cacheKey = `${championID}:${position}:${state.tier}`;
     state.detailPosition = position;
     state.error = "";
-    state.loading = true;
     const token = state.detailRequestToken + 1;
     state.detailRequestToken = token;
     const current = () => token === state.detailRequestToken && Number(state.selected?.championId) === championID && state.mode === "ranked";
-    const content = root.querySelector(".champion-detail-content");
-    if (content) content.innerHTML = renderDetailSkeleton();
-    for (const button of root.querySelectorAll("[data-detail-position]")) {
-      const active = button.dataset.detailPosition === position;
-      button.classList.toggle("is-active", active);
-      button.setAttribute("aria-pressed", String(active));
-    }
+    // 切分路前先查缓存，命中时直接渲染，不闪骨架也不发重复请求。
     const cached = state.detailCache.get(cacheKey);
     if (cached) {
       if (!current()) return;
@@ -960,6 +956,22 @@
       state.loading = false;
       render();
       return;
+    }
+    state.detail = null;
+    state.loading = true;
+    const content = root.querySelector(".champion-detail-content");
+    if (content) {
+      const title = root.querySelector(".champion-detail-title p");
+      if (title) title.textContent = `韩服 · ${tierLabel(state.tier)} · ${positionLabel(position)}`;
+      content.innerHTML = renderDetailSkeleton("ranked");
+      content.setAttribute("aria-busy", "true");
+      for (const button of root.querySelectorAll("[data-detail-position]")) {
+        const active = button.dataset.detailPosition === position;
+        button.classList.toggle("is-active", active);
+        button.setAttribute("aria-pressed", String(active));
+      }
+    } else {
+      render();
     }
     const query = `mode=ranked&champion=${encodeURIComponent(champion)}&position=${encodeURIComponent(position)}&tier=${encodeURIComponent(state.tier)}`;
     try {
@@ -1001,6 +1013,12 @@
 	  const position = firstPositionOf({ position: state.detailPosition || state.detail?.position || state.selected?.position });
 	  if (!position) {
 		openDetail(state.selected);
+		return;
+	  }
+	  // 切段位命中缓存时直接交由 switchDetailPosition 渲染，避免先闪一次骨架。
+	  const cacheKey = `${Number(state.selected.championId)}:${position}:${nextTier}`;
+	  if (state.detailCache?.get(cacheKey)) {
+		switchDetailPosition(position);
 		return;
 	  }
 	  state.detail = null;
@@ -1176,7 +1194,7 @@
       <div class="mayhem-overview-identity"><span class="champion-detail-portrait"><img data-queued-src="${imageURL(source, path)}" alt="${escapeHTML(title)}" decoding="async" data-champion-image><span>${escapeHTML(title.slice(0, 1))}</span></span><div><h2>${escapeHTML(title)} ${heroTier ? gradeBadge(heroTier.grade, "arena-title-tier") : ""}</h2><small>${escapeHTML(subtitle)} · 总榜第 ${Number(row.rank) || "—"} 位${localNote}</small></div></div>
       ${metricCards.length?`<div class="mayhem-overview-metrics" data-metric-count="${metricCards.length}">${metricCards.join("")}</div>`:""}
     </section>`;
-    if (state.mayhemDetailLoading && !detail) return overview + renderDetailSkeleton();
+    if (state.mayhemDetailLoading && !detail) return overview + renderDetailSkeleton("mayhem");
     if (state.mayhemDetailError && !detail) return overview + renderError(state.mayhemDetailError, true);
     if (!detail) return overview + '<div class="arena-pane-empty"><strong>详情暂时不可用</strong><span>左侧英雄梯度仍可继续浏览</span></div>';
     const staleNotice = state.mayhemDetailError
@@ -1367,7 +1385,7 @@
     const tabs=[["champions","适配英雄",champions.length],["combinations","常见组合",combos.length],["items","搭配装备",items.length]];
     const tabbar=`<div class="mayhem-atlas-tabs"><div class="aramkit-segments" role="tablist">${tabs.map(([key,name,count])=>`<button role="tab" type="button" data-atlas-tab="${key}" aria-selected="${state.atlasTab===key}" class="${state.atlasTab===key?"is-active":""}">${name} <small>${count}</small></button>`).join("")}</div>${state.atlasTab==="champions"?`<div class="mayhem-atlas-tools">${aramkitSelect("fitStage",[["all","全部阶段"],...[1,2,3,4].map(n=>[String(n),`第 ${n} 阶段`])],"适配英雄阶段")}<label class="champion-search compact"><input type="search" aria-label="搜索适配英雄" placeholder="搜索英雄" value="${escapeHTML(state.fitQuery)}" data-aramkit-fit-search></label></div>`:""}</div>`;
     const body=state.atlasTab==="combinations"?renderARAMKitCombos(combos,"常见组合",combos.length,true):state.atlasTab==="items"?renderARAMKitItems(items,undefined,undefined,true):`<div class="mayhem-fit-list"><div class="mayhem-fit-columns"><span>#</span><span>英雄</span><span>搭配胜率</span><span>选取率</span><span>英雄胜率</span><span>胜率提升</span><span>场次</span><span>梯度</span></div>${champions.map(fitRow).join("")}</div>`;
-    return `<header class="mayhem-atlas-detail-head is-${escapeHTML(item.rarity||"unknown")}">${assetImage({source:item.imageSource,path:item.imagePath,fallbackPath:item.imageFallbackPath,name:item.name},"augment-icon")}<div><span class="rarity-label is-${escapeHTML(item.rarity||"unknown")}">${rarityLabel(item.rarity)}</span><h3>${gradeBadge(item.grade, "atlas-detail-grade")}<span>${escapeHTML(item.name)}</span></h3></div><div class="mayhem-atlas-description">${renderMayhemAtlasDescription(item)}</div></header><div class="mayhem-atlas-metrics">${[["排名",item.rank?"#"+number(item.rank):""],["胜率",Number.isFinite(item.winRate)?percent(item.winRate):""],["选取率",Number.isFinite(item.popularity)?percent(item.popularity):""],["场次",item.games?compactNumber(item.games):""],["可选阶段",(item.availableStages||[]).join(" · ")]].map(([label,value])=>`<div><small>${label}</small><b class="${label==="胜率"?"win-rate-value":""}">${value}</b></div>`).join("")}</div><div class="mayhem-atlas-detail-body">${bestCards}${tabbar}<div class="mayhem-atlas-tab-content" role="tabpanel">${state.mayhemAugmentLoading&&!detail?renderDetailSkeleton():body}</div></div>`;
+    return `<header class="mayhem-atlas-detail-head is-${escapeHTML(item.rarity||"unknown")}">${assetImage({source:item.imageSource,path:item.imagePath,fallbackPath:item.imageFallbackPath,name:item.name},"augment-icon")}<div><span class="rarity-label is-${escapeHTML(item.rarity||"unknown")}">${rarityLabel(item.rarity)}</span><h3>${gradeBadge(item.grade, "atlas-detail-grade")}<span>${escapeHTML(item.name)}</span></h3></div><div class="mayhem-atlas-description">${renderMayhemAtlasDescription(item)}</div></header><div class="mayhem-atlas-metrics">${[["排名",item.rank?"#"+number(item.rank):""],["胜率",Number.isFinite(item.winRate)?percent(item.winRate):""],["选取率",Number.isFinite(item.popularity)?percent(item.popularity):""],["场次",item.games?compactNumber(item.games):""],["可选阶段",(item.availableStages||[]).join(" · ")]].map(([label,value])=>`<div><small>${label}</small><b class="${label==="胜率"?"win-rate-value":""}">${value}</b></div>`).join("")}</div><div class="mayhem-atlas-detail-body">${bestCards}${tabbar}<div class="mayhem-atlas-tab-content" role="tabpanel"${state.mayhemAugmentLoading&&!detail?' aria-busy="true"':""}>${state.mayhemAugmentLoading&&!detail?renderDetailSkeleton("atlas"):body}</div></div>`;
   }
 
   // 说明只认海克斯本身的效果文案。详情接口以前回的是页面 SEO 摘要
@@ -1464,7 +1482,7 @@
       </div>
       <div class="arena-overview-secondary">${secondaryMetrics}${renderArenaSortBar()}</div>
     </section>`;
-    if (state.arenaDetailLoading) return overview + renderDetailSkeleton();
+    if (state.arenaDetailLoading) return overview + renderDetailSkeleton("arena");
     if (state.arenaDetailError) return overview + `<div class="arena-detail-content">${renderError(state.arenaDetailError, true)}${renderArenaFirstPlaces({})}</div>`;
     if (!detail) return overview + `<div class="arena-detail-content"><div class="arena-pane-empty"><strong>详情暂时不可用</strong><span>左侧英雄梯度仍可继续浏览</span></div>${renderArenaFirstPlaces({})}</div>`;
     return overview + renderArenaDetailContent(detail);
@@ -1829,7 +1847,7 @@
     const pickRate = positionStats?.pickRate ?? row.pickRate;
     const banRate = positionStats?.banRate ?? row.banRate;
     const positionsMarkup = hasPositions ? `<div class="champion-detail-positions" data-count="${positions.length}" role="group" aria-label="${escapeHTML(title)}可用分路">${positions.map((item) => `<button type="button" class="${item.position === activePosition ? "is-active" : ""}" aria-pressed="${item.position === activePosition}" data-detail-position="${escapeHTML(item.position)}">${positionIcon(item.position)}<span><strong>${escapeHTML(positionLabel(item.position))}</strong><small><span class="metric-win">${percent(item.winRate)}</span><span aria-hidden="true">·</span><span class="metric-pick">占${percent(item.roleRate)}</span></small></span></button>`).join("")}</div>` : "";
-    const detailBody = state.loading ? `<div class="champion-detail-content">${renderDetailSkeleton()}</div>` : state.error ? renderError(state.error, true) : detail ? renderDetailContent(detail) : renderError("详情暂时不可用", true);
+    const detailBody = state.loading ? `<div class="champion-detail-content" aria-busy="true">${renderDetailSkeleton("ranked")}</div>` : state.error ? renderError(state.error, true) : detail ? renderDetailContent(detail) : renderError("详情暂时不可用", true);
     const modeLabel = state.mode === "ranked" ? "梯度榜" : state.mode === "arena" ? "斗魂竞技场" : "海克斯大乱斗";
 	const detailTierSelect = state.mode === "ranked" ? `<label class="champion-tier-select select-wrap champion-detail-tier-select"><span>段位</span><select data-champion-tier aria-label="切换英雄详情段位">${renderTierOptions()}</select></label>` : "";
     root.innerHTML = `<div class="champion-detail-toolbar"><button class="champion-back" type="button" data-champion-back><span aria-hidden="true">←</span> 返回${modeLabel}</button>${detailTierSelect}</div>
@@ -2443,7 +2461,54 @@
   }
 
   function renderSkeleton() { return `<div class="champions-skeleton" aria-label="正在联网读取英雄数据"><span></span><span></span><span></span><span></span><span></span><span></span></div>`; }
-  function renderDetailSkeleton() { return `<div class="champion-detail-skeleton" aria-label="正在读取英雄详情"><span></span><span></span><span></span></div>`; }
+  // 对照排位/海克斯/斗魂/图鉴真实详情布局生成结构化骨架，仅在加载中展示，不造假数据、不产生交互焦点。
+  function renderDetailSkeleton(variant = "ranked") {
+    const skel_kind = ["ranked", "mayhem", "arena", "atlas"].includes(variant) ? variant : "ranked";
+    const skel_labels = {
+      ranked: "正在读取英雄详情",
+      mayhem: "正在读取海克斯大乱斗英雄详情",
+      arena: "正在读取斗魂竞技场英雄详情",
+      atlas: "正在读取海克斯详情",
+    };
+    const skel_repeat = (count, markup) => Array.from({ length: count }, (_, idx) => markup(idx)).join("");
+    const skel_card_head = (has_badge = true, has_sub = false) => `<div class="cds-head"><div class="cds-head-copy"><span class="cds-bone cds-title"></span>${has_sub ? '<span class="cds-bone cds-subtitle"></span>' : ""}</div>${has_badge ? '<span class="cds-bone cds-badge"></span>' : ""}</div>`;
+    const skel_stats_pair = (cols = 2) => `<div class="cds-stats" data-cols="${cols}">${skel_repeat(cols, () => '<div class="cds-stat"><span class="cds-bone cds-stat-label"></span><span class="cds-bone cds-stat-val"></span></div>')}</div>`;
+
+    if (skel_kind === "mayhem") {
+      // 对照海克斯详情：页签条 + 海克斯推荐三列卡 + 装备/组合两列区
+      const mayhem_tabs = '<div class="cds-toolbar"><span class="cds-bone cds-pill is-wide"></span><span class="cds-bone cds-pill"></span></div>';
+      const mayhem_augments = `<div class="cds-card">${skel_card_head(true, true)}<div class="cds-grid-3">${skel_repeat(6, () => `<div class="cds-item-card"><span class="cds-bone cds-icon-lg"></span><div class="cds-lines"><span class="cds-bone cds-line-md"></span><span class="cds-bone cds-line-sm"></span></div>${skel_stats_pair(2)}</div>`)}</div></div>`;
+      const mayhem_rows = `<div class="cds-card">${skel_card_head(true, false)}<div class="cds-grid-2">${skel_repeat(6, () => `<div class="cds-row"><span class="cds-bone cds-rank"></span><span class="cds-bone cds-icon-md"></span><div class="cds-lines"><span class="cds-bone cds-line-md"></span><span class="cds-bone cds-line-sm"></span></div>${skel_stats_pair(2)}</div>`)}</div></div>`;
+      return `<div class="champion-detail-skeleton is-mayhem" role="status" aria-busy="true" aria-label="${skel_labels.mayhem}" data-skeleton-variant="mayhem"><div class="cds-stack" aria-hidden="true">${mayhem_tabs}${mayhem_augments}${mayhem_rows}</div></div>`;
+    }
+
+    if (skel_kind === "arena") {
+      // 对照斗魂详情：海克斯双列列表 + 棱彩/核心装 + 吃鸡/协同三列卡
+      const arena_augments = `<div class="cds-card">${skel_card_head(true, true)}<div class="cds-grid-2">${skel_repeat(6, () => `<div class="cds-row"><span class="cds-bone cds-rank"></span><span class="cds-bone cds-icon-lg"></span><div class="cds-lines"><span class="cds-bone cds-line-md"></span><span class="cds-bone cds-line-sm"></span></div>${skel_stats_pair(2)}</div>`)}</div></div>`;
+      const arena_items = `<div class="cds-card">${skel_card_head(true, false)}<div class="cds-build-cols is-arena">${skel_repeat(2, () => `<div class="cds-build-col"><span class="cds-bone cds-col-title"></span>${skel_repeat(3, () => `<div class="cds-option-row"><div class="cds-icon-chain">${skel_repeat(3, () => '<span class="cds-bone cds-icon-md"></span>')}</div>${skel_stats_pair(2)}</div>`)}</div>`)}</div></div>`;
+      const arena_teams = `<div class="cds-card">${skel_card_head(true, true)}<div class="cds-grid-3">${skel_repeat(3, () => `<div class="cds-team-card"><div class="cds-icon-chain">${skel_repeat(3, () => '<span class="cds-bone cds-avatar"></span>')}</div><span class="cds-bone cds-line-md"></span>${skel_stats_pair(2)}</div>`)}</div></div>`;
+      return `<div class="champion-detail-skeleton is-arena" role="status" aria-busy="true" aria-label="${skel_labels.arena}" data-skeleton-variant="arena"><div class="cds-stack" aria-hidden="true">${arena_augments}${arena_items}${arena_teams}</div></div>`;
+    }
+
+    if (skel_kind === "atlas") {
+      // 对照海克斯图鉴详情：适配英雄表格行占位
+      const atlas_rows = skel_repeat(5, () => `<div class="cds-atlas-row"><span class="cds-bone cds-rank"></span><span class="cds-bone cds-avatar"></span><div class="cds-lines"><span class="cds-bone cds-line-md"></span><span class="cds-bone cds-line-sm"></span></div>${skel_stats_pair(3)}</div>`);
+      return `<div class="champion-detail-skeleton is-atlas" role="status" aria-busy="true" aria-label="${skel_labels.atlas}" data-skeleton-variant="atlas"><div class="cds-card" aria-hidden="true"><div class="cds-atlas-list">${atlas_rows}</div></div></div>`;
+    }
+
+    // 默认排位详情：对照 renderRuneWorkspace + renderRankedBuild + renderCounters 真实层级
+    const rune_tabs = `<div class="cds-rune-tabs">${skel_repeat(2, () => `<div class="cds-rune-tab"><div class="cds-rune-tab-icons"><span class="cds-bone cds-circle-md"></span><span class="cds-bone cds-circle-sm"></span></div><div class="cds-lines is-end"><span class="cds-bone cds-stat-val"></span><span class="cds-bone cds-stat-label"></span></div></div>`)}</div>`;
+    const rune_primary = `<div class="cds-rune-col is-primary"><div class="cds-rune-row is-keystone">${skel_repeat(3, () => '<span class="cds-bone cds-circle-lg"></span>')}</div>${skel_repeat(3, () => `<div class="cds-rune-row">${skel_repeat(3, () => '<span class="cds-bone cds-circle-md"></span>')}</div>`)}</div>`;
+    const rune_sub = `<div class="cds-rune-col"><div class="cds-rune-row is-spacer"></div>${skel_repeat(3, () => `<div class="cds-rune-row">${skel_repeat(3, () => '<span class="cds-bone cds-circle-md"></span>')}</div>`)}</div>`;
+    const rune_shards = `<div class="cds-rune-col is-shards"><div class="cds-rune-row is-spacer"></div>${skel_repeat(3, () => `<div class="cds-rune-row">${skel_repeat(3, () => '<span class="cds-bone cds-circle-xs"></span>')}</div>`)}</div>`;
+    const rune_card = `<div class="cds-card cds-runes">${skel_card_head(true, false)}${rune_tabs}<div class="cds-rune-board">${rune_primary}${rune_sub}${rune_shards}</div></div>`;
+    const skill_card = `<div class="cds-card cds-skills">${skel_card_head(true, false)}<div class="cds-skill-body"><div class="cds-skill-top"><div class="cds-icon-chain">${skel_repeat(4, () => '<span class="cds-bone cds-icon-md"></span>')}<span class="cds-bone cds-line-sm"></span></div><span class="cds-bone cds-stat-val"></span></div><div class="cds-skill-order">${skel_repeat(15, () => '<span class="cds-bone cds-skill-cell"></span>')}</div></div></div>`;
+    const side_cards = skel_repeat(3, (idx) => `<div class="cds-card cds-side-card">${skel_card_head(false, false)}<div class="cds-side-body">${skel_repeat(2, () => `<div class="cds-side-row"><div class="cds-icon-chain">${skel_repeat(idx === 2 ? 1 : 2, () => '<span class="cds-bone cds-icon-md"></span>')}</div>${skel_stats_pair(idx === 0 ? 3 : 2)}</div>`)}</div></div>`);
+    const loadout_row = `<div class="cds-loadout-row"><div class="cds-loadout-main">${rune_card}${skill_card}</div><div class="cds-loadout-side">${side_cards}</div></div>`;
+    const build_card = `<div class="cds-card cds-build">${skel_card_head(true, false)}<div class="cds-build-cols"><div class="cds-build-col is-core"><span class="cds-bone cds-col-title"></span>${skel_repeat(3, () => `<div class="cds-option-row"><div class="cds-icon-chain">${skel_repeat(3, () => '<span class="cds-bone cds-icon-md"></span>')}</div>${skel_stats_pair(2)}</div>`)}</div>${skel_repeat(2, () => `<div class="cds-build-col"><span class="cds-bone cds-col-title"></span>${skel_repeat(3, () => `<div class="cds-option-row"><span class="cds-bone cds-icon-md"></span>${skel_stats_pair(2)}</div>`)}</div>`)}</div></div>`;
+    const counter_row = `<div class="cds-counter-row">${skel_repeat(3, () => `<div class="cds-card cds-counter-card">${skel_card_head(true, true)}<div class="cds-counter-list">${skel_repeat(4, () => '<div class="cds-counter-item"><span class="cds-bone cds-icon-md"></span><div class="cds-lines"><span class="cds-bone cds-line-md"></span><span class="cds-bone cds-line-sm"></span></div><span class="cds-bone cds-meter"></span><span class="cds-bone cds-stat-val"></span></div>')}</div></div>`)}</div>`;
+    return `<div class="champion-detail-skeleton is-ranked" role="status" aria-busy="true" aria-label="${skel_labels.ranked}" data-skeleton-variant="ranked"><div class="cds-stack" aria-hidden="true">${loadout_row}${build_card}${counter_row}</div></div>`;
+  }
   function renderError(message, detail = false) { return `<div class="champion-state is-error"><span aria-hidden="true">!</span><strong>${detail ? "详情读取失败" : "数据读取失败"}</strong><p>${escapeHTML(message)}</p><button class="text-button" type="button" data-champion-retry>${detail ? "重新读取详情" : "重试"}</button></div>`; }
   function renderEmpty(title, copy) { return `<div class="champion-state"><span aria-hidden="true">◇</span><strong>${title}</strong><p>${copy}</p><button class="text-button" type="button" data-champion-clear>清除筛选</button></div>`; }
   function prepareImages(container = root) {
@@ -2639,7 +2704,10 @@
         const item = objectRows(state.augments?.rows).find((row) => Number(row.id) === Number(state.mayhemAugmentID));
         if (state.mayhemAugmentError && item) loadMayhemAugmentDetail(item);
         else loadMayhemAtlas(true);
-      } else if (state.selected) openDetail(state.selected);
+      } else if (state.selected) {
+        const retryRow = state.mode === "ranked" && state.detailPosition ? { ...state.selected, position: state.detailPosition } : state.selected;
+        openDetail(retryRow);
+      }
       else loadWorkspace(true);
       return;
     }
